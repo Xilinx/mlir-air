@@ -2321,6 +2321,14 @@ dependencyCanonicalizer::addVertexFromDmaOp(xilinx::air::DmaMemcpyNdOp op,
   }
 }
 
+// The memory a channel end reads or writes, for a node label: a core stream
+// end has no memref.
+static std::string getChannelEndMemorySpaceAsString(Operation *end) {
+  if (air::isCoreStreamEnd(end))
+    return "L1 core stream";
+  return getMemorySpaceAsString(cast<air::ChannelInterface>(end).getMemref());
+}
+
 Graph::VertexId dependencyCanonicalizer::addVertexFromChannelOp(
     xilinx::air::ChannelInterface op, dependencyGraph *G,
     dependencyContext &dep_ctx) {
@@ -2328,14 +2336,14 @@ Graph::VertexId dependencyCanonicalizer::addVertexFromChannelOp(
           dyn_cast_if_present<xilinx::air::ChannelPutOp>(op.getOperation())) {
     std::string memorySpaceSrcStr =
         getMemorySpaceAsString(channel_put.getSrc());
-    std::vector<air::ChannelGetOp> channel_gets =
-        getTheOtherChannelOpThroughSymbol(channel_put);
+    std::vector<Operation *> channel_gets = getTheOtherChannelEnds(
+        cast<air::ChannelEndInterface>(op.getOperation()));
     if (!channel_gets.size()) {
       op->emitOpError("found channel op not in pairs");
       return 0;
     }
     std::string memorySpaceDstStr =
-        getMemorySpaceAsString(channel_gets[0].getDst());
+        getChannelEndMemorySpaceAsString(channel_gets[0]);
     std::string event_name = "ChannelPutOp@" + channel_put.getChanName().str() +
                              "(" + memorySpaceSrcStr + "-->" +
                              memorySpaceDstStr + ")";
@@ -2366,8 +2374,8 @@ Graph::VertexId dependencyCanonicalizer::addVertexFromChannelOp(
                  op.getOperation())) {
     std::string memorySpaceDstStr =
         getMemorySpaceAsString(channel_get.getDst());
-    std::vector<air::ChannelPutOp> channel_puts =
-        getTheOtherChannelOpThroughSymbol(channel_get);
+    std::vector<Operation *> channel_puts = getTheOtherChannelEnds(
+        cast<air::ChannelEndInterface>(op.getOperation()));
     // A segment's get from the launch may have no put: the launch-side loop
     // ran zero times for this function's sizes and folded away. The device
     // body is shared with functions whose launches do put to it.
@@ -2378,7 +2386,7 @@ Graph::VertexId dependencyCanonicalizer::addVertexFromChannelOp(
       return 0;
     }
     std::string memorySpaceSrcStr =
-        channel_puts.size() ? getMemorySpaceAsString(channel_puts[0].getSrc())
+        channel_puts.size() ? getChannelEndMemorySpaceAsString(channel_puts[0])
                             : std::string("L3");
     std::string event_name = "ChannelGetOp@" + channel_get.getChanName().str() +
                              "(" + memorySpaceDstStr + "<--" +

@@ -277,6 +277,9 @@ struct MemcpyBundleAsFlow {
   LogicalResult pushBackMemcpyOpToBundle(air::ChannelGetOp memcpyOp);
   LogicalResult pushBackMemcpyOpToBundle(air::ChannelPutOp memcpyOp);
   LogicalResult pushBackMemcpyOpToBundle(air::ChannelInterface memcpyOp);
+  // An npu_core_stream channel's end at a core's stream port
+  // (air.channel.stream_get/put).
+  LogicalResult pushBackCoreStreamEnd(Operation *end);
   MemcpyBundleAsFlow(air::DmaMemcpyNdOp dmaMemcpyOp);
   MemcpyBundleAsFlow(air::ChannelOp chan);
 };
@@ -591,12 +594,27 @@ public:
   std::vector<allocation_info_t> cascade_put_allocs, cascade_get_allocs;
 };
 
-LogicalResult
-simpleDMAChannelAllocation(std::vector<MemcpyBundleAsFlow> &memcpy_flows,
-                           ShimDMAAllocator &shim_dma_alloc,
-                           MemTileDMAAllocator &memtile_dma_alloc,
-                           TileDMAAllocator &tile_dma_alloc,
-                           air::CascadeAllocator &core_cascade_alloc);
+// Ports of a core's own stream interface, for the herd-side ends of
+// "npu_core_stream" channels. dma_channel.channel of an allocation is the
+// stream port; the core gets no DMA channel, buffer descriptor or lock.
+class CoreStreamAllocator {
+public:
+  CoreStreamAllocator() = delete;
+  CoreStreamAllocator(AIE::DeviceOp device) : device(device) {}
+  FailureOr<allocation_info_t> alloc(Operation *end);
+
+protected:
+  AIE::DeviceOp device;
+
+public:
+  std::vector<allocation_info_t> put_allocs, get_allocs;
+};
+
+LogicalResult simpleDMAChannelAllocation(
+    std::vector<MemcpyBundleAsFlow> &memcpy_flows,
+    ShimDMAAllocator &shim_dma_alloc, MemTileDMAAllocator &memtile_dma_alloc,
+    TileDMAAllocator &tile_dma_alloc, air::CascadeAllocator &core_cascade_alloc,
+    air::CoreStreamAllocator &core_stream_alloc);
 
 // Shared-MM2S packet flow ordering. Receiver mem chain + core follow
 // herd-source order; sender pkt_ids + dispatch order must too. Call

@@ -2079,27 +2079,34 @@ int air::getIdAttr(Operation *op) {
     return -1;
 }
 
-// Re-assign operation ids for air::MemcpyInterface ops.
+// Ops renumbered with the memcpy ops: core stream ends carry an id too, which
+// links them to their far ends as it does for a put or get.
+static bool hasMemcpyId(Operation *op) {
+  return isa<air::MemcpyInterface>(op) || air::isCoreStreamEnd(op);
+}
+
+// Re-assign operation ids for air::MemcpyInterface ops and core stream ends.
 void air::renumberMemcpyIfOps(Region *region) {
   unsigned id = 0;
-  region->walk([&](air::MemcpyInterface memcpyOpIf) {
-    memcpyOpIf->setAttr(
-        "id", mlir::IntegerAttr::get(
-                  mlir::IntegerType::get(memcpyOpIf->getContext(), 32), ++id));
+  region->walk([&](Operation *op) {
+    if (!hasMemcpyId(op))
+      return;
+    op->setAttr("id", mlir::IntegerAttr::get(
+                          mlir::IntegerType::get(op->getContext(), 32), ++id));
   });
 }
-// Re-assign operation ids for air::MemcpyInterface ops, and keep a reverse_map
-// which recovers the original op ids.
+// Re-assign operation ids for air::MemcpyInterface ops and core stream ends,
+// and keep a reverse_map which recovers the original op ids.
 void air::renumberMemcpyIfOps(Region *region, std::map<int, int> &reverse_map) {
   unsigned id = 0;
-  region->walk([&](air::MemcpyInterface memcpyOpIf) {
+  region->walk([&](Operation *op) {
+    if (!hasMemcpyId(op))
+      return;
     // Update a reverse map for op ids
-    if (memcpyOpIf->hasAttr("id")) {
-      reverse_map[id + 1] = memcpyOpIf.getId();
-    }
-    memcpyOpIf->setAttr(
-        "id", mlir::IntegerAttr::get(
-                  mlir::IntegerType::get(memcpyOpIf->getContext(), 32), ++id));
+    if (auto old = op->getAttrOfType<IntegerAttr>("id"))
+      reverse_map[id + 1] = old.getInt();
+    op->setAttr("id", mlir::IntegerAttr::get(
+                          mlir::IntegerType::get(op->getContext(), 32), ++id));
   });
 }
 
@@ -2384,6 +2391,41 @@ bool air::sinkIntoRegion(RewriterBase &rewriter, Region &region,
     }
   }
   return any;
+}
+
+bool air::isCoreStreamEnd(Operation *op) {
+  return isa_and_present<air::ChannelStreamGetOp, air::ChannelStreamPutOp>(op);
+}
+
+air::ChannelOp air::getChannelDeclarationOfEnd(air::ChannelEndInterface end) {
+  if (!end)
+    return air::ChannelOp();
+  return SymbolTable::lookupNearestSymbolFrom<air::ChannelOp>(
+      end.getOperation(),
+      StringAttr::get(end->getContext(), end.getChanName()));
+}
+
+std::vector<Operation *> air::getChannelEnds(air::ChannelOp channel, bool puts,
+                                             Operation *scope) {
+  if (!channel)
+    return {};
+  if (!scope)
+    scope = channel->getParentOfType<ModuleOp>();
+  auto name =
+      channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  std::vector<Operation *> ends;
+  scope->walk<WalkOrder::PreOrder>([&](air::ChannelEndInterface end) {
+    bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
+    if (isPut == puts && end.getChanName() == name.getValue())
+      ends.push_back(end.getOperation());
+  });
+  return ends;
+}
+
+std::vector<Operation *>
+air::getTheOtherChannelEnds(air::ChannelEndInterface end) {
+  bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
+  return getChannelEnds(getChannelDeclarationOfEnd(end), !isPut);
 }
 
 // Get channel declaration through channel symbol
@@ -2812,12 +2854,11 @@ air::getTheOtherChannelOpThroughSymbol(air::ChannelInterface op) {
 
 // Get integer index to metadataArray, from channel bundle indices.
 std::optional<int>
-air::getIndexToMetadataArrayFromChannelIndices(air::ChannelInterface op) {
+air::getIndexToMetadataArrayFromChannelIndices(air::ChannelEndInterface op) {
   std::optional<int> res = std::nullopt;
   std::vector<unsigned> indicesUint =
       air::convertVecOfConstIndexToVecOfUInt(op.getIndices());
-  auto channelBundleSize =
-      air::getChannelDeclarationThroughSymbol(op).getSize();
+  auto channelBundleSize = air::getChannelDeclarationOfEnd(op).getSize();
 
   auto arrayAttrToUIntVector =
       [](mlir::ArrayAttr attr) -> std::vector<unsigned int> {

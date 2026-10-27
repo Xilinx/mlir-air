@@ -82,6 +82,10 @@ def air_UniverseType : air_Type<"Universe", "universe"> {
   let summary = "Bounded pool of devices or hosts that air.rank runs on";
 }
 
+def air_StreamType : air_Type<"Stream", "stream"> {
+  let summary = "Stream port of a core, the herd-side end of a core stream channel";
+}
+
 def air_AnyScalarOrTensor : TypeConstraint<Or<[AnySignlessInteger.predicate,
                                            AnyFloat.predicate,
                                            AnyTensor.predicate]>,
@@ -123,6 +127,10 @@ def SymmetricHeapMemorySpace_Attr : air_Attr<"SymmetricHeapMemorySpace"> {
 def air_AsyncToken : DialectType<
   air_Dialect, CPred<"llvm::isa<xilinx::air::AsyncTokenType>($_self)">, "async token type">,
              BuildableType<"xilinx::air::AsyncTokenType::get($_builder.getContext())">;
+
+def air_Stream : DialectType<
+  air_Dialect, CPred<"llvm::isa<xilinx::air::StreamType>($_self)">, "core stream port type">,
+             BuildableType<"xilinx::air::StreamType::get($_builder.getContext())">;
 
 def air_Universe : DialectType<
   air_Dialect, CPred<"llvm::isa<xilinx::air::UniverseType>($_self)">, "universe type">,
@@ -230,6 +238,20 @@ def air_HierarchyInterface : OpInterface<"HierarchyInterface"> {
     InterfaceMethod<"Append new kernel operands to the hierarchy operation",
     "void", "appendKernelOperands", (ins "ValueRange":$i)
     >,
+  ];
+}
+
+def air_ChannelEndInterface : OpInterface<"ChannelEndInterface"> {
+  let description = [{
+    One end of an air.channel: a put or get on a memref, or the core stream
+    port of an "npu_core_stream" channel (air.channel.stream_get/put). Code
+    that pairs or renames a channel's ends goes through this.
+  }];
+  let cppNamespace = "xilinx::air";
+  let methods = [
+    InterfaceMethod<"The end's id, -1 if it has none", "int32_t", "getId">,
+    InterfaceMethod<"", "StringRef", "getChanName">,
+    InterfaceMethod<"", "OperandRange", "getIndices">,
   ];
 }
 

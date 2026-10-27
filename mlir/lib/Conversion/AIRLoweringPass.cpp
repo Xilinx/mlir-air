@@ -610,7 +610,7 @@ public:
 FailureOr<Operation *>
 AIRChannelInterfaceToAIRRtConversionImpl(OpBuilder builder,
                                          air::ChannelInterface thisOp,
-                                         air::ChannelInterface theOtherOp) {
+                                         air::ChannelEndInterface theOtherOp) {
   auto loc = thisOp->getLoc();
   auto ctx = thisOp->getContext();
 
@@ -770,7 +770,8 @@ AIRChannelInterfaceToAIRRtConversionImpl(OpBuilder builder,
   }
 
   // Choose metadata from metadataArray, by specializing channel bundle indices.
-  auto iter = air::getIndexToMetadataArrayFromChannelIndices(thisOp);
+  auto iter = air::getIndexToMetadataArrayFromChannelIndices(
+      cast<air::ChannelEndInterface>(thisOp.getOperation()));
   if (!iter) {
     thisOp->emitOpError(
         "channel indices failed to convert to metadataArray index.");
@@ -799,20 +800,20 @@ AIRChannelInterfaceToAIRRtConversionImpl(OpBuilder builder,
 
 // Cache for channel name → first counterpart op lookups, avoiding O(n)
 // module walks per channel op during conversion.
+// The ends include core stream ends (air.channel.stream_get/put), whose id
+// links the far end like a get's or put's would.
 struct ChannelCounterpartCache {
-  llvm::DenseMap<StringAttr, air::ChannelGetOp> firstGet;
-  llvm::DenseMap<StringAttr, air::ChannelPutOp> firstPut;
+  llvm::DenseMap<StringAttr, air::ChannelEndInterface> firstGet;
+  llvm::DenseMap<StringAttr, air::ChannelEndInterface> firstPut;
 
   void build(ModuleOp module) {
-    module.walk([&](air::ChannelGetOp get) {
-      auto name = get->getAttrOfType<FlatSymbolRefAttr>("chan_name").getAttr();
-      if (!firstGet.count(name))
-        firstGet[name] = get;
-    });
-    module.walk([&](air::ChannelPutOp put) {
-      auto name = put->getAttrOfType<FlatSymbolRefAttr>("chan_name").getAttr();
-      if (!firstPut.count(name))
-        firstPut[name] = put;
+    module.walk([&](air::ChannelEndInterface end) {
+      auto name = end->getAttrOfType<FlatSymbolRefAttr>("chan_name").getAttr();
+      auto &first = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end)
+                        ? firstPut
+                        : firstGet;
+      if (!first.count(name))
+        first[name] = end;
     });
   }
 };
@@ -842,17 +843,17 @@ public:
     auto name = op->template getAttrOfType<FlatSymbolRefAttr>("chan_name");
     if (!name)
       return op->emitOpError("missing chan_name attribute");
-    air::ChannelInterface otherOp;
+    air::ChannelEndInterface otherOp;
     if constexpr (std::is_same_v<OpT, air::ChannelPutOp>) {
       auto it = cache.firstGet.find(name.getAttr());
       if (it == cache.firstGet.end())
         return op->emitOpError("failed to find the other side of air.channel");
-      otherOp = cast<air::ChannelInterface>(it->second.getOperation());
+      otherOp = it->second;
     } else {
       auto it = cache.firstPut.find(name.getAttr());
       if (it == cache.firstPut.end())
         return op->emitOpError("failed to find the other side of air.channel");
-      otherOp = cast<air::ChannelInterface>(it->second.getOperation());
+      otherOp = it->second;
     }
 
     auto airrtOp =

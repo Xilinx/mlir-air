@@ -2993,20 +2993,24 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         if (chanOp.getChannelType() == "npu_mmio")
           continue;
 
-        bool isAlreadyPacket = (chanOp.getChannelType() == "npu_dma_packet");
+        // A channel already packet-switched, or one ending at a core's stream
+        // port (npu_core_stream), still loads the shim but cannot be upgraded.
+        bool isAlreadyPacket = chanOp.getChannelType() == "npu_dma_packet" ||
+                               chanOp.getChannelType() == "npu_core_stream";
         auto channelName = chanOp.getSymName();
 
         // Check if this channel has a herd-side endpoint in this segment.
         bool hasHerdSideGet = false;
         bool hasHerdSidePut = false;
-        seg.walk([&](air::ChannelInterface ci) -> WalkResult {
+        seg.walk([&](air::ChannelEndInterface ci) -> WalkResult {
           if (hasHerdSideGet || hasHerdSidePut)
             return WalkResult::interrupt();
           if (ci.getChanName() != channelName)
             return WalkResult::advance();
           if (auto herd = ci->getParentOfType<air::HerdOp>()) {
             channelHerd[channelName] = herd;
-            if (isa<air::ChannelGetOp>(ci.getOperation()))
+            if (isa<air::ChannelGetOp, air::ChannelStreamGetOp>(
+                    ci.getOperation()))
               hasHerdSideGet = true;
             else
               hasHerdSidePut = true;
