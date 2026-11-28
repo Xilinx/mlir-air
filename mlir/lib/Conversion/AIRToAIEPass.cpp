@@ -1327,10 +1327,10 @@ static bool accessReachableInCore(Operation *op);
 /// \param sharedBuffer The shared L1 buffer allocated on the owner tile
 /// \param ownerTile The tile that owns the shared buffer
 /// \param coreOps Set of cores that use the shared buffer
-static void
-allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
-                            AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
-                            const llvm::SmallSet<AIE::CoreOp, 2> &coreOps) {
+/// \param alloc The AIR allocation of the buffer, for diagnostics
+static LogicalResult allocateSharedL1BufferLocks(
+    AIE::DeviceOp aie_device, AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
+    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, Operation *alloc) {
 
   const auto &targetModel = aie_device.getTargetModel();
   bool usesSemaphoreLocks =
@@ -1397,16 +1397,19 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
     });
   }
 
-  // Count how many cores are producers (write to the shared buffer)
-  int numProducerCores = 0;
+  // Count how many cores are producers (write to the shared buffer), and how
+  // many of them only write it.
+  int numProducerCores = 0, numWriteOnlyCores = 0;
   for (auto coreOp : coreOps) {
-    bool coreIsProducer = false;
+    bool coreIsProducer = false, coreIsConsumer = false;
     coreOp.walk([&](Operation *op) {
       if (!isCoreAccess(op))
         return;
       for (Value alias : bufferAliases) {
         if (hasEffect<MemoryEffects::Write>(op, alias))
           coreIsProducer = true;
+        if (hasEffect<MemoryEffects::Read>(op, alias))
+          coreIsConsumer = true;
       }
       if (auto callOp = dyn_cast_if_present<func::CallOp>(op)) {
         int lastMemrefIdx = findLastMemrefOperandIndex(callOp);
@@ -1414,12 +1417,16 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
           if (bufferAliases.contains(callOp.getOperand(i))) {
             if (i == lastMemrefIdx)
               coreIsProducer = true;
+            else
+              coreIsConsumer = true;
           }
         }
       }
     });
     if (coreIsProducer)
       numProducerCores++;
+    if (coreIsProducer && !coreIsConsumer)
+      numWriteOnlyCores++;
   }
 
   // ========================================================================
@@ -1512,7 +1519,17 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
   }
 
   if (strategy == LockStrategy::Skip)
-    return;
+    return success();
+
+  // A core that both writes and reads the buffer acquires the consumer lock
+  // before its accesses, and only a write-only core or a DMA writer releases
+  // it first. Without one, every core waits on the consumer lock forever.
+  if (strategy == LockStrategy::ProducerConsumer && numWriteOnlyCores == 0 &&
+      !hasDmaWriter)
+    return alloc->emitOpError()
+           << "every core both writes and reads this shared L1 buffer, so "
+              "the producer/consumer locks would deadlock: no core or DMA "
+              "only writes it. Exchange the data through channels instead.";
 
   // ========================================================================
   // LOCK ALLOCATION: Allocate locks based on chosen strategy
@@ -1939,6 +1956,7 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
       }
     }
   }
+  return success();
 }
 
 // Evaluate a boolean condition value to a compile-time constant, if possible.
@@ -2459,10 +2477,25 @@ LogicalResult createAIEModulesAndOutlineCores(
           nonDmaCandidates.push_back(coreOp);
       }
       // Tiles whose DMA accesses the buffer: each would need the buffer's
-      // locks on its own tile, so there can be only one.
+      // locks on its own tile, so there can be only one. A cascade channel is
+      // the core's own access, not its DMA's.
       llvm::SmallDenseSet<Operation *> dmaTiles;
-      for (AIE::CoreOp coreOp : orderedCandidates)
-        dmaTiles.insert(coreOp.getTileOp());
+      for (AIE::CoreOp coreOp : coreOps) {
+        bool viaDma = coreOp
+                          .walk([&](air::ChannelInterface chan) {
+                            if (!accessReachableInCore(chan) ||
+                                !ownerBufferAliases.contains(chan.getMemref()))
+                              return WalkResult::advance();
+                            auto decl =
+                                air::getChannelDeclarationThroughSymbol(chan);
+                            if (decl && decl.getChannelType() == "npu_cascade")
+                              return WalkResult::advance();
+                            return WalkResult::interrupt();
+                          })
+                          .wasInterrupted();
+        if (viaDma)
+          dmaTiles.insert(coreOp.getTileOp());
+      }
       orderedCandidates.append(nonDmaCandidates.begin(),
                                nonDmaCandidates.end());
 
@@ -2556,11 +2589,11 @@ LogicalResult createAIEModulesAndOutlineCores(
               break;
             }
         // Every core writing the buffer does not make the copies private: a
-        // core may still read elements only another core writes.
-        if (sharedAcrossCores &&
-            air::herdCoresCommunicateThroughBuffer(*herds.begin(), memref)
-                .value_or(false))
-          crossCoreHandoff = true;
+        // core may still read elements only another core of its herd writes.
+        for (air::HerdOp herd : herds)
+          if (air::herdCoresCommunicateThroughBuffer(herd, memref)
+                  .value_or(false))
+            crossCoreHandoff = true;
 
         // Private scratch: one copy per core.
         if (!crossCoreHandoff) {
@@ -2630,7 +2663,10 @@ LogicalResult createAIEModulesAndOutlineCores(
 
       // Allocate producer/consumer locks for shared L1 buffer synchronization
       auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
-      allocateSharedL1BufferLocks(aie_device, sharedBuffer, ownerTile, coreOps);
+      if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer,
+                                             ownerTile, coreOps,
+                                             memref.getDefiningOp())))
+        return failure();
     } else {
       // LOCAL L1 BUFFER: Single core uses the memref
       // Clone the alloc into the core

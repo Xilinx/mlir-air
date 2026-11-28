@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: air-opt %s -air-fuse-alloc-dealloc | FileCheck %s
+// RUN: air-opt %s -air-fuse-alloc-dealloc --split-input-file | FileCheck %s
 
 // An L1 buffer allocated outside a herd is one buffer shared by the herd's
 // cores. Here each core writes and reads it, but tile x writes row x and, after
@@ -58,6 +58,76 @@ module {
       %d = air.execute [%h] {
         memref.dealloc %a : memref<2x4xi32, 2 : i32>
       }
+    }
+    return
+  }
+}
+
+// -----
+
+// The write is guarded by the loop's induction variable: on tile x only
+// iteration x stores, so tile x writes element x and reads element 1-x, which
+// only the other tile writes.
+
+// CHECK-LABEL: func.func @guarded_by_loop_iv
+// CHECK: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<2xi32, 2 : i32>
+module {
+  air.channel @Out [2, 1]
+  func.func @guarded_by_loop_iv() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %buf = memref.alloc() : memref<2xi32, 2 : i32>
+      air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%b=%buf) : memref<2xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %v = arith.constant 7 : i32
+        scf.for %i = %k0 to %k2 step %k1 {
+          %mine = arith.cmpi eq, %i, %x : index
+          scf.if %mine {
+            memref.store %v, %b[%i] : memref<2xi32, 2 : i32>
+          }
+        }
+        %o = arith.subi %k1, %x : index
+        air.channel.put @Out[%x, %y] (%b[%o] [%k1] [%k1]) : (memref<2xi32, 2 : i32>)
+      }
+      memref.dealloc %buf : memref<2xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// Omitted leading offsets are zeros: the get writes element 0 only, not the
+// whole buffer. Tile 0 writes only element 0 and reads element 1, which only
+// tile 1 writes.
+
+// CHECK-LABEL: func.func @pattern_without_offsets
+// CHECK: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<2xi32, 2 : i32>
+module {
+  air.channel @In [2, 1]
+  air.channel @Out [2, 1]
+  func.func @pattern_without_offsets() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %buf = memref.alloc() : memref<2xi32, 2 : i32>
+      air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%b=%buf) : memref<2xi32, 2 : i32> {
+        %k1 = arith.constant 1 : index
+        %v = arith.constant 7 : i32
+        air.channel.get @In[%x, %y] (%b[] [%k1] [%k1]) : (memref<2xi32, 2 : i32>)
+        memref.store %v, %b[%x] : memref<2xi32, 2 : i32>
+        air.channel.put @Out[%x, %y] (%b[%k1] [%k1] [%k1]) : (memref<2xi32, 2 : i32>)
+      }
+      memref.dealloc %buf : memref<2xi32, 2 : i32>
     }
     return
   }

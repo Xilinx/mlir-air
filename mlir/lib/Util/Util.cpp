@@ -365,39 +365,65 @@ static bool reachableUnderIvs(Operation *op, Region &body,
 // Element-level view of how the cores of a herd use one of its L1 buffers.
 //
 // For each core (its tile ids fixed), every access to the buffer is evaluated
-// element by element: loops with computable bounds are enumerated, and index
-// arithmetic is folded with the ids and induction variables substituted. An
-// access the analysis cannot follow (an unknown op, an index it cannot fold, a
-// loop it cannot bound) makes the whole buffer unanalysable.
+// element by element: loops with computable bounds are enumerated, index
+// arithmetic and tile-id guards are folded with the ids and induction variables
+// substituted. An access the analysis cannot follow at all (an unknown op, an
+// index it cannot fold, a loop it cannot bound) makes the buffer unanalysable.
+// An access whose footprint is only bounded from above (an external call, an
+// op known only by its memory effects, a masked transfer, a guard it cannot
+// fold) makes the result inexact: enough to prove the cores disjoint, not to
+// prove that they communicate.
 namespace {
 class HerdElementAccesses {
 public:
+  HerdElementAccesses(air::HerdOp herd, Value karg, ArrayRef<int64_t> sizes)
+      : herd(herd), karg(karg), sizes(sizes) {}
+
   // Whether some core reads an element that it never writes and another core
-  // writes; std::nullopt if the accesses cannot be analysed.
-  static std::optional<bool> coresCommunicate(air::HerdOp herd, Value karg,
-                                              ArrayRef<int64_t> sizes) {
-    HerdElementAccesses a(herd, karg, sizes);
-    if (!a.run())
+  // writes; std::nullopt if that cannot be decided exactly.
+  std::optional<bool> coresCommunicate() {
+    if (!run() || !exact)
       return std::nullopt;
-    for (size_t e = 0; e < a.writers.size(); ++e)
-      if (a.writers[e] && (a.readers[e] & ~a.writers[e]))
+    for (size_t e = 0; e < writers.size(); ++e)
+      if (writers[e] && (readers[e] & ~writers[e]))
         return true;
     return false;
+  }
+
+  // Whether no core touches an element another core writes; std::nullopt if
+  // the accesses cannot be analysed.
+  std::optional<bool> coresDisjoint() {
+    if (!run())
+      return std::nullopt;
+    for (size_t e = 0; e < writers.size(); ++e) {
+      uint64_t w = writers[e];
+      if (w && ((w & (w - 1)) || (readers[e] & ~w)))
+        return false;
+    }
+    return true;
   }
 
 private:
   using IvMap = llvm::DenseMap<Value, int64_t>;
   using Tuple = SmallVector<int64_t>;
-  using TupleFn = function_ref<void(Tuple &)>;
+  // Called with each index tuple; returns false to stop the enumeration.
+  using TupleFn = function_ref<bool(Tuple &)>;
   // Enumerates the index tuples (in the leaf memref) an access touches under
-  // the given values; false if an index cannot be evaluated.
+  // the given values; false if an index cannot be evaluated or the callback
+  // stopped it.
   using TupleGen = std::function<bool(const IvMap &, TupleFn)>;
+
+  struct Access {
+    Operation *user;
+    Value leaf;
+    bool rd = false, wr = false;
+    // The footprint is the elements accessed, not a bound on them.
+    bool exact = true;
+    TupleGen gen;
+  };
 
   // Enough for a 64 KB buffer touched a few hundred times over.
   static constexpr int64_t kBudget = 1 << 26;
-
-  HerdElementAccesses(air::HerdOp herd, Value karg, ArrayRef<int64_t> sizes)
-      : herd(herd), karg(karg), sizes(sizes) {}
 
   air::HerdOp herd;
   Value karg;
@@ -406,6 +432,8 @@ private:
   // Per element of the buffer: a bit per core that writes / reads it.
   std::vector<uint64_t> writers, readers;
   int64_t budget = kBudget;
+  bool exact = true;
+  std::optional<bool> analysed;
 
   std::optional<int64_t> eval(Value v, const IvMap &vals, int depth = 0) {
     if (depth > 32)
@@ -433,9 +461,20 @@ private:
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
             arith::ExtUIOp>(def))
       return eval(def->getOperand(0), vals, depth + 1);
+    if (auto cmp = dyn_cast<arith::CmpIOp>(def)) {
+      auto a = eval(cmp.getLhs(), vals, depth + 1);
+      auto b = eval(cmp.getRhs(), vals, depth + 1);
+      if (!a || !b)
+        return std::nullopt;
+      return arith::applyCmpPredicate(cmp.getPredicate(), APInt(64, *a, true),
+                                      APInt(64, *b, true))
+                 ? 1
+                 : 0;
+    }
     if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
             arith::FloorDivSIOp, arith::CeilDivSIOp, arith::RemSIOp,
-            arith::MinSIOp, arith::MaxSIOp>(def)) {
+            arith::MinSIOp, arith::MaxSIOp, arith::AndIOp, arith::OrIOp,
+            arith::XOrIOp>(def)) {
       auto a = eval(def->getOperand(0), vals, depth + 1);
       auto b = eval(def->getOperand(1), vals, depth + 1);
       if (!a || !b)
@@ -450,6 +489,12 @@ private:
         return std::min(*a, *b);
       if (isa<arith::MaxSIOp>(def))
         return std::max(*a, *b);
+      if (isa<arith::AndIOp>(def))
+        return *a & *b;
+      if (isa<arith::OrIOp>(def))
+        return *a | *b;
+      if (isa<arith::XOrIOp>(def))
+        return *a ^ *b;
       if (*b == 0)
         return std::nullopt;
       if (isa<arith::DivSIOp>(def))
@@ -494,6 +539,91 @@ private:
     return (*r)[0];
   }
 
+  // Whether `op` runs under `vals`: the scf.if / scf.index_switch / affine.if
+  // guards between it and the herd body, folded. std::nullopt if a guard
+  // cannot be folded.
+  std::optional<bool> reached(Operation *op, const IvMap &vals) {
+    bool known = true;
+    Operation *child = op;
+    for (Operation *p = op->getParentOp(); p != herd.getOperation();
+         child = p, p = p->getParentOp()) {
+      Region *region = child->getParentRegion();
+      if (auto ifOp = dyn_cast<scf::IfOp>(p)) {
+        auto c = eval(ifOp.getCondition(), vals);
+        if (!c)
+          known = false;
+        else if ((*c != 0) != (region == &ifOp.getThenRegion()))
+          return false;
+      } else if (auto sw = dyn_cast<scf::IndexSwitchOp>(p)) {
+        auto arg = eval(sw.getArg(), vals);
+        if (!arg) {
+          known = false;
+          continue;
+        }
+        Region *selected = &sw.getDefaultRegion();
+        for (auto [c, caseRegion] :
+             llvm::zip(sw.getCases(), sw.getCaseRegions()))
+          if (c == *arg) {
+            selected = &caseRegion;
+            break;
+          }
+        if (selected != region)
+          return false;
+      } else if (auto aif = dyn_cast<affine::AffineIfOp>(p)) {
+        IntegerSet set = aif.getIntegerSet();
+        SmallVector<int64_t> operands;
+        for (Value o : aif.getOperands()) {
+          auto x = eval(o, vals);
+          if (!x)
+            break;
+          operands.push_back(*x);
+        }
+        if (operands.size() != aif.getNumOperands()) {
+          known = false;
+          continue;
+        }
+        bool holds = true;
+        for (unsigned i = 0; i < set.getNumConstraints(); ++i) {
+          int64_t x =
+              evalAffine(set.getConstraint(i), operands, set.getNumDims());
+          holds &= set.isEq(i) ? x == 0 : x >= 0;
+        }
+        if (holds != (region == &aif.getThenRegion()))
+          return false;
+      }
+    }
+    if (!known)
+      return std::nullopt;
+    return true;
+  }
+
+  static int64_t evalAffine(AffineExpr e, ArrayRef<int64_t> operands,
+                            unsigned numDims) {
+    if (auto c = dyn_cast<AffineConstantExpr>(e))
+      return c.getValue();
+    if (auto d = dyn_cast<AffineDimExpr>(e))
+      return operands[d.getPosition()];
+    if (auto s = dyn_cast<AffineSymbolExpr>(e))
+      return operands[numDims + s.getPosition()];
+    auto bin = cast<AffineBinaryOpExpr>(e);
+    int64_t l = evalAffine(bin.getLHS(), operands, numDims);
+    int64_t r = evalAffine(bin.getRHS(), operands, numDims);
+    switch (e.getKind()) {
+    case AffineExprKind::Add:
+      return l + r;
+    case AffineExprKind::Mul:
+      return l * r;
+    case AffineExprKind::Mod:
+      return r ? llvm::mod(l, r) : 0;
+    case AffineExprKind::FloorDiv:
+      return r ? llvm::divideFloorSigned(l, r) : 0;
+    case AffineExprKind::CeilDiv:
+      return r ? llvm::divideCeilSigned(l, r) : 0;
+    default:
+      return 0;
+    }
+  }
+
   // Maps an index tuple of `v`, a view of the buffer, to the buffer's own
   // indices.
   bool mapToRoot(Value v, Tuple &idx, const IvMap &vals) {
@@ -501,14 +631,15 @@ private:
       Operation *def = v.getDefiningOp();
       if (auto sv = dyn_cast_if_present<memref::SubViewOp>(def)) {
         llvm::SmallBitVector dropped = sv.getDroppedDims();
+        SmallVector<OpFoldResult> offsets = sv.getMixedOffsets();
+        SmallVector<OpFoldResult> strides = sv.getMixedStrides();
         Tuple out;
         unsigned j = 0;
-        for (auto [d, off, stride] :
-             llvm::enumerate(sv.getMixedOffsets(), sv.getMixedStrides())) {
-          std::optional<int64_t> o = getConstantIntValue(off);
+        for (unsigned d = 0; d < offsets.size(); ++d) {
+          std::optional<int64_t> o = getConstantIntValue(offsets[d]);
           if (!o)
-            o = eval(cast<Value>(off), vals);
-          auto s = getConstantIntValue(stride);
+            o = eval(cast<Value>(offsets[d]), vals);
+          auto s = getConstantIntValue(strides[d]);
           if (!o || !s)
             return false;
           if (dropped.test(d)) {
@@ -557,61 +688,68 @@ private:
     return true;
   }
 
-  // Index tuples of `leaf` covered by an access pattern on it (empty =
-  // the whole memref), in row-major element order of `leaf`.
-  static TupleGen patternTuples(MemRefType leafTy,
-                                SmallVector<OpFoldResult> offsets,
-                                SmallVector<OpFoldResult> sizes,
-                                SmallVector<OpFoldResult> strides,
-                                HerdElementAccesses *self) {
-    return [=](const IvMap &vals, TupleFn f) {
-      if (!leafTy.hasStaticShape())
-        return false;
-      SmallVector<int64_t> o, s, st;
-      if (offsets.empty()) {
-        o.push_back(0);
-        s.push_back(leafTy.getNumElements());
-        st.push_back(1);
-      }
-      for (unsigned d = 0; d < offsets.size(); ++d) {
-        auto ev = [&](OpFoldResult r) -> std::optional<int64_t> {
-          if (auto c = getConstantIntValue(r))
-            return c;
-          return self->eval(cast<Value>(r), vals);
+  // Index tuples of `leaf` covered by an access pattern on it, in row-major
+  // element order of `leaf`. Three empty lists mean the whole memref; fewer
+  // offsets than sizes are leading zeros.
+  TupleGen patternTuples(MemRefType leafTy, SmallVector<OpFoldResult> offsets,
+                         SmallVector<OpFoldResult> sizes,
+                         SmallVector<OpFoldResult> strides) {
+    return
+        [offsets, sizes, strides, leafTy, this](const IvMap &vals, TupleFn f) {
+          if (!leafTy.hasStaticShape())
+            return false;
+          SmallVector<int64_t> o, s, st;
+          if (sizes.empty()) {
+            if (!offsets.empty() || !strides.empty())
+              return false;
+            o.push_back(0);
+            s.push_back(leafTy.getNumElements());
+            st.push_back(1);
+          } else {
+            if (strides.size() != sizes.size() || offsets.size() > sizes.size())
+              return false;
+            auto ev = [&](OpFoldResult r) -> std::optional<int64_t> {
+              if (auto c = getConstantIntValue(r))
+                return c;
+              return eval(cast<Value>(r), vals);
+            };
+            size_t pad = sizes.size() - offsets.size();
+            for (unsigned d = 0; d < sizes.size(); ++d) {
+              std::optional<int64_t> a = 0;
+              if (d >= pad)
+                a = ev(offsets[d - pad]);
+              auto b = ev(sizes[d]), c = ev(strides[d]);
+              if (!a || !b || !c)
+                return false;
+              o.push_back(*a), s.push_back(*b), st.push_back(*c);
+            }
+          }
+          SmallVector<int64_t> i(s.size(), 0);
+          for (int64_t k = 0, n = computeProduct(s); k < n; ++k) {
+            int64_t lin = 0;
+            for (unsigned d = 0; d < s.size(); ++d)
+              lin += (o[d] + i[d]) * st[d];
+            Tuple t(leafTy.getRank());
+            for (int d = leafTy.getRank() - 1; d >= 0; --d) {
+              t[d] = lin % leafTy.getDimSize(d);
+              lin /= leafTy.getDimSize(d);
+            }
+            if (!f(t))
+              return false;
+            for (int d = s.size() - 1; d >= 0; --d) {
+              if (++i[d] < s[d])
+                break;
+              i[d] = 0;
+            }
+          }
+          return true;
         };
-        auto a = ev(offsets[d]), b = ev(sizes[d]), c = ev(strides[d]);
-        if (!a || !b || !c)
-          return false;
-        o.push_back(*a), s.push_back(*b), st.push_back(*c);
-      }
-      SmallVector<int64_t> i(s.size(), 0);
-      int64_t n = 1;
-      for (int64_t x : s)
-        n *= x;
-      for (int64_t k = 0; k < n; ++k) {
-        int64_t lin = 0;
-        for (unsigned d = 0; d < s.size(); ++d)
-          lin += (o[d] + i[d]) * st[d];
-        Tuple t(leafTy.getRank());
-        for (int d = leafTy.getRank() - 1; d >= 0; --d) {
-          t[d] = lin % leafTy.getDimSize(d);
-          lin /= leafTy.getDimSize(d);
-        }
-        f(t);
-        for (int d = s.size() - 1; d >= 0; --d) {
-          if (++i[d] < s[d])
-            break;
-          i[d] = 0;
-        }
-      }
-      return true;
-    };
   }
 
-  // How `user` accesses `leaf`: which of read/write, and the tuples.
-  bool classify(Operation *user, Value leaf, bool &rd, bool &wr,
-                TupleGen &gen) {
+  // How `user` accesses `leaf`; std::nullopt if the analysis cannot tell.
+  std::optional<Access> classify(Operation *user, Value leaf) {
     auto leafTy = cast<MemRefType>(leaf.getType());
+    Access a{user, leaf};
     auto indexTuple = [this](ValueRange indices) -> TupleGen {
       SmallVector<Value> idx(indices);
       return [this, idx](const IvMap &vals, TupleFn f) {
@@ -622,28 +760,33 @@ private:
             return false;
           t.push_back(*x);
         }
-        f(t);
-        return true;
+        return f(t);
       };
     };
     if (auto ld = dyn_cast<memref::LoadOp>(user)) {
-      rd = true;
-      gen = indexTuple(ld.getIndices());
-      return true;
+      a.rd = true;
+      a.gen = indexTuple(ld.getIndices());
+      return a;
     }
     if (auto st = dyn_cast<memref::StoreOp>(user)) {
-      wr = true;
-      gen = indexTuple(st.getIndices());
-      return true;
+      a.wr = true;
+      a.gen = indexTuple(st.getIndices());
+      return a;
     }
     if (auto xfer = dyn_cast<VectorTransferOpInterface>(user)) {
-      if (!xfer.getPermutationMap().isMinorIdentity())
-        return false;
-      rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
-      wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
+      // Each element of the memref is one element of the vector.
+      if (isa<VectorType>(leafTy.getElementType()) ||
+          !xfer.getPermutationMap().isMinorIdentity())
+        return std::nullopt;
+      a.rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
+      a.wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
+      // A masked transfer skips the lanes it masks off.
+      a.exact = !xfer.getMask();
       SmallVector<Value> idx(xfer.getIndices());
       SmallVector<int64_t> shape(xfer.getVectorType().getShape());
-      gen = [this, idx, shape](const IvMap &vals, TupleFn f) {
+      if (shape.size() > idx.size())
+        return std::nullopt;
+      a.gen = [this, idx, shape](const IvMap &vals, TupleFn f) {
         Tuple base;
         for (Value i : idx) {
           auto x = eval(i, vals);
@@ -657,7 +800,8 @@ private:
           Tuple t(base);
           for (unsigned j = 0; j < k; ++j)
             t[r - k + j] += vi[j];
-          f(t);
+          if (!f(t))
+            return false;
           for (int j = k - 1; j >= 0; --j) {
             if (++vi[j] < shape[j])
               break;
@@ -666,30 +810,29 @@ private:
         }
         return true;
       };
-      return true;
+      return a;
     }
     if (auto chan = dyn_cast<air::ChannelInterface>(user)) {
-      (isa<air::ChannelGetOp>(user) ? wr : rd) = true;
-      gen = patternTuples(leafTy, chan.getMixedOffsets(), chan.getMixedSizes(),
-                          chan.getMixedStrides(), this);
-      return true;
+      (isa<air::ChannelGetOp>(user) ? a.wr : a.rd) = true;
+      a.gen = patternTuples(leafTy, chan.getMixedOffsets(),
+                            chan.getMixedSizes(), chan.getMixedStrides());
+      return a;
     }
     if (auto dma = dyn_cast<air::DmaMemcpyNdOp>(user)) {
       if (dma.getSrcMemref() == leaf) {
-        rd = true;
-        gen = patternTuples(leafTy, dma.getMixedSrcOffsets(),
-                            dma.getMixedSrcSizes(), dma.getMixedSrcStrides(),
-                            this);
+        a.rd = true;
+        a.gen = patternTuples(leafTy, dma.getMixedSrcOffsets(),
+                              dma.getMixedSrcSizes(), dma.getMixedSrcStrides());
       } else {
-        wr = true;
-        gen = patternTuples(leafTy, dma.getMixedDstOffsets(),
-                            dma.getMixedDstSizes(), dma.getMixedDstStrides(),
-                            this);
+        a.wr = true;
+        a.gen = patternTuples(leafTy, dma.getMixedDstOffsets(),
+                              dma.getMixedDstSizes(), dma.getMixedDstStrides());
       }
-      return true;
+      return a;
     }
-    // An external kernel: the whole operand, with the lock allocator's
-    // convention that the last memref operand is written and the others read.
+    // An external kernel, by the lock allocator's convention: the last memref
+    // operand is written and the others read. Which elements is not known, so
+    // the whole operand is a bound.
     if (isa<CallOpInterface>(user) && !isa<MemoryEffectOpInterface>(user)) {
       Value last;
       for (Value o : llvm::reverse(user->getOperands()))
@@ -697,17 +840,23 @@ private:
           last = o;
           break;
         }
-      (last == leaf ? wr : rd) = true;
-      gen = patternTuples(leafTy, {}, {}, {}, this);
-      return true;
+      (last == leaf ? a.wr : a.rd) = true;
+      a.exact = false;
+      a.gen = patternTuples(leafTy, {}, {}, {});
+      return a;
     }
+    // An op known by its memory effects: the whole operand is a bound, and
+    // exact only for a linalg op's output, every element of which it writes.
     if (isa<MemoryEffectOpInterface>(user)) {
-      rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
-      wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
-      gen = patternTuples(leafTy, {}, {}, {}, this);
-      return true;
+      a.rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
+      a.wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
+      a.exact = false;
+      if (auto linalgOp = dyn_cast<linalg::LinalgOp>(user))
+        a.exact = !a.rd && llvm::is_contained(linalgOp.getDpsInits(), leaf);
+      a.gen = patternTuples(leafTy, {}, {}, {});
+      return a;
     }
-    return false;
+    return std::nullopt;
   }
 
   struct Loop {
@@ -743,7 +892,12 @@ private:
     return true;
   }
 
+  // Records, for every core, the elements each access touches. False if the
+  // accesses cannot be analysed.
   bool run() {
+    if (analysed)
+      return *analysed;
+    analysed = false;
     rootTy = dyn_cast<MemRefType>(karg.getType());
     int64_t numCores = computeProduct(sizes);
     if (!rootTy || !rootTy.hasStaticShape() || numCores > 64)
@@ -755,7 +909,7 @@ private:
     readers.assign(numElements, 0);
 
     // Every access to the buffer, through its views.
-    SmallVector<std::pair<Operation *, Value>> accesses;
+    SmallVector<std::pair<Access, SmallVector<Loop>>> accesses;
     SmallVector<Value> worklist{karg};
     while (!worklist.empty()) {
       Value v = worklist.pop_back_val();
@@ -767,7 +921,12 @@ private:
         }
         if (isa<memref::DeallocOp>(user))
           continue;
-        accesses.push_back({user, v});
+        std::optional<Access> a = classify(user, v);
+        SmallVector<Loop> loops;
+        if (!a || !enclosingLoops(user, loops))
+          return false;
+        if (a->rd || a->wr)
+          accesses.push_back({std::move(*a), std::move(loops)});
       }
     }
 
@@ -778,41 +937,38 @@ private:
         vals[ids[d]] = rem % sizes[d];
         rem /= sizes[d];
       }
-      for (auto [user, leaf] : accesses) {
-        if (!reachableUnderIvs(user, herd.getBody(), vals))
-          continue;
-        bool rd = false, wr = false;
-        TupleGen gen;
-        SmallVector<Loop> loops;
-        if (!classify(user, leaf, rd, wr, gen) || !enclosingLoops(user, loops))
-          return false;
-        if (!rd && !wr)
-          continue;
-        if (!enumerate(loops, 0, vals, [&](const IvMap &iv) {
-              return gen(iv, [&](Tuple &t) {
-                if (--budget < 0 || !mapToRoot(leaf, t, iv)) {
-                  budget = -1;
-                  return;
-                }
-                int64_t e = 0;
-                for (int64_t d = 0; d < rootTy.getRank(); ++d) {
-                  if (t[d] < 0 || t[d] >= rootTy.getDimSize(d)) {
-                    budget = -1;
-                    return;
-                  }
-                  e = e * rootTy.getDimSize(d) + t[d];
-                }
-                if (wr)
-                  writers[e] |= uint64_t(1) << core;
-                if (rd)
-                  readers[e] |= uint64_t(1) << core;
-              });
-            }))
-          return false;
-        if (budget < 0)
+      for (auto &[a, loops] : accesses) {
+        exact &= a.exact;
+        Access &acc = a;
+        auto record = [&](const IvMap &iv) {
+          std::optional<bool> r = reached(acc.user, iv);
+          if (!r) {
+            // A guard the analysis cannot fold: count the access.
+            exact = false;
+          } else if (!*r) {
+            return true;
+          }
+          return acc.gen(iv, [&](Tuple &t) {
+            if (--budget < 0 || !mapToRoot(acc.leaf, t, iv))
+              return false;
+            int64_t e = 0;
+            for (int64_t d = 0; d < rootTy.getRank(); ++d) {
+              if (t[d] < 0 || t[d] >= rootTy.getDimSize(d))
+                return false;
+              e = e * rootTy.getDimSize(d) + t[d];
+            }
+            if (acc.wr)
+              writers[e] |= uint64_t(1) << core;
+            if (acc.rd)
+              readers[e] |= uint64_t(1) << core;
+            return true;
+          });
+        };
+        if (!enumerate(loops, 0, vals, record))
           return false;
       }
     }
+    analysed = true;
     return true;
   }
 
@@ -838,13 +994,9 @@ private:
     return true;
   }
 };
-} // namespace
 
-std::optional<bool>
-air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
-  Value karg = herd.getTiedKernelArgument(memrefOperand);
-  if (!karg)
-    return std::nullopt;
+// The tile-id sizes of `herd`, if constant.
+std::optional<SmallVector<int64_t>> constantHerdSizes(air::HerdOp herd) {
   SmallVector<int64_t> sizes;
   for (Value sz : herd.getSizeOperands()) {
     auto c = getConstantIntValue(sz);
@@ -852,7 +1004,17 @@ air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
       return std::nullopt;
     sizes.push_back(*c);
   }
-  return HerdElementAccesses::coresCommunicate(herd, karg, sizes);
+  return sizes;
+}
+} // namespace
+
+std::optional<bool>
+air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
+  Value karg = herd.getTiedKernelArgument(memrefOperand);
+  auto sizes = constantHerdSizes(herd);
+  if (!karg || !sizes)
+    return std::nullopt;
+  return HerdElementAccesses(herd, karg, *sizes).coresCommunicate();
 }
 
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
