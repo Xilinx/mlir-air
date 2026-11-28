@@ -419,11 +419,13 @@ private:
     bool rd = false, wr = false;
     // The footprint is the elements accessed, not a bound on them.
     bool exact = true;
+    // The footprint is the whole of `leaf`.
+    bool whole = false;
     TupleGen gen;
   };
 
-  // Enough for a 64 KB buffer touched a few hundred times over.
-  static constexpr int64_t kBudget = 1 << 26;
+  // Enough for a 64 KB buffer touched a few dozen times over.
+  static constexpr int64_t kBudget = 1 << 22;
 
   air::HerdOp herd;
   Value karg;
@@ -688,6 +690,16 @@ private:
     return true;
   }
 
+  // The row-major position in the buffer of index tuple `idx` of `v`.
+  bool rootPosition(Value v, Tuple idx, const IvMap &vals, int64_t &pos) {
+    if (!mapToRoot(v, idx, vals))
+      return false;
+    pos = 0;
+    for (int64_t d = 0; d < rootTy.getRank(); ++d)
+      pos = pos * rootTy.getDimSize(d) + idx[d];
+    return true;
+  }
+
   // Index tuples of `leaf` covered by an access pattern on it, in row-major
   // element order of `leaf`. Three empty lists mean the whole memref; fewer
   // offsets than sizes are leading zeros.
@@ -814,6 +826,7 @@ private:
     }
     if (auto chan = dyn_cast<air::ChannelInterface>(user)) {
       (isa<air::ChannelGetOp>(user) ? a.wr : a.rd) = true;
+      a.whole = chan.getMixedSizes().empty() && chan.getMixedOffsets().empty();
       a.gen = patternTuples(leafTy, chan.getMixedOffsets(),
                             chan.getMixedSizes(), chan.getMixedStrides());
       return a;
@@ -842,6 +855,7 @@ private:
         }
       (last == leaf ? a.wr : a.rd) = true;
       a.exact = false;
+      a.whole = true;
       a.gen = patternTuples(leafTy, {}, {}, {});
       return a;
     }
@@ -853,6 +867,7 @@ private:
       a.exact = false;
       if (auto linalgOp = dyn_cast<linalg::LinalgOp>(user))
         a.exact = !a.rd && llvm::is_contained(linalgOp.getDpsInits(), leaf);
+      a.whole = true;
       a.gen = patternTuples(leafTy, {}, {}, {});
       return a;
     }
@@ -948,15 +963,45 @@ private:
           } else if (!*r) {
             return true;
           }
-          return acc.gen(iv, [&](Tuple &t) {
-            if (--budget < 0 || !mapToRoot(acc.leaf, t, iv))
+          // The whole buffer itself: no index to map.
+          if (acc.whole && acc.leaf == karg) {
+            budget -= numElements;
+            if (budget < 0)
               return false;
-            int64_t e = 0;
-            for (int64_t d = 0; d < rootTy.getRank(); ++d) {
-              if (t[d] < 0 || t[d] >= rootTy.getDimSize(d))
-                return false;
-              e = e * rootTy.getDimSize(d) + t[d];
+            for (int64_t e = 0; e < numElements; ++e) {
+              if (acc.wr)
+                writers[e] |= uint64_t(1) << core;
+              if (acc.rd)
+                readers[e] |= uint64_t(1) << core;
             }
+            return true;
+          }
+          // Every view between the access and the buffer is affine in the
+          // element's position, so the buffer element of a leaf index tuple
+          // is base + sum(t[k] * step[k]).
+          int64_t leafRank = cast<MemRefType>(acc.leaf.getType()).getRank();
+          int64_t base;
+          SmallVector<int64_t> step(leafRank);
+          {
+            Tuple probe(leafRank, 0);
+            if (!rootPosition(acc.leaf, probe, iv, base))
+              return false;
+            for (int64_t k = 0; k < leafRank; ++k) {
+              Tuple unit(leafRank, 0);
+              unit[k] = 1;
+              if (!rootPosition(acc.leaf, unit, iv, step[k]))
+                return false;
+              step[k] -= base;
+            }
+          }
+          return acc.gen(iv, [&](Tuple &t) {
+            if (--budget < 0)
+              return false;
+            int64_t e = base;
+            for (int64_t k = 0; k < leafRank; ++k)
+              e += t[k] * step[k];
+            if (e < 0 || e >= numElements)
+              return false;
             if (acc.wr)
               writers[e] |= uint64_t(1) << core;
             if (acc.rd)
@@ -1017,8 +1062,9 @@ air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
   return HerdElementAccesses(herd, karg, *sizes).coresCommunicate();
 }
 
-bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
-                                           Value memrefOperand) {
+// The core-level rule: some reader core is not a writer core, or an
+// iv-guarded external kernel hands the buffer to another core.
+static bool coresHandOffBuffer(air::HerdOp herd, Value memrefOperand) {
   auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
   if (!memrefTy || !air::isL1(memrefTy))
     return false;
@@ -1039,11 +1085,6 @@ bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
     numCores *= s;
   if (numCores <= 1 || sizes.size() != ids.size())
     return false;
-
-  // A core that reads elements only another core writes communicates through
-  // the buffer, whatever else the cores do with it.
-  if (herdCoresCommunicateThroughBuffer(herd, memrefOperand).value_or(false))
-    return true;
 
   // Collect the block arg and its view aliases (subview / collapse / expand /
   // cast / transpose) so leaf read/write ops are reached.
@@ -1163,6 +1204,17 @@ bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
         return true;
   }
   return false;
+}
+
+bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
+                                           Value memrefOperand) {
+  if (coresHandOffBuffer(herd, memrefOperand))
+    return true;
+  // A core that reads elements only another core writes communicates through
+  // the buffer, whatever else the cores do with it.
+  auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
+  return memrefTy && air::isL1(memrefTy) &&
+         herdCoresCommunicateThroughBuffer(herd, memrefOperand).value_or(false);
 }
 
 // Get the parent air.hierarchy op of a tile id
