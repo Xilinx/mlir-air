@@ -1104,6 +1104,15 @@ std::optional<SmallVector<int64_t>> constantHerdSizes(air::HerdOp herd) {
 }
 } // namespace
 
+std::optional<bool> air::herdCoresUseDisjointElements(air::HerdOp herd,
+                                                      Value memrefOperand) {
+  Value karg = herd.getTiedKernelArgument(memrefOperand);
+  auto sizes = constantHerdSizes(herd);
+  if (!karg || !sizes)
+    return std::nullopt;
+  return HerdElementAccesses(herd, karg, *sizes).coresDisjoint();
+}
+
 std::optional<bool>
 air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
   Value karg = herd.getTiedKernelArgument(memrefOperand);
@@ -1259,12 +1268,17 @@ static bool coresHandOffBuffer(air::HerdOp herd, Value memrefOperand) {
 
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
                                            Value memrefOperand) {
-  if (coresHandOffBuffer(herd, memrefOperand))
-    return true;
-  // A core that reads elements only another core writes communicates through
-  // the buffer, whatever else the cores do with it.
   auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
-  return memrefTy && air::isL1(memrefTy) &&
+  bool l1 = memrefTy && air::isL1(memrefTy);
+  // The element tests only overrule the core-level rule: each core touching
+  // only elements no other core writes needs no sharing, whatever the rule
+  // guesses from which cores read and write; and a core that reads elements
+  // only another core writes communicates through the buffer, whatever else
+  // the cores do with it.
+  if (coresHandOffBuffer(herd, memrefOperand))
+    return !(l1 &&
+             herdCoresUseDisjointElements(herd, memrefOperand).value_or(false));
+  return l1 &&
          herdCoresCommunicateThroughBuffer(herd, memrefOperand).value_or(false);
 }
 

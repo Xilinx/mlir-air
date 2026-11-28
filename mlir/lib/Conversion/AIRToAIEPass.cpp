@@ -30,6 +30,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -9589,7 +9590,7 @@ public:
     // a 1-D slice of the flattened memref, so that what follows sees a whole
     // memref.
     if (!op.getMixedSizes().empty()) {
-      if (!memrefTy.getLayout().isIdentity())
+      if (!memref::isStaticShapeAndContiguousRowMajor(memrefTy))
         return op->emitOpError("cascade channel requires contiguous row-major "
                                "memref layout, got ")
                << memrefTy;
@@ -9656,10 +9657,11 @@ public:
     // ========== FLATTEN THE MEMREF TO 1D ==========
     rewriter.setInsertionPoint(op);
 
-    // Check for non-trivial layouts that cannot be safely flattened.
-    // Only identity (default contiguous row-major) layouts are supported,
-    // apart from a 1-D slice, which needs no flattening.
-    if (memrefTy.getRank() != 1 && !memrefTy.getLayout().isIdentity())
+    // Check for layouts that cannot be safely flattened: the memref must be
+    // contiguous row-major (at any offset, e.g. one core's slab of a larger
+    // buffer), apart from a 1-D slice, which needs no flattening.
+    if (memrefTy.getRank() != 1 &&
+        !memref::isStaticShapeAndContiguousRowMajor(memrefTy))
       return op->emitOpError("cascade channel requires contiguous row-major "
                              "memref layout, got ")
              << memrefTy;
@@ -9674,8 +9676,7 @@ public:
 
     // Create the collapsed (1D) memref type
     MemRefType flatMemrefTy =
-        MemRefType::get({totalElements}, memrefTy.getElementType(),
-                        MemRefLayoutAttrInterface{}, memrefTy.getMemorySpace());
+        memref::CollapseShapeOp::computeCollapsedType(memrefTy, reassociation);
 
     // Create memref.collapse_shape op
     Value flatMemref =

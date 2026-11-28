@@ -157,6 +157,12 @@ bool herdBufferHasCrossCoreDependence(HerdOp herd, Value memrefOperand);
 // cannot be analysed.
 std::optional<bool> herdCoresCommunicateThroughBuffer(HerdOp herd,
                                                       Value memrefOperand);
+
+// Whether no core of `herd` touches an element of the L1 buffer passed as
+// `memrefOperand` that another core writes, decided element by element.
+// std::nullopt if the accesses cannot be analysed.
+std::optional<bool> herdCoresUseDisjointElements(HerdOp herd,
+                                                 Value memrefOperand);
 // Get the parent air.hierarchy op of a tile id
 HierarchyInterface getHierarchyArgOwner(Value val);
 // Get the scf parent op from scf.yield op

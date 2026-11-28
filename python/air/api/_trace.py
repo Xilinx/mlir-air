@@ -1100,24 +1100,27 @@ class SegmentContext:
         return Scope("shared", self)
 
     def per_core(self):
-        """L1 allocated here, and every core gets its own copy of the whole thing.
+        """L1 allocated here, and every core gets its own copy of the shape.
 
-        The sibling of :meth:`shared`, and the distinction is what the cores
-        see. A ``shared()`` buffer is one allocation that the cores divide
-        between them -- it carries a leading dimension per herd axis and each
-        core addresses its own slab. A ``per_core()`` buffer is not divided:
-        every core gets the shape as written, privately, and no core can see
-        another's.
+        The sibling of :meth:`shared`, and the distinction is who addresses the
+        slabs. A ``shared()`` buffer is declared with a leading dimension per
+        herd axis and the body picks the slab itself. A ``per_core()`` buffer is
+        declared in the shape one core uses: the herd that first takes it adds
+        the leading dimensions, and every core is handed its own slab, so no
+        core can see another's. (An L1 buffer allocated at segment scope is one
+        buffer the herd's cores share, so a copy per core has to be spelled out
+        this way rather than left for the compiler to infer.)
 
         What the two have in common is the lifetime, which is the reason to
         allocate at segment scope at all. A buffer in a herd body dies when that
         body ends, so state that has to survive from one herd to the next cannot
         live there. An online softmax split across herds carries its running
-        maximum, running sum and running output this way.
+        maximum, running sum and running output this way; every herd that uses
+        the buffer must have the same grid.
 
-        Nothing is sliced, so nothing is subscripted by tile coordinate, and the
-        buffer reaches a kernel whole. It is charged against the 64 KB core
-        budget at full size, because that is what each core spends on it.
+        A kernel reached through air.extern receives the slab whole. It is
+        charged against the 64 KB core budget at full size, because that is what
+        each core spends on it.
         """
         return Scope("per_core", self)
 
@@ -1582,17 +1585,22 @@ class HerdContext:
             )
         else:
             rtps = list(trace.rtps)
+        # air.herd is always 2-D. A 1-D grid is laid out along x -- [P, 1], the
+        # orientation the hand-written eltwise_add kernel uses for its 8-core
+        # npu2 config. [1, P] does not place.
+        two_d = len(self.physical) == 2
+        sizes = list(self.physical) if two_d else [self.physical[0], 1]
+        # A per_core buffer is one slab per core of a buffer with a leading
+        # dimension per herd axis; the first herd that uses it fixes them.
+        for b in staged:
+            if getattr(b.scope, "kind", None) == "per_core":
+                _add_core_dims(b, sizes, self.name)
         operands = (
             [leaf.value for leaf in outer]
             + [t.value for t in tensors]
             + [b.value for b in staged]
             + [r.value for r in rtps]
         )
-        # air.herd is always 2-D. A 1-D grid is laid out along x -- [P, 1], the
-        # orientation the hand-written eltwise_add kernel uses for its 8-core
-        # npu2 config. [1, P] does not place.
-        two_d = len(self.physical) == 2
-        sizes = list(self.physical) if two_d else [self.physical[0], 1]
 
         herd_self = self
 
@@ -1618,6 +1626,8 @@ class HerdContext:
                 t.value = v
             for b, v in zip(staged, inner[base : base + n_staged]):
                 b.value = v
+                if getattr(b.scope, "kind", None) == "per_core":
+                    b.value = _core_slab(v, coords, b.shape)
             for r, v in zip(rtps, inner[base + n_staged :]):
                 r.rebind(v)
             previous, _CURRENT_HERD = _CURRENT_HERD, herd_self
@@ -2147,6 +2157,79 @@ def alloc(
         trace = active_trace()
         trace.l1_peak = max(trace.l1_peak, live)
     return buf
+
+
+def _add_core_dims(buf, sizes, herd_name):
+    """Give a per_core buffer a leading dimension per herd axis.
+
+    An L1 buffer allocated at segment scope is one buffer the herd's cores
+    share. A per_core buffer is meant as one copy per core, so it is allocated
+    as exactly that: a slab per core, which each core addresses through its own
+    coordinates (see _core_slab). The herd is the first to know how many cores
+    there are, so the alloc is re-emitted with those dimensions when a herd
+    first takes the buffer; every later herd must have the same grid.
+    """
+    from air.ir import InsertionPoint, MemRefType
+    from air.dialects.memref import AllocOp
+
+    grid = getattr(buf, "core_grid", None)
+    if grid is not None:
+        if list(grid) != list(sizes):
+            raise ValueError(
+                f"herd {herd_name!r} is {sizes[0]}x{sizes[1]} but a per_core "
+                f"buffer it uses already has one slab per core of a "
+                f"{grid[0]}x{grid[1]} herd; herds sharing per_core buffers must "
+                "have the same grid"
+            )
+        return
+    old = buf.value.owner
+    old_ty = MemRefType(buf.value.type)
+    if list(buf.value.uses):
+        raise RuntimeError(
+            "a per_core buffer is used outside a herd; each core has its own "
+            "copy, so it can only be used inside one"
+        )
+    new_ty = MemRefType.get(
+        list(sizes) + list(old_ty.shape),
+        old_ty.element_type,
+        memory_space=old_ty.memory_space,
+    )
+    with InsertionPoint(old):
+        new = AllocOp(new_ty, [], [])
+    for name in list(old.attributes):
+        new.operation.attributes[name] = old.attributes[name]
+    old.erase()
+    buf.value = new.result
+    buf.core_grid = list(sizes)
+
+
+def _core_slab(value, coords, shape):
+    """The calling core's slab of a per_core buffer, in the buffer's shape."""
+    from air.ir import MemRefType, ShapedType, StridedLayoutAttr
+    from air.dialects.memref import SubViewOp
+
+    ty = MemRefType(value.type)
+    full = list(ty.shape)
+    strides = [1] * len(full)
+    for i in range(len(full) - 2, -1, -1):
+        strides[i] = strides[i + 1] * full[i + 1]
+    dyn = ShapedType.get_dynamic_stride_or_offset()
+    result = MemRefType.get(
+        list(shape),
+        ty.element_type,
+        layout=StridedLayoutAttr.get(dyn, strides[2:]),
+        memory_space=ty.memory_space,
+    )
+    return SubViewOp(
+        result,
+        value,
+        list(coords[:2]),
+        [],
+        [],
+        [dyn, dyn] + [0] * len(shape),
+        [1, 1] + list(shape),
+        [1] * len(full),
+    ).result
 
 
 def _buffer_bytes(buf, nlead=0):
