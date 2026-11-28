@@ -36,6 +36,7 @@
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
+#include "mlir/Interfaces/VectorInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 
@@ -361,6 +362,499 @@ static bool reachableUnderIvs(Operation *op, Region &body,
 }
 } // namespace
 
+// Element-level view of how the cores of a herd use one of its L1 buffers.
+//
+// For each core (its tile ids fixed), every access to the buffer is evaluated
+// element by element: loops with computable bounds are enumerated, and index
+// arithmetic is folded with the ids and induction variables substituted. An
+// access the analysis cannot follow (an unknown op, an index it cannot fold, a
+// loop it cannot bound) makes the whole buffer unanalysable.
+namespace {
+class HerdElementAccesses {
+public:
+  // Whether some core reads an element that it never writes and another core
+  // writes; std::nullopt if the accesses cannot be analysed.
+  static std::optional<bool> coresCommunicate(air::HerdOp herd, Value karg,
+                                              ArrayRef<int64_t> sizes) {
+    HerdElementAccesses a(herd, karg, sizes);
+    if (!a.run())
+      return std::nullopt;
+    for (size_t e = 0; e < a.writers.size(); ++e)
+      if (a.writers[e] && (a.readers[e] & ~a.writers[e]))
+        return true;
+    return false;
+  }
+
+private:
+  using IvMap = llvm::DenseMap<Value, int64_t>;
+  using Tuple = SmallVector<int64_t>;
+  using TupleFn = function_ref<void(Tuple &)>;
+  // Enumerates the index tuples (in the leaf memref) an access touches under
+  // the given values; false if an index cannot be evaluated.
+  using TupleGen = std::function<bool(const IvMap &, TupleFn)>;
+
+  // Enough for a 64 KB buffer touched a few hundred times over.
+  static constexpr int64_t kBudget = 1 << 26;
+
+  HerdElementAccesses(air::HerdOp herd, Value karg, ArrayRef<int64_t> sizes)
+      : herd(herd), karg(karg), sizes(sizes) {}
+
+  air::HerdOp herd;
+  Value karg;
+  ArrayRef<int64_t> sizes;
+  MemRefType rootTy;
+  // Per element of the buffer: a bit per core that writes / reads it.
+  std::vector<uint64_t> writers, readers;
+  int64_t budget = kBudget;
+
+  std::optional<int64_t> eval(Value v, const IvMap &vals, int depth = 0) {
+    if (depth > 32)
+      return std::nullopt;
+    if (auto it = vals.find(v); it != vals.end())
+      return it->second;
+    if (auto c = getConstantIntValue(v))
+      return c;
+    if (auto arg = dyn_cast<BlockArgument>(v)) {
+      // A scalar the herd receives as an operand.
+      if (arg.getOwner()->getParentOp() == herd.getOperation())
+        for (unsigned i = 0; i < herd.getNumKernelOperands(); ++i)
+          if (herd.getKernelArgument(i) == v)
+            return eval(herd.getKernelOperand(i), vals, depth + 1);
+      return std::nullopt;
+    }
+    Operation *def = v.getDefiningOp();
+    if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+      unsigned k = cast<OpResult>(v).getResultNumber();
+      if (k == 0)
+        return std::nullopt;
+      return eval(exec.getRegion().front().getTerminator()->getOperand(k - 1),
+                  vals, depth + 1);
+    }
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+            arith::ExtUIOp>(def))
+      return eval(def->getOperand(0), vals, depth + 1);
+    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
+            arith::FloorDivSIOp, arith::CeilDivSIOp, arith::RemSIOp,
+            arith::MinSIOp, arith::MaxSIOp>(def)) {
+      auto a = eval(def->getOperand(0), vals, depth + 1);
+      auto b = eval(def->getOperand(1), vals, depth + 1);
+      if (!a || !b)
+        return std::nullopt;
+      if (isa<arith::AddIOp>(def))
+        return *a + *b;
+      if (isa<arith::SubIOp>(def))
+        return *a - *b;
+      if (isa<arith::MulIOp>(def))
+        return *a * *b;
+      if (isa<arith::MinSIOp>(def))
+        return std::min(*a, *b);
+      if (isa<arith::MaxSIOp>(def))
+        return std::max(*a, *b);
+      if (*b == 0)
+        return std::nullopt;
+      if (isa<arith::DivSIOp>(def))
+        return *a / *b;
+      if (isa<arith::FloorDivSIOp>(def))
+        return llvm::divideFloorSigned(*a, *b);
+      if (isa<arith::CeilDivSIOp>(def))
+        return llvm::divideCeilSigned(*a, *b);
+      return *a % *b;
+    }
+    auto evalMap =
+        [&](AffineMap map,
+            ValueRange operands) -> std::optional<SmallVector<int64_t>> {
+      SmallVector<Attribute> in;
+      for (Value o : operands) {
+        auto x = eval(o, vals, depth + 1);
+        if (!x)
+          return std::nullopt;
+        in.push_back(IntegerAttr::get(IndexType::get(v.getContext()), *x));
+      }
+      SmallVector<Attribute> out;
+      if (failed(map.constantFold(in, out)))
+        return std::nullopt;
+      SmallVector<int64_t> res;
+      for (Attribute a : out)
+        res.push_back(cast<IntegerAttr>(a).getInt());
+      return res;
+    };
+    std::optional<SmallVector<int64_t>> r;
+    if (auto op = dyn_cast<affine::AffineApplyOp>(def))
+      r = evalMap(op.getAffineMap(), op.getMapOperands());
+    else if (auto op = dyn_cast<affine::AffineMinOp>(def))
+      r = evalMap(op.getAffineMap(), op.getMapOperands());
+    else if (auto op = dyn_cast<affine::AffineMaxOp>(def))
+      r = evalMap(op.getAffineMap(), op.getMapOperands());
+    if (!r || r->empty())
+      return std::nullopt;
+    if (isa<affine::AffineMinOp>(def))
+      return *llvm::min_element(*r);
+    if (isa<affine::AffineMaxOp>(def))
+      return *llvm::max_element(*r);
+    return (*r)[0];
+  }
+
+  // Maps an index tuple of `v`, a view of the buffer, to the buffer's own
+  // indices.
+  bool mapToRoot(Value v, Tuple &idx, const IvMap &vals) {
+    while (v != karg) {
+      Operation *def = v.getDefiningOp();
+      if (auto sv = dyn_cast_if_present<memref::SubViewOp>(def)) {
+        llvm::SmallBitVector dropped = sv.getDroppedDims();
+        Tuple out;
+        unsigned j = 0;
+        for (auto [d, off, stride] :
+             llvm::enumerate(sv.getMixedOffsets(), sv.getMixedStrides())) {
+          std::optional<int64_t> o = getConstantIntValue(off);
+          if (!o)
+            o = eval(cast<Value>(off), vals);
+          auto s = getConstantIntValue(stride);
+          if (!o || !s)
+            return false;
+          if (dropped.test(d)) {
+            out.push_back(*o);
+            continue;
+          }
+          if (j >= idx.size())
+            return false;
+          out.push_back(*o + idx[j++] * *s);
+        }
+        idx = std::move(out);
+        v = sv.getSource();
+      } else if (auto cs = dyn_cast_if_present<memref::CollapseShapeOp>(def)) {
+        MemRefType srcTy = cs.getSrcType();
+        if (!srcTy.hasStaticShape())
+          return false;
+        Tuple out(srcTy.getRank());
+        for (auto [j, group] : llvm::enumerate(cs.getReassociationIndices())) {
+          int64_t lin = idx[j];
+          for (int64_t d : llvm::reverse(group)) {
+            out[d] = lin % srcTy.getDimSize(d);
+            lin /= srcTy.getDimSize(d);
+          }
+        }
+        idx = std::move(out);
+        v = cs.getSrc();
+      } else if (auto es = dyn_cast_if_present<memref::ExpandShapeOp>(def)) {
+        MemRefType resTy = es.getResultType();
+        if (!resTy.hasStaticShape())
+          return false;
+        Tuple out;
+        for (auto &group : es.getReassociationIndices()) {
+          int64_t lin = 0;
+          for (int64_t d : group)
+            lin = lin * resTy.getDimSize(d) + idx[d];
+          out.push_back(lin);
+        }
+        idx = std::move(out);
+        v = es.getSrc();
+      } else if (auto c = dyn_cast_if_present<memref::CastOp>(def)) {
+        v = c.getSource();
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Index tuples of `leaf` covered by an access pattern on it (empty =
+  // the whole memref), in row-major element order of `leaf`.
+  static TupleGen patternTuples(MemRefType leafTy,
+                                SmallVector<OpFoldResult> offsets,
+                                SmallVector<OpFoldResult> sizes,
+                                SmallVector<OpFoldResult> strides,
+                                HerdElementAccesses *self) {
+    return [=](const IvMap &vals, TupleFn f) {
+      if (!leafTy.hasStaticShape())
+        return false;
+      SmallVector<int64_t> o, s, st;
+      if (offsets.empty()) {
+        o.push_back(0);
+        s.push_back(leafTy.getNumElements());
+        st.push_back(1);
+      }
+      for (unsigned d = 0; d < offsets.size(); ++d) {
+        auto ev = [&](OpFoldResult r) -> std::optional<int64_t> {
+          if (auto c = getConstantIntValue(r))
+            return c;
+          return self->eval(cast<Value>(r), vals);
+        };
+        auto a = ev(offsets[d]), b = ev(sizes[d]), c = ev(strides[d]);
+        if (!a || !b || !c)
+          return false;
+        o.push_back(*a), s.push_back(*b), st.push_back(*c);
+      }
+      SmallVector<int64_t> i(s.size(), 0);
+      int64_t n = 1;
+      for (int64_t x : s)
+        n *= x;
+      for (int64_t k = 0; k < n; ++k) {
+        int64_t lin = 0;
+        for (unsigned d = 0; d < s.size(); ++d)
+          lin += (o[d] + i[d]) * st[d];
+        Tuple t(leafTy.getRank());
+        for (int d = leafTy.getRank() - 1; d >= 0; --d) {
+          t[d] = lin % leafTy.getDimSize(d);
+          lin /= leafTy.getDimSize(d);
+        }
+        f(t);
+        for (int d = s.size() - 1; d >= 0; --d) {
+          if (++i[d] < s[d])
+            break;
+          i[d] = 0;
+        }
+      }
+      return true;
+    };
+  }
+
+  // How `user` accesses `leaf`: which of read/write, and the tuples.
+  bool classify(Operation *user, Value leaf, bool &rd, bool &wr,
+                TupleGen &gen) {
+    auto leafTy = cast<MemRefType>(leaf.getType());
+    auto indexTuple = [this](ValueRange indices) -> TupleGen {
+      SmallVector<Value> idx(indices);
+      return [this, idx](const IvMap &vals, TupleFn f) {
+        Tuple t;
+        for (Value i : idx) {
+          auto x = eval(i, vals);
+          if (!x)
+            return false;
+          t.push_back(*x);
+        }
+        f(t);
+        return true;
+      };
+    };
+    if (auto ld = dyn_cast<memref::LoadOp>(user)) {
+      rd = true;
+      gen = indexTuple(ld.getIndices());
+      return true;
+    }
+    if (auto st = dyn_cast<memref::StoreOp>(user)) {
+      wr = true;
+      gen = indexTuple(st.getIndices());
+      return true;
+    }
+    if (auto xfer = dyn_cast<VectorTransferOpInterface>(user)) {
+      if (!xfer.getPermutationMap().isMinorIdentity())
+        return false;
+      rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
+      wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
+      SmallVector<Value> idx(xfer.getIndices());
+      SmallVector<int64_t> shape(xfer.getVectorType().getShape());
+      gen = [this, idx, shape](const IvMap &vals, TupleFn f) {
+        Tuple base;
+        for (Value i : idx) {
+          auto x = eval(i, vals);
+          if (!x)
+            return false;
+          base.push_back(*x);
+        }
+        unsigned k = shape.size(), r = base.size();
+        SmallVector<int64_t> vi(k, 0);
+        for (int64_t c = 0, n = computeProduct(shape); c < n; ++c) {
+          Tuple t(base);
+          for (unsigned j = 0; j < k; ++j)
+            t[r - k + j] += vi[j];
+          f(t);
+          for (int j = k - 1; j >= 0; --j) {
+            if (++vi[j] < shape[j])
+              break;
+            vi[j] = 0;
+          }
+        }
+        return true;
+      };
+      return true;
+    }
+    if (auto chan = dyn_cast<air::ChannelInterface>(user)) {
+      (isa<air::ChannelGetOp>(user) ? wr : rd) = true;
+      gen = patternTuples(leafTy, chan.getMixedOffsets(), chan.getMixedSizes(),
+                          chan.getMixedStrides(), this);
+      return true;
+    }
+    if (auto dma = dyn_cast<air::DmaMemcpyNdOp>(user)) {
+      if (dma.getSrcMemref() == leaf) {
+        rd = true;
+        gen = patternTuples(leafTy, dma.getMixedSrcOffsets(),
+                            dma.getMixedSrcSizes(), dma.getMixedSrcStrides(),
+                            this);
+      } else {
+        wr = true;
+        gen = patternTuples(leafTy, dma.getMixedDstOffsets(),
+                            dma.getMixedDstSizes(), dma.getMixedDstStrides(),
+                            this);
+      }
+      return true;
+    }
+    // An external kernel: the whole operand, with the lock allocator's
+    // convention that the last memref operand is written and the others read.
+    if (isa<CallOpInterface>(user) && !isa<MemoryEffectOpInterface>(user)) {
+      Value last;
+      for (Value o : llvm::reverse(user->getOperands()))
+        if (isa<MemRefType>(o.getType())) {
+          last = o;
+          break;
+        }
+      (last == leaf ? wr : rd) = true;
+      gen = patternTuples(leafTy, {}, {}, {}, this);
+      return true;
+    }
+    if (isa<MemoryEffectOpInterface>(user)) {
+      rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
+      wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
+      gen = patternTuples(leafTy, {}, {}, {}, this);
+      return true;
+    }
+    return false;
+  }
+
+  struct Loop {
+    Value iv;
+    OpFoldResult lb, ub, step;
+  };
+
+  // The loops between `op` and the herd body, outermost first.
+  bool enclosingLoops(Operation *op, SmallVector<Loop> &loops) {
+    for (Operation *p = op->getParentOp(); p != herd.getOperation();
+         p = p->getParentOp()) {
+      if (auto f = dyn_cast<scf::ForOp>(p)) {
+        loops.push_back({f.getInductionVar(), f.getLowerBound(),
+                         f.getUpperBound(), f.getStep()});
+      } else if (auto par = dyn_cast<scf::ParallelOp>(p)) {
+        for (unsigned i = 0; i < par.getNumLoops(); ++i)
+          loops.push_back({par.getInductionVars()[i], par.getLowerBound()[i],
+                           par.getUpperBound()[i], par.getStep()[i]});
+      } else if (auto af = dyn_cast<affine::AffineForOp>(p)) {
+        if (!af.hasConstantBounds())
+          return false;
+        Builder b(af.getContext());
+        loops.push_back({af.getInductionVar(),
+                         b.getIndexAttr(af.getConstantLowerBound()),
+                         b.getIndexAttr(af.getConstantUpperBound()),
+                         b.getIndexAttr(af.getStepAsInt())});
+      } else if (!isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp,
+                      air::ExecuteOp>(p)) {
+        return false;
+      }
+    }
+    std::reverse(loops.begin(), loops.end());
+    return true;
+  }
+
+  bool run() {
+    rootTy = dyn_cast<MemRefType>(karg.getType());
+    int64_t numCores = computeProduct(sizes);
+    if (!rootTy || !rootTy.hasStaticShape() || numCores > 64)
+      return false;
+    int64_t numElements = rootTy.getNumElements();
+    if (numElements > kBudget)
+      return false;
+    writers.assign(numElements, 0);
+    readers.assign(numElements, 0);
+
+    // Every access to the buffer, through its views.
+    SmallVector<std::pair<Operation *, Value>> accesses;
+    SmallVector<Value> worklist{karg};
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      for (Operation *user : v.getUsers()) {
+        if (isa<memref::SubViewOp, memref::CollapseShapeOp,
+                memref::ExpandShapeOp, memref::CastOp>(user)) {
+          worklist.push_back(user->getResult(0));
+          continue;
+        }
+        if (isa<memref::DeallocOp>(user))
+          continue;
+        accesses.push_back({user, v});
+      }
+    }
+
+    ArrayRef<BlockArgument> ids = herd.getIds();
+    for (int64_t core = 0; core < numCores; ++core) {
+      IvMap vals;
+      for (int64_t d = 0, rem = core; d < (int64_t)sizes.size(); ++d) {
+        vals[ids[d]] = rem % sizes[d];
+        rem /= sizes[d];
+      }
+      for (auto [user, leaf] : accesses) {
+        if (!reachableUnderIvs(user, herd.getBody(), vals))
+          continue;
+        bool rd = false, wr = false;
+        TupleGen gen;
+        SmallVector<Loop> loops;
+        if (!classify(user, leaf, rd, wr, gen) || !enclosingLoops(user, loops))
+          return false;
+        if (!rd && !wr)
+          continue;
+        if (!enumerate(loops, 0, vals, [&](const IvMap &iv) {
+              return gen(iv, [&](Tuple &t) {
+                if (--budget < 0 || !mapToRoot(leaf, t, iv)) {
+                  budget = -1;
+                  return;
+                }
+                int64_t e = 0;
+                for (int64_t d = 0; d < rootTy.getRank(); ++d) {
+                  if (t[d] < 0 || t[d] >= rootTy.getDimSize(d)) {
+                    budget = -1;
+                    return;
+                  }
+                  e = e * rootTy.getDimSize(d) + t[d];
+                }
+                if (wr)
+                  writers[e] |= uint64_t(1) << core;
+                if (rd)
+                  readers[e] |= uint64_t(1) << core;
+              });
+            }))
+          return false;
+        if (budget < 0)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  bool enumerate(ArrayRef<Loop> loops, unsigned li, IvMap &vals,
+                 function_ref<bool(const IvMap &)> body) {
+    if (li == loops.size())
+      return --budget >= 0 && body(vals);
+    const Loop &l = loops[li];
+    auto ev = [&](OpFoldResult r) -> std::optional<int64_t> {
+      if (auto c = getConstantIntValue(r))
+        return c;
+      return eval(cast<Value>(r), vals);
+    };
+    auto lb = ev(l.lb), ub = ev(l.ub), step = ev(l.step);
+    if (!lb || !ub || !step || *step <= 0)
+      return false;
+    for (int64_t x = *lb; x < *ub; x += *step) {
+      vals[l.iv] = x;
+      if (!enumerate(loops, li + 1, vals, body))
+        return false;
+    }
+    vals.erase(l.iv);
+    return true;
+  }
+};
+} // namespace
+
+std::optional<bool>
+air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
+  Value karg = herd.getTiedKernelArgument(memrefOperand);
+  if (!karg)
+    return std::nullopt;
+  SmallVector<int64_t> sizes;
+  for (Value sz : herd.getSizeOperands()) {
+    auto c = getConstantIntValue(sz);
+    if (!c || *c <= 0)
+      return std::nullopt;
+    sizes.push_back(*c);
+  }
+  return HerdElementAccesses::coresCommunicate(herd, karg, sizes);
+}
+
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
                                            Value memrefOperand) {
   auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
@@ -383,6 +877,11 @@ bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
     numCores *= s;
   if (numCores <= 1 || sizes.size() != ids.size())
     return false;
+
+  // A core that reads elements only another core writes communicates through
+  // the buffer, whatever else the cores do with it.
+  if (herdCoresCommunicateThroughBuffer(herd, memrefOperand).value_or(false))
+    return true;
 
   // Collect the block arg and its view aliases (subview / collapse / expand /
   // cast / transpose) so leaf read/write ops are reached.

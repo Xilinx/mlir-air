@@ -2458,6 +2458,11 @@ LogicalResult createAIEModulesAndOutlineCores(
         else
           nonDmaCandidates.push_back(coreOp);
       }
+      // Tiles whose DMA accesses the buffer: each would need the buffer's
+      // locks on its own tile, so there can be only one.
+      llvm::SmallDenseSet<Operation *> dmaTiles;
+      for (AIE::CoreOp coreOp : orderedCandidates)
+        dmaTiles.insert(coreOp.getTileOp());
       orderedCandidates.append(nonDmaCandidates.begin(),
                                nonDmaCandidates.end());
 
@@ -2485,6 +2490,17 @@ LogicalResult createAIEModulesAndOutlineCores(
           ownerTile = candidateTile;
           break;
         }
+      }
+
+      if (ownerTile && dmaTiles.size() > 1) {
+        auto diag = memref.getDefiningOp()->emitOpError()
+                    << "L1 buffer is shared by the cores of one herd and "
+                       "accessed by the DMAs of "
+                    << dmaTiles.size()
+                    << " tiles; a tile's DMA can only use locks on its own "
+                       "tile, so it cannot be lowered to a shared L1 buffer. "
+                       "Route the data through a channel instead.";
+        return failure();
       }
 
       // No tile has memory affinity with all the cores, so there is no single
@@ -2539,6 +2555,12 @@ LogicalResult createAIEModulesAndOutlineCores(
               crossCoreHandoff = true;
               break;
             }
+        // Every core writing the buffer does not make the copies private: a
+        // core may still read elements only another core writes.
+        if (sharedAcrossCores &&
+            air::herdCoresCommunicateThroughBuffer(*herds.begin(), memref)
+                .value_or(false))
+          crossCoreHandoff = true;
 
         // Private scratch: one copy per core.
         if (!crossCoreHandoff) {
