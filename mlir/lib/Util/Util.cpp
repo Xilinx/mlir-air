@@ -1091,6 +1091,21 @@ private:
   }
 };
 
+// The kernel argument `memrefOperand` is passed as, if it is passed once: the
+// analysis follows one argument, and a buffer passed twice is accessed
+// through both.
+Value singleTiedArgument(air::HerdOp herd, Value memrefOperand) {
+  Value karg;
+  for (unsigned i = 0; i < herd.getNumKernelOperands(); ++i) {
+    if (herd.getKernelOperand(i) != memrefOperand)
+      continue;
+    if (karg)
+      return nullptr;
+    karg = herd.getKernelArgument(i);
+  }
+  return karg;
+}
+
 // The tile-id sizes of `herd`, if constant.
 std::optional<SmallVector<int64_t>> constantHerdSizes(air::HerdOp herd) {
   SmallVector<int64_t> sizes;
@@ -1106,7 +1121,7 @@ std::optional<SmallVector<int64_t>> constantHerdSizes(air::HerdOp herd) {
 
 std::optional<bool> air::herdCoresUseDisjointElements(air::HerdOp herd,
                                                       Value memrefOperand) {
-  Value karg = herd.getTiedKernelArgument(memrefOperand);
+  Value karg = singleTiedArgument(herd, memrefOperand);
   auto sizes = constantHerdSizes(herd);
   if (!karg || !sizes)
     return std::nullopt;
@@ -1115,7 +1130,7 @@ std::optional<bool> air::herdCoresUseDisjointElements(air::HerdOp herd,
 
 std::optional<bool>
 air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
-  Value karg = herd.getTiedKernelArgument(memrefOperand);
+  Value karg = singleTiedArgument(herd, memrefOperand);
   auto sizes = constantHerdSizes(herd);
   if (!karg || !sizes)
     return std::nullopt;

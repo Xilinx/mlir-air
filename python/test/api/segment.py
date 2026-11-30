@@ -185,3 +185,46 @@ def per_core_gives_each_core_a_slab():
                             air.ops.store(up, B)
 
     print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: per_core_grid_from_the_herd_that_uses_it
+# A herd receives every buffer in scope, used or not. The slab grid is fixed by
+# the first herd whose body uses the buffer, so the 1x1 herd that ignores it
+# neither fixes the grid nor keeps it as an operand.
+# CHECK: %[[UP:.*]] = memref.alloc() : memref<1x4x64x1xbf16, 2 : i32>
+# CHECK: air.herd @unrelated tile
+# CHECK-NOT: memref<1x4x64x1xbf16
+# CHECK: air.herd @user {{.*}}%[[UP]]{{.*}} memref<1x4x64x1xbf16, 2 : i32>
+@run
+def per_core_grid_from_the_herd_that_uses_it():
+    from air.api.types import bf16
+
+    B = air.tensor([64, 1], bf16)
+    fill = air.extern("zero_fill_sp_bf16", link_with="attn.o")
+    with air.launch(name="lazy") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    up = air.alloc([64, 1], bf16, scope=seg.per_core())
+                    other = air.alloc([64, 1], bf16, scope=seg.per_core())
+
+                    with air.herd([range(1), range(1)], name="unrelated") as h0:
+
+                        @h0.body
+                        def _(tx, ty):
+                            fill(other)
+
+                    with air.herd(
+                        [range(1), range(4)], name="user", shape=(1, 4)
+                    ) as h1:
+
+                        @h1.body
+                        def _(tx, ty):
+                            fill(up)
+                            air.ops.store(up, B)
+
+    print(launch.mlir())

@@ -285,11 +285,20 @@ class ExternKernel:
 
 
 def _same_but_layout(a, b):
-    return (
+    """Same shape, element type, memory space and strides: only the offset
+    may differ, which a cast to the dynamic-offset type can forget."""
+    if not (
         list(a.shape) == list(b.shape)
         and str(a.element_type) == str(b.element_type)
         and str(a.memory_space) == str(b.memory_space)
-    )
+    ):
+        return False
+    try:
+        return list(a.get_strides_and_offset()[0]) == list(
+            b.get_strides_and_offset()[0]
+        )
+    except Exception:
+        return False
 
 
 def _is_dynamic_offset(t):

@@ -199,3 +199,39 @@ module {
     return
   }
 }
+
+// -----
+
+// The same buffer passed as two herd arguments is accessed through both:
+// tile 0 writes element 1 through %bb, and tile 1 reads it through %a. The
+// cores are not disjoint, so the buffer stays shared.
+
+// CHECK-LABEL: func.func @buffer_passed_twice
+// CHECK: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<2xi32, 2 : i32>
+module {
+  air.channel @Out [2, 1]
+  func.func @buffer_passed_twice() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %buf = memref.alloc() : memref<2xi32, 2 : i32>
+      air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%a=%buf, %bb=%buf) : memref<2xi32, 2 : i32>, memref<2xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %v = arith.constant 7 : i32
+        %t0 = arith.cmpi eq, %x, %k0 : index
+        scf.if %t0 {
+          memref.store %v, %a[%k0] : memref<2xi32, 2 : i32>
+          memref.store %v, %bb[%k1] : memref<2xi32, 2 : i32>
+        } else {
+          air.channel.put @Out[%x, %y] (%a[%k1] [%k1] [%k1]) : (memref<2xi32, 2 : i32>)
+        }
+      }
+      memref.dealloc %buf : memref<2xi32, 2 : i32>
+    }
+    return
+  }
+}

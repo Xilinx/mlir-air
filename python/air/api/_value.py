@@ -630,6 +630,22 @@ class Buffer(_Reshapable):
     only ``ops.load``/``ops.store`` accept one.
     """
 
+    # What the body sees as this buffer can be built on first use (a core's
+    # slab of a per_core buffer, see _trace._core_slab): ``_materialize``
+    # holds the builder until then.
+    @property
+    def value(self):
+        build = self.__dict__.get("_materialize")
+        if build is not None:
+            self._materialize = None
+            self._value = build()
+        return self.__dict__.get("_value")
+
+    @value.setter
+    def value(self, v):
+        self._materialize = None
+        self._value = v
+
     def __init__(
         self,
         shape,
