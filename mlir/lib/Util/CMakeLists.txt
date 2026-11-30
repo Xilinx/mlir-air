@@ -7,6 +7,7 @@ set(AIRUTIL_LINK_LIBS
   MLIRIR
   MLIRTransforms
   MLIRValueBoundsOpInterface
+  MLIRVectorInterfaces
 )
 
 # AIE target model is queried for the shim address-gen granularity when

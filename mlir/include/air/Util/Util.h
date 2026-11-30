@@ -150,6 +150,13 @@ std::optional<std::pair<int64_t, int64_t>> getShrunkOffsetRange(Value offset);
 // kernel operand of `herd`, the buffer is not L1, the herd has a single core,
 // or the iteration extents are not statically known.
 bool herdBufferHasCrossCoreDependence(HerdOp herd, Value memrefOperand);
+
+// Whether some core of `herd` reads an element of the L1 buffer passed as
+// `memrefOperand` that it never writes while another core writes it, decided
+// element by element over the cores' accesses. std::nullopt if the accesses
+// cannot be analysed.
+std::optional<bool> herdCoresCommunicateThroughBuffer(HerdOp herd,
+                                                      Value memrefOperand);
 // Get the parent air.hierarchy op of a tile id
 HierarchyInterface getHierarchyArgOwner(Value val);
 // Get the scf parent op from scf.yield op
