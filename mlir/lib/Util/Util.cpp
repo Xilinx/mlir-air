@@ -926,7 +926,66 @@ private:
   struct Loop {
     Value iv;
     OpFoldResult lb, ub, step;
+    // Whether the access depends on this loop's induction variable. A loop it
+    // does not depend on touches the same elements every iteration, so one
+    // iteration stands for all.
+    bool matters = true;
   };
+
+  // Whether `v` is computed from `iv`. A value from an op with regions may
+  // carry anything its regions compute, so it counts as dependent.
+  static bool dependsOn(Value v, Value iv, llvm::SmallPtrSetImpl<Value> &seen) {
+    if (v == iv)
+      return true;
+    if (!seen.insert(v).second)
+      return false;
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return false;
+    if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+      unsigned k = cast<OpResult>(v).getResultNumber();
+      if (k == 0)
+        return false;
+      Operation *term = exec.getRegion().front().getTerminator();
+      return dependsOn(term->getOperand(k - 1), iv, seen);
+    }
+    if (def->getNumRegions())
+      return true;
+    return llvm::any_of(def->getOperands(),
+                        [&](Value o) { return dependsOn(o, iv, seen); });
+  }
+
+  // Marks the loops `a` does not depend on: its operands, the views between
+  // it and the buffer, the guards around it and the bounds of the loops
+  // around it are all it reads.
+  void markLoopsThatMatter(const Access &a, SmallVector<Loop> &loops) {
+    SmallVector<Value> read(a.user->getOperands());
+    for (Value v = a.leaf; v != karg;) {
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getNumOperands() == 0)
+        break;
+      llvm::append_range(read, def->getOperands());
+      v = def->getOperand(0);
+    }
+    for (Operation *p = a.user->getParentOp(); p != herd.getOperation();
+         p = p->getParentOp()) {
+      if (auto ifOp = dyn_cast<scf::IfOp>(p))
+        read.push_back(ifOp.getCondition());
+      else if (auto sw = dyn_cast<scf::IndexSwitchOp>(p))
+        read.push_back(sw.getArg());
+      else if (auto aif = dyn_cast<affine::AffineIfOp>(p))
+        llvm::append_range(read, aif.getOperands());
+    }
+    for (Loop &l : loops)
+      for (OpFoldResult b : {l.lb, l.ub, l.step})
+        if (auto v = dyn_cast<Value>(b))
+          read.push_back(v);
+    for (Loop &l : loops) {
+      llvm::SmallPtrSet<Value, 16> seen;
+      l.matters =
+          llvm::any_of(read, [&](Value v) { return dependsOn(v, l.iv, seen); });
+    }
+  }
 
   // The loops between `op` and the herd body, outermost first.
   bool enclosingLoops(Operation *op, SmallVector<Loop> &loops) {
@@ -989,8 +1048,10 @@ private:
         SmallVector<Loop> loops;
         if (!a || !enclosingLoops(user, loops))
           return false;
-        if (a->rd || a->wr)
+        if (a->rd || a->wr) {
+          markLoopsThatMatter(*a, loops);
           accesses.push_back({std::move(*a), std::move(loops)});
+        }
       }
     }
 
@@ -1077,6 +1138,16 @@ private:
       return eval(cast<Value>(r), vals);
     };
     auto lb = ev(l.lb), ub = ev(l.ub), step = ev(l.step);
+    if (!l.matters) {
+      if (lb && ub && *lb >= *ub)
+        return true;
+      // Unless the loop is known to run, the access may not happen.
+      if (!lb || !ub)
+        exact = false;
+      if (--budget < 0)
+        return false;
+      return enumerate(loops, li + 1, vals, body);
+    }
     if (!lb || !ub || !step || *step <= 0)
       return false;
     for (int64_t x = *lb; x < *ub; x += *step) {

@@ -1626,8 +1626,14 @@ class HerdContext:
                     # Built on first use, so a herd that never touches the
                     # buffer neither fixes its grid nor keeps its operand.
                     b._materialize = functools.partial(
-                        _core_slab, b, v, coords, sizes, herd_self.name,
-                        saved_staged, i,
+                        _core_slab,
+                        b,
+                        v,
+                        coords,
+                        sizes,
+                        herd_self.name,
+                        saved_staged,
+                        i,
                     )
             for r, v in zip(rtps, inner[base + n_staged :]):
                 r.rebind(v)
