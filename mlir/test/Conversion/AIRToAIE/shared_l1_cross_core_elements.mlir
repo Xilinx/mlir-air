@@ -9,7 +9,7 @@
 
 // Every core writes and reads the buffer, but core ty reads the element core
 // 1-ty writes: the cores communicate through it, so it is one shared buffer,
-// not a copy per core. Every core both writes and reads it, which the shared
+// not a copy per core. A core both writes and reads it, which the shared
 // buffer's producer/consumer locks cannot order without deadlocking.
 
 module {
@@ -19,7 +19,7 @@ module {
       air.segment @s {
         %c1_0 = arith.constant 1 : index
         %c2 = arith.constant 2 : index
-        // expected-error @below {{every core both writes and reads this shared L1 buffer}}
+        // expected-error @below {{a core both writes and reads this shared L1 buffer}}
         %buf = memref.alloc() : memref<2xi32, 2 : i32>
         air.herd @h tile (%tx, %ty) in (%sx=%c1_0, %sy=%c2) args(%b=%buf) : memref<2xi32, 2 : i32> {
           %k1 = arith.constant 1 : index

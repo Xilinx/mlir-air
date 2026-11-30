@@ -132,3 +132,70 @@ module {
     return
   }
 }
+
+// -----
+
+// Integer casts change the index: x truncated to i1 and zero-extended is
+// x mod 2, so tile 2 reads element 0, which tile 0 writes.
+
+// CHECK-LABEL: func.func @index_through_casts
+// CHECK: memref.alloc() : memref<3xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<3xi32, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<3xi32, 2 : i32>
+module {
+  air.channel @Out [3, 1]
+  func.func @index_through_casts() {
+    air.segment @s {
+      %c3 = arith.constant 3 : index
+      %c1 = arith.constant 1 : index
+      %buf = memref.alloc() : memref<3xi32, 2 : i32>
+      air.herd @h tile (%x, %y) in (%sx=%c3, %sy=%c1) args(%b=%buf) : memref<3xi32, 2 : i32> {
+        %k1 = arith.constant 1 : index
+        %v = arith.constant 7 : i32
+        memref.store %v, %b[%x] : memref<3xi32, 2 : i32>
+        %bit = arith.index_cast %x : index to i1
+        %wide = arith.extui %bit : i1 to i32
+        %i = arith.index_cast %wide : i32 to index
+        air.channel.put @Out[%x, %y] (%b[%i] [%k1] [%k1]) : (memref<3xi32, 2 : i32>)
+      }
+      memref.dealloc %buf : memref<3xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// A transfer's lanes outside the memref are not written: the vector<2xi32>
+// write at [x, 1] writes only [x, 1], not [x + 1, 0]. Tile 0 reads [1, 0],
+// which only tile 1 writes.
+
+// CHECK-LABEL: func.func @out_of_bounds_lanes
+// CHECK: memref.alloc() : memref<2x2xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<2x2xi32, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<2x2xi32, 2 : i32>
+module {
+  air.channel @Out [2, 1]
+  func.func @out_of_bounds_lanes() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %buf = memref.alloc() : memref<2x2xi32, 2 : i32>
+      air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%b=%buf) : memref<2x2xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %v = arith.constant 7 : i32
+        %vv = arith.constant dense<7> : vector<2xi32>
+        memref.store %v, %b[%x, %k0] : memref<2x2xi32, 2 : i32>
+        vector.transfer_write %vv, %b[%x, %k1] {in_bounds = [false]} : vector<2xi32>, memref<2x2xi32, 2 : i32>
+        %o = arith.subi %k1, %x : index
+        air.channel.put @Out[%x, %y] (%b[%o, %k0] [%k1, %k1] [%k2, %k1]) : (memref<2x2xi32, 2 : i32>)
+      }
+      memref.dealloc %buf : memref<2x2xi32, 2 : i32>
+    }
+    return
+  }
+}

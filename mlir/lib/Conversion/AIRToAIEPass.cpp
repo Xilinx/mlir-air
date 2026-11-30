@@ -1398,8 +1398,8 @@ static LogicalResult allocateSharedL1BufferLocks(
   }
 
   // Count how many cores are producers (write to the shared buffer), and how
-  // many of them only write it.
-  int numProducerCores = 0, numWriteOnlyCores = 0;
+  // many of them also read it.
+  int numProducerCores = 0, numReadWriteCores = 0;
   for (auto coreOp : coreOps) {
     bool coreIsProducer = false, coreIsConsumer = false;
     coreOp.walk([&](Operation *op) {
@@ -1425,8 +1425,8 @@ static LogicalResult allocateSharedL1BufferLocks(
     });
     if (coreIsProducer)
       numProducerCores++;
-    if (coreIsProducer && !coreIsConsumer)
-      numWriteOnlyCores++;
+    if (coreIsProducer && coreIsConsumer)
+      numReadWriteCores++;
   }
 
   // ========================================================================
@@ -1522,14 +1522,14 @@ static LogicalResult allocateSharedL1BufferLocks(
     return success();
 
   // A core that both writes and reads the buffer acquires the consumer lock
-  // before its accesses, and only a write-only core or a DMA writer releases
-  // it first. Without one, every core waits on the consumer lock forever.
-  if (strategy == LockStrategy::ProducerConsumer && numWriteOnlyCores == 0 &&
-      !hasDmaWriter)
+  // once per producer core before its accesses, but each producer releases
+  // it once only after its own accesses, so that core waits forever. (A DMA
+  // writer is not wired to these locks when a core both reads and writes.)
+  if (strategy == LockStrategy::ProducerConsumer && numReadWriteCores > 0)
     return alloc->emitOpError()
-           << "every core both writes and reads this shared L1 buffer, so "
-              "the producer/consumer locks would deadlock: no core or DMA "
-              "only writes it. Exchange the data through channels instead.";
+           << "a core both writes and reads this shared L1 buffer, which "
+              "the producer/consumer locks cannot order without deadlocking. "
+              "Exchange the data through channels instead.";
 
   // ========================================================================
   // LOCK ALLOCATION: Allocate locks based on chosen strategy

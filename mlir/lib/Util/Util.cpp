@@ -437,6 +437,28 @@ private:
   bool exact = true;
   std::optional<bool> analysed;
 
+  // Integers are held as their signed value in their own width; an index is
+  // 64 bits wide.
+  static std::optional<unsigned> bitWidth(Type t) {
+    if (isa<IndexType>(t))
+      return 64;
+    if (auto i = dyn_cast<IntegerType>(t))
+      if (i.getWidth() <= 64)
+        return i.getWidth();
+    return std::nullopt;
+  }
+  static int64_t signExtend(int64_t x, unsigned w) {
+    if (w >= 64)
+      return x;
+    return llvm::SignExtend64(static_cast<uint64_t>(x), w);
+  }
+  static int64_t zeroExtend(int64_t x, unsigned w) {
+    if (w >= 64)
+      return x;
+    return static_cast<int64_t>(static_cast<uint64_t>(x) &
+                                ((uint64_t(1) << w) - 1));
+  }
+
   std::optional<int64_t> eval(Value v, const IvMap &vals, int depth = 0) {
     if (depth > 32)
       return std::nullopt;
@@ -460,17 +482,32 @@ private:
       return eval(exec.getRegion().front().getTerminator()->getOperand(k - 1),
                   vals, depth + 1);
     }
+    // Integer casts change the value: narrowing truncates, and widening
+    // extends with the sign or with zeros.
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
-            arith::ExtUIOp>(def))
-      return eval(def->getOperand(0), vals, depth + 1);
+            arith::ExtUIOp, arith::TruncIOp>(def)) {
+      auto x = eval(def->getOperand(0), vals, depth + 1);
+      auto from = bitWidth(def->getOperand(0).getType());
+      auto to = bitWidth(v.getType());
+      if (!x || !from || !to)
+        return std::nullopt;
+      if (*to < *from)
+        return signExtend(*x, *to);
+      if (isa<arith::IndexCastUIOp, arith::ExtUIOp>(def))
+        return zeroExtend(*x, *from);
+      return *x;
+    }
     if (auto cmp = dyn_cast<arith::CmpIOp>(def)) {
       auto a = eval(cmp.getLhs(), vals, depth + 1);
       auto b = eval(cmp.getRhs(), vals, depth + 1);
-      if (!a || !b)
+      auto w = bitWidth(cmp.getLhs().getType());
+      if (!a || !b || !w)
         return std::nullopt;
-      return arith::applyCmpPredicate(cmp.getPredicate(), APInt(64, *a, true),
-                                      APInt(64, *b, true))
-                 ? 1
+      // An i1 true is -1 as a signed value.
+      return arith::applyCmpPredicate(cmp.getPredicate(),
+                                      APInt(*w, *a, /*isSigned=*/true),
+                                      APInt(*w, *b, /*isSigned=*/true))
+                 ? -1
                  : 0;
     }
     if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
@@ -479,33 +516,37 @@ private:
             arith::XOrIOp>(def)) {
       auto a = eval(def->getOperand(0), vals, depth + 1);
       auto b = eval(def->getOperand(1), vals, depth + 1);
-      if (!a || !b)
+      auto w = bitWidth(v.getType());
+      if (!a || !b || !w)
         return std::nullopt;
+      std::optional<int64_t> r;
       if (isa<arith::AddIOp>(def))
-        return *a + *b;
-      if (isa<arith::SubIOp>(def))
-        return *a - *b;
-      if (isa<arith::MulIOp>(def))
-        return *a * *b;
-      if (isa<arith::MinSIOp>(def))
-        return std::min(*a, *b);
-      if (isa<arith::MaxSIOp>(def))
-        return std::max(*a, *b);
-      if (isa<arith::AndIOp>(def))
-        return *a & *b;
-      if (isa<arith::OrIOp>(def))
-        return *a | *b;
-      if (isa<arith::XOrIOp>(def))
-        return *a ^ *b;
-      if (*b == 0)
+        r = *a + *b;
+      else if (isa<arith::SubIOp>(def))
+        r = *a - *b;
+      else if (isa<arith::MulIOp>(def))
+        r = *a * *b;
+      else if (isa<arith::MinSIOp>(def))
+        r = std::min(*a, *b);
+      else if (isa<arith::MaxSIOp>(def))
+        r = std::max(*a, *b);
+      else if (isa<arith::AndIOp>(def))
+        r = *a & *b;
+      else if (isa<arith::OrIOp>(def))
+        r = *a | *b;
+      else if (isa<arith::XOrIOp>(def))
+        r = *a ^ *b;
+      else if (*b == 0)
         return std::nullopt;
-      if (isa<arith::DivSIOp>(def))
-        return *a / *b;
-      if (isa<arith::FloorDivSIOp>(def))
-        return llvm::divideFloorSigned(*a, *b);
-      if (isa<arith::CeilDivSIOp>(def))
-        return llvm::divideCeilSigned(*a, *b);
-      return *a % *b;
+      else if (isa<arith::DivSIOp>(def))
+        r = *a / *b;
+      else if (isa<arith::FloorDivSIOp>(def))
+        r = llvm::divideFloorSigned(*a, *b);
+      else if (isa<arith::CeilDivSIOp>(def))
+        r = llvm::divideCeilSigned(*a, *b);
+      else
+        r = *a % *b;
+      return signExtend(*r, *w);
     }
     auto evalMap =
         [&](AffineMap map,
@@ -798,7 +839,10 @@ private:
       SmallVector<int64_t> shape(xfer.getVectorType().getShape());
       if (shape.size() > idx.size())
         return std::nullopt;
-      a.gen = [this, idx, shape](const IvMap &vals, TupleFn f) {
+      if (!leafTy.hasStaticShape())
+        return std::nullopt;
+      SmallVector<int64_t> leafShape(leafTy.getShape());
+      a.gen = [this, idx, shape, leafShape](const IvMap &vals, TupleFn f) {
         Tuple base;
         for (Value i : idx) {
           auto x = eval(i, vals);
@@ -810,9 +854,14 @@ private:
         SmallVector<int64_t> vi(k, 0);
         for (int64_t c = 0, n = computeProduct(shape); c < n; ++c) {
           Tuple t(base);
-          for (unsigned j = 0; j < k; ++j)
+          bool inBounds = true;
+          for (unsigned j = 0; j < k; ++j) {
             t[r - k + j] += vi[j];
-          if (!f(t))
+            // A lane outside the memref is neither read nor written.
+            inBounds &=
+                t[r - k + j] >= 0 && t[r - k + j] < leafShape[r - k + j];
+          }
+          if (inBounds && !f(t))
             return false;
           for (int j = k - 1; j >= 0; --j) {
             if (++vi[j] < shape[j])
@@ -1031,6 +1080,8 @@ private:
     if (!lb || !ub || !step || *step <= 0)
       return false;
     for (int64_t x = *lb; x < *ub; x += *step) {
+      if (--budget < 0)
+        return false;
       vals[l.iv] = x;
       if (!enumerate(loops, li + 1, vals, body))
         return false;
