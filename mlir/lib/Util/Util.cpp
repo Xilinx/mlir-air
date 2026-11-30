@@ -50,6 +50,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/raw_ostream.h"
+#include <set>
 
 #include "iostream"
 #include <limits>
@@ -422,6 +423,9 @@ private:
     // The footprint is the whole of `leaf`.
     bool whole = false;
     TupleGen gen;
+    // The integers the footprint is computed from: the access's own and the
+    // offsets of the views between it and the buffer.
+    SmallVector<Value> footprintInputs;
   };
 
   // Enough for a 64 KB buffer touched a few dozen times over.
@@ -980,6 +984,11 @@ private:
       for (OpFoldResult b : {l.lb, l.ub, l.step})
         if (auto v = dyn_cast<Value>(b))
           read.push_back(v);
+    // Only integers decide which elements are touched: not the async tokens
+    // an access waits for, nor the data it moves.
+    llvm::erase_if(read, [](Value v) {
+      return !isa<IndexType, IntegerType>(v.getType());
+    });
     for (Loop &l : loops) {
       llvm::SmallPtrSet<Value, 16> seen;
       l.matters =
@@ -1049,6 +1058,18 @@ private:
         if (!a || !enclosingLoops(user, loops))
           return false;
         if (a->rd || a->wr) {
+          for (Value o : user->getOperands())
+            if (isa<IndexType, IntegerType>(o.getType()))
+              a->footprintInputs.push_back(o);
+          for (Value w = a->leaf; w != karg;) {
+            Operation *def = w.getDefiningOp();
+            if (!def || def->getNumOperands() == 0)
+              break;
+            for (Value o : def->getOperands())
+              if (isa<IndexType, IntegerType>(o.getType()))
+                a->footprintInputs.push_back(o);
+            w = def->getOperand(0);
+          }
           markLoopsThatMatter(*a, loops);
           accesses.push_back({std::move(*a), std::move(loops)});
         }
@@ -1065,6 +1086,9 @@ private:
       for (auto &[a, loops] : accesses) {
         exact &= a.exact;
         Access &acc = a;
+        // Footprints already recorded for this core, by the values of their
+        // inputs: the same inputs touch the same elements.
+        std::set<SmallVector<int64_t>> recorded;
         auto record = [&](const IvMap &iv) {
           std::optional<bool> r = reached(acc.user, iv);
           if (!r) {
@@ -1073,6 +1097,18 @@ private:
           } else if (!*r) {
             return true;
           }
+          SmallVector<int64_t> key;
+          for (Value in : acc.footprintInputs) {
+            std::optional<int64_t> x = eval(in, iv);
+            if (!x) {
+              key.clear();
+              break;
+            }
+            key.push_back(*x);
+          }
+          if (key.size() == acc.footprintInputs.size() &&
+              !recorded.insert(key).second)
+            return true;
           // The whole buffer itself: no index to map.
           if (acc.whole && acc.leaf == karg) {
             budget -= numElements;
