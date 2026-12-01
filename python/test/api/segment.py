@@ -137,26 +137,25 @@ def staged_f32():
     print(build(dtype=f32).mlir())
 
 
-# CHECK-LABEL: TEST: per_core_reaches_each_herd_whole
-# <segment>.shared() and <segment>.per_core() differ in what the cores see. A
-# shared buffer is one allocation the cores divide between them: it carries a
-# leading dimension per herd axis, and a kernel reached through air.extern is
-# handed a memref.subview of this core's slab. A per_core buffer is not
-# divided -- every core gets its own copy of the whole shape, and the kernel
-# receives it entire.
+# CHECK-LABEL: TEST: per_core_gives_each_core_a_slab
+# <segment>.shared() and <segment>.per_core() differ in who chooses the slab. A
+# shared buffer is declared with a leading dimension per herd axis, and the body
+# addresses the cores' slabs itself. A per_core buffer is declared in the shape
+# one core uses; the DSL adds the leading dimensions (an L1 buffer allocated at
+# segment scope is one buffer the cores share) and hands each core its own slab,
+# a memref.subview at its coordinates, in the declared shape.
 #
 # The shape below is an online softmax's: a [lq, 1] running maximum carried
-# across two separate herds of a 2-D herd grid. shared() cannot
-# express it at all -- both its dimensions would be cores, leaving nothing for
-# the tile -- which is the case checked in api/errors.py.
-# CHECK: %[[UP:.*]] = memref.alloc() : memref<64x1xbf16, 2 : i32>
-# CHECK: air.herd @h {{.*}}%[[A0:.*]]=%[[UP]]{{.*}} memref<64x1xbf16, 2 : i32>
-# CHECK: func.call @zero_fill_sp_bf16(%[[A0]]) : (memref<64x1xbf16, 2 : i32>)
-# CHECK: air.herd @h {{.*}}%[[A1:.*]]=%[[UP]]{{.*}} memref<64x1xbf16, 2 : i32>
-# CHECK: func.call @zero_fill_sp_bf16(%[[A1]]) : (memref<64x1xbf16, 2 : i32>)
-# CHECK-NOT: memref.subview
+# across two separate herds of a 2-D herd grid. Both herds use the same slabs.
+# CHECK: %[[UP:.*]] = memref.alloc() : memref<1x4x64x1xbf16, 2 : i32>
+# CHECK: air.herd @h tile (%[[X0:.*]], %[[Y0:.*]]) in {{.*}}%[[A0:.*]]=%[[UP]]{{.*}} memref<1x4x64x1xbf16, 2 : i32>
+# CHECK: %[[S0:.*]] = memref.subview %[[A0]][%[[X0]], %[[Y0]], 0, 0] [1, 1, 64, 1] [1, 1, 1, 1] : memref<1x4x64x1xbf16, 2 : i32> to memref<64x1xbf16, strided<[1, 1], offset: ?>, 2 : i32>
+# CHECK: func.call @zero_fill_sp_bf16(%[[S0]]) : (memref<64x1xbf16, strided<[1, 1], offset: ?>, 2 : i32>)
+# CHECK: air.herd @h tile (%[[X1:.*]], %[[Y1:.*]]) in {{.*}}%[[A1:.*]]=%[[UP]]{{.*}} memref<1x4x64x1xbf16, 2 : i32>
+# CHECK: %[[S1:.*]] = memref.subview %[[A1]][%[[X1]], %[[Y1]], 0, 0]
+# CHECK: func.call @zero_fill_sp_bf16(%[[S1]])
 @run
-def per_core_reaches_each_herd_whole():
+def per_core_gives_each_core_a_slab():
     from air.api.types import bf16
 
     B = air.tensor([64, 1], bf16)
@@ -179,6 +178,49 @@ def per_core_reaches_each_herd_whole():
                             fill(up)
 
                     with air.herd([range(1), range(4)], name="h", shape=(1, 4)) as h1:
+
+                        @h1.body
+                        def _(tx, ty):
+                            fill(up)
+                            air.ops.store(up, B)
+
+    print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: per_core_grid_from_the_herd_that_uses_it
+# A herd receives every buffer in scope, used or not. The slab grid is fixed by
+# the first herd whose body uses the buffer, so the 1x1 herd that ignores it
+# neither fixes the grid nor keeps it as an operand.
+# CHECK: %[[UP:.*]] = memref.alloc() : memref<1x4x64x1xbf16, 2 : i32>
+# CHECK: air.herd @unrelated tile
+# CHECK-NOT: memref<1x4x64x1xbf16
+# CHECK: air.herd @user {{.*}}%[[UP]]{{.*}} memref<1x4x64x1xbf16, 2 : i32>
+@run
+def per_core_grid_from_the_herd_that_uses_it():
+    from air.api.types import bf16
+
+    B = air.tensor([64, 1], bf16)
+    fill = air.extern("zero_fill_sp_bf16", link_with="attn.o")
+    with air.launch(name="lazy") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    up = air.alloc([64, 1], bf16, scope=seg.per_core())
+                    other = air.alloc([64, 1], bf16, scope=seg.per_core())
+
+                    with air.herd([range(1), range(1)], name="unrelated") as h0:
+
+                        @h0.body
+                        def _(tx, ty):
+                            fill(other)
+
+                    with air.herd(
+                        [range(1), range(4)], name="user", shape=(1, 4)
+                    ) as h1:
 
                         @h1.body
                         def _(tx, ty):

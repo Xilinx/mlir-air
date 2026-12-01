@@ -50,6 +50,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/raw_ostream.h"
+#include <set>
 
 #include "iostream"
 #include <limits>
@@ -422,6 +423,9 @@ private:
     // The footprint is the whole of `leaf`.
     bool whole = false;
     TupleGen gen;
+    // The integers the footprint is computed from: the access's own and the
+    // offsets of the views between it and the buffer.
+    SmallVector<Value> footprintInputs;
   };
 
   // Enough for a 64 KB buffer touched a few dozen times over.
@@ -926,7 +930,71 @@ private:
   struct Loop {
     Value iv;
     OpFoldResult lb, ub, step;
+    // Whether the access depends on this loop's induction variable. A loop it
+    // does not depend on touches the same elements every iteration, so one
+    // iteration stands for all.
+    bool matters = true;
   };
+
+  // Whether `v` is computed from `iv`. A value from an op with regions may
+  // carry anything its regions compute, so it counts as dependent.
+  static bool dependsOn(Value v, Value iv, llvm::SmallPtrSetImpl<Value> &seen) {
+    if (v == iv)
+      return true;
+    if (!seen.insert(v).second)
+      return false;
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return false;
+    if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+      unsigned k = cast<OpResult>(v).getResultNumber();
+      if (k == 0)
+        return false;
+      Operation *term = exec.getRegion().front().getTerminator();
+      return dependsOn(term->getOperand(k - 1), iv, seen);
+    }
+    if (def->getNumRegions())
+      return true;
+    return llvm::any_of(def->getOperands(),
+                        [&](Value o) { return dependsOn(o, iv, seen); });
+  }
+
+  // Marks the loops `a` does not depend on: its operands, the views between
+  // it and the buffer, the guards around it and the bounds of the loops
+  // around it are all it reads.
+  void markLoopsThatMatter(const Access &a, SmallVector<Loop> &loops) {
+    SmallVector<Value> read(a.user->getOperands());
+    for (Value v = a.leaf; v != karg;) {
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getNumOperands() == 0)
+        break;
+      llvm::append_range(read, def->getOperands());
+      v = def->getOperand(0);
+    }
+    for (Operation *p = a.user->getParentOp(); p != herd.getOperation();
+         p = p->getParentOp()) {
+      if (auto ifOp = dyn_cast<scf::IfOp>(p))
+        read.push_back(ifOp.getCondition());
+      else if (auto sw = dyn_cast<scf::IndexSwitchOp>(p))
+        read.push_back(sw.getArg());
+      else if (auto aif = dyn_cast<affine::AffineIfOp>(p))
+        llvm::append_range(read, aif.getOperands());
+    }
+    for (Loop &l : loops)
+      for (OpFoldResult b : {l.lb, l.ub, l.step})
+        if (auto v = dyn_cast<Value>(b))
+          read.push_back(v);
+    // Only integers decide which elements are touched: not the async tokens
+    // an access waits for, nor the data it moves.
+    llvm::erase_if(read, [](Value v) {
+      return !isa<IndexType, IntegerType>(v.getType());
+    });
+    for (Loop &l : loops) {
+      llvm::SmallPtrSet<Value, 16> seen;
+      l.matters =
+          llvm::any_of(read, [&](Value v) { return dependsOn(v, l.iv, seen); });
+    }
+  }
 
   // The loops between `op` and the herd body, outermost first.
   bool enclosingLoops(Operation *op, SmallVector<Loop> &loops) {
@@ -989,8 +1057,22 @@ private:
         SmallVector<Loop> loops;
         if (!a || !enclosingLoops(user, loops))
           return false;
-        if (a->rd || a->wr)
+        if (a->rd || a->wr) {
+          for (Value o : user->getOperands())
+            if (isa<IndexType, IntegerType>(o.getType()))
+              a->footprintInputs.push_back(o);
+          for (Value w = a->leaf; w != karg;) {
+            Operation *def = w.getDefiningOp();
+            if (!def || def->getNumOperands() == 0)
+              break;
+            for (Value o : def->getOperands())
+              if (isa<IndexType, IntegerType>(o.getType()))
+                a->footprintInputs.push_back(o);
+            w = def->getOperand(0);
+          }
+          markLoopsThatMatter(*a, loops);
           accesses.push_back({std::move(*a), std::move(loops)});
+        }
       }
     }
 
@@ -1004,6 +1086,9 @@ private:
       for (auto &[a, loops] : accesses) {
         exact &= a.exact;
         Access &acc = a;
+        // Footprints already recorded for this core, by the values of their
+        // inputs: the same inputs touch the same elements.
+        std::set<SmallVector<int64_t>> recorded;
         auto record = [&](const IvMap &iv) {
           std::optional<bool> r = reached(acc.user, iv);
           if (!r) {
@@ -1012,6 +1097,18 @@ private:
           } else if (!*r) {
             return true;
           }
+          SmallVector<int64_t> key;
+          for (Value in : acc.footprintInputs) {
+            std::optional<int64_t> x = eval(in, iv);
+            if (!x) {
+              key.clear();
+              break;
+            }
+            key.push_back(*x);
+          }
+          if (key.size() == acc.footprintInputs.size() &&
+              !recorded.insert(key).second)
+            return true;
           // The whole buffer itself: no index to map.
           if (acc.whole && acc.leaf == karg) {
             budget -= numElements;
@@ -1077,6 +1174,16 @@ private:
       return eval(cast<Value>(r), vals);
     };
     auto lb = ev(l.lb), ub = ev(l.ub), step = ev(l.step);
+    if (!l.matters) {
+      if (lb && ub && *lb >= *ub)
+        return true;
+      // Unless the loop is known to run, the access may not happen.
+      if (!lb || !ub)
+        exact = false;
+      if (--budget < 0)
+        return false;
+      return enumerate(loops, li + 1, vals, body);
+    }
     if (!lb || !ub || !step || *step <= 0)
       return false;
     for (int64_t x = *lb; x < *ub; x += *step) {
@@ -1091,6 +1198,21 @@ private:
   }
 };
 
+// The kernel argument `memrefOperand` is passed as, if it is passed once: the
+// analysis follows one argument, and a buffer passed twice is accessed
+// through both.
+Value singleTiedArgument(air::HerdOp herd, Value memrefOperand) {
+  Value karg;
+  for (unsigned i = 0; i < herd.getNumKernelOperands(); ++i) {
+    if (herd.getKernelOperand(i) != memrefOperand)
+      continue;
+    if (karg)
+      return nullptr;
+    karg = herd.getKernelArgument(i);
+  }
+  return karg;
+}
+
 // The tile-id sizes of `herd`, if constant.
 std::optional<SmallVector<int64_t>> constantHerdSizes(air::HerdOp herd) {
   SmallVector<int64_t> sizes;
@@ -1104,9 +1226,18 @@ std::optional<SmallVector<int64_t>> constantHerdSizes(air::HerdOp herd) {
 }
 } // namespace
 
+std::optional<bool> air::herdCoresUseDisjointElements(air::HerdOp herd,
+                                                      Value memrefOperand) {
+  Value karg = singleTiedArgument(herd, memrefOperand);
+  auto sizes = constantHerdSizes(herd);
+  if (!karg || !sizes)
+    return std::nullopt;
+  return HerdElementAccesses(herd, karg, *sizes).coresDisjoint();
+}
+
 std::optional<bool>
 air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
-  Value karg = herd.getTiedKernelArgument(memrefOperand);
+  Value karg = singleTiedArgument(herd, memrefOperand);
   auto sizes = constantHerdSizes(herd);
   if (!karg || !sizes)
     return std::nullopt;
@@ -1259,12 +1390,17 @@ static bool coresHandOffBuffer(air::HerdOp herd, Value memrefOperand) {
 
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
                                            Value memrefOperand) {
-  if (coresHandOffBuffer(herd, memrefOperand))
-    return true;
-  // A core that reads elements only another core writes communicates through
-  // the buffer, whatever else the cores do with it.
   auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
-  return memrefTy && air::isL1(memrefTy) &&
+  bool l1 = memrefTy && air::isL1(memrefTy);
+  // The element tests only overrule the core-level rule: each core touching
+  // only elements no other core writes needs no sharing, whatever the rule
+  // guesses from which cores read and write; and a core that reads elements
+  // only another core writes communicates through the buffer, whatever else
+  // the cores do with it.
+  if (coresHandOffBuffer(herd, memrefOperand))
+    return !(l1 &&
+             herdCoresUseDisjointElements(herd, memrefOperand).value_or(false));
+  return l1 &&
          herdCoresCommunicateThroughBuffer(herd, memrefOperand).value_or(false);
 }
 

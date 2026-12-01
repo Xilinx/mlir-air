@@ -11,11 +11,11 @@ shared L1 -- there is no DMA and no hardware cascade between the cores::
     core NC-1: out = g(in_{NC-1}) + hop[NC-2] -> @outY
 
 Each ``hop[k]`` is an L1 buffer that neighbouring cores k and k+1 both address:
-k writes it, k+1 reads it. In the DSL that is ``<segment>.per_core()`` -- L1
-allocated at segment scope and handed to the herd whole. The name says what the
-*allocation* is, one buffer per core rather than one slab of a divided one; that
-the cores of a single herd can then hand data along it is the compiler's doing,
-and it is what this example exists to exercise.
+k writes it, k+1 reads it. In the DSL that is ``<segment>.shared()`` -- L1
+allocated at segment scope and handed to the herd whole, one buffer the cores
+share (it has no leading herd dimensions, so there is no slab to narrow to).
+That the cores of a single herd can then hand data along it is the compiler's
+doing, and it is what this example exists to exercise.
 
 ``g()`` adds a per-step constant chosen by ``ops.switch`` on the loop counter --
 a value picked by a runtime index, which is ``scf.index_switch`` in its
@@ -82,7 +82,7 @@ def build_module():
                     # One hop buffer per relay edge: core k writes hop[k],
                     # core k+1 reads it.
                     hop = [
-                        air.alloc([T], bf16, scope=seg.per_core(), vector=VEC)
+                        air.alloc([T], bf16, scope=seg.shared(), vector=VEC)
                         for _ in range(NC - 1)
                     ]
 

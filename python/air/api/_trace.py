@@ -28,6 +28,7 @@ tiles. This is the same decomposition the hand-written eltwise kernel performs
 manually with its ``chunk_size`` arithmetic.
 """
 
+import functools
 import inspect
 import itertools
 import re
@@ -1100,24 +1101,27 @@ class SegmentContext:
         return Scope("shared", self)
 
     def per_core(self):
-        """L1 allocated here, and every core gets its own copy of the whole thing.
+        """L1 allocated here, and every core gets its own copy of the shape.
 
-        The sibling of :meth:`shared`, and the distinction is what the cores
-        see. A ``shared()`` buffer is one allocation that the cores divide
-        between them -- it carries a leading dimension per herd axis and each
-        core addresses its own slab. A ``per_core()`` buffer is not divided:
-        every core gets the shape as written, privately, and no core can see
-        another's.
+        The sibling of :meth:`shared`, and the distinction is who addresses the
+        slabs. A ``shared()`` buffer is declared with a leading dimension per
+        herd axis and the body picks the slab itself. A ``per_core()`` buffer is
+        declared in the shape one core uses: the herd that first takes it adds
+        the leading dimensions, and every core is handed its own slab, so no
+        core can see another's. (An L1 buffer allocated at segment scope is one
+        buffer the herd's cores share, so a copy per core has to be spelled out
+        this way rather than left for the compiler to infer.)
 
         What the two have in common is the lifetime, which is the reason to
         allocate at segment scope at all. A buffer in a herd body dies when that
         body ends, so state that has to survive from one herd to the next cannot
         live there. An online softmax split across herds carries its running
-        maximum, running sum and running output this way.
+        maximum, running sum and running output this way; every herd that uses
+        the buffer must have the same grid.
 
-        Nothing is sliced, so nothing is subscripted by tile coordinate, and the
-        buffer reaches a kernel whole. It is charged against the 64 KB core
-        budget at full size, because that is what each core spends on it.
+        A kernel reached through air.extern receives the slab whole. It is
+        charged against the 64 KB core budget at full size, because that is what
+        each core spends on it.
         """
         return Scope("per_core", self)
 
@@ -1582,17 +1586,17 @@ class HerdContext:
             )
         else:
             rtps = list(trace.rtps)
+        # air.herd is always 2-D. A 1-D grid is laid out along x -- [P, 1], the
+        # orientation the hand-written eltwise_add kernel uses for its 8-core
+        # npu2 config. [1, P] does not place.
+        two_d = len(self.physical) == 2
+        sizes = list(self.physical) if two_d else [self.physical[0], 1]
         operands = (
             [leaf.value for leaf in outer]
             + [t.value for t in tensors]
             + [b.value for b in staged]
             + [r.value for r in rtps]
         )
-        # air.herd is always 2-D. A 1-D grid is laid out along x -- [P, 1], the
-        # orientation the hand-written eltwise_add kernel uses for its 8-core
-        # npu2 config. [1, P] does not place.
-        two_d = len(self.physical) == 2
-        sizes = list(self.physical) if two_d else [self.physical[0], 1]
 
         herd_self = self
 
@@ -1616,8 +1620,21 @@ class HerdContext:
             base = n_outer + len(tensors)
             for t, v in zip(tensors, inner[n_outer:base]):
                 t.value = v
-            for b, v in zip(staged, inner[base : base + n_staged]):
+            for i, (b, v) in enumerate(zip(staged, inner[base : base + n_staged])):
                 b.value = v
+                if getattr(b.scope, "kind", None) == "per_core":
+                    # Built on first use, so a herd that never touches the
+                    # buffer neither fixes its grid nor keeps its operand.
+                    b._materialize = functools.partial(
+                        _core_slab,
+                        b,
+                        v,
+                        coords,
+                        sizes,
+                        herd_self.name,
+                        saved_staged,
+                        i,
+                    )
             for r, v in zip(rtps, inner[base + n_staged :]):
                 r.rebind(v)
             previous, _CURRENT_HERD = _CURRENT_HERD, herd_self
@@ -2147,6 +2164,84 @@ def alloc(
         trace = active_trace()
         trace.l1_peak = max(trace.l1_peak, live)
     return buf
+
+
+def _core_slab(buf, arg, coords, sizes, herd_name, outer, index):
+    """The calling core's slab of a per_core buffer, built on its first use.
+
+    An L1 buffer allocated at segment scope is one buffer the herd's cores
+    share. A per_core buffer is meant as one copy per core, so it is allocated
+    as exactly that: a leading dimension per herd axis, and each core addresses
+    its own slab at its coordinates. The first herd whose body uses the buffer
+    fixes those dimensions: the alloc is re-emitted with them, and that herd's
+    operand and block argument take the new type. Every later herd that uses
+    the buffer must have the same grid.
+
+    ``arg`` is the herd's block argument for the buffer, and ``outer[index]``
+    the value the segment sees, updated when the alloc is re-emitted.
+    """
+    from air.ir import InsertionPoint, MemRefType, ShapedType, StridedLayoutAttr
+    from air.dialects.memref import AllocOp, SubViewOp
+
+    grid = getattr(buf, "core_grid", None)
+    if grid is None:
+        old_value = outer[index]
+        old = old_value.owner
+        herd = arg.owner.owner
+        herd_uses = [u for u in old_value.uses if u.owner == herd]
+        if len(list(old_value.uses)) != len(herd_uses):
+            raise RuntimeError(
+                "a per_core buffer is used outside a herd; each core has its "
+                "own copy, so it can only be used inside one"
+            )
+        old_ty = MemRefType(old_value.type)
+        new_ty = MemRefType.get(
+            list(sizes) + list(old_ty.shape),
+            old_ty.element_type,
+            memory_space=old_ty.memory_space,
+        )
+        with InsertionPoint(old):
+            new = AllocOp(new_ty, [], [])
+        for name in list(old.attributes):
+            new.operation.attributes[name] = old.attributes[name]
+        for use in herd_uses:
+            herd.operands[use.operand_number] = new.result
+        arg.set_type(new_ty)
+        old.erase()
+        outer[index] = new.result
+        buf.core_grid = list(sizes)
+    elif list(grid) != list(sizes):
+        raise ValueError(
+            f"herd {herd_name!r} is {sizes[0]}x{sizes[1]} but a per_core "
+            f"buffer it uses already has one slab per core of a "
+            f"{grid[0]}x{grid[1]} herd; herds sharing per_core buffers must "
+            "have the same grid"
+        )
+
+    ty = MemRefType(arg.type)
+    full = list(ty.shape)
+    strides = [1] * len(full)
+    for i in range(len(full) - 2, -1, -1):
+        strides[i] = strides[i + 1] * full[i + 1]
+    dyn = ShapedType.get_dynamic_stride_or_offset()
+    result = MemRefType.get(
+        list(buf.shape),
+        ty.element_type,
+        layout=StridedLayoutAttr.get(dyn, strides[2:]),
+        memory_space=ty.memory_space,
+    )
+    # At the top of the body, so the slab dominates every use.
+    with InsertionPoint.at_block_begin(arg.owner):
+        return SubViewOp(
+            result,
+            arg,
+            list(coords[:2]),
+            [],
+            [],
+            [dyn, dyn] + [0] * len(buf.shape),
+            [1, 1] + list(buf.shape),
+            [1] * len(full),
+        ).result
 
 
 def _buffer_bytes(buf, nlead=0):

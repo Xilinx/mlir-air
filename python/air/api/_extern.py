@@ -98,6 +98,7 @@ class ExternKernel:
         # in which case it is emitted eagerly, below.
         self._decl = None
         self._arg_types = None
+        self._calls = []
         if signature is not None:
             # A signature already states every argument type, scalars included,
             # so restating them in scalars= would be a second source of truth
@@ -208,6 +209,8 @@ class ExternKernel:
                     decl.attributes["llvm.emit_c_interface"] = UnitAttr.get()
             self._decl, self._arg_types = decl, types
         elif [str(t) for t in types] != [str(t) for t in self._arg_types]:
+            values, types = self._unify_layouts(values, types)
+        if [str(t) for t in types] != [str(t) for t in self._arg_types]:
             raise TypeError(
                 f"{self.name} is already declared as "
                 f"({', '.join(str(t) for t in self._arg_types)}) but is now "
@@ -225,7 +228,87 @@ class ExternKernel:
         # rows, and no herd link_with at all.
         if self.link_with_mode != "merge":
             herd.require_object(self.link_with, self.name)
-        return CallOp(self._decl, values)
+        call = CallOp(self._decl, values)
+        self._calls.append(call)
+        return call
+
+    def _unify_layouts(self, values, types):
+        """Give buffers that differ only in layout one declared type.
+
+        A core's slab of a per_core or shared buffer has a strided layout with
+        an offset only known at run time; a buffer allocated in the herd body
+        has the identity layout. The same kernel takes both, and a C symbol has
+        one signature, so the declared type is the strided one and an identity
+        buffer is cast to it -- a cast that only forgets what is known. The
+        compiler restores the static types once each core's slab is its own
+        buffer.
+        """
+        from air.ir import InsertionPoint, MemRefType
+        from air.dialects.func import FuncOp
+        from air.dialects.memref import CastOp
+
+        declared = list(self._arg_types)
+        widened = False
+        for i, (have, want) in enumerate(zip(types, declared)):
+            if str(have) == str(want):
+                continue
+            if not (isinstance(have, MemRefType) and isinstance(want, MemRefType)):
+                continue
+            if not _same_but_layout(have, want):
+                continue
+            if _is_dynamic_offset(want):
+                values[i] = CastOp(want, values[i]).result
+                types[i] = want
+            elif _is_dynamic_offset(have):
+                declared[i] = have
+                widened = True
+        if widened:
+            from air.ir import FunctionType, TypeAttr
+
+            self._decl.attributes["function_type"] = TypeAttr.get(
+                FunctionType.get(declared, [])
+            )
+            for call in self._calls:
+                for i, (old, new) in enumerate(zip(self._arg_types, declared)):
+                    if str(old) == str(new):
+                        continue
+                    with InsertionPoint(call):
+                        cast = CastOp(new, call.operands[i])
+                    call.operation.operands[i] = cast.result
+            self._arg_types = declared
+            for i, (have, want) in enumerate(zip(types, declared)):
+                if str(have) != str(want) and isinstance(have, MemRefType):
+                    if _same_but_layout(have, want) and _is_dynamic_offset(want):
+                        values[i] = CastOp(want, values[i]).result
+                        types[i] = want
+        return values, types
+
+
+def _same_but_layout(a, b):
+    """Same shape, element type, memory space and strides: only the offset
+    may differ, which a cast to the dynamic-offset type can forget."""
+    if not (
+        list(a.shape) == list(b.shape)
+        and str(a.element_type) == str(b.element_type)
+        and str(a.memory_space) == str(b.memory_space)
+    ):
+        return False
+    try:
+        return list(a.get_strides_and_offset()[0]) == list(
+            b.get_strides_and_offset()[0]
+        )
+    except Exception:
+        return False
+
+
+def _is_dynamic_offset(t):
+    from air.ir import ShapedType
+
+    try:
+        strides, offset = t.get_strides_and_offset()
+    except Exception:
+        return False
+    return offset == ShapedType.get_dynamic_stride_or_offset()
 
 
 def _is_memref_arg(arg):
@@ -359,8 +442,19 @@ def _collapsed_type(buffer, shape):
     """The result memref type of collapsing ``buffer`` to ``shape``."""
     from air.ir import MemRefType
 
-    memref = buffer.value.type
-    return MemRefType.get(shape, memref.element_type, memory_space=memref.memory_space)
+    memref = MemRefType(buffer.value.type)
+    layout = None
+    if _is_dynamic_offset(memref):
+        # A core's slab of a per_core or shared buffer: contiguous, at an
+        # offset known only at run time.
+        from air.ir import ShapedType, StridedLayoutAttr
+
+        layout = StridedLayoutAttr.get(
+            ShapedType.get_dynamic_stride_or_offset(), _row_major(shape)
+        )
+    return MemRefType.get(
+        shape, memref.element_type, layout=layout, memory_space=memref.memory_space
+    )
 
 
 def _row_major(shape):
