@@ -83,6 +83,7 @@ config.excludes = []
 
 run_on_npu1 = "echo"
 run_on_npu2 = "echo"
+run_on_npu3 = "echo"
 xrt_flags = ""
 
 # XRT
@@ -101,7 +102,9 @@ if config.xrt_lib_dir and config.enable_run_xrt_tests:
         result = result.stdout.decode("utf-8").split("\n")
         # Older format is "|[0000:41:00.1]  ||RyzenAI-npu1  |"
         # Newer format is "|[0000:41:00.1]  |NPU Phoenix  |"
-        p = re.compile(r"[\|]?(\[.+:.+:.+\]).+\|(RyzenAI-(npu\d)|NPU (\w+))\W*\|")
+        # Allow any npuN[suffix] by matching \w+
+        # rather than just \d after "npu".
+        p = re.compile(r"[\|]?(\[.+:.+:.+\]).+\|(RyzenAI-(npu\w+)|NPU (\w+))\W*\|")
         for l in result:
             m = p.match(l)
             if not m:
@@ -134,6 +137,11 @@ if config.xrt_lib_dir and config.enable_run_xrt_tests:
                 run_on_npu2 = run_on_npu
                 config.available_features.add("ryzen_ai_npu2")
                 print("Running tests on NPU4 with command line: ", run_on_npu2)
+            # AIE4: the model names XRT reports for it.
+            elif model in ["npu3", "npu9"]:
+                run_on_npu3 = run_on_npu
+                config.available_features.add("ryzen_ai_npu3")
+                print("Running tests on NPU3 with command line: ", run_on_npu3)
             else:
                 print(f"WARNING: xrt-smi reported unknown NPU model '{model}'.")
             break
@@ -146,6 +154,7 @@ else:
 
 config.substitutions.append(("%run_on_npu1%", run_on_npu1))
 config.substitutions.append(("%run_on_npu2%", run_on_npu2))
+config.substitutions.append(("%run_on_npu3%", run_on_npu3))
 config.substitutions.append(("%xrt_flags", xrt_flags))
 config.substitutions.append(("%XRT_DIR", config.xrt_dir))
 

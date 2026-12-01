@@ -58,7 +58,7 @@ def run(f):
 # CHECK: arith.ori {{.*}} : vector<16xi32>
 @run
 def andi_ori_xori():
-    print(build(i32, lambda a, b: (a[:] & b[:]) | (a[:] ^ b[:])).mlir())
+    print(build(i32, lambda a, b: (a[:] & b[:]) | (a[:] ^ b[:])).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: bitwise_with_a_scalar_mask
@@ -68,7 +68,7 @@ def andi_ori_xori():
 # CHECK: arith.andi {{.*}} : vector<16xi32>
 @run
 def bitwise_with_a_scalar_mask():
-    print(build(i32, lambda a, b: a[:] & 0xFF).mlir())
+    print(build(i32, lambda a, b: a[:] & 0xFF).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: reflected_operands
@@ -77,7 +77,7 @@ def bitwise_with_a_scalar_mask():
 # CHECK: arith.andi {{.*}} : vector<16xi32>
 @run
 def reflected_operands():
-    print(build(i32, lambda a, b: 0xFF & a[:]).mlir())
+    print(build(i32, lambda a, b: 0xFF & a[:]).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: narrower_integer
@@ -85,7 +85,7 @@ def reflected_operands():
 # CHECK: arith.xori {{.*}} : vector<16xi16>
 @run
 def narrower_integer():
-    print(build(i16, lambda a, b: a[:] ^ b[:]).mlir())
+    print(build(i16, lambda a, b: a[:] ^ b[:]).mlir(target="npu1"))
 
 
 # The emitter vectorises only when
@@ -102,7 +102,11 @@ def narrower_integer():
 # CHECK: memref.store
 @run
 def scalar_fallback_no_vector_width():
-    print(build(i32, lambda a, b: a[:] & b[:], N=192, tile=24, vector=0).mlir())
+    print(
+        build(i32, lambda a, b: a[:] & b[:], N=192, tile=24, vector=0).mlir(
+            target="npu1"
+        )
+    )
 
 
 # CHECK-LABEL: TEST: scalar_fallback_tile_not_a_multiple
@@ -113,4 +117,8 @@ def scalar_fallback_no_vector_width():
 # CHECK: memref.store
 @run
 def scalar_fallback_tile_not_a_multiple():
-    print(build(i32, lambda a, b: a[:] & b[:], N=192, tile=24, vector=16).mlir())
+    print(
+        build(i32, lambda a, b: a[:] & b[:], N=192, tile=24, vector=16).mlir(
+            target="npu1"
+        )
+    )
