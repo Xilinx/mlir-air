@@ -3049,13 +3049,10 @@ static void coalesceShimDmaOrder(ModuleOp module) {
     int64_t len;
   };
   auto describe = [](airrt::DmaMemcpyNdOp d) -> std::optional<Desc> {
-    // Never merge packet-switched transfers: consecutive BDs on one channel may
-    // carry different packet ids (different routing destinations). Merging them
-    // into one BD would send all data with the first id, starving the other
-    // destinations and deadlocking. Only circuit-switched feeds (no packet) are
-    // safe to coalesce.
-    if (d->hasAttr("packet"))
-      return std::nullopt;
+    // Packet-switched transfers merge only with transfers of the same packet
+    // id (the packet attribute is part of the group key below): consecutive
+    // BDs on one channel may carry different ids, i.e. go to different
+    // destinations, and one merged BD would send all of it with the first id.
     auto lengths = getConstantIntValues(d.getMixedLengths());
     auto strides = getConstantIntValues(d.getMixedStrides());
     if (!lengths || !strides)
@@ -3106,29 +3103,52 @@ static void coalesceShimDmaOrder(ModuleOp module) {
       airrt::DmaMemcpyNdOp op;
       int64_t offset;
       int64_t len;
+      int64_t seq;
+    };
+    // Each feed's position on its shim channel. Packet flows of different ids
+    // (and different symbols) can share one channel, so two same-id feeds that
+    // are contiguous in source may still have another feed between them on the
+    // channel; merging those would reorder it. The channel comes from the
+    // segment's shim_dma_allocation when it is known, else the symbol stands
+    // for it.
+    AIE::DeviceOp device;
+    f.walk([&](airrt::SegmentLoadOp s) {
+      device = getDeviceByName(module, s.getSymName());
+    });
+    llvm::DenseMap<std::pair<const void *, int64_t>, int64_t> nextSeq;
+    auto channelSeq = [&](StringRef sym) {
+      std::pair<const void *, int64_t> key{sym.data(), -1};
+      if (device)
+        if (auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(device, sym))
+          key = {alloc.getTile().getDefiningOp(),
+                 (int64_t)alloc.getChannelIndex() * 2 +
+                     (int64_t)alloc.getChannelDir()};
+      return nextSeq[key]++;
     };
     // The base joins the key: feeds off different bases are never contiguous,
     // and for a rolled body the base is what distinguishes one wave's slice.
     // So does the block: the walk visits an scf.index_switch's arms back to
     // back, and a merge across them would erase one arm's feed and lengthen
     // the other's.
-    llvm::MapVector<
-        std::tuple<int64_t, StringRef, void *, void *, const void *, Block *>,
-        SmallVector<Entry>>
+    llvm::MapVector<std::tuple<int64_t, StringRef, void *, void *, const void *,
+                               Block *, const void *>,
+                    SmallVector<Entry>>
         groups;
     for (auto d : paced) {
-      auto desc = describe(d);
-      if (!desc)
-        continue;
       auto md = d->getAttrOfType<FlatSymbolRefAttr>("metadata");
       if (!md)
+        continue;
+      int64_t seq = channelSeq(md.getValue());
+      auto desc = describe(d);
+      if (!desc)
         continue;
       int64_t wave = -1;
       if (auto w = d->getAttrOfType<IntegerAttr>(air::attrs::LaunchWave))
         wave = w.getInt();
       groups[{wave, md.getValue(), d.getMemref().getAsOpaquePointer(),
-              desc->base.getAsOpaquePointer(), desc->shape, d->getBlock()}]
-          .push_back({d, desc->offset, desc->len});
+              desc->base.getAsOpaquePointer(), desc->shape, d->getBlock(),
+              d->getAttr("packet").getAsOpaquePointer()}]
+          .push_back({d, desc->offset, desc->len, seq});
     }
 
     for (auto &kv : groups) {
@@ -3136,7 +3156,7 @@ static void coalesceShimDmaOrder(ModuleOp module) {
       if (entries.size() < 2)
         continue;
       // Entries are in program (walk) order. Merge only ops that are BOTH
-      // consecutive in program order AND contiguous in source offset
+      // consecutive on their shim channel AND contiguous in source offset
       // (entries[k+1].offset == entries[k].offset + entries[k].len). This
       // preserves the channel's original delivery order: we never reorder a
       // later-program-order op ahead of an earlier one, so a channel whose
@@ -3146,7 +3166,8 @@ static void coalesceShimDmaOrder(ModuleOp module) {
       while (i < entries.size()) {
         size_t j = i;
         int64_t end = entries[i].offset + entries[i].len;
-        while (j + 1 < entries.size() && entries[j + 1].offset == end) {
+        while (j + 1 < entries.size() && entries[j + 1].offset == end &&
+               entries[j + 1].seq == entries[j].seq + 1) {
           j++;
           end = entries[j].offset + entries[j].len;
         }
