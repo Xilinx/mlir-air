@@ -6684,10 +6684,16 @@ public:
     air::sortPacketShimFlowsByReceiverOrder(memcpy_flows, aie_device);
     air::reorderL3PacketPutsByFlowOrder(aie_device, memcpy_flows);
 
-    // Step 2: Allocate tile DMA channels, shim DMA channels and shim tiles
-    auto r = simpleDMAChannelAllocation(memcpy_flows, shim_dma_alloc,
-                                        memtile_dma_alloc, tile_dma_alloc,
-                                        core_cascade_alloc);
+    // Step 2: Allocate tile DMA channels, shim DMA channels and shim tiles.
+    // Allocation adds tiles, locks and buffers but no channel ops, so channel
+    // lookups can be memoized across it.
+    LogicalResult r = success();
+    {
+      air::ChannelLookupCacheScope channelLookups;
+      r = simpleDMAChannelAllocation(memcpy_flows, shim_dma_alloc,
+                                     memtile_dma_alloc, tile_dma_alloc,
+                                     core_cascade_alloc);
+    }
     if (failed(r))
       return r;
 
