@@ -4650,6 +4650,14 @@ bool air::moveWithPureBackwardSlice(Operation *op, Operation *dest,
   // caller skip the reorder rather than risk changing semantics.
   if (llvm::any_of(slice, [](Operation *o) { return !isMemoryEffectFree(o); }))
     return false;
+  // Nor may op land after a user of its results (e.g. the next put waiting on
+  // its token): a caller moving a chain one op at a time would otherwise leave
+  // the user behind once the user's own move bails above.
+  for (Operation *user : op->getUsers()) {
+    Operation *a = blk->findAncestorOpInBlock(*user);
+    if (a && (a->isBeforeInBlock(dest) || (after && a == dest)))
+      return false;
+  }
   if (after)
     op->moveAfter(dest);
   else
