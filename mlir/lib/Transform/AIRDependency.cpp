@@ -1252,6 +1252,17 @@ private:
     for (auto &u : operand.getUses()) {
       if (!air::opOrAncestorIsDominantOver(u.getOwner(), op))
         continue;
+      // An access through a view of the buffer (a subview, a reshape, a cast)
+      // is an access of the buffer. Its indices are the view's, not the
+      // buffer's, so every access through the view counts.
+      if (auto view = dyn_cast<ViewLikeOpInterface>(u.getOwner())) {
+        if (view.getViewSource() == operand) {
+          for (Value result : u.getOwner()->getResults())
+            if (isa<BaseMemRefType>(result.getType()))
+              pushDepsAtCurrentScope(result, op, rw, nullptr);
+          continue;
+        }
+      }
       // A get kept synchronous is ordered by the host; a put and get sharing
       // a transfer are ordered by it (ChannelTransfers).
       if (transfers.keepSync.contains(u.getOwner()) ||
