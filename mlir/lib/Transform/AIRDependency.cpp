@@ -112,7 +112,32 @@ struct ChannelTransfers {
   llvm::DenseSet<std::pair<Operation *, Operation *>> unordered;
   // Gets of slots whose transfers need a buffer.
   llvm::SmallPtrSet<Operation *, 4> keepSync;
+  // Endpoints of the slots whose steps are known.
+  llvm::SmallPtrSet<Operation *, 16> analysed;
 };
+
+// Maps an element position of `m`, in its row-major order, to the position in
+// the buffer `m` is a view of; std::nullopt if `m`'s layout is not static.
+static std::optional<std::function<int64_t(int64_t)>> rootPositionOf(Value m) {
+  auto type = dyn_cast<MemRefType>(m.getType());
+  if (!type || !type.hasStaticShape())
+    return std::nullopt;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(type.getStridesAndOffset(strides, offset)) ||
+      ShapedType::isDynamic(offset) ||
+      llvm::any_of(strides, ShapedType::isDynamic))
+    return std::nullopt;
+  SmallVector<int64_t> shape(type.getShape());
+  return std::function<int64_t(int64_t)>([=](int64_t lin) {
+    int64_t pos = offset;
+    for (int d = shape.size() - 1; d >= 0; --d) {
+      pos += (lin % shape[d]) * strides[d];
+      lin /= shape[d];
+    }
+    return pos;
+  });
+}
 
 // The buffer elements a channel op moves, in stream order, if its pattern is
 // constant (an empty pattern is the whole static buffer). Padding takes stream
@@ -217,23 +242,23 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
     }
     if (!known)
       continue;
-    // A whole buffer, not a view of one: the buffer itself, or the result of
-    // the air.execute that allocates it.
-    auto isWholeBuffer = [](Value m) {
+    // A buffer, or a view of one whose elements sit at static positions in
+    // it: the root buffer has the identity layout, and the view a static one.
+    auto knownPositions = [](Value m) {
       Value root = air::resolveBufferRoot(m);
-      if (root == m)
-        return true;
-      auto exec = m.getDefiningOp<air::ExecuteOp>();
-      auto alloc = root.getDefiningOp<memref::AllocOp>();
-      return exec && alloc && alloc->getParentOp() == exec.getOperation();
+      auto rootType = dyn_cast<MemRefType>(root.getType());
+      return rootType && rootType.getLayout().isIdentity() &&
+             rootPositionOf(m).has_value();
     };
     for (auto &[indices, slot] : slots) {
       Block *block = slot.front()->getBlock();
       if (!llvm::all_of(slot, [&](air::ChannelInterface c) {
             return c->getBlock() == block && runsOnce(c) &&
-                   isWholeBuffer(c.getMemref());
+                   knownPositions(c.getMemref());
           }))
         continue;
+      for (air::ChannelInterface c : slot)
+        result.analysed.insert(c.getOperation());
       // Stream step of each endpoint's first element, per direction.
       struct Side {
         air::ChannelInterface op;
@@ -249,6 +274,10 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
           ok = false;
           break;
         }
+        // Positions in the buffer, for an endpoint on a view of it.
+        auto toRoot = *rootPositionOf(c.getMemref());
+        for (int64_t &e : *elems)
+          e = toRoot(e);
         bool isPut = isa<air::ChannelPutOp>(c.getOperation());
         int64_t &step = isPut ? putStep : getStep;
         (isPut ? puts : gets).push_back({c, step, *elems});
@@ -270,7 +299,8 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
         for (auto [k, e] : llvm::enumerate(g.elems))
           writeStep.try_emplace(e, g.first + k);
         for (Side &pt : puts) {
-          if (pt.op.getMemref() != g.op.getMemref())
+          if (air::resolveBufferRoot(pt.op.getMemref()) !=
+              air::resolveBufferRoot(g.op.getMemref()))
             continue;
           bool putFirst = pt.op->isBeforeInBlock(g.op);
           bool conflict = false, consistent = true;
@@ -431,7 +461,11 @@ public:
     }
 
     // The async endpoints are new ops: pair them again.
-    transfers.unordered = analyzeChannelTransfers(module).unordered;
+    {
+      ChannelTransfers again = analyzeChannelTransfers(module);
+      transfers.unordered = std::move(again.unordered);
+      transfers.analysed = std::move(again.analysed);
+    }
 
     // 2nd traversal: trace deps among async execute regions; build a dep graph
 
@@ -1244,7 +1278,8 @@ private:
   // Trace operand's uses at current scope
   template <typename T>
   void pushDepsAtCurrentScope(mlir::Value operand, T op, char rw = 'n',
-                              partialMemref *tile = nullptr) {
+                              partialMemref *tile = nullptr,
+                              bool viaView = false) {
     if (!llvm::isa<BaseMemRefType>(operand.getType())) {
       operand.getDefiningOp()->emitOpError(
           "operand being traced is not a memref");
@@ -1259,9 +1294,29 @@ private:
         if (view.getViewSource() == operand) {
           for (Value result : u.getOwner()->getResults())
             if (isa<BaseMemRefType>(result.getType()))
-              pushDepsAtCurrentScope(result, op, rw, nullptr);
+              pushDepsAtCurrentScope(result, op, rw, nullptr,
+                                     /*viaView=*/true);
           continue;
         }
+      }
+      // A view made in an air.execute reaches its accesses through the
+      // execute's result.
+      if (viaView && isa<air::ExecuteTerminatorOp>(u.getOwner())) {
+        auto exec = cast<air::ExecuteOp>(u.getOwner()->getParentOp());
+        pushDepsAtCurrentScope(exec->getResult(u.getOperandNumber() + 1), op,
+                               rw, nullptr, /*viaView=*/true);
+        continue;
+      }
+      // Two endpoints of one channel are ordered by its transfers: when the
+      // transfer analysis could not place them, an edge found only through a
+      // view could close a cycle with the transfer.
+      if (viaView) {
+        auto other = dyn_cast<air::ChannelInterface>(u.getOwner());
+        auto self = dyn_cast<air::ChannelInterface>(op.getOperation());
+        if (other && self && other.getChanName() == self.getChanName() &&
+            !(transfers.analysed.contains(other) &&
+              transfers.analysed.contains(self)))
+          continue;
       }
       // A get kept synchronous is ordered by the host; a put and get sharing
       // a transfer are ordered by it (ChannelTransfers).

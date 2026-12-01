@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: air-opt %s -air-dependency | FileCheck %s
+// RUN: air-opt %s -air-dependency -split-input-file | FileCheck %s
 
 // A write through a view of a buffer is a write of the buffer. The loop writes
 // %a row by row through memref.subview; the put that sends the whole buffer
@@ -35,6 +35,35 @@ module {
       }
       air.channel.put @out[%tx, %ty] (%a[] [] []) : (memref<64x64xbf16, 2>)
       memref.dealloc %a : memref<64x64xbf16, 2>
+    }
+    return
+  }
+}
+
+// -----
+
+// The same through memref.cast, which air-dependency wraps in an air.execute:
+// the writes reach the buffer through the execute's result.
+
+// CHECK-LABEL: func.func @f
+// CHECK: %[[LOOP:.*]] = scf.for
+// CHECK: air.channel.put async [%[[LOOP]]]  @out
+module {
+  air.channel @out [1, 1]
+  func.func @f() {
+    %c1 = arith.constant 1 : index
+    air.herd @h tile (%tx, %ty) in (%sx=%c1, %sy=%c1) {
+      %c0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %c64 = arith.constant 64 : index
+      %v = arith.constant 7 : i32
+      %a = memref.alloc() : memref<64xi32, 2>
+      %d = memref.cast %a : memref<64xi32, 2> to memref<?xi32, 2>
+      scf.for %i = %c0 to %c64 step %c1_0 {
+        memref.store %v, %d[%i] : memref<?xi32, 2>
+      }
+      air.channel.put @out[%tx, %ty] (%a[] [] []) : (memref<64xi32, 2>)
+      memref.dealloc %a : memref<64xi32, 2>
     }
     return
   }
