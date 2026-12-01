@@ -17,10 +17,11 @@ defaults:
     shell: bash
 
 concurrency:
-  # A PR number if a pull request and otherwise the event and commit hash. This
+  # A PR number if a pull request and otherwise the commit hash, prefixed for
+  # merge-queue runs so the push of the same commit does not cancel them. This
   # cancels queued and in-progress runs for the same PR (presubmit) or commit
-  # (postsubmit) without a merge-queue run cancelling its own push run.
-  group: ci-build-test-air-${{ github.event.number || format('{0}-{1}', github.event_name, github.sha) }}
+  # (postsubmit).
+  group: ci-build-test-air-${{ github.event.number || github.event_name == 'merge_group' && format('mq-{0}', github.sha) || github.sha }}
   cancel-in-progress: true
 
 jobs:
