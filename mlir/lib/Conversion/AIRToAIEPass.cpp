@@ -4038,6 +4038,14 @@ struct SpecializeChannelBundlePattern
       // the single-source-of-truth helper so this copy site stays in sync with
       // the marker set.
       air::copyChannelSteeringAttrs(channel, new_chan);
+      if (auto pins =
+              channel->getAttrOfType<ArrayAttr>(air::attrs::ShimDmaChannel)) {
+        if (pins.size() != (size_t)channel.getBundleSize())
+          return channel->emitOpError("air.shim_dma_channel has ")
+                 << pins.size() << " entries for a bundle of "
+                 << channel.getBundleSize();
+        new_chan->setAttr(air::attrs::ShimDmaChannel, pins[iter]);
+      }
       std::vector<unsigned> position =
           air::getMDVectorFromIterator(bundle_size_stdvec, iter);
       // keep_pkt_header is per-flow: only the split whose GET lands at offset 0
@@ -11091,16 +11099,15 @@ public:
       if (!col || !row)
         return;
 
-      // Channels that can reach the same BD ids draw from one pool.
-      std::map<std::vector<bool>, BdPoolOverflow> pools;
-      uint32_t numBds = tm.getNumBDs(*col, *row);
+      // Channels in one BD pool draw from it together. Pools are told apart
+      // by the id the target model gives them, not by the BD ids they reach,
+      // since BD numbering may restart per pool.
+      std::map<uint32_t, BdPoolOverflow> pools;
       dma.walk([&](AIE::DMAStartOp start) {
-        std::vector<bool> reachable(numBds);
-        for (uint32_t id = 0; id < numBds; id++)
-          reachable[id] =
-              tm.isBdChannelAccessible(*col, *row, id, start.getChannelIndex());
-        BdPoolOverflow &use = pools[reachable];
-        use.capacity = llvm::count(reachable, true);
+        uint32_t poolId = tm.getBdPoolId(*col, *row, start.getChannelIndex(),
+                                         start.getChannelDir());
+        BdPoolOverflow &use = pools[poolId];
+        use.capacity = tm.getNumBDsInPool(*col, *row, poolId);
         llvm::SmallPtrSet<Block *, 8> visited;
         for (Block *b = start.getDest(); b && visited.insert(b).second;) {
           for (auto bd : b->getOps<AIE::DMABDOp>()) {

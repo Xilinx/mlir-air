@@ -4388,6 +4388,19 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto isReorderable = [&](AIEX::DMAConfigureTaskForOp cfg) {
         return channelDir(cfg) == AIE::DMAChannelDir::MM2S;
       };
+      // The shim channel a task runs on, named by the first symbol seen for
+      // it: packet flows that share a channel share its queue.
+      llvm::DenseMap<std::pair<Operation *, int64_t>, StringRef> nameOfChannel;
+      auto channelOf = [&](AIEX::DMAConfigureTaskForOp cfg) -> StringRef {
+        StringRef sym = cfg.getAlloc().getLeafReference().getValue();
+        auto allocOp = AIE::ShimDMAAllocationOp::getForSymbol(device, sym);
+        if (!allocOp)
+          return sym;
+        auto key = std::make_pair(allocOp.getTile().getDefiningOp(),
+                                  (int64_t)allocOp.getChannelIndex() * 2 +
+                                      (int64_t)allocOp.getChannelDir());
+        return nameOfChannel.try_emplace(key, sym).first->second;
+      };
       // A drain's position among the feeds is not load-bearing: air-to-std
       // armed it early, and any feed that reads it back is preceded by an
       // await of it.
@@ -4905,7 +4918,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           }
           if (auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(&o)) {
             Operation *start = singleStart(cfg);
-            StringRef chan = cfg.getAlloc().getLeafReference().getValue();
+            StringRef chan = channelOf(cfg);
             if (start && isDrain(cfg)) {
               (run.empty() ? drains : pendingDrains)
                   .push_back({cfg, start, chan, {}, (unsigned)run.size()});
@@ -6595,8 +6608,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // in-flight set and preserves the drainable round-major schedule.
   void synthesizeDoubleBufferedAwaits(Operation *f, AIE::DeviceOp device,
                                       unsigned depth) {
-    // Group marked MM2S config tasks per channel, in program order.
+    // Group marked MM2S config tasks per shim channel, in program order. Packet
+    // flows that share a channel share its task queue and BDs, so they are
+    // one group, named by the first of their symbols.
     llvm::MapVector<StringRef, SmallVector<AIEX::DMAConfigureTaskForOp>> groups;
+    llvm::DenseMap<std::pair<Operation *, int64_t>, StringRef> groupOfChannel;
     f->walk([&](AIEX::DMAConfigureTaskForOp ct) {
       if (!ct->hasAttr(air::attrs::PreserveShimDmaOrder))
         return;
@@ -6604,7 +6620,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto allocOp = AIE::ShimDMAAllocationOp::getForSymbol(device, md);
       if (!allocOp || allocOp.getChannelDir() != AIE::DMAChannelDir::MM2S)
         return;
-      groups[md].push_back(ct);
+      auto key = std::make_pair(allocOp.getTile().getDefiningOp(),
+                                (int64_t)allocOp.getChannelIndex());
+      groups[groupOfChannel.try_emplace(key, md).first->second].push_back(ct);
     });
     if (groups.empty())
       return;
@@ -6705,7 +6723,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           continue;
         SegmentKey seg = segmentOf(st, ct);
         keepLater(pacedDrainAt, seg, st);
-        if (!coalescedIn.contains({seg, kv.first}))
+        if (!coalescedIn.contains(
+                {seg, ct.getAlloc().getLeafReference().getValue()}))
           keepLater(siblingEnd, seg, st);
       }
     for (auto &[seg, sibling] : siblingEnd)

@@ -2930,7 +2930,55 @@ static int effectiveColForMemTileLTO(AIE::LogicalTileOp mtLTO) {
 
 air::ShimDMAAllocator::ShimDMAAllocator(AIE::DeviceOp device)
     : air::DMAAllocator(device, air::MemorySpace::L3) {
-  shim_dma_channels = 2;
+  // Find a representative ShimNOC tile because shim capacities may differ
+  // from those of other tile types.
+  const auto &targetModel = device.getTargetModel();
+  for (int col = 0; col < targetModel.columns(); ++col) {
+    for (int row = 0; row < targetModel.rows(); ++row) {
+      if (!targetModel.isShimNOCTile(col, row))
+        continue;
+      // getNumDMAChannels asks the shim mux where the device has one, and the
+      // stream switch where the shim DMA attaches to it directly.
+      shim_mm2s_channels =
+          targetModel.getNumDMAChannels(col, row, AIE::DMAChannelDir::MM2S);
+      shim_s2mm_channels =
+          targetModel.getNumDMAChannels(col, row, AIE::DMAChannelDir::S2MM);
+      return;
+    }
+  }
+  llvm_unreachable("target device has no ShimNOC tile");
+}
+
+// The air.shim_dma_channel pin of a transfer: its channel's, or for a bundle
+// pinned per index, the entry at the transfer's (constant) bundle index;
+// nullopt if unpinned. The value is as written, not yet range-checked.
+static std::optional<int64_t> shimPinOf(Operation *op) {
+  auto chan = dyn_cast_if_present<air::ChannelInterface>(op);
+  if (!chan)
+    return std::nullopt;
+  auto decl = air::getChannelDeclarationThroughSymbol(chan);
+  if (!decl)
+    return std::nullopt;
+  Attribute a = decl->getAttr(air::attrs::ShimDmaChannel);
+  if (auto i = dyn_cast_if_present<IntegerAttr>(a))
+    return i.getInt();
+  auto pins = dyn_cast_if_present<ArrayAttr>(a);
+  if (!pins)
+    return std::nullopt;
+  auto sizes = extractFromIntegerArrayAttr<int64_t>(decl.getSize());
+  int64_t flat = 0;
+  for (auto [k, v] : llvm::enumerate(chan.getIndices())) {
+    auto c = getConstantIntValue(v);
+    if (!c || k >= sizes.size())
+      return std::nullopt;
+    flat = flat * sizes[k] + *c;
+  }
+  if (flat >= (int64_t)pins.size())
+    return std::nullopt;
+  auto i = dyn_cast<IntegerAttr>(pins[flat]);
+  if (!i)
+    return std::nullopt;
+  return i.getInt();
 }
 
 FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
@@ -2942,6 +2990,8 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   auto allocs = isMM2S.value() ? &mm2s_allocs : &s2mm_allocs;
   AIE::DMAChannelDir dir =
       isMM2S.value() ? AIE::DMAChannelDir::MM2S : AIE::DMAChannelDir::S2MM;
+  int shimDmaChannels =
+      isMM2S.value() ? shim_mm2s_channels : shim_s2mm_channels;
 
   // The shim receiving (S2MM) means this flow ends off-chip: a readback to host
   // DDR. `otherSide`/`col` then describe the PRODUCER core, not a destination.
@@ -2958,8 +3008,14 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   // Search for existing dma channel allocation by air.channel symbol.
   auto memcpyDecl = getChannelDeclarationThroughSymbol(
       dyn_cast_if_present<air::ChannelInterface>(memcpyOp.getOperation()));
+  auto pinAttr = shimPinOf(memcpyOp.getOperation());
+  if (pinAttr && (*pinAttr < 0 || *pinAttr >= shimDmaChannels))
+    return memcpyOp.emitOpError("air.shim_dma_channel = ")
+           << *pinAttr << " is out of range [0, " << shimDmaChannels << ")";
+  int shimPin = pinAttr ? (int)*pinAttr : -1;
   for (auto &t : *allocs) {
-    if (t.foundAlloc(memcpyDecl)) {
+    if (t.foundAlloc(memcpyDecl) &&
+        (shimPin < 0 || (int)t.dma_channel.channel == shimPin)) {
       t.memcpyOps.push_back(memcpyOp.getOperation());
       return t;
     }
@@ -3037,8 +3093,60 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
     return used;
   };
 
+  auto pinnedAlloc = [&](const allocation_info_t &t) {
+    return !t.memcpyOps.empty() && shimPinOf(t.memcpyOps.front()).has_value();
+  };
+  auto packetAlloc = [](const allocation_info_t &t) {
+    return llvm::any_of(t.memcpyOps, [](Operation *o) {
+      auto mc = dyn_cast_if_present<air::MemcpyInterface>(o);
+      if (!mc)
+        return false;
+      auto ct = air::getChannelType(mc);
+      return succeeded(ct) && ct.value() == "npu_dma_packet";
+    });
+  };
+
+  // A pinned flow joins the bucket's allocation of its channel if one exists;
+  // both sides have to be pinned packet flows to share it.
+  if (shimPin >= 0) {
+    for (auto &t : *allocs) {
+      if (!sameBucket(t) || (int)t.dma_channel.channel != shimPin)
+        continue;
+      auto lt = dyn_cast<AIE::LogicalTileOp>(t.dma_tile.getOperation());
+      if (!lt || lt.getTileType() != AIE::AIETileType::ShimNOCTile)
+        continue;
+      if (!isPacketFlowOp || !pinnedAlloc(t) || !packetAlloc(t))
+        return memcpyOp.emitOpError("air.shim_dma_channel = ")
+               << shimPin
+               << " is already used by a flow it cannot share with (both "
+                  "must be pinned packet flows)";
+      // Independent readbacks would share one receive queue, and the order
+      // they arrive in need not match the order of the host's BDs (see the
+      // packet reuse below). Sub-channels of one bundled decl may share.
+      if (isHostReadback && t.isHostReadback &&
+          declOf(t.memcpyOps.empty() ? nullptr : t.memcpyOps.front()) !=
+              thisDecl)
+        return memcpyOp.emitOpError("air.shim_dma_channel = ")
+               << shimPin
+               << " is already used by a readback of another channel; "
+                  "independent readbacks cannot share a shim channel";
+      AIE::DMAChannel aie_chan = {dir, shimPin};
+      allocs->push_back({lt,
+                         col,
+                         row,
+                         aie_chan,
+                         shimPin,
+                         /*packet_flow_id=*/-1,
+                         /*otherSideLTO=*/otherSideOp,
+                         dma_ops_get_id,
+                         {memcpyOp.getOperation()}});
+      allocs->back().isHostReadback = isHostReadback;
+      return allocs->back();
+    }
+  }
+
   // For packet flows: reuse the bucket's existing packet channel if any.
-  if (isPacketFlowOp) {
+  if (isPacketFlowOp && shimPin < 0) {
     AIE::LogicalTileOp packetLT = nullptr;
     int packetCh = -1;
     walkBucketLTOs([&](AIE::LogicalTileOp lt) {
@@ -3046,7 +3154,7 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
            llvm::concat<allocation_info_t>(mm2s_allocs, s2mm_allocs)) {
         if (t.dma_tile.getOperation() != lt.getOperation())
           continue;
-        if (t.dma_channel.direction != dir)
+        if (t.dma_channel.direction != dir || pinnedAlloc(t))
           continue;
         bool tPacket = false;
         for (auto o : t.memcpyOps) {
@@ -3153,6 +3261,11 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   // Distance still matters -- picking purely the emptiest tile scatters
   // readbacks away from their producers and cost ~1.8% decode throughput on
   // llama-1b. Rank by (distance from the producer column, channels used).
+  // Whether `lt` already uses the channel this flow is pinned to: the
+  // fallbacks below must not pick it, or the flow would get another channel.
+  auto pinTaken = [&](AIE::LogicalTileOp lt) {
+    return shimPin >= 0 && channelsUsedOn(lt).count(shimPin);
+  };
   auto spreadShimLTO = [&](int fromCol, bool forPacket) -> AIE::LogicalTileOp {
     AIE::LogicalTileOp best = nullptr;
     std::pair<int, int> bestKey = {std::numeric_limits<int>::max(),
@@ -3166,11 +3279,13 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
         continue;
       if (forPacket && hostsOtherPacketReadback(lt))
         continue;
+      if (pinTaken(lt))
+        continue;
       int used = (int)channelsUsedOn(lt).size();
-      if (used >= shim_dma_channels)
+      if (used >= shimDmaChannels)
         continue;
       int ltCol = ltoBucketCol(lt);
-      int dist = (ltCol < 0 || fromCol < 0) ? shim_dma_channels
+      int dist = (ltCol < 0 || fromCol < 0) ? shimDmaChannels
                                             : std::abs(ltCol - fromCol);
       std::pair<int, int> key = {dist, used};
       if (key < bestKey) {
@@ -3182,11 +3297,13 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   };
 
   AIE::LogicalTileOp tileLT = nullptr;
-  if (isPacketFlowOp && isHostReadback)
+  if (isPacketFlowOp && isHostReadback && shimPin < 0)
     tileLT = spreadShimLTO(col, /*forPacket=*/true);
   if (!tileLT)
     walkBucketLTOs([&](AIE::LogicalTileOp lt) {
-      if ((int)channelsUsedOn(lt).size() < shim_dma_channels) {
+      auto used = channelsUsedOn(lt);
+      if (shimPin >= 0 ? !used.count(shimPin)
+                       : (int)used.size() < shimDmaChannels) {
         tileLT = lt;
         return true;
       }
@@ -3204,8 +3321,10 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
         continue;
       if (!seen.insert(lt.getOperation()).second)
         continue;
+      if (pinTaken(lt))
+        continue;
       int used = (int)channelsUsedOn(lt).size();
-      if (used >= shim_dma_channels)
+      if (used >= shimDmaChannels)
         continue;
       if (used < bestUsed) {
         best = lt;
@@ -3309,7 +3428,13 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
 
   auto usedChans = channelsUsedOn(tileLT);
   int dma_channel = -1;
-  for (int ch = 0; ch < shim_dma_channels; ch++) {
+  if (shimPin >= 0) {
+    if (usedChans.count(shimPin))
+      return memcpyOp.emitOpError("air.shim_dma_channel = ")
+             << shimPin << " is already used on every shim tile it can go to";
+    dma_channel = shimPin;
+  }
+  for (int ch = 0; ch < shimDmaChannels && dma_channel < 0; ch++) {
     if (!usedChans.count(ch)) {
       dma_channel = ch;
       break;
@@ -3545,13 +3670,18 @@ void air::ShimDMAAllocator::spreadCollapsedPacketChannels(
   // flow on the chain whose destination differs from the rest, and the column
   // lost the port diversity an unrelated convergent group needed.
   auto isImmovable = [](Operation *decl) {
-    return decl->hasAttr("broadcast_shape");
+    return decl->hasAttr("broadcast_shape") ||
+           decl->hasAttr(air::attrs::ShimDmaChannel);
   };
 
   for (auto *allocs : {&mm2s_allocs, &s2mm_allocs}) {
     if (allocs->empty())
       continue;
     AIE::DMAChannelDir dir = allocs->front().dma_channel.direction;
+    // Shim MM2S and S2MM channel counts can differ. Bound the free-channel
+    // search by the count for the direction these allocations belong to.
+    int shimDmaChannels = dir == AIE::DMAChannelDir::MM2S ? shim_mm2s_channels
+                                                          : shim_s2mm_channels;
 
     // Chains are keyed exactly as the emitter groups them: one per
     // (tile, channel), over every allocation mapped to it.
@@ -3618,7 +3748,7 @@ void air::ShimDMAAllocator::spreadCollapsedPacketChannels(
           continue;
         // Lowest free channel in this direction on this tile.
         int freeChan = -1;
-        for (int c = 0; c < shim_dma_channels; c++)
+        for (int c = 0; c < shimDmaChannels; c++)
           if (!used.count(c)) {
             freeChan = c;
             break;
@@ -3738,7 +3868,7 @@ air::MemTileDMAAllocator::MemTileDMAAllocator(AIE::DeviceOp device)
 
 FailureOr<air::allocation_info_t>
 air::MemTileDMAAllocator::simpleDmaChannelAlloc(air::MemcpyInterface &memcpyOp,
-                                                int chan) {
+                                                int chan, bool fromShim) {
   auto isMM2S = isTileOutbound(memcpyOp, dmaMemorySpace);
   if (failed(isMM2S))
     return failure();
@@ -3835,6 +3965,31 @@ air::MemTileDMAAllocator::simpleDmaChannelAlloc(air::MemcpyInterface &memcpyOp,
         chan = c;
     if (chan == -1)
       chan = num_allocs % memtile_dma_channels;
+    // The j-th shim-fed flow into a memtile comes in on its South port j.
+    // Where the target model does not connect that port to every S2MM
+    // channel, take the lowest free channel it does connect: on another one
+    // the router would detour the flow over a narrower lane.
+    if (!isMM2S.value() && fromShim) {
+      const auto &tm = device.getTargetModel();
+      int c0 = tile.tryGetCol().value_or(0), r0 = -1;
+      for (int r = 0; r < tm.rows() && r0 < 0; r++)
+        if (tm.isMemTile(c0, r))
+          r0 = r;
+      int j = shimFedS2MM[tile.getOperation()]++;
+      auto reaches = [&](int c) {
+        return tm.isLegalTileConnection(c0, r0, AIE::WireBundle::South, j,
+                                        AIE::WireBundle::DMA, c);
+      };
+      if (r0 >= 0 &&
+          j < int(tm.getNumSourceSwitchboxConnections(
+                  c0, r0, AIE::WireBundle::South)) &&
+          !reaches(chan))
+        for (int c = 0; c < memtile_dma_channels; c++)
+          if (!held.count(c) && reaches(c)) {
+            chan = c;
+            break;
+          }
+    }
   }
   return air::DMAAllocator::allocNewDmaChannel(memcpyOp, tile, chan);
 }
@@ -4255,6 +4410,10 @@ void air::reorderL3PacketPutsByFlowOrder(
     auto chan = air::getChannelDeclarationThroughSymbol(put);
     if (!chan || chan.getChannelType().str() != "npu_dma_packet")
       return;
+    // Flows pinned to a shim channel share it in program order, which is the
+    // order the design relies on; flow order would batch each flow's puts.
+    if (chan->hasAttr(air::attrs::ShimDmaChannel))
+      return;
     putsByChan[chan.getSymNameAttr()].push_back(put);
   });
 
@@ -4542,7 +4701,8 @@ LogicalResult air::simpleDMAChannelAllocation(
           return memcpyOpIf->emitOpError(
               "only supports npu_dma_stream or npu_dma_packet "
               "connections at L2 memory");
-        auto alloc_res = memtile_dma_alloc.simpleDmaChannelAlloc(memcpyOpIf);
+        auto alloc_res = memtile_dma_alloc.simpleDmaChannelAlloc(
+            memcpyOpIf, -1, hasMM2SProducerIn(f, air::MemorySpace::L3));
         if (failed(alloc_res) || !alloc_res->valid())
           return failure();
         f.S2MM_alloc[i] = alloc_res.value();

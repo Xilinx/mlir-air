@@ -118,6 +118,10 @@ void air::copyChannelSteeringAttrs(Operation *src, Operation *dst) {
   // after this copy.
   if (auto kph = src->getAttr(attrs::KeepPktHeader))
     dst->setAttr(attrs::KeepPktHeader, kph);
+  // Shim DMA channel pin, read by AIRToAIE's shim allocator. A per-index list
+  // is narrowed to the one entry by SpecializeChannelBundlePattern.
+  if (auto pin = src->getAttr(attrs::ShimDmaChannel))
+    dst->setAttr(attrs::ShimDmaChannel, pin);
   // The pairing with the air.channel.issue that patches and starts the op.
   if (auto issue = src->getAttr("air.device_issue"))
     dst->setAttr("air.device_issue", issue);
