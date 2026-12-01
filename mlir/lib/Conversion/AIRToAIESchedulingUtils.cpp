@@ -3740,11 +3740,38 @@ void air::ShimDMAAllocator::spreadCollapsedPacketChannels(
           break;
         }
 
+      // On AIE4, flows on this chain that land on the same tile S2MM channel
+      // must arrive in the order this chain sends them: AIR builds that
+      // channel's BD ring in order. Spread over separate shim channels they
+      // run in parallel and their packets land in the wrong buffers, so keep
+      // such flows on one channel.
+      llvm::SmallPtrSet<Operation *, 8> orderBound;
+      if (dir == AIE::DMAChannelDir::MM2S &&
+          isa<AIE::AIE4TargetModel>(device.getTargetModel())) {
+        llvm::DenseMap<std::pair<Operation *, int>, SmallVector<Operation *>>
+            receivers;
+        for (auto &f : memcpy_flows) {
+          if (!llvm::is_contained(order, f.air_flow_op))
+            continue;
+          for (auto &fa : f.S2MM_alloc) {
+            if (!fa.getDmaTile() || fa.getDmaTile().isShimTile())
+              continue;
+            auto &decls =
+                receivers[{fa.dma_tile.getOperation(), fa.dma_channel.channel}];
+            if (!llvm::is_contained(decls, f.air_flow_op))
+              decls.push_back(f.air_flow_op);
+          }
+        }
+        for (auto &[recv, decls] : receivers)
+          if (decls.size() > 1)
+            orderBound.insert(decls.begin(), decls.end());
+      }
+
       for (size_t oi = 0; oi < order.size(); oi++) {
         if (oi == keepIdx)
           continue;
         Operation *moveDecl = order[oi];
-        if (isImmovable(moveDecl))
+        if (isImmovable(moveDecl) || orderBound.contains(moveDecl))
           continue;
         // Lowest free channel in this direction on this tile.
         int freeChan = -1;
@@ -3922,9 +3949,25 @@ air::MemTileDMAAllocator::simpleDmaChannelAlloc(air::MemcpyInterface &memcpyOp,
     //     circuit flows too keeps a memtile that also carries a wide broadcast
     //     from exhausting its S2MM channels on same-flow refills.
     {
+      // AIE4: a packet MM2S ring replays its BDs in a fixed cycle, which
+      // matches program order only when every put on it runs in the same
+      // loop. Puts from different loops (e.g. a per-round egress and a
+      // one-off re-feed) would alternate on the ring instead of running each
+      // loop to completion, so they get their own channel.
+      auto sameLoopAsRing = [&]() {
+        if (!isa<AIE::AIE4TargetModel>(device.getTargetModel()))
+          return true;
+        Operation *loop =
+            memcpyOp->getParentOfType<LoopLikeOpInterface>().getOperation();
+        return llvm::all_of(t.memcpyOps, [&](Operation *o) {
+          return o->getParentOfType<LoopLikeOpInterface>().getOperation() ==
+                 loop;
+        });
+      };
       bool canCollapse =
           isMM2S.value()
-              ? ((isPacketFlowOp && t.foundPacketFlowAllocInTile(tile)) ||
+              ? ((isPacketFlowOp && t.foundPacketFlowAllocInTile(tile) &&
+                  sameLoopAsRing()) ||
                  t.foundSameLogicalFlowInTile(tile, memcpyOp))
               : t.foundSameLogicalFlowInTile(tile, memcpyOp);
       if (canCollapse) {
