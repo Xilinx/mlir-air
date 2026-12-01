@@ -408,11 +408,22 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
         }
         return result;
       };
-  auto memrefsReadBySinkOp = getAllMemrefsAccessedByOp(
-      op.getOperation(), /*walkConsumers=*/true, getAllReadAccess);
-  auto memrefsWrittenBySinkOp = getAllMemrefsAccessedByOp(
-      op.getOperation(), /*walkConsumers=*/true, getAllWriteAccess);
-  auto resourcesUsedBySinkOp = getSymbolRefsUsedByOp(op.getOperation());
+  // Nothing to drop or flatten.
+  if (op.getAsyncDependencies().empty())
+    return failure();
+  // What the sink touches, worked out only once a dependency needs it.
+  std::optional<llvm::SetVector<Value>> memrefsReadBySinkOp,
+      memrefsWrittenBySinkOp;
+  std::optional<llvm::SetVector<SymbolRefAttr>> resourcesUsedBySinkOp;
+  auto analyzeSink = [&]() {
+    if (memrefsReadBySinkOp)
+      return;
+    memrefsReadBySinkOp = getAllMemrefsAccessedByOp(
+        op.getOperation(), /*walkConsumers=*/true, getAllReadAccess);
+    memrefsWrittenBySinkOp = getAllMemrefsAccessedByOp(
+        op.getOperation(), /*walkConsumers=*/true, getAllWriteAccess);
+    resourcesUsedBySinkOp = getSymbolRefsUsedByOp(op.getOperation());
+  };
   // make a list of new async token operands. Flatten transitive WaitAllOp
   // chains down to their non-WaitAll leaf tokens. A visited-set is required:
   // the WaitAll async-dependency graph can be a DAG with shared ancestors
@@ -450,9 +461,12 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       bool sourceOpTouchesMemref =
           llvm::range_size(llvm::concat<Value>(memrefsReadBySourceOp,
                                                memrefsWrittenBySourceOp)) != 0;
+      if (sourceOpTouchesMemref)
+        analyzeSink();
       bool sinkOpTouchesMemref =
-          llvm::range_size(llvm::concat<Value>(memrefsReadBySinkOp,
-                                               memrefsWrittenBySinkOp)) != 0;
+          sourceOpTouchesMemref &&
+          llvm::range_size(llvm::concat<Value>(*memrefsReadBySinkOp,
+                                               *memrefsWrittenBySinkOp)) != 0;
       if (sourceOpTouchesMemref && sinkOpTouchesMemref) {
         auto anyAlias = [&](const llvm::SetVector<Value> &as,
                             const llvm::SetVector<Value> &bs) {
@@ -463,14 +477,14 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
           return false;
         };
         bool RAWNotFound =
-            !anyAlias(memrefsWrittenBySourceOp, memrefsReadBySinkOp);
+            !anyAlias(memrefsWrittenBySourceOp, *memrefsReadBySinkOp);
         bool WARNotFound =
-            !anyAlias(memrefsReadBySourceOp, memrefsWrittenBySinkOp);
+            !anyAlias(memrefsReadBySourceOp, *memrefsWrittenBySinkOp);
         bool WAWNotFound =
-            !anyAlias(memrefsWrittenBySourceOp, memrefsWrittenBySinkOp);
+            !anyAlias(memrefsWrittenBySourceOp, *memrefsWrittenBySinkOp);
         bool noSharedResource = llvm::none_of(
             resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
-              return llvm::is_contained(resourcesUsedBySinkOp, r);
+              return llvm::is_contained(*resourcesUsedBySinkOp, r);
             });
         if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource)
           continue;
@@ -492,8 +506,9 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     return depsOfDeps;
   };
   llvm::SetVector<Value> erased;
+  llvm::SetVector<Value> depsOfDeps = getDepsOfDeps(newAsyncDeps);
   for (auto v : newAsyncDeps) {
-    if (llvm::is_contained(getDepsOfDeps(newAsyncDeps), v))
+    if (depsOfDeps.contains(v))
       erased.insert(v);
   }
   for (auto e : erased)
