@@ -2780,7 +2780,12 @@ void lowerAirExecute(AIE::DeviceOp d) {
   bool enableRepeatAtHighestDim = false;
   air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
       patterns, limits, enableRepeatAtHighestDim);
-  (void)applyPatternsGreedily(d, std::move(patterns));
+  // Region simplification walks the whole device after every iteration; the
+  // canonicalizations later in the pipeline clean up what it would.
+  (void)applyPatternsGreedily(
+      d, std::move(patterns),
+      GreedyRewriteConfig().setRegionSimplificationLevel(
+          GreedySimplifyRegionLevel::Disabled));
 }
 
 struct LowerScfTokenPattern : public OpRewritePattern<scf::ForOp> {
@@ -6366,7 +6371,11 @@ public:
     // Unroll scf.parallel
     RewritePatternSet patterns(ctx);
     air::populateAIRunrollAIRChannelPutGetInScfParallelPatterns(patterns);
-    (void)applyPatternsGreedily(aie_device, std::move(patterns));
+    // As in lowerAirExecute: no region simplification over the device.
+    (void)applyPatternsGreedily(
+        aie_device, std::move(patterns),
+        GreedyRewriteConfig().setRegionSimplificationLevel(
+            GreedySimplifyRegionLevel::Disabled));
 
     // Substituting index operands, such as strides and offsets, to constant
     // zero for convenience. TODO: generalize this
