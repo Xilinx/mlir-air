@@ -6448,7 +6448,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                .second)
         return success();
       auto id = tile->getAttrOfType<AIE::PacketInfoAttr>("controller_id");
-      if (!id)
+      if (!id || !id.getPktId())
         return t->emitOpError("has no controller id on its shim tile");
       uint32_t ctrl = device.getTargetModel().getDmaControlAddress(
           tile.getCol(), tile.getRow(), alloc.getChannelIndex(),
@@ -7391,7 +7391,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         Region &r = pktFlow.getPorts();
         Block &b = r.front();
         int flowID = pktFlow.IDInt();
-        AIE::Port sourcePort, destPort;
+        // Value-initialize: AIE::Port is a plain aggregate, and a packet
+        // flow region without a PacketSourceOp / PacketDestOp would
+        // otherwise leave these indeterminate before the bundle check.
+        AIE::Port sourcePort{}, destPort{};
         AIE::TileOp srcTile, destTile;
 
         // find all packet flow with trace port as source
