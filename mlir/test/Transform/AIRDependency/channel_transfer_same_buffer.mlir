@@ -173,3 +173,51 @@ module {
     return
   }
 }
+
+// -----
+
+// @same_place with the put reading a view of %x: the transfer analysis maps
+// the view's elements to their positions in %x, so the pair is ordered by the
+// transfer as before, and the get does not wait for the put (which needs the
+// get to start).
+
+// CHECK-LABEL: func.func @same_place_view
+// CHECK: air.channel.put async @C[]
+// CHECK-NEXT: air.channel.get async @C[]
+module {
+  air.channel @C []
+  func.func @same_place_view(%x : memref<4xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %v = memref.subview %x[0] [2] [1] : memref<4xi32> to memref<2xi32, strided<[1]>>
+    air.channel.put @C[] (%v[] [] []) : (memref<2xi32, strided<[1]>>)
+    air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
+    return
+  }
+}
+
+// -----
+
+// @needs_buffer with the second put reading a view of %x: its elements are
+// %x[0..2), so the get still needs a buffer.
+
+// CHECK-LABEL: func.func @needs_buffer_view
+// CHECK: air.channel.put async @C[]
+// CHECK: %[[PX:.*]] = air.channel.put async [%{{.*}}] @C[]
+// CHECK-NEXT: air.wait_all [%[[PX]]]
+// CHECK-NEXT: air.channel.get @C[]
+module {
+  air.channel @C []
+  func.func @needs_buffer_view(%a : memref<4xi32>, %x : memref<4xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %v = memref.subview %x[0] [2] [1] : memref<4xi32> to memref<2xi32, strided<[1]>>
+    air.channel.put @C[] (%a[%c0] [%c2] [%c1]) : (memref<4xi32>)
+    air.channel.put @C[] (%v[] [] []) : (memref<2xi32, strided<[1]>>)
+    air.channel.get @C[] (%x[%c0] [%c4] [%c1]) : (memref<4xi32>)
+    return
+  }
+}
