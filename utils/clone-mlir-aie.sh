@@ -14,8 +14,8 @@
 #
 ##===----------------------------------------------------------------------===##
 
-export HASH=07da5bc602e16d8966bc2278cca3162536cd765a
-WHEEL_VERSION=1.4.6.dev56+g07da5bc
+export HASH=04e049f3e6e60fb77b9fe3a759e9315bab105610
+WHEEL_VERSION=1.4.6.dev78+g04e049f
 
 if [ x"$1" == x--get-wheel-version ]; then
   echo $WHEEL_VERSION

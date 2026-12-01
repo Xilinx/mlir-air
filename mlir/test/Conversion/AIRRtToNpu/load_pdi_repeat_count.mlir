@@ -427,7 +427,7 @@ module {
     %tile_0_2 = aie.tile(0, 2)
     %tile_0_3 = aie.tile(0, 3)
     aie.shim_dma_allocation @airMemcpyId14(%tile_0_0, S2MM, 0)
-    aie.cascade_flow(%tile_0_2, %tile_0_3)
+    aie.cascade_flow(%tile_0_3, %tile_0_2)
     %mem_0_2 = aie.mem(%tile_0_2) {
       %0 = aie.dma_start(S2MM, 0, ^bb1, ^bb2)
     ^bb1:
@@ -473,7 +473,7 @@ module {
     %tile_0_2 = aie.tile(0, 2)
     %tile_0_3 = aie.tile(0, 3)
     aie.shim_dma_allocation @airMemcpyId15(%tile_0_0, S2MM, 0)
-    aie.cascade_flow(%tile_0_2, %tile_0_3)
+    aie.cascade_flow(%tile_0_3, %tile_0_2)
     %mem_0_2 = aie.mem(%tile_0_2) {
       %0 = aie.dma_start(S2MM, 0, ^bb1, ^bb2)
     ^bb1:
@@ -535,7 +535,7 @@ module {
     aie.shim_dma_allocation @flashQKIn(%tile_0_0, MM2S, 0)
     aie.shim_dma_allocation @flashOut(%tile_0_0, S2MM, 0)
     // Cascade bus between the two compute tiles (as in flash-attention).
-    aie.cascade_flow(%tile_0_2, %tile_0_3)
+    aie.cascade_flow(%tile_0_3, %tile_0_2)
     %mem_0_2 = aie.mem(%tile_0_2) {
       %0 = aie.dma_start(S2MM, 0, ^bb1, ^bb2)
     ^bb1:

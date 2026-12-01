@@ -477,7 +477,7 @@ def AIRRankToLaunch : Pass<"air-rank-to-launch", "ModuleOp"> {
   }];
 }
 
-def AIRWrapFuncWithParallelPass : Pass<"air-wrap-func-with-parallel", "func::FuncOp"> {
+def AIRWrapFuncWithParallelPass : Pass<"air-wrap-func-with-parallel", "ModuleOp"> {
   let summary = "Wraps the body of a given func.func operation inside an scf.parallel loop.";
   let constructor = "xilinx::air::createAIRWrapFuncWithParallelPass()";
   let description = [{
@@ -487,6 +487,9 @@ def AIRWrapFuncWithParallelPass : Pass<"air-wrap-func-with-parallel", "func::Fun
     before them are left alone. The loop's upper bounds come from
     `loop-bounds`, its induction variables replace the N index arguments, and
     it wraps all existing operations.
+
+    Only an entry point is wrapped: a function the module calls is left as it
+    is. The pass runs on the module because deciding that reads every function.
   }];
   let options = [
     ListOption<"clLoopBounds", "loop-bounds", "unsigned",

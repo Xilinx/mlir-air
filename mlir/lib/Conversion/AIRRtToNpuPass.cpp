@@ -547,7 +547,8 @@ static StringAttr declareBlockArgOffsetParameter(ModuleOp module, Value offset,
     xilinx::AIEX::ScratchpadParameterOp::create(
         builder, module.getLoc(), name, TypeAttr::get(builder.getI32Type()),
         /*state_table_idx=*/nullptr, /*kind=*/nullptr, /*min_value=*/nullptr,
-        /*max_value=*/nullptr, /*joint_bounds=*/nullptr);
+        /*max_value=*/nullptr, /*joint_bounds=*/nullptr,
+        /*offset_multiple=*/nullptr);
   }
   return name;
 }
@@ -582,7 +583,8 @@ static StringAttr declareBlockArgLengthParameter(ModuleOp module, Value length,
     xilinx::AIEX::ScratchpadParameterOp::create(
         builder, module.getLoc(), name, TypeAttr::get(builder.getI32Type()),
         /*state_table_idx=*/nullptr, /*kind=*/nullptr, /*min_value=*/nullptr,
-        /*max_value=*/nullptr, /*joint_bounds=*/nullptr);
+        /*max_value=*/nullptr, /*joint_bounds=*/nullptr,
+        /*offset_multiple=*/nullptr);
   }
   return name;
 }
@@ -627,7 +629,8 @@ static StringAttr declareBlockArgRepeatParameter(ModuleOp module, Value runs,
     xilinx::AIEX::ScratchpadParameterOp::create(
         builder, module.getLoc(), name, TypeAttr::get(builder.getI32Type()),
         /*state_table_idx=*/nullptr, /*kind=*/nullptr, /*min_value=*/nullptr,
-        /*max_value=*/nullptr, /*joint_bounds=*/nullptr);
+        /*max_value=*/nullptr, /*joint_bounds=*/nullptr,
+        /*offset_multiple=*/nullptr);
   }
   return name;
 }
@@ -6195,7 +6198,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       std::string name = "__air_ctrltab_" + std::to_string(issue.getIssueId());
       AIE::ShimDMAAllocationOp::create(db, issue.getLoc(), name, shim,
                                        AIE::DMAChannelDir::MM2S, chan,
-                                       /*plio=*/false, nullptr);
+                                       /*plio=*/false, nullptr,
+                                       /*consumed_by=*/nullptr);
 
       // One entry per length: write word 0, then queue the BD.
       const AIE::DmaBdLayout *layout = tm.getDmaBdLayout(col, row);
@@ -7518,7 +7522,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             /* d2_zero_before */ 0,
             /* d0_zero_after */ 0, /* d1_zero_after */ 0,
             /* d2_zero_after */ 0, /* burst_length */ 0,
-            /* axcache */ nullptr);
+            /* axcache */ nullptr, /* channel */ nullptr,
+            /* direction */ nullptr);
         uint32_t addr = (dstColIndex << target_model.getColumnShift()) |
                         (0x1D004 + bdID * 0x20);
         {

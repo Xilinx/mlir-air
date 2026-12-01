@@ -218,7 +218,8 @@ static void declareHerdScratchpadParameter(air::HerdOp h, StringRef name,
                                       /*state_table_idx=*/nullptr,
                                       /*kind=*/nullptr, /*min_value=*/nullptr,
                                       /*max_value=*/nullptr,
-                                      /*joint_bounds=*/nullptr);
+                                      /*joint_bounds=*/nullptr,
+                                      /*offset_multiple=*/nullptr);
 }
 
 // Breakpoint stages for debugging with --test-patterns
@@ -302,7 +303,8 @@ struct ShimTileAllocator {
       return success();
 
     AIE::SequentialPlacer placer;
-    placer.initialize(aie_target);
+    placer.initialize(aie_device, /*controlOverlay=*/false,
+                      /*adaptiveOverlay=*/false, /*packetSwitched=*/false);
     if (failed(placer.place(aie_device)))
       return aie_device.emitError("failed to place logical shim tiles");
 
@@ -3016,6 +3018,7 @@ struct AttachMustProgressPattern : public OpRewritePattern<scf::ForOp> {
     auto ctx = fop->getContext();
     auto mustProgressAttr = LLVM::LoopAnnotationAttr::get(
         ctx,
+        /*id=*/nullptr,
         /*disableNonforced=*/nullptr,
         /*vectorize=*/nullptr,
         /*interleave=*/nullptr,
@@ -3028,6 +3031,7 @@ struct AttachMustProgressPattern : public OpRewritePattern<scf::ForOp> {
         /*unswitch=*/nullptr,
         /*mustProgress=*/rewriter.getBoolAttr(true),
         /*isVectorized=*/nullptr,
+        /*align=*/0,
         /*startLoc=*/nullptr,
         /*endLoc=*/nullptr,
         /*parallelAccesses=*/{});
@@ -7534,7 +7538,7 @@ public:
               AIE::DMAChannelDirAttr::get(ctx, dir),
               builder.getI64IntegerAttr(t.dma_channel.channel),
               /*plio*/ builder.getBoolAttr(false),
-              /*packet*/ nullptr);
+              /*packet*/ nullptr, /*consumed_by*/ nullptr);
 
           // Get the tile-side channel op's MemRefType, needed when creating the
           // memref.global.
@@ -8788,7 +8792,7 @@ public:
               cb, loc, cb.getIndexType(), tile->getResult(0), dir, chan,
               /*issue_token=*/false, /*repeat_count=*/0,
               /*repeat_count_val=*/Value(), /*packet=*/nullptr,
-              /*out_of_order=*/false);
+              /*out_of_order=*/false, /*alloc=*/nullptr);
           Block *blk = cb.createBlock(&chain.getBody());
           auto bd = generateDmaBd<bufferOpTy>(
               loc, dir, locks.value(), tile, targetModel, blk, memcpyOp,
