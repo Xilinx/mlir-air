@@ -3416,8 +3416,16 @@ LogicalResult enforceAIE2WrapLimit(ModuleOp module) {
   module.walk([&](func::FuncOp f) { funcOps.push_back(f); });
   for (auto f : funcOps) {
     f.walk([&](airrt::DmaMemcpyNdOp dma) {
-      if (violatesAIE2WrapLimit(dma))
-        target_airrt_dmas.push_back(dma);
+      if (!violatesAIE2WrapLimit(dma))
+        return;
+      // Not tiled on AIE4.
+      auto dev = dma->getParentOfType<AIE::DeviceOp>();
+      if (dev && isa<AIE::BaseNPU3TargetModel>(dev.getTargetModel())) {
+        dma->emitRemark() << "exceeds the shim buffer descriptor limits; it "
+                             "is not tiled on this device";
+        return;
+      }
+      target_airrt_dmas.push_back(dma);
     });
   }
 
@@ -5799,6 +5807,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (!existingSeq)
       return;
 
+    // An AIE4 device is not wrapped: it is named @main itself and its
+    // runtime sequence keeps the function's name, the shape the full-ELF
+    // flow expects.
+    if (isa<AIE::BaseNPU3TargetModel>(device.getTargetModel())) {
+      OpBuilder b(module.getContext());
+      device->setAttr(SymbolTable::getSymbolAttrName(),
+                      b.getStringAttr("main"));
+      return;
+    }
+
     // Get the original sequence name and rename it to <device>_sequence
     StringRef deviceName = device.getSymName();
     std::string originalSeqName = existingSeq.getSymName().str();
@@ -5856,6 +5874,28 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   void createDeferredMainDeviceWrapperImpl(ModuleOp module) {
     if (!pendingMainDevice)
       return;
+
+    // A single AIE4 device is not wrapped either (see
+    // wrapExistingDevicesWithMainIfNeeded). Several devices still need the
+    // wrapper to name them all, as on npu1 and npu2.
+    if (isa<AIE::BaseNPU3TargetModel>(
+            AIE::getTargetModel(pendingMainDevice->deviceType)) &&
+        pendingMainDevice->deviceNames.size() == 1) {
+      if (AIE::DeviceOp device =
+              getDeviceByName(module, pendingMainDevice->deviceNames[0])) {
+        OpBuilder b(module.getContext());
+        device->setAttr(SymbolTable::getSymbolAttrName(),
+                        b.getStringAttr("main"));
+        StringRef seqName = pendingMainDevice->sequenceNames[0];
+        device.walk([&](AIE::RuntimeSequenceOp s) {
+          if (s.getSymName() == seqName)
+            s->setAttr(SymbolTable::getSymbolAttrName(),
+                       b.getStringAttr(pendingMainDevice->mainSeqName));
+        });
+      }
+      pendingMainDevice = std::nullopt;
+      return;
+    }
 
     // Build DeviceSequenceInfo by reading the FINAL argument list from each
     // device's runtime_sequence. This is done AFTER ControlFuncConversion

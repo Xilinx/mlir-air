@@ -2935,6 +2935,11 @@ air::DmaBdLimits air::getDmaBdLimits(const AIE::AIETargetModel &tm,
     return limits;
   }
   limits.dims = tm.getBDMaxDims(tile);
+  // A host transfer reaches the shim through airrt.dma_memcpy_nd, which carries
+  // four wrap/stride entries, one of them the repeat. An AIE4 shim BD has a
+  // fourth address dimension that path cannot carry.
+  if (space == MemorySpace::L3)
+    limits.dims = std::min(limits.dims, 3);
   limits.maxWrap = (int64_t(1) << tm.getDmaBdWrapBits(tile)) - 1;
   if (tm.hasProperty(AIE::AIETargetModel::UsesBDIteration))
     limits.maxIterWrap = (int64_t(1) << tm.getDmaBdIterBits(tile)) - 1;
