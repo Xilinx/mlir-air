@@ -1321,7 +1321,7 @@ static LogicalResult runAieCompilation() {
     // tiles and no-op via its hasLogicalTileOps guard.
     // merge-logical-tiles=false keeps the placer from collapsing AIR's
     // pre-aggregated logical tiles onto shared physical tiles.
-    os << ",aie.device(aie-place-tiles{merge-logical-tiles=false})";
+    os << ",aie-place-tiles{merge-logical-tiles=false}";
 #endif
     os << ")";
   }

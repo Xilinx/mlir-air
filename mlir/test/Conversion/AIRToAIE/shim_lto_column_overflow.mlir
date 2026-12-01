@@ -6,7 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 // RUN: air-opt %s -pass-pipeline='builtin.module(air-to-aie{row-offset=2 col-offset=0 device=npu1})' --split-input-file | FileCheck %s
-// RUN: air-opt %s -pass-pipeline='builtin.module(air-to-aie{row-offset=2 col-offset=0 device=npu1},aie.device(aie-place-tiles{merge-logical-tiles=false}))' --split-input-file | FileCheck %s --check-prefix=PLACED
+// RUN: air-opt %s -pass-pipeline='builtin.module(air-to-aie{row-offset=2 col-offset=0 device=npu1},aie-place-tiles{merge-logical-tiles=false})' --split-input-file | FileCheck %s --check-prefix=PLACED
 
 // Column 0 carries herd a's flow and both of herd b's: three per direction,
 // one more than a shim tile has. Its second shim tile would be the device's
