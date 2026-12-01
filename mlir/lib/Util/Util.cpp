@@ -45,6 +45,7 @@
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -1811,12 +1812,17 @@ std::string air::createChannelName(Operation *scope) {
   if (!scope->hasTrait<OpTrait::SymbolTable>()) {
     scope->emitOpError("has no symbol table trait");
   }
+  // One scan of the symbols rather than a lookup, itself a scan, per
+  // candidate name.
+  llvm::StringSet<> taken;
+  if (scope->getNumRegions() && !scope->getRegion(0).empty())
+    for (Operation &op : scope->getRegion(0).front())
+      if (auto name =
+              op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()))
+        taken.insert(name.getValue());
   unsigned counter = 0;
   return SymbolTable::generateSymbolName<16>(
-             "channel",
-             [&](StringRef name) {
-               return SymbolTable::lookupSymbolIn(scope, name) != nullptr;
-             },
+             "channel", [&](StringRef name) { return taken.contains(name); },
              counter)
       .str()
       .str();

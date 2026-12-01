@@ -10039,6 +10039,11 @@ public:
     if (failed(r))
       return r;
 
+    // Lock allocation and the BD programs below add locks, BDs and lock uses
+    // but leave the channel ops alone until they are erased further down.
+    std::optional<air::ChannelLookupCacheScope> channelLookups;
+    channelLookups.emplace();
+
     for (AIE::CoreOp core : cores) {
       AIE::TileOp tile = core.getTileOp();
 
@@ -10294,6 +10299,8 @@ public:
         return failure();
       }
     }
+
+    channelLookups.reset();
 
     // Clear air::allocation_info_t allocations' memcpyOps field
     for (auto &alloc : shimDmaAlloc.mm2s_allocs)
@@ -10884,6 +10891,8 @@ public:
           });
         }
         builder.setInsertionPoint(device.getBody()->getTerminator());
+        // Adds shim allocations and packet attributes, no channel ops.
+        air::ChannelLookupCacheScope channelLookups;
         if (failed(createShimDMAAllocationOps(builder, ctx, shimMemcpyIfOps,
                                               shimDmaAlloc,
                                               chan_renumber_reverse_map,
