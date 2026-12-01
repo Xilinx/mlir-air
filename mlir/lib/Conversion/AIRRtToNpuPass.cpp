@@ -32,6 +32,7 @@
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Debug.h"
@@ -1010,6 +1011,197 @@ void removeDeadDeviceComputeOps(func::FuncOp funcOp) {
       }
     }
   }
+}
+
+// Re-arming finite tile DMA tasks.
+//
+// air-to-aie gives a core or memtile DMA channel a circular BD chain when every
+// transfer on it repeats equally per run, and otherwise one finite task per
+// repeat bucket (aie.dma_start ... repeat_count). The device configuration
+// pushes those tasks once, when it is loaded, so a second dispatch on the same
+// hardware context finds the channel without a task and hangs unless the host
+// switches contexts, which reloads the whole configuration.
+// On AIE4, whose per-launch reset is not a configuration reload (the load_pdi
+// reset covers npu2), a device whose finite tasks are all safe to re-arm gets
+// them re-armed instead: the head of each runtime sequence resets
+// each such channel, sets the locks its BDs acquire back to their initial
+// values (after a configuration load its tasks may already hold them), and
+// pushes its tasks again in order. BD ids must already be assigned. A device
+// with anything unsafe to re-arm is left as it is.
+
+struct RearmTask {
+  int32_t headBd;
+  int32_t repeat;
+};
+
+struct RearmChannel {
+  xilinx::AIE::TileOp tile;
+  xilinx::AIE::DMAChannelDir dir;
+  int32_t index;
+  bool finite = false;
+  bool corePushes = false; // some task is queued by the core itself
+  bool onCoreTile = false;
+  Operation *firstStart = nullptr;
+  SmallVector<RearmTask> tasks;
+  llvm::SetVector<xilinx::AIE::LockOp> acquired;
+  llvm::SetVector<xilinx::AIE::LockOp> used; // acquired or released
+};
+
+// Walk the BD chain from `head`; true if it ends at an aie.end block rather
+// than returning to a block it has visited (a circular chain).
+static bool chainIsFinite(Block *head) {
+  llvm::SmallPtrSet<Block *, 8> seen;
+  for (Block *b = head; b;) {
+    if (!seen.insert(b).second)
+      return false;
+    if (isa<xilinx::AIE::EndOp>(b->getTerminator()))
+      return true;
+    auto next = dyn_cast<xilinx::AIE::NextBDOp>(b->getTerminator());
+    if (!next)
+      return true;
+    b = next.getDest();
+  }
+  return true;
+}
+
+static void collectChain(Block *head, RearmChannel &ch) {
+  llvm::SmallPtrSet<Block *, 8> seen;
+  for (Block *b = head; b && seen.insert(b).second;) {
+    for (auto useLock : b->getOps<xilinx::AIE::UseLockOp>())
+      if (auto lock = useLock.getLock().getDefiningOp<xilinx::AIE::LockOp>()) {
+        ch.used.insert(lock);
+        if (useLock.getAction() != xilinx::AIE::LockAction::Release)
+          ch.acquired.insert(lock);
+      }
+    auto next = dyn_cast<xilinx::AIE::NextBDOp>(b->getTerminator());
+    if (!next)
+      break;
+    b = next.getDest();
+  }
+}
+
+bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
+  SmallVector<xilinx::AIE::RuntimeSequenceOp> seqs(
+      device.getOps<xilinx::AIE::RuntimeSequenceOp>());
+  if (seqs.empty())
+    return false;
+
+  // One entry per (tile, direction, channel), in IR order.
+  llvm::MapVector<std::tuple<Operation *, int, int32_t>, RearmChannel> channels;
+  auto visit = [&](xilinx::AIE::TileOp tile, Region &region,
+                   bool coreTile) -> bool {
+    // The tasks in the order the configuration queues them: each
+    // aie.dma_start's chain successor holds the next one.
+    SmallVector<xilinx::AIE::DMAStartOp> starts;
+    llvm::SmallPtrSet<Block *, 8> seenBlocks;
+    for (Block *blk = region.empty() ? nullptr : &region.front();
+         blk && seenBlocks.insert(blk).second;) {
+      auto it = blk->getOps<xilinx::AIE::DMAStartOp>();
+      if (it.empty())
+        break;
+      auto start = *it.begin();
+      starts.push_back(start);
+      blk = start.getChain();
+    }
+    for (auto start : starts) {
+      auto key = std::make_tuple(tile.getOperation(),
+                                 static_cast<int>(start.getChannelDir()),
+                                 start.getChannelIndex());
+      RearmChannel &ch = channels[key];
+      ch.tile = tile;
+      ch.dir = start.getChannelDir();
+      ch.index = start.getChannelIndex();
+      ch.onCoreTile = coreTile;
+      if (!ch.firstStart)
+        ch.firstStart = start;
+      if (start.getCorePushes())
+        ch.corePushes = true;
+      Block *head = start.getDest();
+      auto bd = head->getOps<xilinx::AIE::DMABDOp>();
+      if (bd.empty())
+        continue;
+      std::optional<int32_t> id = (*bd.begin()).getBdId();
+      if (!id)
+        return false; // BD ids not assigned: nothing to push by
+
+      ch.tasks.push_back({*id, start.getRepeatCount()});
+      if (chainIsFinite(head))
+        ch.finite = true;
+      collectChain(head, ch);
+    }
+    return true;
+  };
+  for (auto mem : device.getOps<xilinx::AIE::MemOp>())
+    if (!visit(cast<xilinx::AIE::TileOp>(mem.getTile().getDefiningOp()),
+               mem.getBody(), /*coreTile=*/true))
+      return false;
+  for (auto mem : device.getOps<xilinx::AIE::MemTileDMAOp>())
+    if (!visit(cast<xilinx::AIE::TileOp>(mem.getTile().getDefiningOp()),
+               mem.getBody(), /*coreTile=*/false))
+      return false;
+
+  // A channel the core queues itself is the core's to rearm.
+  SmallVector<RearmChannel *> finite;
+  for (auto &[key, ch] : channels)
+    if (ch.finite && !ch.corePushes)
+      finite.push_back(&ch);
+  if (finite.empty())
+    return false;
+
+  for (RearmChannel *ch : finite) {
+    // A core-tile MM2S task drains data its core produces, and a core that
+    // is not held until the run starts may have produced and signalled it
+    // already: resetting the channel and its locks would drop that output.
+    if (ch->onCoreTile && ch->dir == xilinx::AIE::DMAChannelDir::MM2S)
+      return false;
+    // Setting a lock back to its initial value is only sound when every
+    // user of the lock is re-armed with it: a circular or core-queued channel
+    // may hold a credit of it at this point.
+    for (auto &[key, other] : channels) {
+      if (&other == ch || (other.finite && !other.corePushes))
+        continue;
+      for (xilinx::AIE::LockOp lock : ch->acquired)
+        if (other.used.contains(lock))
+          return false;
+    }
+  }
+
+  for (auto seq : seqs) {
+    Block &body = seq.getBody().front();
+    OpBuilder b = OpBuilder::atBlockBegin(&body);
+    Location loc = seq.getLoc();
+    auto i32 = b.getI32Type();
+    auto dirAttr = [&](xilinx::AIE::DMAChannelDir d) {
+      return xilinx::AIE::DMAChannelDirAttr::get(b.getContext(), d);
+    };
+    // Every channel is reset before any lock is set, and every lock is
+    // set before any task is pushed: a pushed task acquires at once.
+    for (RearmChannel *ch : finite)
+      xilinx::AIEX::DmaChannelResetOp::create(b, loc, ch->tile.getResult(),
+                                              dirAttr(ch->dir),
+                                              b.getI32IntegerAttr(ch->index));
+    llvm::SetVector<xilinx::AIE::LockOp> locks;
+    for (RearmChannel *ch : finite)
+      locks.insert(ch->acquired.begin(), ch->acquired.end());
+    for (xilinx::AIE::LockOp lock : locks) {
+      Value init = arith::ConstantOp::create(
+          b, loc, i32, b.getI32IntegerAttr(lock.getInit().value_or(0)));
+      xilinx::AIEX::SetLockOp::create(b, loc, lock.getResult(), init);
+    }
+    for (RearmChannel *ch : finite)
+      for (const RearmTask &t : ch->tasks) {
+        Value bd = arith::ConstantOp::create(b, loc, i32,
+                                             b.getI32IntegerAttr(t.headBd));
+        Value rep = arith::ConstantOp::create(b, loc, i32,
+                                              b.getI32IntegerAttr(t.repeat));
+        xilinx::AIEX::NpuPushQueueOp::create(
+            b, loc, b.getI32IntegerAttr(ch->tile.getCol()),
+            b.getI32IntegerAttr(ch->tile.getRow()), dirAttr(ch->dir),
+            b.getI32IntegerAttr(ch->index), b.getBoolAttr(false), rep, bd,
+            /*repeat_state_table_idx=*/nullptr);
+      }
+  }
+  return true;
 }
 
 } // namespace
@@ -3500,6 +3692,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // device AFTER all argument-modifying patterns have run
   std::optional<PendingMainDevice> pendingMainDevice;
 
+  // Devices whose finite tile DMA tasks are re-armed at the head of each
+  // runtime sequence (see rearmTileDmaTasks), decided with the reset.
+  llvm::SmallPtrSet<Operation *, 4> rearmDevices;
+
   void runOnOperation() override {
 
     ModuleOp module = getOperation();
@@ -3610,6 +3806,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // unrollAffineFors strips the loops, so the decision cannot be recomputed
     // afterwards.
     markDevicesNeedingLockReset(module);
+    // AIE4 devices to re-arm instead of reloading: a per-launch reset is
+    // needed, the launch runs once per dispatch, and no cascade credit needs
+    // restoring (re-arming touches only DMA channels and their locks).
+    if (clOutputElf)
+      module.walk([&](xilinx::AIE::DeviceOp device) {
+        if (deviceNeedsLockReset(device) && !deviceHasMultiIterLaunch(device) &&
+            llvm::isa<xilinx::AIE::AIE4TargetModel>(device.getTargetModel()) &&
+            !deviceHasCascade(device))
+          rearmDevices.insert(device.getOperation());
+      });
 
     // Tag each fused-launch source airrt op with its wave index while the
     // launch_end markers are still present and program order reflects wave
@@ -4152,6 +4358,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       device->removeAttr(kMultiIterLaunchAttr);
       device->removeAttr(kNumLaunchItersAttr);
     });
+
+    for (Operation *device : rearmDevices)
+      (void)rearmTileDmaTasks(cast<xilinx::AIE::DeviceOp>(device));
+    rearmDevices.clear();
   }
 
   // Whether two buffer descriptors touch a common element of their buffer;
@@ -5971,11 +6181,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // sequences and with empty core bodies, and point the reset's load_pdi at
   // the clone. The reset reprograms the BDs from the clone, so the clone must
   // place every buffer where the device it resets does: its cores keep every
-  // attribute except the ones that name the core's code.
+  // attribute except the ones that name the core's code. AIE4 re-arms in place
+  // and has no load_pdi; a clone there would only be a second device, which
+  // keeps the runtime device from being named main.
   void createLightweightResetDevice(ModuleOp module) {
     SmallVector<std::pair<AIE::DeviceOp, std::string>> devicesToClone;
     module.walk([&](AIE::DeviceOp device) {
       if (!deviceNeedsLockReset(device))
+        return;
+      if (isa<AIE::BaseNPU3TargetModel>(device.getTargetModel()))
         return;
       if (device.getSymName().empty())
         return;

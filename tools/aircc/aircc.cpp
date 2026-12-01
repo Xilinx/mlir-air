@@ -1443,6 +1443,9 @@ static LogicalResult runAieCompilation() {
     os << ",symbol-dce";
     os << ",affine-expand-index-ops";
     os << ",canonicalize,cse";
+    // airrt-to-npu re-arms an AIE4 device's finite tile DMA tasks by BD id.
+    if (isAIE4)
+      os << ",aie.device(aie-assign-bd-ids)";
     os << "," << airrtToNpuPass;
     os << ",canonicalize,cse";
     os << ")";
