@@ -64,7 +64,7 @@ with air.ir.Context() as ctx, Location.unknown():
         + ",".join(
             [
                 "one-shot-bufferize",
-                f"func.func(air-wrap-func-with-parallel{{loop-bounds={launch_size[0]},{launch_size[1]},{launch_size[2]}}})",
+                f"air-wrap-func-with-parallel{{loop-bounds={launch_size[0]},{launch_size[1]},{launch_size[2]}}}",
                 "air-override-memref-memory-space{scope=func memory-space=1}",
                 "air-par-to-launch{depth=0 has-air-segment=true}",
             ]

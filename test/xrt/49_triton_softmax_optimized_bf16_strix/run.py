@@ -162,7 +162,7 @@ with air.ir.Context() as ctx, Location.unknown():
             "builtin.module("
             + ",".join(
                 [
-                    f"func.func(air-wrap-func-with-parallel{{loop-bounds={launch_size[0]},{launch_size[1]},{launch_size[2]}}})",
+                    f"air-wrap-func-with-parallel{{loop-bounds={launch_size[0]},{launch_size[1]},{launch_size[2]}}}",
                     "air-par-to-launch{depth=-1 has-air-segment=true}",
                     "air-copy-to-dma",
                     "canonicalize",
@@ -242,7 +242,7 @@ with air.ir.Context() as ctx, Location.unknown():
             "builtin.module("
             + ",".join(
                 [
-                    f"func.func(air-wrap-func-with-parallel{{loop-bounds={launch_size[0]},{launch_size[1]},{launch_size[2]}}})",
+                    f"air-wrap-func-with-parallel{{loop-bounds={launch_size[0]},{launch_size[1]},{launch_size[2]}}}",
                     "air-par-to-launch{depth=-1 has-air-segment=true}",
                     "air-copy-to-dma",
                     "canonicalize",

@@ -76,7 +76,7 @@ with air.ir.Context() as ctx, Location.unknown():
         "builtin.module("
         + ",".join(
             [
-                "func.func(air-wrap-func-with-parallel{loop-bounds=2,2,1})",
+                "air-wrap-func-with-parallel{loop-bounds=2,2,1}",
                 "canonicalize",
                 "cse",
                 "one-shot-bufferize{copy-before-write}",

@@ -178,7 +178,7 @@ with air.ir.Context() as ctx, Location.unknown():
         "builtin.module("
         + ",".join(
             [
-                f"func.func(air-wrap-func-with-parallel{{loop-bounds={LAUNCH_M},{LAUNCH_N},1 actual-sizes={M_actual},{N_actual},1}})",
+                f"air-wrap-func-with-parallel{{loop-bounds={LAUNCH_M},{LAUNCH_N},1 actual-sizes={M_actual},{N_actual},1}}",
                 "air-par-to-launch{depth=0 has-air-segment=true}",
                 "canonicalize",
                 "cse",

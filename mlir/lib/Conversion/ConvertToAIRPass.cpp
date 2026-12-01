@@ -2219,31 +2219,39 @@ private:
 };
 
 void AIRWrapFuncWithParallelPass::runOnOperation() {
-  func::FuncOp funcOp = getOperation();
   MLIRContext *context = &getContext();
-
-  RewritePatternSet wrapParPatterns(context);
   SmallVector<int64_t> loopBoundsVec;
   for (auto i : clLoopBounds)
     loopBoundsVec.push_back(i);
-  wrapParPatterns.add<WrapFuncWithParallelPattern>(context, loopBoundsVec);
-  (void)applyOpPatternsGreedily(SmallVector<Operation *>{funcOp.getOperation()},
-                                std::move(wrapParPatterns));
+  FrozenRewritePatternSet wrapParPatterns = [&] {
+    RewritePatternSet patterns(context);
+    patterns.add<WrapFuncWithParallelPattern>(context, loopBoundsVec);
+    return FrozenRewritePatternSet(std::move(patterns));
+  }();
+  FrozenRewritePatternSet indexPatterns = [&] {
+    RewritePatternSet patterns(context);
+    patterns.add<CanonicalizeArithAddIOpToIndexTypePattern,
+                 CanonicalizeArithMulIOpToIndexTypePattern>(context);
+    return FrozenRewritePatternSet(std::move(patterns));
+  }();
 
-  // Attach actual-sizes attribute on the created scf.parallel if specified.
-  if (!clActualSizes.empty()) {
-    SmallVector<int64_t> actualSizesVec(clActualSizes.begin(),
-                                        clActualSizes.end());
-    funcOp.walk([&](scf::ParallelOp parOp) {
-      parOp->setAttr("air.actual_sizes",
-                     DenseI64ArrayAttr::get(context, actualSizesVec));
-    });
+  for (func::FuncOp funcOp :
+       llvm::make_early_inc_range(getOperation().getOps<func::FuncOp>())) {
+    (void)applyOpPatternsGreedily(
+        SmallVector<Operation *>{funcOp.getOperation()}, wrapParPatterns);
+
+    // Attach actual-sizes attribute on the created scf.parallel if specified.
+    if (!clActualSizes.empty()) {
+      SmallVector<int64_t> actualSizesVec(clActualSizes.begin(),
+                                          clActualSizes.end());
+      funcOp.walk([&](scf::ParallelOp parOp) {
+        parOp->setAttr("air.actual_sizes",
+                       DenseI64ArrayAttr::get(context, actualSizesVec));
+      });
+    }
+
+    (void)applyPatternsGreedily(funcOp, indexPatterns);
   }
-
-  RewritePatternSet patterns(context);
-  patterns.add<CanonicalizeArithAddIOpToIndexTypePattern,
-               CanonicalizeArithMulIOpToIndexTypePattern>(context);
-  (void)applyPatternsGreedily(funcOp, std::move(patterns));
 }
 
 } // namespace air
