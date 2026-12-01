@@ -164,16 +164,18 @@ std::optional<bool> herdCoresUseDisjointElements(HerdOp herd,
 
 // Whether the herd reads the L1 buffer passed to it as `memrefOperand`, and
 // every read is preceded, on every path through the herd body, by a write of
-// the whole buffer that certainly happens. std::nullopt if an access cannot be
+// the whole buffer that certainly happens and completes before the read, with
+// no channel send and receive in between. std::nullopt if an access cannot be
 // classified.
 std::optional<bool> herdCoresWriteBeforeReading(HerdOp herd,
                                                 Value memrefOperand);
 
 // Whether the L1 buffer passed to `herd` as `memrefOperand` is scratch each
 // core could own: each core writes all of it before reading it
-// (herdCoresWriteBeforeReading), nothing reads it after the herd without
-// writing it first, and the cores do not synchronise with one another, so a
-// copy per core behaves as the shared buffer does when each core's writes and
+// (herdCoresWriteBeforeReading), with no channel traffic in both directions
+// in between; nothing reads it after the herd without writing it first; and
+// the cores share no other buffer they may communicate through. A copy per
+// core then behaves as the shared buffer does when each core's writes and
 // reads of it run without the other cores in between.
 bool herdBufferIsPerCoreScratch(HerdOp herd, Value memrefOperand);
 // Get the parent air.hierarchy op of a tile id

@@ -571,3 +571,55 @@ module {
     return
   }
 }
+
+// -----
+// Scratch filled by an asynchronous receive that the read waits on.
+module {
+  air.channel @tile [2, 2]
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_read_waits() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      %t = air.channel.get async @tile[%x, %y] (%arg[] [] []) : (memref<64xbf16, 2 : i32>)
+      %e = air.execute [%t] {
+        func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      }
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Scratch filled tile by tile: a loop nest with known bounds writes every
+// element before the buffer is read.
+module {
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_by_loop_nest() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<4x16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %cst = arith.constant 1.000000e+00 : bf16
+      %v = vector.broadcast %cst : bf16 to vector<1x4xbf16>
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c16 step %c4 {
+          vector.transfer_write %v, %arg[%i, %j] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}

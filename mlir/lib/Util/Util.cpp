@@ -340,35 +340,22 @@ public:
   // then reads only what it wrote itself. std::nullopt if an access cannot be
   // classified.
   std::optional<bool> coresWriteBeforeReading() {
-    SmallVector<Access> accesses;
-    SmallVector<Value> worklist{karg};
-    while (!worklist.empty()) {
-      Value v = worklist.pop_back_val();
-      for (Operation *user : v.getUsers()) {
-        if (isa<memref::SubViewOp, memref::CollapseShapeOp,
-                memref::ExpandShapeOp, memref::CastOp>(user)) {
-          worklist.push_back(user->getResult(0));
-          continue;
-        }
-        if (isa<memref::DeallocOp>(user))
-          continue;
-        std::optional<Access> a = classify(user, v);
-        if (!a)
-          return std::nullopt;
-        accesses.push_back(std::move(*a));
-      }
-    }
-    if (llvm::none_of(accesses, [](const Access &a) { return a.rd; }))
+    AccessList accesses;
+    if (!collectAccesses(accesses))
+      return std::nullopt;
+    if (llvm::none_of(accesses, [](const auto &a) { return a.first.rd; }))
       return false;
     // Ops that certainly write all of the buffer.
     llvm::SmallPtrSet<Operation *, 8> wholeWrites;
-    for (const Access &w : accesses)
-      if (w.must && w.wr && w.leaf == karg && w.operands.empty())
+    for (const auto &[w, loops] : accesses)
+      if (w.must && w.wr && w.whole && w.leaf == karg)
         wholeWrites.insert(w.user);
+    // Per core, the ops found to cover the buffer by coversWhole.
+    llvm::DenseMap<Operation *, bool> covers;
     // Whether running `op` on the core with tile ids `vals` certainly writes
-    // all of the buffer: it is such a write, an air.execute holding one, or a
+    // all of the buffer: it is such a write, an air.execute holding one, a
     // branch op each branch of which, unless the core does not take it, holds
-    // one. A loop may run no iteration.
+    // one, or an op whose nested writes cover the buffer (coversWhole).
     std::function<bool(Operation *, const IvMap &)> kills =
         [&](Operation *op, const IvMap &vals) {
           if (wholeWrites.contains(op))
@@ -377,10 +364,16 @@ public:
             return llvm::any_of(region.front(),
                                 [&](Operation &o) { return kills(&o, vals); });
           };
-          if (isa<air::ExecuteOp>(op))
-            return anyKills(op->getRegion(0));
-          if (!isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op))
-            return false;
+          if (isa<air::ExecuteOp>(op) && anyKills(op->getRegion(0)))
+            return true;
+          if (!isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op)) {
+            if (op->getNumRegions() == 0)
+              return false;
+            auto [it, fresh] = covers.try_emplace(op, false);
+            if (fresh)
+              it->second = coversWhole(op, accesses, vals);
+            return it->second;
+          }
           // Whether the core takes `region`, as far as the guards fold.
           auto taken = [&](Region &region) {
             return reached(region.front().getTerminator(), vals);
@@ -402,17 +395,20 @@ public:
         vals[ids[d]] = rem % sizes[d];
         rem /= sizes[d];
       }
-      for (const Access &r : accesses) {
+      covers.clear();
+      for (const auto &[r, rLoops] : accesses) {
         if (!r.rd || reached(r.user, vals) == std::optional<bool>(false))
           continue;
         // Some op before the read, in its block or an enclosing one inside
-        // the herd, writes all of the buffer.
+        // the herd, writes all of the buffer and completes before the read,
+        // and no other core can write it in between.
         bool killed = false;
         for (Operation *a = r.user; !killed && a != herd.getOperation();
              a = a->getParentOp())
           for (Operation *x = a->getPrevNode(); !killed && x;
                x = x->getPrevNode())
-            killed = kills(x, vals);
+            killed = kills(x, vals) && completesBefore(x, a, r.user) &&
+                     !mayHearFromOtherCores(x, a, r.user);
         if (!killed)
           return false;
       }
@@ -421,6 +417,83 @@ public:
   }
 
 private:
+  // Whether `x`, an op before `a` in its block, completes before `r`, which
+  // is `a` or nested in it. Without async tokens, ops complete in order; an
+  // op that yields a token completes before `r` only if `r`, or an op
+  // enclosing it inside `a`, waits on that token, possibly through others.
+  static bool completesBefore(Operation *x, Operation *a, Operation *r) {
+    auto isToken = [](Value v) {
+      return isa<air::AsyncTokenType>(v.getType());
+    };
+    bool async = false;
+    x->walk([&](Operation *op) {
+      async |= llvm::any_of(op->getResults(), isToken);
+    });
+    if (!async)
+      return true;
+    if (llvm::none_of(x->getResults(), isToken))
+      return false;
+    SmallVector<Value> worklist;
+    for (Operation *op = r;; op = op->getParentOp()) {
+      llvm::append_range(worklist,
+                         llvm::make_filter_range(op->getOperands(), isToken));
+      if (op == a)
+        break;
+    }
+    llvm::SmallPtrSet<Value, 16> seen;
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(v)) {
+        if (auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()))
+          if (OpOperand *init = loop.getTiedLoopInit(arg))
+            worklist.push_back(init->get());
+        continue;
+      }
+      Operation *def = v.getDefiningOp();
+      if (def == x)
+        return true;
+      llvm::append_range(worklist,
+                         llvm::make_filter_range(def->getOperands(), isToken));
+      for (Region &region : def->getRegions())
+        for (Block &block : region)
+          llvm::append_range(
+              worklist, llvm::make_filter_range(
+                            block.getTerminator()->getOperands(), isToken));
+    }
+    return false;
+  }
+
+  // Whether, between `x` (an op before `a` in its block) and `r` (`a` or
+  // nested in it), the core both sends and receives on channels. Another
+  // core's write can only land between this core's write and read if this
+  // core signals after its write and waits before its read. A loop around
+  // `r` inside `a` repeats all of its body in between.
+  static bool mayHearFromOtherCores(Operation *x, Operation *a, Operation *r) {
+    bool put = false, get = false;
+    auto scan = [&](Operation *op) {
+      op->walk([&](Operation *o) {
+        put |= isa<air::ChannelPutOp>(o);
+        get |= isa<air::ChannelGetOp>(o);
+      });
+    };
+    for (Operation *op = x->getNextNode(); op != a; op = op->getNextNode())
+      scan(op);
+    for (Operation *op = r; op != a; op = op->getParentOp()) {
+      Operation *parent = op->getParentOp();
+      if (isa<LoopLikeOpInterface>(parent)) {
+        for (Region &region : parent->getRegions())
+          for (Operation &o : region.getOps())
+            scan(&o);
+        continue;
+      }
+      for (Operation *o = op->getPrevNode(); o; o = o->getPrevNode())
+        scan(o);
+    }
+    return put && get;
+  }
+
   using IvMap = llvm::DenseMap<Value, int64_t>;
   using Tuple = SmallVector<int64_t>;
   // Called with each index tuple; returns false to stop the enumeration.
@@ -998,6 +1071,10 @@ private:
         pattern(dma.getMixedDstOffsets(), dma.getMixedDstSizes(),
                 dma.getMixedDstStrides());
       }
+      a.whole = a.rd ? dma.getMixedSrcOffsets().empty() &&
+                           dma.getMixedSrcSizes().empty()
+                     : dma.getMixedDstOffsets().empty() &&
+                           dma.getMixedDstSizes().empty();
       return a;
     }
     // An external kernel, by the lock allocator's convention: the last memref
@@ -1161,23 +1238,12 @@ private:
 
   // Records, for every core, the elements each access touches. False if the
   // accesses cannot be analysed.
-  bool run() {
-    if (analysed)
-      return *analysed;
-    analysed = false;
-    rootTy = dyn_cast<MemRefType>(karg.getType());
-    int64_t numCores = computeProduct(sizes);
-    if (!rootTy || !rootTy.hasStaticShape() || numCores > 64)
-      return false;
-    int64_t numElements = rootTy.getNumElements();
-    if (numElements > kBudget)
-      return false;
-    writers.assign(numElements, 0);
-    readers.assign(numElements, 0);
-    mustWriters.assign(numElements, 0);
+  using AccessList = SmallVector<std::pair<Access, SmallVector<Loop>>, 4>;
 
-    // Every access to the buffer, through its views.
-    SmallVector<std::pair<Access, SmallVector<Loop>>> accesses;
+  // Every access to the buffer, through its views, with the loops around it.
+  // False if some access cannot be classified.
+  bool collectAccesses(AccessList &accesses) {
+    rootTy = dyn_cast<MemRefType>(karg.getType());
     SmallVector<Value> worklist{karg};
     while (!worklist.empty()) {
       Value v = worklist.pop_back_val();
@@ -1211,6 +1277,68 @@ private:
         }
       }
     }
+    return true;
+  }
+
+  // Calls `f` with each element of the buffer `acc` touches under `iv`. False
+  // if the elements cannot be computed or the budget runs out.
+  bool forEachElement(const Access &acc, const IvMap &iv,
+                      function_ref<void(int64_t)> f) {
+    int64_t numElements = rootTy.getNumElements();
+    // The whole buffer itself: no index to map.
+    if (acc.whole && acc.leaf == karg) {
+      budget -= numElements;
+      if (budget < 0)
+        return false;
+      for (int64_t e = 0; e < numElements; ++e)
+        f(e);
+      return true;
+    }
+    // Every view between the access and the buffer is affine in the element's
+    // position, so the buffer element of a leaf index tuple is
+    // base + sum(t[k] * step[k]).
+    int64_t leafRank = cast<MemRefType>(acc.leaf.getType()).getRank();
+    int64_t base;
+    SmallVector<int64_t> step(leafRank);
+    Tuple probe(leafRank, 0);
+    if (!rootPosition(acc.leaf, probe, iv, base))
+      return false;
+    for (int64_t k = 0; k < leafRank; ++k) {
+      Tuple unit(leafRank, 0);
+      unit[k] = 1;
+      if (!rootPosition(acc.leaf, unit, iv, step[k]))
+        return false;
+      step[k] -= base;
+    }
+    return acc.gen(iv, [&](Tuple &t) {
+      if (--budget < 0)
+        return false;
+      int64_t e = base;
+      for (int64_t k = 0; k < leafRank; ++k)
+        e += t[k] * step[k];
+      if (e < 0 || e >= numElements)
+        return false;
+      f(e);
+      return true;
+    });
+  }
+
+  bool run() {
+    if (analysed)
+      return *analysed;
+    analysed = false;
+    AccessList accesses;
+    if (!collectAccesses(accesses))
+      return false;
+    int64_t numCores = computeProduct(sizes);
+    if (!rootTy || !rootTy.hasStaticShape() || numCores > 64)
+      return false;
+    int64_t numElements = rootTy.getNumElements();
+    if (numElements > kBudget)
+      return false;
+    writers.assign(numElements, 0);
+    readers.assign(numElements, 0);
+    mustWriters.assign(numElements, 0);
 
     ArrayRef<BlockArgument> ids = herd.getIds();
     for (int64_t core = 0; core < numCores; ++core) {
@@ -1232,15 +1360,6 @@ private:
           if (r && !*r)
             return true;
           bool must = acc.must && certain && r.has_value();
-          uint64_t bit = uint64_t(1) << core;
-          auto mark = [&](int64_t e) {
-            if (acc.wr)
-              writers[e] |= bit;
-            if (acc.rd)
-              readers[e] |= bit;
-            if (must)
-              mustWriters[e] |= bit;
-          };
           SmallVector<int64_t> key;
           for (Value in : acc.footprintInputs) {
             std::optional<int64_t> x = eval(in, iv);
@@ -1256,43 +1375,14 @@ private:
               return true;
             it->second = must;
           }
-          // The whole buffer itself: no index to map.
-          if (acc.whole && acc.leaf == karg) {
-            budget -= numElements;
-            if (budget < 0)
-              return false;
-            for (int64_t e = 0; e < numElements; ++e)
-              mark(e);
-            return true;
-          }
-          // Every view between the access and the buffer is affine in the
-          // element's position, so the buffer element of a leaf index tuple
-          // is base + sum(t[k] * step[k]).
-          int64_t leafRank = cast<MemRefType>(acc.leaf.getType()).getRank();
-          int64_t base;
-          SmallVector<int64_t> step(leafRank);
-          {
-            Tuple probe(leafRank, 0);
-            if (!rootPosition(acc.leaf, probe, iv, base))
-              return false;
-            for (int64_t k = 0; k < leafRank; ++k) {
-              Tuple unit(leafRank, 0);
-              unit[k] = 1;
-              if (!rootPosition(acc.leaf, unit, iv, step[k]))
-                return false;
-              step[k] -= base;
-            }
-          }
-          return acc.gen(iv, [&](Tuple &t) {
-            if (--budget < 0)
-              return false;
-            int64_t e = base;
-            for (int64_t k = 0; k < leafRank; ++k)
-              e += t[k] * step[k];
-            if (e < 0 || e >= numElements)
-              return false;
-            mark(e);
-            return true;
+          uint64_t bit = uint64_t(1) << core;
+          return forEachElement(acc, iv, [&](int64_t e) {
+            if (acc.wr)
+              writers[e] |= bit;
+            if (acc.rd)
+              readers[e] |= bit;
+            if (must)
+              mustWriters[e] |= bit;
           });
         };
         if (!enumerate(loops, 0, vals, record))
@@ -1301,6 +1391,50 @@ private:
     }
     analysed = true;
     return true;
+  }
+
+  // Whether running `x` certainly writes every element of the buffer on the
+  // core with tile ids `coreVals`: the exact writes nested in `x`, through
+  // loops inside `x` with known bounds and guards that fold, cover it. Writes
+  // whose elements depend on loops around `x` do not count.
+  bool coversWhole(Operation *x, const AccessList &accesses,
+                   const IvMap &coreVals) {
+    if (!rootTy || !rootTy.hasStaticShape() ||
+        rootTy.getNumElements() > kBudget)
+      return false;
+    std::vector<bool> hit(rootTy.getNumElements());
+    int64_t count = 0;
+    for (const auto &[a, loops] : accesses) {
+      if (!a.must || !a.wr || !x->isProperAncestor(a.user))
+        continue;
+      SmallVector<Loop> inner;
+      bool dependsOnOuter = false;
+      for (const Loop &l : loops) {
+        Value iv = l.iv;
+        if (x->isAncestor(iv.getParentBlock()->getParentOp())) {
+          // Every iteration runs; each needs its bounds.
+          Loop each = l;
+          each.matters = each.footprint = true;
+          inner.push_back(each);
+        } else {
+          dependsOnOuter |= l.matters;
+        }
+      }
+      if (dependsOnOuter)
+        continue;
+      IvMap vals = coreVals;
+      enumerate(inner, 0, vals, [&](const IvMap &iv) {
+        if (reached(a.user, iv) != std::optional<bool>(true))
+          return true;
+        return forEachElement(a, iv, [&](int64_t e) {
+          if (!hit[e]) {
+            hit[e] = true;
+            ++count;
+          }
+        });
+      });
+    }
+    return count == rootTy.getNumElements();
   }
 
   bool enumerate(ArrayRef<Loop> loops, unsigned li, IvMap &vals,
@@ -1407,19 +1541,9 @@ bool shrunkPerCore(Value memref) {
                               [&](Operation &child) { return marked(&child); });
 }
 
-// Whether the cores of `herd` may synchronise with one another: through a
-// channel both put to and got from inside the herd, or an L1 operand other
-// than `memrefOperand`, not already a copy per core, they may communicate
-// through.
-bool herdCoresMaySynchronise(air::HerdOp herd, Value memrefOperand) {
-  llvm::StringMap<std::pair<bool, bool>> putGet;
-  herd.getBody().walk([&](air::ChannelInterface chan) {
-    auto &[put, get] = putGet[chan.getChanName()];
-    (isa<air::ChannelPutOp>(chan) ? put : get) = true;
-  });
-  for (auto &entry : putGet)
-    if (entry.second.first && entry.second.second)
-      return true;
+// Whether the cores of `herd` may communicate through an L1 operand other
+// than `memrefOperand` that is not already a copy per core.
+bool herdCoresShareAnotherBuffer(air::HerdOp herd, Value memrefOperand) {
   for (Value operand : herd.getKernelOperands()) {
     auto ty = dyn_cast<MemRefType>(operand.getType());
     if (operand == memrefOperand || !ty || !air::isL1(ty) ||
@@ -1457,7 +1581,7 @@ bool air::herdBufferIsPerCoreScratch(air::HerdOp herd, Value memrefOperand) {
         !air::herdCoresWriteBeforeReading(other, memrefOperand).value_or(false))
       return false;
   }
-  return !herdCoresMaySynchronise(herd, memrefOperand);
+  return !herdCoresShareAnotherBuffer(herd, memrefOperand);
 }
 
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,

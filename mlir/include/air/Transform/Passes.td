@@ -978,9 +978,10 @@ def AIRVerifyHierarchyLocality :
            itself. The buffer is then one buffer the cores share.
 
       (R4) For an air.herd L1 operand: each core writes the whole buffer
-           before every read of it, nothing reads it after the herd, and
-           the cores do not synchronise with one another. It is scratch
-           each core can own, and lowers to a copy per core.
+           before every read of it, without both sending and receiving on
+           channels in between; nothing reads it after the herd; and the
+           cores share no other buffer they communicate through. It is
+           scratch each core can own, and lowers to a copy per core.
 
     Operands at a memory level *different* from the hierarchy's natural
     level (e.g., an L3 buffer passed into a herd as a fetch source) are
