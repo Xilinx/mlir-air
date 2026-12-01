@@ -341,3 +341,73 @@ module {
     return
   }
 }
+
+// -----
+// func.call with an iv-dependent scalar arg: the kernel may use the scalar
+// as an offset, but nothing shows that the cores touch disjoint parts of the
+// buffer, which all of them share.
+module {
+  func.func private @opaque_kernel(memref<2048xi8, 2 : i32>, i32)
+  func.func @funccall_iv_dep_scalar() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<2048xi8, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<2048xi8, 2 : i32> {
+      %c1024_i32 = arith.constant 1024 : i32
+      %xi32 = arith.index_cast %x : index to i32
+      %off = arith.muli %xi32, %c1024_i32 : i32
+      // expected-note@+1 {{access here}}
+      func.call @opaque_kernel(%arg, %off)
+        : (memref<2048xi8, 2 : i32>, i32) -> ()
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// A channel.get with an iv-dependent channel index writes the whole buffer on
+// every core: the cores share it, and every one overwrites all of it.
+module {
+  air.channel @ch_perPE [4]
+  func.func private @opaque3(memref<32x32xbf16, 2 : i32>)
+  func.func @two_pass_perPE_replication() {
+    %c4 = arith.constant 4 : index
+    %a = memref.alloc() : memref<32x32xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c4, %sy = %c4)
+        args(%arg = %a) : memref<32x32xbf16, 2 : i32> {
+      air.channel.get @ch_perPE[%x] (%arg[] [] [])
+        : (memref<32x32xbf16, 2 : i32>)
+      // expected-note@+1 {{access here}}
+      func.call @opaque3(%arg) : (memref<32x32xbf16, 2 : i32>) -> ()
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+
+// -----
+// Every core reads the shared buffer and then fills it: a core may read what
+// another core's fill left there, so the buffer is not scratch a core owns.
+module {
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @every_core_reads_then_fills() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %cst = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      // expected-note@+1 {{access here}}
+      linalg.fill ins(%cst : bf16) outs(%arg : memref<64xbf16, 2 : i32>)
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}

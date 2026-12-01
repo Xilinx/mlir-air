@@ -302,7 +302,8 @@ module {
     return
   }
 
-// Check if dealloc's dependencies get preserved.
+// Check if dealloc's dependencies get preserved. The herd is one core: every
+// core of a larger herd filling the whole shared buffer would race.
 
 // CHECK-LABEL:   @func6
 // CHECK:   %[[VALUE0:.*]], %{{.*}} = air.execute{{.*}}{
@@ -319,6 +320,7 @@ module {
   func.func @func6() {
 
     %c4 = arith.constant 4 : index
+    %c1 = arith.constant 1 : index
     %c0 = arith.constant 0 : index
     %c512 = arith.constant 512 : index
     %c256 = arith.constant 256 : index
@@ -327,7 +329,7 @@ module {
       %alloc = memref.alloc() : memref<4x4x16x16x4x4xbf16, 2 : i32>
       air.execute_terminator %alloc : memref<4x4x16x16x4x4xbf16, 2 : i32>
     }
-    %3 = air.herd @herd_0 async [%async_token]  tile (%arg5, %arg6) in (%arg7=%c4, %arg8=%c4) args(%arg9=%results) : memref<4x4x16x16x4x4xbf16, 2 : i32> attributes {id = 4 : i32, link_with = "mm.o"} {
+    %3 = air.herd @herd_0 async [%async_token]  tile (%arg5, %arg6) in (%arg7=%c1, %arg8=%c1) args(%arg9=%results) : memref<4x4x16x16x4x4xbf16, 2 : i32> attributes {id = 4 : i32, link_with = "mm.o"} {
       %c1_4 = arith.constant 1 : index
       %c8 = arith.constant 8 : index
       %cst = arith.constant 0.000000e+00 : bf16
@@ -363,6 +365,7 @@ module {
   func.func @func7() {
 
     %c4 = arith.constant 4 : index
+    %c1 = arith.constant 1 : index
     %c0 = arith.constant 0 : index
     %c512 = arith.constant 512 : index
     %c256 = arith.constant 256 : index
@@ -371,7 +374,7 @@ module {
       %alloc = memref.alloc() : memref<4x4x16x16x4x4xbf16, 2 : i32>
       air.execute_terminator %alloc : memref<4x4x16x16x4x4xbf16, 2 : i32>
     }
-    %3 = air.herd @herd_0 async [%async_token]  tile (%arg5, %arg6) in (%arg7=%c4, %arg8=%c4) args(%arg9=%results) : memref<4x4x16x16x4x4xbf16, 2 : i32> attributes {id = 4 : i32, link_with = "mm.o"} {
+    %3 = air.herd @herd_0 async [%async_token]  tile (%arg5, %arg6) in (%arg7=%c1, %arg8=%c1) args(%arg9=%results) : memref<4x4x16x16x4x4xbf16, 2 : i32> attributes {id = 4 : i32, link_with = "mm.o"} {
       %c1_4 = arith.constant 1 : index
       %c8 = arith.constant 8 : index
       %cst = arith.constant 0.000000e+00 : bf16

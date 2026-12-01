@@ -7,12 +7,13 @@
 
 // Two herds (rows 2-3 and 4-5) name the same L1 allocation and no tile has
 // memory affinity with all four rows. Every core writes the buffer before
-// reading it, so each core gets its own copy.
+// reading it, but it is still one buffer the cores share: an error. Scratch
+// each core uses alone is allocated in the herd body.
 
-// RUN: air-opt %s -air-to-aie='device=npu2 row-offset=2' | FileCheck %s
+// RUN: not air-opt %s -air-to-aie='device=npu2 row-offset=2' 2>&1 | FileCheck %s
+// CHECK: error: {{.*}}L1 buffer is shared by 4 cores, but no tile has legal memory affinity with all of them
+// CHECK-SAME: If each core needs its own copy, allocate it inside the herd body
 
-// CHECK-COUNT-4: aie.buffer({{.*}}) {sym_name = "{{.*}}"} : memref<64xbf16, 2>
-// CHECK-NOT: aie.buffer({{.*}}) {sym_name = "{{.*}}"} : memref<64xbf16, 2>
 module {
   func.func private @sink(memref<16xbf16, 2>) attributes {link_with = "sink.o", llvm.emit_c_interface}
   func.func @two_herds_private_scratch() {

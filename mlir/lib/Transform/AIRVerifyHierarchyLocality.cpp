@@ -1011,72 +1011,20 @@ static LogicalResult verifyOne(xilinx::air::HierarchyInterface H, bool strict) {
     if (ivs.empty())
       continue; // every iteration dim is size 1 — nothing to check.
 
-    // A shared L1 buffer with a cross-core producer/consumer dependence (one
-    // core reads what another writes) is a legitimate non-partitioned herd
-    // operand -- neighbor tiles communicate through it. Accept it.
+    // An L1 buffer through which the herd's cores may communicate (a core may
+    // read elements only another core may write) is a legitimate
+    // non-partitioned herd operand: neighbour tiles share it. Cores that each
+    // read only what they write themselves have no reason to share one.
+    // So is scratch each core writes whole before reading it: it lowers to a
+    // copy per core.
     if (auto herd = dyn_cast<xilinx::air::HerdOp>(H.getOperation()))
-      if (xilinx::air::herdBufferHasCrossCoreDependence(herd, operand))
+      if (xilinx::air::herdCoresMayCommunicateThroughBuffer(herd, operand)
+              .value_or(false) ||
+          xilinx::air::herdBufferIsPerCoreScratch(herd, operand))
         continue;
 
-    // Two-pass check on terminals:
-    //   Pass 1: look for any terminal that proves per-PE replication
-    //           (e.g., air.channel.get/put with iv-dependent channel index
-    //           — the alloc is then per-PE-cloned at lowering, so EVERY
-    //           use inside the herd body operates on the PE-private copy).
-    //           If found, accept the operand and skip pass 2.
-    //   Pass 2: only if pass 1 found nothing, require every terminal
-    //           individually to prove disjointness.
-    bool perPeReplicated = false;
-    for (const TerminalAccess &t : terminals) {
-      // iv-dependent channel index → each PE consumes a different slot,
-      // alloc gets LOCAL-cloned per core. Inspect the index directly: a
-      // checkTerminal=Disjoint result also fires for read-only paths
-      // and would mis-trigger replication on an unrelated channel.put.
-      if (auto chan = dyn_cast<xilinx::air::ChannelInterface>(t.op)) {
-        if (chan.getMemref() == t.consumed) {
-          for (Value idx : chan.getIndices()) {
-            if (dependsOnAnyIv(idx, ivs)) {
-              perPeReplicated = true;
-              break;
-            }
-          }
-          if (perPeReplicated)
-            break;
-        }
-      }
-      // External kernel func.call sinks: the call is opaque, but if any
-      // non-memref operand of the call depends on a herd IV, that scalar
-      // is presumably used by the kernel as a partition offset/index. AIE
-      // external kernels follow this convention: the per-PE offset is
-      // passed as an i32 RTP-style argument computed from the herd IV
-      // (e.g., `arith.muli %iv, %size : i32`). Treat this as a per-PE
-      // replication signal so the verifier doesn't reject a working
-      // example just because the partition is encoded in a kernel arg
-      // instead of a memref offset.
-      //
-      // TODO: this is a heuristic — the kernel is opaque and may use the
-      // iv-dependent scalar for something other than memref partition
-      // (e.g., a loop bound). A function-declaration-level access summary
-      // attribute would be more precise; pursue if false-positives surface.
-      if (auto call = dyn_cast<func::CallOp>(t.op)) {
-        bool anyIvDep = false;
-        for (Value arg : call.getOperands()) {
-          if (isa<MemRefType>(arg.getType()))
-            continue;
-          if (dependsOnAnyIv(arg, ivs)) {
-            anyIvDep = true;
-            break;
-          }
-        }
-        if (anyIvDep) {
-          perPeReplicated = true;
-          break;
-        }
-      }
-    }
-    if (perPeReplicated)
-      continue; // operand is per-PE replicated; accept all its uses.
-
+    // Every terminal must prove that the herd's iterations touch disjoint
+    // parts of the operand.
     for (const TerminalAccess &t : terminals) {
       CheckOutcome outcome = checkTerminal(t, ivs, H);
       if (outcome.result == CheckResult::Disjoint)

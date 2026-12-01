@@ -2540,85 +2540,16 @@ LogicalResult createAIEModulesAndOutlineCores(
       }
 
       // No tile has memory affinity with all the cores, so there is no single
-      // shared buffer. A per-core copy is correct only if no core reads data
-      // another core wrote; otherwise the design cannot be lowered here.
+      // shared buffer. Splitting it into copies would change what the cores
+      // see.
       if (!ownerTile) {
-        // Look for a core that reads the buffer without writing it. A core
-        // that writes the buffer before passing it on (e.g. an accumulator
-        // that is zero-filled on every core) keeps its own copy.
-        llvm::SmallDenseSet<Operation *> readerCores, writerCores;
-        for (auto coreOp : coreOps) {
-          coreOp.walk([&](Operation *op) {
-            if (!accessReachableInCore(op))
-              return;
-            // For an external call, follow the lock allocator's convention:
-            // the last memref operand is written, earlier ones are read.
-            int lastMemrefIdx = -1;
-            bool opaqueCall = isa<mlir::CallOpInterface>(op) &&
-                              !isa<mlir::MemoryEffectOpInterface>(op);
-            if (opaqueCall)
-              for (int i = (int)op->getNumOperands() - 1; i >= 0; --i)
-                if (isa<MemRefType>(op->getOperand(i).getType())) {
-                  lastMemrefIdx = i;
-                  break;
-                }
-            for (unsigned i = 0; i < op->getNumOperands(); i++) {
-              Value operand = op->getOperand(i);
-              if (!ownerBufferAliases.contains(operand))
-                continue;
-              if (mlir::hasEffect<mlir::MemoryEffects::Write>(op, operand))
-                writerCores.insert(coreOp.getOperation());
-              if (mlir::hasEffect<mlir::MemoryEffects::Read>(op, operand))
-                readerCores.insert(coreOp.getOperation());
-              if (auto chan = dyn_cast<air::ChannelInterface>(op)) {
-                if (chan.getMemref() == operand) {
-                  if (isa<air::ChannelGetOp>(op))
-                    writerCores.insert(coreOp.getOperation());
-                  else
-                    readerCores.insert(coreOp.getOperation());
-                }
-              }
-              if (opaqueCall)
-                ((int)i == lastMemrefIdx ? writerCores : readerCores)
-                    .insert(coreOp.getOperation());
-            }
-          });
-        }
-        bool crossCoreHandoff = false;
-        if (!writerCores.empty())
-          for (Operation *r : readerCores)
-            if (!writerCores.contains(r)) {
-              crossCoreHandoff = true;
-              break;
-            }
-        // Every core writing the buffer does not make the copies private: a
-        // core may still read elements only another core of its herd writes.
-        for (air::HerdOp herd : herds)
-          if (air::herdCoresCommunicateThroughBuffer(herd, memref)
-                  .value_or(false))
-            crossCoreHandoff = true;
-
-        // Private scratch: one copy per core.
-        if (!crossCoreHandoff) {
-          for (auto coreOp : coreOps) {
-            OpBuilder builder(coreOp);
-            builder.setInsertionPointToStart(&coreOp.getBody().front());
-            auto outlinedL1Alloc = builder.clone(*memref.getDefiningOp());
-            for (unsigned i = 0; i < memref.getDefiningOp()->getNumResults();
-                 i++)
-              replaceAllUsesInRegionWith(memref.getDefiningOp()->getResult(i),
-                                         outlinedL1Alloc->getResult(i),
-                                         coreOp.getBody());
-          }
-          continue;
-        }
-
         auto diag = memref.getDefiningOp()->emitOpError()
                     << "L1 buffer is shared by " << coreOps.size()
                     << " cores, but no tile has legal memory affinity with "
                        "all of them, so it cannot be lowered to a shared L1 "
-                       "buffer. Route the data through a channel (tile DMA + "
-                       "stream switch) instead of a shared L1 allocation.";
+                       "buffer. If each core needs its own copy, allocate it "
+                       "inside the herd body; to move data between cores, "
+                       "route it through a channel (tile DMA + stream switch).";
         // Sorted for a deterministic note.
         SmallVector<std::pair<int, int>> at;
         for (AIE::CoreOp c : coreOps)
