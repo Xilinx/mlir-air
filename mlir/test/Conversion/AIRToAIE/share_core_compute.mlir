@@ -216,6 +216,98 @@ aie.device(npu2) @nested {
 
 // -----
 
+// The second loop reads the first loop's result. Both are shared; the second
+// call takes the first call's result.
+
+// CHECK-LABEL: aie.device(npu2) @chained
+// CHECK:     aie.core
+// CHECK:       %[[S:.*]] = func.call @__air_core_compute_shared_0
+// CHECK:       func.call @__air_core_compute_shared_1({{.*}}%[[S]]
+// CHECK:     aie.core
+// CHECK:       %[[T:.*]] = func.call @__air_core_compute_shared_0
+// CHECK:       func.call @__air_core_compute_shared_1({{.*}}%[[T]]
+aie.device(npu2) @chained {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %z = arith.constant 0 : i32
+    %sum = scf.for %i = %lo to %hi step %one iter_args(%acc = %z) -> (i32) {
+      %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+      %n = arith.addi %acc, %v : i32
+      scf.yield %n : i32
+    }
+    scf.for %i = %lo to %hi step %one {
+      memref.store %sum, %a0[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %z = arith.constant 0 : i32
+    %sum = scf.for %i = %lo to %hi step %one iter_args(%acc = %z) -> (i32) {
+      %v = memref.load %a1[%i] : memref<16xi32, 2 : i32>
+      %n = arith.addi %acc, %v : i32
+      scf.yield %n : i32
+    }
+    scf.for %i = %lo to %hi step %one {
+      memref.store %sum, %a1[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// The region returns a memref: the call returns it in the default memory space
+// and it is cast back for the core's store.
+
+// CHECK-LABEL: aie.device(npu2) @memref_result
+// CHECK:     aie.core
+// CHECK:       %[[R:.*]] = func.call @__air_core_compute_shared_0({{.*}}) : ({{.*}}) -> memref<16xi32>
+// CHECK:       %[[C:.*]] = memref.memory_space_cast %[[R]] : memref<16xi32> to memref<16xi32, 2 : i32>
+// CHECK:       memref.store %{{.*}}, %[[C]]
+aie.device(npu2) @memref_result {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %b0 = aie.buffer(%t02) {sym_name = "b0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %b1 = aie.buffer(%t03) {sym_name = "b1"} : memref<16xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %p = arith.constant true
+    %r = scf.if %p -> (memref<16xi32, 2 : i32>) {
+      scf.yield %a0 : memref<16xi32, 2 : i32>
+    } else {
+      scf.yield %b0 : memref<16xi32, 2 : i32>
+    }
+    %i = arith.constant 0 : index
+    %x = arith.constant 1 : i32
+    memref.store %x, %r[%i] : memref<16xi32, 2 : i32>
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %p = arith.constant true
+    %r = scf.if %p -> (memref<16xi32, 2 : i32>) {
+      scf.yield %a1 : memref<16xi32, 2 : i32>
+    } else {
+      scf.yield %b1 : memref<16xi32, 2 : i32>
+    }
+    %i = arith.constant 0 : index
+    %x = arith.constant 1 : i32
+    memref.store %x, %r[%i] : memref<16xi32, 2 : i32>
+    aie.end
+  }
+}
+
+// -----
+
 // A shared loop that calls a declaration keeping the memory space: inside the
 // shared func the default-space operand is cast back for the call.
 

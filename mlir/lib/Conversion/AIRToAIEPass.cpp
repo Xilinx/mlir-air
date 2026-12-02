@@ -632,11 +632,33 @@ static void collectShareCandidates(Region &region,
 
 struct ShareCandidate {
   Operation *op;
-  // Values the region reads from outside it, in first-use order; constants
-  // among them are cloned into the func rather than passed.
+  // The func's arguments, as the region read them when it was outlined.
   SmallVector<Value> args;
   func::FuncOp func;
 };
+
+// The values `op` reads from outside itself, in first-use order. Constants go
+// to `constants`, to be cloned into a func; the rest go to `args`.
+static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
+                            SmallVectorImpl<Operation *> *constants = nullptr) {
+  llvm::SetVector<Value> captured;
+  for (Value operand : op->getOperands())
+    captured.insert(operand);
+  for (Region &region : op->getRegions()) {
+    llvm::SetVector<Value> above;
+    getUsedValuesDefinedAbove(region, region, above);
+    captured.insert(above.begin(), above.end());
+  }
+  for (Value v : captured) {
+    Operation *def = v.getDefiningOp();
+    if (def && def->hasTrait<OpTrait::ConstantLike>()) {
+      if (constants)
+        constants->push_back(def);
+    } else {
+      args.push_back(v);
+    }
+  }
+}
 
 // A core calls a func through bare pointers, which carry no layout, offset or
 // dynamic size; a memref crossing the call must be fully described by its type.
@@ -650,23 +672,8 @@ static bool passesAsBarePointer(Type t) {
 static bool outlineShareCandidate(ShareCandidate &cand, OpBuilder &builder,
                                   unsigned id) {
   Operation *op = cand.op;
-  llvm::SetVector<Value> captured;
-  for (Value operand : op->getOperands())
-    captured.insert(operand);
-  for (Region &region : op->getRegions()) {
-    llvm::SetVector<Value> above;
-    getUsedValuesDefinedAbove(region, region, above);
-    captured.insert(above.begin(), above.end());
-  }
-
   SmallVector<Operation *> constants;
-  for (Value v : captured) {
-    Operation *def = v.getDefiningOp();
-    if (def && def->hasTrait<OpTrait::ConstantLike>())
-      constants.push_back(def);
-    else
-      cand.args.push_back(v);
-  }
+  collectCaptures(op, cand.args, &constants);
   if (!llvm::all_of(ValueRange(cand.args).getTypes(), passesAsBarePointer) ||
       !llvm::all_of(op->getResultTypes(), passesAsBarePointer))
     return false;
@@ -748,8 +755,14 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
         matchCallToCallee(nested, callee);
     });
     for (ShareCandidate *cand : group) {
+      // Read from the IR again: an earlier call may have replaced a value the
+      // region uses. The call keeps the region's result types until
+      // matchCallToCallee casts them from the func's.
+      SmallVector<Value> args;
+      collectCaptures(cand->op, args);
       OpBuilder at(cand->op);
-      auto call = func::CallOp::create(at, cand->op->getLoc(), rep, cand->args);
+      auto call = func::CallOp::create(at, cand->op->getLoc(), rep.getSymName(),
+                                       cand->op->getResultTypes(), args);
       cand->op->replaceAllUsesWith(call.getResults());
       cand->op->erase();
       if (cand->func != rep)
