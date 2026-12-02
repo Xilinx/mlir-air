@@ -642,3 +642,24 @@ module {
     return
   }
 }
+
+// -----
+// Two herds take the same L1 buffer: the cores of the first write it through
+// a kernel, and the second herd reads it. It is one buffer the herds share.
+module {
+  func.func private @produce(memref<2048xi8, 2 : i32>, i32)
+  func.func private @consume(memref<2048xi8, 2 : i32>)
+  func.func @buffer_shared_by_two_herds() {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<2048xi8, 2 : i32>
+    air.herd @producer tile (%x, %y) in (%sx = %c1, %sy = %c2) args(%arg = %a) : memref<2048xi8, 2 : i32> {
+      %y_i32 = arith.index_cast %y : index to i32
+      func.call @produce(%arg, %y_i32) : (memref<2048xi8, 2 : i32>, i32) -> ()
+    }
+    air.herd @consumer tile (%x, %y) in (%sx = %c1, %sy = %c1) args(%arg = %a) : memref<2048xi8, 2 : i32> {
+      func.call @consume(%arg) : (memref<2048xi8, 2 : i32>) -> ()
+    }
+    return
+  }
+}

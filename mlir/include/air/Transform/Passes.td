@@ -983,6 +983,9 @@ def AIRVerifyHierarchyLocality :
            cores share no other buffer they communicate through. It is
            scratch each core can own, and lowers to a copy per core.
 
+      (R5) For an air.herd L1 operand: another air.herd also takes it. It
+           is one buffer the herds share.
+
     Operands at a memory level *different* from the hierarchy's natural
     level (e.g., an L3 buffer passed into a herd as a fetch source) are
     not subject to this rule and the pass stays silent on them.

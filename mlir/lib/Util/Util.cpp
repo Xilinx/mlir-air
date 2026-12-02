@@ -1129,6 +1129,8 @@ private:
   struct Loop {
     Value iv;
     OpFoldResult lb, ub, step;
+    // For an scf.for, its integer iter_args are followed across iterations.
+    scf::ForOp forOp = nullptr;
     // Whether the access depends on this loop's induction variable. A loop it
     // does not depend on touches the same elements every iteration, so one
     // iteration stands for all.
@@ -1143,6 +1145,11 @@ private:
   static bool dependsOn(Value v, Value iv, llvm::SmallPtrSetImpl<Value> &seen) {
     if (v == iv)
       return true;
+    // A value the loop carries from one iteration to the next.
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      if (auto ivArg = dyn_cast<BlockArgument>(iv))
+        if (arg.getOwner() == ivArg.getOwner())
+          return true;
     if (!seen.insert(v).second)
       return false;
     Operation *def = v.getDefiningOp();
@@ -1229,8 +1236,10 @@ private:
     for (Operation *p = op->getParentOp(); p != herd.getOperation();
          p = p->getParentOp()) {
       if (auto f = dyn_cast<scf::ForOp>(p)) {
-        loops.push_back({f.getInductionVar(), f.getLowerBound(),
-                         f.getUpperBound(), f.getStep()});
+        Loop l{f.getInductionVar(), f.getLowerBound(), f.getUpperBound(),
+               f.getStep()};
+        l.forOp = f;
+        loops.push_back(l);
       } else if (auto par = dyn_cast<scf::ParallelOp>(p)) {
         for (unsigned i = 0; i < par.getNumLoops(); ++i)
           loops.push_back({par.getInductionVars()[i], par.getLowerBound()[i],
@@ -1252,8 +1261,6 @@ private:
     return true;
   }
 
-  // Records, for every core, the elements each access touches. False if the
-  // accesses cannot be analysed.
   using AccessList = SmallVector<std::pair<Access, SmallVector<Loop>>, 4>;
 
   // Every access to the buffer, through its views, with the loops around it.
@@ -1339,6 +1346,8 @@ private:
     });
   }
 
+  // Records, for every core, the elements each access touches. False if the
+  // accesses cannot be analysed.
   bool run() {
     if (analysed)
       return *analysed;
@@ -1514,14 +1523,43 @@ private:
     }
     if (!known)
       return false;
+    // Integer values the loop carries: the initial ones, then each
+    // iteration's yield.
+    SmallVector<std::pair<Value, Value>> carried;
+    scf::ForOp forOp = l.forOp;
+    if (forOp)
+      for (auto [arg, init] :
+           llvm::zip(forOp.getRegionIterArgs(), forOp.getInitArgs()))
+        if (isa<IndexType, IntegerType>(arg.getType()))
+          carried.push_back({arg, init});
+    auto bind = [&](Value arg, std::optional<int64_t> x) {
+      if (x)
+        vals[arg] = *x;
+      else
+        vals.erase(arg);
+    };
+    for (auto [arg, init] : carried)
+      bind(arg, eval(init, vals));
     for (int64_t x = *lb; x < *ub; x += *step) {
       if (--budget < 0)
         return false;
       vals[l.iv] = x;
       if (!enumerate(loops, li + 1, vals, body))
         return false;
+      if (carried.empty())
+        continue;
+      Operation *yield = forOp.getBody()->getTerminator();
+      SmallVector<std::optional<int64_t>> next;
+      for (auto [arg, init] : carried)
+        next.push_back(
+            eval(yield->getOperand(cast<BlockArgument>(arg).getArgNumber() - 1),
+                 vals));
+      for (auto [c, x] : llvm::zip(carried, next))
+        bind(c.first, x);
     }
     vals.erase(l.iv);
+    for (auto [arg, init] : carried)
+      vals.erase(arg);
     return true;
   }
 };

@@ -1015,12 +1015,16 @@ static LogicalResult verifyOne(xilinx::air::HierarchyInterface H, bool strict) {
     // read elements only another core may write) is a legitimate
     // non-partitioned herd operand: neighbour tiles share it. Cores that each
     // read only what they write themselves have no reason to share one.
-    // So is scratch each core writes whole before reading it: it lowers to a
-    // copy per core.
+    // So is scratch each core writes before reading it: it lowers to a copy
+    // per core. And an L1 buffer another herd also takes is one buffer
+    // the herds share.
     if (auto herd = dyn_cast<xilinx::air::HerdOp>(H.getOperation()))
       if (xilinx::air::herdCoresMayCommunicateThroughBuffer(herd, operand)
               .value_or(false) ||
-          xilinx::air::herdBufferIsPerCoreScratch(herd, operand))
+          xilinx::air::herdBufferIsPerCoreScratch(herd, operand) ||
+          llvm::any_of(operand.getUsers(), [&](Operation *user) {
+            return user != herd && isa<xilinx::air::HerdOp>(user);
+          }))
         continue;
 
     // Every terminal must prove that the herd's iterations touch disjoint
