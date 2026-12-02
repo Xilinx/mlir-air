@@ -623,3 +623,22 @@ module {
     return
   }
 }
+
+// -----
+// Each core uses only the first quarter of the buffer: it receives into that
+// region and sends the same region out, so it reads only what it wrote.
+module {
+  air.channel @in [2, 2]
+  air.channel @out [2, 2]
+  func.func @scratch_region_written_then_read() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<16x16xi32, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<16x16xi32, 2 : i32> {
+      air.channel.get @in[%x, %y] (%arg[0, 0] [8, 8] [16, 1]) : (memref<16x16xi32, 2 : i32>)
+      air.channel.put @out[%x, %y] (%arg[0, 0] [8, 8] [16, 1]) : (memref<16x16xi32, 2 : i32>)
+      air.herd_terminator
+    }
+    return
+  }
+}

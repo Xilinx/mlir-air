@@ -40,6 +40,7 @@
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -334,9 +335,9 @@ public:
     return true;
   }
 
-  // Whether every core writes the whole buffer before each read of it: some
-  // access reads it, and every access that does is preceded, on every path
-  // through the herd body, by one that certainly writes all of it. Each core
+  // Whether every core writes each element it reads before reading it: some
+  // access reads the buffer, and every element an access reads is certainly
+  // written by ops before it, on every path through the herd body. Each core
   // then reads only what it wrote itself. std::nullopt if an access cannot be
   // classified.
   std::optional<bool> coresWriteBeforeReading() {
@@ -350,12 +351,13 @@ public:
     for (const auto &[w, loops] : accesses)
       if (w.must && w.wr && w.whole && w.leaf == karg)
         wholeWrites.insert(w.user);
-    // Per core, the ops found to cover the buffer by coversWhole.
-    llvm::DenseMap<Operation *, bool> covers;
+    // Per core, the elements each op certainly writes (writtenBy).
+    llvm::DenseMap<Operation *, llvm::BitVector> written;
     // Whether running `op` on the core with tile ids `vals` certainly writes
-    // all of the buffer: it is such a write, an air.execute holding one, a
+    // all of the buffer: it is such a write, an air.execute holding one, or a
     // branch op each branch of which, unless the core does not take it, holds
-    // one, or an op whose nested writes cover the buffer (coversWhole).
+    // one. This needs no element enumeration, so it also holds where guards
+    // do not fold.
     std::function<bool(Operation *, const IvMap &)> kills =
         [&](Operation *op, const IvMap &vals) {
           if (wholeWrites.contains(op))
@@ -366,14 +368,8 @@ public:
           };
           if (isa<air::ExecuteOp>(op) && anyKills(op->getRegion(0)))
             return true;
-          if (!isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op)) {
-            if (op->getNumRegions() == 0)
-              return false;
-            auto [it, fresh] = covers.try_emplace(op, false);
-            if (fresh)
-              it->second = coversWhole(op, accesses, vals);
-            return it->second;
-          }
+          if (!isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op))
+            return false;
           // Whether the core takes `region`, as far as the guards fold.
           auto taken = [&](Region &region) {
             return reached(region.front().getTerminator(), vals);
@@ -395,21 +391,41 @@ public:
         vals[ids[d]] = rem % sizes[d];
         rem /= sizes[d];
       }
-      covers.clear();
-      for (const auto &[r, rLoops] : accesses) {
+      written.clear();
+      for (const auto &entry : accesses) {
+        const Access &r = entry.first;
         if (!r.rd || reached(r.user, vals) == std::optional<bool>(false))
           continue;
-        // Some op before the read, in its block or an enclosing one inside
-        // the herd, writes all of the buffer and completes before the read,
-        // and no other core can write it in between.
-        bool killed = false;
-        for (Operation *a = r.user; !killed && a != herd.getOperation();
-             a = a->getParentOp())
-          for (Operation *x = a->getPrevNode(); !killed && x;
-               x = x->getPrevNode())
-            killed = kills(x, vals) && completesBefore(x, a, r.user) &&
-                     !mayHearFromOtherCores(x, a, r.user);
-        if (!killed)
+        // Climbing from the read through its enclosing ops in the herd, the
+        // elements written by ops before each, which complete before the read
+        // with no other core able to write in between; until they hold every
+        // element the read touches inside that enclosing op.
+        llvm::BitVector covered(numElements());
+        bool wholeCovered = false, ok = false;
+        for (Operation *a = r.user; !ok && a != herd.getOperation();
+             a = a->getParentOp()) {
+          for (Operation *x = a->getPrevNode(); x; x = x->getPrevNode()) {
+            if (!completesBefore(x, a, r.user) ||
+                mayHearFromOtherCores(x, a, r.user))
+              continue;
+            if (kills(x, vals)) {
+              wholeCovered = true;
+              break;
+            }
+            auto [it, fresh] = written.try_emplace(x);
+            if (fresh)
+              it->second = writtenBy(x, accesses, vals);
+            covered |= it->second;
+          }
+          if (wholeCovered || (!covered.empty() && covered.all())) {
+            ok = true;
+            continue;
+          }
+          std::optional<llvm::BitVector> reads =
+              readBy(r, entry.second, a, vals);
+          ok = reads && !reads->test(covered);
+        }
+        if (!ok)
           return false;
       }
     }
@@ -1393,50 +1409,82 @@ private:
     return true;
   }
 
-  // Whether running `x` certainly writes every element of the buffer on the
-  // core with tile ids `coreVals`: the exact writes nested in `x`, through
-  // loops inside `x` with known bounds and guards that fold, cover it. Writes
-  // whose elements depend on loops around `x` do not count.
-  bool coversWhole(Operation *x, const AccessList &accesses,
-                   const IvMap &coreVals) {
+  // The number of elements of the buffer, if its shape is static and small
+  // enough to enumerate; otherwise 0.
+  int64_t numElements() const {
     if (!rootTy || !rootTy.hasStaticShape() ||
         rootTy.getNumElements() > kBudget)
-      return false;
-    std::vector<bool> hit(rootTy.getNumElements());
-    int64_t count = 0;
+      return 0;
+    return rootTy.getNumElements();
+  }
+
+  // The elements of the buffer that running `x` certainly writes on the core
+  // with tile ids `coreVals`: those of the exact writes nested in `x`, through
+  // loops inside `x` with known bounds and guards that fold. Writes whose
+  // elements depend on loops around `x` do not count.
+  llvm::BitVector writtenBy(Operation *x, const AccessList &accesses,
+                            const IvMap &coreVals) {
+    llvm::BitVector hit(numElements());
+    if (hit.empty())
+      return hit;
     for (const auto &entry : accesses) {
       const Access &a = entry.first;
-      const SmallVector<Loop> &loops = entry.second;
       if (!a.must || !a.wr || !x->isProperAncestor(a.user))
         continue;
-      SmallVector<Loop> inner;
-      bool dependsOnOuter = false;
-      for (const Loop &l : loops) {
-        Value iv = l.iv;
-        if (x->isAncestor(iv.getParentBlock()->getParentOp())) {
-          // Every iteration runs; each needs its bounds.
-          Loop each = l;
-          each.matters = each.footprint = true;
-          inner.push_back(each);
-        } else {
-          dependsOnOuter |= l.matters;
-        }
-      }
-      if (dependsOnOuter)
+      std::optional<SmallVector<Loop>> inner = loopsInside(x, entry.second);
+      if (!inner)
         continue;
       IvMap vals = coreVals;
-      enumerate(inner, 0, vals, [&](const IvMap &iv) {
+      llvm::BitVector mine(hit.size());
+      bool complete = enumerate(*inner, 0, vals, [&](const IvMap &iv) {
         if (reached(a.user, iv) != std::optional<bool>(true))
           return true;
-        return forEachElement(a, iv, [&](int64_t e) {
-          if (!hit[e]) {
-            hit[e] = true;
-            ++count;
-          }
-        });
+        return forEachElement(a, iv, [&](int64_t e) { mine.set(e); });
       });
+      if (complete)
+        hit |= mine;
     }
-    return count == rootTy.getNumElements();
+    return hit;
+  }
+
+  // The elements of the buffer `r` reads on the core with tile ids
+  // `coreVals`, over every iteration of the loops around it inside `a`; or
+  // std::nullopt if they depend on loops around `a` or cannot be enumerated.
+  std::optional<llvm::BitVector> readBy(const Access &r, ArrayRef<Loop> loops,
+                                        Operation *a, const IvMap &coreVals) {
+    llvm::BitVector hit(numElements());
+    if (hit.empty())
+      return std::nullopt;
+    std::optional<SmallVector<Loop>> inner = loopsInside(a, loops);
+    if (!inner)
+      return std::nullopt;
+    IvMap vals = coreVals;
+    bool complete = enumerate(*inner, 0, vals, [&](const IvMap &iv) {
+      if (reached(r.user, iv) == std::optional<bool>(false))
+        return true;
+      return forEachElement(r, iv, [&](int64_t e) { hit.set(e); });
+    });
+    if (!complete)
+      return std::nullopt;
+    return hit;
+  }
+
+  // Of `loops`, those inside `op`, each to be run through every iteration;
+  // std::nullopt if the access depends on one of the others.
+  static std::optional<SmallVector<Loop>> loopsInside(Operation *op,
+                                                      ArrayRef<Loop> loops) {
+    SmallVector<Loop> inner;
+    for (const Loop &l : loops) {
+      Value iv = l.iv;
+      if (op->isAncestor(iv.getParentBlock()->getParentOp())) {
+        Loop each = l;
+        each.matters = each.footprint = true;
+        inner.push_back(each);
+      } else if (l.matters) {
+        return std::nullopt;
+      }
+    }
+    return inner;
   }
 
   bool enumerate(ArrayRef<Loop> loops, unsigned li, IvMap &vals,
