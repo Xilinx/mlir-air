@@ -142,6 +142,16 @@ def _dequant_builder(adapter):
     return build
 
 
+def dequant_code_sha256(build) -> str:
+    """Hash of the code a dequant reference is built from: every Python file in
+    the hook's directory. That covers the hook, the tensor maps it calls and the
+    example's own bundle readers, wherever in those files they live."""
+    h = hashlib.sha256()
+    for f in sorted(Path(inspect.getsourcefile(build)).parent.glob("*.py")):
+        h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
 def _path_dependent(build) -> bool:
     """Whether a dequant hook builds a different reference per NPU path (a tied
     head the prefill runs in bf16 and the decode requantized)."""
@@ -460,10 +470,9 @@ def main():
         )
     meta["weights"] = {src: _revision(src) for src in sources}
     if args.ref == "dequant":
-        # Which tensors a dequant reference replaces is code, so a changed
-        # hook gets a new base file too.
-        hook = inspect.getsource(_dequant_builder(adapter))
-        meta["hook_sha256"] = hashlib.sha256(hook.encode()).hexdigest()
+        # Which tensors a dequant reference replaces, and how they are read, is
+        # code, so changed code gets a new base file too.
+        meta["hook_sha256"] = dequant_code_sha256(_dequant_builder(adapter))
     # The code that computes the reference is part of the key as well.
     ref_code = "".join(inspect.getsource(f) for f in (_longrope, _reference_logits))
     meta["reference_sha256"] = hashlib.sha256(ref_code.encode()).hexdigest()
