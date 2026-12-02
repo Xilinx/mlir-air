@@ -1,3 +1,7 @@
 torch
 safetensors
 transformers==5.3.0
+# transformers imports `kernels` wherever it is found, including the packages
+# of an environment this one shares (setup_reference_envs.py). Install the
+# range transformers 5.3.0 supports here so that one is imported.
+kernels>=0.10.2,<0.11
