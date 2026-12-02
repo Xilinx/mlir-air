@@ -12,7 +12,7 @@
 // RUN: not air-opt %s -air-to-aie='device=npu2 row-offset=2' 2>&1 | FileCheck %s
 
 // CHECK: error: {{.*}}L1 buffer is shared by 4 cores, but no tile has legal memory affinity with all of them
-// CHECK-SAME: Route the data through a channel
+// CHECK-SAME: route it through a channel
 // CHECK: note: cores at: (0, 2), (0, 3), (0, 4), (0, 5)
 module {
   func.func private @sink(memref<16xbf16, 2>) attributes {link_with = "sink.o", llvm.emit_c_interface}

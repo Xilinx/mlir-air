@@ -415,8 +415,6 @@ def build_module(
                 l2_b_bufs = [AllocOp(l2MemrefTyB, [], []) for _ in range(NKV)]
                 l2_c_bufs = [AllocOp(l2MemrefTyC, [], []) for _ in range(NKV)]
 
-                l1_c_data = AllocOp(l1MemrefTyQKV, [], [])
-
                 # Per-col data forwarding (Step 3-style):
                 #   - aL3ToL2 → aL2ToL1 streams K+V cache rows (single get/put
                 #     pair, BD chain handles streaming)
@@ -472,9 +470,11 @@ def build_module(
                 @herd(
                     name="herd_0",
                     sizes=[NKV, 1],
-                    operands=[l1_c_data, l1_out_data, pos_c, k_i32_const],
+                    operands=[l1_out_data, pos_c, k_i32_const],
                 )
-                def herd_body_0(_tx, _ty, _sx, _sy, c_data, out_data, pos, k_i32):
+                def herd_body_0(_tx, _ty, _sx, _sy, out_data, pos, k_i32):
+                    # Each core's Q/K/V rows.
+                    c_data = AllocOp(l1MemrefTyQKV, [], []).result
 
                     zero_const = ConstantOp(FloatAttr.get(xrt_dtype_vm_acc, 0), None)
                     l1_a_data = AllocOp(l1MemrefTyA, [], [])
@@ -1384,6 +1384,7 @@ def build_module(
                     DeallocOp(xb_l1_data)
                     DeallocOp(xb_l1_data_f32)
                     DeallocOp(l1_shared_bd_buf_data)
+                    DeallocOp(c_data)
 
                 herd_body_0.attributes["link_with"] = StringAttr.get(
                     "attn_decode_npu2.o"
@@ -1442,7 +1443,6 @@ def build_module(
                     DeallocOp(l2_a_bufs[tx_i])
                     DeallocOp(l2_b_bufs[tx_i])
                     DeallocOp(l2_c_bufs[tx_i])
-                DeallocOp(l1_c_data)
 
             # Output gets at launch scope, placed AFTER @segment so source
             # program order encodes producer→consumer (#1671).

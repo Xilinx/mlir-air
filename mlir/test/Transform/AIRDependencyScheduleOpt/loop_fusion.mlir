@@ -179,7 +179,7 @@ func.func @func1() {
 // CHECK: air.channel.put async [{{.*}}]  @channel_12[%{{.*}}, %{{.*}}] (%{{.*}}[%[[CST0]], %[[CST0]], 0, 0, %[[CST0]], %[[CST0]]] [%[[CST1]], %[[CST1]], %[[CST16]], %[[CST4]], %[[CST16]], %[[CST4]]] [8192, 8192, 16, 4, 256, 1]) {{.*}} : (memref<1x1x16x16x4x4xbf16, 2 : i32>)
 // CHECK: memref.dealloc %{{.*}} : memref<1x1x16x16x4x4xbf16, 2 : i32>
 
-#map = affine_map<()[s0] -> (s0 * 128)>
+#map = affine_map<()[s0] -> (s0 * 16)>
 air.channel @channel_12 [2, 2]
 air.channel @channel_5 [1, 1]
 air.channel @channel_4 [1, 1]

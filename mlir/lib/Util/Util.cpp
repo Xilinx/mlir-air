@@ -40,6 +40,7 @@
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -50,6 +51,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/raw_ostream.h"
+#include <map>
 #include <set>
 
 #include "iostream"
@@ -286,83 +288,6 @@ air::HerdOp air::getHerdArgOwner(Value val) {
   return dyn_cast_if_present<air::HerdOp>(containingOp);
 }
 
-namespace {
-// Resolve `v` to an integer under a specific herd tile-id assignment `ivVals`,
-// else a plain constant, else nullopt.
-static std::optional<int64_t>
-resolveUnderIvs(Value v, const llvm::DenseMap<Value, int64_t> &ivVals) {
-  auto it = ivVals.find(v);
-  if (it != ivVals.end())
-    return it->second;
-  return getConstantIntValue(v);
-}
-
-// Evaluate a boolean guard condition under a specific tile-id assignment.
-static std::optional<bool>
-evalGuardUnderIvs(Value cond, const llvm::DenseMap<Value, int64_t> &ivVals) {
-  if (auto c = cond.getDefiningOp<arith::ConstantOp>())
-    if (auto ia = dyn_cast<IntegerAttr>(c.getValue()))
-      return ia.getValue().getBoolValue();
-  if (auto cmp = cond.getDefiningOp<arith::CmpIOp>()) {
-    auto l = resolveUnderIvs(cmp.getLhs(), ivVals);
-    auto r = resolveUnderIvs(cmp.getRhs(), ivVals);
-    if (l && r) {
-      unsigned bw = isa<IndexType>(cmp.getLhs().getType())
-                        ? 64
-                        : cmp.getLhs().getType().getIntOrFloatBitWidth();
-      return arith::applyCmpPredicate(cmp.getPredicate(),
-                                      APInt(bw, *l, /*isSigned=*/true),
-                                      APInt(bw, *r, /*isSigned=*/true));
-    }
-  }
-  if (auto ic = cond.getDefiningOp<arith::IndexCastOp>())
-    if (auto v = resolveUnderIvs(ic.getIn(), ivVals)) {
-      unsigned dstBw = isa<IndexType>(ic.getType())
-                           ? 64
-                           : ic.getType().getIntOrFloatBitWidth();
-      return APInt(dstBw, *v).getBoolValue();
-    }
-  return std::nullopt;
-}
-
-// Whether `op` executes for the core identified by `ivVals`, by evaluating the
-// enclosing scf.if / scf.index_switch tile-id guards up to `body`. Guards that
-// cannot be evaluated (affine.if, data-dependent) are conservatively treated as
-// taken (reachable).
-static bool reachableUnderIvs(Operation *op, Region &body,
-                              const llvm::DenseMap<Value, int64_t> &ivVals) {
-  Operation *stop = body.getParentOp();
-  Operation *child = op;
-  for (Operation *p = op->getParentOp(); p && p != stop;
-       child = p, p = p->getParentOp()) {
-    Region *childRegion = child->getParentRegion();
-    if (auto sif = dyn_cast<scf::IfOp>(p)) {
-      if (auto c = evalGuardUnderIvs(sif.getCondition(), ivVals)) {
-        bool inThen = sif.getThenRegion().isAncestor(childRegion);
-        bool inElse = sif.getElseRegion().isAncestor(childRegion);
-        if (*c && inElse)
-          return false;
-        if (!*c && inThen)
-          return false;
-      }
-    } else if (auto sw = dyn_cast<scf::IndexSwitchOp>(p)) {
-      if (auto arg = resolveUnderIvs(sw.getArg(), ivVals)) {
-        Region *selected = &sw.getDefaultRegion();
-        ArrayRef<int64_t> cases = sw.getCases();
-        for (size_t i = 0; i < cases.size(); ++i)
-          if (cases[i] == *arg) {
-            selected = &sw.getCaseRegions()[i];
-            break;
-          }
-        if (!selected->isAncestor(childRegion))
-          return false;
-      }
-    }
-  }
-  return true;
-}
-} // namespace
-
 // Element-level view of how the cores of a herd use one of its L1 buffers.
 //
 // For each core (its tile ids fixed), every access to the buffer is evaluated
@@ -370,24 +295,30 @@ static bool reachableUnderIvs(Operation *op, Region &body,
 // arithmetic and tile-id guards are folded with the ids and induction variables
 // substituted. An access the analysis cannot follow at all (an unknown op, an
 // index it cannot fold, a loop it cannot bound) makes the buffer unanalysable.
-// An access whose footprint is only bounded from above (an external call, an
-// op known only by its memory effects, a masked transfer, a guard it cannot
-// fold) makes the result inexact: enough to prove the cores disjoint, not to
-// prove that they communicate.
+// Some footprints are only bounded from above (an external call, an op known
+// only by its memory effects, a masked transfer, a guard it cannot fold, a
+// loop that may not run), so the per-element core sets are the cores that may
+// read / write each element. A write whose footprint is exact and which
+// certainly runs also marks its elements as ones the core must write.
 namespace {
 class HerdElementAccesses {
 public:
   HerdElementAccesses(air::HerdOp herd, Value karg, ArrayRef<int64_t> sizes)
       : herd(herd), karg(karg), sizes(sizes) {}
 
-  // Whether some core reads an element that it never writes and another core
-  // writes; std::nullopt if that cannot be decided exactly.
-  std::optional<bool> coresCommunicate() {
-    if (!run() || !exact)
+  // Whether some core may read an element that another core may write and
+  // that the reading core does not itself certainly write; std::nullopt if
+  // the accesses cannot be analysed.
+  std::optional<bool> coresMayCommunicate() {
+    if (!run())
       return std::nullopt;
-    for (size_t e = 0; e < writers.size(); ++e)
-      if (writers[e] && (readers[e] & ~writers[e]))
+    for (size_t e = 0; e < writers.size(); ++e) {
+      uint64_t r = readers[e] & ~mustWriters[e], w = writers[e];
+      // A writer other than the reader: one outside the readers, or any
+      // writer when there are two readers.
+      if (r && w && ((w & ~r) || (r & (r - 1))))
         return true;
+    }
     return false;
   }
 
@@ -404,7 +335,181 @@ public:
     return true;
   }
 
+  // Whether every core writes each element it reads before reading it: some
+  // access reads the buffer, and every element an access reads is certainly
+  // written by ops before it, on every path through the herd body. Each core
+  // then reads only what it wrote itself. std::nullopt if an access cannot be
+  // classified.
+  std::optional<bool> coresWriteBeforeReading() {
+    AccessList accesses;
+    if (!collectAccesses(accesses))
+      return std::nullopt;
+    if (llvm::none_of(accesses, [](const auto &a) { return a.first.rd; }))
+      return false;
+    // Ops that certainly write all of the buffer.
+    llvm::SmallPtrSet<Operation *, 8> wholeWrites;
+    for (const auto &[w, loops] : accesses)
+      if (w.must && w.wr && w.whole && w.leaf == karg)
+        wholeWrites.insert(w.user);
+    // Per core, the elements each op certainly writes (writtenBy).
+    llvm::DenseMap<Operation *, llvm::BitVector> written;
+    // Whether running `op` on the core with tile ids `vals` certainly writes
+    // all of the buffer: it is such a write, an air.execute holding one, or a
+    // branch op each branch of which, unless the core does not take it, holds
+    // one. This needs no element enumeration, so it also holds where guards
+    // do not fold.
+    std::function<bool(Operation *, const IvMap &)> kills =
+        [&](Operation *op, const IvMap &vals) {
+          if (wholeWrites.contains(op))
+            return true;
+          auto anyKills = [&](Region &region) {
+            return llvm::any_of(region.front(),
+                                [&](Operation &o) { return kills(&o, vals); });
+          };
+          if (isa<air::ExecuteOp>(op) && anyKills(op->getRegion(0)))
+            return true;
+          if (!isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op))
+            return false;
+          // Whether the core takes `region`, as far as the guards fold.
+          auto taken = [&](Region &region) {
+            return reached(region.front().getTerminator(), vals);
+          };
+          return llvm::all_of(op->getRegions(), [&](Region &region) {
+            // An if without an else runs nothing unless the core takes the
+            // then branch.
+            if (region.empty())
+              return taken(op->getRegion(0)) == std::optional<bool>(true);
+            return taken(region) == std::optional<bool>(false) ||
+                   anyKills(region);
+          });
+        };
+    int64_t numCores = computeProduct(sizes);
+    ArrayRef<BlockArgument> ids = herd.getIds();
+    for (int64_t core = 0; core < numCores; ++core) {
+      IvMap vals;
+      for (int64_t d = 0, rem = core; d < (int64_t)sizes.size(); ++d) {
+        vals[ids[d]] = rem % sizes[d];
+        rem /= sizes[d];
+      }
+      written.clear();
+      for (const auto &entry : accesses) {
+        const Access &r = entry.first;
+        if (!r.rd || reached(r.user, vals) == std::optional<bool>(false))
+          continue;
+        // Climbing from the read through its enclosing ops in the herd, the
+        // elements written by ops before each, which complete before the read
+        // with no other core able to write in between; until they hold every
+        // element the read touches inside that enclosing op.
+        llvm::BitVector covered(numElements());
+        bool wholeCovered = false, ok = false;
+        for (Operation *a = r.user; !ok && a != herd.getOperation();
+             a = a->getParentOp()) {
+          for (Operation *x = a->getPrevNode(); x; x = x->getPrevNode()) {
+            if (!completesBefore(x, a, r.user) ||
+                mayHearFromOtherCores(x, a, r.user))
+              continue;
+            if (kills(x, vals)) {
+              wholeCovered = true;
+              break;
+            }
+            auto [it, fresh] = written.try_emplace(x);
+            if (fresh)
+              it->second = writtenBy(x, accesses, vals);
+            covered |= it->second;
+          }
+          if (wholeCovered || (!covered.empty() && covered.all())) {
+            ok = true;
+            continue;
+          }
+          std::optional<llvm::BitVector> reads =
+              readBy(r, entry.second, a, vals);
+          ok = reads && !reads->test(covered);
+        }
+        if (!ok)
+          return false;
+      }
+    }
+    return true;
+  }
+
 private:
+  // Whether `x`, an op before `a` in its block, completes before `r`, which
+  // is `a` or nested in it. Without async tokens, ops complete in order; an
+  // op that yields a token completes before `r` only if `r`, or an op
+  // enclosing it inside `a`, waits on that token, possibly through others.
+  static bool completesBefore(Operation *x, Operation *a, Operation *r) {
+    auto isToken = [](Value v) {
+      return isa<air::AsyncTokenType>(v.getType());
+    };
+    bool async = false;
+    x->walk([&](Operation *op) {
+      async |= llvm::any_of(op->getResults(), isToken);
+    });
+    if (!async)
+      return true;
+    if (llvm::none_of(x->getResults(), isToken))
+      return false;
+    SmallVector<Value> worklist;
+    for (Operation *op = r;; op = op->getParentOp()) {
+      llvm::append_range(worklist,
+                         llvm::make_filter_range(op->getOperands(), isToken));
+      if (op == a)
+        break;
+    }
+    llvm::SmallPtrSet<Value, 16> seen;
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(v)) {
+        if (auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()))
+          if (OpOperand *init = loop.getTiedLoopInit(arg))
+            worklist.push_back(init->get());
+        continue;
+      }
+      Operation *def = v.getDefiningOp();
+      if (def == x)
+        return true;
+      llvm::append_range(worklist,
+                         llvm::make_filter_range(def->getOperands(), isToken));
+      for (Region &region : def->getRegions())
+        for (Block &block : region)
+          llvm::append_range(
+              worklist, llvm::make_filter_range(
+                            block.getTerminator()->getOperands(), isToken));
+    }
+    return false;
+  }
+
+  // Whether, between `x` (an op before `a` in its block) and `r` (`a` or
+  // nested in it), the core both sends and receives on channels. Another
+  // core's write can only land between this core's write and read if this
+  // core signals after its write and waits before its read. A loop around
+  // `r` inside `a` repeats all of its body in between.
+  static bool mayHearFromOtherCores(Operation *x, Operation *a, Operation *r) {
+    bool put = false, get = false;
+    auto scan = [&](Operation *op) {
+      op->walk([&](Operation *o) {
+        put |= isa<air::ChannelPutOp>(o);
+        get |= isa<air::ChannelGetOp>(o);
+      });
+    };
+    for (Operation *op = x->getNextNode(); op != a; op = op->getNextNode())
+      scan(op);
+    for (Operation *op = r; op != a; op = op->getParentOp()) {
+      Operation *parent = op->getParentOp();
+      if (isa<LoopLikeOpInterface>(parent)) {
+        for (Region &region : parent->getRegions())
+          for (Operation &o : region.getOps())
+            scan(&o);
+        continue;
+      }
+      for (Operation *o = op->getPrevNode(); o; o = o->getPrevNode())
+        scan(o);
+    }
+    return put && get;
+  }
+
   using IvMap = llvm::DenseMap<Value, int64_t>;
   using Tuple = SmallVector<int64_t>;
   // Called with each index tuple; returns false to stop the enumeration.
@@ -418,11 +523,14 @@ private:
     Operation *user;
     Value leaf;
     bool rd = false, wr = false;
-    // The footprint is the elements accessed, not a bound on them.
-    bool exact = true;
+    // A write of exactly its footprint: every element of it is written.
+    bool must = false;
     // The footprint is the whole of `leaf`.
     bool whole = false;
     TupleGen gen;
+    // The access's own operands `gen` reads: its indices, or its offsets,
+    // sizes and strides.
+    SmallVector<Value> operands;
     // The integers the footprint is computed from: the access's own and the
     // offsets of the views between it and the buffer.
     SmallVector<Value> footprintInputs;
@@ -435,10 +543,13 @@ private:
   Value karg;
   ArrayRef<int64_t> sizes;
   MemRefType rootTy;
-  // Per element of the buffer: a bit per core that writes / reads it.
-  std::vector<uint64_t> writers, readers;
+  // Per element of the buffer: a bit per core that may write / may read /
+  // must write it.
+  std::vector<uint64_t> writers, readers, mustWriters;
+  // Whether the access being enumerated certainly runs, as far as the loops
+  // around it go.
+  bool certain = true;
   int64_t budget = kBudget;
-  bool exact = true;
   std::optional<bool> analysed;
 
   // Integers are held as their signed value in their own width; an index is
@@ -471,11 +582,17 @@ private:
     if (auto c = getConstantIntValue(v))
       return c;
     if (auto arg = dyn_cast<BlockArgument>(v)) {
-      // A scalar the herd receives as an operand.
-      if (arg.getOwner()->getParentOp() == herd.getOperation())
+      if (arg.getOwner()->getParentOp() == herd.getOperation()) {
+        // A scalar the herd receives as an operand.
         for (unsigned i = 0; i < herd.getNumKernelOperands(); ++i)
           if (herd.getKernelArgument(i) == v)
             return eval(herd.getKernelOperand(i), vals, depth + 1);
+        // The herd's size along one of its dimensions.
+        for (auto [size, operand] :
+             llvm::zip(herd.getSize(), herd.getSizeOperands()))
+          if (size == v)
+            return eval(operand, vals, depth + 1);
+      }
       return std::nullopt;
     }
     Operation *def = v.getDefiningOp();
@@ -570,6 +687,37 @@ private:
         res.push_back(cast<IntegerAttr>(a).getInt());
       return res;
     };
+    // Result k is the linear index divided by the product of the basis
+    // elements after k, wrapped to basis element k; result 0 is not wrapped.
+    if (auto op = dyn_cast<affine::AffineDelinearizeIndexOp>(def)) {
+      auto linear = eval(op.getLinearIndex(), vals, depth + 1);
+      if (!linear)
+        return std::nullopt;
+      SmallVector<OpFoldResult> basis = op.getMixedBasis();
+      unsigned n = op.getNumResults();
+      unsigned k = cast<OpResult>(v).getResultNumber();
+      // The basis lists every result's bound, or every one but the first's.
+      auto bound = [&](unsigned i) -> std::optional<int64_t> {
+        unsigned j = i + basis.size() - n;
+        if (auto c = getConstantIntValue(basis[j]))
+          return c;
+        return eval(cast<Value>(basis[j]), vals, depth + 1);
+      };
+      int64_t stride = 1;
+      for (unsigned i = k + 1; i < n; ++i) {
+        auto b = bound(i);
+        if (!b || *b <= 0)
+          return std::nullopt;
+        stride *= *b;
+      }
+      int64_t q = llvm::divideFloorSigned(*linear, stride);
+      if (k == 0)
+        return q;
+      auto b = bound(k);
+      if (!b || *b <= 0)
+        return std::nullopt;
+      return q - llvm::divideFloorSigned(q, *b) * *b;
+    }
     std::optional<SmallVector<int64_t>> r;
     if (auto op = dyn_cast<affine::AffineApplyOp>(def))
       r = evalMap(op.getAffineMap(), op.getMapOperands());
@@ -745,68 +893,101 @@ private:
     return true;
   }
 
+  // The shape of `leaf`: its static shape, or the sizes of the subview that
+  // makes it, folded under `vals`.
+  std::optional<SmallVector<int64_t>> leafShape(Value leaf, const IvMap &vals) {
+    auto type = cast<MemRefType>(leaf.getType());
+    if (type.hasStaticShape())
+      return SmallVector<int64_t>(type.getShape());
+    auto sv = leaf.getDefiningOp<memref::SubViewOp>();
+    if (!sv)
+      return std::nullopt;
+    llvm::SmallBitVector dropped = sv.getDroppedDims();
+    SmallVector<int64_t> shape;
+    for (auto [d, size] : llvm::enumerate(sv.getMixedSizes())) {
+      if (dropped.test(d))
+        continue;
+      std::optional<int64_t> n = getConstantIntValue(size);
+      if (!n)
+        n = eval(cast<Value>(size), vals);
+      if (!n || *n < 0)
+        return std::nullopt;
+      shape.push_back(*n);
+    }
+    return shape;
+  }
+
   // Index tuples of `leaf` covered by an access pattern on it, in row-major
   // element order of `leaf`. Three empty lists mean the whole memref; fewer
   // offsets than sizes are leading zeros.
-  TupleGen patternTuples(MemRefType leafTy, SmallVector<OpFoldResult> offsets,
+  TupleGen patternTuples(Value leaf, SmallVector<OpFoldResult> offsets,
                          SmallVector<OpFoldResult> sizes,
                          SmallVector<OpFoldResult> strides) {
-    return
-        [offsets, sizes, strides, leafTy, this](const IvMap &vals, TupleFn f) {
-          if (!leafTy.hasStaticShape())
-            return false;
-          SmallVector<int64_t> o, s, st;
-          if (sizes.empty()) {
-            if (!offsets.empty() || !strides.empty())
-              return false;
-            o.push_back(0);
-            s.push_back(leafTy.getNumElements());
-            st.push_back(1);
-          } else {
-            if (strides.size() != sizes.size() || offsets.size() > sizes.size())
-              return false;
-            auto ev = [&](OpFoldResult r) -> std::optional<int64_t> {
-              if (auto c = getConstantIntValue(r))
-                return c;
-              return eval(cast<Value>(r), vals);
-            };
-            size_t pad = sizes.size() - offsets.size();
-            for (unsigned d = 0; d < sizes.size(); ++d) {
-              std::optional<int64_t> a = 0;
-              if (d >= pad)
-                a = ev(offsets[d - pad]);
-              auto b = ev(sizes[d]), c = ev(strides[d]);
-              if (!a || !b || !c)
-                return false;
-              o.push_back(*a), s.push_back(*b), st.push_back(*c);
-            }
-          }
-          SmallVector<int64_t> i(s.size(), 0);
-          for (int64_t k = 0, n = computeProduct(s); k < n; ++k) {
-            int64_t lin = 0;
-            for (unsigned d = 0; d < s.size(); ++d)
-              lin += (o[d] + i[d]) * st[d];
-            Tuple t(leafTy.getRank());
-            for (int d = leafTy.getRank() - 1; d >= 0; --d) {
-              t[d] = lin % leafTy.getDimSize(d);
-              lin /= leafTy.getDimSize(d);
-            }
-            if (!f(t))
-              return false;
-            for (int d = s.size() - 1; d >= 0; --d) {
-              if (++i[d] < s[d])
-                break;
-              i[d] = 0;
-            }
-          }
-          return true;
+    return [offsets, sizes, strides, leaf, this](const IvMap &vals, TupleFn f) {
+      std::optional<SmallVector<int64_t>> shape = leafShape(leaf, vals);
+      if (!shape)
+        return false;
+      SmallVector<int64_t> o, s, st;
+      if (sizes.empty()) {
+        if (!offsets.empty() || !strides.empty())
+          return false;
+        o.push_back(0);
+        s.push_back(computeProduct(*shape));
+        st.push_back(1);
+      } else {
+        if (strides.size() != sizes.size() || offsets.size() > sizes.size())
+          return false;
+        auto ev = [&](OpFoldResult r) -> std::optional<int64_t> {
+          if (auto c = getConstantIntValue(r))
+            return c;
+          return eval(cast<Value>(r), vals);
         };
+        size_t pad = sizes.size() - offsets.size();
+        for (unsigned d = 0; d < sizes.size(); ++d) {
+          std::optional<int64_t> a = 0;
+          if (d >= pad)
+            a = ev(offsets[d - pad]);
+          auto b = ev(sizes[d]), c = ev(strides[d]);
+          if (!a || !b || !c)
+            return false;
+          o.push_back(*a), s.push_back(*b), st.push_back(*c);
+        }
+      }
+      SmallVector<int64_t> i(s.size(), 0);
+      for (int64_t k = 0, n = computeProduct(s); k < n; ++k) {
+        int64_t lin = 0;
+        for (unsigned d = 0; d < s.size(); ++d)
+          lin += (o[d] + i[d]) * st[d];
+        Tuple t(shape->size());
+        for (int d = shape->size() - 1; d >= 0; --d) {
+          t[d] = lin % (*shape)[d];
+          lin /= (*shape)[d];
+        }
+        if (!f(t))
+          return false;
+        for (int d = s.size() - 1; d >= 0; --d) {
+          if (++i[d] < s[d])
+            break;
+          i[d] = 0;
+        }
+      }
+      return true;
+    };
   }
 
   // How `user` accesses `leaf`; std::nullopt if the analysis cannot tell.
   std::optional<Access> classify(Operation *user, Value leaf) {
     auto leafTy = cast<MemRefType>(leaf.getType());
     Access a{user, leaf};
+    auto pattern = [&](SmallVector<OpFoldResult> offsets,
+                       SmallVector<OpFoldResult> sizes,
+                       SmallVector<OpFoldResult> strides) {
+      for (ArrayRef<OpFoldResult> list : {offsets, sizes, strides})
+        for (OpFoldResult r : list)
+          if (auto v = dyn_cast<Value>(r))
+            a.operands.push_back(v);
+      a.gen = patternTuples(leaf, offsets, sizes, strides);
+    };
     auto indexTuple = [this](ValueRange indices) -> TupleGen {
       SmallVector<Value> idx(indices);
       return [this, idx](const IvMap &vals, TupleFn f) {
@@ -822,11 +1003,13 @@ private:
     };
     if (auto ld = dyn_cast<memref::LoadOp>(user)) {
       a.rd = true;
+      a.operands.assign(ld.getIndices().begin(), ld.getIndices().end());
       a.gen = indexTuple(ld.getIndices());
       return a;
     }
     if (auto st = dyn_cast<memref::StoreOp>(user)) {
-      a.wr = true;
+      a.wr = a.must = true;
+      a.operands.assign(st.getIndices().begin(), st.getIndices().end());
       a.gen = indexTuple(st.getIndices());
       return a;
     }
@@ -838,14 +1021,22 @@ private:
       a.rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
       a.wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
       // A masked transfer skips the lanes it masks off.
-      a.exact = !xfer.getMask();
+      a.must = a.wr && !xfer.getMask();
       SmallVector<Value> idx(xfer.getIndices());
+      a.operands = idx;
       SmallVector<int64_t> shape(xfer.getVectorType().getShape());
       if (shape.size() > idx.size())
         return std::nullopt;
-      if (!leafTy.hasStaticShape())
+      // The memref's shape is needed only to drop lanes outside it, which a
+      // transfer marked in bounds in every dimension has none of.
+      bool allInBounds =
+          llvm::all_of(llvm::seq<unsigned>(0, xfer.getVectorType().getRank()),
+                       [&](unsigned d) { return xfer.isDimInBounds(d); });
+      if (!allInBounds && !leafTy.hasStaticShape())
         return std::nullopt;
-      SmallVector<int64_t> leafShape(leafTy.getShape());
+      SmallVector<int64_t> leafShape;
+      if (leafTy.hasStaticShape())
+        llvm::append_range(leafShape, leafTy.getShape());
       a.gen = [this, idx, shape, leafShape](const IvMap &vals, TupleFn f) {
         Tuple base;
         for (Value i : idx) {
@@ -862,8 +1053,9 @@ private:
           for (unsigned j = 0; j < k; ++j) {
             t[r - k + j] += vi[j];
             // A lane outside the memref is neither read nor written.
-            inBounds &=
-                t[r - k + j] >= 0 && t[r - k + j] < leafShape[r - k + j];
+            if (!leafShape.empty())
+              inBounds &=
+                  t[r - k + j] >= 0 && t[r - k + j] < leafShape[r - k + j];
           }
           if (inBounds && !f(t))
             return false;
@@ -879,21 +1071,26 @@ private:
     }
     if (auto chan = dyn_cast<air::ChannelInterface>(user)) {
       (isa<air::ChannelGetOp>(user) ? a.wr : a.rd) = true;
+      a.must = a.wr;
       a.whole = chan.getMixedSizes().empty() && chan.getMixedOffsets().empty();
-      a.gen = patternTuples(leafTy, chan.getMixedOffsets(),
-                            chan.getMixedSizes(), chan.getMixedStrides());
+      pattern(chan.getMixedOffsets(), chan.getMixedSizes(),
+              chan.getMixedStrides());
       return a;
     }
     if (auto dma = dyn_cast<air::DmaMemcpyNdOp>(user)) {
       if (dma.getSrcMemref() == leaf) {
         a.rd = true;
-        a.gen = patternTuples(leafTy, dma.getMixedSrcOffsets(),
-                              dma.getMixedSrcSizes(), dma.getMixedSrcStrides());
+        pattern(dma.getMixedSrcOffsets(), dma.getMixedSrcSizes(),
+                dma.getMixedSrcStrides());
       } else {
-        a.wr = true;
-        a.gen = patternTuples(leafTy, dma.getMixedDstOffsets(),
-                              dma.getMixedDstSizes(), dma.getMixedDstStrides());
+        a.wr = a.must = true;
+        pattern(dma.getMixedDstOffsets(), dma.getMixedDstSizes(),
+                dma.getMixedDstStrides());
       }
+      a.whole = a.rd ? dma.getMixedSrcOffsets().empty() &&
+                           dma.getMixedSrcSizes().empty()
+                     : dma.getMixedDstOffsets().empty() &&
+                           dma.getMixedDstSizes().empty();
       return a;
     }
     // An external kernel, by the lock allocator's convention: the last memref
@@ -907,21 +1104,23 @@ private:
           break;
         }
       (last == leaf ? a.wr : a.rd) = true;
-      a.exact = false;
       a.whole = true;
-      a.gen = patternTuples(leafTy, {}, {}, {});
+      a.gen = patternTuples(leaf, {}, {}, {});
       return a;
     }
-    // An op known by its memory effects: the whole operand is a bound, and
-    // exact only for a linalg op's output, every element of which it writes.
+    // An op known by its memory effects: the whole operand is a bound. A
+    // linalg op writes every element of an output it indexes by a projected
+    // permutation.
     if (isa<MemoryEffectOpInterface>(user)) {
       a.rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
       a.wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
-      a.exact = false;
       if (auto linalgOp = dyn_cast<linalg::LinalgOp>(user))
-        a.exact = !a.rd && llvm::is_contained(linalgOp.getDpsInits(), leaf);
+        for (OpOperand &init : linalgOp.getDpsInitsMutable())
+          if (init.get() == leaf &&
+              linalgOp.getMatchingIndexingMap(&init).isProjectedPermutation())
+            a.must = a.wr;
       a.whole = true;
-      a.gen = patternTuples(leafTy, {}, {}, {});
+      a.gen = patternTuples(leaf, {}, {}, {});
       return a;
     }
     return std::nullopt;
@@ -930,10 +1129,15 @@ private:
   struct Loop {
     Value iv;
     OpFoldResult lb, ub, step;
+    // For an scf.for, its integer iter_args are followed across iterations.
+    scf::ForOp forOp = nullptr;
     // Whether the access depends on this loop's induction variable. A loop it
     // does not depend on touches the same elements every iteration, so one
     // iteration stands for all.
     bool matters = true;
+    // Whether the elements touched depend on it, rather than only whether the
+    // access runs (a guard, or the trip count of an inner loop).
+    bool footprint = true;
   };
 
   // Whether `v` is computed from `iv`. A value from an op with regions may
@@ -941,6 +1145,11 @@ private:
   static bool dependsOn(Value v, Value iv, llvm::SmallPtrSetImpl<Value> &seen) {
     if (v == iv)
       return true;
+    // A value the loop carries from one iteration to the next.
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      if (auto ivArg = dyn_cast<BlockArgument>(iv))
+        if (arg.getOwner() == ivArg.getOwner())
+          return true;
     if (!seen.insert(v).second)
       return false;
     Operation *def = v.getDefiningOp();
@@ -963,13 +1172,44 @@ private:
   // it and the buffer, the guards around it and the bounds of the loops
   // around it are all it reads.
   void markLoopsThatMatter(const Access &a, SmallVector<Loop> &loops) {
-    SmallVector<Value> read(a.user->getOperands());
+    auto integers = [](SmallVector<Value> &vs) {
+      llvm::erase_if(vs, [](Value v) {
+        return !isa<IndexType, IntegerType>(v.getType());
+      });
+    };
+    auto dependsOnLoop = [&](ArrayRef<Value> vs, Loop &l) {
+      llvm::SmallPtrSet<Value, 16> seen;
+      return llvm::any_of(vs,
+                          [&](Value v) { return dependsOn(v, l.iv, seen); });
+    };
+    // The footprint depends on the access's indices or offsets, sizes and
+    // strides, and on its views. A channel's indices and an external kernel's
+    // scalar arguments do not change it.
+    SmallVector<Value> read(a.operands);
     for (Value v = a.leaf; v != karg;) {
       Operation *def = v.getDefiningOp();
       if (!def || def->getNumOperands() == 0)
         break;
       llvm::append_range(read, def->getOperands());
       v = def->getOperand(0);
+    }
+    // The elements touched: those inputs, and the bounds of the loops they
+    // depend on, which decide the induction variables' values.
+    SmallVector<Value> fp(read);
+    integers(fp);
+    for (Loop &l : loops)
+      l.footprint = false;
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (Loop &l : loops) {
+        if (l.footprint || !dependsOnLoop(fp, l))
+          continue;
+        l.footprint = grew = true;
+        for (OpFoldResult b : {l.lb, l.ub, l.step})
+          if (auto v = dyn_cast<Value>(b))
+            fp.push_back(v);
+        integers(fp);
+      }
     }
     for (Operation *p = a.user->getParentOp(); p != herd.getOperation();
          p = p->getParentOp()) {
@@ -986,14 +1226,9 @@ private:
           read.push_back(v);
     // Only integers decide which elements are touched: not the async tokens
     // an access waits for, nor the data it moves.
-    llvm::erase_if(read, [](Value v) {
-      return !isa<IndexType, IntegerType>(v.getType());
-    });
-    for (Loop &l : loops) {
-      llvm::SmallPtrSet<Value, 16> seen;
-      l.matters =
-          llvm::any_of(read, [&](Value v) { return dependsOn(v, l.iv, seen); });
-    }
+    integers(read);
+    for (Loop &l : loops)
+      l.matters = dependsOnLoop(read, l);
   }
 
   // The loops between `op` and the herd body, outermost first.
@@ -1001,8 +1236,10 @@ private:
     for (Operation *p = op->getParentOp(); p != herd.getOperation();
          p = p->getParentOp()) {
       if (auto f = dyn_cast<scf::ForOp>(p)) {
-        loops.push_back({f.getInductionVar(), f.getLowerBound(),
-                         f.getUpperBound(), f.getStep()});
+        Loop l{f.getInductionVar(), f.getLowerBound(), f.getUpperBound(),
+               f.getStep()};
+        l.forOp = f;
+        loops.push_back(l);
       } else if (auto par = dyn_cast<scf::ParallelOp>(p)) {
         for (unsigned i = 0; i < par.getNumLoops(); ++i)
           loops.push_back({par.getInductionVars()[i], par.getLowerBound()[i],
@@ -1024,24 +1261,12 @@ private:
     return true;
   }
 
-  // Records, for every core, the elements each access touches. False if the
-  // accesses cannot be analysed.
-  bool run() {
-    if (analysed)
-      return *analysed;
-    analysed = false;
-    rootTy = dyn_cast<MemRefType>(karg.getType());
-    int64_t numCores = computeProduct(sizes);
-    if (!rootTy || !rootTy.hasStaticShape() || numCores > 64)
-      return false;
-    int64_t numElements = rootTy.getNumElements();
-    if (numElements > kBudget)
-      return false;
-    writers.assign(numElements, 0);
-    readers.assign(numElements, 0);
+  using AccessList = SmallVector<std::pair<Access, SmallVector<Loop>>, 4>;
 
-    // Every access to the buffer, through its views.
-    SmallVector<std::pair<Access, SmallVector<Loop>>> accesses;
+  // Every access to the buffer, through its views, with the loops around it.
+  // False if some access cannot be classified.
+  bool collectAccesses(AccessList &accesses) {
+    rootTy = dyn_cast<MemRefType>(karg.getType());
     SmallVector<Value> worklist{karg};
     while (!worklist.empty()) {
       Value v = worklist.pop_back_val();
@@ -1058,7 +1283,7 @@ private:
         if (!a || !enclosingLoops(user, loops))
           return false;
         if (a->rd || a->wr) {
-          for (Value o : user->getOperands())
+          for (Value o : a->operands)
             if (isa<IndexType, IntegerType>(o.getType()))
               a->footprintInputs.push_back(o);
           for (Value w = a->leaf; w != karg;) {
@@ -1075,6 +1300,70 @@ private:
         }
       }
     }
+    return true;
+  }
+
+  // Calls `f` with each element of the buffer `acc` touches under `iv`. False
+  // if the elements cannot be computed or the budget runs out.
+  bool forEachElement(const Access &acc, const IvMap &iv,
+                      function_ref<void(int64_t)> f) {
+    int64_t numElements = rootTy.getNumElements();
+    // The whole buffer itself: no index to map.
+    if (acc.whole && acc.leaf == karg) {
+      budget -= numElements;
+      if (budget < 0)
+        return false;
+      for (int64_t e = 0; e < numElements; ++e)
+        f(e);
+      return true;
+    }
+    // Every view between the access and the buffer is affine in the element's
+    // position, so the buffer element of a leaf index tuple is
+    // base + sum(t[k] * step[k]).
+    int64_t leafRank = cast<MemRefType>(acc.leaf.getType()).getRank();
+    int64_t base;
+    SmallVector<int64_t> step(leafRank);
+    Tuple probe(leafRank, 0);
+    if (!rootPosition(acc.leaf, probe, iv, base))
+      return false;
+    for (int64_t k = 0; k < leafRank; ++k) {
+      Tuple unit(leafRank, 0);
+      unit[k] = 1;
+      if (!rootPosition(acc.leaf, unit, iv, step[k]))
+        return false;
+      step[k] -= base;
+    }
+    return acc.gen(iv, [&](Tuple &t) {
+      if (--budget < 0)
+        return false;
+      int64_t e = base;
+      for (int64_t k = 0; k < leafRank; ++k)
+        e += t[k] * step[k];
+      if (e < 0 || e >= numElements)
+        return false;
+      f(e);
+      return true;
+    });
+  }
+
+  // Records, for every core, the elements each access touches. False if the
+  // accesses cannot be analysed.
+  bool run() {
+    if (analysed)
+      return *analysed;
+    analysed = false;
+    AccessList accesses;
+    if (!collectAccesses(accesses))
+      return false;
+    int64_t numCores = computeProduct(sizes);
+    if (!rootTy || !rootTy.hasStaticShape() || numCores > 64)
+      return false;
+    int64_t numElements = rootTy.getNumElements();
+    if (numElements > kBudget)
+      return false;
+    writers.assign(numElements, 0);
+    readers.assign(numElements, 0);
+    mustWriters.assign(numElements, 0);
 
     ArrayRef<BlockArgument> ids = herd.getIds();
     for (int64_t core = 0; core < numCores; ++core) {
@@ -1084,19 +1373,18 @@ private:
         rem /= sizes[d];
       }
       for (auto &[a, loops] : accesses) {
-        exact &= a.exact;
         Access &acc = a;
         // Footprints already recorded for this core, by the values of their
-        // inputs: the same inputs touch the same elements.
-        std::set<SmallVector<int64_t>> recorded;
+        // inputs (the same inputs touch the same elements), and whether as
+        // certainly run.
+        std::map<SmallVector<int64_t>, bool> recorded;
         auto record = [&](const IvMap &iv) {
+          // An access under a guard that does not fold is counted, but not as
+          // certain.
           std::optional<bool> r = reached(acc.user, iv);
-          if (!r) {
-            // A guard the analysis cannot fold: count the access.
-            exact = false;
-          } else if (!*r) {
+          if (r && !*r)
             return true;
-          }
+          bool must = acc.must && certain && r.has_value();
           SmallVector<int64_t> key;
           for (Value in : acc.footprintInputs) {
             std::optional<int64_t> x = eval(in, iv);
@@ -1106,53 +1394,20 @@ private:
             }
             key.push_back(*x);
           }
-          if (key.size() == acc.footprintInputs.size() &&
-              !recorded.insert(key).second)
-            return true;
-          // The whole buffer itself: no index to map.
-          if (acc.whole && acc.leaf == karg) {
-            budget -= numElements;
-            if (budget < 0)
-              return false;
-            for (int64_t e = 0; e < numElements; ++e) {
-              if (acc.wr)
-                writers[e] |= uint64_t(1) << core;
-              if (acc.rd)
-                readers[e] |= uint64_t(1) << core;
-            }
-            return true;
+          if (key.size() == acc.footprintInputs.size()) {
+            auto [it, fresh] = recorded.try_emplace(key, must);
+            if (!fresh && (it->second || !must))
+              return true;
+            it->second = must;
           }
-          // Every view between the access and the buffer is affine in the
-          // element's position, so the buffer element of a leaf index tuple
-          // is base + sum(t[k] * step[k]).
-          int64_t leafRank = cast<MemRefType>(acc.leaf.getType()).getRank();
-          int64_t base;
-          SmallVector<int64_t> step(leafRank);
-          {
-            Tuple probe(leafRank, 0);
-            if (!rootPosition(acc.leaf, probe, iv, base))
-              return false;
-            for (int64_t k = 0; k < leafRank; ++k) {
-              Tuple unit(leafRank, 0);
-              unit[k] = 1;
-              if (!rootPosition(acc.leaf, unit, iv, step[k]))
-                return false;
-              step[k] -= base;
-            }
-          }
-          return acc.gen(iv, [&](Tuple &t) {
-            if (--budget < 0)
-              return false;
-            int64_t e = base;
-            for (int64_t k = 0; k < leafRank; ++k)
-              e += t[k] * step[k];
-            if (e < 0 || e >= numElements)
-              return false;
+          uint64_t bit = uint64_t(1) << core;
+          return forEachElement(acc, iv, [&](int64_t e) {
             if (acc.wr)
-              writers[e] |= uint64_t(1) << core;
+              writers[e] |= bit;
             if (acc.rd)
-              readers[e] |= uint64_t(1) << core;
-            return true;
+              readers[e] |= bit;
+            if (must)
+              mustWriters[e] |= bit;
           });
         };
         if (!enumerate(loops, 0, vals, record))
@@ -1161,6 +1416,84 @@ private:
     }
     analysed = true;
     return true;
+  }
+
+  // The number of elements of the buffer, if its shape is static and small
+  // enough to enumerate; otherwise 0.
+  int64_t numElements() const {
+    if (!rootTy || !rootTy.hasStaticShape() ||
+        rootTy.getNumElements() > kBudget)
+      return 0;
+    return rootTy.getNumElements();
+  }
+
+  // The elements of the buffer that running `x` certainly writes on the core
+  // with tile ids `coreVals`: those of the exact writes nested in `x`, through
+  // loops inside `x` with known bounds and guards that fold. Writes whose
+  // elements depend on loops around `x` do not count.
+  llvm::BitVector writtenBy(Operation *x, const AccessList &accesses,
+                            const IvMap &coreVals) {
+    llvm::BitVector hit(numElements());
+    if (hit.empty())
+      return hit;
+    for (const auto &entry : accesses) {
+      const Access &a = entry.first;
+      if (!a.must || !a.wr || !x->isProperAncestor(a.user))
+        continue;
+      std::optional<SmallVector<Loop>> inner = loopsInside(x, entry.second);
+      if (!inner)
+        continue;
+      IvMap vals = coreVals;
+      llvm::BitVector mine(hit.size());
+      bool complete = enumerate(*inner, 0, vals, [&](const IvMap &iv) {
+        if (reached(a.user, iv) != std::optional<bool>(true))
+          return true;
+        return forEachElement(a, iv, [&](int64_t e) { mine.set(e); });
+      });
+      if (complete)
+        hit |= mine;
+    }
+    return hit;
+  }
+
+  // The elements of the buffer `r` reads on the core with tile ids
+  // `coreVals`, over every iteration of the loops around it inside `a`; or
+  // std::nullopt if they depend on loops around `a` or cannot be enumerated.
+  std::optional<llvm::BitVector> readBy(const Access &r, ArrayRef<Loop> loops,
+                                        Operation *a, const IvMap &coreVals) {
+    llvm::BitVector hit(numElements());
+    if (hit.empty())
+      return std::nullopt;
+    std::optional<SmallVector<Loop>> inner = loopsInside(a, loops);
+    if (!inner)
+      return std::nullopt;
+    IvMap vals = coreVals;
+    bool complete = enumerate(*inner, 0, vals, [&](const IvMap &iv) {
+      if (reached(r.user, iv) == std::optional<bool>(false))
+        return true;
+      return forEachElement(r, iv, [&](int64_t e) { hit.set(e); });
+    });
+    if (!complete)
+      return std::nullopt;
+    return hit;
+  }
+
+  // Of `loops`, those inside `op`, each to be run through every iteration;
+  // std::nullopt if the access depends on one of the others.
+  static std::optional<SmallVector<Loop>> loopsInside(Operation *op,
+                                                      ArrayRef<Loop> loops) {
+    SmallVector<Loop> inner;
+    for (const Loop &l : loops) {
+      Value iv = l.iv;
+      if (op->isAncestor(iv.getParentBlock()->getParentOp())) {
+        Loop each = l;
+        each.matters = each.footprint = true;
+        inner.push_back(each);
+      } else if (l.matters) {
+        return std::nullopt;
+      }
+    }
+    return inner;
   }
 
   bool enumerate(ArrayRef<Loop> loops, unsigned li, IvMap &vals,
@@ -1174,26 +1507,59 @@ private:
       return eval(cast<Value>(r), vals);
     };
     auto lb = ev(l.lb), ub = ev(l.ub), step = ev(l.step);
-    if (!l.matters) {
+    bool known = lb && ub && step && *step > 0;
+    // A loop the elements do not depend on runs the access zero or more
+    // times; unless it is known to run, the access may not happen.
+    if (!l.matters || (!l.footprint && !known)) {
       if (lb && ub && *lb >= *ub)
         return true;
-      // Unless the loop is known to run, the access may not happen.
-      if (!lb || !ub)
-        exact = false;
       if (--budget < 0)
         return false;
-      return enumerate(loops, li + 1, vals, body);
+      bool outer = certain;
+      certain &= lb && ub;
+      bool ok = enumerate(loops, li + 1, vals, body);
+      certain = outer;
+      return ok;
     }
-    if (!lb || !ub || !step || *step <= 0)
+    if (!known)
       return false;
+    // Integer values the loop carries: the initial ones, then each
+    // iteration's yield.
+    SmallVector<std::pair<Value, Value>> carried;
+    scf::ForOp forOp = l.forOp;
+    if (forOp)
+      for (auto [arg, init] :
+           llvm::zip(forOp.getRegionIterArgs(), forOp.getInitArgs()))
+        if (isa<IndexType, IntegerType>(arg.getType()))
+          carried.push_back({arg, init});
+    auto bind = [&](Value arg, std::optional<int64_t> x) {
+      if (x)
+        vals[arg] = *x;
+      else
+        vals.erase(arg);
+    };
+    for (auto [arg, init] : carried)
+      bind(arg, eval(init, vals));
     for (int64_t x = *lb; x < *ub; x += *step) {
       if (--budget < 0)
         return false;
       vals[l.iv] = x;
       if (!enumerate(loops, li + 1, vals, body))
         return false;
+      if (carried.empty())
+        continue;
+      Operation *yield = forOp.getBody()->getTerminator();
+      SmallVector<std::optional<int64_t>> next;
+      for (auto [arg, init] : carried)
+        next.push_back(
+            eval(yield->getOperand(cast<BlockArgument>(arg).getArgNumber() - 1),
+                 vals));
+      for (auto [c, x] : llvm::zip(carried, next))
+        bind(c.first, x);
     }
     vals.erase(l.iv);
+    for (auto [arg, init] : carried)
+      vals.erase(arg);
     return true;
   }
 };
@@ -1236,172 +1602,95 @@ std::optional<bool> air::herdCoresUseDisjointElements(air::HerdOp herd,
 }
 
 std::optional<bool>
-air::herdCoresCommunicateThroughBuffer(air::HerdOp herd, Value memrefOperand) {
+air::herdCoresMayCommunicateThroughBuffer(air::HerdOp herd,
+                                          Value memrefOperand) {
   Value karg = singleTiedArgument(herd, memrefOperand);
   auto sizes = constantHerdSizes(herd);
   if (!karg || !sizes)
     return std::nullopt;
-  return HerdElementAccesses(herd, karg, *sizes).coresCommunicate();
+  return HerdElementAccesses(herd, karg, *sizes).coresMayCommunicate();
 }
 
-// The core-level rule: some reader core is not a writer core, or an
-// iv-guarded external kernel hands the buffer to another core.
-static bool coresHandOffBuffer(air::HerdOp herd, Value memrefOperand) {
-  auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
-  if (!memrefTy || !air::isL1(memrefTy))
+namespace {
+// Whether `memref` is already a copy per core: its alloc, or the air.execute
+// around it, carries air.shrinkage = true.
+bool shrunkPerCore(Value memref) {
+  auto marked = [](Operation *op) {
+    auto attr = op->getAttrOfType<BoolAttr>("air.shrinkage");
+    return attr && attr.getValue();
+  };
+  Operation *def = memref.getDefiningOp();
+  if (!def)
     return false;
-  Value karg = herd.getTiedKernelArgument(memrefOperand);
-  if (!karg)
-    return false;
+  if (marked(def))
+    return true;
+  auto exec = dyn_cast<air::ExecuteOp>(def);
+  return exec && llvm::any_of(exec.getChildOps(),
+                              [&](Operation &child) { return marked(&child); });
+}
 
-  ArrayRef<BlockArgument> ids = herd.getIds();
-  SmallVector<int64_t> sizes;
-  for (Value sz : herd.getSizeOperands()) {
-    auto c = getConstantIntValue(sz);
-    if (!c || *c <= 0)
-      return false;
-    sizes.push_back(*c);
-  }
-  int64_t numCores = 1;
-  for (int64_t s : sizes)
-    numCores *= s;
-  if (numCores <= 1 || sizes.size() != ids.size())
-    return false;
-
-  // Collect the block arg and its view aliases (subview / collapse / expand /
-  // cast / transpose) so leaf read/write ops are reached.
-  llvm::SmallDenseSet<Value> aliases;
-  aliases.insert(karg);
-  SmallVector<Value> wl{karg};
-  while (!wl.empty()) {
-    Value v = wl.pop_back_val();
-    for (Operation *u : v.getUsers()) {
-      if (isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp,
-              memref::CastOp, memref::ReinterpretCastOp, memref::TransposeOp>(
-              u)) {
-        Value r = u->getResult(0);
-        if (aliases.insert(r).second)
-          wl.push_back(r);
-      }
-    }
-  }
-
-  Region &body = herd.getBody();
-  llvm::SmallSet<int64_t, 8> readerCores, writerCores;
-  for (int64_t lin = 0; lin < numCores; ++lin) {
-    int64_t rem = lin;
-    llvm::DenseMap<Value, int64_t> ivVals;
-    for (size_t d = 0; d < sizes.size(); ++d) {
-      ivVals[ids[d]] = rem % sizes[d];
-      rem /= sizes[d];
-    }
-    for (Value alias : aliases) {
-      for (Operation *user : alias.getUsers()) {
-        if (!reachableUnderIvs(user, body, ivVals))
-          continue;
-        if (mlir::hasEffect<mlir::MemoryEffects::Write>(user, alias))
-          writerCores.insert(lin);
-        if (mlir::hasEffect<mlir::MemoryEffects::Read>(user, alias))
-          readerCores.insert(lin);
-      }
-    }
-  }
-
-  // Opaque external calls (an external kernel with no visible
-  // MemoryEffectOpInterface) hide their buffer read/write behind the call
-  // boundary, so the effect-based scan above cannot see them. Classify the
-  // buffer operand of such a call by the same convention the lock allocator
-  // uses -- the LAST memref operand is written (producer), an earlier memref
-  // operand is read (consumer) -- into SEPARATE producer/consumer core sets.
-  // Only consider iv-GUARDED calls, i.e. reachable on a strict, non-empty
-  // subset of the cores (a genuine role split where a producer core runs one
-  // kernel under one tile-id guard and a consumer runs another under a
-  // different guard). A call reachable on EVERY core is replication, not
-  // communication (each PE independently touches its own operand copy). These
-  // sets are kept separate from the visible reader/writer sets on purpose: they
-  // only ADD the ability to detect a cross-core hand-off hidden behind a kernel
-  // call, and never alter the visible-access decision, so a buffer with no
-  // opaque call keeps its exact prior sharing behavior.
-  llvm::SmallSet<int64_t, 8> opaqueProducerCores, opaqueConsumerCores;
-  {
-    llvm::SmallDenseSet<Operation *> opaqueCalls;
-    for (Value alias : aliases)
-      for (Operation *user : alias.getUsers())
-        // `user` is a user of `alias`, so the buffer is already one of its
-        // operands; no need to re-scan. The set dedups calls seen via aliases.
-        if (isa<mlir::CallOpInterface>(user) &&
-            !isa<mlir::MemoryEffectOpInterface>(user))
-          opaqueCalls.insert(user);
-    for (Operation *call : opaqueCalls) {
-      // The buffer is a producer of this call iff it is the last memref
-      // operand.
-      int lastMemrefIdx = -1;
-      for (int i = (int)call->getNumOperands() - 1; i >= 0; --i)
-        if (isa<MemRefType>(call->getOperand(i).getType())) {
-          lastMemrefIdx = i;
-          break;
-        }
-      bool bufferIsProducer = lastMemrefIdx >= 0 &&
-                              aliases.contains(call->getOperand(lastMemrefIdx));
-      llvm::SmallSet<int64_t, 8> callCores;
-      for (int64_t lin = 0; lin < numCores; ++lin) {
-        int64_t rem = lin;
-        llvm::DenseMap<Value, int64_t> ivVals;
-        for (size_t d = 0; d < sizes.size(); ++d) {
-          ivVals[ids[d]] = rem % sizes[d];
-          rem /= sizes[d];
-        }
-        if (reachableUnderIvs(call, body, ivVals))
-          callCores.insert(lin);
-      }
-      if (callCores.empty() || (int64_t)callCores.size() >= numCores)
-        continue; // ubiquitous (replication) or dead -- not communication.
-      for (int64_t lin : callCores)
-        (bufferIsProducer ? opaqueProducerCores : opaqueConsumerCores)
-            .insert(lin);
-    }
-  }
-
-  // Visible producer/consumer decision (unchanged): a write must exist, and
-  // some reader core consumes a write that lands on a different core.
-  if (!writerCores.empty())
-    for (int64_t r : readerCores)
-      if (!writerCores.contains(r))
-        return true;
-
-  // Opaque hand-off (purely additive): an iv-guarded producer core that writes
-  // the buffer through an external kernel, whose result is consumed on a
-  // DIFFERENT core -- either an opaque consumer, or a visible/channel reader.
-  // This is the external-kernel producer/consumer split the effect scan misses
-  // (e.g. a lead core assembles a packet with one kernel while a partner core
-  // writes its row with another, and the lead streams the whole buffer out via
-  // a channel put). Requires an opaque producer, so buffers touched only by
-  // visible ops / channels are decided entirely by the check above.
-  for (int64_t p : opaqueProducerCores) {
-    for (int64_t c : opaqueConsumerCores)
-      if (c != p)
-        return true;
-    for (int64_t c : readerCores)
-      if (c != p)
-        return true;
+// Whether the cores of `herd` may communicate through an L1 operand other
+// than `memrefOperand` that is not already a copy per core.
+bool herdCoresShareAnotherBuffer(air::HerdOp herd, Value memrefOperand) {
+  for (Value operand : herd.getKernelOperands()) {
+    auto ty = dyn_cast<MemRefType>(operand.getType());
+    if (operand == memrefOperand || !ty || !air::isL1(ty) ||
+        shrunkPerCore(operand))
+      continue;
+    if (air::herdCoresMayCommunicateThroughBuffer(herd, operand).value_or(true))
+      return true;
   }
   return false;
+}
+} // namespace
+
+std::optional<bool> air::herdCoresWriteBeforeReading(air::HerdOp herd,
+                                                     Value memrefOperand) {
+  Value karg = singleTiedArgument(herd, memrefOperand);
+  auto sizes = constantHerdSizes(herd);
+  if (!karg || !sizes)
+    return std::nullopt;
+  return HerdElementAccesses(herd, karg, *sizes).coresWriteBeforeReading();
+}
+
+bool air::herdBufferIsPerCoreScratch(air::HerdOp herd, Value memrefOperand) {
+  if (!air::herdCoresWriteBeforeReading(herd, memrefOperand).value_or(false))
+    return false;
+  // A copy per core loses what the cores leave in the buffer, so nothing in
+  // the herd's function may read it after the herd, unless it too writes it
+  // first. Users outside that function are not program order after the herd.
+  auto func = herd->getParentOfType<FunctionOpInterface>();
+  for (Operation *user : memrefOperand.getUsers()) {
+    if (user == herd.getOperation() || isa<memref::DeallocOp>(user) ||
+        (func && !func->isAncestor(user)))
+      continue;
+    auto other = dyn_cast<air::HerdOp>(user);
+    if (!other ||
+        !air::herdCoresWriteBeforeReading(other, memrefOperand).value_or(false))
+      return false;
+  }
+  return !herdCoresShareAnotherBuffer(herd, memrefOperand);
 }
 
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
                                            Value memrefOperand) {
   auto memrefTy = dyn_cast<MemRefType>(memrefOperand.getType());
-  bool l1 = memrefTy && air::isL1(memrefTy);
-  // The element tests only overrule the core-level rule: each core touching
-  // only elements no other core writes needs no sharing, whatever the rule
-  // guesses from which cores read and write; and a core that reads elements
-  // only another core writes communicates through the buffer, whatever else
-  // the cores do with it.
-  if (coresHandOffBuffer(herd, memrefOperand))
-    return !(l1 &&
-             herdCoresUseDisjointElements(herd, memrefOperand).value_or(false));
-  return l1 &&
-         herdCoresCommunicateThroughBuffer(herd, memrefOperand).value_or(false);
+  if (!memrefTy || !air::isL1(memrefTy) ||
+      !herd.getTiedKernelArgument(memrefOperand))
+    return false;
+  // With one core, one buffer is that core's own; and a buffer marked
+  // air.shrinkage is already a copy per core.
+  auto sizes = constantHerdSizes(herd);
+  if ((sizes && computeProduct(*sizes) <= 1) || shrunkPerCore(memrefOperand))
+    return false;
+  // An L1 buffer allocated outside the herd is one buffer the cores share. It
+  // is a copy per core only when that cannot be told apart from sharing it:
+  // no core touches an element another core writes, or each core writes all
+  // of it before reading it and reads it only in between (a scratch buffer
+  // hoisted out of the herd). Otherwise it stays shared.
+  return !air::herdCoresUseDisjointElements(herd, memrefOperand)
+              .value_or(false) &&
+         !air::herdBufferIsPerCoreScratch(herd, memrefOperand);
 }
 
 // Get the parent air.hierarchy op of a tile id

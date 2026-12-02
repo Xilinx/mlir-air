@@ -341,3 +341,183 @@ module {
     return
   }
 }
+
+// -----
+// func.call with an iv-dependent scalar arg: the kernel may use the scalar
+// as an offset, but nothing shows that the cores touch disjoint parts of the
+// buffer, which all of them share.
+module {
+  func.func private @opaque_kernel(memref<2048xi8, 2 : i32>, i32)
+  func.func @funccall_iv_dep_scalar() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<2048xi8, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<2048xi8, 2 : i32> {
+      %c1024_i32 = arith.constant 1024 : i32
+      %xi32 = arith.index_cast %x : index to i32
+      %off = arith.muli %xi32, %c1024_i32 : i32
+      // expected-note@+1 {{access here}}
+      func.call @opaque_kernel(%arg, %off)
+        : (memref<2048xi8, 2 : i32>, i32) -> ()
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// A channel.get with an iv-dependent channel index writes the whole buffer on
+// every core: the cores share it, and every one overwrites all of it.
+module {
+  air.channel @ch_perPE [4]
+  func.func private @opaque3(memref<32x32xbf16, 2 : i32>)
+  func.func @two_pass_perPE_replication() {
+    %c4 = arith.constant 4 : index
+    %a = memref.alloc() : memref<32x32xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c4, %sy = %c4)
+        args(%arg = %a) : memref<32x32xbf16, 2 : i32> {
+      air.channel.get @ch_perPE[%x] (%arg[] [] [])
+        : (memref<32x32xbf16, 2 : i32>)
+      // expected-note@+1 {{access here}}
+      func.call @opaque3(%arg) : (memref<32x32xbf16, 2 : i32>) -> ()
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+
+// -----
+// Every core reads the shared buffer and then fills it: a core may read what
+// another core's fill left there, so the buffer is not scratch a core owns.
+module {
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @every_core_reads_then_fills() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %cst = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      // expected-note@+1 {{access here}}
+      linalg.fill ins(%cst : bf16) outs(%arg : memref<64xbf16, 2 : i32>)
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Every core receives only the first 16 elements, with static offsets, and
+// then reads the whole buffer: the rest of it is not written before the read.
+module {
+  air.channel @head [2, 2]
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_partly_written() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      air.channel.get @head[%x, %y] (%arg[0] [16] [1]) : (memref<64xbf16, 2 : i32>)
+      // expected-note@+1 {{access here}}
+      func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// The read does not wait on the asynchronous receive that fills the buffer,
+// so it may run before the receive completes.
+module {
+  air.channel @tile [2, 2]
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_read_not_waiting() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      %t = air.channel.get async @tile[%x, %y] (%arg[] [] []) : (memref<64xbf16, 2 : i32>)
+      %e = air.execute {
+        // expected-note@+1 {{access here}}
+        func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      }
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Between filling the buffer and reading it, each core sends on one channel
+// and receives on another, which the segment can relay between cores: another
+// core's fill can land in between.
+module {
+  air.channel @up [2, 2]
+  air.channel @down [2, 2]
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_window_relayed() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %cst = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      %msg = memref.alloc() : memref<4xbf16, 2 : i32>
+      linalg.fill ins(%cst : bf16) outs(%arg : memref<64xbf16, 2 : i32>)
+      air.channel.put @up[%x, %y] (%msg[] [] []) : (memref<4xbf16, 2 : i32>)
+      air.channel.get @down[%x, %y] (%msg[] [] []) : (memref<4xbf16, 2 : i32>)
+      // expected-note@+1 {{access here}}
+      func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %msg : memref<4xbf16, 2 : i32>
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// A loop nest writes only the first two rows before the whole buffer is read.
+module {
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_half_filled_by_loop_nest() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<4x16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c2_0 = arith.constant 2 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %cst = arith.constant 1.000000e+00 : bf16
+      %v = vector.broadcast %cst : bf16 to vector<1x4xbf16>
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      scf.for %i = %c0 to %c2_0 step %c1 {
+        scf.for %j = %c0 to %c16 step %c4 {
+          vector.transfer_write %v, %arg[%i, %j] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      // expected-note@+1 {{access here}}
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}

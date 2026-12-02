@@ -972,6 +972,20 @@ def AIRVerifyHierarchyLocality :
            the iteration space are statically provable as pairwise
            disjoint (i.e., distinct iv tuples touch disjoint memory).
 
+      (R3) For an air.herd L1 operand: the cores may communicate through
+           it -- some core may read an element that another core may
+           write and that the reading core does not certainly write
+           itself. The buffer is then one buffer the cores share.
+
+      (R4) For an air.herd L1 operand: each core writes the whole buffer
+           before every read of it, without both sending and receiving on
+           channels in between; nothing reads it after the herd; and the
+           cores share no other buffer they communicate through. It is
+           scratch each core can own, and lowers to a copy per core.
+
+      (R5) For an air.herd L1 operand: another air.herd also takes it. It
+           is one buffer the herds share.
+
     Operands at a memory level *different* from the hierarchy's natural
     level (e.g., an L3 buffer passed into a herd as a fetch source) are
     not subject to this rule and the pass stays silent on them.

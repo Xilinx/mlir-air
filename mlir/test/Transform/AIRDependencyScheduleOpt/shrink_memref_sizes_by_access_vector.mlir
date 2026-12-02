@@ -26,7 +26,8 @@ module {
           %a = memref.alloc() : memref<64x8xf32, 2>
           air.execute_terminator %a : memref<64x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<64x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<64x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c8 = arith.constant 8 : index
           %c32 = arith.constant 32 : index
@@ -60,7 +61,8 @@ module {
           %a = memref.alloc() : memref<64x8xf32, 2>
           air.execute_terminator %a : memref<64x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<64x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<64x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c8 = arith.constant 8 : index
           %cst = arith.constant dense<0.000000e+00> : vector<1x8xf32>
@@ -92,7 +94,8 @@ module {
           %a = memref.alloc() : memref<16x64xf32, 2>
           air.execute_terminator %a : memref<16x64xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<16x64xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<16x64xf32, 2> {
           %c0 = arith.constant 0 : index
           %cst = arith.constant dense<0.000000e+00> : vector<8x4xf32>
           vector.transfer_write %cst, %buf[%c0, %c0] {in_bounds = [true, true], permutation_map = affine_map<(d0, d1) -> (d1, d0)>} : vector<8x4xf32>, memref<16x64xf32, 2>
@@ -122,7 +125,8 @@ module {
           %a = memref.alloc() : memref<64x8xf32, 2>
           air.execute_terminator %a : memref<64x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<64x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<64x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c6 = arith.constant 6 : index
           %c2_0 = arith.constant 2 : index
@@ -156,7 +160,8 @@ module {
           %a = memref.alloc() : memref<64x8xf32, 2>
           air.execute_terminator %a : memref<64x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<64x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<64x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c2_0 = arith.constant 2 : index
           %c5 = arith.constant 5 : index
@@ -192,7 +197,8 @@ module {
           %a = memref.alloc() : memref<8x4x8xf32, 2>
           air.execute_terminator %a : memref<8x4x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<8x4x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<8x4x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c1_0 = arith.constant 1 : index
           %c8 = arith.constant 8 : index
@@ -232,7 +238,8 @@ module {
           %a = memref.alloc() : memref<16x16xf32, 2>
           air.execute_terminator %a : memref<16x16xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<16x16xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<16x16xf32, 2> {
           %c0 = arith.constant 0 : index
           %c1_0 = arith.constant 1 : index
           %c2_0 = arith.constant 2 : index
@@ -269,7 +276,8 @@ module {
           %a = memref.alloc() : memref<4x4x8xf32, 2>
           air.execute_terminator %a : memref<4x4x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<4x4x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<4x4x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c1_0 = arith.constant 1 : index
           %c4 = arith.constant 4 : index
@@ -304,7 +312,8 @@ module {
           %a = memref.alloc() : memref<16x8xf32, 2>
           air.execute_terminator %a : memref<16x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<16x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<16x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c1_0 = arith.constant 1 : index
           %c4 = arith.constant 4 : index
@@ -338,7 +347,8 @@ module {
           %a = memref.alloc() : memref<16x8xf32, 2>
           air.execute_terminator %a : memref<16x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<16x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<16x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c1_0 = arith.constant 1 : index
           %c4 = arith.constant 4 : index
@@ -373,7 +383,8 @@ module {
           %a = memref.alloc() : memref<16x8xf32, 2>
           air.execute_terminator %a : memref<16x8xf32, 2>
         }
-        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c2) args(%buf=%alloc) : memref<16x8xf32, 2> {
+        %c1_one = arith.constant 1 : index
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_one, %sy=%c1_one) args(%buf=%alloc) : memref<16x8xf32, 2> {
           %c0 = arith.constant 0 : index
           %c1_0 = arith.constant 1 : index
           %c4 = arith.constant 4 : index

@@ -308,24 +308,10 @@ def build_module(
                             strides=[k, 1],
                         )
 
-                # L1 buffers (passed into herd as operands).
-                l1_a_data = AllocOp(l1MemrefTyA, [], [])
-                l1_b_data = AllocOp(l1MemrefTyB, [], [])  # full K, post-RMSNorm
-                l1_rms_in_data = AllocOp(l1MemrefTyRmsIn, [], [])
-                l1_d_data = AllocOp(l1MemrefTyD, [], [])
-                l1_scratch = AllocOp(l1MemrefTyScratch, [], [])
-                l1_recv = AllocOp(l1MemrefTyScratch, [], [])
-
                 @herd(
                     name="herd_0",
                     sizes=[herd_cols, n_cascade],
                     operands=[
-                        l1_a_data,
-                        l1_b_data,
-                        l1_rms_in_data,
-                        l1_d_data,
-                        l1_scratch,
-                        l1_recv,
                         l3_rms_in_data_s,
                         l2_d_data,
                     ],
@@ -335,15 +321,18 @@ def build_module(
                     ty,
                     sx,
                     sy,
-                    _l1_a,
-                    _l1_b,
-                    _l1_rms_in,
-                    _l1_d,
-                    _l1_scratch,
-                    _l1_recv,
                     _l3_rms_in,
                     _l2_d,
                 ):
+                    # Each core's own L1 buffers, allocated in the herd body:
+                    # one allocated outside the herd would be one buffer all
+                    # cores share.
+                    _l1_a = AllocOp(l1MemrefTyA, [], []).result
+                    _l1_b = AllocOp(l1MemrefTyB, [], []).result  # full K, post-RMSNorm
+                    _l1_rms_in = AllocOp(l1MemrefTyRmsIn, [], []).result
+                    _l1_d = AllocOp(l1MemrefTyD, [], []).result
+                    _l1_scratch = AllocOp(l1MemrefTyScratch, [], []).result
+                    _l1_recv = AllocOp(l1MemrefTyScratch, [], []).result
                     c0 = arith.ConstantOp.create_index(0)
                     c1_idx = arith.ConstantOp.create_index(1)
                     last_ty = arith.ConstantOp.create_index(n_cascade - 1)
@@ -870,6 +859,8 @@ def build_module(
                     DeallocOp(l1_acc_tmp)
                     DeallocOp(l1_bf16_gate)
                     DeallocOp(l1_bf16_up)
+                    for buf in (_l1_a, _l1_b, _l1_rms_in, _l1_d, _l1_scratch, _l1_recv):
+                        DeallocOp(buf)
 
                 # L2 -> L3: swiglu writeback for this launch slice (halved).
                 launch_ivx_map_s = AffineMap.get(
@@ -897,12 +888,6 @@ def build_module(
                 for a_l2 in a_l2_bufs:
                     DeallocOp(a_l2)
                 DeallocOp(l2_d_data)
-                DeallocOp(l1_a_data)
-                DeallocOp(l1_b_data)
-                DeallocOp(l1_rms_in_data)
-                DeallocOp(l1_d_data)
-                DeallocOp(l1_scratch)
-                DeallocOp(l1_recv)
 
 
 if __name__ == "__main__":

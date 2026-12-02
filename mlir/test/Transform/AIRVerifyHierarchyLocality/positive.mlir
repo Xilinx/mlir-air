@@ -243,28 +243,6 @@ module {
 }
 
 // -----
-// func.call with an iv-dependent scalar arg: pass-1 per-PE replication
-// signal accepts (AIE external-kernel convention is the scalar is the
-// per-PE offset/index).
-module {
-  func.func private @opaque_kernel(memref<2048xi8, 2 : i32>, i32)
-  func.func @funccall_iv_dep_scalar() {
-    %c2 = arith.constant 2 : index
-    %a = memref.alloc() : memref<2048xi8, 2 : i32>
-    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
-        args(%arg = %a) : memref<2048xi8, 2 : i32> {
-      %c1024_i32 = arith.constant 1024 : i32
-      %xi32 = arith.index_cast %x : index to i32
-      %off = arith.muli %xi32, %c1024_i32 : i32
-      func.call @opaque_kernel(%arg, %off)
-        : (memref<2048xi8, 2 : i32>, i32) -> ()
-      air.herd_terminator
-    }
-    return
-  }
-}
-
-// -----
 // Multi-IV joint partition where both launch IVs co-occur in one offset
 // dimension; lex-packing condition holds.
 //   lvx ext=2, coeff=64.  lvy ext=4, coeff=128.  static size=16.
@@ -414,29 +392,6 @@ module {
 }
 
 // -----
-// Two-pass per-PE replication: a channel.get with iv-dependent channel
-// index (pass-1 signal) trumps a sibling unrecognized terminal that would
-// otherwise trip the per-operand check.
-module {
-  air.channel @ch_perPE [4]
-  func.func private @opaque3(memref<32x32xbf16, 2 : i32>)
-  func.func @two_pass_perPE_replication() {
-    %c4 = arith.constant 4 : index
-    %a = memref.alloc() : memref<32x32xbf16, 2 : i32>
-    air.herd tile (%x, %y) in (%sx = %c4, %sy = %c4)
-        args(%arg = %a) : memref<32x32xbf16, 2 : i32> {
-      // Per-PE replication signal: channel index depends on %x.
-      air.channel.get @ch_perPE[%x] (%arg[] [] [])
-        : (memref<32x32xbf16, 2 : i32>)
-      // Sibling terminal that would otherwise fail; pass-1 already accepted.
-      func.call @opaque3(%arg) : (memref<32x32xbf16, 2 : i32>) -> ()
-      air.herd_terminator
-    }
-    return
-  }
-}
-
-// -----
 // (R2) A GEMM output tile per launch instance, received as four column blocks
 // of 64: rows 256 * %x + [0, 32), columns 256 * %y + [0, 256). Neither the
 // dims (the block dim's stride 64 is inside the column dim's reach) nor the
@@ -451,6 +406,259 @@ module {
       %row = affine.apply #map()[%x]
       %col = affine.apply #map()[%y]
       air.channel.get @channel_0[] (%out[0, %row, 0, %col] [1, 32, 4, 64] [73728, 2304, 64, 1]) : (memref<2560x2304xbf16>)
+    }
+    return
+  }
+}
+
+// -----
+// A shared L1 buffer handed from one core to another through external
+// kernels, in a loop whose trip count is only known at run time: core (0, 0)
+// may write the scores (the kernel's last memref operand) and core (0, 1) may
+// read them without writing them, so the cores may communicate through it.
+module {
+  func.func private @produce_scores(memref<512xbf16, 2 : i32>, memref<192xbf16, 2 : i32>, i32)
+  func.func private @consume_scores(memref<192xbf16, 2 : i32>, memref<512xbf16, 2 : i32>, i32)
+  func.func @opaque_handoff_runtime_trips(%len: i32) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %scores = memref.alloc() : memref<192xbf16, 2 : i32>
+    air.herd @h tile (%x, %y) in (%sx = %c1, %sy = %c2) args(%s = %scores, %n = %len) : memref<192xbf16, 2 : i32>, i32 {
+      %c0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %trips = arith.index_cast %n : i32 to index
+      %buf = memref.alloc() : memref<512xbf16, 2 : i32>
+      %first = arith.cmpi eq, %y, %c0 : index
+      scf.if %first {
+        scf.for %i = %c0 to %trips step %c1_0 {
+          func.call @produce_scores(%buf, %s, %n) : (memref<512xbf16, 2 : i32>, memref<192xbf16, 2 : i32>, i32) -> ()
+        }
+      } else {
+        scf.for %i = %c0 to %trips step %c1_0 {
+          func.call @consume_scores(%s, %buf, %n) : (memref<192xbf16, 2 : i32>, memref<512xbf16, 2 : i32>, i32) -> ()
+        }
+      }
+      memref.dealloc %buf : memref<512xbf16, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+// A packet assembled by two cores and sent by one: each core's kernel writes
+// its row of the shared buffer, then core (0, 0) streams the packet out,
+// reading the row core (0, 1) wrote. Core (0, 0)'s kernel may write every
+// element but is not known to, so the read may see core (0, 1)'s row.
+module {
+  air.channel @out [1]
+  func.func private @flush_row(memref<32xf32, 2 : i32>, memref<80xbf16, 2 : i32>, i32)
+  func.func @opaque_rows_one_sender() {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %packet = memref.alloc() : memref<80xbf16, 2 : i32>
+    air.herd @h tile (%x, %y) in (%sx = %c1, %sy = %c2) args(%p = %packet) : memref<80xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %acc = memref.alloc() : memref<32xf32, 2 : i32>
+      %y_i32 = arith.index_cast %y : index to i32
+      func.call @flush_row(%acc, %p, %y_i32) : (memref<32xf32, 2 : i32>, memref<80xbf16, 2 : i32>, i32) -> ()
+      %lead = arith.cmpi eq, %y, %c0 : index
+      scf.if %lead {
+        air.channel.put @out[%c0] (%p[14] [66] [1]) : (memref<80xbf16, 2 : i32>)
+      }
+      memref.dealloc %acc : memref<32xf32, 2 : i32>
+    }
+    return
+  }
+}
+
+
+// -----
+// Scratch hoisted out of the herd: every core fills the whole buffer before
+// reading it, so each core reads only what it wrote itself, and the buffer
+// lowers to a copy per core.
+module {
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_then_read() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %cst = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      linalg.fill ins(%cst : bf16) outs(%arg : memref<64xbf16, 2 : i32>)
+      func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Scratch filled on every path: the first column of cores gets its tile from
+// one channel and the others from another, each writing the whole buffer, then
+// every core reads it.
+#first_col = affine_set<()[s0] : (s0 == 0)>
+module {
+  air.channel @from_l2 [1, 2]
+  air.channel @from_west [1, 2]
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_on_both_branches() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      affine.if #first_col()[%x] {
+        air.channel.get @from_l2[%x, %y] (%arg[] [] []) : (memref<64xbf16, 2 : i32>)
+      } else {
+        air.channel.get @from_west[%x, %y] (%arg[] [] []) : (memref<64xbf16, 2 : i32>)
+      }
+      func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// The same packet, sent from loops whose trip counts are only known at run
+// time, with a channel index derived from the outer loop. Neither changes
+// which elements are read: the channel index is not part of the footprint,
+// and the outer loop only decides how often the inner one runs.
+module {
+  air.channel @out [4]
+  func.func private @flush_row(memref<32xf32, 2 : i32>, memref<80xbf16, 2 : i32>, i32)
+  func.func @opaque_rows_one_sender_in_runtime_loops(%mode: i32) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %packet = memref.alloc() : memref<80xbf16, 2 : i32>
+    air.herd @h tile (%x, %y) in (%sx = %c1, %sy = %c2) args(%p = %packet, %m = %mode) : memref<80xbf16, 2 : i32>, i32 {
+      %c0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %c3 = arith.constant 3 : index
+      %c4 = arith.constant 4 : index
+      %sel = arith.index_cast %m : i32 to index
+      %outer = scf.index_switch %sel -> index
+      case 0 {
+        scf.yield %c1_0 : index
+      }
+      default {
+        scf.yield %c4 : index
+      }
+      %acc = memref.alloc() : memref<32xf32, 2 : i32>
+      scf.for %i = %c0 to %outer step %c1_0 {
+        %inner = scf.index_switch %i -> index
+        case 0 {
+          scf.yield %c3 : index
+        }
+        default {
+          scf.yield %c1_0 : index
+        }
+        scf.for %j = %c0 to %inner step %c1_0 {
+          %y_i32 = arith.index_cast %y : index to i32
+          func.call @flush_row(%acc, %p, %y_i32) : (memref<32xf32, 2 : i32>, memref<80xbf16, 2 : i32>, i32) -> ()
+          %lead = arith.cmpi eq, %y, %c0 : index
+          scf.if %lead {
+            %k = arith.subi %inner, %c1_0 : index
+            air.channel.put @out[%k] (%p[14] [66] [1]) : (memref<80xbf16, 2 : i32>)
+          }
+        }
+      }
+      memref.dealloc %acc : memref<32xf32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+// Scratch filled by an asynchronous receive that the read waits on.
+module {
+  air.channel @tile [2, 2]
+  func.func private @consume(memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_read_waits() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<64xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<64xbf16, 2 : i32> {
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      %t = air.channel.get async @tile[%x, %y] (%arg[] [] []) : (memref<64xbf16, 2 : i32>)
+      %e = air.execute [%t] {
+        func.call @consume(%arg, %out) : (memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      }
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Scratch filled tile by tile: a loop nest with known bounds writes every
+// element before the buffer is read.
+module {
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_by_loop_nest() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<4x16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %cst = arith.constant 1.000000e+00 : bf16
+      %v = vector.broadcast %cst : bf16 to vector<1x4xbf16>
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c16 step %c4 {
+          vector.transfer_write %v, %arg[%i, %j] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Each core uses only the first quarter of the buffer: it receives into that
+// region and sends the same region out, so it reads only what it wrote.
+module {
+  air.channel @in [2, 2]
+  air.channel @out [2, 2]
+  func.func @scratch_region_written_then_read() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<16x16xi32, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<16x16xi32, 2 : i32> {
+      air.channel.get @in[%x, %y] (%arg[0, 0] [8, 8] [16, 1]) : (memref<16x16xi32, 2 : i32>)
+      air.channel.put @out[%x, %y] (%arg[0, 0] [8, 8] [16, 1]) : (memref<16x16xi32, 2 : i32>)
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
+// Two herds take the same L1 buffer: the cores of the first write it through
+// a kernel, and the second herd reads it. It is one buffer the herds share.
+module {
+  func.func private @produce(memref<2048xi8, 2 : i32>, i32)
+  func.func private @consume(memref<2048xi8, 2 : i32>)
+  func.func @buffer_shared_by_two_herds() {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<2048xi8, 2 : i32>
+    air.herd @producer tile (%x, %y) in (%sx = %c1, %sy = %c2) args(%arg = %a) : memref<2048xi8, 2 : i32> {
+      %y_i32 = arith.index_cast %y : index to i32
+      func.call @produce(%arg, %y_i32) : (memref<2048xi8, 2 : i32>, i32) -> ()
+    }
+    air.herd @consumer tile (%x, %y) in (%sx = %c1, %sy = %c1) args(%arg = %a) : memref<2048xi8, 2 : i32> {
+      func.call @consume(%arg) : (memref<2048xi8, 2 : i32>) -> ()
     }
     return
   }

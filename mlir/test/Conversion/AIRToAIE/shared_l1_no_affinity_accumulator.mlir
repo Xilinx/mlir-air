@@ -6,14 +6,15 @@
 //===----------------------------------------------------------------------===//
 
 // An accumulator allocated outside a 1x4 herd: every core zero-fills it, core
-// 0 updates it and the other cores pass it on. No tile has memory affinity
-// with all four rows. Each core writes the buffer before reading it, so each
-// core gets its own copy.
+// 0 updates it and the other cores pass it on. It is one buffer the four cores
+// share (writing it before reading it does not make it a copy per core), and no
+// tile has memory affinity with all four rows: an error. A per-core
+// accumulator is allocated in the herd body.
 
-// RUN: air-opt %s -air-to-aie='device=npu2 row-offset=2' | FileCheck %s
+// RUN: not air-opt %s -air-to-aie='device=npu2 row-offset=2' 2>&1 | FileCheck %s
+// CHECK: error: {{.*}}L1 buffer is shared by 4 cores, but no tile has legal memory affinity with all of them
+// CHECK-SAME: If each core needs its own copy, allocate it inside the herd body
 
-// CHECK-COUNT-4: aie.buffer({{.*}}) {sym_name = "{{.*}}"} : memref<64xbf16, 2 : i32>
-// CHECK-NOT: aie.buffer({{.*}}) {sym_name = "{{.*}}"} : memref<64xbf16, 2 : i32>
 module {
   func.func private @zero_fill(memref<64xbf16, 2 : i32>) attributes {link_with = "k.o", llvm.emit_c_interface}
   func.func private @update(memref<16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) attributes {link_with = "k.o", llvm.emit_c_interface}

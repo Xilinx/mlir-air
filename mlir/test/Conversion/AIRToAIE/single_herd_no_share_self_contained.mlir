@@ -5,25 +5,16 @@
 //
 //===----------------------------------------------------------------------===//
 
-// A herd-operand L1 buffer where EVERY core both writes and reads its own copy
-// must NOT be inferred as a cross-core shared buffer. Here each core of a [1,2]
-// herd writes the buffer (vector.transfer_write) and then streams its own slot
-// out via air.channel.put -- there is no cross-core hand-off (no pure producer
-// feeding a consumer on a different tile), so the buffer is per-core private and
-// must be cloned into each core, NOT hoisted to a single shared aie.buffer.
-//
-// This guards the cross-core dependence heuristic against over-sharing: keying
-// on set difference (some core reads-but-does-not-write, or writes-but-does-not-
-// read) rather than "any reader tile != any writer tile" -- the latter would
-// falsely share this buffer (core0 reads / core1 writes are different tiles even
-// though each core is self-contained), which is the cascade over-share bug.
+// A herd-operand L1 buffer that every core of a [1,2] herd writes whole
+// (vector.transfer_write) and then streams out (air.channel.put). Each core
+// meant its own copy, but a buffer allocated outside the herd is one buffer the
+// cores share, and both tiles' DMAs would read it: an error. Per-core buffers
+// are allocated in the herd body.
 
-// RUN: air-opt %s -air-to-aie='device=npu2 row-offset=2 test-patterns=to-aie-mlir' | FileCheck %s
+// RUN: not air-opt %s -air-to-aie='device=npu2 row-offset=2 test-patterns=to-aie-mlir' 2>&1 | FileCheck %s
+// CHECK: error: {{.*}}L1 buffer is shared by the cores of one herd and accessed by the DMAs of 2 tiles
 
 // No shared buffer / shared locks: the operand is cloned per core instead.
-// CHECK-NOT: sym_name = "shared_l1
-// CHECK-NOT: _prod_lock
-// CHECK-NOT: _cons_lock
 
 module {
   air.channel @out_chan [2]

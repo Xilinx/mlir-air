@@ -140,29 +140,44 @@ bool dependsOnHerdId(Value v);
 // The [min, max] an offset takes once air-shrink-memref-sizes-by-access has
 // rewritten it, or nullopt if it is computed by an op not modelled.
 std::optional<std::pair<int64_t, int64_t>> getShrunkOffsetRange(Value offset);
-// Returns true if the L1 buffer passed as kernel operand `memrefOperand` to
-// `herd` carries a cross-core producer/consumer dependence: some core reads the
-// buffer that a *different* core writes. Inferred purely from the per-core
-// access pattern by enumerating the herd iteration space and evaluating tile-id
-// guards (scf.if / scf.index_switch; affine.if and unanalyzable guards are
-// treated conservatively as reachable). This identifies shared L1 neighbor
-// buffers without any IR annotation. Returns false if `memrefOperand` is not a
-// kernel operand of `herd`, the buffer is not L1, the herd has a single core,
-// or the iteration extents are not statically known.
+// Whether the L1 buffer passed to `herd` as `memrefOperand` must stay one
+// buffer the herd's cores share. An L1 buffer allocated outside a herd is one
+// buffer for all its cores; it can be given a copy per core only when no core
+// touches an element another core writes, which herdCoresUseDisjointElements
+// proves element by element, or it is per-core scratch
+// (herdBufferIsPerCoreScratch). Returns false if `memrefOperand` is not an L1
+// kernel operand of `herd` or the herd has a single core.
 bool herdBufferHasCrossCoreDependence(HerdOp herd, Value memrefOperand);
 
-// Whether some core of `herd` reads an element of the L1 buffer passed as
-// `memrefOperand` that it never writes while another core writes it, decided
-// element by element over the cores' accesses. std::nullopt if the accesses
-// cannot be analysed.
-std::optional<bool> herdCoresCommunicateThroughBuffer(HerdOp herd,
-                                                      Value memrefOperand);
+// Whether some core of `herd` may read an element of the L1 buffer passed as
+// `memrefOperand` that it never writes while another core may write it,
+// decided element by element over bounds on the cores' accesses. std::nullopt
+// if the accesses cannot be analysed.
+std::optional<bool> herdCoresMayCommunicateThroughBuffer(HerdOp herd,
+                                                         Value memrefOperand);
 
 // Whether no core of `herd` touches an element of the L1 buffer passed as
 // `memrefOperand` that another core writes, decided element by element.
 // std::nullopt if the accesses cannot be analysed.
 std::optional<bool> herdCoresUseDisjointElements(HerdOp herd,
                                                  Value memrefOperand);
+
+// Whether the herd reads the L1 buffer passed to it as `memrefOperand`, and
+// every read is preceded, on every path through the herd body, by a write of
+// the whole buffer that certainly happens and completes before the read, with
+// no channel send and receive in between. std::nullopt if an access cannot be
+// classified.
+std::optional<bool> herdCoresWriteBeforeReading(HerdOp herd,
+                                                Value memrefOperand);
+
+// Whether the L1 buffer passed to `herd` as `memrefOperand` is scratch each
+// core could own: each core writes all of it before reading it
+// (herdCoresWriteBeforeReading), with no channel traffic in both directions
+// in between; nothing reads it after the herd without writing it first; and
+// the cores share no other buffer they may communicate through. A copy per
+// core then behaves as the shared buffer does when each core's writes and
+// reads of it run without the other cores in between.
+bool herdBufferIsPerCoreScratch(HerdOp herd, Value memrefOperand);
 // Get the parent air.hierarchy op of a tile id
 HierarchyInterface getHierarchyArgOwner(Value val);
 // Get the scf parent op from scf.yield op
