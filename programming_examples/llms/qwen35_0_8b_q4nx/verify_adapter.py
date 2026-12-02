@@ -68,6 +68,87 @@ def build_config():
     return Qwen35Config()
 
 
+# HF parameter of each quantized bundle projection, per layer type, with its
+# bundle (rows, K).
+_LIN = {
+    "linear_attn.in_proj_qkv": ("linear_attn.qkv_proj", 6144, 1024),
+    "linear_attn.in_proj_z": ("self_attn.gate_proj", 2048, 1024),
+    "linear_attn.in_proj_b": ("linear_attn.ssm_beta_proj", 16, 1024),
+    "linear_attn.in_proj_a": ("linear_attn.ssm_alpha_proj", 16, 1024),
+    "linear_attn.out_proj": ("linear_attn.ssm_out_proj", 1024, 2048),
+}
+_FULL = {
+    "self_attn.q_proj": ("self_attn.q_proj", 4096, 1024),
+    "self_attn.k_proj": ("self_attn.k_proj", 512, 1024),
+    "self_attn.v_proj": ("self_attn.v_proj", 512, 1024),
+    "self_attn.o_proj": ("self_attn.o_proj", 1024, 2048),
+}
+_MLP = {
+    "mlp.gate_proj": ("mlp.gate_proj", 3584, 1024),
+    "mlp.up_proj": ("mlp.up_proj", 3584, 1024),
+    "mlp.down_proj": ("mlp.down_proj", 1024, 3584),
+}
+
+
+def _q_rows(heads=8, head_dim=256):
+    """Bundle q_proj rows in HF order. The bundle holds every head's query, then
+    every head's output gate; HF interleaves them per head, [q_h | gate_h]."""
+    return np.concatenate(
+        [
+            np.arange(h * head_dim, (h + 1) * head_dim) + half
+            for h in range(heads)
+            for half in (0, heads * head_dim)
+        ]
+    )
+
+
+def build_dequant_hf_model(
+    npu_model_name: str, hf_ref_model: str, config, path: str = "decode"
+):
+    """The `make accuracy ACC_REF=dequant` reference: the bf16 checkpoint with
+    the values the NPU runs, which differ by path. The decode takes the bundle's
+    Q4K blocks exactly (d * sc * q + dmin * m); the prefill's GEMMs take them on
+    the affine Q4 grid with bf16(d * sc) and bf16(dmin * m) (q35_weights.q4). The
+    Q8 tensors (beta / alpha, lm_head) are exact on both. The embedding is tied
+    to the head, and both paths look tokens up in lm_head's Q8 values rounded to
+    bf16 (q35_weights.Q4nx.embed), which the tied HF parameter then holds for
+    the head too. The bundle's norms (stored as bf16(1 + w)), conv and SSM
+    parameters equal the checkpoint's up to bf16 rounding and stay."""
+    from dequant_reference import dequantized_reference
+
+    from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as W
+
+    Wt = W.Q4nx()
+
+    def values(name, rows, K):
+        if path == "decode" or Wt.kind(name) == "q8":
+            return Wt.dequant(name, rows, K)
+        q, sc, mn = Wt.q4(name, rows, K)
+        return q * np.repeat(sc, W.G, 1) + np.repeat(mn, W.G, 1)
+
+    q_rows = _q_rows()
+    weights = []
+    for k, kind in enumerate(q35_npu.text_config().layer_types[: config.n_layers]):
+        table = {**(_LIN if kind == "linear_attention" else _FULL), **_MLP}
+        for hf_name, (name, rows, K) in table.items():
+            name = f"model.layers.{k}.{name}.weight"
+            fix = q_rows if hf_name == "self_attn.q_proj" else slice(None)
+            weights.append(
+                (
+                    f"model.layers.{k}.{hf_name}.weight",
+                    lambda shape, n=name, r=rows, K=K, f=fix: values(n, r, K)[f],
+                )
+            )
+    weights.append(
+        ("model.embed_tokens.weight", lambda shape: Wt.embed().astype(np.float32))
+    )
+    model = dequantized_reference(hf_ref_model, weights)
+    head, embed = model.get_output_embeddings(), model.get_input_embeddings()
+    if head.weight is not embed.weight:
+        raise SystemExit(f"{hf_ref_model}: lm_head is not tied to the embedding")
+    return model
+
+
 def resolve_model(model_choice_or_id: str) -> str:
     """The pinned revision's local snapshot (downloaded on first use)."""
     repo = MODEL_CHOICES.get(model_choice_or_id, model_choice_or_id)

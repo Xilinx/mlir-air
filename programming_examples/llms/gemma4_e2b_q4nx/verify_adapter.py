@@ -90,6 +90,66 @@ Q4NX_MODEL_SOURCE = gw.MODEL_DEFAULT
 # rather than a runtime knob (same constraint as the other Q4NX examples).
 _SEQ_LEN = int(os.environ.get("Q4NX_SEQ_LEN", "2048"))
 
+# HF parameter of each projection the bundle stores in Q4NX.
+_PROJ = dict(
+    q="self_attn.q_proj",
+    k="self_attn.k_proj",
+    v="self_attn.v_proj",
+    o="self_attn.o_proj",
+    up="mlp.up_proj",
+    gate="mlp.gate_proj",
+    down="mlp.down_proj",
+)
+
+
+def build_dequant_hf_model(npu_model_name: str, hf_ref_model: str, config):
+    """The `make accuracy ACC_REF=dequant` reference: the bf16 checkpoint with
+    the values the NPU runs, which are the same on the decode and the prefill
+    path. Those are the bundle's Q4NX projections and its separate Q4NX lm_head,
+    dequantized, and its two int8 embedding tables. The bundle's norms, PLE
+    matrices and layer scalars equal the checkpoint's bit for bit and stay.
+
+    The HF checkpoint is the multimodal Gemma4ForConditionalGeneration, whose
+    text layers sit under model.language_model; its KV-shared layers have no
+    k/v projections. Both bundle tables are stored pre-multiplied by the scale
+    HF applies at lookup (sqrt(hidden) and sqrt(256)), which is divided out
+    here: by the bf16 value HF multiplies by, so the lookup returns the bundle's
+    row."""
+    from dequant_reference import LM_HEAD, dequantized_reference
+
+    from ml_dtypes import bfloat16
+
+    qm = gw.Q4nxModel(Q4NX_MODEL_SOURCE)
+    T = "model.language_model."
+    # The head first: replacing it unties it from the embedding replaced below.
+    weights = [(LM_HEAD, lambda shape: qm.dequant("lm_head.weight", *shape))]
+    weights += [
+        (
+            f"{T}layers.{k}.{p}.weight",
+            lambda shape, n=f"model.layers.{k}.{p}.weight": qm.dequant(n, *shape),
+        )
+        for k in range(config.n_layers)
+        for t, p in _PROJ.items()
+        if gw.owns_kv(k) or t not in ("k", "v")
+    ]
+
+    def table(name, scale):
+        t = qm.embed_table(name)
+        t /= np.float32(bfloat16(scale))  # in place: E4B's table is 11 GB
+        return t
+
+    weights += [
+        (
+            f"{T}embed_tokens.weight",
+            lambda shape: table("model.embed_tokens.weight", gw.D**0.5),
+        ),
+        (
+            f"{T}embed_tokens_per_layer.weight",
+            lambda shape: table("model.per_layer_token_embd.weight", gw.PLI_D**0.5),
+        ),
+    ]
+    return dequantized_reference(hf_ref_model, weights)
+
 
 def build_config():
     return Gemma4Config()
