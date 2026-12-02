@@ -1,0 +1,392 @@
+//===- share_core_compute.mlir ---------------------------------*- MLIR -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: MIT
+//
+//===----------------------------------------------------------------------===//
+
+// RUN: air-opt %s -air-to-aie="device=npu2 row-offset=2 col-offset=0 share-core-compute=true" -split-input-file | FileCheck %s
+
+// Two cores run the same loop over their own buffers: one shared func over
+// default-memory-space memrefs, called from both with cast operands. The lock
+// stays in the core.
+
+// CHECK-LABEL: aie.device(npu2) @same
+// CHECK:     aie.core
+// CHECK-NOT: scf.for
+// CHECK:       aie.use_lock
+// CHECK:       memref.memory_space_cast
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:       aie.use_lock
+// CHECK:     aie.core
+// CHECK-NOT: scf.for
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0(%{{.*}}: memref<16xi32>, %{{.*}}: memref<16xi32>)
+// The func exists only to lower the region once; LLVM inlines it back and
+// drops it.
+// CHECK-SAME:  attributes {llvm.always_inline, llvm.linkage = #llvm.linkage<internal>}
+// CHECK:       arith.constant 2 : i32
+// CHECK:       scf.for
+aie.device(npu2) @same {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %b0 = aie.buffer(%t02) {sym_name = "b0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %b1 = aie.buffer(%t03) {sym_name = "b1"} : memref<16xi32, 2 : i32>
+  %l0 = aie.lock(%t02, 0)
+  %l1 = aie.lock(%t03, 0)
+  %c0 = aie.core(%t02) {
+    %n1 = arith.constant 1 : i32
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    aie.use_lock(%l0, AcquireGreaterEqual, %n1)
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b0[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.use_lock(%l0, Release, %n1)
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %n1 = arith.constant 1 : i32
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    aie.use_lock(%l1, AcquireGreaterEqual, %n1)
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a1[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b1[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.use_lock(%l1, Release, %n1)
+    aie.end
+  }
+}
+
+// -----
+
+// Specialization folded the two cores to different constants: nothing to share,
+// so both loops stay where they are and no func is made.
+
+// CHECK-LABEL: aie.device(npu2) @specialized
+// CHECK-NOT: __air_core_compute_shared
+// CHECK-NOT: func.func
+// CHECK-NOT: func.call
+// CHECK: arith.constant 2 : i32
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: arith.constant 3 : i32
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+aie.device(npu2) @specialized {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %k = arith.constant 2 : i32
+    scf.for %i = %lo to %hi step %one {
+      memref.store %k, %a0[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %k = arith.constant 3 : i32
+    scf.for %i = %lo to %hi step %one {
+      memref.store %k, %a1[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// The loop reads a strided view, which a call cannot pass as a bare pointer,
+// so the cores keep their loops.
+
+// CHECK-LABEL: aie.device(npu2) @strided
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+aie.device(npu2) @strided {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<32xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<32xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %v = memref.subview %a0[0] [16] [2] : memref<32xi32, 2 : i32> to memref<16xi32, strided<[2]>, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %x = memref.load %v[%i] : memref<16xi32, strided<[2]>, 2 : i32>
+      memref.store %x, %v[%i] : memref<16xi32, strided<[2]>, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %v = memref.subview %a1[0] [16] [2] : memref<32xi32, 2 : i32> to memref<16xi32, strided<[2]>, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %x = memref.load %v[%i] : memref<16xi32, strided<[2]>, 2 : i32>
+      memref.store %x, %v[%i] : memref<16xi32, strided<[2]>, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// The outer loop holds locks, so it stays in the core; the lock-free loop
+// inside it is shared. Its result flows back out of the call.
+
+// CHECK-LABEL: aie.device(npu2) @nested
+// CHECK:     aie.core
+// CHECK:       scf.for
+// CHECK:         aie.use_lock
+// CHECK:         %[[S0:.*]] = func.call @__air_core_compute_shared_0
+// CHECK:         memref.store %[[S0]]
+// CHECK:         aie.use_lock
+// CHECK:     aie.core
+// CHECK:         func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0({{.*}}) -> i32
+// CHECK:       %[[R:.*]] = scf.for {{.*}} -> (i32)
+// CHECK:       return %[[R]] : i32
+aie.device(npu2) @nested {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %l0 = aie.lock(%t02, 0)
+  %l1 = aie.lock(%t03, 0)
+  %c0 = aie.core(%t02) {
+    %n1 = arith.constant 1 : i32
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %z = arith.constant 0 : i32
+    scf.for %j = %lo to %hi step %one {
+      aie.use_lock(%l0, AcquireGreaterEqual, %n1)
+      %s = scf.for %i = %lo to %hi step %one iter_args(%acc = %z) -> (i32) {
+        %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+        %n = arith.addi %acc, %v : i32
+        scf.yield %n : i32
+      }
+      memref.store %s, %a0[%j] : memref<16xi32, 2 : i32>
+      aie.use_lock(%l0, Release, %n1)
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %n1 = arith.constant 1 : i32
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %z = arith.constant 0 : i32
+    scf.for %j = %lo to %hi step %one {
+      aie.use_lock(%l1, AcquireGreaterEqual, %n1)
+      %s = scf.for %i = %lo to %hi step %one iter_args(%acc = %z) -> (i32) {
+        %v = memref.load %a1[%i] : memref<16xi32, 2 : i32>
+        %n = arith.addi %acc, %v : i32
+        scf.yield %n : i32
+      }
+      memref.store %s, %a1[%j] : memref<16xi32, 2 : i32>
+      aie.use_lock(%l1, Release, %n1)
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// A shared loop that calls a declaration keeping the memory space: inside the
+// shared func the default-space operand is cast back for the call.
+
+// CHECK-LABEL: aie.device(npu2) @external_call
+// CHECK:     func.func private @__air_core_compute_shared_0(%[[ARG:[^:]*]]: memref<16xi32>)
+// CHECK:       scf.for
+// CHECK:         %[[CAST:.*]] = memref.memory_space_cast %[[ARG]] : memref<16xi32> to memref<16xi32, 2 : i32>
+// CHECK:         func.call @ext(%[[CAST]]) : (memref<16xi32, 2 : i32>) -> ()
+aie.device(npu2) @external_call {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  func.func private @ext(memref<16xi32, 2 : i32>)
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 4 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %lo to %hi step %one {
+      func.call @ext(%a0) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 4 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %lo to %hi step %one {
+      func.call @ext(%a1) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// A loop that calls a func with a body stays in the core: sharing it would make
+// that func's arguments the shared func's, voiding its noalias for every call.
+
+// CHECK-LABEL: aie.device(npu2) @defined_callee
+// CHECK-NOT: __air_core_compute_shared
+// CHECK:     aie.core
+// CHECK-NOT: __air_core_compute_shared
+// CHECK:       scf.for
+// CHECK-NOT: __air_core_compute_shared
+// CHECK:         func.call @body
+// CHECK-NOT: __air_core_compute_shared
+aie.device(npu2) @defined_callee {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  func.func private @body(%m: memref<16xi32, 2 : i32> {llvm.noalias}) {
+    return
+  }
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 4 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %lo to %hi step %one {
+      func.call @body(%a0) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 4 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %lo to %hi step %one {
+      func.call @body(%a1) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// A loop that names a symbol stays in the core: the symbol could name an
+// object each core has its own copy of.
+
+// CHECK-LABEL: aie.device(npu2) @symbol_ref
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: scf.for
+// CHECK-NOT: __air_core_compute_shared
+// CHECK: memref.get_global @lut
+// CHECK-NOT: __air_core_compute_shared
+aie.device(npu2) @symbol_ref {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  memref.global "private" constant @lut : memref<16xi32> = dense<7>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %lo to %hi step %one {
+      %g = memref.get_global @lut : memref<16xi32>
+      %x = memref.load %g[%i] : memref<16xi32>
+      memref.store %x, %a0[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %lo to %hi step %one {
+      %g = memref.get_global @lut : memref<16xi32>
+      %x = memref.load %g[%i] : memref<16xi32>
+      memref.store %x, %a1[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// From a herd: every tile runs the same loop, so after cloning into the cores
+// the loop is shared.
+
+// CHECK-LABEL: aie.device(npu2) @h
+// CHECK:     aie.core
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     aie.core
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0(%{{.*}}: memref<16xi32>)
+// CHECK:   func.func @herd_uniform
+module {
+  func.func @herd_uniform() {
+    %c2 = arith.constant 2 : index
+    %c1 = arith.constant 1 : index
+    air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) {
+      %lo = arith.constant 0 : index
+      %hi = arith.constant 16 : index
+      %one = arith.constant 1 : index
+      %k = arith.constant 7 : i32
+      %buf = memref.alloc() : memref<16xi32, 2 : i32>
+      scf.for %i = %lo to %hi step %one {
+        memref.store %k, %buf[%i] : memref<16xi32, 2 : i32>
+      }
+      memref.dealloc %buf : memref<16xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// From a herd whose loop stores the tile's column: each core folds it to its
+// own constant, so the cores keep their own loops.
+
+// CHECK-LABEL: aie.device(npu2) @h
+// CHECK-NOT: __air_core_compute_shared
+// CHECK:   func.func @herd_by_tile
+// CHECK-NOT: __air_core_compute_shared
+module {
+  func.func @herd_by_tile() {
+    %c2 = arith.constant 2 : index
+    %c1 = arith.constant 1 : index
+    air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) {
+      %lo = arith.constant 0 : index
+      %hi = arith.constant 16 : index
+      %one = arith.constant 1 : index
+      %col = arith.index_cast %x : index to i32
+      %buf = memref.alloc() : memref<16xi32, 2 : i32>
+      scf.for %i = %lo to %hi step %one {
+        memref.store %col, %buf[%i] : memref<16xi32, 2 : i32>
+      }
+      memref.dealloc %buf : memref<16xi32, 2 : i32>
+    }
+    return
+  }
+}
