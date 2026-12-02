@@ -15,10 +15,9 @@ from pathlib import Path
 import numpy as np
 from ml_dtypes import bfloat16
 
-LLMS = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(LLMS))
-sys.path.insert(0, str(LLMS / "verify"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import verify_runner  # noqa: E402,F401  (publishes air_examples)
 from dequant_reference import LM_HEAD  # noqa: E402
 
 
@@ -62,7 +61,9 @@ class FakeQwen35Bundle:
 class Qwen35DequantWeightsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ad = importlib.import_module("qwen35_0_8b_q4nx.verify_adapter")
+        cls.ad = importlib.import_module(
+            "air_examples.llms.qwen35_0_8b_q4nx.verify_adapter"
+        )
 
     def test_q_proj_rows_interleave_query_and_gate_per_head(self):
         # 2 heads of 2: bundle [q0 q0 q1 q1 | g0 g0 g1 g1] -> HF [q0 g0 q1 g1]
@@ -154,7 +155,9 @@ def _write_int8_bundle(path, tables):
 
 class Gemma4EmbedTableTest(unittest.TestCase):
     def test_matches_embed_rows_across_read_slices(self):
-        import gemma4_e2b_q4nx.gemma4_e2b_q4nx_weights as gw
+        gw = importlib.import_module(
+            "air_examples.llms.gemma4_e2b_q4nx.verify_adapter"
+        ).gw
 
         rng = np.random.default_rng(0)
         q = rng.integers(-128, 128, (7, 64), dtype=np.int8)
@@ -184,7 +187,9 @@ class FakeGemma4Bundle:
 class Gemma4DequantWeightsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ad = importlib.import_module("gemma4_e2b_q4nx.verify_adapter")
+        cls.ad = importlib.import_module(
+            "air_examples.llms.gemma4_e2b_q4nx.verify_adapter"
+        )
         cls.gw = cls.ad.gw
 
     def test_kv_shared_layers_get_no_k_or_v(self):
