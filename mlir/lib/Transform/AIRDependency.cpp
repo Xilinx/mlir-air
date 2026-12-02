@@ -26,6 +26,7 @@
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -112,7 +113,7 @@ struct ChannelTransfers {
   llvm::DenseSet<std::pair<Operation *, Operation *>> unordered;
   // Gets of slots whose transfers need a buffer.
   llvm::SmallPtrSet<Operation *, 4> keepSync;
-  // Endpoints of the slots whose steps are known.
+  // Endpoints of the slots whose stream steps are known.
   llvm::SmallPtrSet<Operation *, 16> analysed;
 };
 
@@ -257,8 +258,6 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
                    knownPositions(c.getMemref());
           }))
         continue;
-      for (air::ChannelInterface c : slot)
-        result.analysed.insert(c.getOperation());
       // Stream step of each endpoint's first element, per direction.
       struct Side {
         air::ChannelInterface op;
@@ -285,6 +284,8 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
       }
       if (!ok)
         continue;
+      for (air::ChannelInterface c : slot)
+        result.analysed.insert(c.getOperation());
       // Each conflict: the put reads an element at step i that the get
       // writes at step j. The stream orders the two as the program does when
       // the put comes first and i <= j, or the get comes first and j < i.
@@ -851,6 +852,8 @@ private:
   }
 
   ChannelTransfers transfers;
+  // Endpoint pairs refuseUnplacedTransfer has reported.
+  llvm::DenseSet<std::pair<Operation *, Operation *>> refusedTransfers;
   uint64_t ExecuteOpID;
   uint64_t HierarchyOpID;
   uint64_t WaitAllOpID;
@@ -1276,6 +1279,43 @@ private:
   }
 
   // Trace operand's uses at current scope
+  // Reports a put and a get of one slot of a channel, accessing one buffer,
+  // whose stream steps the transfer analysis could not find (ChannelTransfers).
+  // True if it did.
+  bool refuseUnplacedTransfer(Operation *a, Operation *b) {
+    auto ca = dyn_cast<air::ChannelInterface>(a);
+    auto cb = dyn_cast<air::ChannelInterface>(b);
+    if (!ca || !cb || ca.getChanName() != cb.getChanName() ||
+        isa<air::ChannelPutOp>(a) == isa<air::ChannelPutOp>(b) ||
+        a->getParentOfType<func::FuncOp>() !=
+            b->getParentOfType<func::FuncOp>() ||
+        (transfers.analysed.contains(a) && transfers.analysed.contains(b)))
+      return false;
+    // Indices that differ by a known nonzero amount name different slots.
+    auto ia = ca.getIndices(), ib = cb.getIndices();
+    if (ia.size() == ib.size() && llvm::any_of(llvm::zip(ia, ib), [](auto p) {
+          auto [x, y] = p;
+          FailureOr<int64_t> delta =
+              ValueBoundsConstraintSet::computeConstantDelta(x, y);
+          return succeeded(delta) && *delta != 0;
+        }))
+      return false;
+    if (refusedTransfers.insert({std::min(a, b), std::max(a, b)}).second) {
+      auto diag = b->emitOpError()
+                  << "and a channel "
+                  << (isa<air::ChannelPutOp>(a) ? "put" : "get")
+                  << " on the same channel access one buffer, and the stream "
+                     "steps of their transfer are not known (a padded "
+                     "endpoint, an endpoint in a loop or branch, or a "
+                     "non-constant pattern or index), so they cannot be "
+                     "ordered: a token edge can deadlock, and none can race. "
+                     "Use separate buffers for the two endpoints";
+      diag.attachNote(a->getLoc()) << "other endpoint";
+      signalPassFailure();
+    }
+    return true;
+  }
+
   template <typename T>
   void pushDepsAtCurrentScope(mlir::Value operand, T op, char rw = 'n',
                               partialMemref *tile = nullptr,
@@ -1307,17 +1347,11 @@ private:
                                rw, nullptr, /*viaView=*/true);
         continue;
       }
-      // Two endpoints of one channel are ordered by its transfers: when the
-      // transfer analysis could not place them, an edge found only through a
-      // view could close a cycle with the transfer.
-      if (viaView) {
-        auto other = dyn_cast<air::ChannelInterface>(u.getOwner());
-        auto self = dyn_cast<air::ChannelInterface>(op.getOperation());
-        if (other && self && other.getChanName() == self.getChanName() &&
-            !(transfers.analysed.contains(other) &&
-              transfers.analysed.contains(self)))
-          continue;
-      }
+      // A put and a get of one channel slot whose stream steps are unknown
+      // cannot be ordered: an edge between them can deadlock with their
+      // transfer, and no edge can race.
+      if (refuseUnplacedTransfer(u.getOwner(), op.getOperation()))
+        continue;
       // A get kept synchronous is ordered by the host; a put and get sharing
       // a transfer are ordered by it (ChannelTransfers).
       if (transfers.keepSync.contains(u.getOwner()) ||
