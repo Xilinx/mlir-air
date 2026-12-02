@@ -287,14 +287,6 @@ static cl::opt<bool> coalesceShimDma(
              "only for feeds verified numerically equivalent when coalesced."),
     cl::init(false), cl::cat(airCompilerOptions));
 
-static cl::opt<bool> shareCoreCompute(
-    "share-core-compute",
-    cl::desc("Outline compute regions that several aie.core bodies repeat into "
-             "one shared func each (air-to-aie share-core-compute), so the "
-             "backend lowers each once. Opt-in: needs an aiecc whose "
-             "rounding-mode setup looks into called funcs."),
-    cl::init(false), cl::cat(airCompilerOptions));
-
 enum PlacedIrVerifyMode { PIV_off, PIV_warn, PIV_error };
 
 static cl::opt<PlacedIrVerifyMode> placedIrVerifiers(
@@ -1320,8 +1312,6 @@ static LogicalResult runAieCompilation() {
     os << " output-elf=" << (outputFormat == OF_elf ? "true" : "false");
     if (stackSize.getNumOccurrences() > 0)
       os << " stack-size=" << stackSize.getValue();
-    if (shareCoreCompute)
-      os << " share-core-compute=true";
     os << "}";
     os << ",air-merge-unrolled-devices";
 #if AIR_ENABLE_AIE

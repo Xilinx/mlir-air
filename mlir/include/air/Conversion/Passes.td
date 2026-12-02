@@ -228,12 +228,6 @@ def AIRToAIE : Pass<"air-to-aie", "ModuleOp"> {
           "Stack size in bytes to allocate per AIE core. Must be large enough "
           "to hold the full call chain stack depth including callee frames. "
           "Default is 2048 bytes.">,
-    Option<"clShareCoreCompute", "share-core-compute", "bool",
-          /*default=*/"false",
-          "As the last step, outline the lock-free compute regions that "
-          "several aie.core bodies repeat into one shared func per "
-          "equivalent group, so the backend lowers each once. Needs an aiecc "
-          "whose rounding-mode setup looks into called funcs.">,
   ];
   let description = [{
     This pass converts AIR dialect `herd` and `segment` operations into AIE

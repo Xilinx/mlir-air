@@ -11,30 +11,32 @@
 // CHECK: [[T_1_0:%.*]] = aie.tile(2, 1)
 // CHECK: [[T_0_1:%.*]] = aie.tile(1, 2)
 // CHECK: [[T_1_1:%.*]] = aie.tile(2, 2)
+// Each core adds the constants its tile folds to; cores that fold to the same
+// constant share the func that adds it.
 // CHECK: [[C_1_1:%.*]] = aie.core([[T_1_1]])
-// CHECK: [[V1:%.*]] = arith.constant 6 : i32
-// CHECK: [[V0:%.*]] = arith.constant 10 : i32
-// CHECK: arith.addi %{{.*}}, [[V1]] : i32
-// CHECK: arith.addi %{{.*}}, [[V0]] : i32
+// CHECK: func.call @[[ADD6:__air_core_compute_shared_[0-9]+]](
+// CHECK: func.call @[[ADD10:__air_core_compute_shared_[0-9]+]](
 // CHECK: aie.end
 // CHECK: [[C_0_1:%.*]] = aie.core([[T_0_1]])
-// CHECK: [[V3:%.*]] = arith.constant 6 : i32
-// CHECK: [[V2:%.*]] = arith.constant 8 : i32
-// CHECK: arith.addi %{{.*}}, [[V3]] : i32
-// CHECK: arith.addi %{{.*}}, [[V2]] : i32
+// CHECK: func.call @[[ADD6]](
+// CHECK: func.call @[[ADD8:__air_core_compute_shared_[0-9]+]](
 // CHECK: aie.end
 // CHECK: [[C_1_0:%.*]] = aie.core([[T_1_0]])
-// CHECK: [[V5:%.*]] = arith.constant 4 : i32
-// CHECK: [[V4:%.*]] = arith.constant 10 : i32
-// CHECK: arith.addi %{{.*}}, [[V5]] : i32
-// CHECK: arith.addi %{{.*}}, [[V4]] : i32
+// CHECK: func.call @[[ADD4:__air_core_compute_shared_[0-9]+]](
+// CHECK: func.call @[[ADD10]](
 // CHECK: aie.end
 // CHECK: [[C_0_0:%.*]] = aie.core([[T_0_0]])
-// CHECK: [[V7:%.*]] = arith.constant 4 : i32
-// CHECK: [[V6:%.*]] = arith.constant 8 : i32
-// CHECK: arith.addi %{{.*}}, [[V7]] : i32
-// CHECK: arith.addi %{{.*}}, [[V6]] : i32
+// CHECK: func.call @[[ADD4]](
+// CHECK: func.call @[[ADD8]](
 // CHECK: aie.end
+// CHECK: func.func private @[[ADD6]](
+// CHECK-NEXT: arith.constant 6 : i32
+// CHECK: func.func private @[[ADD10]](
+// CHECK-NEXT: arith.constant 10 : i32
+// CHECK: func.func private @[[ADD8]](
+// CHECK-NEXT: arith.constant 8 : i32
+// CHECK: func.func private @[[ADD4]](
+// CHECK-NEXT: arith.constant 4 : i32
 #map0 = affine_map<()[s0] -> (s0 * 32)>
 #map1 = affine_map<(d0, d1) -> (d0, d1)>
 #set0 = affine_set<()[s0, s1] : (s0 >= 0, s1 == 0)>

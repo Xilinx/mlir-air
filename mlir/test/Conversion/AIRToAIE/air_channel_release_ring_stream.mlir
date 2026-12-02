@@ -15,12 +15,13 @@
 // CHECK: aie.use_lock(%{{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK-NOT: aie.use_lock
 // CHECK: aievec.fifo_start
-// CHECK-NOT: aie.use_lock
-// CHECK: scf.yield
-// CHECK-NEXT: }
+// CHECK-NEXT: func.call @[[LOOP:__air_core_compute_shared_[0-9]+]]
 // CHECK-NEXT: aie.use_lock(%{{.*}}, Release, %{{.*}})
 // CHECK-NEXT: func.call @other
 // CHECK: aie.end
+// CHECK: func.func private @[[LOOP]]
+// CHECK: aievec.fifo_ld_pop
+// CHECK: scf.yield
 
 air.channel @channel_0 [1, 1]
 func.func private @use(vector<64xi8>, vector<8xi8>)

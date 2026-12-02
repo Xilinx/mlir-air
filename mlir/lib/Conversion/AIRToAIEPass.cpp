@@ -579,12 +579,12 @@ static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
 
 // --- Sharing compute that cores repeat -------------------------------------
 //
-// With share-core-compute, the last step outlines the largest lock-free
-// region ops of every aie.core into a private func and merges structurally
-// equivalent ones, so the backend lowers each shared body once rather than
-// once per core. A region with no equivalent in its device stays inline, and
-// equivalence is checked after per-core specialization. Calls are formed as
-// for a core's call to a func with a body.
+// As its last step, air-to-aie outlines the largest lock-free region ops of
+// every aie.core into a private func and merges structurally equivalent ones,
+// so the backend lowers each shared body once rather than once per core. A
+// region with no equivalent in its device stays inline, and equivalence is
+// checked after per-core specialization. Calls are formed as for a core's call
+// to a func with a body.
 
 // Ops a core must keep in its own body: they name the core's locks, streams and
 // cascade, which the backend resolves per tile.
@@ -11504,10 +11504,8 @@ public:
       signalPassFailure();
       return;
     }
-    if (clShareCoreCompute) {
-      unsigned shared = 0;
-      module.walk([&](AIE::DeviceOp device) { shareInDevice(device, shared); });
-    }
+    unsigned shared = 0;
+    module.walk([&](AIE::DeviceOp device) { shareInDevice(device, shared); });
   }
 
   // Packet-flow id tracking.

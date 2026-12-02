@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: air-opt %s -air-to-aie="device=npu2 row-offset=2 col-offset=0 share-core-compute=true" -split-input-file | FileCheck %s
+// RUN: air-opt %s -air-to-aie="device=npu2 row-offset=2 col-offset=0" -split-input-file | FileCheck %s
 
 // Two cores run the same loop over their own buffers: one shared func over
 // default-memory-space memrefs, called from both with cast operands. The lock
