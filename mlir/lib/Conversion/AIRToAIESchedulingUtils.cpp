@@ -2272,14 +2272,9 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
   };
 
   // What KIND of thing produces a flow: the shim, or somewhere on the array.
-  // This is the grain the arrival-order question is really asked at. Shim
-  // traffic is DDR-backed and its timing depends on the host and the NoC, so
-  // nothing on the array bounds when it turns up; two on-array producers are
-  // driven by the same lock protocol as the consumer. So a ring may hold
-  // several on-array producers and still behave, while mixing shim traffic with
-  // on-array traffic on one ring is where the order actually comes apart. It is
-  // also the split the qwen2.5-3b pins encode by hand: {rmsIn, rmsW} from the
-  // host on one channel, {orms, outY} from two memtiles on the other.
+  // Used only when a ring has more producers than the tile has channels and
+  // some must share: the on-array producers share, and the shim, whose
+  // DDR-backed traffic nothing on the array paces, keeps its own channel.
   auto producedOffArray = [&](Operation *decl) {
     for (auto *t : sourceTilesOf(decl)) {
       if (auto lt = dyn_cast<AIE::LogicalTileOp>(t))
@@ -2417,43 +2412,7 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
     // Is sharing this ring a hazard, or merely a choice? Collapse is not free
     // to undo -- several flows on one channel is how the emitter folds a
     // repeating chain into a single BD with a repeat count -- so it is only
-    // worth breaking where the sharing is unsound. Two things make it so, and
-    // both are decided by rules already in this file rather than guessed at
-    // here.
-    //
-    // Deliberately NOT a criterion: that the flows come from independent
-    // producers. diagnoseBDChain names it as the thing it does not check, and
-    // it is what some of the remaining hand-written pins guard, but "two source
-    // tiles" does not imply "unordered": every AIR matmul feeds a core one A
-    // tile and one B tile per iteration from two memtiles, onto a ring that
-    // repeats in lockstep with them. Splitting on source count alone was tried
-    // and spends both S2MM channels of every compute tile in the project.
-    // Does the ring visit each of its flows exactly once per cycle? That is the
-    // condition under which a shared in-order ring stays synchronised with
-    // producers that are not synchronised with each other: if every flow owns
-    // exactly one BD of the repeating unit, then a flow's k-th transfer always
-    // meets that same BD, whatever order the arrivals interleave in. Let one
-    // flow own two BDs of a cycle and the ring position stops being a function
-    // of how many rounds have happened, so an arrival can land on a BD bound to
-    // another flow's buffer and lock.
-    //
-    // getUniqueBDPattern is the BD emitter's own notion of the repeating unit,
-    // so this asks the question in the emitter's terms rather than inventing a
-    // second one.
-    auto isRoundRobin = [&](const Chain &chain) {
-      llvm::SetVector<Operation *> opSet;
-      for (auto *o : chain.ops)
-        opSet.insert(o);
-      auto unit = air::getUniqueBDPattern(opSet);
-      if (unit.empty())
-        return false; // does not repeat at all
-      llvm::SmallPtrSet<Operation *, 4> seen;
-      for (auto *o : unit)
-        if (!seen.insert(declOf(o)).second)
-          return false; // a flow owning two BDs of one cycle
-      return seen.size() == chain.order.size();
-    };
-
+    // worth breaking where the sharing is unsound.
     auto isHazard = [&](const Chain &chain) {
       // 1. A switchbox port is either statically connected or
       // packet-arbitrated,
@@ -2462,28 +2421,21 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
       if (!chain.packetDecls.empty() &&
           chain.packetDecls.size() != chain.order.size())
         return true;
-      // 2. Independent producers on a ring that is not a round-robin. Neither
-      //    half is sufficient on its own, which is why both are here:
-      //
-      //    - producers alone would split every AIR matmul, where two memtiles
-      //      feed a core one A tile and one B tile per iteration. That ring IS
-      //      a round-robin (one BD each) and is safe however the two
-      //      interleave.
-      //    - a non-round-robin ring alone is not a hazard either, as long as
-      //    one
-      //      producer emits the whole cycle: its own BD order then fixes the
-      //      arrival order, which is what lets @appendK and @appendV share.
+      // 2. Flows from more than one producer. An in-order ring hands each
+      //    arriving packet to its next BD whatever flow the packet belongs to,
+      //    and packets from different producers arrive in either order, so
+      //    one producer's transfer can land in the buffer of a BD bound to
+      //    another's. That holds whatever the ring's shape, one BD per flow
+      //    included. A single producer is safe on a ring whose BDs follow its
+      //    own send order.
       //
       //    This is the case diagnoseBDChain explicitly declines to judge
-      //    ("convergent flows are trusted to be time-disjoint"). The qwen2.5-3b
-      //    rms core is where that trust is misplaced: four flows, six
-      //    transfers, from the shim and two different memtiles, and it
-      //    deadlocks on device.
+      //    ("convergent flows are trusted to be time-disjoint").
       llvm::SmallPtrSet<Operation *, 4> srcs;
       for (auto *d : chain.order)
         for (auto *t : sourceTilesOf(d))
           srcs.insert(t);
-      if (srcs.size() >= 2 && !isRoundRobin(chain))
+      if (srcs.size() >= 2)
         return true;
       // 2b. The ring cannot serve its flows at the rates they DEMAND. Unlike 2,
       //     this bites with a SINGLE producer, so the argument above -- "one
@@ -2517,10 +2469,9 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
       //     and tile_s2mm_chain_arrival_order are two such, and both fail if
       //     the ratio is formed that way).
       //
-      //     This is also why the condition is independent of isRoundRobin above
-      //     rather than layered on it: k cancels whether it is 1 or not, so 2b
-      //     needs no round-robin precondition, and 2's round-robin test answers
-      //     a different question (ORDER under multiple producers, not RATE).
+      //     k cancels whether it is 1 or not, so 2b needs no condition on the
+      //     ring's shape; and it answers a different question from 2 (RATE
+      //     under one producer, not ORDER under several).
       //
       //     The rate is air.refeed_count and NOT the op count or the trip
       //     count: air-annotate-refeed has already collapsed the re-feed loop
@@ -2649,8 +2600,8 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
         continue;
       }
 
-      // Unsynchronised producers on a ring that is not a round-robin. The
-      // repair is not a peel but a PARTITION BY PRODUCER: give each producer
+      // Flows from more than one producer. The repair is not a peel but a
+      // PARTITION BY PRODUCER: give each producer
       // its own channel, and the arrival order on each ring is then fixed by
       // that producer's own BD order, which is the property the ring needs.
       // Peeling one flow instead leaves the rest of the group sharing with a
@@ -2660,7 +2611,7 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
       for (auto *d : chain.order)
         for (auto *t : sourceTilesOf(d))
           srcs.insert(t);
-      if (srcs.size() >= 2 && !isRoundRobin(chain)) {
+      if (srcs.size() >= 2) {
         SmallVector<
             std::pair<SmallVector<Operation *>, SmallVector<Operation *>>>
             groups; // (producer signature, flows produced there)
@@ -2683,14 +2634,9 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
         for (int c = 0; c < numChans; c++)
           if (!used.count(c))
             spare++;
-        // More producers than channels: something must double up, and the
-        // choice is not free. Coalesce the ON-ARRAY producers and keep the shim
-        // apart -- shim traffic is DDR-backed and its timing depends on the
-        // host and the NoC, so nothing on the array bounds when it turns up,
-        // whereas two on-array producers run under the same lock protocol as
-        // the consumer. This is the merge the qwen2.5-3b rms core needs: three
-        // producers, two channels, and the working split is {rmsIn, rmsW} from
-        // the host against {orms, outY} from two different memtiles.
+        // More producers than channels: some must still share a ring, and
+        // their arrival order is then not established by the ring. Coalesce
+        // the ON-ARRAY producers and keep the shim apart (producedOffArray).
         if ((int)groups.size() > spare + 1) {
           SmallVector<Operation *> onArray;
           SmallVector<

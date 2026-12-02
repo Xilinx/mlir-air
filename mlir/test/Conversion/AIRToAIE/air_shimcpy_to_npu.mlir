@@ -1383,6 +1383,9 @@ module {
 
 // Packet flow fusion and allocation to shared DMA channels, using DMA task queues and repeat count.
 //
+// A core whose A and B tiles come from two memtiles takes them on two S2MM
+// channels; the diagonal cores get both from one memtile and keep one channel.
+//
 // CHECK:      aie.packet_flow(0) {
 // CHECK:        aie.packet_source<%{{.*}}, DMA : 0>
 // CHECK:        aie.packet_dest<%tile_0_2, DMA : 0>
@@ -1414,29 +1417,29 @@ module {
 // CHECK:      aie.packet_flow(4) {
 // CHECK:        aie.packet_source<%{{.*}}, DMA : 0>
 // CHECK:        aie.packet_dest<%tile_0_2, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_1_2, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_2_2, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_3_2, DMA : 0>
+// CHECK:        aie.packet_dest<%tile_1_2, DMA : 1>
+// CHECK:        aie.packet_dest<%tile_2_2, DMA : 1>
+// CHECK:        aie.packet_dest<%tile_3_2, DMA : 1>
 // CHECK:      }
 // CHECK:      aie.packet_flow(5) {
 // CHECK:        aie.packet_source<%{{.*}}, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_0_3, DMA : 0>
+// CHECK:        aie.packet_dest<%tile_0_3, DMA : 1>
 // CHECK:        aie.packet_dest<%tile_1_3, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_2_3, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_3_3, DMA : 0>
+// CHECK:        aie.packet_dest<%tile_2_3, DMA : 1>
+// CHECK:        aie.packet_dest<%tile_3_3, DMA : 1>
 // CHECK:      }
 // CHECK:      aie.packet_flow(6) {
 // CHECK:        aie.packet_source<%{{.*}}, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_0_4, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_1_4, DMA : 0>
+// CHECK:        aie.packet_dest<%tile_0_4, DMA : 1>
+// CHECK:        aie.packet_dest<%tile_1_4, DMA : 1>
 // CHECK:        aie.packet_dest<%tile_2_4, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_3_4, DMA : 0>
+// CHECK:        aie.packet_dest<%tile_3_4, DMA : 1>
 // CHECK:      }
 // CHECK:      aie.packet_flow(7) {
 // CHECK:        aie.packet_source<%{{.*}}, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_0_5, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_1_5, DMA : 0>
-// CHECK:        aie.packet_dest<%tile_2_5, DMA : 0>
+// CHECK:        aie.packet_dest<%tile_0_5, DMA : 1>
+// CHECK:        aie.packet_dest<%tile_1_5, DMA : 1>
+// CHECK:        aie.packet_dest<%tile_2_5, DMA : 1>
 // CHECK:        aie.packet_dest<%tile_3_5, DMA : 0>
 // CHECK:      }
 // CHECK:      aie.memtile_dma(%{{.*}}) {
