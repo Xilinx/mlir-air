@@ -46,8 +46,8 @@ help:
 	@echo 'make compile          Compile target, drafter, NPU prepass and prefill'
 	@echo 'make run              Stream one response; PROMPT="..." N_TOKENS=128'
 	@echo 'make chat             Load once, then read and stream independent prompts'
-	@echo 'make verify-host      Host acceptance and streaming checks'
-	@echo 'make verify           Device state, prepass, loop and HF BF16 top-5 model checks'
+	@echo 'make verify-host      DFlare reference, weight and configuration checks; host loop checks'
+	@echo 'make verify           Host checks, device state, prepass, loop and HF BF16 top-5 model checks'
 	@echo 'make benchmark        Fixed 80-prompt saved-prefill decode study'
 	@echo 'make profile          Fixed-prompt NPU prefill + DFlare performance JSON'
 	@echo 'make full20           Nightly B1 + DFlare study, 4 prompts per dataset'
@@ -83,8 +83,9 @@ run:
 chat:
 	$(NPU_RUN) $(srcdir)/run.py $(PAIR) $(PREFILL) --tokens $(N_TOKENS) --interactive --output $(BUILD_DIR)/chat.jsonl
 
-verify: verify-state verify-model
+verify: verify-host verify-state verify-model
 verify-host:
+	$(PYTHON) -m unittest discover -s $(srcdir)/tests -p 'test_*.py'
 	$(MAKE) -f $(base)/Makefile verify-host
 
 verify-state:

@@ -84,7 +84,7 @@ against its reference arithmetic and checks repeatability and padding isolation.
 ## Verification and benchmarks
 
 ```sh
-make verify             # Device state, prepass and loop checks; HF BF16 top-5 comparison
+make verify             # Host checks, device state, prepass and loop checks; HF BF16 top-5 comparison
 make profile            # Short fixed prompt; actual NPU prefill + decode
 make compile-baseline   # Qwen3-4B B1 decoder
 make full20             # Nightly cohort: four prompts from each of five datasets

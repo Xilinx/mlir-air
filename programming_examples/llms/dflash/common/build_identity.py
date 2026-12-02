@@ -27,29 +27,29 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def build_identity(kind, model_dir):
-    from air.tools import resolve_tool
+def identity_sources(kind, model_dirs):
+    """Source files a build of `kind` depends on. A model that builds with
+    another model's sources lists every such directory in `model_dirs`."""
+    dirs = [Path(d).resolve() for d in model_dirs]
 
-    model_dir = Path(model_dir).resolve()
+    def per_model(*names):
+        return [d / name for d in dirs for name in names]
+
     if kind == "prepass":
-        sources = [
-            model_dir / "build_bfp_prepass.py",
+        sources = per_model("build_bfp_prepass.py") + [
             COMMON / "build_prepass.py",
             COMMON / "kernels/context_prepass_bfp.cc",
             COMMON / "kernels/context_prepass.cc",
         ]
     else:
-        sources = [
-            model_dir / name
-            for name in (
-                "build_target.py",
-                "target_config.py",
-                "batch_graph.py",
-                "owner_graph.py",
-                "b16_owners.py",
-                "selected_config.py",
-            )
-        ]
+        sources = per_model(
+            "build_target.py",
+            "target_config.py",
+            "batch_graph.py",
+            "owner_graph.py",
+            "b16_owners.py",
+            "selected_config.py",
+        )
         sources += list((COMMON / "kernels").glob("*"))
         fused = EXAMPLES / "fused_decode"
         sources += (
@@ -58,15 +58,10 @@ def build_identity(kind, model_dir):
             + list((fused / "models").glob("*"))
         )
         if kind == "baseline":
-            sources = [
-                model_dir / "build_baseline.py",
-                COMMON / "build_identity.py",
-            ] + [p for p in sources if fused in p.parents]
-    sources += [
-        COMMON / "build_identity.py",
-        model_dir / "paths.py",
-        model_dir / "model_spec.py",
-    ]
+            sources = per_model("build_baseline.py") + [
+                p for p in sources if fused in p.parents
+            ]
+    sources += [COMMON / "build_identity.py"] + per_model("paths.py", "model_spec.py")
     if kind == "decoder":
         sources += [
             COMMON / name
@@ -80,6 +75,15 @@ def build_identity(kind, model_dir):
                 "b8_config.py",
             )
         ]
+    return sources
+
+
+def build_identity(kind, model_dir):
+    """`model_dir` is one model directory or a sequence of them."""
+    from air.tools import resolve_tool
+
+    dirs = [model_dir] if isinstance(model_dir, (str, Path)) else list(model_dir)
+    sources = identity_sources(kind, dirs)
     tools = {
         "air-opt": Path(shutil.which("air-opt")),
         "aircc": resolve_tool("aircc"),

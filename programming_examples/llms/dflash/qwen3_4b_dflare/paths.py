@@ -13,6 +13,8 @@ BASE = DFLASH / "qwen3_4b"
 EXAMPLES = HERE.parents[2]
 REPO = EXAMPLES.parent
 FUSED = EXAMPLES / "fused_decode"
+# Model directories whose sources this example's builds use.
+MODEL_DIRS = (HERE, BASE)
 # Modules this example does not override come from the Qwen3-4B example, so
 # its directory must follow this one on the search path.
 if str(HERE) not in sys.path:

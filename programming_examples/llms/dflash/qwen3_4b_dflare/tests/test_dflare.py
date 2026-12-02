@@ -13,7 +13,8 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import paths  # noqa: F401,E402
+import paths  # noqa: E402
+from common.build_identity import EXAMPLES, identity_sources  # noqa: E402
 from common.context_reference import rmsnorm, rope  # noqa: E402
 from common.prepass import BF16DFlareReference  # noqa: E402
 from dflare_weights import DFlareWeights  # noqa: E402
@@ -169,6 +170,39 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             require_selected(five, "drafter")
         require_selected(selected_config("drafter", 16), "drafter")
+
+
+class BuildIdentityTest(unittest.TestCase):
+    """Builds reuse Qwen3-4B's sources, so their identities must cover both
+    directories."""
+
+    def names(self, kind):
+        return {
+            str(p.relative_to(EXAMPLES))
+            for p in identity_sources(kind, paths.MODEL_DIRS)
+            if p.is_file()
+        }
+
+    def test_decoder_covers_overrides_and_inherited_graph(self):
+        names = self.names("decoder")
+        for name in (
+            "qwen3_4b_dflare/selected_config.py",
+            "qwen3_4b_dflare/build_target.py",
+            "qwen3_4b/batch_graph.py",
+            "qwen3_4b/target_config.py",
+            "qwen3_4b/selected_config.py",
+        ):
+            self.assertIn("llms/dflash/" + name, names)
+
+    def test_baseline_covers_the_inherited_builder(self):
+        names = self.names("baseline")
+        self.assertIn("llms/dflash/qwen3_4b/build_baseline.py", names)
+        self.assertIn("llms/dflash/qwen3_4b_dflare/build_baseline.py", names)
+
+    def test_prepass_covers_this_builder(self):
+        self.assertIn(
+            "llms/dflash/qwen3_4b_dflare/build_bfp_prepass.py", self.names("prepass")
+        )
 
 
 if __name__ == "__main__":
