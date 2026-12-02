@@ -337,6 +337,70 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
   return result;
 }
 
+// Whether `put` and `get`, endpoints of one channel, provably belong to
+// different transfers: their indices differ by a known nonzero amount, on a
+// channel without broadcast whose put is not routed to another slot.
+static bool differentSlots(air::ChannelInterface put,
+                           air::ChannelInterface get) {
+  auto decl = air::getChannelDeclarationThroughSymbol(put);
+  if (!decl || decl->hasAttr("broadcast_shape"))
+    return false;
+  if (auto p = dyn_cast<air::ChannelPutOp>(put.getOperation());
+      p && p.getDest())
+    return false;
+  auto pi = put.getIndices(), gi = get.getIndices();
+  if (pi.size() != gi.size())
+    return false;
+  return llvm::any_of(llvm::zip(pi, gi), [](auto p) {
+    auto [x, y] = p;
+    FailureOr<int64_t> delta =
+        ValueBoundsConstraintSet::computeConstantDelta(x, y);
+    return succeeded(delta) && *delta != 0;
+  });
+}
+
+// Reports each put and get of one channel that access one buffer (through
+// views and hierarchy arguments alike) and that the transfer analysis could
+// not place: a token edge between them can deadlock with their transfer, and
+// no edge can race. False if any was reported.
+static bool checkUnplacedTransfers(ModuleOp module,
+                                   const ChannelTransfers &transfers) {
+  llvm::MapVector<std::pair<Operation *, StringRef>,
+                  SmallVector<air::ChannelInterface>>
+      byChannel;
+  module.walk([&](air::ChannelInterface chan) {
+    byChannel[{chan->getParentOfType<func::FuncOp>(), chan.getChanName()}]
+        .push_back(chan);
+  });
+  bool ok = true;
+  for (auto &[key, endpoints] : byChannel) {
+    for (air::ChannelInterface put : endpoints) {
+      if (!isa<air::ChannelPutOp>(put.getOperation()))
+        continue;
+      Value putRoot = air::resolveBufferRoot(put.getMemref());
+      for (air::ChannelInterface get : endpoints) {
+        if (!isa<air::ChannelGetOp>(get.getOperation()) ||
+            air::resolveBufferRoot(get.getMemref()) != putRoot ||
+            (transfers.analysed.contains(put) &&
+             transfers.analysed.contains(get)) ||
+            differentSlots(put, get))
+          continue;
+        auto diag =
+            get->emitOpError()
+            << "and a channel put on the same channel access one buffer, and "
+               "the stream steps of their transfer are not known (a padded "
+               "endpoint, an endpoint in a loop or branch, or a non-constant "
+               "pattern or index), so they cannot be ordered: a token edge "
+               "can deadlock, and none can race. Use separate buffers for "
+               "the two endpoints";
+        diag.attachNote(put->getLoc()) << "the put";
+        ok = false;
+      }
+    }
+  }
+  return ok;
+}
+
 class AIRDependency : public air::impl::AIRDependencyBase<AIRDependency> {
 
 public:
@@ -368,6 +432,10 @@ public:
     DmaOpID = 0;
 
     transfers = analyzeChannelTransfers(module);
+    if (!checkUnplacedTransfers(module, transfers)) {
+      signalPassFailure();
+      return;
+    }
 
     for (auto f : module.getOps<func::FuncOp>()) {
       f.walk([&](Operation *op) {
@@ -852,8 +920,6 @@ private:
   }
 
   ChannelTransfers transfers;
-  // Endpoint pairs refuseUnplacedTransfer has reported.
-  llvm::DenseSet<std::pair<Operation *, Operation *>> refusedTransfers;
   uint64_t ExecuteOpID;
   uint64_t HierarchyOpID;
   uint64_t WaitAllOpID;
@@ -1279,43 +1345,6 @@ private:
   }
 
   // Trace operand's uses at current scope
-  // Reports a put and a get of one slot of a channel, accessing one buffer,
-  // whose stream steps the transfer analysis could not find (ChannelTransfers).
-  // True if it did.
-  bool refuseUnplacedTransfer(Operation *a, Operation *b) {
-    auto ca = dyn_cast<air::ChannelInterface>(a);
-    auto cb = dyn_cast<air::ChannelInterface>(b);
-    if (!ca || !cb || ca.getChanName() != cb.getChanName() ||
-        isa<air::ChannelPutOp>(a) == isa<air::ChannelPutOp>(b) ||
-        a->getParentOfType<func::FuncOp>() !=
-            b->getParentOfType<func::FuncOp>() ||
-        (transfers.analysed.contains(a) && transfers.analysed.contains(b)))
-      return false;
-    // Indices that differ by a known nonzero amount name different slots.
-    auto ia = ca.getIndices(), ib = cb.getIndices();
-    if (ia.size() == ib.size() && llvm::any_of(llvm::zip(ia, ib), [](auto p) {
-          auto [x, y] = p;
-          FailureOr<int64_t> delta =
-              ValueBoundsConstraintSet::computeConstantDelta(x, y);
-          return succeeded(delta) && *delta != 0;
-        }))
-      return false;
-    if (refusedTransfers.insert({std::min(a, b), std::max(a, b)}).second) {
-      auto diag = b->emitOpError()
-                  << "and a channel "
-                  << (isa<air::ChannelPutOp>(a) ? "put" : "get")
-                  << " on the same channel access one buffer, and the stream "
-                     "steps of their transfer are not known (a padded "
-                     "endpoint, an endpoint in a loop or branch, or a "
-                     "non-constant pattern or index), so they cannot be "
-                     "ordered: a token edge can deadlock, and none can race. "
-                     "Use separate buffers for the two endpoints";
-      diag.attachNote(a->getLoc()) << "other endpoint";
-      signalPassFailure();
-    }
-    return true;
-  }
-
   template <typename T>
   void pushDepsAtCurrentScope(mlir::Value operand, T op, char rw = 'n',
                               partialMemref *tile = nullptr,
@@ -1347,11 +1376,6 @@ private:
                                rw, nullptr, /*viaView=*/true);
         continue;
       }
-      // A put and a get of one channel slot whose stream steps are unknown
-      // cannot be ordered: an edge between them can deadlock with their
-      // transfer, and no edge can race.
-      if (refuseUnplacedTransfer(u.getOwner(), op.getOperation()))
-        continue;
       // A get kept synchronous is ordered by the host; a put and get sharing
       // a transfer are ordered by it (ChannelTransfers).
       if (transfers.keepSync.contains(u.getOwner()) ||
