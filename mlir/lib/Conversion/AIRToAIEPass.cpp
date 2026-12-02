@@ -2780,7 +2780,12 @@ void lowerAirExecute(AIE::DeviceOp d) {
   bool enableRepeatAtHighestDim = false;
   air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
       patterns, limits, enableRepeatAtHighestDim);
-  (void)applyPatternsGreedily(d, std::move(patterns));
+  // Region simplification walks the whole device after every iteration; the
+  // canonicalizations later in the pipeline clean up what it would.
+  (void)applyPatternsGreedily(
+      d, std::move(patterns),
+      GreedyRewriteConfig().setRegionSimplificationLevel(
+          GreedySimplifyRegionLevel::Disabled));
 }
 
 struct LowerScfTokenPattern : public OpRewritePattern<scf::ForOp> {
@@ -6366,7 +6371,11 @@ public:
     // Unroll scf.parallel
     RewritePatternSet patterns(ctx);
     air::populateAIRunrollAIRChannelPutGetInScfParallelPatterns(patterns);
-    (void)applyPatternsGreedily(aie_device, std::move(patterns));
+    // As in lowerAirExecute: no region simplification over the device.
+    (void)applyPatternsGreedily(
+        aie_device, std::move(patterns),
+        GreedyRewriteConfig().setRegionSimplificationLevel(
+            GreedySimplifyRegionLevel::Disabled));
 
     // Substituting index operands, such as strides and offsets, to constant
     // zero for convenience. TODO: generalize this
@@ -6684,10 +6693,16 @@ public:
     air::sortPacketShimFlowsByReceiverOrder(memcpy_flows, aie_device);
     air::reorderL3PacketPutsByFlowOrder(aie_device, memcpy_flows);
 
-    // Step 2: Allocate tile DMA channels, shim DMA channels and shim tiles
-    auto r = simpleDMAChannelAllocation(memcpy_flows, shim_dma_alloc,
-                                        memtile_dma_alloc, tile_dma_alloc,
-                                        core_cascade_alloc);
+    // Step 2: Allocate tile DMA channels, shim DMA channels and shim tiles.
+    // Allocation adds tiles, locks and buffers but no channel ops, so channel
+    // lookups can be memoized across it.
+    LogicalResult r = success();
+    {
+      air::ChannelLookupCacheScope channelLookups;
+      r = simpleDMAChannelAllocation(memcpy_flows, shim_dma_alloc,
+                                     memtile_dma_alloc, tile_dma_alloc,
+                                     core_cascade_alloc);
+    }
     if (failed(r))
       return r;
 
@@ -10033,6 +10048,11 @@ public:
     if (failed(r))
       return r;
 
+    // Lock allocation and the BD programs below add locks, BDs and lock uses
+    // but leave the channel ops alone until they are erased further down.
+    std::optional<air::ChannelLookupCacheScope> channelLookups;
+    channelLookups.emplace();
+
     for (AIE::CoreOp core : cores) {
       AIE::TileOp tile = core.getTileOp();
 
@@ -10288,6 +10308,8 @@ public:
         return failure();
       }
     }
+
+    channelLookups.reset();
 
     // Clear air::allocation_info_t allocations' memcpyOps field
     for (auto &alloc : shimDmaAlloc.mm2s_allocs)
@@ -10878,6 +10900,8 @@ public:
           });
         }
         builder.setInsertionPoint(device.getBody()->getTerminator());
+        // Adds shim allocations and packet attributes, no channel ops.
+        air::ChannelLookupCacheScope channelLookups;
         if (failed(createShimDMAAllocationOps(builder, ctx, shimMemcpyIfOps,
                                               shimDmaAlloc,
                                               chan_renumber_reverse_map,

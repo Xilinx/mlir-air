@@ -45,6 +45,7 @@
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -1811,12 +1812,17 @@ std::string air::createChannelName(Operation *scope) {
   if (!scope->hasTrait<OpTrait::SymbolTable>()) {
     scope->emitOpError("has no symbol table trait");
   }
+  // One scan of the symbols rather than a lookup, itself a scan, per
+  // candidate name.
+  llvm::StringSet<> taken;
+  if (scope->getNumRegions() && !scope->getRegion(0).empty())
+    for (Operation &op : scope->getRegion(0).front())
+      if (auto name =
+              op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()))
+        taken.insert(name.getValue());
   unsigned counter = 0;
   return SymbolTable::generateSymbolName<16>(
-             "channel",
-             [&](StringRef name) {
-               return SymbolTable::lookupSymbolIn(scope, name) != nullptr;
-             },
+             "channel", [&](StringRef name) { return taken.contains(name); },
              counter)
       .str()
       .str();
@@ -1912,6 +1918,11 @@ air::getChannelDeclarationThroughSymbol(air::ChannelInterface op) {
   Operation *parent = op;
   while ((parent = parent->getParentOp())) {
     if (parent->hasTrait<OpTrait::SymbolTable>()) {
+      if (auto *cache = ChannelLookupCacheScope::active()) {
+        if (auto chanOp = cache->lookupDeclaration(parent, op.getChanName()))
+          return chanOp;
+        continue;
+      }
       auto st = mlir::SymbolTable::lookupSymbolIn(parent, op.getChanName());
       if (auto chanOp = dyn_cast_if_present<air::ChannelOp>(st))
         return chanOp;
@@ -2034,6 +2045,39 @@ air::ChannelIndex::getGets(air::ChannelOp channel) const {
           .getValue());
 }
 
+static thread_local air::ChannelLookupCacheScope *activeChannelLookupCache =
+    nullptr;
+
+air::ChannelLookupCacheScope::ChannelLookupCacheScope() {
+  assert(!activeChannelLookupCache && "ChannelLookupCacheScope does not nest");
+  activeChannelLookupCache = this;
+}
+
+air::ChannelLookupCacheScope::~ChannelLookupCacheScope() {
+  activeChannelLookupCache = nullptr;
+}
+
+air::ChannelLookupCacheScope *air::ChannelLookupCacheScope::active() {
+  return activeChannelLookupCache;
+}
+
+air::ChannelOp
+air::ChannelLookupCacheScope::lookupDeclaration(Operation *symbolTable,
+                                                StringRef name) {
+  auto [it, inserted] = decls.try_emplace({symbolTable, name}, nullptr);
+  if (inserted)
+    it->second = mlir::SymbolTable::lookupSymbolIn(symbolTable, name);
+  return dyn_cast_if_present<air::ChannelOp>(it->second);
+}
+
+const air::ChannelIndex &
+air::ChannelLookupCacheScope::indexFor(Operation *scope) {
+  auto &index = indexes[scope];
+  if (!index)
+    index = std::make_unique<ChannelIndex>(scope);
+  return *index;
+}
+
 // Get ChannelPutOp through ChannelOp
 std::vector<air::ChannelPutOp>
 air::getChannelPutOpThroughSymbol(air::ChannelOp channel, Operation *scope) {
@@ -2043,6 +2087,10 @@ air::getChannelPutOpThroughSymbol(air::ChannelOp channel, Operation *scope) {
   if (!scope)
     scope = channel->getParentOfType<ModuleOp>();
 
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto puts = cache->indexFor(scope).getPuts(channel);
+    return std::vector<ChannelPutOp>(puts.begin(), puts.end());
+  }
   auto attr =
       channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
   std::vector<ChannelPutOp> channelPuts;
@@ -2068,6 +2116,10 @@ air::getChannelGetOpThroughSymbol(air::ChannelOp channel, Operation *scope) {
   if (!scope)
     scope = channel->getParentOfType<ModuleOp>();
 
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto gets = cache->indexFor(scope).getGets(channel);
+    return std::vector<ChannelGetOp>(gets.begin(), gets.end());
+  }
   auto attr =
       channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
   std::vector<ChannelGetOp> channelGets;

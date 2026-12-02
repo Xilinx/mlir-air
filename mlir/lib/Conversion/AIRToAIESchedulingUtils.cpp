@@ -97,16 +97,19 @@ AIE::LockOp air::allocateLockOp(AIE::DeviceOp aie_device, AIE::TileLike tile,
   // aie-place-tiles pass is invoked with merge-ltos=false from aircc, so
   // distinct LTOs never collapse onto a shared physical tile — no need
   // to reserve IDs across other LTOs.
-  aie_device.walk([&](AIE::LockOp l) {
-    if (l.getTile().getDefiningOp() != tileOp)
-      return;
-    if (!l.getLockID().has_value())
-      return;
+  // The tile's locks are among its users. Of several locks with `id`, the
+  // last in the IR is kept.
+  for (Operation *user : tileOp->getResult(0).getUsers()) {
+    auto l = dyn_cast<AIE::LockOp>(user);
+    if (!l || l.getTile().getDefiningOp() != tileOp ||
+        !l.getLockID().has_value())
+      continue;
     auto i = l.getLockIDValue();
-    if (i == id)
+    if (i == id && (!lock || (lock->getBlock() == l->getBlock() &&
+                              lock->isBeforeInBlock(l))))
       lock = l;
     ids.insert(i);
-  });
+  }
 
   if (lock)
     return lock;
