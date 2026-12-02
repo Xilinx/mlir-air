@@ -1404,7 +1404,9 @@ private:
       return false;
     std::vector<bool> hit(rootTy.getNumElements());
     int64_t count = 0;
-    for (const auto &[a, loops] : accesses) {
+    for (const auto &entry : accesses) {
+      const Access &a = entry.first;
+      const SmallVector<Loop> &loops = entry.second;
       if (!a.must || !a.wr || !x->isProperAncestor(a.user))
         continue;
       SmallVector<Loop> inner;
