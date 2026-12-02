@@ -79,3 +79,41 @@ module {
     return
   }
 }
+
+// -----
+
+// A slice written through an offset the loop advances each iteration.
+// CHECK-COUNT-4: aie.buffer({{.*}}) {{.*}}: memref<64xbf16, 2>
+// CHECK-NOT: aie.buffer({{.*}}) {{.*}}: memref<64xbf16, 2>
+// CHECK: func.func @slice_by_running_offset
+module {
+  func.func @slice_by_running_offset() {
+    %c1 = arith.constant 1 : index
+    air.launch (%ix, %iy) in (%sx=%c1, %sy=%c1) {
+      air.segment @segment_0 {
+        %buf = memref.alloc() : memref<64xbf16, 2>
+        %c1_0 = arith.constant 1 : index
+        %c4_0 = arith.constant 4 : index
+        air.herd @h tile (%tx, %ty) in (%hx=%c1_0, %hy=%c4_0) args(%b=%buf) : memref<64xbf16, 2> attributes {x_loc = 0, y_loc = 2} {
+          %c0 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %c4 = arith.constant 4 : index
+          %c16 = arith.constant 16 : index
+          %cst = arith.constant 0.0 : bf16
+          %v = vector.broadcast %cst : bf16 to vector<4xbf16>
+          %start = arith.muli %ty, %c16 : index
+          %end = scf.for %i = %c0 to %c4 step %c1_1 iter_args(%off = %start) -> (index) {
+            vector.transfer_write %v, %b[%off] {in_bounds = [true]} : vector<4xbf16>, memref<64xbf16, 2>
+            %next = arith.addi %off, %c4 : index
+            scf.yield %next : index
+          }
+          air.herd_terminator
+        }
+        memref.dealloc %buf : memref<64xbf16, 2>
+        air.segment_terminator
+      }
+      air.launch_terminator
+    }
+    return
+  }
+}
