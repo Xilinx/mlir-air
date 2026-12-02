@@ -20,20 +20,21 @@ PACKED_CACHE = default_draft_cache()
 class DraftWeights:
     """Read BF16 checkpoint tensors; share the declared target embedding/head."""
 
+    EXPECTED = {
+        "hidden_size": 2560,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 9728,
+        "vocab_size": 151936,
+    }
+
     def __init__(self, target_model=None, snapshot=SNAPSHOT, *, shared_embedding=None):
         self.snapshot = Path(snapshot)
         self.path = self.snapshot / "model.safetensors"
         self.config = json.loads((self.snapshot / "config.json").read_text())
-        expected = {
-            "hidden_size": 2560,
-            "num_hidden_layers": 5,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 8,
-            "head_dim": 128,
-            "intermediate_size": 9728,
-            "vocab_size": 151936,
-        }
-        for key, value in expected.items():
+        for key, value in self.EXPECTED.items():
             if self.config[key] != value:
                 raise ValueError((key, self.config[key], value))
         self.tap_slots = [
