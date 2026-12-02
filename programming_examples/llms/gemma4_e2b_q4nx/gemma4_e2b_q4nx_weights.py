@@ -307,16 +307,9 @@ class Q4nxModel:
         w = scale * q, no additive min. Reading it with dequant() gives garbage.
         Gathers only the requested rows -- the per-layer table is 2.3 GB.
         """
-        e, es = self._hdr[name], self._hdr[name + ".scale"]
-        V, W = e["shape"]
-        Vs, G = es["shape"]
-        if Vs != V or G * 32 != W:
-            raise SystemExit(
-                f"{name}: quant {e['shape']} vs scale {es['shape']} are not a "
-                "group-32 pair"
-            )
-        qs, _ = e["data_offsets"]
-        ss, _ = es["data_offsets"]
+        V, W, G = self._int8_shape(name)
+        qs, _ = self._hdr[name]["data_offsets"]
+        ss, _ = self._hdr[name + ".scale"]["data_offsets"]
         ids = np.asarray(ids, np.int64).reshape(-1)
         out = np.empty((ids.size, W), np.float32)
         with open(self.path, "rb") as f:
@@ -327,6 +320,35 @@ class Q4nxModel:
                 sc = np.frombuffer(f.read(G * 4), np.float32)
                 out[i] = q * np.repeat(sc, 32)
         return out
+
+    def embed_table(self, name, rows_per_read=8192):
+        """The whole int8 group-32 table `name` (see embed_rows), dequantized,
+        float32 [V, W]. Read `rows_per_read` rows at a time, so the only large
+        allocation is the result."""
+        V, W, G = self._int8_shape(name)
+        out = np.empty((V, W), np.float32)
+        qs = self._data_off + self._hdr[name]["data_offsets"][0]
+        ss = self._data_off + self._hdr[name + ".scale"]["data_offsets"][0]
+        for r0 in range(0, V, rows_per_read):
+            n = min(rows_per_read, V - r0)
+            q = np.fromfile(self.path, np.int8, n * W, offset=qs + r0 * W)
+            sc = np.fromfile(self.path, np.float32, n * G, offset=ss + r0 * G * 4)
+            out[r0 : r0 + n] = (
+                q.reshape(n, G, 32).astype(np.float32) * sc.reshape(n, G, 1)
+            ).reshape(n, W)
+        return out
+
+    def _int8_shape(self, name):
+        """(V, W, W / 32) of an int8 group-32 table, checked against its scale."""
+        e, es = self._hdr[name], self._hdr[name + ".scale"]
+        V, W = e["shape"]
+        Vs, G = es["shape"]
+        if Vs != V or G * 32 != W:
+            raise SystemExit(
+                f"{name}: quant {e['shape']} vs scale {es['shape']} are not a "
+                "group-32 pair"
+            )
+        return V, W, G
 
     # ---- per-layer accessors -------------------------------------------------
     def _proj_out(self, name, in_dim):

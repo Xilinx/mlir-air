@@ -90,6 +90,69 @@ Q4NX_MODEL_SOURCE = gw.MODEL_DEFAULT
 # rather than a runtime knob (same constraint as the other Q4NX examples).
 _SEQ_LEN = int(os.environ.get("Q4NX_SEQ_LEN", "2048"))
 
+# Projections the bundle stores in Q4NX, by their name in both the bundle and
+# the HF text model.
+_PROJ = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.up_proj",
+    "mlp.gate_proj",
+    "mlp.down_proj",
+)
+_HF_TEXT = "model.language_model."
+
+
+def dequant_weights(qm, n_layers):
+    """(HF parameter, fn(shape) -> values) for every tensor the NPU runs from
+    the bundle `qm` in a form other than the checkpoint's: the Q4NX projections
+    and lm_head, and the two int8 embedding tables. Both tables are stored
+    multiplied by the scale HF applies at lookup; dividing by HF's bf16 copy of
+    that scale makes the lookup return the bundle's row. A KV-shared layer has
+    no k/v projections in HF and reads none on the NPU."""
+    from dequant_reference import LM_HEAD
+    from ml_dtypes import bfloat16
+
+    def table(name, scale):
+        t = qm.embed_table(name)
+        t /= np.float32(bfloat16(scale))
+        return t
+
+    # The head goes first: replacing it unties it from the embedding.
+    weights = [(LM_HEAD, lambda shape: qm.dequant("lm_head.weight", *shape))]
+    weights += [
+        (
+            f"{_HF_TEXT}layers.{k}.{p}.weight",
+            lambda shape, n=f"model.layers.{k}.{p}.weight": qm.dequant(n, *shape),
+        )
+        for k in range(n_layers)
+        for p in _PROJ
+        if gw.owns_kv(k) or p not in ("self_attn.k_proj", "self_attn.v_proj")
+    ]
+    weights += [
+        (
+            f"{_HF_TEXT}embed_tokens.weight",
+            lambda shape: table("model.embed_tokens.weight", gw.D**0.5),
+        ),
+        (
+            f"{_HF_TEXT}embed_tokens_per_layer.weight",
+            lambda shape: table("model.per_layer_token_embd.weight", gw.PLI_D**0.5),
+        ),
+    ]
+    return weights
+
+
+def build_dequant_hf_model(npu_model_name: str, hf_ref_model: str, config):
+    """The `make accuracy ACC_REF=dequant` reference: the bf16 checkpoint with
+    the values the NPU runs (dequant_weights), the same on both paths. The
+    bundle's norms, PLE matrices and layer scalars are the checkpoint's own
+    values, so they are left in place."""
+    from dequant_reference import dequantized_reference
+
+    qm = gw.Q4nxModel(Q4NX_MODEL_SOURCE)
+    return dequantized_reference(hf_ref_model, dequant_weights(qm, config.n_layers))
+
 
 def build_config():
     return Gemma4Config()
