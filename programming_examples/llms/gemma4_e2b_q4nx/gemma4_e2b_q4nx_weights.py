@@ -323,8 +323,8 @@ class Q4nxModel:
 
     def embed_table(self, name, rows_per_read=8192):
         """The whole int8 group-32 table `name` (see embed_rows), dequantized,
-        float32 [V, W]. Read in row slices: the per-layer table is 2.3 GB as
-        stored and four times that dequantized."""
+        float32 [V, W]. Read `rows_per_read` rows at a time, so the only large
+        allocation is the result."""
         V, W, G = self._int8_shape(name)
         out = np.empty((V, W), np.float32)
         qs = self._data_off + self._hdr[name]["data_offsets"][0]

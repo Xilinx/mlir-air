@@ -90,65 +90,68 @@ Q4NX_MODEL_SOURCE = gw.MODEL_DEFAULT
 # rather than a runtime knob (same constraint as the other Q4NX examples).
 _SEQ_LEN = int(os.environ.get("Q4NX_SEQ_LEN", "2048"))
 
-# HF parameter of each projection the bundle stores in Q4NX.
-_PROJ = dict(
-    q="self_attn.q_proj",
-    k="self_attn.k_proj",
-    v="self_attn.v_proj",
-    o="self_attn.o_proj",
-    up="mlp.up_proj",
-    gate="mlp.gate_proj",
-    down="mlp.down_proj",
+# Projections the bundle stores in Q4NX, by their name in both the bundle and
+# the HF text model.
+_PROJ = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.up_proj",
+    "mlp.gate_proj",
+    "mlp.down_proj",
 )
+_HF_TEXT = "model.language_model."
+
+
+def dequant_weights(qm, n_layers):
+    """(HF parameter, fn(shape) -> values) for every tensor the NPU runs from
+    the bundle `qm` in a form other than the checkpoint's: the Q4NX projections
+    and lm_head, and the two int8 embedding tables. Both tables are stored
+    multiplied by the scale HF applies at lookup; dividing by HF's bf16 copy of
+    that scale makes the lookup return the bundle's row. A KV-shared layer has
+    no k/v projections in HF and reads none on the NPU."""
+    from dequant_reference import LM_HEAD
+    from ml_dtypes import bfloat16
+
+    def table(name, scale):
+        t = qm.embed_table(name)
+        t /= np.float32(bfloat16(scale))
+        return t
+
+    # The head goes first: replacing it unties it from the embedding.
+    weights = [(LM_HEAD, lambda shape: qm.dequant("lm_head.weight", *shape))]
+    weights += [
+        (
+            f"{_HF_TEXT}layers.{k}.{p}.weight",
+            lambda shape, n=f"model.layers.{k}.{p}.weight": qm.dequant(n, *shape),
+        )
+        for k in range(n_layers)
+        for p in _PROJ
+        if gw.owns_kv(k) or p not in ("self_attn.k_proj", "self_attn.v_proj")
+    ]
+    weights += [
+        (
+            f"{_HF_TEXT}embed_tokens.weight",
+            lambda shape: table("model.embed_tokens.weight", gw.D**0.5),
+        ),
+        (
+            f"{_HF_TEXT}embed_tokens_per_layer.weight",
+            lambda shape: table("model.per_layer_token_embd.weight", gw.PLI_D**0.5),
+        ),
+    ]
+    return weights
 
 
 def build_dequant_hf_model(npu_model_name: str, hf_ref_model: str, config):
     """The `make accuracy ACC_REF=dequant` reference: the bf16 checkpoint with
-    the values the NPU runs, which are the same on the decode and the prefill
-    path. Those are the bundle's Q4NX projections and its separate Q4NX lm_head,
-    dequantized, and its two int8 embedding tables. The bundle's norms, PLE
-    matrices and layer scalars equal the checkpoint's bit for bit and stay.
-
-    The HF checkpoint is the multimodal Gemma4ForConditionalGeneration, whose
-    text layers sit under model.language_model; its KV-shared layers have no
-    k/v projections. Both bundle tables are stored pre-multiplied by the scale
-    HF applies at lookup (sqrt(hidden) and sqrt(256)), which is divided out
-    here: by the bf16 value HF multiplies by, so the lookup returns the bundle's
-    row."""
-    from dequant_reference import LM_HEAD, dequantized_reference
-
-    from ml_dtypes import bfloat16
+    the values the NPU runs (dequant_weights), the same on both paths. The
+    bundle's norms, PLE matrices and layer scalars are the checkpoint's own
+    values, so they are left in place."""
+    from dequant_reference import dequantized_reference
 
     qm = gw.Q4nxModel(Q4NX_MODEL_SOURCE)
-    T = "model.language_model."
-    # The head first: replacing it unties it from the embedding replaced below.
-    weights = [(LM_HEAD, lambda shape: qm.dequant("lm_head.weight", *shape))]
-    weights += [
-        (
-            f"{T}layers.{k}.{p}.weight",
-            lambda shape, n=f"model.layers.{k}.{p}.weight": qm.dequant(n, *shape),
-        )
-        for k in range(config.n_layers)
-        for t, p in _PROJ.items()
-        if gw.owns_kv(k) or t not in ("k", "v")
-    ]
-
-    def table(name, scale):
-        t = qm.embed_table(name)
-        t /= np.float32(bfloat16(scale))  # in place: E4B's table is 11 GB
-        return t
-
-    weights += [
-        (
-            f"{T}embed_tokens.weight",
-            lambda shape: table("model.embed_tokens.weight", gw.D**0.5),
-        ),
-        (
-            f"{T}embed_tokens_per_layer.weight",
-            lambda shape: table("model.per_layer_token_embd.weight", gw.PLI_D**0.5),
-        ),
-    ]
-    return dequantized_reference(hf_ref_model, weights)
+    return dequantized_reference(hf_ref_model, dequant_weights(qm, config.n_layers))
 
 
 def build_config():

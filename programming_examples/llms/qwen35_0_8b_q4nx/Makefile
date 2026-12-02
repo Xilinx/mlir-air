@@ -8,8 +8,8 @@
 #   make compile         the prefill device and the decode ELF of every capacity
 #   make run             greedy generation of PROMPT at capacity C
 #   make verify          top-5 token gate against HF BF16 (the CI gate)
-#   make accuracy        PPL + KL divergence against HF BF16 (ACC_REF=dequant: with
-#                        the bundle's weights) on wikitext-2 (C=2048)
+#   make accuracy        PPL + KL divergence against HF BF16, or with ACC_REF=dequant
+#                        the bundle's weights, on wikitext-2 (C=2048)
 #   make tasks           GSM8K / MMLU on the NPU and on HF BF16 (C=2048)
 #   make profile         TTFT + decode throughput (bench/extract_perf.py lines)
 #   make reference       CPU BF16 reference of the gate prompts
