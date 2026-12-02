@@ -2678,6 +2678,13 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
         llvm::stable_sort(groups, [](const auto &a, const auto &b) {
           return a.first.size() < b.first.size();
         });
+        // A group holding a pinned flow cannot move, so it keeps the channel
+        // and the others move instead.
+        auto pinned = llvm::find_if(groups, [&](const auto &g) {
+          return llvm::any_of(g.second, isImmovable);
+        });
+        if (pinned != groups.end())
+          std::rotate(groups.begin(), pinned, pinned + 1);
 
         // The keeper is now groups[0]; the others take the channels the tile
         // was not using, one group each while they last.
