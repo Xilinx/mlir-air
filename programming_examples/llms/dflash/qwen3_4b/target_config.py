@@ -78,8 +78,8 @@ class TargetConfig:
             raise ValueError(
                 "Target attention is causal; drafter attention is bidirectional"
             )
-        if not 1 <= self.layers <= (36 if self.role == "target" else 5):
-            raise ValueError("Layer count exceeds the selected checkpoint")
+        if not 1 <= self.layers <= (36 if self.role == "target" else 7):
+            raise ValueError("Layer count exceeds the supported checkpoints")
         if self.capacity < 16 or self.capacity % 16:
             raise ValueError("KV capacity must be a positive multiple of 16")
 

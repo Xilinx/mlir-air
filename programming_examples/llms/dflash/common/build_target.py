@@ -35,12 +35,14 @@ def main(
     target_config: ModuleType,
     selected_config,
     kernel_defines,
+    identity_dirs=None,
 ):
     """Build with a model's `target_config` module and selected configurations.
 
     `kernel_defines(cfg)` gives the model's kernel macros for a configuration:
     the model the fused-decode headers select, and any layout or arithmetic
-    settings beyond the kernels' defaults.
+    settings beyond the kernels' defaults. `identity_dirs` lists the model
+    directories whose sources the build uses, if more than `target_config`'s.
     """
     HERE, EXAMPLES, FUSED, REPO = (
         target_config.HERE,
@@ -66,7 +68,8 @@ def main(
     cfg = selected_config(args.role, args.block_size)
     cfg = replace(cfg, capacity=args.capacity, layers=args.layers or cfg.layers)
     dest = args.output.resolve()
-    identity = build_identity("decoder", HERE)
+    identity_dirs = [Path(d).resolve() for d in identity_dirs or [HERE]]
+    identity = build_identity("decoder", identity_dirs)
     if dest.exists() and args.check_existing:
         check_existing(dest, identity)
         if json.loads((dest / "manifest.json").read_text())["config"] != asdict(cfg):
@@ -75,7 +78,7 @@ def main(
     dest.mkdir(parents=True, exist_ok=False)
     fd = target_config.load_geometry(cfg)
     inputs = (
-        list(HERE.glob("*.py"))
+        [p for d in dict.fromkeys(identity_dirs + [HERE]) for p in d.glob("*.py")]
         + list(COMMON.glob("*.py"))
         + list((COMMON / "kernels").glob("*"))
     )

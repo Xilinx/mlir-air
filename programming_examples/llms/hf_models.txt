@@ -60,6 +60,8 @@ FastFlowLM/Qwen3-4B-NPU2
 FastFlowLM/Qwen3-4B-NPU2@07651f11cac70ff5b7a81731643dee6f6e7baee1
 Qwen/Qwen3-4B@1cfa9a7208912126459214e8b04321603b3df60c
 z-lab/Qwen3-4B-DFlash-b16@b74e3a329c4d963783143b1e970d95b002be72bd
+# DFlare drafter for the same Qwen3-4B target (llms/dflash/qwen3_4b_dflare).
+AngelSlim/Qwen3-4b-dflare@71dcbb0645c9357c938ab4e30a677c5a63bff900
 
 # Same Q4NX packaging of Qwen2.5-3B-Instruct. Used by llms/qwen25_3b_q4, which
 # PR #1943 moved onto this bundle without listing it here -- so the offline
