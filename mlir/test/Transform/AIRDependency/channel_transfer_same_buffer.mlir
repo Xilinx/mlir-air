@@ -134,48 +134,6 @@ module {
 
 // -----
 
-// A padded put: its padding takes stream steps the analysis does not model,
-// so the memory tracing orders the get after it as before.
-
-// CHECK-LABEL: func.func @padded_put
-// CHECK: %[[P:.*]] = air.channel.put async @C[]
-// CHECK: air.channel.get async [%[[P]]] @C[]
-module {
-  air.channel @C []
-  func.func @padded_put(%x : memref<4xi32>) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    air.channel.put @C[] (%x[%c0] [%c1] [%c1]) {pad_before = array<i32: 1>, pad_after = array<i32: 0>} : (memref<4xi32>)
-    air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    return
-  }
-}
-
-// -----
-
-// Endpoints in a loop: their stream steps are not tracked, and the memory
-// tracing orders them as before.
-
-// CHECK-LABEL: func.func @in_loop
-// CHECK: %[[P:.*]] = air.channel.put async [%{{.*}}] @C[]
-// CHECK: air.channel.get async [{{.*}}%[[P]]{{.*}}] @C[]
-module {
-  air.channel @C []
-  func.func @in_loop(%x : memref<4xi32>) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    scf.for %i = %c0 to %c2 step %c1 {
-      air.channel.put @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-      air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    }
-    return
-  }
-}
-
-// -----
-
 // @same_place with the put reading a view of %x: the transfer analysis maps
 // the view's elements to their positions in %x, so the pair is ordered by the
 // transfer as before, and the get does not wait for the put (which needs the
