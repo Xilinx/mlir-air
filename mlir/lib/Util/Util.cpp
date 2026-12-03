@@ -1392,20 +1392,22 @@ private:
         vals[ids[d]] = rem % sizes[d];
         rem /= sizes[d];
       }
-      // The footprints recorded so far on this core, and whether each was
-      // recorded as certainly run. The same inputs touch the same elements, so
-      // a footprint is keyed by its inputs' values and its access. Accesses to
-      // a whole view or through a pattern are keyed by the view and the
-      // pattern instead, so that many transfers of one view through one
-      // pattern are enumerated once.
+      // The footprints recorded so far, and whether each was recorded as
+      // certainly run. The same inputs touch the same elements, so a footprint
+      // is keyed by its inputs' values. Accesses to a whole view or through a
+      // pattern touch what their view and pattern say, whichever op they are:
+      // they share the records of this core, keyed also by the view and the
+      // pattern, so that many transfers of one view through one pattern are
+      // enumerated once. Any other access keeps records of its own.
       using Key = std::tuple<const void *, bool, bool, SmallVector<int64_t>,
                              SmallVector<int64_t>>;
-      std::map<Key, bool> recorded;
+      std::map<Key, bool> shared;
       for (auto &[a, loops] : accesses) {
         Access &acc = a;
-        const void *what = acc.whole || acc.pattern
-                               ? acc.leaf.getAsOpaquePointer()
-                               : (const void *)&acc;
+        bool byView = acc.whole || acc.pattern;
+        std::map<Key, bool> own;
+        std::map<Key, bool> &recorded = byView ? shared : own;
+        const void *what = byView ? acc.leaf.getAsOpaquePointer() : nullptr;
         SmallVector<int64_t> shape =
             acc.pattern.value_or(SmallVector<int64_t>{});
         auto record = [&](const IvMap &iv) {
