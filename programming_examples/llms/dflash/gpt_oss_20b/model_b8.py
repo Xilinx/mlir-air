@@ -208,6 +208,39 @@ def plan(top, weights, nlive=TOK):
     return ex, sc
 
 
+ROUTER_BLOCKS = D // 64  # 45 blocks of 64 columns
+PLAN_IDS, PLAN_SCORES = 8, 40  # int32 word offsets in a plan
+PLAN_BYTES = (PLAN_SCORES + E * TOK) * 4
+
+
+def router_blocks(wr):
+    """The router [E, D] as the planner takes it: per 64 columns
+    [8 column tiles][4 expert tiles][8 columns][8 experts], bf16."""
+    t = (
+        np.asarray(wr, np.float32)
+        .astype(bfloat16)
+        .reshape(E // 8, 8, ROUTER_BLOCKS, 8, 8)
+    )
+    return np.ascontiguousarray(t.transpose(2, 3, 0, 4, 1))
+
+
+def x_pieces(x):
+    """x [8, D] as the planner takes it: per 64 columns [8 column tiles]
+    [8 rows][8], bf16."""
+    t = np.asarray(x, np.float32).astype(bfloat16).reshape(TOK, ROUTER_BLOCKS, 8, 8)
+    return np.ascontiguousarray(t.transpose(1, 2, 0, 3))
+
+
+def read_plan(raw):
+    """A device plan -> (turns, union size, ids [32] (-1 empty), scores
+    [32, 8])."""
+    w = np.frombuffer(np.asarray(raw, np.uint8).tobytes(), np.int32)
+    f = np.frombuffer(np.asarray(raw, np.uint8).tobytes(), np.float32)
+    ids = w[PLAN_IDS : PLAN_IDS + E].copy()
+    sc = f[PLAN_SCORES : PLAN_SCORES + E * TOK].reshape(E, TOK).copy()
+    return int(w[0]), int(w[1]), ids, sc
+
+
 def union_bytes(u):
     """Weight bytes of one 24-layer verify with u experts per layer, and of
     one B1 token, without the LM head."""
