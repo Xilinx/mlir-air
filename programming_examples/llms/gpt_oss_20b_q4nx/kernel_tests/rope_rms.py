@@ -5,7 +5,10 @@
 # (q/k/v bias, then half-split RoPE with a YaRN table whose attention scale is
 # folded into cos/sin) and rms_norm_aie / residual_add_aie (eps 1e-5).
 import argparse
+import os
+import tempfile
 
+import filelock
 import numpy as np
 import torch
 from ml_dtypes import bfloat16
@@ -134,12 +137,15 @@ def run_rms(layer, seed):
     want = g.rmsnorm(s, nw)
     common.compile_kernel("rms_residual", shared=True, extra=common.RMS_FLAGS)
     backend = XRTBackend(instance_name="rms")
-    run = backend.load(backend.compile(build_rms()))
-    out = run(
-        torch.stack((x, br, nw)).numpy().astype(bfloat16),
-        np.zeros((2, g.D), bfloat16),
-    )[1]
-    backend.unload()
+    compiled = backend.compile(build_rms())
+    # The device is held from load to unload, as XRTRunner holds it.
+    with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
+        run = backend.load(compiled)
+        out = run(
+            torch.stack((x, br, nw)).numpy().astype(bfloat16),
+            np.zeros((2, g.D), bfloat16),
+        )[1]
+        backend.unload()
     got = torch.from_numpy(out.view(bfloat16).astype(np.float32).reshape(2, g.D))
     # the residual add is the fp32 sum rounded once, to nearest: bit-exact
     exact = int((got[0] != s).sum())
