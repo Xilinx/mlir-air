@@ -31,6 +31,14 @@ FUSED_DECODE = EXAMPLE.parents[1] / "fused_decode"
 MOE_KERNELS = EXAMPLE.parent / "shared" / "moe" / "kernels"
 # the shared MoE kernels, for this model's experts
 MOE_FLAGS = ["-DMOE_N_EXPERTS=32", "-DMOE_TOP_K=4"]
+# The residual stream's adds and norms round to nearest (rms_residual.cc's
+# opt-in). A core comes up rounding toward -inf, and the residual is rounded
+# twice a layer: under that mode every add takes the stream half an ulp down
+# on average, and the bias builds over the layers. The other kernels stay in
+# the power-up mode FLM wrote them for: the attention and GLU kernels' exp
+# LUTs split their input's fixed-point form into table indices, and give
+# wrong values under round-to-nearest.
+RMS_FLAGS = ["-DDECODE_ROUND_NEAREST"]
 
 
 def compile_kernel(name, extra=(), shared=False, model=False, moe=False):

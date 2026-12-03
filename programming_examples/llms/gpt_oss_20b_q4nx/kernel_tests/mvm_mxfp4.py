@@ -88,8 +88,9 @@ def bf16_floor(t):
 
 
 def reference(layer, expert, seed):
-    """Expected output with FLM's rounding: each 32-column group's partial sum
-    is rounded to bf16 (toward -inf) before the e8m0 scale is applied."""
+    """Expected output with the kernel's rounding: each 32-column group's
+    partial sum is rounded to bf16, to nearest even, before the e8m0 scale is
+    applied; the row's sum then goes out under the core's mode (toward -inf)."""
     w = g.GptOssQ4nx()
     t = w._f.get_slice(f"model.layers.{layer}.ffn_gate_up_down_exps.weight")[expert]
     t = t.view(torch.uint8).contiguous()
@@ -101,7 +102,7 @@ def reference(layer, expert, seed):
     x[: g.D] = torch.randn(g.D, generator=torch.Generator().manual_seed(seed))
     x = x.to(torch.bfloat16).float()
     e2m1 = (wf / scale.repeat_interleave(32, dim=1)).reshape(wf.shape[0], -1, 32)
-    part = bf16_floor((e2m1 * x.reshape(1, -1, 32)).sum(-1))
+    part = (e2m1 * x.reshape(1, -1, 32)).sum(-1).to(torch.bfloat16).float()
     y = (part * scale).sum(-1) + bias
     xb = x.to(torch.bfloat16).view(torch.int16).numpy().view(bfloat16)
     return t.numpy(), xb, bf16_floor(y).reshape(NRG, R, g.ROW_BLOCK).numpy()
