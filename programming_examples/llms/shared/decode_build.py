@@ -6,7 +6,9 @@ from pathlib import Path
 import shlex
 
 
-def compile_kernels(out, source, flags, source_dirs, run, env):
+def compile_kernels(
+    out, source, flags, source_dirs, run, env, objects=("proj_qmm", "glu", "rope")
+):
     """Preserve the accepted O2 objects / O1 inline-attention split."""
     out, source = Path(out).resolve(), Path(source).resolve()
     makefile = out / "decode-kernels.mk"
@@ -15,7 +17,7 @@ def compile_kernels(out, source, flags, source_dirs, run, env):
         f"KERNEL_DIR := {out}\n"
         f"KERNEL_SRC_DIRS := {' '.join(map(str, source_dirs))}\n"
         f"KERNEL_FLAGS := {shlex.join(list(map(str, flags)))}\n"
-        "O2_KERNELS := proj_qmm rms_residual glu rope\n"
+        f"O2_KERNELS := {' '.join(objects)}\n"
         "LL_KERNELS := attn_qk attn_kv\n"
         "LL_OPT := O1\n"
         f"include {source / 'decode_kernels.mk'}\n"

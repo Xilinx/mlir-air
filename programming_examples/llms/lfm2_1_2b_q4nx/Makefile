@@ -69,7 +69,7 @@ VERIFY_RUNNER  = $(srcdir)/../verify/verify_runner.py
 RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 
 # Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm /
-# rms_residual / glu / rope / shortconv at -O2; attn_qk / attn_kv as inline .ll
+# glu / rope / shortconv at -O2; attn_qk / attn_kv as inline .ll
 # at -O1 (-O2 deadlocks attn, -O1 miscompiles rope).
 #
 # Kernels build into THIS directory, never into $(DEC) -- the shared .o/.ll
@@ -81,7 +81,7 @@ RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 SC_DIM   ?= 2048
 SC_WAVES ?= 2
 export CONV_WAVES := $(SC_WAVES)
-NONATTN_KERNELS := proj_qmm rms_residual glu rope
+NONATTN_KERNELS := proj_qmm glu rope
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \

@@ -40,10 +40,10 @@ CTX ?= 2048
 export Q4NX_SEQ_LEN   := $(CTX)
 export Q4NX_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/q4nx_kernel_cache_$(CTX)
 
-# Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/rms_residual/glu/rope
+# Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/glu/rope
 # -O2; attn_qk/attn_kv inline .ll -O1. Gemma differs only by -DMODEL_TYPE=GEMMA3_4B (the
 # header auto-sets A_FUNC=A_GELU, HAS_QK_NORM, ATTN_IMPL, dims/vocab).
-NONATTN_KERNELS := proj_qmm rms_residual glu rope
+NONATTN_KERNELS := proj_qmm glu rope
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
