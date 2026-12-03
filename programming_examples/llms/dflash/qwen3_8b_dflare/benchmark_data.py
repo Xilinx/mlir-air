@@ -16,6 +16,7 @@ from model_paths import (
     TARGET_REVISION,
     TOKENIZER_REVISION,
     DRAFT_REVISION,
+    default_prefill_cache,
     load_tokenizer,
 )
 import model_spec
@@ -69,10 +70,15 @@ def preparation_identity(artifacts):
                 COMMON / "prefill_cache.py",
                 HERE.parents[1] / "qwen3_8b_q4nx/qwen3_8b_q4nx_prefill.py",
                 HERE.parents[1] / "qwen3_8b_q4nx/qwen3_8b_q4nx_weights.py",
+                HERE.parents[1] / "qwen3_4b/qwen3_4b_prefill.py",
+                HERE.parents[1] / "qwen3_4b/qwen3_4b_weights.py",
                 HERE.parents[1] / "shared/infra/cache.py",
             )
         },
         tap_slots=list(TAP_SLOTS),
+        # The mapped BF16 cache's manifest records its checkpoint and tensor
+        # hashes, so another prefill weight cache gives another identity.
+        prefill_weights=digest(default_prefill_cache() / "manifest.json"),
         prefill_config=digest(artifacts / "dflash_prefill_config.json"),
         # Actual binaries avoid invalidation by incidental build timestamps or
         # absolute paths in the shared cache manifest.

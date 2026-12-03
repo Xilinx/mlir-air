@@ -206,6 +206,43 @@ class PrepareWeightsTest(unittest.TestCase):
         self.assertTrue((here / "prepare_draft.py").is_file())
 
 
+class PromptStateIdentityTest(unittest.TestCase):
+    """Saved prompt states are reused while their identity matches, so it must
+    change with every input of the NPU prefill that produced them."""
+
+    def identity(self, weights_manifest):
+        import benchmark_data
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as artifacts, tempfile.TemporaryDirectory() as cache:
+            (Path(artifacts) / "manifest.json").write_text('{"entries": {}}')
+            (Path(artifacts) / "dflash_prefill_config.json").write_text("{}")
+            (Path(cache) / "manifest.json").write_text(weights_manifest)
+            with mock.patch.dict("os.environ", {"DFLASH_PREFILL_WEIGHTS": cache}):
+                return benchmark_data.preparation_identity(artifacts)
+
+    def test_prefill_weight_cache_is_part_of_the_identity(self):
+        self.assertNotEqual(
+            self.identity('{"model_sha256": "a"}'),
+            self.identity('{"model_sha256": "b"}'),
+        )
+
+    def test_sources_cover_the_inherited_prefill(self):
+        sources = self.identity("{}")["source_sha256"]
+        for name in (
+            "qwen3_4b/qwen3_4b_prefill.py",
+            "qwen3_4b/qwen3_4b_weights.py",
+            "qwen3_8b_q4nx/qwen3_8b_q4nx_prefill.py",
+            "dflash/qwen3_8b/npu_prefill.py",
+        ):
+            self.assertIn(name, sources)
+
+    def test_taps_are_part_of_the_identity(self):
+        self.assertEqual(
+            self.identity("{}")["tap_slots"], [2, 6, 10, 14, 18, 22, 26, 30, 34]
+        )
+
+
 class ConfigTest(unittest.TestCase):
     def test_selected_drafter_has_seven_layers(self):
         for block in (8, 16):
