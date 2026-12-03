@@ -3665,6 +3665,7 @@ def build_module():
                         [CONV_IN + CONV_W_LEN if CONV_MIXER else 1],
                         api_types.bf16,
                         scope=_seg.shared(),
+                        vector=16 if CONV_MIXER and not GDN else None,
                     )
                     # _core_arm, not _seg_arm: this herd's arm IS the
                     # per-layer IS_ATTN and has to survive to runtime.
@@ -3714,6 +3715,7 @@ def build_module():
                                     [CONV_LAND if CONV_MIXER else 1],
                                     api_types.bf16,
                                     scope=_conv_h.private(),
+                                    vector=16 if CONV_MIXER and not GDN else None,
                                 )
                                 for _ in range(CONV_WAVES)
                             ]
@@ -3798,17 +3800,20 @@ def build_module():
                                 [2 * CONV_DIM if CONV_MIXER else 1],
                                 api_types.bf16,
                                 scope=_mc,
+                                vector=16 if CONV_MIXER else None,
                             )
                             _CH["convStIn"].get(a_st[0 : 2 * CONV_DIM], indices=[0])
                             a_y = air_api.alloc(
                                 [CONV_DIM if CONV_MIXER else 1],
                                 api_types.bf16,
                                 scope=_mc,
+                                vector=16 if CONV_MIXER else None,
                             )
                             a_bx = air_api.alloc(
                                 [2 * CONV_DIM if CONV_MIXER else 1],
                                 api_types.bf16,
                                 scope=_mc,
+                                vector=16 if CONV_MIXER else None,
                             )
                             shortconv_compute(mix, a_st, a_y, a_bx, CONV_DIM)
 

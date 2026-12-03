@@ -266,3 +266,172 @@ module {
     return
   }
 }
+
+// -----
+
+// The induction variable stored as DATA into one element is not a walk: every
+// iteration produces a new value, so the buffer changes hands per iteration.
+
+// CHECK-LABEL: aie.device
+// CHECK-DAG: %[[PROD_TILE:.*]] = aie.tile(0, 2)
+// CHECK: aie.core(%[[PROD_TILE]])
+// CHECK: scf.for
+// CHECK: aie.use_lock(%{{.*}}_prod_lock, AcquireGreaterEqual
+// CHECK-NEXT: memref.store
+// CHECK-NEXT: aie.use_lock(%{{.*}}_cons_lock, Release
+// CHECK-NEXT: } {loop_annotation
+
+module {
+  air.channel @from_cons [1, 1]
+  func.func @iv_as_data(%b: memref<4xindex>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%l0, %l1) in (%s0=%c1, %s1=%c1) args(%bb=%b) : memref<4xindex> {
+      air.channel.get @from_cons[] (%bb[] [] []) : (memref<4xindex>)
+      air.segment @seg {
+        %c1_s = arith.constant 1 : index
+        %shared = memref.alloc() : memref<1xindex, 2>
+        air.herd @prod tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s)
+            args(%buf=%shared) : memref<1xindex, 2>
+            attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+          %c0 = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c4 = arith.constant 4 : index
+          scf.for %i = %c0 to %c4 step %c1_h {
+            memref.store %i, %buf[%c0] : memref<1xindex, 2>
+          }
+        }
+        air.herd @cons tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s)
+            args(%buf=%shared) : memref<1xindex, 2>
+            attributes {x_loc = 0 : i64, y_loc = 3 : i64} {
+          %c0 = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c4 = arith.constant 4 : index
+          %out = memref.alloc() : memref<4xindex, 2>
+          scf.for %i = %c0 to %c4 step %c1_h {
+            %v = memref.load %buf[%c0] : memref<1xindex, 2>
+            memref.store %v, %out[%i] : memref<4xindex, 2>
+          }
+          air.channel.put @from_cons[%tx, %ty] (%out[] [] []) : (memref<4xindex, 2>)
+          memref.dealloc %out : memref<4xindex, 2>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A loop that both stores into the buffer by the induction variable and calls a
+// kernel on it keeps a handoff per iteration: the call is opaque.
+
+// CHECK-LABEL: aie.device
+// CHECK-DAG: %[[PROD_TILE:.*]] = aie.tile(0, 2)
+// CHECK: aie.core(%[[PROD_TILE]])
+// CHECK: scf.for
+// CHECK: aie.use_lock(%{{.*}}_prod_lock, AcquireGreaterEqual
+// CHECK: func.call @give
+// CHECK: aie.use_lock(%{{.*}}_cons_lock, Release
+// CHECK-NEXT: } {loop_annotation
+
+module {
+  air.channel @to_prod [1, 1]
+  air.channel @from_cons [1, 1]
+  func.func private @give(memref<8xbf16, 2>, memref<16xbf16, 2>) attributes {link_with = "k.o"}
+  func.func private @take(memref<16xbf16, 2>, memref<8xbf16, 2>) attributes {link_with = "k.o"}
+  func.func @mixed(%a: memref<16xbf16>, %b: memref<16xbf16>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%l0, %l1) in (%s0=%c1, %s1=%c1) args(%aa=%a, %bb=%b) : memref<16xbf16>, memref<16xbf16> {
+      air.channel.put @to_prod[] (%aa[] [] []) : (memref<16xbf16>)
+      air.channel.get @from_cons[] (%bb[] [] []) : (memref<16xbf16>)
+      air.segment @seg {
+        %c1_s = arith.constant 1 : index
+        %shared = memref.alloc() : memref<16xbf16, 2>
+        air.herd @prod tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s)
+            args(%buf=%shared) : memref<16xbf16, 2>
+            attributes {link_with = "k.o", x_loc = 0 : i64, y_loc = 2 : i64} {
+          %c0 = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c2 = arith.constant 2 : index
+          %zero = arith.constant 0.0 : bf16
+          %in = memref.alloc() : memref<8xbf16, 2>
+          scf.for %i = %c0 to %c2 step %c1_h {
+            air.channel.get @to_prod[%tx, %ty] (%in[] [] []) : (memref<8xbf16, 2>)
+            memref.store %zero, %buf[%i] : memref<16xbf16, 2>
+            func.call @give(%in, %buf) : (memref<8xbf16, 2>, memref<16xbf16, 2>) -> ()
+          }
+          memref.dealloc %in : memref<8xbf16, 2>
+        }
+        air.herd @cons tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s)
+            args(%buf=%shared) : memref<16xbf16, 2>
+            attributes {link_with = "k.o", x_loc = 0 : i64, y_loc = 3 : i64} {
+          %c0 = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c2 = arith.constant 2 : index
+          %out = memref.alloc() : memref<8xbf16, 2>
+          scf.for %i = %c0 to %c2 step %c1_h {
+            func.call @take(%buf, %out) : (memref<16xbf16, 2>, memref<8xbf16, 2>) -> ()
+            air.channel.put @from_cons[%tx, %ty] (%out[] [] []) : (memref<8xbf16, 2>)
+          }
+          memref.dealloc %out : memref<8xbf16, 2>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Three-way: two writer cores store the buffer by the induction variable and a
+// DMA on the owner tile sends it out every iteration. The DMA takes the shared
+// locks once per transfer, so the writers keep releasing once per iteration.
+
+// CHECK-LABEL: aie.device
+// CHECK-DAG: %[[MAIN_TILE:.*]] = aie.tile(0, 2)
+// CHECK: aie.core(%[[MAIN_TILE]])
+// CHECK: scf.for
+// CHECK: aie.use_lock(%{{.*}}_prod_lock, AcquireGreaterEqual
+// CHECK-NEXT: memref.store
+// CHECK-NEXT: aie.use_lock(%{{.*}}_cons_lock, Release
+
+module {
+  air.channel @out_chan []
+  func.func @three_way_walk(%arg0: memref<128xbf16>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg1, %arg2) in (%arg3=%c1, %arg4=%c1) args(%arg5=%arg0) : memref<128xbf16> {
+      %c16 = arith.constant 16 : index
+      %c8 = arith.constant 8 : index
+      %c1_2 = arith.constant 1 : index
+      air.channel.get @out_chan[] (%arg5[] [%c16, %c8] [%c8, %c1_2]) : (memref<128xbf16>)
+      air.segment @seg {
+        %alloc = memref.alloc() : memref<8xbf16, 2 : i32>
+        %c1_3 = arith.constant 1 : index
+        air.herd @helper tile (%arg6, %arg7) in (%arg8=%c1_3, %arg9=%c1_3) args(%arg10=%alloc) : memref<8xbf16, 2 : i32> attributes {x_loc = 0 : i64, y_loc = 3 : i64} {
+          %c0 = arith.constant 0 : index
+          %c1_7 = arith.constant 1 : index
+          %c16_8 = arith.constant 16 : index
+          %c7 = arith.constant 7 : index
+          %one = arith.constant 1.0 : bf16
+          scf.for %i = %c0 to %c16_8 step %c1_7 {
+            %j = arith.andi %i, %c7 : index
+            memref.store %one, %arg10[%j] : memref<8xbf16, 2 : i32>
+          }
+        }
+        air.herd @main tile (%arg6, %arg7) in (%arg8=%c1_3, %arg9=%c1_3) args(%arg10=%alloc) : memref<8xbf16, 2 : i32> attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+          %c0 = arith.constant 0 : index
+          %c1_7 = arith.constant 1 : index
+          %c16_8 = arith.constant 16 : index
+          %c7 = arith.constant 7 : index
+          %two = arith.constant 2.0 : bf16
+          scf.for %i = %c0 to %c16_8 step %c1_7 {
+            %j = arith.andi %i, %c7 : index
+            memref.store %two, %arg10[%j] : memref<8xbf16, 2 : i32>
+            air.channel.put @out_chan[] (%arg10[] [] []) : (memref<8xbf16, 2 : i32>)
+          }
+        }
+      }
+    }
+    return
+  }
+}

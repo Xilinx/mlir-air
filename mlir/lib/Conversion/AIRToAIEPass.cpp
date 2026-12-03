@@ -1306,15 +1306,31 @@ LogicalResult outlineAIEMemtiles(OpBuilder &builder, AIE::DeviceOp aie_device,
 // dead per-core branches (not yet folded) when analyzing shared L1 buffers.
 static bool accessReachableInCore(Operation *op);
 
-// Whether `iv` feeds a subscript of `access`, a load or store that indexes the
-// buffer directly. A call is opaque: it takes the buffer whole.
-static bool subscriptUsesIv(Operation *access, Value iv) {
-  if (isa<func::CallOp>(access) || access->getNumRegions())
-    return false;
-  SmallVector<Value> worklist;
-  for (Value operand : access->getOperands())
-    if (operand.getType().isIndex())
-      worklist.push_back(operand);
+// The subscripts of a load or store that indexes a buffer directly; none for
+// any other access, such as a call, which takes the buffer whole.
+static std::optional<ValueRange> directSubscripts(Operation *access) {
+  if (auto op = dyn_cast<memref::LoadOp>(access))
+    return op.getIndices();
+  if (auto op = dyn_cast<memref::StoreOp>(access))
+    return op.getIndices();
+  if (auto op = dyn_cast<vector::TransferReadOp>(access))
+    return op.getIndices();
+  if (auto op = dyn_cast<vector::TransferWriteOp>(access))
+    return op.getIndices();
+  if (auto op = dyn_cast<vector::LoadOp>(access))
+    return op.getIndices();
+  if (auto op = dyn_cast<vector::StoreOp>(access))
+    return op.getIndices();
+  if (auto op = dyn_cast<affine::AffineLoadOp>(access))
+    return op.getMapOperands();
+  if (auto op = dyn_cast<affine::AffineStoreOp>(access))
+    return op.getMapOperands();
+  return std::nullopt;
+}
+
+// Whether `iv` feeds any of `values`.
+static bool dependsOnIv(ValueRange values, Value iv) {
+  SmallVector<Value> worklist(values.begin(), values.end());
   llvm::SmallPtrSet<Value, 16> seen;
   while (!worklist.empty()) {
     Value v = worklist.pop_back_val();
@@ -1719,17 +1735,23 @@ static LogicalResult allocateSharedL1BufferLocks(
     // A loop whose induction variable subscripts the buffer walks through it:
     // its iterations together make one production or consumption, not one
     // each. The outermost such loop is the access, and the lock scope is the
-    // loop around it, if any.
+    // loop around it, if any. Only when every access is a direct load or
+    // store, and no DMA shares the locks: a call and a DMA transfer each still
+    // hand the buffer over once per iteration.
     Operation *walk = nullptr;
+    bool allDirect = llvm::all_of(info.accessingOps, [](Operation *a) {
+      return directSubscripts(a).has_value();
+    });
     for (Operation *p = info.accessingOps[0]->getParentOp();
-         p && p != coreOp.getOperation(); p = p->getParentOp()) {
+         allDirect && !isThreeWay && p && p != coreOp.getOperation();
+         p = p->getParentOp()) {
       auto forOp = dyn_cast<scf::ForOp>(p);
       if (!forOp || !llvm::all_of(info.accessingOps, [&](Operation *a) {
             return forOp->isProperAncestor(a);
           }))
         continue;
       if (llvm::any_of(info.accessingOps, [&](Operation *a) {
-            return subscriptUsesIv(a, forOp.getInductionVar());
+            return dependsOnIv(*directSubscripts(a), forOp.getInductionVar());
           }))
         walk = forOp;
     }
