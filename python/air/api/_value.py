@@ -1267,7 +1267,7 @@ class BufferExpr:
         return self._binary(o, "div", reverse=True)
 
     def __neg__(self):
-        return BufferExpr("scalar", scalar=0) - self
+        return BufferExpr("unary", op="neg", args=(self,))
 
     # Comparisons build a *predicate* node, not a value node. Its result type is
     # i1 (vector<Wxi1> when vectorised), not the element type every other node

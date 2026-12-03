@@ -1404,6 +1404,13 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
         scalar = _result(arith.ConstantOp(ety, value))
         return _result(broadcast(vec_ty, scalar)) if vectorized else scalar
 
+    if node.kind == "unary" and node.op == "neg":
+        if ops is _INT_OPS:
+            from ._value import BufferExpr
+
+            return recur(BufferExpr("scalar", scalar=0) - node.args[0])
+        return _result(arith.NegFOp(recur(node.args[0])))
+
     if node.kind == "unary":
         fn = _FLOAT_UNARY_OPS.get(node.op)
         if fn is None or ops is _INT_OPS:
