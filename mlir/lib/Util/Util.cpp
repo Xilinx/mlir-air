@@ -53,8 +53,8 @@
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/raw_ostream.h"
 #include <map>
-#include <tuple>
 #include <set>
+#include <tuple>
 
 #include "iostream"
 #include <limits>
@@ -1406,7 +1406,8 @@ private:
         const void *what = acc.whole || acc.pattern
                                ? acc.leaf.getAsOpaquePointer()
                                : (const void *)&acc;
-        SmallVector<int64_t> shape = acc.pattern.value_or(SmallVector<int64_t>{});
+        SmallVector<int64_t> shape =
+            acc.pattern.value_or(SmallVector<int64_t>{});
         auto record = [&](const IvMap &iv) {
           // An access under a guard that does not fold is counted, but not as
           // certain.
