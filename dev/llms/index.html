@@ -1857,7 +1857,8 @@ machine. Hover over a number for its details.</p>
 <ul>
 <li><strong>KLD</strong>: KL divergence of the NPU's next-token distribution from the CPU's
   with the same weights (4-bit weights dequantized on the CPU); 0 means
-  identical. It measures the NPU implementation alone.</li>
+  identical. It measures the NPU implementation alone. n/a for the decision
+  models, which output a choice among a question's options, not a next token.</li>
 <li><strong>GSM8K / MMLU</strong>: % correct, NPU / original bf16 checkpoint on the CPU, on
   the same questions (GSM8K 100, MMLU 570). For 4-bit models this includes the
   cost of the 4-bit weights.</li>
@@ -1895,7 +1896,7 @@ than the number of real prompt tokens.</p>
 <td style="text-align: right;">734</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;"></td>
+<td style="text-align: right;"><span title="A decision model outputs a choice among the question's options, not a next-token distribution, so there is no KLD.">n/a</span></td>
 <td style="text-align: center;"><span class="air-verify-pass" title="pass"></span></td>
 </tr>
 <tr>
@@ -1908,7 +1909,7 @@ than the number of real prompt tokens.</p>
 <td style="text-align: right;">1285</td>
 <td style="text-align: right;">—</td>
 <td style="text-align: right;">—</td>
-<td style="text-align: right;"></td>
+<td style="text-align: right;"><span title="A decision model outputs a choice among the question's options, not a next-token distribution, so there is no KLD.">n/a</span></td>
 <td style="text-align: center;"><span class="air-verify-pass" title="pass"></span></td>
 </tr>
 <tr>
