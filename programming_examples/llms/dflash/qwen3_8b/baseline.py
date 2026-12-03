@@ -9,14 +9,14 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
-from paths import HERE, FUSED
+from paths import HERE, FUSED, MODEL_DIRS
 from common.build_identity import build_identity, check_existing, digest
 from model_paths import cache_root, resolve_target_model
 
 
 def load_baseline(artifacts):
     artifacts = Path(artifacts).resolve()
-    check_existing(artifacts, build_identity("baseline", HERE))
+    check_existing(artifacts, build_identity("baseline", MODEL_DIRS))
     # Use the native B1 model defaults, independently of a caller's B8 flags.
     for name in list(os.environ):
         if name.startswith(

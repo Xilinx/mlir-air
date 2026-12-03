@@ -65,7 +65,7 @@ def main():
     head_words = target["head_words"]
     record = dict(
         status="preparing",
-        layers=5,
+        layers=spec.DRAFT_LAYERS,
         role="drafter",
         model=spec.DRAFT_ID,
         snapshot=str(a.snapshot.resolve()),
@@ -88,11 +88,11 @@ def main():
             a.output / "W.npy",
             mode="w+",
             dtype=np.uint16,
-            shape=(5 * layer_words + head_words,),
+            shape=(spec.DRAFT_LAYERS * layer_words + head_words,),
         )
         offset = 0
         norms = []
-        for layer in range(5):
+        for layer in range(spec.DRAFT_LAYERS):
 
             def matrix(stem):
                 return quantized_blocks(weights.tensor(f"layers.{layer}.{stem}.weight"))
@@ -122,7 +122,7 @@ def main():
                 offset += words.size
             assert offset - begin == layer_words
             norms.append(weights.layer_rms(layer))
-            print(f"Packed drafter layer {layer+1}/5", flush=True)
+            print(f"Packed drafter layer {layer+1}/{spec.DRAFT_LAYERS}", flush=True)
             save()
         head = np.load(a.target_cache / "W.npy", mmap_mode="r")[-head_words:]
         packed[offset:] = head
