@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -119,6 +120,118 @@ def build_module(nb, b0, b1, pos, win):
     return launch.build(target="npu2")
 
 
+def build_bench(reps, block, pos, win):
+    """One core: att_blk `reps` times on one block already in L1, at the given
+    block index and P, to time the kernel without its DMA."""
+    k_ = lambda n, s=(): air.extern(
+        n, link_with="attn_b8.o", scalars=list(s)
+    )  # noqa: E731
+    att_q, att_init = k_("att_q"), k_("att_init")
+    att_blk, att_fin = k_("att_blk", [i32, i32, i32]), k_("att_fin")
+    Q = air.tensor([TOK * QH * DH], bf16)
+    RW = air.tensor([RW_LEN], bf16)
+    SK = air.tensor([16], bf16)
+    KV = air.tensor([2 * 16 * DH], bf16)
+    O = air.tensor([OT], ui8)
+    c_in, o_out = air.channel("In"), air.channel("Out")
+
+    with air.launch(name="attn_bench") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    for t in (Q, RW, SK, KV):
+                        c_in.put(t)
+                    o_out.get(O)
+                    with air.herd([range(1)], name="att", shape=(1,)) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            qr = air.alloc([TOK * QH * DH], bf16, scope=p)
+                            rw = air.alloc([RW_LEN], bf16, scope=p)
+                            sk = air.alloc([16], bf16, scope=p)
+                            qb = air.alloc([TOK * 2 * DT * 72], ui8, scope=p)
+                            kvb = air.alloc([2 * 16 * DH], bf16, scope=p)
+                            kf = air.alloc([4 * DT * 72], ui8, scope=p)
+                            vf = air.alloc([4 * DT * 72], ui8, scope=p)
+                            m = air.alloc([TOK * 16], bf16, scope=p)
+                            s = air.alloc([160], bf16, scope=p)
+                            y = air.alloc([TOK * (DT + 1) * 64], f32, scope=p)
+                            ot = air.alloc([OT], ui8, scope=p)
+                            for b in (qr, rw, sk, kvb):
+                                c_in.get(b)
+                            att_q(qr, rw, qb)
+                            att_init(sk, m, y)
+                            for _ in air.sequential(0, reps):
+                                att_blk(qb, kvb, kf, vf, m, s, y, block, pos, win)
+                            att_fin(y, m, sk, ot)
+                            o_out.put(ot)
+
+    return launch.build(target="npu2")
+
+
+def bench_inputs(pos, nb):
+    """Random q rows, RW rows at P, sinks and nb KV blocks for the benches."""
+    rng = np.random.default_rng(0)
+    bf = lambda a: np.asarray(a, np.float32).astype(bfloat16)  # noqa: E731
+    qr = bf(rng.normal(0, 2, (TOK, QH, DH)))
+    rw = np.concatenate(
+        [t.ravel() for t in (bf(t) for t in M.rope_rows(pos))]
+        + [bf(rng.normal(0, 0.5, (QH, DH))).ravel()]
+    )
+    sk = np.concatenate([bf(rng.normal(0, 2, QH)), np.zeros(8, bfloat16)])
+    kv = bf(rng.normal(0, 1.5, (nb, 2 * 16 * DH)))
+    return qr.ravel(), rw, sk, kv
+
+
+def bench(block, pos, win, reps=20000):
+    """Microseconds per att_blk call on one core, from two dispatch lengths
+    (the difference removes the dispatch overhead)."""
+    from air.backend.xrt import XRTBackend
+
+    qr, rw, sk, kv = bench_inputs(pos, 1)
+    per = {}
+    for n in (reps, 3 * reps):
+        be = XRTBackend(
+            instance_name="attn_bench", output_format="elf", stack_size=4096
+        )
+        run = be.load(be.compile(build_bench(n, block, pos, win)))
+        ts = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            run(qr, rw, sk, kv[0], np.zeros(OT, np.uint8))
+            ts.append(time.perf_counter() - t0)
+        be.unload()
+        per[n] = min(ts)
+    return (per[3 * reps] - per[reps]) * 1e6 / (2 * reps)
+
+
+def bench_stream(nbs=(128, 512)):
+    """Microseconds per streamed block: build_module over all-interior
+    blocks (P = 16 nb, full attention), two lengths."""
+    from air.backend.xrt import XRTBackend
+
+    per = {}
+    for nb in nbs:
+        pos = 16 * nb
+        qr, rw, sk, kv = bench_inputs(pos, nb)
+        be = XRTBackend(instance_name="attn_b8", output_format="elf", stack_size=4096)
+        run = be.load(be.compile(build_module(nb, 0, nb, pos, 0)))
+        ts = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            run(qr, rw, sk, kv, np.zeros(OT, np.uint8))
+            ts.append(time.perf_counter() - t0)
+        be.unload()
+        per[nb] = min(ts)
+    a, b = nbs
+    return (per[b] - per[a]) * 1e6 / (b - a)
+
+
 def reference(qr, bq, cos, sin, kc, vc, sinks, pos, win):
     """o [8 tokens][8 heads][64] float64 from the same bf16 inputs."""
     q = qr.astype(np.float64) + bq[None].astype(np.float64)
@@ -144,7 +257,8 @@ def emulate(qr, bq, cos, sin, kc, vc, sinks, pos, win):
     """reference() with the kernel's operand formats: q, K, P, V and the
     output in two-limb bfp16 groups of 8 as the core tiles them (q and K over
     8 dims, P over 8 keys of a head, V over 8 keys of a dim, the output over
-    8 dims of a token)."""
+    8 dims of a token). V is zeroed past P + 7 only: keys a token must not
+    see but that hold data share its tiles."""
     r = lambda a: sum(M.two_limbs(np.ascontiguousarray(a, np.float32)))  # noqa: E731
     bf = (
         lambda a: np.asarray(a, np.float32).astype(bfloat16).astype(np.float64)
@@ -168,10 +282,10 @@ def emulate(qr, bq, cos, sin, kc, vc, sinks, pos, win):
     mx = np.maximum(sc.max(-1, keepdims=True), sk)
     pr = r(np.exp(sc - mx).astype(np.float32)).astype(np.float64)  # 8 keys
     out = np.zeros((TOK, QH, DH))
+    v = np.where((kp[0] < L)[:, None], vc[:nk].astype(np.float32), 0)
+    v = r(v.reshape(nk // 8, 8, DH).transpose(0, 2, 1)).reshape(nk // 8, DH, 8)
+    v = v.transpose(0, 2, 1).reshape(nk, DH).astype(np.float64)
     for t in range(TOK):
-        v = np.where(keep[t][:, None], vc[:nk].astype(np.float32), 0)
-        v = r(v.reshape(nk // 8, 8, DH).transpose(0, 2, 1)).reshape(nk // 8, DH, 8)
-        v = v.transpose(0, 2, 1).reshape(nk, DH).astype(np.float64)
         out[t] = pr[t] @ v / (pr[t].sum(-1, keepdims=True) + np.exp(sk[0] - mx[t]))
     return r(out).astype(np.float64)
 
@@ -217,9 +331,29 @@ def run_case(pos, win, seed, workdir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output")
+    ap.add_argument("--bench", action="store_true", help="time att_blk only")
+    ap.add_argument("--bench-cases", default="interior,causal edge,window edge")
+    ap.add_argument(
+        "--bench-stream", action="store_true", help="and with the KV from DDR"
+    )
     a = ap.parse_args()
     workdir = Path.cwd()
     compile_kernel()
+    # (label, block, P, window): an interior block every token sees whole,
+    # the block holding P .. P + 7 (causal edge), and a window's first block
+    bench_cases = [
+        ("interior", 2, 1000, 0),
+        ("causal edge", 62, 1000, 0),
+        ("window edge", 54, 1000, 128),
+    ]
+    if a.bench:
+        if a.bench_stream:
+            us = bench_stream()
+            print(f"bench streamed interior blocks: {us:.2f} us per block", flush=True)
+        for label, *c in bench_cases:
+            if label in a.bench_cases.split(","):
+                print(f"bench {label}: {bench(*c):.2f} us per block", flush=True)
+        return
     cases = [(0, 0), (5, 128), (120, 128), (133, 128), (133, 0), (1000, 128), (1000, 0)]
     rows, ok = [], True
     for i, (pos, win) in enumerate(cases):

@@ -11,12 +11,17 @@
 //   sin are YaRN's, scale included.
 // Every bfp16 operand is two limbs, x ~ hi + lo (lo the bfp16 of x - hi):
 // GPT-OSS's outlier dimensions lose too much in one.
-// q tiles: bfp16 [token][2 limbs][8 dim tiles] of [8 heads][8 dims], scaled
+// q tiles: bfp16 [token][8 dim tiles][2 limbs] of [8 heads][8 dims], scaled
 //   by 1/8.
 // KV block: K bf16 [8 dim tiles][16 keys][8], keys after bias and RoPE,
 //   then V bf16 [2 key halves][8 dim tiles][8 keys][8].
 // m: bf16 [token][16], lanes 0-7 each head's running max, from its sink.
 // y: f32 per token [9][8 heads][8], dim tiles, then the denominators.
+// kf, vf (att_blk's scratch): a block's K and V as bfp16 tiles [8 dim
+//   tiles][2 key halves][2 limbs], K tiles [8 keys][8 dims], V tiles [8
+//   dims][8 keys]: in the order the token loop reads them, so that each is
+//   one stream (a stream holds one of the core's two lf registers; more
+//   streams at once spill them on every read).
 
 #include "b8_common.h"
 
@@ -29,8 +34,6 @@ constexpr int TOK = 8, DH = 64, QH = 8, DT = DH / 8;
 constexpr int COS = 0, SIN = TOK * 32, BQ = 2 * TOK * 32;
 constexpr int YT = (DT + 1) * 64; // a token's y
 constexpr int BLK = 72;           // bytes of a bfp16 8 x 8 tile
-constexpr int HALF = DT * BLK;    // a K or V block's tiles of one key half
-constexpr int LIMB_KV = 2 * HALF; // a K or V block's lo limb
 constexpr int QT = 2 * DT * BLK;  // a token's q tiles, both limbs
 constexpr float STALE = 8.0f;
 
@@ -43,11 +46,10 @@ inline VB rows8(aie::vector<bf16, 8> v) {
 
 // -I as a weight tile: mma(a, x, NEG_I) = a - x
 inline BV neg_identity() {
-  alignas(aie::vector_decl_align) int8 t[64];
-  for (int i = 0; i < 64; i++)
-    t[i] = (i / 8 == i % 8) ? -1 : 0;
+  // lanes 9 i (the diagonal) -1, the rest 0
+  const auto diag = aie::mask<64>::from_uint64(0x8040201008040201ULL);
   const v2int32 ex = {EXP1, EXP1};
-  const v64bfp16ebs8 v = {aie::load_v<64>(t), ex};
+  const v64bfp16ebs8 v = {aie::select((int8)0, (int8)-1, diag), ex};
   return BV(v);
 }
 
@@ -57,7 +59,7 @@ inline void split(ACC a, BV ni, BV &hi, BV &lo) {
   lo = mma(a, hi, ni).template to_vector<bfp16ebs8>();
 }
 
-// 64 bf16 as a tile's two limbs into two streams
+// 64 bf16 as a tile's two limbs into two streams (or one, hi then lo)
 inline void put_tile2(OS &oh, OS &ol, BV ni, VB v) {
   ACC a;
   a.from_vector(v);
@@ -67,52 +69,53 @@ inline void put_tile2(OS &oh, OS &ol, BV ni, VB v) {
   ol << l;
 }
 
-// the keys j (0..15) of a block a token sees: lo <= j <= hi, as a mask of 16
-// lanes and of 32 lanes (two heads)
-struct Live {
-  aie::mask<16> m16;
-  aie::mask<32> m32;
-};
-
-inline Live live_keys(int lo, int hi) {
-  const aie::vector<int16, 32> pos(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-                                   14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-                                   12, 13, 14, 15);
-  aie::mask<32> m = aie::ge(pos, (int16)lo) & aie::le(pos, (int16)hi);
-  Live l;
-  l.m32 = m;
-  l.m16 = aie::mask<16>::from_uint32(m.to_uint32() & 0xFFFF);
-  return l;
+// the keys of key half `half` (0..15 as 8 half + k) in lo..hi, as a 32-lane
+// mask over [4 heads][8 keys]
+inline uint32_t half_bits(int lo, int hi, int half) {
+  const int a = lo - 8 * half > 0 ? lo - 8 * half : 0;
+  const int b = hi - 8 * half < 7 ? hi - 8 * half : 7;
+  if (a > b)
+    return 0;
+  return ((2u << b) - (1u << a)) * 0x01010101u;
 }
 
-// one token's online-softmax step over its scores [8 heads][16 keys]: raw in
-// bf16 for the maxima, and the float32 key halves lf, rf ([8 heads][8 keys])
-// from which the maxima are subtracted before rounding. P and the corrections
-// into s, the maxima in m.
-inline void softmax_step(aie::vector<bf16, 128> raw, aie::vector<float, 64> lf,
-                         aie::vector<float, 64> rf, bf16 *m, bf16 *s,
-                         const Live &live) {
-  const auto lowest = aie::broadcast<bf16, 16>(-0x1.FEp127f);
-  const auto lo = aie::broadcast<bf16, 16>(-87.0f);
-  const auto hi = aie::broadcast<bf16, 16>(88.0f);
-  aie::vector<bf16, 128> masked;
-#pragma clang loop unroll(full)
-  for (int head = 0; head < 8; ++head)
-    masked.insert(
-        head, aie::select(lowest, raw.template extract<16>(head), live.m16));
-  auto half_max = [](aie::vector<bf16, 64> v) {
-    aie::vector<bf16, 64> t = aie::transpose(v, 4, 16);
-    aie::vector<bf16, 32> a =
-        aie::max(t.template extract<32>(0), t.template extract<32>(1));
-    aie::vector<bf16, 16> b =
-        aie::max(a.template extract<16>(0), a.template extract<16>(1));
-    return aie::max(b.template extract<8>(0), b.template extract<8>(1));
-  };
-  aie::vector<bf16, 16> both =
-      aie::concat(half_max(masked.template extract<64>(0)),
-                  half_max(masked.template extract<64>(1)));
+// one token's online-softmax step over its scores, the accumulators l and r
+// ([8 heads][8 keys] of key halves 0-7 and 8-15): the maxima in m, P's key
+// halves as two-limb tiles in p, and in corr (lanes 0-7) old m - new m, the
+// log of y's correction; returns whether any head's max moved (all in vector
+// ops: no scalar float). ml, mr: live-key masks of the halves, only if
+// MASKED.
+struct PTiles {
+  BV h0, l0, h1, l1;
+};
+
+template <bool MASKED>
+inline bool softmax_step(ACC l, ACC r, bf16 *m, BV ni, uint32_t ml, uint32_t mr,
+                         PTiles &p, aie::vector<bf16, 16> &corr) {
+  const auto lo32 = aie::broadcast<bf16, 32>(-87.0f);
+  const auto hi32 = aie::broadcast<bf16, 32>(88.0f);
+  VB lb = l.template to_vector<bf16>(), rb = r.template to_vector<bf16>();
+  if constexpr (MASKED) {
+    const auto lowest = aie::broadcast<bf16, 32>(-0x1.FEp127f);
+    const auto mL = aie::mask<32>::from_uint32(ml),
+               mR = aie::mask<32>::from_uint32(mr);
+    lb = aie::concat(aie::select(lowest, lb.template extract<32>(0), mL),
+                     aie::select(lowest, lb.template extract<32>(1), mL));
+    rb = aie::concat(aie::select(lowest, rb.template extract<32>(0), mR),
+                     aie::select(lowest, rb.template extract<32>(1), mR));
+  }
+  // per-head max: [head][key] -> [key][head], then over the keys
+  VB mx = aie::transpose(
+      aie::concat(
+          aie::max(lb.template extract<32>(0), rb.template extract<32>(0)),
+          aie::max(lb.template extract<32>(1), rb.template extract<32>(1))),
+      8, 8);
+  aie::vector<bf16, 32> a =
+      aie::max(mx.template extract<32>(0), mx.template extract<32>(1));
+  aie::vector<bf16, 16> b =
+      aie::max(a.template extract<16>(0), a.template extract<16>(1));
   aie::vector<bf16, 8> rowmax =
-      aie::max(aie::filter_even(both, 4), aie::filter_odd(both, 4));
+      aie::max(b.template extract<8>(0), b.template extract<8>(1));
   aie::vector<bf16, 8> old_m = aie::load_v<8>(m);
   // a head's max moves only once a block passes it by STALE: P stays below
   // e^STALE, and most blocks then need no rescale
@@ -122,53 +125,53 @@ inline void softmax_step(aie::vector<bf16, 128> raw, aie::vector<float, 64> lf,
       aie::select(old_m.template grow<16>(), rowmax.template grow<16>(),
                   aie::gt(grow16, aie::broadcast<bf16, 16>(STALE)))
           .template extract<8>(0);
-  aie::vector<bf16, 32> corr = aie::concat(
-      aie::clamp(aie::sub(old_m, vmax).template grow<16>(), lo, hi), lo);
-  aie::accum<accfloat, 32> cf_acc;
-  cf_acc.from_vector(exp_bf16(corr));
-  aie::vector<float, 32> cf = cf_acc.template to_vector<float>();
   aie::store_v(m, vmax);
-  aie::store_v(reinterpret_cast<float *>(s + 128), cf.template extract<8>(0));
-  aie::vector<bf16, 64> per_head =
-      aie::transpose(vmax.template grow_replicate<64>(), 8, 8);
-  auto [heads03, heads47] = aie::interleave_zip(per_head, per_head, 8);
-  aie::vector<bf16, 128> vm128 = aie::concat(heads03, heads47);
+  const bool moved =
+      (aie::gt(grow16, aie::broadcast<bf16, 16>(STALE)).to_uint32() & 0xFF) !=
+      0;
+  corr = aie::sub(old_m, vmax).template grow<16>();
+  // lane h * 8 + k: head h's max
+  const VB vm = rows8(vmax);
   const auto ones = aie::broadcast<bf16, 32>(1.0f);
+  auto half_p = [&](ACC acc, uint32_t mk) {
+    aie::vector<bf16, 32> e[2];
 #pragma clang loop unroll(full)
-  for (int pair = 0; pair < 4; ++pair) {
-    // heads 2 pair and 2 pair + 1, keys 0-15 each, in float32
-    aie::vector<float, 32> f =
-        aie::concat(aie::concat(lf.template extract<8>(2 * pair),
-                                rf.template extract<8>(2 * pair)),
-                    aie::concat(lf.template extract<8>(2 * pair + 1),
-                                rf.template extract<8>(2 * pair + 1)));
-    aie::accum<accfloat, 32> da;
-    da.from_vector(f);
-    da = aie::msc(da, vm128.template extract<32>(pair), ones);
-    aie::vector<bf16, 32> d = aie::clamp(da.template to_vector<bf16>(),
-                                         lo.template grow_replicate<32>(),
-                                         hi.template grow_replicate<32>());
-    aie::store_v(s + pair * 32, aie::select((bf16)0, exp_bf16(d), live.m32));
-  }
+    for (int i = 0; i < 2; i++) {
+      aie::accum<accfloat, 32> da = acc.template extract<32>(i);
+      da = aie::msc(da, vm.template extract<32>(i), ones);
+      e[i] = exp_bf16(aie::clamp(da.template to_vector<bf16>(), lo32, hi32));
+      if constexpr (MASKED)
+        e[i] = aie::select((bf16)0, e[i], aie::mask<32>::from_uint32(mk));
+    }
+    ACC pa;
+    pa.from_vector(aie::concat(e[0], e[1]));
+    return pa;
+  };
+  split(half_p(l, ml), ni, p.h0, p.l0);
+  split(half_p(r, mr), ni, p.h1, p.l1);
+  return moved;
 }
 
-// a V block as tiles [half][dim tile] of [8 dims][8 keys], keys outside lo..hi
-// zeroed: a masked value would share its tile's exponent
-inline void v_tiles(const bf16 *vb, uint8_t *vf, int lo, int hi, BV ni) {
-  OS os((bfp16ebs8 *)vf), ol((bfp16ebs8 *)(vf + LIMB_KV));
-  for (int h = 0; h < 2; h++) {
-    uint64_t bits = 0;
-    for (int k = 0; k < 8; k++) {
-      const int j = 8 * h + k;
-      if (j >= lo && j <= hi)
-        bits |= uint64_t{0xFF} << (8 * k);
-    }
-    const auto keep = aie::mask<64>::from_uint64(bits);
-    for (int d = 0; d < DT; d++) {
-      VB v = aie::select(aie::zeros<bf16, 64>(),
-                         aie::load_v<64>(vb + (h * DT + d) * 64), keep);
-      put_tile2(os, ol, ni, aie::transpose(v, 8, 8));
-    }
+// keys 8 h .. 8 h + 7 of a V block up to key hi (lane 8 k + d is key 8 h + k)
+inline aie::mask<64> keys_upto(int hi, int h) {
+  const int n = hi - 8 * h + 1; // keys kept
+  if (n >= 8)
+    return aie::mask<64>::from_uint64(~0ULL);
+  return aie::mask<64>::from_uint64(n <= 0 ? 0ULL : (1ULL << (8 * n)) - 1);
+}
+
+// a V block as two-limb tiles [dim tile][half][limb] of [8 dims][8 keys],
+// keys past hi zeroed
+inline void v_tiles(const bf16 *vb, uint8_t *vf, int hi, BV ni) {
+  const auto keep0 = keys_upto(hi, 0), keep1 = keys_upto(hi, 1);
+  OS os((bfp16ebs8 *)vf);
+  for (int d = 0; d < DT; d++) {
+    VB v0 = aie::select(aie::zeros<bf16, 64>(), aie::load_v<64>(vb + d * 64),
+                        keep0);
+    VB v1 = aie::select(aie::zeros<bf16, 64>(),
+                        aie::load_v<64>(vb + (DT + d) * 64), keep1);
+    put_tile2(os, os, ni, aie::transpose(v0, 8, 8));
+    put_tile2(os, os, ni, aie::transpose(v1, 8, 8));
   }
 }
 
@@ -182,8 +185,7 @@ void att_q(bf16 *__restrict qr, bf16 *__restrict rw, uint8_t *__restrict qb) {
   alignas(aie::vector_decl_align) bf16 q[QH * DH];
   const BV ni = neg_identity();
   for (int t = 0; t < TOK; t++) {
-    OS os((bfp16ebs8 *)(qb + t * QT)),
-        ol((bfp16ebs8 *)(qb + t * QT + DT * BLK));
+    OS os((bfp16ebs8 *)(qb + t * QT));
     const auto cs = aie::load_v<32>(rw + COS + 32 * t);
     const auto sn = aie::load_v<32>(rw + SIN + 32 * t);
     for (int h = 0; h < QH; h++) {
@@ -212,7 +214,7 @@ void att_q(bf16 *__restrict qr, bf16 *__restrict rw, uint8_t *__restrict qb) {
       alignas(aie::vector_decl_align) bf16 tile[64];
       for (int h = 0; h < QH; h++)
         aie::store_v(tile + h * 8, aie::load_v<8>(q + h * DH + d * 8));
-      put_tile2(os, ol, ni, aie::load_v<64>(tile));
+      put_tile2(os, os, ni, aie::load_v<64>(tile));
     }
   }
 }
@@ -226,12 +228,86 @@ void att_init(bf16 *__restrict sinks, bf16 *__restrict m, float *__restrict y) {
     aie::store_v(y + i, aie::zeros<float, 32>());
 }
 
+} // extern "C"
+
+namespace {
+
+// the token step of att_blk: scores, softmax, P V into the token's y.
+// MASKED: the token sees only part of the block (live-key masks ml, mr).
+template <bool MASKED>
+inline void token_step(const uint8_t *qt, const uint8_t *kf, const uint8_t *vf,
+                       bf16 *m, float *yt, BV ni, BV ones, uint32_t ml,
+                       uint32_t mr) {
+  // scores [8 heads][8 keys] per key half, two chains each (even and odd dim
+  // tiles); all four limb products (q lo k lo matters: scores are large)
+  BS qs((const bfp16ebs8 *)qt), ks((const bfp16ebs8 *)kf);
+  ACC l0 = aie::zeros<accfloat, 64>(), l1 = l0, r0 = l0, r1 = l0;
+  for (int d = 0; d < DT; d += 2) {
+    BV A, Al, Bl, Br, Bll, Brl;
+    qs >> A >> Al;
+    ks >> Bl >> Bll >> Br >> Brl;
+    l0 = mma(mma(mma(mma(l0, A, Bl), A, Bll), Al, Bl), Al, Bll);
+    r0 = mma(mma(mma(mma(r0, A, Br), A, Brl), Al, Br), Al, Brl);
+    qs >> A >> Al;
+    ks >> Bl >> Bll >> Br >> Brl;
+    l1 = mma(mma(mma(mma(l1, A, Bl), A, Bll), Al, Bl), Al, Bll);
+    r1 = mma(mma(mma(mma(r1, A, Br), A, Brl), Al, Br), Al, Brl);
+  }
+  PTiles p;
+  aie::vector<bf16, 16> corr;
+  const bool moved = softmax_step<MASKED>(aie::add(l0, l1), aie::add(r0, r1), m,
+                                          ni, ml, mr, p, corr);
+  if (moved) {
+    // y *= e^corr, y in two bf16 limbs (the correction is a bf16)
+    const auto lo16 = aie::broadcast<bf16, 16>(-87.0f);
+    const aie::vector<bf16, 32> cexp = exp_bf16(aie::concat(
+        aie::clamp(corr, lo16, aie::broadcast<bf16, 16>(88.0f)), lo16));
+    const VB c = rows8(cexp.template extract<8>(0));
+    for (int d = 0; d <= DT; d++) {
+      ACC a;
+      a.from_vector(aie::load_v<64>(yt + d * 64));
+      VB hv, lv;
+      limbs(a, hv, lv);
+      ACC n = aie::mul(hv, c);
+      n = aie::mac(n, lv, c);
+      aie::store_v(yt + d * 64, n.template to_vector<float>());
+    }
+  }
+  // P V without P lo V lo (no measurable effect on the output)
+  BS vs((const bfp16ebs8 *)vf);
+  for (int d = 0; d < DT; d += 2) {
+    BV Bl, Br, Bll, Brl;
+    ACC a, b;
+    a.from_vector(aie::load_v<64>(yt + d * 64));
+    b.from_vector(aie::load_v<64>(yt + d * 64 + 64));
+    vs >> Bl >> Bll >> Br >> Brl;
+    a = mma(mma(mma(a, p.h0, Bl), p.h0, Bll), p.l0, Bl);
+    a = mma(mma(mma(a, p.h1, Br), p.h1, Brl), p.l1, Br);
+    vs >> Bl >> Bll >> Br >> Brl;
+    b = mma(mma(mma(b, p.h0, Bl), p.h0, Bll), p.l0, Bl);
+    b = mma(mma(mma(b, p.h1, Br), p.h1, Brl), p.l1, Br);
+    aie::store_v(yt + d * 64, a.template to_vector<float>());
+    aie::store_v(yt + d * 64 + 64, b.template to_vector<float>());
+  }
+  ACC a;
+  a.from_vector(aie::load_v<64>(yt + DT * 64));
+  a = mma(mma(a, p.h0, ones), p.l0, ones);
+  a = mma(mma(a, p.h1, ones), p.l1, ones);
+  aie::store_v(yt + DT * 64, a.template to_vector<float>());
+}
+
+} // namespace
+
+extern "C" {
+
 // key block `block` (keys 16 block ..) against the 8 tokens at pos + t;
-// win > 0 keeps the last win keys of each token. kf, vf: 2304 B each.
+// win > 0 keeps the last win keys of each token. kf, vf: 2304 B each. s:
+// unused.
 void att_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
              uint8_t *__restrict kf, uint8_t *__restrict vf, bf16 *__restrict m,
              bf16 *__restrict s, float *__restrict y, int32_t block,
              int32_t pos, int32_t win) {
+  (void)s;
   ::aie::set_rounding(aie::rounding_mode::conv_even);
   const int kbase = 16 * block;
   const bf16 *kb = kvb, *vb = kvb + 16 * DH;
@@ -242,97 +318,32 @@ void att_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
     return;
   const BV ni = neg_identity();
   {
-    OS os((bfp16ebs8 *)kf), ol((bfp16ebs8 *)(kf + LIMB_KV));
-    for (int h = 0; h < 2; h++)
-      for (int d = 0; d < DT; d++)
-        put_tile2(os, ol, ni, aie::load_v<64>(kb + d * 128 + h * 64));
+    OS os((bfp16ebs8 *)kf);
+    for (int d = 0; d < DT; d++)
+      for (int h = 0; h < 2; h++)
+        put_tile2(os, os, ni, aie::load_v<64>(kb + d * 128 + h * 64));
   }
+  // V once for all tokens: keys past P + 7 are not written yet and may hold
+  // anything, so zero (a value shares its tile's exponent, and P = 0 must
+  // not meet an Inf or NaN); keys a token must not see but that are written
+  // stay, P = 0 masks them
+  v_tiles(vb, vf, hi7, ni);
   const v2int32 ex = {EXP1, EXP1};
   const v64bfp16ebs8 ov = {aie::broadcast<int8, 64>(1), ex};
   const BV ones(ov);
   for (int t = 0; t < TOK; t++) {
     const int hi = pos + t - kbase;
-    const int lo = win ? hi - (win - 1) : 0;
+    const int lo = win ? hi - (win - 1) : -16;
     if (hi < 0 || lo > 15)
       continue;
-    const Live live = live_keys(lo, hi);
-    // scores [8 heads][16 keys]
-    BS qa((const bfp16ebs8 *)(qb + t * QT));
-    BS qal((const bfp16ebs8 *)(qb + t * QT + DT * BLK));
-    BS kl((const bfp16ebs8 *)kf), kr((const bfp16ebs8 *)(kf + HALF));
-    BS kll((const bfp16ebs8 *)(kf + LIMB_KV)),
-        krl((const bfp16ebs8 *)(kf + LIMB_KV + HALF));
-    ACC l = aie::zeros<accfloat, 64>(), r = l;
-    for (int d = 0; d < DT; d++) {
-      BV A, Al, Bl, Br, Bll, Brl;
-      qa >> A;
-      qal >> Al;
-      kl >> Bl;
-      kr >> Br;
-      kll >> Bll;
-      krl >> Brl;
-      l = mma(mma(mma(mma(l, A, Bl), A, Bll), Al, Bl), Al, Bll);
-      r = mma(mma(mma(mma(r, A, Br), A, Brl), Al, Br), Al, Brl);
-    }
-    auto z = aie::interleave_zip(l.template to_vector<bf16>(),
-                                 r.template to_vector<bf16>(), 8);
-    softmax_step(aie::concat(z.first, z.second), l.template to_vector<float>(),
-                 r.template to_vector<float>(), m + t * 16, s, live);
-    v_tiles(vb, vf, lo, hi, ni);
-    // P's key halves as [8 heads][8 keys]
-    aie::vector<bf16, 128> p = aie::load_v<128>(s);
-    BV a0, a1, a0l, a1l;
-    {
-      ACC a;
-      a.from_vector(aie::filter_even(p, 8));
-      split(a, ni, a0, a0l);
-      a.from_vector(aie::filter_odd(p, 8));
-      split(a, ni, a1, a1l);
-    }
+    const uint8_t *qt = qb + t * QT;
+    bf16 *mt = m + t * 16;
     float *yt = y + t * YT;
-    const float *cf = (const float *)(s + 128);
-    bool moved = false;
-    for (int h = 0; h < 8; h++)
-      moved |= cf[h] < 1.0f;
-    if (moved) {
-      alignas(aie::vector_decl_align) bf16 chs[8], cls[8];
-      for (int h = 0; h < 8; h++) {
-        float c = cf[h];
-        chs[h] = (bf16)c;
-        cls[h] = (bf16)(c - (float)chs[h]);
-      }
-      const VB ch = rows8(aie::load_v<8>(chs)), cl = rows8(aie::load_v<8>(cls));
-      for (int d = 0; d <= DT; d++) {
-        ACC a;
-        a.from_vector(aie::load_v<64>(yt + d * 64));
-        VB hv, lv;
-        limbs(a, hv, lv);
-        ACC n = aie::mul(hv, ch);
-        n = aie::mac(n, lv, ch);
-        n = aie::mac(n, hv, cl);
-        aie::store_v(yt + d * 64, n.template to_vector<float>());
-      }
-    }
-    BS vl((const bfp16ebs8 *)vf), vr((const bfp16ebs8 *)(vf + HALF));
-    BS vll((const bfp16ebs8 *)(vf + LIMB_KV)),
-        vrl((const bfp16ebs8 *)(vf + LIMB_KV + HALF));
-    for (int d = 0; d < DT; d++) {
-      BV Bl, Br, Bll, Brl;
-      vl >> Bl;
-      vr >> Br;
-      vll >> Bll;
-      vrl >> Brl;
-      ACC a;
-      a.from_vector(aie::load_v<64>(yt + d * 64));
-      a = mma(mma(mma(mma(a, a0, Bl), a0, Bll), a0l, Bl), a0l, Bll);
-      a = mma(mma(mma(mma(a, a1, Br), a1, Brl), a1l, Br), a1l, Brl);
-      aie::store_v(yt + d * 64, a.template to_vector<float>());
-    }
-    ACC a;
-    a.from_vector(aie::load_v<64>(yt + DT * 64));
-    a = mma(mma(a, a0, ones), a0l, ones);
-    a = mma(mma(a, a1, ones), a1l, ones);
-    aie::store_v(yt + DT * 64, a.template to_vector<float>());
+    if (lo <= 0 && hi >= 15)
+      token_step<false>(qt, kf, vf, mt, yt, ni, ones, 0, 0);
+    else
+      token_step<true>(qt, kf, vf, mt, yt, ni, ones, half_bits(lo, hi, 0),
+                       half_bits(lo, hi, 1));
   }
 }
 

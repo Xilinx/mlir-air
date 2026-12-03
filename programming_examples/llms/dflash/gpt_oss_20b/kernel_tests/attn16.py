@@ -360,8 +360,12 @@ def build_module(debug_proj=False):
                         # each pair's KV blocks b0 .. b0 + n - 1 in, its two
                         # tail blocks bt, bt + 1 back (run-time offsets and
                         # length: scratchpad parameters)
+                        # all four streams before any write-back: a get
+                        # issued between two puts makes the second wait on
+                        # it, which would run the pairs one after another
                         for p in range(4):
                             kvin[p].put(KVC[p, b0 : b0 + n, :, :])
+                        for p in range(4):
                             for j in range(2):
                                 wb[p].get(KVC[p, bt : bt + 2, j, :], indices=[j])
 
