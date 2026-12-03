@@ -104,11 +104,24 @@ def _revision(source: str) -> str:
         return hashlib.sha256("\n".join(stats).encode()).hexdigest()
     from huggingface_hub import try_to_load_from_cache
 
-    for name in ("config.json", "model.q4nx"):
+    # tokenizer_config.json: a tokenizer-only repo, fetched without config.json
+    for name in ("config.json", "model.q4nx", "tokenizer_config.json"):
         path = try_to_load_from_cache(source, name)
         if isinstance(path, str):
             return Path(path).parent.name
     return "uncached"
+
+
+def reference_fingerprint(meta) -> str:
+    """The part of a base file's name that changes when its reference would:
+    the weights, the dequant code, the reference code and, when the adapter
+    names one, the tokenizer."""
+    keys = ("weights", "hook_sha256", "reference_sha256")
+    if "tokenizer_revision" in meta:
+        keys += ("tokenizer_revision",)
+    return hashlib.sha256(
+        json.dumps({k: meta.get(k) for k in keys}, sort_keys=True).encode()
+    ).hexdigest()[:8]
 
 
 def chunk_tokens(tokenizer, text: str, ctx: int, n_chunks: int, bos) -> np.ndarray:
@@ -498,15 +511,14 @@ def main():
         # Which tensors a dequant reference replaces, and how they are read, is
         # code, so changed code gets a new base file too.
         meta["hook_sha256"] = dequant_code_sha256(_dequant_builder(adapter))
+    if tok_name != model_name:
+        # The base file stores token ids, so a tokenizer the adapter names
+        # keys it too. A model's own tokenizer follows its weights' revision.
+        meta["tokenizer_revision"] = _revision(tok_name)
     # The code that computes the reference is part of the key as well.
     ref_code = "".join(inspect.getsource(f) for f in (_longrope, _reference_logits))
     meta["reference_sha256"] = hashlib.sha256(ref_code.encode()).hexdigest()
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            {k: meta.get(k) for k in ("weights", "hook_sha256", "reference_sha256")},
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()[:8]
+    fingerprint = reference_fingerprint(meta)
     kind = args.ref
     if args.ref == "dequant" and _path_dependent(_dequant_builder(adapter)):
         kind = f"dequant-{args.path}"

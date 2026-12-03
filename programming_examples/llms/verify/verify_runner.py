@@ -125,6 +125,38 @@ def check_reference_env(adapter):
         )
 
 
+def build_hf_reference(adapter, model_name, hf_ref_model, config, max_seq, lite):
+    """The HF reference runner of every gate phase and of diagnosis. The
+    adapter's pinned Transformers is checked first, whichever phase asks."""
+    check_reference_env(adapter)
+    from runners.hf_runner import HfRunner
+
+    # Optional adapter hook: produce a custom HF model (e.g. the bf16
+    # checkpoint with its quantized weights round-tripped) so the verify
+    # gate isolates NPU drift from quantization error.
+    hf_model = None
+    if hasattr(adapter, "build_hf_model"):
+        print("[verify] adapter is building custom HF reference model...")
+        hf_model = adapter.build_hf_model(
+            npu_model_name=model_name,
+            hf_ref_model=hf_ref_model,
+            config=config,
+        )
+    print(f"[verify] building HF runner ({hf_ref_model}, lite={lite}, may download)...")
+    try:
+        return HfRunner(
+            model_name=hf_ref_model,
+            config=config,
+            max_seq=max_seq,
+            lite_mode=lite,
+            model=hf_model,
+            trust_remote_code=trust_remote_code(adapter),
+        )
+    except Exception as e:
+        print(f"[verify] HF runner unavailable: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _tokenize(prompt: str, model_name: str, bos: Optional[int] = None):
     """`bos`: the adapter's PROMPT_BOS, prepended if the tokenizer omits it."""
     tok = _get_tokenizer(model_name)
@@ -361,34 +393,14 @@ def main():
         )
 
     def build_hf():
-        from runners.hf_runner import HfRunner
-
-        # Optional adapter hook: produce a custom HF model (e.g. the bf16
-        # checkpoint with its quantized weights round-tripped) so the verify
-        # gate isolates NPU drift from quantization error.
-        hf_model = None
-        if hasattr(adapter, "build_hf_model"):
-            print("[verify] adapter is building custom HF reference model...")
-            hf_model = adapter.build_hf_model(
-                npu_model_name=model_name,
-                hf_ref_model=hf_ref_model,
-                config=config,
-            )
-        print(
-            f"[verify] building HF runner ({hf_ref_model}, lite={lite}, may download)..."
+        return build_hf_reference(
+            adapter, model_name, hf_ref_model, config, max_seq, lite
         )
-        try:
-            return HfRunner(
-                model_name=hf_ref_model,
-                config=config,
-                max_seq=max_seq,
-                lite_mode=lite,
-                model=hf_model,
-                trust_remote_code=trust_remote_code(adapter),
-            )
-        except Exception as e:
-            print(f"[verify] HF runner unavailable: {e}", file=sys.stderr)
-            sys.exit(1)
+
+    # A phase that builds the reference stops here, before any NPU work, when
+    # this interpreter lacks the adapter's pinned Transformers.
+    if not in_verify_mode or args.gate_phase in ("both", "compare-hf"):
+        check_reference_env(adapter)
 
     if not in_verify_mode:
         # Diagnosis needs the NPU and HF models co-resident (per-layer compare).
@@ -486,7 +498,6 @@ def main():
 
     # compare-hf loads the NPU capture; both builds the NPU inline (legacy).
     if args.gate_phase == "compare-hf":
-        check_reference_env(adapter)
         if not args.gate_file:
             sys.exit("--gate-phase compare-hf requires --gate-file")
         with open(args.gate_file) as f:

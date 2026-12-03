@@ -78,13 +78,49 @@ class OptInTest(unittest.TestCase):
         self.assertFalse(build.call_args.kwargs.get("trust_remote_code", False))
 
     def test_reference_env_pin_is_checked(self):
-        import transformers
+        fake = SimpleNamespace(__version__="4.39.3")
+        with mock.patch.dict(sys.modules, {"transformers": fake}):
+            with self.assertRaises(SystemExit):
+                verify_runner.check_reference_env(
+                    SimpleNamespace(REFERENCE_TRANSFORMERS="0.0.1")
+                )
+            verify_runner.check_reference_env(
+                SimpleNamespace(REFERENCE_TRANSFORMERS="4.39.3")
+            )
 
-        pinned = SimpleNamespace(REFERENCE_TRANSFORMERS="0.0.1")
-        with self.assertRaises(SystemExit):
-            verify_runner.check_reference_env(pinned)
-        here = SimpleNamespace(REFERENCE_TRANSFORMERS=transformers.__version__)
-        verify_runner.check_reference_env(here)
+    def test_reference_is_not_built_in_the_wrong_environment(self):
+        # Every gate phase and diagnosis build the reference through
+        # build_hf_reference; the pin is checked before anything is loaded.
+        pinned = SimpleNamespace(
+            REFERENCE_TRANSFORMERS="0.0.1",
+            build_hf_model=mock.Mock(),
+        )
+        fake = SimpleNamespace(__version__="4.39.3")
+        with mock.patch.dict(sys.modules, {"transformers": fake}):
+            with self.assertRaises(SystemExit):
+                verify_runner.build_hf_reference(pinned, "m", "ref", None, 8, True)
+        pinned.build_hf_model.assert_not_called()
+
+
+class FingerprintTest(unittest.TestCase):
+    META = {"weights": {"r": "abc"}, "reference_sha256": "123"}
+
+    def test_own_tokenizer_keeps_the_key_it_had(self):
+        # Without an adapter-named tokenizer the key is computed as before, so
+        # existing base files stay valid.
+        keys = ("weights", "hook_sha256", "reference_sha256")
+        old = accuracy.hashlib.sha256(
+            accuracy.json.dumps(
+                {k: self.META.get(k) for k in keys}, sort_keys=True
+            ).encode()
+        ).hexdigest()[:8]
+        self.assertEqual(accuracy.reference_fingerprint(dict(self.META)), old)
+
+    def test_named_tokenizer_is_part_of_the_key(self):
+        a = accuracy.reference_fingerprint({**self.META, "tokenizer_revision": "t1"})
+        b = accuracy.reference_fingerprint({**self.META, "tokenizer_revision": "t2"})
+        self.assertNotEqual(a, b)
+        self.assertNotEqual(a, accuracy.reference_fingerprint(dict(self.META)))
 
 
 class DequantMapTest(unittest.TestCase):
