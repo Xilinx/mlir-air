@@ -30,6 +30,7 @@ from air.dialects.air import (
 from air.dialects.func import FuncOp, CallOp
 from air.dialects.memref import AllocOp, DeallocOp
 from air.dialects.scf import for_ as range_, yield_
+from air.dialects import arith
 from air.dialects.affine import apply as affine_apply
 from air.ir import AffineMapAttr
 
@@ -44,15 +45,32 @@ BACKEND = dict(
 )
 
 
-@module_builder
-def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
-    f32 = F32Type.get()
-    bf16 = BF16Type.get()
-    l1 = IntegerAttr.get(T.i32(), MemorySpace.L1)
+class _Parts:
+    """Types, kernel declarations and the projection stage shared by both
+    prepass programs. Construct inside a module builder."""
 
-    def mem(shape, space=None, dtype=None):
-        return MemRefType.get(shape, dtype or f32, memory_space=space)
+    def __init__(self, k_tile, n_tile, cores_count, hidden_size):
+        self.k_tile, self.n_tile, self.cores_count = k_tile, n_tile, cores_count
+        self.f32 = f32 = F32Type.get()
+        self.bf16 = bf16 = BF16Type.get()
+        self.l1 = IntegerAttr.get(T.i32(), MemorySpace.L1)
+        self.zero = self.private("bfp_prepass_zero", [[8, n_tile]])
+        self.project = self.private(
+            "bfp_prepass_project",
+            [[8, k_tile], [k_tile, n_tile], [8, n_tile]],
+            [bf16, bf16, f32],
+        )
+        self.flush = self.private("bfp_prepass_flush", [[8, n_tile], [8, n_tile]])
+        self.norm = self.private(
+            "bfp_prepass_norm",
+            [[hidden_size], [hidden_size], [hidden_size]],
+            [f32, f32, bf16],
+        )
 
+    def mem(self, shape, space=None, dtype=None):
+        return MemRefType.get(shape, dtype or self.f32, memory_space=space)
+
+    @staticmethod
     def idx(expression, *values):
         names = ",".join(f"d{i}" for i in range(len(values)))
         return affine_apply(
@@ -60,34 +78,27 @@ def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
             list(values),
         )
 
-    def private(name, shapes, dtypes=None):
-        dtypes = dtypes or [f32] * len(shapes)
+    def private(self, name, shapes, dtypes=None, scalars=0):
+        """Declare a kernel taking L1 memrefs, then `scalars` i32 values."""
+        dtypes = dtypes or [self.f32] * len(shapes)
+        args = [self.mem(s, self.l1, t) for s, t in zip(shapes, dtypes)]
         op = FuncOp(
             name,
-            ([mem(s, l1, t) for s, t in zip(shapes, dtypes)], []),
+            (args + [T.i32()] * scalars, []),
             visibility="private",
         )
         op.attributes["link_with"] = StringAttr.get("context_prepass_bfp.o")
         return op
 
-    zero = private("bfp_prepass_zero", [[8, n_tile]])
-    project = private(
-        "bfp_prepass_project",
-        [[8, k_tile], [k_tile, n_tile], [8, n_tile]],
-        [bf16, bf16, f32],
-    )
-    flush = private("bfp_prepass_flush", [[8, n_tile], [8, n_tile]])
-    norm = private(
-        "bfp_prepass_norm",
-        [[hidden_size], [hidden_size], [hidden_size]],
-        [f32, f32, bf16],
-    )
-    key = private("prepass_key_row", [[10240], [768]])
+    def alloc(self, shape, dtype=None):
+        return AllocOp(self.mem(shape, self.l1, dtype), [], [])
 
-    def alloc(shape, dtype=None):
-        return AllocOp(mem(shape, l1, dtype), [], [])
+    def projection(self, name, x, w, y, k, n, waves_per_input=None):
+        """Y[8, n] = X @ W. With waves_per_input, X stacks one 8-row input
+        per group of that many output waves."""
+        k_tile, n_tile, cores_count = self.k_tile, self.n_tile, self.cores_count
+        idx, alloc, bf16 = self.idx, self.alloc, self.bf16
 
-    def projection(name, x, w, y, k, n):
         @launch(sizes=[1, 1], operands=[x, w, y])
         def launched(_a, _b, _c, _d, X, W, Y):
             @segment(name=name, operands=[X, W, Y])
@@ -108,7 +119,12 @@ def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
                     core = idx("d0+8*d1", tx, ty)
                     for wave in range_(n // (cores_count * n_tile)):
                         column = idx(f"(d0*{cores_count}+d1)*{n_tile}", wave, core)
-                        CallOp(zero, [c])
+                        row = (
+                            0
+                            if waves_per_input is None
+                            else idx(f"(d0 floordiv {waves_per_input})*8", wave)
+                        )
+                        CallOp(self.zero, [c])
                         for chunk in range_(k // k_tile):
                             off = idx(f"d0*{k_tile}", chunk)
                             # W layout is [wave, core, Kchunk, K, N].
@@ -121,7 +137,7 @@ def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
                             dma_memcpy_nd(
                                 a,
                                 X,
-                                src_offsets=[0, off],
+                                src_offsets=[row, off],
                                 src_sizes=[8, k_tile],
                                 src_strides=[k, 1],
                             )
@@ -132,9 +148,9 @@ def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
                                 src_sizes=[k_tile * n_tile],
                                 src_strides=[1],
                             )
-                            CallOp(project, [a, b, c])
+                            CallOp(self.project, [a, b, c])
                             yield_([])
-                        CallOp(flush, [c, d])
+                        CallOp(self.flush, [c, d])
                         dma_memcpy_nd(
                             Y,
                             d,
@@ -145,6 +161,14 @@ def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
                         yield_([])
                     for buf in (a, b, c, d):
                         DeallocOp(buf)
+
+
+@module_builder
+def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
+    parts = _Parts(k_tile, n_tile, cores_count, hidden_size)
+    bf16, mem, alloc = parts.bf16, parts.mem, parts.alloc
+    norm, projection = parts.norm, parts.projection
+    key = parts.private("prepass_key_row", [[10240], [768]])
 
     @FuncOp.from_py_func(
         mem([8, (5 * hidden_size)], dtype=bf16),
@@ -243,7 +267,179 @@ def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
                     DeallocOp(b)
 
 
-def main(model_dir, hidden_size):
+@module_builder
+def build_dflare_module(
+    k_tile=256, n_tile=64, cores_count=8, hidden_size=2560, layers=7, taps=9
+):
+    """DFlare context prepass: per-layer weighted sum of target taps and
+    hidden norm, per-layer K/V projection, then K norm and RoPE.
+
+    PARAMS holds the (layer, tap) fusion coefficients padded to 64 floats,
+    then the hidden-norm weights. Each LUT row holds every layer's K-norm
+    weights, then that row's RoPE cosines and sines. Each core reads at most
+    one buffer up front and one stream; a third input stream per core makes
+    the routing deadlock-prone.
+    """
+    parts = _Parts(k_tile, n_tile, cores_count, hidden_size)
+    f32, bf16, mem, alloc, idx = (
+        parts.f32,
+        parts.bf16,
+        parts.mem,
+        parts.alloc,
+        parts.idx,
+    )
+    h = hidden_size
+    kv = 2048
+    coefficients = 64
+    assert layers * taps <= coefficients
+    lut_width = layers * 128 + 128
+    fuse_zero = parts.private("dflare_fuse_zero", [[h]])
+    fuse_acc = parts.private(
+        "dflare_fuse_acc", [[h], [h], [coefficients + h]], [f32, bf16, f32], 2
+    )
+    fuse_norm = parts.private(
+        "dflare_fuse_norm", [[h], [coefficients + h], [h]], [f32, f32, bf16]
+    )
+    key = parts.private(
+        "dflare_key_layer", [[kv // 2], [lut_width], [kv // 2]], scalars=2
+    )
+
+    def i32(value):
+        return (
+            arith.ConstantOp(T.i32(), value)
+            if isinstance(value, int)
+            else (arith.index_cast(T.i32(), value))
+        )
+
+    @FuncOp.from_py_func(
+        mem([8, taps * h], dtype=bf16),
+        mem([coefficients + h]),
+        mem([h * layers * kv], dtype=bf16),
+        mem([8, lut_width]),
+        mem([layers * 8, h], dtype=bf16),
+        mem([8, layers * kv]),
+        mem([8, layers * kv // 2]),
+    )
+    def context_prepass(X, PARAMS, KV, LUT, F, RAWKV, KOUT):
+        @launch(sizes=[1, 1], operands=[X, PARAMS, F])
+        def fuse_launch(_a, _b, _c, _d, X, P, Y):
+            @segment(name="layer_fusion", operands=[X, P, Y])
+            def fuse_segment(X, P, Y):
+                @herd(
+                    name="layer_fusion_cores",
+                    sizes=[8, 1],
+                    operands=[X, P, Y],
+                    link_with="context_prepass_bfp.o",
+                )
+                def fuse_herd(tx, ty, sx, sy, X, P, Y):
+                    acc, tap, params, out = (
+                        alloc([h]),
+                        alloc([h], bf16),
+                        alloc([coefficients + h]),
+                        alloc([h], bf16),
+                    )
+                    dma_memcpy_nd(
+                        params,
+                        P,
+                        src_offsets=[0],
+                        src_sizes=[coefficients + h],
+                        src_strides=[1],
+                    )
+                    for layer in range_(layers):
+                        CallOp(fuse_zero, [acc])
+                        for t in range_(taps):
+                            dma_memcpy_nd(
+                                tap,
+                                X,
+                                src_offsets=[tx, idx(f"d0*{h}", t)],
+                                src_sizes=[1, h],
+                                src_strides=[taps * h, 1],
+                            )
+                            index = idx(f"d0*{taps}+d1", layer, t)
+                            last = arith.cmpi(
+                                arith.CmpIPredicate.eq,
+                                t,
+                                arith.ConstantOp.create_index(taps - 1),
+                            )
+                            CallOp(
+                                fuse_acc,
+                                [
+                                    acc,
+                                    tap,
+                                    params,
+                                    i32(index),
+                                    arith.extui(T.i32(), last),
+                                ],
+                            )
+                            yield_([])
+                        CallOp(fuse_norm, [acc, params, out])
+                        dma_memcpy_nd(
+                            Y,
+                            out,
+                            dst_offsets=[idx("d0*8+d1", layer, tx), 0],
+                            dst_sizes=[1, h],
+                            dst_strides=[h, 1],
+                        )
+                        yield_([])
+                    for buf in (acc, tap, params, out):
+                        DeallocOp(buf)
+
+        parts.projection(
+            "context_projection",
+            F,
+            KV,
+            RAWKV,
+            h,
+            layers * kv,
+            kv // (cores_count * n_tile),
+        )
+
+        @launch(sizes=[1, 1], operands=[RAWKV, LUT, KOUT])
+        def key_launch(_a, _b, _c, _d, X, L, Y):
+            @segment(name="key_norm_rope", operands=[X, L, Y])
+            def key_segment(X, L, Y):
+                @herd(
+                    name="key_norm_rope_cores",
+                    sizes=[8, 1],
+                    operands=[X, L, Y],
+                    link_with="context_prepass_bfp.o",
+                )
+                def key_herd(tx, ty, sx, sy, X, L, Y):
+                    k, lut, out = (
+                        alloc([kv // 2]),
+                        alloc([lut_width]),
+                        alloc([kv // 2]),
+                    )
+                    dma_memcpy_nd(
+                        lut,
+                        L,
+                        src_offsets=[tx, 0],
+                        src_sizes=[1, lut_width],
+                        src_strides=[lut_width, 1],
+                    )
+                    for layer in range_(layers):
+                        dma_memcpy_nd(
+                            k,
+                            X,
+                            src_offsets=[tx, idx(f"d0*{kv}", layer)],
+                            src_sizes=[1, kv // 2],
+                            src_strides=[layers * kv, 1],
+                        )
+                        CallOp(key, [k, lut, out, i32(layer), i32(layers)])
+                        dma_memcpy_nd(
+                            Y,
+                            out,
+                            dst_offsets=[tx, idx(f"d0*{kv // 2}", layer)],
+                            dst_sizes=[1, kv // 2],
+                            dst_strides=[layers * kv // 2, 1],
+                        )
+                        yield_([])
+                    for buf in (k, lut, out):
+                        DeallocOp(buf)
+
+
+def main(model_dir, hidden_size, *, dflare_layers=None, dflare_taps=None):
+    """dflare_layers/dflare_taps select the DFlare layer-fusion program."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--check-existing", action="store_true")
     ap.add_argument("--output", type=Path, required=True)
@@ -299,7 +495,9 @@ def main(model_dir, hidden_size):
             for p in (Path(__file__), source, COMMON / "kernels/context_prepass.cc")
         },
         precision="BF16 weights/input, BFP16 8x8x8 matrix products, FP32 accumulators; BF16 normalized features",
-        interface="bfp-prepass-v1",
+        interface=(
+            "bfp-prepass-v1" if dflare_layers is None else "bfp-prepass-dflare-v1"
+        ),
         weight_source="official_checkpoint_bf16",
         rows=8,
         hidden_size=hidden_size,
@@ -307,7 +505,12 @@ def main(model_dir, hidden_size):
         projection_n=args.projection_n,
         projection_cores=args.cores,
         host_dispatches_per_chunk=1,
-        device_stages=4,
+        device_stages=4 if dflare_layers is None else 3,
+        **(
+            {}
+            if dflare_layers is None
+            else dict(draft_layers=dflare_layers, target_taps=dflare_taps)
+        ),
     )
 
     def save():
@@ -316,9 +519,19 @@ def main(model_dir, hidden_size):
     save()
     try:
         run_compiler(command, check=True)
-        module = build_module(
-            args.projection_k, args.projection_n, args.cores, hidden_size
-        )
+        if dflare_layers is None:
+            module = build_module(
+                args.projection_k, args.projection_n, args.cores, hidden_size
+            )
+        else:
+            module = build_dflare_module(
+                args.projection_k,
+                args.projection_n,
+                args.cores,
+                hidden_size,
+                dflare_layers,
+                dflare_taps,
+            )
         assert module.operation.verify()
         (out / "input.mlir").write_text(str(module))
         from air.backend.xrt import XRTBackend

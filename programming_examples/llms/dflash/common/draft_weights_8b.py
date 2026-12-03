@@ -23,7 +23,7 @@ class DraftWeights:
         expected = dict(
             hidden_size=4096,
             intermediate_size=12288,
-            num_hidden_layers=5,
+            num_hidden_layers=model.DRAFT_LAYERS,
             num_attention_heads=32,
             num_key_value_heads=8,
             head_dim=128,
@@ -35,12 +35,13 @@ class DraftWeights:
         for name, value in expected.items():
             if self.config[name] != value:
                 raise ValueError((name, self.config[name], value))
-        assert self.config["dflash_config"]["target_layer_ids"] == list(
-            model.TAP_LAYERS
-        )
+        taps = self.config["dflash_config"]["target_layer_ids"]
+        if taps != list(model.TAP_LAYERS):
+            raise ValueError(("target_layer_ids", taps, list(model.TAP_LAYERS)))
         self.tap_slots = [layer + 1 for layer in model.TAP_LAYERS]
         self.mask_token_id = self.config["dflash_config"]["mask_token_id"]
-        assert self.mask_token_id == model.MASK_TOKEN_ID
+        if self.mask_token_id != model.MASK_TOKEN_ID:
+            raise ValueError(("mask_token_id", self.mask_token_id, model.MASK_TOKEN_ID))
         self.target_model = target_model
         self.shared_embedding = shared_embedding
         if shared_embedding is not None:

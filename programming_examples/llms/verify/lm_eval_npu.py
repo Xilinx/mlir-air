@@ -42,7 +42,14 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
 from accuracy import DEFAULT_CACHE, _revision, model_bos  # noqa: E402
-from verify_runner import _get_tokenizer, _load_adapter  # noqa: E402
+from verify_runner import (  # noqa: E402
+    _get_tokenizer,
+    _load_adapter,
+    check_reference_env,
+    reference_python,
+    tokenizer_name,
+    trust_remote_code,
+)
 
 # The metric each task is compared on, and the lm_eval filter it comes from.
 TASK_METRICS = {
@@ -61,8 +68,9 @@ TASK_METRICS = {
 # answers. Loglikelihood tasks score fixed continuations and stay plain.
 CHAT_TASKS = {"gsm8k"}
 # A template with a thinking mode would spend the generation budget on it;
-# templates without one ignore the argument.
-CHAT_ARGS = {"enable_thinking": False}
+# templates without one ignore the argument. gpt-oss always reasons before it
+# answers, so its template gets the shortest setting it has instead.
+CHAT_ARGS = {"enable_thinking": False, "reasoning_effort": "low"}
 
 
 def _lm_class():
@@ -252,6 +260,41 @@ def chat_tasks(tasks, *tokenizers):
     return {t: has and t in CHAT_TASKS for t in tasks}
 
 
+def rendered_template(tokenizer):
+    """A short conversation as the chat template renders it. A template can
+    put the date in its system prompt (gpt-oss does), so the prompts a cached
+    reference was scored on can differ from today's; a reference keyed on
+    this is not reused across such a change."""
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": "1 + 1 ="}],
+        tokenize=False,
+        add_generation_prompt=True,
+        **CHAT_ARGS,
+    )
+
+
+def reference_cache(args, hf_ref_model, key):
+    """The reference's file: the one --ref-cache names (the auto phase hands
+    its subprocess the file it will read, so a template that renders
+    differently by then cannot send the two to different files), else the
+    one the settings' key names."""
+    if args.ref_cache:
+        return Path(args.ref_cache)
+    name = f"{hf_ref_model.replace('/', '--')}.lm_eval.{'+'.join(args.tasks)}.{key}"
+    return Path(args.cache_dir) / f"{name}.json"
+
+
+def check_same_template(tokenizer, keyed):
+    """Stop if the template renders differently now than when the reference
+    was keyed (a date in it changed during the run): the NPU would answer
+    other prompts than the reference was scored on."""
+    if rendered_template(tokenizer) != keyed:
+        raise SystemExit(
+            "the chat template renders differently than when this run started "
+            "(its date changed); run again so both sides see the same prompts"
+        )
+
+
 def _top_task(sub):
     """The TASK_METRICS task a (sub)task belongs to: mmlu_anatomy -> mmlu."""
     return next((t for t in TASK_METRICS if sub == t or sub.startswith(t + "_")), sub)
@@ -325,11 +368,22 @@ def plain_greedy(model):
     )
 
 
-def ref_phase(args, hf_ref_model, bos, chat, cache_path):
+def ref_phase(args, adapter, hf_ref_model, bos, chat, cache_path):
     from lm_eval.models.huggingface import HFLM
 
+    check_reference_env(adapter)
+    pretrained = hf_ref_model
+    if trust_remote_code(adapter):
+        # lm_eval's own loading passes from_pretrained arguments a pinned
+        # older Transformers hands on to the checkpoint's model class, which
+        # rejects them; the model is loaded here instead.
+        from dequant_reference import load_bf16
+
+        pretrained = load_bf16(hf_ref_model, trust_remote_code=True).eval()
     lm = HFLM(
-        pretrained=hf_ref_model,
+        pretrained=pretrained,
+        tokenizer=tokenizer_name(adapter, hf_ref_model),
+        trust_remote_code=trust_remote_code(adapter),
         dtype="bfloat16",
         device="cpu",
         batch_size=args.ref_batch,
@@ -356,6 +410,8 @@ def main():
     p.add_argument("--prefill-len", type=int, default=2048)
     p.add_argument("--ref-batch", type=int, default=1)
     p.add_argument("--phase", choices=["auto", "ref", "npu"], default="auto")
+    # the auto phase's reference subprocess writes the file its parent reads
+    p.add_argument("--ref-cache", default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--cache-dir",
         default=os.environ.get("LLM_ACCURACY_CACHE", str(DEFAULT_CACHE)),
@@ -372,13 +428,10 @@ def main():
         if hasattr(adapter, "hf_reference")
         else model_name
     )
-    tokenizer = _get_tokenizer(model_name)
+    tokenizer = _get_tokenizer(tokenizer_name(adapter, model_name))
     bos = model_bos(adapter, tokenizer)
-    from transformers import AutoTokenizer
-
-    chat = chat_tasks(
-        args.tasks, tokenizer, AutoTokenizer.from_pretrained(hf_ref_model)
-    )
+    ref_tokenizer = tokenizer_name(adapter, hf_ref_model)
+    chat = chat_tasks(args.tasks, tokenizer, _get_tokenizer(ref_tokenizer))
     settings = {
         "ref": hf_ref_model,
         "revision": _revision(hf_ref_model),
@@ -393,22 +446,29 @@ def main():
         "metrics": {t: TASK_METRICS.get(t) for t in args.tasks},
         "decoding": "plain greedy",
     }
+    if ref_tokenizer != hf_ref_model:
+        # a checkpoint without a tokenizer of its own (the adapter's
+        # tokenizer_name)
+        settings["tokenizer"] = ref_tokenizer
+    if any(chat.values()):
+        settings["template"] = rendered_template(tokenizer)
     key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
-    cache = Path(args.cache_dir) / (
-        f"{hf_ref_model.replace('/', '--')}.lm_eval.{'+'.join(args.tasks)}.{key}.json"
-    )
+    cache = reference_cache(args, hf_ref_model, key)
     cache.parent.mkdir(parents=True, exist_ok=True)
 
     if args.phase == "ref":
-        ref_phase(args, hf_ref_model, bos, chat, cache)
+        ref_phase(args, adapter, hf_ref_model, bos, chat, cache)
         return
     if args.phase == "auto" and not cache.exists():
         print("[lm_eval_npu] reference phase (subprocess)...", flush=True)
-        cmd = [sys.executable, sys.argv[0]] + sys.argv[1:] + ["--phase", "ref"]
+        cmd = [reference_python(adapter), sys.argv[0]] + sys.argv[1:]
+        cmd += ["--phase", "ref", "--ref-cache", str(cache)]
         rc = subprocess.run(cmd).returncode
         if rc != 0:
             sys.exit(rc)
     ref = json.loads(cache.read_text())
+    if "template" in settings:
+        check_same_template(tokenizer, settings["template"])
 
     print(f"[lm_eval_npu] building NPU runner ({args.runner})...", flush=True)
     runner = adapter.build_runner(

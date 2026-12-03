@@ -21,6 +21,9 @@
 #   make profile         Time per token at context CTX, no reference
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 #   make profile-prefill TTFT of a CTX-token prompt
+#   make accuracy        PPL + KL divergence against HF bf16 or the bundle
+#                        dequantized, on wikitext-2 (verify/accuracy.mk)
+#   make tasks           GSM8K / MMLU on the NPU and on HF bf16
 #
 # With FUSED_PREFILL_DIR= the prompt goes through the decode a token at a time.
 
@@ -52,6 +55,7 @@ override FUSED_PREFILL_DIR := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFIL
 export FUSED_PREFILL_DIR
 FUSED_DEP := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR))/manifest.json)
 STAGES    := attn_layer lm_head
+RUNNER_ADAPTER := qwen3_coder_30b_a3b_q4k.verify_adapter
 
 .PHONY: prepare compile compile-fused-prefill run prefill-fused verify profile \
 	profile-decode profile-prefill clean
@@ -92,7 +96,7 @@ verify: $(BUNDLE)
 	$(PYTHON) $(srcdir)/check_vs_hf.py
 	cd $(srcdir)/.. && QWEN3C_VERIFY_DIR=$(CURDIR)/build_verify \
 		$(PYTHON) verify/verify_runner.py \
-		--runner=qwen3_coder_30b_a3b_q4k.verify_adapter --prompts topk_token \
+		--runner=$(RUNNER_ADAPTER) --prompts topk_token \
 		--model $(MODEL_CHOICE) --max-prompts $(MAX_PROMPTS)
 
 profile: $(BUNDLE)
@@ -113,3 +117,16 @@ profile-prefill: $(BUNDLE) $(FUSED_DEP)
 
 clean:
 	rm -rf $(BUILD_DIR) build_* $(FUSED_DIR) *.o
+
+## `make accuracy` and `make tasks` (verify/accuracy.mk) drive the adapter's
+## decode, built here at ACC_MAXL positions, which must cover their sequence
+## length (accuracy.py --ctx, lm_eval_npu.py --prefill-len), and its fused
+## prefill (FUSED_PREFILL_DIR) for prefill_logits.
+ACC_MAXL ?= 2048
+ACC_MODEL := $(MODEL_CHOICE)
+ACC_DIR := $(srcdir)/..
+ACC_ENV := QWEN3C_VERIFY_DIR=$(CURDIR)/build_accuracy QWEN3C_VERIFY_MAXL=$(ACC_MAXL)
+
+accuracy tasks: $(BUNDLE) $(FUSED_DEP)
+
+include $(srcdir)/../verify/accuracy.mk

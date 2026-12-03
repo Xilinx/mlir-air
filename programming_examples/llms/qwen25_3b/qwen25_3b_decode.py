@@ -236,7 +236,7 @@ def _lm_gemv_backend(verbose=False):
 
 def compile_decode_kernels(cache, config, verbose=False):
     """Compile the Qwen2.5 decode kernels."""
-    from air_examples.llms.shared.infra.external_kernels import compile_mv, compile_rope
+    from air_examples.llms.shared.infra.external_kernels import compile_mv
 
     emb_dim = config.emb_dim
     n_heads = config.n_heads
@@ -248,9 +248,8 @@ def compile_decode_kernels(cache, config, verbose=False):
 
     print(f"\n{'='*60}\nCompiling Qwen2.5 decode kernels...\n{'='*60}\n")
 
-    # External .o: GEMV (mv.o), RoPE (rope.o).
+    # External .o: GEMV (mv.o).
     compile_mv()
-    compile_rope()
 
     print("\n--- rms_qkv_bias_rope_gemv (FUSED: RMSNorm+QKV+bias+RoPE, M=1) ---")
     cache.compile_and_cache(

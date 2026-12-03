@@ -4,11 +4,9 @@
 
     output[i] = SiLU(gate[i]) * up[i]
 
-The activation stays in C++: `air.extern("silu_and_mul_bf16", link_with="silu_and_mul.o")`
-declares the microkernel and stamps link_with on both the declaration and the
-herd, so the body here is pure dataflow. This is the twin of `gelu_and_mul/` --
-same dataflow, same herd sizing, same argument layout, only the microkernel
-differs.
+The activation is computed inline as `ops.silu(gate) * up`. This is the twin
+of `gelu_and_mul/` -- same dataflow, same herd sizing, same argument layout,
+only the activation differs.
 
 Each tile uses 3 independent shim DMAs (gate in, up in, out) and NPU2 has 8
 shim DMA channels, so the herd is capped at `herd_x * herd_y <= 8` tiles; 8x1
@@ -24,8 +22,7 @@ part of the access pattern rather than an op.
 
 Both return the **module**, not the launch, and keep their signatures: the
 llms/ FFN builders import them and stitch the result by positional operand
-index, so the argument order (gate, up, out) and the `@silu_and_mul_bf16` symbol
-are a contract.
+index, so the argument order (gate, up, out) is a contract.
 
 The tile offset is ordinary Python arithmetic on the coordinates,
 
@@ -41,7 +38,7 @@ from ml_dtypes import bfloat16
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, i32
+from air.api.types import bf16
 from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
 
@@ -83,10 +80,6 @@ def build_launch(shape, tile_n, dtype=bf16, herd_x=8, herd_y=1, name=None):
         whole = t[tuple(slice(0, int(e)) for e in shape)]
         return whole if len(shape) == 1 else whole.reshape(n)
 
-    activation = air.extern(
-        "silu_and_mul_bf16", link_with="silu_and_mul.o", scalars=[i32]
-    )
-
     with air.launch(name=name or "silu_and_mul") as launch:
 
         @launch.body
@@ -103,9 +96,15 @@ def build_launch(shape, tile_n, dtype=bf16, herd_x=8, herd_y=1, name=None):
 
                         @herd.body
                         def _(tx, ty):
-                            l1_gate = air.alloc([tile_n], dtype, scope=herd.private())
-                            l1_up = air.alloc([tile_n], dtype, scope=herd.private())
-                            l1_out = air.alloc([tile_n], dtype, scope=herd.private())
+                            l1_gate = air.alloc(
+                                [tile_n], dtype, scope=herd.private(), vector=16
+                            )
+                            l1_up = air.alloc(
+                                [tile_n], dtype, scope=herd.private(), vector=16
+                            )
+                            l1_out = air.alloc(
+                                [tile_n], dtype, scope=herd.private(), vector=16
+                            )
 
                             for iv in air.sequential(0, n, tile_n * total_tiles):
                                 lo = iv + (tx * herd_y + ty) * tile_n
@@ -113,7 +112,7 @@ def build_launch(shape, tile_n, dtype=bf16, herd_x=8, herd_y=1, name=None):
                                 ops.load(l1_gate, flat(gate)[lo : lo + tile_n])
                                 ops.load(l1_up, flat(up)[lo : lo + tile_n])
 
-                                activation(l1_gate, l1_up, l1_out, tile_n)
+                                l1_out[:] = ops.silu(l1_gate[:]) * l1_up[:]
 
                                 ops.store(l1_out, flat(out)[lo : lo + tile_n])
 

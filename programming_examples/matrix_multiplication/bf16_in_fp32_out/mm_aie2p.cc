@@ -323,7 +323,7 @@ void SYM(f32_to_bf16_bias_mn)(float *src, bfloat16 *b, bfloat16 *dst) {
 
 // Bias + GELU-tanh + narrowing in one drain pass, for an FFN's first GEMM:
 //   GELU(x) = 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3)))
-// Same math as gelu_and_mul.cc. Every multiply stays in bf16 on purpose:
+// Same math as ops.gelu. Every multiply stays in bf16 on purpose:
 // AIE2P has no vector f32 multiply, so an f32 x^3 would emit scalar libcalls.
 // Only the tanh argument widens to f32, via an accfloat accumulator.
 #if DIM_K_PAD > DIM_K

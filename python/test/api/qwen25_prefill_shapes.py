@@ -54,8 +54,6 @@ for seq in (512, 1024, 2048, 4096):
             "compile_gemm_mm",
             side_effect=lambda **kw: recipes.append(kw),
         ),
-        patch.object(external_kernels, "compile_rope"),
-        patch.object(external_kernels, "compile_silu_and_mul"),
     ):
         prefill.compile_all_kernels(cache, config, seq, cpu_attn=True)
 

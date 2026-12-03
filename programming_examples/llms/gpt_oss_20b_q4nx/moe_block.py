@@ -13,7 +13,8 @@
 #   columns 2..5: the GEMV array; expert rank i runs on column 2 + i.
 #
 # Checked against the same pipeline emulated on the CPU (and, for scale,
-# against exact arithmetic: FLM's kernels round bf16 toward -inf throughout).
+# against exact arithmetic: the kernels round bf16 toward -inf, the cores'
+# power-up mode, except the expert GEMVs' group partials, rounded to nearest).
 import argparse
 import os
 import sys
@@ -148,7 +149,7 @@ def expert_gemv_ref(t, x, rows):
     scale = g._e8m0(blocks[..., 0:128]).reshape(-1, NCB, 4, g.ROW_BLOCK)
     scale = scale.permute(0, 3, 1, 2).reshape(-1, NCB * 4)
     e2m1 = (wf / scale.repeat_interleave(32, dim=1)).reshape(wf.shape[0], -1, 32)
-    part = bf16_floor((e2m1 * x.reshape(1, -1, 32)).sum(-1))
+    part = (e2m1 * x.reshape(1, -1, 32)).sum(-1).to(torch.bfloat16).float()
     return bf16_floor((part * scale).sum(-1) + bias)
 
 

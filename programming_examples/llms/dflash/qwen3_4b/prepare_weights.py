@@ -70,12 +70,14 @@ def validate_cache(path: Path, config) -> dict:
     }
 
 
-def build_draft_cache(path: Path, target_model, snapshot: Path) -> None:
+def build_draft_cache(
+    path: Path, target_model, snapshot: Path, weights_class=DraftWeights
+) -> None:
     from qwen3_4b_q4nx_requant import _interleave512, _requant_q4k
 
     config = selected_config("drafter")
     fd = load_geometry(config)
-    weights = DraftWeights(target_model=target_model, snapshot=snapshot)
+    weights = weights_class(target_model=target_model, snapshot=snapshot)
     projections = {
         "q": ("self_attn.q_proj", 4096, 2560),
         "k": ("self_attn.k_proj", 1024, 2560),

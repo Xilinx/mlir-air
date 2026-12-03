@@ -8,7 +8,8 @@
 #   make compile         the prefill device and the decode ELF of every capacity
 #   make run             greedy generation of PROMPT at capacity C
 #   make verify          top-5 token gate against HF BF16 (the CI gate)
-#   make accuracy        PPL + KL divergence against HF BF16 on wikitext-2 (C=2048)
+#   make accuracy        PPL + KL divergence against HF BF16, or with ACC_REF=dequant
+#                        the bundle's weights, on wikitext-2 (C=2048)
 #   make tasks           GSM8K / MMLU on the NPU and on HF BF16 (C=2048)
 #   make profile         TTFT + decode throughput (bench/extract_perf.py lines)
 #   make reference       CPU BF16 reference of the gate prompts
@@ -144,8 +145,9 @@ gate-all bench-all fullfit-all:
 clean:
 	rm -rf $(BUILD) $(srcdir)/__pycache__
 
-## `make accuracy` (teacher-forced PPL + KL divergence against HF BF16 on
-## wikitext-2) and `make tasks` (GSM8K / MMLU scores on the NPU and on HF
+## `make accuracy` (teacher-forced PPL + KL divergence on wikitext-2 against
+## HF BF16, or with ACC_REF=dequant against it with the bundle's weights
+## dequantized) and `make tasks` (GSM8K / MMLU scores on the NPU and on HF
 ## BF16), verify/accuracy.mk. Their 2048-token sequences need the decode of
 ## capacity C=2048 (`make compile CAPACITIES=2048`).
 ACC_MODEL := $(MODEL_CHOICE)

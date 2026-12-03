@@ -135,6 +135,8 @@ make profile CTX=1024         # decode time per token at a 1024-token context
 make profile-decode           # decode tok/s at each of CONTEXTS
 make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
 make kernels                  # every kernel test
+make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
+make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
 ```
 
 ## Tests
@@ -146,6 +148,8 @@ make kernels                  # every kernel test
 | `run_npu2_profile.lit` | decode time per token at a 1024-token context |
 | `run_npu2_sweep.lit` | decode tok/s at contexts 1024, 4096 and 8192 (`make profile-decode` through `bench/sweep_decode_runtime.py`) |
 | `run_npu2_prefill_sweep.lit` | TTFT at 128, 512 and 2048 tokens (`bench/sweep_prefill.py`) |
+| `run_npu2_accuracy.lit` | `make accuracy`: PPL and KL divergence of the decode and prefill paths against HF BF16 Qwen/Qwen3.6-35B-A3B and against it with the bundle's weights dequantized (informational) |
+| `run_npu2_tasks.lit` | `make tasks`: GSM8K and MMLU on the NPU and on HF BF16 (informational) |
 
 ## Files
 
@@ -160,6 +164,7 @@ make kernels                  # every kernel test
 | `kernel_tests/` | Each decode kernel alone against a CPU computation |
 | `qwen36_35b_a3b_q4nx_weights.py` | The bundle reader |
 | `reference.py`, `check_vs_hf.py` | CPU reference, and its check against HF transformers |
+| `verify_adapter.py` | The shared `llms/verify` tools' view of the model (`make accuracy`, `make tasks`), and the dequantized-weights reference |
 
 ## Known limitations
 

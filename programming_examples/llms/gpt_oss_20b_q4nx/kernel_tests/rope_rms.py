@@ -5,7 +5,11 @@
 # (q/k/v bias, then half-split RoPE with a YaRN table whose attention scale is
 # folded into cos/sin) and rms_norm_aie / residual_add_aie (eps 1e-5).
 import argparse
+import os
+import tempfile
 
+import filelock
+import numpy as np
 import torch
 from ml_dtypes import bfloat16
 
@@ -13,6 +17,7 @@ import common  # noqa: F401  (sets sys.path)
 import gpt_oss_20b_q4nx_weights as g
 from air import api as air
 from air.api import bf16, i32
+from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
 
 DQ, DK = g.N_Q_HEADS * g.DH, g.N_KV_HEADS * g.DH
@@ -129,16 +134,29 @@ def run_rms(layer, seed):
     )
     nw = bf(w.norms(layer)[1])
     s = bf(x + br)
-    want = torch.stack((s, g.rmsnorm(s, nw)))
-    common.compile_kernel("rms_residual", shared=True)
-    return XRTRunner(instance_name="rms").run_test(
-        build_rms(),
-        inputs=[torch.stack((x, br, nw)).numpy().astype(bfloat16)],
-        expected_outputs=[want.numpy().astype(bfloat16)],
-        rtol=2e-2,
-        atol=2e-2,
-        min_correlation=0.9999,
+    want = g.rmsnorm(s, nw)
+    common.compile_kernel("rms_residual", shared=True, extra=common.RMS_FLAGS)
+    backend = XRTBackend(instance_name="rms")
+    compiled = backend.compile(build_rms())
+    # The device is held from load to unload, as XRTRunner holds it.
+    with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
+        run = backend.load(compiled)
+        out = run(
+            torch.stack((x, br, nw)).numpy().astype(bfloat16),
+            np.zeros((2, g.D), bfloat16),
+        )[1]
+        backend.unload()
+    got = torch.from_numpy(out.view(bfloat16).astype(np.float32).reshape(2, g.D))
+    # the residual add is the fp32 sum rounded once, to nearest: bit-exact
+    exact = int((got[0] != s).sum())
+    cos = float(torch.nn.functional.cosine_similarity(got[1], want, dim=0))
+    rel = float((got[1] - want).norm() / want.norm())
+    print(
+        f"residual add: {exact} of {g.D} differ; rmsnorm: cos {cos:.6f} rel {rel:.4f}"
     )
+    ok = exact == 0 and cos > 0.9999 and rel < 2e-2
+    print("PASS!" if ok else "failed.")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

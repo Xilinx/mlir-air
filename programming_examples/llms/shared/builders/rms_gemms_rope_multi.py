@@ -41,7 +41,7 @@ from air.backend.xrt import XRTBackend
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32, i32
+from air.api.types import bf16, f32
 
 import types
 from pathlib import Path
@@ -67,6 +67,7 @@ def _api_dtype(np_dtype):
     raise TypeError(f"no air.api dtype for {np_dtype!r}")
 
 
+from air_examples.rope_halfsplit.rope_halfsplit import rope_rotate
 from air_examples.llms.shared.infra.stitching import (
     _wrap_ir_in_launch,
     stitch_elf,
@@ -99,9 +100,9 @@ def _build_rope_2d(
         outer_cols: 2D func arg cols (e.g. emb_dim=2048 or kv_dim=512)
         embed_dim:  RoPE column width per row (head_dim=64)
         herd_x:     Number of tiles for row-parallel
-        rope_dim:   Rotated width; None/==embed_dim -> full rotary (calls `rope`).
+        rope_dim:   Rotated width; None/==embed_dim -> full rotary.
                     Less than embed_dim -> PARTIAL rotary (Phi-4: 96 of 128), which
-                    calls `rope_partial` and passes the tail through. The LUT row
+                    rotates the head and passes the tail through. The LUT row
                     stays embed_dim wide -- [cos|sin|unused] -- so every DMA shape
                     and row offset below is identical either way.
         target:     NPU generation to build for. These are prefill builders, so
@@ -136,12 +137,6 @@ def _build_rope_2d(
     LUT = air.tensor([total], dtype)
     OUT = air.tensor([outer_rows, outer_cols], dtype)
 
-    rope = air.extern(
-        "rope_partial" if partial else "rope",
-        link_with="rope.o",
-        scalars=[i32, i32] if partial else [i32],
-    )
-
     with air.launch(name="rope_2d") as launch:
 
         @launch.body
@@ -158,9 +153,15 @@ def _build_rope_2d(
 
                         @h.body
                         def _(tx, ty):
-                            l1_in = air.alloc([embed_dim], dtype, scope=h.private())
-                            l1_lut = air.alloc([embed_dim], dtype, scope=h.private())
-                            l1_out = air.alloc([embed_dim], dtype, scope=h.private())
+                            l1_in = air.alloc(
+                                [embed_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_lut = air.alloc(
+                                [embed_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_out = air.alloc(
+                                [embed_dim], dtype, scope=h.private(), vector=16
+                            )
 
                             in_flat = IN.reshape(total)
                             out_flat = OUT.reshape(total)
@@ -172,10 +173,7 @@ def _build_rope_2d(
 
                                 ops.load(l1_in, in_flat[row : row + embed_dim])
                                 ops.load(l1_lut, LUT[row : row + embed_dim])
-                                if partial:
-                                    rope(l1_in, l1_lut, l1_out, embed_dim, rope_dim)
-                                else:
-                                    rope(l1_in, l1_lut, l1_out, embed_dim)
+                                rope_rotate(l1_in, l1_lut, l1_out, embed_dim, rope_dim)
                                 ops.store(l1_out, out_flat[row : row + embed_dim])
 
     return launch.build(target=target)
@@ -327,7 +325,6 @@ def build_rms_gemms_rope_module(
     print(
         f"  [5/6] RoPE Q (outer={seq_len}x{emb_dim}, embed_dim={head_dim}, herd_x={rope_herd_x})..."
     )
-    _rope_sym = "@rope_partial" if (rope_dim and rope_dim != head_dim) else "@rope"
     rope_q_ir = str(
         _build_rope_2d(
             seq_len, emb_dim, head_dim, bfloat16, rope_herd_x, rope_dim=rope_dim
@@ -432,10 +429,8 @@ def build_rms_gemms_rope_module(
             _gemm_arg_map(2, 7, 8, scratch_for[2]),
             extern_syms={"@matmul_bf16"} | _gemm_externs(v_spec),
         ),
-        # The rope leaf symbol must not be prefix-renamed; partial rotary calls a
-        # different one (@rope_partial), so the pin has to follow rope_dim.
-        KernelSlice(rope_q_ir, "rq", {0: 4, 1: 9, 2: 11}, extern_syms={_rope_sym}),
-        KernelSlice(rope_k_ir, "rk", {0: 6, 1: 10, 2: 12}, extern_syms={_rope_sym}),
+        KernelSlice(rope_q_ir, "rq", {0: 4, 1: 9, 2: 11}),
+        KernelSlice(rope_k_ir, "rk", {0: 6, 1: 10, 2: 12}),
     ]
 
     module = stitch_elf(

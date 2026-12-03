@@ -23,7 +23,7 @@ BLK = 2 * 16 * DH  # 2 KV heads x 16 keys
 
 def build_module(L):
     nb = (L + 15) // 16
-    qk = air.extern("gpt_attn_qk_blk", link_with="attn.o", scalars=[i32, i32, i32])
+    qk = air.extern("gpt_attn_qk_blk", link_with="attn_qk.o", scalars=[i32, i32, i32])
     kv = air.extern("gpt_attn_kv_blk", link_with="attn.o", scalars=[i32])
     fin = air.extern("gpt_attn_kv_fin", link_with="attn.o")
     Q = air.tensor([QN], bf16)
@@ -124,18 +124,31 @@ if __name__ == "__main__":
     ap.add_argument("-p", "--print-module-only", action="store_true")
     ap.add_argument("--L", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--qk-bias",
+        type=float,
+        default=0.0,
+        help="add this to one channel of q and of k, as gpt-oss's q / k biases "
+        "leave a few channels far larger than the rest",
+    )
     a = ap.parse_args()
     module = build_module(a.L)
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
     common.compile_kernel("attn")
+    common.compile_kernel("attn_qk")
     rng = np.random.default_rng(a.seed)
 
     def bfr(*shape, scale=1.0):
         return (rng.standard_normal(shape) * scale).astype(bfloat16).astype(np.float32)
 
     q, k, v = bfr(16, DH), bfr(2, a.L, DH), bfr(2, a.L, DH)
+    if a.qk_bias:
+        q[:, 0] += a.qk_bias
+        k[:, :, 0] += a.qk_bias
+        q = q.astype(bfloat16).astype(np.float32)
+        k = k.astype(bfloat16).astype(np.float32)
     sinks = bfr(16, scale=2.0)
     qb, kb, vb = pack(q, sinks, k, v)
     o = reference(q, sinks, k, v)
@@ -147,9 +160,13 @@ if __name__ == "__main__":
             module,
             inputs=[qb, kb, vb],
             expected_outputs=[o_kernel_layout.astype(bfloat16)],
-            # FLM rounds scores to bf16 and uses LUT exp / approximate 1/x
-            rtol=5e-2,
-            atol=5e-2,
-            min_correlation=0.999,
+            # FLM rounds scores to bf16 and uses LUT exp / approximate 1/x. A
+            # large channel makes every score large, so their bf16 rounding
+            # is coarse: that case checks the correlation alone, which q.k
+            # in BFP16 (each 8 channels sharing the large one's exponent)
+            # falls well below.
+            rtol=1.0 if a.qk_bias else 5e-2,
+            atol=1.0 if a.qk_bias else 5e-2,
+            min_correlation=0.997 if a.qk_bias else 0.999,
         )
     )

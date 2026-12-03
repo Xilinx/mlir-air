@@ -70,7 +70,6 @@ def _extract_channel_decls(mlir_text):
 
 
 _DEFAULT_EXTERN_FUNCS = {
-    "@silu_and_mul_bf16",
     "@zero_vectorized_bf16",
     "@matmul_bf16",
 }

@@ -45,6 +45,7 @@
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -53,6 +54,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <map>
 #include <set>
+#include <tuple>
 
 #include "iostream"
 #include <limits>
@@ -534,6 +536,10 @@ private:
     // The integers the footprint is computed from: the access's own and the
     // offsets of the views between it and the buffer.
     SmallVector<Value> footprintInputs;
+    // A pattern access (a channel or DMA side): its offsets, sizes and strides,
+    // the constant ones by value. With the values of `footprintInputs`, they
+    // give its footprint, whichever op it is.
+    std::optional<SmallVector<int64_t>> pattern;
   };
 
   // Enough for a 64 KB buffer touched a few dozen times over.
@@ -982,10 +988,24 @@ private:
     auto pattern = [&](SmallVector<OpFoldResult> offsets,
                        SmallVector<OpFoldResult> sizes,
                        SmallVector<OpFoldResult> strides) {
-      for (ArrayRef<OpFoldResult> list : {offsets, sizes, strides})
-        for (OpFoldResult r : list)
-          if (auto v = dyn_cast<Value>(r))
+      SmallVector<int64_t> key;
+      bool known = true;
+      for (ArrayRef<OpFoldResult> list : {offsets, sizes, strides}) {
+        key.push_back(list.size());
+        for (OpFoldResult r : list) {
+          if (auto v = dyn_cast<Value>(r)) {
             a.operands.push_back(v);
+            // Its value is among the footprint's inputs.
+            key.push_back(std::numeric_limits<int64_t>::min());
+          } else if (std::optional<int64_t> c = getConstantIntValue(r)) {
+            key.push_back(*c);
+          } else {
+            known = false;
+          }
+        }
+      }
+      if (known)
+        a.pattern = std::move(key);
       a.gen = patternTuples(leaf, offsets, sizes, strides);
     };
     auto indexTuple = [this](ValueRange indices) -> TupleGen {
@@ -1372,12 +1392,24 @@ private:
         vals[ids[d]] = rem % sizes[d];
         rem /= sizes[d];
       }
+      // The footprints recorded so far, and whether each was recorded as
+      // certainly run. The same inputs touch the same elements, so a footprint
+      // is keyed by its inputs' values. Accesses to a whole view or through a
+      // pattern touch what their view and pattern say, whichever op they are:
+      // they share the records of this core, keyed also by the view and the
+      // pattern, so that many transfers of one view through one pattern are
+      // enumerated once. Any other access keeps records of its own.
+      using Key = std::tuple<const void *, bool, bool, SmallVector<int64_t>,
+                             SmallVector<int64_t>>;
+      std::map<Key, bool> shared;
       for (auto &[a, loops] : accesses) {
         Access &acc = a;
-        // Footprints already recorded for this core, by the values of their
-        // inputs (the same inputs touch the same elements), and whether as
-        // certainly run.
-        std::map<SmallVector<int64_t>, bool> recorded;
+        bool byView = acc.whole || acc.pattern;
+        std::map<Key, bool> own;
+        std::map<Key, bool> &recorded = byView ? shared : own;
+        const void *what = byView ? acc.leaf.getAsOpaquePointer() : nullptr;
+        SmallVector<int64_t> shape =
+            acc.pattern.value_or(SmallVector<int64_t>{});
         auto record = [&](const IvMap &iv) {
           // An access under a guard that does not fold is counted, but not as
           // certain.
@@ -1395,7 +1427,8 @@ private:
             key.push_back(*x);
           }
           if (key.size() == acc.footprintInputs.size()) {
-            auto [it, fresh] = recorded.try_emplace(key, must);
+            auto [it, fresh] = recorded.try_emplace(
+                Key{what, acc.rd, acc.wr, shape, std::move(key)}, must);
             if (!fresh && (it->second || !must))
               return true;
             it->second = must;
@@ -1811,12 +1844,17 @@ std::string air::createChannelName(Operation *scope) {
   if (!scope->hasTrait<OpTrait::SymbolTable>()) {
     scope->emitOpError("has no symbol table trait");
   }
+  // One scan of the symbols rather than a lookup, itself a scan, per
+  // candidate name.
+  llvm::StringSet<> taken;
+  if (scope->getNumRegions() && !scope->getRegion(0).empty())
+    for (Operation &op : scope->getRegion(0).front())
+      if (auto name =
+              op.getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()))
+        taken.insert(name.getValue());
   unsigned counter = 0;
   return SymbolTable::generateSymbolName<16>(
-             "channel",
-             [&](StringRef name) {
-               return SymbolTable::lookupSymbolIn(scope, name) != nullptr;
-             },
+             "channel", [&](StringRef name) { return taken.contains(name); },
              counter)
       .str()
       .str();
@@ -1912,6 +1950,11 @@ air::getChannelDeclarationThroughSymbol(air::ChannelInterface op) {
   Operation *parent = op;
   while ((parent = parent->getParentOp())) {
     if (parent->hasTrait<OpTrait::SymbolTable>()) {
+      if (auto *cache = ChannelLookupCacheScope::active()) {
+        if (auto chanOp = cache->lookupDeclaration(parent, op.getChanName()))
+          return chanOp;
+        continue;
+      }
       auto st = mlir::SymbolTable::lookupSymbolIn(parent, op.getChanName());
       if (auto chanOp = dyn_cast_if_present<air::ChannelOp>(st))
         return chanOp;
@@ -2034,6 +2077,39 @@ air::ChannelIndex::getGets(air::ChannelOp channel) const {
           .getValue());
 }
 
+static thread_local air::ChannelLookupCacheScope *activeChannelLookupCache =
+    nullptr;
+
+air::ChannelLookupCacheScope::ChannelLookupCacheScope() {
+  assert(!activeChannelLookupCache && "ChannelLookupCacheScope does not nest");
+  activeChannelLookupCache = this;
+}
+
+air::ChannelLookupCacheScope::~ChannelLookupCacheScope() {
+  activeChannelLookupCache = nullptr;
+}
+
+air::ChannelLookupCacheScope *air::ChannelLookupCacheScope::active() {
+  return activeChannelLookupCache;
+}
+
+air::ChannelOp
+air::ChannelLookupCacheScope::lookupDeclaration(Operation *symbolTable,
+                                                StringRef name) {
+  auto [it, inserted] = decls.try_emplace({symbolTable, name}, nullptr);
+  if (inserted)
+    it->second = mlir::SymbolTable::lookupSymbolIn(symbolTable, name);
+  return dyn_cast_if_present<air::ChannelOp>(it->second);
+}
+
+const air::ChannelIndex &
+air::ChannelLookupCacheScope::indexFor(Operation *scope) {
+  auto &index = indexes[scope];
+  if (!index)
+    index = std::make_unique<ChannelIndex>(scope);
+  return *index;
+}
+
 // Get ChannelPutOp through ChannelOp
 std::vector<air::ChannelPutOp>
 air::getChannelPutOpThroughSymbol(air::ChannelOp channel, Operation *scope) {
@@ -2043,6 +2119,10 @@ air::getChannelPutOpThroughSymbol(air::ChannelOp channel, Operation *scope) {
   if (!scope)
     scope = channel->getParentOfType<ModuleOp>();
 
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto puts = cache->indexFor(scope).getPuts(channel);
+    return std::vector<ChannelPutOp>(puts.begin(), puts.end());
+  }
   auto attr =
       channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
   std::vector<ChannelPutOp> channelPuts;
@@ -2068,6 +2148,10 @@ air::getChannelGetOpThroughSymbol(air::ChannelOp channel, Operation *scope) {
   if (!scope)
     scope = channel->getParentOfType<ModuleOp>();
 
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto gets = cache->indexFor(scope).getGets(channel);
+    return std::vector<ChannelGetOp>(gets.begin(), gets.end());
+  }
   auto attr =
       channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
   std::vector<ChannelGetOp> channelGets;

@@ -88,6 +88,75 @@ def _get_tokenizer(model_name: str):
     return AutoTokenizer.from_pretrained(model_name)
 
 
+def tokenizer_name(adapter, model_name: str) -> str:
+    """The tokenizer of `model_name`: its own, unless the adapter's
+    tokenizer_name() names another, for a checkpoint that ships none."""
+    hook = getattr(adapter, "tokenizer_name", None)
+    return hook(model_name) if hook else model_name
+
+
+def trust_remote_code(adapter) -> bool:
+    """Whether the adapter opts in to running its checkpoint's own Python
+    implementation (TRUST_REMOTE_CODE), for a model Transformers lacks."""
+    return bool(getattr(adapter, "TRUST_REMOTE_CODE", False))
+
+
+def reference_python(adapter) -> str:
+    """The interpreter a tool's reference phase runs in: the adapter's
+    reference_python(), for a reference pinned to other packages than the
+    NPU side's, else this one."""
+    hook = getattr(adapter, "reference_python", None)
+    return (hook() if hook else None) or sys.executable
+
+
+def check_reference_env(adapter):
+    """Stop unless this interpreter has the Transformers version the adapter
+    pins its reference to (REFERENCE_TRANSFORMERS), when it pins one: the
+    reference phase runs there, not under the NPU side's packages."""
+    pin = getattr(adapter, "REFERENCE_TRANSFORMERS", None)
+    if pin is None:
+        return
+    import transformers
+
+    if transformers.__version__ != pin:
+        raise SystemExit(
+            f"the reference needs transformers=={pin}, {sys.executable} has "
+            f"{transformers.__version__} (see the adapter's reference_python)"
+        )
+
+
+def build_hf_reference(adapter, model_name, hf_ref_model, config, max_seq, lite):
+    """The HF reference runner of every gate phase and of diagnosis. The
+    adapter's pinned Transformers is checked first, whichever phase asks."""
+    check_reference_env(adapter)
+    from runners.hf_runner import HfRunner
+
+    # Optional adapter hook: produce a custom HF model (e.g. the bf16
+    # checkpoint with its quantized weights round-tripped) so the verify
+    # gate isolates NPU drift from quantization error.
+    hf_model = None
+    if hasattr(adapter, "build_hf_model"):
+        print("[verify] adapter is building custom HF reference model...")
+        hf_model = adapter.build_hf_model(
+            npu_model_name=model_name,
+            hf_ref_model=hf_ref_model,
+            config=config,
+        )
+    print(f"[verify] building HF runner ({hf_ref_model}, lite={lite}, may download)...")
+    try:
+        return HfRunner(
+            model_name=hf_ref_model,
+            config=config,
+            max_seq=max_seq,
+            lite_mode=lite,
+            model=hf_model,
+            trust_remote_code=trust_remote_code(adapter),
+        )
+    except Exception as e:
+        print(f"[verify] HF runner unavailable: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _tokenize(prompt: str, model_name: str, bos: Optional[int] = None):
     """`bos`: the adapter's PROMPT_BOS, prepended if the tokenizer omits it."""
     tok = _get_tokenizer(model_name)
@@ -305,7 +374,8 @@ def main():
         f"[verify] adapter={args.runner}, model={model_name}, "
         f"hf_ref={hf_ref_model}, mode={report.config['mode']}, lite={lite}"
     )
-    tokenizer = _get_tokenizer(model_name)
+    tok_name = tokenizer_name(adapter, model_name)
+    tokenizer = _get_tokenizer(tok_name)
 
     # Runner builders are deferred so each gate phase constructs only the model
     # it needs. The NPU host weights and the HF bf16 reference are each multi-GB;
@@ -323,33 +393,14 @@ def main():
         )
 
     def build_hf():
-        from runners.hf_runner import HfRunner
-
-        # Optional adapter hook: produce a custom HF model (e.g. the bf16
-        # checkpoint with its quantized weights round-tripped) so the verify
-        # gate isolates NPU drift from quantization error.
-        hf_model = None
-        if hasattr(adapter, "build_hf_model"):
-            print("[verify] adapter is building custom HF reference model...")
-            hf_model = adapter.build_hf_model(
-                npu_model_name=model_name,
-                hf_ref_model=hf_ref_model,
-                config=config,
-            )
-        print(
-            f"[verify] building HF runner ({hf_ref_model}, lite={lite}, may download)..."
+        return build_hf_reference(
+            adapter, model_name, hf_ref_model, config, max_seq, lite
         )
-        try:
-            return HfRunner(
-                model_name=hf_ref_model,
-                config=config,
-                max_seq=max_seq,
-                lite_mode=lite,
-                model=hf_model,
-            )
-        except Exception as e:
-            print(f"[verify] HF runner unavailable: {e}", file=sys.stderr)
-            sys.exit(1)
+
+    # A phase that builds the reference stops here, before any NPU work, when
+    # this interpreter lacks the adapter's pinned Transformers.
+    if not in_verify_mode or args.gate_phase in ("both", "compare-hf"):
+        check_reference_env(adapter)
 
     if not in_verify_mode:
         # Diagnosis needs the NPU and HF models co-resident (per-layer compare).
@@ -357,7 +408,7 @@ def main():
         npu = build_npu()
         hf = build_hf()
         prompt_tokens, _ = _tokenize(
-            args.prompt, model_name, getattr(adapter, "PROMPT_BOS", None)
+            args.prompt, tok_name, getattr(adapter, "PROMPT_BOS", None)
         )
         if len(prompt_tokens) > max_seq:
             prompt_tokens = prompt_tokens[:max_seq]
@@ -390,7 +441,7 @@ def main():
     report.config["max_prompts"] = args.max_prompts
 
     def _prompt_tokens(prompt):
-        ptoks, _ = _tokenize(prompt, model_name, getattr(adapter, "PROMPT_BOS", None))
+        ptoks, _ = _tokenize(prompt, tok_name, getattr(adapter, "PROMPT_BOS", None))
         return ptoks[:max_seq] if len(ptoks) > max_seq else ptoks
 
     # auto: run the NPU capture and HF compare halves as separate subprocesses
@@ -412,6 +463,7 @@ def main():
         if rc != 0:
             sys.exit(rc)
         print("[verify] auto: HF compare phase (subprocess)...")
+        cmd[0] = reference_python(adapter)
         rc = subprocess.run(cmd + ["--gate-phase", "compare-hf"]).returncode
         try:
             os.remove(gate_file)

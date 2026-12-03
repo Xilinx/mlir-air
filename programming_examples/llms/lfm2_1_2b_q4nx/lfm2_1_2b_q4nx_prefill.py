@@ -164,7 +164,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
 
     print(f"\n{'='*60}\nCompiling LFM2 prefill kernels (seq_len={seq_len})\n{'='*60}")
 
-    from air_examples.llms.shared.infra.external_kernels import compile_rope
     from air_examples.llms.shared.builders.gemm_builder import (
         compile_gemm_objects,
         gemm_method_spec,
@@ -190,8 +189,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
             )
         ]
     )
-    compile_rope()
-    _compile_conv1d_o()
 
     if seq_len % 64 != 0:
         raise ValueError(f"seq_len={seq_len} must be a multiple of 64")
@@ -362,40 +359,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
 
     cache._save_manifest()
     print(f"\nAll {len(cache.artifacts)} kernels compiled to {cache.cache_dir}/")
-
-
-def _compile_conv1d_o():
-    """Compile conv1d_depthwise.cc -> conv1d_depthwise.o into the cwd."""
-    import os
-
-    from air.backend.compile_cache import run_compiler
-
-    peano = os.environ.get("PEANO_INSTALL_DIR")
-    aieopt = os.environ.get("MLIR_AIE_INSTALL_DIR") or os.environ.get("AIEOPT_DIR")
-    if not peano:
-        raise RuntimeError("PEANO_INSTALL_DIR is not set")
-    src = _PROG_EXAMPLES / "conv1d_depthwise" / "conv1d_depthwise.cc"
-    run_compiler(
-        [
-            f"{peano}/bin/clang++",
-            "-O2",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-Wno-parentheses",
-            "-Wno-attributes",
-            "-Wno-macro-redefined",
-            "-Wno-empty-body",
-            "-DNDEBUG",
-            "-I",
-            f"{aieopt}/include",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-c",
-            str(src),
-            "-o",
-            "conv1d_depthwise.o",
-        ],
-        check=True,
-    )
 
 
 # ---------------------------------------------------------------------------

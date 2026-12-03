@@ -24,23 +24,41 @@ import numpy as np
 LM_HEAD = "lm_head.weight"
 
 
+def load_bf16(hf_ref_model: str, trust_remote_code: bool = False):
+    """`hf_ref_model` in bf16 on the CPU. `trust_remote_code` runs the Python
+    implementation the checkpoint ships; an adapter opts in to it for a
+    checkpoint whose model Transformers does not implement. The reference may
+    run under an older pinned Transformers (an adapter's reference_python()),
+    which names the dtype argument `torch_dtype`."""
+    import torch
+    import transformers
+    from transformers import AutoModelForCausalLM
+
+    version = tuple(int(v) for v in transformers.__version__.split(".")[:2])
+    dtype = "dtype" if version >= (4, 56) else "torch_dtype"
+    return AutoModelForCausalLM.from_pretrained(
+        hf_ref_model,
+        low_cpu_mem_usage=True,
+        trust_remote_code=trust_remote_code,
+        **{dtype: torch.bfloat16},
+    )
+
+
 def dequantized_reference(
     hf_ref_model: str,
     weights: Iterable[tuple[str, Callable[[tuple], np.ndarray]]],
+    trust_remote_code: bool = False,
 ):
     """`hf_ref_model` in bf16 with each named parameter set to `fn(shape)`.
 
     `weights` yields (HF parameter name, fn taking the parameter's shape and
     returning float values of that shape). Replacing `lm_head.weight` unties it
     from the input embedding first, because the NPU head can be quantized while
-    the embedding lookup stays bf16.
+    the embedding lookup stays bf16. `trust_remote_code` as load_bf16.
     """
     import torch
-    from transformers import AutoModelForCausalLM
 
-    model = AutoModelForCausalLM.from_pretrained(
-        hf_ref_model, dtype=torch.bfloat16, low_cpu_mem_usage=True
-    )
+    model = load_bf16(hf_ref_model, trust_remote_code)
     params = dict(model.named_parameters())
     n = 0
     with torch.no_grad():

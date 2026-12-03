@@ -3,6 +3,7 @@
 # Adapted from the declared Granite Q4NX deployment example.
 """Fixed task geometry and shared, production-independent capture utilities."""
 
+from dataclasses import dataclass
 from pathlib import Path
 import os
 
@@ -43,6 +44,21 @@ LAYERS = [
     (32, 8, 7936),
     (32, 8, 8192),
 ]
+
+
+@dataclass
+class Config:
+    """The geometry the verify/ tools read (shared/affine_verify.py). Heads
+    and FFN width vary per layer (LAYERS); these are the widest layer's, the
+    shape the prefill and decode devices are built for."""
+
+    n_layers: int = len(LAYERS)
+    emb_dim: int = 2048
+    n_heads: int = max(q for q, _, _ in LAYERS)
+    n_kv_heads: int = max(k for _, k, _ in LAYERS)
+    head_dim: int = 64
+    hidden_dim: int = max(f for _, _, f in LAYERS)
+    vocab_size: int = 32000
 
 
 def read_task():

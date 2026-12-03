@@ -304,6 +304,29 @@ private:
   Operation *builtScope = nullptr;
 };
 
+// While alive, getChannelDeclarationThroughSymbol and
+// getChannel{Put,Get}OpThroughSymbol answer from memoized symbol lookups and a
+// ChannelIndex per scope instead of rescanning the IR on every call. Results
+// are snapshots: the owner must not add, remove, reorder or reparent channel
+// declarations, puts or gets while the scope is alive. Scopes do not nest.
+class ChannelLookupCacheScope {
+public:
+  ChannelLookupCacheScope();
+  ~ChannelLookupCacheScope();
+  ChannelLookupCacheScope(const ChannelLookupCacheScope &) = delete;
+  ChannelLookupCacheScope &operator=(const ChannelLookupCacheScope &) = delete;
+
+  // The active scope on this thread, or null.
+  static ChannelLookupCacheScope *active();
+
+  ChannelOp lookupDeclaration(Operation *symbolTable, StringRef name);
+  const ChannelIndex &indexFor(Operation *scope);
+
+private:
+  llvm::DenseMap<std::pair<Operation *, StringRef>, Operation *> decls;
+  llvm::DenseMap<Operation *, std::unique_ptr<ChannelIndex>> indexes;
+};
+
 // Get ChannelPutOps from ChannelOp
 std::vector<ChannelPutOp>
 getChannelPutOpThroughSymbol(ChannelOp channel, Operation *scope = nullptr);

@@ -358,7 +358,7 @@ class FusedDecoder:
             # which therefore fails an assert rather than silently mis-sizing.
             DECODE_MODEL="lfm2-1.2b",
             # in_proj arrives as CONV_WAVES landings of the attention ph0 width;
-            # must match what the templates and shortconv.o were built with.
+            # must match what the templates were built with.
             CONV_WAVES=os.environ.get("CONV_WAVES", "2"),
             UNIFIED="1",
             # Must match the value the decode templates were BUILT with; honour an

@@ -591,8 +591,12 @@ _MODEL_DIRS = {
     "smolvla_all": "smolvla",
     "qwen3_4b_dflash_b8": "dflash/qwen3_4b",
     "qwen3_4b_dflash_b16": "dflash/qwen3_4b",
+    "qwen3_4b_dflare_b8": "dflash/qwen3_4b_dflare",
+    "qwen3_4b_dflare_b16": "dflash/qwen3_4b_dflare",
     "qwen3_8b_dflash_b8": "dflash/qwen3_8b",
     "qwen3_8b_dflash_b16": "dflash/qwen3_8b",
+    "qwen3_8b_dflare_b8": "dflash/qwen3_8b_dflare",
+    "qwen3_8b_dflare_b16": "dflash/qwen3_8b_dflare",
     "llama31_8b_dflash_b8": "dflash/llama31_8b",
     "llama31_8b_dflash_b16": "dflash/llama31_8b",
     "gemma4_bolt_e4b_dflash_b8": "dflash/gemma4_bolt_e4b",
@@ -614,7 +618,9 @@ LLM_HF_MODELS = {
     "dflash/gemma4_bolt_e4b": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
     "dflash/llama31_8b": "meta-llama/Llama-3.1-8B-Instruct",
     "dflash/qwen3_4b": "Qwen/Qwen3-4B",
+    "dflash/qwen3_4b_dflare": "Qwen/Qwen3-4B",
     "dflash/qwen3_8b": "Qwen/Qwen3-8B",
+    "dflash/qwen3_8b_dflare": "Qwen/Qwen3-8B",
     "dflash/qwen3_coder_30b_a3b": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
     "gemma3_4b_q4nx": "FastFlowLM/Gemma3-4B-NPU2",
     "gemma4_e2b_q4nx": "FastFlowLM/Gemma4-E2B-IT-NPU2",
@@ -717,8 +723,12 @@ LLM_DISPLAY = {
     "smollm2_1_7b": ("SmolLM2-1.7B", "bf16", None),
     "qwen3_4b_dflash_b8": ("Qwen3-4B", "Q4NX", None),
     "qwen3_4b_dflash_b16": ("Qwen3-4B", "Q4NX", None),
+    "qwen3_4b_dflare_b8": ("Qwen3-4B", "Q4NX", None),
+    "qwen3_4b_dflare_b16": ("Qwen3-4B", "Q4NX", None),
     "qwen3_8b_dflash_b8": ("Qwen3-8B", "Q4NX", None),
     "qwen3_8b_dflash_b16": ("Qwen3-8B", "Q4NX", None),
+    "qwen3_8b_dflare_b8": ("Qwen3-8B", "Q4NX", None),
+    "qwen3_8b_dflare_b16": ("Qwen3-8B", "Q4NX", None),
     "llama31_8b_dflash_b8": ("Llama-3.1-8B-Instruct", "Q4NX", None),
     "llama31_8b_dflash_b16": ("Llama-3.1-8B-Instruct", "Q4NX", None),
     "gemma4_bolt_e4b_dflash_b8": ("Nemotron-3.5-Bolt-E4B", "Q4NX", None),
@@ -1075,7 +1085,15 @@ def _decode_accuracy(model, acc):
     return cells
 
 
+_NO_KLD = (
+    "<span title=\"A decision model outputs a choice among the question's "
+    'options, not a next-token distribution, so there is no KLD.">n/a</span>'
+)
+
+
 def _prefill_accuracy(model, acc):
+    if model in _NO_DECODE_MODELS:
+        return [_NO_KLD]
     r = acc.get((_same_weights_ref(model), "prefill", 2048))
     return [_kld_cell(r)]
 
@@ -1089,7 +1107,8 @@ machine. Hover over a number for its details.
 
 - **KLD**: KL divergence of the NPU's next-token distribution from the CPU's
   with the same weights (4-bit weights dequantized on the CPU); 0 means
-  identical. It measures the NPU implementation alone.
+  identical. It measures the NPU implementation alone. n/a for the decision
+  models, which output a choice among a question's options, not a next token.
 - **GSM8K / MMLU**: % correct, NPU / original bf16 checkpoint on the CPU, on
   the same questions (GSM8K 100, MMLU 570). For 4-bit models this includes the
   cost of the 4-bit weights.
@@ -1711,8 +1730,12 @@ SPEC_ALL = "all"
 _SPEC_DRAFTS = {
     "qwen3_4b_dflash_b8": ("z-lab/Qwen3-4B-DFlash-b16", 8),
     "qwen3_4b_dflash_b16": ("z-lab/Qwen3-4B-DFlash-b16", 16),
+    "qwen3_4b_dflare_b8": ("AngelSlim/Qwen3-4b-dflare", 8),
+    "qwen3_4b_dflare_b16": ("AngelSlim/Qwen3-4b-dflare", 16),
     "qwen3_8b_dflash_b8": ("z-lab/Qwen3-8B-DFlash-b16", 8),
     "qwen3_8b_dflash_b16": ("z-lab/Qwen3-8B-DFlash-b16", 16),
+    "qwen3_8b_dflare_b8": ("AngelSlim/Qwen3-8b-dflare", 8),
+    "qwen3_8b_dflare_b16": ("AngelSlim/Qwen3-8b-dflare", 16),
     "llama31_8b_dflash_b8": ("z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat", 8),
     "llama31_8b_dflash_b16": ("z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat", 16),
     "gemma4_bolt_e4b_dflash_b8": ("nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash", 8),
