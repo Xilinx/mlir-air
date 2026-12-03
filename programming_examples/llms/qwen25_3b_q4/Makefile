@@ -54,7 +54,7 @@ AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),
 LBUILD      ?= 2048
 LREF        := $(shell echo $$(($(LBUILD) - 1)))
 ATTN_L      ?= $(LBUILD)
-NONATTN_KERNELS := proj_qmm glu rope   # object .o, -O2
+NONATTN_KERNELS := proj_qmm glu   # object .o, -O2
 ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 
 # Extra kernel defines, as in fused_decode/Makefile -- read that file's header

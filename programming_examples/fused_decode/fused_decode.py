@@ -1005,6 +1005,19 @@ DQ_PADDED = (
     CONV_DIM if CONV_MIXER else MODEL["N_ATTN_CU"] * DQ_PADDED_PER_CU
 )  # 2048 / 4096
 SSZ_BLK = ((Q_HEADS_PADDED_PER_CU * 16 + 16 + 63) // 64) * 64  # score buffer 192 / 128
+# The rope core's geometry and per-model steps (rope_core.rope_compute). Its q
+# is the attention q, padded per group, even where DQ is the conv mixer's width.
+ROPE_CONFIG = dict(
+    dh=DH,
+    rope_dim=ROPE_DIM,
+    kv_heads=NUM_KV_HEADS,
+    q_per_group=Q_HEADS_PER_GROUP,
+    q_pad=Q_HEADS_PER_GROUP_PADDED - Q_HEADS_PER_GROUP,
+    qk_norm="full" if MODEL.get("FULL_QK_NORM") else "head" if HAS_QK_NORM else None,
+    qkv_bias=HAS_QKV_BIAS,
+    weight_last=RMS_WEIGHT_LAST,
+)
+ROPE_DQ_PADDED = NUM_KV_HEADS * Q_HEADS_PER_GROUP_PADDED * DH
 
 # ============================ faithful config ===============================
 # Reproducer: Llama-3.2-1B decode layer, single token. QKV proj = q(2048)+k(512)+
@@ -1610,6 +1623,7 @@ CONV_ST_LAYER = 2 * CONV_DIM if CONV_MIXER else 0
 # not change.
 from kv_bos import BO_REACH_ELEMS, kv_groups
 from rms_core import residual_add, rms_norm
+from rope_core import rope_compute, zero_qkv
 
 
 def kv_layout(attn_maxl):
@@ -1930,25 +1944,14 @@ def build_module():
                 "phi_save_attention", [rms_l1, rms_l1], "rms_residual.o"
             )
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        else:
-            glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
-        # reference rope_compute(q,k,v, qkv, lut): rotate-half RoPE on Q,K (V copied).
-        rope_compute = _kernel(
-            "rope_compute",
-            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-            "rope.o",
-        )
-        if HYBRID_MIXER:
-            # The hybrid's rope shares its input buffer with the ShortConv
-            # staging call, and rope_compute rewrites that buffer in place (see
-            # rope.cc). rope_compute_hyb is rope_compute plus the reference's
-            # IS_ATTN branch. Declared only for a hybrid so every shipped
-            # model's IR stays byte-identical.
-            rope_compute_hyb = _kernel(
-                "rope_compute_hyb",
+            # Phi-2's own rope kernel (interleaved heads); the rest use rope_core.
+            phi_rope = _kernel(
+                "rope_compute",
                 [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
                 "rope.o",
             )
+        else:
+            glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
         if CONV_MIXER:
             shortconv_compute = _kernel(
                 "shortconv_compute",
@@ -3432,6 +3435,7 @@ def build_module():
                             [M if ATTN_SUBSYS else CONV_IN],
                             api_types.bf16,
                             scope=_rope_h.private(),
+                            vector=16,
                         )
                     # the reference-faithful (layer.mlir mem_2_3 S2MM0): the rope COMPUTE
                     # core assembles the 6 id1/dest0 demux rounds (512 each)
@@ -3450,16 +3454,31 @@ def build_module():
                                 a_qkv[_off : _off + PAYLOAD], indices=[0, 0]
                             )
                     _scope = _rope_h.private() if _own_qkv else _conv_h.private()
-                    a_lut = air_api.alloc([ROPE_LUT_LEN], api_types.bf16, scope=_scope)
+
+                    def _rbuf(n):
+                        return air_api.alloc(
+                            [n], api_types.bf16, scope=_scope, vector=16
+                        )
+
+                    a_lut = _rbuf(ROPE_LUT_LEN)
                     _CH["ropeLUT"].get(a_lut, indices=[0])
-                    a_q = air_api.alloc([DQ_PADDED], api_types.bf16, scope=_scope)
-                    a_k = air_api.alloc([DK], api_types.bf16, scope=_scope)
-                    a_v = air_api.alloc([DK], api_types.bf16, scope=_scope)
-                    # A HYBRID runs this on the conv herd's stage tile, which
-                    # also calls the shortconv kernels: two objects on one core,
-                    # which is a set, not a choice -- see require_object.
-                    _rope = rope_compute_hyb if HYBRID_MIXER else rope_compute
-                    _rope(a_q, a_k, a_v, a_qkv, a_lut, _arm)
+                    a_q = _rbuf(DQ_PADDED)
+                    a_k = _rbuf(DK)
+                    a_v = _rbuf(DK)
+                    _rope_args = (a_q, a_k, a_v, a_qkv, a_lut, _scope)
+                    if MODEL.get("PARALLEL_RESIDUAL"):
+                        phi_rope(a_q, a_k, a_v, a_qkv, a_lut, _arm)
+                    elif HYBRID_MIXER:
+                        # A ShortConv wave has no attention, but q/k/v are
+                        # sent on every wave, so they must be defined.
+                        with air_api.ops.switch(
+                            arith.index_cast(idx_t, _arm), cases=[2]
+                        ) as _rope_sw:
+                            zero_qkv(a_q, a_k, a_v, ROPE_DQ_PADDED, DK)
+                        with _rope_sw.case(2):
+                            rope_compute(*_rope_args, **ROPE_CONFIG)
+                    else:
+                        rope_compute(*_rope_args, **ROPE_CONFIG)
                     # S3a: feed flash attention (1 CU = CU0). q[0:512] -> qk
                     # tile directly (MM2S0). k[0:128]+v[0:128] (CU0's 2 KV
                     # heads) -> KV staging memtile on ONE MM2S (rope's 2nd
@@ -3493,7 +3512,8 @@ def build_module():
                         range(1),
                         name="rope",
                         at=(RMS_PCOL, 3),
-                        link_with="rope.o",
+                        link_with="rope.o" if MODEL.get("PARALLEL_RESIDUAL") else None,
+                        rounding_mode=MODEL.get("ROUNDING", "floor"),
                         params=[air_api.rtp(_arm_rope)],
                     )
 
@@ -3556,6 +3576,7 @@ def build_module():
                         at=(MIX_PCOL, MIX_PROW),
                         link_with=None if HYBRID_MIXER else "shortconv.o",
                         params=[air_api.rtp(_arm_conv)],
+                        rounding_mode=MODEL.get("ROUNDING", "floor"),
                     )
 
                     @_conv_h.body
@@ -3743,7 +3764,7 @@ def build_module():
                             # UNARMED, as the comment above describes: the
                             # CUs downstream run on every decode wave, so
                             # q/k/v have to arrive on every decode wave too.
-                            # rope_compute_hyb's own IS_ATTN branch is where
+                            # The rope body's own switch on the arm is where
                             # the layer type is decided.
                             _rope_body(_arm, _lands[0])
                             for _w in range(1, CONV_WAVES):

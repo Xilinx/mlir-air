@@ -21,11 +21,11 @@ PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 DECODE_DRIVER  := $(srcdir)/fused_decode.py
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 # Per-kernel -O is LOAD-BEARING (do not use one -O for all):
-#   proj_qmm/glu/rope MUST be -O2; attn_qk/attn_kv MUST be -O1.
-#   rope.cc at -O1 MISCOMPILES (Peano loop-metadata) -> the decode HANGS on device
-#   (6143 ms ERT_CMD_STATE_TIMEOUT). attn_qk/attn_kv at -O2 hit a separate do-while
-#   deadlock, so they must stay -O1.
-NONATTN_KERNELS := proj_qmm glu rope   # object .o, -O2
+#   proj_qmm/glu MUST be -O2; attn_qk/attn_kv MUST be -O1.
+#   rope.cc (phi2 only) at -O1 MISCOMPILES (Peano loop-metadata) -> the decode
+#   HANGS on device (6143 ms ERT_CMD_STATE_TIMEOUT). attn_qk/attn_kv at -O2 hit a
+#   separate do-while deadlock, so they must stay -O1.
+NONATTN_KERNELS := proj_qmm glu   # object .o, -O2
 ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 PEANO_KBASE    := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \

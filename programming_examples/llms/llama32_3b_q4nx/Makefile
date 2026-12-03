@@ -51,9 +51,9 @@ DEC           := $(srcdir)/../../fused_decode
 DECODE_DRIVER := $(DEC)/fused_decode.py
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 # Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/
-# glu/rope -O2; attn_qk/attn_kv inline .ll -O1. 3B differs only by
+# glu -O2; attn_qk/attn_kv inline .ll -O1. 3B differs only by
 # -DMODEL_TYPE=LLAMA_3_2_3B (the header sets the dims, DH=128, ATTN_IMPL, vocab).
-NONATTN_KERNELS := proj_qmm glu rope
+NONATTN_KERNELS := proj_qmm glu
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \

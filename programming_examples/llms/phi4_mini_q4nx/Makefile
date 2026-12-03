@@ -50,9 +50,9 @@ DECODE_DRIVER := $(DEC)/fused_decode.py
 AIEOPT_DIR    := $(shell realpath $(dir $(shell which aie-opt))/..)
 
 # Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/
-# glu/rope -O2; attn_qk/attn_kv inline .ll -O1. Phi-4-mini differs only by
+# glu -O2; attn_qk/attn_kv inline .ll -O1. Phi-4-mini differs only by
 # -DMODEL_TYPE=PHI4_4B (the header sets the dims, DH=128, ATTN_IMPL, vocab).
-NONATTN_KERNELS := proj_qmm glu rope
+NONATTN_KERNELS := proj_qmm glu
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \

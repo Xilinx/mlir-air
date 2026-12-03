@@ -7,7 +7,7 @@ import shlex
 
 
 def compile_kernels(
-    out, source, flags, source_dirs, run, env, objects=("proj_qmm", "glu", "rope")
+    out, source, flags, source_dirs, run, env, objects=("proj_qmm", "glu")
 ):
     """Preserve the accepted O2 objects / O1 inline-attention split."""
     out, source = Path(out).resolve(), Path(source).resolve()
