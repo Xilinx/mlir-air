@@ -659,6 +659,7 @@ _MODELS["olmo2-1b"] = dict(
 _MODELS["openelm-1b"] = dict(
     _MODELS["llama-3.2-1b"],
     HAS_QK_NORM=True,
+    RMS_WEIGHT_LAST=True,
     VOCAB_SIZE=32000,
     UNI_DEC=28,
     UNI_LM=2,
@@ -687,6 +688,7 @@ _MODELS["phi2-local"] = dict(
 )
 _MODELS["mistral7b-v03"] = dict(
     _MODELS["llama-3.1-8b"],
+    RMS_EPS=1e-5,
     VOCAB_SIZE=32768,
     UNI_DEC=32,
     UNI_LM=2,
@@ -939,6 +941,8 @@ HAS_QK_NORM = MODEL.get("HAS_QK_NORM", False)
 # the residual add (none: added as is).
 RMS_EPS = MODEL.get("RMS_EPS", 1e-6)
 RESIDUAL_MULTIPLIER = MODEL.get("RESIDUAL_MULTIPLIER")
+# Normalize and round to bf16 before applying the weight (OpenELM).
+RMS_WEIGHT_LAST = MODEL.get("RMS_WEIGHT_LAST", False)
 # Rotary width: DH for full rotary, less for a partial-rotary model (Phi-4 ropes
 # 96 of 128 and copies the tail), which also shrinks the cos/sin LUT to ROPE_DIM.
 # Must agree with PARTIAL_ROPE_DIM in the model's C++ header -- the kernel reads
@@ -4948,6 +4952,7 @@ def build_module():
                             RMS_EPS,
                             _core,
                             w_off=K if N_NORMS >= 4 else 0,
+                            weight_last=RMS_WEIGHT_LAST,
                         )
                         for _rv in air_api.sequential(_voc_blks_2k):
                             # a_xnl is now loop-invariant, so this IS a
@@ -5089,13 +5094,30 @@ def build_module():
 
                             CopyOp(g_x.value, g_xn.value)
                         else:
-                            rms_norm(g_xn, g_x, g_wa, K, RMS_EPS, _gcore)
+                            rms_norm(
+                                g_xn,
+                                g_x,
+                                g_wa,
+                                K,
+                                RMS_EPS,
+                                _gcore,
+                                weight_last=RMS_WEIGHT_LAST,
+                            )
                         _xn_refeed(g_xn, _arm)
                         # step2 (residual1): h = x + post_attention_norm(o_proj) [g_wa hi]
                         _CH["outY"].get(
                             g_sub[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        rms_norm(g_subn, g_sub, g_wa, K, RMS_EPS, _gcore, w_off=K)
+                        rms_norm(
+                            g_subn,
+                            g_sub,
+                            g_wa,
+                            K,
+                            RMS_EPS,
+                            _gcore,
+                            w_off=K,
+                            weight_last=RMS_WEIGHT_LAST,
+                        )
                         residual_add(g_h, g_x, g_subn, K, RESIDUAL_MULTIPLIER)
                         air_api.dealloc(g_wa)
                         # step3: pre_feedforward_norm(h) [g_wb lo] -> GLU X feed (ph2).
@@ -5103,7 +5125,15 @@ def build_module():
                         if MODEL.get("POST_ONLY_NORM"):
                             CopyOp(g_h.value, g_xn.value)
                         else:
-                            rms_norm(g_xn, g_h, g_wb, K, RMS_EPS, _gcore)
+                            rms_norm(
+                                g_xn,
+                                g_h,
+                                g_wb,
+                                K,
+                                RMS_EPS,
+                                _gcore,
+                                weight_last=RMS_WEIGHT_LAST,
+                            )
                         refeed(
                             REFEED[GATEUP_PHASE],
                             lambda: _CH["xnorm"].put(g_xn[0:K]),
@@ -5114,7 +5144,16 @@ def build_module():
                         _CH["outY"].get(
                             g_sub[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        rms_norm(g_subn, g_sub, g_wb, K, RMS_EPS, _gcore, w_off=K)
+                        rms_norm(
+                            g_subn,
+                            g_sub,
+                            g_wb,
+                            K,
+                            RMS_EPS,
+                            _gcore,
+                            w_off=K,
+                            weight_last=RMS_WEIGHT_LAST,
+                        )
                         residual_add(g_x, g_h, g_subn, K, RESIDUAL_MULTIPLIER)
                         air_api.dealloc(g_h)
                         air_api.dealloc(g_sub)
@@ -5141,7 +5180,9 @@ def build_module():
                         _CH["rmsW2"].get(a_w2, indices=[0])
                     # step1: input layernorm -> X feed (re-fed RMS_REFEED via xnorm)
                     a_xn = _rbuf()
-                    rms_norm(a_xn, a_x, a_w, K, RMS_EPS, _core)
+                    rms_norm(
+                        a_xn, a_x, a_w, K, RMS_EPS, _core, weight_last=RMS_WEIGHT_LAST
+                    )
                     _xn_refeed(a_xn, _arm)
                     # a_w and a_xn are kept for the ph2 (gate-up) emission (step2).
                     if RMS_DEST < 0:
@@ -5171,7 +5212,13 @@ def build_module():
                         # the per-step single-channel re-feed (ph0 x6, ph2 x32)
                         # -- replaces the invented buf_ph2 memtile stand-in.
                         rms_norm(
-                            a_xn, a_h, (a_w2 if POST_RMS else a_w), K, RMS_EPS, _core
+                            a_xn,
+                            a_h,
+                            (a_w2 if POST_RMS else a_w),
+                            K,
+                            RMS_EPS,
+                            _core,
+                            weight_last=RMS_WEIGHT_LAST,
                         )
                         refeed(
                             REFEED[GATEUP_PHASE],
