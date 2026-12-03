@@ -3,7 +3,7 @@
 #
 # The GPT-OSS-20B 8-row verify body in ONE dispatch: air.launch(repeat=nl), a
 # wave per layer, norms, residuals and routing on the device. The design and
-# its reasons are in /shared/erweiw/dflare/gptoss/FUSED.md ("Design H").
+# its reasons are in ARCHITECTURE.md.
 #
 # Tile map
 #   (2..5, 2..5)  the array (layers24_array.cc): per wave QKV (Q4_1, 4 passes
@@ -858,8 +858,8 @@ class Fused24:
         spin=True,
         log=print,
         nl=None,
-        wcache="/var/tmp/erweiw/fused/wcache",
-        head_root="/var/tmp/erweiw/verify_b8",
+        wcache=str(M.CACHE / "layers24"),
+        head_root=str(M.BUILD / "verify_b8"),
     ):
         import pyxrt as xrt
 
@@ -1040,7 +1040,7 @@ def check_s4(w, root, contexts, compare_b8, out_json, timing_at, ntime):
     import verify_b8 as V
 
     fz = Fused24(w, root)
-    vb = V.VerifyB8(w, "/var/tmp/erweiw/verify_b8") if compare_b8 else None
+    vb = V.VerifyB8(w, str(M.BUILD / "verify_b8")) if compare_b8 else None
     head = V.reference_head(w)
     res, ok = [], True
     for P in contexts:
@@ -1326,7 +1326,7 @@ def main():
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--layers", type=int, default=1)
     ap.add_argument("--pos", type=int, default=140)
-    ap.add_argument("--wcache", default="/var/tmp/erweiw/fused/wcache")
+    ap.add_argument("--wcache", default=str(M.CACHE / "layers24"))
     ap.add_argument("--output")
     ap.add_argument(
         "--debug", action="store_true", help="pyxrt run; on a hang read back"
@@ -1337,7 +1337,7 @@ def main():
     ap.add_argument(
         "--b8", action="store_true", help="--s4: also compare with verify_b8"
     )
-    ap.add_argument("--root", default="/var/tmp/erweiw/fused/build")
+    ap.add_argument("--root", default=str(M.BUILD / "layers24"))
     ap.add_argument("--time-at", default="", help="--s4: P values to time")
     ap.add_argument("--ntime", type=int, default=5)
     a = ap.parse_args()

@@ -5,6 +5,7 @@
 # for, the operand formats the host gives it, emulations of the cores' block
 # arithmetic, and float64 references of one layer over 8 rows.
 import math
+import os
 import sys
 import types
 from pathlib import Path
@@ -13,6 +14,13 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
+# compiled programs; packed weight caches (GPT_OSS_DFLASH_CACHE overrides)
+BUILD = HERE / "build"
+CACHE = Path(
+    os.environ.get(
+        "GPT_OSS_DFLASH_CACHE", Path.home() / ".cache/mlir-air/dflash/gpt_oss_20b"
+    )
+).expanduser()
 LLMS = HERE.parents[1]
 GPT_OSS = LLMS / "gpt_oss_20b_q4nx"
 sys.path.insert(0, str(GPT_OSS))

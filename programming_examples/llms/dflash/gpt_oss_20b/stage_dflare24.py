@@ -15,8 +15,8 @@ import stage_dflare as S  # noqa: E402
 
 
 def _fused(w, root):
-    if root == "/var/tmp/erweiw/verify_b8":  # stage_dflare's default
-        root = "/var/tmp/erweiw/fused/build"
+    if root == str(L.M.BUILD / "verify_b8"):  # stage_dflare's default
+        root = str(L.M.BUILD / "layers24")
     return L.Fused24(w, root)
 
 

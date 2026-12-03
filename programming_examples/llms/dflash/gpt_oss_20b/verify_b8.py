@@ -635,7 +635,7 @@ def reference_head(w):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--contexts", default="20,140,600")
-    ap.add_argument("--root", default="/var/tmp/erweiw/verify_b8")
+    ap.add_argument("--root", default=str(M.BUILD / "verify_b8"))
     ap.add_argument("--timing", type=int, default=5, help="verifies to time")
     ap.add_argument("--time-at", type=int, default=1016, help="P of the timed verifies")
     ap.add_argument("--wait2", action="store_true", help="block in wait2, no spin")

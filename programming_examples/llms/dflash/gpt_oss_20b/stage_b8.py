@@ -214,7 +214,7 @@ class StagedVerify:
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--context", type=int, default=140)
-    ap.add_argument("--root", default="/var/tmp/erweiw/stage_b8")
+    ap.add_argument("--root", default=str(M.BUILD / "stage_b8"))
     ap.add_argument("--output")
     a = ap.parse_args()
     w = g.GptOssQ4nx()

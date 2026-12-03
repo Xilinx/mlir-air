@@ -22,10 +22,9 @@ import torch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, "/shared/erweiw/dflare/p0")
 
 import model_b8 as M  # noqa: E402
-import p0_tau  # noqa: E402
+import drafter_torch as DT  # noqa: E402
 from verify_b8 import VerifyB8  # noqa: E402
 
 g = M.g
@@ -137,15 +136,17 @@ def main():
     ap.add_argument("--per-dataset", type=int, default=1)
     ap.add_argument("--max-new", type=int, default=256)
     ap.add_argument("--oracle", type=int, default=0, help="tokens of the oracle check")
-    ap.add_argument("--root", default="/var/tmp/erweiw/verify_b8")
+    ap.add_argument("--root", default=str(M.BUILD / "verify_b8"))
     ap.add_argument("--output", required=True)
     a = ap.parse_args()
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(p0_tau.snapshot("openai/gpt-oss-20b"))
+    tok = AutoTokenizer.from_pretrained(
+        "openai/gpt-oss-20b", revision=DT.REVISIONS["openai/gpt-oss-20b"]
+    )
     w = g.GptOssQ4nx()
     vb = VerifyB8(w, a.root)
-    drafter = p0_tau.Drafter(DRAFTERS[a.arch], a.arch, "cuda")
+    drafter = DT.Drafter(DRAFTERS[a.arch], a.arch, "cuda")
     loop = Loop(vb, drafter, Head(w))
     cohort = json.loads(PROMPTS.read_text())
     cases = [c for c in cohort["cases"] if c["selection_rank"] < a.per_dataset]
