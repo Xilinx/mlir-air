@@ -21,6 +21,9 @@ using BS = aie::block_vector_input_buffer_stream<bfp16ebs8, 64>;
 constexpr int EXP_ONE = 133;
 constexpr int EXP1 = 0x85858585;
 constexpr int NT = 4; // row tiles of 8 in a 32-row block
+// x of one column block as two bfp16 limbs, x ~ hi + lo: the hi tiles, then
+// the lo tiles (the bfp16 of x - hi)
+constexpr int X_TILES = 16, X_LIMB = X_TILES * 72;
 
 // out[token][row] += sum_k a[token][k] b[row][k]
 inline ACC mma(ACC c, BV a, BV b) {

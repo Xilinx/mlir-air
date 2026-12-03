@@ -42,6 +42,7 @@ WINDOW = g.SLIDING_WINDOW
 EXPERT_LAYER_BYTES = g.EXPERT_BYTES  # 16,250,880
 DENSE_LAYER_BYTES = (NRG_QKV * NCB + NRG_O * NCB_O) * R * BB  # 17,285,120
 CHUNK = (CB // 8) * TOK * 9  # one column block of 8 rows as bfp16 tiles: 1152 B
+CHUNK2 = 2 * CHUNK  # the same in two limbs, hi then lo
 BFP_SHIFT = 6  # a mantissa is value * 2^(BFP_SHIFT - exponent)
 
 
@@ -98,6 +99,31 @@ def to_tiles(x):
     return np.ascontiguousarray(t.transpose(1, 0, 2)).view(np.uint8).reshape(-1)
 
 
+def two_limbs(x):
+    """x as two bfp16 limbs: (hi, lo) float32 with x ~ hi + lo."""
+    x = np.asarray(x, np.float32)
+    hi = bfp_round(x)
+    return hi, bfp_round(x - hi)
+
+
+def to_tiles2(x):
+    """x [8 tokens, K] -> per 128-column block, its hi tiles then its lo
+    tiles: [K / 128][2][1152] bytes, the 8-row kernels' x."""
+    x = np.asarray(x, np.float32)
+    k = -(-x.shape[1] // CB) * CB
+    x = np.pad(x, ((0, 0), (0, k - x.shape[1])))
+    hi = bfp_round(x)
+    th = to_tiles(hi).reshape(-1, CHUNK)
+    tl = to_tiles(x - hi).reshape(-1, CHUNK)
+    return np.ascontiguousarray(np.stack([th, tl], 1)).reshape(-1)
+
+
+def from_tiles2(t, k):
+    """Inverse of to_tiles2: hi + lo, float32 [8, k]."""
+    t = np.asarray(t, np.uint8).reshape(-1, 2, CHUNK)
+    return from_tiles(t[:, 0].reshape(-1), k) + from_tiles(t[:, 1].reshape(-1), k)
+
+
 def from_tiles(t, k):
     """Inverse of to_tiles: float32 [8, k]."""
     t = np.asarray(t, np.uint8).reshape(-1, TOK, 9)[: k // 8]
@@ -150,12 +176,12 @@ def _limbs(p):
 
 def emulate_q41(blocks, x):
     """y [8, rows] of Q4_1 blocks [nrb, ncb, 2560] applied to x [8, ncb*128]
-    with the 8-row block kernel's arithmetic: x in bfp16, exact nibble
+    with the 8-row block kernel's arithmetic: x in two bfp16 limbs, exact nibble
     products summed per 32-column group in float32, each group sum folded into
     the bf16 scale as two limbs, plus min x the group's sum of x."""
     q, sc, mn = q41_fields(blocks)  # [nrb, ncb, 32, 128], [nrb, ncb, 32, 4]
     nrb, ncb = q.shape[:2]
-    xb = bfp_round(np.asarray(x, np.float32)).reshape(TOK, ncb, 4, 32)
+    xb = sum(two_limbs(x)).reshape(TOK, ncb, 4, 32)
     qg = q.reshape(nrb, ncb, RB, 4, 32).astype(np.float32)
     p = np.einsum("tcgk,rcigk->trcig", xb, qg, dtype=np.float32)  # [8, nrb, ncb, 32, 4]
     hi, lo = _limbs(p)
@@ -168,11 +194,11 @@ def emulate_q41(blocks, x):
 
 def emulate_mxfp4(blocks, x):
     """y [8, rows] of MXFP4 blocks [nrb, ncb, 2560] applied to x, with the
-    8-row kernel's arithmetic: x in bfp16, exact products of 2 x the e2m1
+    8-row kernel's arithmetic: x in two bfp16 limbs, exact products of 2 x the e2m1
     values, group sums times 2^(e-128) (exact), plus the row biases."""
     v2, sc, bias = mxfp4_fields(blocks)
     nrb, ncb = v2.shape[:2]
-    xb = bfp_round(np.asarray(x, np.float32)).reshape(TOK, ncb, 4, 32)
+    xb = sum(two_limbs(x)).reshape(TOK, ncb, 4, 32)
     vg = v2.reshape(nrb, ncb, RB, 4, 32).astype(np.float32)
     p = np.einsum("tcgk,rcigk->trcig", xb, vg, dtype=np.float32)
     y = (p * sc).sum((2, 4)) + bias[:, 0][None]

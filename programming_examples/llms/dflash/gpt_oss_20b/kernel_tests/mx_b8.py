@@ -71,8 +71,8 @@ def build_module(nrg, parts, name):
     parts = 1: each row group's product out."""
     zero, block, flush, glu, block2 = kernels()
     Wt = air.tensor([nrg, parts, NCB, R, BB], ui8)
-    X = air.tensor([NCB, M.CHUNK], ui8)
-    Y = air.tensor([nrg, R, TOK * RB], bf16)
+    X = air.tensor([NCB, M.CHUNK2], ui8)
+    Y = air.tensor([nrg, R, TOK * RB], bf16 if parts == 2 else f32)
     w_l2 = air.channel("WL2")
     w_l1 = air.channel("WL1", size=[1, R])
     x_l2 = air.channel("XL2")
@@ -88,7 +88,7 @@ def build_module(nrg, parts, name):
                 @seg.body
                 def _():
                     x_l2.put(X)
-                    l2x = air.alloc([NCB, M.CHUNK], ui8, scope=seg.private())
+                    l2x = air.alloc([NCB, M.CHUNK2], ui8, scope=seg.private())
                     x_l2.get(l2x)
                     # a column block's parts in one transfer per core
                     l2w = air.alloc([parts, R, BB], ui8, scope=seg.private())
@@ -108,12 +108,14 @@ def build_module(nrg, parts, name):
                         def _(tx, ty):
                             p = h.private()
                             wp = air.alloc([parts * BB], ui8, scope=p)
-                            x = air.alloc([M.CHUNK], ui8, scope=p)
+                            x = air.alloc([M.CHUNK2], ui8, scope=p)
                             accs = [
                                 air.alloc([TOK * RB], f32, scope=p)
                                 for _ in range(parts)
                             ]
-                            y = air.alloc([TOK * RB], bf16, scope=p)
+                            y = air.alloc(
+                                [TOK * RB], bf16 if parts == 2 else f32, scope=p
+                            )
                             for rg in air.sequential(0, nrg):
                                 for acc in accs:
                                     zero(acc)
@@ -136,8 +138,8 @@ def build_module(nrg, parts, name):
 def build_bench(reps, name):
     """One core: the block kernel `reps` times on a block already in L1."""
     zero, block, flush, _, _ = kernels()
-    Wt, X = air.tensor([BB], ui8), air.tensor([M.CHUNK], ui8)
-    Y = air.tensor([TOK * RB], bf16)
+    Wt, X = air.tensor([BB], ui8), air.tensor([M.CHUNK2], ui8)
+    Y = air.tensor([TOK * RB], f32)
     w_in, x_in, y_out = air.channel("WIn"), air.channel("XIn"), air.channel("YOut")
 
     with air.launch(name=name) as launch:
@@ -157,9 +159,9 @@ def build_bench(reps, name):
                         def _(tx):
                             p = h.private()
                             w = air.alloc([BB], ui8, scope=p)
-                            x = air.alloc([M.CHUNK], ui8, scope=p)
+                            x = air.alloc([M.CHUNK2], ui8, scope=p)
                             acc = air.alloc([TOK * RB], f32, scope=p)
-                            y = air.alloc([TOK * RB], bf16, scope=p)
+                            y = air.alloc([TOK * RB], f32, scope=p)
                             w_in.get(w)
                             x_in.get(x)
                             zero(acc)
@@ -220,7 +222,7 @@ def main():
         build_module(23, 2, "mx_gu"),
         "mx_gu",
         gu,
-        M.to_tiles(x).reshape(NCB, M.CHUNK),
+        M.to_tiles2(x).reshape(NCB, M.CHUNK2),
         out,
     )
     h_dev = from_core(res[2].astype(np.float32), 23)[:, : M.D]
@@ -233,28 +235,23 @@ def main():
     h_exact = M.swiglu(xd @ gate.T + gb, xd @ up.T + ub)
 
     # down on the device's h
-    out = np.zeros((23, R, TOK * RB), bfloat16)
+    out = np.zeros((23, R, TOK * RB), np.float32)
     res, dt_dn = run(
         build_module(23, 1, "mx_dn"),
         "mx_dn",
         dn,
-        M.to_tiles(h_dev).reshape(NCB, M.CHUNK),
+        M.to_tiles2(h_dev).reshape(NCB, M.CHUNK2),
         out,
     )
     y_dev = from_core(res[2].astype(np.float32), 23)[:, : M.D]
     h_pad = np.pad(h_dev, ((0, 0), (0, M.D_PAD - M.D)))
-    y_emul = (
-        M.emulate_mxfp4(rows(dn[:, 0]), h_pad)[:, : M.D]
-        .astype(bfloat16)
-        .astype(np.float64)
-    )
+    y_emul = M.emulate_mxfp4(rows(dn[:, 0]), h_pad)[:, : M.D].astype(np.float64)
     y_exact = h_exact @ down.T + db
-
     result, ok = dict(layer=a.layer, expert=a.expert), True
     for what, got, ref, limit in (
         ("h vs emulation", h_dev, h_emul, 2e-2),
         ("h vs exact", h_dev, h_exact, 3e-2),
-        ("down vs emulation", y_dev, y_emul, 1e-3),
+        ("down vs emulation", y_dev, y_emul, 1e-4),
         ("expert vs exact", y_dev, y_exact, 4e-2),
     ):
         cos, rel = M.compare(got, ref)
@@ -270,7 +267,7 @@ def main():
             build_bench(n, "mx_bench"),
             "mx_bench",
             one,
-            M.to_tiles(x).reshape(NCB, M.CHUNK)[1].copy(),
+            M.to_tiles2(x).reshape(NCB, M.CHUNK2)[1].copy(),
             np.zeros(TOK * RB, bfloat16),
         )
     us = (per[60000] - per[20000]) * 1e6 / 40000

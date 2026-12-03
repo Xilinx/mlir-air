@@ -14,7 +14,8 @@
 // Block: scale bf16 [4 groups][32 rows], min bf16 [4][32], then nibbles
 //   [2 stripes][128 cols][8 bytes], byte k of a stripe holding its rows 2k
 //   (low nibble) and 2k + 1 (high).
-// x:   bfp16 tiles [16 col tiles][8 tokens][9 bytes] (exponent, 8 mantissas)
+// x:   bfp16 tiles [2 limbs][16 col tiles][8 tokens][9 bytes] (exponent, 8
+//      mantissas), x ~ hi + lo
 // acc: f32 [4 row tiles][8 tokens][8 rows]
 
 #include "b8_common.h"
@@ -53,7 +54,7 @@ inline void stripe(const uint8_t *x, const uint8_t *w, float *acc, VB *psh,
   const v2int32 ex = {EXP1, EXP1};
   const v64bfp16ebs8 ov = {aie::broadcast<int8, 64>(1), ex};
   const BV ones(ov);
-  BS xa((const bfp16ebs8 *)x);
+  BS xa((const bfp16ebs8 *)x), xl((const bfp16ebs8 *)(x + X_LIMB));
   const uint8_t *q = w + NIB_OFF + S * STRIPE;
   for (int g = 0; g < GROUPS; g++)
     chess_prepare_for_pipelining {
@@ -63,13 +64,18 @@ inline void stripe(const uint8_t *x, const uint8_t *w, float *acc, VB *psh,
         aie::vector<int8, 64> lo, hi;
         stripe_tiles(unpack64(q), lo, hi);
         q += 64;
-        BV A;
+        BV A, Al;
         xa >> A;
+        xl >> Al;
         v64bfp16ebs8 vl = {lo, ex}, vh = {hi, ex};
         pa = mma(pa, A, BV(vl));
+        pa = mma(pa, Al, BV(vl));
         pb = mma(pb, A, BV(vh));
-        if constexpr (S == 0)
+        pb = mma(pb, Al, BV(vh));
+        if constexpr (S == 0) {
           ps = mma(ps, A, ones);
+          ps = mma(ps, Al, ones);
+        }
       }
       aie::vector<bf16, 32> sc = aie::load_v<32>((const bf16 *)w + g * ROWS);
       aie::vector<bf16, 32> mn =
@@ -99,15 +105,12 @@ void q41_b8_block(uint8_t *__restrict x, uint8_t *__restrict w,
   stripe<1>(x, w, acc, psh, psl);
 }
 
-// y[token][32 rows] = acc in bf16
-void q41_b8_flush(float *__restrict acc, bf16 *__restrict y) {
-  ::aie::set_rounding(aie::rounding_mode::conv_even);
+// y[token][32 rows] = acc, float32: rounding the outputs to bf16 costs
+// GPT-OSS more than its matmuls do
+void q41_b8_flush(float *__restrict acc, float *__restrict y) {
   for (int t = 0; t < 8; t++)
-    for (int j = 0; j < NT; j++) {
-      aie::accum<accfloat, 8> a;
-      a.from_vector(aie::load_v<8>(acc + (j * 8 + t) * 8));
-      aie::store_v(y + t * 32 + j * 8, a.template to_vector<bf16>());
-    }
+    for (int j = 0; j < NT; j++)
+      aie::store_v(y + t * 32 + j * 8, aie::load_v<8>(acc + (j * 8 + t) * 8));
 }
 
 } // extern "C"

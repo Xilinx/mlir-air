@@ -9,7 +9,10 @@
 // q rows: bf16 [8 tokens][8 heads][64], without bias.
 // RW: cos [8 tokens][32] | sin [8][32] | q bias [8 heads][64], bf16; cos and
 //   sin are YaRN's, scale included.
-// q tiles: bfp16 [token][8 dim tiles] of [8 heads][8 dims], scaled by 1/8.
+// Every bfp16 operand is two limbs, x ~ hi + lo (lo the bfp16 of x - hi):
+// GPT-OSS's outlier dimensions lose too much in one.
+// q tiles: bfp16 [token][2 limbs][8 dim tiles] of [8 heads][8 dims], scaled
+//   by 1/8.
 // KV block: K bf16 [8 dim tiles][16 keys][8], keys after bias and RoPE,
 //   then V bf16 [2 key halves][8 dim tiles][8 keys][8].
 // m: bf16 [token][16], lanes 0-7 each head's running max, from its sink.
@@ -27,6 +30,8 @@ constexpr int COS = 0, SIN = TOK * 32, BQ = 2 * TOK * 32;
 constexpr int YT = (DT + 1) * 64; // a token's y
 constexpr int BLK = 72;           // bytes of a bfp16 8 x 8 tile
 constexpr int HALF = DT * BLK;    // a K or V block's tiles of one key half
+constexpr int LIMB_KV = 2 * HALF; // a K or V block's lo limb
+constexpr int QT = 2 * DT * BLK;  // a token's q tiles, both limbs
 constexpr float STALE = 8.0f;
 
 // lane r * 8 + c is v[r]
@@ -36,10 +41,30 @@ inline VB rows8(aie::vector<bf16, 8> v) {
   return aie::transpose(aie::concat(c, c), 8, 8);
 }
 
-inline void put_tile(OS &os, VB v) {
+// -I as a weight tile: mma(a, x, NEG_I) = a - x
+inline BV neg_identity() {
+  alignas(aie::vector_decl_align) int8 t[64];
+  for (int i = 0; i < 64; i++)
+    t[i] = (i / 8 == i % 8) ? -1 : 0;
+  const v2int32 ex = {EXP1, EXP1};
+  const v64bfp16ebs8 v = {aie::load_v<64>(t), ex};
+  return BV(v);
+}
+
+// an accumulator as two bfp16 limbs
+inline void split(ACC a, BV ni, BV &hi, BV &lo) {
+  hi = a.template to_vector<bfp16ebs8>();
+  lo = mma(a, hi, ni).template to_vector<bfp16ebs8>();
+}
+
+// 64 bf16 as a tile's two limbs into two streams
+inline void put_tile2(OS &oh, OS &ol, BV ni, VB v) {
   ACC a;
   a.from_vector(v);
-  os << a.template to_vector<bfp16ebs8>();
+  BV h, l;
+  split(a, ni, h, l);
+  oh << h;
+  ol << l;
 }
 
 // the keys j (0..15) of a block a token sees: lo <= j <= hi, as a mask of 16
@@ -129,8 +154,8 @@ inline void softmax_step(aie::vector<bf16, 128> raw, aie::vector<float, 64> lf,
 
 // a V block as tiles [half][dim tile] of [8 dims][8 keys], keys outside lo..hi
 // zeroed: a masked value would share its tile's exponent
-inline void v_tiles(const bf16 *vb, uint8_t *vf, int lo, int hi) {
-  OS os((bfp16ebs8 *)vf);
+inline void v_tiles(const bf16 *vb, uint8_t *vf, int lo, int hi, BV ni) {
+  OS os((bfp16ebs8 *)vf), ol((bfp16ebs8 *)(vf + LIMB_KV));
   for (int h = 0; h < 2; h++) {
     uint64_t bits = 0;
     for (int k = 0; k < 8; k++) {
@@ -142,7 +167,7 @@ inline void v_tiles(const bf16 *vb, uint8_t *vf, int lo, int hi) {
     for (int d = 0; d < DT; d++) {
       VB v = aie::select(aie::zeros<bf16, 64>(),
                          aie::load_v<64>(vb + (h * DT + d) * 64), keep);
-      put_tile(os, aie::transpose(v, 8, 8));
+      put_tile2(os, ol, ni, aie::transpose(v, 8, 8));
     }
   }
 }
@@ -155,8 +180,10 @@ extern "C" {
 void att_q(bf16 *__restrict qr, bf16 *__restrict rw, uint8_t *__restrict qb) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);
   alignas(aie::vector_decl_align) bf16 q[QH * DH];
-  OS os((bfp16ebs8 *)qb);
+  const BV ni = neg_identity();
   for (int t = 0; t < TOK; t++) {
+    OS os((bfp16ebs8 *)(qb + t * QT)),
+        ol((bfp16ebs8 *)(qb + t * QT + DT * BLK));
     const auto cs = aie::load_v<32>(rw + COS + 32 * t);
     const auto sn = aie::load_v<32>(rw + SIN + 32 * t);
     for (int h = 0; h < QH; h++) {
@@ -185,7 +212,7 @@ void att_q(bf16 *__restrict qr, bf16 *__restrict rw, uint8_t *__restrict qb) {
       alignas(aie::vector_decl_align) bf16 tile[64];
       for (int h = 0; h < QH; h++)
         aie::store_v(tile + h * 8, aie::load_v<8>(q + h * DH + d * 8));
-      put_tile(os, aie::load_v<64>(tile));
+      put_tile2(os, ol, ni, aie::load_v<64>(tile));
     }
   }
 }
@@ -200,7 +227,7 @@ void att_init(bf16 *__restrict sinks, bf16 *__restrict m, float *__restrict y) {
 }
 
 // key block `block` (keys 16 block ..) against the 8 tokens at pos + t;
-// win > 0 keeps the last win keys of each token. kf, vf: 1152 B each.
+// win > 0 keeps the last win keys of each token. kf, vf: 2304 B each.
 void att_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
              uint8_t *__restrict kf, uint8_t *__restrict vf, bf16 *__restrict m,
              bf16 *__restrict s, float *__restrict y, int32_t block,
@@ -213,11 +240,12 @@ void att_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
   const int lo0 = win ? pos - (win - 1) - kbase : -16;
   if (hi7 < 0 || lo0 > 15)
     return;
+  const BV ni = neg_identity();
   {
-    OS os((bfp16ebs8 *)kf);
+    OS os((bfp16ebs8 *)kf), ol((bfp16ebs8 *)(kf + LIMB_KV));
     for (int h = 0; h < 2; h++)
       for (int d = 0; d < DT; d++)
-        put_tile(os, aie::load_v<64>(kb + d * 128 + h * 64));
+        put_tile2(os, ol, ni, aie::load_v<64>(kb + d * 128 + h * 64));
   }
   const v2int32 ex = {EXP1, EXP1};
   const v64bfp16ebs8 ov = {aie::broadcast<int8, 64>(1), ex};
@@ -229,31 +257,37 @@ void att_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
       continue;
     const Live live = live_keys(lo, hi);
     // scores [8 heads][16 keys]
-    BS qa((const bfp16ebs8 *)(qb + t * DT * BLK));
+    BS qa((const bfp16ebs8 *)(qb + t * QT));
+    BS qal((const bfp16ebs8 *)(qb + t * QT + DT * BLK));
     BS kl((const bfp16ebs8 *)kf), kr((const bfp16ebs8 *)(kf + HALF));
+    BS kll((const bfp16ebs8 *)(kf + LIMB_KV)),
+        krl((const bfp16ebs8 *)(kf + LIMB_KV + HALF));
     ACC l = aie::zeros<accfloat, 64>(), r = l;
     for (int d = 0; d < DT; d++) {
-      BV A, Bl, Br;
+      BV A, Al, Bl, Br, Bll, Brl;
       qa >> A;
+      qal >> Al;
       kl >> Bl;
       kr >> Br;
-      l = mma(l, A, Bl);
-      r = mma(r, A, Br);
+      kll >> Bll;
+      krl >> Brl;
+      l = mma(mma(mma(mma(l, A, Bl), A, Bll), Al, Bl), Al, Bll);
+      r = mma(mma(mma(mma(r, A, Br), A, Brl), Al, Br), Al, Brl);
     }
     auto z = aie::interleave_zip(l.template to_vector<bf16>(),
                                  r.template to_vector<bf16>(), 8);
     softmax_step(aie::concat(z.first, z.second), l.template to_vector<float>(),
                  r.template to_vector<float>(), m + t * 16, s, live);
-    v_tiles(vb, vf, lo, hi);
+    v_tiles(vb, vf, lo, hi, ni);
     // P's key halves as [8 heads][8 keys]
     aie::vector<bf16, 128> p = aie::load_v<128>(s);
-    BV a0, a1;
+    BV a0, a1, a0l, a1l;
     {
       ACC a;
       a.from_vector(aie::filter_even(p, 8));
-      a0 = a.template to_vector<bfp16ebs8>();
+      split(a, ni, a0, a0l);
       a.from_vector(aie::filter_odd(p, 8));
-      a1 = a.template to_vector<bfp16ebs8>();
+      split(a, ni, a1, a1l);
     }
     float *yt = y + t * YT;
     const float *cf = (const float *)(s + 128);
@@ -280,26 +314,30 @@ void att_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
       }
     }
     BS vl((const bfp16ebs8 *)vf), vr((const bfp16ebs8 *)(vf + HALF));
+    BS vll((const bfp16ebs8 *)(vf + LIMB_KV)),
+        vrl((const bfp16ebs8 *)(vf + LIMB_KV + HALF));
     for (int d = 0; d < DT; d++) {
-      BV Bl, Br;
+      BV Bl, Br, Bll, Brl;
       vl >> Bl;
       vr >> Br;
+      vll >> Bll;
+      vrl >> Brl;
       ACC a;
       a.from_vector(aie::load_v<64>(yt + d * 64));
-      a = mma(a, a0, Bl);
-      a = mma(a, a1, Br);
+      a = mma(mma(mma(mma(a, a0, Bl), a0, Bll), a0l, Bl), a0l, Bll);
+      a = mma(mma(mma(mma(a, a1, Br), a1, Brl), a1l, Br), a1l, Brl);
       aie::store_v(yt + d * 64, a.template to_vector<float>());
     }
     ACC a;
     a.from_vector(aie::load_v<64>(yt + DT * 64));
-    a = mma(a, a0, ones);
-    a = mma(a, a1, ones);
+    a = mma(mma(a, a0, ones), a0l, ones);
+    a = mma(mma(a, a1, ones), a1l, ones);
     aie::store_v(yt + DT * 64, a.template to_vector<float>());
   }
 }
 
-// y / (denominator + e^(sink - m)) as o_proj's x: bfp16 tiles [head][dim
-// tile] of [8 tokens][8 dims]
+// y / (denominator + e^(sink - m)) as o_proj's x: per 128 columns (2 heads)
+// the hi tiles [head][dim tile] of [8 tokens][8 dims], then the lo tiles
 void att_fin(float *__restrict y, bf16 *__restrict m, bf16 *__restrict sinks,
              uint8_t *__restrict ot) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);
@@ -318,9 +356,11 @@ void att_fin(float *__restrict y, bf16 *__restrict m, bf16 *__restrict sinks,
       il[h][t] = (bf16)(v - (float)ih[h][t]);
     }
   }
-  OS os((bfp16ebs8 *)ot);
+  const BV ni = neg_identity();
   alignas(aie::vector_decl_align) float g[64];
   for (int h = 0; h < QH; h++) {
+    uint8_t *chunk = ot + (h / 2) * 2 * 16 * BLK + (h % 2) * DT * BLK;
+    OS os((bfp16ebs8 *)chunk), ol((bfp16ebs8 *)(chunk + 16 * BLK));
     const VB vh = rows8(aie::load_v<8>(ih[h])),
              vl = rows8(aie::load_v<8>(il[h]));
     for (int d = 0; d < DT; d++) {
@@ -333,7 +373,10 @@ void att_fin(float *__restrict y, bf16 *__restrict m, bf16 *__restrict sinks,
       ACC n = aie::mul(hv, vh);
       n = aie::mac(n, lv, vh);
       n = aie::mac(n, hv, vl);
-      os << n.template to_vector<bfp16ebs8>();
+      BV hv2, lv2;
+      split(n, ni, hv2, lv2);
+      os << hv2;
+      ol << lv2;
     }
   }
 }

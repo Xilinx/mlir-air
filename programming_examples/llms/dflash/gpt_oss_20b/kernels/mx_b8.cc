@@ -14,7 +14,7 @@
 // An e2m1 code is decoded to twice its value, an exact int8, and the row's
 // scale 2^(e - 127) / 2 becomes the bfp16 exponent of that row in the weight
 // tile, so the matmul applies the scale exactly and the block needs no fold.
-// x:   bfp16 tiles [16 col tiles][8 tokens][9 bytes]
+// x:   bfp16 tiles [2 limbs][16 col tiles][8 tokens][9 bytes], x ~ hi + lo
 // acc: f32 [4 row tiles][8 tokens][8 rows]
 
 #include "b8_common.h"
@@ -50,7 +50,7 @@ inline v2int32 row_exponents(const uint8_t *e) {
 // One stripe: row tiles 2S and 2S + 1, every group, into acc
 template <int S>
 inline void stripe(const uint8_t *x, const uint8_t *w, float *acc) {
-  BS xa((const bfp16ebs8 *)x);
+  BS xa((const bfp16ebs8 *)x), xl((const bfp16ebs8 *)(x + X_LIMB));
   const uint8_t *q = w + NIB_OFF + S * STRIPE;
   ACC pa, pb;
   pa.from_vector(aie::load_v<64>(acc + 2 * S * 64));
@@ -64,11 +64,12 @@ inline void stripe(const uint8_t *x, const uint8_t *w, float *acc) {
         aie::vector<int8, 64> lo, hi;
         stripe_tiles(e2m1x2(unpack64(q)), lo, hi);
         q += 64;
-        BV A;
+        BV A, Al;
         xa >> A;
+        xl >> Al;
         v64bfp16ebs8 vl = {lo, ea}, vh = {hi, eb};
-        pa = mma(pa, A, BV(vl));
-        pb = mma(pb, A, BV(vh));
+        pa = mma(mma(pa, A, BV(vl)), Al, BV(vl));
+        pb = mma(mma(pb, A, BV(vh)), Al, BV(vh));
       }
     }
   aie::store_v(acc + 2 * S * 64, pa.template to_vector<float>());
@@ -110,15 +111,12 @@ void mx_b8_block2(uint8_t *__restrict x, uint8_t *__restrict w,
   mx_b8_block(x, w + 2560, up, cb);
 }
 
-// y[token][32 rows] = acc in bf16
-void mx_b8_flush(float *__restrict acc, bf16 *__restrict y) {
-  ::aie::set_rounding(aie::rounding_mode::conv_even);
+// y[token][32 rows] = acc, float32: rounding the outputs to bf16 costs
+// GPT-OSS more than its matmuls do
+void mx_b8_flush(float *__restrict acc, float *__restrict y) {
   for (int t = 0; t < 8; t++)
-    for (int j = 0; j < NT; j++) {
-      aie::accum<accfloat, 8> a;
-      a.from_vector(aie::load_v<8>(acc + (j * 8 + t) * 8));
-      aie::store_v(y + t * 32 + j * 8, a.template to_vector<bf16>());
-    }
+    for (int j = 0; j < NT; j++)
+      aie::store_v(y + t * 32 + j * 8, aie::load_v<8>(acc + (j * 8 + t) * 8));
 }
 
 // y[token][32 rows] = (clamp(up, -7, 7) + 1) * g * sigmoid(1.702 g),

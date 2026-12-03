@@ -52,8 +52,8 @@ def build_module(nrg, ncb):
     k_ = lambda n: air.extern(n, link_with="q41_b8.o")  # noqa: E731
     zero, block, flush = k_("q41_b8_zero"), k_("q41_b8_block"), k_("q41_b8_flush")
     Wt = air.tensor([nrg, ncb, R, BB], ui8)
-    X = air.tensor([ncb, M.CHUNK], ui8)
-    Y = air.tensor([nrg, R, TOK * RB], bf16)
+    X = air.tensor([ncb, M.CHUNK2], ui8)
+    Y = air.tensor([nrg, R, TOK * RB], f32)
     w_l2 = air.channel("WL2")
     w_l1 = air.channel("WL1", size=[1, R])
     x_l2 = air.channel("XL2")
@@ -69,7 +69,7 @@ def build_module(nrg, ncb):
                 @seg.body
                 def _():
                     x_l2.put(X)
-                    l2x = air.alloc([ncb, M.CHUNK], ui8, scope=seg.private())
+                    l2x = air.alloc([ncb, M.CHUNK2], ui8, scope=seg.private())
                     x_l2.get(l2x)
                     l2w = air.alloc([R, BB], ui8, scope=seg.private())
                     for rg in air.sequential(0, nrg):
@@ -88,9 +88,9 @@ def build_module(nrg, ncb):
                         def _(tx, ty):
                             p = h.private()
                             w = air.alloc([BB], ui8, scope=p)
-                            x = air.alloc([M.CHUNK], ui8, scope=p)
+                            x = air.alloc([M.CHUNK2], ui8, scope=p)
                             acc = air.alloc([TOK * RB], f32, scope=p)
-                            y = air.alloc([TOK * RB], bf16, scope=p)
+                            y = air.alloc([TOK * RB], f32, scope=p)
                             for rg in air.sequential(0, nrg):
                                 zero(acc)
                                 for cb in air.sequential(0, ncb):
@@ -109,8 +109,8 @@ def build_bench(reps):
     k_ = lambda n: air.extern(n, link_with="q41_b8.o")  # noqa: E731
     zero, block, flush = k_("q41_b8_zero"), k_("q41_b8_block"), k_("q41_b8_flush")
     Wt = air.tensor([BB], ui8)
-    X = air.tensor([M.CHUNK], ui8)
-    Y = air.tensor([TOK * RB], bf16)
+    X = air.tensor([M.CHUNK2], ui8)
+    Y = air.tensor([TOK * RB], f32)
     w_in, x_in, y_out = air.channel("WIn"), air.channel("XIn"), air.channel("YOut")
 
     with air.launch(name="q41_bench") as launch:
@@ -130,9 +130,9 @@ def build_bench(reps):
                         def _(tx):
                             p = h.private()
                             w = air.alloc([BB], ui8, scope=p)
-                            x = air.alloc([M.CHUNK], ui8, scope=p)
+                            x = air.alloc([M.CHUNK2], ui8, scope=p)
                             acc = air.alloc([TOK * RB], f32, scope=p)
-                            y = air.alloc([TOK * RB], bf16, scope=p)
+                            y = air.alloc([TOK * RB], f32, scope=p)
                             w_in.get(w)
                             x_in.get(x)
                             zero(acc)
@@ -153,7 +153,7 @@ def bench(raw, xt, reps=20000):
     for n in (reps, 3 * reps):
         be = XRTBackend(instance_name="q41_bench", output_format="elf", stack_size=4096)
         run = be.load(be.compile(build_bench(n)))
-        y = np.zeros(TOK * RB, bfloat16)
+        y = np.zeros(TOK * RB, np.float32)
         ts = []
         for _ in range(5):
             t0 = time.perf_counter()
@@ -190,11 +190,10 @@ def main():
     K = ncb * M.CB
     x = np.random.default_rng(a.seed).standard_normal((TOK, K)).astype(np.float32)
     x = x.astype(bfloat16).astype(np.float32)
-    xt = M.to_tiles(x).reshape(ncb, M.CHUNK)
+    xt = M.to_tiles2(x).reshape(ncb, M.CHUNK2)
     # blocks in row order: row group, then the 4 row blocks of a group
     blocks = raw.transpose(0, 2, 1, 3).reshape(nrg * R, ncb, BB)
-    # the cores write bf16
-    emul = M.emulate_q41(blocks, x).astype(bfloat16).astype(np.float64)
+    emul = M.emulate_q41(blocks, x).astype(np.float64)
     wf = g.dequant_q4_1(__import__("torch").from_numpy(blocks)).numpy()
     exact = x.astype(np.float64) @ wf.astype(np.float64).T
     from air.backend.xrt import XRTBackend
@@ -202,7 +201,7 @@ def main():
     be = XRTBackend(instance_name="q41_b8", output_format="elf", stack_size=4096)
     art = be.compile(module)
     run = be.load(art)
-    out = np.zeros((nrg, R, TOK * RB), bfloat16)
+    out = np.zeros((nrg, R, TOK * RB), np.float32)
     times = []
     for _ in range(a.repeat):
         t0 = time.perf_counter()
@@ -212,7 +211,7 @@ def main():
     got = got.astype(np.float64)
     result = dict(part=a.part, layer=a.layer, blocks_per_core=nrg * ncb)
     ok = True
-    for what, ref, limit in (("emulation", emul, 1e-3), ("exact", exact, 1.5e-2)):
+    for what, ref, limit in (("emulation", emul, 1e-4), ("exact", exact, 1e-3)):
         cos, rel = M.compare(got, by_core(ref, nrg))
         result[what] = dict(cos=cos, rel=rel)
         print(f"vs {what}: cos {cos:.7f} rel L2 {rel:.2e}")

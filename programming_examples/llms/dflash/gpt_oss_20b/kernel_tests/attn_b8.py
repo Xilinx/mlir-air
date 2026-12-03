@@ -26,7 +26,7 @@ from air.api import bf16, f32, i32, ui8  # noqa: E402
 TOK, QH, DH = M.TOK, M.GQA, M.DH
 DT = DH // 8
 RW_LEN = 2 * TOK * 32 + QH * DH
-OT = QH * DT * 72
+OT = 2 * QH * DT * 72  # o_proj's x in two limbs
 GARBAGE = 1e4
 
 
@@ -86,10 +86,10 @@ def build_module(nb, b0, b1, pos, win):
                             qr = air.alloc([TOK * QH * DH], bf16, scope=p)
                             rw = air.alloc([RW_LEN], bf16, scope=p)
                             sk = air.alloc([16], bf16, scope=p)
-                            qb = air.alloc([TOK * DT * 72], ui8, scope=p)
+                            qb = air.alloc([TOK * 2 * DT * 72], ui8, scope=p)
                             kvb = air.alloc([2 * 16 * DH], bf16, scope=p)
-                            kf = air.alloc([2 * DT * 72], ui8, scope=p)
-                            vf = air.alloc([2 * DT * 72], ui8, scope=p)
+                            kf = air.alloc([4 * DT * 72], ui8, scope=p)
+                            vf = air.alloc([4 * DT * 72], ui8, scope=p)
                             m = air.alloc([TOK * 16], bf16, scope=p)
                             s = air.alloc([160], bf16, scope=p)
                             y = air.alloc([TOK * (DT + 1) * 64], f32, scope=p)
@@ -142,10 +142,10 @@ def reference(qr, bq, cos, sin, kc, vc, sinks, pos, win):
 
 def emulate(qr, bq, cos, sin, kc, vc, sinks, pos, win):
     """reference() with the kernel's operand formats: q, K, P, V and the
-    output in bfp16 groups of 8 as the core tiles them (q and K over 8 dims,
-    P over 8 keys of a head, V over 8 keys of a dim, the output over 8 dims
-    of a token)."""
-    r = lambda a: M.bfp_round(np.ascontiguousarray(a, np.float32))  # noqa: E731
+    output in two-limb bfp16 groups of 8 as the core tiles them (q and K over
+    8 dims, P over 8 keys of a head, V over 8 keys of a dim, the output over
+    8 dims of a token)."""
+    r = lambda a: sum(M.two_limbs(np.ascontiguousarray(a, np.float32)))  # noqa: E731
     bf = (
         lambda a: np.asarray(a, np.float32).astype(bfloat16).astype(np.float64)
     )  # noqa: E731
@@ -177,10 +177,8 @@ def emulate(qr, bq, cos, sin, kc, vc, sinks, pos, win):
 
 
 def decode_ot(ot):
-    """o_proj tiles [head][dim tile][8 tokens][9 bytes] -> [8 tokens][8 heads][64]."""
-    t = np.asarray(ot, np.uint8).reshape(QH, DT, TOK, 9)
-    v = M.bfp_decode(t[..., 0], t[..., 1:].view(np.int8))  # [QH, DT, TOK*8]?
-    return v.reshape(QH, DT, TOK, 8).transpose(2, 0, 1, 3).reshape(TOK, QH, DH)
+    """o_proj's x in two limbs (to_tiles2 chunks) -> [8 tokens][8 heads][64]."""
+    return M.from_tiles2(ot, QH * DH).reshape(TOK, QH, DH)
 
 
 def run_case(pos, win, seed, workdir):
@@ -226,11 +224,10 @@ def main():
     rows, ok = [], True
     for i, (pos, win) in enumerate(cases):
         (c_e, r_e), (c_f, r_f), (c_x, r_x) = run_case(pos, win, i, workdir)
-        # The emulation follows the operand formats but not every bf16
-        # intermediate or the lagging running max, so it bounds the format's
-        # error rather than matching bit for bit: the kernel passes when it is
-        # within the design's layer target and no worse than the formats.
-        passed = r_x < 4e-2 and r_x < 1.25 * r_f
+        # With two-limb operands the bf16 intermediates (q after RoPE, the
+        # scores, P) dominate what is left, which the format emulation does
+        # not model: the kernel passes on its error against exact attention.
+        passed = r_x < 1e-2
         ok &= passed
         rows.append(
             dict(
