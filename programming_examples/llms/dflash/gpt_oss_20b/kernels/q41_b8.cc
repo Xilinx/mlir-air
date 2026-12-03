@@ -17,41 +17,16 @@
 // x:   bfp16 tiles [16 col tiles][8 tokens][9 bytes] (exponent, 8 mantissas)
 // acc: f32 [4 row tiles][8 tokens][8 rows]
 
-#include <aie_api/aie.hpp>
-#include <cstdint>
+#include "b8_common.h"
 
 namespace {
 
-using bf16 = bfloat16;
-using BV = aie::block_vector<bfp16ebs8, 64>;
-using ACC = aie::accum<accfloat, 64>;
-using VB = aie::vector<bf16, 64>;
-using BS = aie::block_vector_input_buffer_stream<bfp16ebs8, 64>;
+using namespace b8;
 
-constexpr int ROWS = 32, GROUPS = 4, NT = 4;
+constexpr int ROWS = 32, GROUPS = 4;
 constexpr int MIN_OFF = GROUPS * ROWS * 2; // bytes
 constexpr int NIB_OFF = 2 * MIN_OFF;
 constexpr int STRIPE = 128 * 8;
-// mantissas m with exponent byte 133 stand for m exactly
-constexpr int EXP1 = 0x85858585;
-
-// out[token][row] += sum_k a[token][k] b[row][k]
-inline ACC mma(ACC c, BV a, BV b) {
-  return ACC(::mac_8x8_8x8T_conf(a, b, c, 0, 0, 0));
-}
-
-// lane r * 8 + c is v[c]
-inline VB cols8(aie::vector<bf16, 8> v) {
-  aie::vector<bf16, 16> b = aie::concat(v, v);
-  aie::vector<bf16, 32> c = aie::concat(b, b);
-  return aie::concat(c, c);
-}
-
-// a float32 accumulator as two bf16 limbs
-inline void limbs(ACC a, VB &hi, VB &lo) {
-  hi = a.template to_vector<bf16>();
-  lo = aie::msc(a, hi, bf16(1.0f)).template to_vector<bf16>();
-}
 
 // acc[J] += limbs(p) * sc + limbs(ps) * mn, row tile J's 8 rows
 template <int J>
@@ -85,13 +60,9 @@ inline void stripe(const uint8_t *x, const uint8_t *w, float *acc, VB *psh,
       ACC pa = aie::zeros<accfloat, 64>(), pb = pa, ps = pa;
 #pragma clang loop unroll(full)
       for (int k = 0; k < 4; k++) {
-        // 8 columns x 16 rows, column-major
-        aie::vector<int8, 128> u = aie::vector_cast<int8>(
-            aie::unpack(aie::vector_cast<uint4>(aie::load_v<64>(q))));
+        aie::vector<int8, 64> lo, hi;
+        stripe_tiles(unpack64(q), lo, hi);
         q += 64;
-        // rows 0-7 and 8-15 of the stripe, as [row][column]
-        aie::vector<int8, 64> lo = aie::transpose(aie::filter_even(u, 8), 8, 8);
-        aie::vector<int8, 64> hi = aie::transpose(aie::filter_odd(u, 8), 8, 8);
         BV A;
         xa >> A;
         v64bfp16ebs8 vl = {lo, ex}, vh = {hi, ex};

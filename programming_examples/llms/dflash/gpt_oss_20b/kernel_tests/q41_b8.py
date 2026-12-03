@@ -144,13 +144,13 @@ def build_bench(reps):
     return launch.build(target="npu2")
 
 
-def bench(raw, xt, reps=2000):
+def bench(raw, xt, reps=20000):
     """Microseconds per block call, from two dispatch lengths (the difference
     removes the dispatch overhead)."""
     from air.backend.xrt import XRTBackend
 
     per = {}
-    for n in (reps, 2 * reps):
+    for n in (reps, 3 * reps):
         be = XRTBackend(instance_name="q41_bench", output_format="elf", stack_size=4096)
         run = be.load(be.compile(build_bench(n)))
         y = np.zeros(TOK * RB, bfloat16)
@@ -161,7 +161,7 @@ def bench(raw, xt, reps=2000):
             ts.append(time.perf_counter() - t0)
         be.unload()
         per[n] = min(ts)
-    return (per[2 * reps] - per[reps]) * 1e6 / reps
+    return (per[3 * reps] - per[reps]) * 1e6 / (2 * reps)
 
 
 def by_core(y, nrg):
