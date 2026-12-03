@@ -42,7 +42,14 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 
 from accuracy import DEFAULT_CACHE, _revision, model_bos  # noqa: E402
-from verify_runner import _get_tokenizer, _load_adapter  # noqa: E402
+from verify_runner import (  # noqa: E402
+    _get_tokenizer,
+    _load_adapter,
+    check_reference_env,
+    reference_python,
+    tokenizer_name,
+    trust_remote_code,
+)
 
 # The metric each task is compared on, and the lm_eval filter it comes from.
 TASK_METRICS = {
@@ -325,11 +332,22 @@ def plain_greedy(model):
     )
 
 
-def ref_phase(args, hf_ref_model, bos, chat, cache_path):
+def ref_phase(args, adapter, hf_ref_model, bos, chat, cache_path):
     from lm_eval.models.huggingface import HFLM
 
+    check_reference_env(adapter)
+    pretrained = hf_ref_model
+    if trust_remote_code(adapter):
+        # lm_eval's own loading passes from_pretrained arguments a pinned
+        # older Transformers hands on to the checkpoint's model class, which
+        # rejects them; the model is loaded here instead.
+        from dequant_reference import load_bf16
+
+        pretrained = load_bf16(hf_ref_model, trust_remote_code=True).eval()
     lm = HFLM(
-        pretrained=hf_ref_model,
+        pretrained=pretrained,
+        tokenizer=tokenizer_name(adapter, hf_ref_model),
+        trust_remote_code=trust_remote_code(adapter),
         dtype="bfloat16",
         device="cpu",
         batch_size=args.ref_batch,
@@ -372,13 +390,10 @@ def main():
         if hasattr(adapter, "hf_reference")
         else model_name
     )
-    tokenizer = _get_tokenizer(model_name)
+    tokenizer = _get_tokenizer(tokenizer_name(adapter, model_name))
     bos = model_bos(adapter, tokenizer)
-    from transformers import AutoTokenizer
-
-    chat = chat_tasks(
-        args.tasks, tokenizer, AutoTokenizer.from_pretrained(hf_ref_model)
-    )
+    ref_tokenizer = tokenizer_name(adapter, hf_ref_model)
+    chat = chat_tasks(args.tasks, tokenizer, _get_tokenizer(ref_tokenizer))
     settings = {
         "ref": hf_ref_model,
         "revision": _revision(hf_ref_model),
@@ -393,6 +408,10 @@ def main():
         "metrics": {t: TASK_METRICS.get(t) for t in args.tasks},
         "decoding": "plain greedy",
     }
+    if ref_tokenizer != hf_ref_model:
+        # a checkpoint without a tokenizer of its own (the adapter's
+        # tokenizer_name)
+        settings["tokenizer"] = ref_tokenizer
     key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     cache = Path(args.cache_dir) / (
         f"{hf_ref_model.replace('/', '--')}.lm_eval.{'+'.join(args.tasks)}.{key}.json"
@@ -400,12 +419,12 @@ def main():
     cache.parent.mkdir(parents=True, exist_ok=True)
 
     if args.phase == "ref":
-        ref_phase(args, hf_ref_model, bos, chat, cache)
+        ref_phase(args, adapter, hf_ref_model, bos, chat, cache)
         return
     if args.phase == "auto" and not cache.exists():
         print("[lm_eval_npu] reference phase (subprocess)...", flush=True)
-        cmd = [sys.executable, sys.argv[0]] + sys.argv[1:] + ["--phase", "ref"]
-        rc = subprocess.run(cmd).returncode
+        cmd = [reference_python(adapter), sys.argv[0]] + sys.argv[1:]
+        rc = subprocess.run(cmd + ["--phase", "ref"]).returncode
         if rc != 0:
             sys.exit(rc)
     ref = json.loads(cache.read_text())

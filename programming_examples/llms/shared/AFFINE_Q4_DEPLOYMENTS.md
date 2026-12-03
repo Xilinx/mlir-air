@@ -27,13 +27,13 @@ Generate an original-checkpoint CPU BF16 reference in an environment with `requi
 
 ```bash
 make reference P=512 CHECKPOINT=/path/to/pinned/hf REFERENCE_DIR=/path/to/reference
-make verify P=512 REFERENCE_DIR=/path/to/reference
+make verify-native P=512 REFERENCE_DIR=/path/to/reference
 make profile P=512
 ```
 
 For OpenELM, use a separate reference environment with Transformers 4.39.3 for its original HF Python implementation. A local OpenELM checkpoint must include the pinned repository's `configuration_openelm.py` and `modeling_openelm.py`; the default HF download includes them. Other models use Transformers 5.3.0. Reference generation loads original checkpoint weights and generates 32 greedy outputs, ignoring EOS. Verification requires complete finite full-vocabulary logits for every output and applies the shared mutual-top-5 check at the first divergent choice. It is a fixed-input model gate.
 
-For the models other than OpenELM this fixed-input gate is `make verify-native`. Their `make verify`, `make accuracy` and `make tasks` run AIR's shared [verify subsystem](../verify/README.md) through `verify_adapter.py` (`affine_verify.py`): the top-5 gate on its prompts, teacher-forced KL divergence on wikitext-2 against the BF16 checkpoint or the dequantized affine-Q4 weights (`ACC_REF=bf16|dequant`, `ACC_PATH=decode|prefill`), and GSM8K / MMLU scores. They run the session of the configuration whose KV capacity covers 2048 tokens, so build it first:
+This fixed-input gate is `make verify-native`. `make verify`, `make accuracy` and `make tasks` run AIR's shared [verify subsystem](../verify/README.md) through `verify_adapter.py` (`affine_verify.py`): the top-5 gate on its prompts, teacher-forced KL divergence on wikitext-2 against the BF16 checkpoint or the dequantized affine-Q4 weights (`ACC_REF=bf16|dequant`, `ACC_PATH=decode|prefill`), and GSM8K / MMLU scores. They run the session of the configuration whose KV capacity covers 2048 tokens, so build it first:
 
 ```bash
 make weights
@@ -43,8 +43,13 @@ make accuracy ACC_REF=dequant ACC_PATH=prefill
 make tasks TASKS=gsm8k TASKS_LIMIT=100
 ```
 
-OpenELM's checkpoint ships neither a tokenizer nor an HF implementation the
-verify/ tools can load, so its `make verify` remains the fixed-input gate.
+OpenELM's checkpoint ships no tokenizer, and its HF model is the checkpoint's
+own Python implementation, written for Transformers 4.39.3. Its adapter uses
+the Llama-2 tokenizer its model card names, from NousResearch's ungated mirror
+of meta-llama/Llama-2-7b-hf (the same `tokenizer.model`), and runs the verify/
+tools' reference phases in the interpreter `AIR_OPENELM_REFERENCE_PYTHON`
+names (below), with that implementation trusted; the NPU side stays in the
+general environment.
 
 `make compile-fused-prefill` and `make profile-fused-prefill FUSED_LENGTHS=512,1024,2048` build and time the fused prefill alone on synthetic inputs (`bench/sweep_prefill.py --fused`).
 
@@ -73,8 +78,8 @@ checks). The existing LLM compile suite builds P512 without weights. The nightly
 verify and profile suites discover **19 separate native-configuration tests per
 suite** and run them serially. Unsupported native contexts have no test entry.
 Each test has the nightly suite's 1,800-second timeout. Every model adds
-`run_npu2_prefill_sweep.lit`, and all but OpenELM add `run_npu2_verify.lit`,
-`run_npu2_accuracy.lit` and `run_npu2_tasks.lit`; they share one `affine-build`
+`run_npu2_prefill_sweep.lit`, `run_npu2_accuracy.lit` and `run_npu2_tasks.lit`,
+and all but OpenELM add `run_npu2_verify.lit`; they share one `affine-build`
 directory per model.
 
 Seed the pinned revisions in `llms/hf_models.txt` with the existing Download LLM

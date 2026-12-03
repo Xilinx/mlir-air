@@ -53,6 +53,11 @@ EXTRA_ALLOW = {
     "vllm-sr/d3-lite": ["*.py"],
 }
 
+# Repos the examples read only the tokenizer of, fetched without their weights:
+# the Llama-2 tokenizer of llms/openelm_1b_q4nx, whose checkpoint ships none.
+TOKENIZER_ONLY = {"NousResearch/Llama-2-7b-hf"}
+TOKENIZER_ALLOW = ["tokenizer*", "special_tokens_map.json"]
+
 # Dataset repos: the examples read their data files.
 DATASET_ALLOW = ["*.parquet", "*.json"]
 
@@ -71,6 +76,8 @@ def split_repo(repo):
 def allow_patterns(repo):
     if split_repo(repo)[1] == "dataset":
         return DATASET_ALLOW
+    if repo in TOKENIZER_ONLY:
+        return TOKENIZER_ALLOW
     return ALLOW + EXTRA_ALLOW.get(repo, [])
 
 
