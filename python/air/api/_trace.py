@@ -1325,6 +1325,7 @@ class HerdContext:
         link_with=None,
         at=None,
         params=None,
+        rounding_mode=None,
     ):
         self.dims = parse_grid(iterable)
         if len(self.dims) > 2:
@@ -1333,6 +1334,7 @@ class HerdContext:
             )
         self.name = name or "herd_0"
         self.at = _parse_herd_anchor(at)
+        self.rounding_mode = _parse_rounding_mode(rounding_mode, name)
         self.params = _parse_herd_params(params, self.name)
         self.target = resolve_target(target) if target else current_target()
         self.grid = tuple(d.count for d in self.dims)
@@ -1734,6 +1736,13 @@ class HerdContext:
             herd_body.attributes["x_loc"] = IntegerAttr.get(_T.i64(), col)
             herd_body.attributes["y_loc"] = IntegerAttr.get(_T.i64(), row)
 
+        if herd_self.rounding_mode is not None:
+            from air.ir import IntegerAttr, IntegerType
+
+            herd_body.attributes["rounding_mode"] = IntegerAttr.get(
+                IntegerType.get_signless(32), herd_self.rounding_mode
+            )
+
         # After link_with, because pruning rebuilds the op and carries its
         # attributes across.
         prune_unused_operands(herd_body)
@@ -1850,7 +1859,14 @@ def _parse_herd_anchor(at):
 
 
 def herd(
-    iterable, name=None, shape=None, target=None, link_with=None, at=None, params=None
+    iterable,
+    name=None,
+    shape=None,
+    target=None,
+    link_with=None,
+    at=None,
+    params=None,
+    rounding_mode=None,
 ):
     """A herd of cores over ``iterable``, strip-mined onto the physical array.
 
@@ -1867,6 +1883,11 @@ def herd(
     has no such freedom: a cascade is a physical link between neighbouring
     cores, so a W->E chain only exists if the chain's herds are actually laid
     out W to E on one row.
+
+    ``rounding_mode=`` is the accumulator rounding mode the herd's cores set at
+    entry, by its ``aie::rounding_mode`` name ("floor", "conv_even", ...).
+    Absent, the compiler chooses one from the core's ops. A herd standing in
+    for a C++ kernel passes the mode that kernel runs in.
     """
     return HerdContext(
         iterable,
@@ -1876,7 +1897,35 @@ def herd(
         link_with=link_with,
         at=at,
         params=params,
+        rounding_mode=rounding_mode,
     )
+
+
+# aie::rounding_mode, by name, in the encoding the core's rounding register
+# takes.
+_ROUNDING_MODES = {
+    "floor": 0,
+    "ceil": 1,
+    "symmetric_floor": 2,
+    "symmetric_ceil": 3,
+    "negative_inf": 8,
+    "positive_inf": 9,
+    "symmetric_zero": 10,
+    "symmetric_inf": 11,
+    "conv_even": 12,
+    "conv_odd": 13,
+}
+
+
+def _parse_rounding_mode(mode, herd_name):
+    if mode is None:
+        return None
+    if mode not in _ROUNDING_MODES:
+        raise ValueError(
+            f"herd '{herd_name or 'herd_0'}': rounding_mode={mode!r} is not an "
+            f"aie::rounding_mode; use one of {sorted(_ROUNDING_MODES)}"
+        )
+    return _ROUNDING_MODES[mode]
 
 
 def _require_allocatable(dtype, what):
