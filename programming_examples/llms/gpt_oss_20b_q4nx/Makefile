@@ -23,6 +23,10 @@
 #   make profile-prefill TTFT of a CTX-token prompt
 #   make prefill         The per-op prefill's NPU ops, then it vs the CPU reference
 #   make kernels         Every kernel test
+#   make accuracy        PPL + KL divergence against HF openai/gpt-oss-20b, or
+#                        with ACC_REF=dequant against it with the bundle's
+#                        Q4_1 tensors dequantized, on wikitext-2
+#   make tasks           GSM8K / MMLU on the NPU and on HF openai/gpt-oss-20b
 #
 # A prompt of MIN_PREFILL tokens or more is prefilled on the shared fused
 # prefill device (fused_spec.py, prefill_fused.py): one PDI for every op, so a
@@ -133,9 +137,20 @@ block:
 kernels:
 	for t in router mvm_mxfp4 swiglu attn proj_q4; do \
 		$(PYTHON) $(srcdir)/kernel_tests/$$t.py || exit 1; done
+	$(PYTHON) $(srcdir)/kernel_tests/attn.py --qk-bias 16
 	$(PYTHON) $(srcdir)/kernel_tests/rope_rms.py rope
 	$(PYTHON) $(srcdir)/kernel_tests/rope_rms.py rms
 	$(PYTHON) $(srcdir)/attn_block.py
+
+# `make accuracy` and `make tasks` (verify/accuracy.mk) through
+# verify_adapter.py: the decode, built for the sequence length into BUILD_DIR,
+# and the fused prefill in FUSED_PREFILL_DIR, as `make run` uses them.
+RUNNER_ADAPTER := gpt_oss_20b_q4nx.verify_adapter
+ACC_MODEL := instruct
+export GPT_OSS_BUILD_DIR = $(abspath $(BUILD_DIR))
+accuracy tasks: $(FUSED_DEP)
+
+include $(srcdir)/../verify/accuracy.mk
 
 clean:
 	rm -rf $(BUILD_DIR) build_ctx* build_prefill* build_long $(FUSED_DIR) \

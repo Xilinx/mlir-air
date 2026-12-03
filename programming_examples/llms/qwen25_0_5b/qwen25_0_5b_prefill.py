@@ -423,9 +423,7 @@ def build_o_ffn_head_module(
             extern_syms=_gemm_externs(g_spec),
             private_from=False,
         ),
-        KernelSlice(
-            swiglu_ir, "sw", {0: 8, 1: 10, 2: 11}, extern_syms={"@silu_and_mul_bf16"}
-        ),
+        KernelSlice(swiglu_ir, "sw", {0: 8, 1: 10, 2: 11}),
     ]
     module = stitch_elf(
         "o_ffn_head",
@@ -674,7 +672,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=True):
         f"\n{'='*60}\nCompiling Qwen2.5 prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
-    from air_examples.llms.shared.infra.external_kernels import compile_rope
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_bias_rope_multi import (
         rms_qkv_bias_rope_gemm_specs,
@@ -690,7 +687,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=True):
             for k in (emb_dim, hidden_dim)
         ]
     )
-    compile_rope()
 
     print("\n--- rms_qkv_bias_rope (FUSED: RMSNorm+QKV+bias+RoPE, 9 launches) ---")
     fused_mod, fused_scratch = build_rms_qkv_bias_rope_module(seq_len, config)

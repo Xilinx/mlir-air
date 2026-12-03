@@ -447,10 +447,6 @@ def compile_all_kernels(cache, seq_len, verbose=False):
         f"\n{'='*60}\nCompiling Gemma3-4B prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
-    from air_examples.llms.shared.infra.external_kernels import (
-        compile_rope,
-        compile_gelu_and_mul,
-    )
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_qknorm_rope_multi import (
         rms_qkv_qknorm_rope_gemm_specs,
@@ -462,8 +458,6 @@ def compile_all_kernels(cache, seq_len, verbose=False):
         rms_qkv_qknorm_rope_gemm_specs(seq_len, D, DQ, DK)
         + [gemm_spec(seq_len, k, n) for k, n in ((DQ, D), (D, INTER), (INTER, D))]
     )
-    compile_rope()  # rope_halfsplit.cc; head_dim is a runtime arg
-    compile_gelu_and_mul()
 
     scratch = {}
 

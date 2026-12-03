@@ -15,6 +15,8 @@ Qwen/Qwen3-8B
 FastFlowLM/Qwen3-8B-NPU2@941c148c228496682e95c413cb90025f73200af2
 Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218
 z-lab/Qwen3-8B-DFlash-b16@9b41424b7109f9c5413454f481b09a82b85333f4
+# DFlare drafter for the same Qwen3-8B target (llms/dflash/qwen3_8b_dflare).
+AngelSlim/Qwen3-8b-dflare@55e2c8d86d76ce1e79fa3b8642c7f80091285a82
 
 # Qwen2.5-7B-Instruct is listed ONCE, not as a pair: FastFlowLM publishes no
 # Qwen2.5-7B bundle, so llms/qwen25_7b_q4nx quantizes this checkpoint to Q4NX on
@@ -39,9 +41,11 @@ openai/gpt-oss-20b
 
 # Qwen3.6-35B-A3B (llms/qwen36_35b_a3b_q4nx): FastFlowLM's bundle at the
 # revision its loader pins. `make verify` checks its CPU reference against HF
-# transformers' Qwen3.5-MoE layers fed these same weights, so no bf16
-# checkpoint is needed.
+# transformers' Qwen3.5-MoE layers fed these same weights, so it needs no bf16
+# checkpoint; `make accuracy` and `make tasks` compare against the bf16
+# checkpoint the bundle was quantized from, pinned in verify_adapter.py.
 FastFlowLM/Qwen3.6-35B-A3B-NPU2@18adb6adc1338ba29711e58b787df609fc55cd3a
+Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7
 
 # Qwen3.8-27B (llms/qwen38_27b_q4nx): FastFlowLM's bundle at the revision its
 # loader pins, and the bf16 checkpoint the shared top-5 gate compares against.

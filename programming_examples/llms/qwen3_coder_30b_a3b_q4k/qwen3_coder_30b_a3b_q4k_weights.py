@@ -329,6 +329,26 @@ class Qwen3CoderQ4k(q35_weights.Q4nx):
             hf_hub_download(REPO, "tokenizer.json", revision=REVISION)
         )
 
+    def rows(self, name, r0, r1):
+        """Rows r0..r1 (multiples of RB) of the block tensor `name` alone, as a
+        reader that has them under the same name: one expert of a stacked
+        tensor, without reading the others."""
+        nbi, nbj, nb = self.shape(name)
+        assert r0 % RB == 0 and r1 % RB == 0 and 0 <= r0 < r1 <= nbi * RB
+        s, _ = self.hdr[name]["data_offsets"]
+        b0 = self.off + s + r0 // RB * nbj * nb
+        sub = self.mm[b0 : b0 + (r1 - r0) // RB * nbj * nb]
+        t = q35_weights.Q4nx.__new__(q35_weights.Q4nx)
+        t.hdr = {
+            name: {
+                "shape": [(r1 - r0) // RB, nbj, nb],
+                "data_offsets": [0, sub.size],
+                "dtype": "I8",
+            }
+        }
+        t.off, t.mm = 0, sub
+        return t
+
     def mat(self, layer, part, rows, K):
         return self.dequant(name(layer, part), rows, K)
 

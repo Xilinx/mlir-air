@@ -41,6 +41,7 @@ class HfRunner:
         max_seq: int,
         lite_mode: bool = False,
         model=None,
+        trust_remote_code: bool = False,
     ):
         """Build an HF reference runner.
 
@@ -50,7 +51,8 @@ class HfRunner:
         Adapters wanting a non-trivial weight setup (e.g. patching
         round-tripped quantized weights into the bf16 model so the verify
         gate isolates NPU drift from quantization error) build the model
-        themselves and inject it here.
+        themselves and inject it here. `trust_remote_code`: the adapter's
+        TRUST_REMOTE_CODE, for a checkpoint that ships its own implementation.
         """
         self.config = config
         self.max_seq = max_seq
@@ -63,11 +65,16 @@ class HfRunner:
             # transient spike) if it's missing so verify still runs on clean envs.
             try:
                 self.model = AutoModelForCausalLM.from_pretrained(
-                    model_name, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
+                    model_name,
+                    torch_dtype=torch.bfloat16,
+                    low_cpu_mem_usage=True,
+                    trust_remote_code=trust_remote_code,
                 )
             except ImportError:
                 self.model = AutoModelForCausalLM.from_pretrained(
-                    model_name, torch_dtype=torch.bfloat16
+                    model_name,
+                    torch_dtype=torch.bfloat16,
+                    trust_remote_code=trust_remote_code,
                 )
         else:
             self.model = model

@@ -35,7 +35,6 @@ import numpy as np
 from ml_dtypes import bfloat16
 from air import api as air
 from air.api import ops
-from air.api.types import i32
 from air_examples.llms.shared.builders.rms_gemms_rope_multi import _api_dtype
 from air_examples.llms.shared.builders.o_ffn_multi import (
     _build_add_2d_to_2d,
@@ -56,7 +55,7 @@ def _build_swiglu_from_wide(
     """SiLU(gate) * up, reading gate/up as column-slices of ONE wide
     (rows, 2*hidden_dim) buffer instead of two separate tensors -- same
     row-iterate + column-slice pattern as o_ffn_multi.py's build_padded_add,
-    applied to the silu_and_mul extern instead of an add.
+    applied to SiLU(gate) * up instead of an add.
     """
     total_tiles = herd_x * herd_y
     assert rows % total_tiles == 0, (rows, total_tiles)
@@ -65,10 +64,6 @@ def _build_swiglu_from_wide(
     dtype = _api_dtype(np_dtype)
     GATE_UP = air.tensor([rows, 2 * hidden_dim], dtype)
     OUT = air.tensor([rows, hidden_dim], dtype)
-
-    activation = air.extern(
-        "silu_and_mul_bf16", link_with="silu_and_mul.o", scalars=[i32]
-    )
 
     with air.launch(name="swiglu_from_wide") as launch:
 
@@ -86,15 +81,21 @@ def _build_swiglu_from_wide(
 
                         @h.body
                         def _(tx, ty):
-                            l1_gate = air.alloc([hidden_dim], dtype, scope=h.private())
-                            l1_up = air.alloc([hidden_dim], dtype, scope=h.private())
-                            l1_out = air.alloc([hidden_dim], dtype, scope=h.private())
+                            l1_gate = air.alloc(
+                                [hidden_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_up = air.alloc(
+                                [hidden_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_out = air.alloc(
+                                [hidden_dim], dtype, scope=h.private(), vector=16
+                            )
 
                             for iv in air.sequential(0, rows_per_tile):
                                 r = (tx * herd_y + ty) * rows_per_tile + iv
                                 ops.load(l1_gate, GATE_UP[r, 0:hidden_dim])
                                 ops.load(l1_up, GATE_UP[r, hidden_dim : 2 * hidden_dim])
-                                activation(l1_gate, l1_up, l1_out, hidden_dim)
+                                l1_out[:] = ops.silu(l1_gate[:]) * l1_up[:]
                                 ops.store(l1_out, OUT[r, 0:hidden_dim])
 
     return launch.build(target=target)
@@ -497,13 +498,7 @@ def build_o_ffn_module_fused_gu(
             {0: 6, 1: 7, 2: 9 if gu_swiglu else 8},
             extern_syms=gu_extern_syms,
         ),
-        (
-            None
-            if gu_swiglu
-            else KernelSlice(
-                swiglu_ir, "sw", {0: 8, 1: 9}, extern_syms={"@silu_and_mul_bf16"}
-            )
-        ),
+        (None if gu_swiglu else KernelSlice(swiglu_ir, "sw", {0: 8, 1: 9})),
         KernelSlice(
             down_ir,
             "dg",

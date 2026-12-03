@@ -580,9 +580,7 @@ def _build_o_ffn(
             extern_syms=_gemm_extern_syms(g_spec),
             private_from=False,
         ),
-        KernelSlice(
-            swiglu_ir, "sw", {0: 8, 1: 10, 2: 11}, extern_syms={"@silu_and_mul_bf16"}
-        ),
+        KernelSlice(swiglu_ir, "sw", {0: 8, 1: 10, 2: 11}),
         KernelSlice(
             down_ir,
             "dg",
@@ -634,12 +632,10 @@ if __name__ == "__main__":
     SEQ_LEN, EMB_DIM, HIDDEN_DIM = 2048, 2048, 8192
 
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
-    from air_examples.llms.shared.infra.external_kernels import compile_silu_and_mul
 
     o_spec, g_spec, d_spec = o_ffn_gemm_specs(SEQ_LEN, EMB_DIM, HIDDEN_DIM)
-    print("Compiling external kernels (GEMM objects, silu_and_mul.o)...")
+    print("Compiling external kernels (GEMM objects)...")
     compile_gemm_objects([o_spec, g_spec, d_spec])
-    compile_silu_and_mul()
 
     print(f"O+FFN Multi-Launch: seq={SEQ_LEN}, emb={EMB_DIM}, hidden={HIDDEN_DIM}")
     module = build_o_ffn_module(

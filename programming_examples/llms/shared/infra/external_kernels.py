@@ -143,21 +143,6 @@ _PROJ_ROOT = (
 )  # programming_examples/
 
 
-def compile_silu_and_mul():
-    """Compile silu_and_mul.o from programming_examples/silu_and_mul/silu_and_mul.cc."""
-    src = _PROJ_ROOT / "silu_and_mul" / "silu_and_mul.cc"
-    _compile_kernel(src, "silu_and_mul.o")
-
-
-def compile_gelu_and_mul():
-    """Compile gelu_and_mul.o from programming_examples/gelu_and_mul/gelu_and_mul.cc.
-
-    The GELU-tanh twin of silu_and_mul.o, for models whose GLU uses
-    gelu_pytorch_tanh (Gemma3) rather than SiLU."""
-    src = _PROJ_ROOT / "gelu_and_mul" / "gelu_and_mul.cc"
-    _compile_kernel(src, "gelu_and_mul.o")
-
-
 def compile_gemm_mm(
     tile_m=64,
     tile_n=128,
@@ -210,18 +195,6 @@ def compile_gemm_mm(
     if sym_suffix:
         extra.append(f"-DSYM_SUFFIX={sym_suffix}")
     _compile_kernel(src, out_name, extra_flags=extra, force=True)
-
-
-def compile_rope():
-    """Compile rope.o from programming_examples/rope_halfsplit/rope_halfsplit.cc.
-
-    Uses rope_halfsplit.cc (half-split rotation matching HuggingFace Llama)
-    instead of upstream rope.cc (interleaved rotation). Same function name
-    (@rope) and signature, so no MLIR changes needed. The kernel lives in the
-    standalone rope_halfsplit registry example; llama links the same source.
-    """
-    src = _PROJ_ROOT / "rope_halfsplit" / "rope_halfsplit.cc"
-    _compile_kernel(src, "rope.o")
 
 
 def compile_attn_npu2(
@@ -382,8 +355,6 @@ def compile_all_external_kernels(head_dim=64):
     Args:
         head_dim: attention head dimension (RoPE / attn kernel macros).
     """
-    compile_silu_and_mul()
-    compile_rope()
     compile_attn_npu2(head_dim=head_dim)
     compile_attn_decode_npu2(head_dim=head_dim)
     compile_mv()

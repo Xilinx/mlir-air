@@ -18,9 +18,14 @@ These are the native configurations: the fixed-input gate, the CI tests and the 
 See [build, run, verification and profiling commands](../shared/AFFINE_Q4_DEPLOYMENTS.md).
 `make help` lists the common interface. `make compile-all`, `make verify-all` and
 `make profile-all` visit this model's native configurations sequentially.
-`make profile-fused-prefill` times the fused prefill alone. The verify/ tools
-(`make verify` on other models) need a tokenizer and an HF reference that the
-OpenELM checkpoint does not ship, so `make verify` stays the fixed-input gate.
+`make profile-fused-prefill` times the fused prefill alone. `make verify-native`
+is the fixed-input gate; `make verify`, `make accuracy` and `make tasks` run the
+shared verify/ tools through `verify_adapter.py`. The checkpoint ships no
+tokenizer, so the adapter uses the Llama-2 tokenizer Apple's model card names,
+pinned from NousResearch's ungated mirror of the gated meta-llama repository.
+The reference is the checkpoint's own Python implementation, which these tools
+run in the Transformers 4.39.3 environment `AIR_OPENELM_REFERENCE_PYTHON` names
+(`shared/setup_reference_envs.py`).
 
 ## Prefill on the fused prefill
 

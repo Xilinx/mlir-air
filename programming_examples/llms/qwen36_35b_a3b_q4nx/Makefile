@@ -18,6 +18,10 @@
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 #   make profile-prefill TTFT of a CTX-token prompt
 #   make kernels         Every kernel test
+#   make accuracy        PPL + KL divergence against HF BF16 Qwen/Qwen3.6-35B-A3B,
+#                        or with ACC_REF=dequant against it with the bundle's
+#                        weights, on wikitext-2 (decode of ACC_MAXL)
+#   make tasks           GSM8K / MMLU on the NPU and on HF BF16
 #
 # The prompt is prefilled on the shared fused prefill device (fused_spec.py,
 # prefill.py) and handed to the decode, whose LM head gives the first token;
@@ -101,3 +105,17 @@ kernels:
 
 clean:
 	rm -rf $(BUILD_DIR) build_* $(FUSED_DIR) *.o
+
+## `make accuracy` (teacher-forced PPL + KL divergence on wikitext-2 against
+## HF BF16, or with ACC_REF=dequant against it with the bundle's weights
+## dequantized) and `make tasks` (GSM8K / MMLU scores on the NPU and on HF
+## BF16), verify/accuracy.mk. They run in build_acc, where the adapter builds
+## the decode for sequences of ACC_MAXL tokens, and prefill on FUSED_DIR.
+ACC_MAXL ?= 2048
+RUNNER_ADAPTER := qwen36_35b_a3b_q4nx.verify_adapter
+ACC_DIR := build_acc
+ACC_ENV := Q36_MAXL=$(ACC_MAXL) FUSED_PREFILL_DIR=$(FUSED_DIR)
+
+include $(srcdir)/../verify/accuracy.mk
+
+accuracy tasks: $(FUSED_DIR)/manifest.json

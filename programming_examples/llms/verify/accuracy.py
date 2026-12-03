@@ -59,7 +59,14 @@ from kld import (  # noqa: E402
     format_summary,
     scored_per_chunk,
 )
-from verify_runner import _get_tokenizer, _load_adapter  # noqa: E402
+from verify_runner import (  # noqa: E402
+    _get_tokenizer,
+    _load_adapter,
+    check_reference_env,
+    reference_python,
+    tokenizer_name,
+    trust_remote_code,
+)
 
 DATASET = "wikitext-2-test"
 _WIKITEXT_REPO = "ggml-org/ci"  # what llama.cpp's scripts/get-wikitext-2.sh fetches
@@ -97,11 +104,24 @@ def _revision(source: str) -> str:
         return hashlib.sha256("\n".join(stats).encode()).hexdigest()
     from huggingface_hub import try_to_load_from_cache
 
-    for name in ("config.json", "model.q4nx"):
+    # tokenizer_config.json: a tokenizer-only repo, fetched without config.json
+    for name in ("config.json", "model.q4nx", "tokenizer_config.json"):
         path = try_to_load_from_cache(source, name)
         if isinstance(path, str):
             return Path(path).parent.name
     return "uncached"
+
+
+def reference_fingerprint(meta) -> str:
+    """The part of a base file's name that changes when its reference would:
+    the weights, the dequant code, the reference code and, when the adapter
+    names one, the tokenizer."""
+    keys = ("weights", "hook_sha256", "reference_sha256")
+    if "tokenizer_revision" in meta:
+        keys += ("tokenizer_revision",)
+    return hashlib.sha256(
+        json.dumps({k: meta.get(k) for k in keys}, sort_keys=True).encode()
+    ).hexdigest()[:8]
 
 
 def chunk_tokens(tokenizer, text: str, ctx: int, n_chunks: int, bos) -> np.ndarray:
@@ -158,9 +178,27 @@ def _path_dependent(build) -> bool:
     return "path" in inspect.signature(build).parameters
 
 
+def accept_logits_to_keep(model):
+    """`model`, taking the logits_to_keep argument _reference_logits passes.
+    A checkpoint's own implementation (TRUST_REMOTE_CODE) can predate it: its
+    forward then computes every row's logits, and the last logits_to_keep are
+    kept here."""
+    if "logits_to_keep" in inspect.signature(model.forward).parameters:
+        return model
+    forward = model.forward
+
+    def keep(*args, logits_to_keep=0, **kwargs):
+        out = forward(*args, **kwargs)
+        if logits_to_keep:
+            out.logits = out.logits[:, -logits_to_keep:]
+        return out
+
+    model.forward = keep
+    return model
+
+
 def build_reference(adapter, kind, model_name, hf_ref_model, config, path):
-    import torch
-    from transformers import AutoModelForCausalLM
+    from dequant_reference import load_bf16
 
     if kind == "dequant":
         build = _dequant_builder(adapter)
@@ -172,16 +210,15 @@ def build_reference(adapter, kind, model_name, hf_ref_model, config, path):
             **kwargs,
         )
     else:
-        model = AutoModelForCausalLM.from_pretrained(
-            hf_ref_model, dtype=torch.bfloat16, low_cpu_mem_usage=True
-        )
-    return model.eval()
+        model = load_bf16(hf_ref_model, trust_remote_code(adapter))
+    return accept_logits_to_keep(model.eval())
 
 
 def run_ref_phase(args, adapter, model_name, hf_ref_model, base_path, meta):
     import torch
 
-    tokenizer = _get_tokenizer(model_name)
+    check_reference_env(adapter)
+    tokenizer = _get_tokenizer(tokenizer_name(adapter, model_name))
     text, _ = load_wikitext()
     chunks = chunk_tokens(tokenizer, text, args.ctx, args.chunks, meta["bos"])
     print(f"[accuracy] reference {hf_ref_model} ({args.ref}): {args.chunks} chunks")
@@ -300,7 +337,7 @@ def run_npu_phase(args, adapter, model_name, base_path, meta):
     base = BaseLogitsReader(base_path, args.first)
     if base.n_ctx != args.ctx or base.n_chunk < args.chunks:
         raise SystemExit(f"{base_path} does not match --ctx/--chunks")
-    tokenizer = _get_tokenizer(model_name)
+    tokenizer = _get_tokenizer(tokenizer_name(adapter, model_name))
     print(f"[accuracy] building NPU runner ({args.runner})...")
     npu = adapter.build_runner(
         model_name=model_name,
@@ -439,13 +476,14 @@ def main():
         if hasattr(adapter, "hf_reference")
         else model_name
     )
-    tokenizer = _get_tokenizer(model_name)
+    tok_name = tokenizer_name(adapter, model_name)
+    tokenizer = _get_tokenizer(tok_name)
     _, dataset_sha = load_wikitext()
     meta = {
         "ref_model": hf_ref_model,
         "ref_kind": args.ref,
         "npu_model": model_name,
-        "tokenizer": model_name,
+        "tokenizer": tok_name,
         "dataset": DATASET,
         "dataset_sha256": dataset_sha,
         "ctx": args.ctx,
@@ -473,15 +511,14 @@ def main():
         # Which tensors a dequant reference replaces, and how they are read, is
         # code, so changed code gets a new base file too.
         meta["hook_sha256"] = dequant_code_sha256(_dequant_builder(adapter))
+    if tok_name != model_name:
+        # The base file stores token ids, so a tokenizer the adapter names
+        # keys it too. A model's own tokenizer follows its weights' revision.
+        meta["tokenizer_revision"] = _revision(tok_name)
     # The code that computes the reference is part of the key as well.
     ref_code = "".join(inspect.getsource(f) for f in (_longrope, _reference_logits))
     meta["reference_sha256"] = hashlib.sha256(ref_code.encode()).hexdigest()
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            {k: meta.get(k) for k in ("weights", "hook_sha256", "reference_sha256")},
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()[:8]
+    fingerprint = reference_fingerprint(meta)
     kind = args.ref
     if args.ref == "dequant" and _path_dependent(_dequant_builder(adapter)):
         kind = f"dequant-{args.path}"
@@ -501,7 +538,8 @@ def main():
             run_ref_phase(args, adapter, model_name, hf_ref_model, base_path, meta)
             return
         else:
-            cmd = [sys.executable, sys.argv[0]] + sys.argv[1:] + ["--phase", "ref"]
+            cmd = [reference_python(adapter), sys.argv[0]] + sys.argv[1:]
+            cmd += ["--phase", "ref"]
             print("[accuracy] reference phase (subprocess)...")
             rc = subprocess.run(cmd).returncode
             if rc != 0:

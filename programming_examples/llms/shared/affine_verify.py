@@ -62,11 +62,25 @@ def build_config(model):
     )
 
 
-def build_dequant_hf_model(model, npu_model_name, hf_ref_model, config):
+def dequant_weights(q4):
+    """(HF parameter name, fn(shape) -> values) of each Q4 matrix of the
+    canonical tensors `q4` (CanonicalWeights), dequantized. Their names are
+    the checkpoint's; the bf16 tensors stay the checkpoint's own."""
+    return [
+        (name, lambda shape, n=name: q4.dequant(n).reshape(shape))
+        for name, e in q4.entries.items()
+        if e["kind"] == "affine_q4_g32"
+    ]
+
+
+def build_dequant_hf_model(
+    model, npu_model_name, hf_ref_model, config, trust_remote_code=False
+):
     """The checkpoint with each Q4 matrix replaced by its logical affine-Q4
     values. The embedding stays the checkpoint's bf16. When the model ties its
     head to the embedding, the head gets its own Q4 copy, so the reference is
-    untied to hold both."""
+    untied to hold both. `trust_remote_code`: the checkpoint's own Python
+    implementation is the model."""
     from .affine_q4 import CanonicalWeights
 
     verify = str(LLMS / "verify")
@@ -75,12 +89,7 @@ def build_dequant_hf_model(model, npu_model_name, hf_ref_model, config):
     from dequant_reference import dequantized_reference
 
     q4 = CanonicalWeights(read_task(model)["assets"]["q4_root"])
-    weights = [
-        (name, lambda shape, n=name: q4.dequant(n).reshape(shape))
-        for name, e in q4.entries.items()
-        if e["kind"] == "affine_q4_g32"
-    ]
-    return dequantized_reference(hf_ref_model, weights)
+    return dequantized_reference(hf_ref_model, dequant_weights(q4), trust_remote_code)
 
 
 def _hold_device_lock(path="/tmp/mlir-air-npu.lock"):
@@ -152,9 +161,44 @@ class Runner:
         return DecodeStepRecord(lm_head_logits=logits, top1_token=int(logits.argmax()))
 
 
-def adapter(model):
+def pinned_snapshot(repo, revision, patterns):
+    """The files of `repo` at `revision` matching `patterns`, as a local
+    directory (from the HF cache when offline)."""
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.constants import HF_HUB_OFFLINE
+
+    return snapshot_download(
+        repo,
+        revision=revision,
+        allow_patterns=patterns,
+        local_files_only=HF_HUB_OFFLINE,
+    )
+
+
+TOKENIZER_FILES = ["tokenizer*", "special_tokens_map.json"]
+
+
+def reference_transformers(model):
+    """The Transformers version `model`'s requirements-reference.txt pins."""
+    for line in (LLMS / model / "requirements-reference.txt").read_text().splitlines():
+        name, sep, version = line.split("#")[0].strip().partition("==")
+        if sep and name.strip() == "transformers":
+            return version.strip()
+    raise ValueError(f"{model}/requirements-reference.txt pins no transformers")
+
+
+def adapter(model, tokenizer=None, remote_code_env=None):
     """The module-level names verify_runner.py, accuracy.py and lm_eval_npu.py
-    read from a verify adapter, for `model`."""
+    read from a verify adapter, for `model`.
+
+    tokenizer        (repo, revision) of the tokenizer, for a checkpoint that
+                     ships none
+    remote_code_env  for a checkpoint whose model is its own Python
+                     implementation: the environment variable naming the
+                     interpreter of its pinned reference environment
+                     (setup_reference_envs.py). The reference phases run
+                     there, with that implementation trusted.
+    """
     os.environ.setdefault("AIR_TARGET_DEVICE", "npu2")
     choices = {"instruct": spec(model)["checkpoint"]}
 
@@ -169,14 +213,45 @@ def adapter(model):
     def dequant(npu_model_name, hf_ref_model, config):
         return build_dequant_hf_model(model, npu_model_name, hf_ref_model, config)
 
-    return dict(
-        MODEL_CHOICES=choices,
-        DEFAULT_MODEL="instruct",
-        resolve_model=resolve_model,
-        hf_reference=lambda name: name,
-        build_config=lambda: build_config(model),
-        build_runner=build_runner,
-        build_dequant_hf_model=dequant,
-        # keys accuracy.py's dequant reference on the Q4 tensors
-        MODEL_SOURCE=q4_manifest(model),
+    names = {}
+    if tokenizer is not None:
+        names["tokenizer_name"] = lambda name: pinned_snapshot(
+            *tokenizer, TOKENIZER_FILES
+        )
+    if remote_code_env is not None:
+
+        def reference_python():
+            python = os.environ.get(remote_code_env)
+            if not python:
+                raise SystemExit(
+                    f"{model}'s reference runs in its pinned environment: set "
+                    f"{remote_code_env} (shared/setup_reference_envs.py)"
+                )
+            return python
+
+        def dequant_remote_code(npu_model_name, hf_ref_model, config):
+            return build_dequant_hf_model(
+                model, npu_model_name, hf_ref_model, config, trust_remote_code=True
+            )
+
+        names.update(
+            TRUST_REMOTE_CODE=True,
+            REFERENCE_TRANSFORMERS=reference_transformers(model),
+            reference_python=reference_python,
+            build_dequant_hf_model=dequant_remote_code,
+        )
+
+    return (
+        dict(
+            MODEL_CHOICES=choices,
+            DEFAULT_MODEL="instruct",
+            resolve_model=resolve_model,
+            hf_reference=lambda name: name,
+            build_config=lambda: build_config(model),
+            build_runner=build_runner,
+            build_dequant_hf_model=dequant,
+            # keys accuracy.py's dequant reference on the Q4 tensors
+            MODEL_SOURCE=q4_manifest(model),
+        )
+        | names
     )

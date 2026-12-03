@@ -86,7 +86,7 @@ def _rename_all(text, prefix):
         text = text.replace(name, f"%{prefix}_n{name[1:]}")
 
     # Symbol names (@seg, @herd) but NOT external kernel functions
-    extern_funcs = {"@silu_and_mul_bf16", "@zero_vectorized_bf16", "@matmul_bf16"}
+    extern_funcs = {"@zero_vectorized_bf16", "@matmul_bf16"}
     for name in sorted(set(re.findall(r"@[\w]+", text)), key=len, reverse=True):
         if name not in extern_funcs:
             text = text.replace(name, f"@{prefix}_{name[1:]}")

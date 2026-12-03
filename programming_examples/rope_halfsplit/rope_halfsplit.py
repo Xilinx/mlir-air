@@ -12,16 +12,11 @@ Applies rotary position embeddings to a 2D input [rows, head_dim] using the
 where half = head_dim/2 and the per-row cos/sin are streamed in as a
 precomputed look-up table (LUT) in the concatenated half-split layout
     LUT[row] = [cos_0, ..., cos_{half-1}, sin_0, ..., sin_{half-1}]
-matching `llama32_1b_weights.py:generate_rope_lut` and the kernel
-`rope_halfsplit.cc` that llama-3.2-1B actually links (`external_kernels.py:
-compile_rope`). This is **NOT** the interleaved variant in `rope_lut/` or
-`rope_sincos/` (those are decoys; their math does not match llama).
+matching `llama32_1b_weights.py:generate_rope_lut`. This is **NOT** the
+interleaved variant in `rope_lut/` or `rope_sincos/` (those are decoys; their
+math does not match llama).
 
-The rotation itself stays in C++: `air.extern("rope", link_with="rope.o")`
-declares the microkernel and stamps `link_with` on both the declaration and the
-herd, so the body here is pure dataflow. That is the point of the example --
-the arithmetic is the kernel's, and what AIR contributes is getting one row to
-each core and the result back.
+The rotation is `rope_rotate` below.
 
 Each row's RoPE is independent -- no cross-row dependency -- so rows are spread
 across an `herd_x x herd_y` AIE grid. Each tile uses 3 independent shim DMAs
@@ -29,15 +24,14 @@ across an `herd_x x herd_y` AIE grid. Each tile uses 3 independent shim DMAs
 capped at herd_x * herd_y <= 8 tiles (8x1 / 2x4 place, 8x2 / 4x4 / 8x4 do not).
 The best config is herd_x=8, herd_y=1 (full chip width).
 
-Each tile streams its rows one head_dim row per DMA / per kernel call (matching
-rope_halfsplit.cc's single-row signature and the llama prefill/decode
-builders). `herd_x` (AIE columns) is the scaling knob; the rows are interleaved
-across the herd so tile t handles rows t, t+total_tiles, ... A batched-DMA
-variant (multiple rows per L3<->L1 transfer with per-row subview kernel calls)
-was investigated but the air dependency pass mis-schedules the per-row subview
-writes under a single bulk output DMA (half the rows come back zero / NaN at
-rows_per_dma=2,4), so the faithful one-row-per-DMA structure is used -- see the
-performance notes.
+Each tile streams its rows one head_dim row per DMA (matching the llama
+prefill/decode builders). `herd_x` (AIE columns) is the scaling knob; the rows
+are interleaved across the herd so tile t handles rows t, t+total_tiles, ... A
+batched-DMA variant (multiple rows per L3<->L1 transfer with per-row subview
+kernel calls) was investigated but the air dependency pass mis-schedules the
+per-row subview writes under a single bulk output DMA (half the rows come back
+zero / NaN at rows_per_dma=2,4), so the faithful one-row-per-DMA structure is
+used -- see the performance notes.
 
 One difference from the raw-bindings version this replaces: the row offset is
 written as ordinary Python arithmetic on the coordinates,
@@ -55,9 +49,28 @@ from ml_dtypes import bfloat16
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, i32
+from air.api.types import bf16, f32
 from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
+
+
+def rope_rotate(x, lut, out, dims, rope_dims=None):
+    """Half-split RoPE of one row: `out = rotate(x[:rope_dims])` by `lut`, rows
+    of [cos | sin]; columns rope_dims..dims are copied through (partial rotary).
+
+    Products and the sub/add are f32; the result is rounded once.
+    """
+    r = rope_dims or dims
+    h = r // 2
+    x1, x2, c, s = x[0:h], x[h:r], lut[0:h], lut[h:r]
+
+    def f(v):
+        return ops.cast(v, f32)
+
+    out[0:h] = ops.cast(f(x1) * f(c) - f(x2) * f(s), out.dtype)
+    out[h:r] = ops.cast(f(x1) * f(s) + f(x2) * f(c), out.dtype)
+    if r < dims:
+        out[r:dims] = x[r:dims]
 
 
 def build_module(rows, head_dim, herd_x=8, herd_y=1, dtype=bf16):
@@ -79,11 +92,6 @@ def build_module(rows, head_dim, herd_x=8, herd_y=1, dtype=bf16):
     lut = air.tensor([total], dtype)
     dst = air.tensor([total], dtype)
 
-    # rope(input_row, lut_row, output_row, dims) from rope.o. The trailing
-    # dims argument is a scalar, so its element type has to be stated: the
-    # buffer types come from the buffers, an i32 does not.
-    rope = air.extern("rope", link_with="rope.o", scalars=[i32])
-
     with air.launch(name="rope_halfsplit") as launch:
 
         @launch.body
@@ -100,9 +108,15 @@ def build_module(rows, head_dim, herd_x=8, herd_y=1, dtype=bf16):
 
                         @herd.body
                         def _(tx, ty):
-                            l1_in = air.alloc([head_dim], dtype, scope=herd.private())
-                            l1_lut = air.alloc([head_dim], dtype, scope=herd.private())
-                            l1_out = air.alloc([head_dim], dtype, scope=herd.private())
+                            l1_in = air.alloc(
+                                [head_dim], dtype, scope=herd.private(), vector=16
+                            )
+                            l1_lut = air.alloc(
+                                [head_dim], dtype, scope=herd.private(), vector=16
+                            )
+                            l1_out = air.alloc(
+                                [head_dim], dtype, scope=herd.private(), vector=16
+                            )
 
                             # Strides by total_tiles rows; each core picks its
                             # own row out of the group, so tile t handles rows
@@ -113,7 +127,7 @@ def build_module(rows, head_dim, herd_x=8, herd_y=1, dtype=bf16):
                                 ops.load(l1_in, src[lo : lo + head_dim])
                                 ops.load(l1_lut, lut[lo : lo + head_dim])
 
-                                rope(l1_in, l1_lut, l1_out, head_dim)
+                                rope_rotate(l1_in, l1_lut, l1_out, head_dim)
 
                                 ops.store(l1_out, dst[lo : lo + head_dim])
 
@@ -122,7 +136,7 @@ def build_module(rows, head_dim, herd_x=8, herd_y=1, dtype=bf16):
 
 def rope_halfsplit_reference(input_flat, lut_flat, head_dim):
     """Full-output FP32 half-split RoPE reference (HuggingFace Llama rotate_half /
-    apply_rotary_pos_emb), matching rope_halfsplit.cc.
+    apply_rotary_pos_emb), matching rope_rotate.
 
     LUT row layout: [cos_0..cos_{half-1}, sin_0..sin_{half-1}].
         out[i]        = x[i]*cos[i] - x[i+half]*sin[i]
@@ -146,7 +160,7 @@ def rope_halfsplit_reference(input_flat, lut_flat, head_dim):
 
 def generate_rope_lut(rows, head_dim, dtype=bfloat16, theta=500000.0):
     """Generate the half-split [cos..., sin...] RoPE LUT (concatenated layout),
-    matching llama32_1b_weights.py:generate_rope_lut and rope_halfsplit.cc.
+    matching llama32_1b_weights.py:generate_rope_lut.
 
     For position pos and dimension index i (i < head_dim/2):
         freq_i = 1 / (theta ^ (2*i / head_dim));  angle = pos * freq_i
@@ -175,7 +189,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="rope_halfsplit.py",
         description="Builds, runs, and tests the standalone half-split RoPE kernel "
-        "(HuggingFace Llama convention, matching rope_halfsplit.cc)",
+        "(HuggingFace Llama convention)",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("-p", "--print-module-only", action="store_true")

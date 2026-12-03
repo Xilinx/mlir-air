@@ -634,14 +634,13 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         f"\n{'='*60}\nCompiling Qwen3-4B prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
-    from air_examples.llms.shared.infra.external_kernels import compile_rope
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_qknorm_rope_multi import (
         rms_qkv_qknorm_rope_gemm_specs,
     )
 
     # One mm.o per external GEMM spec (QKV, O, Gate/Up, Down); direct-codegen
-    # needs NO external .o. rope.o for head_dim=128.
+    # needs NO external .o.
     compile_gemm_objects(
         rms_qkv_qknorm_rope_gemm_specs(seq_len, emb_dim, q_dim, kv_dim, gemm_spec)
         + [
@@ -649,10 +648,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
             for k, n in ((q_dim, emb_dim), (emb_dim, hidden_dim), (hidden_dim, emb_dim))
         ]
     )
-    compile_rope()
-    from air_examples.llms.shared.infra.external_kernels import compile_silu_and_mul
-
-    compile_silu_and_mul()  # silu_and_mul.o for the standalone NPU SwiGLU ELF
 
     print("\n--- rms_qkv_qknorm_rope (FUSED: RMSNorm+QKV+QK-norm+RoPE, 8 launches) ---")
     fused_mod, fused_scratch = build_rms_qkv_qknorm_rope_module(seq_len, config)

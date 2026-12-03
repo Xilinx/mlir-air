@@ -531,8 +531,8 @@ def build_rms_qkv_bias_rope_module(
         # bias V: in=v_pad(arg8), bias=bv(arg11), out=v_b(arg14).
         KernelSlice(bias_v_ir, "bv", {0: 8, 1: 11, 2: 14}, private_from=False),
         # RoPE consumes the bias outputs (arg12/arg13), not the raw GEMM outs.
-        KernelSlice(rope_q_ir, "rq", {0: 12, 1: 15, 2: 17}, extern_syms={"@rope"}),
-        KernelSlice(rope_k_ir, "rk", {0: 13, 1: 16, 2: 18}, extern_syms={"@rope"}),
+        KernelSlice(rope_q_ir, "rq", {0: 12, 1: 15, 2: 17}),
+        KernelSlice(rope_k_ir, "rk", {0: 13, 1: 16, 2: 18}),
     ]
 
     module = stitch_elf(
@@ -671,8 +671,8 @@ def build_rms_qkv_bias_rope_gemv_module(
         KernelSlice(bias_q_ir, "bq", {0: 4, 1: 9, 2: 12}, private_from=False),
         KernelSlice(bias_k_ir, "bk", {0: 6, 1: 10, 2: 13}, private_from=False),
         KernelSlice(bias_v_ir, "bv", {0: 8, 1: 11, 2: 14}, private_from=False),
-        KernelSlice(rope_q_ir, "rq", {0: 12, 1: 15, 2: 17}, extern_syms={"@rope"}),
-        KernelSlice(rope_k_ir, "rk", {0: 13, 1: 16, 2: 18}, extern_syms={"@rope"}),
+        KernelSlice(rope_q_ir, "rq", {0: 12, 1: 15, 2: 17}),
+        KernelSlice(rope_k_ir, "rk", {0: 13, 1: 16, 2: 18}),
     ]
     module = stitch_elf(
         "rms_qkv_bias_rope_gemv",
@@ -682,7 +682,6 @@ def build_rms_qkv_bias_rope_gemv_module(
             "@zero_vectorized_bf16",
             "@matvec_vectorized_bf16_bf16",
             "@linalg_fill_bf16",
-            "@rope",
         },
         debug_dump_path="/tmp/debug_rms_qkv_bias_rope_gemv.mlir",
     )

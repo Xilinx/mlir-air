@@ -11,5 +11,7 @@ COMMON = DFLASH / "common"
 EXAMPLES = HERE.parents[2]
 REPO = EXAMPLES.parent
 FUSED = EXAMPLES / "fused_decode"
+# Model directories whose sources this example's builds use.
+MODEL_DIRS = (HERE,)
 if str(DFLASH) not in sys.path:
     sys.path.insert(0, str(DFLASH))
