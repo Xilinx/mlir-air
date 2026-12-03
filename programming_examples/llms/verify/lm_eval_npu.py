@@ -68,8 +68,9 @@ TASK_METRICS = {
 # answers. Loglikelihood tasks score fixed continuations and stay plain.
 CHAT_TASKS = {"gsm8k"}
 # A template with a thinking mode would spend the generation budget on it;
-# templates without one ignore the argument.
-CHAT_ARGS = {"enable_thinking": False}
+# templates without one ignore the argument. gpt-oss always reasons before it
+# answers, so its template gets the shortest setting it has instead.
+CHAT_ARGS = {"enable_thinking": False, "reasoning_effort": "low"}
 
 
 def _lm_class():
