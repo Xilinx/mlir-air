@@ -15,6 +15,8 @@ Qwen/Qwen3-8B
 FastFlowLM/Qwen3-8B-NPU2@941c148c228496682e95c413cb90025f73200af2
 Qwen/Qwen3-8B@b968826d9c46dd6066d109eabc6255188de91218
 z-lab/Qwen3-8B-DFlash-b16@9b41424b7109f9c5413454f481b09a82b85333f4
+# DFlare drafter for the same Qwen3-8B target (llms/dflash/qwen3_8b_dflare).
+AngelSlim/Qwen3-8b-dflare@55e2c8d86d76ce1e79fa3b8642c7f80091285a82
 
 # Qwen2.5-7B-Instruct is listed ONCE, not as a pair: FastFlowLM publishes no
 # Qwen2.5-7B bundle, so llms/qwen25_7b_q4nx quantizes this checkpoint to Q4NX on
