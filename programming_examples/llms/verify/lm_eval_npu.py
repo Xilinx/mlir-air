@@ -273,6 +273,28 @@ def rendered_template(tokenizer):
     )
 
 
+def reference_cache(args, hf_ref_model, key):
+    """The reference's file: the one --ref-cache names (the auto phase hands
+    its subprocess the file it will read, so a template that renders
+    differently by then cannot send the two to different files), else the
+    one the settings' key names."""
+    if args.ref_cache:
+        return Path(args.ref_cache)
+    name = f"{hf_ref_model.replace('/', '--')}.lm_eval.{'+'.join(args.tasks)}.{key}"
+    return Path(args.cache_dir) / f"{name}.json"
+
+
+def check_same_template(tokenizer, keyed):
+    """Stop if the template renders differently now than when the reference
+    was keyed (a date in it changed during the run): the NPU would answer
+    other prompts than the reference was scored on."""
+    if rendered_template(tokenizer) != keyed:
+        raise SystemExit(
+            "the chat template renders differently than when this run started "
+            "(its date changed); run again so both sides see the same prompts"
+        )
+
+
 def _top_task(sub):
     """The TASK_METRICS task a (sub)task belongs to: mmlu_anatomy -> mmlu."""
     return next((t for t in TASK_METRICS if sub == t or sub.startswith(t + "_")), sub)
@@ -388,6 +410,8 @@ def main():
     p.add_argument("--prefill-len", type=int, default=2048)
     p.add_argument("--ref-batch", type=int, default=1)
     p.add_argument("--phase", choices=["auto", "ref", "npu"], default="auto")
+    # the auto phase's reference subprocess writes the file its parent reads
+    p.add_argument("--ref-cache", default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--cache-dir",
         default=os.environ.get("LLM_ACCURACY_CACHE", str(DEFAULT_CACHE)),
@@ -429,9 +453,7 @@ def main():
     if any(chat.values()):
         settings["template"] = rendered_template(tokenizer)
     key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
-    cache = Path(args.cache_dir) / (
-        f"{hf_ref_model.replace('/', '--')}.lm_eval.{'+'.join(args.tasks)}.{key}.json"
-    )
+    cache = reference_cache(args, hf_ref_model, key)
     cache.parent.mkdir(parents=True, exist_ok=True)
 
     if args.phase == "ref":
@@ -440,10 +462,13 @@ def main():
     if args.phase == "auto" and not cache.exists():
         print("[lm_eval_npu] reference phase (subprocess)...", flush=True)
         cmd = [reference_python(adapter), sys.argv[0]] + sys.argv[1:]
-        rc = subprocess.run(cmd + ["--phase", "ref"]).returncode
+        cmd += ["--phase", "ref", "--ref-cache", str(cache)]
+        rc = subprocess.run(cmd).returncode
         if rc != 0:
             sys.exit(rc)
     ref = json.loads(cache.read_text())
+    if "template" in settings:
+        check_same_template(tokenizer, settings["template"])
 
     print(f"[lm_eval_npu] building NPU runner ({args.runner})...", flush=True)
     runner = adapter.build_runner(

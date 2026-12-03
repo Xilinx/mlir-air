@@ -156,6 +156,17 @@ class PlainGreedyTest(unittest.TestCase):
         self.assertEqual(gc.pad_token_id, 9)
 
 
+class DatedTemplate:
+    """A tokenizer whose chat template writes a date into its system prompt."""
+
+    def __init__(self, date):
+        self.date, self.kwargs = date, None
+
+    def apply_chat_template(self, messages, **kwargs):
+        self.kwargs = kwargs
+        return f"Current date: {self.date}\n{messages[-1]['content']}"
+
+
 class StatsTest(unittest.TestCase):
     def test_chat_only_for_chat_tasks_when_both_sides_have_a_template(self):
         chat = SimpleNamespace(chat_template="{{ messages }}")
@@ -170,19 +181,25 @@ class StatsTest(unittest.TestCase):
         # A template that writes the date into its system prompt renders
         # differently on another day, so a cached reference keyed on it is
         # not reused for prompts it was not scored on.
-        class DatedTemplate:
-            def __init__(self, date):
-                self.date, self.kwargs = date, None
-
-            def apply_chat_template(self, messages, **kwargs):
-                self.kwargs = kwargs
-                return f"Current date: {self.date}\n{messages[-1]['content']}"
-
         a, b = DatedTemplate("2026-12-02"), DatedTemplate("2026-12-03")
         self.assertNotEqual(le.rendered_template(a), le.rendered_template(b))
         self.assertEqual(le.rendered_template(a), le.rendered_template(a))
         for k, v in le.CHAT_ARGS.items():
             self.assertEqual(a.kwargs[k], v)
+
+    def test_a_date_change_during_the_run_stops_it(self):
+        keyed = le.rendered_template(DatedTemplate("2026-12-02"))
+        le.check_same_template(DatedTemplate("2026-12-02"), keyed)
+        with self.assertRaises(SystemExit):
+            le.check_same_template(DatedTemplate("2026-12-03"), keyed)
+
+    def test_the_reference_subprocess_writes_the_file_its_parent_reads(self):
+        args = SimpleNamespace(ref_cache=None, cache_dir="/c", tasks=["gsm8k"])
+        own = le.reference_cache(args, "org/m", "abcd1234")
+        self.assertEqual(own, Path("/c/org--m.lm_eval.gsm8k.abcd1234.json"))
+        # The subprocess is handed the parent's file, whatever key it computes.
+        args.ref_cache = str(own)
+        self.assertEqual(le.reference_cache(args, "org/m", "ffff0000"), own)
 
     def test_mcnemar(self):
         self.assertEqual(le.mcnemar_p(0, 0), 1.0)

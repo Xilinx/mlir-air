@@ -124,5 +124,49 @@ class GptOssDequantWeightsTest(unittest.TestCase):
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
 
 
+class NpuLockTest(unittest.TestCase):
+    """The runner holds the shared NPU lock from before its first hardware
+    context, with stand-ins for the decode and the fused prefill."""
+
+    def test_lock_is_held_before_the_first_hardware_context(self):
+        from types import ModuleType, SimpleNamespace
+        from unittest import mock
+
+        ad = importlib.import_module(
+            "air_examples.llms.gpt_oss_20b_q4nx.verify_adapter"
+        )
+        events = []
+
+        class Lock:
+            def __init__(self, path):
+                self.path = path
+
+            def acquire(self):
+                events.append(("lock", self.path))
+
+        class Decoder:
+            def __init__(self, *args):
+                events.append(("decoder",))
+                self.bo = {"WE": None}
+
+        dec = ModuleType("gpt_oss_20b_q4nx_decode")
+        dec.compile_decode = lambda *a: ("elf", "kernel")
+        dec.NpuDecoder = Decoder
+        gw = ModuleType("gpt_oss_20b_q4nx_weights")
+        gw.N_LAYERS = 1
+        gw.GptOssQ4nx = lambda: SimpleNamespace(final_norm=lambda: None)
+        pre = ModuleType("prefill")
+        pre.MIN_PREFILL = 32
+        fused = ModuleType("prefill_fused")
+        fused.GptOssFused = lambda *a, **k: events.append(("prefill",))
+        fakes = {m.__name__: m for m in (dec, gw, pre, fused)}
+        with mock.patch.dict(sys.modules, fakes), mock.patch.object(
+            ad.filelock, "FileLock", Lock
+        ), mock.patch.dict("os.environ", {"FUSED_PREFILL_DIR": "/fused"}):
+            ad.NpuRunner(max_seq=64)
+        self.assertEqual([e[0] for e in events], ["lock", "decoder", "prefill"])
+        self.assertTrue(events[0][1].endswith("npu.lock"))
+
+
 if __name__ == "__main__":
     unittest.main()
