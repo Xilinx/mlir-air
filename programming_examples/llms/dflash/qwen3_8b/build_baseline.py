@@ -10,7 +10,7 @@ import shutil
 import subprocess
 
 from air.backend.compile_cache import run_compiler
-from paths import HERE, COMMON
+from paths import HERE, COMMON, MODEL_DIRS
 from common.build_identity import build_identity, check_existing, digest
 from target_config import FUSED
 
@@ -20,7 +20,7 @@ def main():
     p.add_argument("--output", required=True, type=Path)
     a = p.parse_args()
     out = a.output.resolve()
-    identity = build_identity("baseline", HERE)
+    identity = build_identity("baseline", MODEL_DIRS)
     if out.exists():
         check_existing(out, identity)
         return

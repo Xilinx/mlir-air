@@ -121,7 +121,7 @@ help:
 	@echo "  make layer-gate-shared  Score KV-SHARED layers ($(GATE_PAIRS)), two-layer builds"
 	@echo "  make verify-topk        Shared top-k gate vs the bf16 HF reference (capped)"
 	@echo "  make verify-full        Same, over the whole prompt file"
-	@echo "  make accuracy           PPL + KL divergence vs the bf16 HF reference on wikitext-2 (RUN_LBUILD=2048)"
+	@echo "  make accuracy           PPL + KL divergence vs the HF reference on wikitext-2 (ACC_REF=bf16|dequant, RUN_LBUILD=2048)"
 	@echo "  make tasks              GSM8K / MMLU on the NPU and on the bf16 HF reference (RUN_LBUILD=2048)"
 	@echo "  make diagnosis          Single-prompt lens through the shared runner"
 	@echo ""
@@ -345,9 +345,10 @@ clean:
 	rm -rf $(srcdir)/_q4nx_cache_seq* $(CURDIR)/_q4nx_cache_seq* $(srcdir)/build_peano $(FUSED_DIR) 2>/dev/null || true
 	@echo "Gemma4 caches and the PLE decode build removed."
 
-## `make accuracy` (teacher-forced PPL + KL divergence against the bf16 HF
-## reference on wikitext-2) and `make tasks` (GSM8K / MMLU scores on the NPU
-## and on that reference), verify/accuracy.mk, through the verify adapter.
+## `make accuracy` (teacher-forced PPL + KL divergence on wikitext-2 against
+## the bf16 HF reference, or with ACC_REF=dequant against it with the bundle's
+## weights dequantized) and `make tasks` (GSM8K / MMLU scores on the NPU and on
+## the bf16 reference), verify/accuracy.mk, through the verify adapter.
 ## Their 2048-token sequences need the fused prefill and a decode built for
 ## them (`make compile-fused-prefill compile-decode-elf RUN_LBUILD=2048`).
 ACC_MODEL := $(MODEL_CHOICE)

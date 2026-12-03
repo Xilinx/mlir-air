@@ -69,3 +69,41 @@ extern "C" void bfp_prepass_norm(const float *x, const float *weight,
     aie::store_v(out + j, result.to_vector<bfloat16>());
   }
 }
+
+// DFlare layer fusion. parameters holds the BF16-valued (layer, tap)
+// coefficients padded to 64 floats, then the hidden-norm weights. acc +=
+// coefficient * tap in FP32 with BF16 operands; the last tap rounds the sum to
+// BF16, as the BF16 einsum does.
+#define DFLARE_COEFFICIENTS 64
+
+extern "C" void dflare_fuse_zero(float *acc) {
+  for (int j = 0; j < BFP_PREPASS_HIDDEN; j += 16)
+    aie::store_v(acc + j, aie::zeros<float, 16>());
+}
+
+extern "C" void dflare_fuse_acc(float *acc, const bfloat16 *tap,
+                                const float *parameters, int index, int last) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  const aie::vector<bfloat16, 16> c =
+      aie::accum<accfloat, 16>(aie::broadcast<float, 16>(parameters[index]))
+          .to_vector<bfloat16>();
+  for (int j = 0; j < BFP_PREPASS_HIDDEN; j += 16) {
+    aie::accum<accfloat, 16> sum(aie::load_v<16>(acc + j));
+    sum = aie::mac(sum, aie::load_v<16>(tap + j), c);
+    if (last)
+      sum = aie::accum<accfloat, 16>(sum.to_vector<bfloat16>());
+    aie::store_v(acc + j, sum.to_vector<float>());
+  }
+}
+
+extern "C" void dflare_fuse_norm(const float *acc, const float *parameters,
+                                 bfloat16 *out) {
+  bfp_prepass_norm(acc, parameters + DFLARE_COEFFICIENTS, out);
+}
+
+// One layer's eight K heads. lut holds every layer's K-norm weights, then
+// this row's RoPE cosines and sines.
+extern "C" void dflare_key_layer(const float *key, const float *lut, float *out,
+                                 int layer, int layers) {
+  prepass_key_heads(key, lut + layer * 128, lut + layers * 128, out);
+}

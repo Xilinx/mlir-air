@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Prepare cached decode and prefill weights from the pinned model pair."""
 
+from __future__ import annotations
+
 import argparse
 import json
 from pathlib import Path
@@ -13,10 +15,19 @@ from types import ModuleType
 from common.prepare_target_8b import sha
 
 
-def main(model_dir: Path, model_paths: ModuleType):
+def _script(name, model_dir, base_dir):
+    path = Path(model_dir) / name
+    if path.exists() or base_dir is None:
+        return path
+    return Path(base_dir) / name
+
+
+def main(model_dir: Path, model_paths: ModuleType, base_dir: Path | None = None):
     """Prepare and check the caches of the model in `model_dir`.
 
-    `model_paths` is the model's module of checkpoint and cache locations.
+    `model_paths` is the model's module of checkpoint and cache locations. A
+    preparation script missing from `model_dir` is taken from `base_dir`, the
+    example it extends.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -53,7 +64,7 @@ def main(model_dir: Path, model_paths: ModuleType):
     for directory, script, options in steps:
         if not directory.exists():
             subprocess.run(
-                [sys.executable, str(model_dir / script), *options],
+                [sys.executable, str(_script(script, model_dir, base_dir)), *options],
                 check=True,
             )
         receipt = json.loads((directory / "manifest.json").read_text())
