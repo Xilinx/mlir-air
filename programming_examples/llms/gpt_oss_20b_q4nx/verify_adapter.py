@@ -34,10 +34,12 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import types
 from dataclasses import dataclass
 from pathlib import Path
 
+import filelock
 import numpy as np
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -211,6 +213,10 @@ class NpuRunner:
         if not fused:
             raise SystemExit("FUSED_PREFILL_DIR: no fused prefill build given")
         self.w = gw.GptOssQ4nx()
+        # The device is held from the first hardware context to the last
+        # dispatch, as the inference driver holds it.
+        self.lock = filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock"))
+        self.lock.acquire()
         self.npu = dec.NpuDecoder(elf, kernel, self.maxl, range(gw.N_LAYERS), self.w)
         self.pf = prefill_fused.GptOssFused(
             Path(fused), self.w, we=(self.npu.bo["WE"], 0)
