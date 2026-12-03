@@ -21,6 +21,9 @@
 #   make profile         Time per token at context CTX, no reference
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 #   make profile-prefill TTFT of a CTX-token prompt
+#   make accuracy        PPL + KL divergence against HF bf16 or the bundle
+#                        dequantized, on wikitext-2 (verify/accuracy.mk)
+#   make tasks           GSM8K / MMLU on the NPU and on HF bf16
 #
 # With FUSED_PREFILL_DIR= the prompt goes through the decode a token at a time.
 
@@ -113,3 +116,16 @@ profile-prefill: $(BUNDLE) $(FUSED_DEP)
 
 clean:
 	rm -rf $(BUILD_DIR) build_* $(FUSED_DIR) *.o
+
+## `make accuracy` and `make tasks` (verify/accuracy.mk) drive the adapter's
+## decode, built here at ACC_MAXL positions, which must cover their sequence
+## length (accuracy.py --ctx, lm_eval_npu.py --prefill-len), and its fused
+## prefill (FUSED_PREFILL_DIR) for prefill_logits.
+ACC_MAXL ?= 2048
+ACC_MODEL := $(MODEL_CHOICE)
+ACC_DIR := $(srcdir)/..
+ACC_ENV := QWEN3C_VERIFY_DIR=$(CURDIR)/build_accuracy QWEN3C_VERIFY_MAXL=$(ACC_MAXL)
+
+accuracy tasks: $(BUNDLE) $(FUSED_DEP)
+
+include $(srcdir)/../verify/accuracy.mk
