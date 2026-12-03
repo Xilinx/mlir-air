@@ -142,6 +142,12 @@ HuggingFaceTB/SmolLM3-3B@a07cc9a04f16550a088caea529712d1d335b0ac1
 allenai/OLMo-2-0425-1B-Instruct@48d788eca847d4d7548f375ad03d3c9312f6139e
 apple/OpenELM-1_1B-Instruct@effd796da2a77361d7360e45e54c7cc14bc5df2a
 microsoft/phi-2@810d367871c1d460086d9f82db8696f2e0a0fcd0
+# OpenELM's checkpoint ships no tokenizer; its model card tokenizes with
+# meta-llama/Llama-2-7b-hf's, which is gated. NousResearch's ungated mirror has
+# the same tokenizer.model; only its tokenizer files are fetched
+# (utils/hf_disk_budget.py TOKENIZER_ONLY). Read by openelm_1b_q4nx's
+# verify_adapter.py.
+NousResearch/Llama-2-7b-hf@8efe6c9b93655b934e27bd9981e3ec13e55aee9d
 
 # Whisper large-v3-turbo (speech to text), llms/whisper_v3_turbo_q4nx:
 # FastFlowLM's Q4NX bundle, the original checkpoint (the BF16 reference

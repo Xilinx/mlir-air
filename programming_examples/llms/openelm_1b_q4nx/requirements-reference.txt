@@ -1,3 +1,8 @@
 torch
 safetensors
 transformers==4.39.3
+# The verify/ tools' reference phases import lm_eval, and with it `datasets`,
+# from the environment this one shares (setup_reference_envs.py). Datasets from
+# 5.1 need huggingface_hub 1.x, which Transformers 4.39.3 does not accept;
+# install the last range that works with both here, where it takes precedence.
+datasets>=4.2,<5.1
