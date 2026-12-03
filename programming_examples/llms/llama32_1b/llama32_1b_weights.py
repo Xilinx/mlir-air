@@ -416,7 +416,7 @@ def generate_rope_lut(
     """Generate a pre-computed RoPE (Rotary Position Embedding) look-up table.
 
     The LUT uses concatenated layout: [cos_0, ..., cos_{half-1}, sin_0, ..., sin_{half-1}]
-    matching the half-split RoPE kernel (rope_halfsplit.cc) and HuggingFace Llama convention.
+    matching the half-split RoPE (rope_halfsplit/) and HuggingFace Llama convention.
 
     For position *pos* and dimension index *i* (0-indexed, i < head_dim/2):
         freq_i           = 1.0 / (theta ^ (2*i / head_dim))

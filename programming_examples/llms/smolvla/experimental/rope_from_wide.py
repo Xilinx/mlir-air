@@ -33,8 +33,8 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 from ml_dtypes import bfloat16
 from air import api as air
 from air.api import ops
-from air.api.types import i32
 from air_examples.llms.shared.builders.rms_gemms_rope_multi import _api_dtype
+from air_examples.rope_halfsplit.rope_halfsplit import rope_rotate
 
 
 def build_rope_from_wide(
@@ -66,8 +66,6 @@ def build_rope_from_wide(
     LUT = air.tensor([seq_len * n_heads_here * head_dim], dtype)
     OUT = air.tensor([seq_len, out_cols], dtype)
 
-    rope = air.extern("rope", link_with="rope.o", scalars=[i32])
-
     with air.launch(name="rope_from_wide") as launch:
 
         @launch.body
@@ -84,9 +82,15 @@ def build_rope_from_wide(
 
                         @h.body
                         def _(tx, ty):
-                            l1_in = air.alloc([head_dim], dtype, scope=h.private())
-                            l1_lut = air.alloc([head_dim], dtype, scope=h.private())
-                            l1_out = air.alloc([head_dim], dtype, scope=h.private())
+                            l1_in = air.alloc(
+                                [head_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_lut = air.alloc(
+                                [head_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_out = air.alloc(
+                                [head_dim], dtype, scope=h.private(), vector=16
+                            )
 
                             for local_row in air.sequential(0, rows_per_tile):
                                 row = local_row + tx * rows_per_tile
@@ -97,7 +101,7 @@ def build_rope_from_wide(
 
                                     ops.load(l1_in, IN[row, c0 : c0 + head_dim])
                                     ops.load(l1_lut, LUT[lut_off : lut_off + head_dim])
-                                    rope(l1_in, l1_lut, l1_out, head_dim)
+                                    rope_rotate(l1_in, l1_lut, l1_out, head_dim)
                                     ops.store(
                                         l1_out,
                                         OUT[

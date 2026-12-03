@@ -18,8 +18,8 @@ extern "C" {
 // floats, so gate block jb pairs with up block jb + NB/2 and the output block
 // jb has the same layout at half the width. g and u are narrowed to bf16 with
 // conv_even (as the f32_to_bf16_mn drain does), then the SiLU math is
-// silu_and_mul_bf16's under FLOOR, the rounding a freshly loaded core runs that
-// kernel with; together that keeps the output bit-identical to the
+// ops.silu's under FLOOR, the rounding a freshly loaded core runs with;
+// together that keeps the output bit-identical to the
 // GEMM-drain -> silu_and_mul launch pair it replaces.
 void SYM(f32_to_bf16_swiglu_mn)(float *src, bfloat16 *dst) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);

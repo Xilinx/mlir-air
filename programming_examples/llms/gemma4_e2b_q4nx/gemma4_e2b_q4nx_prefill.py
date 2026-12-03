@@ -549,7 +549,7 @@ def build_rms_q(seq_len, cls, herd_m=8, herd_n=4):
             extern_syms=_gemm_externs(q_spec),
         ),
         KernelSlice(qn_ir, "qn", {0: 4, 1: 5, 2: 6}, private_from=False),
-        KernelSlice(rq_ir, "rq", {0: 6, 1: 7, 2: 8}, extern_syms={"@rope"}),
+        KernelSlice(rq_ir, "rq", {0: 6, 1: 7, 2: 8}),
     ]
     module = stitch_elf(K_RMS_Q(cls), base_args, slices, scratch_args=scratch_args)
     print(f"  {K_RMS_Q(cls)} module: {len(str(module).splitlines())} lines, parsed OK")
@@ -603,7 +603,7 @@ def build_k(seq_len, cls, herd_m=8, herd_n=4):
             extern_syms=_gemm_externs(spec),
         ),
         KernelSlice(kn_ir, "kn", {0: 2, 1: 3, 2: 4}, private_from=False),
-        KernelSlice(rk_ir, "rk", {0: 4, 1: 5, 2: 6}, extern_syms={"@rope"}),
+        KernelSlice(rk_ir, "rk", {0: 4, 1: 5, 2: 6}),
     ]
     module = stitch_elf(K_K(cls), base_args, slices, scratch_args=scratch_args)
     print(f"  {K_K(cls)} module: {len(str(module).splitlines())} lines, parsed OK")
@@ -1214,8 +1214,6 @@ def compile_all_kernels(cache, seq_len, verbose=False):
 
     from air_examples.llms.shared.infra.external_kernels import (
         compile_gemm_mm,
-        compile_rope,
-        compile_gelu_and_mul,
     )
 
     # External microkernels, compiled FIRST so prepare_air_project copies them
@@ -1243,8 +1241,6 @@ def compile_all_kernels(cache, seq_len, verbose=False):
         sym_suffix=_PLE_PROJ_TAG,
         out_name=f"mm{_PLE_PROJ_TAG}.o",
     )
-    compile_rope()  # rope_halfsplit.cc; head_dim is a runtime arg
-    compile_gelu_and_mul()
 
     scratch = {}
 

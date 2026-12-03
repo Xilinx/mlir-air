@@ -75,7 +75,7 @@ from air.backend.xrt import XRTBackend
 
 from air import api as air
 from air.api import ops
-from air.api.types import f32, i32
+from air.api.types import f32
 
 # programming_examples/ is published as the air_examples package rather than put
 # on sys.path: every directory under it would otherwise become a top-level
@@ -90,6 +90,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 from air_examples.llms.shared.builders.rms_gemms_rope_multi import _api_dtype
 
+from air_examples.rope_halfsplit.rope_halfsplit import rope_rotate
 from air_examples.llms.shared.infra.stitching import (
     _wrap_ir_in_launch,
     stitch_elf,
@@ -215,8 +216,6 @@ def _build_rope_1d(n_rows, embed_dim, np_dtype, herd_x=1, target="npu2"):
     LUT = air.tensor([total], dtype)
     OUT = air.tensor([total], dtype)
 
-    rope = air.extern("rope", link_with="rope.o", scalars=[i32])
-
     with air.launch(name="rope_1d") as launch:
 
         @launch.body
@@ -233,9 +232,15 @@ def _build_rope_1d(n_rows, embed_dim, np_dtype, herd_x=1, target="npu2"):
 
                         @h.body
                         def _(tx, ty):
-                            l1_in = air.alloc([embed_dim], dtype, scope=h.private())
-                            l1_lut = air.alloc([embed_dim], dtype, scope=h.private())
-                            l1_out = air.alloc([embed_dim], dtype, scope=h.private())
+                            l1_in = air.alloc(
+                                [embed_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_lut = air.alloc(
+                                [embed_dim], dtype, scope=h.private(), vector=16
+                            )
+                            l1_out = air.alloc(
+                                [embed_dim], dtype, scope=h.private(), vector=16
+                            )
 
                             for local_row in air.sequential(0, rows_per_tile):
                                 row = (
@@ -244,7 +249,7 @@ def _build_rope_1d(n_rows, embed_dim, np_dtype, herd_x=1, target="npu2"):
 
                                 ops.load(l1_in, IN[row : row + embed_dim])
                                 ops.load(l1_lut, LUT[row : row + embed_dim])
-                                rope(l1_in, l1_lut, l1_out, embed_dim)
+                                rope_rotate(l1_in, l1_lut, l1_out, embed_dim)
                                 ops.store(l1_out, OUT[row : row + embed_dim])
 
     return launch.build(target=target)
@@ -255,7 +260,6 @@ _EXTERN_FUNCS = {
     "@zero_vectorized_bf16",  # RMSNorm (if used)
     "@matvec_vectorized_bf16_bf16",  # GEMV
     "@linalg_fill_bf16",  # GEMV
-    "@rope",  # RoPE
 }
 
 

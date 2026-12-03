@@ -694,7 +694,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
 
     from air_examples.llms.shared.infra.external_kernels import (
         compile_gemm_mm,
-        compile_rope,
     )
 
     # Compile exactly the external recipes selected for this length. Q/O and
@@ -717,10 +716,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
             sym_suffix=spec["sym_suffix"],
             out_name=spec["obj"],
         )
-    compile_rope()
-    from air_examples.llms.shared.infra.external_kernels import compile_silu_and_mul
-
-    compile_silu_and_mul()  # silu_and_mul.o for the standalone NPU SwiGLU ELF
 
     print("\n--- rms_qkv_bias_rope (FUSED: RMSNorm+QKV+bias+RoPE) ---")
     fused_mod, _ = build_rms_qkv_bias_rope_module(seq_len, config)

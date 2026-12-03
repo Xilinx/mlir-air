@@ -488,8 +488,8 @@ def build_rms_qkv_qknorm_rope_module(
         # QK-norm K: in=k(arg6), weight=k_norm(arg10), out=k_n(arg12).
         KernelSlice(qkn_k_ir, "kn", {0: 6, 1: 10, 2: 12}, private_from=False),
         # RoPE consumes the QK-norm outputs (arg11/arg12), not the raw GEMM outs.
-        KernelSlice(rope_q_ir, "rq", {0: 11, 1: 13, 2: 15}, extern_syms={"@rope"}),
-        KernelSlice(rope_k_ir, "rk", {0: 12, 1: 14, 2: 16}, extern_syms={"@rope"}),
+        KernelSlice(rope_q_ir, "rq", {0: 11, 1: 13, 2: 15}),
+        KernelSlice(rope_k_ir, "rk", {0: 12, 1: 14, 2: 16}),
     ]
 
     module = stitch_elf(
@@ -626,8 +626,8 @@ def build_rms_qkv_qknorm_rope_gemv_module(
         KernelSlice(v_ir, "v", {0: 7, 1: 2, 2: 8}, private_from=False),
         KernelSlice(qkn_q_ir, "qn", {0: 4, 1: 9, 2: 11}, private_from=False),
         KernelSlice(qkn_k_ir, "kn", {0: 6, 1: 10, 2: 12}, private_from=False),
-        KernelSlice(rope_q_ir, "rq", {0: 11, 1: 13, 2: 15}, extern_syms={"@rope"}),
-        KernelSlice(rope_k_ir, "rk", {0: 12, 1: 14, 2: 16}, extern_syms={"@rope"}),
+        KernelSlice(rope_q_ir, "rq", {0: 11, 1: 13, 2: 15}),
+        KernelSlice(rope_k_ir, "rk", {0: 12, 1: 14, 2: 16}),
     ]
     module = stitch_elf(
         "rms_qkv_qknorm_rope_gemv",
@@ -637,7 +637,6 @@ def build_rms_qkv_qknorm_rope_gemv_module(
             "@zero_vectorized_bf16",
             "@matvec_vectorized_bf16_bf16",
             "@linalg_fill_bf16",
-            "@rope",
         },
         debug_dump_path="/tmp/debug_rms_qkv_qknorm_rope_gemv.mlir",
     )

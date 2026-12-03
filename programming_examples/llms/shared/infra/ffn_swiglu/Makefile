@@ -11,18 +11,10 @@ else
   BUILD_DIR := build_chess
 endif
 
-# Peano compiler flags
-AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
-WARNING_FLAGS = -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body
-PEANOWRAP2P_FLAGS = -O2 -std=c++20 --target=aie2p-none-unknown-elf ${WARNING_FLAGS} -DNDEBUG -I ${AIEOPT_DIR}/include -D__AIE_API_AIE_ADF_HPP__
-
 all: run
 
-# Compile the SwiGLU C++ kernel
-compile-kernel:
-	mkdir -p $(BUILD_DIR)/air_project
-	$(PEANO_INSTALL_DIR)/bin/clang++ ${PEANOWRAP2P_FLAGS} \
-		-c $(srcdir)/silu_and_mul.cc -o $(BUILD_DIR)/air_project/silu_and_mul.o
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
 # Print combined MLIR module
 print:
@@ -33,12 +25,12 @@ print-kernels:
 	${powershell} $(PYTHON) ${srcdir}/run.py --print-kernels -p
 
 # Compile + run correctness test
-run: compile-kernel
+run: $(BUILD_DIR)
 	PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR) cd $(BUILD_DIR) && \
 		${powershell} $(PYTHON) ${srcdir}/run.py
 
 # Compile + run with profiling
-profile: compile-kernel
+profile: $(BUILD_DIR)
 	PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR) cd $(BUILD_DIR) && \
 		${powershell} $(PYTHON) ${srcdir}/run.py --profile
 

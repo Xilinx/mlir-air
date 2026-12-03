@@ -27,7 +27,7 @@ extern "C" {
 
 // The accumulator is (DIM_N/8, DIM_M/8, 8, 8), the same N-outer layout as the
 // bf16 GEMM's, so this is kernels_swiglu/mm_swiglu.cc's drain verbatim: g and u
-// narrowed to bf16 under conv_even, then silu_and_mul_bf16's math under FLOOR.
+// narrowed to bf16 under conv_even, then ops.silu's math under FLOOR.
 void SYM(f32_to_bf16_swiglu_mn)(float *src, bfloat16 *dst) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);
   constexpr unsigned VW = 16, T = 8;
