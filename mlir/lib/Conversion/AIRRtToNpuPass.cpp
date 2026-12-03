@@ -7523,7 +7523,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             /* d0_zero_after */ 0, /* d1_zero_after */ 0,
             /* d2_zero_after */ 0, /* burst_length */ 0,
             /* axcache */ nullptr, /* channel */ nullptr,
-            /* direction */ nullptr);
+            /* direction */ nullptr, /* d3_size */ nullptr,
+            /* d3_stride */ nullptr);
         uint32_t addr = (dstColIndex << target_model.getColumnShift()) |
                         (0x1D004 + bdID * 0x20);
         {
