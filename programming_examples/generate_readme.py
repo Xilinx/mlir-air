@@ -1075,7 +1075,15 @@ def _decode_accuracy(model, acc):
     return cells
 
 
+_NO_KLD = (
+    "<span title=\"A decision model outputs a choice among the question's "
+    'options, not a next-token distribution, so there is no KLD.">n/a</span>'
+)
+
+
 def _prefill_accuracy(model, acc):
+    if model in _NO_DECODE_MODELS:
+        return [_NO_KLD]
     r = acc.get((_same_weights_ref(model), "prefill", 2048))
     return [_kld_cell(r)]
 
@@ -1089,7 +1097,8 @@ machine. Hover over a number for its details.
 
 - **KLD**: KL divergence of the NPU's next-token distribution from the CPU's
   with the same weights (4-bit weights dequantized on the CPU); 0 means
-  identical. It measures the NPU implementation alone.
+  identical. It measures the NPU implementation alone. n/a for the decision
+  models, which output a choice among a question's options, not a next token.
 - **GSM8K / MMLU**: % correct, NPU / original bf16 checkpoint on the CPU, on
   the same questions (GSM8K 100, MMLU 570). For 4-bit models this includes the
   cost of the 4-bit weights.

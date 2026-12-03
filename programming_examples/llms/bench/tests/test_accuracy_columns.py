@@ -182,6 +182,14 @@ class AccuracyColumns(unittest.TestCase):
         )
         self.assertEqual(cells[-4:-1], ["", "", ""])
 
+    def test_decision_models_have_no_kld(self):
+        acc = load([accuracy("dequant", "prefill", 0.0033)])
+        table = generate_readme.render_llm_prefill_sweep(
+            [prefill_sweep(), prefill_sweep("d3_edge")], accuracy=acc
+        )
+        self.assertEqual(text(row(table, "d3_edge")[-2]), "n/a")
+        self.assertEqual(text(row(table)[-2]), "0.0033")
+
     def test_llm_page_hides_the_sidebars(self):
         page = generate_readme.generate_readme(section="llm")
         self.assertTrue(page.startswith("---\nhide:\n  - navigation\n  - toc\n---\n"))
