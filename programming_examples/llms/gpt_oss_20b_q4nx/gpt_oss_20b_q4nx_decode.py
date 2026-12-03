@@ -140,7 +140,7 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
     res = ex("residual_add_aie", (), "rms_residual.o")
     rope = ex("rope_compute", [i32], "rope_q.o")
     pack_q = ex("pack_q_sinks", (), "rope_q.o")
-    qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn.o")
+    qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn_qk.o")
     kv = ex("gpt_attn_kv_blk", [i32], "attn.o")
     fin = ex("gpt_attn_kv_fin", (), "attn.o")
     rk = router_kernels()
@@ -537,9 +537,9 @@ def compile_decode(maxl, n_layers, out_dir, lm=True, lm_rounds=NRD_LM):
     os.chdir(out_dir)
     common.compile_kernel("mvm", model=True)
     common.compile_kernel("rope_q", model=True)
-    common.compile_kernel("rms_residual", shared=True)
+    common.compile_kernel("rms_residual", shared=True, extra=common.RMS_FLAGS)
     common.compile_kernel("router", moe=True)
-    for k in ("swiglu", "attn"):
+    for k in ("swiglu", "attn", "attn_qk"):
         common.compile_kernel(k)
     backend = XRTBackend(output_format="elf", instance_name="decode", **BACKEND)
     art = backend.compile(build_module(maxl, n_layers, lm, lm_rounds))

@@ -137,6 +137,7 @@ block:
 kernels:
 	for t in router mvm_mxfp4 swiglu attn proj_q4; do \
 		$(PYTHON) $(srcdir)/kernel_tests/$$t.py || exit 1; done
+	$(PYTHON) $(srcdir)/kernel_tests/attn.py --qk-bias 16
 	$(PYTHON) $(srcdir)/kernel_tests/rope_rms.py rope
 	$(PYTHON) $(srcdir)/kernel_tests/rope_rms.py rms
 	$(PYTHON) $(srcdir)/attn_block.py
