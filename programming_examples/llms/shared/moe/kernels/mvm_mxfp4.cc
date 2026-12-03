@@ -26,8 +26,16 @@ constexpr int DATA_OFFSET = Q4NX_ROW * (Q4NX_COL / 32) * 4;
 constexpr int BIAS_OFFSET = Q4NX_ROW * (Q4NX_COL / 32);
 
 // FLM mvm_MXFP4<32, 128, 16>: y_acc[32] += W(block) . x[128]
+//
+// Each 32-column group's partial goes to bf16 before its e8m0 scale applies.
+// FLM leaves that rounding to the core's power-up mode, toward -inf: one
+// downward half-ulp per group, the same sign on every group of a row, adds up
+// over a row's groups into a bias of a few percent of every expert's output.
+// The partials are rounded to nearest here, and the caller's mode restored.
 inline void mvm_mxfp4(const uint8_t *scalar, const uint8_t *data_block,
                       const bfloat16 *vec_in, float *result_acc_ptr) {
+  const aie::rounding_mode mode =
+      ::aie::swap_rounding(aie::rounding_mode::conv_even);
   const uint8_t *cur_block_ptr = data_block;
 
   AIE_PREPARE_FOR_PIPELINING
@@ -70,6 +78,7 @@ inline void mvm_mxfp4(const uint8_t *scalar, const uint8_t *data_block,
     }
     aie::store_v(result_acc_ptr + row_idx, res_acc.to_vector<float>());
   }
+  ::aie::set_rounding(mode);
 }
 
 } // namespace

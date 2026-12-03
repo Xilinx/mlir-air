@@ -1639,6 +1639,7 @@ CONV_ST_LAYER = 2 * CONV_DIM if CONV_MIXER else 0
 from kv_bos import BO_REACH_ELEMS, kv_groups
 from rms_core import residual_add, rms_norm
 from rope_core import rope_compute, zero_qkv
+from shortconv import shortconv_compute, shortconv_stage
 
 
 def kv_layout(attn_maxl):
@@ -1881,9 +1882,6 @@ def build_module():
         convo_l1 = MemRefType.get(
             [CONV_DIM if CONV_MIXER else 1], bf16, memory_space=l1
         )
-        convst_l1 = MemRefType.get(
-            [2 * CONV_DIM if CONV_MIXER else 1], bf16, memory_space=l1
-        )
         # GDN: the conv tile's [GDN rows | sigmoid(gate)] and the herd's chunks
         gdnxo_l1 = MemRefType.get([GDN_IN + CONV_DIM], bf16, memory_space=l1)
         gchunk_l1 = MemRefType.get([GDN_W], bf16, memory_space=l1)
@@ -2010,7 +2008,7 @@ def build_module():
         if GDN:
             # Qwen3.5's mixer tiles (kernels/gdn_mix.cc) and GDN herd
             # (kernels/gdn_step.cc). OPERAND ORDER: the last memref of a call is
-            # the one AIR treats as written (see shortconv below).
+            # the one AIR treats as written.
             gdn_stage3 = _kernel(
                 "gdn_stage3",
                 [convland_l1, convland_l1, convland_l1, ropelut_l1, convmix_l1, i32],
@@ -2026,24 +2024,6 @@ def build_module():
                 "gdn_step",
                 [gchunk_l1, gdnx4_l1, gdno_l1, gctx_l1, gfs_l1, gst_l1, gchunk_l1, i32],
                 "gdn_step.o",
-            )
-        elif CONV_MIXER:
-            shortconv_compute = _kernel(
-                "shortconv_compute",
-                # OPERAND ORDER IS LOAD-BEARING: AIR reads the LAST memref of an
-                # external call as the written one, and that is what decides
-                # whether @convmix is placed once and shared or cloned onto both
-                # tiles (air::herdBufferHasCrossCoreDependence). See shortconv.cc.
-                [convmix_l1, convst_l1, convo_l1, convst_l1, i32],
-                "shortconv.o",
-            )
-            shortconv_stage = _kernel(
-                "shortconv_stage", [convland_l1, convmix_l1, i32, i32], "shortconv.o"
-            )
-            shortconv_stage2 = _kernel(
-                "shortconv_stage2",
-                [convland_l1, convland_l1, convmix_l1, i32],
-                "shortconv.o",
             )
         # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
         # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
@@ -3702,6 +3682,7 @@ def build_module():
                         [CONV_IN + CONV_W_LEN if CONV_MIXER else 1],
                         api_types.bf16,
                         scope=_seg.shared(),
+                        vector=16 if CONV_MIXER and not GDN else None,
                     )
                     # _core_arm, not _seg_arm: this herd's arm IS the
                     # per-layer IS_ATTN and has to survive to runtime.
@@ -3710,13 +3691,11 @@ def build_module():
                     # Two vertically adjacent tiles: ty=0 stages the ph0
                     # landings into the shared [B|C|X], ty=1 owns that buffer
                     # and computes. They hand it over as NEIGHBOUR MEMORY, not
-                    # DMA -- see shortconv.cc. link_with only on a non-hybrid:
-                    # a hybrid links the whole segment against attn instead.
+                    # DMA.
                     _conv_h = air_api.herd(
                         [range(1), range(2)],
                         name="conv",
                         at=(MIX_PCOL, MIX_PROW),
-                        link_with=None if HYBRID_MIXER else "shortconv.o",
                         params=[air_api.rtp(_arm_conv)],
                         rounding_mode=MODEL.get("ROUNDING", "conv_even"),
                     )
@@ -3754,6 +3733,7 @@ def build_module():
                                     [CONV_LAND if CONV_MIXER else 1],
                                     api_types.bf16,
                                     scope=_conv_h.private(),
+                                    vector=16 if CONV_MIXER and not GDN else None,
                                 )
                                 for _ in range(CONV_WAVES)
                             ]
@@ -3810,10 +3790,8 @@ def build_module():
                                     _arm,
                                 )
                                 air_api.dealloc(_lut_keep[0])
-                            elif CONV_WAVES == 1:
-                                shortconv_stage(_lands[0], mix, 0, _arm)
                             else:
-                                shortconv_stage2(_lands[0], _lands[1], mix, _arm)
+                                shortconv_stage(_lands, mix, CONV_LAND)
 
                         def _mix_gdn():
                             # One call takes the shared mix (see gdn_mix.cc);
@@ -3840,19 +3818,22 @@ def build_module():
                                 [2 * CONV_DIM if CONV_MIXER else 1],
                                 api_types.bf16,
                                 scope=_mc,
+                                vector=16 if CONV_MIXER else None,
                             )
                             _CH["convStIn"].get(a_st[0 : 2 * CONV_DIM], indices=[0])
                             a_y = air_api.alloc(
                                 [CONV_DIM if CONV_MIXER else 1],
                                 api_types.bf16,
                                 scope=_mc,
+                                vector=16 if CONV_MIXER else None,
                             )
                             a_bx = air_api.alloc(
                                 [2 * CONV_DIM if CONV_MIXER else 1],
                                 api_types.bf16,
                                 scope=_mc,
+                                vector=16 if CONV_MIXER else None,
                             )
-                            shortconv_compute(mix, a_st, a_y, a_bx, _arm)
+                            shortconv_compute(mix, a_st, a_y, a_bx, CONV_DIM)
 
                             # y -> o-proj X (the attnO slot); the shifted state ->
                             # arg4 as the next token's [BX(t-2)|BX(t-1)].
@@ -3877,9 +3858,9 @@ def build_module():
                                 # both arms; its only input is @attnO, so the
                                 # mixer feeds the CUs and they choose. This
                                 # put is UNGATED -- the mixer core runs every
-                                # wave anyway (shortconv_compute branches on
-                                # _arm internally), so gating it would only
-                                # add an arm the CU's get would have to match.
+                                # wave anyway (shortconv_compute is
+                                # unconditional), so gating it would only add
+                                # an arm the CU's get would have to match.
                                 _CH["mixToCU"].put(a_y[0:CONV_DIM], indices=[0, 0])
                                 _put_stout()
                             else:
@@ -3956,9 +3937,9 @@ def build_module():
                             # assumes: the four CUs take that broadcast on
                             # every decode wave, so the core that produces it
                             # has to run on every decode wave.
-                            # shortconv_compute and conv_o_pass branch on
-                            # _arm internally, so an attention wave's pass is
-                            # computed and discarded. The conv core is idle on
+                            # shortconv_compute is unconditional and
+                            # conv_o_pass branches on _arm, so an attention
+                            # wave's ShortConv is computed and discarded. The conv core is idle on
                             # an attention layer and idle is free: it holds
                             # the shared [B|C|X|taps] buffer either way, so
                             # hosting both mixers costs no extra L1 and no

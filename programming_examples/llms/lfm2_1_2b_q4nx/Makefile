@@ -69,16 +69,15 @@ VERIFY_RUNNER  = $(srcdir)/../verify/verify_runner.py
 RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 
 # Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm /
-# glu / shortconv at -O2; attn_qk / attn_kv as inline .ll
+# glu at -O2; attn_qk / attn_kv as inline .ll
 # at -O1 (-O2 deadlocks attn).
 #
 # Kernels build into THIS directory, never into $(DEC) -- the shared .o/.ll
 # there belong to the llama build and would otherwise be silently clobbered
 # with LFM2-typed objects.
 #
-# SC_DIM is the ShortConv channel count; SC_WAVES is the number of ph0 landings
-# the assembled [B|C|X] is built from, and MUST match the builder's CONV_WAVES.
-SC_DIM   ?= 2048
+# SC_WAVES is the number of ph0 landings the ShortConv's [B|C|X] is assembled
+# from; the builder takes it as CONV_WAVES.
 SC_WAVES ?= 2
 export CONV_WAVES := $(SC_WAVES)
 NONATTN_KERNELS := proj_qmm glu
@@ -115,11 +114,10 @@ PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPEC
 KERNEL_DIR      := $(srcdir)
 KERNEL_SRC_DIRS := $(DEC)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS) shortconv
+O2_KERNELS      := $(NONATTN_KERNELS)
 LL_KERNELS      := $(ATTN_LL_KERNELS)
 O2_EXTRA         = $(NONATTN_EXTRA)
 LL_EXTRA         = $(ATTN_EXTRA)
-shortconv_FLAGS  = -DSC_DIM=$(SC_DIM) -DSC_WAVES=$(SC_WAVES)
 include $(DEC)/decode_kernels.mk
 
 # Build only the first N model layers. The weight, rms and state slabs are all
@@ -323,8 +321,7 @@ clean:
 ## passes L each token through the mlir-aie scratchpad instead of patching an
 ## instruction stream, so there are no templates to calibrate.
 ##
-## Like _compile_decode_build, this builds the kernels into $(srcdir) and adds
-## shortconv, whose SC_DIM/SC_WAVES must match the builder's CONV_WAVES.
+## Like _compile_decode_build, this builds the kernels into $(srcdir).
 DECODE_ELF_STAMP := $(srcdir)/.decode_elf_flags
 DECODE_ELF_FLAGS = $(DECODE_FLAGS) ELF_LBUILD=$(LBUILD) ELF_RT_READBACK=1 ELF_ARGS=1
 

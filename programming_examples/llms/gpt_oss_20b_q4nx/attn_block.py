@@ -71,7 +71,7 @@ def build_module(L, sliding):
     slots, slot, nkeys = geometry(L, sliding)
     nb = (nkeys + 15) // 16
     rope = air.extern("rope_compute", link_with="rope.o", scalars=[i32])
-    qk = air.extern("gpt_attn_qk_blk", link_with="attn.o", scalars=[i32, i32, i32])
+    qk = air.extern("gpt_attn_qk_blk", link_with="attn_qk.o", scalars=[i32, i32, i32])
     kv = air.extern("gpt_attn_kv_blk", link_with="attn.o", scalars=[i32])
     fin = air.extern("gpt_attn_kv_fin", link_with="attn.o")
 
@@ -281,6 +281,7 @@ def main():
         print(module)
         return 0
     common.compile_kernel("attn")
+    common.compile_kernel("attn_qk")
     common.compile_kernel("rope", shared=True)
 
     w = g.GptOssQ4nx()
