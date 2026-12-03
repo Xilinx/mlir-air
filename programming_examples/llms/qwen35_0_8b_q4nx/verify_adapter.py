@@ -68,6 +68,99 @@ def build_config():
     return Qwen35Config()
 
 
+# HF name -> bundle name of each quantized projection, by layer type.
+_LINEAR = {
+    "linear_attn.in_proj_qkv": "linear_attn.qkv_proj",
+    "linear_attn.in_proj_z": "self_attn.gate_proj",
+    "linear_attn.in_proj_b": "linear_attn.ssm_beta_proj",
+    "linear_attn.in_proj_a": "linear_attn.ssm_alpha_proj",
+    "linear_attn.out_proj": "linear_attn.ssm_out_proj",
+}
+_FULL = {
+    p: p
+    for p in (
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+    )
+}
+_MLP = {p: p for p in ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")}
+
+
+def q_proj_rows(rows, head_dim):
+    """Bundle q_proj row of each HF q_proj row. The bundle stores every head's
+    query, then every head's output gate; HF interleaves them per head as
+    [query | gate]."""
+    heads = rows // (2 * head_dim)
+    return np.concatenate(
+        [
+            np.arange(h * head_dim, (h + 1) * head_dim) + half
+            for h in range(heads)
+            for half in (0, heads * head_dim)
+        ]
+    )
+
+
+def dequant_weights(Wt, layer_types, path, head_dim):
+    """(HF parameter, fn(shape) -> values) for every tensor the NPU runs from
+    the bundle `Wt` in a form other than the checkpoint's.
+
+    The decode runs the Q4K blocks exactly (d * sc * q + dmin * m). The
+    prefill's GEMMs run them on the affine Q4 grid, with d * sc and dmin * m
+    rounded to bf16 (q35_weights.Q4nx.q4). Q8 tensors are exact on both paths.
+    The embedding is tied to lm_head and holds lm_head's Q8 values rounded to
+    bf16 (q35_weights.Q4nx.embed), which is what both paths look up."""
+    from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as W
+
+    def values(name, shape):
+        if path == "decode" or Wt.kind(name) == "q8":
+            return Wt.dequant(name, *shape)
+        q, sc, mn = Wt.q4(name, *shape)
+        return q * np.repeat(sc, W.G, 1) + np.repeat(mn, W.G, 1)
+
+    def q_proj(name, shape):
+        return values(name, shape)[q_proj_rows(shape[0], head_dim)]
+
+    weights = []
+    for k, kind in enumerate(layer_types):
+        table = {**(_LINEAR if kind == "linear_attention" else _FULL), **_MLP}
+        for hf_name, name in table.items():
+            read = q_proj if hf_name == "self_attn.q_proj" else values
+            weights.append(
+                (
+                    f"model.layers.{k}.{hf_name}.weight",
+                    lambda shape, n=f"model.layers.{k}.{name}.weight", f=read: f(
+                        n, shape
+                    ),
+                )
+            )
+    weights.append(
+        ("model.embed_tokens.weight", lambda shape: Wt.embed().astype(np.float32))
+    )
+    return weights
+
+
+def build_dequant_hf_model(
+    npu_model_name: str, hf_ref_model: str, config, path: str = "decode"
+):
+    """The `make accuracy ACC_REF=dequant` reference: the bf16 checkpoint with
+    the values the NPU runs on `path` (dequant_weights). The bundle's norms, conv
+    and SSM parameters are the checkpoint's own values up to bf16 rounding, so
+    they are left in place."""
+    from dequant_reference import dequantized_reference
+
+    from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as W
+
+    layer_types = q35_npu.text_config().layer_types[: config.n_layers]
+    weights = dequant_weights(W.Q4nx(), layer_types, path, config.head_dim)
+    model = dequantized_reference(hf_ref_model, weights)
+    head, embed = model.get_output_embeddings(), model.get_input_embeddings()
+    if head.weight is not embed.weight:
+        raise SystemExit(f"{hf_ref_model}: lm_head is not tied to the embedding")
+    return model
+
+
 def resolve_model(model_choice_or_id: str) -> str:
     """The pinned revision's local snapshot (downloaded on first use)."""
     repo = MODEL_CHOICES.get(model_choice_or_id, model_choice_or_id)

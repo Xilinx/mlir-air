@@ -135,6 +135,26 @@ class CacheTest(unittest.TestCase):
             left = sorted(p.stem for p in Path(d).iterdir())
             self.assertEqual(left, sorted(n for n in names[1:] for _ in range(2)))
 
+    def test_dequant_key_follows_the_hooks_helpers(self):
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as d:
+            ex, other = Path(d, "example"), Path(d, "other.py")
+            ex.mkdir()
+            Path(ex, "adapter.py").write_text("def build(path='decode'):\n    pass\n")
+            helper = Path(ex, "weights.py")
+            helper.write_text("SCALE = 1\n")
+            other.write_text("X = 1\n")
+            spec = importlib.util.spec_from_file_location("adapter", ex / "adapter.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            first = accuracy.dequant_code_sha256(mod.build)
+            other.write_text("X = 2\n")
+            self.assertEqual(accuracy.dequant_code_sha256(mod.build), first)
+            helper.write_text("SCALE = 2\n")
+            self.assertNotEqual(accuracy.dequant_code_sha256(mod.build), first)
+
 
 if __name__ == "__main__":
     unittest.main()
