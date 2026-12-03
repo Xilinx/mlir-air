@@ -896,6 +896,7 @@ class Fused24:
         def cached(d, name, make):
             f = Path(d) / f"{name}.npy"
             if not f.is_file():
+                f.parent.mkdir(parents=True, exist_ok=True)
                 np.save(Path(d) / f"{name}.tmp.npy", make())
                 os.replace(Path(d) / f"{name}.tmp.npy", f)
             return np.load(f, mmap_mode="r")
