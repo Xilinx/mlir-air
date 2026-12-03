@@ -222,9 +222,11 @@ def main():
 
     tok = Tokenizer.from_file(str(w.path.parent / "tokenizer.json"))
     text = " ".join(
-        ["Speculative decoding verifies a block of drafted tokens in one pass."] * 40
+        ["Speculative decoding verifies a block of drafted tokens in one pass."]
+        * (a.context // 8 + 8)
     )
     ids = tok.encode(text).ids[: a.context + TOK]
+    assert len(ids) == a.context + TOK, "prompt shorter than the context"
     ref = g.Reference(w)
     ref.forward(ids[: a.context])
     caches = [
