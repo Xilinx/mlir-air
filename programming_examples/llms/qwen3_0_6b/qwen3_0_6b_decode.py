@@ -247,8 +247,6 @@ def compile_decode_kernels(cache, config, verbose=False):
     from air_examples.llms.shared.infra.external_kernels import (
         compile_mv,
         compile_mv_bf16,
-        compile_rope,
-        compile_silu_and_mul,
     )
 
     emb_dim = config.emb_dim
@@ -260,8 +258,6 @@ def compile_decode_kernels(cache, config, verbose=False):
     # External .o kernels: GEMV (mv.o), 2tile-add/swiglu (mv_bf16.o), RoPE.
     compile_mv()
     compile_mv_bf16()
-    compile_rope()
-    compile_silu_and_mul()
 
     print(
         "\n--- rms_qkv_qknorm_rope_gemv (FUSED: RMSNorm+QKV+QK-norm+RoPE, 8 launches) ---"

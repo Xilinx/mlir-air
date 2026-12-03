@@ -188,8 +188,8 @@ def build_rms_gemms_rope_module_fused_qkv(
             rms_ir, "r", {0: 0, 1: 1, 2: 2}, extern_syms={"@zero_vectorized_bf16"}
         ),
         KernelSlice(qkv_ir, "qkv", {0: 2, 1: 3, 2: 4}, extern_syms=qkv_extern_syms),
-        KernelSlice(rope_q_ir, "rq", {0: 4, 1: 5, 2: 6}, extern_syms={"@rope"}),
-        KernelSlice(rope_k_ir, "rk", {0: 4, 1: 7, 2: 8}, extern_syms={"@rope"}),
+        KernelSlice(rope_q_ir, "rq", {0: 4, 1: 5, 2: 6}),
+        KernelSlice(rope_k_ir, "rk", {0: 4, 1: 7, 2: 8}),
     ]
 
     module = stitch_elf("rms_gemms_rope_fused_qkv", base_args, slices)

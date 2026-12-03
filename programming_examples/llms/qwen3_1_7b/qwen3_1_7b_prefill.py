@@ -159,7 +159,6 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         f"\n{'='*60}\nCompiling Qwen3 prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
-    from air_examples.llms.shared.infra.external_kernels import compile_rope
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_qknorm_rope_multi import (
         rms_qkv_qknorm_rope_gemm_specs,
@@ -174,12 +173,11 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         f"emb_dim={emb_dim}"
     )
 
-    # One mm.o per GEMM spec for co-linking; rope.o (head_dim=128) for the rope ELFs.
+    # One mm.o per GEMM spec for co-linking.
     compile_gemm_objects(
         rms_qkv_qknorm_rope_gemm_specs(seq_len, emb_dim, q_dim, kv_dim)
         + o_ffn_gemm_specs(seq_len, emb_dim, hidden_dim)
     )
-    compile_rope()
 
     print("\n--- rms_qkv_qknorm_rope (FUSED: RMSNorm+QKV+QK-norm+RoPE, 8 launches) ---")
     fused_mod, fused_scratch = build_rms_qkv_qknorm_rope_module(seq_len, config)

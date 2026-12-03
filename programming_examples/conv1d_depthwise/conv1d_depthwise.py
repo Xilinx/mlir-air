@@ -5,10 +5,8 @@
     y[s, c] = sum over t of x_pad[s + t, c] * w[t, c]        t = 0, 1, 2
 
 Depthwise, so every channel has its own 3-tap filter and there is no reduction
-across channels. The convolution itself stays in C++:
-`air.extern("conv1d_depthwise_bf16", link_with="conv1d_depthwise.o")` declares
-the microkernel and stamps link_with on both the declaration and the herd, so
-the body here is dataflow only.
+across channels. The three taps accumulate in f32 (a product and two fmas) and
+the sum is rounded to bf16 once.
 
 The input is **pre-padded** by HALO rows on the host, so `x_pad[row]` is already
 the oldest sample feeding `y[row]`: no negative indexing and no masking, just a
@@ -35,7 +33,7 @@ from ml_dtypes import bfloat16
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, i32
+from air.api.types import bf16, f32
 from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
 
@@ -112,12 +110,6 @@ def build_launch(seq, channels, tile_s, np_dtype_in=bfloat16, herd_x=8, herd_y=1
     W = air.tensor([K_TAPS, channels], dtype)
     Y = air.tensor([seq, channels], dtype)
 
-    conv = air.extern(
-        "conv1d_depthwise_bf16",
-        link_with="conv1d_depthwise.o",
-        scalars=[i32, i32],
-    )
-
     with air.launch(name="conv1d_depthwise") as launch:
 
         @launch.body
@@ -135,13 +127,16 @@ def build_launch(seq, channels, tile_s, np_dtype_in=bfloat16, herd_x=8, herd_y=1
                         @herd.body
                         def _(tx, ty):
                             l1_x = air.alloc(
-                                [tile_s + HALO, tile_c], dtype, scope=herd.private()
+                                [tile_s + HALO, tile_c],
+                                dtype,
+                                scope=herd.private(),
+                                vector=16,
                             )
                             l1_w = air.alloc(
-                                [K_TAPS, tile_c], dtype, scope=herd.private()
+                                [K_TAPS, tile_c], dtype, scope=herd.private(), vector=16
                             )
                             l1_y = air.alloc(
-                                [tile_s, tile_c], dtype, scope=herd.private()
+                                [tile_s, tile_c], dtype, scope=herd.private(), vector=16
                             )
 
                             chan = tx * tile_c
@@ -160,7 +155,18 @@ def build_launch(seq, channels, tile_s, np_dtype_in=bfloat16, herd_x=8, herd_y=1
                                     X[row : row + tile_s + HALO, chan : chan + tile_c],
                                 )
 
-                                conv(l1_x, l1_w, l1_y, tile_s, tile_c)
+                                x = [
+                                    ops.cast(l1_x[t : t + tile_s, :], f32)
+                                    for t in range(K_TAPS)
+                                ]
+                                w = [
+                                    ops.cast(l1_w[t : t + 1, :], f32)
+                                    for t in range(K_TAPS)
+                                ]
+                                acc = x[0] * w[0]
+                                acc = ops.fma(x[1], w[1], acc)
+                                acc = ops.fma(x[2], w[2], acc)
+                                l1_y[:, :] = ops.cast(acc, dtype)
 
                                 ops.store(
                                     l1_y, Y[row : row + tile_s, chan : chan + tile_c]
