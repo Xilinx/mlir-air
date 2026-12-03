@@ -166,6 +166,24 @@ class StatsTest(unittest.TestCase):
         )
         self.assertEqual(le.chat_tasks(["gsm8k"], chat, plain), {"gsm8k": False})
 
+    def test_rendered_template_follows_what_the_template_writes(self):
+        # A template that writes the date into its system prompt renders
+        # differently on another day, so a cached reference keyed on it is
+        # not reused for prompts it was not scored on.
+        class DatedTemplate:
+            def __init__(self, date):
+                self.date, self.kwargs = date, None
+
+            def apply_chat_template(self, messages, **kwargs):
+                self.kwargs = kwargs
+                return f"Current date: {self.date}\n{messages[-1]['content']}"
+
+        a, b = DatedTemplate("2026-12-02"), DatedTemplate("2026-12-03")
+        self.assertNotEqual(le.rendered_template(a), le.rendered_template(b))
+        self.assertEqual(le.rendered_template(a), le.rendered_template(a))
+        for k, v in le.CHAT_ARGS.items():
+            self.assertEqual(a.kwargs[k], v)
+
     def test_mcnemar(self):
         self.assertEqual(le.mcnemar_p(0, 0), 1.0)
         self.assertAlmostEqual(le.mcnemar_p(0, 6), 2 / 64)

@@ -260,6 +260,19 @@ def chat_tasks(tasks, *tokenizers):
     return {t: has and t in CHAT_TASKS for t in tasks}
 
 
+def rendered_template(tokenizer):
+    """A short conversation as the chat template renders it. A template can
+    put the date in its system prompt (gpt-oss does), so the prompts a cached
+    reference was scored on can differ from today's; a reference keyed on
+    this is not reused across such a change."""
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": "1 + 1 ="}],
+        tokenize=False,
+        add_generation_prompt=True,
+        **CHAT_ARGS,
+    )
+
+
 def _top_task(sub):
     """The TASK_METRICS task a (sub)task belongs to: mmlu_anatomy -> mmlu."""
     return next((t for t in TASK_METRICS if sub == t or sub.startswith(t + "_")), sub)
@@ -413,6 +426,8 @@ def main():
         # a checkpoint without a tokenizer of its own (the adapter's
         # tokenizer_name)
         settings["tokenizer"] = ref_tokenizer
+    if any(chat.values()):
+        settings["template"] = rendered_template(tokenizer)
     key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
     cache = Path(args.cache_dir) / (
         f"{hf_ref_model.replace('/', '--')}.lm_eval.{'+'.join(args.tasks)}.{key}.json"
