@@ -59,7 +59,14 @@ from kld import (  # noqa: E402
     format_summary,
     scored_per_chunk,
 )
-from verify_runner import _get_tokenizer, _load_adapter  # noqa: E402
+from verify_runner import (  # noqa: E402
+    _get_tokenizer,
+    _load_adapter,
+    check_reference_env,
+    reference_python,
+    tokenizer_name,
+    trust_remote_code,
+)
 
 DATASET = "wikitext-2-test"
 _WIKITEXT_REPO = "ggml-org/ci"  # what llama.cpp's scripts/get-wikitext-2.sh fetches
@@ -148,9 +155,27 @@ def _path_dependent(build) -> bool:
     return "path" in inspect.signature(build).parameters
 
 
+def accept_logits_to_keep(model):
+    """`model`, taking the logits_to_keep argument _reference_logits passes.
+    A checkpoint's own implementation (TRUST_REMOTE_CODE) can predate it: its
+    forward then computes every row's logits, and the last logits_to_keep are
+    kept here."""
+    if "logits_to_keep" in inspect.signature(model.forward).parameters:
+        return model
+    forward = model.forward
+
+    def keep(*args, logits_to_keep=0, **kwargs):
+        out = forward(*args, **kwargs)
+        if logits_to_keep:
+            out.logits = out.logits[:, -logits_to_keep:]
+        return out
+
+    model.forward = keep
+    return model
+
+
 def build_reference(adapter, kind, model_name, hf_ref_model, config, path):
-    import torch
-    from transformers import AutoModelForCausalLM
+    from dequant_reference import load_bf16
 
     if kind == "dequant":
         build = _dequant_builder(adapter)
@@ -162,16 +187,15 @@ def build_reference(adapter, kind, model_name, hf_ref_model, config, path):
             **kwargs,
         )
     else:
-        model = AutoModelForCausalLM.from_pretrained(
-            hf_ref_model, dtype=torch.bfloat16, low_cpu_mem_usage=True
-        )
-    return model.eval()
+        model = load_bf16(hf_ref_model, trust_remote_code(adapter))
+    return accept_logits_to_keep(model.eval())
 
 
 def run_ref_phase(args, adapter, model_name, hf_ref_model, base_path, meta):
     import torch
 
-    tokenizer = _get_tokenizer(model_name)
+    check_reference_env(adapter)
+    tokenizer = _get_tokenizer(tokenizer_name(adapter, model_name))
     text, _ = load_wikitext()
     chunks = chunk_tokens(tokenizer, text, args.ctx, args.chunks, meta["bos"])
     print(f"[accuracy] reference {hf_ref_model} ({args.ref}): {args.chunks} chunks")
@@ -290,7 +314,7 @@ def run_npu_phase(args, adapter, model_name, base_path, meta):
     base = BaseLogitsReader(base_path, args.first)
     if base.n_ctx != args.ctx or base.n_chunk < args.chunks:
         raise SystemExit(f"{base_path} does not match --ctx/--chunks")
-    tokenizer = _get_tokenizer(model_name)
+    tokenizer = _get_tokenizer(tokenizer_name(adapter, model_name))
     print(f"[accuracy] building NPU runner ({args.runner})...")
     npu = adapter.build_runner(
         model_name=model_name,
@@ -429,13 +453,14 @@ def main():
         if hasattr(adapter, "hf_reference")
         else model_name
     )
-    tokenizer = _get_tokenizer(model_name)
+    tok_name = tokenizer_name(adapter, model_name)
+    tokenizer = _get_tokenizer(tok_name)
     _, dataset_sha = load_wikitext()
     meta = {
         "ref_model": hf_ref_model,
         "ref_kind": args.ref,
         "npu_model": model_name,
-        "tokenizer": model_name,
+        "tokenizer": tok_name,
         "dataset": DATASET,
         "dataset_sha256": dataset_sha,
         "ctx": args.ctx,
@@ -492,7 +517,8 @@ def main():
             run_ref_phase(args, adapter, model_name, hf_ref_model, base_path, meta)
             return
         else:
-            cmd = [sys.executable, sys.argv[0]] + sys.argv[1:] + ["--phase", "ref"]
+            cmd = [reference_python(adapter), sys.argv[0]] + sys.argv[1:]
+            cmd += ["--phase", "ref"]
             print("[accuracy] reference phase (subprocess)...")
             rc = subprocess.run(cmd).returncode
             if rc != 0:
