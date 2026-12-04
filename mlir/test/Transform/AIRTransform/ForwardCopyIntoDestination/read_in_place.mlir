@@ -274,8 +274,11 @@ module attributes {transform.with_named_sequence} {
 
 // -----
 
-// A load the tensor of which is not `restrict`, or is read in another block,
-// keeps its copy.
+// A load the tensor of which is not `restrict`, is read in another block,
+// inside an asynchronous op, or through an alias the refill comes before,
+// keeps its copy; so does one with an op of unknown effects between, and
+// one whose source is a hierarchy's argument rather than a buffer the
+// function allocates.
 
 // CHECK-LABEL: func.func @not_restrict
 // CHECK: memref.copy
@@ -287,6 +290,27 @@ module attributes {transform.with_named_sequence} {
 // CHECK-NEXT: %[[B:.*]] = memref.alloc()
 // CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
 // CHECK-NEXT: bufferization.to_tensor %[[B]] restrict
+// CHECK-LABEL: func.func @read_in_execute
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @refilled_before_reshape_read
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @unknown_alias
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @unknown_op_between
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @herd_argument
+// CHECK: air.herd
+// CHECK: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+
 func.func @not_restrict(%fifo: memref<16xf32>) -> tensor<16xf32> {
   %a = memref.alloc() : memref<16xf32>
   memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
@@ -309,6 +333,70 @@ func.func @read_in_successor(%fifo: memref<16xf32>) -> tensor<16xf32> {
   %n = tensor.empty() : tensor<16xf32>
   %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
   return %u : tensor<16xf32>
+}
+
+func.func @read_in_execute(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %tok, %u = air.execute -> (tensor<16xf32>) {
+    %n = tensor.empty() : tensor<16xf32>
+    %c = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+    air.execute_terminator %c : tensor<16xf32>
+  }
+  return %u : tensor<16xf32>
+}
+func.func @refilled_before_reshape_read(%fifo: memref<16xf32>) -> tensor<4x4xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %shape = arith.constant dense<[4, 4]> : tensor<2xindex>
+  %r = tensor.reshape %t(%shape) : (tensor<16xf32>, tensor<2xindex>) -> tensor<4x4xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %n = tensor.empty() : tensor<4x4xf32>
+  %u = linalg.copy ins(%r : tensor<4x4xf32>) outs(%n : tensor<4x4xf32>) -> tensor<4x4xf32>
+  return %u : tensor<4x4xf32>
+}
+func.func @unknown_alias(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %r = builtin.unrealized_conversion_cast %t : tensor<16xf32> to tensor<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%r : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+func.func @unknown_op_between(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  "test.unknown"() : () -> ()
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+func.func @herd_argument(%fifo: memref<16xf32>) {
+  %c1 = arith.constant 1 : index
+  %a = memref.alloc() : memref<16xf32>
+  air.herd tile (%x, %y) in (%sx = %c1, %sy = %c1) args(%h = %a, %f = %fifo) : memref<16xf32>, memref<16xf32> {
+    memref.copy %f, %h : memref<16xf32> to memref<16xf32>
+    %buf = memref.alloc() : memref<16xf32, 2>
+    memref.copy %h, %buf : memref<16xf32> to memref<16xf32, 2>
+    %t = bufferization.to_tensor %buf restrict writable : memref<16xf32, 2> to tensor<16xf32>
+    %n = tensor.empty() : tensor<16xf32>
+    %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+    bufferization.materialize_in_destination %u in writable %f : (tensor<16xf32>, memref<16xf32>) -> ()
+  }
+  return
 }
 
 module attributes {transform.with_named_sequence} {

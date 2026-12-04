@@ -393,19 +393,19 @@ def ForwardCopyIntoDestinationOp : Op<Transform_Dialect, "air.forward_copy_into_
     write memory, so that the source still holds the copied data.
 
     With `read_in_place`, a read that is not so forwarded is also looked at:
-    when it is `restrict` and the copy's source is a view of
-    another `memref.alloc` of the function, the read becomes a
+    when it is `restrict` and the copy's source is a view of another
+    `memref.alloc` of the function, the read becomes a
     `bufferization.to_tensor` (`restrict`, not `writable`) of the source, and
     the copy and the buffer go: the tensor's readers read the source where it
     is. A Triton kernel that loads from a buffer it allocates, such as a
     core's L1 buffer a channel fills, then reads that buffer rather than a
     copy of it. That is the same value when nothing writes the source from
-    the copy to the last reader: the readers, found through the tensor views
-    (`tensor.extract_slice`, `tensor.expand_shape`, `tensor.collapse_shape`,
-    `tensor.cast`) of the read's result, must be in the copy's block (or
-    nested in an op there), none a terminator; no op from the copy to the
-    last reader may write the source's buffer, nor may any `writable` tensor
-    of it exist, as tensor ops write it with no memref effect.
+    the copy to the last reader: the readers, found through the values that
+    alias the read's result, must be in the copy's block (or nested in an op
+    there), none a terminator or inside an asynchronous op; no op from the
+    copy to the last reader may write the source's buffer, nor may any
+    `writable` tensor of it exist, as tensor ops write it with no memref
+    effect.
 
     Anything else is left unchanged.
 

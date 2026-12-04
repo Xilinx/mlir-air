@@ -19,6 +19,7 @@
 #include "mlir/Analysis/AliasAnalysis/LocalAliasAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -2998,7 +2999,9 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b) {
   if (!b.read.getRestrict())
     return false;
   Value source = b.fill.getSource();
-  Value root = xilinx::air::resolveBufferRoot(source);
+  Value root = source;
+  while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
+    root = view.getViewSource();
   if (!root.getDefiningOp<memref::AllocOp>())
     return false;
   // A writable tensor of the source buffer, or of a view of it, may be
@@ -3016,23 +3019,31 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b) {
           views.push_back(view->getResult(0));
     }
   }
-  // The readers, through the tensor's views, and the last of them.
+  // The readers, through the values that alias the tensor, and the last of
+  // them. A reader inside an asynchronous op may still read after the op.
+  bufferization::BufferizationOptions options;
+  bufferization::AnalysisState state(options);
   Block *block = b.fill->getBlock();
   Operation *last = b.read;
   SmallVector<Value> work{b.read.getResult()};
   while (!work.empty()) {
     Value v = work.pop_back_val();
-    for (Operation *user : v.getUsers()) {
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
       if (user->hasTrait<OpTrait::IsTerminator>())
         return false;
       Operation *at = block->findAncestorOpInBlock(*user);
-      if (!at)
+      if (!at || isa<xilinx::air::AsyncOpInterface>(at))
         return false;
       if (last->isBeforeInBlock(at))
         last = at;
-      if (isa<tensor::ExtractSliceOp, tensor::ExpandShapeOp,
-              tensor::CollapseShapeOp, tensor::CastOp>(user))
-        work.push_back(user->getResult(0));
+      if (auto op = dyn_cast<bufferization::BufferizableOpInterface>(user)) {
+        for (bufferization::AliasingValue a : op.getAliasingValues(use, state))
+          work.push_back(a.value);
+      } else if (llvm::any_of(user->getResultTypes(),
+                              llvm::IsaPred<TensorType, BaseMemRefType>)) {
+        return false;
+      }
     }
   }
   if (mayWriteBetween(b.fill->getNextNode(), last->getNextNode(), root))
@@ -7251,14 +7262,9 @@ static bool mayWriteBetween(Operation *from, Operation *to, Value root,
           return;
       auto eff = dyn_cast<MemoryEffectOpInterface>(o);
       if (!eff) {
-        // An op of unknown effects reaches an allocation only through a
-        // buffer it is given.
-        auto isBuffer = [](Value v) {
-          return isa<BaseMemRefType>(v.getType());
-        };
+        // (bufferization.alloc_tensor makes a tensor and declares no effects)
         may = !o->hasTrait<OpTrait::HasRecursiveMemoryEffects>() &&
-              (!root.getDefiningOp<memref::AllocOp>() ||
-               llvm::any_of(o->getOperands(), isBuffer));
+              !isa<bufferization::AllocTensorOp>(o);
         return;
       }
       SmallVector<MemoryEffects::EffectInstance> effects;
