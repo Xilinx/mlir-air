@@ -235,3 +235,41 @@ module {
     return
   }
 }
+
+// -----
+
+// Tile x writes element x, then reads at an index an inner loop carries from a
+// start the outer loop sets: elements 0 and 1, so it reads the element only
+// the other tile writes.
+
+// CHECK-LABEL: func.func @read_at_carried_index
+// CHECK: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<2xi32, 2 : i32>
+// CHECK: memref.dealloc %{{.*}} : memref<2xi32, 2 : i32>
+module {
+  air.channel @Out [2, 1]
+  func.func @read_at_carried_index() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %buf = memref.alloc() : memref<2xi32, 2 : i32>
+      air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%b=%buf) : memref<2xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %v = arith.constant 7 : i32
+        memref.store %v, %b[%x] : memref<2xi32, 2 : i32>
+        scf.for %i = %k0 to %k2 step %k1 {
+          %r = scf.for %j = %k0 to %k1 step %k1 iter_args(%p = %i) -> (index) {
+            air.channel.put @Out[%x, %y] (%b[%p] [%k1] [%k1]) : (memref<2xi32, 2 : i32>)
+            %n = arith.addi %p, %k1 : index
+            scf.yield %n : index
+          }
+        }
+      }
+      memref.dealloc %buf : memref<2xi32, 2 : i32>
+    }
+    return
+  }
+}
