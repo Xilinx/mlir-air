@@ -1172,6 +1172,13 @@ private:
           return true;
     if (!seen.insert(v).second)
       return false;
+    // A value an scf.for carries: what it starts from, and what each
+    // iteration yields.
+    if (auto arg = dyn_cast<BlockArgument>(v))
+      if (auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp()))
+        if (OpOperand *init = loop.getTiedLoopInit(arg))
+          return dependsOn(init->get(), iv, seen) ||
+                 dependsOn(loop.getTiedLoopYieldedValue(arg)->get(), iv, seen);
     Operation *def = v.getDefiningOp();
     if (!def)
       return false;
