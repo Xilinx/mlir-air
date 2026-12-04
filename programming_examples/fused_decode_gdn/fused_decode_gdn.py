@@ -576,7 +576,7 @@ _MODELS = {
         ATTN_LAYERS=(2, 5, 8, 10, 12, 14),
         RMS_EPS=1e-5,
         # Its kernels are built with -DDECODE_ROUND_NEAREST.
-        ROUNDING="conv_even",
+        ROUNDING="to_nearest_even",
     ),
     # ===== Qwen3.5-0.8B: 18 Gated DeltaNet + 6 gated full-attention layers =====
     #
@@ -3635,7 +3635,7 @@ def build_module():
                         name="rope",
                         at=(RMS_PCOL, 3),
                         link_with="rope.o" if MODEL.get("PARALLEL_RESIDUAL") else None,
-                        rounding_mode=MODEL.get("ROUNDING", "conv_even"),
+                        rounding_mode=MODEL.get("ROUNDING", "to_nearest_even"),
                         params=[air_api.rtp(_arm_rope)],
                     )
 
@@ -3697,7 +3697,7 @@ def build_module():
                         name="conv",
                         at=(MIX_PCOL, MIX_PROW),
                         params=[air_api.rtp(_arm_conv)],
-                        rounding_mode=MODEL.get("ROUNDING", "conv_even"),
+                        rounding_mode=MODEL.get("ROUNDING", "to_nearest_even"),
                     )
 
                     @_conv_h.body
@@ -5605,7 +5605,7 @@ def build_module():
                     name="rms",
                     at=(RMS_PCOL, 2),
                     params=[air_api.rtp(_arm_rms)],
-                    rounding_mode=MODEL.get("ROUNDING", "conv_even"),
+                    rounding_mode=MODEL.get("ROUNDING", "to_nearest_even"),
                 )
                 _rms_h.body(_rms_body)
 

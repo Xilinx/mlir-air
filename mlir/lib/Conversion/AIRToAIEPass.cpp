@@ -738,8 +738,6 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           core->setAttr("air.herd_name", sym);
         if (auto a = h->getAttrOfType<StringAttr>("link_with"))
           core->setAttr("link_with", a);
-        if (auto a = h->getAttrOfType<IntegerAttr>("rounding_mode"))
-          core->setAttr("rounding_mode", a);
       }
 
       // Size every core this pass touches, not just the ones it creates: the
