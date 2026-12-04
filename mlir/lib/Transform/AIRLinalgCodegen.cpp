@@ -2969,8 +2969,8 @@ static bool forwardCopyIntoDestination(RewriterBase &rewriter,
                                        CopiedBuffer &b) {
   if (!b.read->hasOneUse())
     return false;
-  auto store =
-      dyn_cast<bufferization::MaterializeInDestinationOp>(*b.read->user_begin());
+  auto store = dyn_cast<bufferization::MaterializeInDestinationOp>(
+      *b.read->user_begin());
   if (!store || !isa<MemRefType>(store.getDest().getType()) ||
       store->getBlock() != b.read->getBlock() ||
       !b.read->isBeforeInBlock(store))
@@ -7253,7 +7253,9 @@ static bool mayWriteBetween(Operation *from, Operation *to, Value root,
       if (!eff) {
         // An op of unknown effects reaches an allocation only through a
         // buffer it is given.
-        auto isBuffer = [](Value v) { return isa<BaseMemRefType>(v.getType()); };
+        auto isBuffer = [](Value v) {
+          return isa<BaseMemRefType>(v.getType());
+        };
         may = !o->hasTrait<OpTrait::HasRecursiveMemoryEffects>() &&
               (!root.getDefiningOp<memref::AllocOp>() ||
                llvm::any_of(o->getOperands(), isBuffer));
