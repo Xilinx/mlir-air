@@ -52,6 +52,9 @@ DENSE_LAYER_BYTES = (NRG_QKV * NCB + NRG_O * NCB_O) * R * BB  # 17,285,120
 CHUNK = (CB // 8) * TOK * 9  # one column block of 8 rows as bfp16 tiles: 1152 B
 CHUNK2 = 2 * CHUNK  # the same in two limbs, hi then lo
 BFP_SHIFT = 6  # a mantissa is value * 2^(BFP_SHIFT - exponent)
+# The residual cores add the columns' partials as int32 multiples of a grid
+# (kernels/layers24_res.cc, residual_sum); a term too large for it makes h NaN.
+SUM_OVERFLOW = "a residual sum term was too large for its grid: h is NaN"
 
 
 def is_sliding(layer):
@@ -211,6 +214,73 @@ def emulate_mxfp4(blocks, x):
     p = np.einsum("tcgk,rcigk->trcig", xb, vg, dtype=np.float32)
     y = (p * sc).sum((2, 4)) + bias[:, 0][None]
     return y.reshape(TOK, nrb * RB)
+
+
+# ------------------------------------------- the residual cores' exact sums
+
+SUM_SPLIT = 9  # the coarse grid of a term is 2^SUM_SPLIT G
+SUM_TERM = (1 << 20) - 256  # a term's coarse part in grids: |n| < ~2^29
+
+
+def _f32_bits(x):
+    return np.ascontiguousarray(x, np.float32).view(np.int32).astype(np.int64)
+
+
+def _bits_f32(b):
+    return np.asarray(b, np.int64).astype(np.int32).view(np.float32)
+
+
+def sum_grid(h):
+    """layers24_res.cc res_grid: G's exponent field per dim of h [rows, D]
+    (2^-16 of each 8 dims' largest value, no finer than 2^-24 of the row's)."""
+    h = np.abs(np.asarray(h, np.float32))
+    e_of = lambda a: (_f32_bits(a) >> 23) & 0xFF
+    floor = e_of(h.max(-1)) - 24
+    e = e_of(h.reshape(len(h), -1, 8).max(-1)) - 16
+    e = np.clip(np.maximum(e, floor[:, None]), 1, 220)
+    return np.repeat(e, 8, -1)
+
+
+def to_sum_grid(v, ge):
+    """layers24_res.cc to_grid: v as int64 multiples of 2^(ge - 127) using
+    float32 adds as the core does; None where a term is out of range."""
+    v = np.asarray(v, np.float32)
+    mb = ((ge + 23) << 23) | 0x400000
+    m2b = mb + (SUM_SPLIT << 23)
+    th = v + _bits_f32(m2b)
+    vh = th - _bits_f32(m2b)
+    tl = (v - vh) + _bits_f32(mb)
+    nh = _f32_bits(th) - m2b
+    n = (nh << SUM_SPLIT) + (_f32_bits(tl) - mb)
+    bad = ((_f32_bits(th) ^ m2b) >> 23 != 0) | (np.abs(nh) >= SUM_TERM)
+    return np.where(bad, np.iinfo(np.int64).min, n)
+
+
+def from_sum_grid(n, ge):
+    """layers24_res.cc from_grid: back to float32, NaN for an out-of-range term."""
+    mb = ((ge + 23) << 23) | 0x400000
+    m2b = mb + (SUM_SPLIT << 23)
+    bad = n == np.iinfo(np.int64).min
+    n = np.where(bad, 0, n)
+    nh = n >> SUM_SPLIT
+    nl = n - (nh << SUM_SPLIT)
+    v = (_bits_f32(nh + m2b) - _bits_f32(m2b)) + (_bits_f32(nl + mb) - _bits_f32(mb))
+    return np.where(bad, np.float32(np.nan), v)
+
+
+def residual_sum(h, partials):
+    """h [rows, D] float32 plus the columns' partials as the residual cores
+    add them: exact integer sums on h's grids, so any order gives the same
+    float32 result."""
+    ge = sum_grid(h)
+    n = to_sum_grid(h, ge)
+    bad = n == np.iinfo(np.int64).min
+    for p in partials:
+        t = to_sum_grid(p, ge)
+        bad |= t == np.iinfo(np.int64).min
+        n = n + np.where(bad, 0, t)
+    assert np.all(np.abs(n) < 2**31), "a sum left int32"
+    return from_sum_grid(np.where(bad, np.iinfo(np.int64).min, n), ge)
 
 
 # ------------------------------------------------------- routing and plans

@@ -3,6 +3,7 @@
 """Host checks of the 8-row operand formats, block emulations, routing plans
 and float64 references against the GPT-OSS B1 example's own reference."""
 
+import itertools
 from pathlib import Path
 import sys
 import unittest
@@ -110,6 +111,49 @@ class EmulationTest(unittest.TestCase):
         cos, rel = M.compare(M.emulate_mxfp4(b, x), want)
         self.assertGreater(cos, 0.9999)
         self.assertLess(rel, 1e-2)
+
+
+class ResidualSumTest(unittest.TestCase):
+    """The residual cores' integer sums (layers24_res.cc), by their emulation."""
+
+    def setUp(self):
+        rng = np.random.default_rng(11)
+        # outlier dims as in GPT-OSS's residual stream, and small ones
+        self.h = (rng.normal(0, 1, (4, 64)) * 10 ** rng.uniform(-3, 3, (4, 64))).astype(
+            np.float32
+        )
+        big = np.abs(self.h).max()
+        self.parts = [
+            (
+                rng.normal(0, 1, (4, 64)) * big * 10 ** rng.uniform(-5, 0.5, (4, 64))
+            ).astype(np.float32)
+            for _ in range(4)
+        ]
+
+    def test_any_order_gives_the_same_bits(self):
+        want = M.residual_sum(self.h, self.parts).tobytes()
+        for perm in itertools.permutations(self.parts):
+            self.assertEqual(M.residual_sum(self.h, perm).tobytes(), want)
+
+    def test_error_is_the_terms_rounding_and_one_float32_rounding(self):
+        got = M.residual_sum(self.h, self.parts).astype(np.float64)
+        exact = self.h.astype(np.float64) + sum(
+            p.astype(np.float64) for p in self.parts
+        )
+        grid = np.ldexp(1.0, M.sum_grid(self.h) - 127)
+        bound = 2.5 * grid + np.spacing(np.abs(exact).astype(np.float32))
+        self.assertTrue(np.all(np.abs(got - exact) <= bound))
+
+    def test_growth_of_the_first_layer_fits(self):
+        # the drafter's first layer: 8-dim groups grow ~1700x from the embedding
+        h = np.full((1, 8), 0.05, np.float32)
+        got = M.residual_sum(h, [np.full((1, 8), 0.05 * 1700 / 4, np.float32)] * 4)
+        np.testing.assert_allclose(got, 0.05 * 1701, rtol=1e-6)
+
+    def test_a_term_beyond_the_range_makes_nan(self):
+        h = np.ones((1, 8), np.float32)
+        got = M.residual_sum(h, [np.full((1, 8), 1e4, np.float32)] + [h] * 3)
+        self.assertTrue(np.isnan(got).all())
 
 
 class PlanTest(unittest.TestCase):

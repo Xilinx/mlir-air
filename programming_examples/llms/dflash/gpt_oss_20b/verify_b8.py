@@ -138,12 +138,33 @@ def cwd(d):
         os.chdir(old)
 
 
+def kernel_sources(module):
+    """The kernel sources a module links: kernels/<x>.cc for each x.o it
+    names, and the files they include from kernels/; every kernel when an
+    object has no source of that name. So one program's stamp does not
+    change with another's kernels."""
+    import re
+
+    kernels = HERE / "kernels"
+    objects = set(re.findall(r'link_with = "([\w.]+)\.o"', str(module)))
+    todo = [kernels / f"{o}.cc" for o in objects]
+    if not objects or not all(f.is_file() for f in todo):
+        return sorted(kernels.glob("*"))
+    seen = set()
+    while todo:
+        f = todo.pop()
+        if f in seen or not f.is_file():
+            continue
+        seen.add(f)
+        todo += [kernels / n for n in re.findall(r'#include "([^"]+)"', f.read_text())]
+    return sorted(seen)
+
+
 def _stamp(module, key):
-    """The build's sources, module text and key, hashed."""
+    """The build's kernel sources, the Python that builds and compiles it,
+    module text and key, hashed."""
     h = hashlib.sha256()
-    files = sorted((HERE / "kernels").glob("*")) + sorted(
-        (HERE / "kernel_tests").glob("*.py")
-    )
+    files = kernel_sources(module) + sorted((HERE / "kernel_tests").glob("*.py"))
     for f in files + [HERE / "model_b8.py"]:
         h.update(f.read_bytes())
     h.update(str(module).encode())
@@ -260,6 +281,14 @@ class Program:
         _check_run_state(run.wait2())
 
 
+def embedding(w):
+    """The bundle's input embedding [vocabulary, D] as a numpy BF16 view of
+    the reader's table (the values w.embed gives, without a torch call per
+    block)."""
+    w.embed(torch.as_tensor([0]))  # loads the table
+    return w._embed.view(torch.int16).numpy().view(bfloat16)
+
+
 def lm_head_bundle(w):
     """The FLM-grouped head [3142, 23, 2, BB] as dense16's bundle [NRG_LM,
     23, 4, BB]: row block j = 2 group + k; zero rows past the vocabulary."""
@@ -298,6 +327,7 @@ class VerifyB8:
 
         assert cap <= A.CAP, f"the attention program is built for {A.CAP} keys"
         self.w, self.root, self.cap, self.spin = w, Path(root), cap, spin
+        self.emb = embedding(w)
         self.root.mkdir(parents=True, exist_ok=True)
         arts = compile_all(self.root)
         self.dev = xrt.device(0)
@@ -434,7 +464,7 @@ class VerifyB8:
         t, b = self.t, self.b
         assert 0 <= P and P + TOK <= self.cap
         t0 = clock()
-        h = self.w.embed(torch.as_tensor(list(ids))).double().numpy()
+        h = self.emb[np.asarray(ids, np.int64)].astype(np.float64)
         if self.rws_at != P:
             bl = self.blm.view(bfloat16).reshape(LAYERS, 4, 2, 2, 1024)
             bl[:, :, :, 0] = A.pack_rws(P)

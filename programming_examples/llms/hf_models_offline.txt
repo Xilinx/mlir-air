@@ -60,3 +60,10 @@ Qwen/Qwen3-Coder-30B-A3B-Instruct@b2cff646eb4bb1d68355c01b18ae02e7cf42d120
 # Qwen3-Coder-30B-A3B DFlash B8 (llms/dflash/qwen3_coder_30b_a3b): the drafter;
 # the target is the bundle above.
 z-lab/Qwen3-Coder-30B-A3B-DFlash@98ca0e3e2e6a372f2789d3a5e146566194084317
+
+# GPT-OSS-20B DFlash and DFlare B8 (llms/dflash/gpt_oss_20b, gpt_oss_20b_dflare):
+# the target is the bundle above; the pinned tokenizer and chat template; the
+# two drafters.
+openai/gpt-oss-20b@6cee5e81ee83917806bbde320786a8fb61efebee
+z-lab/gpt-oss-20b-DFlash@d53f6551543204c859e8bbaaddbd15d11b447af9
+AngelSlim/Gpt-oss-20b-dflare@7c4c0a31ad7b387a4c2c67350c3d86776844c034

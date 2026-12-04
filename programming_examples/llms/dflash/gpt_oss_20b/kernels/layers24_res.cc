@@ -16,6 +16,14 @@
 // A partial piece in (YR): [8 tokens][32] float32 of row block r, row group
 //   rg of one column: dims rg 128 + 32 r ..; partial k of a wave arrives as
 //   [4 r][nrg rg] pieces.
+//
+// The four columns' partials arrive in the order they complete. So that h
+// does not depend on that order, a sum phase holds h as integers: res_grid
+// gives each row's 8-dim groups a grid G and turns h into int32 multiples of
+// it, each partial piece is rounded to the same grids and added as integers
+// (exact, so in any order), and res_ungrid turns the sum back into float32.
+// A term too large for the grid makes its sum NaN; each element gets h and
+// one partial from each of the four columns, so a sum never wraps.
 
 #include "b8_common.h"
 
@@ -76,6 +84,106 @@ inline aie::vector<float, 32> normed(const float *h, const bf16 *n, float rs) {
   x = aie::mac(x, hl, gh);
   x = aie::mac(x, hl, gl);
   return x.template to_vector<float>();
+}
+
+// The grid of an 8-dim group: G = 2^(E - 16) for the group's largest |h|
+// in [2^E, 2^(E + 1)), and no finer than 2^(R - 24) for the row's largest in
+// [2^R, 2^(R + 1)): a partial may be up to 2^12 times the group's largest
+// value or 2^4 times the row's. Kept as G's exponent field, one byte a group.
+inline int exp_field(float x) {
+  uint32_t b;
+  __builtin_memcpy(&b, &x, 4);
+  return (b >> 23) & 0xff;
+}
+
+inline uint8_t grid_exp(aie::vector<float, 8> v, int floor) {
+  int e = exp_field(aie::reduce_max(aie::abs(v))) - 16;
+  e = e < floor ? floor : e;
+  return e < 1 ? 1 : (e > 220 ? 220 : e);
+}
+
+// M = 1.5 2^23 G of 4 groups, 8 lanes each. For |x| < 2^22 G, x + M rounds x
+// to a multiple of G and its bits are M's plus x / G.
+inline aie::vector<int32_t, 32> magic(const uint8_t *ge) {
+  int32_t m[4];
+  for (int q = 0; q < 4; q++)
+    m[q] = (int32_t(ge[q]) + 23) << 23 | 0x400000;
+  return aie::concat(
+      aie::broadcast<int32_t, 8>(m[0]), aie::broadcast<int32_t, 8>(m[1]),
+      aie::broadcast<int32_t, 8>(m[2]), aie::broadcast<int32_t, 8>(m[3]));
+}
+
+inline aie::vector<float, 32> fadd(aie::vector<float, 32> a,
+                                   aie::vector<float, 32> b) {
+  aie::accum<accfloat, 32> c;
+  c.from_vector(a);
+  return aie::add(c, b).template to_vector<float>();
+}
+
+inline aie::vector<float, 32> fsub(aie::vector<float, 32> a,
+                                   aie::vector<float, 32> b) {
+  aie::accum<accfloat, 32> c;
+  c.from_vector(a);
+  return aie::sub(c, b).template to_vector<float>();
+}
+
+inline aie::vector<float, 32> as_float(aie::vector<int32_t, 32> v) {
+  return v.template cast_to<float>();
+}
+
+inline aie::vector<int32_t, 32> as_int(aie::vector<float, 32> v) {
+  return v.template cast_to<int32_t>();
+}
+
+constexpr int32_t OVF = INT32_MIN;
+constexpr int SPLIT = 9; // the coarse grid is 2^SPLIT G
+
+// v rounded to integer multiples of its groups' grids, with float adds and
+// integer ops only: its part on the grid 2^SPLIT G, then the exact remainder
+// on G; OVF beyond about 2^29 G
+inline aie::vector<int32_t, 32> to_grid(aie::vector<float, 32> v,
+                                        const uint8_t *ge) {
+  const aie::vector<int32_t, 32> mb = magic(ge);
+  const aie::vector<int32_t, 32> m2b =
+      aie::add(mb, aie::broadcast<int32_t, 32>(SPLIT << 23));
+  const aie::vector<float, 32> th = fadd(v, as_float(m2b));
+  const aie::vector<float, 32> vh = fsub(th, as_float(m2b));
+  const aie::vector<float, 32> tl = fadd(fsub(v, vh), as_float(mb));
+  const aie::vector<int32_t, 32> nh = aie::sub(as_int(th), m2b);
+  const aie::vector<int32_t, 32> n =
+      aie::add(aie::upshift(nh, SPLIT), aie::sub(as_int(tl), mb));
+  // out of range: |n| >= ~2^29, so that h (|n| < 2^17) and the four
+  // columns' partials never wrap, in any order
+  const auto bad =
+      aie::neq(aie::downshift(aie::bit_xor(as_int(th), m2b), 23), int32_t(0)) |
+      aie::ge(aie::abs(nh), int32_t((1 << 20) - 256));
+  return aie::select(n, aie::broadcast<int32_t, 32>(OVF), bad);
+}
+
+// integers on the groups' grids back to float32: both parts exactly, then
+// their sum rounded once; NaN for OVF
+inline aie::vector<float, 32> from_grid(aie::vector<int32_t, 32> n,
+                                        const uint8_t *ge) {
+  const aie::vector<int32_t, 32> mb = magic(ge);
+  const aie::vector<int32_t, 32> m2b =
+      aie::add(mb, aie::broadcast<int32_t, 32>(SPLIT << 23));
+  const aie::vector<int32_t, 32> nh = aie::downshift(n, SPLIT);
+  const aie::vector<int32_t, 32> nl = aie::sub(n, aie::upshift(nh, SPLIT));
+  const aie::vector<float, 32> v =
+      fadd(fsub(as_float(aie::add(nh, m2b)), as_float(m2b)),
+           fsub(as_float(aie::add(nl, mb)), as_float(mb)));
+  return aie::select(v, aie::broadcast<float, 32>(__builtin_nanf("")),
+                     aie::eq(n, OVF));
+}
+
+// h[0 .. 32) += p, as integers on the groups' grids; OVF stays OVF
+inline void add_on_grid(float *h, const float *p, const uint8_t *ge) {
+  int32_t *hi = (int32_t *)h;
+  const aie::vector<int32_t, 32> a = aie::load_v<32>(hi);
+  const aie::vector<int32_t, 32> n = to_grid(aie::load_v<32>(p), ge);
+  const aie::vector<int32_t, 32> ovf = aie::broadcast<int32_t, 32>(OVF);
+  aie::store_v(
+      hi, aie::select(aie::add(a, n), ovf, aie::eq(a, ovf) | aie::eq(n, ovf)));
 }
 
 } // namespace
@@ -162,20 +270,48 @@ GLUE void res_n2(float *__restrict stg, bf16 *__restrict n2, int32_t k) {
     aie::store_v(n2 + 2 * STG * k + i, aie::load_v<32>(s + i));
 }
 
-// h += partial piece k: [4 r][nrg] pieces per partial, tokens 4c .. 4c + 3
-GLUE void res_add(float *__restrict yp, float *__restrict h, int32_t k,
-                  int32_t c, int32_t nrg) {
+// the start of a sum phase: each row's 8-dim groups' grid exponents into gs
+// (bytes, [4 rows][360 groups]) and h into integers on those grids
+GLUE void res_grid(float *__restrict h, float *__restrict gs) {
+  uint8_t *ge = (uint8_t *)gs;
+  for (int t = 0; t < 4; t++) {
+    float *ht = h + t * D;
+    aie::vector<float, 32> mx = aie::zeros<float, 32>();
+    for (int j = 0; j < D; j += 32)
+      mx = aie::max(mx, aie::abs(aie::load_v<32>(ht + j)));
+    const int floor = exp_field(aie::reduce_max(mx)) - 24;
+    for (int j = 0; j < D / 32; j++) {
+      float *hp = ht + 32 * j;
+      uint8_t *g = ge + t * (D / 8) + 4 * j;
+      const aie::vector<float, 32> v = aie::load_v<32>(hp);
+      for (int q = 0; q < 4; q++)
+        g[q] = grid_exp(v.template extract<8>(q), floor);
+      aie::store_v((int32_t *)hp, to_grid(v, g));
+    }
+  }
+}
+
+// the end of a sum phase: h back to float32, NaN where the sum overflowed
+GLUE void res_ungrid(float *__restrict h, float *__restrict gs) {
+  const uint8_t *ge = (const uint8_t *)gs;
+  for (int t = 0; t < 4; t++)
+    for (int j = 0; j < D / 32; j++) {
+      float *hp = h + t * D + 32 * j;
+      aie::store_v(hp, from_grid(aie::load_v<32>((int32_t *)hp),
+                                 ge + t * (D / 8) + 4 * j));
+    }
+}
+
+GLUE void res_gadd(float *__restrict yp, float *__restrict h,
+                   float *__restrict gs, int32_t k, int32_t c, int32_t nrg) {
   const int q = k % (4 * nrg);
   const int r = q / nrg, rg = q % nrg;
   const int d0 = 128 * rg + 32 * r;
   if (d0 >= D)
     return;
-  for (int t = 0; t < 4; t++) {
-    aie::accum<accfloat, 32> a;
-    a.from_vector(aie::load_v<32>(h + t * D + d0));
-    a = aie::add(a, aie::load_v<32>(yp + (4 * c + t) * 32));
-    aie::store_v(h + t * D + d0, a.template to_vector<float>());
-  }
+  for (int t = 0; t < 4; t++)
+    add_on_grid(h + t * D + d0, yp + (4 * c + t) * 32,
+                (const uint8_t *)gs + t * (D / 8) + d0 / 8);
 }
 
 // core A: rows 4-7 of a partial piece for core B, over the cascade
@@ -185,21 +321,19 @@ GLUE void res_fwd(float *__restrict yp, int32_t *__restrict cb) {
     aie::store_v(d + i, aie::load_v<32>(yp + 128 + i));
 }
 
-// core B: h += the piece core A forwarded (rows 4-7 as rows 0-3)
-GLUE void res_addc(int32_t *__restrict cb, float *__restrict h, int32_t k,
-                   int32_t nrg) {
+// core B: h += the piece core A forwarded (rows 4-7 as rows 0-3), on the
+// phase's grids
+GLUE void res_gaddc(int32_t *__restrict cb, float *__restrict h,
+                    float *__restrict gs, int32_t k, int32_t nrg) {
   const float *yp = (const float *)cb;
   const int q = k % (4 * nrg);
   const int r = q / nrg, rg = q % nrg;
   const int d0 = 128 * rg + 32 * r;
   if (d0 >= D)
     return;
-  for (int t = 0; t < 4; t++) {
-    aie::accum<accfloat, 32> a;
-    a.from_vector(aie::load_v<32>(h + t * D + d0));
-    a = aie::add(a, aie::load_v<32>(yp + t * 32));
-    aie::store_v(h + t * D + d0, a.template to_vector<float>());
-  }
+  for (int t = 0; t < 4; t++)
+    add_on_grid(h + t * D + d0, yp + t * 32,
+                (const uint8_t *)gs + t * (D / 8) + d0 / 8);
 }
 
 // core A: T to core B; core B: T from core A

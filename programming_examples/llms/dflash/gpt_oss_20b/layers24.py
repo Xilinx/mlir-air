@@ -148,14 +148,15 @@ def build_module(nl):
         k_("res_x2", RS, [i32]),
     )
     res_bo, res_n2 = k_("res_bo", RS, [i32]), k_("res_n2", RS, [i32])
-    res_add = k_("res_add", RS, [i32, i32, i32])
+    res_gadd = k_("res_gadd", RS, [i32, i32, i32])
+    res_grid, res_ungrid = k_("res_grid", RS), k_("res_ungrid", RS)
     res_lg0, res_lg, res_lgout = (
         k_("res_lg0", RS),
         k_("res_lg", RS, [i32]),
         k_("res_lgout", RS),
     )
     res_plan = k_("res_plan", RS)
-    res_fwd, res_addc = k_("res_fwd", RS), k_("res_addc", RS, [i32, i32])
+    res_fwd, res_gaddc = k_("res_fwd", RS), k_("res_gaddc", RS, [i32, i32])
     res_tfwd, res_tget = k_("res_tfwd", RS), k_("res_tget", RS)
     res_dbgplan = k_("res_dbgplan", RS)
     pl_tiles, pl_hqkv, pl_hcopy = (
@@ -352,21 +353,27 @@ def build_module(nl):
                             stg = air.alloc([STG], f32, scope=p)
                             yp = air.alloc([YW], f32, scope=p)
                             cb = air.alloc([128], i32, scope=p)
+                            # the sum phases' grid exponents, a byte per row and 8 dims
+                            gs = air.alloc([4 * (D // 32)], f32, scope=p)
                             xr = air.alloc([512], f32, scope=p)
                             lg = air.alloc([128], f32, scope=p)
                             cnt = air.alloc([16], i32, scope=p)
 
                             def partials(n, nrg):
+                                # the columns' partials arrive in completion
+                                # order: added as integers on a grid, exactly
+                                res_grid(hh, gs)
                                 with air.ops.branch(tx == 0) as a_:
                                     for k in air.sequential(0, n):
                                         yr.get(yp)
-                                        res_add(yp, hh, k, 0, nrg)
+                                        res_gadd(yp, hh, gs, k, 0, nrg)
                                         res_fwd(yp, cb)
                                         rcasc.put(cb, indices=[0])
                                 with a_.otherwise():
                                     for k in air.sequential(0, n):
                                         rcasc.get(cb, indices=[0])
-                                        res_addc(cb, hh, k, nrg)
+                                        res_gaddc(cb, hh, gs, k, nrg)
+                                res_ungrid(hh, gs)
 
                             res_init(cnt, 0 if NOPRM else lay)
                             if STOP == 8:
@@ -830,6 +837,71 @@ def run_scalars(P):
     return np.array([P, b0s, bt + 2 - b0s, bt + 2, bt], np.int32)
 
 
+def cache_identity(w, packers):
+    """What a packed cache is made from: the bundle file and the source of
+    the functions that pack it."""
+    import hashlib
+    import inspect
+
+    st = Path(w.path).stat()
+    h = hashlib.sha256()
+    for f in packers:
+        h.update(inspect.getsource(f).encode())
+    return dict(
+        bundle=f"{Path(w.path).resolve()} {st.st_size} {st.st_mtime_ns}",
+        packer=h.hexdigest(),
+    )
+
+
+def weight_cache(d, identity, makers, probe, log=print):
+    """{name: make()} saved once as d/name.npy and loaded memory-mapped. The
+    cache records identity and is rebuilt when it changes; a cache from
+    before the record is kept if its `probe` entry repacks identically."""
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    record = d / "manifest.json"
+    made = json.loads(record.read_text()) if record.is_file() else None
+    if made is None and (d / f"{probe}.npy").is_file():
+        old = np.load(d / f"{probe}.npy", mmap_mode="r")
+        made = identity if np.array_equal(old, makers[probe]()) else {}
+    if made is not None and made != identity:
+        log(f"{d}: packed from another bundle or packer; repacking")
+        record.unlink(missing_ok=True)
+        for name in makers:
+            (d / f"{name}.npy").unlink(missing_ok=True)
+    t0, packed = time.time(), 0
+    for name, make in makers.items():
+        f = d / f"{name}.npy"
+        if not f.is_file():
+            np.save(d / f"{name}.tmp.npy", make())
+            os.replace(d / f"{name}.tmp.npy", f)
+            packed += 1
+    if made != identity or not record.is_file():
+        record.write_text(json.dumps(identity, indent=2) + "\n")
+        log(f"{d}: {packed} of {len(makers)} packed in {time.time() - t0:.0f} s")
+    return {name: np.load(d / f"{name}.npy", mmap_mode="r") for name in makers}
+
+
+def packed_layers(w, wcache, nl=M.LAYERS, log=print):
+    """Layers 0 .. nl - 1's dense (wd24_l) and expert (wep_l) weights in the
+    program's stream order."""
+    makers = {}
+    for l in range(nl):
+        makers[f"wd24_{l}"] = lambda l=l: pack_wd24(w, l)
+        makers[f"wep_{l}"] = lambda l=l: pack_wep(expert_bundle(w, l))
+    identity = cache_identity(w, (raw, pack_wd24, pack_wep, expert_bundle))
+    return weight_cache(wcache, identity, makers, "wd24_0", log)
+
+
+def packed_head(w, head_wcache, log=print):
+    """The LM head in dense16's order (verify_b8.lm_head_bundle)."""
+    import verify_b8 as V
+
+    identity = cache_identity(w, (V.lm_head_bundle,))
+    makers = {"lm_head": lambda: V.lm_head_bundle(w)}
+    return weight_cache(head_wcache, identity, makers, "lm_head", log)["lm_head"]
+
+
 # ------------------------------------------------------------------ runtime
 
 
@@ -840,6 +912,22 @@ def compile_fused(root, nl):
 
     return V.compile_program(
         root, f"layers24_{nl}", compile_kernels, lambda: build_module(nl), "layers24"
+    )
+
+
+def compile_head(root):
+    """Build verify_b8's LM head (dense16 over the repacked Q4_1 head) in
+    root/lm_head unless it holds this build."""
+    import verify_b8 as V
+    import dense16 as DN
+    from q41_b8 import compile_kernel
+
+    return V.compile_program(
+        root,
+        "lm_head",
+        compile_kernel,
+        lambda: DN.build_module(V.NRG_HEAD, NCB),
+        "dense16",
     )
 
 
@@ -860,11 +948,14 @@ class Fused24:
         nl=None,
         wcache=str(M.CACHE / "layers24"),
         head_root=str(M.BUILD / "verify_b8"),
+        head_wcache=None,
     ):
+        """root and head_root: the build directories of the body
+        (layers24_<nl>) and the LM head (lm_head); wcache and head_wcache
+        their packed weights (head_wcache: head_root/weights_tiled)."""
         import pyxrt as xrt
 
         import verify_b8 as V
-        import dense16 as DN
 
         self.V, self.xrt = V, xrt
         nl = nl or M.LAYERS
@@ -874,13 +965,7 @@ class Fused24:
         root.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
         art = compile_fused(root, nl)
-        head_art = V.compile_program(
-            head_root,
-            "lm_head",
-            __import__("q41_b8").compile_kernel,
-            lambda: DN.build_module(V.NRG_HEAD, NCB),
-            "dense16",
-        )
+        head_art = compile_head(head_root)
         log(f"programs ready in {time.time() - t0:.0f} s")
         self.dev = xrt.device(0)
         try:
@@ -890,17 +975,8 @@ class Fused24:
             art = dict(art, kernel=art["kernel"].replace("main:", "seg:"))
             self.prog = V.Program(self.dev, art)
         b = self.b = V.Bufs(self.dev)
-        cache = Path(wcache)
-        cache.mkdir(parents=True, exist_ok=True)
-
-        def cached(d, name, make):
-            f = Path(d) / f"{name}.npy"
-            if not f.is_file():
-                f.parent.mkdir(parents=True, exist_ok=True)
-                np.save(Path(d) / f"{name}.tmp.npy", make())
-                os.replace(Path(d) / f"{name}.tmp.npy", f)
-            return np.load(f, mmap_mode="r")
-
+        packed = packed_layers(w, wcache, nl, log)
+        head_wcache = head_wcache or Path(head_root) / "weights_tiled"
         t0 = time.time()
         wd_n = C * 2 * NBLK * 2 * BB
         we_n = M.E * 2 * UNIT * 2 * BB
@@ -919,16 +995,10 @@ class Fused24:
         prm = self.prm.view(np.float32).reshape(nl, 2, NPRM * STG)
         for l in range(nl):
             wd[l * wd_n : (l + 1) * wd_n] = (
-                np.asarray(cached(cache, f"wd24_{l}", lambda: pack_wd24(w, l)))
-                .view(np.uint8)
-                .ravel()
+                np.asarray(packed[f"wd24_{l}"]).view(np.uint8).ravel()
             )
             we[l * we_n : (l + 1) * we_n] = (
-                np.asarray(
-                    cached(cache, f"wep_{l}", lambda: pack_wep(expert_bundle(w, l)))
-                )
-                .view(np.uint8)
-                .ravel()
+                np.asarray(packed[f"wep_{l}"]).view(np.uint8).ravel()
             )
             bl[l, :, :, 1] = A.pack_lb(w, l).reshape(4, 2, 1024)
             prm[l] = pack_prm(w, l, None)
@@ -940,17 +1010,7 @@ class Fused24:
         # the LM head (verify_b8's): 7 dispatches of one ELF
         self.head = V.Program(self.dev, head_art)
         self.WL, wl = b.new(V.NRG_LM * NCB * R * BB)
-        wl[:] = (
-            np.asarray(
-                cached(
-                    Path(head_root) / "weights_tiled",
-                    "lm_head",
-                    lambda: V.lm_head_bundle(w),
-                )
-            )
-            .view(np.uint8)
-            .ravel()
-        )
+        wl[:] = np.asarray(packed_head(w, head_wcache, log)).view(np.uint8).ravel()
         self.WL.sync(b.TO)
         self.XL, self.xlm = b.new(NCB * M.CHUNK2)
         self.YL, self.ylm = b.new(V.NRG_LM * R * A.YW * 4)
@@ -962,6 +1022,7 @@ class Fused24:
             for i in range(V.NHEAD)
         ]
         self.final = w.final_norm().double().numpy()
+        self.emb = V.embedding(w)
         self.P_at = None
         log(f"weights on the device in {time.time() - t0:.0f} s")
         self.reset_times()
@@ -987,12 +1048,13 @@ class Fused24:
         m = self.kvm[l * self.kv_n : (l + 1) * self.kv_n].view(bfloat16)
         return A.read_kv(m.reshape(4, CAPB, 2, 2048), n)
 
-    def forward(self, ids, P, taps=()):
+    def forward(self, ids, P, taps=(), logits=True):
+        """logits=False skips the LM head (returns None for the logits)."""
         clock = time.perf_counter
         t, b, V = self.t, self.b, self.V
         assert 0 <= P and P + TOK <= self.cap
         t0 = clock()
-        h0 = self.w.embed(torch.as_tensor(list(ids))).float().numpy()
+        h0 = self.emb[np.asarray(ids, np.int64)].astype(np.float32)
         prm = self.prm.view(np.float32).reshape(self.nl, 2, NPRM * STG)
         for c in range(2):
             prm[0, c, : 45 * STG] = h0[4 * c : 4 * c + 4].ravel()
@@ -1012,7 +1074,16 @@ class Fused24:
         ho = self.hom.view(np.float32).reshape(self.nl, TOK, D)
         hl = ho[-1].astype(np.float64)
         out = {l: ho[l].astype(np.float64) for l in taps}
+        if not np.isfinite(hl).all():
+            raise FloatingPointError(M.SUM_OVERFLOW)
         t4 = clock()
+        if not logits:
+            t["host"] += t1 - t0
+            t["put"] += t2 - t1
+            t["body"] += t3 - t2
+            t["get"] += t4 - t3
+            self.n += 1
+            return None, out
         xt = V.to_tiles2(M.rmsnorm(hl, self.final))
         self.xlm[: xt.nbytes] = xt.view(np.uint8)
         self.XL.sync(b.TO, xt.nbytes, 0)
@@ -1035,12 +1106,22 @@ class Fused24:
         return logits, out
 
 
-def check_s4(w, root, contexts, compare_b8, out_json, timing_at, ntime):
+def bf16_step(x):
+    """One BF16 step at the magnitude of x."""
+    return float(np.spacing(np.float32(abs(x)))) * 2**16
+
+
+def check_s4(
+    w, root, contexts, compare_b8, out_json, timing_at, ntime, **fused_options
+):
     """S4/S5: the 24-wave verify against the CPU Reference (argmax) and,
-    optionally, verify_b8 (per-layer taps, same seeded cache)."""
+    optionally, verify_b8 (per-layer taps, same seeded cache). A row passes
+    when the device's token is the Reference's, or ties with it: the
+    Reference's own logits for the two are within one BF16 step of its top
+    (the rule DFlash's loop check applies to its oracle)."""
     import verify_b8 as V
 
-    fz = Fused24(w, root)
+    fz = Fused24(w, root, **fused_options)
     vb = V.VerifyB8(w, str(M.BUILD / "verify_b8")) if compare_b8 else None
     head = V.reference_head(w)
     res, ok = [], True
@@ -1100,6 +1181,11 @@ def check_s4(w, root, contexts, compare_b8, out_json, timing_at, ntime):
                 ref_gap_sd=float(
                     (ref_lg[r, want[r]] - ref_lg[r, got[r]]) / ref_lg[r].std()
                 ),
+                bf16_step=bf16_step(ref_lg[r, want[r]]),
+                tied=bool(
+                    ref_lg[r, want[r]] - ref_lg[r, got[r]]
+                    <= bf16_step(ref_lg[r, want[r]])
+                ),
             )
             for r in range(TOK)
             if got[r] != want[r]
@@ -1133,7 +1219,9 @@ def check_s4(w, root, contexts, compare_b8, out_json, timing_at, ntime):
             f"{want.tolist()}; logits rel {rec['logits_rel']:.2e}"
             + "".join(
                 f"; row {d['row']} miss: Reference gap {d['ref_gap']:.3f} "
-                f"({d['ref_gap_sd']:.3f} sd)"
+                f"({d['ref_gap_sd']:.3f} sd, "
+                f"{'within' if d['tied'] else 'over'} one BF16 step "
+                f"{d['bf16_step']:.3f})"
                 for d in misses
             ),
             flush=True,
@@ -1144,7 +1232,7 @@ def check_s4(w, root, contexts, compare_b8, out_json, timing_at, ntime):
             f"{sum(route_diff)} of {8 * M.LAYERS}",
             flush=True,
         )
-        ok &= agree == TOK
+        ok &= all(d["tied"] for d in misses)
         res.append(rec)
     timing = []
     for Pt in timing_at:
@@ -1339,6 +1427,14 @@ def main():
         "--b8", action="store_true", help="--s4: also compare with verify_b8"
     )
     ap.add_argument("--root", default=str(M.BUILD / "layers24"))
+    ap.add_argument(
+        "--head-root", default=str(M.BUILD / "verify_b8"), help="the LM head's build"
+    )
+    ap.add_argument(
+        "--head-wcache",
+        default=str(M.CACHE / "lm_head"),
+        help="the LM head's packed weights",
+    )
     ap.add_argument("--time-at", default="", help="--s4: P values to time")
     ap.add_argument("--ntime", type=int, default=5)
     a = ap.parse_args()
@@ -1353,6 +1449,9 @@ def main():
             a.output,
             [int(v) for v in a.time_at.split(",") if v],
             a.ntime,
+            wcache=a.wcache,
+            head_root=a.head_root,
+            head_wcache=a.head_wcache,
         )
         raise SystemExit(0 if ok else 1)
     if a.print_module_only:

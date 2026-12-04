@@ -1,82 +1,182 @@
-# GPT-OSS-20B DFlash and DFlare on NPU2 (work in progress)
+# GPT-OSS-20B DFlash on NPU2
 
-This directory builds the target side of speculative decoding for
-GPT-OSS-20B on NPU2: an 8-row verify pass that runs the last committed token
-and seven drafted tokens through all 24 layers in one dispatch, with the
-norms, residuals and expert routing on the device. Weights are FastFlowLM's
-GPT-OSS-20B Q4NX bundle, as used by [gpt_oss_20b_q4nx](../../gpt_oss_20b_q4nx),
-read in its own block layout.
+This example runs openai/gpt-oss-20b, a mixture-of-experts model (24 layers,
+32 experts, 4 per token, sliding-window attention with sinks on every other
+layer), with the official `z-lab/gpt-oss-20b-DFlash` drafter. Prompt prefill,
+the eight-token target verification and the drafter run on the NPU. The CPU
+tokenizes prompts, projects the drafter's context K/V from the target's
+features, applies greedy acceptance and manages the committed KV positions.
 
-The drafters (`z-lab/gpt-oss-20b-DFlash` and `AngelSlim/Gpt-oss-20b-dflare`,
-8 layers each) do not run on the NPU yet: `stage_dflare.py` runs them in
-torch on the iGPU, so the end-to-end numbers below are for an NPU target with
-an iGPU drafter. There is no Makefile or lit test for the device programs
-yet.
+The target's weights are FastFlowLM's GPT-OSS-20B Q4NX bundle (Q4_1 attention,
+MXFP4 experts), as [gpt_oss_20b_q4nx](../../gpt_oss_20b_q4nx) uses them, read in
+their own block layout. Each round is B8: the last committed token and seven
+draft candidates, checked by the target in one pass.
+[gpt_oss_20b_dflare](../gpt_oss_20b_dflare/README.md) runs the same target with
+the DFlare drafter.
 
-## Status
+## Get started
 
-| Part | State |
+Use the normal MLIR-AIR environment, including XRT, MLIR-AIE and Peano, and
+source `utils/env_setup.sh` as for the other `llms` examples.
+
+```sh
+cd programming_examples/llms/dflash/gpt_oss_20b
+python -m pip install -r requirements.txt
+make weights        # Once: the pinned inputs; the target and the drafter packed
+make compile        # The target's verify pass and LM head, and the drafter
+make run PROMPT="Explain speculative decoding." N_TOKENS=128
+make chat           # Load once, then stream responses to independent prompts
+```
+
+The NPU needs its full eight-column NPU2 partition. The target's weights take
+about 13.5 GB of device memory and stay resident; `make weights` lays them out
+for the verify pass once and caches the result. Prefill runs on the same verify
+pass, eight prompt tokens per dispatch, so it needs no build or weights of its
+own; prompts can be up to 2048 tokens.
+
+The model answers in OpenAI's harmony format: a reasoning (analysis) channel,
+then the final answer; `run` streams both. The chat template writes the current
+date into the system message. The example pins that date (`CHAT_DATE` in
+`model_spec.py`), so a prompt's tokens, and the saved benchmark states, do not
+change from day to day.
+
+## Models and caches
+
+| Resource | Revision |
 |---|---|
-| 8-row kernels (Q4_1 dense, MXFP4 experts + clamped SwiGLU, attention with sinks and the sliding window, router planner) | Done; each has a device test against float64 |
-| Verify body as one 24-wave dispatch (`layers24.py`) | Done; next-token argmax vs the CPU reference: 8/8 at P = 20 and 600, 7/8 at P = 140 (an output tie of 0.053 logits) |
-| LM head | Done; a separate program, 7 dispatches |
-| Speculative loop with an iGPU drafter (`stage_dflare.py`, `stage_dflare24.py`) | Done; output matches greedy decoding through the same verify pass |
-| Drafter and its context prepass on the NPU | Not started |
-| Prefill | Runs on the verify pass, 8 prompt tokens per dispatch |
+| `FastFlowLM/GPT-OSS-20B-NPU2` target Q4NX bundle | `v0.9.20-merge-lm-head` (`552ae22e7e87644427de4720ecba52ee57d5084e`), as `gpt_oss_20b_q4nx` pins it |
+| `openai/gpt-oss-20b` tokenizer and chat template | `6cee5e81ee83917806bbde320786a8fb61efebee` |
+| `z-lab/gpt-oss-20b-DFlash` drafter | `d53f6551543204c859e8bbaaddbd15d11b447af9` |
 
-## Results
+The drafter's layers are quantized from BF16 to the bundle's Q4_1 blocks. It
+has no embedding or vocabulary head of its own and uses the target's.
 
-One Strix Halo NPU2 machine, 5 prompts (one per dataset of the shared
-benchmark cohort), up to 256 new tokens, greedy decoding:
+| Cache | Default | Override |
+|---|---|---|
+| Original snapshots | Standard Hugging Face cache | `HF_HOME` / `HF_HUB_CACHE` |
+| Target layers in the verify pass's layout | `~/.cache/mlir-air/dflash/gpt_oss_20b/layers24` | `GPT_OSS_DFLASH_CACHE` (the root) |
+| Target LM head | Same root, `lm_head` | |
+| Packed drafter | Same root, `draft/dflash` | |
+| Model-specific prompt states | Same root, `benchmark-dflash-npu-v1` | Make: `BENCHMARK_BUNDLE` |
+| Compiled programs | `build/` | Make: `BUILD_DIR` |
 
-| | Tokens per round | Decode tok/s | Verify per round | Drafter per round (iGPU) |
+`GPT_OSS_FLM_DIR` names a local copy of the bundle and `DFLASH_DRAFT_SNAPSHOT`
+one of the drafter. Each cache records what it was made from and is rebuilt
+when that changes. The packed target is about 13 GB: keep the cache root on a
+local disk.
+
+## Verification and benchmarks
+
+```sh
+make verify-host        # Host unit tests; no NPU, weights or build
+make verify             # Host tests; the DFlash loop against its oracle; the target against the CPU reference
+make profile            # Fixed prompt; NPU prefill + DFlash decode
+make compile-baseline   # llms/gpt_oss_20b_q4nx's B1 decode, 4096 positions
+make full20             # Nightly cohort: four prompts from each of five datasets
+make full80             # Optional: sixteen prompts from each dataset
+make benchmark          # DFlash-only Full80
+```
+
+`make verify` runs two device checks. The loop check compares DFlash with the
+same target run one token at a time. The verify pass routes all eight rows
+through one union of experts, so a row can round differently in a block than
+alone. DFlash must match the oracle up to the oracle's first tie, two logits
+one BF16 step apart, pick one of the two there, and keep the committed
+KV within 1/8 of each layer's largest value until then; repeated prefills and
+repeated DFlash runs must be bit-exact. The model check runs all 24 layers on
+eight tokens at contexts of 20, 140 and 600 positions and compares their argmax
+with the float64 CPU reference of [gpt_oss_20b_q4nx](../../gpt_oss_20b_q4nx)
+(which that example checks against HF transformers), allowing the same ties.
+
+The benchmark studies use the shared fixed cohort and timing of the other
+DFlash examples (see [qwen3_8b](../qwen3_8b/README.md)): greedy decoding, a
+2048-token cap, EOS stopping and one pass per engine, both engines on identical
+saved prefill states, prepared on the NPU with the drafter's taps. The B1
+baseline is [gpt_oss_20b_q4nx](../../gpt_oss_20b_q4nx)'s decode, all 24 layers
+and the LM head in one dispatch, built for the target's 4096 positions. Its
+cache length is compiled in and it reads the whole cache each step: 63.9 ms per
+token, against 56.3 ms for a build of 512 positions.
+
+Full20 on one Strix Halo NPU2 machine (decode tokens per second):
+
+| Dataset | B1 | DFlash | Speedup | Tokens per round |
 |---|---|---|---|---|
-| Single-token decode ([gpt_oss_20b_q4nx](../../gpt_oss_20b_q4nx), 512 positions) | 1 | 17.8 | | |
-| DFlare, one-dispatch verify (`stage_dflare24.py`) | 4.52 | 24.1 | 167 ms | 18.5 ms |
-| DFlare, per-layer dispatches (`stage_dflare.py`) | 4.46 | 19.7 | 205 ms | 19 ms |
-| DFlash, per-layer dispatches (`stage_dflare.py`) | 4.09 | 18.3 | 204 ms | 19 ms |
+| GSM8K | 15.9 | 23.9 | 1.50x | 4.83 |
+| MATH-500 | 15.8 | 27.0 | 1.71x | 5.30 |
+| HumanEval | 15.8 | 19.9 | 1.26x | 4.09 |
+| MBPP | 15.9 | 24.9 | 1.57x | 5.04 |
+| MT-Bench | 15.8 | 18.3 | 1.16x | 3.56 |
+| All | 15.8 | 22.1 | 1.40x | 4.44 |
 
-The single-token number is the example's decode benchmark (device time); the
-speculative numbers are wall-clock decode time including the drafter and the
-host.
+Over the study a round costs 167 ms of verification, 25 ms of drafting and 7 ms
+for the context prepass and its upload. `make profile`
+decodes its fixed prompt, whose long reasoning trace drafts poorly, at about 14
+tokens per second.
 
-A verify body costs 22.5 ms plus 1.47 ms per turn of four experts; the
-experts' weights are 84% of it. Known costs not yet removed: a turn whose slots
-are partly empty takes as long as a full one (about 19 ms per verify), every
-layer runs whole turns of four (a union of 13 experts takes 4 turns), and the
-drafter runs after the verify instead of beside it.
+## Mapping
+
+The verify pass is one dispatch of 24 waves, one per layer
+([`layers24.py`](layers24.py); [ARCHITECTURE.md](ARCHITECTURE.md) describes the
+tile map, the operand precision and the AIR limits it works within):
+
+- The 4 x 4 array in columns 2 to 5 runs Q, K and V (Q4_1), the O projection as
+  per-column partials, then the MoE in turns of four experts, one per column,
+  with the clamped SwiGLU on the cores.
+- Four attention pairs in columns 0, 1, 6 and 7 hold one KV head per core: bias
+  and YaRN RoPE on a pre core, then the attention with its sink over the cache
+  in 16-key blocks, with the sliding window on every other layer.
+- Two residual cores keep the eight rows' hidden state in float32 across the
+  waves and compute both RMSNorms and the router logits. The columns' partial
+  sums reach them in the order the columns finish, so during a sum they hold
+  h as int32 multiples of a power-of-two grid per 8 dims (2^-16 of the
+  group's largest value; a partial up to 2^12 times that value fits, a larger
+  one stops the run). Integer adds are exact, so the verify and the drafter
+  are bit-repeatable. A planner core picks each row's top 4 and the union of
+  the block's experts; a controller core
+  starts each turn's expert weight transfers itself, two turns ahead.
+- Every matmul operand is BFP16 in two limbs: the activations' outlier
+  dimensions need about 14 bits.
+
+The position, the window and the cache block range are run-time scalars, so
+one build serves every position. A verify costs about 27.5 ms plus 1.47 ms per
+turn of four experts; the experts' weights are 84% of it. A second program
+runs the 8-row Q4_1 LM head in seven dispatches.
+
+The drafter (8 layers, hidden 2880, 64 query and 8 KV heads of 64, attention
+biases and q/k norms, YaRN RoPE, no causal mask) runs on the NPU as two
+dispatches: its 8 layers as one dispatch of 8 waves, laid out as the verify
+pass without the MoE (`drafter_npu_fused.py`), then the target's vocabulary
+head on all 32 cores (`drafter_npu_head.py`); `prepare_draft.py` packs its
+weights. Its context prepass (`prepass.py`) runs on the host as the drafter
+takes each block's committed rows. `draft_runtime.py` connects both to
+the shared DFlash loop. `drafter_torch.py` is the same drafter in torch, the
+reference the NPU drafter is checked against; for development,
+`GPT_OSS_DRAFTER=torch-igpu` builds and runs it on the iGPU instead. A build
+records which drafter it holds, and a torch build loads only when that variable
+selects it.
 
 ## Files
 
 | File | |
 |---|---|
-| `model_b8.py` | Geometry, the bfp16 two-limb operand format, emulations of the kernels' arithmetic, routing plans, float64 references of one layer over 8 rows |
-| `kernels/` | `q41_b8.cc`, `mx_b8.cc`, `attn_b8.cc`, `plan_b8.cc` (8-row kernels); `attn16*.cc`, `moe16.cc` (per-dispatch glue); `layers24_*.cc` (the one-dispatch program's cores) |
-| `kernel_tests/` | One device test per kernel and per dispatch (`q41_b8`, `mx_b8`, `attn_b8`, `plan_b8`, `dense16`, `attn16`, `moe16`) |
-| `layers24.py` | The 24-wave verify body, its weight packing and `Fused24` runtime |
-| `verify_b8.py` | The verify as per-layer dispatches (`VerifyB8`), the LM-head program, and the shared runtime pieces |
-| `stage_b8.py` | The verify with every matmul and the attention on the NPU and the rest on the host, one kernel test module at a time: the reference for the device arithmetic |
-| `stage_dflare.py`, `stage_dflare24.py` | The speculative loop; `drafter_torch.py` is the drafters in torch |
-| `check_reference.py`, `tests/` | The float64 references against `gpt_oss_20b_q4nx`'s CPU model (needs the weights); host unit tests (no weights) |
-| `ARCHITECTURE.md` | Precision, the one-dispatch program's tile map and dataflow, AIR limits met on the way |
+| `dflash_model.py`, `model_spec.py`, `model_paths.py` | The model pair for the shared DFlash code: checkpoints, caches, selected configuration |
+| `target_runtime.py`, `npu_prefill.py` | The verify pass behind the shared decoder interface; prefill on it |
+| `draft_weights.py`, `draft_runtime.py` | The drafter checkpoint's checks; the drafter and its context prepass behind the shared interface |
+| `drafter_npu_fused.py`, `drafter_npu_head.py`, `drafter_npu.py`, `prepare_draft.py`, `prepass.py`, `kernels/draft_*.cc` | The NPU drafter: its one-dispatch body and head, shared pieces and per-layer programs, weight packing, host context prepass |
+| `drafter_torch.py` | The drafters in torch: the NPU drafter's reference and the iGPU development stand-in |
+| `layers24.py` | The 24-wave verify body, its weight packing and its `Fused24` runtime; `--s4` is the model check |
+| `verify_b8.py` | The LM head program and shared runtime pieces; also the verify as per-layer dispatches |
+| `model_b8.py` | Geometry, the two-limb BFP16 operand format, emulations of the kernels' arithmetic, float64 references of one layer |
+| `kernels/` | The 8-row kernels (`q41_b8.cc`, `mx_b8.cc`, `attn_b8.cc`, `plan_b8.cc`), per-dispatch glue, the one-dispatch program's cores (`layers24_*.cc`) |
+| `baseline.py`, `build_baseline.py` | The B1 decode of `gpt_oss_20b_q4nx` for the paired studies |
+| `kernel_tests/`, `stage_b8.py`, `check_reference.py` | Development: one device test per kernel and per dispatch; the verify with the device's matmuls and host glue; the float64 layer against the CPU model |
+| `stage_dflare.py`, `stage_dflare24.py`, `drafter_npu_stage.py`, `tests/check_drafter.py` | Development: the speculative loop before the shared framework; the NPU drafter's checks against torch |
+| `tests/` | Host unit tests (`make verify-host`) |
 
-## Running
-
-Use the normal MLIR-AIR environment with the Peano and llvm-link
-requirements of [the DFlash examples](../README.md). The device programs need
-the bundle (`gpt_oss_20b_q4nx` downloads it) and an NPU; the speculative loop
-also needs a ROCm torch with the iGPU and the drafter checkpoints.
+The development checks need the bundle and, except `tests/`, an NPU:
 
 ```sh
-cd programming_examples/llms/dflash/gpt_oss_20b
-python -m unittest discover -s tests             # host checks, no weights
-python check_reference.py                        # float64 layer vs the CPU model
 python kernel_tests/q41_b8.py                    # each kernel test prints PASS!
-python layers24.py --s4 20,140,600               # 24-wave verify vs the CPU model
+python check_reference.py                        # float64 layer vs the CPU model
 python layers24.py --time-at 140,1016 --ntime 5  # verify timing
-python stage_dflare24.py --arch dflare --per-dataset 1 --max-new 256 \
-    --oracle 64 --output dflare.json             # speculative loop
 ```
-
-Programs build into `build/`; packed weights go to
-`~/.cache/mlir-air/dflash/gpt_oss_20b` (`GPT_OSS_DFLASH_CACHE`).

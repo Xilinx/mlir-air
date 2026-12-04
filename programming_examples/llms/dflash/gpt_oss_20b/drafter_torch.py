@@ -1,7 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The GPT-OSS-20B DFlash (z-lab) and DFlare (AngelSlim) drafters in torch,
-run on the iGPU by stage_dflare.py until the drafter moves to the NPU.
+"""The GPT-OSS-20B DFlash (z-lab) and DFlare (AngelSlim) drafters in torch on
+the iGPU: the development stand-in for the NPU drafter (draft_runtime.py
+loads it only when GPT_OSS_DRAFTER=torch-igpu selects it), and the drafter of
+the staging loop stage_dflare.py.
 
 Both are 8-layer Qwen3-style decoders (hidden 2880, 64 x 64 query heads, 8 KV
 heads, attention bias, YaRN RoPE) over a block of 8 tokens, attending to the
@@ -13,6 +15,10 @@ dflash.py and the DFlare description; checked against greedy decoding of the
 HF target, whose output it reproduces.
 """
 
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -32,8 +38,6 @@ REVISIONS = {
 
 def snapshot(repo):
     """The pinned snapshot directory of repo (downloaded when not cached)."""
-    from pathlib import Path
-
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(repo, revision=REVISIONS[repo]))
@@ -51,8 +55,9 @@ def rope(x, cos, sin):
 
 
 class Drafter:
-    def __init__(self, repo, arch, device):
-        snap = snapshot(repo)
+    def __init__(self, source, arch, device):
+        """source: a pinned repo id or a snapshot directory."""
+        snap = snapshot(source) if source in REVISIONS else Path(source)
         self.cfg = Qwen3Config.from_pretrained(snap)
         self.W = load_file(str(snap / "model.safetensors"), device=device)
         self.arch = arch
@@ -92,18 +97,41 @@ class Drafter:
     def heads(self, x, n, heads):
         return x.view(1, n, heads, self.D)
 
-    def add_context(self, taps, positions):
+    def context_kv(self, taps, positions):
+        """Each layer's context K and V [1, KV heads, n, head dim] of taps
+        (list of [n, hidden] BF16) at positions."""
         n = len(positions)
         cos, sin = self.rot(taps[0][None], positions[None])
         suffix = "_target" if self.arch == "dflare" else ""
+        K, V = [], []
         for i, f in enumerate(self.features(taps)):
             a = f"layers.{i}.self_attn."
             k = self.heads(self.lin(f[None], a + "k_proj" + suffix), n, self.KV)
             k = rmsnorm(k, self.W[a + "k_norm.weight"], self.eps).transpose(1, 2)
             v = self.heads(self.lin(f[None], a + "v_proj" + suffix), n, self.KV)
-            k, v = rope(k, cos, sin), v.transpose(1, 2)
-            self.kc[i] = k if self.kc[i] is None else torch.cat([self.kc[i], k], 2)
-            self.vc[i] = v if self.vc[i] is None else torch.cat([self.vc[i], v], 2)
+            K.append(rope(k, cos, sin))
+            V.append(v.transpose(1, 2))
+        return K, V
+
+    def context_length(self):
+        return 0 if self.kc[0] is None else self.kc[0].shape[2]
+
+    def append(self, K, V, position):
+        """The context from position on replaced by K, V (context_kv's)."""
+        if position > self.context_length():
+            raise ValueError(
+                f"context rows {self.context_length()} .. {position} are missing"
+            )
+        for i in range(self.L):
+            if position == 0:
+                self.kc[i], self.vc[i] = K[i], V[i]
+                continue
+            kc, vc = self.kc[i][:, :, :position], self.vc[i][:, :, :position]
+            self.kc[i] = torch.cat([kc, K[i]], 2)
+            self.vc[i] = torch.cat([vc, V[i]], 2)
+
+    def add_context(self, taps, positions):
+        self.append(*self.context_kv(taps, positions), int(positions[0]))
 
     def draft(self, embed, positions, lm_head):
         n = embed.shape[1]
@@ -133,3 +161,83 @@ class Drafter:
             h = h + self.lin(g, m + "down_proj")
         h = rmsnorm(h, self.W["norm.weight"], self.eps)
         return lm_head(h[:, 1:]).argmax(-1)[0]
+
+
+# ------------------------------------------- the framework's interface
+
+
+_LOADED = []
+
+
+class TorchDraftDecoder:
+    """The drafter behind draft_runtime's Decoder interface, on the iGPU.
+    It reads the checkpoint itself and the target's embedding and LM head."""
+
+    def __init__(self, weights, capacity, device="cuda"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "The torch stand-in drafter runs on the iGPU; this torch sees "
+                "no GPU device (it needs a ROCm torch)"
+            )
+        if weights.target_model is None or weights.shared_embedding is None:
+            raise ValueError("The drafter needs the loaded target's head and embedding")
+        self.dr = Drafter(weights.snapshot, weights.arch, device)
+        self.device = device
+        self.batch = self.dr.block
+        self.capacity = capacity
+        self.config = SimpleNamespace(
+            role="drafter",
+            causal=False,
+            batch=self.batch,
+            capacity=capacity,
+            layers=self.dr.L,
+            backend="torch-igpu",
+        )
+        self.kv_shape = (0,)
+        # the embedding stays on the host; a block's rows go to the device
+        self.embed = weights.shared_embedding.view(np.int16)
+        self.head = weights.target_model.lm_head().to(BF16).to(device)
+        _LOADED.append(self)
+
+    def restore_kv(self, state):
+        if np.asarray(state).size:
+            raise ValueError("The torch drafter restores only an empty context")
+        self.dr.reset()
+
+    def append_context_kv(self, k, v, position):
+        self.dr.append(k, v, int(position))
+
+    @torch.inference_mode()
+    def verify(self, block, position):
+        rows = torch.from_numpy(self.embed[np.asarray(block, np.int64)])
+        x = rows.view(BF16).to(self.device)[None]
+        pos = torch.arange(position, position + len(block), device=self.device)
+        tokens = self.dr.draft(x, pos, lambda h: h @ self.head.T)
+        return SimpleNamespace(tokens=tokens.tolist())
+
+    def propose_tokens(self, result):
+        return result.tokens
+
+
+class TorchContextPrepass:
+    """The context K and V of committed taps, on the iGPU, for the loaded
+    TorchDraftDecoder."""
+
+    def __init__(self):
+        if not _LOADED:
+            raise RuntimeError("Load the torch drafter before its context prepass")
+        self.decoder = _LOADED[-1]
+
+    @torch.inference_mode()
+    def run(self, taps, positions):
+        dr, device = self.decoder.dr, self.decoder.device
+        n = len(positions)
+        t = torch.from_numpy(np.ascontiguousarray(taps, np.float32)).to(device)
+        t = t.view(n, len(dr.taps), -1).to(BF16)
+        pos = torch.as_tensor(np.asarray(positions), device=device)
+        K, V = dr.context_kv([t[:, i] for i in range(len(dr.taps))], pos)
+        return None, K, V
+
+    def warmup(self):
+        hidden = self.decoder.dr.cfg.hidden_size
+        self.run(np.zeros((1, len(self.decoder.dr.taps) * hidden), np.float32), [0])
