@@ -199,6 +199,18 @@ def from_device(y):
     return y[:, :VOCAB]
 
 
+def packed_head(w, cache, log=print):
+    """pack_head(w) as cache/head32.npy, repacked when the target bundle or
+    the packer changes."""
+    import layers24 as L
+
+    identity = L.cache_identity(w, (pack_head, head_blocks))
+    made = L.weight_cache(
+        Path(cache), identity, {"head32": lambda: pack_head(w)}, "head32", log
+    )
+    return made["head32"]
+
+
 class Head32:
     """drafter_npu.Head's interface: logits [8, vocab] of x [8, D] (normed)."""
 
@@ -213,18 +225,9 @@ class Head32:
         self.dev = dev or xrt.device(0)
         b = self.b = V.Bufs(self.dev)
         self.prog = V.Program(self.dev, art)
-        f = (
-            Path(cache or os.environ.get("GPT_OSS_DRAFT_CACHE", str(M.CACHE / "draft")))
-            / "head32.npy"
-        )
-        if not f.is_file():
-            f.parent.mkdir(parents=True, exist_ok=True)
-            t0 = time.time()
-            np.save(f.with_name("head32.tmp.npy"), pack_head(w))
-            os.replace(f.with_name("head32.tmp.npy"), f)
-            log(f"packed the head in {time.time() - t0:.0f} s")
+        cache = cache or os.environ.get("GPT_OSS_DRAFT_CACHE", str(M.CACHE / "draft"))
         self.WL, wl = b.new(NC * 2 * NCH * NCB * NJ * 2 * BB)
-        wl[:] = np.load(f, mmap_mode="r").view(np.uint8).ravel()
+        wl[:] = packed_head(w, cache, log).view(np.uint8).ravel()
         self.WL.sync(b.TO)
         self.X, self.xm = b.new(NCB * CH)
         self.Y, self.ym = b.new(NC * NCH * R * NJ * YW * 4)

@@ -168,7 +168,9 @@ def main():
             **t
         )
         row["tau"] = sum(lengths) / max(1, len(lengths))
-        row["decode_tok_s"] = (len(tokens) - 1) / (t["draft"] + t["verify"])
+        # no rounds when the first token stops or max_new is 1
+        spent = t["draft"] + t["verify"]
+        row["decode_tok_s"] = (len(tokens) - 1) / spent if spent else None
         row["verify_ms_per_round"] = 1e3 * t["verify"] / max(1, len(lengths))
         row["draft_ms_per_round"] = 1e3 * t["draft"] / max(1, len(lengths))
         if a.oracle and i == 0:
@@ -194,17 +196,16 @@ def main():
         out.write_text(json.dumps(rows, indent=1) + "\n")
     em = sum(r["emitted"] - 1 for r in rows)
     tv = sum(r["draft"] + r["verify"] for r in rows)
+    nr = sum(r["rounds"] for r in rows)
+    per_round = lambda k: 1e3 * sum(r[k] for r in rows) / nr if nr else None
     summary = dict(
         arch=a.arch,
         prompts=len(rows),
-        tau=sum(sum(r["lengths"]) for r in rows) / sum(r["rounds"] for r in rows),
-        decode_tok_s=em / tv,
-        verify_ms_per_round=1e3
-        * sum(r["verify"] for r in rows)
-        / sum(r["rounds"] for r in rows),
-        draft_ms_per_round=1e3
-        * sum(r["draft"] for r in rows)
-        / sum(r["rounds"] for r in rows),
+        rounds=nr,
+        tau=sum(sum(r["lengths"]) for r in rows) / nr if nr else None,
+        decode_tok_s=em / tv if tv else None,
+        verify_ms_per_round=per_round("verify"),
+        draft_ms_per_round=per_round("draft"),
     )
     print("SUMMARY", json.dumps(summary))
     out.write_text(json.dumps(dict(summary=summary, rows=rows), indent=1) + "\n")

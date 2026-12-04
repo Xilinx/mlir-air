@@ -54,13 +54,13 @@ class Rope:
     attention scaling included): cos / sin [n, 32] float32 of their bf16
     values, as drafter_torch uses them (in the input's dtype)."""
 
-    def __init__(self, arch):
+    def __init__(self, arch, snap=None):
         from transformers.models.qwen3.modeling_qwen3 import (
             Qwen3Config,
             Qwen3RotaryEmbedding,
         )
 
-        cfg = Qwen3Config.from_pretrained(PD.snapshot(arch))
+        cfg = Qwen3Config.from_pretrained(PD.snapshot(arch, snap))
         self.rot = Qwen3RotaryEmbedding(cfg)  # on the CPU
 
     def __call__(self, positions):
@@ -92,17 +92,17 @@ SMALL_THREADS = 8
 
 
 class Prepass:
-    def __init__(self, arch):
+    def __init__(self, arch, snap=None):
         from safetensors import safe_open
         import json
 
-        snap = PD.snapshot(arch)
+        snap = PD.snapshot(arch, snap)
         cfg = json.loads((snap / "config.json").read_text())
         self.arch = arch
         self.taps = cfg["dflash_config"]["target_layer_ids"]
         self.mask_id = cfg["dflash_config"]["mask_token_id"]
         self.L = cfg["num_hidden_layers"]
-        self.rope = Rope(arch)
+        self.rope = Rope(arch, snap)
         import os
 
         self._set = _openblas_threads()

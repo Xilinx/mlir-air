@@ -372,6 +372,32 @@ class WeightCacheTest(unittest.TestCase):
             self.assertEqual(int(got["a"][0]), 1)
 
 
+class DraftSourceTest(unittest.TestCase):
+    """prepare_draft.source: what the NPU drafter's packed cache records."""
+
+    def test_pinned_snapshot_and_a_local_one(self):
+        import prepare_draft
+
+        arch = model_spec.DRAFT_ARCH
+        repo = prepare_draft.DRAFTERS[arch]
+        pinned = prepare_draft.source(arch)
+        self.assertEqual(pinned["revision"], drafter_torch.REVISIONS[repo])
+        with tempfile.TemporaryDirectory() as d:
+            hub = Path(d) / ("models--" + repo.replace("/", "--")) / "snapshots"
+            self.assertEqual(
+                prepare_draft.source(arch, hub / pinned["revision"]), pinned
+            )
+            local = Path(d) / "local"
+            local.mkdir()
+            for name in ("config.json", "model.safetensors"):
+                (local / name).write_text("{}")
+            made = prepare_draft.source(arch, local)
+            self.assertNotEqual(made, pinned)
+            self.assertEqual(prepare_draft.source(arch, local), made)
+            (local / "model.safetensors").write_text("{} ")
+            self.assertNotEqual(prepare_draft.source(arch, local), made)
+
+
 class StampTest(unittest.TestCase):
     """A program's build stamp covers the kernels it links and what they
     include, not every kernel in kernels/."""

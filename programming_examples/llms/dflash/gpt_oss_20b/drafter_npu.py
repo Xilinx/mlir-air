@@ -430,6 +430,7 @@ class DrafterNPU:
         head=None,
         root=str(BUILD),
         cache=None,
+        snapshot=None,
         spin=True,
         log=print,
         dev=None,
@@ -441,14 +442,14 @@ class DrafterNPU:
         self.arch, self.w, self.spin = arch, w, spin
         t0 = time.time()
         arts = compile_all(Path(root))
-        d = PD.prepare(arch, cache, log=log)
+        d = PD.prepare(arch, cache, log=log, snap=snapshot)
         log(f"drafter programs and weights ready in {time.time() - t0:.0f} s")
         t0 = time.time()
         self.dev = dev or xrt.device(0)
         b = self.b = V.Bufs(self.dev)
         small = dict(np.load(d / "small.npz"))
         self.small = small
-        self.pp = PP.Prepass(arch)
+        self.pp = PP.Prepass(arch, snapshot)
         self.embed = Embed(w)
         self.taps = self.pp.taps
         self.mask_id = self.pp.mask_id

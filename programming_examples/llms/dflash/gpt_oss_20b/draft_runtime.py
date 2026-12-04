@@ -168,15 +168,9 @@ def build(output, what="drafter"):
 
 def prepare_weights(weights, cache):
     if selected_backend() == NPU:
-        import numpy as np
-
         _, _, head, prepare_draft = npu_modules()
-        prepare_draft.prepare(model_spec.DRAFT_ARCH, Path(cache))
-        f = head_cache(cache) / "head32.npy"
-        if not f.is_file():
-            f.parent.mkdir(parents=True, exist_ok=True)
-            np.save(f.with_name("head32.tmp.npy"), head.pack_head(weights.target_model))
-            f.with_name("head32.tmp.npy").replace(f)
+        prepare_draft.prepare(model_spec.DRAFT_ARCH, Path(cache), snap=weights.snapshot)
+        head.packed_head(weights.target_model, head_cache(cache))
     else:
         print("drafter: the iGPU torch stand-in reads the checkpoint itself")
 
@@ -203,6 +197,7 @@ class NpuDraftDecoder:
             ),
             root=str(artifacts),
             cache=str(cache),
+            snapshot=weights.snapshot,
             dev=fused.dev,
         )
         if (list(self.npu.taps), self.npu.mask_id) != (

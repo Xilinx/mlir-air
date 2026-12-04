@@ -6,6 +6,7 @@ fills the cache, then 8 more tokens go through every layer both ways."""
 
 import argparse
 import json
+import sys
 
 import numpy as np
 import torch
@@ -51,6 +52,8 @@ def main():
         with open(a.output, "w") as f:
             json.dump(result, f, indent=2)
     print("PASS" if passed else "FAIL")
+    if not passed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

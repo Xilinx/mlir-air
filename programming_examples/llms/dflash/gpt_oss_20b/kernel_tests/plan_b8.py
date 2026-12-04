@@ -144,29 +144,47 @@ def check(dev, x2, wr, br, ebase, nlive):
     _, lg_rel = M.compare(got_lg, lg)
     top, wts = M.route(xb, wb, bb)
     ex, want_sc = M.plan(top, wts, nlive)
-    res = dict(logits_rel=lg_rel, near_ties=0, top4_mismatch=0)
+    res = dict(logits_rel=lg_rel, near_ties=0, rows_wrong=0)
+    n = int((ids >= 0).sum())
     for r in range(nlive):
+        # the device's picks for row r: the slots whose score column has it
+        got = {int(ids[j]) - ebase: float(sc[j, r]) for j in range(n) if sc[j, r] > 0}
+        want = dict(zip(top[r].tolist(), wts[r].tolist()))
         srt = np.sort(lg[r])[::-1]
-        if srt[3] - srt[4] < 1e-3 * max(1.0, abs(srt[3])):
+        tol = 1e-3 * max(1.0, abs(srt[3]))
+        if srt[3] - srt[4] < tol:
+            # the fourth pick may be any expert tied with it; the others and
+            # the scores' sum are fixed
             res["near_ties"] += 1
-            continue
-        if set(ids[ids >= 0] - ebase) != set(ex[ex >= 0]):
-            pass
+            sure = {e for e in want if lg[r, e] > srt[3] + tol}
+            tied = set(np.nonzero(np.abs(lg[r] - srt[3]) <= tol)[0].tolist())
+            ok = (
+                len(got) == 4
+                and sure <= set(got)
+                and set(got) - sure <= tied
+                and abs(sum(got.values()) - 1) < 1e-3
+            )
+        else:
+            ok = set(got) == set(want) and all(
+                abs(got[e] - want[e]) < 1e-4 for e in want
+            )
+        res["rows_wrong"] += not ok
     # the plan: ids in first-use order, -1 padded, the turns
     want_ids = np.full(32, -1, np.int32)
     want_ids[: (ex >= 0).sum()] = ex[ex >= 0] + ebase
     res["ids_equal"] = bool(np.array_equal(ids, want_ids))
-    res["turns_equal"] = bool(
-        turns == -(-max((ex >= 0).sum(), 1) // 4) and u == (ex >= 0).sum()
+    res["turns_consistent"] = bool(
+        turns == -(-max(n, 1) // 4)
+        and u == n
+        and len(set(ids[:n].tolist())) == n
+        and np.all(ids[n:] < 0)
     )
-    n = (ex >= 0).sum()
-    res["scores_max_err"] = float(np.abs(sc[:n] - want_sc[:n]).max())
     res["union"] = int(u)
     res["passed"] = bool(
         lg_rel < 1e-4
+        and res["rows_wrong"] == 0
         and (res["ids_equal"] or res["near_ties"])
-        and res["turns_equal"]
-        and res["scores_max_err"] < 1e-4
+        and res["turns_consistent"]
     )
     return res
 
@@ -232,7 +250,7 @@ def main():
             print(
                 f"layer {layer:2d} nlive {nlive}: logits rel {res['logits_rel']:.1e}, "
                 f"plan ids {'=' if res['ids_equal'] else '!='} (near ties {res['near_ties']}), "
-                f"union {res['union']}, scores err {res['scores_max_err']:.1e}, "
+                f"union {res['union']}, rows wrong {res['rows_wrong']}, "
                 f"tiles bytes equal {res['tiles_equal_fraction']:.4f}, "
                 f"within half a step {res['tiles_within_half_step']}"
             )

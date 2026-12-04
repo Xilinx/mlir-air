@@ -656,6 +656,7 @@ class DrafterFused:
         head=None,
         root=str(DN.BUILD),
         cache=None,
+        snapshot=None,
         spin=True,
         log=print,
         dev=None,
@@ -668,7 +669,7 @@ class DrafterFused:
         self.arch, self.w, self.spin, self.nl = arch, w, spin, nl
         t0 = time.time()
         art = compile_fused(Path(root), nl)
-        d = PD.prepare(arch, cache, log=log)
+        d = PD.prepare(arch, cache, log=log, snap=snapshot)
         log(f"fused drafter program and weights ready in {time.time() - t0:.0f} s")
         t0 = time.time()
         self.dev = dev or xrt.device(0)
@@ -681,7 +682,7 @@ class DrafterFused:
         b = self.b = V.Bufs(self.dev)
         small = dict(np.load(d / "small.npz"))
         self.small = small
-        self.pp = PP.Prepass(arch)
+        self.pp = PP.Prepass(arch, snapshot)
         self.embed = DN.Embed(w)
         self.taps, self.mask_id, self.rope = self.pp.taps, self.pp.mask_id, self.pp.rope
         wd_n = C * 2 * NBLK * 2 * BB

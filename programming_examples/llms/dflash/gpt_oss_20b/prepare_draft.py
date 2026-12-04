@@ -173,25 +173,44 @@ def load_bf16(snap):
     }
 
 
-def snapshot(arch):
+def snapshot(arch, snap=None):
+    """snap, else arch's pinned checkpoint (downloaded if it is not cached)."""
     import drafter_torch as DT
 
-    return DT.snapshot(DRAFTERS[arch])
+    return Path(snap) if snap is not None else DT.snapshot(DRAFTERS[arch])
 
 
-def prepare(arch, out=None, log=print):
-    """Pack arch's checkpoint into out (default CACHE / arch) unless it holds
-    this revision; returns the directory."""
+def source(arch, snap=None):
+    """What a packed drafter is made from: the pinned revision, or for
+    another snapshot directory its files."""
     import drafter_torch as DT
 
     repo = DRAFTERS[arch]
+    pinned = dict(repo=repo, revision=DT.REVISIONS[repo], format=2)
+    if snap is None:
+        return pinned
+    snap = Path(snap)
+    hub = "models--" + repo.replace("/", "--")
+    if snap.name == pinned["revision"] and snap.parent.parent.name == hub:
+        return pinned
+    files = {}
+    for name in ("config.json", "model.safetensors"):
+        f = (snap / name).resolve()
+        st = f.stat()
+        files[name] = f"{f} {st.st_size} {st.st_mtime_ns}"
+    return dict(repo=repo, files=files, format=2)
+
+
+def prepare(arch, out=None, log=print, snap=None):
+    """Pack arch's checkpoint (snap, else the pinned one) into out (default
+    CACHE / arch) unless it holds that checkpoint; returns the directory."""
     out = Path(out or CACHE / arch)
-    src = dict(repo=repo, revision=DT.REVISIONS[repo], format=2)
+    src = source(arch, snap)
     man = out / "manifest.json"
     if man.is_file() and json.loads(man.read_text()).get("source") == src:
         return out
     t0 = time.time()
-    W = load_bf16(snapshot(arch))
+    W = load_bf16(snapshot(arch, snap))
     tmp = out.with_name(out.name + ".partial")
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
