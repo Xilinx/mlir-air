@@ -51,12 +51,15 @@ LogicalResult resolveTensorOpOperandConflictsWithNewTensors(
       readValues.insert(opOperand.get());
   }
 
-  // Insert copies of OpOperands.
+  // Insert new tensors for those OpOperands: copies of the values where the
+  // op reads them (an scf.for iteration argument's initial value), empty
+  // tensors where it only writes them (a linalg output).
   rewriter.setInsertionPoint(op);
   for (OpOperand *opOperand : outOfPlaceOpOperands) {
     FailureOr<Value> copy = allocateTensorForShapedValue(
         rewriter, op->getLoc(), opOperand->get(), analysisState.getOptions(),
-        bufferizationState, /*copy*/ false);
+        bufferizationState,
+        /*copy*/ analysisState.bufferizesToMemoryRead(*opOperand));
     if (failed(copy))
       return failure();
     rewriter.modifyOpInPlace(op, [&]() { opOperand->set(*copy); });
