@@ -1102,6 +1102,14 @@ def EliminateRedundantVectorTransfersOp : Op<Transform_Dialect, "air.eliminate_r
     This optimization is particularly useful after loop unrolling or other transformations
     that may duplicate read operations unnecessarily, reducing memory traffic and register
     pressure.
+
+    Then, within each block, a read of a contiguous run of an allocation's
+    elements (through subviews and reshapes of static layout) that a
+    `vector.transfer_write` before it wrote whole, with nothing between that
+    may write the allocation, takes the written vector, reshaped to the read's
+    type. The writes to an allocation nothing reads any more are erased. A
+    value passed from one op to the next through a buffer of its own then
+    stays in registers.
     
     Example:
     ```mlir

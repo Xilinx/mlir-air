@@ -5550,6 +5550,72 @@ static bool hasWritesBetweenReads(vector::TransferReadOp firstRead,
   return false;
 }
 
+namespace {
+static bool mayWriteBetween(Operation *from, Operation *to, Value root,
+                            vector::TransferReadOp rd);
+} // namespace
+
+// Forwards, within each block, a contiguous vector write to a later read of
+// the same elements of the same allocation (through any reshaping views),
+// with nothing between that may write the allocation; then erases the writes
+// to allocations nothing reads any more.
+static void forwardThroughViews(RewriterBase &rewriter, Operation *root) {
+  SmallVector<vector::TransferReadOp> reads;
+  root->walk([&](vector::TransferReadOp r) { reads.push_back(r); });
+  for (vector::TransferReadOp r : reads) {
+    auto ra = getContiguousAccess(r);
+    if (!ra)
+      continue;
+    for (Operation *op = r->getPrevNode(); op; op = op->getPrevNode()) {
+      if (auto w = dyn_cast<vector::TransferWriteOp>(op)) {
+        auto wa = getContiguousAccess(w);
+        if (wa && wa->base == ra->base && wa->offset == ra->offset &&
+            wa->length == ra->length) {
+          rewriter.setInsertionPoint(r);
+          Value v = w.getVector();
+          if (v.getType() != r.getVectorType())
+            v = vector::ShapeCastOp::create(rewriter, r.getLoc(),
+                                            r.getVectorType(), v);
+          rewriter.replaceOp(r, v);
+          break;
+        }
+      }
+      if (mayWriteBetween(op, op->getNextNode(), ra->base, nullptr))
+        break;
+    }
+  }
+  // the writes to allocations that are no longer read
+  SmallVector<Value> bases;
+  root->walk([&](Operation *op) {
+    if (isa<memref::AllocOp, memref::AllocaOp>(op))
+      bases.push_back(op->getResult(0));
+  });
+  for (Value base : bases) {
+    SmallVector<Operation *> writes;
+    SmallVector<Value> work{base};
+    bool read = false;
+    while (!work.empty() && !read) {
+      Value v = work.pop_back_val();
+      for (Operation *user : v.getUsers()) {
+        if (auto w = dyn_cast<vector::TransferWriteOp>(user);
+            w && w.getBase() == v) {
+          writes.push_back(user);
+        } else if (isa<memref::DeallocOp>(user)) {
+        } else if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+                   view && view.getViewSource() == v) {
+          work.push_back(user->getResult(0));
+        } else {
+          read = true;
+          break;
+        }
+      }
+    }
+    if (!read)
+      for (Operation *w : writes)
+        rewriter.eraseOp(w);
+  }
+}
+
 DiagnosedSilenceableFailure
 transform::EliminateRedundantVectorTransfersOp::apply(
     transform::TransformRewriter &rewriter,
@@ -5605,6 +5671,7 @@ transform::EliminateRedundantVectorTransfersOp::apply(
         eliminatedCount++;
       }
     }
+    forwardThroughViews(rewriter, target);
 
     transformedOps.push_back(target);
   }

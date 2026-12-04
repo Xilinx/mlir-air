@@ -109,7 +109,7 @@ func.func @write_through_alias(%m: memref<2x4xi32>, %w: vector<4xi32>) -> (vecto
 // CHECK: vector.transfer_write
 // CHECK-NOT: vector.transfer_read
 // CHECK: return %[[R]], %[[R]]
-func.func @write_to_other_alloc(%w: vector<4xi32>) -> (vector<4xi32>, vector<4xi32>) {
+func.func @write_to_other_alloc(%w: vector<4xi32>) -> (vector<4xi32>, vector<4xi32>, memref<8xi32>) {
   %c0 = arith.constant 0 : index
   %p = arith.constant 0 : i32
   %a = memref.alloc() : memref<8xi32>
@@ -117,7 +117,7 @@ func.func @write_to_other_alloc(%w: vector<4xi32>) -> (vector<4xi32>, vector<4xi
   %0 = vector.transfer_read %a[%c0], %p {in_bounds = [true]} : memref<8xi32>, vector<4xi32>
   vector.transfer_write %w, %b[%c0] {in_bounds = [true]} : vector<4xi32>, memref<8xi32>
   %1 = vector.transfer_read %a[%c0], %p {in_bounds = [true]} : memref<8xi32>, vector<4xi32>
-  return %0, %1 : vector<4xi32>, vector<4xi32>
+  return %0, %1, %b : vector<4xi32>, vector<4xi32>, memref<8xi32>
 }
 
 // Indices from two loads are not known to be equal.
