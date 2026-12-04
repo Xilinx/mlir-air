@@ -2337,8 +2337,12 @@ getContiguousAccess(VectorTransferOpInterface xfer) {
   if (xfer.hasOutOfBoundsDim() || xfer.getMask() ||
       !xfer.getPermutationMap().isMinorIdentity())
     return std::nullopt;
+  // (a memref of vectors, or a scalable vector, does not map elements this
+  // way)
   auto mt = dyn_cast<MemRefType>(xfer.getShapedType());
-  if (!mt || !mt.hasStaticShape())
+  VectorType vt = xfer.getVectorType();
+  if (!mt || !mt.hasStaticShape() || vt.isScalable() ||
+      mt.getElementType() != vt.getElementType())
     return std::nullopt;
   SmallVector<int64_t> strides;
   int64_t offset;
@@ -2346,7 +2350,6 @@ getContiguousAccess(VectorTransferOpInterface xfer) {
       ShapedType::isDynamic(offset) ||
       llvm::any_of(strides, ShapedType::isDynamic))
     return std::nullopt;
-  VectorType vt = xfer.getVectorType();
   int64_t rank = mt.getRank(), vrank = vt.getRank();
   // The vector covers the trailing dims, all but its outermost whole, and
   // those dims are row-major contiguous.
