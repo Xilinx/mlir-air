@@ -1145,7 +1145,12 @@ def HoistLoopInvariantTransfersOp : Op<Transform_Dialect, "air.hoist_loop_invari
     read and write computing the same index separately match, and
     loop-invariant ops are moved out of the loop. A pair is skipped unless
     every other access to the memref in the loop is provably disjoint from
-    it. Only the given loop is rewritten.
+    it. A memref that is a view of an allocation (subviews, reshapes, casts),
+    or that has views, takes the pair only when the read and the write are
+    one contiguous run of the allocation and every other access to the
+    allocation in the loop, through any view, is a vector transfer of a
+    contiguous run that does not overlap it. Only the given loop is
+    rewritten.
 
     This eliminates the need for fragile split_handle patterns that depend on the
     exact number and ordering of transfer operations, which can change with
