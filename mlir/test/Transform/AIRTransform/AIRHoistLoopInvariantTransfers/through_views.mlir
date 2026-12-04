@@ -185,3 +185,68 @@ module attributes {transform.with_named_sequence} {
   }
 }
 
+// -----
+
+// A memref of vectors, and a scalable vector, are not taken as contiguous
+// runs of scalars: neither pair is hoisted.
+
+// CHECK-LABEL: @vector_elements
+// CHECK: scf.for {{.*}} {
+// CHECK-NEXT: vector.transfer_read
+func.func @vector_elements(%x: vector<4x4xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %p = arith.constant dense<0.0> : vector<4xf32>
+  %a = memref.alloc() : memref<8xvector<4xf32>>
+  %s = memref.subview %a[0] [4] [1] : memref<8xvector<4xf32>> to memref<4xvector<4xf32>, strided<[1]>>
+  scf.for %i = %c0 to %c8 step %c1 {
+    %r0 = vector.transfer_read %s[%c0], %p {in_bounds = [true]} : memref<4xvector<4xf32>, strided<[1]>>, vector<4x4xf32>
+    %v0 = arith.addf %r0, %x : vector<4x4xf32>
+    vector.transfer_write %v0, %s[%c0] {in_bounds = [true]} : vector<4x4xf32>, memref<4xvector<4xf32>, strided<[1]>>
+  }
+  return
+}
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %l = transform.structured.match ops{["scf.for"]} in %f : (!transform.any_op) -> !transform.any_op
+    %0 = transform.air.hoist_loop_invariant_transfers %f, %l : (!transform.any_op, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+
+// -----
+
+// CHECK-LABEL: @scalable
+// CHECK: scf.for {{.*}} -> (vector<4xf32>) {
+// CHECK-NEXT: vector.transfer_read {{.*}} vector<[4]xf32>
+func.func @scalable(%x: vector<[4]xf32>) -> vector<4xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c8 = arith.constant 8 : index
+  %p = arith.constant 0.0 : f32
+  %z = arith.constant dense<0.0> : vector<4xf32>
+  %a = memref.alloc() : memref<64xf32>
+  %s = memref.subview %a[0] [32] [1] : memref<64xf32> to memref<32xf32, strided<[1]>>
+  %r = scf.for %i = %c0 to %c8 step %c1 iter_args(%acc = %z) -> (vector<4xf32>) {
+    %r0 = vector.transfer_read %s[%c0], %p {in_bounds = [true]} : memref<32xf32, strided<[1]>>, vector<[4]xf32>
+    %v0 = arith.addf %r0, %x : vector<[4]xf32>
+    vector.transfer_write %v0, %s[%c0] {in_bounds = [true]} : vector<[4]xf32>, memref<32xf32, strided<[1]>>
+    %o = vector.transfer_read %a[%c4], %p {in_bounds = [true]} : memref<64xf32>, vector<4xf32>
+    scf.yield %o : vector<4xf32>
+  }
+  return %r : vector<4xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %l = transform.structured.match ops{["scf.for"]} in %f : (!transform.any_op) -> !transform.any_op
+    %0 = transform.air.hoist_loop_invariant_transfers %f, %l : (!transform.any_op, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
