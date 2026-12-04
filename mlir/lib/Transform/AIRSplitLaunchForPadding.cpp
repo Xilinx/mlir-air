@@ -19,6 +19,8 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 
+#include "llvm/ADT/MapVector.h"
+
 using namespace mlir;
 using namespace xilinx::air;
 
@@ -460,6 +462,190 @@ public:
                    DenseI32ArrayAttr::get(putOp.getContext(), padAfter));
   }
 
+  // Erase an async op. Its users wait on its dependencies instead.
+  static void eraseAsyncOp(Operation *op) {
+    auto asyncOp = cast<air::AsyncOpInterface>(op);
+    if (Value token = asyncOp.getAsyncToken()) {
+      OpBuilder builder(op);
+      auto waitAll = air::WaitAllOp::create(
+          builder, op->getLoc(), air::AsyncTokenType::get(op->getContext()),
+          asyncOp.getAsyncDependencies());
+      token.replaceAllUsesWith(waitAll.getAsyncToken());
+    }
+    op->erase();
+  }
+
+  // The segment's channel.put feeding `getOp`: same channel, same constant
+  // indices. Null unless there is exactly one.
+  static air::ChannelPutOp findSegmentPut(air::LaunchOp launch,
+                                          air::ChannelGetOp getOp) {
+    auto indexValues = [](OperandRange indices) {
+      SmallVector<std::optional<int64_t>> v;
+      for (Value i : indices)
+        v.push_back(getConstantIntValue(i));
+      return v;
+    };
+    auto want = indexValues(getOp.getIndices());
+    if (llvm::any_of(want, [](auto v) { return !v; }))
+      return nullptr;
+    air::ChannelPutOp found;
+    int count = 0;
+    launch.walk([&](air::ChannelPutOp putOp) {
+      if (!putOp->getParentOfType<air::SegmentOp>() ||
+          putOp.getChanName() != getOp.getChanName() ||
+          indexValues(putOp.getIndices()) != want)
+        return;
+      found = putOp;
+      ++count;
+    });
+    return count == 1 ? found : nullptr;
+  }
+
+  // A boundary tile computes a whole tile, but only the rows and columns
+  // inside the actual sizes belong to the output. Shrink the output's L2->L3
+  // transfers to those; a whole tile would write into the next row and past
+  // the end of the buffer. A shim whose part of the tile lies entirely
+  // outside the output transfers nothing and is removed.
+  //
+  // The output is what the launch's L3 channel.gets write, C[M][N] in
+  // row-major order. Each get moves a 2-D block: the whole tile, or one of
+  // `parts` equal slices of it along M or N, the slice given by the one
+  // channel index that differs between the gets. M and N are told apart by
+  // the block's sizes; a square block takes N as the dimension with unit
+  // stride in L3.
+  void clipOutputForChannels(air::LaunchOp launch, bool padM, bool padN,
+                             int64_t mActualLast, int64_t nActualLast,
+                             int64_t tileM, int64_t tileN) {
+    llvm::MapVector<StringRef, SmallVector<air::ChannelGetOp>> outGets;
+    launch.walk([&](air::ChannelGetOp getOp) {
+      if (getOp->getParentOfType<air::SegmentOp>())
+        return;
+      auto memrefType = dyn_cast<BaseMemRefType>(getOp.getMemref().getType());
+      if (memrefType && getMemorySpace(memrefType) == air::MemorySpace::L3)
+        outGets[getOp.getChanName()].push_back(getOp);
+    });
+
+    for (auto &[chanName, gets] : outGets) {
+      int64_t parts = gets.size();
+      // The channel index that numbers the slices: the only one whose
+      // constant value differs between the gets.
+      std::optional<unsigned> partDim;
+      bool partsKnown = true;
+      SmallVector<SmallVector<std::optional<int64_t>>> idx;
+      for (air::ChannelGetOp getOp : gets) {
+        idx.emplace_back();
+        for (Value i : getOp.getIndices())
+          idx.back().push_back(getConstantIntValue(i));
+        if (idx.back().size() != idx.front().size() ||
+            llvm::any_of(idx.back(), [](auto v) { return !v; }))
+          partsKnown = false;
+      }
+      if (partsKnown && parts > 1) {
+        for (unsigned d = 0; d < idx.front().size(); ++d)
+          if (llvm::any_of(idx, [&](auto &v) { return v[d] != idx[0][d]; })) {
+            if (partDim)
+              partsKnown = false;
+            partDim = d;
+          }
+        SmallVector<int64_t> seen;
+        if (partDim)
+          for (auto &v : idx)
+            seen.push_back(*v[*partDim]);
+        llvm::sort(seen);
+        partsKnown &=
+            partDim && llvm::equal(seen, llvm::seq<int64_t>(0, parts));
+      }
+      for (auto [n, getOp] : llvm::enumerate(gets)) {
+        auto sizes = getOp.getMixedSizes();
+        auto strides = getOp.getMixedStrides();
+        std::optional<int64_t> s0, s1;
+        if (sizes.size() == 2) {
+          s0 = getConstantIntValue(sizes[0]);
+          s1 = getConstantIntValue(sizes[1]);
+        }
+        if (!s0 || !s1) {
+          getOp.emitWarning("air-split-launch-for-padding: output transfer "
+                            "is not a constant 2-D block; not clipped");
+          continue;
+        }
+        auto fits = [&](int64_t size, int64_t tile) {
+          return size == tile || size * parts == tile;
+        };
+        bool mFirst = fits(*s0, tileM) && fits(*s1, tileN);
+        bool mSecond = fits(*s1, tileM) && fits(*s0, tileN);
+        int64_t dimM;
+        if (mFirst && mSecond) {
+          auto innerStride = getConstantIntValue(strides[1]);
+          dimM = (innerStride && *innerStride == 1) ? 0 : 1;
+        } else if (mFirst || mSecond) {
+          dimM = mFirst ? 0 : 1;
+        } else {
+          getOp.emitWarning("air-split-launch-for-padding: output block ")
+              << *s0 << "x" << *s1 << " matches neither " << tileM << "x"
+              << tileN << " nor a shim's part of it; not clipped";
+          continue;
+        }
+        int64_t dimN = 1 - dimM;
+        int64_t sizeM = dimM == 0 ? *s0 : *s1;
+        int64_t sizeN = dimN == 0 ? *s0 : *s1;
+
+        bool sliced = sizeM < tileM || sizeN < tileN;
+        if (sliced && (!partsKnown || (sizeM < tileM && sizeN < tileN))) {
+          getOp.emitWarning("air-split-launch-for-padding: cannot tell which "
+                            "slice of the tile this output transfer moves; "
+                            "not clipped");
+          continue;
+        }
+        int64_t part = sliced ? *idx[n][*partDim] : 0;
+        int64_t startM = sizeM < tileM ? part * sizeM : 0;
+        int64_t startN = sizeN < tileN ? part * sizeN : 0;
+        auto inside = [](int64_t actual, int64_t start, int64_t size) {
+          return std::max(int64_t(0), std::min(size, actual - start));
+        };
+        int64_t rows = padM ? inside(mActualLast, startM, sizeM) : sizeM;
+        int64_t cols = padN ? inside(nActualLast, startN, sizeN) : sizeN;
+        if (rows == sizeM && cols == sizeN)
+          continue;
+
+        air::ChannelPutOp putOp = findSegmentPut(launch, getOp);
+        auto l2Type = putOp ? dyn_cast<MemRefType>(putOp.getMemref().getType())
+                            : MemRefType();
+        auto putSizes =
+            putOp ? putOp.getMixedSizes() : SmallVector<OpFoldResult>();
+        bool wholeBuffer =
+            putSizes.empty() && l2Type && l2Type.getRank() == 2 &&
+            l2Type.getDimSize(0) == *s0 && l2Type.getDimSize(1) == *s1;
+        bool sameBlock = putSizes.size() == 2 &&
+                         getConstantIntValue(putSizes[0]) == s0 &&
+                         getConstantIntValue(putSizes[1]) == s1;
+        if (!wholeBuffer && !sameBlock) {
+          getOp.emitWarning("air-split-launch-for-padding: no L2 put that "
+                            "sends this output block whole; not clipped");
+          continue;
+        }
+
+        if (rows == 0 || cols == 0) {
+          eraseAsyncOp(getOp);
+          eraseAsyncOp(putOp);
+          continue;
+        }
+
+        OpBuilder builder(getOp);
+        SmallVector<OpFoldResult> clipped(2);
+        clipped[dimM] = builder.getIndexAttr(rows);
+        clipped[dimN] = builder.getIndexAttr(cols);
+        getOp.setMixedSizes(clipped);
+        if (wholeBuffer) {
+          putOp.setMixedOffsets(
+              {builder.getIndexAttr(0), builder.getIndexAttr(0)});
+          putOp.setMixedStrides(
+              {builder.getIndexAttr(*s1), builder.getIndexAttr(1)});
+        }
+        putOp.setMixedSizes(clipped);
+      }
+    }
+  }
+
   // Clone an air.launch and specialize it for a boundary partition.
   air::LaunchOp cloneAndSpecializeLaunch(air::LaunchOp origLaunch,
                                          OpBuilder &builder, Location loc,
@@ -639,6 +825,9 @@ public:
       }
 
       auto applyPadding = [&](air::LaunchOp boundary, bool padM, bool padN) {
+        if (opKind == OpKind::Channel)
+          clipOutputForChannels(boundary, padM, padN, mActualLast, nActualLast,
+                                tileM, tileN);
         if (padLoc == PadLocation::Source) {
           if (opKind == OpKind::Channel)
             addSourcePaddingForChannels(boundary, padM, padN, mActualLast,
