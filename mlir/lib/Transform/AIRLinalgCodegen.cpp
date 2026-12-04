@@ -2320,6 +2320,111 @@ static Value cloneOpAndOperands(Operation *op, Value loopIV, scf::ForOp loopOp,
     return cloned->getResult(0);
 }
 
+namespace {
+// The elements a vector transfer reads or writes, when they are one
+// contiguous run of the allocation under its source's views: the
+// allocation, the run's first element (as an offset into the allocation)
+// and its length.
+struct ContiguousAccess {
+  Value base;
+  int64_t offset;
+  int64_t length;
+};
+} // namespace
+
+static std::optional<ContiguousAccess>
+getContiguousAccess(VectorTransferOpInterface xfer) {
+  if (xfer.hasOutOfBoundsDim() || xfer.getMask() ||
+      !xfer.getPermutationMap().isMinorIdentity())
+    return std::nullopt;
+  auto mt = dyn_cast<MemRefType>(xfer.getShapedType());
+  if (!mt || !mt.hasStaticShape())
+    return std::nullopt;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(mt.getStridesAndOffset(strides, offset)) ||
+      ShapedType::isDynamic(offset) ||
+      llvm::any_of(strides, ShapedType::isDynamic))
+    return std::nullopt;
+  VectorType vt = xfer.getVectorType();
+  int64_t rank = mt.getRank(), vrank = vt.getRank();
+  // The vector covers the trailing dims, all but its outermost whole, and
+  // those dims are row-major contiguous.
+  for (int64_t i = 0; i < vrank; ++i) {
+    int64_t d = rank - vrank + i;
+    if (i > 0 && vt.getDimSize(i) != mt.getDimSize(d))
+      return std::nullopt;
+    int64_t want = i == vrank - 1 ? 1 : strides[d + 1] * mt.getDimSize(d + 1);
+    if (strides[d] != want)
+      return std::nullopt;
+  }
+  int64_t off = offset;
+  for (auto [i, idx] : llvm::enumerate(xfer.getIndices())) {
+    std::optional<int64_t> c = getConstantIntValue(idx);
+    if (!c)
+      return std::nullopt;
+    off += *c * strides[i];
+  }
+  // The allocation, under views that keep the elements where they are
+  // (the type's offset already counts a subview's).
+  Value base = xfer.getBase();
+  while (Operation *def = base.getDefiningOp()) {
+    if (isa<memref::AllocOp, memref::AllocaOp>(def))
+      return ContiguousAccess{base, off, vt.getNumElements()};
+    if (!isa<memref::SubViewOp, memref::CollapseShapeOp, memref::ExpandShapeOp,
+             memref::CastOp>(def))
+      return std::nullopt;
+    base = def->getOperand(0);
+  }
+  return std::nullopt;
+}
+
+/// The read/write pair `write` forms through views: a read before it in the
+/// loop body of the same view and indices, both one contiguous run of an
+/// allocation (see getContiguousAccess) and defined from outside the loop,
+/// with every other access in the loop to that allocation, through any view,
+/// a vector transfer of a contiguous run that does not overlap it.
+static std::optional<std::pair<vector::TransferReadOp, vector::TransferWriteOp>>
+findHoistablePairThroughViews(scf::ForOp loop, vector::TransferWriteOp write) {
+  auto loopLike = cast<LoopLikeOpInterface>(loop.getOperation());
+  auto wa = getContiguousAccess(write);
+  if (!wa || !loopLike.isDefinedOutsideOfLoop(write.getBase()))
+    return std::nullopt;
+  vector::TransferReadOp read;
+  for (auto r : loop.getBody()->getOps<vector::TransferReadOp>())
+    if (r.getBase() == write.getBase() && !r.getMask() &&
+        r.getIndices() == write.getIndices() &&
+        r.getVectorType() == write.getVectorType() &&
+        r.getPermutationMap() == write.getPermutationMap() &&
+        r->isBeforeInBlock(write) &&
+        loopLike.isDefinedOutsideOfLoop(r.getPadding()))
+      read = r;
+  if (!read)
+    return std::nullopt;
+  // Every use of the allocation in the loop, through its views.
+  SmallVector<Value> work{wa->base};
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    for (Operation *user : v.getUsers()) {
+      if (user == read || user == write)
+        continue;
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+          view && view.getViewSource() == v) {
+        work.push_back(user->getResult(0));
+        continue;
+      }
+      if (!loop->isAncestor(user))
+        continue;
+      auto other = dyn_cast<VectorTransferOpInterface>(user);
+      auto oa = other ? getContiguousAccess(other) : std::nullopt;
+      if (!oa || (oa->offset < wa->offset + wa->length &&
+                  wa->offset < oa->offset + oa->length))
+        return std::nullopt;
+    }
+  }
+  return std::make_pair(read, write);
+}
+
 /// Find a read/write pair in the loop body that can become an iter_arg: same
 /// memref, indices and type, all operands defined outside the loop, and every
 /// other access to the memref in the loop provably disjoint from it.
@@ -2328,10 +2433,14 @@ findHoistableTransferPair(scf::ForOp loop) {
   auto loopLike = cast<LoopLikeOpInterface>(loop.getOperation());
   for (auto write : loop.getBody()->getOps<vector::TransferWriteOp>()) {
     Value base = write.getBase();
-    if (!isa<MemRefType>(base.getType()) || write.getMask() ||
-        isa_and_present<ViewLikeOpInterface>(base.getDefiningOp()) ||
-        llvm::any_of(base.getUsers(), llvm::IsaPred<ViewLikeOpInterface>))
+    if (!isa<MemRefType>(base.getType()) || write.getMask())
       continue;
+    if (isa_and_present<ViewLikeOpInterface>(base.getDefiningOp()) ||
+        llvm::any_of(base.getUsers(), llvm::IsaPred<ViewLikeOpInterface>)) {
+      if (auto pair = findHoistablePairThroughViews(loop, write))
+        return pair;
+      continue;
+    }
     if (!llvm::all_of(write.getIndices(), [&](Value v) {
           return loopLike.isDefinedOutsideOfLoop(v);
         }))
