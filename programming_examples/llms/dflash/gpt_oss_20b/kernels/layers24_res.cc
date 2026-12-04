@@ -388,12 +388,6 @@ GLUE void res_lgout(float *__restrict lg, float *__restrict xr) {
     aie::store_v(xr + i, aie::zeros<float, 32>());
 }
 
-// debug: the plan message into h (row 0's first 256 words)
-GLUE void res_dbgplan(float *__restrict yp, float *__restrict h) {
-  for (int i = 0; i < 256; i += 32)
-    aie::store_v(h + i, aie::load_v<32>(yp + i));
-}
-
 // the plan message from the planner: T
 GLUE void res_plan(float *__restrict yp, int32_t *__restrict cnt) {
   cnt[C_T] = ((const int32_t *)yp)[0];

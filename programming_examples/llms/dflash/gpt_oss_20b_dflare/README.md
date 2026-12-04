@@ -47,7 +47,7 @@ make chat           # Load once, then stream responses to independent prompts
 
 | Cache | Default | Override |
 |---|---|---|
-| Target layers and LM head | `~/.cache/mlir-air/dflash/gpt_oss_20b/layers24`, `lm_head`, shared with `../gpt_oss_20b` | `GPT_OSS_DFLASH_CACHE` (the root) |
+| Target layers and LM head | `~/.cache/mlir-air/dflash/gpt_oss_20b/layers24`, `lm_head`, shared with `../gpt_oss_20b` | `DFLASH_CACHE_DIR` (the root) |
 | Packed drafter | Same root, `draft/dflare` | |
 | Model-specific prompt states | Same root, `benchmark-dflare-npu-v1` | Make: `BENCHMARK_BUNDLE` |
 | Compiled programs | `build/` | Make: `BUILD_DIR` |

@@ -548,116 +548,6 @@ class VerifyB8:
 # ---------------------------------------------------------------- switch bench
 
 
-def bench_switch(root, n=20, log=print):
-    """The cost of alternating the attention and MoE programs: two hardware
-    contexts, layer 0's real weights, persistent buffers; (a) n attention
-    runs, (b) n MoE runs, (c) n attention/MoE pairs, each with spin and with
-    wait2. Device: start to done; wall: with the inputs' write and sync and
-    the output's sync."""
-    import pyxrt as xrt
-
-    arts = compile_all(root)
-    w = g.GptOssQ4nx()
-    dev = xrt.device(0)
-    b = Bufs(dev)
-    att, moe = Program(dev, arts["attn"]), Program(dev, arts["moe"])
-    WD, wd = b.new(WD_N)
-    wd[:] = A.pack_wd(w, 0).view(np.uint8).ravel()
-    WE, we = b.new(WE_N)
-    we[:] = (
-        w.raw("model.layers.0.ffn_gate_up_down_exps.weight")
-        .view(torch.uint8)
-        .numpy()
-        .ravel()
-    )
-    BL, bl = b.new(BL_N)
-    bl[:] = A.pack_blob(A.pack_lb(w, 0), 140).view(np.uint8).ravel()
-    KV, kv = b.new(KV_N)
-    kv[:] = 0
-    XA, xam = b.new(NCB * M.CHUNK2)
-    YA, yam = b.new(A.NRG_B * A.C * R * A.YW * 4)
-    XM, xmm = b.new(2 * (1 + NCB) * X.CH)
-    PH, phm = b.new(X.TOKW * 4)
-    YM, ymm = b.new(X.C * R * X.SUMW * 4)
-    for bo in (WD, WE, BL, KV):
-        bo.sync(b.TO)
-    rng = np.random.default_rng(0)
-    x = rng.standard_normal((TOK, M.D))
-    xam[:] = M.to_tiles2(x)
-    top = np.stack([rng.choice(M.E, 4, replace=False) for _ in range(TOK)])
-    ex, sc = M.plan(top, np.full((TOK, 4), 0.25))
-    plan = X.make_plan(ex, sc)
-    xm = xmm.reshape(2, 1 + NCB, X.CH)
-    xm[:, 0] = plan.reshape(X.CH)
-    xm[:, 1:] = M.to_tiles2(x.astype(np.float32)).reshape(NCB, X.CH)
-    phm[:] = plan.view(np.uint8)[: X.TOKW * 4]
-    for bo in (XA, XM, PH):
-        bo.sync(b.TO)
-    ra, pa = att.run([XA, WD, BL, KV, YA])
-    att.scalars(pa, dict(enumerate(A.scalars(140, 0), 5)))
-    rm, _ = moe.run([WE, XM, PH, YM])
-    union = int((ex >= 0).sum())
-    log(f"switch bench: MoE union {union} ({len(ex) // 4} turns), attention P=140")
-
-    def one(prog, run, xin, yout):
-        c = time.perf_counter
-        t0 = c()
-        for bo in xin:
-            bo.sync(b.TO)
-        t1 = c()
-        prog.go(run, spin)
-        t2 = c()
-        yout.sync(b.FROM)
-        t3 = c()
-        return t2 - t1, t3 - t0
-
-    res = {}
-    for spin in (True, False):
-        mode = "spin" if spin else "wait2"
-        for _ in range(3):  # warm
-            one(att, ra, [XA], YA)
-            one(moe, rm, [XM, PH], YM)
-        a_ = [one(att, ra, [XA], YA) for _ in range(n)]
-        m_ = [one(moe, rm, [XM, PH], YM) for _ in range(n)]
-        pa_, pm_ = [], []
-        for _ in range(n):
-            pa_.append(one(att, ra, [XA], YA))
-            pm_.append(one(moe, rm, [XM, PH], YM))
-        for name, v in (
-            ("attn alone", a_),
-            ("moe alone", m_),
-            ("attn alternating", pa_),
-            ("moe alternating", pm_),
-        ):
-            d = np.array(v) * 1e3
-            r = dict(
-                dev_mean=d[:, 0].mean(),
-                dev_med=float(np.median(d[:, 0])),
-                dev_min=d[:, 0].min(),
-                dev_max=d[:, 0].max(),
-                wall_mean=d[:, 1].mean(),
-                wall_med=float(np.median(d[:, 1])),
-            )
-            res[f"{mode} {name}"] = r
-            log(
-                f"{mode:5s} {name:17s}: device mean {r['dev_mean']:.3f} median "
-                f"{r['dev_med']:.3f} [{r['dev_min']:.3f}, {r['dev_max']:.3f}] ms; "
-                f"wall mean {r['wall_mean']:.3f} median {r['wall_med']:.3f} ms"
-            )
-        extra = (
-            res[f"{mode} attn alternating"]["dev_med"]
-            - res[f"{mode} attn alone"]["dev_med"]
-            + res[f"{mode} moe alternating"]["dev_med"]
-            - res[f"{mode} moe alone"]["dev_med"]
-        ) / 2
-        res[f"{mode} extra_per_switch_ms"] = extra
-        log(f"{mode}: extra per switch (median) {extra:.3f} ms")
-    return res
-
-
-# ---------------------------------------------------------------- test
-
-
 def reference_head(w):
     return w.lm_head().double().numpy()
 
@@ -668,8 +558,6 @@ def main():
     ap.add_argument("--root", default=str(M.BUILD / "verify_b8"))
     ap.add_argument("--timing", type=int, default=5, help="verifies to time")
     ap.add_argument("--time-at", type=int, default=1016, help="P of the timed verifies")
-    ap.add_argument("--wait2", action="store_true", help="block in wait2, no spin")
-    ap.add_argument("--bench-switch", action="store_true")
     ap.add_argument(
         "--cache-check",
         action="store_true",
@@ -684,18 +572,10 @@ def main():
         compile_all(a.root)
         print("compiled")
         return
-    if a.bench_switch:
-        result["switch"] = bench_switch(a.root)
-        if a.output:
-            Path(a.output).write_text(
-                json.dumps(result, indent=2, default=float) + "\n"
-            )
-        print("PASS!")
-        return
     check_tiles()
     w = g.GptOssQ4nx()
     t0 = time.time()
-    vb = VerifyB8(w, a.root, spin=not a.wait2)
+    vb = VerifyB8(w, a.root)
     print(f"set up in {time.time() - t0:.0f} s", flush=True)
     head = reference_head(w)
     contexts = [int(v) for v in a.contexts.split(",") if v]

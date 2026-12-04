@@ -54,7 +54,7 @@ has no embedding or vocabulary head of its own and uses the target's.
 | Cache | Default | Override |
 |---|---|---|
 | Original snapshots | Standard Hugging Face cache | `HF_HOME` / `HF_HUB_CACHE` |
-| Target layers in the verify pass's layout | `~/.cache/mlir-air/dflash/gpt_oss_20b/layers24` | `GPT_OSS_DFLASH_CACHE` (the root) |
+| Target layers in the verify pass's layout | `~/.cache/mlir-air/dflash/gpt_oss_20b/layers24` | `DFLASH_CACHE_DIR` (the root) |
 | Target LM head | Same root, `lm_head` | |
 | Packed drafter | Same root, `draft/dflash` | |
 | Model-specific prompt states | Same root, `benchmark-dflash-npu-v1` | Make: `BENCHMARK_BUNDLE` |
@@ -150,10 +150,7 @@ head on all 32 cores (`drafter_npu_head.py`); `prepare_draft.py` packs its
 weights. Its context prepass (`prepass.py`) runs on the host as the drafter
 takes each block's committed rows. `draft_runtime.py` connects both to
 the shared DFlash loop. `drafter_torch.py` is the same drafter in torch, the
-reference the NPU drafter is checked against; for development,
-`GPT_OSS_DRAFTER=torch-igpu` builds and runs it on the iGPU instead. A build
-records which drafter it holds, and a torch build loads only when that variable
-selects it.
+reference the NPU drafter is checked against.
 
 ## Files
 
@@ -163,7 +160,7 @@ selects it.
 | `target_runtime.py`, `npu_prefill.py` | The verify pass behind the shared decoder interface; prefill on it |
 | `draft_weights.py`, `draft_runtime.py` | The drafter checkpoint's checks; the drafter and its context prepass behind the shared interface |
 | `drafter_npu_fused.py`, `drafter_npu_head.py`, `drafter_npu.py`, `prepare_draft.py`, `prepass.py`, `kernels/draft_*.cc` | The NPU drafter: its one-dispatch body and head, shared pieces and per-layer programs, weight packing, host context prepass |
-| `drafter_torch.py` | The drafters in torch: the NPU drafter's reference and the iGPU development stand-in |
+| `drafter_torch.py` | The drafters in torch: the NPU drafter's reference |
 | `layers24.py` | The 24-wave verify body, its weight packing and its `Fused24` runtime; `--s4` is the model check |
 | `verify_b8.py` | The LM head program and shared runtime pieces; also the verify as per-layer dispatches |
 | `model_b8.py` | Geometry, the two-limb BFP16 operand format, emulations of the kernels' arithmetic, float64 references of one layer |

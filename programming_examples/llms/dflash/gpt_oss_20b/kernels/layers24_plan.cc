@@ -78,25 +78,6 @@ GLUE void pl24_hcopy(uint8_t *__restrict plan, uint8_t *__restrict ch) {
     aie::store_v(ch + i, aie::load_v<64>(plan + i));
 }
 
-#ifndef FAKET
-#define FAKET 1
-#endif
-// debug/timing: a fixed plan (T = FAKET turns, every slot live, no scores)
-GLUE void pl24_fake(float *__restrict pc, uint8_t *__restrict plan,
-                    int32_t *__restrict cnt, int32_t lay) {
-  int32_t *pi = (int32_t *)plan;
-  for (int i = 0; i < 576; i++)
-    pi[i] = 0;
-  pi[0] = FAKET;
-  for (int c = 0; c < 4; c++)
-    pi[1 + c] = FAKET;
-  pi[5] = 4 * FAKET;
-  pi[6] = MAGIC;
-  for (int s = 0; s < 32; s++)
-    pi[PL_IDS + s] = s < 4 * FAKET ? 32 * lay + s : -1;
-  cnt[0] = FAKET;
-}
-
 // the plan from the logits piece; cnt[0] = T
 void pl24_plan(float *__restrict pc, uint8_t *__restrict plan,
                int32_t *__restrict cnt, int32_t lay) {

@@ -19,7 +19,6 @@ cache against the torch drafter's context K/V. Needs venv-e2e (ROCm torch).
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -193,9 +192,10 @@ def real(arch, per_dataset, max_new, impl, log=print):
     w = g.GptOssQ4nx()
     vb = L.Fused24(
         w,
-        os.environ.get("GPT_OSS_FUSED_ROOT", str(M.BUILD / "layers24")),
-        wcache=os.environ.get("GPT_OSS_FUSED_WCACHE", str(M.CACHE / "layers24")),
-        head_root=DN.HEAD_ROOT,
+        str(M.BUILD / "target"),  # make compile's
+        wcache=str(M.CACHE / "layers24"),
+        head_root=str(M.BUILD / "target"),
+        head_wcache=str(M.CACHE / "lm_head"),
         log=log,
     )
     tdr = DT.Drafter(S.DRAFTERS[arch], arch, "cuda")

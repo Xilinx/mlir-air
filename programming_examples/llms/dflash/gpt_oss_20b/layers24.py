@@ -67,19 +67,6 @@ STG = 256
 NPRM = 45 + 6 + 12 + 6 + 180  # PRM stages per wave and residual core
 TOKW = 64
 RING = 1 << 20
-# debug builds: L24_STOP=1 the residual cores write h after the attention
-# half and stop (the rest of the wave hangs; read back with --debug)
-STOP = int(os.environ.get("L24_STOP", "0"))
-# debug: the array does not wait for the pair's o (L24_SKIPO=1)
-SKIPO = int(os.environ.get("L24_SKIPO", "0"))
-# every layer streams the whole cache range (no per-wave switch)
-FULLKV = int(os.environ.get("L24_FULLKV", "0"))
-# debug: the residual herd without run-time parameters (free-running)
-NOPRM = int(os.environ.get("L24_NOPRM", "0"))
-# debug: rows of the expert tensor (default: every wave's 32)
-WEPL = int(os.environ.get("L24_WEPL", "0"))
-# debug: dense weights from the host, the controller issues nothing
-HOSTDENSE = int(os.environ.get("L24_HOSTDENSE", "0"))
 # cnt words of the array program (layers24_array.cc)
 XP, WP, TALL, NR, LIVE, HF = 11, 24, 25, 26, 29, 5
 K2, K4, K8, K10, K11, K12, K23, K96, K119, KUNIT, K24 = range(40, 51)
@@ -106,11 +93,6 @@ def compile_kernels():
                 "-Wno-parentheses",
                 "-Wno-deprecated-declarations",
                 "-Wno-unused-function",
-                *(
-                    [f"-DFAKET={os.environ['L24_FAKET']}"]
-                    if os.environ.get("L24_FAKET")
-                    else []
-                ),
                 f"-I{inc}",
                 f"-I{HERE / 'kernels'}",
                 "-c",
@@ -158,19 +140,16 @@ def build_module(nl):
     res_plan = k_("res_plan", RS)
     res_fwd, res_gaddc = k_("res_fwd", RS), k_("res_gaddc", RS, [i32, i32])
     res_tfwd, res_tget = k_("res_tfwd", RS), k_("res_tget", RS)
-    res_dbgplan = k_("res_dbgplan", RS)
     pl_tiles, pl_hqkv, pl_hcopy = (
         k_("pl24_tiles", PL),
         k_("pl24_hqkv", PL),
         k_("pl24_hcopy", PL),
     )
     pl_msg = k_("pl24_msg", PL)
-    pl_plan = k_(
-        "pl24_fake" if os.environ.get("L24_FAKEPLAN") else "pl24_plan", PL, [i32]
-    )
+    pl_plan = k_("pl24_plan", PL, [i32])
     ct_init, ct_msg = k_("ct24_init", PL, [i32]), k_("ct24_msg", PL)
     ct_end = k_("ct24_end", PL)
-    a_setup = k_("a24_setup_full" if FULLKV else "a24_setup", AT, [i32] * 5)
+    a_setup = k_("a24_setup", AT, [i32] * 5)
     a_perm, a_pad = k_("a24_perm", AT), k_("a24_pad", AT)
     a_touch = k_("a24_touch", AT)
     a_init, a_tail, a_mark = (
@@ -186,7 +165,7 @@ def build_module(nl):
 
     # ---- tensors (argument order)
     WD = air.tensor([nl, C, 2, NBLK, 2 * BB], ui8)
-    WEP = air.tensor([WEPL or nl * M.E, 2, UNIT, 2 * BB], ui8)
+    WEP = air.tensor([nl * M.E, 2, UNIT, 2 * BB], ui8)
     KVC = air.tensor([nl, 4, CAPB, 2 * 2048], bf16, inout=True)
     BLOB = air.tensor([nl, 4, A.UNIT], bf16)
     PRM = air.tensor([nl, 2, NPRM * STG], f32)
@@ -249,26 +228,16 @@ def build_module(nl):
                     for c in range(2):
                         prm.put(PRM[w, c, :], indices=[c])
                     pb.put(BLOB[w, :, :], indices=[0])
-                    if HOSTDENSE:
-                        for c in range(C):
-                            for hh in range(2):
-                                w_ex.put(WD[w, c, hh, :, :], indices=[c, hh])
                     b0s, ns, nf = B0Sp.as_index(), NSp.as_index(), NFp.as_index()
                     bt = BTp.as_index()
                     # even layers slide: blocks b0s ..; odd layers: 0 .. (the
                     # case folds once the waves unroll)
-                    if FULLKV:
-                        # every layer streams blocks 0 .. nf (sliding layers
-                        # mask what they do not attend)
+                    with air.ops.switch(w % 2, cases=[1]) as arm:
+                        for p in range(4):
+                            kvin[p].put(KVC[w, p, b0s : b0s + ns, :])
+                    with arm.case(1):
                         for p in range(4):
                             kvin[p].put(KVC[w, p, 0:nf, :])
-                    else:
-                        with air.ops.switch(w % 2, cases=[1]) as arm:
-                            for p in range(4):
-                                kvin[p].put(KVC[w, p, b0s : b0s + ns, :])
-                        with arm.case(1):
-                            for p in range(4):
-                                kvin[p].put(KVC[w, p, 0:nf, :])
                     for p in range(4):
                         wb[p].get(KVC[w, p, bt : bt + 2, :])
                     for c in range(2):
@@ -342,7 +311,7 @@ def build_module(nl):
                         name="res",
                         shape=(2, 1),
                         at=RES_AT[0],
-                        params=[] if NOPRM else [lay],
+                        params=[lay],
                     ) as h:
 
                         @h.body
@@ -375,15 +344,10 @@ def build_module(nl):
                                         res_gaddc(cb, hh, gs, k, nrg)
                                 res_ungrid(hh, gs)
 
-                            res_init(cnt, 0 if NOPRM else lay)
-                            if STOP == 8:
-                                # debug: h before anything (garbage, but lands)
-                                h_o.put(hh, indices=[tx])
+                            res_init(cnt, lay)
                             for k in air.sequential(0, 45):
                                 prm.get(stg, indices=[tx])
                                 res_h0(stg, hh, cnt, k)
-                            if STOP == 7:
-                                h_o.put(hh, indices=[tx])
                             res_rstd(hh, cnt)
                             for k in air.sequential(0, NCB):
                                 with air.ops.branch(k % 4 == 0):
@@ -398,9 +362,6 @@ def build_module(nl):
                                 prm.get(stg, indices=[tx])
                                 res_n2(stg, n2, k)
                             partials(4 * 4 * 24, 24)
-                            if STOP == 1:
-                                h_o.put(hh, indices=[tx])
-                                return
                             res_rstd(hh, cnt)
                             res_lg0(n2, lg)
                             for k in air.sequential(0, 180):
@@ -408,25 +369,14 @@ def build_module(nl):
                                 res_lg(hh, n2, cnt, stg, lg, k)
                             res_lgout(lg, xr)
                             x_row.put(xr, indices=[tx])
-                            if STOP == 5:
-                                # debug: h with the logits in its first words
-                                res_dbgplan(xr, hh)
-                                h_o.put(hh, indices=[tx])
-                                return
                             with air.ops.branch(tx == 0) as a_:
                                 yr.get(yp)
                                 res_plan(yp, cnt)
-                                if STOP == 4:
-                                    res_dbgplan(yp, hh)
                                 res_tfwd(cnt, cb)
                                 rcasc.put(cb, indices=[0])
                             with a_.otherwise():
                                 rcasc.get(cb, indices=[0])
                                 res_tget(cb, cnt)
-                            if STOP == 4:
-                                # debug: h (A: the plan in its first words)
-                                h_o.put(hh, indices=[tx])
-                                return
                             for _t in air.sequential(0, coerce_index(cnt[8])):
                                 for k in air.sequential(0, NCB):
                                     res_x2(hh, n2, cnt, xr, k)
@@ -479,8 +429,6 @@ def build_module(nl):
                             cs = air.alloc([64], i32, scope=p)
 
                             def issue():
-                                if HOSTDENSE:
-                                    return
                                 for c in range(C):
                                     for site in range(2):
                                         with air.ops.branch(cs[2 * c + site] > 0):
@@ -494,7 +442,7 @@ def build_module(nl):
                             # the wave's dense weights (QKV, O partial): an
                             # index read on the core keeps them device-issued,
                             # as every other transfer on these channels is
-                            for c in range(C if not HOSTDENSE else 0):
+                            for c in range(C):
                                 for hh in range(2):
                                     w_ex.put(WD[cs[30], c, hh, :, :], indices=[c, hh])
                             # the QKV unit's heads and tokens
@@ -683,10 +631,9 @@ def build_module(nl):
                                 for j in air.sequential(0, rt(K10)):
                                     ar_qflush(st, yb, j)
                                     ya()
-                                if not SKIPO:
-                                    for _i in air.sequential(0, rt(K11)):
-                                        xget(lambda b: ar_ho(b, st, cnt))
-                                    h_tok()
+                                for _i in air.sequential(0, rt(K11)):
+                                    xget(lambda b: ar_ho(b, st, cnt))
+                                h_tok()
                                 # ---- O partial over the o in L1, 2 passes
                                 for _ps in air.sequential(0, rt(K2)):
                                     ar_qzero(st, 12)
@@ -1111,18 +1058,14 @@ def bf16_step(x):
     return float(np.spacing(np.float32(abs(x)))) * 2**16
 
 
-def check_s4(
-    w, root, contexts, compare_b8, out_json, timing_at, ntime, **fused_options
-):
-    """S4/S5: the 24-wave verify against the CPU Reference (argmax) and,
-    optionally, verify_b8 (per-layer taps, same seeded cache). A row passes
+def check_s4(w, root, contexts, out_json, timing_at, ntime, **fused_options):
+    """S4/S5: the 24-wave verify against the CPU Reference (argmax). A row passes
     when the device's token is the Reference's, or ties with it: the
     Reference's own logits for the two are within one BF16 step of its top
     (the rule DFlash's loop check applies to its oracle)."""
     import verify_b8 as V
 
     fz = Fused24(w, root, **fused_options)
-    vb = V.VerifyB8(w, str(M.BUILD / "verify_b8")) if compare_b8 else None
     head = V.reference_head(w)
     res, ok = [], True
     for P in contexts:
@@ -1134,21 +1077,15 @@ def check_s4(
             for k, v in ref.kv
         ]
         fz.seed(kv)
-        if vb is not None:
-            vb.seed(kv)
         blk = ids[P : P + TOK]
         collect = []
         ref.forward(blk, collect=collect)
         lg, taps = fz.forward(blk, P, taps=range(M.LAYERS))
         rows = []
-        if vb is not None:
-            lgb, tapsb = vb.forward(blk, P, taps=range(M.LAYERS))
         for l in range(M.LAYERS):
             want, want_top = collect[l]
             _, rel = M.compare(taps[l], want.numpy())
             r = dict(layer=l, rel_ref=float(rel))
-            if vb is not None:
-                r["rel_b8"] = float(M.compare(taps[l], tapsb[l])[1])
             rows.append(r)
         ref_lg = M.rmsnorm(collect[-1][0].double().numpy(), fz.final) @ head.T
         got, want = lg.argmax(-1), ref_lg.argmax(-1)
@@ -1200,20 +1137,11 @@ def check_s4(
             route_rows_differ=route_diff,
             logits_rel=float(M.compare(lg, ref_lg)[1]),
         )
-        msg = " ".join(
-            f"{r['rel_ref']:.1e}" + (f"/{r['rel_b8']:.1e}" if "rel_b8" in r else "")
-            for r in rows
-        )
+        msg = " ".join(f"{r['rel_ref']:.1e}" for r in rows)
         print(
-            f"P={P}: per-layer h rel to Reference"
-            + ("/to verify_b8" if vb else "")
-            + f": {msg}",
+            f"P={P}: per-layer h rel to Reference: {msg}",
             flush=True,
         )
-        if vb is not None:
-            agree_b8 = int((lgb.argmax(-1) == want).sum())
-            rec["argmax_agree_b8"] = agree_b8
-            print(f"P={P}: verify_b8 argmax agree {agree_b8}/8", flush=True)
         print(
             f"P={P}: argmax agree {agree}/8 device {got.tolist()} reference "
             f"{want.tolist()}; logits rel {rec['logits_rel']:.2e}"
@@ -1288,152 +1216,19 @@ def check_s4(
 # ------------------------------------------------------------------ test
 
 
-def debug_run(art, args, sc, sts, layers, P, timeout=20):
-    """Run through pyxrt; on a timeout read every buffer back and say what
-    the device got to: the attention's tail write-back (QKV, pre, attention
-    ran) and the taps."""
-    import pyxrt as xrt
-    from air.backend.xrt import _HostSide
-
-    import verify_b8 as V
-
-    d = Path(".").resolve()
-
-    def program(kname):
-        return V.Program(
-            xrt.device(0),
-            dict(
-                elf=str(d / "air.elf"),
-                kernel=kname,
-                params=str(d / "params.txt"),
-                host=_HostSide(str(d / "air_project" / "host")),
-            ),
-        )
-
-    try:
-        prog = program(art.kernel)
-    except RuntimeError:
-        # a repeated launch's kernel sits in the segment
-        prog = program(art.kernel.replace("main:", "seg:"))
-    b = V.Bufs(prog.dev)
-    bos, maps = [], []
-    for x in args:
-        bo, m = b.new(x.nbytes)
-        m[:] = np.ascontiguousarray(x).view(np.uint8).ravel()
-        bo.sync(b.TO)
-        bos.append(bo)
-        maps.append(m)
-    run, pad = prog.run(bos)
-    if pad is not None:
-        prog.scalars(pad, dict(enumerate([int(v) for v in sc], len(args))))
-    t0 = time.perf_counter()
-    run.start()
-    done = prog.done
-    hung = False
-    last = None
-    while run.state() != done:
-        st_ = run.state()
-        if st_ != last:
-            print(
-                f"  state {st_} at {1e3 * (time.perf_counter() - t0):.1f} ms",
-                flush=True,
-            )
-            last = st_
-        if time.perf_counter() - t0 > timeout:
-            hung = True
-            break
-    ms = (time.perf_counter() - t0) * 1e3
-    print(
-        f"{'HUNG' if hung else 'done'} after {ms:.1f} ms, state {run.state()}",
-        flush=True,
-    )
-    for bo in bos:
-        bo.sync(b.FROM)
-    kv = maps[2].view(bfloat16).reshape(args[2].shape)
-    ho = maps[5].view(np.float32).reshape(args[5].shape)
-    w = g.GptOssQ4nx()
-    h = sts[layers[0]][2][:TOK].astype(np.float64)
-    for i, l in enumerate(layers):
-        kp, vp, _ = sts[l]
-        k_d, v_d = A.read_kv(kv[i], P + TOK)
-        n1, n2 = (t.double().numpy() for t in w.norms(l))
-        x1 = M.rmsnorm(h, n1)
-        o_ref, (kr, vr) = M.attention_reference(w.attn(l), l, x1, (kp, vp), P)
-        _, rk = M.compare(k_d[P:], kr)
-        _, rv = M.compare(v_d[P:], vr)
-        hd = ho[i].reshape(TOK, D).astype(np.float64)
-        _, rh = M.compare(hd - h, o_ref)
-        print(
-            f"wave {i}: new K rel {rk:.2e} V rel {rv:.2e}; HO |max| "
-            f"{np.abs(hd).max():.3g}, HO - h vs attention+bo rel {rh:.2e}",
-            flush=True,
-        )
-        if STOP == 5:
-            lgd = np.concatenate(
-                [ho[i, 0, :128].reshape(4, 32), ho[i, 1, :128].reshape(4, 32)]
-            )
-            x2 = M.rmsnorm(h + o_ref, n2)
-            wr, br = (t.double().numpy() for t in w.router(l))
-            lgh = x2 @ wr.T + br
-            print(
-                f"device logits vs host: rel {M.compare(lgd, lgh)[1]:.2e}; top4 same rows "
-                f"{sum(set(np.argsort(-lgd[r])[:4]) == set(np.argsort(-lgh[r])[:4]) for r in range(8))}/8"
-            )
-        if STOP == 4:
-            pl = ho[i, 0, :256].copy()
-            T, ids, sc = (
-                pl.view(np.int32)[0],
-                pl.view(np.int32)[8:40],
-                pl[64:256].reshape(-1, 8),
-            )
-            h_att = h + o_ref
-            x2 = M.rmsnorm(h_att, n2)
-            wr, br = (t.double().numpy() for t in w.router(l))
-            top, wts = M.route(x2, wr, br)
-            ex, scr = M.plan(top, wts)
-            print(f"device plan: T {T} ids {ids.tolist()}")
-            print(f"host plan:   ex {ex.tolist()}")
-            dev_sets = (
-                [
-                    set(
-                        int(ids[s])
-                        for s in range(32)
-                        if ids[s] >= 0 and abs(sc[s % 24 if False else s, r]) > 0
-                    )
-                    for r in range(TOK)
-                ]
-                if False
-                else None
-            )
-        h = M.layer_reference(w, l, h, (kp, vp), P)[0]
-    return hung
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--print-module-only", action="store_true")
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--layers", type=int, default=1)
     ap.add_argument("--pos", type=int, default=140)
-    ap.add_argument("--wcache", default=str(M.CACHE / "layers24"))
     ap.add_argument("--output")
     ap.add_argument(
-        "--debug", action="store_true", help="pyxrt run; on a hang read back"
-    )
-    ap.add_argument(
         "--s4", default="", help="contexts for the 24-wave check, e.g. 20,140,600"
-    )
-    ap.add_argument(
-        "--b8", action="store_true", help="--s4: also compare with verify_b8"
     )
     ap.add_argument("--root", default=str(M.BUILD / "layers24"))
     ap.add_argument(
         "--head-root", default=str(M.BUILD / "verify_b8"), help="the LM head's build"
-    )
-    ap.add_argument(
-        "--head-wcache",
-        default=str(M.CACHE / "lm_head"),
-        help="the LM head's packed weights",
     )
     ap.add_argument("--time-at", default="", help="--s4: P values to time")
     ap.add_argument("--ntime", type=int, default=5)
@@ -1445,13 +1240,12 @@ def main():
             w,
             a.root,
             [int(v) for v in a.s4.split(",") if v],
-            a.b8,
             a.output,
             [int(v) for v in a.time_at.split(",") if v],
             a.ntime,
-            wcache=a.wcache,
+            wcache=str(M.CACHE / "layers24"),
             head_root=a.head_root,
-            head_wcache=a.head_wcache,
+            head_wcache=str(M.CACHE / "lm_head"),
         )
         raise SystemExit(0 if ok else 1)
     if a.print_module_only:
@@ -1473,7 +1267,7 @@ def main():
     t0 = time.time()
     sts = A.ref_states(w, ids[: P + 16], P, layers)
     print(f"reference states: {time.time() - t0:.0f} s", flush=True)
-    cache = Path(a.wcache)
+    cache = M.CACHE / "layers24"
     cache.mkdir(parents=True, exist_ok=True)
 
     def cached(name, make):
@@ -1488,8 +1282,6 @@ def main():
     wep = np.concatenate(
         [cached(f"wep_{l}", lambda: pack_wep(expert_bundle(w, l))) for l in layers]
     )
-    if WEPL:
-        wep = np.ascontiguousarray(wep[:WEPL])
     kvc = np.zeros((nl, 4, CAPB, 2, 2048), bfloat16)
     blob = np.zeros((nl, 4, A.UNIT), bfloat16)
     prmv = np.zeros((nl, 2, NPRM * STG), np.float32)
@@ -1500,8 +1292,6 @@ def main():
         prmv[i] = pack_prm(w, l, h0 if i == 0 else None)
     ho = np.zeros((nl, 2, 4 * D), np.float32)
     sc = run_scalars(P)
-    if a.debug:
-        return debug_run(art, [wd, wep, kvc, blob, prmv, ho], sc, sts, layers, P)
     try:
         run = be.load(art)
     except Exception:

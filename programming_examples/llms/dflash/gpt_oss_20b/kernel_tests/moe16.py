@@ -66,9 +66,6 @@ HP = 2 * 4 * 72  # a core's h piece: 4 column tiles, two limbs
 SUMW = 23 * TOK * RB  # a core's sum, float32 words
 STW = 12 * 256 + 256 + 128 + 128 + SUMW  # the core's state (moe16.cc)
 RING = 1 << 20
-# debug builds (MOE16_DBG=k, see moe16.cc) also send the sum before a step's
-# transfers
-DEBUG = bool(os.environ.get("MOE16_DBG"))
 PLAN_W = CH // 4  # the plan, int32 words: one x chunk
 P_IDS, P_SC = 8, 64
 TOKW = 64  # a token, int32 words
@@ -87,32 +84,6 @@ def compile_kernel():
             "-D__AIE_API_AIE_ADF_HPP__",
             f"-I{inc}",
             f"-I{HERE.parent / 'kernels'}",
-            *(
-                [f"-DDBG={os.environ['MOE16_DBG']}"]
-                if os.environ.get("MOE16_DBG")
-                else []
-            ),
-            *(
-                [f"-DDBGU={os.environ['MOE16_DBGU']}"]
-                if os.environ.get("MOE16_DBGU")
-                else []
-            ),
-            *(
-                [f"-DDBGX={os.environ['MOE16_DBGX']}"]
-                if os.environ.get("MOE16_DBGX")
-                else []
-            ),
-            *(
-                [f"-DWINDOW={os.environ['MOE16_WINDOW']}"]
-                if os.environ.get("MOE16_WINDOW")
-                else []
-            ),
-            *(["-DDBGSEQ"] if os.environ.get("MOE16_DBGSEQ") else []),
-            *(
-                [f"-DDBGT={os.environ['MOE16_DBGT']}"]
-                if os.environ.get("MOE16_DBGT")
-                else []
-            ),
             "-c",
             str(HERE.parent / "kernels" / "moe16.cc"),
             "-o",
@@ -294,16 +265,12 @@ def build_module():
 
                                 for wh in range(2):
                                     pre(cnt, st)
-                                    if DEBUG:
-                                        out()
                                     # x chunks alternate between the two
                                     # buffers, whichever site takes them
                                     for flag, xb in ((0, 0), (1, 1), (2, 0), (3, 1)):
                                         with air.ops.branch(cnt[flag] > 0):
                                             x_b.get(xs[xb], indices=[tx, ty])
                                             xin(xs[xb], xc, st, cnt)
-                                    if DEBUG:
-                                        out()
                                     w_l1.get(ws[wh], indices=[tx, ty])
                                     step(xc, ws[wh], st, hp, cnt)
                                     with air.ops.branch(cnt[5] > 0):
@@ -375,56 +342,6 @@ def from_device(out):
     """[C, R, 23 rg, 8, 32] -> the columns' sum [8, D]."""
     o = np.asarray(out, np.float64).reshape(C, R, 23, TOK, RB).sum(0)
     return o.transpose(2, 1, 0, 3).reshape(TOK, M.D_PAD)[:, : M.D]
-
-
-def check_debug(ev, got, we, x, ex):
-    """Debug events 9 (pass 0's accumulators) and 10 (an h chunk)."""
-    xp = np.pad(np.asarray(x, np.float32), ((0, 0), (0, M.D_PAD - M.D)))
-    for c in range(C):
-        t = we[ex[c]]
-        if ev == 9:
-            ref = M.emulate_mxfp4(rows(t[0:12]), xp)  # [8, 12 rg * 4 rb * 32]
-            ref = ref.reshape(TOK, 12, R, 4, 8)
-            for r in range(R):
-                a = got[c, r, : 12 * 256].reshape(12, 4, 8, 8)  # rg, rt, tok, row
-                a = a.transpose(2, 0, 1, 3)  # tok, rg, rt, row
-                _, rel = M.compare(a, ref[:, :, r])
-                print(f"pass 0 acc column {c} row {r}: rel L2 {rel:.2e}")
-        elif ev == 11:
-            s_ = int(os.environ["MOE16_DBGU"])
-            n = 12
-            cb, j = s_ // n, s_ % n
-            want_x = M.to_tiles2(x).reshape(NCB, CH)[cb]
-            for r in range(R):
-                gb = got[c, r].view(np.uint8)
-                want_w = t[j, cb, r]
-                acc = got[c, r, 1216 : 1216 + 256]
-                print(
-                    f"step {s_} column {c} core {r}: x equal "
-                    f"{np.mean(gb[:CH] == want_x):.3f}, w equal "
-                    f"{np.mean(gb[CH : CH + BB] == want_w):.3f}; acc nan "
-                    f"{np.isnan(acc).sum()}, absmax {np.nanmax(np.abs(acc)):.3g}"
-                )
-                if r == 0 and c == 0:
-                    allx = M.to_tiles2(x).reshape(NCB, CH)
-                    eq = [float(np.mean(gb[:CH] == allx[k])) for k in range(NCB)]
-                    print("x vs chunks:", " ".join(f"{v:.2f}" for v in eq))
-                    print("x bytes", gb[:16], "want", want_x[:16])
-        else:
-            k = int(os.environ["MOE16_DBGU"])
-            eg = M.emulate_mxfp4(rows(t[0:46:2]), xp).astype(np.float64)
-            eu = M.emulate_mxfp4(rows(t[1:46:2]), xp).astype(np.float64)
-            h = M.swiglu(eg, eu).astype(np.float32).astype(bfloat16).astype(np.float32)
-            want = M.to_tiles2(h).reshape(NCB, CH)[k]
-            for r in range(R):
-                gb = got[c, r].view(np.uint8)[:CH]
-                hv = M.from_tiles2(gb, 128)
-                wv = M.from_tiles2(want, 128)
-                _, rel = M.compare(hv, wv)
-                print(
-                    f"h chunk {k} column {c} core {r}: rel L2 {rel:.2e}, "
-                    f"bytes equal {np.mean(gb == want):.3f}"
-                )
 
 
 def device_ms(run, be, args, perf):
@@ -533,30 +450,12 @@ def main():
         ph = np.ascontiguousarray(plan.view(np.int32)[:TOKW])
         out = np.zeros((C, R, SUMW), np.float32)
         times, got = [], None
-        if os.environ.get("MOE16_DBG") in ("9", "10", "11"):
-            got = np.asarray(run(we, xt, ph, out)[3]).reshape(C, R, SUMW)
-            check_debug(int(os.environ["MOE16_DBG"]), got, we, x, ex)
-            continue
-        if os.environ.get("MOE16_DBG"):
-            got = run(we, xt, ph, out)[3]
-            st = np.asarray(got).reshape(C, R, SUMW)[:, :, :32].view(np.int32)
-            print(f"debug event {os.environ['MOE16_DBG']}: state per core\n{st}")
-            continue
         for _ in range(a.repeat):
             t1 = time.perf_counter()
             got = run(we, xt, ph, out)[3]
             times.append(time.perf_counter() - t1)
         y_dev = from_device(got)
         y_emu = emulate(we, x, ex, sc)
-        if os.environ.get("MOE16_DUMP"):
-            np.savez(
-                os.environ["MOE16_DUMP"] + f"_{L}.npz",
-                got=np.asarray(got),
-                y_emu=y_emu,
-                ex=ex,
-                sc=sc,
-                x=x,
-            )
         y_ref = M.moe_reference(w, L, x2, ex, sc)
         _, rel_e = M.compare(y_dev, y_emu)
         _, rel_r = M.compare(y_dev, y_ref)

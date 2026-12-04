@@ -139,26 +139,6 @@ enum {
   LOCAL
 };
 
-// Debug builds (-DDBG=k) send the sum early, at event k, with the state in
-// its first 32 words: 1 the first plan chunk, 2 the first step, 3 the first h
-// piece, 4 the first down step, 5 the end of turn 0, 6 step DBGU of turn 0,
-// 7 before the x chunk of step DBGX, 8 after it
-#ifndef DBGT
-#define DBGT 0
-#endif
-static inline void dbg(float *st, int32_t *cnt, int ev) {
-#ifdef DBG
-  if (ev == DBG && !cnt[DBGS]) {
-    int32_t *o = (int32_t *)(st + ST_SUM);
-    for (int i = 0; i < 32; i++)
-      o[i] = cnt[i];
-    o[31] = ev;
-    cnt[DONE] = 1;
-    cnt[DBGS] = 1;
-  }
-#endif
-}
-
 void moe16_reset(int32_t *__restrict cnt, int32_t c, int32_t r) {
   for (int i = 0; i < 32; i++)
     cnt[i] = 0;
@@ -173,10 +153,6 @@ void moe16_pre(int32_t *__restrict cnt, float *__restrict st) {
   for (int i = 0; i < DONE; i++)
     cnt[i] = 0;
   const int s = cnt[STEP];
-#ifdef DBGX
-  if (s == DBGX && cnt[TURN] == DBGT)
-    dbg(st, cnt, 7);
-#endif
   // a new column block every pass's-row-groups steps; a plan chunk first at
   // the start of each gate/up pass
   const bool need = cnt[J] == 0;
@@ -203,10 +179,6 @@ void moe16_pre(int32_t *__restrict cnt, float *__restrict st) {
 // DMA's buffer is released as soon as its block of code ends)
 void moe16_xin(uint8_t *__restrict x, uint8_t *__restrict xc,
                float *__restrict st, int32_t *__restrict cnt) {
-#ifdef DBGX
-  if (cnt[STEP] == DBGX && cnt[TURN] == DBGT && !cnt[HDR])
-    dbg(st, cnt, 8);
-#endif
   if (!cnt[HDR]) {
     for (int i = 0; i < 2304; i += 64)
       aie::store_v(xc + i, aie::load_v<64>(x + i));
@@ -228,7 +200,6 @@ void moe16_xin(uint8_t *__restrict x, uint8_t *__restrict xc,
   if (t == 0)
     for (int i = 0; i < NRG_DN * 256; i += 32)
       aie::store_v(st + ST_SUM + i, aie::zeros<float, 32>());
-  dbg(st, cnt, 1);
 }
 
 // The step: x its chunk, w its block; hpiece the pending pair's h tiles
@@ -250,7 +221,6 @@ void moe16_step(uint8_t *__restrict x, uint8_t *__restrict w,
       bf16 *h = (bf16 *)(st + ST_H);
       mx_b8_glu(st + ST_ACC + 2 * q * 256, st + ST_ACC + (2 * q + 1) * 256, h);
       h_tiles(h, hpiece);
-      dbg(st, cnt, 3);
     } else {
       cnt[PEND] = 0;
     }
@@ -263,7 +233,6 @@ void moe16_step(uint8_t *__restrict x, uint8_t *__restrict w,
     if (pass_end)
       cnt[PEND] = PASS_ROWS[p] / 2;
   } else {
-    dbg(st, cnt, 4);
     mx_b8_zero(acc);
     mx_b8_block(x, w, acc, cb);
     const bf16 *sh = (const bf16 *)(st + ST_SC);
@@ -272,39 +241,6 @@ void moe16_step(uint8_t *__restrict x, uint8_t *__restrict w,
     if (s == UNIT - 1)
       cnt[HF] = 1;
   }
-  dbg(st, cnt, 2);
-#ifdef DBG
-  // 9: the end of pass 0 of turn 0: its 12 accumulators; 10: h chunk DBGU
-  // as down of turn 0 receives it
-  if (DBG == 9 && s == PASS_STEPS - 1 && cnt[TURN] == 0 && !cnt[DBGS]) {
-    for (int i = 0; i < 12 * 256; i++)
-      st[ST_SUM + i] = st[ST_ACC + i];
-    cnt[DONE] = 1;
-    cnt[DBGS] = 1;
-  }
-#ifdef DBGU
-  if (DBG == 11 && s == DBGU && cnt[TURN] == 0 && !cnt[DBGS]) {
-    for (int i = 0; i < 2304; i++)
-      ((uint8_t *)(st + ST_SUM))[i] = x[i];
-    for (int i = 0; i < 2560; i++)
-      ((uint8_t *)(st + ST_SUM))[2304 + i] = w[i];
-    for (int i = 0; i < 256; i++)
-      st[ST_SUM + 1216 + i] = acc[i];
-    cnt[DONE] = 1;
-    cnt[DBGS] = 1;
-  }
-  if (DBG == 10 && s == GU + 23 * DBGU && cnt[TURN] == 0 && !cnt[DBGS]) {
-    for (int i = 0; i < 2304; i++)
-      ((uint8_t *)(st + ST_SUM))[i] = x[i];
-    cnt[DONE] = 1;
-    cnt[DBGS] = 1;
-  }
-#endif
-#endif
-#ifdef DBGU
-  if (s == DBGU && cnt[TURN] == DBGT)
-    dbg(st, cnt, 6);
-#endif
   // the counters, for the next step
   cnt[LOCAL] = local + 1;
   if (j + 1 < n) {
@@ -326,7 +262,6 @@ void moe16_step(uint8_t *__restrict x, uint8_t *__restrict w,
   } else {
     cnt[STEP] = 0;
     cnt[TURN] += 1;
-    dbg(st, cnt, 5);
     if (cnt[TURN] == cnt[NTURN])
       cnt[DONE] = 1;
   }
@@ -373,11 +308,6 @@ static void start(const int32_t *pb, int32_t *cs, int c) {
     return;
   int kind = k % 5;
   const int t = k / 5;
-#ifdef DBGSEQ
-  // debug: down's transfer second
-  static const int ORDER[5] = {0, 4, 1, 2, 3};
-  kind = ORDER[kind];
-#endif
   static const int SITE[5] = {0, 1, 0, 2, 3};
   static const int ROW0[5] = {0, 12, 24, 36, 46};
   const int site = SITE[kind];
@@ -401,11 +331,8 @@ void moe16_ctl(int32_t *__restrict tb, int32_t *__restrict pb,
     cs[54] = live(pb, 0);
     cs[55] = 0;
     // sites 0 then 1: the program's order is the queue's
-#ifndef WINDOW
-#define WINDOW 2
-#endif
     for (int c = 0; c < 4; c++)
-      for (int i = 0; i < WINDOW; i++)
+      for (int i = 0; i < 2; i++)
         start(pb, cs, c);
     cs[48] = cs[54] > 0;
     return;

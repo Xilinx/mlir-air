@@ -18,15 +18,6 @@ GLUE void a24_setup(int32_t *__restrict st, int32_t pos, int32_t b0s,
   st[4] = sliding ? ns : nf;
 }
 
-// every layer from block 0 (the stream is 0 .. nf), the window by the mask
-GLUE void a24_setup_full(int32_t *__restrict st, int32_t pos, int32_t b0s,
-                         int32_t ns, int32_t nf, int32_t lay) {
-  st[S_P] = pos;
-  st[S_WIN] = (lay & 1) == 0 ? 128 : 0;
-  st[S_BLK] = 0;
-  st[4] = nf;
-}
-
 // the spare memtile writes each h-path chunk [4 cores][2 limbs][288 B] into
 // its buffer as [2 limbs][4 cores][288 B] (moe16's h pieces); o chunks are
 // [2 limbs][4 quarters][288 B], so they go out as [quarter][limb]: the 4

@@ -14,7 +14,7 @@ N_TOKENS ?= 128
 PROMPT ?= Explain how speculative decoding speeds up language models.
 # Longest prompt run and chat accept (the verify pass prefills it).
 PREFILL_CTX ?= 2048
-CACHE_ROOT := $(or $(GPT_OSS_DFLASH_CACHE),$(HOME)/.cache/mlir-air/dflash/gpt_oss_20b)
+CACHE_ROOT := $(or $(DFLASH_CACHE_DIR),$(HOME)/.cache/mlir-air/dflash/gpt_oss_20b)
 BENCHMARK_BUNDLE ?= $(CACHE_ROOT)/benchmark-$(ARCH)-npu-v1
 BENCHMARK_OUTPUT ?= $(BUILD_DIR)/benchmark.jsonl
 STUDY_TOKENS ?= 2048
@@ -26,8 +26,6 @@ PERF_MODEL := gpt_oss_20b_$(ARCH)_b8
 PROFILE_OUTPUT ?= $(BUILD_DIR)/$(PERF_MODEL).perf.json
 FULL20_OUTPUT ?= $(BUILD_DIR)/$(PERF_MODEL).full20.json
 FULL80_OUTPUT ?= $(BUILD_DIR)/$(PERF_MODEL).full80.json
-# Contexts of the target's check against the CPU reference.
-MODEL_CONTEXTS ?= 20,140,600
 OFFLINE ?= 0
 OFFLINE_ARG = $(if $(filter 1,$(OFFLINE)),--offline,)
 export DFLASH_PROMPT := $(PROMPT)
@@ -96,7 +94,7 @@ verify-state:
 # The 24-wave verify pass's argmax against the CPU reference's, on caches the
 # reference filled (ties within one BF16 step allowed, as in the loop check).
 verify-model:
-	$(NPU_RUN) $(base)/layers24.py --s4 $(MODEL_CONTEXTS) --root $(BUILD_DIR)/target --head-root $(BUILD_DIR)/target --output $(VERIFY_DIR)/model.json
+	$(NPU_RUN) $(base)/layers24.py --s4 20,140,600 --root $(BUILD_DIR)/target --head-root $(BUILD_DIR)/target --output $(VERIFY_DIR)/model.json
 
 benchmark-data:
 	$(NPU_RUN) $(srcdir)/benchmark_data.py --destination $(BENCHMARK_BUNDLE) --target $(BUILD_DIR)/target --per-dataset $(PER_DATASET)

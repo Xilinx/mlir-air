@@ -59,7 +59,7 @@ class OverrideTest(unittest.TestCase):
         )
         with mock.patch.dict(os.environ, {"DFLARE_DRAFT_SNAPSHOT": "/snap"}):
             self.assertEqual(model_paths.default_draft_snapshot(), Path("/snap"))
-        with mock.patch.dict(os.environ, {"GPT_OSS_DFLASH_CACHE": "/x"}):
+        with mock.patch.dict(os.environ, {"DFLASH_CACHE_DIR": "/x"}):
             self.assertEqual(model_paths.default_draft_cache(), Path("/x/draft/dflare"))
             # the target's caches are the DFlash example's
             self.assertEqual(model_paths.default_target_cache(), Path("/x/layers24"))
@@ -88,13 +88,15 @@ class WeightsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 DraftWeights(snapshot=d)
 
-    def test_build_records_the_arch(self):
+    def test_build_must_be_dflare(self):
         with tempfile.TemporaryDirectory() as d:
-            with mock.patch.dict(
-                os.environ, {draft_runtime.SELECT: draft_runtime.STANDIN}
-            ):
-                draft_runtime.build(d)
-                self.assertEqual(draft_runtime.read_build(d)["arch"], "dflare")
+            made = dict(status="compiled", backend="npu", arch="dflare")
+            (Path(d) / "manifest.json").write_text(json.dumps(made))
+            self.assertEqual(draft_runtime.read_build(d)["arch"], "dflare")
+            made["arch"] = "dflash"
+            (Path(d) / "manifest.json").write_text(json.dumps(made))
+            with self.assertRaisesRegex(RuntimeError, "dflash"):
+                draft_runtime.read_build(d)
 
 
 if __name__ == "__main__":

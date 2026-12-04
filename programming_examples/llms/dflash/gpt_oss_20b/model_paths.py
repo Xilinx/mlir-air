@@ -23,10 +23,10 @@ DRAFT_SNAPSHOT_ENV = "DFLASH_DRAFT_SNAPSHOT"
 
 def cache_root() -> Path:
     """Packed weights: the target in the verify pass's layout, the LM head,
-    the drafter (GPT_OSS_DFLASH_CACHE, as model_b8.CACHE)."""
+    the drafter (DFLASH_CACHE_DIR, as model_b8.CACHE)."""
     return Path(
         os.environ.get(
-            "GPT_OSS_DFLASH_CACHE", Path.home() / ".cache/mlir-air/dflash/gpt_oss_20b"
+            "DFLASH_CACHE_DIR", Path.home() / ".cache/mlir-air/dflash/gpt_oss_20b"
         )
     ).expanduser()
 

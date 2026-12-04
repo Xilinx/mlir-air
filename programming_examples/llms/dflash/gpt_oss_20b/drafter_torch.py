@@ -1,9 +1,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The GPT-OSS-20B DFlash (z-lab) and DFlare (AngelSlim) drafters in torch on
-the iGPU: the development stand-in for the NPU drafter (draft_runtime.py
-loads it only when GPT_OSS_DRAFTER=torch-igpu selects it), and the drafter of
-the staging loop stage_dflare.py.
+"""The GPT-OSS-20B DFlash (z-lab) and DFlare (AngelSlim) drafters in torch:
+the reference tests/check_drafter.py checks the NPU drafter against, and the
+drafter of the staging loop stage_dflare.py.
 
 Both are 8-layer Qwen3-style decoders (hidden 2880, 64 x 64 query heads, 8 KV
 heads, attention bias, YaRN RoPE) over a block of 8 tokens, attending to the
@@ -16,9 +15,7 @@ HF target, whose output it reproduces.
 """
 
 from pathlib import Path
-from types import SimpleNamespace
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -161,83 +158,3 @@ class Drafter:
             h = h + self.lin(g, m + "down_proj")
         h = rmsnorm(h, self.W["norm.weight"], self.eps)
         return lm_head(h[:, 1:]).argmax(-1)[0]
-
-
-# ------------------------------------------- the framework's interface
-
-
-_LOADED = []
-
-
-class TorchDraftDecoder:
-    """The drafter behind draft_runtime's Decoder interface, on the iGPU.
-    It reads the checkpoint itself and the target's embedding and LM head."""
-
-    def __init__(self, weights, capacity, device="cuda"):
-        if not torch.cuda.is_available():
-            raise RuntimeError(
-                "The torch stand-in drafter runs on the iGPU; this torch sees "
-                "no GPU device (it needs a ROCm torch)"
-            )
-        if weights.target_model is None or weights.shared_embedding is None:
-            raise ValueError("The drafter needs the loaded target's head and embedding")
-        self.dr = Drafter(weights.snapshot, weights.arch, device)
-        self.device = device
-        self.batch = self.dr.block
-        self.capacity = capacity
-        self.config = SimpleNamespace(
-            role="drafter",
-            causal=False,
-            batch=self.batch,
-            capacity=capacity,
-            layers=self.dr.L,
-            backend="torch-igpu",
-        )
-        self.kv_shape = (0,)
-        # the embedding stays on the host; a block's rows go to the device
-        self.embed = weights.shared_embedding.view(np.int16)
-        self.head = weights.target_model.lm_head().to(BF16).to(device)
-        _LOADED.append(self)
-
-    def restore_kv(self, state):
-        if np.asarray(state).size:
-            raise ValueError("The torch drafter restores only an empty context")
-        self.dr.reset()
-
-    def append_context_kv(self, k, v, position):
-        self.dr.append(k, v, int(position))
-
-    @torch.inference_mode()
-    def verify(self, block, position):
-        rows = torch.from_numpy(self.embed[np.asarray(block, np.int64)])
-        x = rows.view(BF16).to(self.device)[None]
-        pos = torch.arange(position, position + len(block), device=self.device)
-        tokens = self.dr.draft(x, pos, lambda h: h @ self.head.T)
-        return SimpleNamespace(tokens=tokens.tolist())
-
-    def propose_tokens(self, result):
-        return result.tokens
-
-
-class TorchContextPrepass:
-    """The context K and V of committed taps, on the iGPU, for the loaded
-    TorchDraftDecoder."""
-
-    def __init__(self):
-        if not _LOADED:
-            raise RuntimeError("Load the torch drafter before its context prepass")
-        self.decoder = _LOADED[-1]
-
-    @torch.inference_mode()
-    def run(self, taps, positions):
-        dr, device = self.decoder.dr, self.decoder.device
-        n = len(positions)
-        t = torch.from_numpy(np.ascontiguousarray(taps, np.float32)).to(device)
-        t = t.view(n, len(dr.taps), -1).to(BF16)
-        pos = torch.as_tensor(np.asarray(positions), device=device)
-        K, V = dr.context_kv([t[:, i] for i in range(len(dr.taps))], pos)
-        return None, K, V
-
-    def warmup(self):
-        hidden = self.decoder.dr.cfg.hidden_size
-        self.run(np.zeros((1, len(self.decoder.dr.taps) * hidden), np.float32), [0])

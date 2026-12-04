@@ -225,7 +225,7 @@ class Head32:
         self.dev = dev or xrt.device(0)
         b = self.b = V.Bufs(self.dev)
         self.prog = V.Program(self.dev, art)
-        cache = cache or os.environ.get("GPT_OSS_DRAFT_CACHE", str(M.CACHE / "draft"))
+        cache = cache or M.CACHE / "draft"
         self.WL, wl = b.new(NC * 2 * NCH * NCB * NJ * 2 * BB)
         wl[:] = packed_head(w, cache, log).view(np.uint8).ravel()
         self.WL.sync(b.TO)

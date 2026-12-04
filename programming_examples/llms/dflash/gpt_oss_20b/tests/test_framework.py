@@ -79,7 +79,7 @@ class PinsTest(unittest.TestCase):
             model_paths.pin_chat_date(SimpleNamespace(chat_template="{{ x }}"))
 
     def test_caches_follow_the_cache_root(self):
-        with mock.patch.dict(os.environ, {"GPT_OSS_DFLASH_CACHE": "/x"}):
+        with mock.patch.dict(os.environ, {"DFLASH_CACHE_DIR": "/x"}):
             self.assertEqual(model_paths.default_target_cache(), Path("/x/layers24"))
             self.assertEqual(
                 model_paths.default_draft_cache(),
@@ -116,68 +116,33 @@ class DraftWeightsTest(unittest.TestCase):
 
 
 class BackendTest(unittest.TestCase):
-    """A missing NPU drafter fails; the iGPU stand-in only loads when chosen."""
+    """A drafter build must be this example's NPU drafter."""
 
-    def build(self, d, backend):
-        with mock.patch.dict(os.environ, {draft_runtime.SELECT: backend}):
-            if backend == draft_runtime.STANDIN:
-                draft_runtime.build(d)
-            else:
-                (Path(d) / "manifest.json").write_text(
-                    json.dumps(
-                        dict(
-                            status="compiled",
-                            backend=backend,
-                            arch=model_spec.DRAFT_ARCH,
-                        )
-                    )
-                )
+    def write(self, d, **made):
+        made = dict(dict(status="compiled", backend="npu"), **made)
+        (Path(d) / "manifest.json").write_text(json.dumps(made))
 
     def test_no_build(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaisesRegex(RuntimeError, "make compile"):
                 draft_runtime.read_build(d)
 
-    def test_standin_build_needs_the_selection(self):
+    def test_npu_build(self):
         with tempfile.TemporaryDirectory() as d:
-            self.build(d, draft_runtime.STANDIN)
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop(draft_runtime.SELECT, None)
-                with self.assertRaisesRegex(RuntimeError, "stand-in"):
-                    draft_runtime.read_build(d)
-            with mock.patch.dict(
-                os.environ, {draft_runtime.SELECT: draft_runtime.STANDIN}
-            ):
-                made = draft_runtime.read_build(d)
-            self.assertEqual(made["backend"], draft_runtime.STANDIN)
+            self.write(d, arch=model_spec.DRAFT_ARCH)
+            self.assertEqual(draft_runtime.read_build(d)["backend"], "npu")
 
-    def test_npu_build_needs_npu(self):
+    def test_other_backend_rejected(self):
         with tempfile.TemporaryDirectory() as d:
-            self.build(d, draft_runtime.NPU)
-            with mock.patch.dict(
-                os.environ, {draft_runtime.SELECT: draft_runtime.STANDIN}
-            ):
-                with self.assertRaises(RuntimeError):
-                    draft_runtime.read_build(d)
+            self.write(d, arch=model_spec.DRAFT_ARCH, backend="cpu")
+            with self.assertRaisesRegex(RuntimeError, "not an NPU"):
+                draft_runtime.read_build(d)
 
     def test_other_arch_rejected(self):
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "manifest.json").write_text(
-                json.dumps(dict(status="compiled", backend="npu", arch="other"))
-            )
-            with mock.patch.dict(os.environ, {draft_runtime.SELECT: "npu"}):
-                with self.assertRaisesRegex(RuntimeError, "other"):
-                    draft_runtime.read_build(d)
-
-    def test_missing_npu_drafter_is_an_error(self):
-        with mock.patch.dict(sys.modules, {"drafter_npu": None}):
-            with self.assertRaisesRegex(RuntimeError, "not in this checkout"):
-                draft_runtime.npu_modules()
-
-    def test_unknown_selection(self):
-        with mock.patch.dict(os.environ, {draft_runtime.SELECT: "cpu"}):
-            with self.assertRaises(ValueError):
-                draft_runtime.selected_backend()
+            self.write(d, arch="other")
+            with self.assertRaisesRegex(RuntimeError, "other"):
+                draft_runtime.read_build(d)
 
     def test_npu_prepass_passes_rows_through(self):
         taps = np.arange(3 * len(model_spec.TAP_LAYERS) * 4, dtype=np.float32)

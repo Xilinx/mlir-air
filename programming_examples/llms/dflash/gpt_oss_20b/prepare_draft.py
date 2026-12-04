@@ -14,7 +14,6 @@ to 3072), small.npz (biases, norms), manifest.json (source and revision).
 
 import argparse
 import json
-import os
 import shutil
 import sys
 import time
@@ -40,7 +39,7 @@ DRAFTERS = {
     "dflare": "AngelSlim/Gpt-oss-20b-dflare",
     "dflash": "z-lab/gpt-oss-20b-DFlash",
 }
-CACHE = Path(os.environ.get("GPT_OSS_DRAFT_CACHE", str(M.CACHE / "draft"))).expanduser()
+CACHE = M.CACHE / "draft"
 
 
 # ------------------------------------------------------------------ Q4_1

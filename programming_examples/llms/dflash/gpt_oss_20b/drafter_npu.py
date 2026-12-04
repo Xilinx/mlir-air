@@ -53,8 +53,8 @@ NPIECE, RING = A.NPIECE, A.RING
 LAYERS, FFN = PD.LAYERS, PD.FFN
 STP = 3392  # the pre core's st (draft_pre.cc)
 SINK = -30000.0  # disables the sinks: e^(sink - m) underflows
-BUILD = Path(os.environ.get("GPT_OSS_DRAFT_BUILD", str(M.BUILD / "drafter")))
-HEAD_ROOT = os.environ.get("GPT_OSS_HEAD_ROOT", str(M.BUILD / "verify_b8"))
+BUILD = M.BUILD / "drafter"
+HEAD_ROOT = str(M.BUILD / "verify_b8")
 
 # bytes of one layer's part of each big buffer
 WA_N = C * 2 * A.NBLK * 2 * BB

@@ -205,7 +205,7 @@ def build_module(debug_proj=False):
     )
     setup = ka("att16_setup", [i32, i32, i32])
     init, tail, mark = ka("att16_init"), ka("att16_tail"), ka("att16_mark")
-    blk, fin, skip = ka("att16_blk"), ka("att16_fin"), ka("att16_skip")
+    blk, fin = ka("att16_blk"), ka("att16_fin")
     pre_init, pre_feed, pre_head = (
         ka(n, o="attn16pre.o") for n in ("pre_init", "pre_feed", "pre_head")
     )
@@ -220,10 +220,6 @@ def build_module(debug_proj=False):
         BLOB = air.tensor([4, UNIT], bf16)
         KVC = air.tensor([4, CAPB, 2, 2048], bf16, inout=True)
     Y = air.tensor([NRG_B, C, R, YW], f32)
-    tap = bool(os.environ.get("ATT16_TAP")) and not debug_proj
-    if tap:
-        XOD = air.tensor([C, 4, 8, CW], i32)  # debug: o_proj's input
-        xo_tap = ch_tap = air.channel("XoTap", size=[C])
     if not debug_proj:
         scal = [air.tensor([], i32, name=n) for n in ("P", "win", "b0", "bt", "n")]
 
@@ -242,9 +238,6 @@ def build_module(debug_proj=False):
         casc = [
             ch(f"Casc{p}", size=[1, 1], channel_type="npu_cascade") for p in range(4)
         ]
-
-    # ATT16_DBG=1: att_blk skipped (wrong results; times the rest)
-    dbg = int(os.environ.get("ATT16_DBG", "0"))
 
     def pair(p, rt):
         Pp, Wp, B0p, NNp = rt[0], rt[1], rt[2], rt[4]
@@ -311,10 +304,7 @@ def build_module(debug_proj=False):
                     with air.ops.branch(st[3] > 0):
                         tail(kvb, st, kn, wbuf)
                         wb[p].put(wbuf, indices=[ty])
-                    if dbg & 1:
-                        skip(st)
-                    else:
-                        blk(qb, kvb, kf, vf, m, sm, y, st)
+                    blk(qb, kvb, kf, vf, m, sm, y, st)
                 # row 2 sends row 3's tiles (from the cascade), then its
                 # own: AIR does not count a cascade get as a writer, so the
                 # cascade must not write a buffer a DMA may still be sending
@@ -344,10 +334,6 @@ def build_module(debug_proj=False):
 
                     # ---- host side
                     arr.host(X1, WD, Y)
-                    if tap:
-                        for i in range(C):
-                            for k in range(4):
-                                xo_tap.get(XOD[i, k, :, :], indices=[i])
                     if debug_proj:
                         for p in range(4):
                             ot[p].put(XO[p, :, :], indices=[0])
@@ -380,8 +366,6 @@ def build_module(debug_proj=False):
 
                         def xo_get(k, buf, i=i):
                             ot[k].get(buf, indices=[i])
-                            if tap:
-                                xo_tap.put(buf, indices=[i])
 
                         arr.xmem(l2, i, xo_get)
                     if not debug_proj:

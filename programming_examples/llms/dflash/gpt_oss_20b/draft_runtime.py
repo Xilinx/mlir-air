@@ -21,7 +21,7 @@ what common/speculative.DFlash calls; it uses only
       .forward(ids, P)                   logits [8, vocabulary] of the block
       .taps, .mask_id                    from the checkpoint
 
-DFlash's decoder interface, as both drafters here provide it:
+DFlash's decoder interface, as NpuDraftDecoder provides it:
   config         role "drafter", causal False, batch 8, capacity 4096, layers
   restore_kv(s)  s = zeros(kv_shape, uint16) empties the context
   append_context_kv(k, v, position)
@@ -31,16 +31,10 @@ DFlash's decoder interface, as both drafters here provide it:
                  [last token, 7 x mask] at position ..: .logits (row i
                  proposes token i + 1), or propose_tokens(result)
 and the prepass's: run(taps, positions) -> (None, k, v), warmup().
-
-The torch drafters (drafter_torch.py) implement the interface on the iGPU as
-a development stand-in. A build records its backend; a stand-in build loads
-only when GPT_OSS_DRAFTER=torch-igpu selects it, so a missing NPU drafter is
-an error, never a silent fallback.
 """
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,56 +42,20 @@ import numpy as np
 
 import model_spec
 
-NPU, STANDIN = "npu", "torch-igpu"
+NPU = "npu"
 # drafter_npu.make's implementation: the body as one dispatch of 8 waves
 IMPL = "fused"
-SELECT = "GPT_OSS_DRAFTER"
-NOT_BUILT = (
-    "The NPU drafter (drafter_npu.py, prepare_draft.py) is not in this "
-    "checkout, so the drafter cannot be built or run. GPT_OSS_DRAFTER="
-    "torch-igpu runs the torch drafter on the iGPU instead, for development only."
-)
 _LOADED = []
 
 
-def selected_backend():
-    backend = os.environ.get(SELECT, NPU)
-    if backend not in (NPU, STANDIN):
-        raise ValueError(f"{SELECT}={backend}: expected {NPU} or {STANDIN}")
-    return backend
-
-
 def npu_modules():
-    """The NPU drafter's modules (drafter_npu, drafter_npu_fused,
-    drafter_npu_head, prepare_draft), or the reason they are not available."""
-    names = ("drafter_npu", "drafter_npu_fused", "drafter_npu_head", "prepare_draft")
-    try:
-        import drafter_npu
-        import drafter_npu_fused
-        import drafter_npu_head
-        import prepare_draft
-    except ModuleNotFoundError as error:
-        if error.name not in names:
-            raise
-        raise RuntimeError(NOT_BUILT) from None
-    modules = (drafter_npu, drafter_npu_fused, drafter_npu_head, prepare_draft)
-    missing = [
-        f"{m.__name__}.{name}"
-        for m, needs in zip(
-            modules,
-            (
-                ("make",),
-                ("compile_fused",),
-                ("Head32", "compile_kernel", "build_module", "pack_head"),
-                ("prepare",),
-            ),
-        )
-        for name in needs
-        if not hasattr(m, name)
-    ]
-    if missing:
-        raise RuntimeError(f"The NPU drafter lacks {missing}; see draft_runtime.py")
-    return modules
+    """drafter_npu, drafter_npu_fused, drafter_npu_head, prepare_draft."""
+    import drafter_npu
+    import drafter_npu_fused
+    import drafter_npu_head
+    import prepare_draft
+
+    return drafter_npu, drafter_npu_fused, drafter_npu_head, prepare_draft
 
 
 def head_cache(cache):
@@ -106,22 +64,15 @@ def head_cache(cache):
 
 
 def read_build(artifacts, what="drafter"):
-    """The manifest of a drafter or prepass build, checked against the
-    selected backend and this example's drafter."""
+    """The manifest of a drafter or prepass build, checked against this
+    example's drafter."""
     artifacts = Path(artifacts).resolve()
     path = artifacts / "manifest.json"
     made = json.loads(path.read_text()) if path.is_file() else {}
     if made.get("status") != "compiled":
         raise RuntimeError(f"No {what} build at {artifacts}; run make compile")
-    backend, want = made.get("backend"), selected_backend()
-    if backend != want:
-        if backend == STANDIN:
-            raise RuntimeError(
-                f"{artifacts} holds the iGPU torch stand-in, not the NPU {what}; "
-                f"build the NPU {what} (make compile), or set {SELECT}={STANDIN} "
-                "to run the stand-in"
-            )
-        raise RuntimeError(f"{artifacts} is a {backend} build; {SELECT} is {want}")
+    if made.get("backend") != NPU:
+        raise RuntimeError(f"{artifacts} is not an NPU {what} build; run make compile")
     if made.get("arch") != model_spec.DRAFT_ARCH:
         raise RuntimeError(
             f"{artifacts} is a {made.get('arch')} {what}, this example's is "
@@ -135,19 +86,17 @@ def _digest(path):
 
 
 def build(output, what="drafter"):
-    """Compile the drafter (what="prepass": record its context prepass) for
-    the selected backend into output."""
+    """Compile the drafter (what="prepass": record its context prepass) into
+    output."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     manifest = dict(
         status="compiled",
-        backend=selected_backend(),
+        backend=NPU,
         arch=model_spec.DRAFT_ARCH,
         drafter=model_spec.DRAFT_ID,
     )
-    if manifest["backend"] == STANDIN:
-        manifest["note"] = "development stand-in: drafter_torch.py on the iGPU"
-    elif what == "drafter":
+    if what == "drafter":
         import verify_b8
 
         _, fused, head, _ = npu_modules()
@@ -160,19 +109,15 @@ def build(output, what="drafter"):
             programs=dict(body=_digest(body["elf"]), head=_digest(head["elf"])),
         )
     else:
-        npu_modules()
         manifest["prepass"] = "host (prepass.py), run as the drafter takes the rows"
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"{what} ({manifest['backend']}) recorded in {output}")
 
 
 def prepare_weights(weights, cache):
-    if selected_backend() == NPU:
-        _, _, head, prepare_draft = npu_modules()
-        prepare_draft.prepare(model_spec.DRAFT_ARCH, Path(cache), snap=weights.snapshot)
-        head.packed_head(weights.target_model, head_cache(cache))
-    else:
-        print("drafter: the iGPU torch stand-in reads the checkpoint itself")
+    _, _, head, prepare_draft = npu_modules()
+    prepare_draft.prepare(model_spec.DRAFT_ARCH, Path(cache), snap=weights.snapshot)
+    head.packed_head(weights.target_model, head_cache(cache))
 
 
 class NpuDraftDecoder:
@@ -250,29 +195,16 @@ class NpuContextPrepass:
 
 def load_drafter(artifacts, weights, packed_cache):
     """The drafter of a build (target_runtime.target_decoder's drafter)."""
-    made = read_build(artifacts)
-    if made["backend"] == STANDIN:
-        from drafter_torch import TorchDraftDecoder
-
-        return TorchDraftDecoder(weights, capacity=model_spec.CAPACITY)
+    read_build(artifacts)
     return NpuDraftDecoder(Path(artifacts).resolve(), weights, packed_cache)
 
 
 def context_prepass(artifacts, weights, capacity):
     """The context prepass of a build (DFlashModel.context_prepass)."""
-    made = read_build(artifacts, "prepass")
-    if made["backend"] == STANDIN:
-        from drafter_torch import TorchContextPrepass
-
-        return TorchContextPrepass()
+    read_build(artifacts, "prepass")
     return NpuContextPrepass()
 
 
 def backend_identity():
     """What a measurement's drafter ran on."""
-    backend = selected_backend()
-    return dict(
-        backend=backend,
-        arch=model_spec.DRAFT_ARCH,
-        device="NPU" if backend == NPU else "iGPU (torch stand-in)",
-    )
+    return dict(backend=NPU, arch=model_spec.DRAFT_ARCH, device="NPU")

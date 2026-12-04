@@ -5,8 +5,8 @@
 layer dispatches; fused: one dispatch) sharing the target's LM head program
 and weights; the context prepass on the CPU. Same arguments and output as
 stage_dflare.py, plus --impl (fused | ops) and --head (h32: the one-dispatch
-32-core head, default | target: the verify's 7-dispatch head program); --root is the fused verify's build directory
-(GPT_OSS_FUSED_ROOT), its weights cache GPT_OSS_FUSED_WCACHE.
+32-core head, default | target: the verify's 7-dispatch head program); --root
+is the fused verify's build directory (default: make compile's build/target).
 
 The draft time per round is the drafter's whole round (embedding, the
 dispatches, host steps, the head). The context prepass of the accepted rows
@@ -15,7 +15,6 @@ reported separately (prepass_ms_per_round). DRAFTER: the drafter's own
 clocks, totals over the run (prefill prepass included) per draft.
 """
 
-import os
 import sys
 import time
 from pathlib import Path
@@ -36,12 +35,13 @@ STATE = {}
 
 def _verify(w, root):
     if root == str(L.M.BUILD / "verify_b8"):  # stage_dflare's default
-        root = os.environ.get("GPT_OSS_FUSED_ROOT", str(L.M.BUILD / "layers24"))
+        root = str(L.M.BUILD / "target")  # make compile's
     vb = L.Fused24(
         w,
         root,
-        wcache=os.environ.get("GPT_OSS_FUSED_WCACHE", str(L.M.CACHE / "layers24")),
-        head_root=DN.HEAD_ROOT,
+        wcache=str(L.M.CACHE / "layers24"),
+        head_root=root,
+        head_wcache=str(L.M.CACHE / "lm_head"),
     )
     STATE.update(w=w, vb=vb)
     return vb

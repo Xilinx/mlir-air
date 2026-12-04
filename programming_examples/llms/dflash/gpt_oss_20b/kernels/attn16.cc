@@ -81,9 +81,6 @@ void att16_blk(uint8_t *__restrict qb, bf16 *__restrict kvb,
   att_blk_impl(qb, kvb, kf, vf, m, s, y, b, st[S_P], st[S_WIN]);
 }
 
-// debug builds (ATT16_DBG bit 1): the block's counter step without att_blk
-GLUE void att16_skip(int32_t *__restrict st) { st[S_BLK]++; }
-
 void att16_fin(float *__restrict y, bf16 *__restrict m, bf16 *__restrict kn,
                int32_t *__restrict ot) {
   att_fin_impl(y, m, kn + 1024, (uint8_t *)ot);

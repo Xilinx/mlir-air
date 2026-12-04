@@ -14,11 +14,11 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
-# compiled programs; packed weight caches (GPT_OSS_DFLASH_CACHE overrides)
+# compiled programs; packed weight caches (DFLASH_CACHE_DIR overrides)
 BUILD = HERE / "build"
 CACHE = Path(
     os.environ.get(
-        "GPT_OSS_DFLASH_CACHE", Path.home() / ".cache/mlir-air/dflash/gpt_oss_20b"
+        "DFLASH_CACHE_DIR", Path.home() / ".cache/mlir-air/dflash/gpt_oss_20b"
     )
 ).expanduser()
 LLMS = HERE.parents[1]
