@@ -3218,7 +3218,7 @@ to the new <code>scf.parallel</code>.</p>
 <h3 id="transformairforward_copy_into_destination-transformforwardcopyintodestinationop"><code>transform.air.forward_copy_into_destination</code> (transform::ForwardCopyIntoDestinationOp)<a class="headerlink" href="#transformairforward_copy_into_destination-transformforwardcopyintodestinationop" title="Permanent link">&para;</a></h3>
 <p><em>Copy a buffer's source straight into the destination its tensor is materialized in</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a>operation ::= `transform.air.forward_copy_into_destination` $target attr-dict `:` functional-type(operands, results)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a>operation ::= `transform.air.forward_copy_into_destination` $target (`read_in_place` $read_in_place^)? attr-dict `:` functional-type(operands, results)
 </code></pre></div>
 <p>Looks in the target for a buffer that only carries data from one place
 to another: a <code>memref.alloc</code> filled by one <code>memref.copy</code> and read once,
@@ -3233,11 +3233,31 @@ written, it takes two copies, the second through a core; forwarded, one
 DMA writes the destination.</p>
 <p>The copy, the read and the materialization must be in one block, in that
 order, with nothing between the copy and the materialization that may
-write memory, so that the source still holds the copied data. Anything
-else is left unchanged.</p>
+write memory, so that the source still holds the copied data.</p>
+<p>With <code>read_in_place</code>, a read that is not so forwarded is also looked at:
+when it is <code>restrict</code> and the copy's source is a view of another
+<code>memref.alloc</code> of the function, the read becomes a
+<code>bufferization.to_tensor</code> (<code>restrict</code>, not <code>writable</code>) of the source, and
+the copy and the buffer go: the tensor's readers read the source where it
+is. A Triton kernel that loads from a buffer it allocates, such as a
+core's L1 buffer a channel fills, then reads that buffer rather than a
+copy of it. That is the same value when nothing writes the source from
+the copy to the last reader: the readers, found through the values that
+alias the read's result, must be in the copy's block (or nested in an op
+there), none a terminator or inside an asynchronous op; no op from the
+copy to the last reader may write the source's buffer, nor may any
+<code>writable</code> tensor of it exist, as tensor ops write it with no memref
+effect.</p>
+<p>Anything else is left unchanged.</p>
 <p>Returns the target.</p>
 <p>Traits: <code>FunctionalStyleTransformOpTrait</code></p>
 <p>Interfaces: <code>MemoryEffectsOpInterface</code>, <code>TransformOpInterface</code></p>
+<p><strong>Attributes:</strong></p>
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>read_in_place</code></td><td>::mlir::UnitAttr</td><td>unit attribute</td></tr>
+</table>
+
 <p><strong>Operands:</strong></p>
 <table>
 <thead>
