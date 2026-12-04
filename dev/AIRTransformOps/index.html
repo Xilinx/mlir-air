@@ -2889,6 +2889,13 @@ second read with the result of the first read, then erases the redundant operati
 <p>This optimization is particularly useful after loop unrolling or other transformations
 that may duplicate read operations unnecessarily, reducing memory traffic and register
 pressure.</p>
+<p>Then, within each block, a read of a contiguous run of an allocation's
+elements (through subviews and reshapes of static layout) that a
+<code>vector.transfer_write</code> before it wrote whole, with nothing between that
+may write the allocation, takes the written vector, reshaped to the read's
+type. The writes to an allocation nothing reads any more are erased. A
+value passed from one op to the next through a buffer of its own then
+stays in registers.</p>
 <p>Example:
 <div class="highlight"><pre><span></span><code><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>// Before:
 <a id="__codelineno-25-2" name="__codelineno-25-2" href="#__codelineno-25-2"></a>%0 = vector.transfer_read %memref[%i, %j], %pad : memref&lt;8x8xi32&gt;, vector&lt;4xi32&gt;
