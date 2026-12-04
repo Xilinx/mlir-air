@@ -5468,7 +5468,7 @@ static bool hasWritesBetweenReads(vector::TransferReadOp firstRead,
 
 namespace {
 static bool mayWriteBetween(Operation *from, Operation *to, Value root,
-                            vector::TransferReadOp rd = nullptr);
+                            vector::TransferReadOp rd);
 } // namespace
 
 // Forwards, within each block, a contiguous vector write to a later read of
@@ -5496,7 +5496,7 @@ static void forwardThroughViews(RewriterBase &rewriter, Operation *root) {
           break;
         }
       }
-      if (mayWriteBetween(op, op->getNextNode(), ra->base))
+      if (mayWriteBetween(op, op->getNextNode(), ra->base, nullptr))
         break;
     }
   }
@@ -7345,7 +7345,7 @@ static bool disjointTransfers(VectorTransferOpInterface w,
 // Whether an op in [from, to) of one block may write `root`'s memory where
 // `rd` (if given) reads it.
 static bool mayWriteBetween(Operation *from, Operation *to, Value root,
-                            vector::TransferReadOp rd) {
+                            vector::TransferReadOp rd = nullptr) {
   for (Operation *op = from; op && op != to; op = op->getNextNode()) {
     bool may = false;
     op->walk([&](Operation *o) {
