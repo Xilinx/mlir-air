@@ -486,8 +486,8 @@ struct SplitWideElementwise : public RewritePattern {
     if (!lanes || op->getNumResults() != 1)
       return failure();
     auto vt = dyn_cast<VectorType>(op->getResult(0).getType());
-    if (!vt || vt.getRank() != 1 || vt.getNumElements() <= lanes ||
-        vt.getNumElements() % lanes != 0)
+    if (!vt || vt.getRank() != 1 || vt.isScalable() ||
+        vt.getNumElements() <= lanes || vt.getNumElements() % lanes != 0)
       return failure();
     for (Value v : op->getOperands()) {
       auto ot = dyn_cast<VectorType>(v.getType());
@@ -673,7 +673,11 @@ struct WidenNarrowElementwise : public RewritePattern {
         op->getNumResults() != 1)
       return failure();
     auto rt = dyn_cast<VectorType>(op->getResult(0).getType());
-    if (!rt || rt.getRank() != 1 || rt.isScalable())
+    auto scalar = [](Value v) {
+      return getElementTypeOrSelf(v.getType()).isIntOrFloat();
+    };
+    if (!rt || rt.getRank() != 1 || rt.isScalable() ||
+        !llvm::all_of(op->getOperands(), scalar))
       return failure();
     int64_t n = rt.getNumElements();
     unsigned bits = rt.getElementTypeBitWidth();
@@ -1312,7 +1316,7 @@ transform::LinearizeVectorsOp::apply(transform::TransformRewriter &rewriter,
         auto vt = op->getNumResults() == 1
                       ? dyn_cast<VectorType>(op->getResult(0).getType())
                       : VectorType();
-        if (vt && vt.getRank() == 1 &&
+        if (vt && vt.getRank() == 1 && vt.getElementType().isIntOrFloat() &&
             vt.getNumElements() * vt.getElementTypeBitWidth() < 512)
           narrow.push_back(op);
       });

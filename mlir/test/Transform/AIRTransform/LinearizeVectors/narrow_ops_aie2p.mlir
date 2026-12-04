@@ -5,6 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+// REQUIRES: aie
 // RUN: air-opt -transform-interpreter %s | FileCheck %s
 
 // On AIE2P, an elementwise op on fewer lanes than a register holds runs on
@@ -36,18 +37,20 @@ func.func @narrow_int(%a: vector<16xi16>, %b: vector<16xi16>) -> vector<16xi16> 
   return %0 : vector<16xi16>
 }
 
-// Lanes that do not divide a register, 8-bit elements, and ops of 512 bits
-// or more stay as they are.
+// Lanes that do not divide a register, 8-bit elements, index elements, and
+// ops of 512 bits or more stay as they are.
 // CHECK-LABEL: @not_widened
 // CHECK-NOT: insert_strided_slice
 // CHECK: arith.addf %{{.*}}, %{{.*}} : vector<12xf32>
 // CHECK: arith.addi %{{.*}}, %{{.*}} : vector<32xi8>
 // CHECK: arith.addf %{{.*}}, %{{.*}} : vector<16xf32>
-func.func @not_widened(%a: vector<12xf32>, %b: vector<12xf32>, %c: vector<32xi8>, %d: vector<32xi8>, %e: vector<16xf32>) -> (vector<12xf32>, vector<32xi8>, vector<16xf32>) {
+// CHECK: arith.addi %{{.*}}, %{{.*}} : vector<4xindex>
+func.func @not_widened(%a: vector<12xf32>, %b: vector<12xf32>, %c: vector<32xi8>, %d: vector<32xi8>, %e: vector<16xf32>, %f: vector<4xindex>) -> (vector<12xf32>, vector<32xi8>, vector<16xf32>, vector<4xindex>) {
   %0 = arith.addf %a, %b : vector<12xf32>
   %1 = arith.addi %c, %d : vector<32xi8>
   %2 = arith.addf %e, %e : vector<16xf32>
-  return %0, %1, %2 : vector<12xf32>, vector<32xi8>, vector<16xf32>
+  %3 = arith.addi %f, %f : vector<4xindex>
+  return %0, %1, %2, %3 : vector<12xf32>, vector<32xi8>, vector<16xf32>, vector<4xindex>
 }
 
 // An extf inserted into a register that holds other values stays above the
@@ -95,6 +98,14 @@ func.func @insert_into_value(%a: vector<8xbf16>, %d: vector<32xf32>) -> vector<3
 func.func @divf(%a: vector<2x32xf32>, %b: vector<2x32xf32>) -> vector<2x32xf32> {
   %0 = arith.divf %a, %b : vector<2x32xf32>
   return %0 : vector<2x32xf32>
+}
+
+// A scalable division is not split.
+// CHECK-LABEL: @divf_scalable
+// CHECK: arith.divf %{{.*}}, %{{.*}} : vector<[64]xf32>
+func.func @divf_scalable(%a: vector<[64]xf32>, %b: vector<[64]xf32>) -> vector<[64]xf32> {
+  %0 = arith.divf %a, %b : vector<[64]xf32>
+  return %0 : vector<[64]xf32>
 }
 
 module attributes {transform.with_named_sequence} {
