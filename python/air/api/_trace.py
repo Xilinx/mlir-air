@@ -1325,6 +1325,7 @@ class HerdContext:
         link_with=None,
         at=None,
         params=None,
+        rounding_mode=None,
     ):
         self.dims = parse_grid(iterable)
         if len(self.dims) > 2:
@@ -1333,6 +1334,7 @@ class HerdContext:
             )
         self.name = name or "herd_0"
         self.at = _parse_herd_anchor(at)
+        self.rounding_mode = _parse_rounding_mode(rounding_mode, name)
         self.params = _parse_herd_params(params, self.name)
         self.target = resolve_target(target) if target else current_target()
         self.grid = tuple(d.count for d in self.dims)
@@ -1850,7 +1852,14 @@ def _parse_herd_anchor(at):
 
 
 def herd(
-    iterable, name=None, shape=None, target=None, link_with=None, at=None, params=None
+    iterable,
+    name=None,
+    shape=None,
+    target=None,
+    link_with=None,
+    at=None,
+    params=None,
+    rounding_mode=None,
 ):
     """A herd of cores over ``iterable``, strip-mined onto the physical array.
 
@@ -1867,6 +1876,11 @@ def herd(
     has no such freedom: a cascade is a physical link between neighbouring
     cores, so a W->E chain only exists if the chain's herds are actually laid
     out W to E on one row.
+
+    ``rounding_mode=`` is how the herd's vector results round to bf16, by its
+    ``arith`` rounding mode name ("downward", "to_nearest_even", ...): each
+    such op carries it as its ``roundingmode``. Absent, the compiler chooses.
+    A herd standing in for a C++ kernel passes the mode that kernel runs in.
     """
     return HerdContext(
         iterable,
@@ -1876,7 +1890,29 @@ def herd(
         link_with=link_with,
         at=at,
         params=params,
+        rounding_mode=rounding_mode,
     )
+
+
+# arith::RoundingMode, by name, in its encoding.
+_ROUNDING_MODES = {
+    "to_nearest_even": 0,
+    "downward": 1,
+    "upward": 2,
+    "toward_zero": 3,
+    "to_nearest_away": 4,
+}
+
+
+def _parse_rounding_mode(mode, herd_name):
+    if mode is None:
+        return None
+    if mode not in _ROUNDING_MODES:
+        raise ValueError(
+            f"herd '{herd_name or 'herd_0'}': rounding_mode={mode!r} is not an "
+            f"arith rounding mode; use one of {sorted(_ROUNDING_MODES)}"
+        )
+    return _ROUNDING_MODES[mode]
 
 
 def _require_allocatable(dtype, what):
