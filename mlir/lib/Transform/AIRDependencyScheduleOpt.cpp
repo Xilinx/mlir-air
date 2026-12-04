@@ -2340,17 +2340,17 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
           auto getOp = dyn_cast<air::ChannelGetOp>(op);
           if (!getOp)
             return WalkResult::advance();
+          Value root = air::resolveBufferRoot(getOp.getMemref());
           auto it = aliasToCanonical.find(getOp.getMemref());
-          if (it == aliasToCanonical.end() &&
-              !nestedAllocs.contains(air::resolveBufferRoot(getOp.getMemref())))
+          if (it == aliasToCanonical.end() && !nestedAllocs.contains(root))
             return WalkResult::advance();
           auto trip = air::getStaticTripCountInRange(op, forOp.getOperation());
           if (!trip || *trip > 1) {
             reject = true;
             return WalkResult::interrupt();
           }
-          if (it != aliasToCanonical.end())
-            getsByAlloc[it->second].push_back(op);
+          getsByAlloc[it != aliasToCanonical.end() ? it->second : root]
+              .push_back(op);
           return WalkResult::advance();
         });
     if (reject)
