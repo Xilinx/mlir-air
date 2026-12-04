@@ -938,9 +938,14 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       // Size every core this pass touches, not just the ones it creates: the
       // device default is smaller than the frames Peano now generates, so
       // leaving it absent overflows the stack into this core's buffers. A
-      // size already on the core was chosen deliberately, so it wins.
-      if (!core.getStackSizeAttr())
-        core.setStackSize(options.stack_size);
+      // size already on the core was chosen deliberately, so it wins; then
+      // one the herd asks for (`stack_size`); then the option's.
+      if (!core.getStackSizeAttr()) {
+        if (auto s = h->getAttrOfType<IntegerAttr>("stack_size"))
+          core.setStackSize(s.getInt());
+        else
+          core.setStackSize(options.stack_size);
+      }
 
       // A herd in a loop -- of its segment, or around its launch in the host
       // function -- runs its body several times in one dispatch.
