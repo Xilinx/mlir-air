@@ -2317,6 +2317,8 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
 
     // Reject if any candidate alloc has >1 channel.get/iter, or if any
     // intervening loop has a non-static trip count (can't bound the count).
+    // The same holds for a buffer a nested loop allocates: the unroll
+    // duplicates it too, and the copies take turns.
     //
     // Channel.gets dispatched by `air-specialize-dma-broadcast` into a chain
     // of `affine.if` branches all read into the same alloc but only ONE runs
@@ -2327,6 +2329,8 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
     // arrangement — siblings under separate top-level affine.ifs, two gets
     // in the same `then`/`else` block of one ladder, gets entirely outside
     // any affine.if — implies both can execute in the same iter, so reject.
+    llvm::SmallPtrSet<Value, 8> nestedAllocs;
+    forOp.getBody()->walk([&](memref::AllocOp a) { nestedAllocs.insert(a); });
     llvm::SmallDenseMap<Value, SmallVector<Operation *>, 4> getsByAlloc;
     bool reject = false;
     forOp.getBody()->walk<WalkOrder::PreOrder>(
@@ -2337,14 +2341,17 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
           if (!getOp)
             return WalkResult::advance();
           auto it = aliasToCanonical.find(getOp.getMemref());
-          if (it == aliasToCanonical.end())
+          if (it == aliasToCanonical.end() &&
+              !nestedAllocs.contains(
+                  air::resolveBufferRoot(getOp.getMemref())))
             return WalkResult::advance();
           auto trip = air::getStaticTripCountInRange(op, forOp.getOperation());
           if (!trip || *trip > 1) {
             reject = true;
             return WalkResult::interrupt();
           }
-          getsByAlloc[it->second].push_back(op);
+          if (it != aliasToCanonical.end())
+            getsByAlloc[it->second].push_back(op);
           return WalkResult::advance();
         });
     if (reject)
