@@ -195,7 +195,7 @@ func.func @one_to_two() {
 // CHECK-DAG:         %[[tile_2_6:.*]] = aie.tile(2, 6)
 // CHECK:         aie.core(%[[tile_2_6]])
 // CHECK:           %[[CST:.*]] = arith.constant 0 : i32
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           scf.for %[[arg6:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview_12:.*]] = memref.subview %{{.*}}[%[[arg6]]] [16] [1]
 // CHECK:             %[[vecread:.*]] = vector.transfer_read %{{.*}}[%c0{{.*}}], %[[CST]] {in_bounds = [true]}
@@ -208,7 +208,7 @@ func.func @one_to_two() {
 // CHECK:             %[[cascade_get:.*]] = aie.get_cascade()
 // CHECK-NEXT:        vector.transfer_write %[[cascade_get]], %{{.*}}[%c0{{.*}}] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           scf.for %[[arg6:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview_12:.*]] = memref.subview %{{.*}}[%[[arg6]]] [16] [1]
 // CHECK:             %[[vecread:.*]] = vector.transfer_read %{{.*}}[%c0{{.*}}], %[[CST]] {in_bounds = [true]}
@@ -221,7 +221,7 @@ func.func @one_to_two() {
 // CHECK:             %[[cascade_get:.*]] = aie.get_cascade()
 // CHECK-NEXT:        vector.transfer_write %[[cascade_get]], %{{.*}}[%c0{{.*}}] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           scf.for %[[arg6:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview_12:.*]] = memref.subview %{{.*}}[%[[arg6]]] [16] [1]
 // CHECK:             %[[vecread:.*]] = vector.transfer_read %{{.*}}[%c0{{.*}}], %[[CST]] {in_bounds = [true]}
@@ -233,11 +233,13 @@ func.func @one_to_two() {
 // CHECK:             %[[cascade_get:.*]] = aie.get_cascade()
 // CHECK-NEXT:        vector.transfer_write %[[cascade_get]], %{{.*}}[%c0{{.*}}] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 
 // CHECK:         aie.cascade_flow(%[[tile_2_6]], %[[tile_2_5]])
 // CHECK:         aie.cascade_flow(%[[tile_2_5]], %[[tile_2_4]])
 // CHECK:         aie.cascade_flow(%[[tile_2_4]], %[[tile_2_3]])
+// CHECK:         func.func private @__air_core_compute_shared_
+// CHECK:           linalg.elementwise <add>
 
 #set = affine_set<()[s0] : (s0 - 3 == 0)>
 #set1 = affine_set<()[s0] : (s0 - 1 >= 0, -s0 + 2 >= 0)>
@@ -340,7 +342,7 @@ func.func @cascade(%arg0: memref<2048xi32>, %arg1: memref<2048xi32>) {
 // CHECK-DAG:         %[[tile_2_6:.*]] = aie.tile(2, 6)
 // CHECK:         aie.core(%[[tile_2_6]])
 // CHECK:           %[[CST:.*]] = arith.constant 0 : i32
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           scf.for %[[arg6:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview_12:.*]] = memref.subview %{{.*}}[0, 0, %[[arg6]]] [1, 1, 16] [1, 1, 1]
 // CHECK:             %[[collapse_shape:.*]] = memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
@@ -355,7 +357,7 @@ func.func @cascade(%arg0: memref<2048xi32>, %arg1: memref<2048xi32>) {
 // CHECK-NEXT:        %[[collapse_shape:.*]] = memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
 // CHECK-NEXT:        vector.transfer_write %[[cascade_get]], %[[collapse_shape]][%c0] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           scf.for %[[arg6:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview_12:.*]] = memref.subview %{{.*}}[0, 0, %[[arg6]]] [1, 1, 16] [1, 1, 1]
 // CHECK:             %[[collapse_shape:.*]] = memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
@@ -370,7 +372,7 @@ func.func @cascade(%arg0: memref<2048xi32>, %arg1: memref<2048xi32>) {
 // CHECK-NEXT:        %[[collapse_shape:.*]] = memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
 // CHECK-NEXT:        vector.transfer_write %[[cascade_get]], %[[collapse_shape]][%c0] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           scf.for %[[arg6:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview_12:.*]] = memref.subview %{{.*}}[0, 0, %[[arg6]]] [1, 1, 16] [1, 1, 1]
 // CHECK:             %[[collapse_shape:.*]] = memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
@@ -384,11 +386,13 @@ func.func @cascade(%arg0: memref<2048xi32>, %arg1: memref<2048xi32>) {
 // CHECK-NEXT:        %[[collapse_shape:.*]] = memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
 // CHECK-NEXT:        vector.transfer_write %[[cascade_get]], %[[collapse_shape]][%c0] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 
 // CHECK:         aie.cascade_flow(%[[tile_2_6]], %[[tile_2_5]])
 // CHECK:         aie.cascade_flow(%[[tile_2_5]], %[[tile_2_4]])
 // CHECK:         aie.cascade_flow(%[[tile_2_4]], %[[tile_2_3]])
+// CHECK:         func.func private @__air_core_compute_shared_
+// CHECK:           linalg.elementwise <add>
 
 #set = affine_set<()[s0] : (s0 - 3 == 0)>
 #set1 = affine_set<()[s0] : (s0 - 1 >= 0, -s0 + 2 >= 0)>
@@ -630,7 +634,7 @@ module {
 // CHECK-DAG:         %[[tile_2_6:.*]] = aie.tile(2, 6)
 // CHECK:         aie.core(%[[tile_2_6]])
 // CHECK:           %[[CST:.*]] = arith.constant 0 : i32
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
 // CHECK:           scf.for %[[arg0:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview:.*]] = memref.subview %{{.*}}[%[[arg0]]] [16] [1]
@@ -645,7 +649,7 @@ module {
 // CHECK:             %[[cascade_data:.*]] = aie.get_cascade() : vector<16xi32>
 // CHECK-NEXT:        vector.transfer_write %[[cascade_data]], %{{.*}}[%c0{{.*}}] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
 // CHECK:           scf.for %[[arg0:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview:.*]] = memref.subview %{{.*}}[%[[arg0]]] [16] [1]
@@ -660,7 +664,7 @@ module {
 // CHECK:             %[[cascade_data:.*]] = aie.get_cascade() : vector<16xi32>
 // CHECK-NEXT:        vector.transfer_write %[[cascade_data]], %{{.*}}[%c0{{.*}}] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:           memref.collapse_shape %{{.*}} {{.*}}[0, 1, 2]
 // CHECK:           scf.for %[[arg0:.*]] = %c0{{.*}} to %c2048{{.*}} step %c16{{.*}} {
 // CHECK-NEXT:        %[[subview:.*]] = memref.subview %{{.*}}[%[[arg0]]] [16] [1]
@@ -674,11 +678,13 @@ module {
 // CHECK:             %[[cascade_data:.*]] = aie.get_cascade() : vector<16xi32>
 // CHECK-NEXT:        vector.transfer_write %[[cascade_data]], %{{.*}}[%c0{{.*}}] {in_bounds = [true]}
 // CHECK-NEXT:      }
-// CHECK:           linalg.elementwise <add>
+// CHECK:           func.call @__air_core_compute_shared_{{[0-9]+}}
 
 // CHECK:         aie.cascade_flow(%[[tile_2_6]], %[[tile_2_5]])
 // CHECK:         aie.cascade_flow(%[[tile_2_5]], %[[tile_2_4]])
 // CHECK:         aie.cascade_flow(%[[tile_2_4]], %[[tile_2_3]])
+// CHECK:         func.func private @__air_core_compute_shared_
+// CHECK:           linalg.elementwise <add>
 
 // Test pre-flattening with full memref (not pre-tiled in IR)
 #set = affine_set<()[s0] : (s0 - 3 == 0)>

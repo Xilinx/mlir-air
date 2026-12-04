@@ -577,6 +577,201 @@ static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
   return copy;
 }
 
+// --- Sharing compute that cores repeat -------------------------------------
+//
+// As its last step, air-to-aie outlines the largest lock-free region ops of
+// every aie.core into a private func and merges structurally equivalent ones,
+// so the backend lowers each shared body once rather than once per core. A
+// region with no equivalent in its device stays inline, and equivalence is
+// checked after per-core specialization. Calls are formed as for a core's call
+// to a func with a body.
+
+// Ops a core must keep in its own body: they name the core's locks, streams and
+// cascade, which the backend resolves per tile.
+static bool bindsToCore(Operation *op) {
+  Dialect *dialect = op->getDialect();
+  if (isa_and_present<AIE::AIEDialect, AIEX::AIEXDialect>(dialect))
+    return true;
+  // A func with a body keeps its own noalias proofs, which a call from a
+  // shared func would void for every caller; leave such calls in the core.
+  if (auto call = dyn_cast<func::CallOp>(op)) {
+    auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+        call, call.getCalleeAttr());
+    return callee && !callee.isExternal();
+  }
+  // A symbol other than a call's callee could name a per-core object.
+  return llvm::any_of(op->getAttrs(), [](NamedAttribute attr) {
+    return isa<SymbolRefAttr>(attr.getValue());
+  });
+}
+
+static bool containsCoreBoundOp(Operation *op) {
+  return op
+      ->walk([](Operation *nested) {
+        return bindsToCore(nested) ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+// The largest region-holding ops of a core body that bind to nothing per-core.
+static void collectShareCandidates(Region &region,
+                                   SmallVectorImpl<Operation *> &out) {
+  for (Block &block : region)
+    for (Operation &op : block) {
+      if (op.getNumRegions() == 0)
+        continue;
+      if (!containsCoreBoundOp(&op)) {
+        out.push_back(&op);
+        continue;
+      }
+      for (Region &nested : op.getRegions())
+        collectShareCandidates(nested, out);
+    }
+}
+
+struct ShareCandidate {
+  Operation *op;
+  // The func's arguments, as the region read them when it was outlined.
+  SmallVector<Value> args;
+  func::FuncOp func;
+};
+
+// The values `op` reads from outside itself, in first-use order. Constants go
+// to `constants`, to be cloned into a func; the rest go to `args`.
+static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
+                            SmallVectorImpl<Operation *> *constants = nullptr) {
+  llvm::SetVector<Value> captured;
+  for (Value operand : op->getOperands())
+    captured.insert(operand);
+  for (Region &region : op->getRegions()) {
+    llvm::SetVector<Value> above;
+    getUsedValuesDefinedAbove(region, region, above);
+    captured.insert(above.begin(), above.end());
+  }
+  for (Value v : captured) {
+    Operation *def = v.getDefiningOp();
+    if (def && def->hasTrait<OpTrait::ConstantLike>()) {
+      if (constants)
+        constants->push_back(def);
+    } else {
+      args.push_back(v);
+    }
+  }
+}
+
+// A core calls a func through bare pointers, which carry no layout, offset or
+// dynamic size; a memref crossing the call must be fully described by its type.
+static bool passesAsBarePointer(Type t) {
+  auto m = dyn_cast<MemRefType>(t);
+  return !m || (m.getLayout().isIdentity() && m.hasStaticShape());
+}
+
+// Builds `cand.func`, a private func computing `cand.op` from `cand.args`;
+// returns false, building nothing, if a memref cannot cross the call.
+static bool outlineShareCandidate(ShareCandidate &cand, OpBuilder &builder,
+                                  unsigned id) {
+  Operation *op = cand.op;
+  SmallVector<Operation *> constants;
+  collectCaptures(op, cand.args, &constants);
+  if (!llvm::all_of(ValueRange(cand.args).getTypes(), passesAsBarePointer) ||
+      !llvm::all_of(op->getResultTypes(), passesAsBarePointer))
+    return false;
+
+  auto type = builder.getFunctionType(ValueRange(cand.args).getTypes(),
+                                      op->getResultTypes());
+  cand.func = func::FuncOp::create(
+      builder, op->getLoc(), ("__air_core_compute_" + Twine(id)).str(), type);
+  cand.func.setPrivate();
+  Block *entry = cand.func.addEntryBlock();
+  OpBuilder body = OpBuilder::atBlockEnd(entry);
+  IRMapping mapping;
+  for (auto [v, arg] : llvm::zip(cand.args, entry->getArguments()))
+    mapping.map(v, arg);
+  for (Operation *def : constants)
+    body.clone(*def, mapping);
+  Operation *clone = body.clone(*op, mapping);
+  func::ReturnOp::create(body, op->getLoc(), clone->getResults());
+  return true;
+}
+
+static bool sameComputation(func::FuncOp a, func::FuncOp b) {
+  return a.getFunctionType() == b.getFunctionType() &&
+         OperationEquivalence::isRegionEquivalentTo(
+             &a.getBody(), &b.getBody(), OperationEquivalence::IgnoreLocations);
+}
+
+static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
+  SmallVector<ShareCandidate> cands;
+  device.walk([&](AIE::CoreOp core) {
+    SmallVector<Operation *> ops;
+    collectShareCandidates(core.getBody(), ops);
+    for (Operation *op : ops)
+      cands.push_back({op, {}, {}});
+  });
+  if (cands.size() < 2)
+    return;
+
+  // At the end of the device, as air-to-aie places the funcs cores call.
+  OpBuilder builder(device.getBody()->getTerminator());
+  for (auto [i, cand] : llvm::enumerate(cands))
+    if (!outlineShareCandidate(cand, builder, i))
+      cand.op = nullptr;
+  llvm::erase_if(cands, [](ShareCandidate &c) { return !c.op; });
+
+  // Group by equivalence; the first member of a group is its representative.
+  SmallVector<SmallVector<ShareCandidate *>> groups;
+  for (ShareCandidate &cand : cands) {
+    auto it = llvm::find_if(groups, [&](auto &group) {
+      return sameComputation(group.front()->func, cand.func);
+    });
+    if (it == groups.end())
+      groups.push_back({&cand});
+    else
+      it->push_back(&cand);
+  }
+
+  SymbolTable symbols(device);
+  for (auto &group : groups) {
+    if (group.size() < 2) {
+      group.front()->func.erase();
+      continue;
+    }
+    func::FuncOp rep = group.front()->func;
+    symbols.remove(rep);
+    rep.setSymName(("__air_core_compute_shared_" + Twine(shared++)).str());
+    symbols.insert(rep);
+    toDefaultMemorySpace(rep);
+    // Shared only while lowering: LLVM inlines it back into each core and
+    // drops it, so each core compiles as one function.
+    rep->setAttr("llvm.always_inline", UnitAttr::get(rep.getContext()));
+    rep->setAttr("llvm.linkage",
+                 LLVM::LinkageAttr::get(rep.getContext(),
+                                        LLVM::linkage::Linkage::Internal));
+    // Calls inside now pass default-space memrefs to declarations that may
+    // keep the memory space.
+    rep.walk([&](func::CallOp nested) {
+      if (auto callee = symbols.lookup<func::FuncOp>(nested.getCallee()))
+        matchCallToCallee(nested, callee);
+    });
+    for (ShareCandidate *cand : group) {
+      // Read from the IR again: an earlier call may have replaced a value the
+      // region uses. The call keeps the region's result types until
+      // matchCallToCallee casts them from the func's.
+      SmallVector<Value> args;
+      collectCaptures(cand->op, args);
+      OpBuilder at(cand->op);
+      auto call = func::CallOp::create(at, cand->op->getLoc(), rep.getSymName(),
+                                       cand->op->getResultTypes(), args);
+      cand->op->replaceAllUsesWith(call.getResults());
+      cand->op->erase();
+      if (cand->func != rep)
+        cand->func.erase();
+      matchCallToCallee(call, rep);
+    }
+  }
+}
+
 // Clones `orig`, a function the module defines and a core calls, into
 // `device`, with every function and global it refers to: defined functions
 // cloned the same way, external ones declared as for a direct call from the
@@ -743,9 +938,14 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       // Size every core this pass touches, not just the ones it creates: the
       // device default is smaller than the frames Peano now generates, so
       // leaving it absent overflows the stack into this core's buffers. A
-      // size already on the core was chosen deliberately, so it wins.
-      if (!core.getStackSizeAttr())
-        core.setStackSize(options.stack_size);
+      // size already on the core was chosen deliberately, so it wins; then
+      // one the herd asks for (`stack_size`); then the option's.
+      if (!core.getStackSizeAttr()) {
+        if (auto s = h->getAttrOfType<IntegerAttr>("stack_size"))
+          core.setStackSize(s.getInt());
+        else
+          core.setStackSize(options.stack_size);
+      }
 
       // A herd in a loop -- of its segment, or around its launch in the host
       // function -- runs its body several times in one dispatch.
@@ -5519,6 +5719,8 @@ public:
     registry.insert<DLTIDialect>();
     registry.insert<linalg::LinalgDialect>();
     registry.insert<scf::SCFDialect>();
+    registry.insert<func::FuncDialect>();
+    registry.insert<memref::MemRefDialect>();
   }
 
   // Circuit-switched flow.
@@ -11394,16 +11596,16 @@ public:
       return;
     }
 
-    if (clUseLockRaceConditionFixAuto) {
-      if (failed(lowerModuleWithBdFallback(module)) ||
-          failed(checkLockInits(module)))
-        signalPassFailure();
+    LogicalResult lowered = clUseLockRaceConditionFixAuto
+                                ? lowerModuleWithBdFallback(module)
+                                : lowerModule(module, clUseLockRaceConditionFix,
+                                              clUseLockRaceConditionFixV2);
+    if (failed(lowered) || failed(checkLockInits(module))) {
+      signalPassFailure();
       return;
     }
-    if (failed(lowerModule(module, clUseLockRaceConditionFix,
-                           clUseLockRaceConditionFixV2)) ||
-        failed(checkLockInits(module)))
-      signalPassFailure();
+    unsigned shared = 0;
+    module.walk([&](AIE::DeviceOp device) { shareInDevice(device, shared); });
   }
 
   // Packet-flow id tracking.

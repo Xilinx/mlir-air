@@ -390,15 +390,34 @@ def ForwardCopyIntoDestinationOp : Op<Transform_Dialect, "air.forward_copy_into_
 
     The copy, the read and the materialization must be in one block, in that
     order, with nothing between the copy and the materialization that may
-    write memory, so that the source still holds the copied data. Anything
-    else is left unchanged.
+    write memory, so that the source still holds the copied data.
+
+    With `read_in_place`, a read that is not so forwarded is also looked at:
+    when it is `restrict` and the copy's source is a view of another
+    `memref.alloc` of the function, the read becomes a
+    `bufferization.to_tensor` (`restrict`, not `writable`) of the source, and
+    the copy and the buffer go: the tensor's readers read the source where it
+    is. A Triton kernel that loads from a buffer it allocates, such as a
+    core's L1 buffer a channel fills, then reads that buffer rather than a
+    copy of it. That is the same value when nothing writes the source from
+    the copy to the last reader: the readers, found through the values that
+    alias the read's result, must be in the copy's block (or nested in an op
+    there), none a terminator or inside an asynchronous op; no op from the
+    copy to the last reader may write the source's buffer, nor may any
+    `writable` tensor of it exist, as tensor ops write it with no memref
+    effect.
+
+    Anything else is left unchanged.
 
     Returns the target.
   }];
 
-  let arguments = (ins TransformHandleTypeInterface:$target);
+  let arguments = (ins TransformHandleTypeInterface:$target,
+                   UnitAttr:$read_in_place);
   let results = (outs TransformHandleTypeInterface:$result);
-  let assemblyFormat = "$target attr-dict `:` functional-type(operands, results)";
+  let assemblyFormat =
+      "$target (`read_in_place` $read_in_place^)? attr-dict `:` "
+      "functional-type(operands, results)";
 }
 
 def FoldExtractSliceOfInsertSliceOp : Op<Transform_Dialect, "air.fold_extract_slice_of_insert_slice",
@@ -1083,6 +1102,14 @@ def EliminateRedundantVectorTransfersOp : Op<Transform_Dialect, "air.eliminate_r
     This optimization is particularly useful after loop unrolling or other transformations
     that may duplicate read operations unnecessarily, reducing memory traffic and register
     pressure.
+
+    Then, within each block, a read of a contiguous run of an allocation's
+    elements (through subviews and reshapes of static layout) that a
+    `vector.transfer_write` before it wrote whole, with nothing between that
+    may write the allocation, takes the written vector, reshaped to the read's
+    type. The writes to an allocation nothing reads any more are erased. A
+    value passed from one op to the next through a buffer of its own then
+    stays in registers.
     
     Example:
     ```mlir
@@ -1126,7 +1153,12 @@ def HoistLoopInvariantTransfersOp : Op<Transform_Dialect, "air.hoist_loop_invari
     read and write computing the same index separately match, and
     loop-invariant ops are moved out of the loop. A pair is skipped unless
     every other access to the memref in the loop is provably disjoint from
-    it. Only the given loop is rewritten.
+    it. A memref that is a view of an allocation (subviews, reshapes, casts),
+    or that has views, takes the pair only when the read and the write are
+    one contiguous run of the allocation and every other access to the
+    allocation in the loop, through any view, is a vector transfer of a
+    contiguous run that does not overlap it. Only the given loop is
+    rewritten.
 
     This eliminates the need for fragile split_handle patterns that depend on the
     exact number and ordering of transfer operations, which can change with

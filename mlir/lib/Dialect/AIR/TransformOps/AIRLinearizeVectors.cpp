@@ -18,6 +18,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
@@ -468,7 +469,7 @@ struct SplitWideElementwise : public RewritePattern {
     };
     bool f32 = llvm::any_of(op->getOperandTypes(), isF32) ||
                llvm::any_of(op->getResultTypes(), isF32);
-    if (isa<vector::FMAOp, arith::ExtFOp, arith::TruncFOp>(op))
+    if (isa<vector::FMAOp, arith::ExtFOp, arith::TruncFOp, arith::DivFOp>(op))
       return f32 ? f32Lanes : 0;
     if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp>(op)) {
       if (f32)
@@ -485,8 +486,8 @@ struct SplitWideElementwise : public RewritePattern {
     if (!lanes || op->getNumResults() != 1)
       return failure();
     auto vt = dyn_cast<VectorType>(op->getResult(0).getType());
-    if (!vt || vt.getRank() != 1 || vt.getNumElements() <= lanes ||
-        vt.getNumElements() % lanes != 0)
+    if (!vt || vt.getRank() != 1 || vt.isScalable() ||
+        vt.getNumElements() <= lanes || vt.getNumElements() % lanes != 0)
       return failure();
     for (Value v : op->getOperands()) {
       auto ot = dyn_cast<VectorType>(v.getType());
@@ -536,6 +537,30 @@ struct SinkExtFBelowShuffle : public OpRewritePattern<vector::ShuffleOp> {
     Value narrow = vector::ShuffleOp::create(rewriter, shuffle.getLoc(), src,
                                              src, shuffle.getMask());
     rewriter.replaceOpWithNewOp<arith::ExtFOp>(shuffle, shuffle.getType(),
+                                               narrow);
+    return success();
+  }
+};
+
+// `insert_strided_slice(extf(a), poison)` as `extf(insert_strided_slice(a,
+// poison))`: the widening reaches the op that takes the widened register,
+// as `SinkExtFBelowShuffle` does for a shuffle.
+struct SinkExtFBelowInsertIntoPoison
+    : public OpRewritePattern<vector::InsertStridedSliceOp> {
+  using OpRewritePattern<vector::InsertStridedSliceOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vector::InsertStridedSliceOp ins,
+                                PatternRewriter &rewriter) const override {
+    auto ext = ins.getValueToStore().getDefiningOp<arith::ExtFOp>();
+    if (!ext || !ins.getDest().getDefiningOp<ub::PoisonOp>())
+      return failure();
+    auto nt = VectorType::get(ins.getDestVectorType().getShape(),
+                              getElementTypeOrSelf(ext.getIn().getType()));
+    Value narrow = vector::InsertStridedSliceOp::create(
+        rewriter, ins.getLoc(), ext.getIn(),
+        ub::PoisonOp::create(rewriter, ins.getLoc(), nt), ins.getOffsets(),
+        ins.getStrides());
+    rewriter.replaceOpWithNewOp<arith::ExtFOp>(ins, ins.getDestVectorType(),
                                                narrow);
     return success();
   }
@@ -627,6 +652,67 @@ struct ExtractSliceToShuffle
       mask.push_back(off + i * stride);
     rewriter.replaceOpWithNewOp<vector::ShuffleOp>(ex, ex.getSource(),
                                                    ex.getSource(), mask);
+    return success();
+  }
+};
+
+// An elementwise op on fewer lanes than the AIE2P lowerings take (32 for a
+// float op, a 512-bit register for an integer one), as the op on that many
+// lanes, the first its operands' (the rest poison), and those first lanes
+// of the result: the AIE2P lowerings take whole registers.
+struct WidenNarrowElementwise : public RewritePattern {
+  WidenNarrowElementwise(MLIRContext *ctx)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    if (!isa<arith::TruncFOp, arith::AddFOp, arith::SubFOp, arith::MulFOp,
+             arith::MaxNumFOp, arith::MaximumFOp, arith::MinNumFOp,
+             arith::MinimumFOp, math::Exp2Op, arith::AddIOp, arith::SubIOp,
+             arith::MulIOp>(op) ||
+        op->getNumResults() != 1)
+      return failure();
+    auto rt = dyn_cast<VectorType>(op->getResult(0).getType());
+    auto scalar = [](Value v) {
+      return getElementTypeOrSelf(v.getType()).isIntOrFloat();
+    };
+    if (!rt || rt.getRank() != 1 || rt.isScalable() ||
+        !llvm::all_of(op->getOperands(), scalar))
+      return failure();
+    int64_t n = rt.getNumElements();
+    unsigned bits = rt.getElementTypeBitWidth();
+    for (Value v : op->getOperands())
+      bits = std::min(
+          bits, getElementTypeOrSelf(v.getType()).getIntOrFloatBitWidth());
+    if (bits < 16)
+      return failure();
+    // (float ops on 32 lanes: the AIE2P f32 multiply of bf16 values takes 32)
+    int64_t lanes = isa<FloatType>(rt.getElementType()) ? 32 : 512 / bits;
+    if (n >= lanes || lanes % n)
+      return failure();
+    Location loc = op->getLoc();
+    SmallVector<int64_t> first(n);
+    std::iota(first.begin(), first.end(), 0);
+    SmallVector<Value> wide;
+    for (Value v : op->getOperands()) {
+      auto wt = VectorType::get({lanes}, getElementTypeOrSelf(v.getType()));
+      SplatElementsAttr splat;
+      if (matchPattern(v, m_Constant(&splat))) {
+        // (a splat constant, as the wider splat)
+        wide.push_back(arith::ConstantOp::create(
+            rewriter, loc, wt,
+            SplatElementsAttr::get(wt, splat.getSplatValue<Attribute>())));
+        continue;
+      }
+      wide.push_back(vector::InsertStridedSliceOp::create(
+          rewriter, loc, v, ub::PoisonOp::create(rewriter, loc, wt), 0, 1));
+    }
+    auto wt = VectorType::get({lanes}, rt.getElementType());
+    Operation *widened = rewriter.create(loc, op->getName().getIdentifier(),
+                                         wide, TypeRange{wt}, op->getAttrs());
+    // (the first lanes as a shuffle, which lowers for any lane count)
+    rewriter.replaceOpWithNewOp<vector::ShuffleOp>(
+        op, widened->getResult(0), widened->getResult(0), first);
     return success();
   }
 };
@@ -1178,8 +1264,9 @@ transform::LinearizeVectorsOp::apply(transform::TransformRewriter &rewriter,
     SmallVector<Operation *> ands;
     target->walk([&](Operation *op) {
       if (isa<arith::AndIOp, vector::TransferReadOp, arith::AddFOp,
-              arith::SubFOp, arith::MulFOp, arith::ExtFOp, arith::TruncFOp,
-              vector::FMAOp, vector::ShuffleOp, vector::ShapeCastOp>(op))
+              arith::SubFOp, arith::MulFOp, arith::DivFOp, arith::ExtFOp,
+              arith::TruncFOp, vector::FMAOp, vector::ShuffleOp,
+              vector::ShapeCastOp>(op))
         ands.push_back(op);
     });
     RewritePatternSet unpackPatterns(ctx);
@@ -1221,6 +1308,29 @@ transform::LinearizeVectorsOp::apply(transform::TransformRewriter &rewriter,
     if (failed(applyOpPatternsGreedily(extracts, std::move(extractPatterns),
                                        config)))
       return emitDefiniteFailure() << "failed to rewrite register extracts";
+
+    if (aie2p) {
+      // (only the narrow ops: the shuffles already there stay as they are)
+      SmallVector<Operation *> narrow;
+      target->walk([&](Operation *op) {
+        auto vt = op->getNumResults() == 1
+                      ? dyn_cast<VectorType>(op->getResult(0).getType())
+                      : VectorType();
+        if (vt && vt.getRank() == 1 && vt.getElementType().isIntOrFloat() &&
+            vt.getNumElements() * vt.getElementTypeBitWidth() < 512)
+          narrow.push_back(op);
+      });
+      RewritePatternSet narrowPatterns(ctx);
+      narrowPatterns.add<WidenNarrowElementwise>(ctx);
+      // (a widening moves below the op that widens its result to a whole
+      // register, so that the op on the register sees it: a product of bf16
+      // values)
+      narrowPatterns.add<SinkExtFBelowShuffle, SinkExtFBelowInsertIntoPoison>(
+          ctx, /*benefit=*/2);
+      if (failed(applyOpPatternsGreedily(narrow, std::move(narrowPatterns),
+                                         config)))
+        return emitDefiniteFailure() << "failed to widen narrow vector ops";
+    }
 
 #if AIR_ENABLE_AIE
     if (getF32Lanes() == 64) {

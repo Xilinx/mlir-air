@@ -13,10 +13,12 @@
 // CHECK-LABEL: aie.core(%tile_2_4)
 // CHECK: aie.use_lock(%{{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK-NOT: aie.use_lock
-// CHECK: } {loop_annotation
+// CHECK: func.call @[[LOOP:__air_core_compute_shared_[0-9]+]]
 // CHECK-NEXT: func.call @other
 // CHECK-NEXT: aie.use_lock(%{{.*}}, Release, %{{.*}})
 // CHECK-NEXT: aie.use_lock(%{{.*}}, AcquireGreaterEqual, %{{.*}})
+// CHECK: func.func private @[[LOOP]]
+// CHECK: } {loop_annotation
 
 air.channel @channel_0 [1, 1]
 func.func private @use(vector<64xi8>, vector<8xi8>)

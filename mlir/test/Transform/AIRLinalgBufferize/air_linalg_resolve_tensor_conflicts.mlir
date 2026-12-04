@@ -8,10 +8,11 @@
 // RUN: air-opt %s -air-resolve-tensor-opoperand-conflicts -split-input-file | FileCheck %s
 
 // Element-wise op, whose output OpOperand uses the same tensor as one of the input OpOperands.
+// The output is only written: it takes an empty tensor, not a copy.
 // CHECK-LABEL: @func0
 // CHECK:  %[[VAL_1:.*]] = bufferization.to_tensor
 // CHECK:  %[[VAL_2:.*]] = bufferization.to_tensor
-// CHECK:  %[[VAL_3:.*]] = bufferization.alloc_tensor
+// CHECK:  %[[VAL_3:.*]] = bufferization.alloc_tensor() : tensor<8x1xf32>
 // CHECK:  %[[VAL_4:.*]] = linalg.generic{{.*}}ins(%[[VAL_1]], %[[VAL_2]] : tensor<8x1xf32>, tensor<8x1xf32>) outs(%[[VAL_3]] : tensor<8x1xf32>)
 
 #map = affine_map<(d0, d1) -> (d0, d1)>
@@ -73,6 +74,43 @@ module {
     %11 = arith.addi %10, %3 : index
     %reinterpret_cast_2 = memref.reinterpret_cast %arg2 to offset: [%11], sizes: [512, 512], strides: [512, 1] : memref<*xf32> to memref<512x512xf32, strided<[512, 1], offset: ?>>
     bufferization.materialize_in_destination %9 in writable %reinterpret_cast_2 : (tensor<512x512xf32>, memref<512x512xf32, strided<[512, 1], offset: ?>>) -> ()
+    return
+  }
+}
+
+// -----
+
+// A loop that takes one value as the initial value of two iteration
+// arguments: the second takes a copy of it, which the loop reads.
+// CHECK-LABEL: @iter_args_same_init
+// CHECK:  %[[Z:.*]] = linalg.fill
+// CHECK:  %[[C:.*]] = bufferization.alloc_tensor() copy(%[[Z]])
+// CHECK:  scf.for {{.*}} iter_args(%{{.*}} = %[[Z]], %{{.*}} = %[[C]])
+
+module {
+  func.func @iter_args_same_init(%arg0: memref<8xf32>, %arg1: memref<8xf32>, %arg2: memref<8xf32>) {
+    %cst = arith.constant 0.000000e+00 : f32
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %in = bufferization.to_tensor %arg0 restrict : memref<8xf32> to tensor<8xf32>
+    %e = tensor.empty() : tensor<8xf32>
+    %z = linalg.fill ins(%cst : f32) outs(%e : tensor<8xf32>) -> tensor<8xf32>
+    %r:2 = scf.for %i = %c0 to %c4 step %c1 iter_args(%a = %z, %b = %z) -> (tensor<8xf32>, tensor<8xf32>) {
+      %x = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%in : tensor<8xf32>) outs(%a : tensor<8xf32>) {
+      ^bb0(%v: f32, %out: f32):
+        %s = arith.addf %v, %out : f32
+        linalg.yield %s : f32
+      } -> tensor<8xf32>
+      %y = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%in : tensor<8xf32>) outs(%b : tensor<8xf32>) {
+      ^bb0(%v: f32, %out: f32):
+        %s = arith.mulf %v, %out : f32
+        linalg.yield %s : f32
+      } -> tensor<8xf32>
+      scf.yield %x, %y : tensor<8xf32>, tensor<8xf32>
+    }
+    bufferization.materialize_in_destination %r#0 in writable %arg1 : (tensor<8xf32>, memref<8xf32>) -> ()
+    bufferization.materialize_in_destination %r#1 in writable %arg2 : (tensor<8xf32>, memref<8xf32>) -> ()
     return
   }
 }

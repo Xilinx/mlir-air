@@ -6291,12 +6291,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       if (s.getSymName() == "__air_issue_templates")
         holders.push_back(s);
     });
+    // Not into the funcs the cores call: those are core code.
+    DenseSet<Operation *> coreFuncs = functionsCalledByCores(module);
     for (AIE::RuntimeSequenceOp holder : holders) {
       auto device = holder->getParentOfType<AIE::DeviceOp>();
       SmallVector<Block *> bodies;
       device.walk([&](Operation *op) {
         if ((isa<AIE::RuntimeSequenceOp>(op) && op != holder) ||
-            (isa<func::FuncOp>(op) && !op->getRegion(0).empty()))
+            (isa<func::FuncOp>(op) && !op->getRegion(0).empty() &&
+             !coreFuncs.contains(op)))
           bodies.push_back(&op->getRegion(0).front());
       });
       for (Block *body : bodies) {
