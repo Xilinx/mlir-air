@@ -65,7 +65,7 @@ def run(f):
 # CHECK: vector.fma {{.*}} : vector<16xbf16>
 @run
 def fma_is_a_single_op():
-    print(build(lambda b, c: air.ops.fma(2.0, b[:], c[:])).mlir())
+    print(build(lambda b, c: air.ops.fma(2.0, b[:], c[:])).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: fma_of_three_buffer_operands
@@ -75,7 +75,7 @@ def fma_is_a_single_op():
 # CHECK: vector.fma {{.*}} : vector<16xbf16>
 @run
 def fma_of_three_buffer_operands():
-    print(build(lambda b, c: air.ops.fma(b[:], c[:], b[:])).mlir())
+    print(build(lambda b, c: air.ops.fma(b[:], c[:], b[:])).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: fma_reads_a_repeated_buffer_once
@@ -90,7 +90,7 @@ def fma_of_three_buffer_operands():
 # CHECK: vector.fma
 @run
 def fma_reads_a_repeated_buffer_once():
-    print(build(lambda b, c: air.ops.fma(b[:], b[:], c[:])).mlir())
+    print(build(lambda b, c: air.ops.fma(b[:], b[:], c[:])).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: fma_composes_with_the_operators
@@ -101,7 +101,7 @@ def fma_reads_a_repeated_buffer_once():
 # CHECK: vector.transfer_write
 @run
 def fma_composes_with_the_operators():
-    print(build(lambda b, c: air.ops.fma(2.0, b[:], c[:]) * 3.0).mlir())
+    print(build(lambda b, c: air.ops.fma(2.0, b[:], c[:]) * 3.0).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: fma_nests_inside_itself
@@ -111,7 +111,9 @@ def fma_composes_with_the_operators():
 @run
 def fma_nests_inside_itself():
     print(
-        build(lambda b, c: air.ops.fma(2.0, b[:], air.ops.fma(3.0, c[:], b[:]))).mlir()
+        build(lambda b, c: air.ops.fma(2.0, b[:], air.ops.fma(3.0, c[:], b[:]))).mlir(
+            target="npu1"
+        )
     )
 
 
@@ -121,7 +123,9 @@ def fma_nests_inside_itself():
 # CHECK: vector.fma {{.*}} : vector<32xbf16>
 @run
 def fma_at_vector_width_32():
-    print(build(lambda b, c: air.ops.fma(2.0, b[:], c[:]), vector=32).mlir())
+    print(
+        build(lambda b, c: air.ops.fma(2.0, b[:], c[:]), vector=32).mlir(target="npu1")
+    )
 
 
 # CHECK-LABEL: TEST: f32_fma_is_emitted_but_needs_bf16_emulation
@@ -134,7 +138,9 @@ def fma_at_vector_width_32():
 # CHECK: vector.fma {{.*}} : vector<16xf32>
 @run
 def f32_fma_is_emitted_but_needs_bf16_emulation():
-    print(build(lambda b, c: air.ops.fma(2.0, b[:], c[:]), dtype=f32).mlir())
+    print(
+        build(lambda b, c: air.ops.fma(2.0, b[:], c[:]), dtype=f32).mlir(target="npu1")
+    )
 
 
 # CHECK-LABEL: TEST: the_unfused_pair_still_emits_two_ops
@@ -148,4 +154,4 @@ def f32_fma_is_emitted_but_needs_bf16_emulation():
 # CHECK: arith.addf {{.*}} : vector<16xbf16>
 @run
 def the_unfused_pair_still_emits_two_ops():
-    print(build(lambda b, c: 2.0 * b[:] + c[:]).mlir())
+    print(build(lambda b, c: 2.0 * b[:] + c[:]).mlir(target="npu1"))

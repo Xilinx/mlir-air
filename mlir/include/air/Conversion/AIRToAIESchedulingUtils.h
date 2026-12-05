@@ -448,11 +448,13 @@ public:
 class ShimDMAAllocator : public DMAAllocator {
 
 public:
-  // Per-shim DMA channel count (2 MM2S + 2 S2MM on all current targets).
-  // Caps how many channels AIR may pack onto one shim LTO before opening
+  // Per-direction shim DMA channel counts, from the target model; the two
+  // directions can differ.
+  // They cap how many channels AIR may pack onto one shim LTO before opening
   // a new LTO; aie-place-tiles (with merge-ltos=false) then maps each LTO
   // to its own physical shim col.
-  int shim_dma_channels;
+  int shim_mm2s_channels;
+  int shim_s2mm_channels;
 
   ShimDMAAllocator(AIE::DeviceOp device);
 
@@ -523,11 +525,16 @@ public:
 
   MemTileDMAAllocator(AIE::DeviceOp device);
 
+  // fromShim: the S2MM receives a flow from a shim (L3) channel.
   FailureOr<allocation_info_t>
-  simpleDmaChannelAlloc(air::MemcpyInterface &memcpyOp, int chan = -1);
+  simpleDmaChannelAlloc(air::MemcpyInterface &memcpyOp, int chan = -1,
+                        bool fromShim = false);
   FailureOr<allocation_info_t>
   simpleDmaChannelAlloc(air::MemcpyInterface &memcpyOp,
                         allocation_info_t &existing_alloc);
+
+  // Shim-fed S2MM channels allocated so far, per memtile.
+  llvm::DenseMap<Operation *, int> shimFedS2MM;
 
   // tile derived from memcpyOp's buffer; param kept for signature uniformity.
   FailureOr<AIE::BufferOp> getBuffer(uint64_t, AIE::TileOp tile,

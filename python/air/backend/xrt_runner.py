@@ -71,9 +71,10 @@ class XRTRunner:
         use_lock_race_condition_fix: bool = False,
         use_lock_race_condition_fix_v2: bool = False,
         use_lock_race_condition_fix_auto: bool | None = None,
+        enable_aie4_vectorization: bool = None,
         trace_offset: int = 0,
         trace_size: int = 0,
-        output_format: str = "xclbin",
+        output_format: str = None,
         kernel_name: str = "",
         instance_name: str = "",
         kernel_id: str = "",
@@ -103,7 +104,7 @@ class XRTRunner:
             use_lock_race_condition_fix_auto: pick a lock race fix per shared L2 buffer (see aircc --use-lock-race-condition-fix-auto). None (default) leaves the choice to aircc; True or False sets it.
             trace_offset: configure aircc to stream out profiling traces at outputs, starting from the specified offset.
             trace_size: configure aircc to stream out profiling traces at outputs, with specified trace data size.
-            output_format: configure aircc to produce output binary in to one of the following formats: [xclbin, txn, elf].
+            output_format: configure aircc to produce output binary in to one of the following formats: [xclbin, txn, elf]. If left as None, defaults to "xclbin" on npu1/npu2 and "elf" on npu3 (AIE4 only supports the full-ELF flow).
             kernel_name: configure aircc to package the kernel with the specified name.
             instance_name: configure aircc to package the kernel with specified instance name in xclbin metadata.
             kernel_id: configure aircc to package the kernel with specified kernel id in xclbin file.
@@ -112,6 +113,7 @@ class XRTRunner:
             num_device_cols: number of device columns to confine the design within (0 means entire device, default).
                 For npu1 (4 columns total): valid values are 0 (entire device), 1, 2, 3
                 For npu2 (8 columns total): valid values are 0 (entire device), 1, 2, 3, 4, 5, 6, 7
+                For npu3: must be 0 (whole device only).
             debug_ir: enable debug mode to emit IR after each individual pass for fine-grained inspection.
                 IRs are saved to <tmpdir>/debug_ir/ with sequence numbers.
             bf16_emulation: emulate f32 vector arithmetic using bf16 operations.
@@ -146,6 +148,7 @@ class XRTRunner:
         self.use_lock_race_condition_fix = use_lock_race_condition_fix
         self.use_lock_race_condition_fix_v2 = use_lock_race_condition_fix_v2
         self.use_lock_race_condition_fix_auto = use_lock_race_condition_fix_auto
+        self.enable_aie4_vectorization = enable_aie4_vectorization
         self.trace_offset = trace_offset
         self.trace_size = trace_size
         self.output_format = output_format
@@ -205,6 +208,7 @@ class XRTRunner:
             use_lock_race_condition_fix=self.use_lock_race_condition_fix,
             use_lock_race_condition_fix_v2=self.use_lock_race_condition_fix_v2,
             use_lock_race_condition_fix_auto=self.use_lock_race_condition_fix_auto,
+            enable_aie4_vectorization=self.enable_aie4_vectorization,
             trace_offset=self.trace_offset,
             trace_size=self.trace_size,
             output_format=self.output_format,

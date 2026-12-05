@@ -28,7 +28,14 @@ type, the arith table, the vector type and the padding constant) so they can be
 looked up per node rather than threaded down the walk.
 """
 
-from air.ir import AffineDimExpr, AffineMap, AffineMapAttr, IndexType, VectorType
+from air.ir import (
+    AffineDimExpr,
+    AffineMap,
+    AffineMapAttr,
+    Attribute,
+    IndexType,
+    VectorType,
+)
 from air.dialects import arith
 from air.dialects import math as math_dialect
 from air.dialects.memref import load as memref_load, store as memref_store
@@ -67,6 +74,14 @@ _FLOAT_UNARY_OPS = {
     "exp": math_dialect.exp,
     "rsqrt": math_dialect.rsqrt,
 }
+
+# npu3 lowers tanh, exp and rsqrt only to approximate forms, so these ops
+# carry fastmath<afn>, which permits the approximation.
+_AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "rsqrt")}
+
+# Transcendental widths for targets whose lowering is not the AIE2 one.
+# npu3's approximate forms take a fixed width.
+_TRANSCENDENTAL_WIDTH = {"npu3": 32}
 
 # Comparison predicates. The float side uses the *ordered* forms: ordered means
 # false when either operand is NaN, which is C's `>=` and what the hand-written
@@ -493,21 +508,41 @@ def _nested_reduction(node):
     )
 
 
-# The widest vector the AIE backend legalizes. A nest carries one lane count
-# across every region in it, so the widest *element* in the expression is what
-# decides how many lanes fit: `normed[:] = row[:] * ops.cast(acc[:], f32)` over
-# a 32-lane bf16 destination would ask for a 32-lane f32 region, which is
-# 1024-bit and fails to legalize. Clamping here is what lets bf16 default to 32
-# on npu2 without every mixed-type assignment having to spell `vector=` itself.
-_MAX_VECTOR_BITS = 512
+# The widest vector each AIE backend legalizes. A nest carries one lane count
+# across every region in it, so the widest *element* in the expression decides
+# how many lanes fit. On npu2, for example, a 32-lane bf16 destination combined
+# with an f32 region would ask for an f32 vector wider than npu2 supports and
+# must be clamped. npu3's elementwise vectors are wider, so it keeps the wider
+# default established in types.py.
+_MAX_VECTOR_BITS = {"npu1": 512, "npu2": 512, "npu3": 1024}
+
+# Operators with no vector form on some target, keyed (target, op, dtype name).
+# A width is a property of the *operation* as much as of the element type, and
+# this is the table that says so: the same f32 `arith.maximumf` at the same 16
+# lanes is refused by mlir-aie's conversion on AIE2 and selects a single vector
+# instruction on AIE4. A hit sends an assignment with a derived width to
+# the scalar loop; a named width is kept (a --bf16-emulation build compiles it).
+#
+# npu1/npu2: `convert-vector-to-aievec` rejects a vector maximumf/minimumf on
+# f32 outright -- "aievec.max conversion fails due to unsupported element data
+# type", followed by "failed to legalize operation 'aievec.max'". bf16 is not
+# affected and is deliberately absent, which is why this is keyed on the dtype
+# and not just on the operator.
+_NO_VECTOR_FORM = {
+    ("npu1", "max", "f32"),
+    ("npu1", "min", "f32"),
+    ("npu2", "max", "f32"),
+    ("npu2", "min", "f32"),
+}
 
 
-def _cap_by_regions(width, dtypes):
-    """Narrow ``width`` until every region's vector fits ``_MAX_VECTOR_BITS``."""
+def _cap_by_regions(width, dtypes, target):
+    """Narrow ``width`` until every region's vector fits on ``target``."""
+    max_bits = _MAX_VECTOR_BITS[target]
     for dtype in dtypes:
         bits = getattr(dtype, "bits", None)
         if bits:
-            width = min(width, max(1, _MAX_VECTOR_BITS // bits))
+            width = min(width, max(1, max_bits // bits))
     return width
 
 
@@ -518,43 +553,43 @@ def _has_transcendental(node):
     return any(_has_transcendental(arg) for arg in node.args)
 
 
-def _cap_by_ops(width, dst, expr):
-    """Hold a transcendental to the width its lowering is measured at.
-
-    Only the *arithmetic* widths were measured for the wide default. bf16
-    ``math.tanh`` at 512 bits compiles and runs and is quietly less accurate --
-    the gelu example, whose whole body is one tanh, goes from exact to 734 of
-    65536 elements outside its bf16 tolerance. exp and rsqrt are held to the
-    same width for the same reason: unmeasured there, and this file's rule is
-    that a width is measured before it is used.
-    """
-    narrow = getattr(dst.dtype, "default_vector_width", width)
-    if width > narrow and _has_transcendental(expr):
-        return narrow
-    return width
-
-
-# Operators with no vector form, keyed (operator, element type name): the
-# AIEVec conversion lowers vector maximumf / minimumf on bf16 but not on f32.
-_NO_VECTOR_FORM = {("max", "f32"), ("min", "f32")}
-
-
-def _has_refused_op(node, dtype):
-    """Does ``node`` contain an operator with no vector form?
+def _has_refused_op(node, dtype, target):
+    """Does ``node`` contain an operator ``target`` has no vector form for?
 
     Walks in element-type regions exactly as ``_regions_in`` does, because the
     refusal is per (operator, element type) pair and a cast changes which one
     applies: ``ops.maximum(ops.cast(x[:], f32), 0.0)`` is an f32 max under a
-    bf16 destination.
+    bf16 destination, and it is the f32 one that npu1 refuses.
     """
     if node.kind == "cast" or (node.kind == "bitcast" and not _is_repack(node)):
         source = node.args[0].element_dtype()
-        return _has_refused_op(node.args[0], source or dtype)
+        return _has_refused_op(node.args[0], source or dtype, target)
     if node.kind == "bitcast":
         return False
-    if (node.op, getattr(dtype, "name", None)) in _NO_VECTOR_FORM:
+    if (target, node.op, getattr(dtype, "name", None)) in _NO_VECTOR_FORM:
         return True
-    return any(_has_refused_op(arg, dtype) for arg in node.args)
+    return any(_has_refused_op(arg, dtype, target) for arg in node.args)
+
+
+def _cap_by_ops(width, dst, expr):
+    """Hold an operator to a width its lowering is measured at.
+
+    Only the *arithmetic* widths were measured for the wide default. bf16 ``math.tanh`` at the wide width compiles and runs and is
+    quietly less accurate -- the gelu example, whose whole body is one tanh,
+    goes from exact to 734 of 65536 elements outside its bf16 tolerance. exp and
+    rsqrt are held to the same width for the same reason: unmeasured there, and
+    this file's rule is that a width is measured before it is used.
+    """
+    # A target with its own transcendental lowering records its width;
+    # otherwise use the dtype's narrowest vector width (0, scalar, is skipped),
+    # the width these lowerings were measured at.
+    narrow = _TRANSCENDENTAL_WIDTH.get(getattr(dst, "target", None))
+    if narrow is None:
+        widths = getattr(dst.dtype, "vector_widths", {}).values()
+        narrow = min((lanes for lanes in widths if lanes > 0), default=width)
+    if width > narrow and _has_transcendental(expr):
+        return narrow
+    return width
 
 
 def _nest_width(dst, expr):
@@ -581,9 +616,9 @@ def _nest_width(dst, expr):
     if width <= 0:
         return width
     if not getattr(dst, "vector_width_explicit", False):
-        if _has_refused_op(expr, dst.dtype):
+        if _has_refused_op(expr, dst.dtype, dst.target):
             return 0
-        width = _cap_by_regions(width, _regions_in(expr, dst.dtype, []))
+        width = _cap_by_regions(width, _regions_in(expr, dst.dtype, []), dst.target)
     return _cap_by_ops(width, dst, expr)
 
 
@@ -873,9 +908,9 @@ def _emit_reduce(dst, expr):
     # accumulate usually happens in a wider type than the operand is stored in
     # (`reduce_add(ops.cast(row[:], f32))` over a 32-lane bf16 row), and it is
     # the *accumulate* that has to legalize. Uncapped, that row reduces as a
-    # 1024-bit vector.reduction, which the backend marks illegal.
+    # vector.reduction wider than the npu2 backend allows.
     region_dtypes = _regions_in(operand, dtype, [])
-    capped = _cap_by_regions(lanes, region_dtypes)
+    capped = _cap_by_regions(lanes, region_dtypes, dst.target)
     if capped and axis % capped == 0:
         lanes = capped
     minor = _minor(len(src_shape))
@@ -1411,7 +1446,12 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
                 f"elementwise operator '{node.op}' is not supported for "
                 f"{'integer' if ops is _INT_OPS else 'float'} buffers"
             )
-        return _result(fn(recur(node.args[0])))
+        fastmath = None
+        from ._trace import current_target
+
+        if node.op in _AFN_UNARY_OPS.get(current_target(), ()):
+            fastmath = Attribute.parse("#arith.fastmath<afn>")
+        return _result(fn(recur(node.args[0]), fastmath=fastmath))
 
     if node.kind == "compare":
         # Yields i1 (vector<Wxi1> when vectorised), not the element type. Only
