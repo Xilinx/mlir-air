@@ -8,47 +8,53 @@
 // RUN: air-opt -airrt-to-npu %s | FileCheck %s
 
 // Two MM2S feed channels and one S2MM drain channel, with the drains emitted
-// in waves between the feed waves (FlashAttention head-group shape from
-// Xilinx/mlir-air#2194: QIn/KVIn, then GpOut, then more QIn/KVIn, then GpOut).
-//
-// boundShimFeedBursts must pace each drain wave as a head group: arm the
-// wave's drains, emit the feeds that precede that wave, await the drains,
-// then the next wave. Emitting every feed before any drain (or awaiting all
-// drains only at the end) hangs on the NPU; the hand-ordered schedule arms
-// GpOut before each head group's feeds and awaits it before the next group.
+// in waves between the feed waves. boundShimFeedBursts paces each drain wave
+// as a head group: arm the wave's drains, emit the feeds that precede that
+// wave, await the drains, then the next wave. Emitting every feed before any
+// drain (or awaiting all drains only at the end) hangs on the NPU for the
+// multi-herd FlashAttention shape.
 
 // CHECK-LABEL: aie.runtime_sequence @head_groups
 // First head group: drains armed before the feeds they bound.
 // CHECK: %[[D0:.*]] = aiex.dma_configure_task_for @out
 // CHECK: issue_token = true
 // CHECK: aiex.dma_start_task(%[[D0]])
-// CHECK: %[[D1:.*]] = aiex.dma_configure_task_for @out
+// CHECK-NEXT: %[[D1:.*]] = aiex.dma_configure_task_for @out
 // CHECK: issue_token = true
 // CHECK: aiex.dma_start_task(%[[D1]])
+// CHECK-NOT: aiex.dma_configure_task_for @chanA
+// CHECK-NOT: aiex.dma_configure_task_for @chanB
+// After both drains start, the first feed wave begins (no earlier chanA/B).
 // CHECK: %[[A0:.*]] = aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_start_task(%[[A0]])
-// CHECK: %[[B0:.*]] = aiex.dma_configure_task_for @chanB
+// CHECK-NEXT: %[[B0:.*]] = aiex.dma_configure_task_for @chanB
 // CHECK: aiex.dma_start_task(%[[B0]])
-// CHECK: %[[A1:.*]] = aiex.dma_configure_task_for @chanA
+// CHECK-NEXT: %[[A1:.*]] = aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_start_task(%[[A1]])
-// CHECK: %[[B1:.*]] = aiex.dma_configure_task_for @chanB
+// CHECK-NEXT: %[[B1:.*]] = aiex.dma_configure_task_for @chanB
 // CHECK: aiex.dma_start_task(%[[B1]])
 // Group boundary: await the first wave before the next group's feeds.
-// CHECK: aiex.dma_await_task(%[[D0]])
-// CHECK: aiex.dma_await_task(%[[D1]])
+// CHECK-NEXT: aiex.dma_await_task(%[[D0]])
+// CHECK-NEXT: aiex.dma_await_task(%[[D1]])
+// CHECK-NOT: aiex.dma_configure_task_for @chanA
 // Second head group.
 // CHECK: %[[D2:.*]] = aiex.dma_configure_task_for @out
 // CHECK: issue_token = true
 // CHECK: aiex.dma_start_task(%[[D2]])
-// CHECK: %[[D3:.*]] = aiex.dma_configure_task_for @out
+// CHECK-NEXT: %[[D3:.*]] = aiex.dma_configure_task_for @out
 // CHECK: issue_token = true
 // CHECK: aiex.dma_start_task(%[[D3]])
+// CHECK-NOT: aiex.dma_configure_task_for @chanA
 // CHECK: aiex.dma_configure_task_for @chanA
-// CHECK: aiex.dma_configure_task_for @chanB
-// CHECK: aiex.dma_configure_task_for @chanA
-// CHECK: aiex.dma_configure_task_for @chanB
-// CHECK: aiex.dma_await_task(%[[D2]])
-// CHECK: aiex.dma_await_task(%[[D3]])
+// CHECK: aiex.dma_start_task
+// CHECK-NEXT: aiex.dma_configure_task_for @chanB
+// CHECK: aiex.dma_start_task
+// CHECK-NEXT: aiex.dma_configure_task_for @chanA
+// CHECK: aiex.dma_start_task
+// CHECK-NEXT: aiex.dma_configure_task_for @chanB
+// CHECK: aiex.dma_start_task
+// CHECK-NEXT: aiex.dma_await_task(%[[D2]])
+// CHECK-NEXT: aiex.dma_await_task(%[[D3]])
 
 module {
   aie.device(npu2) {
