@@ -1617,7 +1617,7 @@ private:
       }
     }
     // Ops in the regions of a branch op in the body run in the body's
-    // iterations too. The wait_alls there only join the branch's tokens.
+    // iterations too.
     std::function<void(Operation *)> connectBranch = [&](Operation *branch) {
       for (Region &r : branch->getRegions()) {
         if (r.empty())
@@ -1626,7 +1626,7 @@ private:
           if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(child))
             connectBranch(&child);
           else if (auto async_op = dyn_cast<air::AsyncOpInterface>(child))
-            if (!isa<air::WaitAllOp>(child) && !isNotLoopCarriedOp(async_op))
+            if (!isNotLoopCarriedOp(async_op))
               addAsyncDependencyIfNew(async_op, asyncTokenIterArg);
         }
       }
