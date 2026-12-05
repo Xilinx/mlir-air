@@ -451,12 +451,56 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return;
   };
+  // The tokens an op waits for: its token operands and, for an op with
+  // regions, the tokens its regions use from above.
+  auto getIncomingTokens = [](Operation *o) {
+    SmallVector<Value> tokens;
+    for (Value v : o->getOperands())
+      if (isa<air::AsyncTokenType>(v.getType()))
+        tokens.push_back(v);
+    if (o->getNumRegions()) {
+      llvm::SetVector<Value> above;
+      getUsedValuesDefinedAbove(o->getRegions(), above);
+      for (Value v : above)
+        if (isa<air::AsyncTokenType>(v.getType()))
+          tokens.push_back(v);
+    }
+    return tokens;
+  };
+  // Whether the sink, or an op waiting for it, uses a value (other than a
+  // token) that `def` defines.
+  std::optional<llvm::SetVector<Operation *>> sinkAndConsumers;
+  auto sinkUsesResultOf = [&](Operation *def) {
+    if (!sinkAndConsumers) {
+      sinkAndConsumers.emplace();
+      sinkAndConsumers->insert(op.getOperation());
+      air::walkAsyncTokenConsumers(op.getOperation(), *sinkAndConsumers);
+    }
+    auto definedByDef = [def](Value v) {
+      return v.getDefiningOp() == def && !isa<air::AsyncTokenType>(v.getType());
+    };
+    for (Operation *user : *sinkAndConsumers) {
+      if (llvm::any_of(user->getOperands(), definedByDef))
+        return true;
+      llvm::SetVector<Value> above;
+      getUsedValuesDefinedAbove(user->getRegions(), above);
+      if (llvm::any_of(above, definedByDef))
+        return true;
+    }
+    return false;
+  };
   llvm::SetVector<Value> newAsyncDeps; // don't include duplicates
   SmallVector<Value> directDeps;
   getDirectDependenciesGreedily(op.getAsyncDependencies(), directDeps);
-  for (auto v : directDeps) {
+  // Deps past this index were reached through a dropped dep, not listed.
+  size_t numListed = directDeps.size();
+  llvm::DenseSet<Value> visitedDeps;
+  for (size_t i = 0; i < directDeps.size(); ++i) {
+    Value v = directDeps[i];
+    if (!visitedDeps.insert(v).second)
+      continue;
     // don't include any false (RAR) dependencies
-    if (v.getDefiningOp()) {
+    if (v.getDefiningOp() && !sinkUsesResultOf(v.getDefiningOp())) {
       auto memrefsReadBySourceOp = getAllMemrefsAccessedByOp(
           v.getDefiningOp(), /*walkConsumers=*/false, getAllReadAccess);
       auto memrefsWrittenBySourceOp = getAllMemrefsAccessedByOp(
@@ -471,6 +515,20 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
           sourceOpTouchesMemref &&
           llvm::range_size(llvm::concat<Value>(*memrefsReadBySinkOp,
                                                *memrefsWrittenBySinkOp)) != 0;
+      // A reached dep only matters for the order it carries, unless it shares
+      // a resource with the sink.
+      if (i >= numListed && !(sourceOpTouchesMemref && sinkOpTouchesMemref)) {
+        analyzeSink();
+        bool sharesResource = llvm::any_of(
+            resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
+              return llvm::is_contained(*resourcesUsedBySinkOp, r);
+            });
+        if (!sharesResource) {
+          getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
+                                        directDeps);
+          continue;
+        }
+      }
       if (sourceOpTouchesMemref && sinkOpTouchesMemref) {
         auto anyAlias = [&](const llvm::SetVector<Value> &as,
                             const llvm::SetVector<Value> &bs) {
@@ -490,8 +548,13 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
             resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
               return llvm::is_contained(*resourcesUsedBySinkOp, r);
             });
-        if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource)
+        // No conflict with v's op itself, but the ops v waits for may
+        // conflict: wait for those instead.
+        if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource) {
+          getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
+                                        directDeps);
           continue;
+        }
       }
     }
     newAsyncDeps.insert(v);
