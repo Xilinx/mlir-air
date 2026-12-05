@@ -1,0 +1,132 @@
+// RUN: air-opt -canonicalize %s | FileCheck %s
+
+// A herd that has finished its channel transfers has also finished the
+// accesses of their other ends. The herd's unused arguments for those
+// buffers are removed, so the herd touches them only through the transfers.
+
+// The put reads %buf and the herd's get takes what it sends: the dealloc of
+// %buf still waits for the herd.
+// CHECK-LABEL: func.func @dealloc_after_put_through_herd
+// CHECK: %{{.*}}, %[[BUF:.*]] = air.execute -> (memref<64xi32, 1 : i32>)
+// CHECK: air.channel.put async {{.*}} @c[] (%[[BUF]]
+// CHECK: %[[H:.*]] = air.herd @h async
+// CHECK: air.execute [%[[H]]] {
+// CHECK-NEXT: memref.dealloc %[[BUF]]
+
+// The herd's put feeds the get that writes %buf: the dealloc of %buf still
+// waits for the herd.
+// CHECK-LABEL: func.func @dealloc_after_get_through_herd
+// CHECK: %{{.*}}, %[[BUF:.*]] = air.execute -> (memref<64xi32, 1 : i32>)
+// CHECK: air.channel.get async {{.*}} @d[] (%[[BUF]]
+// CHECK: %[[H:.*]] = air.herd @h async
+// CHECK: air.execute [%[[H]]] {
+// CHECK-NEXT: memref.dealloc %[[BUF]]
+
+// The herd's transfer reads %other, not %buf: the dealloc of %buf waits only
+// for its alloc.
+// CHECK-LABEL: func.func @unrelated_channel_dropped
+// CHECK: %[[T0:.*]], %[[BUF:.*]] = air.execute -> (memref<64xi32, 1 : i32>)
+// CHECK: air.herd @h async
+// CHECK: air.execute [%[[T0]]] {
+// CHECK-NEXT: memref.dealloc %[[BUF]]
+
+air.channel @c [1, 1]
+air.channel @d [1, 1]
+air.channel @e [1, 1]
+func.func @dealloc_after_put_through_herd(%out: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%o=%out) : memref<64xi32> {
+    %ts = air.segment @seg async args(%so=%o) : memref<64xi32> {
+      %c1_s = arith.constant 1 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %p = air.channel.put async [%t0] @c[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+      %h = air.herd @h async [%t0] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hb=%buf, %ho=%so) : memref<64xi32, 1 : i32>, memref<64xi32> {
+        %ta, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+          %m = memref.alloc() : memref<64xi32, 2 : i32>
+          air.execute_terminator %m : memref<64xi32, 2 : i32>
+        }
+        %g = air.channel.get async [%ta] @c[%x, %y] (%l1[] [] []) : (memref<64xi32, 2 : i32>)
+        %tc = air.execute [%g] {
+          memref.copy %l1, %ho : memref<64xi32, 2 : i32> to memref<64xi32>
+        }
+        %td = air.execute [%tc] {
+          memref.dealloc %l1 : memref<64xi32, 2 : i32>
+        }
+      }
+      %d = air.execute [%h] {
+        memref.dealloc %buf : memref<64xi32, 1 : i32>
+      }
+    }
+  }
+  return
+}
+
+func.func @dealloc_after_get_through_herd(%in: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%i=%in) : memref<64xi32> {
+    %ts = air.segment @seg async args(%si=%i) : memref<64xi32> {
+      %c1_s = arith.constant 1 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %g = air.channel.get async [%t0] @d[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+      %h = air.herd @h async [%t0] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hb=%buf, %hi=%si) : memref<64xi32, 1 : i32>, memref<64xi32> {
+        %ta, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+          %m = memref.alloc() : memref<64xi32, 2 : i32>
+          air.execute_terminator %m : memref<64xi32, 2 : i32>
+        }
+        %tc = air.execute [%ta] {
+          memref.copy %hi, %l1 : memref<64xi32> to memref<64xi32, 2 : i32>
+        }
+        %p = air.channel.put async [%tc] @d[%x, %y] (%l1[] [] []) : (memref<64xi32, 2 : i32>)
+        %td = air.execute [%p] {
+          memref.dealloc %l1 : memref<64xi32, 2 : i32>
+        }
+      }
+      %d = air.execute [%h] {
+        memref.dealloc %buf : memref<64xi32, 1 : i32>
+      }
+    }
+  }
+  return
+}
+
+func.func @unrelated_channel_dropped(%out: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%o=%out) : memref<64xi32> {
+    %ts = air.segment @seg async args(%so=%o) : memref<64xi32> {
+      %c1_s = arith.constant 1 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %t1, %other = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %p = air.channel.put async [%t1] @e[] (%other[] [] []) : (memref<64xi32, 1 : i32>)
+      %h = air.herd @h async [%t0, %t1] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hb=%buf, %ho=%so) : memref<64xi32, 1 : i32>, memref<64xi32> {
+        %ta, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+          %m = memref.alloc() : memref<64xi32, 2 : i32>
+          air.execute_terminator %m : memref<64xi32, 2 : i32>
+        }
+        %g = air.channel.get async [%ta] @e[%x, %y] (%l1[] [] []) : (memref<64xi32, 2 : i32>)
+        %tc = air.execute [%g] {
+          memref.copy %l1, %ho : memref<64xi32, 2 : i32> to memref<64xi32>
+        }
+        %td = air.execute [%tc] {
+          memref.dealloc %l1 : memref<64xi32, 2 : i32>
+        }
+      }
+      %d = air.execute [%h, %t0] {
+        memref.dealloc %buf : memref<64xi32, 1 : i32>
+      }
+    }
+  }
+  return
+}
+
