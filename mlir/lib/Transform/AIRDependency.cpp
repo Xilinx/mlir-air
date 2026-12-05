@@ -431,6 +431,20 @@ public:
     ChannelOpID = 0;
     DmaOpID = 0;
 
+    // Tracing would make an air.execute nested in another one wait for the
+    // execute that holds it.
+    bool nested = false;
+    module.walk([&](air::ExecuteOp exec) {
+      if (exec->getParentOfType<air::ExecuteOp>()) {
+        exec->emitOpError("inside an air.execute is not supported");
+        nested = true;
+      }
+    });
+    if (nested) {
+      signalPassFailure();
+      return;
+    }
+
     transfers = analyzeChannelTransfers(module);
     if (!checkUnplacedTransfers(module, transfers)) {
       signalPassFailure();
@@ -770,6 +784,10 @@ public:
             return;
           }
           auto new_branch_op = createAsyncRegionBranchOp(rewriter, branch_op);
+          if (failed(new_branch_op)) {
+            signalPassFailure();
+            return;
+          }
           // Every region also yields the token collecting the branch op's
           // incoming deps: the transitive reduction may have dropped an
           // edge to an op after the branch because a path went through one
@@ -1559,20 +1577,9 @@ private:
 
     scf::ForOp new_loop_op = scf::ForOp::create(
         rewriter, loop_op.getLoc(), loop_op.getLowerBound(),
-        loop_op.getUpperBound(), loop_op.getStep(), all_init_args);
-
-    if (auto attr = loop_op->getAttrOfType<StringAttr>(
-            SymbolTable::getSymbolAttrName()))
-      new_loop_op->setAttr(SymbolTable::getSymbolAttrName(), attr);
-    // Preserve user-attached loop_annotation (e.g., unroll-disable for
-    // Peano). This is dropped by default since the new loop is a fresh
-    // op with only a few hand-copied attributes.
-    if (auto attr = loop_op->getAttr("loop_annotation"))
-      new_loop_op->setAttr("loop_annotation", attr);
-    // Preserve the user-facing ping-pong opt-out so labeling later still
-    // sees it.
-    if (auto attr = loop_op->getAttr("air.disable_ping_pong"))
-      new_loop_op->setAttr("air.disable_ping_pong", attr);
+        loop_op.getUpperBound(), loop_op.getStep(), all_init_args,
+        /*bodyBuilder=*/nullptr, loop_op.getUnsignedCmp());
+    new_loop_op->setDiscardableAttrs(loop_op->getDiscardableAttrDictionary());
 
     // Splice the operations inside loop op INCLUDING the terminator
     auto &bb = new_loop_op.getBody()->getOperations();
@@ -1934,28 +1941,23 @@ private:
     SmallVector<Value, 4> incoming_tokens;
     SmallVector<Value, 4> constants;
     llvm::SetVector<Value> region_args;
-    auto regions = branch_op->getRegions();
-    for (auto &region : regions) {
-      if (region.empty())
-        continue;
-      getUsedValuesDefinedAbove(region, region_args);
-      for (Value v : region_args) {
-        if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-          constants.push_back(v);
-        else if (v.getDefiningOp()) {
-          if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                  v.getDefiningOp())) {
-            if (v_op.getAsyncToken() == v)
-              incoming_tokens.push_back(v);
-          } else if (isa_and_present<LoopLikeOpInterface,
-                                     RegionBranchOpInterface>(
-                         v.getDefiningOp())) {
-            auto v_op = v.getDefiningOp();
-            // Check if v is an async token from this op
-            auto token = air::getAsyncTokenFromOp(v_op);
-            if (token && token == v)
-              incoming_tokens.push_back(v);
-          }
+    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
+    for (Value v : region_args) {
+      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
+        constants.push_back(v);
+      else if (v.getDefiningOp()) {
+        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
+                v.getDefiningOp())) {
+          if (v_op.getAsyncToken() == v)
+            incoming_tokens.push_back(v);
+        } else if (isa_and_present<LoopLikeOpInterface,
+                                   RegionBranchOpInterface>(
+                       v.getDefiningOp())) {
+          auto v_op = v.getDefiningOp();
+          // Check if v is an async token from this op
+          auto token = air::getAsyncTokenFromOp(v_op);
+          if (token && token == v)
+            incoming_tokens.push_back(v);
         }
       }
     }
@@ -1981,26 +1983,23 @@ private:
     SmallVector<Value, 4> incoming_tokens;
     SmallVector<Value, 4> constants;
     llvm::SetVector<Value> region_args;
-    auto regions = branch_op->getRegions();
-    for (auto &region : regions) {
-      getUsedValuesDefinedAbove(region, region_args);
-      for (Value v : region_args) {
-        if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-          constants.push_back(v);
-        else if (v.getDefiningOp()) {
-          if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                  v.getDefiningOp())) {
-            if (v_op.getAsyncToken() == v)
-              incoming_tokens.push_back(v);
-          } else if (isa_and_present<LoopLikeOpInterface,
-                                     RegionBranchOpInterface>(
-                         v.getDefiningOp())) {
-            auto v_op = v.getDefiningOp();
-            // Check if v is an async token from this op
-            auto token = air::getAsyncTokenFromOp(v_op);
-            if (token && token == v)
-              incoming_tokens.push_back(v);
-          }
+    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
+    for (Value v : region_args) {
+      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
+        constants.push_back(v);
+      else if (v.getDefiningOp()) {
+        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
+                v.getDefiningOp())) {
+          if (v_op.getAsyncToken() == v)
+            incoming_tokens.push_back(v);
+        } else if (isa_and_present<LoopLikeOpInterface,
+                                   RegionBranchOpInterface>(
+                       v.getDefiningOp())) {
+          auto v_op = v.getDefiningOp();
+          // Check if v is an async token from this op
+          auto token = air::getAsyncTokenFromOp(v_op);
+          if (token && token == v)
+            incoming_tokens.push_back(v);
         }
       }
     }
@@ -2035,26 +2034,22 @@ private:
     SmallVector<Value, 4> incoming_tokens;
     SmallVector<Value, 4> constants;
     llvm::SetVector<Value> region_args;
-    for (Region &region : branch_op->getRegions()) {
-      if (region.empty())
-        continue;
-      getUsedValuesDefinedAbove(region, region_args);
-      for (Value v : region_args) {
-        if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-          constants.push_back(v);
-        else if (v.getDefiningOp()) {
-          if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                  v.getDefiningOp())) {
-            if (v_op.getAsyncToken() == v)
-              incoming_tokens.push_back(v);
-          } else if (isa_and_present<LoopLikeOpInterface,
-                                     RegionBranchOpInterface>(
-                         v.getDefiningOp())) {
-            auto v_op = v.getDefiningOp();
-            auto token = air::getAsyncTokenFromOp(v_op);
-            if (token && token == v)
-              incoming_tokens.push_back(v);
-          }
+    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
+    for (Value v : region_args) {
+      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
+        constants.push_back(v);
+      else if (v.getDefiningOp()) {
+        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
+                v.getDefiningOp())) {
+          if (v_op.getAsyncToken() == v)
+            incoming_tokens.push_back(v);
+        } else if (isa_and_present<LoopLikeOpInterface,
+                                   RegionBranchOpInterface>(
+                       v.getDefiningOp())) {
+          auto v_op = v.getDefiningOp();
+          auto token = air::getAsyncTokenFromOp(v_op);
+          if (token && token == v)
+            incoming_tokens.push_back(v);
         }
       }
     }
