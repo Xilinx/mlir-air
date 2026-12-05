@@ -1577,20 +1577,9 @@ private:
 
     scf::ForOp new_loop_op = scf::ForOp::create(
         rewriter, loop_op.getLoc(), loop_op.getLowerBound(),
-        loop_op.getUpperBound(), loop_op.getStep(), all_init_args);
-
-    if (auto attr = loop_op->getAttrOfType<StringAttr>(
-            SymbolTable::getSymbolAttrName()))
-      new_loop_op->setAttr(SymbolTable::getSymbolAttrName(), attr);
-    // Preserve user-attached loop_annotation (e.g., unroll-disable for
-    // Peano). This is dropped by default since the new loop is a fresh
-    // op with only a few hand-copied attributes.
-    if (auto attr = loop_op->getAttr("loop_annotation"))
-      new_loop_op->setAttr("loop_annotation", attr);
-    // Preserve the user-facing ping-pong opt-out so labeling later still
-    // sees it.
-    if (auto attr = loop_op->getAttr("air.disable_ping_pong"))
-      new_loop_op->setAttr("air.disable_ping_pong", attr);
+        loop_op.getUpperBound(), loop_op.getStep(), all_init_args,
+        /*bodyBuilder=*/nullptr, loop_op.getUnsignedCmp());
+    new_loop_op->setDiscardableAttrs(loop_op->getDiscardableAttrDictionary());
 
     // Splice the operations inside loop op INCLUDING the terminator
     auto &bb = new_loop_op.getBody()->getOperations();
