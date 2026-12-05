@@ -5,16 +5,20 @@
 //
 //===----------------------------------------------------------------------===//
 
-// On the Peano path aircc keeps opt from turning a copy loop into a memcpy,
-// ahead of any -Xopt the caller gives. Chess takes no -Xopt.
+// When Peano compiles the cores aircc keeps opt from turning a copy loop into
+// a memcpy, ahead of any -Xopt the caller gives. --xbridge alone still
+// compiles the cores with Peano; xchesscc takes no -Xopt.
 
 // RUN: rm -rf %t && mkdir -p %t
 // RUN: aircc %s --device=npu2 --tmpdir=%t --output-format=none -v -Xopt=-b > %t/peano 2>&1 || true
 // RUN: FileCheck %s --input-file=%t/peano
+// RUN: aircc %s --device=npu2 --tmpdir=%t --output-format=none -v --xbridge > %t/xbridge 2>&1 || true
+// RUN: FileCheck %s --input-file=%t/xbridge --check-prefix=XBRIDGE
 // RUN: aircc %s --device=npu2 --tmpdir=%t --output-format=none -v --xchesscc > %t/chess 2>&1 || true
 // RUN: FileCheck %s --input-file=%t/chess --check-prefix=CHESS
 
 // CHECK: Running aiecc with options: {{.*}} -Xopt=-disable-loop-idiom-memcpy -Xopt=-b {{.*}}.mlir
+// XBRIDGE: Running aiecc with options: {{.*}} --xchesscc=false {{.*}} -Xopt=-disable-loop-idiom-memcpy
 // CHESS: Running aiecc with options:
 // CHESS-NOT: -disable-loop-idiom-memcpy
 
