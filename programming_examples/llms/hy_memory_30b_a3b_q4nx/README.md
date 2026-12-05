@@ -154,6 +154,8 @@ make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
 | `run_npu2_compile.lit` | the decode and LM head ELFs compile; no NPU, no weights |
 | `run_npu2_verify.lit` | `make verify` |
 | `run_npu2_profile.lit` | decode time per token at a 1024-token context |
+| `run_npu2_sweep.lit` | decode tok/s at contexts 2048 to 131072 (`bench/sweep_decode_runtime.py`) |
+| `run_npu2_prefill_sweep.lit` | TTFT at 512 to 32768 tokens (`bench/sweep_prefill.py`) |
 
 ## Files
 
