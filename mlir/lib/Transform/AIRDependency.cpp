@@ -784,6 +784,10 @@ public:
             return;
           }
           auto new_branch_op = createAsyncRegionBranchOp(rewriter, branch_op);
+          if (failed(new_branch_op)) {
+            signalPassFailure();
+            return;
+          }
           // Every region also yields the token collecting the branch op's
           // incoming deps: the transitive reduction may have dropped an
           // edge to an op after the branch because a path went through one
