@@ -8,10 +8,10 @@
 //   per expert, picks the experts only), weights s / (sum s + 1e-20) * 2.826
 //   over those TOP_K.
 //
-// router.cc provides the router GEMV (router_mvm, router_zero). The logits buffer
-// the router core reads holds [z (N_EXPERTS) | bias (N_EXPERTS) | flag (16)]:
-// router_bias puts the bias and the flag there from the layer's bias block. A
-// nonzero flag marks a dense layer, whose FFN the decode runs as TOP_K
+// router.cc provides the router GEMV (router_mvm, router_zero). The logits
+// buffer the router core reads holds [z (N_EXPERTS) | bias (N_EXPERTS) | flag
+// (16)]: router_bias puts the bias and the flag there from the layer's bias
+// block. A nonzero flag marks a dense layer, whose FFN the decode runs as TOP_K
 // expert-shaped chunks in the first TOP_K expert slots: the router then picks
 // those, each with weight 1.
 //
