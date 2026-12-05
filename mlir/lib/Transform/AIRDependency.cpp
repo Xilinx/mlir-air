@@ -431,6 +431,20 @@ public:
     ChannelOpID = 0;
     DmaOpID = 0;
 
+    // Tracing would make an air.execute nested in another one wait for the
+    // execute that holds it.
+    bool nested = false;
+    module.walk([&](air::ExecuteOp exec) {
+      if (exec->getParentOfType<air::ExecuteOp>()) {
+        exec->emitOpError("inside an air.execute is not supported");
+        nested = true;
+      }
+    });
+    if (nested) {
+      signalPassFailure();
+      return;
+    }
+
     transfers = analyzeChannelTransfers(module);
     if (!checkUnplacedTransfers(module, transfers)) {
       signalPassFailure();
