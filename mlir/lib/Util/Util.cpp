@@ -348,8 +348,9 @@ public:
   // access reads the buffer, and every element an access reads is certainly
   // written by ops before it, on every path through the herd body. Each core
   // then reads only what it wrote itself. std::nullopt if an access cannot be
-  // classified. With `windows`, adds the stretches over which the proof needs
-  // no other core to touch the buffer.
+  // classified. With `windows`, adds for every read it proves, even when it
+  // cannot prove them all, the stretch over which the proof needs no other
+  // core to touch the buffer.
   std::optional<bool>
   coresWriteBeforeReading(SmallVectorImpl<Window> *windows = nullptr) {
     AccessList accesses;
@@ -394,6 +395,7 @@ public:
                    anyKills(region);
           });
         };
+    bool proven = true;
     int64_t numCores = computeProduct(sizes);
     ArrayRef<BlockArgument> ids = herd.getIds();
     for (int64_t core = 0; core < numCores; ++core) {
@@ -441,15 +443,20 @@ public:
             ok = reads && !reads->test(covered);
           }
           // writes found while climbing through ops below `a` are inside it
-          if (ok && windows && from)
-            windows->push_back(
-                {a->getBlock()->findAncestorOpInBlock(*from), a, r.user});
+          if (ok && windows && from) {
+            Window w{a->getBlock()->findAncestorOpInBlock(*from), a, r.user};
+            if (llvm::none_of(*windows, [&](const Window &v) {
+                  return v.from == w.from && v.at == w.at && v.read == w.read;
+                }))
+              windows->push_back(w);
+          }
         }
-        if (!ok)
+        if (!ok && !windows)
           return false;
+        proven &= ok;
       }
     }
-    return true;
+    return proven;
   }
 
 private:
@@ -1725,27 +1732,53 @@ std::optional<bool> air::herdCoresWriteBeforeReading(air::HerdOp herd,
 namespace {
 using Window = HerdElementAccesses::Window;
 
-// The windows over which herdCoresWriteBeforeReading holds for the L1 buffer
-// passed to `herd` as `memrefOperand`, or std::nullopt if it does not hold.
-std::optional<SmallVector<Window, 4>> scratchWindows(air::HerdOp herd,
-                                                     Value memrefOperand) {
+// Adds to `windows` those of the reads of the L1 buffer passed to `herd` as
+// `memrefOperand` that each core writes before (see coresWriteBeforeReading).
+void readWindows(air::HerdOp herd, Value memrefOperand,
+                 SmallVectorImpl<Window> &windows) {
   Value karg = singleTiedArgument(herd, memrefOperand);
   auto sizes = constantHerdSizes(herd);
-  if (!karg || !sizes)
-    return std::nullopt;
-  SmallVector<Window, 4> windows;
-  if (!HerdElementAccesses(herd, karg, *sizes)
-           .coresWriteBeforeReading(&windows)
-           .value_or(false))
-    return std::nullopt;
-  return windows;
+  if (karg && sizes)
+    (void)HerdElementAccesses(herd, karg, *sizes)
+        .coresWriteBeforeReading(&windows);
+}
+
+// Whether `w` runs `choice`, an op holding its read, at most once.
+bool runsOnce(Window w, Operation *choice) {
+  if (choice->isProperAncestor(w.at))
+    return true;
+  for (Operation *op = choice; op != w.at;) {
+    op = op->getParentOp();
+    if (isa<LoopLikeOpInterface>(op))
+      return false;
+  }
+  return true;
+}
+
+// Whether the reads of `a` and `b` are in different branches of a choice
+// that each window runs at most once: no core runs both windows.
+bool inOtherBranches(Window a, Window b) {
+  Operation *choice = a.read->getParentOp();
+  while (choice && !choice->isAncestor(b.read))
+    choice = choice->getParentOp();
+  if (!choice ||
+      !isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp>(choice))
+    return false;
+  auto branch = [&](Operation *op) {
+    while (op->getParentOp() != choice)
+      op = op->getParentOp();
+    return op->getParentRegion();
+  };
+  return branch(a.read) != branch(b.read) && runsOnce(a, choice) &&
+         runsOnce(b, choice);
 }
 
 // Whether two windows may overlap when the core runs: in the deepest block
 // holding both, a window nested in an op stands for the whole op, and a loop
-// around both repeats them in the same order every iteration. Windows in
-// different branches of a choice never both run.
+// around both repeats them in the same order every iteration.
 bool windowsOverlap(Window a, Window b) {
+  if (inOtherBranches(a, b))
+    return false;
   Block *block = a.at->getBlock();
   while (block && !block->findAncestorOpInBlock(*b.at)) {
     Operation *parent = block->getParentOp();
@@ -1753,11 +1786,6 @@ bool windowsOverlap(Window a, Window b) {
   }
   if (!block)
     return true;
-  Operation *opA = block->findAncestorOpInBlock(*a.at);
-  Operation *opB = block->findAncestorOpInBlock(*b.at);
-  if (opA == opB && opA != a.at && opB != b.at &&
-      isa<scf::IfOp, scf::IndexSwitchOp>(opA))
-    return false;
   auto span = [&](Window w) -> std::pair<Operation *, Operation *> {
     if (w.at->getBlock() == block)
       return {w.from, w.at};
@@ -1771,42 +1799,38 @@ bool windowsOverlap(Window a, Window b) {
 
 // Whether one of `memrefOperand`'s windows, with the windows that overlap it
 // directly or through each other, makes a stretch where the core both sends
-// and receives. The windows are those of `memrefOperand` and of the herd's
-// other L1 buffers that each core writes before reading, except those already
-// a copy per core (air.shrinkage). Copies per core behave as the shared
-// buffers do only if each core runs every such stretch without hearing from
-// another core in between.
+// and receives. The windows are those of the reads of `memrefOperand`, and of
+// the herd's other L1 buffers except those already a copy per core
+// (air.shrinkage), that each core writes before. Copies per core behave as the
+// shared buffers do only if each core runs every such stretch without hearing
+// from another core in between.
 bool crossingWindowsHearOtherCores(air::HerdOp herd, Value memrefOperand) {
-  auto mine = scratchWindows(herd, memrefOperand);
-  if (!mine)
-    return true;
-  SmallVector<Window, 8> all(mine->begin(), mine->end());
+  SmallVector<Window, 8> all;
+  readWindows(herd, memrefOperand, all);
   size_t ours = all.size();
   for (Value operand : herd.getKernelOperands()) {
     auto ty = dyn_cast<MemRefType>(operand.getType());
-    if (operand == memrefOperand || !ty || !air::isL1(ty) ||
-        shrunkPerCore(operand))
-      continue;
-    if (auto windows = scratchWindows(herd, operand))
-      llvm::append_range(all, *windows);
+    if (operand != memrefOperand && ty && air::isL1(ty) &&
+        !shrunkPerCore(operand))
+      readWindows(herd, operand, all);
   }
+  // each set of windows overlapping one another, once
+  SmallVector<bool> seen(all.size(), false);
   for (size_t i = 0; i < ours; ++i) {
-    SmallVector<bool> joined(all.size(), false);
-    SmallVector<size_t> worklist = {i};
-    joined[i] = true;
-    while (!worklist.empty()) {
-      Window w = all[worklist.pop_back_val()];
+    if (seen[i])
+      continue;
+    SmallVector<size_t> set = {i};
+    seen[i] = true;
+    for (size_t k = 0; k < set.size(); ++k)
       for (size_t j = 0; j < all.size(); ++j)
-        if (!joined[j] && windowsOverlap(w, all[j])) {
-          joined[j] = true;
-          worklist.push_back(j);
+        if (!seen[j] && windowsOverlap(all[set[k]], all[j])) {
+          seen[j] = true;
+          set.push_back(j);
         }
-    }
     bool put = false, get = false;
-    for (size_t j = 0; j < all.size(); ++j)
-      if (joined[j])
-        HerdElementAccesses::channelsBetween(all[j].from, all[j].at,
-                                             all[j].read, put, get);
+    for (size_t j : set)
+      HerdElementAccesses::channelsBetween(all[j].from, all[j].at, all[j].read,
+                                           put, get);
     if (put && get)
       return true;
   }

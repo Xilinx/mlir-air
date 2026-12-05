@@ -788,3 +788,245 @@ module {
     return
   }
 }
+
+// -----
+
+// @crossing_windows where tile 0 then sends, receives and reads y again: y
+// is not scratch, as that read may see another core's fill. Its other
+// stretches still cross x's, so x stays shared too.
+
+// CHECK-LABEL: func.func @crossing_partner_not_scratch
+// CHECK: memref.alloc() : memref<8xi32, 2 : i32>
+// CHECK: memref.alloc() : memref<4xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<{{8|4}}xi32, 2 : i32>
+// CHECK: memref.dealloc
+
+module {
+  air.channel @c0 [1, 1]
+  air.channel @c1 [1, 1]
+  func.func @crossing_partner_not_scratch() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %x = memref.alloc() : memref<8xi32, 2 : i32>
+      %y = memref.alloc() : memref<4xi32, 2 : i32>
+      air.herd @h tile (%tx, %ty) in (%sx=%c2, %sy=%c1) args(%bx=%x, %by=%y) : memref<8xi32, 2 : i32>, memref<4xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %t = memref.alloc() : memref<1xi32, 2 : i32>
+        %o = memref.alloc() : memref<2xi32, 2 : i32>
+        %v = arith.index_cast %tx : index to i32
+        %first = arith.cmpi eq, %tx, %k0 : index
+        scf.if %first {
+          linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+          air.channel.put @c0[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+          %a = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+          air.channel.get @c1[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+          air.channel.put @c0[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          air.channel.get @c1[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b2 = memref.load %by[%k1] : memref<4xi32, 2 : i32>
+          memref.store %b2, %o[%k1] : memref<2xi32, 2 : i32>
+          memref.store %a, %o[%k0] : memref<2xi32, 2 : i32>
+          memref.store %b, %o[%k1] : memref<2xi32, 2 : i32>
+        } else {
+          linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+          air.channel.put @c1[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+          %a = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+          air.channel.get @c0[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+          memref.store %a, %o[%k0] : memref<2xi32, 2 : i32>
+          memref.store %b, %o[%k1] : memref<2xi32, 2 : i32>
+        }
+      }
+      memref.dealloc %x : memref<8xi32, 2 : i32>
+      memref.dealloc %y : memref<4xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// Both buffers are filled before an scf.if; tile 0 sends and reads x, tile 1
+// receives and reads y. A core runs one branch, so no core runs both
+// stretches and each core gets its own copies.
+
+// CHECK-LABEL: func.func @writes_outside_choice
+// CHECK-NOT: memref.alloc() : memref<{{8|4}}xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-DAG: memref.alloc() : memref<8xi32, 2 : i32>
+// CHECK-DAG: memref.alloc() : memref<4xi32, 2 : i32>
+
+module {
+  air.channel @c [1, 1]
+  func.func @writes_outside_choice() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %x = memref.alloc() : memref<8xi32, 2 : i32>
+      %y = memref.alloc() : memref<4xi32, 2 : i32>
+      air.herd @h tile (%tx, %ty) in (%sx=%c2, %sy=%c1) args(%bx=%x, %by=%y) : memref<8xi32, 2 : i32>, memref<4xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %t = memref.alloc() : memref<1xi32, 2 : i32>
+        %o = memref.alloc() : memref<1xi32, 2 : i32>
+        %v = arith.index_cast %tx : index to i32
+        %first = arith.cmpi eq, %tx, %k0 : index
+        linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+        linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+        scf.if %first {
+          air.channel.put @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %a = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+          memref.store %a, %o[%k0] : memref<1xi32, 2 : i32>
+        } else {
+          air.channel.get @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+          memref.store %b, %o[%k0] : memref<1xi32, 2 : i32>
+        }
+      }
+      memref.dealloc %x : memref<8xi32, 2 : i32>
+      memref.dealloc %y : memref<4xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// As @writes_outside_choice with scf.index_switch.
+
+// CHECK-LABEL: func.func @writes_outside_switch
+// CHECK-NOT: memref.alloc() : memref<{{8|4}}xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-DAG: memref.alloc() : memref<8xi32, 2 : i32>
+// CHECK-DAG: memref.alloc() : memref<4xi32, 2 : i32>
+
+module {
+  air.channel @c [1, 1]
+  func.func @writes_outside_switch() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %x = memref.alloc() : memref<8xi32, 2 : i32>
+      %y = memref.alloc() : memref<4xi32, 2 : i32>
+      air.herd @h tile (%tx, %ty) in (%sx=%c2, %sy=%c1) args(%bx=%x, %by=%y) : memref<8xi32, 2 : i32>, memref<4xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %t = memref.alloc() : memref<1xi32, 2 : i32>
+        %o = memref.alloc() : memref<1xi32, 2 : i32>
+        %v = arith.index_cast %tx : index to i32
+        linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+        linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+        scf.index_switch %tx
+        case 0 {
+          air.channel.put @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %a = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+          memref.store %a, %o[%k0] : memref<1xi32, 2 : i32>
+          scf.yield
+        }
+        default {
+          air.channel.get @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+          memref.store %b, %o[%k0] : memref<1xi32, 2 : i32>
+          scf.yield
+        }
+      }
+      memref.dealloc %x : memref<8xi32, 2 : i32>
+      memref.dealloc %y : memref<4xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// As @writes_outside_choice with affine.if.
+
+// CHECK-LABEL: func.func @writes_outside_affine_if
+// CHECK-NOT: memref.alloc() : memref<{{8|4}}xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-DAG: memref.alloc() : memref<8xi32, 2 : i32>
+// CHECK-DAG: memref.alloc() : memref<4xi32, 2 : i32>
+
+module {
+  air.channel @c [1, 1]
+  func.func @writes_outside_affine_if() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %x = memref.alloc() : memref<8xi32, 2 : i32>
+      %y = memref.alloc() : memref<4xi32, 2 : i32>
+      air.herd @h tile (%tx, %ty) in (%sx=%c2, %sy=%c1) args(%bx=%x, %by=%y) : memref<8xi32, 2 : i32>, memref<4xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %t = memref.alloc() : memref<1xi32, 2 : i32>
+        %o = memref.alloc() : memref<1xi32, 2 : i32>
+        %v = arith.index_cast %tx : index to i32
+        linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+        linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+        affine.if affine_set<(d0) : (d0 == 0)>(%tx) {
+          air.channel.put @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %a = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+          memref.store %a, %o[%k0] : memref<1xi32, 2 : i32>
+        } else {
+          air.channel.get @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+          memref.store %b, %o[%k0] : memref<1xi32, 2 : i32>
+        }
+      }
+      memref.dealloc %x : memref<8xi32, 2 : i32>
+      memref.dealloc %y : memref<4xi32, 2 : i32>
+    }
+    return
+  }
+}
+
+// -----
+
+// As @writes_outside_choice with the scf.if in a loop: each stretch holds
+// the whole loop body, both the send and the receive, so both stay shared.
+
+// CHECK-LABEL: func.func @writes_outside_choice_in_loop
+// CHECK: memref.alloc() : memref<8xi32, 2 : i32>
+// CHECK: memref.alloc() : memref<4xi32, 2 : i32>
+// CHECK: air.herd @h
+// CHECK-NOT: memref.alloc() : memref<{{8|4}}xi32, 2 : i32>
+// CHECK: memref.dealloc
+
+module {
+  air.channel @c [1, 1]
+  func.func @writes_outside_choice_in_loop() {
+    air.segment @s {
+      %c2 = arith.constant 2 : index
+      %c1 = arith.constant 1 : index
+      %x = memref.alloc() : memref<8xi32, 2 : i32>
+      %y = memref.alloc() : memref<4xi32, 2 : i32>
+      air.herd @h tile (%tx, %ty) in (%sx=%c2, %sy=%c1) args(%bx=%x, %by=%y) : memref<8xi32, 2 : i32>, memref<4xi32, 2 : i32> {
+        %k0 = arith.constant 0 : index
+        %t = memref.alloc() : memref<1xi32, 2 : i32>
+        %o = memref.alloc() : memref<1xi32, 2 : i32>
+        %v = arith.index_cast %tx : index to i32
+        %first = arith.cmpi eq, %tx, %k0 : index
+        linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+        linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+        %k4 = arith.constant 4 : index
+        %k1 = arith.constant 1 : index
+        scf.for %i = %k0 to %k4 step %k1 {
+        scf.if %first {
+          air.channel.put @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %a = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+          memref.store %a, %o[%k0] : memref<1xi32, 2 : i32>
+        } else {
+          air.channel.get @c[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+          %b = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+          memref.store %b, %o[%k0] : memref<1xi32, 2 : i32>
+        }
+        }
+      }
+      memref.dealloc %x : memref<8xi32, 2 : i32>
+      memref.dealloc %y : memref<4xi32, 2 : i32>
+    }
+    return
+  }
+}
