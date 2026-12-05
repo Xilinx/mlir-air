@@ -53,6 +53,9 @@ class HyMemoryConfig:
 # one instruction-tuned checkpoint
 MODEL_CHOICES = {"base": _w.HF_REPO, "instruct": _w.HF_REPO}
 DEFAULT_MODEL = "instruct"
+# the quantized weights, as bundle_path() resolves them; a dequant reference's
+# cache is keyed on it (accuracy.py reads every *MODEL_SOURCE)
+BUNDLE_MODEL_SOURCE = os.environ.get("Q4NX_MODEL_SOURCE") or _w.REPO
 
 
 def build_config():

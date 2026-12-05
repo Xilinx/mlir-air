@@ -7,6 +7,7 @@ NPU): layer 0 dense, layer 1 a MoE with a shared expert."""
 
 import importlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -101,6 +102,16 @@ class HyMemoryDequantWeightsTest(unittest.TestCase):
         s = (r(d, 8) * sc).astype(bfloat16).astype(np.float32)
         mn = (r(dm, 8) * m).astype(bfloat16).astype(np.float32)
         return q * r(s, 32) + r(mn, 32)
+
+    def test_bundle_source_keys_the_dequant_cache(self):
+        sources = {
+            k: v
+            for k, v in vars(self.ad).items()
+            if k.endswith("MODEL_SOURCE") and isinstance(v, str)
+        }
+        self.assertEqual(list(sources), ["BUNDLE_MODEL_SOURCE"])
+        want = os.environ.get("Q4NX_MODEL_SOURCE") or self.W.REPO
+        self.assertEqual(sources["BUNDLE_MODEL_SOURCE"], want)
 
     def test_names(self):
         attn = {
