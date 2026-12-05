@@ -90,11 +90,11 @@ next token.
 - **`make verify`** (`run_npu2_verify.lit`): the router kernel on random and
   real logits against float64; the GLU, RMS and GEMV kernels' bf16 outputs
   bit for bit against round-to-nearest with this model's flags and against
-  floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`); the LM head against the reference; the prompt
-  through the decode and its greedy tokens against the reference's; the same
-  across a read length boundary; the reference against HF;
-  then the shared [verify](../verify) top-k token-set gate of the NPU against
-  the bf16 checkpoint.
+  floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`);
+  the LM head against the reference; the prompt through the decode and its
+  greedy tokens against the reference's; the same across a read length
+  boundary; the reference against HF; then the shared [verify](../verify)
+  top-k token-set gate of the NPU against the bf16 checkpoint.
 
 ## Results
 
