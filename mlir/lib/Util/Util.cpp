@@ -1727,13 +1727,13 @@ using Window = HerdElementAccesses::Window;
 
 // The windows over which herdCoresWriteBeforeReading holds for the L1 buffer
 // passed to `herd` as `memrefOperand`, or std::nullopt if it does not hold.
-std::optional<SmallVector<Window>> scratchWindows(air::HerdOp herd,
-                                                  Value memrefOperand) {
+std::optional<SmallVector<Window, 4>> scratchWindows(air::HerdOp herd,
+                                                     Value memrefOperand) {
   Value karg = singleTiedArgument(herd, memrefOperand);
   auto sizes = constantHerdSizes(herd);
   if (!karg || !sizes)
     return std::nullopt;
-  SmallVector<Window> windows;
+  SmallVector<Window, 4> windows;
   if (!HerdElementAccesses(herd, karg, *sizes)
            .coresWriteBeforeReading(&windows)
            .value_or(false))
@@ -1780,7 +1780,7 @@ bool crossingWindowsHearOtherCores(air::HerdOp herd, Value memrefOperand) {
   auto mine = scratchWindows(herd, memrefOperand);
   if (!mine)
     return true;
-  SmallVector<Window> all(*mine);
+  SmallVector<Window, 8> all(mine->begin(), mine->end());
   size_t ours = all.size();
   for (Value operand : herd.getKernelOperands()) {
     auto ty = dyn_cast<MemRefType>(operand.getType());
