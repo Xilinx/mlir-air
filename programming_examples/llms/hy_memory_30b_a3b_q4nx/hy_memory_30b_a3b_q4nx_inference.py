@@ -1,14 +1,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Hy-Memory-30B-A3B on NPU2, end to end: the prompt through the decode a token
-# at a time, then the decode (hy_memory_30b_a3b_q4nx_decode.py). Prints the TTFT
-# and the decode tok/s; --compile-only builds the decode.
+# Hy-Memory-30B-A3B on NPU2, end to end: the prompt through the fused prefill
+# (--fused-dir / FUSED_PREFILL_DIR) or through the decode a token at a time, then
+# the decode (hy_memory_30b_a3b_q4nx_decode.py). Prints the TTFT and the decode
+# tok/s; --compile-only builds the decode.
 import argparse
+import json
 import os
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -27,6 +30,15 @@ def main():
     ap.add_argument("--prompt", default="The capital of France")
     ap.add_argument(
         "--prompt-len", type=int, default=0, help="repeat the prompt to N tokens"
+    )
+    ap.add_argument(
+        "--fused-dir",
+        type=Path,
+        default=os.environ.get("FUSED_PREFILL_DIR") or None,
+        help="prefill on this fused prefill build (fused_build.py)",
+    )
+    ap.add_argument(
+        "--warm", action="store_true", help="prefill once untimed before timing"
     )
     ap.add_argument("--gen", type=int, default=8, help="tokens to generate")
     ap.add_argument("--maxl", type=int, default=64, help="context the build holds")
@@ -57,11 +69,21 @@ def main():
         ids = (ids * (a.prompt_len // len(ids) + 1))[: a.prompt_len]
     layers = list(range(PER_WAVE * a.waves))
     assert len(ids) + a.gen <= a.maxl
+    # the prefill takes the whole prompt and the first token comes from the LM
+    # head on its last row; a bench times the decode alone
+    fused = a.fused_dir is not None and len(layers) == W.N_LAYERS and not a.bench
+    if fused:
+        import prefill as P
+
+        manifest = a.fused_dir / "manifest.json"
+        if not manifest.is_file():
+            sys.exit(f"{a.fused_dir}: no fused prefill build (fused_build.py)")
+        fused = len(ids) <= json.loads(manifest.read_text())["max_len"]
     # the device is held from the first context to the last dispatch
     lock = filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock"))
     with lock:
         t0 = time.time()
-        npu = load(w, a.maxl, a.waves, reads=reads)
+        npu = load(w, a.maxl, a.waves, P.WE_SLACK if fused else 0, reads)
         print(f"compiled and loaded in {time.time() - t0:.0f}s")
 
         def embed(t):
@@ -82,8 +104,25 @@ def main():
                 )
             return nxt
 
-        # the prompt goes through the decode a token at a time
-        for i in range(len(ids) + a.gen - 1):
+        first, t_prefill = 0, 0.0
+        if fused:
+            pf = P.HyPrefill(a.fused_dir, w, layers)
+            if a.warm:
+                pf.prefill(ids)
+            t0 = time.perf_counter()
+            x = pf.prefill(ids)
+            npu.seed(pf.kv_rows(), len(ids))
+            got = npu.head(x[-1].astype(bfloat16), len(ids))
+            t_prefill = time.perf_counter() - t0
+            # its hw contexts slow the decode's dispatches; prefill() resumes
+            pf.suspend()
+            first = len(ids)
+            print(f"prefill of {first} tokens: {t_prefill:.3f}s")
+            nxt = check(first - 1, got, ids)
+            if a.gen > 0:
+                toks.append(nxt)
+        # without the prefill the prompt goes through the decode a token at a time
+        for i in range(first, len(ids) + a.gen - 1):
             t0 = time.perf_counter()
             got = npu.step(embed(toks[i]), i + 1)
             times.append(time.perf_counter() - t0)
@@ -91,8 +130,8 @@ def main():
             if i + 1 >= len(ids):
                 toks.append(nxt)
         print(repr(a.prompt), "->", repr(tok.decode(toks[len(ids) :])))
-        n_prompt = len(ids)
-        print(f"Time to first token (TTFT): {sum(times[:n_prompt]):.3f}s")
+        n_prompt = max(0, len(ids) - first)
+        print(f"Time to first token (TTFT): {t_prefill + sum(times[:n_prompt]):.3f}s")
         if len(times) > n_prompt:
             gen = np.array(times[n_prompt:]) * 1e3
             print(
@@ -101,6 +140,8 @@ def main():
         if a.bench:
             npu.bench(embed(toks[-1]), a.bench_l or len(toks), a.bench)
         del npu
+        if fused:
+            del pf
     if ref is not None:
         print("PASS!" if ok else "failed.")
     return 0 if ok else 1
