@@ -337,12 +337,21 @@ public:
     return true;
   }
 
+  // A stretch of a core's program from the ops that write the buffer to a
+  // read of it. `at` is the op holding the read `read`, and `from` the first
+  // of the writes in `at`'s block, or `at` itself if they are inside it.
+  struct Window {
+    Operation *from, *at, *read;
+  };
+
   // Whether every core writes each element it reads before reading it: some
   // access reads the buffer, and every element an access reads is certainly
   // written by ops before it, on every path through the herd body. Each core
   // then reads only what it wrote itself. std::nullopt if an access cannot be
-  // classified.
-  std::optional<bool> coresWriteBeforeReading() {
+  // classified. With `windows`, adds the stretches over which the proof needs
+  // no other core to touch the buffer.
+  std::optional<bool>
+  coresWriteBeforeReading(SmallVectorImpl<Window> *windows = nullptr) {
     AccessList accesses;
     if (!collectAccesses(accesses))
       return std::nullopt;
@@ -404,6 +413,8 @@ public:
         // element the read touches inside that enclosing op.
         llvm::BitVector covered(numElements());
         bool wholeCovered = false, ok = false;
+        // the earliest op scanned that writes the buffer
+        Operation *from = nullptr;
         for (Operation *a = r.user; !ok && a != herd.getOperation();
              a = a->getParentOp()) {
           for (Operation *x = a->getPrevNode(); x; x = x->getPrevNode()) {
@@ -412,20 +423,27 @@ public:
               continue;
             if (kills(x, vals)) {
               wholeCovered = true;
+              from = x;
               break;
             }
             auto [it, fresh] = written.try_emplace(x);
             if (fresh)
               it->second = writtenBy(x, accesses, vals);
             covered |= it->second;
+            if (it->second.any())
+              from = x;
           }
           if (wholeCovered || (!covered.empty() && covered.all())) {
             ok = true;
-            continue;
+          } else {
+            std::optional<llvm::BitVector> reads =
+                readBy(r, entry.second, a, vals);
+            ok = reads && !reads->test(covered);
           }
-          std::optional<llvm::BitVector> reads =
-              readBy(r, entry.second, a, vals);
-          ok = reads && !reads->test(covered);
+          // writes found while climbing through ops below `a` are inside it
+          if (ok && windows && from)
+            windows->push_back(
+                {a->getBlock()->findAncestorOpInBlock(*from), a, r.user});
         }
         if (!ok)
           return false;
@@ -486,18 +504,29 @@ private:
   // Whether, between `x` (an op before `a` in its block) and `r` (`a` or
   // nested in it), the core both sends and receives on channels. Another
   // core's write can only land between this core's write and read if this
-  // core signals after its write and waits before its read. A loop around
-  // `r` inside `a` repeats all of its body in between.
+  // core signals after its write and waits before its read.
   static bool mayHearFromOtherCores(Operation *x, Operation *a, Operation *r) {
     bool put = false, get = false;
+    channelsBetween(x, a, r, put, get);
+    return put && get;
+  }
+
+public:
+  // Marks in `put` and `get` whether the core may send or receive on channels
+  // between `x` (an op before `a` in its block, or `a`) and `r` (`a` or nested
+  // in it): in the ops after `x` up to `a`, and in `a` before `r`. A loop
+  // around `r` inside `a` repeats all of its body in between.
+  static void channelsBetween(Operation *x, Operation *a, Operation *r,
+                              bool &put, bool &get) {
     auto scan = [&](Operation *op) {
       op->walk([&](Operation *o) {
         put |= isa<air::ChannelPutOp>(o);
         get |= isa<air::ChannelGetOp>(o);
       });
     };
-    for (Operation *op = x->getNextNode(); op != a; op = op->getNextNode())
-      scan(op);
+    if (x != a)
+      for (Operation *op = x->getNextNode(); op != a; op = op->getNextNode())
+        scan(op);
     for (Operation *op = r; op != a; op = op->getParentOp()) {
       Operation *parent = op->getParentOp();
       if (isa<LoopLikeOpInterface>(parent)) {
@@ -509,9 +538,9 @@ private:
       for (Operation *o = op->getPrevNode(); o; o = o->getPrevNode())
         scan(o);
     }
-    return put && get;
   }
 
+private:
   using IvMap = llvm::DenseMap<Value, int64_t>;
   using Tuple = SmallVector<int64_t>;
   // Called with each index tuple; returns false to stop the enumeration.
@@ -1693,6 +1722,98 @@ std::optional<bool> air::herdCoresWriteBeforeReading(air::HerdOp herd,
   return HerdElementAccesses(herd, karg, *sizes).coresWriteBeforeReading();
 }
 
+namespace {
+using Window = HerdElementAccesses::Window;
+
+// The windows over which herdCoresWriteBeforeReading holds for the L1 buffer
+// passed to `herd` as `memrefOperand`, or std::nullopt if it does not hold.
+std::optional<SmallVector<Window>> scratchWindows(air::HerdOp herd,
+                                                  Value memrefOperand) {
+  Value karg = singleTiedArgument(herd, memrefOperand);
+  auto sizes = constantHerdSizes(herd);
+  if (!karg || !sizes)
+    return std::nullopt;
+  SmallVector<Window> windows;
+  if (!HerdElementAccesses(herd, karg, *sizes)
+           .coresWriteBeforeReading(&windows)
+           .value_or(false))
+    return std::nullopt;
+  return windows;
+}
+
+// Whether two windows may overlap when the core runs: in the deepest block
+// holding both, a window nested in an op stands for the whole op, and a loop
+// around both repeats them in the same order every iteration. Windows in
+// different branches of a choice never both run.
+bool windowsOverlap(Window a, Window b) {
+  Block *block = a.at->getBlock();
+  while (block && !block->findAncestorOpInBlock(*b.at)) {
+    Operation *parent = block->getParentOp();
+    block = parent ? parent->getBlock() : nullptr;
+  }
+  if (!block)
+    return true;
+  Operation *opA = block->findAncestorOpInBlock(*a.at);
+  Operation *opB = block->findAncestorOpInBlock(*b.at);
+  if (opA == opB && opA != a.at && opB != b.at &&
+      isa<scf::IfOp, scf::IndexSwitchOp>(opA))
+    return false;
+  auto span = [&](Window w) -> std::pair<Operation *, Operation *> {
+    if (w.at->getBlock() == block)
+      return {w.from, w.at};
+    Operation *op = block->findAncestorOpInBlock(*w.at);
+    return {op, op};
+  };
+  auto [a0, a1] = span(a);
+  auto [b0, b1] = span(b);
+  return !(a1->isBeforeInBlock(b0) || b1->isBeforeInBlock(a0));
+}
+
+// Whether one of `memrefOperand`'s windows, with the windows that overlap it
+// directly or through each other, makes a stretch where the core both sends
+// and receives. The windows are those of `memrefOperand` and of the herd's
+// other L1 buffers that each core writes before reading, except those already
+// a copy per core (air.shrinkage). Copies per core behave as the shared
+// buffers do only if each core runs every such stretch without hearing from
+// another core in between.
+bool crossingWindowsHearOtherCores(air::HerdOp herd, Value memrefOperand) {
+  auto mine = scratchWindows(herd, memrefOperand);
+  if (!mine)
+    return true;
+  SmallVector<Window> all(*mine);
+  size_t ours = all.size();
+  for (Value operand : herd.getKernelOperands()) {
+    auto ty = dyn_cast<MemRefType>(operand.getType());
+    if (operand == memrefOperand || !ty || !air::isL1(ty) ||
+        shrunkPerCore(operand))
+      continue;
+    if (auto windows = scratchWindows(herd, operand))
+      llvm::append_range(all, *windows);
+  }
+  for (size_t i = 0; i < ours; ++i) {
+    SmallVector<bool> joined(all.size(), false);
+    SmallVector<size_t> worklist = {i};
+    joined[i] = true;
+    while (!worklist.empty()) {
+      Window w = all[worklist.pop_back_val()];
+      for (size_t j = 0; j < all.size(); ++j)
+        if (!joined[j] && windowsOverlap(w, all[j])) {
+          joined[j] = true;
+          worklist.push_back(j);
+        }
+    }
+    bool put = false, get = false;
+    for (size_t j = 0; j < all.size(); ++j)
+      if (joined[j])
+        HerdElementAccesses::channelsBetween(all[j].from, all[j].at,
+                                             all[j].read, put, get);
+    if (put && get)
+      return true;
+  }
+  return false;
+}
+} // namespace
+
 bool air::herdBufferIsPerCoreScratch(air::HerdOp herd, Value memrefOperand) {
   if (!air::herdCoresWriteBeforeReading(herd, memrefOperand).value_or(false))
     return false;
@@ -1709,7 +1830,8 @@ bool air::herdBufferIsPerCoreScratch(air::HerdOp herd, Value memrefOperand) {
         !air::herdCoresWriteBeforeReading(other, memrefOperand).value_or(false))
       return false;
   }
-  return !herdCoresShareAnotherBuffer(herd, memrefOperand);
+  return !herdCoresShareAnotherBuffer(herd, memrefOperand) &&
+         !crossingWindowsHearOtherCores(herd, memrefOperand);
 }
 
 bool air::herdBufferHasCrossCoreDependence(air::HerdOp herd,
