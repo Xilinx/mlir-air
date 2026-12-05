@@ -1620,6 +1620,11 @@ static LogicalResult runAieCompilation() {
   if (bf16Emulation)
     aieccCmd.push_back("--bf16-emulation");
 
+  // A copy loop past llc's inline memcpy limit would become a call to the
+  // library memcpy, which on AIE is a byte loop. Peano compiles the cores
+  // unless --xchesscc, with --xbridge or without.
+  if (!xchesscc)
+    aieccCmd.push_back("-Xopt=-disable-loop-idiom-memcpy");
   for (const std::string &a : xoptArgs)
     aieccCmd.push_back("-Xopt=" + a);
   for (const std::string &a : xllcArgs)
