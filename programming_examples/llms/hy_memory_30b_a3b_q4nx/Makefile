@@ -10,10 +10,10 @@
 #   make compile         Build the decode and LM head ELFs
 #   make run             Greedy decode of PROMPT, checked against the CPU reference
 #   make verify          The router kernel, the rounding and epsilon of the GLU /
-#                        RMS / GEMV kernels, and the LM head alone, the decode,
-#                        the decode across a READS boundary, the reference
-#                        against HF transformers' hy_v3 layers, then the top-k
-#                        token-set gate vs HF bf16
+#                        RMS / GEMV kernels, a layer and the LM head alone, the
+#                        decode, the decode across a READS boundary, the
+#                        reference against HF transformers' hy_v3 layers, then
+#                        the top-k token-set gate vs HF bf16
 #   make profile         Time per token at context CTX, no reference
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 
@@ -34,6 +34,7 @@ BUILD_DIR ?= build_decode
 MODEL_CHOICE ?= instruct
 MAX_PROMPTS  ?= 2
 
+STAGES    := attn_layer lm_head
 RUNNER_ADAPTER := hy_memory_30b_a3b_q4nx.verify_adapter
 
 .PHONY: compile run verify profile profile-decode clean
@@ -52,7 +53,9 @@ verify:
 		$(PYTHON) $(srcdir)/kernel_tests/router.py --real
 	mkdir -p build_rounding && cd build_rounding && \
 		$(PYTHON) $(srcdir)/kernel_tests/rounding.py
-	mkdir -p build_lm_head && cd build_lm_head && $(PYTHON) $(srcdir)/lm_head.py
+	for s in $(STAGES); do \
+		mkdir -p build_$$s && (cd build_$$s && $(PYTHON) $(srcdir)/$$s.py) \
+			|| exit 1; done
 	$(MAKE) -f $(srcdir)/Makefile run
 	$(MAKE) -f $(srcdir)/Makefile run MAXL=64 READS=16 GEN=14 BUILD_DIR=build_reads
 	$(PYTHON) $(srcdir)/check_vs_hf.py

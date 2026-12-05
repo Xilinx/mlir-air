@@ -91,10 +91,12 @@ next token.
   real logits against float64; the GLU, RMS and GEMV kernels' bf16 outputs
   bit for bit against round-to-nearest with this model's flags and against
   floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`);
-  the LM head against the reference; the prompt through the decode and its
-  greedy tokens against the reference's; the same across a read length
-  boundary; the reference against HF; then the shared [verify](../verify)
-  top-k token-set gate of the NPU against the bf16 checkpoint.
+  a layer in one dispatch (`attn_layer.py`: the dense layer 0 and a MoE
+  layer) and the LM head against the reference; the prompt through the
+  decode and its greedy tokens against the reference's; the same across a
+  read length boundary; the reference against HF; then the shared
+  [verify](../verify) top-k token-set gate of the NPU against the bf16
+  checkpoint.
 
 ## Results
 
@@ -139,7 +141,8 @@ make profile-decode           # decode tok/s at each of CONTEXTS
 | --- | --- |
 | `hy_memory_30b_a3b_q4nx_inference.py` | End to end: the prompt and the generated tokens through the decode; tok/s; `make run` / `profile` |
 | `hy_memory_30b_a3b_q4nx_decode.py` | The 48-layer decode ELF and the LM head dispatch (`HyDecoder`) |
-| `attn_layer.py`, `moe_block.py` | A layer's shapes and weight layout: attention, shared expert, experts, bias block |
+| `attn_layer.py` | One layer (attention and FFN) in one dispatch against the reference; the layer's shapes and weights the decode shares |
+| `moe_block.py` | The MoE block's shapes and weight layout: shared expert, experts, bias block |
 | `kernels/router_hy.cc` | The sigmoid router (and the dense layer's flag) |
 | `lm_head.py` | The LM head alone, against the reference |
 | `kernel_tests/common.py` | The kernels compiled at this model's sizes and flags |
