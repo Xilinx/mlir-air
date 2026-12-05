@@ -49,8 +49,6 @@ class HyMemoryConfig:
 # one instruction-tuned checkpoint
 MODEL_CHOICES = {"base": _w.HF_REPO, "instruct": _w.HF_REPO}
 DEFAULT_MODEL = "instruct"
-# the decode's KV cache: the gate's prompts and their new tokens
-_MAXL = 256
 
 
 def build_config():
@@ -101,13 +99,14 @@ def build_runner(
     npu_attn: bool = True,
     lite_mode: bool = False,
 ):
-    return NpuRunner()
+    # the decode's cache length is a multiple of 16
+    return NpuRunner(-(-max_seq // 16) * 16)
 
 
 class NpuRunner:
     name = "npu_q4k"
 
-    def __init__(self):
+    def __init__(self, maxl):
         import filelock
 
         import hy_memory_30b_a3b_q4nx_decode as dec
@@ -120,7 +119,8 @@ class NpuRunner:
         here = os.getcwd()
         os.chdir(build)
         try:
-            self.dec = dec.load(self._w, _MAXL)
+            self.dec = dec.load(self._w, maxl)
+            self.maxl = maxl
         finally:
             os.chdir(here)
 
@@ -131,9 +131,9 @@ class NpuRunner:
 
     def _step(self, tok, pos):
         # position pos writes cache row pos
-        if pos >= _MAXL:
+        if pos >= self.maxl:
             raise SystemExit(
-                f"position {pos} is past the decode's {_MAXL}-position cache"
+                f"position {pos} is past the decode's {self.maxl}-position cache"
             )
         x = np.asarray(self._w.embed([int(tok)])[0]).astype(bfloat16)
         return np.asarray(self.dec.step(x, pos + 1), np.float32)

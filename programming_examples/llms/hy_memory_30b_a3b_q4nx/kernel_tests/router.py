@@ -152,6 +152,8 @@ def run(module, args, n_out):
 
 def check_picks(idx, sc, z, bias):
     top, wts, gap = want(z, bias)
+    if not np.all(np.isfinite(sc[:K])):
+        return False, False, np.inf
     got = dict(zip(idx[:K].tolist(), sc[:K].tolist()))
     ok_set = set(got) == set(top.tolist())
     # a tie below float32 resolution may go either way

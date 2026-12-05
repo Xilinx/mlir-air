@@ -133,7 +133,8 @@ def check_bundle(w, hf_dir, layers):
     def close(what, got, want):
         nonlocal worst
         c = cos(got, want)
-        worst = min(worst, c)
+        # a NaN would never lower the minimum
+        worst = min(worst, c) if np.isfinite(c) else -1.0
         print(f"{what}: cos {c:.5f}")
 
     exact(
