@@ -2833,9 +2833,74 @@ LogicalResult createAIEModulesAndOutlineCores(
       }
 
       // No tile has memory affinity with all the cores, so there is no single
-      // shared buffer. Splitting it into copies would change what the cores
-      // see.
+      // shared buffer. A per-core copy is correct only if no core reads data
+      // another core wrote (FA-style per-core scratch hoisted out of the herd);
+      // otherwise the design cannot be lowered here.
+      //
+      // Needed for two-herd segments such as Xilinx/mlir-air#2194 (GEMM engine
+      // + FlashAttention): the FA L1 buffers are private scratch per core but
+      // allocated outside the herd, so they land here with no legal owner tile.
       if (!ownerTile) {
+        llvm::SmallDenseSet<Operation *> readerCores, writerCores;
+        for (auto coreOp : coreOps) {
+          coreOp.walk([&](Operation *op) {
+            if (!accessReachableInCore(op))
+              return;
+            // Opaque external call: last memref operand written, earlier read.
+            int lastMemrefIdx = -1;
+            bool opaqueCall = isa<mlir::CallOpInterface>(op) &&
+                              !isa<mlir::MemoryEffectOpInterface>(op);
+            if (opaqueCall)
+              for (int i = (int)op->getNumOperands() - 1; i >= 0; --i)
+                if (isa<MemRefType>(op->getOperand(i).getType())) {
+                  lastMemrefIdx = i;
+                  break;
+                }
+            for (unsigned i = 0; i < op->getNumOperands(); i++) {
+              Value operand = op->getOperand(i);
+              if (!ownerBufferAliases.contains(operand))
+                continue;
+              if (mlir::hasEffect<mlir::MemoryEffects::Write>(op, operand))
+                writerCores.insert(coreOp.getOperation());
+              if (mlir::hasEffect<mlir::MemoryEffects::Read>(op, operand))
+                readerCores.insert(coreOp.getOperation());
+              if (auto chan = dyn_cast<air::ChannelInterface>(op)) {
+                if (chan.getMemref() == operand) {
+                  if (isa<air::ChannelGetOp>(op))
+                    writerCores.insert(coreOp.getOperation());
+                  else
+                    readerCores.insert(coreOp.getOperation());
+                }
+              }
+              if (opaqueCall)
+                ((int)i == lastMemrefIdx ? writerCores : readerCores)
+                    .insert(coreOp.getOperation());
+            }
+          });
+        }
+        bool crossCoreHandoff = false;
+        if (!writerCores.empty())
+          for (Operation *r : readerCores)
+            if (!writerCores.contains(r)) {
+              crossCoreHandoff = true;
+              break;
+            }
+
+        // Private scratch: one copy per core.
+        if (!crossCoreHandoff) {
+          for (auto coreOp : coreOps) {
+            OpBuilder builder(coreOp);
+            builder.setInsertionPointToStart(&coreOp.getBody().front());
+            auto outlinedL1Alloc = builder.clone(*memref.getDefiningOp());
+            for (unsigned i = 0; i < memref.getDefiningOp()->getNumResults();
+                 i++)
+              replaceAllUsesInRegionWith(memref.getDefiningOp()->getResult(i),
+                                         outlinedL1Alloc->getResult(i),
+                                         coreOp.getBody());
+          }
+          continue;
+        }
+
         auto diag = memref.getDefiningOp()->emitOpError()
                     << "L1 buffer is shared by " << coreOps.size()
                     << " cores, but no tile has legal memory affinity with "
@@ -2846,8 +2911,6 @@ LogicalResult createAIEModulesAndOutlineCores(
         AIE::CoreOp firstCore = *coreOps.begin();
         auto aie_device =
             firstCore.getTileOp()->getParentOfType<AIE::DeviceOp>();
-        // Whether any core of the device can address a neighbouring core's
-        // memory at all; if none can, no placement helps.
         auto anyCoreSharesMemory = [](const AIE::AIETargetModel &tm) {
           for (int c = 0; c < tm.columns(); c++)
             for (int r = 0; r < tm.rows(); r++) {
@@ -2865,7 +2928,6 @@ LogicalResult createAIEModulesAndOutlineCores(
           diag << " Note: compute tiles on this target have no load/store "
                   "interface to a neighbouring tile's data memory, so shared "
                   "L1 between cores is not available at any placement.";
-        // Sorted for a deterministic note.
         SmallVector<std::pair<int, int>> at;
         for (AIE::CoreOp c : coreOps)
           at.push_back({c.getTileOp().getCol(), c.getTileOp().getRow()});

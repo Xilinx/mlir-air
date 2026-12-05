@@ -3687,6 +3687,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // Tasks in flight per shim feed channel: the shim DMA task queue depth,
   // which a channel holds regardless of how large its tasks are.
   static constexpr unsigned kShimFeedsInFlight = 4;
+  // MM2S feeds in flight per shim tile (#2194). A tile has several channels
+  // (e.g. QIn + KVIn on FlashAttention cols 4-7); the per-channel cap alone
+  // can still exhaust the 16-BD/tile budget. Hand-ordered peak is ~12 on the
+  // busiest FA tile and ~8 on the others -- 12 is the safe shared ceiling.
+  static constexpr unsigned kShimFeedsPerTile = 12;
 
   // Track pending main device creation - stores info needed to create main
   // device AFTER all argument-modifying patterns have run
@@ -4318,6 +4323,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     });
 
     // Bound how far one shim feed channel may run ahead of its siblings.
+    // Multi-herd segments (e.g. GEMM engine + FlashAttention, #2194) also
+    // go through the weave: herd separation + GpOut-bounded group pacing
+    // inside boundShimFeedBursts keep the second herd from being round-
+    // robin'd into the first, and awaitInChannelOrder adds a per-shim-tile
+    // MM2S in-flight cap on top of the per-channel one.
     if (failed(boundShimFeedBursts(module))) {
       signalPassFailure();
       return;
@@ -4640,6 +4650,37 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                                       (int64_t)allocOp.getChannelDir());
         return nameOfChannel.try_emplace(key, sym).first->second;
       };
+      // Shim column of a task's allocation, if it resolves to a tile.
+      auto shimColOf =
+          [&](AIEX::DMAConfigureTaskForOp cfg) -> std::optional<int> {
+        auto allocOp = AIE::ShimDMAAllocationOp::getForSymbol(
+            device, cfg.getAlloc().getLeafReference().getValue());
+        if (!allocOp)
+          return std::nullopt;
+        int col = getColFromTileValue(allocOp.getTile());
+        if (col < 0)
+          return std::nullopt;
+        return col;
+      };
+      // Herd that owns each compute column (from air.herd_name on cores).
+      // Shim traffic on that column is attributed to the same herd, so two
+      // herds on disjoint column ranges (engine 0-3, FlashAttention 4-7) do
+      // not share one woven burst -- Xilinx/mlir-air#2194.
+      llvm::DenseMap<int, StringRef> herdOfCol;
+      device.walk([&](AIE::CoreOp core) {
+        auto name = core->getAttrOfType<StringAttr>("air.herd_name");
+        if (!name)
+          return;
+        herdOfCol.try_emplace(core.getTileOp().getCol(), name.getValue());
+      });
+      auto herdOf = [&](AIEX::DMAConfigureTaskForOp cfg) -> StringRef {
+        if (auto col = shimColOf(cfg)) {
+          auto it = herdOfCol.find(*col);
+          if (it != herdOfCol.end())
+            return it->second;
+        }
+        return StringRef();
+      };
       // A drain's position among the feeds is not load-bearing: air-to-std
       // armed it early, and any feed that reads it back is preceded by an
       // await of it.
@@ -4762,6 +4803,97 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               });
             return;
           }
+          bool readsBack = llvm::any_of(
+              run, [](const Unit &u) { return !u.prefix.empty(); });
+          // #2194: FlashAttention (and similar multi-channel herds) emit S2MM
+          // drains in waves between MM2S feed waves -- e.g. 64 QIn/KVIn, 5
+          // GpOut, 64 feeds, 5 GpOut, ... . Scheduling those midDrains at
+          // endSlot starts feeds with no live sink and hangs on the NPU.
+          // Pace each wave as a head group: arm the wave's drains, emit the
+          // feeds that precede that wave's pos (woven + channel-capped),
+          // await the drains, then the next wave -- matching the hand-ordered
+          // schedule (next group's feeds only after the previous GpOut await).
+          // Skip when any feed reads a drain back (streaming read-back has
+          // its own slotting) or when midDrain positions do not form clear
+          // waves (every drain a unique pos).
+          auto midDrainWaves = [&]() {
+            SmallVector<std::pair<unsigned, SmallVector<Unit>>> waves;
+            for (const Unit &u : midDrains) {
+              if (waves.empty() || waves.back().first != u.pos)
+                waves.push_back({u.pos, {}});
+              waves.back().second.push_back(u);
+            }
+            return waves;
+          };
+          auto waves = midDrainWaves();
+          bool wavePaced = !readsBack && waves.size() >= 2 &&
+                           llvm::all_of(waves, [](const auto &w) {
+                             return w.second.size() >= 2;
+                           });
+          if (wavePaced) {
+            SmallVector<Unit> leading = drains;
+            drains.clear();
+            midDrains.clear();
+            unsigned feedCursor = 0;
+            for (unsigned gi = 0; gi < waves.size(); gi++) {
+              unsigned f0 = feedCursor;
+              unsigned f1 = std::min(waves[gi].first, (unsigned)run.size());
+              if (f1 < f0)
+                f1 = f0;
+              feedCursor = f1;
+              SmallVector<Unit> groupDrains;
+              if (gi == 0)
+                llvm::append_range(groupDrains, leading);
+              llvm::append_range(groupDrains, waves[gi].second);
+
+              for (Unit &d : groupDrains) {
+                d.cfg.setIssueToken(true);
+                d.cfg->moveBefore(fence);
+                d.start->moveBefore(fence);
+              }
+
+              SmallVector<Unit> sub(run.begin() + f0, run.begin() + f1);
+              llvm::MapVector<StringRef, SmallVector<Unit>> byChan;
+              unsigned rounds = 0;
+              for (Unit &u : sub) {
+                auto &ch = byChan[u.chan];
+                u.round = ch.size();
+                rounds = std::max<unsigned>(rounds, ch.size() + 1);
+                ch.push_back(u);
+              }
+              for (unsigned r = 0; r < rounds; r++) {
+                for (auto &kv : byChan) {
+                  if (r >= kv.second.size())
+                    continue;
+                  const Unit &u = kv.second[r];
+                  u.cfg->moveBefore(fence);
+                  u.start->moveBefore(fence);
+                }
+              }
+              for (auto &kv : byChan)
+                capChannel(kv.second,
+                           [&](unsigned i) { return kv.second[i].start; });
+
+              OpBuilder b(fence);
+              for (Unit &d : groupDrains) {
+                AIEX::DMAAwaitTaskOp::create(b, fence->getLoc(),
+                                             d.cfg.getResult());
+                for (auto *u : d.cfg.getResult().getUsers())
+                  if (isa<AIEX::DMAFreeTaskOp>(u))
+                    staleFrees.push_back(u);
+              }
+            }
+            // Any feeds after the last wave pos (rare) stay in program order.
+            if (feedCursor < run.size()) {
+              for (unsigned i = feedCursor; i < run.size(); i++) {
+                run[i].cfg->moveBefore(fence);
+                run[i].start->moveBefore(fence);
+              }
+            }
+            for (Operation *a : trailing)
+              a->moveBefore(fence);
+            return;
+          }
           // Slots 2*r and 2*r+1 are respectively before and after round r's
           // ordinary feeds. Emit early drains, ordinary feeds, late drains,
           // then read-back waits and their feeds. All constraints below use
@@ -4770,8 +4902,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           // cannot share a round if the later one's wait must follow the
           // earlier one's start.
           llvm::MapVector<StringRef, SmallVector<Unit>> byChan;
-          bool readsBack = llvm::any_of(
-              run, [](const Unit &u) { return !u.prefix.empty(); });
           unsigned rounds = 0;
           unsigned before = 0;
           for (Unit &u : run) {
@@ -5149,6 +5279,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                 llvm::any_of(group, [&](AIEX::DMAAwaitTaskOp a) {
                   return guardsReadBack(a, feed);
                 })) {
+              // A read-back into a different herd must not join this burst
+              // (see herdOf / #2194). Flush so the await fences the producer
+              // herd before the consumer herd's feeds begin.
+              StringRef feedHerd = herdOf(feed);
+              if (!run.empty() && !feedHerd.empty()) {
+                auto otherHerd = [&](const Unit &u) {
+                  StringRef h = herdOf(u.cfg);
+                  return !h.empty() && h != feedHerd;
+                };
+                if (llvm::any_of(run, otherHerd) ||
+                    llvm::any_of(drains, otherHerd) ||
+                    llvm::any_of(midDrains, otherHerd) ||
+                    llvm::any_of(pendingDrains, otherHerd)) {
+                  flush(&o);
+                  reset();
+                }
+              }
               for (AIEX::DMAAwaitTaskOp a : group)
                 travelling.insert(a);
               pendingAwaits.push_back(&o);
@@ -5158,6 +5305,77 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(&o)) {
             Operation *start = singleStart(cfg);
             StringRef chan = channelOf(cfg);
+            // Keep one herd per burst: a shim task for another herd ends the
+            // current run so its channels are not round-robin woven into the
+            // first herd's feeds (#2194).
+            auto endsHerdBurst = [&]() {
+              StringRef h = herdOf(cfg);
+              if (h.empty())
+                return false;
+              auto other = [&](const Unit &u) {
+                StringRef uh = herdOf(u.cfg);
+                return !uh.empty() && uh != h;
+              };
+              return llvm::any_of(run, other) || llvm::any_of(drains, other) ||
+                     llvm::any_of(midDrains, other) ||
+                     llvm::any_of(pendingDrains, other);
+            };
+            if (start && (isDrain(cfg) || isReorderable(cfg)) &&
+                endsHerdBurst()) {
+              // Remember the herd we are leaving so its drain awaits that
+              // still sit among the new herd's feeds can be pulled to this
+              // boundary -- otherwise they fence the new herd mid-burst and
+              // the GpOut-bounded group pacing never sees feeds+drains
+              // together (#2194).
+              StringRef oldHerd;
+              for (const Unit &u : run) {
+                oldHerd = herdOf(u.cfg);
+                if (!oldHerd.empty())
+                  break;
+              }
+              if (oldHerd.empty()) {
+                for (const Unit &u : drains) {
+                  oldHerd = herdOf(u.cfg);
+                  if (!oldHerd.empty())
+                    break;
+                }
+              }
+              flush(&o);
+              reset();
+              if (!oldHerd.empty()) {
+                SmallVector<Operation *> hoist;
+                for (Operation *n = o.getNextNode(); n; n = n->getNextNode()) {
+                  if (isMemoryEffectFree(n))
+                    continue;
+                  if (auto a = dyn_cast<AIEX::DMAAwaitTaskOp>(n)) {
+                    auto d = a.getTask()
+                                 .getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+                    if (d && herdOf(d) == oldHerd)
+                      hoist.push_back(n);
+                    continue;
+                  }
+                  if (auto free = dyn_cast<AIEX::DMAFreeTaskOp>(n)) {
+                    auto d = free.getTask()
+                                 .getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+                    if (d && herdOf(d) == oldHerd)
+                      hoist.push_back(n);
+                    continue;
+                  }
+                  if (auto c = dyn_cast<AIEX::DMAConfigureTaskForOp>(n)) {
+                    StringRef h = herdOf(c);
+                    // Next task of the herd we left: stop scanning.
+                    if (h == oldHerd)
+                      break;
+                    continue;
+                  }
+                  if (isa<AIEX::DMAStartTaskOp>(n))
+                    continue;
+                  break;
+                }
+                for (Operation *a : hoist)
+                  a->moveBefore(&o);
+              }
+            }
             if (start && isDrain(cfg)) {
               (run.empty() ? drains : pendingDrains)
                   .push_back({cfg, start, chan, {}, (unsigned)run.size()});
@@ -5751,11 +5969,12 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // token right after it, instead of holding their descriptors to the end.
   //
   // It also caps each feed channel at kShimFeedsInFlight started tasks that
-  // are neither awaited nor freed. boundShimFeedBursts caps each run of feeds
-  // on its own, but a drain await that ends one run leaves that run's feeds in
+  // are neither awaited nor freed, and each shim tile at kShimFeedsPerTile
+  // MM2S feeds (#2194). boundShimFeedBursts caps each run of feeds on its
+  // own, but a drain await that ends one run leaves that run's feeds in
   // flight, and the next run counts from zero; past the shim's descriptors,
-  // BD assignment fails. A start that would exceed the cap first awaits the
-  // channel's oldest open task.
+  // BD assignment fails. A start that would exceed either cap first awaits
+  // the oldest open task on that channel / tile.
   void awaitInChannelOrder(ModuleOp module) {
     module.walk([&](AIE::RuntimeSequenceOp seq) {
       auto device = seq->getParentOfType<AIE::DeviceOp>();
@@ -5766,6 +5985,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                    : AIE::ShimDMAAllocationOp();
         return alloc && alloc.getChannelDir() == AIE::DMAChannelDir::MM2S;
       };
+      auto tileColOf = [&](AIEX::DMAConfigureTaskForOp cfg) -> int {
+        if (!device)
+          return -1;
+        auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(
+            device, cfg.getAlloc().getLeafReference().getValue());
+        if (!alloc)
+          return -1;
+        return getColFromTileValue(alloc.getTile());
+      };
       SmallVector<Block *> blocks;
       seq.getBody().walk([&](Block *b) { blocks.push_back(b); });
       for (Block *blk : blocks) {
@@ -5775,12 +6003,29 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         using ChannelKey = std::pair<int64_t, StringRef>;
         llvm::MapVector<ChannelKey, SmallVector<AIEX::DMAConfigureTaskForOp>>
             open;
+        // Open MM2S feeds per shim column (for kShimFeedsPerTile).
+        llvm::MapVector<int, SmallVector<AIEX::DMAConfigureTaskForOp>> openTile;
         llvm::SmallPtrSet<Operation *, 16> released;
         SmallVector<Operation *> stale;
         auto channelOf = [](AIEX::DMAConfigureTaskForOp cfg) -> ChannelKey {
           if (auto hw = shimChannelOf(cfg))
             return {*hw, StringRef()};
           return {-1, cfg.getAlloc().getLeafReference().getValue()};
+        };
+        auto releaseFromTile = [&](AIEX::DMAConfigureTaskForOp cfg) {
+          int col = tileColOf(cfg);
+          if (col >= 0)
+            llvm::erase(openTile[col], cfg);
+        };
+        auto awaitOldest = [&](AIEX::DMAConfigureTaskForOp oldest,
+                               Operation *beforeOp) {
+          oldest.setIssueToken(true);
+          OpBuilder before(beforeOp);
+          AIEX::DMAAwaitTaskOp::create(before, beforeOp->getLoc(),
+                                       oldest.getResult());
+          released.insert(oldest);
+          llvm::erase(open[channelOf(oldest)], oldest);
+          releaseFromTile(oldest);
         };
         for (Operation &o : llvm::make_early_inc_range(*blk)) {
           // A task of this block awaited or freed in a nested region, on
@@ -5796,8 +6041,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               auto cfg = task
                              ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
                              : AIEX::DMAConfigureTaskForOp();
-              if (cfg && cfg->getBlock() == blk)
+              if (cfg && cfg->getBlock() == blk) {
                 llvm::erase(open[channelOf(cfg)], cfg);
+                releaseFromTile(cfg);
+              }
             });
             continue;
           }
@@ -5808,15 +6055,20 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               continue;
             auto &pending = open[channelOf(cfg)];
             if (isFeed(cfg) && pending.size() >= kShimFeedsInFlight) {
-              AIEX::DMAConfigureTaskForOp oldest = pending.front();
-              oldest.setIssueToken(true);
-              OpBuilder before(start);
-              AIEX::DMAAwaitTaskOp::create(before, start.getLoc(),
-                                           oldest.getResult());
-              released.insert(oldest);
-              pending.erase(pending.begin());
+              awaitOldest(pending.front(), start);
             }
-            pending.push_back(cfg);
+            int col = tileColOf(cfg);
+            if (isFeed(cfg) && col >= 0) {
+              auto &tilePending = openTile[col];
+              while (tilePending.size() >= kShimFeedsPerTile) {
+                awaitOldest(tilePending.front(), start);
+              }
+            }
+            // Re-fetch pending: awaitOldest may have erased from open[].
+            auto &pending2 = open[channelOf(cfg)];
+            pending2.push_back(cfg);
+            if (isFeed(cfg) && col >= 0)
+              openTile[col].push_back(cfg);
             continue;
           }
           if (auto free = dyn_cast<AIEX::DMAFreeTaskOp>(&o)) {
@@ -5830,6 +6082,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             }
             auto &pending = open[channelOf(cfg)];
             llvm::erase(pending, cfg);
+            releaseFromTile(cfg);
             released.insert(cfg);
             continue;
           }
@@ -5859,8 +6112,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
               AIEX::DMAFreeTaskOp::create(after, await.getLoc(),
                                           older.getResult());
             released.insert(older);
+            releaseFromTile(older);
           }
           released.insert(cfg);
+          releaseFromTile(cfg);
           pending.erase(pending.begin(), std::next(it));
         }
         for (Operation *op : stale)
