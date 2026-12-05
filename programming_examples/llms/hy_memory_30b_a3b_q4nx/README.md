@@ -1,6 +1,6 @@
-# Hy-Memory-30B-A3B Q4NX decode on AMD NPU2
+# Hy-Memory-30B-A3B Q4NX prefill + decode on AMD NPU2
 
-Text generation (greedy autoregressive decode, batch 1) of
+Text generation (prefill and greedy autoregressive decode, batch 1) of
 [`tencent/Hy-Memory-30B-A3B`](https://huggingface.co/tencent/Hy-Memory-30B-A3B)
 with the MLIR-AIR dialect, on FastFlowLM's weights
 [`FastFlowLM/Hy-Memory-30B-A3B-NPU2`](https://huggingface.co/FastFlowLM/Hy-Memory-30B-A3B-NPU2)
@@ -11,10 +11,12 @@ example (whose attention and expert shapes this model shares) with the
 [Qwen3.6-35B-A3B](../qwen36_35b_a3b_q4nx) example's shared expert, and a
 router kernel of its own.
 
+- **prefill**: the prompt in 128-row chunks on the shared fused prefill
+  device. Every projection and expert GEMM and the attention are ops of one
+  xclbin; the router, GLU, norms and RoPE run on the host.
 - **decode**: **one NPU dispatch per token for the 48 layers**, the router
   choosing and fetching each layer's experts on device, then a second dispatch
-  for the Q8 LM head. The KV cache stays on the device across tokens. The
-  prompt goes through the decode a token at a time.
+  for the Q8 LM head. The KV cache stays on the device across tokens.
 
 ## Architecture
 
@@ -43,10 +45,15 @@ GGUF, in the block formats of the Qwen3.5 / 3.6 examples' bundles:
 - bf16 for the embedding, norms, q/k norms and router; float32 for the expert
   bias.
 
-The decode takes the Q4_K blocks as stored. The experts of all 48 layers sit in
+How each side takes them:
+
+- **Decode**: the Q4_K blocks as stored. The experts of all 48 layers sit in
   one buffer (`WE`) that the router core reads at the chosen experts' offsets;
   each layer's attention projections and shared expert in another (`WD`), its
   norms, bias block and router blocks in a third.
+- **Prefill**: the same blocks in the fused prefill device's layout of them
+  (`hostops.q4k_prefill`), its own copy of the dense projections and of the
+  experts, the shared expert as one more expert of each layer.
 
 Layer 0's dense FFN runs as the MoE block: 6912 = 9 x 768, so its gate/up rows
 and down columns split into nine expert-shaped chunks. Chunks 0-7 take the
@@ -70,6 +77,13 @@ The router kernel computes the sigmoid in float32 on the vector unit (exp by
 range reduction and a polynomial, the reciprocal by Newton steps): the bias
 decides near-ties of the scores, which the AIE2P's bf16 exp2 would flip.
 
+Prefill (`prefill.py`, device spec `fused_spec.py`) is the Qwen3-Coder
+example's with the router changed and the shared expert as expert slot 128 of
+each layer, every row routed to it with weight 1. Layer 0's nine chunks are
+slots 0-7 and 128, all with weight 1. After prefill the host writes the
+prompt's K / V rows into the decode's cache, and the LM head takes the last
+row for the first token.
+
 ## Rounding
 
 The decode compiles its kernels with `-DDECODE_ROUND_NEAREST`, so accum ->
@@ -90,11 +104,13 @@ next token.
 - **`make verify`** (`run_npu2_verify.lit`): the router kernel on random and
   real logits against float64; the GLU, RMS and GEMV kernels' bf16 outputs
   bit for bit against round-to-nearest with this model's flags and against
-  floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`); the LM head against the reference; the prompt
-  through the decode and its greedy tokens against the reference's; the same
-  across a read length boundary; the reference against HF;
-  then the shared [verify](../verify) top-k token-set gate of the NPU against
-  the bf16 checkpoint.
+  floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`);
+  the LM head against the reference; the fused prefill's last-row logits
+  against it (300 tokens); the prompt prefilled into the decode and its greedy
+  tokens against the reference's; the prompt a token at a time across a read
+  length boundary; the reference against HF; then the shared
+  [verify](../verify) top-k token-set gate of the NPU against the bf16
+  checkpoint.
 
 ## Results
 
@@ -104,8 +120,12 @@ NPU2 (Strix Halo), NPU otherwise idle.
 | --- | --- |
 | decode, 1024-token context | 46.8 ms/token (21.4 tok/s): layers 41.0 ms + LM head 5.7 ms |
 | decode, 4096-token context | 57.0 ms/token (17.5 tok/s): layers 51.3 ms + LM head 5.7 ms |
+| prefill, 1024-token prompt | 1.75 s |
+| prefill, 2048-token prompt | 3.06 s |
+| prefill, 4096-token prompt | 6.62 s |
 
-`make profile`: 20 tokens at a fixed context.
+Decode: `make profile` (20 tokens at a fixed context). Prefill: `make
+profile-prefill`, the experts resident.
 
 ## Prerequisites
 
@@ -119,10 +139,12 @@ NPU2 (Strix Halo), NPU otherwise idle.
 
 ```bash
 make compile                  # the decode ELF (MAXL = 64) and the LM head
-make run PROMPT="The capital of France"   # greedy decode, vs the CPU reference
+make compile-fused-prefill    # the prefill device
+make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
 make verify                   # the gate
 make profile CTX=1024         # decode time per token at a 1024-token context
 make profile-decode           # decode tok/s at each of CONTEXTS
+make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
 ```
 
 ## Tests
@@ -137,10 +159,12 @@ make profile-decode           # decode tok/s at each of CONTEXTS
 
 | File | Purpose |
 | --- | --- |
-| `hy_memory_30b_a3b_q4nx_inference.py` | End to end: the prompt and the generated tokens through the decode; tok/s; `make run` / `profile` |
-| `hy_memory_30b_a3b_q4nx_decode.py` | The 48-layer decode ELF and the LM head dispatch (`HyDecoder`) |
+| `hy_memory_30b_a3b_q4nx_inference.py` | End to end: the prompt (fused prefill or decode), then the decode; TTFT and tok/s; `make run` / `profile` |
+| `hy_memory_30b_a3b_q4nx_decode.py` | The 48-layer decode ELF, the LM head dispatch, the prefill hand-off (`HyDecoder`) |
 | `attn_layer.py`, `moe_block.py` | A layer's shapes and weight layout: attention, shared expert, experts, bias block |
 | `kernels/router_hy.cc` | The sigmoid router (and the dense layer's flag) |
+| `prefill.py` | The prefill on the fused prefill device (`HyPrefill`) |
+| `fused_spec.py`, `fused_build.py` | The prefill device: GEMM shapes, attention groups, build |
 | `lm_head.py` | The LM head alone, against the reference |
 | `kernel_tests/common.py` | The kernels compiled at this model's sizes and flags |
 | `kernel_tests/router.py`, `kernel_tests/rounding.py` | The router kernel's test; the rounding mode and epsilon of the GLU, RMS and GEMV kernels |
@@ -155,6 +179,6 @@ make profile-decode           # decode tok/s at each of CONTEXTS
   for this).
 - The decode's KV cache length (`MAXL`) is compiled in; `READS` adds ELFs that
   read fewer positions (as in the Qwen3-Coder example).
-- No batched prefill yet: a prompt costs one decode step per token.
-- The kernels are the Qwen3.6 example's, so that example's
+- Prompts up to the prefill device's `FUSED_MAX_LEN` (default 4096).
+- The kernels and the host GLU are the Qwen3.6 example's, so that example's
   directory is needed alongside this one.
