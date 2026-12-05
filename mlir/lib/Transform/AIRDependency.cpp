@@ -554,28 +554,6 @@ public:
         else
           return;
 
-        // Preserve any existing async dependency edges in the input IR, before
-        // creating new ones.
-        if (auto execute_op = dyn_cast_if_present<air::ExecuteOp>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::ExecuteOp>(dep, execute_op);
-          }
-        } else if (auto dma_op = dyn_cast_if_present<air::DmaMemcpyNdOp>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::DmaMemcpyNdOp>(dep, dma_op);
-          }
-        } else if (auto channel_op =
-                       dyn_cast_if_present<air::ChannelInterface>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::ChannelInterface>(dep, channel_op);
-          }
-        } else if (auto hier_op =
-                       dyn_cast_if_present<air::HierarchyInterface>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::HierarchyInterface>(dep, hier_op);
-          }
-        }
-
         SmallVector<partialMemref, 1> sink_op_memref_reads;
         SmallVector<partialMemref, 1> sink_op_memref_writes;
         SmallVector<Value, 1> sink_op_scalar_ins;
