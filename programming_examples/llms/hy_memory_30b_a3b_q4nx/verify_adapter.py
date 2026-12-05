@@ -5,9 +5,13 @@
 
 Drives the decode `make run` uses: the 48 layers in one dispatch and the LM
 head in a second, per token. The prompt goes through the decode a token at a
-time. The NPU runs FastFlowLM's bundle (Q4_K projections and experts, Q8 LM
-head, quantized from the checkpoint below); the gate compares it against that
-checkpoint's bf16 forward.
+time. prefill_logits() (accuracy.py --path prefill, lm_eval loglikelihood)
+runs the prompt on the fused prefill device instead (FUSED_PREFILL_DIR) and
+every requested row through the decode's LM head. The NPU runs FastFlowLM's
+bundle (Q4_K projections and experts, Q8 LM head, quantized from the
+checkpoint below); the gate compares it against that checkpoint's bf16
+forward, and build_dequant_hf_model gives accuracy.py that checkpoint with the
+bundle's values in place of its own.
 
 The decode builds in ./build_verify. Pointed at via
 `--runner=hy_memory_30b_a3b_q4nx.verify_adapter`.
@@ -90,6 +94,93 @@ def build_hf_model(npu_model_name: str, hf_ref_model: str, config):
     return load_bf16(hf_ref_model)
 
 
+def q4k_values(reader, name, rows, K, path):
+    """The values the NPU's GEMMs take for the Q4_K tensor `name` on `path`.
+    The decode reads the blocks as stored, w = d * sc * q + dmin * m exactly.
+    The prefill device holds each group's d * sc and dmin * m rounded to bf16
+    (hostops q4k_prefill) and dequantizes from those."""
+    if path == "decode":
+        return reader.dequant(name, rows, K)
+    q, sc, mn = reader.q4(name, rows, K)
+    return q * np.repeat(sc, _w.G, 1) + np.repeat(mn, _w.G, 1)
+
+
+def expert_values(Wt, layer, parts, shape, path):
+    """HF's stacked [experts, rows, K] parameter from the bundle's per-layer
+    expert tensors, one expert at a time: gate_up_proj joins an expert's gate
+    and up rows, down_proj is its down rows."""
+    E, rows, K = shape
+    n = rows // len(parts)
+    out = np.empty(shape, np.float32)
+    for e in range(E):
+        for i, p in enumerate(parts):
+            name = _w.name(layer, f"mlp.{p}_exps_proj.weight")
+            sub = Wt.rows(name, e * n, (e + 1) * n)
+            out[e, i * n : (i + 1) * n] = q4k_values(sub, name, n, K, path)
+    return out
+
+
+# HF parameter suffix -> bundle tensor suffix, per layer kind
+_ATTN = {
+    f"self_attn.{p}.weight": f"self_attn.{p}.weight"
+    for p in ("q_proj", "k_proj", "v_proj", "o_proj")
+}
+_DENSE = {
+    f"mlp.{p}_proj.weight": f"mlp.{p}_proj.weight" for p in ("gate", "up", "down")
+}
+_SHARED = {
+    f"mlp.shared_experts.{p}_proj.weight": f"mlp.share_{p}_exps_proj.weight"
+    for p in ("gate", "up", "down")
+}
+_EXPERTS = {
+    "mlp.experts.gate_up_proj": ("gate", "up"),
+    "mlp.experts.down_proj": ("down",),
+}
+
+
+def dequant_weights(Wt, n_layers, path):
+    """(HF parameter, fn(shape) -> values) for every tensor the NPU runs from
+    the bundle `Wt` in a form other than the checkpoint's: the attention
+    projections, dense FFN, shared expert and experts (Q4_K, q4k_values) and
+    the LM head (Q8, the same on both paths: prefill rows go through the
+    decode's LM head). The embedding, norms, router and expert bias are the
+    checkpoint's values unchanged."""
+    from dequant_reference import LM_HEAD
+
+    weights = [(LM_HEAD, lambda shape: Wt.dequant("lm_head.weight", *shape))]
+    for l in range(n_layers):
+        L = f"model.layers.{l}."
+        tensors = dict(_ATTN, **(_DENSE if _w.is_dense(l) else _SHARED))
+        for hf, part in tensors.items():
+            name = _w.name(l, part)
+            weights.append(
+                (L + hf, lambda shape, n=name: q4k_values(Wt, n, *shape, path))
+            )
+        if _w.is_dense(l):
+            continue
+        for hf, parts in _EXPERTS.items():
+            weights.append(
+                (
+                    L + hf,
+                    lambda shape, l=l, parts=parts: expert_values(
+                        Wt, l, parts, shape, path
+                    ),
+                )
+            )
+    return weights
+
+
+def build_dequant_hf_model(
+    npu_model_name: str, hf_ref_model: str, config, path: str = "decode"
+):
+    """The `make accuracy ACC_REF=dequant` reference: the bf16 checkpoint
+    (load_bf16) with the values the NPU runs on `path` (dequant_weights)."""
+    from dequant_reference import dequantized_reference
+
+    weights = dequant_weights(_w.HyMemoryQ4nx(), config.n_layers, path)
+    return dequantized_reference(hf_ref_model, weights, model=load_bf16(hf_ref_model))
+
+
 def build_runner(
     model_name: str,
     config,
@@ -112,6 +203,7 @@ class NpuRunner:
         import hy_memory_30b_a3b_q4nx_decode as dec
 
         self._w = _w.HyMemoryQ4nx()
+        self._pf = None
         self._lock = filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock"))
         self._lock.acquire()
         build = (Path.cwd() / "build_verify").resolve()
@@ -125,6 +217,8 @@ class NpuRunner:
             os.chdir(here)
 
     def __del__(self):
+        # the prefill's hardware contexts go before the lock that covers them
+        self._pf = None
         lock = getattr(self, "_lock", None)
         if lock is not None and lock.is_locked:
             lock.release()
@@ -147,6 +241,37 @@ class NpuRunner:
             final_hidden_normed=np.empty((0,), np.float32),
             logits_at_pred=logits,
             top1_token=int(logits.argmax()),
+        )
+
+    def _prefill(self):
+        """The fused prefill engine, built on first use."""
+        if self._pf is None:
+            import prefill as P
+
+            fused = os.environ.get("FUSED_PREFILL_DIR")
+            if not fused or not (Path(fused) / "manifest.json").is_file():
+                raise SystemExit(
+                    "prefill_logits needs the fused prefill build in"
+                    f" FUSED_PREFILL_DIR (now {fused!r}): make compile-fused-prefill"
+                )
+            self._pf = P.HyPrefill(Path(fused), self._w)
+        return self._pf
+
+    def prefill_logits(self, prompt_tokens: np.ndarray, logits_from: int):
+        """Logits of the prompt's rows from logits_from on, from one fused
+        prefill: each row's hidden state through the decode's LM head, as
+        `make run` takes the last row's. The decode's KV cache is untouched."""
+        ids = [int(t) for t in prompt_tokens]
+        pf = self._prefill()
+        x = pf.prefill(ids)
+        # its hardware contexts slow the decode's dispatches
+        pf.suspend()
+        xb = x[logits_from:].astype(bfloat16)
+        return np.stack(
+            [
+                np.asarray(self.dec.head(r, logits_from + i + 1), np.float32)
+                for i, r in enumerate(xb)
+            ]
         )
 
     def decode_step(self, input_token: int, current_pos: int) -> DecodeStepRecord:
