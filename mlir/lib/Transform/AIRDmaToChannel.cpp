@@ -128,6 +128,35 @@ static scf::YieldOp generateYieldAndOrReduceToScfLoop(OpBuilder &builder,
       if (leaves.empty())
         wa_op.getAsyncDependenciesMutable().append(t);
     }
+    // Whether an op waiting on `t`, directly or through ops in the body, sits
+    // in a branch op's regions: it may not run in a trip.
+    auto waitedOnInRegion = [&](Value t) {
+      llvm::DenseSet<Value> seen;
+      SmallVector<Value> work{t};
+      while (!work.empty()) {
+        Value v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        for (Operation *user : v.getUsers()) {
+          if (user == wa_op)
+            continue;
+          if (user->getBlock() != scf_loop.getBody())
+            return true;
+          for (Value r : user->getResults())
+            if (isa<air::AsyncTokenType>(r.getType()))
+              work.push_back(r);
+        }
+      }
+      return false;
+    };
+    // Such a token is waited on itself, so that every trip passes it on.
+    for (Value t : inputTokens)
+      if (!llvm::is_contained(wa_op.getAsyncDependencies(), t) &&
+          waitedOnInRegion(t)) {
+        SmallVector<Value> deps{t};
+        llvm::append_range(deps, wa_op.getAsyncDependencies());
+        wa_op.getAsyncDependenciesMutable().assign(deps);
+      }
     // A region op with no async operands (an scf.index_switch) is not reached
     // from the loop's tokens; its dangling results are waited on too.
     for (Operation &op : scf_loop.getBody()->without_terminator())

@@ -1616,6 +1616,24 @@ private:
         addAsyncDependencyIfNew(async_op, asyncTokenIterArg);
       }
     }
+    // Ops in the regions of a branch op in the body run in the body's
+    // iterations too.
+    std::function<void(Operation *)> connectBranch = [&](Operation *branch) {
+      for (Region &r : branch->getRegions()) {
+        if (r.empty())
+          continue;
+        for (Operation &child : r.front()) {
+          if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(child))
+            connectBranch(&child);
+          else if (auto async_op = dyn_cast<air::AsyncOpInterface>(child))
+            if (!isNotLoopCarriedOp(async_op))
+              addAsyncDependencyIfNew(async_op, asyncTokenIterArg);
+        }
+      }
+    };
+    for (Operation &child : *new_loop_op.getBody())
+      if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(child))
+        connectBranch(&child);
 
     return new_loop_op;
   }
