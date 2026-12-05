@@ -521,3 +521,52 @@ module {
     return
   }
 }
+
+// -----
+// Tile 0 fills x, sends, fills y, reads x, receives and reads y; tile 1 the
+// same with x and y swapped. Neither buffer's stretch from fill to read holds
+// both a send and a receive, but x's and y's overlap and together do: tile 1
+// may read y after tile 0 filled it. Neither is scratch a core owns.
+module {
+  air.channel @c0 [1, 1]
+  air.channel @c1 [1, 1]
+  func.func @scratch_crossing_windows() {
+    %c2 = arith.constant 2 : index
+    %c1 = arith.constant 1 : index
+    %x = memref.alloc() : memref<8xi32, 2 : i32>
+    %y = memref.alloc() : memref<4xi32, 2 : i32>
+    // expected-error@+2 {{kernel operand #0}}
+    // expected-error@+1 {{kernel operand #1}}
+    air.herd tile (%tx, %ty) in (%sx = %c2, %sy = %c1)
+        args(%bx = %x, %by = %y) : memref<8xi32, 2 : i32>, memref<4xi32, 2 : i32> {
+      %k0 = arith.constant 0 : index
+      %k1 = arith.constant 1 : index
+      %t = memref.alloc() : memref<1xi32, 2 : i32>
+      %o = memref.alloc() : memref<2xi32, 2 : i32>
+      %v = arith.index_cast %tx : index to i32
+      %first = arith.cmpi eq, %tx, %k0 : index
+      scf.if %first {
+        linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+        air.channel.put @c0[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+        linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+        %a = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+        air.channel.get @c1[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+        %b = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+        memref.store %a, %o[%k0] : memref<2xi32, 2 : i32>
+        memref.store %b, %o[%k1] : memref<2xi32, 2 : i32>
+      } else {
+        // expected-note@+1 {{access here}}
+        linalg.fill ins(%v : i32) outs(%by : memref<4xi32, 2 : i32>)
+        air.channel.put @c1[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+        // expected-note@+1 {{access here}}
+        linalg.fill ins(%v : i32) outs(%bx : memref<8xi32, 2 : i32>)
+        %a = memref.load %by[%k0] : memref<4xi32, 2 : i32>
+        air.channel.get @c0[] (%t[] [] []) : (memref<1xi32, 2 : i32>)
+        %b = memref.load %bx[%k0] : memref<8xi32, 2 : i32>
+        memref.store %a, %o[%k0] : memref<2xi32, 2 : i32>
+        memref.store %b, %o[%k1] : memref<2xi32, 2 : i32>
+      }
+    }
+    return
+  }
+}
