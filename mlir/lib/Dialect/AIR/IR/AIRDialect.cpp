@@ -467,16 +467,27 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return tokens;
   };
-  // Whether the sink uses a value (other than a token) that `def` defines.
-  auto sinkUsesResultOf = [&op](Operation *def) {
+  // Whether the sink, or an op waiting for it, uses a value (other than a
+  // token) that `def` defines.
+  std::optional<llvm::SetVector<Operation *>> sinkAndConsumers;
+  auto sinkUsesResultOf = [&](Operation *def) {
+    if (!sinkAndConsumers) {
+      sinkAndConsumers.emplace();
+      sinkAndConsumers->insert(op.getOperation());
+      air::walkAsyncTokenConsumers(op.getOperation(), *sinkAndConsumers);
+    }
     auto definedByDef = [def](Value v) {
       return v.getDefiningOp() == def && !isa<air::AsyncTokenType>(v.getType());
     };
-    if (llvm::any_of(op->getOperands(), definedByDef))
-      return true;
-    llvm::SetVector<Value> above;
-    getUsedValuesDefinedAbove(op->getRegions(), above);
-    return llvm::any_of(above, definedByDef);
+    for (Operation *user : *sinkAndConsumers) {
+      if (llvm::any_of(user->getOperands(), definedByDef))
+        return true;
+      llvm::SetVector<Value> above;
+      getUsedValuesDefinedAbove(user->getRegions(), above);
+      if (llvm::any_of(above, definedByDef))
+        return true;
+    }
+    return false;
   };
   llvm::SetVector<Value> newAsyncDeps; // don't include duplicates
   SmallVector<Value> directDeps;
@@ -489,7 +500,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     if (!visitedDeps.insert(v).second)
       continue;
     // don't include any false (RAR) dependencies
-    if (v.getDefiningOp()) {
+    if (v.getDefiningOp() && !sinkUsesResultOf(v.getDefiningOp())) {
       auto memrefsReadBySourceOp = getAllMemrefsAccessedByOp(
           v.getDefiningOp(), /*walkConsumers=*/false, getAllReadAccess);
       auto memrefsWrittenBySourceOp = getAllMemrefsAccessedByOp(
@@ -504,15 +515,15 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
           sourceOpTouchesMemref &&
           llvm::range_size(llvm::concat<Value>(*memrefsReadBySinkOp,
                                                *memrefsWrittenBySinkOp)) != 0;
-      // A reached dep only matters for the order it carries, unless the sink
-      // uses its op's results or shares a resource with it.
+      // A reached dep only matters for the order it carries, unless it shares
+      // a resource with the sink.
       if (i >= numListed && !(sourceOpTouchesMemref && sinkOpTouchesMemref)) {
         analyzeSink();
         bool sharesResource = llvm::any_of(
             resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
               return llvm::is_contained(*resourcesUsedBySinkOp, r);
             });
-        if (!sharesResource && !sinkUsesResultOf(v.getDefiningOp())) {
+        if (!sharesResource) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;

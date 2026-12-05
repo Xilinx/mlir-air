@@ -32,6 +32,22 @@
 // CHECK-NEXT: air.execute [%{{.*}}] {
 // CHECK-NEXT: memref.load
 
+// D waits for C and uses the index A computes; C reaches A only through B,
+// and B and C touch unrelated buffers.
+// CHECK-LABEL: func.func @consumer_uses_result
+// CHECK: %[[P:.*]], %[[I:.*]] = air.execute -> (index)
+// CHECK: %[[B:.*]] = air.execute [%[[P]]] {
+// CHECK: %[[C:.*]] = air.execute [%[[B]]] {
+// CHECK: air.execute [%[[C]]] {
+// CHECK-NEXT: memref.load %arg0[%[[I]]]
+
+// The execute computing the index the sink uses also reads memory the sink
+// does not touch.
+// CHECK-LABEL: func.func @producer_touches_memory
+// CHECK: %[[P:.*]], %[[I:.*]] = air.execute -> (index)
+// CHECK: air.execute [%[[P]]] {
+// CHECK-NEXT: memref.load %arg0[%[[I]]]
+
 // Nothing before B conflicts with C: C's dependency is dropped.
 // CHECK-LABEL: func.func @unrelated_path_dropped
 // CHECK: memref.copy %arg2, %arg1
@@ -90,6 +106,7 @@ func.func @through_loop(%a: memref<16xi32>, %x: memref<16xi32>, %y: memref<16xi3
   }
   return
 }
+
 func.func @uses_result_reached(%a: memref<16xi32>, %y: memref<16xi32>, %z: memref<16xi32>, %n: index) {
   %te, %i = air.execute -> (index) {
     %c1 = arith.constant 1 : index
@@ -102,6 +119,39 @@ func.func @uses_result_reached(%a: memref<16xi32>, %y: memref<16xi32>, %z: memre
   %t3 = air.execute [%t2] {
     %v = memref.load %a[%i] : memref<16xi32>
     memref.store %v, %a[%i] : memref<16xi32>
+  }
+  return
+}
+
+func.func @consumer_uses_result(%a: memref<16xi32>, %x: memref<16xi32>, %y: memref<16xi32>, %z: memref<16xi32>, %w: memref<16xi32>, %n: index) {
+  %ta, %i = air.execute -> (index) {
+    %c1 = arith.constant 1 : index
+    %s = arith.addi %n, %c1 : index
+    air.execute_terminator %s : index
+  }
+  %tb = air.execute [%ta] {
+    memref.copy %x, %y : memref<16xi32> to memref<16xi32>
+  }
+  %tc = air.execute [%tb] {
+    memref.copy %z, %w : memref<16xi32> to memref<16xi32>
+  }
+  %td = air.execute [%tc] {
+    %v = memref.load %a[%i] : memref<16xi32>
+    memref.store %v, %a[%i] : memref<16xi32>
+  }
+  return
+}
+
+func.func @producer_touches_memory(%a: memref<16xi32>, %x: memref<16xi32>, %y: memref<16xi32>, %z: memref<16xi32>) {
+  %c0 = arith.constant 0 : index
+  %te, %i = air.execute -> (index) {
+    %v = memref.load %x[%c0] : memref<16xi32>
+    %k = arith.index_cast %v : i32 to index
+    air.execute_terminator %k : index
+  }
+  %td = air.execute [%te] {
+    %w = memref.load %a[%i] : memref<16xi32>
+    memref.store %w, %a[%i] : memref<16xi32>
   }
   return
 }
