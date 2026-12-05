@@ -128,6 +128,18 @@ static scf::YieldOp generateYieldAndOrReduceToScfLoop(OpBuilder &builder,
       if (leaves.empty())
         wa_op.getAsyncDependenciesMutable().append(t);
     }
+    // A token some of whose waiters are in a branch op's regions may reach
+    // none of them in a trip: it is waited on itself.
+    for (Value t : inputTokens)
+      if (llvm::any_of(t.getUsers(),
+                       [&](Operation *u) {
+                         return u->getBlock() != scf_loop.getBody();
+                       }) &&
+          !llvm::is_contained(wa_op.getAsyncDependencies(), t)) {
+        SmallVector<Value> deps{t};
+        llvm::append_range(deps, wa_op.getAsyncDependencies());
+        wa_op.getAsyncDependenciesMutable().assign(deps);
+      }
     // A region op with no async operands (an scf.index_switch) is not reached
     // from the loop's tokens; its dangling results are waited on too.
     for (Operation &op : scf_loop.getBody()->without_terminator())
