@@ -184,9 +184,9 @@ if __name__ == "__main__":
         "--output-format",
         type=str,
         dest="output_format",
-        default="xclbin",
+        default=None,
         choices=["elf", "xclbin"],
-        help="Output format: 'xclbin' (default) or 'elf'",
+        help="Output format (default: auto-select per target device)",
     )
     args = parser.parse_args()
 

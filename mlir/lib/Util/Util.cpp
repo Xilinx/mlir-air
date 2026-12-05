@@ -2942,6 +2942,11 @@ air::DmaBdLimits air::getDmaBdLimits(const AIE::AIETargetModel &tm,
     return limits;
   }
   limits.dims = tm.getBDMaxDims(tile);
+  // A host transfer reaches the shim through airrt.dma_memcpy_nd, which carries
+  // four wrap/stride entries, one of them the repeat. An AIE4 shim BD has a
+  // fourth address dimension that path cannot carry.
+  if (space == MemorySpace::L3)
+    limits.dims = std::min(limits.dims, 3);
   limits.maxWrap = (int64_t(1) << tm.getDmaBdWrapBits(tile)) - 1;
   if (tm.hasProperty(AIE::AIETargetModel::UsesBDIteration))
     limits.maxIterWrap = (int64_t(1) << tm.getDmaBdIterBits(tile)) - 1;
@@ -4657,6 +4662,14 @@ bool air::moveWithPureBackwardSlice(Operation *op, Operation *dest,
   // caller skip the reorder rather than risk changing semantics.
   if (llvm::any_of(slice, [](Operation *o) { return !isMemoryEffectFree(o); }))
     return false;
+  // Nor may op land after a user of its results (e.g. the next put waiting on
+  // its token): a caller moving a chain one op at a time would otherwise leave
+  // the user behind once the user's own move bails above.
+  for (Operation *user : op->getUsers()) {
+    Operation *a = blk->findAncestorOpInBlock(*user);
+    if (a && (a->isBeforeInBlock(dest) || (after && a == dest)))
+      return false;
+  }
   if (after)
     op->moveAfter(dest);
   else

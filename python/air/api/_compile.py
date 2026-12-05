@@ -288,12 +288,17 @@ class LaunchContext:
                 "and the XRT invocation passes inputs first, then outputs"
             )
 
-    def mlir(self):
-        return str(self.build())
+    def mlir(self, target=None):
+        """The traced module as text, built for `target` (see build()).
+
+        Left None, the target is the installed device, so a test that checks
+        target-dependent output such as vector widths should name one.
+        """
+        return str(self.build(target=target))
 
     # -- compilation --------------------------------------------------------
 
-    def compile(self, target=None, verbose=False, output_format="xclbin", **kwargs):
+    def compile(self, target=None, verbose=False, output_format=None, **kwargs):
         """Compile through the XRT backend, returning a callable kernel."""
         module = self.build(target=target)
         self._check_interface()
@@ -313,24 +318,24 @@ class LaunchContext:
             compiled = backend.compile(module)
         except Exception as e:
             if "exceeded available memory" in str(e):
-                raise _annotate_l1_failure(e, self._l1_peak) from e
+                raise _annotate_l1_failure(e, self._l1_peak, self.target) from e
             raise _annotate_placement_failure(e) from e
         return CompiledKernel(self, backend, compiled)
 
 
-def _annotate_l1_failure(error, l1_peak):
+def _annotate_l1_failure(error, l1_peak, target):
     """Explain an AIE out-of-memory failure in terms of the DSL's tile size.
 
     The declared buffers can fit in L1 and the design still not place, because
     the pipeline ping-pongs L1 buffers -- so the figure that has to fit is
     roughly twice what air.alloc asked for. Say that, with the numbers.
     """
-    from ._trace import L1_BYTES
+    from ._trace import l1_bytes
 
     return type(error)(
         f"{str(error)}\n\n"
         f"air.api hint: this herd declares {l1_peak / 1024:.1f} KB of L1 buffers "
-        f"per core, against {L1_BYTES / 1024:.0f} KB available. The pipeline "
+        f"per core, against {l1_bytes(target) / 1024:.0f} KB available. The pipeline "
         "ping-pongs L1 buffers, so budget for roughly twice the declared "
         f"figure ({2 * l1_peak / 1024:.1f} KB here). Reduce the tile size."
     )

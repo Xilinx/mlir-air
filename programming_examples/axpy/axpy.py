@@ -114,7 +114,11 @@ def build_axpy(n, tile_n, alpha, dtype=bf16, herd_shape=None, vector=None):
                     # it; testing `vector` itself would read bf16's None as 0
                     # and quietly take the unfused path on the one dtype that
                     # can fuse.
-                    width = dtype.default_vector_width if vector is None else vector
+                    width = (
+                        dtype.vector_width(air.current_target())
+                        if vector is None
+                        else vector
+                    )
                     if width and tn % width == 0:
                         out_buf[:] = air.ops.fma(alpha, x_buf[:], y_buf[:])
                     else:

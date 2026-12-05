@@ -106,10 +106,10 @@ expect("f16_extern_scalar", lambda: air.extern("k", link_with="k.o", scalars=[f1
 # copy emits a read and a write and no arith op, so the bits arrive unchanged.
 # Refusing it would make f16 undeclarable rather than uncomputable.
 #
-# The copy also *vectorises*, which is why f16's default_vector_width is live
-# surface rather than dead: an unsigned buffer is forced onto the scalar path
-# even for a copy, and f16 is not. Pinned here so the two restrictions do not
-# get described as the same thing.
+# The copy also *vectorises*, which is why f16's per-target vector widths are
+# live surface rather than dead: an unsigned buffer is forced onto the scalar
+# path even for a copy, and f16 is not. Pinned here so the two restrictions do
+# not get described as the same thing.
 # CHECK: memref<64xf16
 # CHECK: vector<16xf16>
 # CHECK-NOT: arith.addf

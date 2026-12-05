@@ -482,23 +482,33 @@ def _():
     air.symbol(choices=[16, 32], hint=64)
 
 
+# Both L1 cases below are sized to hold on every supported target, which means
+# clearing the largest L1 rather than the smallest (the target models' L1
+# sizes differ by generation). The CHECK lines leave out the device's figures:
+# the capacity, and the live total, which is the first one past the capacity
+# (96 KB on a 64 KB L1, 160 KB on a 128 KB one).
+#
+# Each buffer must also stay within the *smallest* L1, or on npu1/npu2 the
+# single-alloc check below would fire first and this test would pass on the
+# wrong message: 32 KB a piece, five of them, is 160 KB live, more than the
+# largest L1, with each piece within the smallest.
 # CHECK-LABEL: TEST: l1_budget_exceeded
-# CHECK: ValueError: L1 budget exceeded: this herd body has 96.0 KB of live buffers
+# CHECK: ValueError: L1 budget exceeded: this herd body has {{[0-9.]+}} KB of live buffers
 @expect(ValueError, "l1_budget_exceeded")
 def _():
     def body(h, tx, ty, A, B, C):
-        for _ in range(3):
+        for _ in range(5):
             air.alloc([128, 128], bf16, scope=h.private())
 
     _trace(body, grid=(256, 256, 128), shape=(2, 2))
 
 
 # CHECK-LABEL: TEST: single_alloc_larger_than_l1
-# CHECK: ValueError: air.alloc([256, 256], air.api.bf16) needs 128.0 KB
+# CHECK: ValueError: air.alloc([256, 512], air.api.bf16) needs 256.0 KB
 @expect(ValueError, "single_alloc_larger_than_l1")
 def _():
     def body(h, tx, ty, A, B, C):
-        air.alloc([256, 256], bf16, scope=h.private())
+        air.alloc([256, 512], bf16, scope=h.private())
 
     _trace(body, grid=(512, 512, 256), shape=(2, 2))
 
@@ -714,12 +724,13 @@ def _():
 # installed; at exactly 4 MB it raises on npu1 and passes silently on npu2,
 # which would leave the case untested on half the CI fleet. The CHECK likewise
 # stops before the capacity, which is device-dependent.
+# The request is larger than any supported device holds.
 # CHECK-LABEL: TEST: l2_budget_exceeded
-# CHECK: ValueError: air.alloc([4096, 1024], air.api.bf16) needs 8192.0 KB
+# CHECK: ValueError: air.alloc([4096, 2048], air.api.bf16) needs 16384.0 KB
 @expect(ValueError, "l2_budget_exceeded")
 def _():
     def body(seg, A, C):
-        air.alloc([4096, 1024], bf16, scope=seg.private())
+        air.alloc([4096, 2048], bf16, scope=seg.private())
 
     _staged(body)
 
@@ -1084,7 +1095,8 @@ def _():
 @expect(ValueError, "shared_alloc_is_sized_against_l1")
 def _():
     def body(seg, A, C):
-        air.alloc([2, 2, 40000], bf16, scope=seg.shared())
+        # Each core's 160 KB slab exceeds every supported target's L1.
+        air.alloc([2, 2, 80000], bf16, scope=seg.shared())
         with air.herd([range(2), range(2)], name="h") as h:
 
             @h.body

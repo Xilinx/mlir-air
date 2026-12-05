@@ -144,3 +144,21 @@ def rank1():
 @run
 def f32_uses_512bit_vectors():
     print(build(128, 128, 32, herd_shape=(2, 2), dtype=f32).mlir())
+
+
+# CHECK-LABEL: TEST: npu3_bf16_is_scalar
+# air.api's npu3 width for bf16 is 0, so the add takes the scalar path.
+# CHECK-NOT: vector.transfer_read {{.*}} vector<{{.*}}xbf16>
+# CHECK: arith.addf {{.*}} : bf16
+@run
+def npu3_bf16_is_scalar():
+    print(build(128, 128, 64, herd_shape=(2, 2)).mlir(target="npu3"))
+
+
+# CHECK-LABEL: TEST: npu3_f32_is_32_lanes
+# f32 vectorises at air.api's npu3 width for f32.
+# CHECK: vector.transfer_read {{.*}} vector<32xf32>
+# CHECK: arith.addf {{.*}} : vector<32xf32>
+@run
+def npu3_f32_is_32_lanes():
+    print(build(128, 128, 32, herd_shape=(2, 2), dtype=f32).mlir(target="npu3"))

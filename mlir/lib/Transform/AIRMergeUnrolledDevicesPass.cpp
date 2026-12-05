@@ -53,9 +53,14 @@ static bool isNpu2Device(AIE::AIEDevice device) {
   return llvm::isa<AIE::BaseNPU2TargetModel>(AIE::getTargetModel(device));
 }
 
+/// Check if the device is in the npu3 family using the target model.
+static bool isNpu3Device(AIE::AIEDevice device) {
+  return llvm::isa<AIE::BaseNPU3TargetModel>(AIE::getTargetModel(device));
+}
+
 /// Compute the merged device type from sub-device type and number of devices.
 /// This reverses the computeSubDeviceType logic from AIRToAIEPass.
-/// Preserves the device family (npu1 vs npu2).
+/// Preserves the device family (npu1 vs npu2 vs npu3).
 /// Returns std::nullopt if the device type is not supported.
 static std::optional<AIE::AIEDevice>
 computeMergedDeviceType(AIE::AIEDevice subDevice, int numDevices) {
@@ -82,6 +87,14 @@ computeMergedDeviceType(AIE::AIEDevice subDevice, int numDevices) {
       return AIE::AIEDevice::npu2_2col;
     else
       return AIE::AIEDevice::npu2_1col;
+  } else if (isNpu3Device(subDevice)) {
+    // npu3 family - max 3 columns
+    if (totalCols >= 3)
+      return AIE::AIEDevice::npu3;
+    else if (totalCols >= 2)
+      return AIE::AIEDevice::npu3_2col;
+    else
+      return AIE::AIEDevice::npu3_1col;
   }
 
   // Unsupported device type
