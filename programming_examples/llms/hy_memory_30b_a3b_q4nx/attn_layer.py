@@ -1,9 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# A Hy-Memory decode layer's shapes and per-layer weights, on the Qwen3.6
-# tile map with four attention units (Qwen3-Coder-30B-A3B's attention: the
-# same heads and head_dim):
+# A Hy-Memory decode layer (attention, then the MoE block) in one dispatch, on
+# the Qwen3.6 tile map with four attention units, and the layer's shapes and
+# weights the 48-layer decode shares:
 #
 #   columns 0, 1, 6, 7  the Q4_K GEMV array: k and v, then q, to the RoPE core;
 #                 o to the RMS core; then the MoE block (moe_block.py)
@@ -13,11 +13,17 @@
 #                 cores
 #   memtiles 3, 4 the cache of KV heads 0-1 and 2-3 back in 16-key blocks
 #   columns 3, 4  four attention units, one KV head and its 8 query heads each
-#   column 5      the router GEMV, the router, GLU
+#   column 5      the router GEMV and the bias, the router, GLU
+#
+# The context length is fixed at build time here.
+import argparse
+import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 
+import filelock
 import numpy as np
 from ml_dtypes import bfloat16
 
@@ -32,12 +38,20 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 import common  # noqa: E402
 import moe_block as MB  # noqa: E402
 import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
+from air import api as air  # noqa: E402
+from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+
+# a check's bound on the relative L2 error
+TOL = 0.06
 
 R, RB, CB, BB = MB.R, MB.RB, MB.CB, MB.BB
 D, I, E, TURNS, NCOL = MB.D, MB.I, MB.E, MB.TURNS, MB.NCOL
 NCB_X, NCB_H, RG_GU, RG_DN, NRB_R = MB.NCB_X, MB.NCB_H, MB.RG_GU, MB.RG_DN, MB.NRB_R
 RG_SGU, RG_SDN = MB.RG_SGU, MB.RG_SDN
 SLICES, COLUMNS, ASM = MB.SLICES, MB.COLUMNS, MB.ASM
+LOGITS_AT, ROUTER_AT, GLU_AT = MB.LOGITS, MB.ROUTER, MB.GLU_AT
 RMS_AT, ROPE_AT = (2, 2), (2, 3)
 DH, NQ, NKV = W.DH, W.NQ, W.NKV
 DQ, DK = NQ * DH, NKV * DH
@@ -72,6 +86,370 @@ for _n, _sz in (
     MISC[_n] = (_at, _at + _sz)
     _at += _sz
 MISC_LEN = _at
+
+
+def build_module(L):
+    """Decode at position L - 1: L keys, this token's the last."""
+    nb = (L + 15) // 16
+    slot = L - 1
+    q4k = dict(link_with="q4k_mvm.o")
+    step = air.extern("q4k_step", scalars=[i32], **q4k)
+    flush = air.extern("q4k_flush", **q4k)
+    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
+        n, link_with=f"{o}.o", scalars=list(s)
+    )
+    rms_norm = k_("moe_glu", "rms_norm", [i32])
+    res_add = k_("moe_glu", "residual_add", [i32])
+    copy_r = k_("moe_glu", "copy_round", [i32])
+    rope_rd = k_("rope_rounds", "rope_round", [i32])
+    rope = k_("rope_rounds", "rope_compute", [i32])
+    q_pack = k_("rope_rounds", "q_pack")
+    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
+    kv = k_("attn_kv_q36", "attn_kv_blk", [i32, i32])
+    fin = k_("attn_kv_q36", "attn_kv_fin")
+    r_zero = k_("router_hy", "router_zero")
+    r_mvm = k_("router_hy", "router_mvm", [i32, i32])
+    r_bias = k_("router_hy", "router_bias")
+    r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
+    glu_s = k_("moe_glu", "glu_shared_round", [i32])
+    glu_e = k_("moe_glu", "glu_expert_round", [i32])
+    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
+    copy_up, acc_zero = k_("moe_glu", "copy_up"), k_("moe_glu", "acc_zero", [i32])
+    out_k = k_("moe_glu", "moe_out", [i32])
+
+    arr = MvmArray(
+        row_block=RB,
+        block_bytes=BB,
+        assemble_col=ASM,
+        acc_words=2 * RB,
+        columns=COLUMNS,
+    )
+
+    WGU = air.tensor([E, RG_GU, NCB_X, R, BB], ui8)
+    WDN = air.tensor([E, RG_DN, NCB_H, R, BB], ui8)
+    X = air.tensor([D], bf16)
+    WD = air.tensor([NCOL, G_DENSE, R, BB], ui8)
+    M = air.tensor([MISC_LEN], bf16)
+    RW = air.tensor([3 * DH], bf16)
+    # K, then V: [position][KV head][DH]; this token's row is written in place
+    KV = air.tensor([2, nb * 16, DK], bf16, inout=True)
+    OUT = air.tensor([D], bf16)
+
+    def m(n):
+        return M[MISC[n][0] : MISC[n][1]]
+
+    ch = air.channel
+    m_in, to_rms, xn_ch, xs_ch = ch("MIn"), ch("ToRms"), ch("XN"), ch("XS")
+    to_ab, ab_w, out_ch = ch("ToAB"), ch("ABW"), ch("Out")
+    to_glu, glu_y = ch("ToGlu"), ch("GluY")
+    to_asm = ch("ToAsm", channel_type="npu_dma_packet")
+    rw_in = ch("RwIn")
+    # q in the units' layout, to every kv core
+    q_bc = ch("QBc", size=[1], broadcast_shape=[NCU])
+    # k and v share the RoPE core's second MM2S as two packet flows
+    k_out = ch("KOut", channel_type="npu_dma_packet")
+    v_out = ch("VOut", channel_type="npu_dma_packet")
+    k_rd = ch("KRd", size=[len(CU_COLS)])
+    v_rd = ch("VRd", size=[len(CU_COLS)])
+    k_cu, v_cu, o_cu = (
+        ch("KCu", size=[NCU]),
+        ch("VCu", size=[NCU]),
+        ch("OCu", size=[NCU]),
+    )
+    arr.channels(n_dests=3)
+
+    with air.launch(name="attn") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    def phases():
+                        yield Phase(D, RG_KV * NCB_X // 2, NCB_X, step, ROPE)
+                        yield Phase(
+                            D, RG_Q * NCB_X // 2, NCB_X, step, ROPE, fresh=False
+                        )
+                        yield Phase(DQ, RG_O * NCB_O // 2, NCB_O, step, RMS, xbuf=1)
+                        # the shared expert, then the routed turns on its x
+                        yield Phase(D, RG_SGU * NCB_X // 2, NCB_X, step, GLU)
+                        yield Phase(I, RG_SDN * NCB_H // 2, NCB_H, step, RMS, xbuf=1)
+                        for _t in range(TURNS):
+                            yield Phase(
+                                D, RG_GU * NCB_X // 2, NCB_X, step, GLU, fresh=False
+                            )
+                            yield Phase(I, RG_DN * NCB_H // 2, NCB_H, step, GLU, xbuf=1)
+
+                    def l2(shape, col, dt=bf16):
+                        return air.alloc(shape, dt, scope=seg.private(), column=col)
+
+                    logits = air.alloc([MB.N_LG], f32, scope=seg.shared())
+                    scores = air.alloc([16], f32, scope=seg.shared())
+                    turn_go = air.alloc([16], f32, scope=seg.shared())
+                    # memtile 5: the RMS core's inputs, then its side outputs
+                    ins = [l2([D], 5) for _ in range(3)]
+                    m_in.put(X)
+                    for n in ("w1", "w2"):
+                        m_in.put(m(n))
+                    for b in ins:
+                        m_in.get(b)
+                        to_rms.put(b)
+                    moe5 = l2([D], 5)
+                    x25, sd5, y5 = l2([D], 5), l2([D], 5), l2([D], 5)
+                    for b in (x25, sd5, y5):
+                        xs_ch.get(b)
+                    glu_y.get(moe5)
+                    to_rms.put(moe5)
+                    to_ab.put(x25)
+                    to_glu.put(sd5)
+                    out_ch.put(y5)
+                    out_ch.get(OUT)
+                    # the bias block, then the router blocks
+                    ab_w.put(M[MISC["rbias"][0] : MISC["router"][1]])
+                    rw_in.put(RW)
+                    # this token's k and v into the cache, then each memtile's
+                    # KV heads of the cache back
+                    k_out.get(KV[0, slot, :])
+                    v_out.get(KV[1, slot, :])
+                    for c in range(len(CU_COLS)):
+                        k_rd.put(KV[0, :, c * HPM : (c + 1) * HPM], indices=[c])
+                        v_rd.put(KV[1, :, c * HPM : (c + 1) * HPM], indices=[c])
+                    for c, col in enumerate(CU_COLS):
+                        km, vm = l2([16, HPM], col), l2([16, HPM], col)
+                        for _b in air.sequential(0, nb):
+                            k_rd.get(km, indices=[c])
+                            v_rd.get(vm, indices=[c])
+                            for j in range(UPM):
+                                u = c * UPM + j
+                                # [key][head j's DH / 8][8] -> [DH / 8][key][8]
+                                kh = km.reshape(16, HPM // 8, 8)[
+                                    :, j * DH // 8 : (j + 1) * DH // 8, :
+                                ]
+                                k_cu.put(kh.transpose(1, 0, 2), indices=[u])
+                                # -> [key half][DH / 8][key][8]
+                                vh = vm.reshape(2, 8, HPM // 8, 8)[
+                                    :, :, j * DH // 8 : (j + 1) * DH // 8, :
+                                ]
+                                v_cu.put(vh.transpose(0, 2, 1, 3), indices=[u])
+                    # the units' outputs, in head order
+                    om = l2([DQ], O_COL)
+                    for u in range(NCU):
+                        o_cu.get(
+                            om.reshape(NCU, QH, DH // 8, 8)[
+                                u : u + 1, :, :, :
+                            ].transpose(0, 2, 1, 3),
+                            indices=[u],
+                        )
+                    to_asm.put(om)
+                    # the assemble memtile: the normed x (k, v, q), the
+                    # attention output (o), the post-attention normed x (the
+                    # shared expert and both turns), the shared expert's GLU
+                    # output, each turn's GLU outputs
+                    xa, x2 = l2([D], ASM), l2([D], ASM)
+                    gyl, hs = l2([DQ], ASM), l2([I], ASM)
+                    hx = [l2([NCOL, I], ASM) for _ in range(TURNS)]
+                    xn_ch.get(xa)
+                    xn_ch.get(x2)
+                    for b in [gyl, hs] + hx:
+                        to_asm.get(b)
+                    arr.put_weights(lambda i, h: [WD[i, :, 2 * h : 2 * h + 2, :]])
+                    arr.broadcast(
+                        lambda i: [xa, gyl, x2, hs]
+                        + [hx[t][i, :] for t in range(TURNS)]
+                    )
+                    rd = RG_KV + RG_Q + RG_O + RG_SGU + RG_SDN
+                    arr.gather(seg, rd + TURNS * (RG_GU + RG_DN))
+                    arr.feed(seg, G_DENSE + TURNS * (RG_GU * NCB_X + RG_DN * NCB_H))
+
+                    with air.herd([range(1)], name="rms", shape=(1,), at=RMS_AT) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            x, w1, w2, xn, xn2, mix, sdn, moe, y = (
+                                air.alloc([D], bf16, scope=p) for _ in range(9)
+                            )
+                            u = air.alloc([arr.round], bf16, scope=p)
+                            for b in (x, w1, w2):
+                                to_rms.get(b)
+                            rms_norm(xn, x, w1, D)
+                            xn_ch.put(xn)
+                            for j in air.sequential(0, RG_O):
+                                arr.out_y.get(u, indices=[0, RMS])
+                                copy_r(mix, u, j)
+                            res_add(y, x, mix, D)
+                            rms_norm(xn2, x, w2, D)
+                            xn_ch.put(xn2)
+                            xs_ch.put(xn2)
+                            # the shared expert's down rows, on to the GLU core
+                            for j in air.sequential(0, RG_SDN):
+                                arr.out_y.get(u, indices=[0, RMS])
+                                copy_r(sdn, u, j)
+                            xs_ch.put(sdn)
+                            to_rms.get(moe)
+                            res_add(y, x, moe, D)
+                            xs_ch.put(y)
+
+                    with air.herd([range(1)], name="rope", shape=(1,), at=ROPE_AT) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            u = air.alloc([arr.round], bf16, scope=p)
+                            qkv = air.alloc([QKV], bf16, scope=p)
+                            rw = air.alloc([3 * DH], bf16, scope=p)
+                            q = air.alloc([DQ], bf16, scope=p)
+                            qp = air.alloc([DQ], bf16, scope=p)
+                            k = air.alloc([DK], bf16, scope=p)
+                            v = air.alloc([DK], bf16, scope=p)
+                            rw_in.get(rw)
+                            # k and v come first, into [q | k | v]
+                            for j in air.sequential(0, RG_KV):
+                                arr.out_y.get(u, indices=[0, ROPE])
+                                rope_rd(qkv, u, RG_Q + j)
+                            for j in air.sequential(0, RG_Q):
+                                arr.out_y.get(u, indices=[0, ROPE])
+                                rope_rd(qkv, u, j)
+                            rope(q, k, v, qkv, rw, 0)
+                            q_pack(qp, q)
+                            q_bc.put(qp, indices=[0])
+                            k_out.put(k)
+                            v_out.put(v)
+
+                    def unit(c, col, row):
+                        s = air.alloc([S_BLK], bf16, scope=seg.shared())
+                        qsh = air.alloc([QH * DH], bf16, scope=seg.shared())
+
+                        with air.herd(
+                            [range(1)], name=f"qk{c}", shape=(1,), at=(col, row)
+                        ) as hq:
+
+                            @hq.body
+                            def _(tx):
+                                p = hq.private()
+                                q = air.alloc([QH * DH], bf16, scope=p)
+                                kb = air.alloc([BLK], bf16, scope=p)
+                                mm = air.alloc([16], bf16, scope=p)
+                                cc = air.alloc([8], f32, scope=p)
+                                q[:] = qsh[:]
+                                for b in air.sequential(0, nb):
+                                    k_cu.get(kb, indices=[c])
+                                    qk(q, kb, mm, cc, s, b, L)
+
+                        with air.herd(
+                            [range(1)], name=f"kv{c}", shape=(1,), at=(col, row + 1)
+                        ) as hk:
+
+                            @hk.body
+                            def _(tx):
+                                p = hk.private()
+                                vb = air.alloc([BLK], bf16, scope=p)
+                                yy = air.alloc([QH * DH], f32, scope=p)
+                                ll = air.alloc([16], f32, scope=p)
+                                o = air.alloc([QH * DH], bf16, scope=p)
+                                qf = air.alloc([DQ], bf16, scope=p)
+                                q_bc.get(qf, indices=[c])
+                                qsh[:] = qf[c * QH * DH : (c + 1) * QH * DH]
+                                for b in air.sequential(0, nb):
+                                    v_cu.get(vb, indices=[c])
+                                    kv(s, vb, yy, ll, b, L)
+                                fin(yy, ll, o)
+                                o_cu.put(o, indices=[c])
+
+                    for c, (col, row) in enumerate(CU_LOC):
+                        unit(c, col, row)
+
+                    with air.herd(
+                        [range(1)], name="logits", shape=(1,), at=LOGITS_AT
+                    ) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            x = air.alloc([D], bf16, scope=p)
+                            blk = air.alloc([CB * RB], bf16, scope=p)
+                            lg = air.alloc([MB.N_LG], f32, scope=p)
+                            to_ab.get(x)
+                            ab_w.get(blk)
+                            r_bias(blk, lg)
+                            r_zero(lg)
+                            for rb in air.sequential(0, NRB_R):
+                                for cb in air.sequential(0, NCB_X):
+                                    ab_w.get(blk)
+                                    r_mvm(blk, x, lg, rb, cb)
+                            logits[:] = lg[:]
+
+                    with air.herd(
+                        [range(1)], name="router", shape=(1,), at=ROUTER_AT
+                    ) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            lg = air.alloc([MB.N_LG], f32, scope=p)
+                            idx = air.alloc([16], i32, scope=p)
+                            sc = air.alloc([16], f32, scope=p)
+                            go = air.alloc([16], f32, scope=p)
+                            lg[:] = logits[:]
+                            r_topk(lg, idx, sc, 0, 0)
+                            scores[:] = sc[:]
+                            for t in range(TURNS):
+                                # turn 1 waits for the GLU core to finish turn 0's gate/up
+                                if t:
+                                    go[:] = turn_go[:]
+                                for Wt in (WGU, WDN):
+                                    arr.put_weights(
+                                        lambda i, hh, Wt=Wt, t=t: [
+                                            Wt[
+                                                idx[NCOL * t + i],
+                                                :,
+                                                :,
+                                                2 * hh : 2 * hh + 2,
+                                                :,
+                                            ]
+                                        ]
+                                    )
+
+                    with air.herd([range(1)], name="glu", shape=(1,), at=GLU_AT) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            u = air.alloc([arr.round], bf16, scope=p)
+                            g = air.alloc([arr.round], bf16, scope=p)
+                            hsl = air.alloc([I], bf16, scope=p)
+                            hh = air.alloc([NCOL * I], bf16, scope=p)
+                            sdn = air.alloc([D], bf16, scope=p)
+                            acc = air.alloc([D], f32, scope=p)
+                            y = air.alloc([D], bf16, scope=p)
+                            sc = air.alloc([16], f32, scope=p)
+                            for j in air.sequential(0, RG_SGU):
+                                arr.out_y.get(u, indices=[0, GLU])
+                                glu_s(hsl, u, j)
+                            to_asm.put(hsl)
+                            acc_zero(acc, D)
+                            sc[:] = scores[:]
+                            for t in range(TURNS):
+                                for s_ in air.sequential(0, SLICES):
+                                    # every round lands in u
+                                    arr.out_y.get(u, indices=[0, GLU])
+                                    copy_up(g, u)
+                                    arr.out_y.get(u, indices=[0, GLU])
+                                    glu_e(hh, g, u, s_)
+                                to_asm.put(hh)
+                                if t + 1 < TURNS:
+                                    turn_go[:] = sc[:]
+                                for rg in air.sequential(0, RG_DN):
+                                    arr.out_y.get(u, indices=[0, GLU])
+                                    acc_r(acc, u, sc, t, rg)
+                            to_glu.get(sdn)
+                            out_k(y, sdn, acc, D)
+                            glu_y.put(y)
+
+                    arr.herd([DQ, DQ], flush, phases)
+
+    return launch.build(target="npu2")
 
 
 def by_column(t, ncb):
@@ -122,3 +500,74 @@ def compile_kernels():
         common.compile_kernel(k, engine=True)
     # skip the rescale of a block that moves no running max
     common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-p", "--print-module-only", action="store_true")
+    ap.add_argument(
+        "--layers", default="0,1", help="layers to check (0 is the dense one)"
+    )
+    ap.add_argument(
+        "--tokens", default="628,6801,279,9391", help="history, then the token"
+    )
+    ap.add_argument("--bench", type=int, default=0, help="time n dispatches")
+    a = ap.parse_args()
+    ids = [int(v) for v in a.tokens.split(",")]
+    L = len(ids)
+    module = build_module(L)
+    if a.print_module_only:
+        print(module)
+        return 0
+    compile_kernels()
+
+    from reference import Reference, rmsnorm, t
+
+    w = W.HyMemoryQ4nx()
+    be = XRTBackend(instance_name="attn", output_format="elf")
+    art = be.compile(module)
+    ok = True
+    for layer in (int(v) for v in a.layers.split(",")):
+        ref = Reference(w, layers=[layer])
+        xs = t(np.asarray(w.embed(ids), np.float32))
+        n1 = ref.weights(layer)["norms"][0]
+        if L > 1:  # the history: K and V of the earlier positions
+            ref.attention(layer, rmsnorm(xs[:-1], n1))
+            ref.pos = L - 1
+        kv = np.zeros((2, (L + 15) // 16 * 16, DK), bfloat16)
+        if L > 1:
+            k0, v0 = ref.kv[layer]
+            kv[0, : L - 1] = k0.reshape(L - 1, DK).numpy().astype(bfloat16)
+            kv[1, : L - 1] = v0.reshape(L - 1, DK).numpy().astype(bfloat16)
+        x = xs[-1:]
+        want = ref.layer(layer, x)[0].numpy()
+        k1, v1 = ref.kv[layer]
+
+        wd, misc, wgu, wdn, qn, kn = weights(w, layer)
+        rw = rope_weights(L - 1, qn, kn)
+        xb = x[0].numpy().astype(bfloat16)
+        args = [wgu, wdn, xb, wd, misc, rw, kv, np.zeros(D, bfloat16)]
+        if a.bench:
+            return MB.bench(art, args, a.bench)
+        with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
+            run = be.load(art)
+            res = run(*args)
+            be.unload()
+        out, kv2 = res[7], res[6].reshape(kv.shape)
+        for name, got, ref_v in (
+            ("new k", kv2[0, L - 1].astype(np.float32), k1[-1].reshape(-1).numpy()),
+            ("new v", kv2[1, L - 1].astype(np.float32), v1[-1].reshape(-1).numpy()),
+            ("layer out", out.astype(np.float32), want),
+        ):
+            c, l2, e = common.compare(got, ref_v)
+            print(
+                f"layer {layer} {name}: cos {c:.6f} rel L2 {l2:.2e}"
+                f" max rel err {e:.2e}"
+            )
+            ok &= c > 0.999 and l2 < TOL
+    print("PASS!" if ok else "failed.")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

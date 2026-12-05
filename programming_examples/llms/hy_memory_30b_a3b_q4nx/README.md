@@ -105,10 +105,11 @@ next token.
   real logits against float64; the GLU, RMS and GEMV kernels' bf16 outputs
   bit for bit against round-to-nearest with this model's flags and against
   floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`);
-  the LM head against the reference; the fused prefill's last-row logits
-  against it (300 tokens); the prompt prefilled into the decode and its greedy
-  tokens against the reference's; the prompt a token at a time across a read
-  length boundary; the reference against HF; then the shared
+  a layer in one dispatch (`attn_layer.py`: the dense layer 0 and a MoE
+  layer) and the LM head against the reference; the fused prefill's last-row
+  logits against it (300 tokens); the prompt prefilled into the decode and its
+  greedy tokens against the reference's; the prompt a token at a time across
+  a read length boundary; the reference against HF; then the shared
   [verify](../verify) top-k token-set gate of the NPU against the bf16
   checkpoint.
 
@@ -163,7 +164,8 @@ make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
 | --- | --- |
 | `hy_memory_30b_a3b_q4nx_inference.py` | End to end: the prompt (fused prefill or decode), then the decode; TTFT and tok/s; `make run` / `profile` |
 | `hy_memory_30b_a3b_q4nx_decode.py` | The 48-layer decode ELF, the LM head dispatch, the prefill hand-off (`HyDecoder`) |
-| `attn_layer.py`, `moe_block.py` | A layer's shapes and weight layout: attention, shared expert, experts, bias block |
+| `attn_layer.py` | One layer (attention and FFN) in one dispatch against the reference; the layer's shapes and weights the decode shares |
+| `moe_block.py` | The MoE block's shapes and weight layout: shared expert, experts, bias block |
 | `kernels/router_hy.cc` | The sigmoid router (and the dense layer's flag) |
 | `prefill.py` | The prefill on the fused prefill device (`HyPrefill`) |
 | `fused_spec.py`, `fused_build.py` | The prefill device: GEMM shapes, attention groups, build |

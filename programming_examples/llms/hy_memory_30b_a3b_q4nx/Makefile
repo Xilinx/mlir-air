@@ -15,7 +15,7 @@
 #   make prefill-fused   The fused prefill of PROMPT repeated to LONG_LEN tokens
 #                        vs the CPU reference
 #   make verify          The router kernel, the rounding and epsilon of the GLU /
-#                        RMS / GEMV kernels, and the LM head alone,
+#                        RMS / GEMV kernels, a layer and the LM head alone,
 #                        prefill-fused, the decode, the decode across a READS
 #                        boundary, the reference against HF transformers' hy_v3
 #                        layers, then the top-k token-set gate vs HF bf16
@@ -43,6 +43,7 @@ LONG_LEN  ?= 300
 MODEL_CHOICE ?= instruct
 MAX_PROMPTS  ?= 2
 
+STAGES    := attn_layer lm_head
 RUNNER_ADAPTER := hy_memory_30b_a3b_q4nx.verify_adapter
 FUSED_DIR ?= $(CURDIR)/_fused_prefill
 override FUSED_DIR := $(abspath $(FUSED_DIR))
@@ -81,7 +82,9 @@ verify:
 		$(PYTHON) $(srcdir)/kernel_tests/router.py --real
 	mkdir -p build_rounding && cd build_rounding && \
 		$(PYTHON) $(srcdir)/kernel_tests/rounding.py
-	mkdir -p build_lm_head && cd build_lm_head && $(PYTHON) $(srcdir)/lm_head.py
+	for s in $(STAGES); do \
+		mkdir -p build_$$s && (cd build_$$s && $(PYTHON) $(srcdir)/$$s.py) \
+			|| exit 1; done
 	$(MAKE) -f $(srcdir)/Makefile prefill-fused
 	$(MAKE) -f $(srcdir)/Makefile run
 	$(MAKE) -f $(srcdir)/Makefile run MAXL=64 READS=16 GEN=14 FUSED_PREFILL_DIR= \
