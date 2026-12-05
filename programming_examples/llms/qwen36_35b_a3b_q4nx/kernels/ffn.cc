@@ -22,6 +22,20 @@
 
 #include "aie_kernels/aie_kernel_utils.h"
 
+// RMSNorm epsilon, added to the mean square
+#ifndef RMS_NORM_EPS
+#define RMS_NORM_EPS 1e-6f
+#endif
+
+// With -DDECODE_ROUND_NEAREST, accum -> bf16 conversions round to nearest
+// even; without it the core keeps its power-up mode, which floors. The mode is
+// a per-core register, so every entry point sets it first.
+static inline void decode_round_nearest() {
+#ifdef DECODE_ROUND_NEAREST
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
+}
+
 using bf16 = bfloat16;
 
 namespace {
@@ -42,6 +56,7 @@ extern "C" {
 
 void rms_norm(bf16 *__restrict y, bf16 *__restrict x, bf16 *__restrict w,
               int n) {
+  decode_round_nearest();
   aie::accum<accfloat, V> s0 = aie::zeros<accfloat, V>();
   aie::accum<accfloat, V> s1 = aie::zeros<accfloat, V>();
   for (int i = 0; i < n; i += 2 * V) {
@@ -50,7 +65,7 @@ void rms_norm(bf16 *__restrict y, bf16 *__restrict x, bf16 *__restrict w,
   }
   float sum = aie::reduce_add(
       aie::add(s0.template to_vector<float>(), s1.template to_vector<float>()));
-  sum = sum / (float)n + 1e-6f;
+  sum = sum / (float)n + RMS_NORM_EPS;
   float inv = aie::invsqrt(aie::broadcast<float, V>(sum))[0];
   for (int i = 0; i < n; i += V) {
     aie::vector<float, V> wx =
@@ -61,6 +76,7 @@ void rms_norm(bf16 *__restrict y, bf16 *__restrict x, bf16 *__restrict w,
 
 void residual_add(bf16 *__restrict y, bf16 *__restrict xbuf, bf16 *__restrict x,
                   int n) {
+  decode_round_nearest();
   for (int i = 0; i < n; i += V) {
     aie::vector<bf16, V> s =
         aie::add(aie::load_v<V>(xbuf + i), aie::load_v<V>(x + i));
@@ -71,6 +87,7 @@ void residual_add(bf16 *__restrict y, bf16 *__restrict xbuf, bf16 *__restrict x,
 
 void shared_gate(bf16 *__restrict h, bf16 *__restrict w, bf16 *__restrict s,
                  int n) {
+  decode_round_nearest();
   aie::accum<accfloat, V> acc = aie::zeros<accfloat, V>();
   for (int i = 0; i < n; i += V)
     acc = aie::mac(acc, aie::load_v<V>(h + i), aie::load_v<V>(w + i));
@@ -83,6 +100,7 @@ void shared_gate(bf16 *__restrict h, bf16 *__restrict w, bf16 *__restrict s,
 
 void glu_silu(bf16 *__restrict y, bf16 *__restrict gate, bf16 *__restrict up,
               int n) {
+  decode_round_nearest();
   for (int i = 0; i < n; i += V) {
     aie::vector<bf16, V> g = aie::load_v<V>(gate + i);
     aie::vector<bf16, V> act =
@@ -97,6 +115,7 @@ void glu_silu(bf16 *__restrict y, bf16 *__restrict gate, bf16 *__restrict up,
 // two bf16 limbs on the native MAC (AIE2P has no float32 vector multiply)
 void score_acc(float *__restrict acc, bf16 *__restrict x,
                float *__restrict score, int k, int n) {
+  decode_round_nearest();
   const float sc = score[k];
   const bf16 hi = (bf16)sc;
   const bf16 lo = (bf16)(sc - (float)hi);
@@ -111,6 +130,7 @@ void score_acc(float *__restrict acc, bf16 *__restrict x,
 }
 
 void acc_zero(float *__restrict acc, int n) {
+  decode_round_nearest();
   for (int i = 0; i < n; i += V)
     aie::store_v(acc + i, aie::zeros<float, V>());
 }
@@ -119,6 +139,7 @@ void acc_zero(float *__restrict acc, int n) {
 // g[0] = h . w, then s *= sigmoid(g[0])
 void shared_gate_dot(bf16 *__restrict h, bf16 *__restrict w, bf16 *__restrict g,
                      int n) {
+  decode_round_nearest();
   aie::accum<accfloat, V> acc = aie::zeros<accfloat, V>();
   for (int i = 0; i < n; i += V)
     acc = aie::mac(acc, aie::load_v<V>(h + i), aie::load_v<V>(w + i));
@@ -126,6 +147,7 @@ void shared_gate_dot(bf16 *__restrict h, bf16 *__restrict w, bf16 *__restrict g,
 }
 
 void shared_gate_apply(bf16 *__restrict g, bf16 *__restrict s, int n) {
+  decode_round_nearest();
   aie::vector<bf16, V> sg = sigmoid(aie::broadcast<bf16, V>(g[0]));
   for (int i = 0; i < n; i += V)
     aie::store_v(
@@ -134,6 +156,7 @@ void shared_gate_apply(bf16 *__restrict g, bf16 *__restrict s, int n) {
 
 // y = bf16(acc): a model with no shared expert
 void moe_out_routed(bf16 *__restrict y, float *__restrict acc, int n) {
+  decode_round_nearest();
   for (int i = 0; i < n; i += V) {
     aie::accum<accfloat, V> a;
     a.from_vector(aie::load_v<V>(acc + i));
@@ -143,6 +166,7 @@ void moe_out_routed(bf16 *__restrict y, float *__restrict acc, int n) {
 
 void moe_out(bf16 *__restrict y, bf16 *__restrict s, float *__restrict acc,
              int n) {
+  decode_round_nearest();
   for (int i = 0; i < n; i += V) {
     aie::accum<accfloat, V> a;
     a.from_vector(aie::load_v<V>(acc + i));

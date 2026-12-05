@@ -1,0 +1,22 @@
+# Additional Python packages for the Hy-Memory-30B-A3B example.
+#
+# These are *on top of* the mlir-air base environment (which already provides
+# numpy, ml_dtypes, pyxrt, etc.). Install with:
+#     pip install -r requirements.txt
+
+# Download FastFlowLM's bundle, the bf16 checkpoint, its tokenizer and config
+# from the Hub at their pinned revisions; read the checkpoint's safetensors.
+huggingface_hub
+safetensors
+tokenizers
+
+# The CPU reference and the host side of the prefill.
+torch
+
+# `make verify` checks the CPU reference against transformers' hy_v3 layers
+# and runs the top-k token-set gate against the bf16 model: it needs a release
+# with the hy_v3 model (checked with 5.25.1).
+transformers
+
+# Serialises the NPU between concurrent runs.
+filelock
