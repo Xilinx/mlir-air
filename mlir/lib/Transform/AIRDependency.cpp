@@ -1952,28 +1952,23 @@ private:
     SmallVector<Value, 4> incoming_tokens;
     SmallVector<Value, 4> constants;
     llvm::SetVector<Value> region_args;
-    auto regions = branch_op->getRegions();
-    for (auto &region : regions) {
-      if (region.empty())
-        continue;
-      getUsedValuesDefinedAbove(region, region_args);
-      for (Value v : region_args) {
-        if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-          constants.push_back(v);
-        else if (v.getDefiningOp()) {
-          if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                  v.getDefiningOp())) {
-            if (v_op.getAsyncToken() == v)
-              incoming_tokens.push_back(v);
-          } else if (isa_and_present<LoopLikeOpInterface,
-                                     RegionBranchOpInterface>(
-                         v.getDefiningOp())) {
-            auto v_op = v.getDefiningOp();
-            // Check if v is an async token from this op
-            auto token = air::getAsyncTokenFromOp(v_op);
-            if (token && token == v)
-              incoming_tokens.push_back(v);
-          }
+    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
+    for (Value v : region_args) {
+      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
+        constants.push_back(v);
+      else if (v.getDefiningOp()) {
+        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
+                v.getDefiningOp())) {
+          if (v_op.getAsyncToken() == v)
+            incoming_tokens.push_back(v);
+        } else if (isa_and_present<LoopLikeOpInterface,
+                                   RegionBranchOpInterface>(
+                       v.getDefiningOp())) {
+          auto v_op = v.getDefiningOp();
+          // Check if v is an async token from this op
+          auto token = air::getAsyncTokenFromOp(v_op);
+          if (token && token == v)
+            incoming_tokens.push_back(v);
         }
       }
     }
@@ -1999,26 +1994,23 @@ private:
     SmallVector<Value, 4> incoming_tokens;
     SmallVector<Value, 4> constants;
     llvm::SetVector<Value> region_args;
-    auto regions = branch_op->getRegions();
-    for (auto &region : regions) {
-      getUsedValuesDefinedAbove(region, region_args);
-      for (Value v : region_args) {
-        if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-          constants.push_back(v);
-        else if (v.getDefiningOp()) {
-          if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                  v.getDefiningOp())) {
-            if (v_op.getAsyncToken() == v)
-              incoming_tokens.push_back(v);
-          } else if (isa_and_present<LoopLikeOpInterface,
-                                     RegionBranchOpInterface>(
-                         v.getDefiningOp())) {
-            auto v_op = v.getDefiningOp();
-            // Check if v is an async token from this op
-            auto token = air::getAsyncTokenFromOp(v_op);
-            if (token && token == v)
-              incoming_tokens.push_back(v);
-          }
+    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
+    for (Value v : region_args) {
+      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
+        constants.push_back(v);
+      else if (v.getDefiningOp()) {
+        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
+                v.getDefiningOp())) {
+          if (v_op.getAsyncToken() == v)
+            incoming_tokens.push_back(v);
+        } else if (isa_and_present<LoopLikeOpInterface,
+                                   RegionBranchOpInterface>(
+                       v.getDefiningOp())) {
+          auto v_op = v.getDefiningOp();
+          // Check if v is an async token from this op
+          auto token = air::getAsyncTokenFromOp(v_op);
+          if (token && token == v)
+            incoming_tokens.push_back(v);
         }
       }
     }
@@ -2053,26 +2045,22 @@ private:
     SmallVector<Value, 4> incoming_tokens;
     SmallVector<Value, 4> constants;
     llvm::SetVector<Value> region_args;
-    for (Region &region : branch_op->getRegions()) {
-      if (region.empty())
-        continue;
-      getUsedValuesDefinedAbove(region, region_args);
-      for (Value v : region_args) {
-        if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-          constants.push_back(v);
-        else if (v.getDefiningOp()) {
-          if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                  v.getDefiningOp())) {
-            if (v_op.getAsyncToken() == v)
-              incoming_tokens.push_back(v);
-          } else if (isa_and_present<LoopLikeOpInterface,
-                                     RegionBranchOpInterface>(
-                         v.getDefiningOp())) {
-            auto v_op = v.getDefiningOp();
-            auto token = air::getAsyncTokenFromOp(v_op);
-            if (token && token == v)
-              incoming_tokens.push_back(v);
-          }
+    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
+    for (Value v : region_args) {
+      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
+        constants.push_back(v);
+      else if (v.getDefiningOp()) {
+        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
+                v.getDefiningOp())) {
+          if (v_op.getAsyncToken() == v)
+            incoming_tokens.push_back(v);
+        } else if (isa_and_present<LoopLikeOpInterface,
+                                   RegionBranchOpInterface>(
+                       v.getDefiningOp())) {
+          auto v_op = v.getDefiningOp();
+          auto token = air::getAsyncTokenFromOp(v_op);
+          if (token && token == v)
+            incoming_tokens.push_back(v);
         }
       }
     }
