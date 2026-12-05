@@ -126,9 +126,12 @@ if __name__ == "__main__":
         "--output-format",
         type=str,
         choices=["xclbin", "elf"],
-        default="xclbin",
+        default=None,
         dest="output_format",
-        help="Output format for the compiled binary (default: xclbin)",
+        help=(
+            "Output format for the compiled binary "
+            "(default: auto-select per target device)"
+        ),
     )
 
     args = parser.parse_args()

@@ -202,3 +202,23 @@ def bf16_max_under_an_f32_destination_stays_vectorized():
         o[:] = ops.cast(ops.maximum(x, x), f32)
 
     print(build(body, f32))
+
+
+# ---------------------------------------------------------------------------
+# npu3: a width is a property of the operation, not only of the element type
+# ---------------------------------------------------------------------------
+
+
+# CHECK-LABEL: TEST: f32_max_is_scalar_on_npu2_and_vector_on_npu3
+# The same op at the same element type is scalar on npu2, where mlir-aie's
+# conversion refuses a vector f32 maximumf, and a vector on npu3.
+# CHECK: arith.maximumf {{.*}} : f32
+# CHECK-NOT: arith.maximumf {{.*}} : vector
+# CHECK: NPU3
+# CHECK: arith.maximumf {{.*}} : vector<32xf32>
+@run
+def f32_max_is_scalar_on_npu2_and_vector_on_npu3():
+    relu = lambda a, o: o.__setitem__(slice(None), ops.maximum(a[:], 0.0))
+    print(build(relu, dtype=f32, target="npu2"))
+    print("NPU3")
+    print(build(relu, dtype=f32, target="npu3"))

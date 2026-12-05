@@ -94,7 +94,7 @@ def run(f):
 # CHECK: memref.dealloc
 @run
 def dot_k_loop():
-    print(build(64, 64, 64, 32, 32, 32, herd_shape=(2, 2)).mlir())
+    print(build(64, 64, 64, 32, 32, 32, herd_shape=(2, 2)).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: dot_single_core
@@ -105,7 +105,7 @@ def dot_k_loop():
 # CHECK: linalg.matmul
 @run
 def dot_single_core():
-    print(build(32, 32, 256, 32, 32, 32, herd_shape=(1, 1)).mlir())
+    print(build(32, 32, 256, 32, 32, 32, herd_shape=(1, 1)).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: dot_mixed_precision
@@ -114,7 +114,7 @@ def dot_single_core():
 # CHECK: linalg.matmul ins(%{{.*}}, %{{.*}} : memref<32x64xbf16, 2 : i32>, memref<64x32xbf16, 2 : i32>) outs(%{{.*}} : memref<32x32xf32, 2 : i32>)
 @run
 def dot_mixed_precision():
-    print(build(64, 64, 128, 32, 32, 64, herd_shape=(2, 2)).mlir())
+    print(build(64, 64, 128, 32, 32, 64, herd_shape=(2, 2)).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: dot_rank_dispatch
@@ -165,7 +165,7 @@ def dot_rank_dispatch():
                     air.ops.dot(mb, nb, acc=c)
                     air.ops.store(c, out[0:T, 0:T])
 
-    print(launch.mlir())
+    print(launch.mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: dot_transpose_b
@@ -210,4 +210,4 @@ def dot_transpose_b():
                     air.ops.dot(ab, nb, acc=c)
                     air.ops.store(c, out[0:T, 0:T])
 
-    print(launch.mlir())
+    print(launch.mlir(target="npu1"))

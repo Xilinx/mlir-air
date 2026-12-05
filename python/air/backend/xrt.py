@@ -29,7 +29,7 @@ from . import compile_cache
 from ml_dtypes import bfloat16
 
 # Device name mappings aligned with mlir-aie (hostruntime.py, lit_config_helpers.py)
-# Maps generation name to list of model strings that may appear in xrt-smi
+# Maps generation name to list of model strings that may appear in xrt-smi.
 NPU_MODELS = {
     "npu1": ["npu1", "Phoenix"],
     "npu2": [
@@ -41,7 +41,29 @@ NPU_MODELS = {
         "Krackan",
         "Gorgon Point",
     ],
+    "npu3": ["npu3", "npu9"],
 }
+
+
+def _is_aie4(target_device):
+    """Whether mlir-aie's target model for `target_device` is an AIE4 one
+    (whole-device only, full-ELF flow only)."""
+    from aie.dialects.aie import AIEArch, AIEDevice, get_target_model
+
+    device = getattr(AIEDevice, target_device, None)
+    aie4 = getattr(AIEArch, "AIE4", None)
+    if device is None or aie4 is None:
+        return False
+    return get_target_model(device).get_target_arch() == int(aie4)
+
+
+def _device_columns(target_device):
+    """The whole device's column count, from mlir-aie's target model (8 for a
+    device it does not name). Used for num_device_cols validation."""
+    from aie.dialects.aie import AIEDevice, get_target_model
+
+    device = getattr(AIEDevice, target_device, None)
+    return get_target_model(device).columns() if device is not None else 8
 
 
 def _xrt_smi_fallback():
@@ -399,9 +421,10 @@ class XRTBackend(AirBackend):
         use_lock_race_condition_fix_v2: bool = False,
         use_lock_race_condition_fix_auto: bool | None = None,
         coalesce_shim_dma: bool = False,
+        enable_aie4_vectorization: bool = None,
         trace_offset: int = 0,
         trace_size: int = 0,
-        output_format: str = "xclbin",
+        output_format: str = None,
         kernel_name: str = "",
         instance_name: str = "",
         kernel_id: str = "",
@@ -433,9 +456,10 @@ class XRTBackend(AirBackend):
             use_lock_race_condition_fix: configure aircc to enable a fix for lock race condition which protects against race condition.
             use_lock_race_condition_fix_auto: pick a lock race fix per shared L2 buffer (see aircc --use-lock-race-condition-fix-auto). None (default) leaves the choice to aircc; True or False sets it.
             coalesce_shim_dma: configure aircc to coalesce consecutive contiguous shim DMA transfers on the same channel (marked air.preserve_shim_dma_order) into a single wide transfer, reducing host-issued DMA task triplets. Opt-in: only enable for feeds verified numerically equivalent when coalesced.
+            enable_aie4_vectorization: run mlir-aie's Vector->AIEVec lowering for AIE4 (npu3). None (default) leaves it to aircc, which runs it on npu3; False turns it off for a design that compiles only without it.
             trace_offset: configure aircc to stream out profiling traces at outputs, starting from the specified offset.
             trace_size: configure aircc to stream out profiling traces at outputs, with specified trace data size.
-            output_format: configure aircc to produce output binary in to one of the following formats: [xclbin, txn, elf].
+            output_format: configure aircc to produce output binary in to one of the following formats: [xclbin, txn, elf]. If left as None, defaults to "xclbin" on npu1/npu2 and "elf" on npu3 (AIE4 only supports the full-ELF flow).
             kernel_name: configure aircc to package the kernel with the specified name.
             instance_name: configure aircc to package the kernel with specified instance name in xclbin metadata.
             kernel_id: configure aircc to package the kernel with specified kernel id in xclbin file.
@@ -443,6 +467,7 @@ class XRTBackend(AirBackend):
             num_device_cols: number of device columns to confine the design within (0 means entire device, default).
                 For npu1 (4 columns total): valid values are 0 (entire device), 1, 2, 3
                 For npu2 (8 columns total): valid values are 0 (entire device), 1, 2, 3, 4, 5, 6, 7
+                For npu3: must be 0 (this backend uses an AIE4 device whole).
             debug_ir: enable debug mode to emit IR after each individual pass for fine-grained inspection.
                 IRs are saved to <tmpdir>/debug_ir/ with sequence numbers.
             emit_txn_cpp: also emit a C++ TXN builder that assembles the instruction
@@ -497,11 +522,15 @@ class XRTBackend(AirBackend):
         self.use_lock_race_condition_fix_v2 = use_lock_race_condition_fix_v2
         self.use_lock_race_condition_fix_auto = use_lock_race_condition_fix_auto
         self.coalesce_shim_dma = coalesce_shim_dma
+        self.enable_aie4_vectorization = enable_aie4_vectorization
         self.allow_deadlock_prone_routing = allow_deadlock_prone_routing
         self.trace_offset = trace_offset
         self.trace_size = trace_size
         self.currently_loaded = False
         self.output_format = output_format
+        # What the caller asked for; None is resolved again on every compile,
+        # since the target can differ between compiles.
+        self._requested_output_format = output_format
         self.kernel_name = kernel_name
         self.instance_name = instance_name
         self.kernel_id = kernel_id
@@ -579,6 +608,22 @@ class XRTBackend(AirBackend):
         else:
             target_device = detect_target_device(verbose=self.verbose)
 
+        # Resolve output_format. None means "use the device default":
+        # ELF for an AIE4 device (it only supports the full-ELF flow),
+        # xclbin for everything else.
+        aie4 = _is_aie4(target_device)
+        self.output_format = self._requested_output_format
+        if self.output_format is None:
+            if aie4:
+                self.output_format = "elf"
+                if self.verbose:
+                    print(
+                        f"Auto-selecting output_format='elf' for {target_device} "
+                        "(AIE4 only supports the full-ELF flow)."
+                    )
+            else:
+                self.output_format = "xclbin"
+
         # Validate output_format compatibility with target device.
         # Full ELF requires aiebu-asm aie2_config which targets npu2/AIE2P only.
         # PDI output works on all NPU generations.
@@ -588,11 +633,23 @@ class XRTBackend(AirBackend):
                 "ELF output format is only supported on npu2 and later devices. "
                 "Use output_format='pdi' for a raw PDI alongside the NPU instruction sequence."
             )
+        if aie4 and self.output_format != "elf":
+            raise AirBackendError(
+                f"output_format='{self.output_format}' is not supported for "
+                f"{target_device} target. AIE4 / npu3 only supports the "
+                "full-ELF flow (output_format='elf')."
+            )
 
-        # Apply user-specified device column configuration if provided
+        # Apply user-specified device column configuration if provided.
         if self.num_device_cols > 0:
-            # Validate column count based on detected device
-            max_cols = 4 if target_device == "npu1" else 8
+            if aie4:
+                # An AIE4 device is used whole: reject sub-column requests.
+                raise AirBackendError(
+                    f"num_device_cols is not supported for {target_device}: "
+                    "AIE4 / npu3 is whole-device only."
+                )
+            # Validate column count based on detected device.
+            max_cols = _device_columns(target_device)
             if self.num_device_cols > max_cols - 1:
                 raise AirBackendError(
                     f"Invalid num_device_cols value: {self.num_device_cols}. "
@@ -715,6 +772,12 @@ class XRTBackend(AirBackend):
 
             if self.coalesce_shim_dma:
                 aircc_options += ["--coalesce-shim-dma"]
+
+            if self.enable_aie4_vectorization is not None:
+                aircc_options += [
+                    "--enable-aie4-vectorization="
+                    + ("true" if self.enable_aie4_vectorization else "false")
+                ]
 
             if self.trace_size != 0:
                 aircc_options += ["-trace-size"]

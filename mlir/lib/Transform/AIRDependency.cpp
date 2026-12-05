@@ -461,17 +461,12 @@ public:
         else if (isa<air::ChannelInterface>(op)) {
           if (!transfers.keepSync.contains(op))
             createAsyncChannel(rewriter, op);
-        } else if (isa<linalg::LinalgOp, func::CallOp, memref::DeallocOp>(op)) {
+        } else if (isa<linalg::LinalgOp, func::CallOp>(op)) {
           if (op->getNumResults())
             createAsyncExecute(rewriter, op,
                                op->getResults().front().getType());
           else
             createAsyncExecute(rewriter, op);
-        } else if (isa<memref::CopyOp>(op)) {
-          // Inside a branch op too: ops after the branch wait for the branch
-          // op's token (addBranchDeps), so the copy is ordered like any
-          // other access.
-          createAsyncExecute(rewriter, op);
         } else if (auto hierarchy_op =
                        dyn_cast_if_present<air::HierarchyInterface>(op))
           createAsyncHierarchyImpls(rewriter, hierarchy_op);
@@ -554,28 +549,6 @@ public:
         else
           return;
 
-        // Preserve any existing async dependency edges in the input IR, before
-        // creating new ones.
-        if (auto execute_op = dyn_cast_if_present<air::ExecuteOp>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::ExecuteOp>(dep, execute_op);
-          }
-        } else if (auto dma_op = dyn_cast_if_present<air::DmaMemcpyNdOp>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::DmaMemcpyNdOp>(dep, dma_op);
-          }
-        } else if (auto channel_op =
-                       dyn_cast_if_present<air::ChannelInterface>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::ChannelInterface>(dep, channel_op);
-          }
-        } else if (auto hier_op =
-                       dyn_cast_if_present<air::HierarchyInterface>(op)) {
-          for (auto dep : air::getAsyncDependenciesFromOp(op)) {
-            addAsyncDepToGraphIfNew<air::HierarchyInterface>(dep, hier_op);
-          }
-        }
-
         SmallVector<partialMemref, 1> sink_op_memref_reads;
         SmallVector<partialMemref, 1> sink_op_memref_writes;
         SmallVector<Value, 1> sink_op_scalar_ins;
@@ -625,9 +598,7 @@ public:
           traceDeps<air::ExecuteOp>(sink_op_memref_writes, async_execute_op,
                                     "WAW/WAR");
           // Detect tile index deps
-          traceTileIndices(sink_op_memref_reads, sink_op_memref_writes,
-                           sink_op_scalar_ins, sink_op_scalar_outs,
-                           async_execute_op);
+          traceTileIndices(async_execute_op);
           // Keep track of processed async execute region ops. Deps should point
           // to the past, not future.
           opIdToOpMap[std::make_pair("execute", async_execute_op.getId())] =
@@ -637,8 +608,7 @@ public:
           traceDeps<air::DmaMemcpyNdOp>(sink_op_memref_reads, dma_op, "RAW");
           traceDeps<air::DmaMemcpyNdOp>(sink_op_memref_writes, dma_op,
                                         "WAW/WAR");
-          traceTileIndices(sink_op_memref_reads, sink_op_memref_writes,
-                           sink_op_scalar_ins, sink_op_scalar_outs, dma_op);
+          traceTileIndices(dma_op);
           opIdToOpMap[std::make_pair("dma", dma_op.getId())] = dma_op;
         } else if (auto channel_op =
                        mlir::dyn_cast_if_present<air::ChannelInterface>(op)) {
@@ -646,8 +616,7 @@ public:
                                            "RAW");
           traceDeps<air::ChannelInterface>(sink_op_memref_writes, channel_op,
                                            "WAW/WAR");
-          traceTileIndices(sink_op_memref_reads, sink_op_memref_writes,
-                           sink_op_scalar_ins, sink_op_scalar_outs, channel_op);
+          traceTileIndices(channel_op);
           opIdToOpMap[std::make_pair("channel", channel_op.getId())] =
               channel_op;
         } else if (auto hier_op =
@@ -692,10 +661,6 @@ public:
                      dyn_cast_if_present<air::HierarchyInterface>(op)) {
           fillAIRDepListUsingGraphTR<air::HierarchyInterface>(hier_op,
                                                               opIdToOpMap);
-        }
-        // Fill dep list of air wait_all ops
-        else if (auto wa_op = dyn_cast_if_present<air::WaitAllOp>(op)) {
-          fillAIRDepListUsingGraphTR<air::WaitAllOp>(wa_op, opIdToOpMap);
         }
       });
     }
@@ -1332,15 +1297,6 @@ private:
           addAsyncDepToGraphIfNew<T>(defop.getResult(0), op);
         }
       }
-      // If created by hierarchy (as loop iter)
-      else if (auto hier = dyn_cast_if_present<air::HierarchyInterface>(
-                   tile_index.getParentRegion()->getParentOp())) {
-        for (auto id : hier.getIds()) {
-          if (id == tile_index) {
-            addAsyncDepToGraphIfNew<T>(tile_index, op);
-          }
-        }
-      }
     }
   }
 
@@ -1504,25 +1460,6 @@ private:
       pushDepsAtCurrentScope<T>(operand.memrefValue, sink_air_op,
                                 dep_tracing_mode, &operand);
 
-      // If sink op is in hierarchy op
-      if (auto hier =
-              sink_air_op
-                  ->template getParentOfType<air::HierarchyInterface>()) {
-        // Search for deps outside (before) hierarchy op
-        for (unsigned hier_operand_id = 0;
-             hier_operand_id < hier.getNumKernelOperands(); hier_operand_id++) {
-          if (hier.getKernelArguments()[hier_operand_id] ==
-              operand.memrefValue) {
-            auto ancestor_op = hier.getKernelOperand(hier_operand_id);
-            partialMemref ancestor_operand(ancestor_op);
-            SmallVector<partialMemref, 1> ancestor_operands = {
-                ancestor_operand};
-            traceDeps<air::HierarchyInterface>(ancestor_operands, hier,
-                                               dep_type);
-          }
-        }
-      }
-
       // Check if operand is returned from memref.subview
       if (auto subview =
               operand.memrefValue.getDefiningOp<memref::SubViewOp>()) {
@@ -1536,24 +1473,9 @@ private:
   }
 
   template <typename T>
-  void traceTileIndices(SmallVector<partialMemref, 1> read_operands,
-                        SmallVector<partialMemref, 1> write_operands,
-                        SmallVector<Value, 1> in_scalars,
-                        SmallVector<Value, 1> out_scalars, T sink_air_op) {
-    for (auto operand : read_operands) {
-      for (auto v : operand.getDynamicEntries())
-        pushTileIndexAsDep<T>(v, sink_air_op);
-    }
-    for (auto operand : write_operands) {
-      for (auto v : operand.getDynamicEntries())
-        pushTileIndexAsDep<T>(v, sink_air_op);
-    }
-    for (auto scalar : in_scalars) {
-      pushTileIndexAsDep<T>(scalar, sink_air_op);
-    }
-    for (auto scalar : out_scalars) {
-      pushTileIndexAsDep<T>(scalar, sink_air_op);
-    }
+  void traceTileIndices(T sink_air_op) {
+    // The op's offsets, sizes, strides and scalar operands are among the
+    // values this walk starts from.
     // A value bare ops compute from an air.execute's results (index
     // arithmetic, views, metadata) is ready only once that execute is done:
     // the op using it waits for the execute, through the bare ops.
@@ -1585,53 +1507,6 @@ private:
   // SCF for loop-carried dependency
   //===----------------------------------------------------------------------===//
 
-  void insertVertexBetweenTwoOps(Operation *a, Operation *b,
-                                 ExecuteGraph::VertexId v) {
-    unsigned v_a = 0;
-    unsigned v_b = 0;
-    if (auto op = dyn_cast_if_present<air::ExecuteOp>(a)) {
-      v_a = getGraphGVertexFromAIROp(op);
-    } else if (auto op = mlir::dyn_cast_if_present<air::DmaMemcpyNdOp>(a)) {
-      v_a = getGraphGVertexFromAIROp(op);
-    } else if (auto op = mlir::dyn_cast_if_present<air::ChannelInterface>(a)) {
-      v_a = getGraphGVertexFromAIROp(op);
-    } else if (auto op = dyn_cast_if_present<air::HierarchyInterface>(a)) {
-      v_a = getGraphGVertexFromAIROp(op);
-    } else if (auto op = dyn_cast_if_present<scf::ForOp>(a)) {
-      v_a = getGraphGVertexFromAIROp(
-          op); // g_to_tr not needed since wait_all is created after TR
-    } else if (auto op = dyn_cast_if_present<scf::ParallelOp>(a)) {
-      v_a = getGraphGVertexFromAIROp(
-          op); // g_to_tr not needed since wait_all is created after TR
-    } else if (auto op = dyn_cast_if_present<air::WaitAllOp>(a)) {
-      v_a = getGraphGVertexFromAIROp(op);
-    }
-    if (auto op = dyn_cast_if_present<air::ExecuteOp>(b)) {
-      v_b = getGraphGVertexFromAIROp(op);
-    } else if (auto op = mlir::dyn_cast_if_present<air::DmaMemcpyNdOp>(b)) {
-      v_b = getGraphGVertexFromAIROp(op);
-    } else if (auto op = mlir::dyn_cast_if_present<air::ChannelInterface>(b)) {
-      v_b = getGraphGVertexFromAIROp(op);
-    } else if (auto op = dyn_cast_if_present<air::HierarchyInterface>(b)) {
-      v_b = getGraphGVertexFromAIROp(op);
-    } else if (auto op = dyn_cast_if_present<scf::ForOp>(b)) {
-      v_b = getGraphGVertexFromAIROp(
-          op); // g_to_tr not needed since wait_all is created after TR
-    } else if (auto op = dyn_cast_if_present<scf::ParallelOp>(b)) {
-      v_b = getGraphGVertexFromAIROp(
-          op); // g_to_tr not needed since wait_all is created after TR
-    } else if (auto op = dyn_cast_if_present<air::WaitAllOp>(b)) {
-      v_b = getGraphGVertexFromAIROp(op);
-    }
-    if (asyncExecuteGraph.hasEdge(v_a, v_b)) { // if an edge exists
-      asyncExecuteGraph.removeEdge(v_a, v_b);
-      if (!asyncExecuteGraph.hasEdge(v_a, v))
-        asyncExecuteGraph.addEdge(v_a, v);
-      if (!asyncExecuteGraph.hasEdge(v, v_b))
-        asyncExecuteGraph.addEdge(v, v_b);
-    }
-  }
-
   air::WaitAllOp insertWaitAllOpBeforeLoopYield(
       OpBuilder &builder, Region &region,
       SmallVector<Value, 1> yielded_tokens_in_loop_op) {
@@ -1653,58 +1528,11 @@ private:
     return wait_all_op_yielded;
   }
 
-  ExecuteGraph::VertexId addVertexWaitAllOpBeforeLoopYield(
-      SmallVector<Value, 1> yielded_tokens_in_loop_op, std::string loop_type) {
-    // Create vertex
-    ExecuteGraph::VertexId wait_all_op_yielded_v =
-        asyncExecuteGraph.addVertex();
-    asyncExecuteGraph[wait_all_op_yielded_v].asyncEventName = "scf::";
-    asyncExecuteGraph[wait_all_op_yielded_v].asyncEventName += loop_type;
-    asyncExecuteGraph[wait_all_op_yielded_v].asyncEventName += "_loop_end";
-    asyncExecuteGraph[wait_all_op_yielded_v].asyncEventType = "wait_all";
-    asyncExecuteGraph[wait_all_op_yielded_v].color = "crimson";
-    asyncExecuteGraph[wait_all_op_yielded_v].shape = "oval";
-    asyncExecuteGraph[wait_all_op_yielded_v].operationId = 0;
-    // Update graph connectivity
-    for (auto token : yielded_tokens_in_loop_op) {
-      unsigned src_id = 0;
-      if (auto async_execute_op =
-              dyn_cast_if_present<air::ExecuteOp>(token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(async_execute_op);
-      } else if (auto dma_op = dyn_cast_if_present<air::DmaMemcpyNdOp>(
-                     token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(dma_op);
-      } else if (auto channel_op = dyn_cast_if_present<air::ChannelInterface>(
-                     token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(channel_op);
-      } else if (auto hier_op = dyn_cast_if_present<air::HierarchyInterface>(
-                     token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(hier_op);
-      } else if (auto scf_for_op =
-                     dyn_cast_if_present<scf::ForOp>(token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(
-            scf_for_op); // g_to_tr not needed since wait_all created after TR
-      } else if (auto scf_parallel_op = dyn_cast_if_present<scf::ParallelOp>(
-                     token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(
-            scf_parallel_op); // g_to_tr not needed since wait_all created after
-                              // TR
-      } else if (auto wa_op = dyn_cast_if_present<air::WaitAllOp>(
-                     token.getDefiningOp())) {
-        src_id = getGraphGVertexFromAIROp(wa_op);
-      } else {
-        // A branch op's token: no vertex of its own.
-        continue;
-      }
-      asyncExecuteGraph.addEdge(src_id, wait_all_op_yielded_v);
-    }
-    return wait_all_op_yielded_v;
-  }
-
   template <typename T>
-  air::WaitAllOp insertWaitAllOpAtLoopBegin(
-      OpBuilder &builder, T loop_op, std::string loop_type,
-      SmallVector<Value, 4> incoming_tokens, SmallVector<Value, 4> constants) {
+  air::WaitAllOp
+  insertWaitAllOpAtLoopBegin(OpBuilder &builder, T loop_op,
+                             SmallVector<Value, 4> incoming_tokens,
+                             SmallVector<Value, 4> constants) {
     // Create a new wait_all event before the for op which collects the incoming
     // deps. Output token of wait_all shall be the iter_arg of for op.
     builder.setInsertionPoint(loop_op);
@@ -1715,28 +1543,6 @@ private:
         "id",
         mlir::IntegerAttr::get(
             mlir::IntegerType::get(loop_op->getContext(), 32), ++WaitAllOpID));
-
-    // Create vertex
-    uint64_t wait_all_op_before_loop_v = asyncExecuteGraph.addVertex();
-
-    auto &node = asyncExecuteGraph[wait_all_op_before_loop_v];
-    node.asyncEventName = "scf::";
-    node.asyncEventName += loop_type;
-    node.asyncEventName += "_loop_begin";
-    node.asyncEventType = "wait_all";
-    node.color = "crimson";
-    node.shape = "oval";
-    node.operationId = 0;
-    // Update op-to-graph map
-    wa_to_g[wait_all_op_before_loop.getId()] = wait_all_op_before_loop_v;
-
-    // Update graph connectivity
-    for (Value v : incoming_tokens) {
-      for (auto user : v.getUsers()) {
-        insertVertexBetweenTwoOps(v.getDefiningOp(), user,
-                                  wait_all_op_before_loop_v);
-      }
-    }
 
     return wait_all_op_before_loop;
   }
@@ -1974,7 +1780,7 @@ private:
   // legal domination T: loop type (scf::ForOp or scf::ParallelOp) U: source op
   // type
   template <typename U>
-  void elevateAsyncTokens(Region &region, ExecuteGraph::VertexId wait_all_op) {
+  void elevateAsyncTokens(Region &region) {
     for (auto source : region.getOps<U>()) {
       SmallPtrSet<Operation *, 1> keep;
       if (source->getNumResults() == 0)
@@ -1988,12 +1794,8 @@ private:
       if (tokenResult) {
         for (auto sink : tokenResult.getUsers()) {
           // Keep token if source already dominates sink
-          if (source->getParentOp()->isAncestor(sink)) {
+          if (source->getParentOp()->isAncestor(sink))
             keep.insert(sink);
-          } else {
-            // Update graph connectivity
-            insertVertexBetweenTwoOps(source.getOperation(), sink, wait_all_op);
-          }
         }
         // Only replace the token result, not other results
         tokenResult.replaceAllUsesExcept(
@@ -2045,7 +1847,7 @@ private:
       }
     }
     air::WaitAllOp wait_all_op_before_loop =
-        insertWaitAllOpAtLoopBegin<scf::ForOp>(rewriter, loop_op, "for",
+        insertWaitAllOpAtLoopBegin<scf::ForOp>(rewriter, loop_op,
                                                incoming_tokens, constants);
 
     // (3) Create new for op with iter_args.
@@ -2093,8 +1895,8 @@ private:
       }
     }
     air::WaitAllOp wait_all_op_before_loop =
-        insertWaitAllOpAtLoopBegin<scf::ParallelOp>(
-            rewriter, loop_op, "parallel", incoming_tokens, constants);
+        insertWaitAllOpAtLoopBegin<scf::ParallelOp>(rewriter, loop_op,
+                                                    incoming_tokens, constants);
 
     // (3) Create new parallel op with init_val.
     scf::ParallelOp new_loop_op = convertScfParToAsync(
@@ -2157,8 +1959,8 @@ private:
         }
       }
     }
-    insertWaitAllOpAtLoopBegin<scf::IfOp>(rewriter, branch_op, "if",
-                                          incoming_tokens, constants);
+    insertWaitAllOpAtLoopBegin<scf::IfOp>(rewriter, branch_op, incoming_tokens,
+                                          constants);
     // Create new for op with iter_args.
     scf::IfOp new_branch_op = convertScfIfToAsync(rewriter, branch_op);
 
@@ -2204,7 +2006,7 @@ private:
     }
     air::WaitAllOp waAtLoopBegin =
         insertWaitAllOpAtLoopBegin<affine::AffineIfOp>(
-            rewriter, branch_op, "if", incoming_tokens, constants);
+            rewriter, branch_op, incoming_tokens, constants);
     // Create new for op with iter_args.
     affine::AffineIfOp new_branch_op =
         convertAffineIfToAsync(rewriter, branch_op);
@@ -2258,7 +2060,7 @@ private:
     }
     air::WaitAllOp waAtLoopBegin =
         insertWaitAllOpAtLoopBegin<scf::IndexSwitchOp>(
-            rewriter, branch_op, "index_switch", incoming_tokens, constants);
+            rewriter, branch_op, incoming_tokens, constants);
     scf::IndexSwitchOp new_branch_op =
         convertScfIndexSwitchToAsync(rewriter, branch_op);
 
@@ -2286,13 +2088,6 @@ private:
     // Create one wait_all event at the end of current for loop body.
     air::WaitAllOp wait_all_op_yielded = insertWaitAllOpBeforeLoopYield(
         rewriter, region, yielded_tokens_in_loop_op);
-
-    // Update graph
-    ExecuteGraph::VertexId wait_all_op_yielded_v =
-        addVertexWaitAllOpBeforeLoopYield(yielded_tokens_in_loop_op,
-                                          air::to_string(region.getParentOp()));
-    // Update op-to-graph map for wait_all ops
-    wa_to_g[wait_all_op_yielded.getId()] = wait_all_op_yielded_v;
 
     if (isa<scf::ForOp, scf::IfOp, scf::IndexSwitchOp>(region.getParentOp())) {
       // For scf::ForOp / scf::IfOp / scf::IndexSwitchOp, preserve existing
@@ -2349,38 +2144,10 @@ private:
 
     // Elevating tokens from inside forOp body to the yielded token, to maintain
     // dominance
-    elevateAsyncTokens<air::AsyncOpInterface>(region, wait_all_op_yielded_v);
-    elevateAsyncTokens<scf::ForOp>(region, wait_all_op_yielded_v);
-    elevateAsyncTokens<scf::ParallelOp>(region, wait_all_op_yielded_v);
-    elevateAsyncTokens<affine::AffineIfOp>(region, wait_all_op_yielded_v);
-  }
-
-  // Check if current for op is the single child in a parent for op
-  bool isSingleChildInParentForOp(scf::ForOp child_for_op) {
-    if (!child_for_op->getParentOp())
-      return false;
-    if (!dyn_cast_if_present<scf::ForOp>(child_for_op->getParentOp()))
-      return false;
-    auto parent_op =
-        dyn_cast_if_present<scf::ForOp>(child_for_op->getParentOp());
-    if (parent_op.getBody()->getOperations().size() == 2)
-      return true; // child for op plus terminator
-    else
-      return false;
-  }
-
-  // Count for loop nest dimensions
-  unsigned getNumberOfNestedForOps(scf::ForOp for_op) {
-    unsigned number_of_nested_for_ops = 1;
-    scf::ForOp parent_for_op;
-    scf::ForOp currnet_for_op = for_op;
-    while (isSingleChildInParentForOp(currnet_for_op)) {
-      number_of_nested_for_ops++;
-      auto parent_op = currnet_for_op->getParentOp();
-      if (dyn_cast_if_present<scf::ForOp>(parent_op))
-        currnet_for_op = dyn_cast_if_present<scf::ForOp>(parent_op);
-    }
-    return number_of_nested_for_ops;
+    elevateAsyncTokens<air::AsyncOpInterface>(region);
+    elevateAsyncTokens<scf::ForOp>(region);
+    elevateAsyncTokens<scf::ParallelOp>(region);
+    elevateAsyncTokens<affine::AffineIfOp>(region);
   }
 
   // Dependency graph
@@ -2394,8 +2161,6 @@ private:
       channel_to_g; // Map between air channel put/get and vertices in graph
   operation_id_to_vertex_map
       hier_to_g; // Map between air hierarchy and vertices in graph
-  operation_id_to_vertex_map
-      wa_to_g; // Map between air wait_all and vertices in graph
 
   // (sink, source) dependencies whose source is inside a branch op not
   // containing the sink; resolved by addBranchDeps.
@@ -2458,30 +2223,6 @@ private:
 
   ExecuteGraph::VertexId getGraphGVertexFromAIROp(air::HierarchyInterface op) {
     return hier_to_g[op.getId()];
-  }
-
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(air::WaitAllOp op) {
-    return wa_to_g[op.getId()];
-  }
-
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(scf::ForOp op) {
-    // Note: using forOp's last wait_all's id as the forOp's id
-    air::WaitAllOp last_wa_op;
-    // MLIR iterators cannot get the last element directly?
-    for (air::WaitAllOp wa_op : op.getOps<air::WaitAllOp>()) {
-      last_wa_op = wa_op;
-    }
-    return wa_to_g[last_wa_op.getId()];
-  }
-
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(scf::ParallelOp op) {
-    // Note: using parallelOp's last wait_all's id as the parallelOp's id
-    air::WaitAllOp last_wa_op;
-    // MLIR iterators cannot get the last element directly?
-    for (air::WaitAllOp wa_op : op.getOps<air::WaitAllOp>()) {
-      last_wa_op = wa_op;
-    }
-    return wa_to_g[last_wa_op.getId()];
   }
 
   // Fill in dep list of air async ops using graph tr's connectivity
@@ -2681,8 +2422,6 @@ private:
         } else if (auto hier_op =
                        dyn_cast_if_present<air::HierarchyInterface>(srcOp)) {
           srcNode = getGraphGVertexFromAIROp(hier_op);
-        } else if (auto wa_op = dyn_cast_if_present<air::WaitAllOp>(srcOp)) {
-          srcNode = getGraphGVertexFromAIROp(wa_op);
         } else
           srcOp->emitOpError(
               "dependency token should be generated by an async op");
@@ -2771,22 +2510,6 @@ private:
         return false;
 
     return true;
-  }
-
-  // Check if a value is only used outside of a given block
-  bool isOnlyUsedOutsideOfBlock(Value v, Block *block) {
-    for (auto u : v.getUsers())
-      if (u->getBlock() == block)
-        return false;
-    return true;
-  }
-
-  // Check if a value is not used inside a given block
-  bool isNotUsedInsideOfBlock(Value v, Block *block) {
-    if (v.use_empty() || isOnlyUsedOutsideOfBlock(v, block))
-      return true;
-    else
-      return false;
   }
 
   // Check if op is not considered for loop-carried dependency

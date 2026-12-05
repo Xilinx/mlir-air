@@ -1310,8 +1310,9 @@ LogicalResult validateSegmentUnrollFactors(air::SegmentOp seg) {
   return success();
 }
 
-// Map (original device, unroll factor) -> sub-device type for NPU1 and NPU2
-// Returns the appropriate sub-device type based on column count division
+// Map (original device, unroll factor) -> sub-device type for NPU1, NPU2 and
+// NPU3. Returns the appropriate sub-device type based on column count
+// division.
 AIE::AIEDevice computeSubDeviceType(AIE::AIEDevice origDevice,
                                     int unrollFactor) {
   switch (origDevice) {
@@ -1345,6 +1346,27 @@ AIE::AIEDevice computeSubDeviceType(AIE::AIEDevice origDevice,
       return AIE::AIEDevice::npu1_2col;
     case 2:
       return AIE::AIEDevice::npu1_1col;
+    default:
+      return origDevice;
+    }
+  // NPU3 family (3 columns). A factor that does not divide the columns leaves
+  // the remaining column unused.
+  case AIE::AIEDevice::npu3:
+    switch (unrollFactor) {
+    case 1:
+      return AIE::AIEDevice::npu3;
+    case 2:
+    case 3:
+      return AIE::AIEDevice::npu3_1col;
+    default:
+      return origDevice;
+    }
+  case AIE::AIEDevice::npu3_2col:
+    switch (unrollFactor) {
+    case 1:
+      return AIE::AIEDevice::npu3_2col;
+    case 2:
+      return AIE::AIEDevice::npu3_1col;
     default:
       return origDevice;
     }
@@ -2821,6 +2843,28 @@ LogicalResult createAIEModulesAndOutlineCores(
                        "buffer. If each core needs its own copy, allocate it "
                        "inside the herd body; to move data between cores, "
                        "route it through a channel (tile DMA + stream switch).";
+        AIE::CoreOp firstCore = *coreOps.begin();
+        auto aie_device =
+            firstCore.getTileOp()->getParentOfType<AIE::DeviceOp>();
+        // Whether any core of the device can address a neighbouring core's
+        // memory at all; if none can, no placement helps.
+        auto anyCoreSharesMemory = [](const AIE::AIETargetModel &tm) {
+          for (int c = 0; c < tm.columns(); c++)
+            for (int r = 0; r < tm.rows(); r++) {
+              if (!tm.isCoreTile(c, r))
+                continue;
+              for (auto [dc, dr] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}})
+                if (tm.isValidTile({c + dc, r + dr}) &&
+                    tm.isCoreTile(c + dc, r + dr) &&
+                    tm.isLegalMemAffinity(c, r, c + dc, r + dr))
+                  return true;
+            }
+          return false;
+        };
+        if (aie_device && !anyCoreSharesMemory(aie_device.getTargetModel()))
+          diag << " Note: compute tiles on this target have no load/store "
+                  "interface to a neighbouring tile's data memory, so shared "
+                  "L1 between cores is not available at any placement.";
         // Sorted for a deterministic note.
         SmallVector<std::pair<int, int>> at;
         for (AIE::CoreOp c : coreOps)
@@ -4238,6 +4282,14 @@ struct SpecializeChannelBundlePattern
       // the single-source-of-truth helper so this copy site stays in sync with
       // the marker set.
       air::copyChannelSteeringAttrs(channel, new_chan);
+      if (auto pins =
+              channel->getAttrOfType<ArrayAttr>(air::attrs::ShimDmaChannel)) {
+        if (pins.size() != (size_t)channel.getBundleSize())
+          return channel->emitOpError("air.shim_dma_channel has ")
+                 << pins.size() << " entries for a bundle of "
+                 << channel.getBundleSize();
+        new_chan->setAttr(air::attrs::ShimDmaChannel, pins[iter]);
+      }
       std::vector<unsigned> position =
           air::getMDVectorFromIterator(bundle_size_stdvec, iter);
       // keep_pkt_header is per-flow: only the split whose GET lands at offset 0
@@ -11117,7 +11169,13 @@ public:
                               ArrayAttr::get(ctx, dma_allocations));
       }
 
-      if (isa<AIE::AIE2TargetModel>(device.getTargetModel()) && !clUseObjFifo) {
+      // The shim DMA metadata and shim_dma_allocation emission below is the
+      // path every NPU takes without the objectfifo lowering: the AIE2 family
+      // (npu1, npu2) and AIE4 (npu3), whose target model is not an AIE2 one.
+      const auto &deviceTm = device.getTargetModel();
+      bool isShimDmaAllocFamily = isa<AIE::AIE2TargetModel>(deviceTm) ||
+                                  isa<AIE::AIE4TargetModel>(deviceTm);
+      if (isShimDmaAllocFamily && !clUseObjFifo) {
         bool isSegmentUnrolled = device->hasAttr("segment_unroll_x") ||
                                  device->hasAttr("segment_unroll_y");
         // Process shim DMA metadata per-device. For segment-unrolled designs,
@@ -11293,16 +11351,15 @@ public:
       if (!col || !row)
         return;
 
-      // Channels that can reach the same BD ids draw from one pool.
-      std::map<std::vector<bool>, BdPoolOverflow> pools;
-      uint32_t numBds = tm.getNumBDs(*col, *row);
+      // Channels in one BD pool draw from it together. Pools are told apart
+      // by the id the target model gives them, not by the BD ids they reach,
+      // since BD numbering may restart per pool.
+      std::map<uint32_t, BdPoolOverflow> pools;
       dma.walk([&](AIE::DMAStartOp start) {
-        std::vector<bool> reachable(numBds);
-        for (uint32_t id = 0; id < numBds; id++)
-          reachable[id] =
-              tm.isBdChannelAccessible(*col, *row, id, start.getChannelIndex());
-        BdPoolOverflow &use = pools[reachable];
-        use.capacity = llvm::count(reachable, true);
+        uint32_t poolId = tm.getBdPoolId(*col, *row, start.getChannelIndex(),
+                                         start.getChannelDir());
+        BdPoolOverflow &use = pools[poolId];
+        use.capacity = tm.getNumBDsInPool(*col, *row, poolId);
         llvm::SmallPtrSet<Block *, 8> visited;
         for (Block *b = start.getDest(); b && visited.insert(b).second;) {
           for (auto bd : b->getOps<AIE::DMABDOp>()) {

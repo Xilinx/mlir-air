@@ -8,7 +8,7 @@
 // Verify that device-specific defaults are correctly applied (num-cols,
 // col-offset, etc.) for different NPU targets.
 
-// RUN: rm -rf %t && mkdir -p %t/npu1 %t/npu2
+// RUN: rm -rf %t && mkdir -p %t/npu1 %t/npu2 %t/npu3
 
 // Test npu1 defaults: 4 columns, col-offset=0
 // RUN: aircc %s --device=npu1 --tmpdir=%t/npu1 --output-format=none -v 2>&1 || true
@@ -18,9 +18,15 @@
 // RUN: aircc %s --device=npu2 --tmpdir=%t/npu2 --output-format=none -v 2>&1 || true
 // RUN: FileCheck %s --input-file=%t/npu2/aie.device_defaults.mlir --check-prefix=NPU2AIE
 
+// Test npu3 (AIE4) defaults: the whole device's columns
+// RUN: aircc %s --device=npu3 --tmpdir=%t/npu3 --output-format=none -v 2>&1 || true
+// RUN: FileCheck %s --input-file=%t/npu3/aie.device_defaults.mlir --check-prefix=NPU3AIE
+
 // NPU1AIE: aie.device(npu1)
 
 // NPU2AIE: aie.device(npu2)
+
+// NPU3AIE: aie.device(npu3)
 
 module {
   func.func @copy(%arg0: memref<1024xui8>, %arg1: memref<1024xui8>) {
