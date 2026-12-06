@@ -14,6 +14,7 @@
 
 #include "aie_array_layout.h"
 #include "aie_kernel_utils.h"
+#include "exp_hw.h"
 #include "lut_based_ops.h"
 
 // Hot-path inlining: the tuned functions + entry wrappers are always_inline'd
@@ -167,14 +168,14 @@ aie::vector<bf16, 16> update(bf16 *m, float *c, aie::vector<bf16, 16> &out,
   aie::vector<bf16, 16> max_value = aie::broadcast<bf16, 16>(max_clamp);
 
   aie::vector<bf16, 16> Vec = aie::clamp(Vecsub, min_value, max_value);
-  aie::accum<accfloat, 16> Outvec = getExpBf16(Vec);
+  aie::accum<accfloat, 16> Outvec = exp_hw(Vec);
   Vec = Outvec.template to_vector<bf16>(0);
   Vec = aie::select((bf16)0, Vec, mask);
 
   bf16 correct = aie::sub((bf16)*m, vmax);
   aie::vector<bf16, 16> correct_vec = aie::broadcast<bf16, 16>(correct);
   correct_vec = aie::clamp(correct_vec, min_value, max_value);
-  aie::accum<accfloat, 16> correct_acc = getExpBf16(correct_vec);
+  aie::accum<accfloat, 16> correct_acc = exp_hw(correct_vec);
   aie::vector<float, 16> correct_float =
       correct_acc.template to_vector<float>();
 
@@ -443,7 +444,7 @@ ATTN_HOT aie::vector<bf16, 16> update_split(bf16 *m_hi, bf16 *m_lo, float *c,
   aie::vector<bf16, 16> max_value = aie::broadcast<bf16, 16>(max_clamp);
 
   aie::vector<bf16, 16> Vec = aie::clamp(Vecsub, min_value, max_value);
-  aie::accum<accfloat, 16> Outvec = getExpBf16(Vec);
+  aie::accum<accfloat, 16> Outvec = exp_hw(Vec);
   Vec = Outvec.template to_vector<bf16>(0);
   Vec = aie::select((bf16)0, Vec, mask);
 
@@ -456,7 +457,7 @@ ATTN_HOT aie::vector<bf16, 16> update_split(bf16 *m_hi, bf16 *m_lo, float *c,
         aie::mul(aie::broadcast<bf16, 16>(correct), (bf16)ATTN_SCALE)
             .template to_vector<bf16>();
     correct_vec = aie::clamp(correct_vec, min_value, max_value);
-    aie::accum<accfloat, 16> e = getExpBf16(correct_vec);
+    aie::accum<accfloat, 16> e = exp_hw(correct_vec);
     cf = e.to_vector<float>().get(0);
   }
 
