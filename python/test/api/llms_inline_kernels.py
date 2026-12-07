@@ -79,6 +79,12 @@ report("rope", build_rope(16, 64, herd_x=8).build(target="npu2"))
 # CHECK-NOT:  arith.subf
 # CHECK-NOT:  memref.copy
 
+# Halves of 24 do not fill a 16-lane vector: scalar loops, no fma.
+report("rope_scalar_halves", build_rope(16, 48, herd_x=8).build(target="npu2"))
+# CHECK-LABEL: rope_scalar_halves: externs=0
+# CHECK-NOT:  vector.fma
+# CHECK:      arith.subf
+
 report("rope_2d_partial", _build_rope_2d(16, 128, 128, bfloat16, 8, rope_dim=96))
 # CHECK-LABEL: rope_2d_partial: externs=0
 # CHECK:      arith.negf vector<16xf32>

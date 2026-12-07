@@ -76,8 +76,18 @@ def rope_rotate(x, lut, out, dims, rope_dims=None, x_off=0, out_off=0):
     def f(v):
         return ops.cast(v, f32)
 
-    out[span(out_off, 0, h)] = ops.cast(ops.fma(-f(x2), f(s), f(x1) * f(c)), out.dtype)
-    out[span(out_off, h, r)] = ops.cast(ops.fma(f(x2), f(c), f(x1) * f(s)), out.dtype)
+    if h % out.vector_width:
+        # Halves that are not whole vectors are written by scalar loops,
+        # which have no fma.
+        out[span(out_off, 0, h)] = ops.cast(f(x1) * f(c) - f(x2) * f(s), out.dtype)
+        out[span(out_off, h, r)] = ops.cast(f(x1) * f(s) + f(x2) * f(c), out.dtype)
+    else:
+        out[span(out_off, 0, h)] = ops.cast(
+            ops.fma(-f(x2), f(s), f(x1) * f(c)), out.dtype
+        )
+        out[span(out_off, h, r)] = ops.cast(
+            ops.fma(f(x2), f(c), f(x1) * f(s)), out.dtype
+        )
     if r < dims:
         out[span(out_off, r, dims)] = x[span(x_off, r, dims)]
 
