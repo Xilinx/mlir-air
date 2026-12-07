@@ -198,7 +198,7 @@ def accept_logits_to_keep(model):
 
 
 def build_reference(adapter, kind, model_name, hf_ref_model, config, path):
-    from dequant_reference import load_bf16
+    from dequant_reference import load_reference
 
     if kind == "dequant":
         build = _dequant_builder(adapter)
@@ -210,7 +210,7 @@ def build_reference(adapter, kind, model_name, hf_ref_model, config, path):
             **kwargs,
         )
     else:
-        model = load_bf16(hf_ref_model, trust_remote_code(adapter))
+        model = load_reference(hf_ref_model, adapter, trust_remote_code(adapter))
     return accept_logits_to_keep(model.eval())
 
 

@@ -101,8 +101,10 @@ func.func @also_read(%src: memref<64xf32> {llvm.noalias}, %dst: memref<64xf32>) 
   %buf = memref.alloc() : memref<64xf32>
   memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
   %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  %n = tensor.empty() : tensor<64xf32>
+  %u = linalg.copy ins(%t : tensor<64xf32>) outs(%n : tensor<64xf32>) -> tensor<64xf32>
   bufferization.materialize_in_destination %t in writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
-  return %t : tensor<64xf32>
+  return %u : tensor<64xf32>
 }
 
 module attributes {transform.with_named_sequence} {
@@ -308,6 +310,59 @@ module attributes {transform.with_named_sequence} {
     %m = transform.structured.match ops{["bufferization.materialize_in_destination"]} in %arg1 : (!transform.any_op) -> !transform.any_op
     %r = transform.air.forward_copy_into_destination %m : (!transform.any_op) -> !transform.any_op
     %p = transform.get_parent_op %r : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A buffer only copied out, read twice, read before its copy, or stored in
+// another block stays.
+
+// CHECK-LABEL: func.func @copied_out
+// CHECK: bufferization.materialize_in_destination
+// CHECK-LABEL: func.func @two_reads
+// CHECK: bufferization.materialize_in_destination
+// CHECK-LABEL: func.func @read_before_copy
+// CHECK: bufferization.materialize_in_destination
+// CHECK-LABEL: func.func @stored_in_other_block
+// CHECK: bufferization.materialize_in_destination
+func.func @copied_out(%dst: memref<64xf32>, %out: memref<64xf32>) {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %buf, %out : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  bufferization.materialize_in_destination %t in writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
+  return
+}
+func.func @two_reads(%src: memref<64xf32> {llvm.noalias}, %dst: memref<64xf32>) -> tensor<64xf32> {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  bufferization.materialize_in_destination %t in writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
+  %u = bufferization.to_tensor %buf : memref<64xf32> to tensor<64xf32>
+  return %u : tensor<64xf32>
+}
+func.func @read_before_copy(%src: memref<64xf32> {llvm.noalias}, %dst: memref<64xf32>) {
+  %buf = memref.alloc() : memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  bufferization.materialize_in_destination %t in writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
+  return
+}
+func.func @stored_in_other_block(%src: memref<64xf32> {llvm.noalias}, %dst: memref<64xf32>) {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  cf.br ^bb1
+^bb1:
+  bufferization.materialize_in_destination %t in writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f : (!transform.any_op) -> !transform.any_op
     transform.yield
   }
 }

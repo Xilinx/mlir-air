@@ -32,6 +32,7 @@
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Debug.h"
@@ -1010,6 +1011,197 @@ void removeDeadDeviceComputeOps(func::FuncOp funcOp) {
       }
     }
   }
+}
+
+// Re-arming finite tile DMA tasks.
+//
+// air-to-aie gives a core or memtile DMA channel a circular BD chain when every
+// transfer on it repeats equally per run, and otherwise one finite task per
+// repeat bucket (aie.dma_start ... repeat_count). The device configuration
+// pushes those tasks once, when it is loaded, so a second dispatch on the same
+// hardware context finds the channel without a task and hangs unless the host
+// switches contexts, which reloads the whole configuration.
+// On AIE4, whose per-launch reset is not a configuration reload (the load_pdi
+// reset covers npu2), a device whose finite tasks are all safe to re-arm gets
+// them re-armed instead: the head of each runtime sequence resets
+// each such channel, sets the locks its BDs acquire back to their initial
+// values (after a configuration load its tasks may already hold them), and
+// pushes its tasks again in order. BD ids must already be assigned. A device
+// with anything unsafe to re-arm is left as it is.
+
+struct RearmTask {
+  int32_t headBd;
+  int32_t repeat;
+};
+
+struct RearmChannel {
+  xilinx::AIE::TileOp tile;
+  xilinx::AIE::DMAChannelDir dir;
+  int32_t index;
+  bool finite = false;
+  bool corePushes = false; // some task is queued by the core itself
+  bool onCoreTile = false;
+  Operation *firstStart = nullptr;
+  SmallVector<RearmTask> tasks;
+  llvm::SetVector<xilinx::AIE::LockOp> acquired;
+  llvm::SetVector<xilinx::AIE::LockOp> used; // acquired or released
+};
+
+// Walk the BD chain from `head`; true if it ends at an aie.end block rather
+// than returning to a block it has visited (a circular chain).
+static bool chainIsFinite(Block *head) {
+  llvm::SmallPtrSet<Block *, 8> seen;
+  for (Block *b = head; b;) {
+    if (!seen.insert(b).second)
+      return false;
+    if (isa<xilinx::AIE::EndOp>(b->getTerminator()))
+      return true;
+    auto next = dyn_cast<xilinx::AIE::NextBDOp>(b->getTerminator());
+    if (!next)
+      return true;
+    b = next.getDest();
+  }
+  return true;
+}
+
+static void collectChain(Block *head, RearmChannel &ch) {
+  llvm::SmallPtrSet<Block *, 8> seen;
+  for (Block *b = head; b && seen.insert(b).second;) {
+    for (auto useLock : b->getOps<xilinx::AIE::UseLockOp>())
+      if (auto lock = useLock.getLock().getDefiningOp<xilinx::AIE::LockOp>()) {
+        ch.used.insert(lock);
+        if (useLock.getAction() != xilinx::AIE::LockAction::Release)
+          ch.acquired.insert(lock);
+      }
+    auto next = dyn_cast<xilinx::AIE::NextBDOp>(b->getTerminator());
+    if (!next)
+      break;
+    b = next.getDest();
+  }
+}
+
+bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
+  SmallVector<xilinx::AIE::RuntimeSequenceOp> seqs(
+      device.getOps<xilinx::AIE::RuntimeSequenceOp>());
+  if (seqs.empty())
+    return false;
+
+  // One entry per (tile, direction, channel), in IR order.
+  llvm::MapVector<std::tuple<Operation *, int, int32_t>, RearmChannel> channels;
+  auto visit = [&](xilinx::AIE::TileOp tile, Region &region,
+                   bool coreTile) -> bool {
+    // The tasks in the order the configuration queues them: each
+    // aie.dma_start's chain successor holds the next one.
+    SmallVector<xilinx::AIE::DMAStartOp> starts;
+    llvm::SmallPtrSet<Block *, 8> seenBlocks;
+    for (Block *blk = region.empty() ? nullptr : &region.front();
+         blk && seenBlocks.insert(blk).second;) {
+      auto it = blk->getOps<xilinx::AIE::DMAStartOp>();
+      if (it.empty())
+        break;
+      auto start = *it.begin();
+      starts.push_back(start);
+      blk = start.getChain();
+    }
+    for (auto start : starts) {
+      auto key = std::make_tuple(tile.getOperation(),
+                                 static_cast<int>(start.getChannelDir()),
+                                 start.getChannelIndex());
+      RearmChannel &ch = channels[key];
+      ch.tile = tile;
+      ch.dir = start.getChannelDir();
+      ch.index = start.getChannelIndex();
+      ch.onCoreTile = coreTile;
+      if (!ch.firstStart)
+        ch.firstStart = start;
+      if (start.getCorePushes())
+        ch.corePushes = true;
+      Block *head = start.getDest();
+      auto bd = head->getOps<xilinx::AIE::DMABDOp>();
+      if (bd.empty())
+        continue;
+      std::optional<int32_t> id = (*bd.begin()).getBdId();
+      if (!id)
+        return false; // BD ids not assigned: nothing to push by
+
+      ch.tasks.push_back({*id, start.getRepeatCount()});
+      if (chainIsFinite(head))
+        ch.finite = true;
+      collectChain(head, ch);
+    }
+    return true;
+  };
+  for (auto mem : device.getOps<xilinx::AIE::MemOp>())
+    if (!visit(cast<xilinx::AIE::TileOp>(mem.getTile().getDefiningOp()),
+               mem.getBody(), /*coreTile=*/true))
+      return false;
+  for (auto mem : device.getOps<xilinx::AIE::MemTileDMAOp>())
+    if (!visit(cast<xilinx::AIE::TileOp>(mem.getTile().getDefiningOp()),
+               mem.getBody(), /*coreTile=*/false))
+      return false;
+
+  // A channel the core queues itself is the core's to rearm.
+  SmallVector<RearmChannel *> finite;
+  for (auto &[key, ch] : channels)
+    if (ch.finite && !ch.corePushes)
+      finite.push_back(&ch);
+  if (finite.empty())
+    return false;
+
+  for (RearmChannel *ch : finite) {
+    // A core-tile MM2S task drains data its core produces, and a core that
+    // is not held until the run starts may have produced and signalled it
+    // already: resetting the channel and its locks would drop that output.
+    if (ch->onCoreTile && ch->dir == xilinx::AIE::DMAChannelDir::MM2S)
+      return false;
+    // Setting a lock back to its initial value is only sound when every
+    // user of the lock is re-armed with it: a circular or core-queued channel
+    // may hold a credit of it at this point.
+    for (auto &[key, other] : channels) {
+      if (&other == ch || (other.finite && !other.corePushes))
+        continue;
+      for (xilinx::AIE::LockOp lock : ch->acquired)
+        if (other.used.contains(lock))
+          return false;
+    }
+  }
+
+  for (auto seq : seqs) {
+    Block &body = seq.getBody().front();
+    OpBuilder b = OpBuilder::atBlockBegin(&body);
+    Location loc = seq.getLoc();
+    auto i32 = b.getI32Type();
+    auto dirAttr = [&](xilinx::AIE::DMAChannelDir d) {
+      return xilinx::AIE::DMAChannelDirAttr::get(b.getContext(), d);
+    };
+    // Every channel is reset before any lock is set, and every lock is
+    // set before any task is pushed: a pushed task acquires at once.
+    for (RearmChannel *ch : finite)
+      xilinx::AIEX::DmaChannelResetOp::create(b, loc, ch->tile.getResult(),
+                                              dirAttr(ch->dir),
+                                              b.getI32IntegerAttr(ch->index));
+    llvm::SetVector<xilinx::AIE::LockOp> locks;
+    for (RearmChannel *ch : finite)
+      locks.insert(ch->acquired.begin(), ch->acquired.end());
+    for (xilinx::AIE::LockOp lock : locks) {
+      Value init = arith::ConstantOp::create(
+          b, loc, i32, b.getI32IntegerAttr(lock.getInit().value_or(0)));
+      xilinx::AIEX::SetLockOp::create(b, loc, lock.getResult(), init);
+    }
+    for (RearmChannel *ch : finite)
+      for (const RearmTask &t : ch->tasks) {
+        Value bd = arith::ConstantOp::create(b, loc, i32,
+                                             b.getI32IntegerAttr(t.headBd));
+        Value rep = arith::ConstantOp::create(b, loc, i32,
+                                              b.getI32IntegerAttr(t.repeat));
+        xilinx::AIEX::NpuPushQueueOp::create(
+            b, loc, b.getI32IntegerAttr(ch->tile.getCol()),
+            b.getI32IntegerAttr(ch->tile.getRow()), dirAttr(ch->dir),
+            b.getI32IntegerAttr(ch->index), b.getBoolAttr(false), rep, bd,
+            /*repeat_state_table_idx=*/nullptr);
+      }
+  }
+  return true;
 }
 
 } // namespace
@@ -3049,13 +3241,10 @@ static void coalesceShimDmaOrder(ModuleOp module) {
     int64_t len;
   };
   auto describe = [](airrt::DmaMemcpyNdOp d) -> std::optional<Desc> {
-    // Never merge packet-switched transfers: consecutive BDs on one channel may
-    // carry different packet ids (different routing destinations). Merging them
-    // into one BD would send all data with the first id, starving the other
-    // destinations and deadlocking. Only circuit-switched feeds (no packet) are
-    // safe to coalesce.
-    if (d->hasAttr("packet"))
-      return std::nullopt;
+    // Packet-switched transfers merge only with transfers of the same packet
+    // id (the packet attribute is part of the group key below): consecutive
+    // BDs on one channel may carry different ids, i.e. go to different
+    // destinations, and one merged BD would send all of it with the first id.
     auto lengths = getConstantIntValues(d.getMixedLengths());
     auto strides = getConstantIntValues(d.getMixedStrides());
     if (!lengths || !strides)
@@ -3106,29 +3295,52 @@ static void coalesceShimDmaOrder(ModuleOp module) {
       airrt::DmaMemcpyNdOp op;
       int64_t offset;
       int64_t len;
+      int64_t seq;
+    };
+    // Each feed's position on its shim channel. Packet flows of different ids
+    // (and different symbols) can share one channel, so two same-id feeds that
+    // are contiguous in source may still have another feed between them on the
+    // channel; merging those would reorder it. The channel comes from the
+    // segment's shim_dma_allocation when it is known, else the symbol stands
+    // for it.
+    AIE::DeviceOp device;
+    f.walk([&](airrt::SegmentLoadOp s) {
+      device = getDeviceByName(module, s.getSymName());
+    });
+    llvm::DenseMap<std::pair<const void *, int64_t>, int64_t> nextSeq;
+    auto channelSeq = [&](StringRef sym) {
+      std::pair<const void *, int64_t> key{sym.data(), -1};
+      if (device)
+        if (auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(device, sym))
+          key = {alloc.getTile().getDefiningOp(),
+                 (int64_t)alloc.getChannelIndex() * 2 +
+                     (int64_t)alloc.getChannelDir()};
+      return nextSeq[key]++;
     };
     // The base joins the key: feeds off different bases are never contiguous,
     // and for a rolled body the base is what distinguishes one wave's slice.
     // So does the block: the walk visits an scf.index_switch's arms back to
     // back, and a merge across them would erase one arm's feed and lengthen
     // the other's.
-    llvm::MapVector<
-        std::tuple<int64_t, StringRef, void *, void *, const void *, Block *>,
-        SmallVector<Entry>>
+    llvm::MapVector<std::tuple<int64_t, StringRef, void *, void *, const void *,
+                               Block *, const void *>,
+                    SmallVector<Entry>>
         groups;
     for (auto d : paced) {
-      auto desc = describe(d);
-      if (!desc)
-        continue;
       auto md = d->getAttrOfType<FlatSymbolRefAttr>("metadata");
       if (!md)
+        continue;
+      int64_t seq = channelSeq(md.getValue());
+      auto desc = describe(d);
+      if (!desc)
         continue;
       int64_t wave = -1;
       if (auto w = d->getAttrOfType<IntegerAttr>(air::attrs::LaunchWave))
         wave = w.getInt();
       groups[{wave, md.getValue(), d.getMemref().getAsOpaquePointer(),
-              desc->base.getAsOpaquePointer(), desc->shape, d->getBlock()}]
-          .push_back({d, desc->offset, desc->len});
+              desc->base.getAsOpaquePointer(), desc->shape, d->getBlock(),
+              d->getAttr("packet").getAsOpaquePointer()}]
+          .push_back({d, desc->offset, desc->len, seq});
     }
 
     for (auto &kv : groups) {
@@ -3136,7 +3348,7 @@ static void coalesceShimDmaOrder(ModuleOp module) {
       if (entries.size() < 2)
         continue;
       // Entries are in program (walk) order. Merge only ops that are BOTH
-      // consecutive in program order AND contiguous in source offset
+      // consecutive on their shim channel AND contiguous in source offset
       // (entries[k+1].offset == entries[k].offset + entries[k].len). This
       // preserves the channel's original delivery order: we never reorder a
       // later-program-order op ahead of an earlier one, so a channel whose
@@ -3146,7 +3358,8 @@ static void coalesceShimDmaOrder(ModuleOp module) {
       while (i < entries.size()) {
         size_t j = i;
         int64_t end = entries[i].offset + entries[i].len;
-        while (j + 1 < entries.size() && entries[j + 1].offset == end) {
+        while (j + 1 < entries.size() && entries[j + 1].offset == end &&
+               entries[j + 1].seq == entries[j].seq + 1) {
           j++;
           end = entries[j].offset + entries[j].len;
         }
@@ -3416,8 +3629,16 @@ LogicalResult enforceAIE2WrapLimit(ModuleOp module) {
   module.walk([&](func::FuncOp f) { funcOps.push_back(f); });
   for (auto f : funcOps) {
     f.walk([&](airrt::DmaMemcpyNdOp dma) {
-      if (violatesAIE2WrapLimit(dma))
-        target_airrt_dmas.push_back(dma);
+      if (!violatesAIE2WrapLimit(dma))
+        return;
+      // Not tiled on AIE4.
+      auto dev = dma->getParentOfType<AIE::DeviceOp>();
+      if (dev && isa<AIE::BaseNPU3TargetModel>(dev.getTargetModel())) {
+        dma->emitRemark() << "exceeds the shim buffer descriptor limits; it "
+                             "is not tiled on this device";
+        return;
+      }
+      target_airrt_dmas.push_back(dma);
     });
   }
 
@@ -3470,6 +3691,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // Track pending main device creation - stores info needed to create main
   // device AFTER all argument-modifying patterns have run
   std::optional<PendingMainDevice> pendingMainDevice;
+
+  // Devices whose finite tile DMA tasks are re-armed at the head of each
+  // runtime sequence (see rearmTileDmaTasks), decided with the reset.
+  llvm::SmallPtrSet<Operation *, 4> rearmDevices;
 
   void runOnOperation() override {
 
@@ -3581,6 +3806,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // unrollAffineFors strips the loops, so the decision cannot be recomputed
     // afterwards.
     markDevicesNeedingLockReset(module);
+    // AIE4 devices to re-arm instead of reloading: a per-launch reset is
+    // needed, the launch runs once per dispatch, and no cascade credit needs
+    // restoring (re-arming touches only DMA channels and their locks).
+    if (clOutputElf)
+      module.walk([&](xilinx::AIE::DeviceOp device) {
+        if (deviceNeedsLockReset(device) && !deviceHasMultiIterLaunch(device) &&
+            llvm::isa<xilinx::AIE::AIE4TargetModel>(device.getTargetModel()) &&
+            !deviceHasCascade(device))
+          rearmDevices.insert(device.getOperation());
+      });
 
     // Tag each fused-launch source airrt op with its wave index while the
     // launch_end markers are still present and program order reflects wave
@@ -4123,6 +4358,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       device->removeAttr(kMultiIterLaunchAttr);
       device->removeAttr(kNumLaunchItersAttr);
     });
+
+    for (Operation *device : rearmDevices)
+      (void)rearmTileDmaTasks(cast<xilinx::AIE::DeviceOp>(device));
+    rearmDevices.clear();
   }
 
   // Whether two buffer descriptors touch a common element of their buffer;
@@ -4387,6 +4626,19 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       };
       auto isReorderable = [&](AIEX::DMAConfigureTaskForOp cfg) {
         return channelDir(cfg) == AIE::DMAChannelDir::MM2S;
+      };
+      // The shim channel a task runs on, named by the first symbol seen for
+      // it: packet flows that share a channel share its queue.
+      llvm::DenseMap<std::pair<Operation *, int64_t>, StringRef> nameOfChannel;
+      auto channelOf = [&](AIEX::DMAConfigureTaskForOp cfg) -> StringRef {
+        StringRef sym = cfg.getAlloc().getLeafReference().getValue();
+        auto allocOp = AIE::ShimDMAAllocationOp::getForSymbol(device, sym);
+        if (!allocOp)
+          return sym;
+        auto key = std::make_pair(allocOp.getTile().getDefiningOp(),
+                                  (int64_t)allocOp.getChannelIndex() * 2 +
+                                      (int64_t)allocOp.getChannelDir());
+        return nameOfChannel.try_emplace(key, sym).first->second;
       };
       // A drain's position among the feeds is not load-bearing: air-to-std
       // armed it early, and any feed that reads it back is preceded by an
@@ -4905,7 +5157,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           }
           if (auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(&o)) {
             Operation *start = singleStart(cfg);
-            StringRef chan = cfg.getAlloc().getLeafReference().getValue();
+            StringRef chan = channelOf(cfg);
             if (start && isDrain(cfg)) {
               (run.empty() ? drains : pendingDrains)
                   .push_back({cfg, start, chan, {}, (unsigned)run.size()});
@@ -5786,6 +6038,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (!existingSeq)
       return;
 
+    // An AIE4 device is not wrapped: it is named @main itself and its
+    // runtime sequence keeps the function's name, the shape the full-ELF
+    // flow expects.
+    if (isa<AIE::BaseNPU3TargetModel>(device.getTargetModel())) {
+      OpBuilder b(module.getContext());
+      device->setAttr(SymbolTable::getSymbolAttrName(),
+                      b.getStringAttr("main"));
+      return;
+    }
+
     // Get the original sequence name and rename it to <device>_sequence
     StringRef deviceName = device.getSymName();
     std::string originalSeqName = existingSeq.getSymName().str();
@@ -5844,6 +6106,28 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (!pendingMainDevice)
       return;
 
+    // A single AIE4 device is not wrapped either (see
+    // wrapExistingDevicesWithMainIfNeeded). Several devices still need the
+    // wrapper to name them all, as on npu1 and npu2.
+    if (isa<AIE::BaseNPU3TargetModel>(
+            AIE::getTargetModel(pendingMainDevice->deviceType)) &&
+        pendingMainDevice->deviceNames.size() == 1) {
+      if (AIE::DeviceOp device =
+              getDeviceByName(module, pendingMainDevice->deviceNames[0])) {
+        OpBuilder b(module.getContext());
+        device->setAttr(SymbolTable::getSymbolAttrName(),
+                        b.getStringAttr("main"));
+        StringRef seqName = pendingMainDevice->sequenceNames[0];
+        device.walk([&](AIE::RuntimeSequenceOp s) {
+          if (s.getSymName() == seqName)
+            s->setAttr(SymbolTable::getSymbolAttrName(),
+                       b.getStringAttr(pendingMainDevice->mainSeqName));
+        });
+      }
+      pendingMainDevice = std::nullopt;
+      return;
+    }
+
     // Build DeviceSequenceInfo by reading the FINAL argument list from each
     // device's runtime_sequence. This is done AFTER ControlFuncConversion
     // has converted func.func to runtime_sequence AND after
@@ -5897,11 +6181,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // sequences and with empty core bodies, and point the reset's load_pdi at
   // the clone. The reset reprograms the BDs from the clone, so the clone must
   // place every buffer where the device it resets does: its cores keep every
-  // attribute except the ones that name the core's code.
+  // attribute except the ones that name the core's code. AIE4 re-arms in place
+  // and has no load_pdi; a clone there would only be a second device, which
+  // keeps the runtime device from being named main.
   void createLightweightResetDevice(ModuleOp module) {
     SmallVector<std::pair<AIE::DeviceOp, std::string>> devicesToClone;
     module.walk([&](AIE::DeviceOp device) {
       if (!deviceNeedsLockReset(device))
+        return;
+      if (isa<AIE::BaseNPU3TargetModel>(device.getTargetModel()))
         return;
       if (device.getSymName().empty())
         return;
@@ -6291,12 +6579,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       if (s.getSymName() == "__air_issue_templates")
         holders.push_back(s);
     });
+    // Not into the funcs the cores call: those are core code.
+    DenseSet<Operation *> coreFuncs = functionsCalledByCores(module);
     for (AIE::RuntimeSequenceOp holder : holders) {
       auto device = holder->getParentOfType<AIE::DeviceOp>();
       SmallVector<Block *> bodies;
       device.walk([&](Operation *op) {
         if ((isa<AIE::RuntimeSequenceOp>(op) && op != holder) ||
-            (isa<func::FuncOp>(op) && !op->getRegion(0).empty()))
+            (isa<func::FuncOp>(op) && !op->getRegion(0).empty() &&
+             !coreFuncs.contains(op)))
           bodies.push_back(&op->getRegion(0).front());
       });
       for (Block *body : bodies) {
@@ -6448,7 +6739,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                .second)
         return success();
       auto id = tile->getAttrOfType<AIE::PacketInfoAttr>("controller_id");
-      if (!id)
+      if (!id || !id.getPktId())
         return t->emitOpError("has no controller id on its shim tile");
       uint32_t ctrl = device.getTargetModel().getDmaControlAddress(
           tile.getCol(), tile.getRow(), alloc.getChannelIndex(),
@@ -6595,8 +6886,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // in-flight set and preserves the drainable round-major schedule.
   void synthesizeDoubleBufferedAwaits(Operation *f, AIE::DeviceOp device,
                                       unsigned depth) {
-    // Group marked MM2S config tasks per channel, in program order.
+    // Group marked MM2S config tasks per shim channel, in program order. Packet
+    // flows that share a channel share its task queue and BDs, so they are
+    // one group, named by the first of their symbols.
     llvm::MapVector<StringRef, SmallVector<AIEX::DMAConfigureTaskForOp>> groups;
+    llvm::DenseMap<std::pair<Operation *, int64_t>, StringRef> groupOfChannel;
     f->walk([&](AIEX::DMAConfigureTaskForOp ct) {
       if (!ct->hasAttr(air::attrs::PreserveShimDmaOrder))
         return;
@@ -6604,7 +6898,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto allocOp = AIE::ShimDMAAllocationOp::getForSymbol(device, md);
       if (!allocOp || allocOp.getChannelDir() != AIE::DMAChannelDir::MM2S)
         return;
-      groups[md].push_back(ct);
+      auto key = std::make_pair(allocOp.getTile().getDefiningOp(),
+                                (int64_t)allocOp.getChannelIndex());
+      groups[groupOfChannel.try_emplace(key, md).first->second].push_back(ct);
     });
     if (groups.empty())
       return;
@@ -6705,7 +7001,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           continue;
         SegmentKey seg = segmentOf(st, ct);
         keepLater(pacedDrainAt, seg, st);
-        if (!coalescedIn.contains({seg, kv.first}))
+        if (!coalescedIn.contains(
+                {seg, ct.getAlloc().getLeafReference().getValue()}))
           keepLater(siblingEnd, seg, st);
       }
     for (auto &[seg, sibling] : siblingEnd)
@@ -7391,7 +7688,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         Region &r = pktFlow.getPorts();
         Block &b = r.front();
         int flowID = pktFlow.IDInt();
-        AIE::Port sourcePort, destPort;
+        // Value-initialize: AIE::Port is a plain aggregate, and a packet
+        // flow region without a PacketSourceOp / PacketDestOp would
+        // otherwise leave these indeterminate before the bundle check.
+        AIE::Port sourcePort{}, destPort{};
         AIE::TileOp srcTile, destTile;
 
         // find all packet flow with trace port as source

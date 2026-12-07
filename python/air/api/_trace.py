@@ -86,10 +86,30 @@ _CURRENT_TARGET = None
 # routes 8; 16 cores fails placement with "no ShimNOCTile has sufficient DMA
 # capacity". A kernel with fewer L3 operands, or one that stages through L2, can
 # go wider -- pass shape= to air.herd() to ask for it.
+#
+# npu3 is the case that shows these are (columns, rows) and not merely a count:
+# its entry (None here, see physical_herd) is the device's columns, from the
+# target model, by two rows, the most of this kernel that places.
+#
+# A power-of-two grid cannot use a column count that does not divide it, since
+# _resolve_physical only strip-mines exactly; those land on (2, 2). The npu3
+# entry is there for grids it divides.
 PHYSICAL_HERD = {
     "npu1": {1: (4,), 2: (1, 4)},
     "npu2": {1: (8,), 2: (2, 4)},
+    "npu3": None,
 }
+
+
+def physical_herd(target):
+    """PHYSICAL_HERD's entry for `target`, by rank of the logical grid."""
+    by_rank = PHYSICAL_HERD[target]
+    if by_rank is None:
+        cols = device_columns(target)
+        by_rank = {1: (cols,), 2: (cols, 2)}
+    return by_rank
+
+
 # Resolved against the installed NPU rather than pinned, so one traced program
 # runs on whichever generation is present. npu2 is only the answer when there is
 # no device to ask (compile-only on a host without XRT).
@@ -97,25 +117,59 @@ DEFAULT_TARGET = "auto"
 NO_DEVICE_TARGET = "npu2"
 
 
-# L1 (tile-local) memory per compute tile. Same on AIE2 and AIE2p.
-L1_BYTES = 65536
-
-# L2 memory per *memtile*, and how many memtiles a segment can reach. There is
-# one memtile per column and a segment spans several, so its budget is a
-# multiple of this figure -- not this figure.
+# Memory sizes and the column count come from mlir-aie's target model for the
+# target, so no generation's figures are written down here; a target the model
+# does not know raises at the lookup rather than borrowing another's.
 #
+# L2 is charged device-wide, every memtile together, not per memtile.
 # Charging everything to one memtile is wrong in the harmful direction: it
 # rejects designs that run. matrix_multiplication/bf16 at herd 4x4 with an f32
 # output stages 608 KB across four memtiles, a configuration CI exercises on
-# npu2, and a 512 KB cap refuses it.
+# npu2, and a one-memtile cap refuses it.
 #
 # The herds do not exist when the L2 allocs run -- the allocs come first -- so
 # the column span is not yet known and the check uses the whole device's L2.
 # That makes it a test for "certainly impossible" rather than a placement
 # prediction, which is all it was ever able to be: the AIE placer owns the real
 # answer and reports it accurately.
-L2_BYTES_PER_MEMTILE = 512 * 1024
-DEVICE_COLUMNS = {"npu1": 4, "npu2": 8}
+
+
+@functools.lru_cache(maxsize=None)
+def _target_model(target):
+    from aie.dialects.aie import AIEDevice, get_target_model
+
+    device = getattr(AIEDevice, target, None)
+    if device is None:
+        raise KeyError(f"no AIE device {target!r}")
+    return get_target_model(device)
+
+
+def l1_bytes(target=None):
+    """L1 per compute tile on `target`, defaulting to the one being traced."""
+    return _target_model(target or current_target()).get_local_memory_size()
+
+
+def memtile_bytes(target=None):
+    """L2 of one memtile on `target`."""
+    return _target_model(target or current_target()).get_mem_tile_size()
+
+
+def device_columns(target=None):
+    return _target_model(target or current_target()).columns()
+
+
+def core_rows(target=None):
+    """Compute-tile rows in each column of `target`."""
+    tm = _target_model(target or current_target())
+    return sum(tm.is_core_tile(0, r) for r in range(tm.rows()))
+
+
+def l2_bytes(target=None):
+    """L2 across every memtile on `target` -- see the note above on why the
+    budget is device-wide rather than per-memtile."""
+    tm = _target_model(target or current_target())
+    rows = sum(tm.is_mem_tile(0, r) for r in range(tm.rows()))
+    return tm.get_mem_tile_size() * rows * tm.columns()
 
 
 class Trace:
@@ -1395,7 +1449,7 @@ class HerdContext:
             self._objects[obj] = kernel
 
     def _resolve_physical(self, shape):
-        by_rank = PHYSICAL_HERD[self.target]
+        by_rank = physical_herd(self.target)
         default = by_rank.get(len(self.grid))
         if default is None:
             raise NotImplementedError(
@@ -2016,18 +2070,19 @@ def alloc(
                 "body is core-local. For a buffer the herd's cores share, use "
                 "<segment>.shared(), which allocates it at segment scope."
             )
-        space, memory_space, capacity, where = "L1", MemorySpace.L1, L1_BYTES, "a herd"
+        space, memory_space, capacity, where = (
+            "L1",
+            MemorySpace.L1,
+            l1_bytes(),
+            "a herd",
+        )
         holder = current_herd()
     elif isinstance(owner, SegmentContext):
         # private() is the memtile; shared() is core L1 with segment lifetime.
         if scope.kind in ("shared", "per_core"):
-            space, memory_space, capacity = "L1", MemorySpace.L1, L1_BYTES
+            space, memory_space, capacity = "L1", MemorySpace.L1, l1_bytes()
         else:
-            space, memory_space, capacity = (
-                "L2",
-                MemorySpace.L2,
-                L2_BYTES_PER_MEMTILE * DEVICE_COLUMNS[current_target()],
-            )
+            space, memory_space, capacity = "L2", MemorySpace.L2, l2_bytes()
         where = "a segment"
         holder = current_segment()
     else:
@@ -2142,7 +2197,7 @@ def alloc(
         if space == "L1":
             unit, verb = "a compute tile", "has"
         else:
-            cols = DEVICE_COLUMNS[current_target()]
+            cols = device_columns()
             unit, verb = f"this device's {cols} memtiles", "have"
         if nbytes > capacity:
             raise ValueError(
@@ -2162,10 +2217,14 @@ def alloc(
         shape,
         dtype,
         scope=scope,
-        # Resolved here rather than in Buffer, which is deliberately independent
-        # of the tracer and so has no way to ask what is being compiled for.
-        vector_width=dtype.width_for(current_target()) if vector is None else vector,
+        # Resolved here rather than inside Buffer: the width depends on the
+        # target, and _value.py is deliberately independent of the tracer, which
+        # is what knows the target.
+        vector_width=(
+            dtype.vector_width(current_target()) if vector is None else int(vector)
+        ),
         vector_width_explicit=vector is not None,
+        target=current_target(),
         value=op.result,
         space=space,
     )
@@ -2346,7 +2405,8 @@ def _charge_shared_l1(segment, nlead, herd_name):
     live = sum(_buffer_bytes(b, _shared_lead(b)) for b in shared) + sum(
         _buffer_bytes(b) for b in per_core
     )
-    if live > L1_BYTES:
+    budget = l1_bytes()
+    if live > budget:
         detail = ", ".join(
             f"{list(b.shape)} {b.dtype} "
             f"({_buffer_bytes(b, lead(b)) / 1024:.1f} KB per core)"
@@ -2356,7 +2416,7 @@ def _charge_shared_l1(segment, nlead, herd_name):
         raise ValueError(
             f"L1 budget exceeded: the buffers shared across herd {herd_name!r} "
             f"come to {live / 1024:.1f} KB per core but a compute tile has "
-            f"{L1_BYTES / 1024:.0f} KB -- {detail}; use a smaller tile"
+            f"{budget / 1024:.0f} KB -- {detail}; use a smaller tile"
         )
     trace = active_trace()
     trace.l1_peak = max(trace.l1_peak, live)

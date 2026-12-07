@@ -601,6 +601,8 @@ _MODEL_DIRS = {
     "llama31_8b_dflash_b16": "dflash/llama31_8b",
     "gemma4_bolt_e4b_dflash_b8": "dflash/gemma4_bolt_e4b",
     "qwen3_coder_30b_a3b_dflash_b8": "dflash/qwen3_coder_30b_a3b",
+    "gpt_oss_20b_dflash_b8": "dflash/gpt_oss_20b",
+    "gpt_oss_20b_dflare_b8": "dflash/gpt_oss_20b_dflare",
 }
 
 # ── LLM model registry ────────────────────────────────────────────────
@@ -616,6 +618,8 @@ LLM_HF_MODELS = {
     "d3_edge": "vllm-sr/d3-edge",
     "d3_lite_q4nx": "FastFlowLM/D3-Lite-NPU2",
     "dflash/gemma4_bolt_e4b": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+    "dflash/gpt_oss_20b": "openai/gpt-oss-20b",
+    "dflash/gpt_oss_20b_dflare": "openai/gpt-oss-20b",
     "dflash/llama31_8b": "meta-llama/Llama-3.1-8B-Instruct",
     "dflash/qwen3_4b": "Qwen/Qwen3-4B",
     "dflash/qwen3_4b_dflare": "Qwen/Qwen3-4B",
@@ -660,6 +664,7 @@ LLM_HF_MODELS = {
     "qwen35_0_8b_q4nx": "FastFlowLM/Qwen3.5-0.8B-NPU2",
     "qwen36_35b_a3b_q4nx": "FastFlowLM/Qwen3.6-35B-A3B-NPU2",
     "qwen38_27b_q4nx": "FastFlowLM/Qwen3.8-27B-NPU2",
+    "hy_memory_30b_a3b_q4nx": "FastFlowLM/Hy-Memory-30B-A3B-NPU2",
     # no pre-quantized bundle: the example quantizes this checkpoint to Q4_K once
     "qwen3_coder_30b_a3b_q4k": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
     "smollm2_1_7b": "HuggingFaceTB/SmolLM2-1.7B",
@@ -683,6 +688,11 @@ _FLM_QWEN36 = (
 _FLM_QWEN38 = (
     "https://github.com/ROCm/FastFlowLM/blob/209282cb91722936a6a9a8b3de045f100d0f0225"
     "/src/common/AutoModel/modeling_qwen3_8mtp.cpp"
+)
+# Hy-Memory likewise.
+_FLM_HY_MEMORY = (
+    "https://github.com/ROCm/FastFlowLM/blob/b05804bcc26e818109e05881e7ae37f3a56ec127"
+    "/src/common/AutoModel/modeling_hy_memory.cpp"
 )
 
 # Per record: the upstream model's HF name, the weight format, and the
@@ -719,6 +729,11 @@ LLM_DISPLAY = {
     "qwen35_0_8b_q4nx": ("Qwen3.5-0.8B", "Q4NX", "qwen3_5vl"),
     "qwen36_35b_a3b_q4nx": ("Qwen3.6-35B-A3B", "Q4NX, Q4_K experts", _FLM_QWEN36),
     "qwen38_27b_q4nx": ("Qwen3.8-27B", "Q4NX", _FLM_QWEN38),
+    "hy_memory_30b_a3b_q4nx": (
+        "Hy-Memory-30B-A3B",
+        "Q4NX, Q4_K experts",
+        _FLM_HY_MEMORY,
+    ),
     "qwen3_coder_30b_a3b_q4k": ("Qwen3-Coder-30B-A3B-Instruct", "Q4_K", None),
     "smollm2_1_7b": ("SmolLM2-1.7B", "bf16", None),
     "qwen3_4b_dflash_b8": ("Qwen3-4B", "Q4NX", None),
@@ -733,6 +748,8 @@ LLM_DISPLAY = {
     "llama31_8b_dflash_b16": ("Llama-3.1-8B-Instruct", "Q4NX", None),
     "gemma4_bolt_e4b_dflash_b8": ("Nemotron-3.5-Bolt-E4B", "Q4NX", None),
     "qwen3_coder_30b_a3b_dflash_b8": ("Qwen3-Coder-30B-A3B-Instruct", "Q4_K", None),
+    "gpt_oss_20b_dflash_b8": ("gpt-oss-20b", "Q4NX, MXFP4 experts", None),
+    "gpt_oss_20b_dflare_b8": ("gpt-oss-20b", "Q4NX, MXFP4 experts", None),
     "smolvla": ("smolvla_base", None, None),
     "smolvla_all": ("smolvla_base, all stages on NPU", None, None),
     "whisper_v3_turbo_q4nx": (
@@ -1740,6 +1757,8 @@ _SPEC_DRAFTS = {
     "llama31_8b_dflash_b16": ("z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat", 16),
     "gemma4_bolt_e4b_dflash_b8": ("nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash", 8),
     "qwen3_coder_30b_a3b_dflash_b8": ("z-lab/Qwen3-Coder-30B-A3B-DFlash", 8),
+    "gpt_oss_20b_dflash_b8": ("z-lab/gpt-oss-20b-DFlash", 8),
+    "gpt_oss_20b_dflare_b8": ("AngelSlim/Gpt-oss-20b-dflare", 8),
 }
 
 

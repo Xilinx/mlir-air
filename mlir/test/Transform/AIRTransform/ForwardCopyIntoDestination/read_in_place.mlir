@@ -1,0 +1,436 @@
+//===- read_in_place.mlir --------------------------------------*- MLIR -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: MIT
+//
+//===----------------------------------------------------------------------===//
+
+// RUN: air-opt -allow-unregistered-dialect -transform-interpreter -split-input-file %s | FileCheck %s
+
+// A GEMM core's K step, as triton-shared lowers a kernel that loads from its
+// own buffers: a channel's DMA fills the A buffer and the weight packet
+// buffer, then the kernel's loads copy them into fresh buffers that the
+// compute reads. Each load reads its buffer in place: the DMA into the
+// packet buffer, before the A tile's reader, writes another buffer, and the
+// tensor allocated there is no buffer.
+
+// CHECK-LABEL: func.func @k_step
+// CHECK-SAME: (%[[FIFO:.*]]: memref<*xi8>
+// CHECK: %[[A:.*]] = memref.alloc() : memref<4608xi8>
+// CHECK: %[[P:.*]] = memref.alloc() : memref<5120xi8>
+// CHECK: memref.copy %{{.*}}, %[[A]]
+// CHECK: %[[AV:.*]] = memref.reinterpret_cast %[[A]] to offset: [0], sizes: [2, 16, 2, 8, 9]
+// CHECK-NOT: memref.copy
+// CHECK: %[[AT:.*]] = bufferization.to_tensor %[[AV]] restrict : memref<2x16x2x8x9xi8
+// CHECK: memref.copy %{{.*}}, %[[P]]
+// CHECK: %[[PV:.*]] = memref.reinterpret_cast %{{.*}} to offset: [0], sizes: [64, 32]
+// CHECK-NOT: memref.copy
+// CHECK: %[[PT:.*]] = bufferization.to_tensor %[[PV]] restrict : memref<64x32xi16
+// CHECK: linalg.generic {{.*}} ins(%[[AT]] :
+// CHECK: linalg.generic {{.*}} ins(%[[PT]] :
+func.func @k_step(%fifo: memref<*xi8>) -> (tensor<2x16x2x8x9xf32>, tensor<64x32xf32>) {
+  %a = memref.alloc() : memref<4608xi8>
+  %p = memref.alloc() : memref<5120xi8>
+  %fa = memref.reinterpret_cast %fifo to offset: [0], sizes: [4608], strides: [1] : memref<*xi8> to memref<4608xi8>
+  memref.copy %fa, %a : memref<4608xi8> to memref<4608xi8>
+  %av = memref.reinterpret_cast %a to offset: [0], sizes: [2, 16, 2, 8, 9], strides: [2304, 144, 72, 9, 1] : memref<4608xi8> to memref<2x16x2x8x9xi8, strided<[2304, 144, 72, 9, 1]>>
+  %abuf = memref.alloc() : memref<2x16x2x8x9xi8>
+  memref.copy %av, %abuf : memref<2x16x2x8x9xi8, strided<[2304, 144, 72, 9, 1]>> to memref<2x16x2x8x9xi8>
+  %at = bufferization.to_tensor %abuf restrict writable : memref<2x16x2x8x9xi8> to tensor<2x16x2x8x9xi8>
+  %fp = memref.reinterpret_cast %fifo to offset: [8192], sizes: [5120], strides: [1] : memref<*xi8> to memref<5120xi8, strided<[1], offset: 8192>>
+  memref.copy %fp, %p : memref<5120xi8, strided<[1], offset: 8192>> to memref<5120xi8>
+  %c0 = arith.constant 0 : index
+  %pw = memref.view %p[%c0][] : memref<5120xi8> to memref<2560xi16>
+  %pv = memref.reinterpret_cast %pw to offset: [0], sizes: [64, 32], strides: [32, 1] : memref<2560xi16> to memref<64x32xi16, strided<[32, 1]>>
+  %pbuf = memref.alloc() : memref<64x32xi16>
+  memref.copy %pv, %pbuf : memref<64x32xi16, strided<[32, 1]>> to memref<64x32xi16>
+  %pt = bufferization.to_tensor %pbuf restrict writable : memref<64x32xi16> to tensor<64x32xi16>
+  %e0 = bufferization.alloc_tensor() : tensor<2x16x2x8x9xf32>
+  %ad = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2, d3, d4)>], iterator_types = ["parallel", "parallel", "parallel", "parallel", "parallel"]} ins(%at : tensor<2x16x2x8x9xi8>) outs(%e0 : tensor<2x16x2x8x9xf32>) {
+  ^bb0(%in: i8, %out: f32):
+    %v = arith.sitofp %in : i8 to f32
+    linalg.yield %v : f32
+  } -> tensor<2x16x2x8x9xf32>
+  %e1 = tensor.empty() : tensor<64x32xf32>
+  %pd = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]} ins(%pt : tensor<64x32xi16>) outs(%e1 : tensor<64x32xf32>) {
+  ^bb0(%in: i16, %out: f32):
+    %v = arith.sitofp %in : i16 to f32
+    linalg.yield %v : f32
+  } -> tensor<64x32xf32>
+  return %ad, %pd : tensor<2x16x2x8x9xf32>, tensor<64x32xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// The next K step's DMA refills the buffer before the loaded tile is read
+// (through a slice of it): the load's copy keeps the old data, and stays.
+
+// CHECK-LABEL: func.func @refilled_before_read
+// CHECK: %[[A:.*]] = memref.alloc()
+// CHECK: %[[B:.*]] = memref.alloc()
+// CHECK: memref.copy %[[A]], %[[B]]
+// CHECK: bufferization.to_tensor %[[B]] restrict writable
+func.func @refilled_before_read(%fifo: memref<4608xi8>) -> tensor<4608xf32> {
+  %a = memref.alloc() : memref<4608xi8>
+  memref.copy %fifo, %a : memref<4608xi8> to memref<4608xi8>
+  %buf = memref.alloc() : memref<4608xi8>
+  memref.copy %a, %buf : memref<4608xi8> to memref<4608xi8>
+  %t = bufferization.to_tensor %buf restrict writable : memref<4608xi8> to tensor<4608xi8>
+  %s = tensor.extract_slice %t[0] [4608] [1] : tensor<4608xi8> to tensor<4608xi8>
+  memref.copy %fifo, %a : memref<4608xi8> to memref<4608xi8>
+  %e = tensor.empty() : tensor<4608xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%s : tensor<4608xi8>) outs(%e : tensor<4608xf32>) {
+  ^bb0(%in: i8, %out: f32):
+    %v = arith.sitofp %in : i8 to f32
+    linalg.yield %v : f32
+  } -> tensor<4608xf32>
+  return %d : tensor<4608xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A load from a function argument (memory outside the function, as DDR) is
+// how data comes in: its copy stays.
+
+// CHECK-LABEL: func.func @from_argument
+// CHECK: memref.copy %{{.*}}, %[[B:.*]] : memref<64xf32> to memref<64xf32>
+// CHECK: bufferization.to_tensor %[[B]] restrict writable
+func.func @from_argument(%src: memref<64xf32>) -> tensor<64xf32> {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  %e = tensor.empty() : tensor<64xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<64xf32>) outs(%e : tensor<64xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<64xf32>
+  return %d : tensor<64xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// The loaded tile is carried out of the loop trip: read after the trip, when
+// the next trip's DMA may have refilled the buffer. The copy stays.
+
+// CHECK-LABEL: func.func @carried_out
+// CHECK: %[[A:.*]] = memref.alloc()
+// CHECK: scf.for
+// CHECK: %[[B:.*]] = memref.alloc()
+// CHECK: memref.copy %[[A]], %[[B]]
+// CHECK: bufferization.to_tensor %[[B]] restrict writable
+func.func @carried_out(%fifo: memref<16xf32>, %n: index) -> tensor<16xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %a = memref.alloc() : memref<16xf32>
+  %init = tensor.empty() : tensor<16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %init) -> (tensor<16xf32>) {
+    memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+    %buf = memref.alloc() : memref<16xf32>
+    memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+    %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+    scf.yield %t : tensor<16xf32>
+  }
+  return %r : tensor<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// An op of unknown effects between the load and its reader might write the
+// buffer: the copy stays.
+
+// CHECK-LABEL: func.func @unknown_write_between
+// CHECK: %[[A:.*]] = memref.alloc()
+// CHECK: %[[B:.*]] = memref.alloc()
+// CHECK: memref.copy %[[A]], %[[B]]
+// CHECK: bufferization.to_tensor %[[B]] restrict writable
+func.func @unknown_write_between(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  "test.unknown"(%a) : (memref<16xf32>) -> ()
+  %e = tensor.empty() : tensor<16xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<16xf32>) outs(%e : tensor<16xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// Another tensor of (a view of) the source buffer, which a fill writes
+// before the load's reader: the buffer changes after the copy, with no memref effect to show
+// it. The load keeps its copy.
+
+// CHECK-LABEL: func.func @source_tensor_written
+// CHECK: %[[A:.*]] = memref.alloc() : memref<16xf32>
+// CHECK: %[[BUF:.*]] = memref.alloc() : memref<16xf32>
+// CHECK: memref.copy %[[A]], %[[BUF]]
+// CHECK: bufferization.to_tensor %[[BUF]] restrict writable
+func.func @source_tensor_written(%fifo: memref<16xf32>) -> (tensor<16xf32>, tensor<8xf32>) {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %av = memref.subview %a[0] [8] [1] : memref<16xf32> to memref<8xf32, strided<[1]>>
+  %u = bufferization.to_tensor %av restrict writable : memref<8xf32, strided<[1]>> to tensor<8xf32>
+  %z = arith.constant 0.0 : f32
+  %w = linalg.fill ins(%z : f32) outs(%u : tensor<8xf32>) -> tensor<8xf32>
+  %e = tensor.empty() : tensor<16xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<16xf32>) outs(%e : tensor<16xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<16xf32>
+  return %d, %w : tensor<16xf32>, tensor<8xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// The other tensor of the source buffer is only read: the buffer cannot
+// change after the copy, and the load reads the source in place.
+
+// CHECK-LABEL: func.func @source_tensor_read_only
+// CHECK: %[[A:.*]] = memref.alloc() : memref<16xf32>
+// CHECK-NOT: memref.copy %[[A]]
+// CHECK: %[[T:.*]] = bufferization.to_tensor %[[A]] restrict :
+// CHECK: linalg.generic {{.*}} ins(%[[T]] :
+func.func @source_tensor_read_only(%fifo: memref<16xf32>) -> (tensor<16xf32>, tensor<16xf32>) {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %u = bufferization.to_tensor %a restrict : memref<16xf32> to tensor<16xf32>
+  %e = tensor.empty() : tensor<16xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<16xf32>) outs(%e : tensor<16xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<16xf32>
+  return %d, %u : tensor<16xf32>, tensor<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A load the tensor of which is not `restrict`, is read in another block,
+// inside an asynchronous op, or through an alias the refill comes before,
+// keeps its copy; so does one with an op of unknown effects between, and
+// one whose source is a hierarchy's argument rather than a buffer the
+// function allocates.
+
+// CHECK-LABEL: func.func @not_restrict
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-NEXT: bufferization.to_tensor %[[B]] :
+// CHECK-LABEL: func.func @read_in_successor
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-NEXT: bufferization.to_tensor %[[B]] restrict
+// CHECK-LABEL: func.func @read_in_execute
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @refilled_before_reshape_read
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @unknown_alias
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @unknown_op_between
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-LABEL: func.func @herd_argument
+// CHECK: air.herd
+// CHECK: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+
+func.func @not_restrict(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf : memref<16xf32> to tensor<16xf32>
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+func.func @read_in_successor(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  cf.br ^bb1
+^bb1:
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+
+func.func @read_in_execute(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %tok, %u = air.execute -> (tensor<16xf32>) {
+    %n = tensor.empty() : tensor<16xf32>
+    %c = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+    air.execute_terminator %c : tensor<16xf32>
+  }
+  return %u : tensor<16xf32>
+}
+func.func @refilled_before_reshape_read(%fifo: memref<16xf32>) -> tensor<4x4xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %shape = arith.constant dense<[4, 4]> : tensor<2xindex>
+  %r = tensor.reshape %t(%shape) : (tensor<16xf32>, tensor<2xindex>) -> tensor<4x4xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %n = tensor.empty() : tensor<4x4xf32>
+  %u = linalg.copy ins(%r : tensor<4x4xf32>) outs(%n : tensor<4x4xf32>) -> tensor<4x4xf32>
+  return %u : tensor<4x4xf32>
+}
+func.func @unknown_alias(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %r = builtin.unrealized_conversion_cast %t : tensor<16xf32> to tensor<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%r : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+func.func @unknown_op_between(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  "test.unknown"() : () -> ()
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+func.func @herd_argument(%fifo: memref<16xf32>) {
+  %c1 = arith.constant 1 : index
+  %a = memref.alloc() : memref<16xf32>
+  air.herd tile (%x, %y) in (%sx = %c1, %sy = %c1) args(%h = %a, %f = %fifo) : memref<16xf32>, memref<16xf32> {
+    memref.copy %f, %h : memref<16xf32> to memref<16xf32>
+    %buf = memref.alloc() : memref<16xf32, 2>
+    memref.copy %h, %buf : memref<16xf32> to memref<16xf32, 2>
+    %t = bufferization.to_tensor %buf restrict writable : memref<16xf32, 2> to tensor<16xf32>
+    %n = tensor.empty() : tensor<16xf32>
+    %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+    bufferization.materialize_in_destination %u in writable %f : (tensor<16xf32>, memref<16xf32>) -> ()
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// Without `read_in_place`, the load keeps its copy.
+
+// CHECK-LABEL: func.func @not_asked
+// CHECK: memref.copy
+// CHECK-NEXT: %[[B:.*]] = memref.alloc()
+// CHECK-NEXT: memref.copy %{{.*}}, %[[B]] :
+// CHECK-NEXT: bufferization.to_tensor %[[B]] restrict
+func.func @not_asked(%fifo: memref<16xf32>) -> tensor<16xf32> {
+  %a = memref.alloc() : memref<16xf32>
+  memref.copy %fifo, %a : memref<16xf32> to memref<16xf32>
+  %buf = memref.alloc() : memref<16xf32>
+  memref.copy %a, %buf : memref<16xf32> to memref<16xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<16xf32> to tensor<16xf32>
+  %n = tensor.empty() : tensor<16xf32>
+  %u = linalg.copy ins(%t : tensor<16xf32>) outs(%n : tensor<16xf32>) -> tensor<16xf32>
+  return %u : tensor<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}

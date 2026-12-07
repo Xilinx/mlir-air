@@ -135,6 +135,7 @@ from ._trace import (
     SegmentContext,
     Symbol,
     alloc,
+    current_target,
     dealloc,
     herd,
     resolve_target,
@@ -169,6 +170,9 @@ __all__ = [
     # the NPU generation --target resolves to, for a design that has to branch
     # on it before tracing (an object file to link, or an element type)
     "resolve_target",
+    # the generation being traced right now, for a kernel that has to agree with
+    # the emitter about a per-target figure -- a vector width, most often
+    "current_target",
     # types
     "DType",
     "bf16",

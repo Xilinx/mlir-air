@@ -85,6 +85,7 @@ llvm_config.with_environment("AIETOOLS", config.vitis_aietools_dir)
 
 run_on_npu1 = "echo"
 run_on_npu2 = "echo"
+run_on_npu3 = "echo"
 xrt_flags = ""
 
 # XRT
@@ -122,6 +123,8 @@ if config.xrt_lib_dir and config.enable_run_xrt_tests:
             "gorgon point",
         ]
         npu1_models = ["npu1", "phoenix"]
+        # AIE4: the model names XRT reports for it.
+        npu3_models = ["npu3", "npu9"]
         # Serializing through flock and run_on_npu.sh is POSIX-only: flock is
         # util-linux, and the script is bash that sources
         # /opt/xilinx/xrt/setup.sh. Now that xrt-smi is found on Windows too,
@@ -134,7 +137,13 @@ if config.xrt_lib_dir and config.enable_run_xrt_tests:
             run_on_npu = (
                 f"flock /tmp/npu.lock {config.air_src_root}/utils/run_on_npu.sh"
             )
-        if any(k in out_lc for k in npu2_models):
+        if any(k in out_lc for k in npu3_models):
+            config.available_features.add("ryzen_ai")
+            config.available_features.add("ryzen_ai_npu3")
+            config.environment["AIR_TARGET_DEVICE"] = "npu3"
+            run_on_npu3 = run_on_npu
+            print("Running tests on NPU3 with command line: ", run_on_npu3 or "(none)")
+        elif any(k in out_lc for k in npu2_models):
             config.available_features.add("ryzen_ai")
             config.available_features.add("ryzen_ai_npu2")
             # Resolved once here so the ~230 test processes in a suite run do not
@@ -166,6 +175,7 @@ else:
 
 config.substitutions.append(("%run_on_npu1%", run_on_npu1))
 config.substitutions.append(("%run_on_npu2%", run_on_npu2))
+config.substitutions.append(("%run_on_npu3%", run_on_npu3))
 config.substitutions.append(("%xrt_flags", xrt_flags))
 config.substitutions.append(("%XRT_DIR", config.xrt_dir))
 

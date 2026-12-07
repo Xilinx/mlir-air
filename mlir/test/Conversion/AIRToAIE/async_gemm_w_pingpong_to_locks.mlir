@@ -27,12 +27,12 @@
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
@@ -46,12 +46,12 @@
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
@@ -65,12 +65,12 @@
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
@@ -84,18 +84,21 @@
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:       linalg.matmul
+// CHECK:       func.call @__air_core_compute_shared_{{[0-9]+}}
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
 // CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:   }
+// The lock-free compute the cores repeat is shared.
+// CHECK:   func.func private @__air_core_compute_shared_
+// CHECK-DAG: linalg.matmul
 
 #map = affine_map<()[s0] -> (s0 * 32)>
 #set = affine_set<()[s0, s1] : (s0 == 0, s1 >= 0, -s1 + 1 >= 0)>

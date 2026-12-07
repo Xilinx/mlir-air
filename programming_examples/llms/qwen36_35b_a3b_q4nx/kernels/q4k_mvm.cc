@@ -22,6 +22,15 @@
 
 using bf16 = bfloat16;
 
+// With -DDECODE_ROUND_NEAREST, accum -> bf16 conversions round to nearest
+// even; without it the core keeps its power-up mode, which floors. The mode is
+// a per-core register, so every entry point sets it first.
+static inline void decode_round_nearest() {
+#ifdef DECODE_ROUND_NEAREST
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
+}
+
 namespace {
 
 constexpr int ROWS = 32;  // rows of a block, all resident at once
@@ -112,6 +121,7 @@ extern "C" {
 // starts the row.
 void q4k_step(bf16 *__restrict x_full, uint8_t *__restrict w,
               float *__restrict acc, int cb) {
+  decode_round_nearest();
   const bf16 *x = x_full + cb * COLS;
   alignas(aie::vector_decl_align) bf16 xs[2 * GROUPS];
   for (int g = 0; g < GROUPS; g++) {
@@ -138,6 +148,7 @@ void q4k_step(bf16 *__restrict x_full, uint8_t *__restrict w,
 // The row block, scale path plus min path, as bf16 at y + 16 (after the
 // packet header slot).
 void q4k_flush(float *__restrict acc, bf16 *__restrict y) {
+  decode_round_nearest();
   acc_t c;
   c.from_vector(aie::load_v<ROWS>(acc));
   c = aie::add(c, aie::load_v<ROWS>(acc + ROWS));

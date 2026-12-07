@@ -44,21 +44,35 @@ def load_bf16(hf_ref_model: str, trust_remote_code: bool = False):
     )
 
 
+def load_reference(hf_ref_model: str, adapter, trust_remote_code: bool = False):
+    """The bf16 reference of `adapter`: its own load_bf16(hf_ref_model) if it
+    has one, for a checkpoint Transformers loads only with adjustments, else
+    load_bf16."""
+    own = getattr(adapter, "load_bf16", None)
+    if own is not None:
+        return own(hf_ref_model)
+    return load_bf16(hf_ref_model, trust_remote_code)
+
+
 def dequantized_reference(
     hf_ref_model: str,
     weights: Iterable[tuple[str, Callable[[tuple], np.ndarray]]],
     trust_remote_code: bool = False,
+    model=None,
 ):
     """`hf_ref_model` in bf16 with each named parameter set to `fn(shape)`.
 
     `weights` yields (HF parameter name, fn taking the parameter's shape and
     returning float values of that shape). Replacing `lm_head.weight` unties it
     from the input embedding first, because the NPU head can be quantized while
-    the embedding lookup stays bf16. `trust_remote_code` as load_bf16.
+    the embedding lookup stays bf16. `trust_remote_code` as load_bf16. `model`:
+    the bf16 model already loaded, for a checkpoint load_bf16 cannot load as
+    it stands.
     """
     import torch
 
-    model = load_bf16(hf_ref_model, trust_remote_code)
+    if model is None:
+        model = load_bf16(hf_ref_model, trust_remote_code)
     params = dict(model.named_parameters())
     n = 0
     with torch.no_grad():

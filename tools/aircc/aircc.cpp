@@ -140,6 +140,21 @@ static cl::opt<bool> noXbridge("no-xbridge", cl::desc("Link using peano"),
 static cl::opt<bool> xchesscc("xchesscc", cl::desc("Compile using xchesscc"),
                               cl::init(false), cl::cat(airCompilerOptions));
 
+// mlir-aie builds with the AIE4 Vector->AIEVec lowering ship its headers.
+#if __has_include("aie/Dialect/AIEVec/Transforms/AIE4Staging.h")
+static constexpr bool hasAIE4Vectorization = true;
+#else
+static constexpr bool hasAIE4Vectorization = false;
+#endif
+
+// On by default for AIE4 when mlir-aie has the lowering, which most vector
+// code needs; --enable-aie4-vectorization=false turns it off.
+static cl::opt<bool> enableAIE4Vectorization(
+    "enable-aie4-vectorization",
+    cl::desc("Run mlir-aie's Vector->AIEVec lowering for AIE4 targets "
+             "(default on for npu3 where mlir-aie has it)"),
+    cl::init(hasAIE4Vectorization), cl::cat(airCompilerOptions));
+
 static cl::opt<bool> noXchesscc("no-xchesscc", cl::desc("Compile using peano"),
                                 cl::init(false), cl::cat(airCompilerOptions));
 
@@ -1082,13 +1097,23 @@ static LogicalResult runAieCompilation() {
     return failure();
   }
 
-  // Resolve default device parameters (-1 means unset / use default)
+  // The device as mlir-aie names it, and whether its target model is an AIE4
+  // one: an AIE4 device is whole-device only and takes the full-ELF flow.
+  std::optional<xilinx::AIE::AIEDevice> aieDevice =
+      xilinx::AIE::symbolizeAIEDevice(deviceName.getValue());
+  bool isAIE4 =
+      aieDevice && xilinx::AIE::getTargetModel(*aieDevice).getTargetArch() ==
+                       xilinx::AIE::AIEArch::AIE4;
+
+  // Resolve default device parameters (-1 means unset / use default).
   int resolvedNumCols = numCols;
   if (resolvedNumCols < 0) {
     if (deviceName.getValue().find("npu1") != std::string::npos)
       resolvedNumCols = 4;
     else if (deviceName.getValue() == "npu2_4col")
       resolvedNumCols = 4;
+    else if (isAIE4)
+      resolvedNumCols = xilinx::AIE::getTargetModel(*aieDevice).columns();
     else
       resolvedNumCols = 8;
   }
@@ -1105,6 +1130,9 @@ static LogicalResult runAieCompilation() {
 
   // Validate output format: full ELF requires aiebu-asm aie2_config which
   // targets npu2/AIE2P and is not supported on npu1/Phoenix.
+  //
+  // An AIE4 device takes the full ELF only: it is the default there and other
+  // formats are refused, except OF_none.
   if (outputFormat == OF_elf &&
       deviceName.getValue().find("npu1") != std::string::npos) {
     llvm::errs() << "Error: --output-format=elf is not supported for --device="
@@ -1112,6 +1140,32 @@ static LogicalResult runAieCompilation() {
                  << ". Use --output-format=xclbin (default) or "
                     "--output-format=pdi for npu1.\n";
     return failure();
+  }
+  if (isAIE4) {
+    if (outputFormat == OF_xclbin) {
+      // OF_xclbin is the default: promote it to ELF unless it was asked for.
+      if (outputFormat.getNumOccurrences() == 0) {
+        outputFormat.setValue(OF_elf);
+        if (verbose)
+          llvm::outs() << "Auto-selecting --output-format=elf for "
+                       << deviceName.getValue()
+                       << " (AIE4 supports only the full-ELF flow).\n";
+      } else {
+        llvm::errs() << "Error: output_format='xclbin' is not supported "
+                        "for "
+                     << deviceName.getValue()
+                     << " target. AIE4 / npu3 only supports the full-ELF "
+                        "flow (--output-format=elf).\n";
+        return failure();
+      }
+    } else if (outputFormat == OF_txn || outputFormat == OF_pdi) {
+      llvm::errs() << "Error: --output-format="
+                   << (outputFormat == OF_txn ? "txn" : "pdi")
+                   << " is not supported for --device=" << deviceName.getValue()
+                   << ". AIE4 / npu3 only supports the full-ELF flow "
+                      "(--output-format=elf).\n";
+      return failure();
+    }
   }
 
   // Setup debug IR directory
@@ -1389,6 +1443,9 @@ static LogicalResult runAieCompilation() {
     os << ",symbol-dce";
     os << ",affine-expand-index-ops";
     os << ",canonicalize,cse";
+    // airrt-to-npu re-arms an AIE4 device's finite tile DMA tasks by BD id.
+    if (isAIE4)
+      os << ",aie.device(aie-assign-bd-ids)";
     os << "," << airrtToNpuPass;
     os << ",canonicalize,cse";
     os << ")";
@@ -1450,12 +1507,33 @@ static LogicalResult runAieCompilation() {
   if (allowDeadlockProneRouting)
     aieccCmd.push_back("--allow-deadlock-prone-routing");
 
+  // Refused on other targets, where it would do nothing.
+  if (isAIE4) {
+    if (enableAIE4Vectorization && !hasAIE4Vectorization) {
+      llvm::errs() << "Error: --enable-aie4-vectorization needs an mlir-aie "
+                      "with the AIE4 Vector->AIEVec lowering.\n";
+      return failure();
+    }
+    if (enableAIE4Vectorization)
+      aieccCmd.push_back("--enable-aie4-vectorization");
+  } else if (enableAIE4Vectorization.getNumOccurrences() &&
+             enableAIE4Vectorization) {
+    llvm::errs() << "Error: --enable-aie4-vectorization applies to AIE4 "
+                    "targets only, but --device="
+                 << deviceName.getValue() << ".\n";
+    return failure();
+  }
+
   // Output format options. The mlir-aie v1.4.0 aiecc is a declarative
   // driver: each artifact is requested with --get-<name> and named with
   // --<name>-name=. (Replaces the older --aie-generate-* toggles.)
+  //
+  // --expand-load-pdis belongs to the npu2 PDI flow; an AIE4 full ELF does
+  // not load per-segment PDIs.
   if (outputFormat == OF_elf) {
     aieccCmd.push_back("--get-full-elf");
-    aieccCmd.push_back("--expand-load-pdis");
+    if (!isAIE4)
+      aieccCmd.push_back("--expand-load-pdis");
     aieccCmd.push_back("--full-elf-name=" + elfName.getValue());
     // The scratchpad-parameter lowering runs unconditionally in aiecc; this
     // only asks it to also write the layout out. Without params.txt the host
@@ -1542,6 +1620,11 @@ static LogicalResult runAieCompilation() {
   if (bf16Emulation)
     aieccCmd.push_back("--bf16-emulation");
 
+  // A copy loop past llc's inline memcpy limit would become a call to the
+  // library memcpy, which on AIE is a byte loop. Peano compiles the cores
+  // unless --xchesscc, with --xbridge or without.
+  if (!xchesscc)
+    aieccCmd.push_back("-Xopt=-disable-loop-idiom-memcpy");
   for (const std::string &a : xoptArgs)
     aieccCmd.push_back("-Xopt=" + a);
   for (const std::string &a : xllcArgs)

@@ -7,8 +7,8 @@
 # traffic. A wave is PER_WAVE layers; every core loops over them. The models
 # keep their mixer cores and the kernels they declare.
 #
-# A shared expert adds its gate to the RMS core, its gate/up rounds to the GLU
-# core and its down rounds to the RMS core.
+# A shared expert adds its gate (if it has one) to the RMS core, its gate/up
+# rounds to the GLU core and its down rounds to the RMS core.
 from air import api as air
 from air.api import bf16, f32, i32
 
@@ -65,13 +65,19 @@ def assemble(seg, arr, pw, col, sizes, n_x, n_y, xn_ch, to_asm, broadcast):
         arr.broadcast(lambda i: broadcast(xa, bufs, i))
 
 
-def rms_core(arr, pw, at, d, rg_o, n_xn2, chans, k, shared=None):
+def rms_core(
+    arr, pw, at, d, rg_o, n_xn2, chans, k, shared=None, gated=True, xn_side=None
+):
     """Per layer: norm x, take o's rounds and add them, norm again, then add
     the MoE output. x carries over from layer to layer; only the wave's first
-    takes it from the host. `shared` = (its down rounds, its dest) adds the
-    shared expert's gate."""
+    takes it from the host. `shared` = the shared expert's down rounds, which
+    this core takes and sends on, times sigmoid(xn2 . wsg) if `gated` (wsg a
+    host input after w2). `xn_side` (default: with a shared expert) also sends
+    the first normed x on xs_ch."""
     to_rms, xn_ch, xs_ch, out_dest = chans
-    names = ["x", "w1", "w2"] + ["wsg"] * bool(shared) + ["xn", "xn2", "mix"]
+    gate = bool(shared) and gated
+    xn_side = bool(shared) if xn_side is None else xn_side
+    names = ["x", "w1", "w2"] + ["wsg"] * gate + ["xn", "xn2", "mix"]
     names += ["sdn"] * bool(shared) + ["moe", "y", "xin"]
     with herd("rms", at) as h:
 
@@ -80,25 +86,25 @@ def rms_core(arr, pw, at, d, rg_o, n_xn2, chans, k, shared=None):
             p = h.private()
             b = {n: air.alloc([d], bf16, scope=p) for n in names}
             u = air.alloc([arr.round], bf16, scope=p)
-            if shared:
+            if gate:
                 gsc = air.alloc([16], bf16, scope=p)
             x, xn, xn2, mix, y = b["x"], b["xn"], b["xn2"], b["mix"], b["y"]
             for j in wave_loop(pw):
-                ins = ("xin", "w1", "w2") + ("wsg",) * bool(shared)
+                ins = ("xin", "w1", "w2") + ("wsg",) * gate
                 for n in ins:
                     to_rms.get(b[n])
                 with air.ops.branch(j == 0):
                     x[:] = b["xin"][:]
                 k.rms_norm(xn, x, b["w1"], d)
                 xn_ch.put(xn)
-                if shared:
+                if xn_side:
                     xs_ch.put(xn)
                 for jj in air.sequential(0, rg_o):
                     arr.out_y.get(u, indices=[0, out_dest])
                     k.copy_r(mix, u, jj)
                 k.res_add(y, x, mix, d)
                 k.rms_norm(xn2, x, b["w2"], d)
-                if shared:
+                if gate:
                     # done with xn2 before it goes
                     k.sg_dot(xn2, b["wsg"], gsc, d)
                 for _t in range(n_xn2):
@@ -108,7 +114,8 @@ def rms_core(arr, pw, at, d, rg_o, n_xn2, chans, k, shared=None):
                     for jj in air.sequential(0, shared):
                         arr.out_y.get(u, indices=[0, out_dest])
                         k.copy_r(b["sdn"], u, jj)
-                    k.sg_apply(gsc, b["sdn"], d)
+                    if gate:
+                        k.sg_apply(gsc, b["sdn"], d)
                     xs_ch.put(b["sdn"])
                 to_rms.get(b["moe"])
                 k.res_add(y, x, b["moe"], d)

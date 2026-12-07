@@ -577,6 +577,201 @@ static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
   return copy;
 }
 
+// --- Sharing compute that cores repeat -------------------------------------
+//
+// As its last step, air-to-aie outlines the largest lock-free region ops of
+// every aie.core into a private func and merges structurally equivalent ones,
+// so the backend lowers each shared body once rather than once per core. A
+// region with no equivalent in its device stays inline, and equivalence is
+// checked after per-core specialization. Calls are formed as for a core's call
+// to a func with a body.
+
+// Ops a core must keep in its own body: they name the core's locks, streams and
+// cascade, which the backend resolves per tile.
+static bool bindsToCore(Operation *op) {
+  Dialect *dialect = op->getDialect();
+  if (isa_and_present<AIE::AIEDialect, AIEX::AIEXDialect>(dialect))
+    return true;
+  // A func with a body keeps its own noalias proofs, which a call from a
+  // shared func would void for every caller; leave such calls in the core.
+  if (auto call = dyn_cast<func::CallOp>(op)) {
+    auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+        call, call.getCalleeAttr());
+    return callee && !callee.isExternal();
+  }
+  // A symbol other than a call's callee could name a per-core object.
+  return llvm::any_of(op->getAttrs(), [](NamedAttribute attr) {
+    return isa<SymbolRefAttr>(attr.getValue());
+  });
+}
+
+static bool containsCoreBoundOp(Operation *op) {
+  return op
+      ->walk([](Operation *nested) {
+        return bindsToCore(nested) ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+// The largest region-holding ops of a core body that bind to nothing per-core.
+static void collectShareCandidates(Region &region,
+                                   SmallVectorImpl<Operation *> &out) {
+  for (Block &block : region)
+    for (Operation &op : block) {
+      if (op.getNumRegions() == 0)
+        continue;
+      if (!containsCoreBoundOp(&op)) {
+        out.push_back(&op);
+        continue;
+      }
+      for (Region &nested : op.getRegions())
+        collectShareCandidates(nested, out);
+    }
+}
+
+struct ShareCandidate {
+  Operation *op;
+  // The func's arguments, as the region read them when it was outlined.
+  SmallVector<Value> args;
+  func::FuncOp func;
+};
+
+// The values `op` reads from outside itself, in first-use order. Constants go
+// to `constants`, to be cloned into a func; the rest go to `args`.
+static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
+                            SmallVectorImpl<Operation *> *constants = nullptr) {
+  llvm::SetVector<Value> captured;
+  for (Value operand : op->getOperands())
+    captured.insert(operand);
+  for (Region &region : op->getRegions()) {
+    llvm::SetVector<Value> above;
+    getUsedValuesDefinedAbove(region, region, above);
+    captured.insert(above.begin(), above.end());
+  }
+  for (Value v : captured) {
+    Operation *def = v.getDefiningOp();
+    if (def && def->hasTrait<OpTrait::ConstantLike>()) {
+      if (constants)
+        constants->push_back(def);
+    } else {
+      args.push_back(v);
+    }
+  }
+}
+
+// A core calls a func through bare pointers, which carry no layout, offset or
+// dynamic size; a memref crossing the call must be fully described by its type.
+static bool passesAsBarePointer(Type t) {
+  auto m = dyn_cast<MemRefType>(t);
+  return !m || (m.getLayout().isIdentity() && m.hasStaticShape());
+}
+
+// Builds `cand.func`, a private func computing `cand.op` from `cand.args`;
+// returns false, building nothing, if a memref cannot cross the call.
+static bool outlineShareCandidate(ShareCandidate &cand, OpBuilder &builder,
+                                  unsigned id) {
+  Operation *op = cand.op;
+  SmallVector<Operation *> constants;
+  collectCaptures(op, cand.args, &constants);
+  if (!llvm::all_of(ValueRange(cand.args).getTypes(), passesAsBarePointer) ||
+      !llvm::all_of(op->getResultTypes(), passesAsBarePointer))
+    return false;
+
+  auto type = builder.getFunctionType(ValueRange(cand.args).getTypes(),
+                                      op->getResultTypes());
+  cand.func = func::FuncOp::create(
+      builder, op->getLoc(), ("__air_core_compute_" + Twine(id)).str(), type);
+  cand.func.setPrivate();
+  Block *entry = cand.func.addEntryBlock();
+  OpBuilder body = OpBuilder::atBlockEnd(entry);
+  IRMapping mapping;
+  for (auto [v, arg] : llvm::zip(cand.args, entry->getArguments()))
+    mapping.map(v, arg);
+  for (Operation *def : constants)
+    body.clone(*def, mapping);
+  Operation *clone = body.clone(*op, mapping);
+  func::ReturnOp::create(body, op->getLoc(), clone->getResults());
+  return true;
+}
+
+static bool sameComputation(func::FuncOp a, func::FuncOp b) {
+  return a.getFunctionType() == b.getFunctionType() &&
+         OperationEquivalence::isRegionEquivalentTo(
+             &a.getBody(), &b.getBody(), OperationEquivalence::IgnoreLocations);
+}
+
+static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
+  SmallVector<ShareCandidate> cands;
+  device.walk([&](AIE::CoreOp core) {
+    SmallVector<Operation *> ops;
+    collectShareCandidates(core.getBody(), ops);
+    for (Operation *op : ops)
+      cands.push_back({op, {}, {}});
+  });
+  if (cands.size() < 2)
+    return;
+
+  // At the end of the device, as air-to-aie places the funcs cores call.
+  OpBuilder builder(device.getBody()->getTerminator());
+  for (auto [i, cand] : llvm::enumerate(cands))
+    if (!outlineShareCandidate(cand, builder, i))
+      cand.op = nullptr;
+  llvm::erase_if(cands, [](ShareCandidate &c) { return !c.op; });
+
+  // Group by equivalence; the first member of a group is its representative.
+  SmallVector<SmallVector<ShareCandidate *>> groups;
+  for (ShareCandidate &cand : cands) {
+    auto it = llvm::find_if(groups, [&](auto &group) {
+      return sameComputation(group.front()->func, cand.func);
+    });
+    if (it == groups.end())
+      groups.push_back({&cand});
+    else
+      it->push_back(&cand);
+  }
+
+  SymbolTable symbols(device);
+  for (auto &group : groups) {
+    if (group.size() < 2) {
+      group.front()->func.erase();
+      continue;
+    }
+    func::FuncOp rep = group.front()->func;
+    symbols.remove(rep);
+    rep.setSymName(("__air_core_compute_shared_" + Twine(shared++)).str());
+    symbols.insert(rep);
+    toDefaultMemorySpace(rep);
+    // Shared only while lowering: LLVM inlines it back into each core and
+    // drops it, so each core compiles as one function.
+    rep->setAttr("llvm.always_inline", UnitAttr::get(rep.getContext()));
+    rep->setAttr("llvm.linkage",
+                 LLVM::LinkageAttr::get(rep.getContext(),
+                                        LLVM::linkage::Linkage::Internal));
+    // Calls inside now pass default-space memrefs to declarations that may
+    // keep the memory space.
+    rep.walk([&](func::CallOp nested) {
+      if (auto callee = symbols.lookup<func::FuncOp>(nested.getCallee()))
+        matchCallToCallee(nested, callee);
+    });
+    for (ShareCandidate *cand : group) {
+      // Read from the IR again: an earlier call may have replaced a value the
+      // region uses. The call keeps the region's result types until
+      // matchCallToCallee casts them from the func's.
+      SmallVector<Value> args;
+      collectCaptures(cand->op, args);
+      OpBuilder at(cand->op);
+      auto call = func::CallOp::create(at, cand->op->getLoc(), rep.getSymName(),
+                                       cand->op->getResultTypes(), args);
+      cand->op->replaceAllUsesWith(call.getResults());
+      cand->op->erase();
+      if (cand->func != rep)
+        cand->func.erase();
+      matchCallToCallee(call, rep);
+    }
+  }
+}
+
 // Clones `orig`, a function the module defines and a core calls, into
 // `device`, with every function and global it refers to: defined functions
 // cloned the same way, external ones declared as for a direct call from the
@@ -743,9 +938,14 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       // Size every core this pass touches, not just the ones it creates: the
       // device default is smaller than the frames Peano now generates, so
       // leaving it absent overflows the stack into this core's buffers. A
-      // size already on the core was chosen deliberately, so it wins.
-      if (!core.getStackSizeAttr())
-        core.setStackSize(options.stack_size);
+      // size already on the core was chosen deliberately, so it wins; then
+      // one the herd asks for (`stack_size`); then the option's.
+      if (!core.getStackSizeAttr()) {
+        if (auto s = h->getAttrOfType<IntegerAttr>("stack_size"))
+          core.setStackSize(s.getInt());
+        else
+          core.setStackSize(options.stack_size);
+      }
 
       // A herd in a loop -- of its segment, or around its launch in the host
       // function -- runs its body several times in one dispatch.
@@ -1110,8 +1310,9 @@ LogicalResult validateSegmentUnrollFactors(air::SegmentOp seg) {
   return success();
 }
 
-// Map (original device, unroll factor) -> sub-device type for NPU1 and NPU2
-// Returns the appropriate sub-device type based on column count division
+// Map (original device, unroll factor) -> sub-device type for NPU1, NPU2 and
+// NPU3. Returns the appropriate sub-device type based on column count
+// division.
 AIE::AIEDevice computeSubDeviceType(AIE::AIEDevice origDevice,
                                     int unrollFactor) {
   switch (origDevice) {
@@ -1145,6 +1346,27 @@ AIE::AIEDevice computeSubDeviceType(AIE::AIEDevice origDevice,
       return AIE::AIEDevice::npu1_2col;
     case 2:
       return AIE::AIEDevice::npu1_1col;
+    default:
+      return origDevice;
+    }
+  // NPU3 family (3 columns). A factor that does not divide the columns leaves
+  // the remaining column unused.
+  case AIE::AIEDevice::npu3:
+    switch (unrollFactor) {
+    case 1:
+      return AIE::AIEDevice::npu3;
+    case 2:
+    case 3:
+      return AIE::AIEDevice::npu3_1col;
+    default:
+      return origDevice;
+    }
+  case AIE::AIEDevice::npu3_2col:
+    switch (unrollFactor) {
+    case 1:
+      return AIE::AIEDevice::npu3_2col;
+    case 2:
+      return AIE::AIEDevice::npu3_1col;
     default:
       return origDevice;
     }
@@ -2621,6 +2843,28 @@ LogicalResult createAIEModulesAndOutlineCores(
                        "buffer. If each core needs its own copy, allocate it "
                        "inside the herd body; to move data between cores, "
                        "route it through a channel (tile DMA + stream switch).";
+        AIE::CoreOp firstCore = *coreOps.begin();
+        auto aie_device =
+            firstCore.getTileOp()->getParentOfType<AIE::DeviceOp>();
+        // Whether any core of the device can address a neighbouring core's
+        // memory at all; if none can, no placement helps.
+        auto anyCoreSharesMemory = [](const AIE::AIETargetModel &tm) {
+          for (int c = 0; c < tm.columns(); c++)
+            for (int r = 0; r < tm.rows(); r++) {
+              if (!tm.isCoreTile(c, r))
+                continue;
+              for (auto [dc, dr] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}})
+                if (tm.isValidTile({c + dc, r + dr}) &&
+                    tm.isCoreTile(c + dc, r + dr) &&
+                    tm.isLegalMemAffinity(c, r, c + dc, r + dr))
+                  return true;
+            }
+          return false;
+        };
+        if (aie_device && !anyCoreSharesMemory(aie_device.getTargetModel()))
+          diag << " Note: compute tiles on this target have no load/store "
+                  "interface to a neighbouring tile's data memory, so shared "
+                  "L1 between cores is not available at any placement.";
         // Sorted for a deterministic note.
         SmallVector<std::pair<int, int>> at;
         for (AIE::CoreOp c : coreOps)
@@ -4038,6 +4282,14 @@ struct SpecializeChannelBundlePattern
       // the single-source-of-truth helper so this copy site stays in sync with
       // the marker set.
       air::copyChannelSteeringAttrs(channel, new_chan);
+      if (auto pins =
+              channel->getAttrOfType<ArrayAttr>(air::attrs::ShimDmaChannel)) {
+        if (pins.size() != (size_t)channel.getBundleSize())
+          return channel->emitOpError("air.shim_dma_channel has ")
+                 << pins.size() << " entries for a bundle of "
+                 << channel.getBundleSize();
+        new_chan->setAttr(air::attrs::ShimDmaChannel, pins[iter]);
+      }
       std::vector<unsigned> position =
           air::getMDVectorFromIterator(bundle_size_stdvec, iter);
       // keep_pkt_header is per-flow: only the split whose GET lands at offset 0
@@ -5519,6 +5771,8 @@ public:
     registry.insert<DLTIDialect>();
     registry.insert<linalg::LinalgDialect>();
     registry.insert<scf::SCFDialect>();
+    registry.insert<func::FuncDialect>();
+    registry.insert<memref::MemRefDialect>();
   }
 
   // Circuit-switched flow.
@@ -10915,7 +11169,13 @@ public:
                               ArrayAttr::get(ctx, dma_allocations));
       }
 
-      if (isa<AIE::AIE2TargetModel>(device.getTargetModel()) && !clUseObjFifo) {
+      // The shim DMA metadata and shim_dma_allocation emission below is the
+      // path every NPU takes without the objectfifo lowering: the AIE2 family
+      // (npu1, npu2) and AIE4 (npu3), whose target model is not an AIE2 one.
+      const auto &deviceTm = device.getTargetModel();
+      bool isShimDmaAllocFamily = isa<AIE::AIE2TargetModel>(deviceTm) ||
+                                  isa<AIE::AIE4TargetModel>(deviceTm);
+      if (isShimDmaAllocFamily && !clUseObjFifo) {
         bool isSegmentUnrolled = device->hasAttr("segment_unroll_x") ||
                                  device->hasAttr("segment_unroll_y");
         // Process shim DMA metadata per-device. For segment-unrolled designs,
@@ -11091,16 +11351,15 @@ public:
       if (!col || !row)
         return;
 
-      // Channels that can reach the same BD ids draw from one pool.
-      std::map<std::vector<bool>, BdPoolOverflow> pools;
-      uint32_t numBds = tm.getNumBDs(*col, *row);
+      // Channels in one BD pool draw from it together. Pools are told apart
+      // by the id the target model gives them, not by the BD ids they reach,
+      // since BD numbering may restart per pool.
+      std::map<uint32_t, BdPoolOverflow> pools;
       dma.walk([&](AIE::DMAStartOp start) {
-        std::vector<bool> reachable(numBds);
-        for (uint32_t id = 0; id < numBds; id++)
-          reachable[id] =
-              tm.isBdChannelAccessible(*col, *row, id, start.getChannelIndex());
-        BdPoolOverflow &use = pools[reachable];
-        use.capacity = llvm::count(reachable, true);
+        uint32_t poolId = tm.getBdPoolId(*col, *row, start.getChannelIndex(),
+                                         start.getChannelDir());
+        BdPoolOverflow &use = pools[poolId];
+        use.capacity = tm.getNumBDsInPool(*col, *row, poolId);
         llvm::SmallPtrSet<Block *, 8> visited;
         for (Block *b = start.getDest(); b && visited.insert(b).second;) {
           for (auto bd : b->getOps<AIE::DMABDOp>()) {
@@ -11394,16 +11653,16 @@ public:
       return;
     }
 
-    if (clUseLockRaceConditionFixAuto) {
-      if (failed(lowerModuleWithBdFallback(module)) ||
-          failed(checkLockInits(module)))
-        signalPassFailure();
+    LogicalResult lowered = clUseLockRaceConditionFixAuto
+                                ? lowerModuleWithBdFallback(module)
+                                : lowerModule(module, clUseLockRaceConditionFix,
+                                              clUseLockRaceConditionFixV2);
+    if (failed(lowered) || failed(checkLockInits(module))) {
+      signalPassFailure();
       return;
     }
-    if (failed(lowerModule(module, clUseLockRaceConditionFix,
-                           clUseLockRaceConditionFixV2)) ||
-        failed(checkLockInits(module)))
-      signalPassFailure();
+    unsigned shared = 0;
+    module.walk([&](AIE::DeviceOp device) { shareInDevice(device, shared); });
   }
 
   // Packet-flow id tracking.

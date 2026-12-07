@@ -1,0 +1,10 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// Host unit tests: the 8-row operand formats, emulations and references
+// (model_b8), and the example's side of the shared DFlash code (pins, the
+// drafter checkpoint and backend checks, the target's cache and tap layouts).
+// They need no NPU, no weights and no compile, so REQUIRES is empty.
+//
+// RUN: %PYTHON -m unittest discover -s %S/tests -p 'test_*.py' 2>&1 | FileCheck %s
+// CHECK: OK

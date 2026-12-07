@@ -2317,6 +2317,8 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
 
     // Reject if any candidate alloc has >1 channel.get/iter, or if any
     // intervening loop has a non-static trip count (can't bound the count).
+    // The same holds for a buffer a nested loop allocates: the unroll
+    // duplicates it too, and the copies take turns.
     //
     // Channel.gets dispatched by `air-specialize-dma-broadcast` into a chain
     // of `affine.if` branches all read into the same alloc but only ONE runs
@@ -2327,6 +2329,8 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
     // arrangement — siblings under separate top-level affine.ifs, two gets
     // in the same `then`/`else` block of one ladder, gets entirely outside
     // any affine.if — implies both can execute in the same iter, so reject.
+    llvm::SmallPtrSet<Value, 8> nestedAllocs;
+    forOp.getBody()->walk([&](memref::AllocOp a) { nestedAllocs.insert(a); });
     llvm::SmallDenseMap<Value, SmallVector<Operation *>, 4> getsByAlloc;
     bool reject = false;
     forOp.getBody()->walk<WalkOrder::PreOrder>(
@@ -2336,15 +2340,17 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
           auto getOp = dyn_cast<air::ChannelGetOp>(op);
           if (!getOp)
             return WalkResult::advance();
+          Value root = air::resolveBufferRoot(getOp.getMemref());
           auto it = aliasToCanonical.find(getOp.getMemref());
-          if (it == aliasToCanonical.end())
+          if (it == aliasToCanonical.end() && !nestedAllocs.contains(root))
             return WalkResult::advance();
           auto trip = air::getStaticTripCountInRange(op, forOp.getOperation());
           if (!trip || *trip > 1) {
             reject = true;
             return WalkResult::interrupt();
           }
-          getsByAlloc[it->second].push_back(op);
+          getsByAlloc[it != aliasToCanonical.end() ? it->second : root]
+              .push_back(op);
           return WalkResult::advance();
         });
     if (reject)
@@ -10395,7 +10401,11 @@ private:
     // processed independently.
     const auto &tm = AIE::getTargetModel(device);
     bool isAIE1 = isa<AIE::AIE1TargetModel>(tm);
+    // The AIE2 family (npu1, npu2) and AIE4 (npu3) are treated alike at the
+    // n-d shim DMA level; AIE4's target model is not an AIE2 one, so it is
+    // named here. The limits themselves come from the target model.
     bool isAIE2 = isa<AIE::AIE2TargetModel>(tm);
+    bool isNDShimLikeAIE2 = isAIE2 || isa<AIE::AIE4TargetModel>(tm);
     DmaBdLimits limits = getDmaBdLimits(tm, MemorySpace::L3);
     bool enableForLoopUnrolling = !isAIE1;
 
@@ -10462,7 +10472,7 @@ private:
 
     for (Region *region : regionsToProcess) {
       foldChannelPutChains(region, air::MemorySpace::L3, limits);
-      if (isAIE2)
+      if (isNDShimLikeAIE2)
         air::applyAIRIsolateAsyncDmaLoopNestsPattern(region);
       SmallVector<scf::IfOp> guards = guardRunTimeLoops(region);
 
