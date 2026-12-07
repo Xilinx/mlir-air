@@ -69,6 +69,38 @@ class DequantizedReferenceTest(unittest.TestCase):
                 [("model.layers.0.mlp.up_proj.weight", lambda shape: np.zeros((2, 2)))],
             )
 
+    def test_a_given_model_is_the_one_changed(self):
+        name = "model.layers.0.mlp.gate_proj.weight"
+        given = dr.load_bf16(self.tmp.name)
+        model = dr.dequantized_reference(
+            self.tmp.name, [(name, lambda shape: np.full(shape, 0.5))], model=given
+        )
+        self.assertIs(model, given)
+        self.assertTrue(torch.all(dict(model.named_parameters())[name] == 0.5))
+
+
+class LoadReferenceTest(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self._load_bf16 = dr.load_bf16
+        dr.load_bf16 = lambda path, trust=False: self.calls.append((path, trust))
+
+    def tearDown(self):
+        dr.load_bf16 = self._load_bf16
+
+    def test_the_adapters_own_loader_wins(self):
+        class Adapter:
+            @staticmethod
+            def load_bf16(path):
+                return ("own", path)
+
+        self.assertEqual(dr.load_reference("ckpt", Adapter, True), ("own", "ckpt"))
+        self.assertEqual(self.calls, [])
+
+    def test_otherwise_load_bf16_with_the_trust_flag(self):
+        dr.load_reference("ckpt", object(), True)
+        self.assertEqual(self.calls, [("ckpt", True)])
+
 
 @unittest.skipIf(torch is None, "needs torch")
 class PackedRequantTest(unittest.TestCase):

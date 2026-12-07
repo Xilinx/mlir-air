@@ -101,26 +101,24 @@ from air.ir import (
     IntegerAttr,
     MemRefType,
     StringAttr,
-    UnitAttr,
 )
 from air.dialects.air import (
     AsyncTokenType,
-    Channel,
     ChannelGet,
     ChannelPut,
     MemorySpace,
     T,
     herd,
-    launch,
-    module_builder,
-    segment,
 )
-from air.dialects.air import channel as channel_decl
-from air.dialects.func import FuncOp, CallOp
+from air.dialects.func import CallOp
 from air.dialects.memref import AllocOp, DeallocOp
 from air.dialects import arith
 from air.dialects.scf import for_, yield_, index_switch, ParallelOp, ReduceOp, IfOp
 from air.backend.xrt import XRTBackend
+
+from air import api as air_api
+from air.api import types as api_types
+from air.api._index import coerce_index as _cidx
 
 # An AIE2/AIE2P lock counter is 6 bits (AIETargetModel getMaxLockValue() == 0x3F),
 # and the refeed count below becomes a lock init that nothing range-checks -- a
@@ -871,13 +869,6 @@ MULTIBLK = True  # fixed config: decode is always multi-block; the L=1 single-to
 # so setting link_with_mode here is all that is needed. Default .o = object-linked.
 _ATTN_EXT = ".ll"  # fixed config: inline-attn merge-mode (.ll) is the only decode path
 _ATTN_MERGE = _ATTN_EXT == ".ll"  # emit link_with_mode="merge" for the inline path
-
-
-def _set_attn_link(op, base):
-    """Attach the kernel link_with (+ link_with_mode="merge" for the .ll inline path)."""
-    op.attributes["link_with"] = StringAttr.get(base + _ATTN_EXT)
-    if _ATTN_MERGE:
-        op.attributes["link_with_mode"] = StringAttr.get("merge")
 
 
 # The attention block loop is a compile-time ATTN_ROUNDS (=ceil(ATTN_MAXL/16)) loop; the kernel
@@ -1814,77 +1805,131 @@ Y_LAYER = sum(
 
 
 def build_module():
-    @module_builder
-    def build():
+    # ---- host operands ----
+    # x is chained IN-PLACE (offset 0 every layer), so it is NOT scaled by
+    # NLAYERS. The weight / rms / KV DDR buffers hold NLAYERS successive per-layer
+    # slabs (offset iv*SLAB), so they scale by NLAYERS. At NLAYERS=1 every size is
+    # identical to the single-layer design.
+    x_t = air_api.tensor([K], api_types.bf16, name="x", inout=True)
+    # LM_HEAD build carries the vocab weights (VOCAB_W_BLOCKS q4k blocks) instead
+    # of the decode phase weights. Separate compile-time size -> decode IR is
+    # byte-identical; the device (CDO) is unchanged (only this DDR memref size +
+    # the runtime feed differ), so both still share one xclbin.
+    # packed q4k weights (all phases concatenated), NLAYERS slabs
+    _w_elems = W_DEC + UNI_LM * VOCAB_W_BLOCKS * BLOCK_BF16
+    # W_SPLIT: w above stays arg1 and holds GROUP 0; the remaining groups and
+    # the lm-head slab are APPENDED after the existing args so every current host
+    # binding position (x/w/rms/y/kvc) is unchanged.
+    _wgrp_len = [min(W_GROUP, UNI_DEC - g * W_GROUP) * W_LAYER for g in range(N_WGRP)]
+    _wvoc_len = UNI_LM * VOCAB_W_BLOCKS * BLOCK_BF16
+    if W_SPLIT:
+        _w_elems = _wgrp_len[0]
+    w_t = air_api.tensor([_w_elems], api_types.bf16, name="w")
+    # rms weight (K). MULTIBLK appends the rope region AFTER all UNI_DEC rms slabs so
+    # the score-path test gets a KNOWN q (q_roped = proj_q) WITHOUT corrupting
+    # rms_w[0:K] (which proj_q depends on). Llama: ONE shared per-position LUT
+    # (ROPE_W_LEN=64). Per-layer models (ROPE_W_PER_LAYER): UNI_DEC rope_w slabs
+    # (dual-theta + per-layer q/k-norm). L=1 ABI unchanged.
+    rms_t = air_api.tensor(
+        [
+            UNI_DEC * RMS_LAYER
+            + ((UNI_DEC if ROPE_W_PER_LAYER else 1) * ROPE_W_LEN if MULTIBLK else 0)
+            + K  # dedicated final-norm slot for real lm_head (vocab)
+        ],
+        api_types.bf16,
+        name="rms",
+    )
+    # LM_HEAD drains VOCAB_SIZE_PADDED logits into Y (arg3); decode uses Y for the
+    # QKV host rounds + rms layer-out. Separate compile-time size (decode unchanged).
+    _y_elems = (HOST_ROUNDS + LAYER_RNDS) * PAYLOAD + UNI_LM * VOCAB_SIZE_PADDED
+    # host-drain (QKV) rounds + LAYER_RNDS rms layer-out (down) rounds
+    y_t = air_api.tensor([_y_elems], api_types.bf16, name="y")
+    # MULTIBLK: DDR KV cache (the reference full-faithful append+readback). Layout
+    # [ATTN_MAXL][K: DK_TOT_A | V: DK_TOT_A]; rope appends this token at
+    # APPEND_OFF, then the whole cache is streamed back per CU (_d2wip shapes).
+    # NLAYERS per-layer caches concatenated (offset iv*KV_LAYER).
+    kvc_t = air_api.tensor([KV_BO_ELEMS[0]], api_types.bf16, name="kvc", inout=True)
+    _wg_t = [
+        air_api.tensor([n], api_types.bf16, name=f"wg{i + 1}")
+        for i, n in enumerate(_wgrp_len[1:])
+    ] + ([air_api.tensor([_wvoc_len], api_types.bf16, name="wvoc")] if W_SPLIT else [])
+    _ple_t = []
+    if PLE:
+        # ---- PLE DDR (layout constants are module-level) ----
+        plew_t = air_api.tensor([UNI_DEC * PLE_LAYER], api_types.bf16, name="plew")
+        # The token embedding. Its own operand because proj_layer_embedding
+        # reads it on EVERY layer while x is the chained hidden state,
+        # overwritten in place each layer. Conflating the two is the layer-8
+        # bug (cos 0.79) in host-buffer form.
+        plex0_t = air_api.tensor([K], api_types.bf16, name="plex0")
+        _ple_t = [plew_t, plex0_t]
+    # KV buffer 0 is kvc; KV buffers 1 and up are the last buffer args.
+    _kvg_t = [kvc_t] + [
+        air_api.tensor([n], api_types.bf16, name=f"kvg{i + 1}", inout=True)
+        for i, n in enumerate(KV_BO_ELEMS[1:])
+    ]
+    # MULTIBLK adds a 5th DDR arg (kv_cache) so the reference's append+readback (and the reference's
+    # _gen_sequence) can drive it; the L=1 ABI (4 args) is unchanged when MULTIBLK
+    # is off, preserving the bring-up/PASS interface.
+    # DYNSEQ appends the context length as a trailing scalar. Kept last so the
+    # DDR argument positions -- and every host binding built around them --
+    # are unchanged.
+    # The PLE pair is appended AFTER the weight groups and BEFORE the DYNSEQ
+    # scalar, which has to stay last. A non-PLE model contributes nothing
+    # here, so every existing host binding position is unchanged.
+    _buf_t = [x_t, w_t, rms_t, y_t] + ([kvc_t] if MULTIBLK else []) + _wg_t + _ple_t
+    _buf_t += _kvg_t[1:]
+    for _t in _buf_t:
+        if _t.shape[0] * 2 > BO_REACH_BYTES:
+            raise SystemExit(
+                f"host operand {_t.name} is {_t.shape[0] * 2 / 2**30:.2f} GiB, past "
+                f"the 4 GiB a shim BD addresses; split it (DECODE_WGROUP for "
+                f"the weights)"
+            )
+    # Scalars after L: blocks per part; for a sliding wave, its blocks per
+    # part, first block, and (split) part 1's first block.
+    _rb_names = (["kvb"] if ELF_RB else []) + (
+        ["swb", "sws"] + (["swm"] if KV_PARTS > 1 else []) if ELF_SW else []
+    )
+    _scalar_names = ["L"] * bool(DYNSEQ) + _rb_names
+    _tensors = _buf_t + [
+        air_api.tensor([], api_types.i32, name=_nm) for _nm in _scalar_names
+    ]
+    for _k, _nm in enumerate(_scalar_names):
+        SEQ_SCALAR_ARGS[_nm] = len(_buf_t) + _k
+    # Hosts bind arguments in _tensors order; check it matches creation order.
+    from air.api._trace import PENDING_TENSORS
+
+    _ids = {id(t) for t in _tensors}
+    assert [id(t) for t in PENDING_TENSORS if id(t) in _ids] == [
+        id(t) for t in _tensors
+    ], "air.tensor creation order differs from the host binding order"
+
+    # air.preserve_shim_dma_order: opt out of air-opt-shim-dma-bds'
+    # per-channel BD regrouping. The weight channels (inW) are coupled by
+    # the X broadcast multicast (all cores advance in lockstep), so the
+    # round-major put order is load-bearing and must not be reordered
+    # into per-channel (channel-major) BDs.
+    #
+    # ONE rolled loop, split or not. Peeling it per weight group was tried and
+    # abandoned: each peeled launch carries its own segment, which multiplies
+    # the device-level resources (segment symbols, locks, and packet ids --
+    # the 5-bit dma_bd Packet ID field caps that at ~4 launches). The split
+    # instead lives entirely in _feed_wcol's per-group index_switch.
+    _lch = air_api.launch(
+        name="q4nx_decode",
+        repeat=range(UNI_WAVE_LO, UNI_WAVE_HI),
+        attrs=("air.preserve_shim_dma_order",),
+    )
+
+    @_lch.body
+    def _build(_wave):
         bf16 = BF16Type.get()
         f32 = F32Type.get()
         i32 = IntegerType.get_signless(32)
         idx_t = IndexType.get()
         l1 = IntegerAttr.get(T.i32(), MemorySpace.L1)
         l2 = IntegerAttr.get(T.i32(), MemorySpace.L2)
-
-        # ---- host operands ----
-        # x is chained IN-PLACE (offset 0 every layer), so it is NOT scaled by
-        # NLAYERS. The weight / rms / KV DDR buffers hold NLAYERS successive per-layer
-        # slabs (offset iv*SLAB), so they scale by NLAYERS. At NLAYERS=1 every size is
-        # identical to the single-layer design.
-        x_l3 = MemRefType.get([K], bf16)  # RAW input activation (in-place chain)
-        # LM_HEAD build carries the vocab weights (VOCAB_W_BLOCKS q4k blocks) instead
-        # of the decode phase weights. Separate compile-time size -> decode IR is
-        # byte-identical; the device (CDO) is unchanged (only this DDR memref size +
-        # the runtime feed differ), so both still share one xclbin.
-        _w_elems = W_DEC + UNI_LM * VOCAB_W_BLOCKS * BLOCK_BF16
-        w_l3 = MemRefType.get(
-            [_w_elems], bf16
-        )  # packed q4k weights (all phases concatenated), NLAYERS slabs
-        # W_SPLIT: w_l3 above stays arg1 and holds GROUP 0; the remaining groups and
-        # the lm-head slab are APPENDED after the existing args so every current host
-        # binding position (x/w/rms/y/kvc) is unchanged.
-        _wgrp_len = [
-            min(W_GROUP, UNI_DEC - g * W_GROUP) * W_LAYER for g in range(N_WGRP)
-        ]
-        _wvoc_len = UNI_LM * VOCAB_W_BLOCKS * BLOCK_BF16
-        if W_SPLIT:
-            w_l3 = MemRefType.get([_wgrp_len[0]], bf16)
-        _w_extra = (
-            [MemRefType.get([n], bf16) for n in _wgrp_len[1:]]
-            + [MemRefType.get([_wvoc_len], bf16)]
-            if W_SPLIT
-            else []
-        )
-        # rms weight (K). MULTIBLK appends the rope region AFTER all UNI_DEC rms slabs so
-        # the score-path test gets a KNOWN q (q_roped = proj_q) WITHOUT corrupting
-        # rms_w[0:K] (which proj_q depends on). Llama: ONE shared per-position LUT
-        # (ROPE_W_LEN=64). Per-layer models (ROPE_W_PER_LAYER): UNI_DEC rope_w slabs
-        # (dual-theta + per-layer q/k-norm). L=1 ABI unchanged.
-        rms_l3 = MemRefType.get(
-            [
-                UNI_DEC * RMS_LAYER
-                + ((UNI_DEC if ROPE_W_PER_LAYER else 1) * ROPE_W_LEN if MULTIBLK else 0)
-                + K  # dedicated final-norm slot for real lm_head (vocab)
-            ],
-            bf16,
-        )
-        # LM_HEAD drains VOCAB_SIZE_PADDED logits into Y (arg3); decode uses Y for the
-        # QKV host rounds + rms layer-out. Separate compile-time size (decode unchanged).
-        _y_elems = (HOST_ROUNDS + LAYER_RNDS) * PAYLOAD + UNI_LM * VOCAB_SIZE_PADDED
-        y_l3 = MemRefType.get(
-            [_y_elems], bf16
-        )  # host-drain (QKV) rounds + LAYER_RNDS rms layer-out (down) rounds
-        # MULTIBLK: DDR KV cache (the reference full-faithful append+readback). Layout
-        # [ATTN_MAXL][K: DK_TOT_A | V: DK_TOT_A]; rope appends this token at
-        # APPEND_OFF, then the whole cache is streamed back per CU (_d2wip shapes).
-        # NLAYERS per-layer caches concatenated (offset iv*KV_LAYER).
-        kvc_l3 = MemRefType.get([KV_BO_ELEMS[0]], bf16)
-
-        if PLE:
-            # ---- PLE DDR (layout constants are module-level) ----
-            plew_l3 = MemRefType.get([UNI_DEC * PLE_LAYER], bf16)
-            # The token embedding. Its own operand because proj_layer_embedding
-            # reads it on EVERY layer while x_l3 is the chained hidden state,
-            # overwritten in place each layer. Conflating the two is the layer-8
-            # bug (cos 0.79) in host-buffer form.
-            plex0_l3 = MemRefType.get([K], bf16)
 
         # ---- L1 buffers ----
         xblk_l1 = MemRefType.get([COL_BLOCK], bf16, memory_space=l1)  # 256 X chunk
@@ -2006,72 +2051,65 @@ def build_module():
         RELAY_COLS = ([3, 5, 4] + [3] * NDEST)[:NDEST]
 
         # ---- kernels ----
-        zero = FuncOp("proj_qmm_zero", ([yacc_l1, i32], []), visibility="private")
-        zero.attributes["link_with"] = StringAttr.get("proj_qmm.o")
-        acc256 = FuncOp(
-            "proj_qmm_acc256", ([xblk_l1, wblk_l1, yacc_l1], []), visibility="private"
-        )
-        acc256.attributes["link_with"] = StringAttr.get("proj_qmm.o")
+        # Declared in source order ahead of the channels; core calls, no C wrapper.
+        def _kernel(name, sig, obj, merge=False):
+            return air_api.extern(
+                name,
+                signature=sig,
+                link_with=obj,
+                link_with_mode="merge" if merge else None,
+                emit_c_interface=False,
+            )
+
+        def _attn_kernel(name, sig, base):
+            """An attention kernel, merge-linked from LLVM IR into the core."""
+            return _kernel(name, sig, base + _ATTN_EXT, merge=_ATTN_MERGE)
+
+        zero = _kernel("proj_qmm_zero", [yacc_l1, i32], "proj_qmm.o")
+        acc256 = _kernel("proj_qmm_acc256", [xblk_l1, wblk_l1, yacc_l1], "proj_qmm.o")
         # Cached-reduction acc + the arm that pins the cache at projection scope.
-        acc256_c = FuncOp(
+        acc256_c = _kernel(
             "proj_qmm_acc256_c",
-            ([xblk_l1, wblk_l1, yacc_l1, rcache_l1, i32, i32], []),
-            visibility="private",
+            [xblk_l1, wblk_l1, yacc_l1, rcache_l1, i32, i32],
+            "proj_qmm.o",
         )
-        acc256_c.attributes["link_with"] = StringAttr.get("proj_qmm.o")
-        rc_arm = FuncOp("proj_qmm_rc_arm", ([rcache_l1, i32], []), visibility="private")
-        rc_arm.attributes["link_with"] = StringAttr.get("proj_qmm.o")
-        flush_row = FuncOp(
-            "proj_qmm_flush_row", ([yacc_l1, ypair_l1, i32], []), visibility="private"
+        rc_arm = _kernel("proj_qmm_rc_arm", [rcache_l1, i32], "proj_qmm.o")
+        flush_row = _kernel(
+            "proj_qmm_flush_row", [yacc_l1, ypair_l1, i32], "proj_qmm.o"
         )
-        flush_row.attributes["link_with"] = StringAttr.get("proj_qmm.o")
         # input-layernorm producer kernel (reproducer rms_norm_aie_hdr, lock-free).
-        rms_norm_aie = FuncOp(
-            "rms_norm_aie", ([rms_l1, rms_l1, rms_l1, i32], []), visibility="private"
+        rms_norm_aie = _kernel(
+            "rms_norm_aie", [rms_l1, rms_l1, rms_l1, i32], "rms_residual.o"
         )
-        rms_norm_aie.attributes["link_with"] = StringAttr.get("rms_residual.o")
         if N_NORMS >= 4:
             # Gemma: two norms per 2K weight channel. lo -> w[0:K], hi -> w[K:2K].
-            rms_norm_lo_aie = FuncOp(
-                "rms_norm_lo_aie",
-                ([rms_l1, rms_l1, rms_w2k_l1, i32], []),
-                visibility="private",
+            rms_norm_lo_aie = _kernel(
+                "rms_norm_lo_aie", [rms_l1, rms_l1, rms_w2k_l1, i32], "rms_residual.o"
             )
-            rms_norm_lo_aie.attributes["link_with"] = StringAttr.get("rms_residual.o")
-            rms_norm_hi_aie = FuncOp(
-                "rms_norm_hi_aie",
-                ([rms_l1, rms_l1, rms_w2k_l1, i32], []),
-                visibility="private",
+            rms_norm_hi_aie = _kernel(
+                "rms_norm_hi_aie", [rms_l1, rms_l1, rms_w2k_l1, i32], "rms_residual.o"
             )
-            rms_norm_hi_aie.attributes["link_with"] = StringAttr.get("rms_residual.o")
         # #4 faithful residual stream (reproducer rms_residual.o): residual_add_aie
         # (y = x_buf + x) for residual1 (input + o-proj-out) and residual2 (h + down-out).
-        residual_add_aie = FuncOp(
-            "residual_add_aie", ([rms_l1, rms_l1, rms_l1], []), visibility="private"
+        residual_add_aie = _kernel(
+            "residual_add_aie", [rms_l1, rms_l1, rms_l1], "rms_residual.o"
         )
-        residual_add_aie.attributes["link_with"] = StringAttr.get("rms_residual.o")
         # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
         # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
-        glu_aie = FuncOp(
-            "glu_aie", ([glu_hid_l1, glu_x_l1, i32], []), visibility="private"
-        )
-        glu_aie.attributes["link_with"] = StringAttr.get("glu.o")
+        glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
         # reference rope_compute(q,k,v, qkv, lut): rotate-half RoPE on Q,K (V copied).
         # A model with sliding heads takes the entry that first spreads a
         # sliding wave's compact heads into their slots (see CLASS_GEOM).
-        rope_compute = FuncOp(
+        rope_compute = _kernel(
             "rope_compute_swa" if SWA_HEADS else "rope_compute",
-            ([ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32], []),
-            visibility="private",
+            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
+            "rope.o",
         )
-        rope_compute.attributes["link_with"] = StringAttr.get("rope.o")
         if PLE:
             # kernels/ple.cc. Block-streamed bf16 mvm (zero/mac/flush, the
             # proj_qmm split) plus one tail per stage.
             def _ple_fn(name, sig):
-                f = FuncOp(name, (sig, []), visibility="private")
-                f.attributes["link_with"] = StringAttr.get("ple.o")
-                return f
+                return _kernel(name, sig, "ple.o")
 
             ple_zero = _ple_fn("ple_zero", [pleacc_l1])
             # AIR hands an external call whole buffers, so the block index is an
@@ -2114,10 +2152,9 @@ def build_module():
                 if PLE_FUSED_GATE:
                     ple_pf_out = _ple_fn("ple_pf_out", [plev_l1, plefw_l1, plepf_l1])
                     ple_pf_in = _ple_fn("ple_pf_in", [plepf_l1, plepk_l1])
-                ple_res_out = FuncOp(
-                    "ple_res_out", ([rms_l1, plex_l1], []), visibility="private"
+                ple_res_out = _kernel(
+                    "ple_res_out", [rms_l1, plex_l1], "rms_residual.o"
                 )
-                ple_res_out.attributes["link_with"] = StringAttr.get("rms_residual.o")
         # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
         # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
         # L=16..128); online-softmax state lives in L1 and persists across the
@@ -2128,49 +2165,40 @@ def build_module():
         c_l1 = MemRefType.get([8], f32, memory_space=l1)
         y_l1 = MemRefType.get([DQ_PADDED_PER_CU], f32, memory_space=l1)
         lden_l1 = MemRefType.get([16], f32, memory_space=l1)
-        attn_qk_blk = FuncOp(
-            "attn_qk_blk",
-            ([aq_l1, ak_l1, m_l1, c_l1, as_l1, i32, i32], []),
-            visibility="private",
+        attn_qk_blk = _attn_kernel(
+            "attn_qk_blk", [aq_l1, ak_l1, m_l1, c_l1, as_l1, i32, i32], "attn_qk"
         )
-        _set_attn_link(attn_qk_blk, "attn_qk")
-        attn_kv_blk = FuncOp(
-            "attn_kv_blk",
-            ([as_l1, av_l1, y_l1, lden_l1, i32, i32], []),
-            visibility="private",
+        attn_kv_blk = _attn_kernel(
+            "attn_kv_blk", [as_l1, av_l1, y_l1, lden_l1, i32, i32], "attn_kv"
         )
-        _set_attn_link(attn_kv_blk, "attn_kv")
-        attn_kv_fin = FuncOp(
-            "attn_kv_fin", ([y_l1, lden_l1, ao_l1], []), visibility="private"
-        )
-        _set_attn_link(attn_kv_fin, "attn_kv")
+        attn_kv_fin = _attn_kernel("attn_kv_fin", [y_l1, lden_l1, ao_l1], "attn_kv")
         if KV_PARTS > 1:
             # a CU's partial result: y / l, then l and the running max as floats
             aop_l1 = MemRefType.get(
                 [DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU], bf16, memory_space=l1
             )
-            attn_qk_reset = FuncOp("attn_qk_reset", ([m_l1], []), visibility="private")
-            _set_attn_link(attn_qk_reset, "attn_qk")
-            attn_kv_reset = FuncOp(
-                "attn_kv_reset", ([y_l1, lden_l1, m_l1], []), visibility="private"
+            attn_qk_reset = _attn_kernel("attn_qk_reset", [m_l1], "attn_qk")
+            attn_kv_reset = _attn_kernel(
+                "attn_kv_reset", [y_l1, lden_l1, m_l1], "attn_kv"
             )
-            attn_kv_blk_m = FuncOp(
+            attn_kv_blk_m = _attn_kernel(
                 "attn_kv_blk_m",
-                ([as_l1, av_l1, y_l1, lden_l1, m_l1, i32, i32], []),
-                visibility="private",
+                [as_l1, av_l1, y_l1, lden_l1, m_l1, i32, i32],
+                "attn_kv",
             )
-            attn_kv_fin_part = FuncOp(
-                "attn_kv_fin_part",
-                ([y_l1, lden_l1, m_l1, aop_l1], []),
-                visibility="private",
+            attn_kv_fin_part = _attn_kernel(
+                "attn_kv_fin_part", [y_l1, lden_l1, m_l1, aop_l1], "attn_kv"
             )
-            attn_merge = FuncOp(
-                "attn_merge", ([aop_l1, aop_l1, ao_l1], []), visibility="private"
-            )
-            for _f in (attn_kv_reset, attn_kv_blk_m, attn_kv_fin_part, attn_merge):
-                _set_attn_link(_f, "attn_kv")
+            attn_merge = _attn_kernel("attn_merge", [aop_l1, aop_l1, ao_l1], "attn_kv")
 
         # ---- channels ----
+        # Declared eagerly; air-to-aie hands out shim DMA channels in symbol order.
+        _CH = {}
+
+        def _chan(name, **kw):
+            _CH[name] = air_api.channel(name, **kw).declare()
+            return _CH[name]
+
         # Faithful X-feed: host raw X (@xy) + rms weight (@rmsin) -> rms core ->
         # xnorm (re-fed N times on-chip, see refeed()) -> X memtile (512) ->
         # 256-block broadcast to all 16 cores. (reproducer core_2_2 + mem_1_1 x_buffer)
@@ -2179,14 +2207,14 @@ def build_module():
         # both as packets into one 2-slot ping-pong (input, then o-proj, then down).
         # Debug configs keep the original circuit rmsX.
         if FULL4:
-            channel_decl("rmsX", size=[1], channel_type="npu_dma_packet")
+            _chan("rmsX", size=[1], channel_type="npu_dma_packet")
         else:
-            channel_decl("rmsX", size=[1])
+            _chan("rmsX", size=[1])
         if KV_PARTS > 1:
             # Shares the rms core's packet shim MM2S, freeing one for the KV parts.
-            channel_decl("rmsW", size=[1], channel_type="npu_dma_packet")
+            _chan("rmsW", size=[1], channel_type="npu_dma_packet")
         else:
-            channel_decl("rmsW", size=[1])
+            _chan("rmsW", size=[1])
         if POST_RMS:
             # Separate channel for the post_attention_layernorm weight. A single
             # rmsW FIFO re-fed twice does NOT pair in AIR (both gets read the same
@@ -2194,7 +2222,7 @@ def build_module():
             # (rmsX-convergent + rmsW), so rmsW2 packet-muxes onto the rmsX S2MM;
             # to keep the vocab-active rmsX packet group hole-free, vocab feeds AND
             # consumes a dummy rmsW2 (see _uni_voc / _rms_lm_head).
-            _rw2 = channel_decl("rmsW2", size=[1])
+            _rw2 = _chan("rmsW2", size=[1])
             # Gemma sandwich (N_NORMS>=4): the 4 norm weights are packed 2-per-channel
             # (rmsW = [input | post_attn], rmsW2 = [pre_ffn | post_ffn], each 2K) so the
             # rms tile's S2MM0 carries only {rmsX, rmsW, rmsW2, o-proj/down} = 4 packet
@@ -2214,7 +2242,7 @@ def build_module():
         # its own diagnoseBDChain calls out of step, and rather than only
         # refusing it, spreadCollapsedPacketChannels peels one flow onto the
         # channel that was sitting idle.
-        channel_decl("xnorm", size=[1], channel_type="npu_dma_packet")
+        _chan("xnorm", size=[1], channel_type="npu_dma_packet")
         # (FAITHFUL ph2): no toBufP2 / buf_ph2 channel -- the rms core emits ph2 X
         # = rmsnorm(x+oproj) directly on @xnorm. Every re-feed on this channel is
         # written as an n-trip loop around the put (see refeed()); the counts are
@@ -2224,14 +2252,18 @@ def build_module():
         # the two sibling get-loops onto ONE 2-deep resident ring (reproducer's
         # w_0/w_1) instead of two independent rings (which air-to-aie fuses into a
         # 4-deep interleaved ring -> wrong coverage).
-        _inX = Channel("inX", size=[1, 1], broadcast_shape=[NCX, NCY])
-        _inX.operation.attributes["air.shared_resident_ring"] = UnitAttr.get()
+        _inX = _chan(
+            "inX",
+            size=[1, 1],
+            broadcast_shape=[NCX, NCY],
+            attrs=("air.shared_resident_ring",),
+        )
         # ATTN S1: rope LUT (cos/sin, 64) -> rope core S2MM1. Placeholder source =
         # RMS[0:64] for the dataflow test; the real cos/sin LUT is wired in S4.
-        channel_decl("ropeLUT", size=[1])
+        _chan("ropeLUT", size=[1])
         # S3a flash-attn dataflow: rope q -> qk tile (direct); rope k|v -> KV
         # staging memtile (rope's single k/v MM2S) which splits k->qk, v->kv.
-        channel_decl("ropeQ", size=[1])  # rope q (whole 2048) -> q broadcast memtile
+        _chan("ropeQ", size=[1])  # rope q (whole 2048) -> q broadcast memtile
         # Q used to be pinned to rope MM2S0 here, to keep the packet K/V append
         # off the channel carrying this circuit flow. The compiler derives that
         # now: a DMA channel's port is either statically connected or packet-
@@ -2240,16 +2272,14 @@ def build_module():
         # exact placement.
         if KV_PARTS > 1:
             # A head group's parts take the same Q.
-            Channel(
-                "toAttnQ", size=[N_ATTN_CU, 1], broadcast_shape=[N_ATTN_CU, KV_PARTS]
-            )
+            _chan("toAttnQ", size=[N_ATTN_CU, 1], broadcast_shape=[N_ATTN_CU, KV_PARTS])
         else:
-            channel_decl("toAttnQ", size=[N_ATTN_CU])
+            _chan("toAttnQ", size=[N_ATTN_CU])
         # rope k/v -> kv memtiles. PACKET so one rope MM2S can fan to memtiles on
         # MULTIPLE cols (mem_3_1 + mem_4_1) -- the reference routes rope k/v as
         # packets (id14/15) for exactly this multi-destination fan-out. A circuit
         # channel is point-to-point and deadlocks feeding 2 col-memtiles.
-        channel_decl(
+        _chan(
             "toAttnKV",
             size=[len(ATTN_COL_GROUPS)],
             channel_type="npu_dma_packet",
@@ -2258,14 +2288,14 @@ def build_module():
             # Every CU reads the same head, so each block goes out as one broadcast
             # (per part: a part's blocks go to that part's CUs).
             assert NGRP == 1, "KV_REPLICATED broadcasts across a single group"
-            Channel("toK", size=[KV_PARTS, 1], broadcast_shape=[KV_PARTS, N_ATTN_CU])
-            Channel("toV", size=[KV_PARTS, 1], broadcast_shape=[KV_PARTS, N_ATTN_CU])
+            _chan("toK", size=[KV_PARTS, 1], broadcast_shape=[KV_PARTS, N_ATTN_CU])
+            _chan("toV", size=[KV_PARTS, 1], broadcast_shape=[KV_PARTS, N_ATTN_CU])
         else:
-            channel_decl("toK", size=[N_ATTN_CU])
-            channel_decl("toV", size=[N_ATTN_CU])
+            _chan("toK", size=[N_ATTN_CU])
+            _chan("toV", size=[N_ATTN_CU])
         if KV_PAIRS:
             # Two blocks per iteration need a score hand-over per block.
-            channel_decl("toS", size=[N_CU_ALL])
+            _chan("toS", size=[N_CU_ALL])
         if MULTIBLK:
             # the reference full-faithful KV cache (DDR): rope appends this token's roped
             # K/V into the cache (appendK/appendV -> KVC at APPEND_OFF); the whole
@@ -2282,11 +2312,11 @@ def build_module():
                 # independent packet readbacks over distinct shim tiles, keeping
                 # the append off rope's own col2 (whose congestion deadlocks the
                 # front-end) without air.shim_col.
-                channel_decl("appendK", size=[1], channel_type="npu_dma_packet")
+                _chan("appendK", size=[1], channel_type="npu_dma_packet")
                 # Only appendK names a channel. It is what holds the pair on
                 # rope's second MM2S, clear of the circuit ropeQ; appendV joins
                 # it there on its own.
-                channel_decl("appendV", size=[1], channel_type="npu_dma_packet")
+                _chan("appendV", size=[1], channel_type="npu_dma_packet")
             if KV_SPLIT:
                 # the reference mem_3_1: K and V on SEPARATE shim->memtile flows (one each per
                 # col group of 2 CUs), so their memtile S2MM fills are independent.
@@ -2294,14 +2324,14 @@ def build_module():
                 # sub-channels to the wrong memtiles when those sit in
                 # different columns.
                 for _p in range(KV_PARTS):
-                    channel_decl(_kv_chan("inKV_K", _p), size=[len(ATTN_COL_GROUPS)])
-                    channel_decl(_kv_chan("inKV_V", _p), size=[len(ATTN_COL_GROUPS)])
+                    _chan(_kv_chan("inKV_K", _p), size=[len(ATTN_COL_GROUPS)])
+                    _chan(_kv_chan("inKV_V", _p), size=[len(ATTN_COL_GROUPS)])
             else:
-                channel_decl("inKV", size=[N_ATTN_CU])
-        channel_decl("attnO", size=[N_ATTN_CU])
+                _chan("inKV", size=[N_ATTN_CU])
+        _chan("attnO", size=[N_ATTN_CU])
         if KV_PARTS > 1:
             # each CU's partial result -> its head group's merge core
-            channel_decl("attnP", size=[N_CU_ALL])
+            _chan("attnP", size=[N_CU_ALL])
         # W: host (per col) -> group memtile -> NCY cores.
         if W_DUAL_CHAN:
             # PER-COLUMN channels rather than one [NCX] bundle, so that both of a
@@ -2312,15 +2342,12 @@ def build_module():
             # on the shim tile it opens.
             for _wc in range(NCX):
                 for _nm in (_wname(0, _wc), _wname(1, _wc)):
-                    channel_decl(_nm, size=[1])
+                    _chan(_nm, size=[1])
         else:
-            channel_decl("inW", size=[NCX])
-        _wL2 = channel_decl("wL2ToL1", size=[NCX, NCY])
-        _wL2.operation.attributes["air.shared_resident_ring"] = UnitAttr.get()
+            _chan("inW", size=[NCX])
+        _wL2 = _chan("wL2ToL1", size=[NCX, NCY], attrs=("air.shared_resident_ring",))
         # Output: leads -> group MT -> main MT -> id-demux egress.
-        _outA = channel_decl(
-            "outA", size=[NCX, PAIRS_PC], channel_type="npu_dma_packet"
-        )
+        _outA = _chan("outA", size=[NCX, PAIRS_PC], channel_type="npu_dma_packet")
         # No keep_pkt_header and no packet_ids. Both are DERIVED.
         #
         # This hop carries a routing decision made here (the dest operand on its
@@ -2328,13 +2355,17 @@ def build_module():
         # -- forced by the topology, not a choice, and air-annotate-packet-ids
         # injects it. The ids likewise: the hop is single-destination, so its
         # list is just the demux's set with no meaningful order.
-        _toMain = channel_decl("toMain", size=[N_GRP], channel_type="npu_dma_packet")
+        _toMain = _chan("toMain", size=[N_GRP], channel_type="npu_dma_packet")
         # keep_pkt_header derived, as for @outA above.
         # id-demux egress (reproducer mem_1_1 DMA5): the main MT emits each round's
         # assembled 514 packet (carrying the routing header) on ONE MM2S; the
         # switchbox routes the id allocated for dest p (broadcast_shape=[1,NDEST]).
-        _outY = Channel("outY", size=[1, 1], broadcast_shape=[1, NDEST])
-        _outY.operation.attributes["channel_type"] = StringAttr.get("npu_dma_packet")
+        _outY = _chan(
+            "outY",
+            size=[1, 1],
+            broadcast_shape=[1, NDEST],
+            channel_type="npu_dma_packet",
+        )
         # Faithful demux: route by the kernel header, then STRIP it at every
         # dest -> pure payload (PAYLOAD=512) delivered. The main MT PUT stays
         # MAIN_ROWS=514 (header included, for routing); the gets are PAYLOAD.
@@ -2348,21 +2379,21 @@ def build_module():
         # reads the demux shape (dests partition the stream) for the count,
         # takes them from the top of the id space so nothing else is
         # renumbered, and rewrites the ordinals the kernel stamps to match.
-        channel_decl("toShim", size=[NDEST])
+        _chan("toShim", size=[NDEST])
         # #4: layer output (residual2 = h + down) drained to host from the rms core.
         if FULL4:
             # layerOut and the xnorm above are the rms core's only two outputs,
             # and AIRToAIE gives them a channel each: collapsed onto one they
             # form a ring its diagnoseBDChain oracle calls out of step, and
             # spreadCollapsedPacketChannels peels one onto the idle channel.
-            channel_decl("layerOut", size=[1])
+            _chan("layerOut", size=[1])
         # GLU path: id-demux delivers gate-up DIRECTLY to the GLU herd (no relay);
         # GLU -> gluOut -> down memtile accumulate (8192). FAITHFUL: that 8192 is
         # fed back on-chip as the DOWN phase X by the down_buffer re-broadcasting it
         # DOWN_REFEED times into the convergent @xnorm channel (counting-lock-N on
         # the down_buffer fill, derived from the DOWN_REFEED loop around the put
         # below), NOT drained to host.
-        channel_decl("gluOut", size=[1])
+        _chan("gluOut", size=[1])
         if PLE:
             # PLE dataflow. With PLE_SHARED_RES (the default) the rms->gate hop
             # is NOT a channel at all -- it is a shared L1 buffer, the way
@@ -2385,7 +2416,7 @@ def build_module():
             #   projE  --pliOut(PLI_D)------------->  up
             #   up     --pleOut(K)----------------->  host   (the layer output)
             if PLE_BYPASS != 6:
-                channel_decl("pleOut", size=[1])
+                _chan("pleOut", size=[1])
             # @layerOut must keep EXACTLY ONE consumer, and it cannot be a core
             # in one arm and the shim in the other -- air-to-aie then fails to
             # allocate a shim DMA for the host drain. So an L2 relay is its sole
@@ -2401,16 +2432,16 @@ def build_module():
             # which is why a third flow for the PLE hand-off could not be added
             # there. A memtile has more DMA channels and no such restriction.
             if not PLE_SHARED_RES:
-                channel_decl("toPle", size=[1])
+                _chan("toPle", size=[1])
             if not PLE_FUSED_GATE:
-                channel_decl("gateOut", size=[1])
+                _chan("gateOut", size=[1])
             if PLE_BYPASS != 5 and not PLE_FUSED_GATE:
-                channel_decl("pliOut", size=[1])
+                _chan("pliOut", size=[1])
             if PLE_FUSED_GATE:
                 # host -> memtile -> gate core. The memtile's column picks the
                 # shim, which has to be one @pleW is not on.
-                channel_decl("pleWgIn", size=[1])
-                channel_decl("pleWg", size=[1])
+                _chan("pleWgIn", size=[1])
+                _chan("pleWg", size=[1])
             # Weight/parameter feed. ONE packet channel id-demuxed to the
             # three PLE cores, NOT one channel per feed.
             #
@@ -2432,18 +2463,18 @@ def build_module():
                 # switched, not a fourth packet destination: a second PACKET
                 # flow into the same compute tile deadlocked 0/12 whatever it
                 # carried and whichever shim port it landed on.
-                channel_decl("pleX", size=[1])
-                channel_decl(
+                _chan("pleX", size=[1])
+                _chan(
                     "pleW",
                     size=[1, 2 if PLE_UP_CHAN or PLE_FUSED_GATE else 3],
                     channel_type="npu_dma_packet",
                 )
                 if PLE_UP_CHAN:
                     # dest 2 above, promoted to a channel of its own.
-                    channel_decl("pleWu", size=[1])
+                    _chan("pleWu", size=[1])
                 if PLE_UP_L2:
                     # memtile -> up core, the second leg of the L2 FIFO.
-                    channel_decl("pleWup", size=[1])
+                    _chan("pleWup", size=[1])
 
         def idx(v):
             return arith.ConstantOp.create_index(v)
@@ -2484,1760 +2515,2386 @@ def build_module():
                     out.append((g * _cpg + lc, pp))
             return out
 
-        # MULTIBLK adds a 5th DDR arg (kv_cache) so the reference's append+readback (and the reference's
-        # _gen_sequence) can drive it; the L=1 ABI (4 args) is unchanged when MULTIBLK
-        # is off, preserving the bring-up/PASS interface.
-        # DYNSEQ appends the context length as a trailing scalar. Kept last so the
-        # DDR argument positions -- and every host binding built around them --
-        # are unchanged.
-        # The PLE pair is appended AFTER the weight groups and BEFORE the DYNSEQ
-        # scalar, which has to stay last. A non-PLE model contributes nothing
-        # here, so every existing host binding position is unchanged.
-        _ple_args = [plew_l3, plex0_l3] if PLE else []
-        # KV buffer 0 is kvc; KV buffers 1 and up are the last buffer args.
-        _kv_extra = [MemRefType.get([n], bf16) for n in KV_BO_ELEMS[1:]]
-        _fn_args = (
-            [x_l3, w_l3, rms_l3, y_l3]
-            + ([kvc_l3] if MULTIBLK else [])
-            + _w_extra
-            + _ple_args
-            + _kv_extra
-            + ([i32] if DYNSEQ else [])
-        )
-        for _t in _fn_args:
-            if isinstance(_t, MemRefType) and _t.shape[0] * 2 > BO_REACH_BYTES:
-                raise SystemExit(
-                    f"host operand {_t} is {_t.shape[0] * 2 / 2**30:.2f} GiB, past "
-                    f"the 4 GiB a shim BD addresses; split it (DECODE_WGROUP for "
-                    f"the weights)"
-                )
-        # Scalars after L: blocks per part; for a sliding wave, its blocks per
-        # part, first block, and (split) part 1's first block.
-        _rb_names = (["kvb"] if ELF_RB else []) + (
-            ["swb", "sws"] + (["swm"] if KV_PARTS > 1 else []) if ELF_SW else []
-        )
-        _fn_args += [i32] * len(_rb_names)
-        for _k, _nm in enumerate(["L"] * bool(DYNSEQ) + _rb_names):
-            SEQ_SCALAR_ARGS[_nm] = len(_fn_args) - len(_rb_names) - bool(DYNSEQ) + _k
         # arg index of each weight group's buffer: group 0 is the original arg1;
         # groups 1.. and the lm-head follow the base args. Index into _la is +4.
         _w_base_n = 4 + (1 if MULTIBLK else 0)
-        WARG = [1] + [_w_base_n + i for i in range(len(_w_extra))]
-        PLEW_ARG = _w_base_n + len(_w_extra)  # func-arg index of plew_l3
-        PLEX0_ARG = PLEW_ARG + 1
+        WARG = [1] + [_w_base_n + i for i in range(len(_wg_t))]
 
-        @FuncOp.from_py_func(*_fn_args)
-        def q4nx_decode(*_fa):
-            X, W, RMS, Y = _fa[0], _fa[1], _fa[2], _fa[3]
+        # The regions below index launch operands as _la[4 + arg].
+        _fa = _tensors
+        _iv_val = list(_wave.leaves())[0].value
 
-            # air.preserve_shim_dma_order: opt out of air-opt-shim-dma-bds'
-            # per-channel BD regrouping. The weight channels (inW) are coupled by
-            # the X broadcast multicast (all cores advance in lockstep), so the
-            # round-major put order is load-bearing and must not be reordered
-            # into per-channel (channel-major) BDs.
-            def launch_body(*_la):
-                X, W, RMS, Y = _la[4], _la[5], _la[6], _la[7]
-                # W_SPLIT: every weight buffer, in group order, lm-head last. Which
-                # one a weight feed names is decided per-wave inside _feed_wcol; see
-                # _wsel below.
-                _WBUFS = [_la[4 + a] for a in WARG] if W_SPLIT else [W]
-                # None => the caller is on the statically-known lm-head buffer; a
-                # Value => a runtime group index into _WBUFS[0:N_WGRP].
-                _wsel = [None]
-                KVC = _la[8] if MULTIBLK else None
-                _KVBUFS = [_la[4 + a] for a in KV_ARGS] if KV_BO_SPLIT else [KVC]
-                PLEW = _la[4 + PLEW_ARG] if PLE else None
-                PLEX0 = _la[4 + PLEX0_ARG] if PLE else None
-                # The dispatch-time context length (DYNSEQ). Last operand before
-                # the multi-layer induction variable.
-                L_rt = _la[4 + SEQ_SCALAR_ARGS["L"]] if DYNSEQ else None
+        def _raw(ix):
+            """The SSA value behind a plain air.api coordinate (no op emitted)."""
+            leaves = list(ix.leaves())
+            assert len(leaves) == 1 and ix.const == 0, f"not a plain coordinate: {ix}"
+            return leaves[0].value
 
-                def _rb_arg(name, scale=1):
-                    """An ELF_RB scalar, as an index, times `scale`."""
-                    v = arith.index_cast(idx_t, _la[4 + SEQ_SCALAR_ARGS[name]])
-                    return arith.muli(v, idx(scale)) if scale != 1 else v
+        def launch_body(*_la):
+            X, W, RMS, Y = _la[4], _la[5], _la[6], _la[7]
+            # W_SPLIT: every weight buffer, in group order, lm-head last. Which
+            # one a weight feed names is decided per-wave inside _feed_wcol; see
+            # _wsel below.
+            _WBUFS = [_la[4 + a] for a in WARG] if W_SPLIT else [W]
+            # None => the caller is on the statically-known lm-head buffer; a
+            # Value => a runtime group index into _WBUFS[0:N_WGRP].
+            _wsel = [None]
+            _KVBUFS = _kvg_t if KV_BO_SPLIT else [kvc_t]
+            # The dispatch-time context length (DYNSEQ). Last operand before
+            # the multi-layer induction variable.
+            L_rt = _la[4 + SEQ_SCALAR_ARGS["L"]] if DYNSEQ else None
 
-                _rb_kvb = (lambda: _rb_arg("kvb")) if ELF_RB else None
+            def _rb_arg(name, scale=1):
+                """An ELF_RB scalar, as an index, times `scale`."""
+                v = arith.index_cast(idx_t, _la[4 + SEQ_SCALAR_ARGS[name]])
+                return arith.muli(v, idx(scale)) if scale != 1 else v
 
-                def _rt_blocks():
-                    """ceil(L/16) as an index Value, for the readback's block count.
+            _rb_kvb = (lambda: _rb_arg("kvb")) if ELF_RB else None
 
-                    Kept in i32: aie-translate's C++ TXN target emits the integer
-                    widths but has no case for index-typed arithmetic, and this
-                    expression has to survive all the way into the emitted builder.
+            def _rt_blocks():
+                """ceil(L/16) as an index Value, for the readback's block count.
+
+                Kept in i32: aie-translate's C++ TXN target emits the integer
+                widths but has no case for index-typed arithmetic, and this
+                expression has to survive all the way into the emitted builder.
+                """
+                _s = arith.addi(
+                    L_rt, arith.ConstantOp(IntegerAttr.get(i32, 15), None).result
+                )
+                _q = arith.divui(
+                    _s, arith.ConstantOp(IntegerAttr.get(i32, 16), None).result
+                )
+                return arith.index_cast(idx_t, _q)
+
+            # Multi-layer fused decode: the device (segment/herds, below) is
+            # emitted ONCE and reused temporally. When NLAYERS>1 the launch is
+            # wrapped in an AIR scf.for (see the emit branch after this def) whose
+            # induction variable a_iv scales the per-layer DDR offsets; the loop is
+            # unrolled LATE (airrt-to-npu), so the AIR op count stays CONSTANT and
+            # air-to-aie does not blow up. When NLAYERS==1 there is no scf.for and
+            # no a_iv, so the feeds are byte-identical to the single-layer design
+            # (a_iv is None -> Python-const 0 offsets). x is chained in-place:
+            # layer k's res2 is written back to arg0[0], which layer k+1 reads as
+            # its rmsX input.
+            a_iv = _la[-1] if len(_la) > 4 + len(_fa) else None
+
+            # Whether some decode wave carries a window. A build whose waves
+            # are all full-attention layers has none to carry.
+            _WINDOWED = (
+                bool(MODEL.get("SLIDING_WINDOW", 0))
+                and a_iv is not None
+                and len(FULL_WAVES) < UNI_DEC
+            )
+
+            def _attn_L():
+                """L for the attention herd, with this wave's window packed above it.
+
+                Sliding-window layers attend only the last SLIDING_WINDOW keys;
+                the cores mask the ones before the window, and with
+                DECODE_RT_WINDOW skip the blocks before it. The window is a
+                constant per wave (the wave loop is fully unrolled by the
+                shim), so the word is L plus a per-wave constant and
+                DecodeInstsGen's base + slope * L still reproduces it exactly.
+                Waves at or past UNI_DEC are lm-head waves and FULL_WAVES
+                attend everything: both keep L as is.
+                """
+                if not _WINDOWED:
+                    return L_rt
+                sw = MODEL["SLIDING_WINDOW"]
+                assert sw % 16 == 0 and 0 < sw // 16 < 2048, sw
+                assert ATTN_MAXL <= _RTP_L_MASK, ATTN_MAXL
+                _c = lambda v: arith.ConstantOp(IntegerAttr.get(i32, v), None).result
+                # Without DYNSEQ, L is the build's own ATTN_L -- the word
+                # DecodeInstsGen patches per token -- rather than a runtime
+                # argument; the window rides on it the same way.
+                base = L_rt if DYNSEQ else _c(ATTN_L)
+                win = _swa_sel(lambda: _c((sw // 16) << 20), lambda: _c(0))
+                return arith.ori(base, win)
+
+            def _swa_sel(on, off):
+                """on() on a sliding-window wave, off() on any other."""
+                v = arith.select(
+                    arith.cmpi(arith.CmpIPredicate.slt, a_iv, idx(UNI_DEC)),
+                    on(),
+                    off(),
+                )
+                for _full in FULL_WAVES:
+                    v = arith.select(
+                        arith.cmpi(arith.CmpIPredicate.eq, a_iv, idx(_full)),
+                        off(),
+                        v,
+                    )
+                return v
+
+            def _swa_pick(on, off):
+                """on() on a sliding-window wave, off() on any other, chosen
+                by one condition so a readback has one variant per class."""
+                _b = lambda v: arith.ConstantOp(IntegerAttr.get(T.bool(), v), None)
+                return arith.select(
+                    _swa_sel(lambda: _b(1).result, lambda: _b(0).result),
+                    on(),
+                    off(),
+                )
+
+            if RB_SWA_SKIP and not _WINDOWED:
+                raise SystemExit("DECODE_RB_SWA_SKIP needs sliding-window waves")
+
+            # An operand whenever it varies: per dispatch under DYNSEQ, per
+            # wave under a sliding window.
+            # On the ELF path L is one scratchpad value per dispatch, so the
+            # per-wave window is a separate herd operand, ORed into L on the core.
+            W_attn = None
+            if ELF and _WINDOWED:
+                L_attn = L_rt
+                _c32 = lambda v: arith.ConstantOp(IntegerAttr.get(i32, v), None).result
+                W_attn = _swa_sel(
+                    lambda: _c32((MODEL["SLIDING_WINDOW"] // 16) << 20),
+                    lambda: _c32(0),
+                )
+            else:
+                L_attn = _attn_L() if (DYNSEQ or _WINDOWED) else None
+
+            # Per-layer offset helpers. a_iv is None (single-layer): plain Python
+            # ints, byte-identical to the original single-layer feeds. a_iv is a
+            # runtime index Value (multi-layer): arith index ops scaled by the
+            # scf.for induction variable.
+            def _lb(slab):  # per-layer base = a_iv * slab
+                return 0 if a_iv is None else arith.muli(a_iv, idx(slab))
+
+            def _lo(base, extra):  # base + extra, raw-int (lazy-const) form
+                if a_iv is None:
+                    return base + extra
+                return arith.addi(base, idx(extra)) if extra else base
+
+            def _loi(base, extra):  # base + extra, idx()-wrapped (eager-const) form
+                if a_iv is None:
+                    return idx(base + extra)
+                return arith.addi(base, idx(extra)) if extra else base
+
+            def _slot_off():
+                """(L-1) * REGION_W: this token's slot within a KV region.
+
+                DYNSEQ makes it a runtime address -- the append has to land on
+                the position being generated, not on the compile-time one.
+                """
+                if not DYNSEQ_APPEND:
+                    return (ATTN_L - 1) * REGION_W
+                _m = arith.subi(
+                    L_rt, arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
+                )
+                _p = arith.muli(
+                    _m,
+                    arith.ConstantOp(IntegerAttr.get(i32, REGION_W), None).result,
+                )
+                return arith.index_cast(idx_t, _p)
+
+            def _loi_slot(base, extra):
+                """_loi with the runtime slot offset folded in."""
+                if not DYNSEQ_APPEND:
+                    return _loi(base, extra + (ATTN_L - 1) * REGION_W)
+                _b = base if a_iv is not None else idx(base)
+                _s = arith.addi(_b, _slot_off())
+                return arith.addi(_s, idx(extra)) if extra else _s
+
+            blk = BLOCK_BF16
+            wstep = NCY * blk  # 10240 = one fan get
+
+            def _feed_wcol(_cx, _cbase, nsteps, Wb):
+                """One proj column's weight slab for one phase.
+
+                Single-channel (default): TWO contiguous puts on @inW so the
+                shim-dma coalescer merges+tags them (air.coalesced_shim_feed =
+                the cross-channel phase barrier); a single put would skip
+                coalescing and lose that barrier.
+
+                W_DUAL_CHAN: the slab is packed [low-row half | high-row half]
+                (see pack_q4k_cascade(dual_chan=True)), so channel 0 takes the
+                first half of the column -- every fan step's cy 0..NCY/2-1
+                blocks -- and channel 1 the second. Each is still one contiguous
+                run, and each is still fed as two puts so BOTH keep their
+                coalesced tag and both appear in the phase group. A phase group
+                is the 2*NCX distinct channels; the next phase's repeat opens a
+                new group (AIRRtToNpuPass phase-barrier grouping).
+
+                `_cx` is a Python int when W_DUAL_CHAN (per-column channels), and
+                the scf.parallel bundle IV otherwise.
+                """
+                nch = 2 if W_DUAL_CHAN else 1
+                cstep = wstep // nch  # this channel's per-step share
+                span = nsteps * cstep  # elements per channel
+                half = (nsteps // 2) * cstep  # step-aligned inner split
+                for ci in range(nch):
+                    base = _cbase if ci == 0 else arith.addi(_cbase, idx(span))
+                    ch = _wname(ci, _cx)
+                    ix = [idx(0)] if W_DUAL_CHAN else [_cx]
+                    ChannelPut(
+                        ch,
+                        Wb,
+                        indices=ix,
+                        offsets=[base],
+                        sizes=[half],
+                        strides=[1],
+                    )
+                    ChannelPut(
+                        ch,
+                        Wb,
+                        indices=ix,
+                        offsets=[arith.addi(base, idx(half))],
+                        sizes=[span - half],
+                        strides=[1],
+                    )
+
+            def _feed_wcols(_wcol0, _colspan, nsteps):
+                """Fan the phase's weight slab over the NCX proj columns.
+
+                W_DUAL_CHAN uses per-column pinned channels, so the column index
+                has to be a Python constant -> plain unrolled loop. Otherwise the
+                bundle index must be an scf.parallel IV (canonical form; a
+                temporal scf.for over a bundle index is a verifier error), and
+                air-to-aie spatially unrolls it to the same per-column feeds.
+
+                W_SPLIT wraps the WHOLE fan -- not each column -- in the weight-arg
+                select, because AIRRtToNpuPass's cross-channel phase barrier opens
+                a new phase group at every block boundary. A per-column switch puts
+                each column in its own block, which shrinks the phase group from
+                2*NCX channels to 2 and deadlocks the dispatch.
+                """
+
+                def _fan(Wb):
+                    if W_DUAL_CHAN:
+                        for _cxi in range(NCX):
+                            _cbase = (
+                                _wcol0 + _cxi * _colspan
+                                if isinstance(_wcol0, int)
+                                else arith.addi(_wcol0, idx(_cxi * _colspan))
+                            )
+                            if isinstance(_cbase, int):
+                                _cbase = idx(_cbase)
+                            _feed_wcol(_cxi, _cbase, nsteps, Wb)
+                        return
+                    _w0 = idx(_wcol0) if isinstance(_wcol0, int) else _wcol0
+                    for _cx in parallel_(NCX):
+                        _feed_wcol(
+                            _cx,
+                            arith.addi(_w0, arith.muli(_cx, idx(_colspan))),
+                            nsteps,
+                            Wb,
+                        )
+
+                if not W_SPLIT:
+                    _fan(W)
+                elif _wsel[0] is None:
+                    # vocab waves: the lm-head buffer is a compile-time choice.
+                    _fan(_WBUFS[N_WGRP])
+                else:
+                    # Decode waves: one arm per weight group, differing ONLY in
+                    # which arg the puts name (_wcol0 is already group-relative).
+                    # The wave loop is unrolled before BD assignment, so the
+                    # selector is constant by then and the switch folds to its
+                    # single taken arm; the arms exist purely so each wave's BDs
+                    # can name a different arg.
+                    def _arm(g):
+                        _fan(_WBUFS[g])
+                        yield_([])
+
+                    index_switch(
+                        [],
+                        _wsel[0],
+                        list(range(N_WGRP - 1)),
+                        case_body_builder=lambda op, i, cv: _arm(cv),
+                        default_body_builder=lambda op: _arm(N_WGRP - 1),
+                    )
+
+            for _layer in range(NLAYERS if a_iv is None else 1):
+                _wbase = _lb(W_LAYER)  # weights slab for this layer
+                if PER_CLASS and a_iv is not None:
+                    _wbase = idx(W_OFFS[-1])
+                    for _w in range(UNI_DEC - 2, -1, -1):
+                        _wbase = arith.select(
+                            arith.cmpi(arith.CmpIPredicate.eq, a_iv, idx(_w)),
+                            idx(W_OFFS[_w]),
+                            _wbase,
+                        )
+                _wgi = None  # which weight buffer this decode wave reads
+                if W_SPLIT and a_iv is not None:
+                    # Group index and group base, as nested selects over the group
+                    # boundaries. iv/G and iv%G would be the obvious spelling, but
+                    # airrt-to-npu's post-unroll fold set (AIRRtToNpuPass.cpp,
+                    # "Fold constant-condition launch-scope scf.index_switch")
+                    # carries cmpi/select/addi/subi/muli and NOT divui/remui -- so
+                    # those would leave the switch unfolded, and an index_switch
+                    # cannot parent aiex.dma_configure_task_for.
+                    _wgi = idx(N_WGRP - 1)
+                    _goff = idx((N_WGRP - 1) * W_GROUP)
+                    for _g in range(N_WGRP - 2, -1, -1):
+                        _gc = arith.cmpi(
+                            arith.CmpIPredicate.slt, a_iv, idx((_g + 1) * W_GROUP)
+                        )
+                        _wgi = arith.select(_gc, idx(_g), _wgi)
+                        _goff = arith.select(_gc, idx(_g * W_GROUP), _goff)
+                    # Offsets are relative to THIS group's buffer, so the span per
+                    # buffer is G*W_LAYER instead of UNI_DEC*W_LAYER.
+                    _wbase = arith.muli(arith.subi(a_iv, _goff), idx(W_LAYER))
+                _rbase = _lb(RMS_LAYER)  # rms weights slab for this layer
+                _pbase = _lb(PLE_LAYER) if PLE else None  # PLE slab
+                _kbase = _lb(KV_LAYER)  # KV cache slab this layer APPENDS to
+
+                # ...and the one it READS. Same thing unless the layer shares
+                # another's cache. With KV_SRC both come from the compacted
+                # slab map (KV_SLOT_WR / KV_SLOT_RD). Spelled as a
+                # select chain over the wave index because airrt-to-npu's
+                # post-unroll fold set carries cmpi/select/addi/subi/muli and
+                # nothing else -- an unfolded switch here cannot parent
+                # aiex.dma_configure_task_for (the same constraint the W_SPLIT
+                # group base is written around).
+                def _by_wave(vals):
+                    _b = idx(vals[-1])
+                    for _w in range(UNI_DEC - 2, -1, -1):
+                        _b = arith.select(
+                            arith.cmpi(arith.CmpIPredicate.eq, a_iv, idx(_w)),
+                            idx(vals[_w]),
+                            _b,
+                        )
+                    return _b
+
+                def _kv_slot_base(slots):
+                    return _by_wave([s * KV_LAYER for s in slots])
+
+                _kbase_rd = _kbase
+                _ksel = None  # index into _kv_pairs when KV_BO_SPLIT
+                if KV_BO_SPLIT:
+                    # (buffer, slab within buffer) for each wave's append and
+                    # read. A shared wave appends to the scratch slab and reads
+                    # its source's, which may be in different buffers, so the
+                    # switch is over (append buffer, read buffer) pairs.
+                    _G = KV_GROUP
+                    _wr = [(s // _G, s % _G) for s in KV_SLOT_WR]
+                    _rd = [(s // _G, s % _G) for s in KV_SLOT_RD]
+                    _kv_pairs = sorted({(w[0], r[0]) for w, r in zip(_wr, _rd)})
+                    _kbase = _kv_slot_base([o for _, o in _wr])
+                    _kbase_rd = _kv_slot_base([o for _, o in _rd])
+                    _ksel = _by_wave(
+                        [_kv_pairs.index((w[0], r[0])) for w, r in zip(_wr, _rd)]
+                    )
+                elif KV_SRC and a_iv is not None:
+                    _kbase = _kv_slot_base(KV_SLOT_WR)
+                    _kbase_rd = _kv_slot_base(KV_SLOT_RD)
+                _ybase = _lb(Y_LAYER)  # Y (host-drain) region for this layer
+                if UNIFIED:
+                    _u1 = arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
+                    _u0 = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
+                    if a_iv is None:
+                        _uarm = _u1
+                    else:
+                        _ucmp = arith.cmpi(arith.CmpIPredicate.slt, a_iv, idx(UNI_DEC))
+                        _uarm = _class_arm(a_iv, arith.select(_ucmp, _u1, _u0))
+                    _uarm_i = arith.index_cast(idx_t, _uarm)
+
+                    def _uni_voc():
+                        _wsel[0] = None  # lm-head buffer, statically known
+                        # W_SPLIT gives the lm-head its own buffer, so its slabs
+                        # start at 0 instead of after all UNI_DEC layer slabs.
+                        # The non-split expression is kept verbatim (constants
+                        # materialize in the same order) so the IR stays
+                        # byte-identical when the knob is off.
+                        if W_SPLIT:
+                            _vwb = arith.muli(
+                                arith.subi(a_iv, idx(UNI_DEC)),
+                                idx(VOCAB_W_BLOCKS * BLOCK_BF16),
+                            )
+                        else:
+                            _vwb = arith.addi(
+                                idx(W_DEC),
+                                arith.muli(
+                                    arith.subi(a_iv, idx(UNI_DEC)),
+                                    idx(VOCAB_W_BLOCKS * BLOCK_BF16),
+                                ),
+                            )
+                        _vyb = arith.addi(
+                            idx((HOST_ROUNDS + LAYER_RNDS) * PAYLOAD),
+                            arith.muli(
+                                arith.subi(a_iv, idx(UNI_DEC)),
+                                idx(VOCAB_SIZE_PADDED),
+                            ),
+                        )
+                        # ===== LM head (IS_ATTN=0), the reference gen_lm_head_seq analog =====
+                        # Same device, RTP arm=0: the proj cores run ONE vocab phase
+                        # (VOCAB_I2 row-pairs x NBJ col-blocks, id4 -> RMS_DEST) and the
+                        # rms core does final rmsnorm(x) then forwards VOCAB_RNDS logit
+                        # rounds out via layerOut. Feed: x + final rms weight + vocab
+                        # weights; drain VOCAB_SIZE_PADDED logits into Y. No attn/rope/
+                        # glu/KV feeds (those herds are parked -- RTP-unarmed -- so they
+                        # need no input; feeding them would only back-pressure).
+                        _CH["rmsX"].put(x_t[0:K])
+                        # real-lm-head final norm (model.norm.weight): a DEDICATED slot
+                        # after the [in|post]*UNI_DEC rms slabs + 64-wide rope LUT, so the
+                        # vocab rmsnorm uses the true final norm -- NOT layer-0's in_LN
+                        # (mirrors decoding_layer's separate final_rms_weight).
+                        # final norm sits AFTER the rope region: llama has ONE shared
+                        # rope LUT (ROPE_W_LEN), per-layer models have UNI_DEC slabs.
+                        _final_norm_off = (
+                            UNI_DEC * RMS_LAYER
+                            + (UNI_DEC if ROPE_W_PER_LAYER else 1) * ROPE_W_LEN
+                        )
+                        if N_NORMS >= 4:
+                            # Gemma: rmsW/rmsW2 are 2K (two norms packed). Put final_norm
+                            # in rmsW's HI half (lm_head reads it via rms_norm_hi_aie); the
+                            # LO half is the last rope-region K -- a harmless in-bounds
+                            # dummy ([_final_norm_off-K .. +2K] is the BO's last 2K). rmsW2
+                            # is a 2K dummy. Keeps the shared packet group hole-free.
+                            _CH["rmsW"].put(
+                                rms_t[_final_norm_off - K : _final_norm_off + K]
+                            )
+                            _CH["rmsW2"].put(rms_t[0 : 2 * K])
+                        else:
+                            _CH["rmsW"].put(
+                                rms_t[_final_norm_off : _final_norm_off + K]
+                            )
+                            if POST_RMS:
+                                # DUMMY post-LN weight: rmsW2 is decode-only but packet-
+                                # muxes onto the same shim MM2S as the vocab-active rmsX
+                                # (rms tile has only 2 S2MM). Feeding + consuming a dummy
+                                # in vocab keeps that packet group hole-free so the vocab
+                                # tail doesn't stall (consumed by _rms_lm_head dummy get).
+                                _CH["rmsW2"].put(rms_t[0:K])
+                        # vocab weight feed: round-major, NCY-fanned. Python-unrolled
+                        # (NOT an AIR for_ -- a launch-scope for_ DEADLOCKS the shim
+                        # sequence). inW puts are issue_token=false so the shim reuses BD
+                        # IDs -> many puts fit (decode feeds ~464/col fine). With the 9->1
+                        # collapse (UNI_LM=1, VOCAB_CHUNK_I2=126) this is 2016 puts/col;
+                        # the shim BD-reuse absorbs them (the wave itself is now enabled by
+                        # the value-1 xnorm re-broadcast in _rms_lm_head -- see there).
+                        # Spatial fan over the NCX vocab-weight columns: bundle index
+                        # @inW[cx] is an scf.parallel IV (canonical form). Each column
+                        # is one contiguous DDR block fed as two halves so the shim-dma
+                        # coalescer merges+tags them (see the decode feed).
+                        assert VOCAB_PER_COL % NCY == 0
+                        _colspan = VOCAB_PER_COL * blk
+                        _feed_wcols(_vwb, _colspan, VOCAB_PER_COL // NCY)
+                        # ATTENTION FULLY GATED OFF in vocab (gate-off 2026-07-15b):
+                        # the 8 attn cores' bodies index_switch to an empty idle case
+                        # in vocab, and every launch-scope attn channel (ropeLUT,
+                        # appendK/appendV, inKV, toAttnQ/toK/toV, attnO->xnorm) is
+                        # emitted ONLY in the decode branch. So NOTHING attn is fed or
+                        # drained in vocab -- no dummy pairing needed, and the 4-slot
+                        # count-free KV memtile ring is never touched (was the 3-vocab
+                        # hang). _xc_voc already excludes OPROJ_REFEED, so the xnorm
+                        # convergence stays balanced with omtb producing no o-proj here.
+                        # drain logits (natural order): rms LM branch
+                        # forwards VOCAB_RNDS x PAYLOAD via layerOut; ONE 2D-strided get.
+                        _yo = _cidx(_vyb)
+                        _CH[
+                            (
+                                "layerOut"
+                                if (not PLE or PLE_SHARED_RES or PLE_BYPASS in (4, 6))
+                                else "pleOut"
+                            )
+                        ].get(
+                            y_t[_yo : _yo + VOCAB_RNDS * PAYLOAD].reshape(
+                                VOCAB_RNDS, PAYLOAD
+                            ),
+                            indices=[0],
+                        )
+                        yield_([])
+
+                    def _uni_dec():
+                        _wsel[0] = _wgi  # runtime group index (None if unsplit)
+                        # raw X (@xy) + rms weight (@rmsin) to the rms producer core; the
+                        # on-chip rms normalizes + re-feeds X (see refeed()). X is
+                        # in-place (offset 0 every layer -- the chained hidden state).
+                        _CH["rmsX"].put(x_t[0:K])
+                        _rb = _cidx(_rbase)
+
+                        def _emit_ple_feed(feeds):
+                            # feeds: which of the p(roj), g(ate), u(p) feeds
+                            # to emit. Gate and up are deferred into the
+                            # phase loop, past the last phase's weight
+                            # feed: the gate core takes no weights until the
+                            # rms core's post-FFN residual, and that needs
+                            # every phase's weights.
+                            if not PLE or PLE_BYPASS:
+                                return
+                            # This layer's PLE slab, same _lb form the rms /
+                            # KV / Y slabs use.
+                            _pb = _cidx(_pbase)
+
+                            def _pput(dest, buf, off, sz, n=1):
+                                """n consecutive sz-element packets from off,
+                                as one shim task: the outer dim becomes the
+                                task's repeat count, and every repeat is a
+                                packet of its own."""
+                                _up = PLE_UP_CHAN and dest == PLE_DEST_UP
+                                _CH["pleWu" if _up else "pleW"].put(
+                                    buf[off : off + n * sz].reshape(n, 1, 1, sz),
+                                    indices=[0] if _up else [0, dest],
+                                )
+
+                            def _pw(dest, blk0, n):
+                                """n weight blocks starting at block blk0.
+
+                                One block per packet: a packet spanning the
+                                whole run hangs the dispatch
+                                (DECODE_PLE_W_ONESHOT=1, kept as the
+                                negative).
+                                """
+                                _o = _pb + blk0 * PLE_BLK
+                                if PLE_W_ONESHOT:
+                                    _pput(dest, plew_t, _o, n * PLE_BLK)
+                                else:
+                                    _pput(dest, plew_t, _o, PLE_BLK, n)
+
+                            # ORDER IS THE CONTRACT, TWICE OVER.
+                            #
+                            # Within a destination, the puts must match the
+                            # order its core gets them.
+                            #
+                            # ACROSS destinations, the order decides whether
+                            # the design deadlocks. All three streams share
+                            # one shim MM2S, so a destination whose core is
+                            # not ready blocks every destination behind it.
+                            # The gate core waits on @toPle, which needs
+                            # @pliOut from the proj core, which needs ITS
+                            # weights, so PROJ COMES FIRST; then gate, then
+                            # up.
+                            #
+                            # dest 1 (proj). x0 is the TOKEN EMBEDDING and
+                            # is layer-invariant -- offset 0 every layer,
+                            # unlike X which is the chained hidden state.
+                            # Its own BO for that reason.
+                            #
+                            # The emb/norm_w pair comes AFTER the weights
+                            # because that is the order pleproj_h gets them:
+                            # it projects first and only then reads the two
+                            # vectors its tail needs. Sending them earlier
+                            # hands the core's first weight get a 256-element
+                            # vector instead of an 8192 block, and the
+                            # dispatch hangs (observed: ERT_CMD_STATE_TIMEOUT).
+                            def _feed_proj():
+                                _CH["pleX"].put(plex0_t[0:K], indices=[0])
+                                if _w_fed("proj"):
+                                    _pw(
+                                        PLE_DEST_PROJ,
+                                        PLE_NBLK_DOWN,
+                                        PLE_NBLK_DOWN,
+                                    )
+                                for _o in (PLE_EMB_OFF, PLE_NORMW_OFF):
+                                    _CH["pleX"].put(
+                                        plew_t[_pb + _o : _pb + _o + PLI_D],
+                                        indices=[0],
+                                    )
+                                if PLE_SHARED_RES:
+                                    # The UP core's norm weight and scale.
+                                    # They are the gate's to forward, but on
+                                    # the gate's weight channel they are a
+                                    # second BD task and it has no third
+                                    # S2MM to split them onto. This core
+                                    # does, and it already has a flow to the
+                                    # gate. One transfer: the slab stores
+                                    # them adjacently and so does the gate's
+                                    # bundle.
+                                    _uo = _pb + PLE_UPNORMW_OFF
+                                    _CH["pleX"].put(
+                                        plew_t[_uo : _uo + K + PLE_SCALE_PAD],
+                                        indices=[0],
+                                    )
+
+                            def _feed_gate():
+                                # dest 0 (gate): its own weights, then the
+                                # UP core's norm weight and scale, which this
+                                # core forwards in the @gateOut bundle.
+                                if PLE_FUSED_GATE:
+                                    # The first half of the output tiles on
+                                    # @pleW, the second on @pleWg.
+                                    _half = PLE_NBLK_DOWN // 2
+
+                                    def _wg(blk0, n):
+                                        _go = _pb + blk0 * PLE_BLK
+                                        _CH["pleWgIn"].put(
+                                            plew_t[_go : _go + n * PLE_BLK]
+                                        )
+
+                                    _pw(PLE_DEST_GATE, 0, _half)
+                                    _wg(_half, _half)
+                                    # the up projection, split the same way
+                                    _u0, _uh = 2 * PLE_NBLK_DOWN, PLE_NBLK_UP // 2
+                                    _pw(PLE_DEST_GATE, _u0, _uh)
+                                    _wg(_u0 + _uh, _uh)
+                                elif _w_fed("gate"):
+                                    _pw(PLE_DEST_GATE, 0, PLE_NBLK_DOWN)
+
+                            def _feed_up():
+                                if PLE_FUSED_GATE:
+                                    return
+                                # dest 2 (up): ONE uniform block size, and
+                                # nothing else. The norm weight and scale
+                                # ride the gate's stream now -- see there.
+                                if _w_fed("up"):
+                                    _pw(
+                                        PLE_DEST_UP,
+                                        2 * PLE_NBLK_DOWN,
+                                        PLE_NBLK_UP,
+                                    )
+                                if not PLE_SHARED_RES:
+                                    _pput(
+                                        PLE_DEST_UP,
+                                        plew_t,
+                                        _pb + PLE_UPNORMW_OFF,
+                                        K,
+                                    )
+                                    _pput(
+                                        PLE_DEST_UP,
+                                        plew_t,
+                                        _pb + PLE_SCALE_OFF,
+                                        PLE_SCALE_PAD,
+                                    )
+
+                            _feeders = {
+                                "p": _feed_proj,
+                                "g": _feed_gate,
+                                "u": _feed_up,
+                            }
+                            for _c in "pgu":
+                                if _c in feeds:
+                                    _feeders[_c]()
+
+                        if N_NORMS >= 4:
+                            # Gemma: pack two norms per 2K channel -- rmsW =
+                            # [input | post_attn] (slab 0..2K), rmsW2 = [pre_ffn |
+                            # post_ffn] (slab 2K..4K). Keeps the rms tile at <=4 packet
+                            # ids per S2MM port; the lo/hi kernels slice each half.
+                            _CH["rmsW"].put(rms_t[_rb : _rb + 2 * K])
+                            _CH["rmsW2"].put(rms_t[_rb + 2 * K : _rb + 4 * K])
+                        else:
+                            _CH["rmsW"].put(rms_t[_rb : _rb + K])
+                            if POST_RMS:
+                                # post_attention_layernorm weight on its own channel.
+                                _CH["rmsW2"].put(rms_t[_rb + K : _rb + 2 * K])
+                        # The proj core needs nothing but x0, so its feed
+                        # goes out with the wave's first puts and streams
+                        # under the layer. Gate and up stay deferred (see
+                        # _emit_ple_feed); feeding the gate this early too
+                        # is slower, its blocks then wait in the network
+                        # for the residual.
+                        _emit_ple_feed("p")
+                        # rope LUT: sits after all UNI_DEC rms slabs in arg2. Llama:
+                        # ONE per-position LUT SHARED across layers (single theta) at a
+                        # layer-independent offset. ROPE_W_PER_LAYER (gemma/qwen3
+                        # qk-norm, qwen2.5 q/k/v bias): rope_w DIFFERS PER LAYER, so
+                        # index a per-wave slab (UNI_DEC contiguous rope_w slabs, offset
+                        # _lut_off + a_iv*ROPE_W_LEN). UNIFIED sizes arg2 for UNI_DEC decode
+                        # waves (module-gen forces NLAYERS=1, which would misplace it).
+                        _lut_off = (UNI_DEC * RMS_LAYER) if MULTIBLK else 0
+                        _rope_off = (
+                            _lo(_lb(ROPE_W_LEN), _lut_off)
+                            if (ROPE_W_PER_LAYER and MULTIBLK)
+                            else _lut_off
+                        )
+
+                        _ro = _cidx(_rope_off)
+                        _CH["ropeLUT"].put(rms_t[_ro : _ro + ROPE_LUT_LEN])
+
+                        # weights: per col, streamed in NCY-block (10240) steps matched
+                        # with the memtile weight-fan gets (AIR does not auto-split a big
+                        # put into many gets -> size must match or the fan deadlocks).
+                        # round-major (fill-step OUTER, column INNER): the cores consume
+                        # fill-step i of ALL columns together (X-broadcast lockstep), so
+                        # the runtime must issue all columns' fill-i before fill-(i+1).
+                        # Phases are concatenated in the host W array; each phase's slab is
+                        # fed in its own round-major sweep, so the per-col inW FIFO carries
+                        # the cores' total consume order.
+                        # the reference full-faithful KV cache (DDR): (1) APPEND this token's roped
+                        # K/V into the cache at APPEND_OFF (device S2MM via appendK/appendV);
+                        # (2) READ BACK the whole cache per CU (inKV, strided) for the flash
+                        # block loop. = the reference _receive + _move.
+                        def _emit_append(_kbase=_kbase, kv_t=kvc_t):
+                            # K and V each drain to a shim S2MM; the allocator
+                            # picks distinct shim tiles for the two decls.
+                            # The readback below reads what these gets write, at
+                            # offsets that depend on the decode wave, so it names
+                            # them as its dependencies (returned here).
+                            if KV_REGION:
+                                # Region-major append (= the reference _receive_kv_cache):
+                                # scatter this token's K (resp V) into the NGRP group
+                                # regions. Channel delivers [g0 K|g1 K|...] (REGION_W
+                                # each, CU-order); the nd write places group gi at its
+                                # region slot (ATTN_L-1)*REGION_W. outer dim=NGRP at
+                                # REGION_STRIDE, inner REGION_W contiguous.
+                                def _slot_row(_off):
+                                    """This token's slot in each group region and copy."""
+                                    _o = _cidx(_off)
+                                    if KV_COPIES == 1:
+                                        return kv_t[
+                                            _o : _o + NGRP * REGION_STRIDE
+                                        ].reshape(NGRP, REGION_STRIDE)[:, 0:REGION_W]
+                                    _span = KV_COPIES * 2 * NGRP * REGION_STRIDE
+                                    return (
+                                        kv_t[_o : _o + _span]
+                                        .reshape(KV_COPIES, 2 * NGRP, REGION_STRIDE)[
+                                            :, 0:NGRP, 0:REGION_W
+                                        ]
+                                        .transpose(1, 0, 2)
+                                    )
+
+                                _apk = _CH["appendK"].get(
+                                    _slot_row(_loi_slot(_kbase, 0)), indices=[0]
+                                )
+                                _apv = _CH["appendV"].get(
+                                    _slot_row(_loi_slot(_kbase, _vreg_off(0))),
+                                    indices=[0],
+                                )
+                                return _apk, _apv
+
+                        def _emit_readback(appended, _kbase=_kbase_rd, kv_t=kvc_t):
+                            # KV readback as ONE 4D strided nd-DMA per CU (was ATTN_ROUNDS
+                            # separate per-block puts). The whole per-CU cache
+                            # [ATTN_ROUNDS][2(K|V)][16 pos][KVPC_DH] is read in a single shim
+                            # BD; the memtile consumer (_reblock_dec) still dequeues it
+                            # block-by-block (FIFO stream). Mirrors the reference's few-large-strided
+                            # transfers -> cuts inKV shim issues 4*ATTN_ROUNDS*16 -> 4*16 at
+                            # L=2048 (the measured 2K bottleneck). Env DECODE_KV_NDDMA=0 falls
+                            # back to the rolled per-block ring.
+                            if KV_SPLIT and KV_REGION:
+                                # REGION-MAJOR readback (= the reference _move_kv_cache): each
+                                # group's K (resp V) region is CONTIGUOUS in DDR. Split
+                                # each region into NRB contiguous chunks and interleave
+                                # K_gi,V_gi per chunk on the 2 independent inKV_K/inKV_V
+                                # channels. WHY NRB>=dep+1 (default 4): the fused N-wave
+                                # launch paces each preserve_shim_dma_order channel
+                                # PER WAVE at depth 2 (synthesizeDoubleBufferedAwaits);
+                                # with 1 task/channel/wave it FENCES (start;await inline)
+                                # -> serializes K before V -> the qk->score->kv pipeline
+                                # (K's 128-block BD can't drain a depth-2 ring while V
+                                # hasn't started) DEADLOCKS at large L. With >depth
+                                # chunks/channel it BATCHES (2 in flight) so K and V
+                                # stream concurrently -> pipeline flows. Chunks stay
+                                # separate BDs (per-channel folding is off under the
+                                # preserve launch) yet each is CONTIGUOUS (coalescible
+                                # shim burst) -> ~NRB*2*NGRP tasks/layer (e.g. 16) vs the
+                                # interleaved layout's ~1 task/token (~4100 @L2k). The
+                                # memtile (_reblock_dec) dequeues per block (16*REGION_W).
+                                # the reference fires its 4 KV readback memcpy fire-and-free (no
+                                # per-task await); K/V on independent channels stream
+                                # concurrently, backpressured only by the memtile ring
+                                # locks. The readback reaches no broadcast-consuming
+                                # herd, so the compiler keeps it OUT of the
+                                # preserve-launch's depth-2 pacing (whose await-on-drain
+                                # would serialize K before V and deadlock once a BD
+                                # exceeds the ring depth) and lowers it to a
+                                # fire-and-free MM2S feed. With NRB=1 that is exactly
+                                # the reference's 2*NGRP (=4) whole-region contiguous transfers.
+                                _NRB = int(_os.environ.get("DECODE_KV_RB_NRB", "1"))
+                                _nb = RB_ROUNDS
+                                _cbk = (_nb + _NRB - 1) // _NRB  # blocks per chunk
+                                # KV_RB_1D: emit the readback as ONE 1-D descriptor instead of
+                                # the 3-D [cb,16,REGION_W]/[16*REGION_W,REGION_W,1]. Those
+                                # strides are exactly the products of the inner sizes, so the
+                                # region is already perfectly contiguous (max offset
+                                # cb*16*REGION_W-1, no gaps) -- the 3-D form describes a plain
+                                # linear run. It is NOT free, though: the shim DMA then has to
+                                # sequence cb*16 (=2048 @L2k) inner runs of REGION_W*2 (=512) B
+                                # per BD instead of one, and only a contiguous 1-D BD gets the
+                                # wide buffer_length register (same reason the weight feed is
+                                # kept 1-D). FLM issues this identical region as a single
+                                # LINEAR transfer -- see its seq col3/col4 BDs, "A linear
+                                # transfer, no D0", 1,056,768 B. Same bytes, same addresses,
+                                # same order; only the descriptor shape differs.
+                                _KV1D = int(_os.environ.get("KV_RB_1D", "0"))
+                                if DYNSEQ and (_NRB != 1 or _KV1D):
+                                    raise SystemExit(
+                                        "DECODE_DYNSEQ needs the single whole-region "
+                                        "readback (DECODE_KV_RB_NRB=1, KV_RB_1D=0): "
+                                        "chunking splits a runtime count across "
+                                        "compile-time BDs, and the 1-D form folds it "
+                                        "into a length the shim cannot recompute."
+                                    )
+                                if RB_SWA_SKIP and (_NRB != 1 or _KV1D):
+                                    raise SystemExit(
+                                        "DECODE_RB_SWA_SKIP needs the single "
+                                        "whole-region 3-D readback"
+                                    )
+                                # A sliding wave's block count is not a constant
+                                # until the wave loop unrolls, so keep d0 within
+                                # the wrap limit rather than have it tiled.
+                                _run = REGION_W
+                                if RT_WINDOW and REGION_W >= 1024:
+                                    _run = 512
+                                    assert REGION_W % _run == 0, REGION_W
+                                _rows = 16 * REGION_W // _run
+                                _ci = 0
+
+                                def _kv_region(_off, _n):
+                                    _o = _cidx(_off)
+                                    _r = kv_t[_o : _o + _n * 16 * REGION_W]
+                                    return _r if _KV1D else _r.reshape(_n, _rows, _run)
+
+                                while _ci < _nb:
+                                    _cb = min(_cbk, _nb - _ci)
+                                    _coff = _ci * 16 * REGION_W
+                                    # DYNSEQ: the outer block count is the runtime
+                                    # ceil(L/16), so the BD moves this token's context
+                                    # rather than the padded ATTN_MAXL. Called at each
+                                    # use, not hoisted, so the static path's constant
+                                    # emission order -- and thus its IR -- is unchanged.
+                                    _cbv = (
+                                        _rt_blocks
+                                        if DYNSEQ_RB
+                                        else (_rb_kvb or (lambda: idx(_cb)))
+                                    )
+                                    _rbo = lambda e: _loi(_kbase, e)
+                                    if RB_SWA_SKIP:
+                                        _skb = lambda n: _swa_sel(
+                                            lambda: idx(n), lambda: idx(0)
+                                        )
+                                        _cbv = lambda: arith.subi(
+                                            idx(_cb), _skb(RB_SWA_SKIP)
+                                        )
+                                        _rbo = lambda e: arith.addi(
+                                            _loi(_kbase, e),
+                                            _skb(RB_SWA_SKIP * 16 * REGION_W),
+                                        )
+                                    if ELF_SW:
+                                        # A sliding wave starts at its window's
+                                        # first block and reads its own count.
+                                        _cbv = lambda: _swa_pick(
+                                            lambda: _rb_arg("swb"),
+                                            lambda: _rb_arg("kvb"),
+                                        )
+                                        _rbo = lambda e: arith.addi(
+                                            _loi(_kbase, e),
+                                            _swa_pick(
+                                                lambda: _rb_arg("sws", 16 * REGION_W),
+                                                lambda: idx(0),
+                                            ),
+                                        )
+                                    if KV_PARTS > 1:
+                                        # Part p's slice of the range, one BD per
+                                        # part and K/V.
+                                        _blkw = 16 * REGION_W
+                                        assert _cb % (2 * KV_PARTS) == 0
+                                        assert RB_SWA_SKIP % (2 * KV_PARTS) == 0
+
+                                        def _cbh():
+                                            if ELF_RB:
+                                                return _cbv()
+                                            n = idx(_cb // KV_PARTS)
+                                            if RB_SWA_SKIP:
+                                                n = arith.subi(
+                                                    n, _skb(RB_SWA_SKIP // KV_PARTS)
+                                                )
+                                            return n
+
+                                        for gi in range(NGRP):
+                                            for _p in range(KV_PARTS):
+                                                for _ch, _roff, _dep in (
+                                                    (
+                                                        _kv_chan("inKV_K", _p),
+                                                        _kreg_off(gi),
+                                                        appended[0],
+                                                    ),
+                                                    (
+                                                        _kv_chan("inKV_V", _p),
+                                                        _vreg_off(gi),
+                                                        appended[1],
+                                                    ),
+                                                ):
+                                                    _off = _rbo(_roff + _coff)
+                                                    if _p and ELF_SW:
+                                                        _off = arith.addi(
+                                                            _loi(
+                                                                _kbase,
+                                                                _roff + _coff,
+                                                            ),
+                                                            _swa_pick(
+                                                                lambda: _rb_arg(
+                                                                    "swm", _blkw
+                                                                ),
+                                                                lambda: _rb_arg(
+                                                                    "kvb", _blkw
+                                                                ),
+                                                            ),
+                                                        )
+                                                    elif _p:
+                                                        _off = arith.addi(
+                                                            _off,
+                                                            arith.muli(
+                                                                _cbh(),
+                                                                idx(_p * _blkw),
+                                                            ),
+                                                        )
+                                                    _ext = _cbh()
+                                                    _CH[_ch].put(
+                                                        _kv_region(
+                                                            _off, _cb // KV_PARTS
+                                                        ),
+                                                        indices=[gi],
+                                                        dependency=_dep,
+                                                        extent=_ext,
+                                                    )
+                                        _ci += _cb
+                                        continue
+                                    # Contiguous either way; _KV1D just states it as 1-D.
+                                    # Spelled inline (not hoisted) so the default path's
+                                    # constant emission order -- and thus the emitted IR --
+                                    # is byte-identical to before this flag existed.
+                                    for gi in range(NGRP):
+                                        for _ch, _roff, _dep in (
+                                            ("inKV_K", _kreg_off(gi), appended[0]),
+                                            ("inKV_V", _vreg_off(gi), appended[1]),
+                                        ):
+                                            _off = _rbo(_roff + _coff)
+                                            _ext = {} if _KV1D else {"extent": _cbv()}
+                                            _CH[_ch].put(
+                                                _kv_region(_off, _cb),
+                                                indices=[gi],
+                                                dependency=_dep,
+                                                **_ext,
+                                            )
+                                    _ci += _cb
+                                return
+
+                        # the reference cadence (MULTIBLK): interleave append+readback at the QKV|o
+                        # weight boundary -- append after QKV weights (rope has produced
+                        # K/V), barrier, readback, THEN o/up/down weights.
+                        woff = 0
+                        # per arm: this phase's (slab offset, blocks per column)
+                        _aoff = {a: 0 for a in DEC_ARMS}
+                        for p in range(NPH):
+                            per_col = PER_COL_PH[p]
+                            assert per_col % NCY == 0
+                            _colspan = per_col * blk
+                            # Spatial fan over the NCX proj columns: the bundle index
+                            # @inW[cx] must be an scf.parallel IV (canonical form; a
+                            # temporal scf.for over a bundle index is a verifier error).
+                            # Each column is one contiguous DDR block; _feed_wcol
+                            # emits it as TWO halves per shim channel so the
+                            # coalescer merges+tags them (air.coalesced_shim_feed =
+                            # the cross-channel phase barrier) -- a single put would
+                            # skip coalescing and lose that barrier.
+                            # air-to-aie spatially unrolls this to the per-column feeds.
+                            _wcol0 = _lo(_wbase, woff)  # _wbase + woff (col 0 base)
+                            if not PER_CLASS:
+                                _feed_wcols(_wcol0, _colspan, per_col // NCY)
+                            else:
+                                _feeds = {
+                                    a: (_aoff[a], class_per_col(a)[p]) for a in DEC_ARMS
+                                }
+                                for a, (_o, _pc) in _feeds.items():
+                                    assert _pc % NCY == 0
+                                    _aoff[a] += NCX * _pc * blk
+
+                                def _feed(f):
+                                    _o, _pc = f
+                                    _feed_wcols(_lo(_wbase, _o), _pc * blk, _pc // NCY)
+
+                                # The whole fan in each arm (a switch per column
+                                # would split the phase barrier), as nested
+                                # one-case switches.
+                                def _by_arm(arms):
+                                    a, rest = arms[0], arms[1:]
+                                    if not rest or all(
+                                        _feeds[b] == _feeds[a] for b in rest
+                                    ):
+                                        _feed(_feeds[a])
+                                        return
+
+                                    def _case(op, i, cv):
+                                        _feed(_feeds[a])
+                                        yield_([])
+
+                                    def _other(op):
+                                        _by_arm(rest)
+                                        yield_([])
+
+                                    index_switch(
+                                        [],
+                                        _uarm_i,
+                                        [a],
+                                        case_body_builder=_case,
+                                        default_body_builder=_other,
+                                    )
+
+                                _by_arm(list(DEC_ARMS))
+                            woff += NCX * per_col * blk
+                            # LAST mixer phase, not the first. The shim is a
+                            # sequential instruction stream: the append blocks
+                            # on rope's K/V, and rope cannot run until every
+                            # mixer phase has landed, whose weight feeds come
+                            # LATER in that same stream.
+                            if MULTIBLK and p == KV_PHASE:
+
+                                def _kv_traffic():
+                                    if not KV_BO_SPLIT:
+                                        _emit_readback(_emit_append())
+                                        return
+
+                                    # One arm per (append, read) buffer pair.
+                                    # Folds to a single arm once the wave
+                                    # loop is unrolled.
+                                    def _arm(i):
+                                        _w, _r = (_KVBUFS[g] for g in _kv_pairs[i])
+                                        _emit_readback(_emit_append(kv_t=_w), kv_t=_r)
+                                        yield_([])
+
+                                    index_switch(
+                                        [],
+                                        _ksel,
+                                        list(range(len(_kv_pairs) - 1)),
+                                        case_body_builder=lambda op, i, cv: _arm(cv),
+                                        default_body_builder=lambda op: _arm(
+                                            len(_kv_pairs) - 1
+                                        ),
+                                    )
+
+                                # Attention waves only. The KV memtile behind
+                                # this cannot be armed (segment scope), but it
+                                # does not need to be: with no traffic issued
+                                # it simply waits, and so do the CUs. Nothing
+                                # else is waiting on either of them -- which is
+                                # how the reference behaves, and is why nothing
+                                # here has to be made wave-invariant.
+                                _kv_traffic()
+                        # per-dest host drain: dest p drains ROUNDS_PER_DEST[p] rounds into
+                        # this layer's Y region (diagnostic per-layer QKV observation).
+                        roff = 0
+                        for p in HOST_DRAIN:
+                            if p in MIXER_DESTS:
+                                # loop close: the mixer dests (QKV->rope->flash
+                                # attention) are consumed on-chip as the o-proj
+                                # X, not drained to host.
+                                pass
+                            else:
+                                for rr in range(ROUNDS_PER_DEST[p]):
+                                    _yo = _cidx(_lo(_ybase, (roff + rr) * PAYLOAD))
+                                    _CH["toShim"].get(
+                                        y_t[_yo : _yo + PAYLOAD], indices=[p]
+                                    )
+                            roff += ROUNDS_PER_DEST[p]
+                        # Gate and up go here, past the phase feed and the
+                        # per-dest egress drain (see _emit_ple_feed), and
+                        # still ahead of the @pleOut drain below, which is a
+                        # shim GET on the up core.
+                        if not PLE_DRAIN_FIRST:
+                            _emit_ple_feed("gu")
+                        # #4: drain the rms layer output (residual2 = h + down). the reference
+                        # chaining ABI: write res2 (the new hidden states) IN-PLACE into
+                        # arg0 (X) at offset 0, so it feeds the NEXT layer from the same BO.
+                        # The next layer's rmsX read (above) is program-ordered after this
+                        # write (air.preserve_shim_dma_order) -> layer chaining.
+                        _out_bo = x_t
+                        _out_base = 0
+                        # BD-COMPACTION: single full-size drain (matches the rms single
+                        # layerOut put) instead of LAYER_RNDS per-round gets.
+                        # With a PLE the layer output is produced by the up
+                        # core, not the rms core; @layerOut in the decode arm
+                        # is the rms->gate hand-off.
+                        _ochan = (
+                            "layerOut"
+                            if (not PLE or PLE_BYPASS in (4, 6))
+                            else "pleOut"
+                        )
+                        if _ochan == "pleOut" and PLE_OUT_CHUNKS > 1:
+                            # SPLIT, and it must stay split -- see
+                            # PLE_OUT_CHUNKS. One task per channel per wave
+                            # fences under air.preserve_shim_dma_order.
+                            _cn = LAYER_RNDS * PAYLOAD // PLE_OUT_CHUNKS
+                            for _c in range(PLE_OUT_CHUNKS):
+                                _oo = _out_base + _c * _cn
+                                _CH[_ochan].get(_out_bo[_oo : _oo + _cn], indices=[0])
+                        else:
+                            _CH[_ochan].get(
+                                _out_bo[_out_base : _out_base + LAYER_RNDS * PAYLOAD],
+                                indices=[0],
+                            )
+                        if PLE_DRAIN_FIRST:
+                            _emit_ple_feed("gu")
+                        yield_([])
+
+                    index_switch(
+                        [],
+                        _uarm_i,
+                        [0],
+                        case_body_builder=lambda op, i, cv: _uni_voc(),
+                        default_body_builder=lambda op: _uni_dec(),
+                    )
+            # (No GLU host drain: the GLU output is consumed on-chip by the down
+            # phase. The down output egresses via the rms layer output above.)
+
+            # PER_CLASS: the projection cores' arm must reach the segment as
+            # an i32 OPERAND computed out here, not be recomputed inside from
+            # the wave index. cloneL2AndL3MemcpysToDeviceOp pins INDEX-typed
+            # segment arguments to constant 0, so an arm derived inside the
+            # segment folds to the wave-0 arm and every other branch is
+            # erased. An i32 operand is left alone (this is how DYNSEQ's L
+            # already reaches the attention herd) and survives as a real
+            # per-dispatch RTP.
+            _seg_arm_rt = (
+                _class_arm(
+                    a_iv,
+                    arith.select(
+                        arith.cmpi(arith.CmpIPredicate.slt, a_iv, idx(UNI_DEC)),
+                        arith.ConstantOp(IntegerAttr.get(i32, 1), None).result,
+                        arith.ConstantOp(IntegerAttr.get(i32, 0), None).result,
+                    ),
+                )
+                if (PER_CLASS and a_iv is not None)
+                else None
+            )
+            # Operand order after the wave index.
+            _seg_rtps = [
+                air_api.rtp(v) if v is not None else None
+                for v in (_seg_arm_rt, W_attn, L_attn)
+            ]
+            _seg_arm_p, _seg_win_p, _seg_L_p = _seg_rtps
+            _seg = air_api.segment(
+                name="seg", params=[p for p in _seg_rtps if p is not None] or None
+            )
+
+            @_seg.body
+            def seg():
+                _seg_iv = list(_wave.leaves())[0].value if a_iv is not None else None
+                # The context length reaches the attention herd from here, as a
+                # herd operand: an RTP slot the instruction stream writes per
+                # dispatch, not a constant folded into the core ELF.
+                # The attention herd's L word (window packed above L), and
+                # the runtime L itself where there is one.
+                _seg_Lw = _seg_L_p.value if _seg_L_p is not None else None
+                _seg_win = _seg_win_p.value if _seg_win_p is not None else None
+                _seg_L = _seg_Lw if DYNSEQ else None
+
+                def _seg_rounds():
+                    """ceil(L/16) for the memtile's block dequeue.
+
+                    The memtile sits between the shim's readback BD and the
+                    cores, so its trip count has to be the same ceil(L/16) both
+                    of those use.
                     """
+                    if not DYNSEQ_MEM:
+                        return idx(ATTN_ROUNDS)
                     _s = arith.addi(
-                        L_rt, arith.ConstantOp(IntegerAttr.get(i32, 15), None).result
+                        _rtp_l(_seg_L),
+                        arith.ConstantOp(IntegerAttr.get(i32, 15), None).result,
                     )
                     _q = arith.divui(
-                        _s, arith.ConstantOp(IntegerAttr.get(i32, 16), None).result
+                        _s,
+                        arith.ConstantOp(IntegerAttr.get(i32, 16), None).result,
                     )
                     return arith.index_cast(idx_t, _q)
 
-                # Multi-layer fused decode: the device (segment/herds, below) is
-                # emitted ONCE and reused temporally. When NLAYERS>1 the launch is
-                # wrapped in an AIR scf.for (see the emit branch after this def) whose
-                # induction variable a_iv scales the per-layer DDR offsets; the loop is
-                # unrolled LATE (airrt-to-npu), so the AIR op count stays CONSTANT and
-                # air-to-aie does not blow up. When NLAYERS==1 there is no scf.for and
-                # no a_iv, so the feeds are byte-identical to the single-layer design
-                # (a_iv is None -> Python-const 0 offsets). x is chained in-place:
-                # layer k's res2 is written back to arg0[0], which layer k+1 reads as
-                # its rmsX input.
-                a_iv = _la[-1] if len(_la) > 4 + len(_fa) else None
+                if _seg_iv is not None:
+                    _seg_cmp = arith.cmpi(
+                        arith.CmpIPredicate.slt, _seg_iv, idx(UNI_DEC)
+                    )
+                    _seg_arm = arith.select(
+                        _seg_cmp,
+                        arith.ConstantOp(IntegerAttr.get(i32, 1), None).result,
+                        arith.ConstantOp(IntegerAttr.get(i32, 0), None).result,
+                    )
+                    _seg_arm_i = arith.index_cast(idx_t, _seg_arm)
+                else:
+                    _seg_cmp = None
+                    _seg_arm_i = None
+                    _seg_arm = arith.ConstantOp(
+                        IntegerAttr.get(i32, 0 if LM_HEAD else 1), None
+                    ).result
 
-                # Whether some decode wave carries a window. A build whose waves
-                # are all full-attention layers has none to carry.
-                _WINDOWED = (
-                    bool(MODEL.get("SLIDING_WINDOW", 0))
-                    and a_iv is not None
-                    and len(FULL_WAVES) < UNI_DEC
+                # TWO arms, and the distinction is load-bearing.
+                #
+                # _seg_arm is derived from the segment's wave index, which
+                # cloneL2AndL3MemcpysToDeviceOp pins to constant 0 -- so every
+                # gate written on it folds to the wave-0 arm. That is exactly
+                # what the shipped models want from it (it is their
+                # decode-vs-vocab gate, and it folds to "decode"), and it is
+                # all a memtile can express anyway, since a memtile's DMA
+                # program is static.
+                #
+                # _core_arm is the per-layer class arm. It arrives as an i32
+                # segment OPERAND computed at launch scope, the same route
+                # DYNSEQ's L already takes, so it is a real per-dispatch RTP
+                # rather than something the folder can see through. Use it for
+                # herd operands ONLY.
+                _core_arm = _seg_arm_p.value if _seg_arm_p is not None else _seg_arm
+                _core_arm_i = (
+                    arith.index_cast(idx_t, _core_arm)
+                    if _seg_arm_rt is not None
+                    else _seg_arm_i
                 )
 
-                def _attn_L():
-                    """L for the attention herd, with this wave's window packed above it.
-
-                    Sliding-window layers attend only the last SLIDING_WINDOW keys;
-                    the cores mask the ones before the window, and with
-                    DECODE_RT_WINDOW skip the blocks before it. The window is a
-                    constant per wave (the wave loop is fully unrolled by the
-                    shim), so the word is L plus a per-wave constant and
-                    DecodeInstsGen's base + slope * L still reproduces it exactly.
-                    Waves at or past UNI_DEC are lm-head waves and FULL_WAVES
-                    attend everything: both keep L as is.
-                    """
-                    if not _WINDOWED:
-                        return L_rt
-                    sw = MODEL["SLIDING_WINDOW"]
-                    assert sw % 16 == 0 and 0 < sw // 16 < 2048, sw
-                    assert ATTN_MAXL <= _RTP_L_MASK, ATTN_MAXL
-                    _c = lambda v: arith.ConstantOp(
-                        IntegerAttr.get(i32, v), None
-                    ).result
-                    # Without DYNSEQ, L is the build's own ATTN_L -- the word
-                    # DecodeInstsGen patches per token -- rather than a runtime
-                    # argument; the window rides on it the same way.
-                    base = L_rt if DYNSEQ else _c(ATTN_L)
-                    win = _swa_sel(lambda: _c((sw // 16) << 20), lambda: _c(0))
-                    return arith.ori(base, win)
-
-                def _swa_sel(on, off):
-                    """on() on a sliding-window wave, off() on any other."""
-                    v = arith.select(
-                        arith.cmpi(arith.CmpIPredicate.slt, a_iv, idx(UNI_DEC)),
-                        on(),
-                        off(),
-                    )
-                    for _full in FULL_WAVES:
-                        v = arith.select(
-                            arith.cmpi(arith.CmpIPredicate.eq, a_iv, idx(_full)),
-                            off(),
-                            v,
+                # ===== X memtile (the reference mem_1_1 x_buffer): 512 ring, re-fed =====
+                # The cores read X in phase order: phases 0..2 read the rmsnorm'd
+                # token X (K=2048), phase 3 (down) reads the GLU output (K=8192)
+                # fed back on-chip. The SAME inX broadcast carries both, in order.
+                #
+                # (1) rms-X: get the normed X (from the rms core, re-fed RMS_REFEED
+                # times over @xnorm) in 512 chunks -> broadcast
+                # 256-blocks. RMS_REFEED*(2048/512) gets. (reproducer core_2_2 +
+                # mem_1_1 x_buffer 512.)
+                def _feed_inX(src, total_chunks):
+                    for _rc in air_api.sequential(total_chunks):
+                        xb = air_api.alloc(
+                            [2 * COL_BLOCK],
+                            api_types.bf16,
+                            scope=_seg.private(),
+                            column=XMT_PCOL,
                         )
-                    return v
+                        _CH[src].get(xb[0 : 2 * COL_BLOCK])
+                        for _jj in air_api.sequential(2):
+                            joff = _jj * COL_BLOCK
+                            _CH["inX"].put(xb[joff : joff + COL_BLOCK])
+                        air_api.dealloc(xb)
 
-                def _swa_pick(on, off):
-                    """on() on a sliding-window wave, off() on any other, chosen
-                    by one condition so a readback has one variant per class."""
-                    _b = lambda v: arith.ConstantOp(IntegerAttr.get(T.bool(), v), None)
-                    return arith.select(
-                        _swa_sel(lambda: _b(1).result, lambda: _b(0).result),
-                        on(),
-                        off(),
-                    )
+                # ONE feed loop reading the convergent @xnorm: rms-X (RMS_REFEED
+                # whole-2048 re-reads, from the rms core) THEN down-X (DOWN_REFEED
+                # whole-8192 re-reads, from the down_buffer) -- both converge on
+                # @xnorm by packet, consumed in phase order (ph0-2 then ph3). ONE
+                # loop => one repeat count => count-free broadcast (no repeat_count).
+                # ONE count-free loop reads the convergent @xnorm. LOOPCLOSE: 4
+                # phase sources converge on @xnorm in TIME order (rms ph0 -> o-buf
+                # ph1 -> buf_ph2 ph2 -> down ph3), each re-broadcast its phase count
+                # by its producer (rms channel-refeed; o/buf_ph2/down memtile-refeed).
+                # Else: rms-X (ph0-2) + down-X (ph3), 2 sources.
+                # DIAGNOSTIC (later43b): _feed_inX is NOT count-free (unlike the
+                # weight fan), so it must be vocab-sized in vocab mode -- else the
+                # col-2 X memtile stalls waiting for decode-many xnorm chunks the
+                # rms never produces. Mode-conditional bound (as the validated
+                # standalone). CDO-identity (single xclbin) needs this made
+                # genuinely count-free later; confirming the deadlock cause first.
+                # XN_REFEED, not REFEED[0]: a mixer split over several
+                # phases re-feeds the rms X once per phase, and this count
+                # must match what the cores consume or the X memtile
+                # starves them.
+                _xc_dec = (XN_REFEED + OPROJ_REFEED + GATEUP_REFEED) * (
+                    K // (2 * COL_BLOCK)
+                ) + (
+                    DOWN_REFEED * (GLU_OUT // (2 * COL_BLOCK)) if DOWN_PHASE >= 0 else 0
+                )
+                _xc_voc = VOCAB_RNDS * (K // (2 * COL_BLOCK))
+                if _seg_arm_i is not None:
 
-                if RB_SWA_SKIP and not _WINDOWED:
-                    raise SystemExit("DECODE_RB_SWA_SKIP needs sliding-window waves")
+                    def _xs_voc():
+                        _feed_inX("xnorm", _xc_voc)
+                        yield_([])
 
-                # An operand whenever it varies: per dispatch under DYNSEQ, per
-                # wave under a sliding window.
-                # On the ELF path L is one scratchpad value per dispatch, so the
-                # per-wave window is a separate herd operand, ORed into L on the core.
-                W_attn = None
-                if ELF and _WINDOWED:
-                    L_attn = L_rt
-                    _c32 = lambda v: arith.ConstantOp(
-                        IntegerAttr.get(i32, v), None
-                    ).result
-                    W_attn = _swa_sel(
-                        lambda: _c32((MODEL["SLIDING_WINDOW"] // 16) << 20),
-                        lambda: _c32(0),
+                    def _xs_dec():
+                        _feed_inX("xnorm", _xc_dec)
+                        yield_([])
+
+                    index_switch(
+                        [],
+                        _seg_arm_i,
+                        [0],
+                        case_body_builder=lambda op, i, cv: _xs_voc(),
+                        default_body_builder=lambda op: _xs_dec(),
                     )
                 else:
-                    L_attn = _attn_L() if (DYNSEQ or _WINDOWED) else None
+                    _feed_inX("xnorm", _xc_voc if LM_HEAD else _xc_dec)
 
-                # Per-layer offset helpers. a_iv is None (single-layer): plain Python
-                # ints, byte-identical to the original single-layer feeds. a_iv is a
-                # runtime index Value (multi-layer): arith index ops scaled by the
-                # scf.for induction variable.
-                def _lb(slab):  # per-layer base = a_iv * slab
-                    return 0 if a_iv is None else arith.muli(a_iv, idx(slab))
-
-                def _lo(base, extra):  # base + extra, raw-int (lazy-const) form
-                    if a_iv is None:
-                        return base + extra
-                    return arith.addi(base, idx(extra)) if extra else base
-
-                def _loi(base, extra):  # base + extra, idx()-wrapped (eager-const) form
-                    if a_iv is None:
-                        return idx(base + extra)
-                    return arith.addi(base, idx(extra)) if extra else base
-
-                def _slot_off():
-                    """(L-1) * REGION_W: this token's slot within a KV region.
-
-                    DYNSEQ makes it a runtime address -- the append has to land on
-                    the position being generated, not on the compile-time one.
-                    """
-                    if not DYNSEQ_APPEND:
-                        return (ATTN_L - 1) * REGION_W
-                    _m = arith.subi(
-                        L_rt, arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
-                    )
-                    _p = arith.muli(
-                        _m,
-                        arith.ConstantOp(IntegerAttr.get(i32, REGION_W), None).result,
-                    )
-                    return arith.index_cast(idx_t, _p)
-
-                def _loi_slot(base, extra):
-                    """_loi with the runtime slot offset folded in."""
-                    if not DYNSEQ_APPEND:
-                        return _loi(base, extra + (ATTN_L - 1) * REGION_W)
-                    _b = base if a_iv is not None else idx(base)
-                    _s = arith.addi(_b, _slot_off())
-                    return arith.addi(_s, idx(extra)) if extra else _s
-
-                blk = BLOCK_BF16
-                wstep = NCY * blk  # 10240 = one fan get
-
-                def _feed_wcol(_cx, _cbase, nsteps, Wb):
-                    """One proj column's weight slab for one phase.
-
-                    Single-channel (default): TWO contiguous puts on @inW so the
-                    shim-dma coalescer merges+tags them (air.coalesced_shim_feed =
-                    the cross-channel phase barrier); a single put would skip
-                    coalescing and lose that barrier.
-
-                    W_DUAL_CHAN: the slab is packed [low-row half | high-row half]
-                    (see pack_q4k_cascade(dual_chan=True)), so channel 0 takes the
-                    first half of the column -- every fan step's cy 0..NCY/2-1
-                    blocks -- and channel 1 the second. Each is still one contiguous
-                    run, and each is still fed as two puts so BOTH keep their
-                    coalesced tag and both appear in the phase group. A phase group
-                    is the 2*NCX distinct channels; the next phase's repeat opens a
-                    new group (AIRRtToNpuPass phase-barrier grouping).
-
-                    `_cx` is a Python int when W_DUAL_CHAN (per-column channels), and
-                    the scf.parallel bundle IV otherwise.
-                    """
-                    nch = 2 if W_DUAL_CHAN else 1
-                    cstep = wstep // nch  # this channel's per-step share
-                    span = nsteps * cstep  # elements per channel
-                    half = (nsteps // 2) * cstep  # step-aligned inner split
-                    for ci in range(nch):
-                        base = _cbase if ci == 0 else arith.addi(_cbase, idx(span))
-                        ch = _wname(ci, _cx)
-                        ix = [idx(0)] if W_DUAL_CHAN else [_cx]
-                        ChannelPut(
-                            ch,
-                            Wb,
-                            indices=ix,
-                            offsets=[base],
-                            sizes=[half],
-                            strides=[1],
-                        )
-                        ChannelPut(
-                            ch,
-                            Wb,
-                            indices=ix,
-                            offsets=[arith.addi(base, idx(half))],
-                            sizes=[span - half],
-                            strides=[1],
-                        )
-
-                def _feed_wcols(_wcol0, _colspan, nsteps):
-                    """Fan the phase's weight slab over the NCX proj columns.
-
-                    W_DUAL_CHAN uses per-column pinned channels, so the column index
-                    has to be a Python constant -> plain unrolled loop. Otherwise the
-                    bundle index must be an scf.parallel IV (canonical form; a
-                    temporal scf.for over a bundle index is a verifier error), and
-                    air-to-aie spatially unrolls it to the same per-column feeds.
-
-                    W_SPLIT wraps the WHOLE fan -- not each column -- in the weight-arg
-                    select, because AIRRtToNpuPass's cross-channel phase barrier opens
-                    a new phase group at every block boundary. A per-column switch puts
-                    each column in its own block, which shrinks the phase group from
-                    2*NCX channels to 2 and deadlocks the dispatch.
-                    """
-
-                    def _fan(Wb):
-                        if W_DUAL_CHAN:
-                            for _cxi in range(NCX):
-                                _cbase = (
-                                    _wcol0 + _cxi * _colspan
-                                    if isinstance(_wcol0, int)
-                                    else arith.addi(_wcol0, idx(_cxi * _colspan))
-                                )
-                                if isinstance(_cbase, int):
-                                    _cbase = idx(_cbase)
-                                _feed_wcol(_cxi, _cbase, nsteps, Wb)
-                            return
-                        _w0 = idx(_wcol0) if isinstance(_wcol0, int) else _wcol0
-                        for _cx in parallel_(NCX):
-                            _feed_wcol(
-                                _cx,
-                                arith.addi(_w0, arith.muli(_cx, idx(_colspan))),
-                                nsteps,
-                                Wb,
+                # ===== weight fan: per col MT peels NCY blocks/(i,j) -> cores ==
+                # Phase-agnostic flat ring (reproducer single w_buffer): W_FAN_STEPS
+                # = total (i,j) steps across all phases; each get fans NCY cy.
+                #
+                # W_DUAL_CHAN emits ONE SUCH RING PER SHIM CHANNEL, each owning a
+                # disjoint half of the column's cores -- @inW drives cy 0..NCY/2-1,
+                # @inW2 drives the rest. This is FLM's mem_C_1 exactly: shim ch0 on
+                # S2MM4 -> w_buffer[0:5120] -> MM2S0/1 -> rows 2/3, shim ch1 on
+                # S2MM5 -> w_buffer[5120:] -> MM2S2/3 -> rows 4/5, on two
+                # INDEPENDENT lock cycles. A SPATIAL split is what makes the two
+                # channels usable: they share no consumer, so neither is ever
+                # ordered against the other.
+                #
+                # A temporal split (@inW even fan steps / @inW2 odd) was tried and
+                # DEADLOCKS the first decode dispatch: it gives every core a single
+                # MM2S BD chain alternating between both channels' buffers, so the
+                # two shim channels are cross-coupled at every fan step. FLM has no
+                # such edge. Do not reintroduce it.
+                _fan_groups = (
+                    [(0, 0, NCY // 2), (1, NCY // 2, NCY)]
+                    if W_DUAL_CHAN
+                    else [(0, 0, NCY)]
+                )
+                for cx in range(NCX):
+                    for _ci, _cy0, _cy1 in _fan_groups:
+                        _wch = _wname(_ci, cx)
+                        for _ in air_api.sequential(W_FAN_STEPS):
+                            wf = air_api.alloc(
+                                [(NCY // (2 if W_DUAL_CHAN else 1)) * BLOCK_BF16],
+                                api_types.bf16,
+                                scope=_seg.private(),
+                                column=PCOL[cx],
                             )
+                            _CH[_wch].get(wf, indices=[0 if W_DUAL_CHAN else cx])
+                            for cy in range(_cy0, _cy1):
+                                # 1D fixed-offset read (reproducer w_buffer MM2S
+                                # shape) so AIR detects the 2-buffer rotation ->
+                                # count-free next_bd ring (NOT a repeat_count BD).
+                                _off = (cy - _cy0) * BLOCK_BF16
+                                _CH["wL2ToL1"].put(
+                                    wf[_off : _off + BLOCK_BF16], indices=[cx, cy]
+                                )
+                            air_api.dealloc(wf)
 
-                    if not W_SPLIT:
-                        _fan(W)
-                    elif _wsel[0] is None:
-                        # vocab waves: the lm-head buffer is a compile-time choice.
-                        _fan(_WBUFS[N_WGRP])
+                # ===== output assembly + id-demux egress (count-free ring) =====
+                # ONE for_ loop over all rounds -> count-free next_bd rings (NOT
+                # Python-unrolled, which overflows the 48-BD memtile limit). Per
+                # round: each group MT gathers its 4 leads' packets (asym, one
+                # header @0); the main MT daisy-chains the 2 groups (514); the
+                # egress (outY, packet) is demuxed by the routing header and
+                # relayed (rb) to the shim drain. NPH=1 -> all rounds id1 -> dest0;
+                # the put+get are interleaved in the same iteration so they
+                # pipeline across tiles (separate put-loop/get-loop would deadlock).
+                # DIAGNOSTIC (later43b): the assembly gather is NOT count-free, so
+                # it must be vocab-sized in vocab mode (as the validated standalone)
+                # -- else the col-0/1/6 assembly memtiles stall on outA rounds the
+                # vocab proj never produces. CDO-identity needs this count-free later.
+                def _egress(_nrc):
+                    for _r in air_api.sequential(_nrc):
+                        for g in range(N_GRP):
+                            grp = air_api.alloc(
+                                [GRP_ROWS],
+                                api_types.bf16,
+                                scope=_seg.private(),
+                                column=GRP_PCOL[g],
+                            )
+                            for k, (cx, pp) in enumerate(grp_leads(g)):
+                                off = 0 if k == 0 else HDR + k * PAIR_PAY
+                                sz = (HDR + PAIR_PAY) if k == 0 else PAIR_PAY
+                                _CH["outA"].get(grp[off : off + sz], indices=[cx, pp])
+                            _CH["toMain"].put(grp[0:GRP_ROWS], indices=[g])
+                            air_api.dealloc(grp)
+                        ml = air_api.alloc(
+                            [MAIN_ROWS],
+                            api_types.bf16,
+                            scope=_seg.private(),
+                            column=MAIN_PCOL,
+                        )
+                        for g in range(N_GRP):
+                            off = (
+                                0
+                                if g == 0
+                                else (GRP_ROWS + (g - 1) * LEADS_PER_GRP * PAIR_PAY)
+                            )
+                            sz = GRP_ROWS if g == 0 else LEADS_PER_GRP * PAIR_PAY
+                            _CH["toMain"].get(ml[off : off + sz], indices=[g])
+                        # id-demux source: emit the assembled 514 packet (kernel id in
+                        # the header) on ONE MM2S; the switchbox routes it to the dest
+                        # matching its id. One source emit per round.
+                        _CH["outY"].put(ml[0:MAIN_ROWS], indices=[0, 0])
+                        air_api.dealloc(ml)
+
+                if _seg_arm_i is not None:
+
+                    def _egr_voc():
+                        _egress(VOCAB_RNDS)
+                        yield_([])
+
+                    def _egr_dec():
+                        _egress(N_ROUNDS)
+                        yield_([])
+
+                    index_switch(
+                        [],
+                        _seg_arm_i,
+                        [0],
+                        case_body_builder=lambda op, i, cv: _egr_voc(),
+                        default_body_builder=lambda op: _egr_dec(),
+                    )
+                else:
+                    _egress(VOCAB_RNDS if LM_HEAD else N_ROUNDS)
+                # id-demux HOST dests (QKV id1, o-proj id4): per-round relay memtile
+                # -> host (strip demux already delivered pure 512). The gate-up dest
+                # (id8) is NOT here -- it goes DIRECTLY to the GLU tile (below).
+                for p in HOST_DRAIN:
+                    if p in MIXER_DESTS:
+                        continue  # consumed by the mixer herd (below)
+                    for _rp in air_api.sequential(ROUNDS_PER_DEST[p]):
+                        rb = air_api.alloc(
+                            [PAYLOAD],
+                            api_types.bf16,
+                            scope=_seg.private(),
+                            column=RELAY_COLS[p],
+                        )
+                        _CH["outY"].get(rb[0:PAYLOAD], indices=[0, p])
+                        _CH["toShim"].put(rb[0:PAYLOAD], indices=[p])
+                        air_api.dealloc(rb)
+
+                # ===== ATTN S1: the rope mixer (reference tile_2_3) =====
+                # QKV (dest0) -> rope_compute(qkv M, lut) -> q/k/v roped, then
+                # q -> the attention CUs and k/v -> the KV append.
+                #
+                # the reference-faithful: NO QKV staging memtile. The QKV
+                # (dest0) is assembled directly in this core's L1, mirroring
+                # layer.mlir mem_2_3 S2MM0. Removing the col-2 memtile relay is
+                # the fix for the fused vocab deadlock: in vocab mode dest0
+                # never flows, and an idle compute-tile S2MM does NOT stall the
+                # col-2 memtile that the vocab X-feed/rms share.
+                def _rope_body(_arm):
+                    _rc = _rope_h.private()
+                    a_qkv = air_api.alloc([M], api_types.bf16, scope=_rc)
+                    # the reference-faithful (layer.mlir mem_2_3 S2MM0): the rope COMPUTE
+                    # core assembles the 6 id1/dest0 demux rounds (512 each)
+                    # directly into its own L1 3072 buffer -- NO col-2 memtile
+                    # relay. Identical 6x512 offset gets as the old qkvmt (each
+                    # get consumes one stripped packet round), just landing in
+                    # L1. In vocab mode id1 never flows so this compute-tile
+                    # S2MM idles harmlessly.
+                    for _rq in range(M // PAYLOAD):
+                        _rn = PAYLOAD
+                        _off = _rq * PAYLOAD
+                        _CH["outY"].get(a_qkv[_off : _off + _rn], indices=[0, 0])
+                    a_lut = air_api.alloc([ROPE_LUT_LEN], api_types.bf16, scope=_rc)
+                    _CH["ropeLUT"].get(a_lut, indices=[0])
+                    a_q = air_api.alloc([DQ_PADDED], api_types.bf16, scope=_rc)
+                    a_k = air_api.alloc([DK], api_types.bf16, scope=_rc)
+                    a_v = air_api.alloc([DK], api_types.bf16, scope=_rc)
+                    rope_compute(a_q, a_k, a_v, a_qkv, a_lut, _arm)
+                    # S3a: feed flash attention (1 CU = CU0). q[0:512] -> qk
+                    # tile directly (MM2S0). k[0:128]+v[0:128] (CU0's 2 KV
+                    # heads) -> KV staging memtile on ONE MM2S (rope's 2nd
+                    # MM2S, like reference rope k/v packets) which splits them.
+                    # q reorder = pack_q (reference mem_5_1 [8,8,8]/[8,64,1]):
+                    # natural [qh,dh] -> [dc,qh,de], the kernel's q layout.
+                    # q (whole 2048) -> q broadcast memtile (1 rope MM2S);
+                    # the memtile fans out per-CU reordered (reference mem_5_1).
+                    _CH["ropeQ"].put(a_q[0:DQ_PADDED], indices=[0])
+                    if MULTIBLK:
+                        # the reference append: this token's roped K (all heads) and
+                        # raw V -> appendK/appendV -> KVC at APPEND_OFF. The
+                        # whole cache is then read back for the block loop.
+                        if KV_APPEND:
+                            _CH["appendK"].put(a_k[0:DK_TOT_A], indices=[0])
+                            _CH["appendV"].put(a_v[0:DK_TOT_A], indices=[0])
                     else:
-                        # Decode waves: one arm per weight group, differing ONLY in
-                        # which arg the puts name (_wcol0 is already group-relative).
-                        # The wave loop is unrolled before BD assignment, so the
-                        # selector is constant by then and the switch folds to its
-                        # single taken arm; the arms exist purely so each wave's BDs
-                        # can name a different arg.
-                        def _arm(g):
-                            _fan(_WBUFS[g])
-                            yield_([])
+                        # per COLUMN GROUP: that group's CUs' k then v on its
+                        # own packet channel (no cross-col FIFO interleave).
+                        for gi, (_col, cus) in enumerate(ATTN_COL_GROUPS):
+                            for _buf in (a_k, a_v):
+                                for c in cus:
+                                    _o = c * KVPC_DH
+                                    _CH["toAttnKV"].put(
+                                        _buf[_o : _o + KVPC_DH], indices=[gi]
+                                    )
+                    air_api.dealloc(a_qkv)
+                    air_api.dealloc(a_lut)
+                    air_api.dealloc(a_q)
+                    air_api.dealloc(a_k)
+                    air_api.dealloc(a_v)
 
-                        index_switch(
-                            [],
-                            _wsel[0],
-                            list(range(N_WGRP - 1)),
-                            case_body_builder=lambda op, i, cv: _arm(cv),
-                            default_body_builder=lambda op: _arm(N_WGRP - 1),
+                # BUG FIX (later43c): the rope arm MUST track the mode like
+                # proj/rms (0 in vocab). Hardcoded 1 kept rope in _dec()
+                # during vocab -> it stalled on the dest0 QKV gets (never
+                # produced in vocab) and never emitted the appendK/appendV
+                # the LM launch waits on -> TIMEOUT.
+                # the class arm: a sliding wave's rope spreads its heads
+                _arm_rope = _core_arm if PER_CLASS else _seg_arm
+
+                _rope_h = air_api.herd(
+                    range(1),
+                    name="rope",
+                    at=(RMS_PCOL, 3),
+                    link_with="rope.o",
+                    params=[air_api.rtp(_arm_rope)],
+                )
+
+                @_rope_h.body
+                def rope_h(tx):
+                    _arm = _rope_h.params[0].value
+
+                    def _dec():
+                        _rope_body(_arm)
+                        yield_([])
+
+                    def _voc():
+                        # gate-off 2026-07-15b: attn fully idle in vocab -> rope emits
+                        # NOTHING (no dummy appendK/appendV; _uni_voc drains neither).
+                        yield_([])
+
+                    index_switch(
+                        [],
+                        arith.index_cast(idx_t, _arm),
+                        [0],
+                        case_body_builder=lambda op, i, cv: _voc(),
+                        default_body_builder=lambda op: _dec(),
+                    )
+
+                # ===== ATTN S3a: 1-CU flash attention (reference tile_3_2/3_3) =====
+                # Proven attn_iso qk/kv herd pair: s_shared (segment-scope L1) is
+                # shared cross-tile (qk writes scores, kv reads). q from rope (direct
+                # to qk), k/v from rope via KV staging memtile (split). L=1 decode =>
+                # 1 block; the 15 pad keys are masked by L inside the kernels. o ->
+                # attnO host drain (S3a verification; S4 routes o -> o-proj X).
+                # q broadcast memtile (reference mem_5_1): get rope q (2048),
+                # fan out per-CU 512 reordered (pack_q [8,8,8]/[8,64,1]).
+                def _qmtb_dec():
+                    # Pinned: the derived column is template-length
+                    # dependent (qwen3-4b at ATTN_MAXL=128 lands on
+                    # mem_2_1, and that build times out on NPU2).
+                    qmtb = air_api.alloc(
+                        [DQ_PADDED],
+                        api_types.bf16,
+                        scope=_seg.private(),
+                        column=5,
+                        split=False,
+                    )
+                    _CH["ropeQ"].get(qmtb, indices=[0])
+                    for c in range(N_ATTN_CU):
+                        # pack_q (reference mem_5_1): natural [qh, dh] -> the
+                        # kernel's [dc, qh, de] mmul layout, dh = dc*8 + de.
+                        # rope emits PADDED Q (each CU's block is
+                        # Q_HEADS_PADDED_PER_CU heads incl ATTN_GROUPS_PADDING
+                        # zeros); CU c's block starts at c*Q_HEADS_PADDED_PER_CU.
+                        # llama pad=0 -> ==Q_HEADS_PER_CU (byte-identical).
+                        _qh0 = c * Q_HEADS_PADDED_PER_CU
+                        _CH["toAttnQ"].put(
+                            qmtb.reshape(DQ_PADDED // DH, DH // 8, 8).transpose(
+                                1, 0, 2
+                            )[:, _qh0 : _qh0 + Q_HEADS_PADDED_PER_CU, :],
+                            indices=[c, 0] if KV_PARTS > 1 else [c],
+                        )
+                    air_api.dealloc(qmtb)
+
+                # gate-off 2026-07-15b: q-broadcast is decode-only (vocab attn idle).
+                if _seg_arm_i is not None:
+
+                    def _q_voc():
+                        yield_([])
+
+                    def _q_dec():
+                        _qmtb_dec()
+                        yield_([])
+
+                    _arm_only(_seg_arm_i, _qmtb_dec)
+                else:
+                    _qmtb_dec()
+                # ===== N_ATTN_CU flash-attention CUs (reference 4-CU) =====
+                # KV block cache memtile(s): per-CU SEPARATE K/V natural buffers
+                # [key16,kvh2,dh64]; rope's token-0 K/V -> [0:128]; keys 1..15 pad
+                # (masked by L=1). Reorders == attn_stream toK/toV (PROVEN):
+                # nat -> pack_k/pack_v. The memtile gets rope's per-CU k then v
+                # (FIFO: k0..k{N-1}, v0..v{N-1}) and fans out reordered to each CU.
+                # L=1 (single-block) KV staging: rope's this-token k/v via
+                # toAttnKV -> akbs/avbs memtiles -> 1 toK/toV block per CU.
+                # MULTIBLK uses the DDR-cache l2_kv re-block in _make_cu instead
+                # (these memtiles would collide with l2_kv on cols 3/4).
+                if not MULTIBLK:
+
+                    def _kv_l2():
+                        return air_api.alloc(
+                            [16 * KVPC_DH],
+                            api_types.bf16,
+                            scope=_seg.private(),
+                            split=False,
                         )
 
-                for _layer in range(NLAYERS if a_iv is None else 1):
-                    _wbase = _lb(W_LAYER)  # weights slab for this layer
-                    if PER_CLASS and a_iv is not None:
-                        _wbase = idx(W_OFFS[-1])
-                        for _w in range(UNI_DEC - 2, -1, -1):
-                            _wbase = arith.select(
-                                arith.cmpi(arith.CmpIPredicate.eq, a_iv, idx(_w)),
-                                idx(W_OFFS[_w]),
-                                _wbase,
-                            )
-                    _wgi = None  # which weight buffer this decode wave reads
-                    if W_SPLIT and a_iv is not None:
-                        # Group index and group base, as nested selects over the group
-                        # boundaries. iv/G and iv%G would be the obvious spelling, but
-                        # airrt-to-npu's post-unroll fold set (AIRRtToNpuPass.cpp,
-                        # "Fold constant-condition launch-scope scf.index_switch")
-                        # carries cmpi/select/addi/subi/muli and NOT divui/remui -- so
-                        # those would leave the switch unfolded, and an index_switch
-                        # cannot parent aiex.dma_configure_task_for.
-                        _wgi = idx(N_WGRP - 1)
-                        _goff = idx((N_WGRP - 1) * W_GROUP)
-                        for _g in range(N_WGRP - 2, -1, -1):
-                            _gc = arith.cmpi(
-                                arith.CmpIPredicate.slt, a_iv, idx((_g + 1) * W_GROUP)
-                            )
-                            _wgi = arith.select(_gc, idx(_g), _wgi)
-                            _goff = arith.select(_gc, idx(_g * W_GROUP), _goff)
-                        # Offsets are relative to THIS group's buffer, so the span per
-                        # buffer is G*W_LAYER instead of UNI_DEC*W_LAYER.
-                        _wbase = arith.muli(arith.subi(a_iv, _goff), idx(W_LAYER))
-                    _rbase = _lb(RMS_LAYER)  # rms weights slab for this layer
-                    _pbase = _lb(PLE_LAYER) if PLE else None  # PLE slab
-                    _kbase = _lb(KV_LAYER)  # KV cache slab this layer APPENDS to
-
-                    # ...and the one it READS. Same thing unless the layer shares
-                    # another's cache. With KV_SRC both come from the compacted
-                    # slab map (KV_SLOT_WR / KV_SLOT_RD). Spelled as a
-                    # select chain over the wave index because airrt-to-npu's
-                    # post-unroll fold set carries cmpi/select/addi/subi/muli and
-                    # nothing else -- an unfolded switch here cannot parent
-                    # aiex.dma_configure_task_for (the same constraint the W_SPLIT
-                    # group base is written around).
-                    def _by_wave(vals):
-                        _b = idx(vals[-1])
-                        for _w in range(UNI_DEC - 2, -1, -1):
-                            _b = arith.select(
-                                arith.cmpi(arith.CmpIPredicate.eq, a_iv, idx(_w)),
-                                idx(vals[_w]),
-                                _b,
-                            )
-                        return _b
-
-                    def _kv_slot_base(slots):
-                        return _by_wave([s * KV_LAYER for s in slots])
-
-                    _kbase_rd = _kbase
-                    _ksel = None  # index into _kv_pairs when KV_BO_SPLIT
-                    if KV_BO_SPLIT:
-                        # (buffer, slab within buffer) for each wave's append and
-                        # read. A shared wave appends to the scratch slab and reads
-                        # its source's, which may be in different buffers, so the
-                        # switch is over (append buffer, read buffer) pairs.
-                        _G = KV_GROUP
-                        _wr = [(s // _G, s % _G) for s in KV_SLOT_WR]
-                        _rd = [(s // _G, s % _G) for s in KV_SLOT_RD]
-                        _kv_pairs = sorted({(w[0], r[0]) for w, r in zip(_wr, _rd)})
-                        _kbase = _kv_slot_base([o for _, o in _wr])
-                        _kbase_rd = _kv_slot_base([o for _, o in _rd])
-                        _ksel = _by_wave(
-                            [_kv_pairs.index((w[0], r[0])) for w, r in zip(_wr, _rd)]
+                    akbs = [_kv_l2() for c in range(N_ATTN_CU)]
+                    avbs = [_kv_l2() for c in range(N_ATTN_CU)]
+                    # per col group: get its CUs' k then v from toAttnKV[gi]
+                    # (matches rope's per-group put order; no cross-col FIFO).
+                    for gi, (_col, cus) in enumerate(ATTN_COL_GROUPS):
+                        for _bufs in (akbs, avbs):
+                            for c in cus:
+                                _CH["toAttnKV"].get(_bufs[c][0:KVPC_DH], indices=[gi])
+                    for c in range(N_ATTN_CU):
+                        _CH["toK"].put(
+                            akbs[c].reshape(16, KVPC_DH // 8, 8).transpose(1, 0, 2),
+                            indices=[c],
                         )
-                    elif KV_SRC and a_iv is not None:
-                        _kbase = _kv_slot_base(KV_SLOT_WR)
-                        _kbase_rd = _kv_slot_base(KV_SLOT_RD)
-                    _ybase = _lb(Y_LAYER)  # Y (host-drain) region for this layer
-                    if UNIFIED:
-                        _u1 = arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
-                        _u0 = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
-                        if a_iv is None:
-                            _uarm = _u1
+                        _CH["toV"].put(
+                            avbs[c]
+                            .reshape(2, 8, KVPC_DH // 8, 8)
+                            .transpose(0, 2, 1, 3),
+                            indices=[c],
+                        )
+                    for c in range(N_ATTN_CU):
+                        air_api.dealloc(akbs[c])
+                        air_api.dealloc(avbs[c])
+
+                # The herd being traced, whose private scope the CU bodies use.
+                _attn_cur = [None]
+
+                def _emit_part_herds(cus, leaf, Lc, core_arm, seg_arm_i, win=None):
+                    """Part 1's CUs, as their own herd, and the merge cores
+                    that fold each head group's two partial results into
+                    its @attnO."""
+                    shs = [t[0] for t in cus[N_ATTN_CU:]]
+                    (_q0, _r0, _), (_q1, _, _) = ATTN_CU_LOC_P1
+                    assert _q1 == _q0 + 1
+
+                    def _gate(arm, body):
+                        if seg_arm_i is None:
+                            body()
+                            return
+                        _arm_only(arith.index_cast(idx_t, arm), body)
+
+                    def _p1(tx, ty, sl, Lh, arm=None):
+                        _isc0 = arith.cmpi(arith.CmpIPredicate.eq, tx, idx(0))
+                        _ifc = IfOp(_isc0, [], has_else=True)
+                        for _br, _g in (
+                            (_ifc.thenRegion, 0),
+                            (_ifc.elseRegion, 1),
+                        ):
+                            with InsertionPoint(_br.blocks[0]):
+                                leaf(ty, N_ATTN_CU + _g, sl[_g], Lh, 0, arm)
+                                yield_([])
+
+                    _p1_params = [air_api.rtp(Lc)]
+                    if seg_arm_i is not None:
+                        _p1_params.append(air_api.rtp(core_arm))
+                    if win is not None:
+                        _p1_params.append(air_api.rtp(win))
+                    _p1_h = air_api.herd(
+                        [range(2), range(2)],
+                        name="attn_blk_p1",
+                        at=(_q0, _r0),
+                        params=_p1_params,
+                    )
+
+                    @_p1_h.body
+                    def attn_p1(_tx_ix, _ty_ix):
+                        _attn_cur[0] = _p1_h
+                        _tx, _ty = _raw(_tx_ix), _raw(_ty_ix)
+                        sl = list(shs)
+                        Lh = _p1_h.params[0].value
+                        if win is not None:
+                            Lh = arith.ori(Lh, _p1_h.params[-1].value)
+                        arm = _p1_h.params[1].value if seg_arm_i is not None else None
+                        _gate(arm, lambda: _p1(_tx, _ty, sl, Lh, arm))
+
+                    _mops = [air_api.rtp(core_arm)] if seg_arm_i is not None else []
+                    (_mc, _mr0), (_mc1, _mr1) = ATTN_MERGE_LOC
+                    assert _mc1 == _mc and _mr1 == _mr0 + 1
+                    _mg_h = air_api.herd(
+                        [range(1), range(2)],
+                        name="attn_merge",
+                        at=(_mc, _mr0),
+                        params=_mops,
+                    )
+
+                    def _merge(g):
+                        _mp = _mg_h.private()
+                        p0 = air_api.alloc(
+                            [DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU],
+                            api_types.bf16,
+                            scope=_mp,
+                        )
+                        _CH["attnP"].get(p0, indices=[g])
+                        p1 = air_api.alloc(
+                            [DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU],
+                            api_types.bf16,
+                            scope=_mp,
+                        )
+                        _CH["attnP"].get(p1, indices=[g + N_ATTN_CU])
+                        o = air_api.alloc([DQ_PADDED_PER_CU], api_types.bf16, scope=_mp)
+                        attn_merge(p0, p1, o)
+                        # o un-interleave, as the CU's own put does
+                        _CH["attnO"].put(
+                            o[0 : Q_HEADS_PER_CU * DH]
+                            .reshape(DH // 8, Q_HEADS_PER_CU, 8)
+                            .transpose(1, 0, 2),
+                            indices=[g],
+                        )
+                        air_api.dealloc(p0)
+                        air_api.dealloc(p1)
+                        air_api.dealloc(o)
+
+                    def _mg(ty):
+                        _is0 = arith.cmpi(arith.CmpIPredicate.eq, ty, idx(0))
+                        _ifm = IfOp(_is0, [], has_else=True)
+                        for _br, _g in (
+                            (_ifm.thenRegion, 0),
+                            (_ifm.elseRegion, 1),
+                        ):
+                            with InsertionPoint(_br.blocks[0]):
+                                _merge(_g)
+                                yield_([])
+
+                    @_mg_h.body
+                    def attn_mg(_tx_ix, _ty_ix):
+                        arm = _mg_h.params[0].value if _mops else None
+                        _gate(arm, lambda: _mg(_raw(_ty_ix)))
+
+                def _make_cu(c):
+                    col, qk_row, kv_row = (
+                        ATTN_CU_LOC[c]
+                        if c < N_ATTN_CU
+                        else ATTN_CU_LOC_P1[c - N_ATTN_CU]
+                    )
+                    # Shared across this CU's qk and kv cores: air-to-aie
+                    # infers the pair from the cross-core RAW.
+                    a_sh = air_api.alloc([SSZ_BLK], api_types.bf16, scope=_seg.shared())
+
+                    if MULTIBLK:
+                        # ===== reproducer model A: online-softmax block loop
+                        # over ATTN_ROUNDS=(L+15)/16 KV blocks. Per-CU state
+                        # m/c (qk) and y/l (kv) persists across blocks (reset
+                        # on blk==0 in-kernel); attn_kv_fin normalizes after
+                        # the last block. Lh = RTP_L herd operand (kernel masks
+                        # the last partial block). Compute proven in attn_iso.
+                        L_c = (
+                            _seg_Lw
+                            if _seg_Lw is not None
+                            else arith.ConstantOp(
+                                IntegerAttr.get(i32, ATTN_L), None
+                            ).result
+                        )
+
+                        # per-block KV staging ring (attn_iso PASS): fresh kvb
+                        # per block -> count-free ping-pong ring (1 fill : 1
+                        # read). Each block: get this block's [K|V] from the
+                        # readback (inKV) then re-block to toK/toV. Strides
+                        # mirror attn_iso exactly.
+                        # gate-off 2026-07-15b: KV re-block (inKV get + toK/toV put)
+                        # is DECODE-ONLY. In vocab the attn cores are idle (empty
+                        # index_switch case) so they neither need toK/toV nor consume
+                        # the 4-slot count-free KV memtile ring (mem_tile_3_1/4_1) --
+                        # that ring drain was the 16dec+3voc-then-hang bug.
+                        def _reblock_dec():
+                            if KV_SPLIT:
+                                # the reference mem_3_1: per col GROUP, separate K/V buffers each
+                                # with its own count-free ring (independent S2MM fill from
+                                # inKV_K / inKV_V). Emit ONCE per group (on the lead CU);
+                                # the lead produces toK/toV for every CU in the group. This
+                                # removes the shared-buffer backward edge (qk-K no longer
+                                # lock-chained to kv-V drain).
+                                _kvp = c // N_ATTN_CU
+                                _gi = ATTN_CU_GROUP[c % N_ATTN_CU]
+                                _gcol, _cus = ATTN_COL_GROUPS[_gi]
+                                if c % N_ATTN_CU != _cus[0]:
+                                    return
+                                _gw = KVPC_DH if KV_REPLICATED else len(_cus) * KVPC_DH
+                                for _blk in air_api.sequential(
+                                    idx(ATTN_ROUNDS // KV_PARTS)
+                                    if _kvp > 0 or KV_PARTS > 1
+                                    else _seg_rounds()
+                                ):
+                                    _mcol = (col, col) if _kvp == 0 else KV_PART_MCOL
+
+                                    def _kvbuf(_col):
+                                        return air_api.alloc(
+                                            [
+                                                (
+                                                    16 * KVPC_DH
+                                                    if KV_REPLICATED
+                                                    else 2 * 16 * KVPC_DH
+                                                )
+                                            ],
+                                            api_types.bf16,
+                                            scope=_seg.private(),
+                                            column=_col,
+                                        )
+
+                                    _kbuf = _kvbuf(_mcol[0])
+                                    _vbuf = _kvbuf(_mcol[1])
+                                    _CH[_kv_chan("inKV_K", _kvp)].get(
+                                        _kbuf, indices=[_gi]
+                                    )
+                                    _CH[_kv_chan("inKV_V", _kvp)].get(
+                                        _vbuf, indices=[_gi]
+                                    )
+                                    _dsts = (
+                                        [(0, [_kvp, 0])]
+                                        if KV_REPLICATED
+                                        else [
+                                            (_lc * KVPC_DH, [_cc])
+                                            for _lc, _cc in enumerate(_cus)
+                                        ]
+                                    )
+                                    for _lane, _ix in _dsts:
+                                        # The kernel's [dc, key, de] layout.
+                                        _CH["toK"].put(
+                                            _kbuf.reshape(16, _gw)[
+                                                :, _lane : _lane + KVPC_DH
+                                            ]
+                                            .reshape(16, KVPC_DH // 8, 8)
+                                            .transpose(1, 0, 2),
+                                            indices=_ix,
+                                        )
+                                        # V: two 8-position halves.
+                                        _CH["toV"].put(
+                                            _vbuf.reshape(2, 8, _gw)[
+                                                :, :, _lane : _lane + KVPC_DH
+                                            ]
+                                            .reshape(2, 8, KVPC_DH // 8, 8)
+                                            .transpose(0, 2, 1, 3),
+                                            indices=_ix,
+                                        )
+                                    air_api.dealloc(_kbuf)
+                                    air_api.dealloc(_vbuf)
+                                return
+                            # ROLLED (was Python for blk in range(ATTN_ROUNDS)): AIR for_
+                            # -> count-free 2-buffer ring on the memtile (mirror the
+                            # weight-fan) so large ATTN_L stays under the 16-BD limit.
+                            # Fresh kvb per iter (no_split, memtile_col) = the share-ring
+                            # pattern AIR lowers to next_bd rotation, not a repeat_count BD.
+                            for _blk in air_api.sequential(_seg_rounds()):
+                                kvb = air_api.alloc(
+                                    [2 * 16 * KVPC_DH],
+                                    api_types.bf16,
+                                    scope=_seg.private(),
+                                    column=col,
+                                )
+                                _CH["inKV"].get(kvb, indices=[c])
+                                _CH["toK"].put(
+                                    kvb[0 : 16 * KVPC_DH]
+                                    .reshape(16, KVPC_DH // 8, 8)
+                                    .transpose(1, 0, 2),
+                                    indices=[c],
+                                )
+                                # Raw: the V half starts past dim 0's extent.
+                                ChannelPut(
+                                    "toV",
+                                    kvb.value,
+                                    indices=[idx(c)],
+                                    offsets=[idx(2), idx(0), idx(0), idx(0)],
+                                    sizes=[
+                                        idx(2),
+                                        idx(KVPC_DH // 8),
+                                        idx(8),
+                                        idx(8),
+                                    ],
+                                    strides=[
+                                        idx(8 * KVPC_DH),
+                                        idx(8),
+                                        idx(KVPC_DH),
+                                        idx(1),
+                                    ],
+                                )
+                                air_api.dealloc(kvb)
+
+                        _gated = _seg_arm_i is not None
+                        if _gated:
+
+                            def _rb_voc():
+                                yield_([])
+
+                            def _rb_dec():
+                                _reblock_dec()
+                                yield_([])
+
+                            _arm_only(_seg_arm_i, _reblock_dec)
                         else:
-                            _ucmp = arith.cmpi(
-                                arith.CmpIPredicate.slt, a_iv, idx(UNI_DEC)
-                            )
-                            _uarm = _class_arm(a_iv, arith.select(_ucmp, _u1, _u0))
-                        _uarm_i = arith.index_cast(idx_t, _uarm)
+                            _reblock_dec()
 
-                        def _uni_voc():
-                            _wsel[0] = None  # lm-head buffer, statically known
-                            # W_SPLIT gives the lm-head its own buffer, so its slabs
-                            # start at 0 instead of after all UNI_DEC layer slabs.
-                            # The non-split expression is kept verbatim (constants
-                            # materialize in the same order) so the IR stays
-                            # byte-identical when the knob is off.
-                            if W_SPLIT:
-                                _vwb = arith.muli(
-                                    arith.subi(a_iv, idx(UNI_DEC)),
-                                    idx(VOCAB_W_BLOCKS * BLOCK_BF16),
+                        def _core_rounds(Lh):
+                            """ceil(Lh/16) as a core-side loop bound.
+
+                            Lh is the RTP-L herd block-arg, so this is opaque to
+                            folding and survives to core codegen as a real runtime
+                            trip count -- the same count the shim's readback BD
+                            pushes, which is what keeps the core off a channel get
+                            that never arrives. Without either knob it is
+                            ATTN_ROUNDS and the far blocks are masked.
+                            """
+                            if not (DYNSEQ_TRIP or RT_ROUNDS):
+                                return idx(ATTN_ROUNDS)
+                            _s = arith.addi(
+                                _rtp_l(Lh),
+                                arith.ConstantOp(IntegerAttr.get(i32, 15), None).result,
+                            )
+                            _q = arith.divui(
+                                _s,
+                                arith.ConstantOp(IntegerAttr.get(i32, 16), None).result,
+                            )
+                            if KV_PAIRS:
+                                _c1 = lambda v: arith.ConstantOp(
+                                    IntegerAttr.get(i32, v), None
+                                ).result
+                                _q = arith.andi(
+                                    arith.addi(_q, _c1(KV_BLK_ALIGN - 1)),
+                                    _c1(-KV_BLK_ALIGN),
                                 )
-                            else:
-                                _vwb = arith.addi(
-                                    idx(W_DEC),
-                                    arith.muli(
-                                        arith.subi(a_iv, idx(UNI_DEC)),
-                                        idx(VOCAB_W_BLOCKS * BLOCK_BF16),
-                                    ),
-                                )
-                            _vyb = arith.addi(
-                                idx((HOST_ROUNDS + LAYER_RNDS) * PAYLOAD),
-                                arith.muli(
-                                    arith.subi(a_iv, idx(UNI_DEC)),
-                                    idx(VOCAB_SIZE_PADDED),
+                            return arith.index_cast(idx_t, _q)
+
+                        def _core_first(Lh):
+                            """attn_window_lo(L) / 16: the block the window opens in.
+
+                            0 without DECODE_RT_WINDOW, and on any wave whose
+                            RTP word carries no window.
+                            """
+                            if not RT_WINDOW:
+                                return idx(0)
+                            _c = lambda v: arith.ConstantOp(
+                                IntegerAttr.get(i32, v), None
+                            ).result
+                            L = _rtp_l(Lh)
+                            w = arith.andi(arith.shrui(Lh, _c(20)), _c(0x7FF))
+                            w = arith.shli(w, _c(4))
+                            _open = arith.andi(
+                                arith.cmpi(arith.CmpIPredicate.ne, w, _c(0)),
+                                arith.cmpi(arith.CmpIPredicate.ugt, L, w),
+                            )
+                            _lo = arith.shrui(arith.subi(L, w), _c(4))
+                            if KV_PAIRS:
+                                _lo = arith.andi(_lo, _c(-KV_BLK_ALIGN))
+                            return arith.index_cast(
+                                idx_t, arith.select(_open, _lo, _c(0))
+                            )
+
+                        def _part_range(Lh, _c, _n):
+                            """CU _c's blocks up to _n: its part's half."""
+                            _f = _core_first(Lh)
+                            if KV_PARTS == 1:
+                                return _f, _n
+                            _mid = arith.addi(
+                                _f, arith.divui(arith.subi(_n, _f), idx(2))
+                            )
+                            return (_f, _mid) if _c < N_ATTN_CU else (_mid, _n)
+
+                        def _qk_body(sh, Lh, _c, _arm=None):
+                            _ac = _attn_cur[0].private()
+                            a_q = air_api.alloc(
+                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
+                            )
+                            _CH["toAttnQ"].get(
+                                a_q,
+                                indices=(
+                                    [_c % N_ATTN_CU, _c // N_ATTN_CU]
+                                    if KV_PARTS > 1
+                                    else [_c]
                                 ),
                             )
-                            # ===== LM head (IS_ATTN=0), the reference gen_lm_head_seq analog =====
-                            # Same device, RTP arm=0: the proj cores run ONE vocab phase
-                            # (VOCAB_I2 row-pairs x NBJ col-blocks, id4 -> RMS_DEST) and the
-                            # rms core does final rmsnorm(x) then forwards VOCAB_RNDS logit
-                            # rounds out via layerOut. Feed: x + final rms weight + vocab
-                            # weights; drain VOCAB_SIZE_PADDED logits into Y. No attn/rope/
-                            # glu/KV feeds (those herds are parked -- RTP-unarmed -- so they
-                            # need no input; feeding them would only back-pressure).
-                            ChannelPut("rmsX", X, offsets=[0], sizes=[K], strides=[1])
-                            # real-lm-head final norm (model.norm.weight): a DEDICATED slot
-                            # after the [in|post]*UNI_DEC rms slabs + 64-wide rope LUT, so the
-                            # vocab rmsnorm uses the true final norm -- NOT layer-0's in_LN
-                            # (mirrors decoding_layer's separate final_rms_weight).
-                            # final norm sits AFTER the rope region: llama has ONE shared
-                            # rope LUT (ROPE_W_LEN), per-layer models have UNI_DEC slabs.
-                            _final_norm_off = (
-                                UNI_DEC * RMS_LAYER
-                                + (UNI_DEC if ROPE_W_PER_LAYER else 1) * ROPE_W_LEN
-                            )
-                            if N_NORMS >= 4:
-                                # Gemma: rmsW/rmsW2 are 2K (two norms packed). Put final_norm
-                                # in rmsW's HI half (lm_head reads it via rms_norm_hi_aie); the
-                                # LO half is the last rope-region K -- a harmless in-bounds
-                                # dummy ([_final_norm_off-K .. +2K] is the BO's last 2K). rmsW2
-                                # is a 2K dummy. Keeps the shared packet group hole-free.
-                                ChannelPut(
-                                    "rmsW",
-                                    RMS,
-                                    offsets=[_final_norm_off - K],
-                                    sizes=[2 * K],
-                                    strides=[1],
-                                )
-                                ChannelPut(
-                                    "rmsW2",
-                                    RMS,
-                                    offsets=[0],
-                                    sizes=[2 * K],
-                                    strides=[1],
-                                )
-                            else:
-                                ChannelPut(
-                                    "rmsW",
-                                    RMS,
-                                    offsets=[_final_norm_off],
-                                    sizes=[K],
-                                    strides=[1],
-                                )
-                                if POST_RMS:
-                                    # DUMMY post-LN weight: rmsW2 is decode-only but packet-
-                                    # muxes onto the same shim MM2S as the vocab-active rmsX
-                                    # (rms tile has only 2 S2MM). Feeding + consuming a dummy
-                                    # in vocab keeps that packet group hole-free so the vocab
-                                    # tail doesn't stall (consumed by _rms_lm_head dummy get).
-                                    ChannelPut(
-                                        "rmsW2",
-                                        RMS,
-                                        offsets=[0],
-                                        sizes=[K],
-                                        strides=[1],
+                            a_m = air_api.alloc([16], api_types.bf16, scope=_ac)
+                            a_cc = air_api.alloc([8], api_types.f32, scope=_ac)
+                            # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
+                            # block-arg (opaque region arg -> not const-folded -> stays a
+                            # runtime scf.for bound; the AIE core loops per the RTP-L the
+                            # shim writes, exactly like the reference's in-core rounds=(L+15)/16).
+                            # unrollSCFFors only unrolls all-constant loops, so this
+                            # survives to core codegen as a real runtime loop.
+                            _nblk_qk = _core_rounds(Lh)
+                            _step = 2 if KV_PAIRS else 1
+                            if KV_PARTS > 1:
+                                attn_qk_reset(a_m)
+                            for _blk in for_(
+                                *_part_range(Lh, _c, _nblk_qk),
+                                idx(_step),
+                            ):
+                                # Not left to the ping-pong pass: its remainder trip on a
+                                # runtime count reads the wrong buffer. KV_PAIRS unrolls by
+                                # hand over an even count instead.
+                                for _o in range(_step):
+                                    a_k = air_api.alloc(
+                                        [16 * KVPC_DH], api_types.bf16, scope=_ac
                                     )
-                            # vocab weight feed: round-major, NCY-fanned. Python-unrolled
-                            # (NOT an AIR for_ -- a launch-scope for_ DEADLOCKS the shim
-                            # sequence). inW puts are issue_token=false so the shim reuses BD
-                            # IDs -> many puts fit (decode feeds ~464/col fine). With the 9->1
-                            # collapse (UNI_LM=1, VOCAB_CHUNK_I2=126) this is 2016 puts/col;
-                            # the shim BD-reuse absorbs them (the wave itself is now enabled by
-                            # the value-1 xnorm re-broadcast in _rms_lm_head -- see there).
-                            # Spatial fan over the NCX vocab-weight columns: bundle index
-                            # @inW[cx] is an scf.parallel IV (canonical form). Each column
-                            # is one contiguous DDR block fed as two halves so the shim-dma
-                            # coalescer merges+tags them (see the decode feed).
-                            assert VOCAB_PER_COL % NCY == 0
-                            _colspan = VOCAB_PER_COL * blk
-                            _feed_wcols(_vwb, _colspan, VOCAB_PER_COL // NCY)
-                            # ATTENTION FULLY GATED OFF in vocab (gate-off 2026-07-15b):
-                            # the 8 attn cores' bodies index_switch to an empty idle case
-                            # in vocab, and every launch-scope attn channel (ropeLUT,
-                            # appendK/appendV, inKV, toAttnQ/toK/toV, attnO->xnorm) is
-                            # emitted ONLY in the decode branch. So NOTHING attn is fed or
-                            # drained in vocab -- no dummy pairing needed, and the 4-slot
-                            # count-free KV memtile ring is never touched (was the 3-vocab
-                            # hang). _xc_voc already excludes OPROJ_REFEED, so the xnorm
-                            # convergence stays balanced with omtb producing no o-proj here.
-                            # drain logits (natural order): rms LM branch
-                            # forwards VOCAB_RNDS x PAYLOAD via layerOut; ONE 2D-strided get.
-                            ChannelGet(
-                                (
-                                    "layerOut"
-                                    if (
-                                        not PLE
-                                        or PLE_SHARED_RES
-                                        or PLE_BYPASS in (4, 6)
-                                    )
-                                    else "pleOut"
-                                ),
-                                Y,
-                                indices=[idx(0)],
-                                offsets=[_vyb],
-                                sizes=[VOCAB_RNDS, PAYLOAD],
-                                strides=[PAYLOAD, 1],
-                            )
-                            yield_([])
-
-                        def _uni_dec():
-                            _wsel[0] = _wgi  # runtime group index (None if unsplit)
-                            # raw X (@xy) + rms weight (@rmsin) to the rms producer core; the
-                            # on-chip rms normalizes + re-feeds X (see refeed()). X is
-                            # in-place (offset 0 every layer -- the chained hidden state).
-                            ChannelPut("rmsX", X, offsets=[0], sizes=[K], strides=[1])
-
-                            def _emit_ple_feed(feeds):
-                                # feeds: which of the p(roj), g(ate), u(p) feeds
-                                # to emit. Gate and up are deferred into the
-                                # phase loop, past the last phase's weight
-                                # feed: the gate core takes no weights until the
-                                # rms core's post-FFN residual, and that needs
-                                # every phase's weights.
-                                if not PLE or PLE_BYPASS:
-                                    return
-                                # This layer's PLE slab, same _lb form the rms /
-                                # KV / Y slabs use.
-                                _pb = _pbase
-
-                                def _pput(dest, buf, off, sz, n=1):
-                                    """n consecutive sz-element packets from off,
-                                    as one shim task: the outer dim becomes the
-                                    task's repeat count, and every repeat is a
-                                    packet of its own."""
-                                    _up = PLE_UP_CHAN and dest == PLE_DEST_UP
-                                    ChannelPut(
-                                        "pleWu" if _up else "pleW",
-                                        buf,
+                                    _CH["toK"].get(
+                                        a_k,
                                         indices=(
-                                            [idx(0)] if _up else [idx(0), idx(dest)]
+                                            [_c // N_ATTN_CU, _c % N_ATTN_CU]
+                                            if KV_REPLICATED
+                                            else [_c]
                                         ),
-                                        offsets=[0, 0, 0, off],
-                                        sizes=[n, 1, 1, sz],
-                                        strides=[sz, sz, sz, 1],
                                     )
-
-                                def _pw(dest, blk0, n):
-                                    """n weight blocks starting at block blk0.
-
-                                    One block per packet: a packet spanning the
-                                    whole run hangs the dispatch
-                                    (DECODE_PLE_W_ONESHOT=1, kept as the
-                                    negative).
-                                    """
-                                    _o = arith.addi(_pb, idx(blk0 * PLE_BLK))
-                                    if PLE_W_ONESHOT:
-                                        _pput(dest, PLEW, _o, n * PLE_BLK)
+                                    _b = arith.addi(_blk, idx(_o)) if _o else _blk
+                                    blk_c = arith.index_cast(i32, _b)
+                                    if KV_PAIRS:
+                                        a_s = air_api.alloc(
+                                            [SSZ_BLK], api_types.bf16, scope=_ac
+                                        )
+                                        attn_qk_blk(a_q, a_k, a_m, a_cc, a_s, blk_c, Lh)
+                                        _CH["toS"].put(a_s, indices=[_c])
+                                        air_api.dealloc(a_s)
                                     else:
-                                        _pput(dest, PLEW, _o, PLE_BLK, n)
+                                        attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
+                                    air_api.dealloc(a_k)
+                                yield_([])
+                            air_api.dealloc(a_q)
+                            air_api.dealloc(a_m)
+                            air_api.dealloc(a_cc)
 
-                                # ORDER IS THE CONTRACT, TWICE OVER.
-                                #
-                                # Within a destination, the puts must match the
-                                # order its core gets them.
-                                #
-                                # ACROSS destinations, the order decides whether
-                                # the design deadlocks. All three streams share
-                                # one shim MM2S, so a destination whose core is
-                                # not ready blocks every destination behind it.
-                                # The gate core waits on @toPle, which needs
-                                # @pliOut from the proj core, which needs ITS
-                                # weights, so PROJ COMES FIRST; then gate, then
-                                # up.
-                                #
-                                # dest 1 (proj). x0 is the TOKEN EMBEDDING and
-                                # is layer-invariant -- offset 0 every layer,
-                                # unlike X which is the chained hidden state.
-                                # Its own BO for that reason.
-                                #
-                                # The emb/norm_w pair comes AFTER the weights
-                                # because that is the order pleproj_h gets them:
-                                # it projects first and only then reads the two
-                                # vectors its tail needs. Sending them earlier
-                                # hands the core's first weight get a 256-element
-                                # vector instead of an 8192 block, and the
-                                # dispatch hangs (observed: ERT_CMD_STATE_TIMEOUT).
-                                def _feed_proj():
-                                    ChannelPut(
-                                        "pleX",
-                                        PLEX0,
-                                        indices=[idx(0)],
-                                        offsets=[idx(0)],
-                                        sizes=[idx(K)],
-                                        strides=[idx(1)],
-                                    )
-                                    if _w_fed("proj"):
-                                        _pw(
-                                            PLE_DEST_PROJ,
-                                            PLE_NBLK_DOWN,
-                                            PLE_NBLK_DOWN,
-                                        )
-                                    for _o in (PLE_EMB_OFF, PLE_NORMW_OFF):
-                                        ChannelPut(
-                                            "pleX",
-                                            PLEW,
-                                            indices=[idx(0)],
-                                            offsets=[arith.addi(_pb, idx(_o))],
-                                            sizes=[idx(PLI_D)],
-                                            strides=[idx(1)],
-                                        )
-                                    if PLE_SHARED_RES:
-                                        # The UP core's norm weight and scale.
-                                        # They are the gate's to forward, but on
-                                        # the gate's weight channel they are a
-                                        # second BD task and it has no third
-                                        # S2MM to split them onto. This core
-                                        # does, and it already has a flow to the
-                                        # gate. One transfer: the slab stores
-                                        # them adjacently and so does the gate's
-                                        # bundle.
-                                        ChannelPut(
-                                            "pleX",
-                                            PLEW,
-                                            indices=[idx(0)],
-                                            offsets=[
-                                                arith.addi(_pb, idx(PLE_UPNORMW_OFF))
-                                            ],
-                                            sizes=[idx(K + PLE_SCALE_PAD)],
-                                            strides=[idx(1)],
-                                        )
-
-                                def _feed_gate():
-                                    # dest 0 (gate): its own weights, then the
-                                    # UP core's norm weight and scale, which this
-                                    # core forwards in the @gateOut bundle.
-                                    if PLE_FUSED_GATE:
-                                        # The first half of the output tiles on
-                                        # @pleW, the second on @pleWg.
-                                        _half = PLE_NBLK_DOWN // 2
-
-                                        def _wg(blk0, n):
-                                            ChannelPut(
-                                                "pleWgIn",
-                                                PLEW,
-                                                offsets=[
-                                                    arith.addi(_pb, idx(blk0 * PLE_BLK))
-                                                ],
-                                                sizes=[idx(n * PLE_BLK)],
-                                                strides=[idx(1)],
-                                            )
-
-                                        _pw(PLE_DEST_GATE, 0, _half)
-                                        _wg(_half, _half)
-                                        # the up projection, split the same way
-                                        _u0, _uh = 2 * PLE_NBLK_DOWN, PLE_NBLK_UP // 2
-                                        _pw(PLE_DEST_GATE, _u0, _uh)
-                                        _wg(_u0 + _uh, _uh)
-                                    elif _w_fed("gate"):
-                                        _pw(PLE_DEST_GATE, 0, PLE_NBLK_DOWN)
-
-                                def _feed_up():
-                                    if PLE_FUSED_GATE:
-                                        return
-                                    # dest 2 (up): ONE uniform block size, and
-                                    # nothing else. The norm weight and scale
-                                    # ride the gate's stream now -- see there.
-                                    if _w_fed("up"):
-                                        _pw(
-                                            PLE_DEST_UP,
-                                            2 * PLE_NBLK_DOWN,
-                                            PLE_NBLK_UP,
-                                        )
-                                    if not PLE_SHARED_RES:
-                                        _pput(
-                                            PLE_DEST_UP,
-                                            PLEW,
-                                            arith.addi(_pb, idx(PLE_UPNORMW_OFF)),
-                                            K,
-                                        )
-                                        _pput(
-                                            PLE_DEST_UP,
-                                            PLEW,
-                                            arith.addi(_pb, idx(PLE_SCALE_OFF)),
-                                            PLE_SCALE_PAD,
-                                        )
-
-                                _feeders = {
-                                    "p": _feed_proj,
-                                    "g": _feed_gate,
-                                    "u": _feed_up,
-                                }
-                                for _c in "pgu":
-                                    if _c in feeds:
-                                        _feeders[_c]()
-
-                            if N_NORMS >= 4:
-                                # Gemma: pack two norms per 2K channel -- rmsW =
-                                # [input | post_attn] (slab 0..2K), rmsW2 = [pre_ffn |
-                                # post_ffn] (slab 2K..4K). Keeps the rms tile at <=4 packet
-                                # ids per S2MM port; the lo/hi kernels slice each half.
-                                ChannelPut(
-                                    "rmsW",
-                                    RMS,
-                                    offsets=[_rbase],
-                                    sizes=[2 * K],
-                                    strides=[1],
-                                )
-                                ChannelPut(
-                                    "rmsW2",
-                                    RMS,
-                                    offsets=[_lo(_rbase, 2 * K)],
-                                    sizes=[2 * K],
-                                    strides=[1],
-                                )
-                            else:
-                                ChannelPut(
-                                    "rmsW",
-                                    RMS,
-                                    offsets=[_rbase],
-                                    sizes=[K],
-                                    strides=[1],
-                                )
-                                if POST_RMS:
-                                    # post_attention_layernorm weight on its own channel.
-                                    ChannelPut(
-                                        "rmsW2",
-                                        RMS,
-                                        offsets=[_lo(_rbase, K)],
-                                        sizes=[K],
-                                        strides=[1],
-                                    )
-                            # The proj core needs nothing but x0, so its feed
-                            # goes out with the wave's first puts and streams
-                            # under the layer. Gate and up stay deferred (see
-                            # _emit_ple_feed); feeding the gate this early too
-                            # is slower, its blocks then wait in the network
-                            # for the residual.
-                            _emit_ple_feed("p")
-                            # rope LUT: sits after all UNI_DEC rms slabs in arg2. Llama:
-                            # ONE per-position LUT SHARED across layers (single theta) at a
-                            # layer-independent offset. ROPE_W_PER_LAYER (gemma/qwen3
-                            # qk-norm, qwen2.5 q/k/v bias): rope_w DIFFERS PER LAYER, so
-                            # index a per-wave slab (UNI_DEC contiguous rope_w slabs, offset
-                            # _lut_off + a_iv*ROPE_W_LEN). UNIFIED sizes arg2 for UNI_DEC decode
-                            # waves (module-gen forces NLAYERS=1, which would misplace it).
-                            _lut_off = (UNI_DEC * RMS_LAYER) if MULTIBLK else 0
-                            _rope_off = (
-                                _lo(_lb(ROPE_W_LEN), _lut_off)
-                                if (ROPE_W_PER_LAYER and MULTIBLK)
-                                else _lut_off
+                        def _kv_body(sh, Lh, _c, _arm=None):
+                            _ac = _attn_cur[0].private()
+                            a_y = air_api.alloc(
+                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac
                             )
-
-                            ChannelPut(
-                                "ropeLUT",
-                                RMS,
-                                offsets=[_rope_off],
-                                sizes=[ROPE_LUT_LEN],
-                                strides=[1],
+                            a_l = air_api.alloc([16], api_types.f32, scope=_ac)
+                            a_o = air_api.alloc(
+                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
                             )
-
-                            # weights: per col, streamed in NCY-block (10240) steps matched
-                            # with the memtile weight-fan gets (AIR does not auto-split a big
-                            # put into many gets -> size must match or the fan deadlocks).
-                            # round-major (fill-step OUTER, column INNER): the cores consume
-                            # fill-step i of ALL columns together (X-broadcast lockstep), so
-                            # the runtime must issue all columns' fill-i before fill-(i+1).
-                            # Phases are concatenated in the host W array; each phase's slab is
-                            # fed in its own round-major sweep, so the per-col inW FIFO carries
-                            # the cores' total consume order.
-                            # the reference full-faithful KV cache (DDR): (1) APPEND this token's roped
-                            # K/V into the cache at APPEND_OFF (device S2MM via appendK/appendV);
-                            # (2) READ BACK the whole cache per CU (inKV, strided) for the flash
-                            # block loop. = the reference _receive + _move.
-                            def _emit_append(_kbase=_kbase, kvc=KVC):
-                                # K and V each drain to a shim S2MM; the allocator
-                                # picks distinct shim tiles for the two decls.
-                                # The readback below reads what these gets write, at
-                                # offsets that depend on the decode wave, so it names
-                                # them as its dependencies (returned here).
-                                if KV_REGION:
-                                    # Region-major append (= the reference _receive_kv_cache):
-                                    # scatter this token's K (resp V) into the NGRP group
-                                    # regions. Channel delivers [g0 K|g1 K|...] (REGION_W
-                                    # each, CU-order); the nd write places group gi at its
-                                    # region slot (ATTN_L-1)*REGION_W. outer dim=NGRP at
-                                    # REGION_STRIDE, inner REGION_W contiguous.
-                                    _apkG = ChannelGet(
-                                        "appendK",
-                                        kvc,
-                                        indices=[idx(0)],
-                                        offsets=[_loi_slot(_kbase, 0)],
-                                        sizes=[idx(v) for v in APPEND_SIZES],
-                                        strides=[idx(v) for v in APPEND_STRIDES],
-                                        async_token=AsyncTokenType.get(),
+                            # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
+                            # block-arg (opaque region arg -> not const-folded -> stays a
+                            # runtime scf.for bound; the AIE core loops per the RTP-L the
+                            # shim writes, exactly like the reference's in-core rounds=(L+15)/16).
+                            # unrollSCFFors only unrolls all-constant loops, so this
+                            # survives to core codegen as a real runtime loop.
+                            _nblk_qk = _core_rounds(Lh)
+                            _step = 2 if KV_PAIRS else 1
+                            for _blk in for_(_core_first(Lh), _nblk_qk, idx(_step)):
+                                # Not left to the ping-pong pass: its remainder trip on a
+                                # runtime count reads the wrong buffer. KV_PAIRS unrolls by
+                                # hand over an even count instead.
+                                for _o in range(_step):
+                                    a_k = air_api.alloc(
+                                        [16 * KVPC_DH], api_types.bf16, scope=_ac
                                     )
-                                    _apvG = ChannelGet(
-                                        "appendV",
-                                        kvc,
-                                        indices=[idx(0)],
-                                        offsets=[_loi_slot(_kbase, _vreg_off(0))],
-                                        sizes=[idx(v) for v in APPEND_SIZES],
-                                        strides=[idx(v) for v in APPEND_STRIDES],
-                                        async_token=AsyncTokenType.get(),
+                                    _CH["toK"].get(
+                                        a_k,
+                                        indices=([0, _c] if KV_REPLICATED else [_c]),
                                     )
-                                    return _apkG.async_token, _apvG.async_token
+                                    _b = arith.addi(_blk, idx(_o)) if _o else _blk
+                                    blk_c = arith.index_cast(i32, _b)
+                                    if KV_PAIRS:
+                                        a_s = air_api.alloc(
+                                            [SSZ_BLK], api_types.bf16, scope=_ac
+                                        )
+                                        attn_qk_blk(a_q, a_k, a_m, a_cc, a_s, blk_c, Lh)
+                                        _CH["toS"].put(a_s, indices=[_c])
+                                        air_api.dealloc(a_s)
+                                    else:
+                                        attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
+                                    air_api.dealloc(a_k)
+                                yield_([])
+                            air_api.dealloc(a_q)
+                            air_api.dealloc(a_m)
+                            air_api.dealloc(a_cc)
 
-                            def _emit_readback(appended, _kbase=_kbase_rd, kvc=KVC):
-                                # KV readback as ONE 4D strided nd-DMA per CU (was ATTN_ROUNDS
-                                # separate per-block puts). The whole per-CU cache
-                                # [ATTN_ROUNDS][2(K|V)][16 pos][KVPC_DH] is read in a single shim
-                                # BD; the memtile consumer (_reblock_dec) still dequeues it
-                                # block-by-block (FIFO stream). Mirrors the reference's few-large-strided
-                                # transfers -> cuts inKV shim issues 4*ATTN_ROUNDS*16 -> 4*16 at
-                                # L=2048 (the measured 2K bottleneck). Env DECODE_KV_NDDMA=0 falls
-                                # back to the rolled per-block ring.
-                                if KV_SPLIT and KV_REGION:
-                                    # REGION-MAJOR readback (= the reference _move_kv_cache): each
-                                    # group's K (resp V) region is CONTIGUOUS in DDR. Split
-                                    # each region into NRB contiguous chunks and interleave
-                                    # K_gi,V_gi per chunk on the 2 independent inKV_K/inKV_V
-                                    # channels. WHY NRB>=dep+1 (default 4): the fused N-wave
-                                    # launch paces each preserve_shim_dma_order channel
-                                    # PER WAVE at depth 2 (synthesizeDoubleBufferedAwaits);
-                                    # with 1 task/channel/wave it FENCES (start;await inline)
-                                    # -> serializes K before V -> the qk->score->kv pipeline
-                                    # (K's 128-block BD can't drain a depth-2 ring while V
-                                    # hasn't started) DEADLOCKS at large L. With >depth
-                                    # chunks/channel it BATCHES (2 in flight) so K and V
-                                    # stream concurrently -> pipeline flows. Chunks stay
-                                    # separate BDs (per-channel folding is off under the
-                                    # preserve launch) yet each is CONTIGUOUS (coalescible
-                                    # shim burst) -> ~NRB*2*NGRP tasks/layer (e.g. 16) vs the
-                                    # interleaved layout's ~1 task/token (~4100 @L2k). The
-                                    # memtile (_reblock_dec) dequeues per block (16*REGION_W).
-                                    # the reference fires its 4 KV readback memcpy fire-and-free (no
-                                    # per-task await); K/V on independent channels stream
-                                    # concurrently, backpressured only by the memtile ring
-                                    # locks. The readback reaches no broadcast-consuming
-                                    # herd, so the compiler keeps it OUT of the
-                                    # preserve-launch's depth-2 pacing (whose await-on-drain
-                                    # would serialize K before V and deadlock once a BD
-                                    # exceeds the ring depth) and lowers it to a
-                                    # fire-and-free MM2S feed. With NRB=1 that is exactly
-                                    # the reference's 2*NGRP (=4) whole-region contiguous transfers.
-                                    _NRB = int(_os.environ.get("DECODE_KV_RB_NRB", "1"))
-                                    _nb = RB_ROUNDS
-                                    _cbk = (_nb + _NRB - 1) // _NRB  # blocks per chunk
-                                    # KV_RB_1D: emit the readback as ONE 1-D descriptor instead of
-                                    # the 3-D [cb,16,REGION_W]/[16*REGION_W,REGION_W,1]. Those
-                                    # strides are exactly the products of the inner sizes, so the
-                                    # region is already perfectly contiguous (max offset
-                                    # cb*16*REGION_W-1, no gaps) -- the 3-D form describes a plain
-                                    # linear run. It is NOT free, though: the shim DMA then has to
-                                    # sequence cb*16 (=2048 @L2k) inner runs of REGION_W*2 (=512) B
-                                    # per BD instead of one, and only a contiguous 1-D BD gets the
-                                    # wide buffer_length register (same reason the weight feed is
-                                    # kept 1-D). FLM issues this identical region as a single
-                                    # LINEAR transfer -- see its seq col3/col4 BDs, "A linear
-                                    # transfer, no D0", 1,056,768 B. Same bytes, same addresses,
-                                    # same order; only the descriptor shape differs.
-                                    _KV1D = int(_os.environ.get("KV_RB_1D", "0"))
-                                    if DYNSEQ and (_NRB != 1 or _KV1D):
-                                        raise SystemExit(
-                                            "DECODE_DYNSEQ needs the single whole-region "
-                                            "readback (DECODE_KV_RB_NRB=1, KV_RB_1D=0): "
-                                            "chunking splits a runtime count across "
-                                            "compile-time BDs, and the 1-D form folds it "
-                                            "into a length the shim cannot recompute."
+                        def _kv_body(sh, Lh, _c, _arm=None):
+                            _ac = _attn_cur[0].private()
+                            a_y = air_api.alloc(
+                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac
+                            )
+                            a_l = air_api.alloc([16], api_types.f32, scope=_ac)
+                            a_o = air_api.alloc(
+                                [
+                                    DQ_PADDED_PER_CU
+                                    + (4 * Q_HEADS_PADDED_PER_CU if KV_PARTS > 1 else 0)
+                                ],
+                                api_types.bf16,
+                                scope=_ac,
+                            )
+                            if KV_PARTS > 1:
+                                a_mm = air_api.alloc([16], api_types.bf16, scope=_ac)
+                                attn_kv_reset(a_y, a_l, a_mm)
+                            # RUNTIME-L block count = ceil(Lh/16) (see _qk_body). Core
+                            # loops per RTP-L; matched by the shim readback push count.
+                            _nblk_kv = _core_rounds(Lh)
+                            _step = 2 if KV_PAIRS else 1
+                            for _blk in for_(
+                                *_part_range(Lh, _c, _nblk_kv),
+                                idx(_step),
+                            ):
+                                # Unrolled by hand as in _qk_body.
+                                for _o in range(_step):
+                                    a_v = air_api.alloc(
+                                        [16 * KVPC_DH], api_types.bf16, scope=_ac
+                                    )
+                                    _CH["toV"].get(
+                                        a_v,
+                                        indices=(
+                                            [_c // N_ATTN_CU, _c % N_ATTN_CU]
+                                            if KV_REPLICATED
+                                            else [_c]
+                                        ),
+                                    )
+                                    _b = arith.addi(_blk, idx(_o)) if _o else _blk
+                                    blk_c = arith.index_cast(i32, _b)
+                                    if KV_PAIRS:
+                                        a_s = air_api.alloc(
+                                            [SSZ_BLK], api_types.bf16, scope=_ac
                                         )
-                                    if RB_SWA_SKIP and (_NRB != 1 or _KV1D):
-                                        raise SystemExit(
-                                            "DECODE_RB_SWA_SKIP needs the single "
-                                            "whole-region 3-D readback"
-                                        )
-                                    # A sliding wave's block count is not a constant
-                                    # until the wave loop unrolls, so keep d0 within
-                                    # the wrap limit rather than have it tiled.
-                                    _run = REGION_W
-                                    if RT_WINDOW and REGION_W >= 1024:
-                                        _run = 512
-                                        assert REGION_W % _run == 0, REGION_W
-                                    _rows = 16 * REGION_W // _run
-                                    _ci = 0
-                                    while _ci < _nb:
-                                        _cb = min(_cbk, _nb - _ci)
-                                        _coff = _ci * 16 * REGION_W
-                                        # DYNSEQ: the outer block count is the runtime
-                                        # ceil(L/16), so the BD moves this token's context
-                                        # rather than the padded ATTN_MAXL. Called at each
-                                        # use, not hoisted, so the static path's constant
-                                        # emission order -- and thus its IR -- is unchanged.
-                                        _cbv = (
-                                            _rt_blocks
-                                            if DYNSEQ_RB
-                                            else (_rb_kvb or (lambda: idx(_cb)))
-                                        )
-                                        _rbo = lambda e: _loi(_kbase, e)
-                                        if RB_SWA_SKIP:
-                                            _skb = lambda n: _swa_sel(
-                                                lambda: idx(n), lambda: idx(0)
-                                            )
-                                            _cbv = lambda: arith.subi(
-                                                idx(_cb), _skb(RB_SWA_SKIP)
-                                            )
-                                            _rbo = lambda e: arith.addi(
-                                                _loi(_kbase, e),
-                                                _skb(RB_SWA_SKIP * 16 * REGION_W),
-                                            )
-                                        if ELF_SW:
-                                            # A sliding wave starts at its window's
-                                            # first block and reads its own count.
-                                            _cbv = lambda: _swa_pick(
-                                                lambda: _rb_arg("swb"),
-                                                lambda: _rb_arg("kvb"),
-                                            )
-                                            _rbo = lambda e: arith.addi(
-                                                _loi(_kbase, e),
-                                                _swa_pick(
-                                                    lambda: _rb_arg(
-                                                        "sws", 16 * REGION_W
-                                                    ),
-                                                    lambda: idx(0),
-                                                ),
-                                            )
+                                        _CH["toS"].get(a_s, indices=[_c])
                                         if KV_PARTS > 1:
-                                            # Part p's slice of the range, one BD per
-                                            # part and K/V.
-                                            _blkw = 16 * REGION_W
-                                            assert _cb % (2 * KV_PARTS) == 0
-                                            assert RB_SWA_SKIP % (2 * KV_PARTS) == 0
-
-                                            def _cbh():
-                                                if ELF_RB:
-                                                    return _cbv()
-                                                n = idx(_cb // KV_PARTS)
-                                                if RB_SWA_SKIP:
-                                                    n = arith.subi(
-                                                        n, _skb(RB_SWA_SKIP // KV_PARTS)
-                                                    )
-                                                return n
-
-                                            for gi in range(NGRP):
-                                                for _p in range(KV_PARTS):
-                                                    for _ch, _roff, _dep in (
-                                                        (
-                                                            _kv_chan("inKV_K", _p),
-                                                            _kreg_off(gi),
-                                                            appended[0],
-                                                        ),
-                                                        (
-                                                            _kv_chan("inKV_V", _p),
-                                                            _vreg_off(gi),
-                                                            appended[1],
-                                                        ),
-                                                    ):
-                                                        _off = _rbo(_roff + _coff)
-                                                        if _p and ELF_SW:
-                                                            _off = arith.addi(
-                                                                _loi(
-                                                                    _kbase,
-                                                                    _roff + _coff,
-                                                                ),
-                                                                _swa_pick(
-                                                                    lambda: _rb_arg(
-                                                                        "swm", _blkw
-                                                                    ),
-                                                                    lambda: _rb_arg(
-                                                                        "kvb", _blkw
-                                                                    ),
-                                                                ),
-                                                            )
-                                                        elif _p:
-                                                            _off = arith.addi(
-                                                                _off,
-                                                                arith.muli(
-                                                                    _cbh(),
-                                                                    idx(_p * _blkw),
-                                                                ),
-                                                            )
-                                                        ChannelPut(
-                                                            _ch,
-                                                            kvc,
-                                                            indices=[idx(gi)],
-                                                            async_token=AsyncTokenType.get(),
-                                                            async_dependencies=[_dep],
-                                                            offsets=[_off],
-                                                            sizes=[
-                                                                _cbh(),
-                                                                idx(_rows),
-                                                                idx(_run),
-                                                            ],
-                                                            strides=[
-                                                                idx(_blkw),
-                                                                idx(_run),
-                                                                idx(1),
-                                                            ],
-                                                        )
-                                            _ci += _cb
-                                            continue
-                                        # Contiguous either way; _KV1D just states it as 1-D.
-                                        # Spelled inline (not hoisted) so the default path's
-                                        # constant emission order -- and thus the emitted IR --
-                                        # is byte-identical to before this flag existed.
-                                        for gi in range(NGRP):
-                                            ChannelPut(
-                                                "inKV_K",
-                                                kvc,
-                                                indices=[idx(gi)],
-                                                async_token=AsyncTokenType.get(),
-                                                async_dependencies=[appended[0]],
-                                                offsets=[_rbo(_kreg_off(gi) + _coff)],
-                                                sizes=(
-                                                    [idx(_cb * 16 * REGION_W)]
-                                                    if _KV1D
-                                                    else [
-                                                        _cbv(),
-                                                        idx(_rows),
-                                                        idx(_run),
-                                                    ]
-                                                ),
-                                                strides=(
-                                                    [idx(1)]
-                                                    if _KV1D
-                                                    else [
-                                                        idx(16 * REGION_W),
-                                                        idx(_run),
-                                                        idx(1),
-                                                    ]
-                                                ),
+                                            attn_kv_blk_m(
+                                                a_s, a_v, a_y, a_l, a_mm, blk_c, Lh
                                             )
-                                            ChannelPut(
-                                                "inKV_V",
-                                                kvc,
-                                                indices=[idx(gi)],
-                                                async_token=AsyncTokenType.get(),
-                                                async_dependencies=[appended[1]],
-                                                offsets=[_rbo(_vreg_off(gi) + _coff)],
-                                                sizes=(
-                                                    [idx(_cb * 16 * REGION_W)]
-                                                    if _KV1D
-                                                    else [
-                                                        _cbv(),
-                                                        idx(_rows),
-                                                        idx(_run),
-                                                    ]
-                                                ),
-                                                strides=(
-                                                    [idx(1)]
-                                                    if _KV1D
-                                                    else [
-                                                        idx(16 * REGION_W),
-                                                        idx(_run),
-                                                        idx(1),
-                                                    ]
-                                                ),
-                                            )
-                                        _ci += _cb
-                                    return
-
-                            # the reference cadence (MULTIBLK): interleave append+readback at the QKV|o
-                            # weight boundary -- append after QKV weights (rope has produced
-                            # K/V), barrier, readback, THEN o/up/down weights.
-                            woff = 0
-                            # per arm: this phase's (slab offset, blocks per column)
-                            _aoff = {a: 0 for a in DEC_ARMS}
-                            for p in range(NPH):
-                                per_col = PER_COL_PH[p]
-                                assert per_col % NCY == 0
-                                _colspan = per_col * blk
-                                # Spatial fan over the NCX proj columns: the bundle index
-                                # @inW[cx] must be an scf.parallel IV (canonical form; a
-                                # temporal scf.for over a bundle index is a verifier error).
-                                # Each column is one contiguous DDR block; _feed_wcol
-                                # emits it as TWO halves per shim channel so the
-                                # coalescer merges+tags them (air.coalesced_shim_feed =
-                                # the cross-channel phase barrier) -- a single put would
-                                # skip coalescing and lose that barrier.
-                                # air-to-aie spatially unrolls this to the per-column feeds.
-                                _wcol0 = _lo(_wbase, woff)  # _wbase + woff (col 0 base)
-                                if not PER_CLASS:
-                                    _feed_wcols(_wcol0, _colspan, per_col // NCY)
-                                else:
-                                    _feeds = {
-                                        a: (_aoff[a], class_per_col(a)[p])
-                                        for a in DEC_ARMS
-                                    }
-                                    for a, (_o, _pc) in _feeds.items():
-                                        assert _pc % NCY == 0
-                                        _aoff[a] += NCX * _pc * blk
-
-                                    def _feed(f):
-                                        _o, _pc = f
-                                        _feed_wcols(
-                                            _lo(_wbase, _o), _pc * blk, _pc // NCY
-                                        )
-
-                                    # The whole fan in each arm (a switch per column
-                                    # would split the phase barrier), as nested
-                                    # one-case switches.
-                                    def _by_arm(arms):
-                                        a, rest = arms[0], arms[1:]
-                                        if not rest or all(
-                                            _feeds[b] == _feeds[a] for b in rest
-                                        ):
-                                            _feed(_feeds[a])
-                                            return
-
-                                        def _case(op, i, cv):
-                                            _feed(_feeds[a])
-                                            yield_([])
-
-                                        def _other(op):
-                                            _by_arm(rest)
-                                            yield_([])
-
-                                        index_switch(
-                                            [],
-                                            _uarm_i,
-                                            [a],
-                                            case_body_builder=_case,
-                                            default_body_builder=_other,
-                                        )
-
-                                    _by_arm(list(DEC_ARMS))
-                                woff += NCX * per_col * blk
-                                # LAST mixer phase, not the first. The shim is a
-                                # sequential instruction stream: the append blocks
-                                # on rope's K/V, and rope cannot run until every
-                                # mixer phase has landed, whose weight feeds come
-                                # LATER in that same stream.
-                                if MULTIBLK and p == KV_PHASE:
-
-                                    def _kv_traffic():
-                                        if not KV_BO_SPLIT:
-                                            _emit_readback(_emit_append())
-                                            return
-
-                                        # One arm per (append, read) buffer pair.
-                                        # Folds to a single arm once the wave
-                                        # loop is unrolled.
-                                        def _arm(i):
-                                            _w, _r = (_KVBUFS[g] for g in _kv_pairs[i])
-                                            _emit_readback(_emit_append(kvc=_w), kvc=_r)
-                                            yield_([])
-
-                                        index_switch(
-                                            [],
-                                            _ksel,
-                                            list(range(len(_kv_pairs) - 1)),
-                                            case_body_builder=lambda op, i, cv: _arm(
-                                                cv
-                                            ),
-                                            default_body_builder=lambda op: _arm(
-                                                len(_kv_pairs) - 1
-                                            ),
-                                        )
-
-                                    # Attention waves only. The KV memtile behind
-                                    # this cannot be armed (segment scope), but it
-                                    # does not need to be: with no traffic issued
-                                    # it simply waits, and so do the CUs. Nothing
-                                    # else is waiting on either of them -- which is
-                                    # how the reference behaves, and is why nothing
-                                    # here has to be made wave-invariant.
-                                    _kv_traffic()
-                            # per-dest host drain: dest p drains ROUNDS_PER_DEST[p] rounds into
-                            # this layer's Y region (diagnostic per-layer QKV observation).
-                            roff = 0
-                            for p in HOST_DRAIN:
-                                if p in MIXER_DESTS:
-                                    # loop close: the mixer dests (QKV->rope->flash
-                                    # attention) are consumed on-chip as the o-proj
-                                    # X, not drained to host.
-                                    pass
-                                else:
-                                    for rr in range(ROUNDS_PER_DEST[p]):
-                                        ChannelGet(
-                                            "toShim",
-                                            Y,
-                                            indices=[idx(p)],
-                                            offsets=[
-                                                _lo(_ybase, (roff + rr) * PAYLOAD)
-                                            ],
-                                            sizes=[PAYLOAD],
-                                            strides=[1],
-                                        )
-                                roff += ROUNDS_PER_DEST[p]
-                            # Gate and up go here, past the phase feed and the
-                            # per-dest egress drain (see _emit_ple_feed), and
-                            # still ahead of the @pleOut drain below, which is a
-                            # shim GET on the up core.
-                            if not PLE_DRAIN_FIRST:
-                                _emit_ple_feed("gu")
-                            # #4: drain the rms layer output (residual2 = h + down). the reference
-                            # chaining ABI: write res2 (the new hidden states) IN-PLACE into
-                            # arg0 (X) at offset 0, so it feeds the NEXT layer from the same BO.
-                            # The next layer's rmsX read (above) is program-ordered after this
-                            # write (air.preserve_shim_dma_order) -> layer chaining.
-                            _out_bo = X
-                            _out_base = 0
-                            # BD-COMPACTION: single full-size drain (matches the rms single
-                            # layerOut put) instead of LAYER_RNDS per-round gets.
-                            # With a PLE the layer output is produced by the up
-                            # core, not the rms core; @layerOut in the decode arm
-                            # is the rms->gate hand-off.
-                            _ochan = (
-                                "layerOut"
-                                if (not PLE or PLE_BYPASS in (4, 6))
-                                else "pleOut"
-                            )
-                            if _ochan == "pleOut" and PLE_OUT_CHUNKS > 1:
-                                # SPLIT, and it must stay split -- see
-                                # PLE_OUT_CHUNKS. One task per channel per wave
-                                # fences under air.preserve_shim_dma_order.
-                                _cn = LAYER_RNDS * PAYLOAD // PLE_OUT_CHUNKS
-                                for _c in range(PLE_OUT_CHUNKS):
-                                    ChannelGet(
-                                        _ochan,
-                                        _out_bo,
-                                        indices=[idx(0)],
-                                        offsets=[_out_base + _c * _cn],
-                                        sizes=[_cn],
-                                        strides=[1],
-                                    )
+                                        else:
+                                            attn_kv_blk(a_s, a_v, a_y, a_l, blk_c, Lh)
+                                        air_api.dealloc(a_s)
+                                    else:
+                                        attn_kv_blk(sh, a_v, a_y, a_l, blk_c, Lh)
+                                    air_api.dealloc(a_v)
+                                yield_([])
+                            if KV_PARTS > 1:
+                                attn_kv_fin_part(a_y, a_l, a_mm, a_o)
                             else:
-                                ChannelGet(
-                                    _ochan,
-                                    _out_bo,
-                                    indices=[idx(0)],
-                                    offsets=[_out_base],
-                                    sizes=[LAYER_RNDS * PAYLOAD],
-                                    strides=[1],
+                                attn_kv_fin(a_y, a_l, a_o)
+
+                            def _put_o():
+                                # o un-interleave: kernel [q_head, dc, de] ->
+                                # natural (q_head, dh).
+                                _CH["attnO"].put(
+                                    a_o[0 : Q_HEADS_PER_CU * DH]
+                                    .reshape(DH // 8, Q_HEADS_PER_CU, 8)
+                                    .transpose(1, 0, 2),
+                                    indices=[_c],
                                 )
-                            if PLE_DRAIN_FIRST:
-                                _emit_ple_feed("gu")
+
+                            if KV_PARTS > 1:
+                                # the whole partial, to this head group's
+                                # merge core
+                                _CH["attnP"].put(a_o, indices=[_c])
+                                air_api.dealloc(a_mm)
+                            else:
+                                _put_o()
+                            air_api.dealloc(a_o)
+                            air_api.dealloc(a_y)
+                            air_api.dealloc(a_l)
+
+                        # Segment-level per-CU setup done (a_sh scores buffer, L_c,
+                        # the memtile KV reblock, and the qk/kv body closures). The
+                        # herd is NOT emitted here -- all 8 attn cores are fused into
+                        # ONE [2,4] block herd after the loop (see below).
+                        return (a_sh, col, qk_row, L_c, _qk_body, _kv_body)
+
+                _cus = [_make_cu(c) for c in range(N_CU_ALL)]
+                # Fuse ALL 8 attn cores into ONE [2,4] block over the contiguous
+                # cols 3,4. tx=0 -> col3 (cu0 rows2,3; cu1 rows4,5), tx=1 -> col4
+                # (cu2 rows2,3; cu3 rows4,5). Column by tx==0, pair by ty<2, role
+                # (qk=even/kv=odd) by exact ty==const -- every selector is a direct
+                # tile-IV guard so it folds per-tile at clone. Each CU's score buffer
+                # is shared only across its 2 vertically-adjacent cores (qk writes via
+                # attn_qk_blk, kv reads via attn_kv_blk; Gate-1 strict-subset infers
+                # the cross-core RAW from the opaque calls). Per-core link files derive
+                # from the kernel func each core calls (attn_qk.ll on qk rows,
+                # attn_kv.ll on kv rows) -- no herd link_with. gate-off index_switch on
+                # the per-wave arm keeps vocab idle. This is the attn floor: cols 3,4
+                # are one contiguous block, so 8 -> 1.
+                _sh = [t[0] for t in _cus[:N_ATTN_CU]]
+                _Lc = _cus[0][3]
+                _qkb = _cus[0][4]
+                _kvb = _cus[0][5]
+
+                def _attn_leaf(ty_arg, cu, sh, Lh, qk_ty, _arm=None):
+                    _isqk = arith.cmpi(arith.CmpIPredicate.eq, ty_arg, idx(qk_ty))
+                    _if = IfOp(_isqk, [], has_else=True)
+                    with InsertionPoint(_if.thenRegion.blocks[0]):
+                        _qkb(sh, Lh, cu, _arm)
+                        yield_([])
+                    with InsertionPoint(_if.elseRegion.blocks[0]):
+                        _kvb(sh, Lh, cu, _arm)
+                        yield_([])
+
+                def _attn_pairsel(ty_arg, shs, Lh, cu_lo, cu_hi, _arm=None):
+                    _lo = arith.cmpi(arith.CmpIPredicate.slt, ty_arg, idx(2))
+                    _ifp = IfOp(_lo, [], has_else=True)
+                    with InsertionPoint(_ifp.thenRegion.blocks[0]):
+                        _attn_leaf(ty_arg, cu_lo, shs[cu_lo], Lh, 0, _arm)
+                        yield_([])
+                    with InsertionPoint(_ifp.elseRegion.blocks[0]):
+                        _attn_leaf(ty_arg, cu_hi, shs[cu_hi], Lh, 2, _arm)
+                        yield_([])
+
+                def _attn_col(ty_arg, shs, Lh, ci, _arm=None):
+                    """The CU_PER_COL compute units of attn column `ci`,
+                    selected by the herd's row index."""
+                    _lo = ci * CU_PER_COL
+                    if CU_PER_COL == 1:
+                        _attn_leaf(ty_arg, _lo, shs[_lo], Lh, 0, _arm)
+                    else:
+                        _attn_pairsel(ty_arg, shs, Lh, _lo, _lo + 1, _arm)
+
+                def _attn_dec(tx_arg, ty_arg, shs, Lh, _arm=None):
+                    if ATTN_COLS == 1:
+                        _attn_col(ty_arg, shs, Lh, 0, _arm)
+                        return
+                    _isc0 = arith.cmpi(arith.CmpIPredicate.eq, tx_arg, idx(0))
+                    _ifc = IfOp(_isc0, [], has_else=True)
+                    with InsertionPoint(_ifc.thenRegion.blocks[0]):
+                        _attn_col(ty_arg, shs, Lh, 0, _arm)  # first attn col
+                        yield_([])
+                    with InsertionPoint(_ifc.elseRegion.blocks[0]):
+                        _attn_col(ty_arg, shs, Lh, 1, _arm)  # second attn col
+                        yield_([])
+
+                # The window operand (ELF path only), always last.
+                _win_params = [air_api.rtp(_seg_win)] if _seg_win is not None else []
+
+                def _with_window(h, Lh):
+                    """L with this wave's window word ORed above it."""
+                    if _seg_win is None:
+                        return Lh
+                    return arith.ori(Lh, h.params[-1].value)
+
+                if _seg_arm_i is not None:
+                    _attn_h = air_api.herd(
+                        [range(ATTN_HERD_SIZES[0]), range(ATTN_HERD_SIZES[1])],
+                        name="attn_blk",
+                        at=(ATTN_CU_LOC[0][0], 2),
+                        params=[air_api.rtp(_Lc), air_api.rtp(_core_arm)] + _win_params,
+                    )
+
+                    @_attn_h.body
+                    def attn_blk(_tx_ix, _ty_ix):
+                        _attn_cur[0] = _attn_h
+                        _tx, _ty = _raw(_tx_ix), _raw(_ty_ix)
+                        shs = list(_sh)
+                        Lh = _attn_h.params[0].value
+                        _arm = _attn_h.params[1].value
+                        Lh = _with_window(_attn_h, Lh)
+
+                        def _voc():
                             yield_([])
 
-                        index_switch(
-                            [],
-                            _uarm_i,
-                            [0],
-                            case_body_builder=lambda op, i, cv: _uni_voc(),
-                            default_body_builder=lambda op: _uni_dec(),
-                        )
-                # (No GLU host drain: the GLU output is consumed on-chip by the down
-                # phase. The down output egresses via the rms layer output above.)
+                        def _dec():
+                            _attn_dec(_tx, _ty, shs, Lh)
+                            yield_([])
 
-                # PER_CLASS: the projection cores' arm must reach the segment as
-                # an i32 OPERAND computed out here, not be recomputed inside from
-                # the wave index. cloneL2AndL3MemcpysToDeviceOp pins INDEX-typed
-                # segment arguments to constant 0, so an arm derived inside the
-                # segment folds to the wave-0 arm and every other branch is
-                # erased. An i32 operand is left alone (this is how DYNSEQ's L
-                # already reaches the attention herd) and survives as a real
-                # per-dispatch RTP.
-                _seg_arm_rt = (
-                    _class_arm(
-                        a_iv,
-                        arith.select(
-                            arith.cmpi(arith.CmpIPredicate.slt, a_iv, idx(UNI_DEC)),
-                            arith.ConstantOp(IntegerAttr.get(i32, 1), None).result,
-                            arith.ConstantOp(IntegerAttr.get(i32, 0), None).result,
+                        # Idle on the lm-head arm: a CU with nothing to do
+                        # blocks on its input lock, and the KV memtile
+                        # behind it blocks too -- harmlessly, because the
+                        # shim issues no KV traffic then and nothing else
+                        # waits on either.
+                        _arm_only(
+                            arith.index_cast(idx_t, _arm),
+                            lambda: _attn_dec(_tx, _ty, shs, Lh, _arm),
+                        )
+
+                else:
+                    _attn_h = air_api.herd(
+                        [range(ATTN_HERD_SIZES[0]), range(ATTN_HERD_SIZES[1])],
+                        name="attn_blk",
+                        at=(ATTN_CU_LOC[0][0], 2),
+                        params=[air_api.rtp(_Lc)] + _win_params,
+                    )
+
+                    @_attn_h.body
+                    def attn_blk(_tx_ix, _ty_ix):
+                        _attn_cur[0] = _attn_h
+                        _attn_dec(
+                            _raw(_tx_ix),
+                            _raw(_ty_ix),
+                            list(_sh),
+                            _with_window(_attn_h, _attn_h.params[0].value),
+                        )
+
+                if KV_PARTS > 1:
+                    _emit_part_herds(
+                        _cus, _attn_leaf, _Lc, _core_arm, _seg_arm_i, _seg_win
+                    )
+
+                # o gather memtile (reference mem_5_1 o_buffer): gather the 4
+                # CUs' o (512 each, already natural [qh,dh] from the egress
+                # reorder) into 2048, then ONE egress -> host (oGathered). This
+                # is the reference o_buffer; the loop-close step routes it to
+                # mem_1_1 (id2) = o-proj X instead of host.
+                def _omtb_dec():
+                    # Stays pinned: gemma3-4b fails to place without it
+                    # ('aie.masterset' op targets same destination DMA: 0).
+                    omtb = air_api.alloc(
+                        [DQ], api_types.bf16, scope=_seg.private(), column=5
+                    )
+
+                    # loop close: gathered o (2048) is ph1 o-proj X, re-broadcast
+                    # OPROJ_REFEED times into the convergent @xnorm, AFTER ph0 (rms)
+                    # and BEFORE ph2. Reference mem_5_1 o_buffer -> mem_1_1 x_buffer.
+                    for c in range(N_ATTN_CU):
+                        _o = c * DQ_PER_CU
+                        if SWA_HEADS:
+                            # [head][block][256] -> [block][head][256];
+                            # offsets count outer strides. Raw: a slice
+                            # cannot start past its dim's extent.
+                            ChannelGet(
+                                "attnO",
+                                omtb.value,
+                                indices=[idx(c)],
+                                offsets=[
+                                    idx(c * DQ_PER_CU // COL_BLOCK),
+                                    idx(0),
+                                    idx(0),
+                                ],
+                                sizes=[
+                                    idx(Q_HEADS_PER_CU),
+                                    idx(DH // COL_BLOCK),
+                                    idx(COL_BLOCK),
+                                ],
+                                strides=[
+                                    idx(COL_BLOCK),
+                                    idx(Q_HEADS_PER_CU * COL_BLOCK),
+                                    idx(1),
+                                ],
+                            )
+                            continue
+                        _CH["attnO"].get(omtb[_o : _o + DQ_PER_CU], indices=[c])
+                    refeed(
+                        OPROJ_REFEED,
+                        lambda: _CH["xnorm"].put(
+                            omtb[0 : N_ATTN_CU * DQ_PER_CU], indices=[0]
                         ),
                     )
-                    if (PER_CLASS and a_iv is not None)
-                    else None
-                )
-                _seg_opers = (
-                    ([a_iv] if a_iv is not None else [])
-                    + ([_seg_arm_rt] if _seg_arm_rt is not None else [])
-                    + ([W_attn] if W_attn is not None else [])
-                    + ([L_attn] if L_attn is not None else [])
-                )
+                    air_api.dealloc(omtb)
 
-                @segment(name="seg", operands=_seg_opers)
-                def seg(*_sa):
-                    _seg_iv = _sa[0] if a_iv is not None else None
-                    # The context length reaches the attention herd from here, as a
-                    # herd operand: an RTP slot the instruction stream writes per
-                    # dispatch, not a constant folded into the core ELF.
-                    # The attention herd's L word (window packed above L), and
-                    # the runtime L itself where there is one.
-                    _seg_Lw = _sa[-1] if L_attn is not None else None
-                    _seg_win = _sa[-2] if W_attn is not None else None
-                    _seg_L = _seg_Lw if DYNSEQ else None
+                _skip_omtb = False
+                # gate-off 2026-07-15b: o-gather (attnO get + xnorm o-proj put) is
+                # DECODE-ONLY. In vocab attn produces no attnO, and _xc_voc already
+                # excludes OPROJ_REFEED, so the xnorm convergence stays balanced.
+                if _skip_omtb:
+                    pass
+                elif _seg_arm_i is not None:
 
-                    def _seg_rounds():
-                        """ceil(L/16) for the memtile's block dequeue.
+                    def _o_voc():
+                        yield_([])
 
-                        The memtile sits between the shim's readback BD and the
-                        cores, so its trip count has to be the same ceil(L/16) both
-                        of those use.
-                        """
-                        if not DYNSEQ_MEM:
-                            return idx(ATTN_ROUNDS)
-                        _s = arith.addi(
-                            _rtp_l(_seg_L),
-                            arith.ConstantOp(IntegerAttr.get(i32, 15), None).result,
-                        )
-                        _q = arith.divui(
-                            _s,
-                            arith.ConstantOp(IntegerAttr.get(i32, 16), None).result,
-                        )
-                        return arith.index_cast(idx_t, _q)
+                    def _o_dec():
+                        _omtb_dec()
+                        yield_([])
 
-                    if _seg_iv is not None:
-                        _seg_cmp = arith.cmpi(
-                            arith.CmpIPredicate.slt, _seg_iv, idx(UNI_DEC)
-                        )
-                        _seg_arm = arith.select(
-                            _seg_cmp,
-                            arith.ConstantOp(IntegerAttr.get(i32, 1), None).result,
-                            arith.ConstantOp(IntegerAttr.get(i32, 0), None).result,
-                        )
-                        _seg_arm_i = arith.index_cast(idx_t, _seg_arm)
-                    else:
-                        _seg_cmp = None
-                        _seg_arm_i = None
-                        _seg_arm = arith.ConstantOp(
-                            IntegerAttr.get(i32, 0 if LM_HEAD else 1), None
-                        ).result
+                    index_switch(
+                        [],
+                        _seg_arm_i,
+                        [0],
+                        case_body_builder=lambda op, i, cv: _o_voc(),
+                        default_body_builder=lambda op: _o_dec(),
+                    )
+                else:
+                    _omtb_dec()
 
-                    # TWO arms, and the distinction is load-bearing.
-                    #
-                    # _seg_arm is derived from the segment's wave index, which
-                    # cloneL2AndL3MemcpysToDeviceOp pins to constant 0 -- so every
-                    # gate written on it folds to the wave-0 arm. That is exactly
-                    # what the shipped models want from it (it is their
-                    # decode-vs-vocab gate, and it folds to "decode"), and it is
-                    # all a memtile can express anyway, since a memtile's DMA
-                    # program is static.
-                    #
-                    # _core_arm is the per-layer class arm. It arrives as an i32
-                    # segment OPERAND computed at launch scope, the same route
-                    # DYNSEQ's L already takes, so it is a real per-dispatch RTP
-                    # rather than something the folder can see through. Use it for
-                    # herd operands ONLY.
-                    _core_arm = _sa[1] if _seg_arm_rt is not None else _seg_arm
-                    _core_arm_i = (
-                        arith.index_cast(idx_t, _core_arm)
-                        if _seg_arm_rt is not None
-                        else _seg_arm_i
+                # ===== GLU compute tile (reproducer tile_5_2): silu(gate)*up =====
+                # gate-up (id8) demux dest -> relay memtile (strip demux already
+                # delivered pure 512) -> toGlu -> GLU herd: glu_aie512 on each 512
+                # round [up 256 | gate 256] -> 256. 32 slices. -> down memtile.
+                if GLU_DEST >= 0:
+
+                    # BUG FIX (later43c): glu arm must track the mode (0 in vocab)
+                    # like proj/rms; hardcoded 1 kept glu in _dec() during vocab,
+                    # stalling on gate-up (id8) never produced in vocab mode.
+                    _arm_glu = _seg_arm
+
+                    _glu_h = air_api.herd(
+                        range(1),
+                        name="glu",
+                        at=(GLU_PCOL, 3),
+                        link_with="glu.o",
+                        params=[air_api.rtp(_arm_glu)],
                     )
 
-                    # ===== X memtile (the reference mem_1_1 x_buffer): 512 ring, re-fed =====
-                    # The cores read X in phase order: phases 0..2 read the rmsnorm'd
-                    # token X (K=2048), phase 3 (down) reads the GLU output (K=8192)
-                    # fed back on-chip. The SAME inX broadcast carries both, in order.
-                    #
-                    # (1) rms-X: get the normed X (from the rms core, re-fed RMS_REFEED
-                    # times over @xnorm) in 512 chunks -> broadcast
-                    # 256-blocks. RMS_REFEED*(2048/512) gets. (reproducer core_2_2 +
-                    # mem_1_1 x_buffer 512.)
-                    def _feed_inX(src, total_chunks):
-                        for _rc in for_(idx(0), idx(total_chunks), idx(1)):
-                            xb = AllocOp(xmt_l2, [], [])
-                            xb.operation.attributes["air.memtile_col"] = (
-                                IntegerAttr.get(T.i32(), XMT_PCOL)
-                            )
-                            ChannelGet(
-                                src, xb, offsets=[0], sizes=[2 * COL_BLOCK], strides=[1]
-                            )
-                            for _jj in for_(idx(0), idx(2), idx(1)):
-                                joff = arith.muli(_jj, idx(COL_BLOCK))
-                                ChannelPut(
-                                    "inX",
-                                    xb,
-                                    offsets=[joff],
-                                    sizes=[COL_BLOCK],
-                                    strides=[1],
-                                )
-                                yield_([])
-                            DeallocOp(xb)
-                            yield_([])
+                    @_glu_h.body
+                    def glu_h(tx):
+                        _arm = _glu_h.params[0].value
 
-                    # ONE feed loop reading the convergent @xnorm: rms-X (RMS_REFEED
-                    # whole-2048 re-reads, from the rms core) THEN down-X (DOWN_REFEED
-                    # whole-8192 re-reads, from the down_buffer) -- both converge on
-                    # @xnorm by packet, consumed in phase order (ph0-2 then ph3). ONE
-                    # loop => one repeat count => count-free broadcast (no repeat_count).
-                    # ONE count-free loop reads the convergent @xnorm. LOOPCLOSE: 4
-                    # phase sources converge on @xnorm in TIME order (rms ph0 -> o-buf
-                    # ph1 -> buf_ph2 ph2 -> down ph3), each re-broadcast its phase count
-                    # by its producer (rms channel-refeed; o/buf_ph2/down memtile-refeed).
-                    # Else: rms-X (ph0-2) + down-X (ph3), 2 sources.
-                    # DIAGNOSTIC (later43b): _feed_inX is NOT count-free (unlike the
-                    # weight fan), so it must be vocab-sized in vocab mode -- else the
-                    # col-2 X memtile stalls waiting for decode-many xnorm chunks the
-                    # rms never produces. Mode-conditional bound (as the validated
-                    # standalone). CDO-identity (single xclbin) needs this made
-                    # genuinely count-free later; confirming the deadlock cause first.
-                    # XN_REFEED, not REFEED[0]: a mixer split over several
-                    # phases re-feeds the rms X once per phase, and this count
-                    # must match what the cores consume or the X memtile
-                    # starves them.
-                    _xc_dec = (XN_REFEED + OPROJ_REFEED + GATEUP_REFEED) * (
-                        K // (2 * COL_BLOCK)
-                    ) + (
-                        DOWN_REFEED * (GLU_OUT // (2 * COL_BLOCK))
-                        if DOWN_PHASE >= 0
-                        else 0
-                    )
-                    _xc_voc = VOCAB_RNDS * (K // (2 * COL_BLOCK))
-                    if _seg_arm_i is not None:
-
-                        def _xs_voc():
-                            _feed_inX("xnorm", _xc_voc)
-                            yield_([])
-
-                        def _xs_dec():
-                            _feed_inX("xnorm", _xc_dec)
-                            yield_([])
-
-                        index_switch(
-                            [],
-                            _seg_arm_i,
-                            [0],
-                            case_body_builder=lambda op, i, cv: _xs_voc(),
-                            default_body_builder=lambda op: _xs_dec(),
-                        )
-                    else:
-                        _feed_inX("xnorm", _xc_voc if LM_HEAD else _xc_dec)
-
-                    # ===== weight fan: per col MT peels NCY blocks/(i,j) -> cores ==
-                    # Phase-agnostic flat ring (reproducer single w_buffer): W_FAN_STEPS
-                    # = total (i,j) steps across all phases; each get fans NCY cy.
-                    #
-                    # W_DUAL_CHAN emits ONE SUCH RING PER SHIM CHANNEL, each owning a
-                    # disjoint half of the column's cores -- @inW drives cy 0..NCY/2-1,
-                    # @inW2 drives the rest. This is FLM's mem_C_1 exactly: shim ch0 on
-                    # S2MM4 -> w_buffer[0:5120] -> MM2S0/1 -> rows 2/3, shim ch1 on
-                    # S2MM5 -> w_buffer[5120:] -> MM2S2/3 -> rows 4/5, on two
-                    # INDEPENDENT lock cycles. A SPATIAL split is what makes the two
-                    # channels usable: they share no consumer, so neither is ever
-                    # ordered against the other.
-                    #
-                    # A temporal split (@inW even fan steps / @inW2 odd) was tried and
-                    # DEADLOCKS the first decode dispatch: it gives every core a single
-                    # MM2S BD chain alternating between both channels' buffers, so the
-                    # two shim channels are cross-coupled at every fan step. FLM has no
-                    # such edge. Do not reintroduce it.
-                    _fan_groups = (
-                        [(0, 0, NCY // 2), (1, NCY // 2, NCY)]
-                        if W_DUAL_CHAN
-                        else [(0, 0, NCY)]
-                    )
-                    for cx in range(NCX):
-                        for _ci, _cy0, _cy1 in _fan_groups:
-                            _wch = _wname(_ci, cx)
-                            for _ in for_(idx(0), idx(W_FAN_STEPS), idx(1)):
-                                wf = AllocOp(wfan_l2, [], [])
-                                wf.operation.attributes["air.memtile_col"] = (
-                                    IntegerAttr.get(T.i32(), PCOL[cx])
-                                )
-                                ChannelGet(
-                                    _wch,
-                                    wf,
-                                    indices=[idx(0) if W_DUAL_CHAN else idx(cx)],
-                                )
-                                for cy in range(_cy0, _cy1):
-                                    # 1D fixed-offset read (reproducer w_buffer MM2S
-                                    # shape) so AIR detects the 2-buffer rotation ->
-                                    # count-free next_bd ring (NOT a repeat_count BD).
-                                    ChannelPut(
-                                        "wL2ToL1",
-                                        wf,
-                                        indices=[idx(cx), idx(cy)],
-                                        offsets=[(cy - _cy0) * BLOCK_BF16],
-                                        sizes=[BLOCK_BF16],
-                                        strides=[1],
-                                    )
-                                DeallocOp(wf)
-                                yield_([])
-
-                    # ===== output assembly + id-demux egress (count-free ring) =====
-                    # ONE for_ loop over all rounds -> count-free next_bd rings (NOT
-                    # Python-unrolled, which overflows the 48-BD memtile limit). Per
-                    # round: each group MT gathers its 4 leads' packets (asym, one
-                    # header @0); the main MT daisy-chains the 2 groups (514); the
-                    # egress (outY, packet) is demuxed by the routing header and
-                    # relayed (rb) to the shim drain. NPH=1 -> all rounds id1 -> dest0;
-                    # the put+get are interleaved in the same iteration so they
-                    # pipeline across tiles (separate put-loop/get-loop would deadlock).
-                    # DIAGNOSTIC (later43b): the assembly gather is NOT count-free, so
-                    # it must be vocab-sized in vocab mode (as the validated standalone)
-                    # -- else the col-0/1/6 assembly memtiles stall on outA rounds the
-                    # vocab proj never produces. CDO-identity needs this count-free later.
-                    def _egress(_nrc):
-                        for _r in for_(idx(0), idx(_nrc), idx(1)):
-                            for g in range(N_GRP):
-                                grp = AllocOp(grp_l2, [], [])
-                                grp.operation.attributes["air.memtile_col"] = (
-                                    IntegerAttr.get(T.i32(), GRP_PCOL[g])
-                                )
-                                for k, (cx, pp) in enumerate(grp_leads(g)):
-                                    off = 0 if k == 0 else HDR + k * PAIR_PAY
-                                    sz = (HDR + PAIR_PAY) if k == 0 else PAIR_PAY
-                                    ChannelGet(
-                                        "outA",
-                                        grp,
-                                        indices=[idx(cx), idx(pp)],
-                                        offsets=[off],
-                                        sizes=[sz],
-                                        strides=[1],
-                                    )
-                                ChannelPut(
-                                    "toMain",
-                                    grp,
-                                    indices=[idx(g)],
-                                    offsets=[0],
-                                    sizes=[GRP_ROWS],
-                                    strides=[1],
-                                )
-                                DeallocOp(grp)
-                            ml = AllocOp(main_l2, [], [])
-                            ml.operation.attributes["air.memtile_col"] = (
-                                IntegerAttr.get(T.i32(), MAIN_PCOL)
-                            )
-                            for g in range(N_GRP):
-                                off = (
-                                    0
-                                    if g == 0
-                                    else (GRP_ROWS + (g - 1) * LEADS_PER_GRP * PAIR_PAY)
-                                )
-                                sz = GRP_ROWS if g == 0 else LEADS_PER_GRP * PAIR_PAY
-                                ChannelGet(
-                                    "toMain",
-                                    ml,
-                                    indices=[idx(g)],
-                                    offsets=[off],
-                                    sizes=[sz],
-                                    strides=[1],
-                                )
-                            # id-demux source: emit the assembled 514 packet (kernel id in
-                            # the header) on ONE MM2S; the switchbox routes it to the dest
-                            # matching its id. One source emit per round.
-                            ChannelPut(
-                                "outY",
-                                ml,
-                                indices=[idx(0), idx(0)],
-                                offsets=[0],
-                                sizes=[MAIN_ROWS],
-                                strides=[1],
-                            )
-                            DeallocOp(ml)
-                            yield_([])
-
-                    if _seg_arm_i is not None:
-
-                        def _egr_voc():
-                            _egress(VOCAB_RNDS)
-                            yield_([])
-
-                        def _egr_dec():
-                            _egress(N_ROUNDS)
-                            yield_([])
-
-                        index_switch(
-                            [],
-                            _seg_arm_i,
-                            [0],
-                            case_body_builder=lambda op, i, cv: _egr_voc(),
-                            default_body_builder=lambda op: _egr_dec(),
-                        )
-                    else:
-                        _egress(VOCAB_RNDS if LM_HEAD else N_ROUNDS)
-                    # id-demux HOST dests (QKV id1, o-proj id4): per-round relay memtile
-                    # -> host (strip demux already delivered pure 512). The gate-up dest
-                    # (id8) is NOT here -- it goes DIRECTLY to the GLU tile (below).
-                    for p in HOST_DRAIN:
-                        if p in MIXER_DESTS:
-                            continue  # consumed by the mixer herd (below)
-                        for _rp in for_(idx(0), idx(ROUNDS_PER_DEST[p]), idx(1)):
-                            rb = AllocOp(relay_l2, [], [])
-                            rb.operation.attributes["air.memtile_col"] = (
-                                IntegerAttr.get(T.i32(), RELAY_COLS[p])
-                            )
-                            ChannelGet(
-                                "outY",
-                                rb,
-                                indices=[idx(0), idx(p)],
-                                offsets=[0],
-                                sizes=[PAYLOAD],
-                                strides=[1],
-                            )
-                            ChannelPut(
-                                "toShim",
-                                rb,
-                                indices=[idx(p)],
-                                offsets=[0],
-                                sizes=[PAYLOAD],
-                                strides=[1],
-                            )
-                            DeallocOp(rb)
-                            yield_([])
-
-                    # ===== ATTN S1: the rope mixer (reference tile_2_3) =====
-                    # QKV (dest0) -> rope_compute(qkv M, lut) -> q/k/v roped, then
-                    # q -> the attention CUs and k/v -> the KV append.
-                    #
-                    # the reference-faithful: NO QKV staging memtile. The QKV
-                    # (dest0) is assembled directly in this core's L1, mirroring
-                    # layer.mlir mem_2_3 S2MM0. Removing the col-2 memtile relay is
-                    # the fix for the fused vocab deadlock: in vocab mode dest0
-                    # never flows, and an idle compute-tile S2MM does NOT stall the
-                    # col-2 memtile that the vocab X-feed/rms share.
-                    def _rope_body(_arm):
-                        a_qkv = AllocOp(qkv_l1, [], [])
-                        # the reference-faithful (layer.mlir mem_2_3 S2MM0): the rope COMPUTE
-                        # core assembles the 6 id1/dest0 demux rounds (512 each)
-                        # directly into its own L1 3072 buffer -- NO col-2 memtile
-                        # relay. Identical 6x512 offset gets as the old qkvmt (each
-                        # get consumes one stripped packet round), just landing in
-                        # L1. In vocab mode id1 never flows so this compute-tile
-                        # S2MM idles harmlessly.
-                        for _rq in range(M // PAYLOAD):
-                            _rn = PAYLOAD
-                            ChannelGet(
-                                "outY",
-                                a_qkv,
-                                indices=[idx(0), idx(0)],
-                                offsets=[idx(_rq * PAYLOAD)],
-                                sizes=[idx(_rn)],
-                                strides=[idx(1)],
-                            )
-                        a_lut = AllocOp(ropelut_l1, [], [])
-                        ChannelGet("ropeLUT", a_lut, indices=[idx(0)])
-                        a_q = AllocOp(ropeq_l1, [], [])
-                        a_k = AllocOp(ropekv_l1, [], [])
-                        a_v = AllocOp(ropekv_l1, [], [])
-                        CallOp(rope_compute, [a_q, a_k, a_v, a_qkv, a_lut, _arm])
-                        # S3a: feed flash attention (1 CU = CU0). q[0:512] -> qk
-                        # tile directly (MM2S0). k[0:128]+v[0:128] (CU0's 2 KV
-                        # heads) -> KV staging memtile on ONE MM2S (rope's 2nd
-                        # MM2S, like reference rope k/v packets) which splits them.
-                        # q reorder = pack_q (reference mem_5_1 [8,8,8]/[8,64,1]):
-                        # natural [qh,dh] -> [dc,qh,de], the kernel's q layout.
-                        # q (whole 2048) -> q broadcast memtile (1 rope MM2S);
-                        # the memtile fans out per-CU reordered (reference mem_5_1).
-                        ChannelPut(
-                            "ropeQ",
-                            a_q,
-                            indices=[idx(0)],
-                            offsets=[idx(0)],
-                            sizes=[idx(DQ_PADDED)],
-                            strides=[idx(1)],
-                        )
-                        if MULTIBLK:
-                            # the reference append: this token's roped K (all heads) and
-                            # raw V -> appendK/appendV -> KVC at APPEND_OFF. The
-                            # whole cache is then read back for the block loop.
-                            if KV_APPEND:
-                                ChannelPut(
-                                    "appendK",
-                                    a_k,
-                                    indices=[idx(0)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(DK_TOT_A)],
-                                    strides=[idx(1)],
-                                )
-                                ChannelPut(
-                                    "appendV",
-                                    a_v,
-                                    indices=[idx(0)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(DK_TOT_A)],
-                                    strides=[idx(1)],
-                                )
-                        else:
-                            # per COLUMN GROUP: that group's CUs' k then v on its
-                            # own packet channel (no cross-col FIFO interleave).
-                            for gi, (_col, cus) in enumerate(ATTN_COL_GROUPS):
-                                for c in cus:
-                                    ChannelPut(
-                                        "toAttnKV",
-                                        a_k,
-                                        indices=[idx(gi)],
-                                        offsets=[idx(c * KVPC_DH)],
-                                        sizes=[idx(KVPC_DH)],
-                                        strides=[idx(1)],
-                                    )
-                                for c in cus:
-                                    ChannelPut(
-                                        "toAttnKV",
-                                        a_v,
-                                        indices=[idx(gi)],
-                                        offsets=[idx(c * KVPC_DH)],
-                                        sizes=[idx(KVPC_DH)],
-                                        strides=[idx(1)],
-                                    )
-                        DeallocOp(a_qkv)
-                        DeallocOp(a_lut)
-                        DeallocOp(a_q)
-                        DeallocOp(a_k)
-                        DeallocOp(a_v)
-
-                    # BUG FIX (later43c): the rope arm MUST track the mode like
-                    # proj/rms (0 in vocab). Hardcoded 1 kept rope in _dec()
-                    # during vocab -> it stalled on the dest0 QKV gets (never
-                    # produced in vocab) and never emitted the appendK/appendV
-                    # the LM launch waits on -> TIMEOUT.
-                    # the class arm: a sliding wave's rope spreads its heads
-                    _arm_rope = _core_arm if PER_CLASS else _seg_arm
-
-                    @herd(name="rope", sizes=[1, 1], operands=[_arm_rope])
-                    def rope_h(tx, ty, _sx, _sy, _arm):
                         def _dec():
-                            _rope_body(_arm)
+                            # FAITHFUL 2-slot ring (reproducer core_5_2: TWO glu_aie
+                            # calls per loop iter, ping x_0/hid_0 + pong x_1/hid_1).
+                            # Two distinct allocs per iter give air-to-aie a 2-deep
+                            # S2MM/MM2S ring (lock init 2), matching tile_5_2 -- a
+                            # rolled 1-call loop collapses to 1-slot (no overlap).
+                            def _slice():
+                                gx = air_api.alloc(
+                                    [GLU_SLICE], api_types.bf16, scope=_glu_h.private()
+                                )
+                                # get 1024 = TWO stripped demux packets DIRECTLY from
+                                # the id-demux dest (reproducer mem_1_1 DMA5 ->
+                                # tile_5_2 DMA0); no relay.
+                                _CH["outY"].get(gx[0:GLU_SLICE], indices=[0, GLU_DEST])
+                                gh = air_api.alloc(
+                                    [GLU_HID], api_types.bf16, scope=_glu_h.private()
+                                )
+                                glu_aie(gh, gx, _arm)
+                                _CH["gluOut"].put(gh[0:GLU_HID])
+                                air_api.dealloc(gx)
+                                air_api.dealloc(gh)
+
+                            # An odd slice count desyncs that ring: the core's
+                            # slot sequence restarts every layer while the ring's
+                            # rotation carries over, so every other layer reads a
+                            # stale slice. GLU_PKTS keeps the count even.
+                            assert NGLU % 2 == 0, (
+                                f"odd NGLU={NGLU} desyncs the GLU BD ring "
+                                f"(GLU_PKTS={GLU_PKTS})"
+                            )
+                            for _s in air_api.sequential(NGLU // 2):
+                                _slice()  # ping
+                                _slice()  # pong
+
                             yield_([])
 
                         def _voc():
-                            # gate-off 2026-07-15b: attn fully idle in vocab -> rope emits
-                            # NOTHING (no dummy appendK/appendV; _uni_voc drains neither).
                             yield_([])
 
                         index_switch(
@@ -4248,1586 +4905,646 @@ def build_module():
                             default_body_builder=lambda op: _dec(),
                         )
 
-                    rope_h.attributes["link_with"] = StringAttr.get("rope.o")
-                    rope_h.attributes["x_loc"] = IntegerAttr.get(T.i64(), RMS_PCOL)
-                    rope_h.attributes["y_loc"] = IntegerAttr.get(T.i64(), 3)
-
-                    # ===== ATTN S3a: 1-CU flash attention (reference tile_3_2/3_3) =====
-                    # Proven attn_iso qk/kv herd pair: s_shared (segment-scope L1) is
-                    # shared cross-tile (qk writes scores, kv reads). q from rope (direct
-                    # to qk), k/v from rope via KV staging memtile (split). L=1 decode =>
-                    # 1 block; the 15 pad keys are masked by L inside the kernels. o ->
-                    # attnO host drain (S3a verification; S4 routes o -> o-proj X).
-                    # q broadcast memtile (reference mem_5_1): get rope q (2048),
-                    # fan out per-CU 512 reordered (pack_q [8,8,8]/[8,64,1]).
-                    def _qmtb_dec():
-                        qmtb = AllocOp(qmt_l2, [], [])
-                        # Pinned: the derived column is template-length
-                        # dependent (qwen3-4b at ATTN_MAXL=128 lands on
-                        # mem_2_1, and that build times out on NPU2).
-                        qmtb.operation.attributes["air.memtile_col"] = IntegerAttr.get(
-                            T.i32(), 5
-                        )
-                        qmtb.operation.attributes["air.no_split"] = UnitAttr.get()
-                        ChannelGet("ropeQ", qmtb, indices=[idx(0)])
-                        for c in range(N_ATTN_CU):
-                            ChannelPut(
-                                "toAttnQ",
-                                qmtb,
-                                # pack_q (reference mem_5_1): natural [qh, dh] -> the
-                                # kernel's [dc, qh, de] mmul layout, dh = dc*8 + de.
-                                # CU c reads its Q_HEADS_PER_CU heads starting at head
-                                # c*Q_HEADS_PER_CU (stride DH) -> linear base
-                                # c*Q_HEADS_PER_CU*DH = c*DQ_PER_CU. dc stride 8, de 1.
-                                indices=(
-                                    [idx(c), idx(0)] if KV_PARTS > 1 else [idx(c)]
-                                ),
-                                # rope emits PADDED Q (each CU's block is
-                                # Q_HEADS_PADDED_PER_CU heads incl ATTN_GROUPS_PADDING
-                                # zeros); CU c's block starts at c*Q_HEADS_PADDED_PER_CU.
-                                # llama pad=0 -> ==Q_HEADS_PER_CU (byte-identical).
-                                offsets=[
-                                    idx(0),
-                                    idx(c * Q_HEADS_PADDED_PER_CU),
-                                    idx(0),
-                                ],
-                                sizes=[
-                                    idx(DH // 8),
-                                    idx(Q_HEADS_PADDED_PER_CU),
-                                    idx(8),
-                                ],
-                                strides=[idx(8), idx(DH), idx(1)],
-                            )
-                        DeallocOp(qmtb)
-
-                    # gate-off 2026-07-15b: q-broadcast is decode-only (vocab attn idle).
-                    if _seg_arm_i is not None:
-
-                        def _q_voc():
-                            yield_([])
-
-                        def _q_dec():
-                            _qmtb_dec()
-                            yield_([])
-
-                        _arm_only(_seg_arm_i, _qmtb_dec)
-                    else:
-                        _qmtb_dec()
-                    # ===== N_ATTN_CU flash-attention CUs (reference 4-CU) =====
-                    # KV block cache memtile(s): per-CU SEPARATE K/V natural buffers
-                    # [key16,kvh2,dh64]; rope's token-0 K/V -> [0:128]; keys 1..15 pad
-                    # (masked by L=1). Reorders == attn_stream toK/toV (PROVEN):
-                    # nat -> pack_k/pack_v. The memtile gets rope's per-CU k then v
-                    # (FIFO: k0..k{N-1}, v0..v{N-1}) and fans out reordered to each CU.
-                    # L=1 (single-block) KV staging: rope's this-token k/v via
-                    # toAttnKV -> akbs/avbs memtiles -> 1 toK/toV block per CU.
-                    # MULTIBLK uses the DDR-cache l2_kv re-block in _make_cu instead
-                    # (these memtiles would collide with l2_kv on cols 3/4).
-                    if not MULTIBLK:
-                        akbs, avbs = [], []
-                        for c in range(N_ATTN_CU):
-                            akb = AllocOp(ak_l2, [], [])
-                            akb.operation.attributes["air.no_split"] = UnitAttr.get()
-                            akbs.append(akb)
-                        for c in range(N_ATTN_CU):
-                            avb = AllocOp(av_l2, [], [])
-                            avb.operation.attributes["air.no_split"] = UnitAttr.get()
-                            avbs.append(avb)
-                        # per col group: get its CUs' k then v from toAttnKV[gi]
-                        # (matches rope's per-group put order; no cross-col FIFO).
-                        for gi, (_col, cus) in enumerate(ATTN_COL_GROUPS):
-                            for c in cus:
-                                ChannelGet(
-                                    "toAttnKV",
-                                    akbs[c],
-                                    indices=[idx(gi)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(KVPC_DH)],
-                                    strides=[idx(1)],
-                                )
-                            for c in cus:
-                                ChannelGet(
-                                    "toAttnKV",
-                                    avbs[c],
-                                    indices=[idx(gi)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(KVPC_DH)],
-                                    strides=[idx(1)],
-                                )
-                        for c in range(N_ATTN_CU):
-                            ChannelPut(
-                                "toK",
-                                akbs[c],
-                                indices=[idx(c)],
-                                offsets=[idx(0), idx(0), idx(0)],
-                                sizes=[idx(KVPC_DH // 8), idx(16), idx(8)],
-                                strides=[idx(8), idx(KVPC_DH), idx(1)],
-                            )
-                            ChannelPut(
-                                "toV",
-                                avbs[c],
-                                indices=[idx(c)],
-                                offsets=[idx(0), idx(0), idx(0), idx(0)],
-                                sizes=[idx(2), idx(KVPC_DH // 8), idx(8), idx(8)],
-                                strides=[
-                                    idx(8 * KVPC_DH),
-                                    idx(8),
-                                    idx(KVPC_DH),
-                                    idx(1),
-                                ],
-                            )
-                        for c in range(N_ATTN_CU):
-                            DeallocOp(akbs[c])
-                            DeallocOp(avbs[c])
-
-                    def _emit_part_herds(cus, leaf, Lc, core_arm, seg_arm_i, win=None):
-                        """Part 1's CUs, as their own herd, and the merge cores
-                        that fold each head group's two partial results into
-                        its @attnO."""
-                        shs = [t[0] for t in cus[N_ATTN_CU:]]
-                        (_q0, _r0, _), (_q1, _, _) = ATTN_CU_LOC_P1
-                        assert _q1 == _q0 + 1
-
-                        def _gate(arm, body):
-                            if seg_arm_i is None:
-                                body()
-                                return
-                            _arm_only(arith.index_cast(idx_t, arm), body)
-
-                        def _p1(tx, ty, sl, Lh, arm=None):
-                            _isc0 = arith.cmpi(arith.CmpIPredicate.eq, tx, idx(0))
-                            _ifc = IfOp(_isc0, [], has_else=True)
-                            for _br, _g in (
-                                (_ifc.thenRegion, 0),
-                                (_ifc.elseRegion, 1),
-                            ):
-                                with InsertionPoint(_br.blocks[0]):
-                                    leaf(ty, N_ATTN_CU + _g, sl[_g], Lh, 0, arm)
-                                    yield_([])
-
-                        _ops = [t.result for t in shs] + [Lc]
-                        if seg_arm_i is not None:
-                            _ops.append(core_arm)
-                        if win is not None:
-                            _ops.append(win)
-
-                        @herd(name="attn_blk_p1", sizes=[2, 2], operands=_ops)
-                        def attn_p1(_tx, _ty, _sx, _sy, *_a):
-                            sl = list(_a[:N_ATTN_CU])
-                            Lh = _a[N_ATTN_CU]
-                            if win is not None:
-                                Lh = arith.ori(Lh, _a[-1])
-                            arm = _a[N_ATTN_CU + 1] if seg_arm_i is not None else None
-                            _gate(arm, lambda: _p1(_tx, _ty, sl, Lh, arm))
-
-                        attn_p1.attributes["x_loc"] = IntegerAttr.get(T.i64(), _q0)
-                        attn_p1.attributes["y_loc"] = IntegerAttr.get(T.i64(), _r0)
-
-                        def _merge(g):
-                            p0 = AllocOp(aop_l1, [], [])
-                            ChannelGet("attnP", p0, indices=[idx(g)])
-                            p1 = AllocOp(aop_l1, [], [])
-                            ChannelGet("attnP", p1, indices=[idx(g + N_ATTN_CU)])
-                            o = AllocOp(ao_l1, [], [])
-                            CallOp(attn_merge, [p0, p1, o])
-                            ChannelPut(
-                                "attnO",
-                                o,
-                                indices=[idx(g)],
-                                # o un-interleave, as the CU's own put does
-                                offsets=[idx(0), idx(0), idx(0)],
-                                sizes=[
-                                    idx(Q_HEADS_PER_CU),
-                                    idx(DH // 8),
-                                    idx(8),
-                                ],
-                                strides=[
-                                    idx(8),
-                                    idx(Q_HEADS_PER_CU * 8),
-                                    idx(1),
-                                ],
-                            )
-                            DeallocOp(p0)
-                            DeallocOp(p1)
-                            DeallocOp(o)
-
-                        def _mg(ty):
-                            _is0 = arith.cmpi(arith.CmpIPredicate.eq, ty, idx(0))
-                            _ifm = IfOp(_is0, [], has_else=True)
-                            for _br, _g in (
-                                (_ifm.thenRegion, 0),
-                                (_ifm.elseRegion, 1),
-                            ):
-                                with InsertionPoint(_br.blocks[0]):
-                                    _merge(_g)
-                                    yield_([])
-
-                        _mops = [core_arm] if seg_arm_i is not None else []
-                        (_mc, _mr0), (_mc1, _mr1) = ATTN_MERGE_LOC
-                        assert _mc1 == _mc and _mr1 == _mr0 + 1
-
-                        @herd(name="attn_merge", sizes=[1, 2], operands=_mops)
-                        def attn_mg(_tx, _ty, _sx, _sy, *_a):
-                            arm = _a[0] if _a else None
-                            _gate(arm, lambda: _mg(_ty))
-
-                        attn_mg.attributes["x_loc"] = IntegerAttr.get(T.i64(), _mc)
-                        attn_mg.attributes["y_loc"] = IntegerAttr.get(T.i64(), _mr0)
-
-                    def _make_cu(c):
-                        col, qk_row, kv_row = (
-                            ATTN_CU_LOC[c]
-                            if c < N_ATTN_CU
-                            else ATTN_CU_LOC_P1[c - N_ATTN_CU]
-                        )
-                        a_sh = AllocOp(as_l1, [], [])
-
-                        if MULTIBLK:
-                            # ===== reproducer model A: online-softmax block loop
-                            # over ATTN_ROUNDS=(L+15)/16 KV blocks. Per-CU state
-                            # m/c (qk) and y/l (kv) persists across blocks (reset
-                            # on blk==0 in-kernel); attn_kv_fin normalizes after
-                            # the last block. Lh = RTP_L herd operand (kernel masks
-                            # the last partial block). Compute proven in attn_iso.
-                            L_c = (
-                                _seg_Lw
-                                if _seg_Lw is not None
-                                else arith.ConstantOp(
-                                    IntegerAttr.get(i32, ATTN_L), None
-                                ).result
-                            )
-
-                            # per-block KV staging ring (attn_iso PASS): fresh kvb
-                            # per block -> count-free ping-pong ring (1 fill : 1
-                            # read). Each block: get this block's [K|V] from the
-                            # readback (inKV) then re-block to toK/toV. Strides
-                            # mirror attn_iso exactly.
-                            # gate-off 2026-07-15b: KV re-block (inKV get + toK/toV put)
-                            # is DECODE-ONLY. In vocab the attn cores are idle (empty
-                            # index_switch case) so they neither need toK/toV nor consume
-                            # the 4-slot count-free KV memtile ring (mem_tile_3_1/4_1) --
-                            # that ring drain was the 16dec+3voc-then-hang bug.
-                            def _reblock_dec():
-                                if KV_SPLIT:
-                                    # the reference mem_3_1: per col GROUP, separate K/V buffers each
-                                    # with its own count-free ring (independent S2MM fill from
-                                    # inKV_K / inKV_V). Emit ONCE per group (on the lead CU);
-                                    # the lead produces toK/toV for every CU in the group. This
-                                    # removes the shared-buffer backward edge (qk-K no longer
-                                    # lock-chained to kv-V drain).
-                                    _kvp = c // N_ATTN_CU
-                                    _gi = ATTN_CU_GROUP[c % N_ATTN_CU]
-                                    _gcol, _cus = ATTN_COL_GROUPS[_gi]
-                                    if c % N_ATTN_CU != _cus[0]:
-                                        return
-                                    _gw = (
-                                        KVPC_DH
-                                        if KV_REPLICATED
-                                        else len(_cus) * KVPC_DH
-                                    )
-                                    for _blk in for_(
-                                        idx(0),
-                                        (
-                                            idx(ATTN_ROUNDS // KV_PARTS)
-                                            if _kvp > 0 or KV_PARTS > 1
-                                            else _seg_rounds()
-                                        ),
-                                        idx(1),
-                                    ):
-                                        _mcol = (
-                                            (col, col) if _kvp == 0 else KV_PART_MCOL
-                                        )
-                                        _kbuf = AllocOp(kvblk_l2, [], [])
-                                        _kbuf.operation.attributes[
-                                            "air.memtile_col"
-                                        ] = IntegerAttr.get(T.i32(), _mcol[0])
-                                        _vbuf = AllocOp(kvblk_l2, [], [])
-                                        _vbuf.operation.attributes[
-                                            "air.memtile_col"
-                                        ] = IntegerAttr.get(T.i32(), _mcol[1])
-                                        ChannelGet(
-                                            _kv_chan("inKV_K", _kvp),
-                                            _kbuf,
-                                            indices=[idx(_gi)],
-                                        )
-                                        ChannelGet(
-                                            _kv_chan("inKV_V", _kvp),
-                                            _vbuf,
-                                            indices=[idx(_gi)],
-                                        )
-                                        _dsts = (
-                                            [(0, lambda: [idx(_kvp), idx(0)])]
-                                            if KV_REPLICATED
-                                            else [
-                                                (
-                                                    _lc * KVPC_DH,
-                                                    lambda c=_cc: [idx(c)],
-                                                )
-                                                for _lc, _cc in enumerate(_cus)
-                                            ]
-                                        )
-                                        for _lane, _ix in _dsts:
-                                            ChannelPut(
-                                                "toK",
-                                                _kbuf,
-                                                indices=_ix(),
-                                                offsets=[
-                                                    idx(0),
-                                                    idx(0),
-                                                    idx(_lane),
-                                                ],
-                                                sizes=[
-                                                    idx(KVPC_DH // 8),
-                                                    idx(16),
-                                                    idx(8),
-                                                ],
-                                                strides=[idx(8), idx(_gw), idx(1)],
-                                            )
-                                            ChannelPut(
-                                                "toV",
-                                                _vbuf,
-                                                indices=_ix(),
-                                                offsets=[
-                                                    idx(0),
-                                                    idx(0),
-                                                    idx(0),
-                                                    idx(_lane),
-                                                ],
-                                                sizes=[
-                                                    idx(2),
-                                                    idx(KVPC_DH // 8),
-                                                    idx(8),
-                                                    idx(8),
-                                                ],
-                                                strides=[
-                                                    idx(_gw * 8),
-                                                    idx(8),
-                                                    idx(_gw),
-                                                    idx(1),
-                                                ],
-                                            )
-                                        DeallocOp(_kbuf)
-                                        DeallocOp(_vbuf)
-                                        yield_([])
-                                    return
-                                # ROLLED (was Python for blk in range(ATTN_ROUNDS)): AIR for_
-                                # -> count-free 2-buffer ring on the memtile (mirror the
-                                # weight-fan) so large ATTN_L stays under the 16-BD limit.
-                                # Fresh kvb per iter (no_split, memtile_col) = the share-ring
-                                # pattern AIR lowers to next_bd rotation, not a repeat_count BD.
-                                for _blk in for_(idx(0), _seg_rounds(), idx(1)):
-                                    kvb = AllocOp(kvblk_l2, [], [])
-                                    kvb.operation.attributes["air.memtile_col"] = (
-                                        IntegerAttr.get(T.i32(), col)
-                                    )
-                                    ChannelGet("inKV", kvb, indices=[idx(c)])
-                                    ChannelPut(
-                                        "toK",
-                                        kvb,
-                                        indices=[idx(c)],
-                                        offsets=[idx(0), idx(0), idx(0)],
-                                        sizes=[idx(KVPC_DH // 8), idx(16), idx(8)],
-                                        strides=[idx(8), idx(KVPC_DH), idx(1)],
-                                    )
-                                    ChannelPut(
-                                        "toV",
-                                        kvb,
-                                        indices=[idx(c)],
-                                        offsets=[idx(2), idx(0), idx(0), idx(0)],
-                                        sizes=[
-                                            idx(2),
-                                            idx(KVPC_DH // 8),
-                                            idx(8),
-                                            idx(8),
-                                        ],
-                                        strides=[
-                                            idx(8 * KVPC_DH),
-                                            idx(8),
-                                            idx(KVPC_DH),
-                                            idx(1),
-                                        ],
-                                    )
-                                    DeallocOp(kvb)
-                                    yield_([])
-
-                            _gated = _seg_arm_i is not None
-                            if _gated:
-
-                                def _rb_voc():
-                                    yield_([])
-
-                                def _rb_dec():
-                                    _reblock_dec()
-                                    yield_([])
-
-                                _arm_only(_seg_arm_i, _reblock_dec)
-                            else:
-                                _reblock_dec()
-
-                            def _core_rounds(Lh):
-                                """ceil(Lh/16) as a core-side loop bound.
-
-                                Lh is the RTP-L herd block-arg, so this is opaque to
-                                folding and survives to core codegen as a real runtime
-                                trip count -- the same count the shim's readback BD
-                                pushes, which is what keeps the core off a channel get
-                                that never arrives. Without either knob it is
-                                ATTN_ROUNDS and the far blocks are masked.
-                                """
-                                if not (DYNSEQ_TRIP or RT_ROUNDS):
-                                    return idx(ATTN_ROUNDS)
-                                _s = arith.addi(
-                                    _rtp_l(Lh),
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(i32, 15), None
-                                    ).result,
-                                )
-                                _q = arith.divui(
-                                    _s,
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(i32, 16), None
-                                    ).result,
-                                )
-                                if KV_PAIRS:
-                                    _c1 = lambda v: arith.ConstantOp(
-                                        IntegerAttr.get(i32, v), None
-                                    ).result
-                                    _q = arith.andi(
-                                        arith.addi(_q, _c1(KV_BLK_ALIGN - 1)),
-                                        _c1(-KV_BLK_ALIGN),
-                                    )
-                                return arith.index_cast(idx_t, _q)
-
-                            def _core_first(Lh):
-                                """attn_window_lo(L) / 16: the block the window opens in.
-
-                                0 without DECODE_RT_WINDOW, and on any wave whose
-                                RTP word carries no window.
-                                """
-                                if not RT_WINDOW:
-                                    return idx(0)
-                                _c = lambda v: arith.ConstantOp(
-                                    IntegerAttr.get(i32, v), None
-                                ).result
-                                L = _rtp_l(Lh)
-                                w = arith.andi(arith.shrui(Lh, _c(20)), _c(0x7FF))
-                                w = arith.shli(w, _c(4))
-                                _open = arith.andi(
-                                    arith.cmpi(arith.CmpIPredicate.ne, w, _c(0)),
-                                    arith.cmpi(arith.CmpIPredicate.ugt, L, w),
-                                )
-                                _lo = arith.shrui(arith.subi(L, w), _c(4))
-                                if KV_PAIRS:
-                                    _lo = arith.andi(_lo, _c(-KV_BLK_ALIGN))
-                                return arith.index_cast(
-                                    idx_t, arith.select(_open, _lo, _c(0))
-                                )
-
-                            def _part_range(Lh, _c, _n):
-                                """CU _c's blocks up to _n: its part's half."""
-                                _f = _core_first(Lh)
-                                if KV_PARTS == 1:
-                                    return _f, _n
-                                _mid = arith.addi(
-                                    _f, arith.divui(arith.subi(_n, _f), idx(2))
-                                )
-                                return (_f, _mid) if _c < N_ATTN_CU else (_mid, _n)
-
-                            def _qk_body(sh, Lh, _c, _arm=None):
-                                a_q = AllocOp(aq_l1, [], [])
-                                ChannelGet(
-                                    "toAttnQ",
-                                    a_q,
-                                    indices=(
-                                        [idx(_c % N_ATTN_CU), idx(_c // N_ATTN_CU)]
-                                        if KV_PARTS > 1
-                                        else [idx(_c)]
-                                    ),
-                                )
-                                a_m = AllocOp(m_l1, [], [])
-                                a_cc = AllocOp(c_l1, [], [])
-                                # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
-                                # block-arg (opaque region arg -> not const-folded -> stays a
-                                # runtime scf.for bound; the AIE core loops per the RTP-L the
-                                # shim writes, exactly like the reference's in-core rounds=(L+15)/16).
-                                # unrollSCFFors only unrolls all-constant loops, so this
-                                # survives to core codegen as a real runtime loop.
-                                _nblk_qk = _core_rounds(Lh)
-                                _step = 2 if KV_PAIRS else 1
-                                if KV_PARTS > 1:
-                                    CallOp(attn_qk_reset, [a_m])
-                                for _blk in for_(
-                                    *_part_range(Lh, _c, _nblk_qk),
-                                    idx(_step),
-                                ):
-                                    # Not left to the ping-pong pass: its remainder trip on a
-                                    # runtime count reads the wrong buffer. KV_PAIRS unrolls by
-                                    # hand over an even count instead.
-                                    for _o in range(_step):
-                                        a_k = AllocOp(ak_l1, [], [])
-                                        ChannelGet(
-                                            "toK",
-                                            a_k,
-                                            indices=(
-                                                [
-                                                    idx(_c // N_ATTN_CU),
-                                                    idx(_c % N_ATTN_CU),
-                                                ]
-                                                if KV_REPLICATED
-                                                else [idx(_c)]
-                                            ),
-                                        )
-                                        _b = arith.addi(_blk, idx(_o)) if _o else _blk
-                                        blk_c = arith.index_cast(i32, _b)
-                                        if KV_PAIRS:
-                                            a_s = AllocOp(as_l1, [], [])
-                                            CallOp(
-                                                attn_qk_blk,
-                                                [
-                                                    a_q,
-                                                    a_k,
-                                                    a_m,
-                                                    a_cc,
-                                                    a_s,
-                                                    blk_c,
-                                                    Lh,
-                                                ],
-                                            )
-                                            ChannelPut("toS", a_s, indices=[idx(_c)])
-                                            DeallocOp(a_s)
-                                        else:
-                                            CallOp(
-                                                attn_qk_blk,
-                                                [
-                                                    a_q,
-                                                    a_k,
-                                                    a_m,
-                                                    a_cc,
-                                                    sh,
-                                                    blk_c,
-                                                    Lh,
-                                                ],
-                                            )
-                                        DeallocOp(a_k)
-                                    yield_([])
-                                DeallocOp(a_q)
-                                DeallocOp(a_m)
-                                DeallocOp(a_cc)
-
-                            def _kv_body(sh, Lh, _c, _arm=None):
-                                a_y = AllocOp(y_l1, [], [])
-                                a_l = AllocOp(lden_l1, [], [])
-                                a_o = AllocOp(ao_l1, [], [])
-                                # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
-                                # block-arg (opaque region arg -> not const-folded -> stays a
-                                # runtime scf.for bound; the AIE core loops per the RTP-L the
-                                # shim writes, exactly like the reference's in-core rounds=(L+15)/16).
-                                # unrollSCFFors only unrolls all-constant loops, so this
-                                # survives to core codegen as a real runtime loop.
-                                _nblk_qk = _core_rounds(Lh)
-                                _step = 2 if KV_PAIRS else 1
-                                for _blk in for_(_core_first(Lh), _nblk_qk, idx(_step)):
-                                    # Not left to the ping-pong pass: its remainder trip on a
-                                    # runtime count reads the wrong buffer. KV_PAIRS unrolls by
-                                    # hand over an even count instead.
-                                    for _o in range(_step):
-                                        a_k = AllocOp(ak_l1, [], [])
-                                        ChannelGet(
-                                            "toK",
-                                            a_k,
-                                            indices=(
-                                                [idx(0), idx(_c)]
-                                                if KV_REPLICATED
-                                                else [idx(_c)]
-                                            ),
-                                        )
-                                        _b = arith.addi(_blk, idx(_o)) if _o else _blk
-                                        blk_c = arith.index_cast(i32, _b)
-                                        if KV_PAIRS:
-                                            a_s = AllocOp(as_l1, [], [])
-                                            CallOp(
-                                                attn_qk_blk,
-                                                [
-                                                    a_q,
-                                                    a_k,
-                                                    a_m,
-                                                    a_cc,
-                                                    a_s,
-                                                    blk_c,
-                                                    Lh,
-                                                ],
-                                            )
-                                            ChannelPut("toS", a_s, indices=[idx(_c)])
-                                            DeallocOp(a_s)
-                                        else:
-                                            CallOp(
-                                                attn_qk_blk,
-                                                [
-                                                    a_q,
-                                                    a_k,
-                                                    a_m,
-                                                    a_cc,
-                                                    sh,
-                                                    blk_c,
-                                                    Lh,
-                                                ],
-                                            )
-                                        DeallocOp(a_k)
-                                    yield_([])
-                                DeallocOp(a_q)
-                                DeallocOp(a_m)
-                                DeallocOp(a_cc)
-
-                            def _kv_body(sh, Lh, _c, _arm=None):
-                                a_y = AllocOp(y_l1, [], [])
-                                a_l = AllocOp(lden_l1, [], [])
-                                a_o = AllocOp(aop_l1 if KV_PARTS > 1 else ao_l1, [], [])
-                                if KV_PARTS > 1:
-                                    a_mm = AllocOp(m_l1, [], [])
-                                    CallOp(attn_kv_reset, [a_y, a_l, a_mm])
-                                # RUNTIME-L block count = ceil(Lh/16) (see _qk_body). Core
-                                # loops per RTP-L; matched by the shim readback push count.
-                                _nblk_kv = _core_rounds(Lh)
-                                _step = 2 if KV_PAIRS else 1
-                                for _blk in for_(
-                                    *_part_range(Lh, _c, _nblk_kv),
-                                    idx(_step),
-                                ):
-                                    # Unrolled by hand as in _qk_body.
-                                    for _o in range(_step):
-                                        a_v = AllocOp(av_l1, [], [])
-                                        ChannelGet(
-                                            "toV",
-                                            a_v,
-                                            indices=(
-                                                [
-                                                    idx(_c // N_ATTN_CU),
-                                                    idx(_c % N_ATTN_CU),
-                                                ]
-                                                if KV_REPLICATED
-                                                else [idx(_c)]
-                                            ),
-                                        )
-                                        _b = arith.addi(_blk, idx(_o)) if _o else _blk
-                                        blk_c = arith.index_cast(i32, _b)
-                                        if KV_PAIRS:
-                                            a_s = AllocOp(as_l1, [], [])
-                                            ChannelGet("toS", a_s, indices=[idx(_c)])
-                                            if KV_PARTS > 1:
-                                                CallOp(
-                                                    attn_kv_blk_m,
-                                                    [
-                                                        a_s,
-                                                        a_v,
-                                                        a_y,
-                                                        a_l,
-                                                        a_mm,
-                                                        blk_c,
-                                                        Lh,
-                                                    ],
-                                                )
-                                            else:
-                                                CallOp(
-                                                    attn_kv_blk,
-                                                    [a_s, a_v, a_y, a_l, blk_c, Lh],
-                                                )
-                                            DeallocOp(a_s)
-                                        else:
-                                            CallOp(
-                                                attn_kv_blk,
-                                                [sh, a_v, a_y, a_l, blk_c, Lh],
-                                            )
-                                        DeallocOp(a_v)
-                                    yield_([])
-                                if KV_PARTS > 1:
-                                    CallOp(attn_kv_fin_part, [a_y, a_l, a_mm, a_o])
-                                else:
-                                    CallOp(attn_kv_fin, [a_y, a_l, a_o])
-
-                                def _put_o():
-                                    ChannelPut(
-                                        "attnO",
-                                        a_o,
-                                        indices=[idx(_c)],
-                                        # o un-interleave: kernel [q_head, dc, de] ->
-                                        # natural (q_head, dh).
-                                        # sizes=[Q_HEADS_PER_CU, DH//8, 8].
-                                        offsets=[idx(0), idx(0), idx(0)],
-                                        sizes=[
-                                            idx(Q_HEADS_PER_CU),
-                                            idx(DH // 8),
-                                            idx(8),
-                                        ],
-                                        strides=[
-                                            idx(8),
-                                            idx(Q_HEADS_PER_CU * 8),
-                                            idx(1),
-                                        ],
-                                    )
-
-                                if KV_PARTS > 1:
-                                    # the whole partial, to this head group's
-                                    # merge core
-                                    ChannelPut("attnP", a_o, indices=[idx(_c)])
-                                    DeallocOp(a_mm)
-                                else:
-                                    _put_o()
-                                DeallocOp(a_o)
-                                DeallocOp(a_y)
-                                DeallocOp(a_l)
-
-                            # Segment-level per-CU setup done (a_sh scores buffer, L_c,
-                            # the memtile KV reblock, and the qk/kv body closures). The
-                            # herd is NOT emitted here -- all 8 attn cores are fused into
-                            # ONE [2,4] block herd after the loop (see below).
-                            return (a_sh, col, qk_row, L_c, _qk_body, _kv_body)
-
-                    _cus = [_make_cu(c) for c in range(N_CU_ALL)]
-                    # Fuse ALL 8 attn cores into ONE [2,4] block over the contiguous
-                    # cols 3,4. tx=0 -> col3 (cu0 rows2,3; cu1 rows4,5), tx=1 -> col4
-                    # (cu2 rows2,3; cu3 rows4,5). Column by tx==0, pair by ty<2, role
-                    # (qk=even/kv=odd) by exact ty==const -- every selector is a direct
-                    # tile-IV guard so it folds per-tile at clone. Each CU's score buffer
-                    # is shared only across its 2 vertically-adjacent cores (qk writes via
-                    # attn_qk_blk, kv reads via attn_kv_blk; Gate-1 strict-subset infers
-                    # the cross-core RAW from the opaque calls). Per-core link files derive
-                    # from the kernel func each core calls (attn_qk.ll on qk rows,
-                    # attn_kv.ll on kv rows) -- no herd link_with. gate-off index_switch on
-                    # the per-wave arm keeps vocab idle. This is the attn floor: cols 3,4
-                    # are one contiguous block, so 8 -> 1.
-                    _sh = [t[0] for t in _cus[:N_ATTN_CU]]
-                    _Lc = _cus[0][3]
-                    _qkb = _cus[0][4]
-                    _kvb = _cus[0][5]
-
-                    def _attn_leaf(ty_arg, cu, sh, Lh, qk_ty, _arm=None):
-                        _isqk = arith.cmpi(arith.CmpIPredicate.eq, ty_arg, idx(qk_ty))
-                        _if = IfOp(_isqk, [], has_else=True)
-                        with InsertionPoint(_if.thenRegion.blocks[0]):
-                            _qkb(sh, Lh, cu, _arm)
-                            yield_([])
-                        with InsertionPoint(_if.elseRegion.blocks[0]):
-                            _kvb(sh, Lh, cu, _arm)
-                            yield_([])
-
-                    def _attn_pairsel(ty_arg, shs, Lh, cu_lo, cu_hi, _arm=None):
-                        _lo = arith.cmpi(arith.CmpIPredicate.slt, ty_arg, idx(2))
-                        _ifp = IfOp(_lo, [], has_else=True)
-                        with InsertionPoint(_ifp.thenRegion.blocks[0]):
-                            _attn_leaf(ty_arg, cu_lo, shs[cu_lo], Lh, 0, _arm)
-                            yield_([])
-                        with InsertionPoint(_ifp.elseRegion.blocks[0]):
-                            _attn_leaf(ty_arg, cu_hi, shs[cu_hi], Lh, 2, _arm)
-                            yield_([])
-
-                    def _attn_col(ty_arg, shs, Lh, ci, _arm=None):
-                        """The CU_PER_COL compute units of attn column `ci`,
-                        selected by the herd's row index."""
-                        _lo = ci * CU_PER_COL
-                        if CU_PER_COL == 1:
-                            _attn_leaf(ty_arg, _lo, shs[_lo], Lh, 0, _arm)
-                        else:
-                            _attn_pairsel(ty_arg, shs, Lh, _lo, _lo + 1, _arm)
-
-                    def _attn_dec(tx_arg, ty_arg, shs, Lh, _arm=None):
-                        if ATTN_COLS == 1:
-                            _attn_col(ty_arg, shs, Lh, 0, _arm)
-                            return
-                        _isc0 = arith.cmpi(arith.CmpIPredicate.eq, tx_arg, idx(0))
-                        _ifc = IfOp(_isc0, [], has_else=True)
-                        with InsertionPoint(_ifc.thenRegion.blocks[0]):
-                            _attn_col(ty_arg, shs, Lh, 0, _arm)  # first attn col
-                            yield_([])
-                        with InsertionPoint(_ifc.elseRegion.blocks[0]):
-                            _attn_col(ty_arg, shs, Lh, 1, _arm)  # second attn col
-                            yield_([])
-
-                    # The window operand (ELF path only), always last.
-                    _win_ops = [_seg_win] if _seg_win is not None else []
-
-                    def _with_window(Lh, _a):
-                        """L with this wave's window word ORed above it."""
-                        if _seg_win is None:
-                            return Lh
-                        return arith.ori(Lh, _a[-1])
-
-                    if _seg_arm_i is not None:
-
-                        @herd(
-                            name="attn_blk",
-                            sizes=ATTN_HERD_SIZES,
-                            operands=[t.result for t in _sh]
-                            + [_Lc, _core_arm]
-                            + _win_ops,
-                        )
-                        def attn_blk(_tx, _ty, _sx, _sy, *_a):
-                            shs = list(_a[:N_ATTN_CU])
-                            Lh, _arm = _a[N_ATTN_CU], _a[N_ATTN_CU + 1]
-                            Lh = _with_window(Lh, _a)
-
-                            def _voc():
-                                yield_([])
-
-                            def _dec():
-                                _attn_dec(_tx, _ty, shs, Lh)
-                                yield_([])
-
-                            # Idle on the lm-head arm: a CU with nothing to do
-                            # blocks on its input lock, and the KV memtile
-                            # behind it blocks too -- harmlessly, because the
-                            # shim issues no KV traffic then and nothing else
-                            # waits on either.
-                            _arm_only(
-                                arith.index_cast(idx_t, _arm),
-                                lambda: _attn_dec(_tx, _ty, shs, Lh, _arm),
-                            )
-
-                    else:
-
-                        @herd(
-                            name="attn_blk",
-                            sizes=ATTN_HERD_SIZES,
-                            operands=[t.result for t in _sh] + [_Lc] + _win_ops,
-                        )
-                        def attn_blk(_tx, _ty, _sx, _sy, *_a):
-                            _attn_dec(
-                                _tx,
-                                _ty,
-                                list(_a[:N_ATTN_CU]),
-                                _with_window(_a[N_ATTN_CU], _a),
-                            )
-
-                    attn_blk.attributes["x_loc"] = IntegerAttr.get(
-                        T.i64(), ATTN_CU_LOC[0][0]
-                    )
-                    attn_blk.attributes["y_loc"] = IntegerAttr.get(T.i64(), 2)
-
-                    if KV_PARTS > 1:
-                        _emit_part_herds(
-                            _cus, _attn_leaf, _Lc, _core_arm, _seg_arm_i, _seg_win
-                        )
-
-                    # o gather memtile (reference mem_5_1 o_buffer): gather the 4
-                    # CUs' o (512 each, already natural [qh,dh] from the egress
-                    # reorder) into 2048, then ONE egress -> host (oGathered). This
-                    # is the reference o_buffer; the loop-close step routes it to
-                    # mem_1_1 (id2) = o-proj X instead of host.
-                    def _omtb_dec():
-                        omtb = AllocOp(omt_l2, [], [])
-                        # Stays pinned: gemma3-4b fails to place without it
-                        # ('aie.masterset' op targets same destination DMA: 0).
-                        omtb.operation.attributes["air.memtile_col"] = IntegerAttr.get(
-                            T.i32(), 5
-                        )
-
-                        # loop close: gathered o (2048) is ph1 o-proj X, re-broadcast
-                        # OPROJ_REFEED times into the convergent @xnorm, AFTER ph0 (rms)
-                        # and BEFORE ph2. Reference mem_5_1 o_buffer -> mem_1_1 x_buffer.
-                        for c in range(N_ATTN_CU):
-                            if SWA_HEADS:
-                                # [head][block][256] -> [block][head][256];
-                                # offsets count outer strides.
-                                ChannelGet(
-                                    "attnO",
-                                    omtb,
-                                    indices=[idx(c)],
-                                    offsets=[
-                                        idx(c * DQ_PER_CU // COL_BLOCK),
-                                        idx(0),
-                                        idx(0),
-                                    ],
-                                    sizes=[
-                                        idx(Q_HEADS_PER_CU),
-                                        idx(DH // COL_BLOCK),
-                                        idx(COL_BLOCK),
-                                    ],
-                                    strides=[
-                                        idx(COL_BLOCK),
-                                        idx(Q_HEADS_PER_CU * COL_BLOCK),
-                                        idx(1),
-                                    ],
-                                )
-                                continue
-                            ChannelGet(
-                                "attnO",
-                                omtb,
-                                indices=[idx(c)],
-                                offsets=[idx(c * DQ_PER_CU)],
-                                sizes=[idx(DQ_PER_CU)],
-                                strides=[idx(1)],
-                            )
-                        refeed(
-                            OPROJ_REFEED,
-                            lambda: ChannelPut(
-                                "xnorm",
-                                omtb,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(N_ATTN_CU * DQ_PER_CU)],
-                                strides=[idx(1)],
-                            ),
-                        )
-                        DeallocOp(omtb)
-
-                    _skip_omtb = False
-                    # gate-off 2026-07-15b: o-gather (attnO get + xnorm o-proj put) is
-                    # DECODE-ONLY. In vocab attn produces no attnO, and _xc_voc already
-                    # excludes OPROJ_REFEED, so the xnorm convergence stays balanced.
-                    if _skip_omtb:
-                        pass
-                    elif _seg_arm_i is not None:
-
-                        def _o_voc():
-                            yield_([])
-
-                        def _o_dec():
-                            _omtb_dec()
-                            yield_([])
-
-                        index_switch(
-                            [],
-                            _seg_arm_i,
-                            [0],
-                            case_body_builder=lambda op, i, cv: _o_voc(),
-                            default_body_builder=lambda op: _o_dec(),
-                        )
-                    else:
-                        _omtb_dec()
-
-                    # ===== GLU compute tile (reproducer tile_5_2): silu(gate)*up =====
-                    # gate-up (id8) demux dest -> relay memtile (strip demux already
-                    # delivered pure 512) -> toGlu -> GLU herd: glu_aie512 on each 512
-                    # round [up 256 | gate 256] -> 256. 32 slices. -> down memtile.
-                    if GLU_DEST >= 0:
-
-                        # BUG FIX (later43c): glu arm must track the mode (0 in vocab)
-                        # like proj/rms; hardcoded 1 kept glu in _dec() during vocab,
-                        # stalling on gate-up (id8) never produced in vocab mode.
-                        _arm_glu = _seg_arm
-
-                        @herd(name="glu", sizes=[1, 1], operands=[_arm_glu])
-                        def glu_h(tx, ty, _sx, _sy, _arm):
-                            def _dec():
-                                # FAITHFUL 2-slot ring (reproducer core_5_2: TWO glu_aie
-                                # calls per loop iter, ping x_0/hid_0 + pong x_1/hid_1).
-                                # Two distinct allocs per iter give air-to-aie a 2-deep
-                                # S2MM/MM2S ring (lock init 2), matching tile_5_2 -- a
-                                # rolled 1-call loop collapses to 1-slot (no overlap).
-                                def _slice():
-                                    gx = AllocOp(glu_x_l1, [], [])
-                                    # get 1024 = TWO stripped demux packets DIRECTLY from
-                                    # the id-demux dest (reproducer mem_1_1 DMA5 ->
-                                    # tile_5_2 DMA0); no relay.
-                                    ChannelGet(
-                                        "outY",
-                                        gx,
-                                        indices=[idx(0), idx(GLU_DEST)],
-                                        offsets=[idx(0)],
-                                        sizes=[idx(GLU_SLICE)],
-                                        strides=[idx(1)],
-                                    )
-                                    gh = AllocOp(glu_hid_l1, [], [])
-                                    CallOp(glu_aie, [gh, gx, _arm])
-                                    ChannelPut(
-                                        "gluOut",
-                                        gh,
-                                        offsets=[idx(0)],
-                                        sizes=[idx(GLU_HID)],
-                                        strides=[idx(1)],
-                                    )
-                                    DeallocOp(gx)
-                                    DeallocOp(gh)
-
-                                # An odd slice count desyncs that ring: the core's
-                                # slot sequence restarts every layer while the ring's
-                                # rotation carries over, so every other layer reads a
-                                # stale slice. GLU_PKTS keeps the count even.
-                                assert NGLU % 2 == 0, (
-                                    f"odd NGLU={NGLU} desyncs the GLU BD ring "
-                                    f"(GLU_PKTS={GLU_PKTS})"
-                                )
-                                for _s in for_(idx(0), idx(NGLU // 2), idx(1)):
-                                    _slice()  # ping
-                                    _slice()  # pong
-                                    yield_([])
-
-                                yield_([])
-
-                            def _voc():
-                                yield_([])
-
-                            index_switch(
-                                [],
-                                arith.index_cast(idx_t, _arm),
-                                [0],
-                                case_body_builder=lambda op, i, cv: _voc(),
-                                default_body_builder=lambda op: _dec(),
-                            )
-
-                        glu_h.attributes["link_with"] = StringAttr.get("glu.o")
-                        glu_h.attributes["x_loc"] = IntegerAttr.get(T.i64(), GLU_PCOL)
-                        glu_h.attributes["y_loc"] = IntegerAttr.get(T.i64(), 3)
-
-                    # ===== per-layer embeddings (PLE) ==========================
-                    # Three cores, mirroring FastFlowLM's relative layout. They
-                    # sit between the post-FFN residual and the layer output:
-                    # the rms core stops driving @layerOut and hands its residual
-                    # to @toPle instead (see _rms_body step3).
+                # ===== per-layer embeddings (PLE) ==========================
+                # Three cores, mirroring FastFlowLM's relative layout. They
+                # sit between the post-FFN residual and the layer output:
+                # the rms core stops driving @layerOut and hands its residual
+                # to @toPle instead (see _rms_body step3).
+                #
+                #   gate (PLE_GATE_LOC): gelu(x @ inp_gate.T), 1536 -> 256
+                #   projE(PLE_PROJ_LOC): the per-layer input, from the token
+                #                        EMBEDDING, 1536 -> 256
+                #   up   (PLE_UP_LOC)  : (pli*gate) @ per_layer_proj.T,
+                #                        256 -> 1536, + norm + residual +
+                #                        layer_output_scale -> @layerOut
+                if PLE:
+                    _arm_ple = _seg_arm
+
+                    # ---- the rms -> gate residual, as SHARED L1 ----------
+                    # Segment scope, handed to the rms herd and the gate herd
+                    # as an operand each. AIRToAIE then places ONE aie.buffer
+                    # on whichever of the two tiles has legal memory affinity
+                    # with the other and emits prod/cons locks; rms is (2,2)
+                    # and the gate is (3,2), so they are east/west
+                    # neighbours. No channel, no DMA, no relay -- which is
+                    # what frees the rms core's second MM2S and lets
+                    # @layerOut become a vocab-only flow.
                     #
-                    #   gate (PLE_GATE_LOC): gelu(x @ inp_gate.T), 1536 -> 256
-                    #   projE(PLE_PROJ_LOC): the per-layer input, from the token
-                    #                        EMBEDDING, 1536 -> 256
-                    #   up   (PLE_UP_LOC)  : (pli*gate) @ per_layer_proj.T,
-                    #                        256 -> 1536, + norm + residual +
-                    #                        layer_output_scale -> @layerOut
-                    if PLE:
-                        _arm_ple = _seg_arm
-
-                        # ---- the rms -> gate residual, as SHARED L1 ----------
-                        # Segment scope, handed to the rms herd and the gate herd
-                        # as an operand each. AIRToAIE then places ONE aie.buffer
-                        # on whichever of the two tiles has legal memory affinity
-                        # with the other and emits prod/cons locks; rms is (2,2)
-                        # and the gate is (3,2), so they are east/west
-                        # neighbours. No channel, no DMA, no relay -- which is
-                        # what frees the rms core's second MM2S and lets
-                        # @layerOut become a vocab-only flow.
-                        #
-                        # If the placer ever moves either core so the two are not
-                        # adjacent, isLegalMemAffinity fails and AIRToAIE falls
-                        # back to giving each core its OWN copy of the buffer.
-                        # That is silent and numerically wrong, so the build
-                        # checks for a shared_l1 buffer in the emitted IR below.
-                        _pleres = None
-                        if PLE_SHARED_RES:
-                            _pleres = AllocOp(plex_l1, [], [])
-                        # proj (3,3) -> gate (3,2): pli, norm weight and scale.
-                        _plepf = AllocOp(plepf_l1, [], []) if PLE_FUSED_GATE else None
-
-                        # ---- @layerOut relay memtile (see the channel decl) ----
-                        plerelay_l2 = MemRefType.get([K + PLI_D], bf16, memory_space=l2)
-                        _rb = AllocOp(plerelay_l2, [], [])
-                        _rb.operation.attributes["air.memtile_col"] = IntegerAttr.get(
-                            T.i32(), PLE_RELAY_PCOL
+                    # If the placer ever moves either core so the two are not
+                    # adjacent, isLegalMemAffinity fails and AIRToAIE falls
+                    # back to giving each core its OWN copy of the buffer.
+                    # That is silent and numerically wrong, so the build
+                    # checks for a shared_l1 buffer in the emitted IR below.
+                    _pleres = None
+                    if PLE_SHARED_RES:
+                        _pleres = air_api.alloc(
+                            [K], api_types.bf16, scope=_seg.shared()
                         )
+                    # proj (3,3) -> gate (3,2): pli, norm weight and scale.
+                    _plepf = (
+                        air_api.alloc(
+                            [PLI_D + K + PLE_SCALE_PAD],
+                            api_types.bf16,
+                            scope=_seg.shared(),
+                        )
+                        if PLE_FUSED_GATE
+                        else None
+                    )
 
-                        def _relay_bypass_ops():
-                            # BISECT ONLY: relay the rms residual straight to the
-                            # layer output, so the decode arm becomes the no-PLE
-                            # dataflow with the PLE cores still built and still
-                            # fed. Isolates the rms->relay->shim hand-off from the
-                            # gate/up chain behind it. No yield: the caller owns
-                            # the terminator (BYPASS=2 emits these at herd scope,
-                            # where a yield would terminate the enclosing block).
-                            ChannelGet(
-                                "layerOut",
-                                _rb,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(K)],
-                                strides=[idx(1)],
-                            )
-                            ChannelPut(
-                                "pleOut",
-                                _rb,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(K)],
-                                strides=[idx(1)],
-                            )
+                    # ---- @layerOut relay memtile (see the channel decl) ----
+                    # Unused under PLE_SHARED_RES; a freed buffer would still be placed.
+                    _rb = (
+                        None
+                        if PLE_SHARED_RES
+                        else air_api.alloc(
+                            [K + PLI_D],
+                            api_types.bf16,
+                            scope=_seg.private(),
+                            column=PLE_RELAY_PCOL,
+                        )
+                    )
 
-                        def _relay_dec():
-                            if PLE_BYPASS and not PLE_SHARED_RES:
-                                _relay_bypass_ops()
-                                yield_([])
-                                return
-                            if PLE_SHARED_RES:
-                                # Nothing to relay: the residual crosses to the
-                                # gate through shared L1 and @pliOut goes there
-                                # straight from the proj core. This memtile is
-                                # the vocab arm's logit relay and nothing else.
-                                yield_([])
-                                return
-                            # Merge the post-FFN residual with the per-layer
-                            # input into ONE stream. A compute tile has 2 S2MM,
-                            # and doing this merge here is what keeps every PLE
-                            # core inside that budget -- see the dataflow note
-                            # at the channel decls.
-                            ChannelGet(
-                                "layerOut",
-                                _rb,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(K)],
-                                strides=[idx(1)],
-                            )
-                            ChannelGet(
-                                "pliOut",
-                                _rb,
-                                indices=[idx(0)],
-                                offsets=[idx(K)],
-                                sizes=[idx(PLI_D)],
-                                strides=[idx(1)],
-                            )
-                            ChannelPut(
-                                "toPle",
-                                _rb,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(K + PLI_D)],
-                                strides=[idx(1)],
-                            )
-                            yield_([])
+                    def _relay_bypass_ops():
+                        # BISECT ONLY: relay the rms residual straight to the
+                        # layer output, so the decode arm becomes the no-PLE
+                        # dataflow with the PLE cores still built and still
+                        # fed. Isolates the rms->relay->shim hand-off from the
+                        # gate/up chain behind it. No yield: the caller owns
+                        # the terminator (BYPASS=2 emits these at herd scope,
+                        # where a yield would terminate the enclosing block).
+                        _CH["layerOut"].get(_rb[0:K], indices=[0])
+                        _CH["pleOut"].put(_rb[0:K], indices=[0])
 
-                        def _relay_voc():
-                            # The vocab arm relays the logits in the same K-sized
-                            # blocks the rms core emits them in.
-                            for _rv in for_(idx(0), idx(_VOC_BLKS_2K), idx(1)):
-                                ChannelGet(
-                                    "layerOut",
-                                    _rb,
-                                    indices=[idx(0)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(K)],
-                                    strides=[idx(1)],
-                                )
-                                ChannelPut(
-                                    "pleOut",
-                                    _rb,
-                                    indices=[idx(0)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(K)],
-                                    strides=[idx(1)],
-                                )
-                                yield_([])
-                            yield_([])
-
-                        if PLE_SHARED_RES:
-                            # NO RELAY. Its whole job was to be @layerOut's
-                            # single consumer and fan it out per arm, and the
-                            # shared-L1 residual removes the decode arm's
-                            # @layerOut entirely -- so the rms core drains the
-                            # vocab logits to the shim directly, exactly as it
-                            # does in the passing no-PLE build.
-                            #
-                            # This is also the FIX for the hang, and it is the
-                            # one thing rungs 5 and 6 differ by. @pleOut used to
-                            # carry TWO arm-exclusive producers (this relay in
-                            # vocab, the PLE up core in decode) into one shim
-                            # S2MM. A shim S2MM BD program is static and cannot
-                            # branch, so the decode arm's single 1536 put never
-                            # satisfied a chain built for both. Measured: rung 5
-                            # (up core puts @pleOut) TIMEOUT, rung 6 (identical
-                            # but the put removed) COMPLETED. One producer per
-                            # channel is the rule.
-                            if PLE_FUSED_GATE:
-
-                                def _gfifo_dec():
-                                    for _ in for_(
-                                        idx(0),
-                                        idx(
-                                            (
-                                                PLE_NBLK_DOWN
-                                                + (PLE_NBLK_UP if PLE_FUSED_GATE else 0)
-                                            )
-                                            // 2
-                                        ),
-                                        idx(1),
-                                    ):
-                                        b = AllocOp(pleblk_l2, [], [])
-                                        b.operation.attributes["air.memtile_col"] = (
-                                            IntegerAttr.get(T.i32(), PLE_GATE2_PCOL)
-                                        )
-                                        ChannelGet("pleWgIn", b, indices=[idx(0)])
-                                        ChannelPut("pleWg", b, indices=[idx(0)])
-                                        DeallocOp(b)
-                                        yield_([])
-                                    yield_([])
-
-                                index_switch(
-                                    [],
-                                    arith.index_cast(idx_t, _seg_arm),
-                                    [0],
-                                    case_body_builder=lambda op, i, cv: yield_([]),
-                                    default_body_builder=lambda op: _gfifo_dec(),
-                                )
-                            if PLE_UP_L2:
-
-                                def _upfifo_dec():
-                                    # Fresh alloc per iteration, memtile-pinned:
-                                    # the idiom the weight fan already uses, and
-                                    # what makes AIR emit a count-free 2-buffer
-                                    # rotation instead of a repeat-count BD. Must
-                                    # stay a for_ -- Python-unrolling 48 get/put
-                                    # pairs overflows the 48-BD memtile limit.
-                                    def _slot(ty):
-                                        b = AllocOp(ty, [], [])
-                                        b.operation.attributes["air.memtile_col"] = (
-                                            IntegerAttr.get(T.i32(), PLE_RELAY_PCOL)
-                                        )
-                                        return b
-
-                                    def _hop(ty, n):
-                                        b = _slot(ty)
-                                        ChannelGet(
-                                            "pleW",
-                                            b,
-                                            indices=[idx(0), idx(PLE_DEST_UP)],
-                                            offsets=[idx(0)],
-                                            sizes=[idx(n)],
-                                            strides=[idx(1)],
-                                        )
-                                        ChannelPut(
-                                            "pleWup",
-                                            b,
-                                            indices=[idx(0)],
-                                            offsets=[idx(0)],
-                                            sizes=[idx(n)],
-                                            strides=[idx(1)],
-                                        )
-                                        DeallocOp(b)
-
-                                    # ONE size, so this lowers to a single
-                                    # count-free 2-buffer ring. Appending the
-                                    # norm weight and scale here was fatal: it
-                                    # produced TWO dma_start blocks for the same
-                                    # memtile channel and the tail never moved.
-                                    # They ride the gate's bundle instead.
-                                    for _ in for_(idx(0), idx(PLE_NBLK_UP), idx(1)):
-                                        _hop(pleblk_l2, PLE_BLK)
-                                        yield_([])
-                                    yield_([])
-
-                                index_switch(
-                                    [],
-                                    arith.index_cast(idx_t, _seg_arm),
-                                    [0],
-                                    case_body_builder=lambda op, i, cv: yield_([]),
-                                    default_body_builder=lambda op: _upfifo_dec(),
-                                )
-                        elif PLE_BYPASS in (4, 6):
-                            # BISECT ONLY (4): emit NO relay at all and let the
-                            # shim drain @layerOut directly, so the dataflow is
-                            # the no-PLE one with the PLE cores merely present
-                            # and idle. Separates "the PLE cores/channels exist"
-                            # from "the relay + @pleOut wiring".
-                            pass
-                        elif PLE_BYPASS == 2:
-                            # BISECT ONLY: no arm switch at all, so the relay's
-                            # program is unambiguously the 1-block decode one.
-                            # Tests whether the switch itself is what wedges
-                            # wave 0 (a memtile cannot branch, so both arms
-                            # otherwise land in one static program). Vocab is
-                            # expected to hang here -- nothing relays its logits.
+                    def _relay_dec():
+                        if PLE_BYPASS and not PLE_SHARED_RES:
                             _relay_bypass_ops()
-                        else:
+                            yield_([])
+                            return
+                        if PLE_SHARED_RES:
+                            # Nothing to relay: the residual crosses to the
+                            # gate through shared L1 and @pliOut goes there
+                            # straight from the proj core. This memtile is
+                            # the vocab arm's logit relay and nothing else.
+                            yield_([])
+                            return
+                        # Merge the post-FFN residual with the per-layer
+                        # input into ONE stream. A compute tile has 2 S2MM,
+                        # and doing this merge here is what keeps every PLE
+                        # core inside that budget -- see the dataflow note
+                        # at the channel decls.
+                        _CH["layerOut"].get(_rb[0:K], indices=[0])
+                        _CH["pliOut"].get(_rb[K : K + PLI_D], indices=[0])
+                        _CH["toPle"].put(_rb[0 : K + PLI_D], indices=[0])
+                        yield_([])
+
+                    def _relay_voc():
+                        # The vocab arm relays the logits in the same K-sized
+                        # blocks the rms core emits them in.
+                        for _rv in air_api.sequential(_VOC_BLKS_2K):
+                            _CH["layerOut"].get(_rb[0:K], indices=[0])
+                            _CH["pleOut"].put(_rb[0:K], indices=[0])
+                        yield_([])
+
+                    if PLE_SHARED_RES:
+                        # NO RELAY. Its whole job was to be @layerOut's
+                        # single consumer and fan it out per arm, and the
+                        # shared-L1 residual removes the decode arm's
+                        # @layerOut entirely -- so the rms core drains the
+                        # vocab logits to the shim directly, exactly as it
+                        # does in the passing no-PLE build.
+                        #
+                        # This is also the FIX for the hang, and it is the
+                        # one thing rungs 5 and 6 differ by. @pleOut used to
+                        # carry TWO arm-exclusive producers (this relay in
+                        # vocab, the PLE up core in decode) into one shim
+                        # S2MM. A shim S2MM BD program is static and cannot
+                        # branch, so the decode arm's single 1536 put never
+                        # satisfied a chain built for both. Measured: rung 5
+                        # (up core puts @pleOut) TIMEOUT, rung 6 (identical
+                        # but the put removed) COMPLETED. One producer per
+                        # channel is the rule.
+                        if PLE_FUSED_GATE:
+
+                            def _gfifo_dec():
+                                for _ in air_api.sequential(
+                                    (
+                                        PLE_NBLK_DOWN
+                                        + (PLE_NBLK_UP if PLE_FUSED_GATE else 0)
+                                    )
+                                    // 2
+                                ):
+                                    b = air_api.alloc(
+                                        [PLE_BLK],
+                                        api_types.bf16,
+                                        scope=_seg.private(),
+                                        column=PLE_GATE2_PCOL,
+                                    )
+                                    _CH["pleWgIn"].get(b, indices=[0])
+                                    _CH["pleWg"].put(b, indices=[0])
+                                    air_api.dealloc(b)
+                                yield_([])
+
                             index_switch(
                                 [],
                                 arith.index_cast(idx_t, _seg_arm),
                                 [0],
-                                case_body_builder=lambda op, i, cv: _relay_voc(),
-                                default_body_builder=lambda op: _relay_dec(),
+                                case_body_builder=lambda op, i, cv: yield_([]),
+                                default_body_builder=lambda op: _gfifo_dec(),
                             )
+                        if PLE_UP_L2:
 
-                        def _ple_proj_down(acc, y, w_dest, x, _nout):
-                            """K -> PLI_D projection, block-streamed.
-
-                            Out-tile-major over PLE_NBLK_DOWN blocks, which is
-                            the order the bundle already stores them in, so the
-                            feed is a flat sequential read (kernels/ple.cc).
-                            """
-                            for _i in for_(idx(0), idx(_nout), idx(1)):
-                                CallOp(ple_zero, [acc])
-                                for _j in for_(idx(0), idx(K // PLE_K_BLK), idx(1)):
-                                    wb = AllocOp(pleblk_l1, [], [])
-                                    if _w_fed(
-                                        "gate" if w_dest == PLE_DEST_GATE else "proj"
-                                    ):
-                                        ChannelGet(
-                                            "pleW", wb, indices=[idx(0), idx(w_dest)]
-                                        )
-                                    CallOp(
-                                        ple_mac_down,
-                                        [acc, wb, x, arith.index_cast(T.i32(), _j)],
+                            def _upfifo_dec():
+                                # Fresh alloc per iteration, memtile-pinned:
+                                # the idiom the weight fan already uses, and
+                                # what makes AIR emit a count-free 2-buffer
+                                # rotation instead of a repeat-count BD. Must
+                                # stay a for_ -- Python-unrolling 48 get/put
+                                # pairs overflows the 48-BD memtile limit.
+                                def _slot(n):
+                                    return air_api.alloc(
+                                        [n],
+                                        api_types.bf16,
+                                        scope=_seg.private(),
+                                        column=PLE_RELAY_PCOL,
                                     )
-                                    DeallocOp(wb)
-                                    yield_([])
-                                CallOp(
-                                    ple_flush_down,
-                                    [y, acc, arith.index_cast(T.i32(), _i)],
-                                )
+
+                                def _hop(n):
+                                    b = _slot(n)
+                                    _CH["pleW"].get(b[0:n], indices=[0, PLE_DEST_UP])
+                                    _CH["pleWup"].put(b[0:n], indices=[0])
+                                    air_api.dealloc(b)
+
+                                # ONE size, so this lowers to a single
+                                # count-free 2-buffer ring. Appending the
+                                # norm weight and scale here was fatal: it
+                                # produced TWO dma_start blocks for the same
+                                # memtile channel and the tail never moved.
+                                # They ride the gate's bundle instead.
+                                for _ in air_api.sequential(PLE_NBLK_UP):
+                                    _hop(PLE_BLK)
                                 yield_([])
 
-                        def _ple_gate_2ch(acc, y, x, wbufs):
-                            """The gate projection with its weights on both of
-                            the core's S2MM: tile t from @pleW, tile t + half
-                            from @pleWg, block by block, so each stream fills
-                            while the core works on the other's block."""
-                            half = PLI_D // PLE_M_BLK // 2
-                            acc2 = AllocOp(pleacc_l1, [], [])
-                            for _i in for_(idx(0), idx(half), idx(1)):
-                                CallOp(ple_zero, [acc])
-                                CallOp(ple_zero, [acc2])
-                                for _j in for_(idx(0), idx(K // PLE_K_BLK), idx(1)):
-                                    _jc = arith.index_cast(T.i32(), _j)
-                                    for _k, (_a, _get) in enumerate(
-                                        (
-                                            (
-                                                acc,
-                                                lambda b: ChannelGet(
-                                                    "pleW",
-                                                    b,
-                                                    indices=[
-                                                        idx(0),
-                                                        idx(PLE_DEST_GATE),
-                                                    ],
-                                                ),
-                                            ),
-                                            (
-                                                acc2,
-                                                lambda b: ChannelGet(
-                                                    "pleWg", b, indices=[idx(0)]
-                                                ),
-                                            ),
-                                        )
-                                    ):
-                                        wb = wbufs[_k]
-                                        _get(wb)
-                                        CallOp(ple_mac_down, [_a, wb, x, _jc])
-                                        if not wbufs:
-                                            DeallocOp(wb)
-                                    yield_([])
-                                _ic = arith.index_cast(T.i32(), _i)
-                                CallOp(ple_flush_down, [y, acc, _ic])
-                                CallOp(
-                                    ple_flush_down,
-                                    [
-                                        y,
-                                        acc2,
-                                        arith.addi(
-                                            _ic,
-                                            arith.ConstantOp(
-                                                IntegerAttr.get(T.i32(), half), None
-                                            ).result,
-                                        ),
-                                    ],
-                                )
-                                yield_([])
-                            DeallocOp(acc2)
+                            index_switch(
+                                [],
+                                arith.index_cast(idx_t, _seg_arm),
+                                [0],
+                                case_body_builder=lambda op, i, cv: yield_([]),
+                                default_body_builder=lambda op: _upfifo_dec(),
+                            )
+                    elif PLE_BYPASS in (4, 6):
+                        # BISECT ONLY (4): emit NO relay at all and let the
+                        # shim drain @layerOut directly, so the dataflow is
+                        # the no-PLE one with the PLE cores merely present
+                        # and idle. Separates "the PLE cores/channels exist"
+                        # from "the relay + @pleOut wiring".
+                        pass
+                    elif PLE_BYPASS == 2:
+                        # BISECT ONLY: no arm switch at all, so the relay's
+                        # program is unambiguously the 1-block decode one.
+                        # Tests whether the switch itself is what wedges
+                        # wave 0 (a memtile cannot branch, so both arms
+                        # otherwise land in one static program). Vocab is
+                        # expected to hang here -- nothing relays its logits.
+                        _relay_bypass_ops()
+                    else:
+                        index_switch(
+                            [],
+                            arith.index_cast(idx_t, _seg_arm),
+                            [0],
+                            case_body_builder=lambda op, i, cv: _relay_voc(),
+                            default_body_builder=lambda op: _relay_dec(),
+                        )
 
-                        def _ple_up_2ch(acc, y, x, wbufs):
-                            """The up projection on the gate core's two weight
-                            streams, tiles i and i + half."""
-                            half = PLE_NBLK_UP // 2
-                            for _i in for_(idx(0), idx(half), idx(1)):
-                                _ic = arith.index_cast(T.i32(), _i)
-                                for _k, (_get, _o) in enumerate(
+                    # The PLE herd being traced, whose private scope the
+                    # projection helpers allocate in.
+                    _ple_cur = [None]
+
+                    def _ple_buf(n, dtype=api_types.bf16):
+                        return air_api.alloc([n], dtype, scope=_ple_cur[0].private())
+
+                    def _ple_proj_down(acc, y, w_dest, x, _nout):
+                        """K -> PLI_D projection, block-streamed.
+
+                        Out-tile-major over PLE_NBLK_DOWN blocks, which is
+                        the order the bundle already stores them in, so the
+                        feed is a flat sequential read (kernels/ple.cc).
+                        """
+                        for _i in air_api.sequential(_nout):
+                            ple_zero(acc)
+                            for _j in air_api.sequential(K // PLE_K_BLK):
+                                wb = _ple_buf(PLE_BLK)
+                                if _w_fed(
+                                    "gate" if w_dest == PLE_DEST_GATE else "proj"
+                                ):
+                                    _CH["pleW"].get(wb, indices=[0, w_dest])
+                                ple_mac_down(acc, wb, x, _j)
+                                air_api.dealloc(wb)
+                            ple_flush_down(y, acc, _i)
+
+                    def _ple_gate_2ch(acc, y, x, wbufs):
+                        """The gate projection with its weights on both of
+                        the core's S2MM: tile t from @pleW, tile t + half
+                        from @pleWg, block by block, so each stream fills
+                        while the core works on the other's block."""
+                        half = PLI_D // PLE_M_BLK // 2
+                        acc2 = _ple_buf(PLE_M_BLK, api_types.f32)
+                        for _i in air_api.sequential(half):
+                            ple_zero(acc)
+                            ple_zero(acc2)
+                            for _j in air_api.sequential(K // PLE_K_BLK):
+                                _jc = arith.index_cast(T.i32(), _j.materialize())
+                                for _k, (_a, _get) in enumerate(
                                     (
                                         (
-                                            lambda b: ChannelGet(
-                                                "pleW",
-                                                b,
-                                                indices=[idx(0), idx(PLE_DEST_GATE)],
+                                            acc,
+                                            lambda b: _CH["pleW"].get(
+                                                b, indices=[0, PLE_DEST_GATE]
                                             ),
-                                            0,
                                         ),
                                         (
-                                            lambda b: ChannelGet(
-                                                "pleWg", b, indices=[idx(0)]
-                                            ),
-                                            half,
+                                            acc2,
+                                            lambda b: _CH["pleWg"].get(b, indices=[0]),
                                         ),
                                     )
                                 ):
-                                    _get(wbufs[_k])
-                                    CallOp(ple_zero, [acc])
-                                    CallOp(ple_mac_up_at, [acc, wbufs[_k], x])
-                                    CallOp(
-                                        ple_flush_up,
-                                        [
-                                            y,
-                                            acc,
-                                            (
-                                                arith.addi(
-                                                    _ic,
-                                                    arith.ConstantOp(
-                                                        IntegerAttr.get(T.i32(), _o),
-                                                        None,
-                                                    ).result,
-                                                )
-                                                if _o
-                                                else _ic
-                                            ),
-                                        ],
-                                    )
-                                yield_([])
+                                    wb = wbufs[_k]
+                                    _get(wb)
+                                    ple_mac_down(_a, wb, x, _jc)
+                                    if not wbufs:
+                                        air_api.dealloc(wb)
+                            _ic = arith.index_cast(T.i32(), _i.materialize())
+                            ple_flush_down(y, acc, _ic)
+                            ple_flush_down(
+                                y,
+                                acc2,
+                                arith.addi(
+                                    _ic,
+                                    arith.ConstantOp(
+                                        IntegerAttr.get(T.i32(), half), None
+                                    ).result,
+                                ),
+                            )
+                        air_api.dealloc(acc2)
 
-                        # ---- gate core ----
-                        @herd(
-                            name="plegate",
-                            sizes=[1, 1],
-                            operands=(
-                                [_arm_ple, _pleres.result]
-                                + ([_plepf.result] if PLE_FUSED_GATE else [])
-                                if PLE_SHARED_RES
-                                else [_arm_ple]
-                            ),
+                    def _ple_up_2ch(acc, y, x, wbufs):
+                        """The up projection on the gate core's two weight
+                        streams, tiles i and i + half."""
+                        half = PLE_NBLK_UP // 2
+                        for _i in air_api.sequential(half):
+                            _ic = arith.index_cast(T.i32(), _i.materialize())
+                            for _k, (_get, _o) in enumerate(
+                                (
+                                    (
+                                        lambda b: _CH["pleW"].get(
+                                            b, indices=[0, PLE_DEST_GATE]
+                                        ),
+                                        0,
+                                    ),
+                                    (
+                                        lambda b: _CH["pleWg"].get(b, indices=[0]),
+                                        half,
+                                    ),
+                                )
+                            ):
+                                _get(wbufs[_k])
+                                ple_zero(acc)
+                                ple_mac_up_at(acc, wbufs[_k], x)
+                                ple_flush_up(
+                                    y,
+                                    acc,
+                                    (
+                                        arith.addi(
+                                            _ic,
+                                            arith.ConstantOp(
+                                                IntegerAttr.get(T.i32(), _o),
+                                                None,
+                                            ).result,
+                                        )
+                                        if _o
+                                        else _ic
+                                    ),
+                                )
+
+                    _pk_len = PLE_PK if PLE_SHARED_RES else K + PLI_D
+
+                    # ---- gate core ----
+                    _plegate_h = air_api.herd(
+                        range(1),
+                        name="plegate",
+                        at=PLE_GATE_LOC,
+                        link_with="ple.o",
+                        params=[air_api.rtp(_arm_ple)],
+                    )
+
+                    @_plegate_h.body
+                    def plegate_h(tx):
+                        _ple_cur[0] = _plegate_h
+                        _arm = _plegate_h.params[0].value
+
+                        def _dec():
+                            if PLE_BYPASS and PLE_BYPASS not in (5, 6):
+                                yield_([])
+                                return
+                            if PLE_BYPASS in (5, 6):
+                                # BISECT ONLY (5): the shared-L1 residual and
+                                # NOTHING else -- no weights, no @pliOut, no
+                                # compute. Splits "the rms->gate hand-off and
+                                # the gate->up->shim chain" from "the @pleW
+                                # feed and the projections".
+                                a_b = _ple_buf(_pk_len)
+                                ple_res_in(_pleres, a_b)
+                                _CH["gateOut"].put(a_b[0:_pk_len])
+                                air_api.dealloc(a_b)
+                                yield_([])
+                                return
+                            # [residual | pli | up_norm_w | scale] assembled
+                            # here; the last two are passed straight through
+                            # for the up core (see ple_up_tail_pk).
+                            a_x = _ple_buf(_pk_len)
+
+                            def _get_pli():
+                                if PLE_NO_PLIOUT:
+                                    return
+                                _CH["pliOut"].get(a_x[K : K + PLI_D], indices=[0])
+
+                            if PLE_SHARED_RES:
+                                # The residual is copied out of the rms
+                                # core's shared buffer into the head. ONE
+                                # call, and the shared buffer is NOT the last
+                                # memref operand -- that is what marks this
+                                # core the consumer (see the ple_res_in decl).
+                                ple_res_in(_pleres, a_x)
+                                # @pliOut lands in the TAIL, and the tail is
+                                # not read until ple_gate_into below -- so
+                                # this get is deferred past the projection.
+                                # See the note there; taking it up here is
+                                # what deadlocked the design.
+                            else:
+                                # Merged by the relay memtile so this core
+                                # needs only two S2MM (this and @pleW).
+                                _CH["toPle"].get(a_x, indices=[0])
+                            a_g = _ple_buf(PLI_D)
+                            acc = _ple_buf(PLE_M_BLK, api_types.f32)
+                            if PLE_FUSED_GATE:
+                                # One weight buffer per stream, shared by
+                                # both projections' gets: each stream then
+                                # lands every block in the same place, so
+                                # its BD ring cannot fall out of step.
+                                _wbs = [_ple_buf(PLE_BLK) for _ in "ab"]
+                                _ple_gate_2ch(acc, a_g, a_x, _wbs)
+                                ple_pf_in(_plepf, a_x)
+                            else:
+                                _ple_proj_down(
+                                    acc,
+                                    a_g,
+                                    PLE_DEST_GATE,
+                                    a_x,
+                                    PLI_D // PLE_M_BLK,
+                                )
+                            ple_gate_act(a_g, _arm)
+                            if PLE_SHARED_RES and not PLE_FUSED_GATE:
+                                # DEFERRED TO HERE, and it is load-bearing.
+                                #
+                                # A core must be able to drain its whole
+                                # @pleW run without waiting on anything that
+                                # comes LATER in the shim's instruction
+                                # stream. Taken before the projection, this
+                                # get made the gate core sit on 48 enqueued
+                                # weight blocks until the proj core -- fed
+                                # after it -- produced @pliOut, and the shim
+                                # never got that far. The projection only
+                                # reads a_x's K-wide head (the residual,
+                                # which arrives through shared L1 and costs
+                                # the shim nothing), so moving the get here
+                                # is free and changes no arithmetic.
+                                _get_pli()
+                            # Apply the gate here, in place, so the up core
+                            # receives [residual ++ pli*gate] and needs no
+                            # third input.
+                            ple_gate_into(a_x, a_g)
+                            if (
+                                PLE_SHARED_RES
+                                and not PLE_NO_PLIOUT
+                                and not PLE_FUSED_GATE
+                            ):
+                                # The up core's norm weight and scale ride
+                                # THIS core's @pleW stream and go out in the
+                                # bundle. FastFlowLM routes them the same
+                                # way. It also leaves the up core with one
+                                # uniform inbound weight size, which is what
+                                # lets its L2 FIFO lower to a single
+                                # count-free ring -- mixing a 48x8192 ring
+                                # with a 1536 and a 32 on one memtile channel
+                                # produced TWO dma_start blocks for the same
+                                # channel and the tail never forwarded.
+                                _o = K + PLI_D
+                                _CH["pliOut"].get(
+                                    a_x[_o : _o + K + PLE_SCALE_PAD], indices=[0]
+                                )
+                            if PLE_FUSED_GATE:
+                                a_y = _ple_buf(K)
+                                _ple_up_2ch(acc, a_y, a_x, _wbs)
+                                ple_up_tail_pk(a_y, a_x, _arm)
+                                _CH["pleOut"].put(a_y[0:K])
+                                air_api.dealloc(a_y)
+                                for _b in _wbs:
+                                    air_api.dealloc(_b)
+                            else:
+                                _CH["gateOut"].put(a_x[0:_pk_len])
+                            air_api.dealloc(a_x)
+                            air_api.dealloc(a_g)
+                            air_api.dealloc(acc)
+                            yield_([])
+
+                        index_switch(
+                            [],
+                            arith.index_cast(idx_t, _arm),
+                            [0],
+                            case_body_builder=lambda op, i, cv: yield_([]),
+                            default_body_builder=lambda op: _dec(),
                         )
-                        def plegate_h(tx, ty, _sx, _sy, _arm, *_sh):
+
+                    # ---- per-layer input (projection of the EMBEDDING) ----
+                    _pleproj_h = air_api.herd(
+                        range(1),
+                        name="pleproj",
+                        at=PLE_PROJ_LOC,
+                        link_with="ple.o",
+                        params=[air_api.rtp(_arm_ple)],
+                    )
+
+                    @_pleproj_h.body
+                    def pleproj_h(tx):
+                        _ple_cur[0] = _pleproj_h
+                        _arm = _pleproj_h.params[0].value
+
+                        def _dec():
+                            if PLE_BYPASS:
+                                yield_([])
+                                return
+                            # x0 is the TOKEN EMBEDDING, not the running
+                            # hidden state. Feeding the hidden state here is
+                            # the bug that put CPU-reference layer 8 at
+                            # cos 0.79 (0.30 on this block alone); it is
+                            # nearly invisible because early layers barely
+                            # differ from their embedding.
+                            # The gate core's bundle length: ple_mac_down
+                            # takes that type and this core shares the entry
+                            # point. Only the K-wide head is ever read here.
+                            a_x0 = _ple_buf(_pk_len)
+                            _CH["pleX"].get(a_x0[0:K], indices=[0])
+                            a_p = _ple_buf(PLI_D)
+                            acc = _ple_buf(PLE_M_BLK, api_types.f32)
+                            _ple_proj_down(
+                                acc, a_p, PLE_DEST_PROJ, a_x0, PLI_D // PLE_M_BLK
+                            )
+                            a_e = _ple_buf(PLI_D)
+                            _CH["pleX"].get(a_e, indices=[0])
+                            a_nw = _ple_buf(PLI_D)
+                            _CH["pleX"].get(a_nw, indices=[0])
+                            a_fw = None
+                            if PLE_SHARED_RES:
+                                a_fw = _ple_buf(K + PLE_SCALE_PAD)
+                                _CH["pleX"].get(a_fw, indices=[0])
+                            ple_proj_tail(a_p, a_e, a_nw)
+                            if PLE_FUSED_GATE:
+                                ple_pf_out(a_p, a_fw, _plepf)
+                            elif not PLE_NO_PLIOUT:
+                                _CH["pliOut"].put(a_p[0:PLI_D])
+                                if PLE_SHARED_RES:
+                                    _CH["pliOut"].put(a_fw)
+                            air_api.dealloc(a_x0)
+                            if a_fw is not None:
+                                air_api.dealloc(a_fw)
+                            air_api.dealloc(a_p)
+                            air_api.dealloc(acc)
+                            air_api.dealloc(a_e)
+                            air_api.dealloc(a_nw)
+                            yield_([])
+
+                        index_switch(
+                            [],
+                            arith.index_cast(idx_t, _arm),
+                            [0],
+                            case_body_builder=lambda op, i, cv: yield_([]),
+                            default_body_builder=lambda op: _dec(),
+                        )
+
+                    # ---- up projection + layer output ----
+                    if not PLE_FUSED_GATE:
+
+                        _pleup_h = air_api.herd(
+                            range(1),
+                            name="pleup",
+                            at=PLE_UP_LOC,
+                            link_with="ple.o",
+                            params=[air_api.rtp(_arm_ple)],
+                        )
+
+                        @_pleup_h.body
+                        def pleup_h(tx):
+                            _arm = _pleup_h.params[0].value
+                            _uc = _pleup_h.private()
+                            _pk_len = PLE_PK if PLE_SHARED_RES else K + PLI_D
+
                             def _dec():
                                 if PLE_BYPASS and PLE_BYPASS not in (5, 6):
                                     yield_([])
                                     return
                                 if PLE_BYPASS in (5, 6):
-                                    # BISECT ONLY (5): the shared-L1 residual and
-                                    # NOTHING else -- no weights, no @pliOut, no
-                                    # compute. Splits "the rms->gate hand-off and
-                                    # the gate->up->shim chain" from "the @pleW
-                                    # feed and the projections".
-                                    a_b = AllocOp(
-                                        plepk_l1 if PLE_SHARED_RES else plegate_l1,
-                                        [],
-                                        [],
+                                    # BISECT ONLY. 5 forwards to @pleOut; 6 DEAD
+                                    # ENDS here and the layer output leaves the
+                                    # rms core on @layerOut the way the passing
+                                    # no-PLE build does. The pair splits "the
+                                    # shared-L1 hand-off and the gate->up chain"
+                                    # from "@pleOut", which is the one channel
+                                    # with two arm-exclusive producers feeding a
+                                    # single shim S2MM -- and which rung 4 never
+                                    # touched.
+                                    a_b = air_api.alloc(
+                                        [_pk_len], api_types.bf16, scope=_uc
                                     )
-                                    CallOp(ple_res_in, [_sh[0], a_b])
-                                    ChannelPut(
-                                        "gateOut",
-                                        a_b,
-                                        offsets=[idx(0)],
-                                        sizes=[
-                                            idx(PLE_PK if PLE_SHARED_RES else K + PLI_D)
-                                        ],
-                                        strides=[idx(1)],
-                                    )
-                                    DeallocOp(a_b)
+                                    _CH["gateOut"].get(a_b, indices=[0])
+                                    if PLE_BYPASS == 5:
+                                        # chunked to match the host drain
+                                        _bn = K // PLE_OUT_CHUNKS
+                                        for _bc in range(PLE_OUT_CHUNKS):
+                                            _CH["pleOut"].put(
+                                                a_b[_bc * _bn : (_bc + 1) * _bn]
+                                            )
+                                    air_api.dealloc(a_b)
                                     yield_([])
                                     return
-                                # [residual | pli | up_norm_w | scale] assembled
-                                # here; the last two are passed straight through
-                                # for the up core (see ple_up_tail_pk).
-                                a_x = AllocOp(
-                                    plepk_l1 if PLE_SHARED_RES else plegate_l1,
-                                    [],
-                                    [],
-                                )
 
-                                def _get_pli():
-                                    if PLE_NO_PLIOUT:
+                                def _upw(buf):
+                                    if not _w_fed("up"):
                                         return
-                                    ChannelGet(
-                                        "pliOut",
-                                        a_x,
-                                        indices=[idx(0)],
-                                        offsets=[idx(K)],
-                                        sizes=[idx(PLI_D)],
-                                        strides=[idx(1)],
-                                    )
+                                    """This core's weight stream.
 
+                                    Its own channel under PLE_UP_CHAN, otherwise
+                                    destination 2 of the shared @pleW.
+                                    """
+                                    if PLE_UP_L2:
+                                        _CH["pleWup"].get(buf, indices=[0])
+                                    elif PLE_UP_CHAN:
+                                        _CH["pleWu"].get(buf, indices=[0])
+                                    else:
+                                        _CH["pleW"].get(buf, indices=[0, PLE_DEST_UP])
+
+                                # [residual ++ pli*gate]; the gate was already
+                                # applied on the gate core.
+                                a_rg = air_api.alloc(
+                                    [_pk_len], api_types.bf16, scope=_uc
+                                )
+                                if not PLE_UP_W_FIRST:
+                                    _CH["gateOut"].get(a_rg, indices=[0])
+                                a_y = air_api.alloc([K], api_types.bf16, scope=_uc)
+                                acc = air_api.alloc(
+                                    [PLE_M_BLK], api_types.f32, scope=_uc
+                                )
+                                # PLI_D == PLE_K_BLK, so one input block per
+                                # output tile and no j loop.
+                                for _i in air_api.sequential(K // PLE_M_BLK):
+                                    ple_zero(acc)
+                                    wb = air_api.alloc(
+                                        [PLE_BLK], api_types.bf16, scope=_uc
+                                    )
+                                    _upw(wb)
+                                    ple_mac_up_at(acc, wb, a_rg)
+                                    air_api.dealloc(wb)
+                                    ple_flush_up(a_y, acc, _i)
                                 if PLE_SHARED_RES:
-                                    # The residual is copied out of the rms
-                                    # core's shared buffer into the head. ONE
-                                    # call, and the shared buffer is NOT the last
-                                    # memref operand -- that is what marks this
-                                    # core the consumer (see the ple_res_in decl).
-                                    CallOp(ple_res_in, [_sh[0], a_x])
-                                    # @pliOut lands in the TAIL, and the tail is
-                                    # not read until ple_gate_into below -- so
-                                    # this get is deferred past the projection.
-                                    # See the note there; taking it up here is
-                                    # what deadlocked the design.
+                                    if PLE_UP_W_FIRST:
+                                        _CH["gateOut"].get(a_rg, indices=[0])
+                                    # residual, norm weight and scale all come
+                                    # out of the one bundle.
+                                    ple_up_tail_pk(a_y, a_rg, _arm)
+                                    a_nw = a_sc = None
                                 else:
-                                    # Merged by the relay memtile so this core
-                                    # needs only two S2MM (this and @pleW).
-                                    ChannelGet("toPle", a_x, indices=[idx(0)])
-                                a_g = AllocOp(plev_l1, [], [])
-                                acc = AllocOp(pleacc_l1, [], [])
-                                if PLE_FUSED_GATE:
-                                    # One weight buffer per stream, shared by
-                                    # both projections' gets: each stream then
-                                    # lands every block in the same place, so
-                                    # its BD ring cannot fall out of step.
-                                    _wbs = [AllocOp(pleblk_l1, [], []) for _ in "ab"]
-                                    _ple_gate_2ch(acc, a_g, a_x, _wbs)
-                                    CallOp(ple_pf_in, [_sh[1], a_x])
+                                    a_nw = air_api.alloc([K], api_types.bf16, scope=_uc)
+                                    _upw(a_nw)
+                                    a_sc = air_api.alloc(
+                                        [PLE_SCALE_PAD], api_types.bf16, scope=_uc
+                                    )
+                                    _upw(a_sc)
+                                    if PLE_UP_W_FIRST:
+                                        _CH["gateOut"].get(a_rg, indices=[0])
+                                    # residual = the K-wide head of @gateOut.
+                                    ple_up_tail_at(a_y, a_rg, a_nw, a_sc, _arm)
+                                if PLE_OUT_CHUNKS > 1:
+                                    _cn = K // PLE_OUT_CHUNKS
+                                    for _c in range(PLE_OUT_CHUNKS):
+                                        _CH["pleOut"].put(
+                                            a_y[_c * _cn : (_c + 1) * _cn]
+                                        )
                                 else:
-                                    _ple_proj_down(
-                                        acc,
-                                        a_g,
-                                        PLE_DEST_GATE,
-                                        a_x,
-                                        PLI_D // PLE_M_BLK,
-                                    )
-                                CallOp(ple_gate_act, [a_g, _arm])
-                                if PLE_SHARED_RES and not PLE_FUSED_GATE:
-                                    # DEFERRED TO HERE, and it is load-bearing.
-                                    #
-                                    # A core must be able to drain its whole
-                                    # @pleW run without waiting on anything that
-                                    # comes LATER in the shim's instruction
-                                    # stream. Taken before the projection, this
-                                    # get made the gate core sit on 48 enqueued
-                                    # weight blocks until the proj core -- fed
-                                    # after it -- produced @pliOut, and the shim
-                                    # never got that far. The projection only
-                                    # reads a_x's K-wide head (the residual,
-                                    # which arrives through shared L1 and costs
-                                    # the shim nothing), so moving the get here
-                                    # is free and changes no arithmetic.
-                                    _get_pli()
-                                # Apply the gate here, in place, so the up core
-                                # receives [residual ++ pli*gate] and needs no
-                                # third input.
-                                CallOp(ple_gate_into, [a_x, a_g])
-                                if (
-                                    PLE_SHARED_RES
-                                    and not PLE_NO_PLIOUT
-                                    and not PLE_FUSED_GATE
-                                ):
-                                    # The up core's norm weight and scale ride
-                                    # THIS core's @pleW stream and go out in the
-                                    # bundle. FastFlowLM routes them the same
-                                    # way. It also leaves the up core with one
-                                    # uniform inbound weight size, which is what
-                                    # lets its L2 FIFO lower to a single
-                                    # count-free ring -- mixing a 48x8192 ring
-                                    # with a 1536 and a 32 on one memtile channel
-                                    # produced TWO dma_start blocks for the same
-                                    # channel and the tail never forwarded.
-                                    ChannelGet(
-                                        "pliOut",
-                                        a_x,
-                                        indices=[idx(0)],
-                                        offsets=[idx(K + PLI_D)],
-                                        sizes=[idx(K + PLE_SCALE_PAD)],
-                                        strides=[idx(1)],
-                                    )
-                                if PLE_FUSED_GATE:
-                                    a_y = AllocOp(plex_l1, [], [])
-                                    _ple_up_2ch(acc, a_y, a_x, _wbs)
-                                    CallOp(ple_up_tail_pk, [a_y, a_x, _arm])
-                                    ChannelPut(
-                                        "pleOut",
-                                        a_y,
-                                        offsets=[idx(0)],
-                                        sizes=[idx(K)],
-                                        strides=[idx(1)],
-                                    )
-                                    DeallocOp(a_y)
-                                    for _b in _wbs:
-                                        DeallocOp(_b)
-                                else:
-                                    ChannelPut(
-                                        "gateOut",
-                                        a_x,
-                                        offsets=[idx(0)],
-                                        sizes=[
-                                            idx(PLE_PK if PLE_SHARED_RES else K + PLI_D)
-                                        ],
-                                        strides=[idx(1)],
-                                    )
-                                DeallocOp(a_x)
-                                DeallocOp(a_g)
-                                DeallocOp(acc)
+                                    _CH["pleOut"].put(a_y[0:K])
+                                air_api.dealloc(a_rg)
+                                air_api.dealloc(a_y)
+                                air_api.dealloc(acc)
+                                if a_nw is not None:
+                                    air_api.dealloc(a_nw)
+                                    air_api.dealloc(a_sc)
                                 yield_([])
 
                             index_switch(
@@ -5838,1236 +5555,884 @@ def build_module():
                                 default_body_builder=lambda op: _dec(),
                             )
 
-                        plegate_h.attributes["link_with"] = StringAttr.get("ple.o")
-                        plegate_h.attributes["x_loc"] = IntegerAttr.get(
-                            T.i64(), PLE_GATE_LOC[0]
-                        )
-                        plegate_h.attributes["y_loc"] = IntegerAttr.get(
-                            T.i64(), PLE_GATE_LOC[1]
-                        )
+                if GLU_DEST >= 0:
+                    # GLU output -> down memtile accumulate (8192). FAITHFUL: feed
+                    # it back on-chip as the DOWN phase X, re-broadcast DOWN_REFEED
+                    # times into the convergent @xnorm. The DOWN_REFEED loop
+                    # around the put (see refeed()) makes air-to-aie emit a
+                    # counting-lock-N on the fill (S2MM) side so the count-free MM2S
+                    # re-reads the resident 8192 N times (reproducer down_buffer
+                    # lock_5_1 init=4: one GLU fill -> 4 re-sends = the 4 down output
+                    # row-blocks each re-reading all 8192). The X memtile chunks each
+                    # 8192 into 16x512 -> inX for ph3.
+                    db = air_api.alloc(
+                        [GLU_OUT],
+                        api_types.bf16,
+                        scope=_seg.private(),
+                        column=DOWN_PCOL,
+                    )
+                    for _s in air_api.sequential(NGLU):
+                        soff = _s * GLU_HID
+                        _CH["gluOut"].get(db[soff : soff + GLU_HID])
+                    # re-broadcast the resident 8192 into the convergent X feed.
+                    refeed(
+                        DOWN_REFEED,
+                        lambda: _CH["xnorm"].put(db[0:GLU_OUT]),
+                    )
+                    air_api.dealloc(db)
 
-                        # ---- per-layer input (projection of the EMBEDDING) ----
-                        @herd(
-                            name="pleproj",
-                            sizes=[1, 1],
-                            operands=[_arm_ple]
-                            + ([_plepf.result] if PLE_FUSED_GATE else []),
-                        )
-                        def pleproj_h(tx, ty, _sx, _sy, _arm, *_sh):
-                            def _dec():
-                                if PLE_BYPASS:
-                                    yield_([])
-                                    return
-                                # x0 is the TOKEN EMBEDDING, not the running
-                                # hidden state. Feeding the hidden state here is
-                                # the bug that put CPU-reference layer 8 at
-                                # cos 0.79 (0.30 on this block alone); it is
-                                # nearly invisible because early layers barely
-                                # differ from their embedding.
-                                # plepk_l1, not plegate_l1: ple_mac_down takes
-                                # the gate core's bundle type and this core
-                                # shares that entry point. Only the K-wide head
-                                # is ever read here.
-                                a_x0 = AllocOp(
-                                    plepk_l1 if PLE_SHARED_RES else plegate_l1,
-                                    [],
-                                    [],
-                                )
-                                ChannelGet(
-                                    "pleX",
-                                    a_x0,
-                                    indices=[idx(0)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(K)],
-                                    strides=[idx(1)],
-                                )
-                                a_p = AllocOp(plev_l1, [], [])
-                                acc = AllocOp(pleacc_l1, [], [])
-                                _ple_proj_down(
-                                    acc, a_p, PLE_DEST_PROJ, a_x0, PLI_D // PLE_M_BLK
-                                )
-                                a_e = AllocOp(plev_l1, [], [])
-                                ChannelGet("pleX", a_e, indices=[idx(0)])
-                                a_nw = AllocOp(plev_l1, [], [])
-                                ChannelGet("pleX", a_nw, indices=[idx(0)])
-                                a_fw = None
-                                if PLE_SHARED_RES:
-                                    a_fw = AllocOp(plefw_l1, [], [])
-                                    ChannelGet("pleX", a_fw, indices=[idx(0)])
-                                CallOp(ple_proj_tail, [a_p, a_e, a_nw])
-                                if PLE_FUSED_GATE:
-                                    CallOp(ple_pf_out, [a_p, a_fw, _sh[0]])
-                                elif not PLE_NO_PLIOUT:
-                                    ChannelPut(
-                                        "pliOut",
-                                        a_p,
-                                        offsets=[idx(0)],
-                                        sizes=[idx(PLI_D)],
-                                        strides=[idx(1)],
+                # (FAITHFUL ph2): the gate-up (ph2) X is now emitted by the rms core
+                # itself (rmsnorm(x+oproj) on @xnorm with per-put refeed=32), NOT a
+                # separate buf_ph2 memtile -- see rms_h step2. This frees the memtile
+                # and gates ph2 on o-proj (reproducer core_2_2 step2).
+
+                # ===== 16 cascade-pair proj cores =====
+                # NB: a herd body is an isolated region -- every SSA value it uses
+                # must be created INSIDE the body (or be an operand). So all index/
+                # i32 constants are built inside _core, not captured from segment.
+                def _psw(ph, vals, ty):
+                    if len(vals) == 1:
+                        return vals[0]
+                    return index_switch(
+                        [ty],
+                        ph,
+                        list(range(len(vals) - 1)),
+                        case_body_builder=lambda op, i, cv: yield_([vals[i]]),
+                        default_body_builder=lambda op: yield_([vals[-1]]),
+                    )
+
+                def _core_blk_np(base_cx):
+                    # FLM-gemma NON-PAIRED proj egress (PAIR_ROWS==1): the same
+                    # [2,4] block herd, but each of the 8 tiles emits its OWN
+                    # single 32-row block via its own outA put -- no lead/partner
+                    # neighbor-L1 share. The y buffer is tile-local (alloc inside
+                    # the body); outA index = [logical col (base_cx+tx), row ty].
+                    # Mirrors gemma_npu_bin's independent-CT + memtile-4-gather;
+                    # D=2560's 5 blocks/CT is native here (odd blocks OK, no pair).
+                    def body(_tx_ix, _ty_ix):
+                        tx, ty = _raw(_tx_ix), _raw(_ty_ix)
+                        _arm = _blk_arm.value
+
+                        gcx = arith.addi(idx(base_cx), tx)
+                        gcy = ty
+                        i2c = [idx(v) for v in I2P]
+                        j2c = [idx(v) for v in J2P]
+                        # Name the DESTINATION, not a packet id. DEST[ph]
+                        # is the same index the receiving gets sit at
+                        # (`indices=[0, p]`); the put carries it as `dest`
+                        # and air-annotate-packet-ids allocates that
+                        # destination's id and stores the routing header. The
+                        # wire number lives in exactly one place instead of
+                        # being written here and on the channel and hoped to
+                        # agree.
+                        pktc = [idx(d) for d in DEST]
+                        c2 = idx(2)
+                        # Row 0 of the packet payload; the pair's partner
+                        # writes row 1. See proj_qmm_flush_row.
+                        c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
+
+                        _np_core = _blk_h.private()
+
+                        def _gemv(J2v, nw=None, xm=None):
+                            J2x2 = arith.muli(J2v, c2)
+                            a_acc = air_api.alloc(
+                                [ROW_BLOCK], api_types.f32, scope=_np_core
+                            )
+                            zero(a_acc, _arm)
+                            if nw is None:
+                                for _j in air_api.sequential(J2x2):
+                                    a_x = air_api.alloc(
+                                        [COL_BLOCK], api_types.bf16, scope=_np_core
                                     )
-                                    if PLE_SHARED_RES:
-                                        ChannelPut("pliOut", a_fw)
-                                DeallocOp(a_x0)
-                                if a_fw is not None:
-                                    DeallocOp(a_fw)
-                                DeallocOp(a_p)
-                                DeallocOp(acc)
-                                DeallocOp(a_e)
-                                DeallocOp(a_nw)
-                                yield_([])
-
-                            index_switch(
-                                [],
-                                arith.index_cast(idx_t, _arm),
-                                [0],
-                                case_body_builder=lambda op, i, cv: yield_([]),
-                                default_body_builder=lambda op: _dec(),
-                            )
-
-                        pleproj_h.attributes["link_with"] = StringAttr.get("ple.o")
-                        pleproj_h.attributes["x_loc"] = IntegerAttr.get(
-                            T.i64(), PLE_PROJ_LOC[0]
-                        )
-                        pleproj_h.attributes["y_loc"] = IntegerAttr.get(
-                            T.i64(), PLE_PROJ_LOC[1]
-                        )
-
-                        # ---- up projection + layer output ----
-                        if not PLE_FUSED_GATE:
-
-                            @herd(name="pleup", sizes=[1, 1], operands=[_arm_ple])
-                            def pleup_h(tx, ty, _sx, _sy, _arm):
-                                def _dec():
-                                    if PLE_BYPASS and PLE_BYPASS not in (5, 6):
-                                        yield_([])
-                                        return
-                                    if PLE_BYPASS in (5, 6):
-                                        # BISECT ONLY. 5 forwards to @pleOut; 6 DEAD
-                                        # ENDS here and the layer output leaves the
-                                        # rms core on @layerOut the way the passing
-                                        # no-PLE build does. The pair splits "the
-                                        # shared-L1 hand-off and the gate->up chain"
-                                        # from "@pleOut", which is the one channel
-                                        # with two arm-exclusive producers feeding a
-                                        # single shim S2MM -- and which rung 4 never
-                                        # touched.
-                                        a_b = AllocOp(
-                                            plepk_l1 if PLE_SHARED_RES else plegate_l1,
-                                            [],
-                                            [],
-                                        )
-                                        ChannelGet("gateOut", a_b, indices=[idx(0)])
-                                        if PLE_BYPASS == 5:
-                                            # chunked to match the host drain
-                                            _bn = K // PLE_OUT_CHUNKS
-                                            for _bc in range(PLE_OUT_CHUNKS):
-                                                ChannelPut(
-                                                    "pleOut",
-                                                    a_b,
-                                                    offsets=[idx(_bc * _bn)],
-                                                    sizes=[idx(_bn)],
-                                                    strides=[idx(1)],
-                                                )
-                                        DeallocOp(a_b)
-                                        yield_([])
-                                        return
-
-                                    def _upw(buf):
-                                        if not _w_fed("up"):
-                                            return
-                                        """This core's weight stream.
-
-                                        Its own channel under PLE_UP_CHAN, otherwise
-                                        destination 2 of the shared @pleW.
-                                        """
-                                        if PLE_UP_L2:
-                                            ChannelGet("pleWup", buf, indices=[idx(0)])
-                                        elif PLE_UP_CHAN:
-                                            ChannelGet("pleWu", buf, indices=[idx(0)])
-                                        else:
-                                            ChannelGet(
-                                                "pleW",
-                                                buf,
-                                                indices=[idx(0), idx(PLE_DEST_UP)],
-                                            )
-
-                                    # [residual ++ pli*gate]; the gate was already
-                                    # applied on the gate core.
-                                    a_rg = AllocOp(
-                                        plepk_l1 if PLE_SHARED_RES else plegate_l1,
-                                        [],
-                                        [],
+                                    _CH["inX"].get(a_x, indices=[gcx, gcy])
+                                    a_w = air_api.alloc(
+                                        [BLOCK_BF16], api_types.bf16, scope=_np_core
                                     )
-                                    if not PLE_UP_W_FIRST:
-                                        ChannelGet("gateOut", a_rg, indices=[idx(0)])
-                                    a_y = AllocOp(plex_l1, [], [])
-                                    acc = AllocOp(pleacc_l1, [], [])
-                                    # PLI_D == PLE_K_BLK, so one input block per
-                                    # output tile and no j loop.
-                                    for _i in for_(idx(0), idx(K // PLE_M_BLK), idx(1)):
-                                        CallOp(ple_zero, [acc])
-                                        wb = AllocOp(pleblk_l1, [], [])
-                                        _upw(wb)
-                                        CallOp(ple_mac_up_at, [acc, wb, a_rg])
-                                        DeallocOp(wb)
-                                        CallOp(
-                                            ple_flush_up,
-                                            [a_y, acc, arith.index_cast(T.i32(), _i)],
-                                        )
-                                        yield_([])
-                                    if PLE_SHARED_RES:
-                                        if PLE_UP_W_FIRST:
-                                            ChannelGet(
-                                                "gateOut", a_rg, indices=[idx(0)]
-                                            )
-                                        # residual, norm weight and scale all come
-                                        # out of the one bundle.
-                                        CallOp(ple_up_tail_pk, [a_y, a_rg, _arm])
-                                        a_nw = a_sc = None
-                                    else:
-                                        a_nw = AllocOp(plex_l1, [], [])
-                                        _upw(a_nw)
-                                        a_sc = AllocOp(plescale_l1, [], [])
-                                        _upw(a_sc)
-                                        if PLE_UP_W_FIRST:
-                                            ChannelGet(
-                                                "gateOut", a_rg, indices=[idx(0)]
-                                            )
-                                        # residual = the K-wide head of @gateOut.
-                                        CallOp(
-                                            ple_up_tail_at,
-                                            [a_y, a_rg, a_nw, a_sc, _arm],
-                                        )
-                                    if PLE_OUT_CHUNKS > 1:
-                                        _cn = K // PLE_OUT_CHUNKS
-                                        for _c in range(PLE_OUT_CHUNKS):
-                                            ChannelPut(
-                                                "pleOut",
-                                                a_y,
-                                                offsets=[idx(_c * _cn)],
-                                                sizes=[idx(_cn)],
-                                                strides=[idx(1)],
-                                            )
-                                    else:
-                                        ChannelPut(
-                                            "pleOut",
-                                            a_y,
-                                            offsets=[idx(0)],
-                                            sizes=[idx(K)],
-                                            strides=[idx(1)],
-                                        )
-                                    DeallocOp(a_rg)
-                                    DeallocOp(a_y)
-                                    DeallocOp(acc)
-                                    if a_nw is not None:
-                                        DeallocOp(a_nw)
-                                        DeallocOp(a_sc)
-                                    yield_([])
-
-                                index_switch(
-                                    [],
-                                    arith.index_cast(idx_t, _arm),
-                                    [0],
-                                    case_body_builder=lambda op, i, cv: yield_([]),
-                                    default_body_builder=lambda op: _dec(),
-                                )
-
-                            pleup_h.attributes["link_with"] = StringAttr.get("ple.o")
-                            pleup_h.attributes["x_loc"] = IntegerAttr.get(
-                                T.i64(), PLE_UP_LOC[0]
-                            )
-                            pleup_h.attributes["y_loc"] = IntegerAttr.get(
-                                T.i64(), PLE_UP_LOC[1]
-                            )
-
-                    if GLU_DEST >= 0:
-                        # GLU output -> down memtile accumulate (8192). FAITHFUL: feed
-                        # it back on-chip as the DOWN phase X, re-broadcast DOWN_REFEED
-                        # times into the convergent @xnorm. The DOWN_REFEED loop
-                        # around the put (see refeed()) makes air-to-aie emit a
-                        # counting-lock-N on the fill (S2MM) side so the count-free MM2S
-                        # re-reads the resident 8192 N times (reproducer down_buffer
-                        # lock_5_1 init=4: one GLU fill -> 4 re-sends = the 4 down output
-                        # row-blocks each re-reading all 8192). The X memtile chunks each
-                        # 8192 into 16x512 -> inX for ph3.
-                        db = AllocOp(down_l2, [], [])
-                        db.operation.attributes["air.memtile_col"] = IntegerAttr.get(
-                            T.i32(), DOWN_PCOL
-                        )
-                        for _s in for_(idx(0), idx(NGLU), idx(1)):
-                            soff = arith.muli(_s, idx(GLU_HID))
-                            ChannelGet(
-                                "gluOut",
-                                db,
-                                offsets=[soff],
-                                sizes=[idx(GLU_HID)],
-                                strides=[idx(1)],
-                            )
-                            yield_([])
-                        # re-broadcast the resident 8192 into the convergent X feed.
-                        refeed(
-                            DOWN_REFEED,
-                            lambda: ChannelPut(
-                                "xnorm",
-                                db,
-                                offsets=[0],
-                                sizes=[GLU_OUT],
-                                strides=[1],
-                            ),
-                        )
-                        DeallocOp(db)
-
-                    # (FAITHFUL ph2): the gate-up (ph2) X is now emitted by the rms core
-                    # itself (rmsnorm(x+oproj) on @xnorm with per-put refeed=32), NOT a
-                    # separate buf_ph2 memtile -- see rms_h step2. This frees the memtile
-                    # and gates ph2 on o-proj (reproducer core_2_2 step2).
-
-                    # ===== 16 cascade-pair proj cores =====
-                    # NB: a herd body is an isolated region -- every SSA value it uses
-                    # must be created INSIDE the body (or be an operand). So all index/
-                    # i32 constants are built inside _core, not captured from segment.
-                    def _psw(ph, vals, ty):
-                        if len(vals) == 1:
-                            return vals[0]
-                        return index_switch(
-                            [ty],
-                            ph,
-                            list(range(len(vals) - 1)),
-                            case_body_builder=lambda op, i, cv: yield_([vals[i]]),
-                            default_body_builder=lambda op: yield_([vals[-1]]),
-                        )
-
-                    def _core_blk_np(base_cx):
-                        # FLM-gemma NON-PAIRED proj egress (PAIR_ROWS==1): the same
-                        # [2,4] block herd, but each of the 8 tiles emits its OWN
-                        # single 32-row block via its own outA put -- no lead/partner
-                        # neighbor-L1 share. The y buffer is tile-local (alloc inside
-                        # the body); outA index = [logical col (base_cx+tx), row ty].
-                        # Mirrors gemma_npu_bin's independent-CT + memtile-4-gather;
-                        # D=2560's 5 blocks/CT is native here (odd blocks OK, no pair).
-                        def body(tx, ty, _sx, _sy, _arm):
-                            gcx = arith.addi(idx(base_cx), tx)
-                            gcy = ty
-                            i2c = [idx(v) for v in I2P]
-                            j2c = [idx(v) for v in J2P]
-                            # Name the DESTINATION, not a packet id. DEST[ph]
-                            # is the same index the receiving gets sit at
-                            # (`indices=[0, p]`); the put carries it as `dest`
-                            # and air-annotate-packet-ids allocates that
-                            # destination's id and stores the routing header. The
-                            # wire number lives in exactly one place instead of
-                            # being written here and on the channel and hoped to
-                            # agree.
-                            pktc = [idx(d) for d in DEST]
-                            c2 = idx(2)
-                            # Row 0 of the packet payload; the pair's partner
-                            # writes row 1. See proj_qmm_flush_row.
-                            c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
-
-                            def _gemv(J2v, nw=None, xm=None):
-                                J2x2 = arith.muli(J2v, c2)
-                                a_acc = AllocOp(yacc_l1, [], [])
-                                CallOp(zero, [a_acc, _arm])
-                                if nw is None:
-                                    for _j in for_(idx(0), J2x2, idx(1)):
-                                        a_x = AllocOp(xblk_l1, [], [])
-                                        ChannelGet("inX", a_x, indices=[gcx, gcy])
-                                        a_w = AllocOp(wblk_l1, [], [])
-                                        ChannelGet("wL2ToL1", a_w, indices=[gcx, gcy])
-                                        CallOp(acc256, [a_x, a_w, a_acc])
-                                        DeallocOp(a_w)
-                                        DeallocOp(a_x)
-                                        yield_([])
-                                    return a_acc
-                                # Only X blocks j < nw with j & xm == 0 carry
-                                # weights, and they come in aligned pairs. So the
-                                # loop takes a pair at a time, by hand, and both
-                                # weight gets sit in 0/1-trip loops with the
-                                # same bound: their BD ring alternates two buffers.
-                                for _jp in for_(idx(0), J2x2, c2):
-                                    _has_w = arith.select(
-                                        arith.andi(
-                                            arith.cmpi(
-                                                arith.CmpIPredicate.ult, _jp, nw
-                                            ),
-                                            arith.cmpi(
-                                                arith.CmpIPredicate.eq,
-                                                arith.andi(_jp, xm),
-                                                idx(0),
-                                            ),
-                                        ),
-                                        idx(1),
-                                        idx(0),
-                                    )
-                                    for _o in range(2):
-                                        a_x = AllocOp(xblk_l1, [], [])
-                                        ChannelGet("inX", a_x, indices=[gcx, gcy])
-                                        for _w in for_(idx(0), _has_w, idx(1)):
-                                            a_w = AllocOp(wblk_l1, [], [])
-                                            ChannelGet(
-                                                "wL2ToL1", a_w, indices=[gcx, gcy]
-                                            )
-                                            CallOp(acc256, [a_x, a_w, a_acc])
-                                            DeallocOp(a_w)
-                                            yield_([])
-                                        DeallocOp(a_x)
-                                    yield_([])
+                                    _CH["wL2ToL1"].get(a_w, indices=[gcx, gcy])
+                                    acc256(a_x, a_w, a_acc)
+                                    air_api.dealloc(a_w)
+                                    air_api.dealloc(a_x)
                                 return a_acc
-
-                            def _emit(a_acc, destv):
-                                yb = AllocOp(ypair_l1, [], [])
-                                CallOp(flush_row, [a_acc, yb, c0i])
-                                # dest = which egress consumer this round feeds.
-                                # The compiler allocates that destination's packet
-                                # id and emits the header store at offsets[0]; the
-                                # kernel no longer touches routing.
-                                ChannelPut(
-                                    "outA",
-                                    yb,
-                                    indices=[gcx, ty],
-                                    offsets=[idx(14)],
-                                    sizes=[idx(HDR + PAIR_PAY)],
-                                    strides=[idx(1)],
-                                    dest=destv,
-                                )
-                                DeallocOp(yb)
-                                DeallocOp(a_acc)
-
-                            _arm_i = arith.index_cast(idx_t, _arm)
-                            _id4 = idx(DEST[OPROJ_PHASE])
-
-                            def _sel(voc_val, dec_thunk, ty_):
-                                return index_switch(
-                                    [ty_],
-                                    _arm_i,
-                                    [0],
-                                    case_body_builder=lambda op, i, cv: yield_(
-                                        [voc_val]
-                                    ),
-                                    default_body_builder=lambda op: yield_(
-                                        [dec_thunk()]
-                                    ),
-                                )
-
-                            nph_v = _sel(idx(1), lambda: idx(NPH), idx_t)
-                            for ph in for_(idx(0), nph_v, idx(1)):
-                                _ephv = ph
-                                I2v = _sel(
-                                    idx(VOCAB_I2),
-                                    lambda: _psw(_ephv, i2c, idx_t),
-                                    idx_t,
-                                )
-                                J2v = _sel(
-                                    idx(VOCAB_J2),
-                                    lambda: _psw(_ephv, j2c, idx_t),
-                                    idx_t,
-                                )
-                                pktv = _sel(
-                                    _id4, lambda: _psw(_ephv, pktc, idx_t), idx_t
-                                )
-                                if not PER_CLASS:
-                                    for _v1 in for_(idx(0), I2v, idx(1)):
-                                        for _e in range(PAIR_ROWS):  # 1 (non-paired)
-                                            _emit(_gemv(J2v), pktv)
-                                        yield_([])  # v1
-                                    yield_([])  # ph
-                                    continue
-
-                                # Every wave keeps the build's round count and X
-                                # stream. Rounds past its class's I2w have no
-                                # weights; of the first 2*J2w*Xs X blocks, those
-                                # with j & Xm != 0 have none.
-                                def _per_arm(voc_val, of_arm):
-                                    arms = [a for a in DEC_ARMS if a != 1]
-                                    return index_switch(
-                                        [idx_t],
-                                        _arm_i,
-                                        [0] + arms,
-                                        case_body_builder=lambda op, i, cv: yield_(
-                                            [voc_val if i == 0 else of_arm(arms[i - 1])]
+                            # Only X blocks j < nw with j & xm == 0 carry
+                            # weights, and they come in aligned pairs. So the
+                            # loop takes a pair at a time, by hand, and both
+                            # weight gets sit in 0/1-trip loops with the
+                            # same bound: their BD ring alternates two buffers.
+                            for _jp_ix in air_api.sequential(0, J2x2, 2):
+                                _jp = _jp_ix.materialize()
+                                _has_w = arith.select(
+                                    arith.andi(
+                                        arith.cmpi(arith.CmpIPredicate.ult, _jp, nw),
+                                        arith.cmpi(
+                                            arith.CmpIPredicate.eq,
+                                            arith.andi(_jp, xm),
+                                            idx(0),
                                         ),
-                                        default_body_builder=lambda op: yield_(
-                                            [of_arm(1)]
-                                        ),
-                                    )
-
-                                def _tab(k):
-                                    return lambda a: _psw(
-                                        _ephv, [idx(v) for v in CLASS_GEOM[a][k]], idx_t
-                                    )
-
-                                I2w = _per_arm(idx(VOCAB_I2), _tab(0))
-                                J2w = _per_arm(idx(VOCAB_J2), _tab(1))
-                                # Weighted X blocks come in whole pairs, so the
-                                # double-buffered loop's two get sites alternate.
-                                Xm = _per_arm(
-                                    idx(0),
-                                    lambda a: _psw(
-                                        _ephv,
-                                        [
-                                            idx(0 if x == 1 else Q_HEADS_PER_CU)
-                                            for x in CLASS_GEOM[a][2]
-                                        ],
-                                        idx_t,
                                     ),
-                                )
-                                Xf = _per_arm(
                                     idx(1),
-                                    lambda a: _psw(
-                                        _ephv,
-                                        [idx(x) for x in CLASS_GEOM[a][2]],
-                                        idx_t,
-                                    ),
+                                    idx(0),
                                 )
-                                for _v1 in for_(idx(0), I2v, idx(1)):
-                                    _nw = arith.select(
-                                        arith.cmpi(arith.CmpIPredicate.ult, _v1, I2w),
-                                        arith.muli(arith.muli(J2w, c2), Xf),
-                                        idx(0),
+                                for _o in range(2):
+                                    a_x = air_api.alloc(
+                                        [COL_BLOCK], api_types.bf16, scope=_np_core
                                     )
-                                    for _e in range(PAIR_ROWS):  # 1 (non-paired)
-                                        _emit(_gemv(J2v, _nw, Xm), pktv)
-                                    yield_([])  # v1
-                                yield_([])  # ph
-
-                        return body
-
-                    def _core_blk(base_cx):
-                        if PAIR_ROWS == 1:
-                            return _core_blk_np(base_cx)
-
-                        def body(
-                            tx,
-                            ty,
-                            _sx,
-                            _sy,
-                            c0a0,
-                            c0a1,
-                            c0b0,
-                            c0b1,
-                            c1a0,
-                            c1a1,
-                            c1b0,
-                            c1b1,
-                            _arm,
-                        ):
-                            # [2,4] block herd over TWO contiguous proj columns.
-                            # tx in {0,1} = the block's two columns (logical col =
-                            # base_cx + tx); ty in 0..3 = the four rows (row = 2 + ty).
-                            # 8 shared L1 buffers = 2 columns x 2 pairs x (y0,y1). Each
-                            # pair's (y0,y1) is shared only across its 2 adjacent cores.
-                            col0_pairA = [c0a0, c0a1]
-                            col0_pairB = [c0b0, c0b1]
-                            col1_pairA = [c1a0, c1a1]
-                            col1_pairB = [c1b0, c1b1]
-                            # gcx = logical column index (base_cx + tx). tx is a spatial
-                            # herd IV, so this bundle index spatially unrolls per column.
-                            gcx = arith.addi(idx(base_cx), tx)
-                            gcy = ty
-                            i2c = [idx(v) for v in I2P]
-                            j2c = [idx(v) for v in J2P]
-                            # Stamp the DESTINATION ORDINAL, not a packet id.
-                            # DEST[ph] is the same index the receiving gets sit at
-                            # (`indices=[0, p]`); air-annotate-packet-ids
-                            # allocates the ids and rewrites these constants to
-                            # match, so the wire number lives in exactly one
-                            # place instead of being written here and on the
-                            # channel and hoped to agree.
-                            pktc = [idx(d) for d in DEST]
-                            c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
-                            c1i = arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
-                            # fill=0 for every row-block after the phase's first
-                            _c0i = arith.ConstantOp(
-                                IntegerAttr.get(i32, 0), None
-                            ).result
-
-                            c2 = idx(2)
-
-                            # ONE GEMV pass: 2*J2 j-steps, single inX/wL2ToL1 get site
-                            # -> AIR 2-deep x_0/x_1 + w_0/w_1 rings (the reproducer's
-                            # resident 2-buffer alternation). Separate a_x0/a_x1 gets
-                            # would explode the core-mem BD count (>16).
-                            def _gemv(J2v, a_rc=None, fill=None):
-                                J2x2 = arith.muli(J2v, c2)
-                                a_acc = AllocOp(yacc_l1, [], [])
-                                CallOp(zero, [a_acc, _arm])
-                                for _j in for_(idx(0), J2x2, idx(1)):
-                                    a_x = AllocOp(xblk_l1, [], [])
-                                    ChannelGet("inX", a_x, indices=[gcx, gcy])
-                                    a_w = AllocOp(wblk_l1, [], [])
-                                    ChannelGet("wL2ToL1", a_w, indices=[gcx, gcy])
-                                    if a_rc is None:
-                                        CallOp(acc256, [a_x, a_w, a_acc])
-                                    else:
-                                        # slot = this col-block; fill only on the
-                                        # projection's first row-block.
-                                        _ji = arith.index_cast(i32, _j)
-                                        CallOp(
-                                            acc256_c,
-                                            [a_x, a_w, a_acc, a_rc, _ji, fill],
+                                    _CH["inX"].get(a_x, indices=[gcx, gcy])
+                                    for _w in air_api.sequential(_has_w):
+                                        a_w = air_api.alloc(
+                                            [BLOCK_BF16],
+                                            api_types.bf16,
+                                            scope=_np_core,
                                         )
-                                    DeallocOp(a_x)
-                                    DeallocOp(a_w)
-                                    yield_([])
-                                return a_acc
+                                        _CH["wL2ToL1"].get(a_w, indices=[gcx, gcy])
+                                        acc256(a_x, a_w, a_acc)
+                                        air_api.dealloc(a_w)
+                                    air_api.dealloc(a_x)
+                            return a_acc
 
-                            def _emit(a_acc, yb, pktv):
-                                # Nested exact-IV select: column by tx==0, pair by ty<2,
-                                # role by ty==const (even row = lead). Every guard is a
-                                # DIRECT tile-IV comparison (IV==const / IV<const) so it
-                                # folds per-tile at the air-to-aie clone -- reachableUnderIvs
-                                # folds only those (NOT tx&&ty, tx*2+.., ty%2, ty/2) --
-                                # keeping each pair's shared-L1 + owner-tile analysis exact.
-                                # scf.if (not index_switch): air-dependency's graph builder
-                                # has no IndexSwitchOp async case (Util/Dependency.cpp).
-                                def _role(bufs, lead_row, pp_c):
-                                    _is_lead = arith.cmpi(
-                                        arith.CmpIPredicate.eq, ty, idx(lead_row)
-                                    )
-                                    _if = IfOp(_is_lead, [], has_else=True)
-                                    with InsertionPoint(_if.thenRegion.blocks[0]):
-                                        CallOp(flush_row, [a_acc, bufs[yb], c0i])
-                                        ChannelPut(
-                                            "outA",
-                                            bufs[yb],
-                                            indices=[gcx, idx(pp_c)],
-                                            offsets=[idx(14)],
-                                            sizes=[idx(HDR + PAIR_PAY)],
-                                            strides=[idx(1)],
-                                            dest=pktv,
-                                        )
-                                        yield_([])
-                                    with InsertionPoint(_if.elseRegion.blocks[0]):
-                                        CallOp(flush_row, [a_acc, bufs[yb], c1i])
-                                        yield_([])
-
-                                def _pairs(pA, pB):
-                                    _lo = arith.cmpi(
-                                        arith.CmpIPredicate.slt, ty, idx(2)
-                                    )
-                                    _ifp = IfOp(_lo, [], has_else=True)
-                                    with InsertionPoint(_ifp.thenRegion.blocks[0]):
-                                        _role(pA, 0, 0)
-                                        yield_([])
-                                    with InsertionPoint(_ifp.elseRegion.blocks[0]):
-                                        _role(pB, 2, 1)
-                                        yield_([])
-
-                                _isc0 = arith.cmpi(arith.CmpIPredicate.eq, tx, idx(0))
-                                _ifc = IfOp(_isc0, [], has_else=True)
-                                with InsertionPoint(_ifc.thenRegion.blocks[0]):
-                                    _pairs(col0_pairA, col0_pairB)
-                                    yield_([])
-                                with InsertionPoint(_ifc.elseRegion.blocks[0]):
-                                    _pairs(col1_pairA, col1_pairB)
-                                    yield_([])
-                                DeallocOp(a_acc)
-
-                            # SHARED-DMA (the reference proj_main style): ONE _gemv/_emit structure
-                            # (one set of inX/wL2ToL1/outA ring BDs) with RTP-SELECTED
-                            # phase COUNT + per-phase params -- so decode + LM modes do
-                            # NOT double the tile BDs (index_switch over the dataflow
-                            # would -> >16). _arm==1 -> NPH decode phases; _arm==0 -> 1
-                            # vocab phase (I2=VOCAB_I2, J2=VOCAB_J2, pkt=id4=RMS_DEST).
-                            _arm_i = arith.index_cast(idx_t, _arm)
-                            _id4 = idx(DEST[OPROJ_PHASE])
-
-                            def _sel(voc_val, dec_thunk, ty):
-                                return index_switch(
-                                    [ty],
-                                    _arm_i,
-                                    [0],
-                                    case_body_builder=lambda op, i, cv: yield_(
-                                        [voc_val]
-                                    ),
-                                    default_body_builder=lambda op: yield_(
-                                        [dec_thunk()]
-                                    ),
-                                )
-
-                            nph_v = _sel(idx(1), lambda: idx(NPH), idx_t)
-                            for ph in for_(idx(0), nph_v, idx(1)):
-                                _ephv = ph
-                                I2v = _sel(
-                                    idx(VOCAB_I2),
-                                    lambda: _psw(_ephv, i2c, idx_t),
-                                    idx_t,
-                                )
-                                J2v = _sel(
-                                    idx(VOCAB_J2),
-                                    lambda: _psw(_ephv, j2c, idx_t),
-                                    idx_t,
-                                )
-                                pktv = _sel(
-                                    _id4, lambda: _psw(_ephv, pktc, idx_t), idx_t
-                                )
-                                # b_col_reduce_add cache: one per core, scoped to
-                                # the PROJECTION (x changes per phase, so it is
-                                # refilled on each phase's first row-block). The
-                                # rc_arm call is what holds the alloc at this
-                                # scope -- without a use outside the v1/j loops
-                                # AIR would sink it into the col-block loop and
-                                # the cache would reset every row-block.
-                                a_rc = None
-                                if PROJ_RC_CACHE:
-                                    a_rc = AllocOp(rcache_l1, [], [])
-                                    CallOp(rc_arm, [a_rc, _arm])
-                                for _v1 in for_(idx(0), I2v, idx(1)):
-                                    # PAIR_ROWS GEMV emits per v1 into the PAIR_ROWS y
-                                    # buffers: paired (llama) -> y_0 then y_1 (2 blocks/
-                                    # round, lead+partner); non-paired (gemma) -> y_0 only
-                                    # (1 block/round per tile, handles odd blocks/tile).
-                                    _fill0 = None
-                                    if PROJ_RC_CACHE:
-                                        # row-block index = _v1*PAIR_ROWS + _e, so
-                                        # only (_v1==0, _e==0) is the phase's first.
-                                        _fill0 = (
-                                            c1i
-                                            if PROJ_RC_FILL_ALL
-                                            else arith.extui(
-                                                i32,
-                                                arith.cmpi(
-                                                    arith.CmpIPredicate.eq, _v1, idx(0)
-                                                ),
-                                            )
-                                        )
-                                    for _e in range(PAIR_ROWS):
-                                        _f = (
-                                            None
-                                            if not PROJ_RC_CACHE
-                                            else (
-                                                c1i
-                                                if PROJ_RC_FILL_ALL
-                                                else (_fill0 if _e == 0 else _c0i)
-                                            )
-                                        )
-                                        _emit(_gemv(J2v, a_rc, _f), _e, pktv)
-                                    yield_([])  # v1
-                                if PROJ_RC_CACHE:
-                                    DeallocOp(a_rc)
-                                yield_([])  # ph
-
-                        return body
-
-                    _arm_proj = _core_arm if PER_CLASS else _seg_arm
-                    # Fuse all 16 proj cores into TWO [2,4] block herds: west = logical
-                    # cols 0,1 (phys 0,1), east = logical cols 2,3 (phys 6,7). Each block
-                    # is a contiguous 2-col x 4-row rectangle. The two blocks cannot merge
-                    # into one herd -- cols 2-5 (rms/rope/attn/glu) split them. Per block:
-                    # 8 shared L1 buffers (2 cols x 2 pairs x y0/y1); each pair's buffers
-                    # are shared only across its 2 vertically-adjacent cores; air-to-aie
-                    # infers each from the per-pair cross-core RAW and owns it on the lead
-                    # tile (outA-put DMA owner). Column (tx), pair (ty<2), and role (ty==0/2)
-                    # all fold per-tile from the tile IVs at clone.
-                    for blk in range(NCX // 2):
-                        base_cx = blk * 2  # logical col of tx=0
-                        if PAIR_ROWS == 1:
-                            # non-paired: each tile allocs its own y buffer locally.
-                            _ops = [_arm_proj]
-                        else:
-                            bufs = [AllocOp(ypair_l1, [], []) for _ in range(8)]
-                            _ops = [b.result for b in bufs] + [_arm_proj]
-                        blk_h = herd(
-                            name=f"proj_blk{blk}",
-                            sizes=[2, 4],
-                            operands=_ops,
-                        )(_core_blk(base_cx))
-                        blk_h.attributes["link_with"] = StringAttr.get("proj_qmm.o")
-                        blk_h.attributes["x_loc"] = IntegerAttr.get(
-                            T.i64(), PCOL[base_cx]
-                        )
-                        blk_h.attributes["y_loc"] = IntegerAttr.get(T.i64(), 2)
-
-                    # ===== rms producer core (reproducer core_2_2, tile_2_2) =====
-                    # input-layernorm: raw X + rms weight -> normed X -> xnorm (re-fed
-                    # on-chip REFEED times, see refeed() -> the X memtile).
-
-                    OPROJ_RNDS = PAIR_ROWS * I2P[OPROJ_PHASE]  # 4 o-proj egress rounds
-                    DOWN_RNDS = PAIR_ROWS * I2P[DOWN_PHASE]  # 4 down egress rounds
-
-                    # per-token RTP ARM (the reference-faithful re-dispatch): scalar herd operand ->
-                    # AIR emits __air_herd_rtp + __air_herd_lock acquired per token; the
-                    # runtime re-arms it each dispatch so the core does 1 token/dispatch.
-                    _arm_rms = _seg_arm
-
-                    def _xn_refeed(buf, arm):
-                        """Re-broadcast the normed X once per mixer phase."""
-
-                        def _put():
-                            ChannelPut(
-                                "xnorm", buf, offsets=[0], sizes=[K], strides=[1]
+                        def _emit(a_acc, destv):
+                            yb = air_api.alloc(
+                                [16 + PAIR_ROWS * ROW_BLOCK],
+                                api_types.bf16,
+                                scope=_np_core,
                             )
-
-                        refeed(XN_REFEED, _put)
-
-                    def _rms_body(tx, ty, _sx, _sy, _arm, *_sh):
-                        # _sh[0], under PLE_SHARED_RES, is the shared L1 residual
-                        # this core hands to the neighbouring PLE gate core.
-                        _pleres_karg = _sh[0] if _sh else None
-                        # DIAGNOSTIC (later43e): make rms SINGLE-mode in the LM_HEAD build
-                        # (standalone form). The dual-mode index_switch over DATAFLOW puts
-                        # BOTH branches' channel ops in the rms mem block -> doubled BDs on
-                        # the tile's 2 S2MM + 2 MM2S -> suspected over-subscription that
-                        # breaks the vocab compute. If single-mode rms (attention still
-                        # un-gated) makes vocab WORK, the fix is to rewrite rms dual-mode
-                        # the proj way (scalar _sel over one BD set), preserving CDO.
-                        _SINGLE_RMS = True  # fixed config
-
-                        def _rms_lm_head():
-                            # mode 0 (LM head): final rmsnorm(x) -> feed proj X
-                            # (refeed VOCAB_RNDS via xnorm), then forward the vocab
-                            # projection (id4/RMS_DEST) to shim as logits (1 channel =
-                            # layerOut) via a 2-deep ring (mirrors rms_residual.cc:211).
-                            # Gemma (N_NORMS>=4): rmsW/rmsW2 are 2K (two norms packed);
-                            # vocab feeds final_norm in rmsW's HI half (_uni_voc) -> use
-                            # rms_norm_hi_aie below. rmsW2 is a 2K dummy. No rmsW3/rmsW4.
-                            _rms_w_ty = rms_w2k_l1 if N_NORMS >= 4 else rms_l1
-                            _rms_final = (
-                                rms_norm_hi_aie if N_NORMS >= 4 else rms_norm_aie
+                            flush_row(a_acc, yb, c0i)
+                            # dest = which egress consumer this round feeds.
+                            # The compiler allocates that destination's packet
+                            # id and emits the header store at offsets[0]; the
+                            # kernel no longer touches routing.
+                            _CH["outA"].put(
+                                yb[14 : 14 + HDR + PAIR_PAY],
+                                indices=[gcx, ty],
+                                dest=destv,
                             )
-                            a_xl = AllocOp(rms_l1, [], [])
-                            ChannelGet("rmsX", a_xl, indices=[idx(0)])
-                            a_wl = AllocOp(_rms_w_ty, [], [])
-                            ChannelGet("rmsW", a_wl, indices=[idx(0)])
-                            if POST_RMS:
-                                # consume the vocab dummy rmsW2 (see _uni_voc) so the
-                                # shared rmsX/rmsW2 packet group has no vocab-mode hole.
-                                a_w2l = AllocOp(_rms_w_ty, [], [])
-                                ChannelGet("rmsW2", a_w2l, indices=[idx(0)])
-                                DeallocOp(a_w2l)
-                            a_xnl = AllocOp(rms_l1, [], [])
-                            # x re-broadcast. Baking the WHOLE count N=VOCAB_RNDS into one
-                            # re-broadcast puts it in a single producer-side credit lock, and
-                            # the AIE-ML lock is 7-bit (max +63, xaie_locks_aieml.c 0x7F), so
-                            # N>63 (I2>=32) made AcquireGreaterEqual(N) unsatisfiable ->
-                            # DEADLOCK. That is why the count is split: the re-broadcast below
-                            # carries only XN_PER_BLK (=K/PAYLOAD=4) and the outer loop supplies
-                            # the rest, so the credit lock is a constant 4 -- independent of
-                            # VOCAB_I2, and the same 1/2/4 lock values the reference uses.
-                            # (Constraint 4 in the VOCAB_I2 derivation above therefore no longer
-                            # binds through this path; it has not been re-tested at larger I2.)
-                            # The sends are INTERLEAVED with the outY->layerOut relay -- this ONE
-                            # rms core both produces x and relays logits, and the reference does
-                            # the same on its rms tile CT02=tile(2,2) (x broadcast on MM2S DMA0
-                            # -> mem_tile_1_1, logits on MM2S DMA1 -> shim_noc_tile_3_0; AIR
-                            # mirrors that port split, layerOut on MM2S0 / xnorm on MM2S1). The
-                            # interleave keeps the producer from serializing ahead of the drain
-                            # and backpressure-deadlocking: XN_PER_BLK x-sends per
-                            # drained K-block. Total x-sends = VOCAB_RNDS, drain blocks =
-                            # VOCAB_RNDS*PAYLOAD/K. rms recompute per round is negligible vs
-                            # the vocab GEMV (matches the reference re-running rms per row-block).
-                            a_v = AllocOp(rms_l1, [], [])
-                            _voc_blks_2k = VOCAB_RNDS * PAYLOAD // K
-                            _xn_per_blk = K // PAYLOAD  # = VOCAB_RNDS // _voc_blks_2k
-                            # A floor-truncated round count emits too few xnorm
-                            # broadcasts and drains short -> the vocab wave
-                            # deadlocks on device. Catch it at build time.
-                            assert _voc_blks_2k * _xn_per_blk == VOCAB_RNDS, (
-                                f"VOCAB_CHUNK_I2={VOCAB_I2} gives VOCAB_RNDS="
-                                f"{VOCAB_RNDS}, not a multiple of K/PAYLOAD="
-                                f"{_xn_per_blk}"
-                            )
-                            # FLM-FAITHFUL final norm (rms_residual.cc, the
-                            # IS_ATTN[0]==0 branch): the reference calls rms_norm
-                            # ONCE for the whole LM head, before its vocab loop, and
-                            # the loop body then only re-AUTHORIZES DMA re-sends of
-                            # that one buffer (_lock_release(y_cons_lock,
-                            # y_repeats_per_round)) plus a memcpy relay of the
-                            # logits. It does NOT re-normalize per round -- the
-                            # earlier comment here claimed it did, and that is what
-                            # put the call inside the loop.
-                            # a_xl (raw x), a_wl (the norm weight) and _arm are all
-                            # loop-invariant, so every one of those calls recomputed
-                            # the identical bytes: VOCAB_RNDS per wave, 252 per token
-                            # at ~1.5k cycles each, sitting directly in front of each
-                            # x-send that the 16 proj cores wait on.
-                            CallOp(_rms_final, [a_xnl, a_xl, a_wl, _arm])
-
-                            def _send_x():
-                                refeed(
-                                    _xn_per_blk,
-                                    lambda: ChannelPut(
-                                        "xnorm",
-                                        a_xnl,
-                                        offsets=[0],
-                                        sizes=[K],
-                                        strides=[1],
-                                    ),
-                                )
-
-                            def _drain():
-                                ChannelGet(
-                                    "outY",
-                                    a_v,
-                                    indices=[idx(0), idx(RMS_DEST)],
-                                    offsets=[idx(0)],
-                                    sizes=[idx(K)],
-                                    strides=[idx(1)],
-                                )
-                                if PLE_BYPASS != 3:
-                                    # BISECT ONLY (3): drop the vocab arm's
-                                    # @layerOut puts, leaving the channel with a
-                                    # single put site and a single get site.
-                                    # Tests whether the per-arm put count (1 in
-                                    # decode, 9 here) is what makes air-to-aie
-                                    # drop the relay flow. Vocab is expected to
-                                    # hang; every DECODE wave should now run.
-                                    ChannelPut(
-                                        "layerOut",
-                                        a_v,
-                                        offsets=[idx(0)],
-                                        sizes=[idx(K)],
-                                        strides=[idx(1)],
-                                    )
-
-                            if _voc_blks_2k > 1:
-                                # One batch of x ahead of the logit drain, so the
-                                # projection cores start a batch while this core
-                                # waits on the previous one's logits.
-                                _send_x()
-                            for _rv in for_(idx(0), idx(_voc_blks_2k), idx(1)):
-                                if _voc_blks_2k > 1:
-                                    _more = arith.cmpi(
-                                        arith.CmpIPredicate.ult,
-                                        _rv,
-                                        idx(_voc_blks_2k - 1),
-                                    )
-                                    _nx = IfOp(_more, [], has_else=False)
-                                    with InsertionPoint(_nx.thenRegion.blocks[0]):
-                                        _send_x()
-                                        yield_([])
-                                    _drain()
-                                    yield_([])
-                                    continue
-                                # a_xnl is now loop-invariant, so this IS a
-                                # re-broadcast: air-annotate-refeed collapses it to
-                                # one put whose credit is _xn_per_blk -- 4 (1B), 6
-                                # (3B), 5 (gemma), all far inside the 7-bit (max +63)
-                                # AIE-ML lock. Total productions stay
-                                # _voc_blks_2k*_xn_per_blk == VOCAB_RNDS, so the X
-                                # memtile's get count is untouched.
-                                #
-                                # No backpressure hazard, for a stronger reason than
-                                # the send/drain interleave (which is unchanged, but
-                                # is NOT what makes this safe -- gemma has
-                                # _voc_blks_2k=1, i.e. one group and one drain both
-                                # before and after the hoist, so there is no
-                                # interleave there to rely on). The rms core's three
-                                # @xnorm re-broadcasts SHARE one buf-free lock, and
-                                # the DECODE path's counts are larger in every model:
-                                # 1B 4 vs 6/32, 3B 6 vs 10/32, gemma 5 vs 8/40. The
-                                # lock init is that max (32/32/40) and is unchanged by
-                                # this hoist, so the LM-head AcquireGreaterEqual has
-                                # 6-8x credit slack and cannot block ahead of the
-                                # drain. More generally N x Acquire(1) and 1 x
-                                # Acquire(N) have identical liveness on a counting
-                                # semaphore when the credit supply is unchanged and
-                                # nothing else contends -- both hold here, so the
-                                # collapse can delay but never deadlock.
-                                #
-                                # Verified rather than argued: the pre/post lowering
-                                # diff shows zero aie.buffer / dma_bd / dma_start /
-                                # flow changes and a bit-identical 189-entry lock
-                                # table, and of 27 core ELFs exactly one (core_2_2,
-                                # this core) differs -- in all three models. On
-                                # device: llama-1B emits a bit-identical 64-token
-                                # greedy id sequence vs a pre-hoist control, 3B passes
-                                # top-5 verify, gemma passes its Paris gate.
-                                _send_x()
-                                _drain()
-                                yield_([])
-                            DeallocOp(a_xl)
-                            DeallocOp(a_wl)
-                            DeallocOp(a_xnl)
-                            DeallocOp(a_v)
-
-                        # FUSED: rms is always DUAL-mode (index_switch on arm) so the
-                        # device (mem_2_2 BDs) is IDENTICAL in the decode and lm_head
-                        # builds -> one shared CDO. arm=1 -> decode residual; arm=0 ->
-                        # vocab final-norm + logit forward.
-                        if _SINGLE_RMS and LM_HEAD:
-                            _rms_lm_head()
-                            return
-
-                        def _rms_lm_case():
-                            _rms_lm_head()
-                            yield_([])  # index_switch case terminator
-
-                        def _rms_decode():
-                            _rms_decode_body(_arm, _pleres_karg)
-                            yield_([])  # index_switch default terminator
+                            air_api.dealloc(yb)
+                            air_api.dealloc(a_acc)
 
                         _arm_i = arith.index_cast(idx_t, _arm)
-                        index_switch(
-                            [],
-                            _arm_i,
-                            [0],
-                            case_body_builder=lambda op, i, cv: _rms_lm_case(),
-                            default_body_builder=lambda op: _rms_decode(),
-                        )
+                        _id4 = idx(DEST[OPROJ_PHASE])
 
-                    def _rms_decode_body(_arm, _pleres_karg=None):
-                        if N_NORMS >= 4:
-                            # ===== Gemma sandwich (4 norms) =====================
-                            # input / post_attn / pre_ffn / post_ffn. The two "post"
-                            # norms are applied to the SUBLAYER OUTPUT (o-proj, down)
-                            # BEFORE the residual add (HF Gemma3; validated numpy ref):
-                            #   h    = x + post_attn_norm(o_proj)
-                            #   res2 = h + post_ffn_norm(down)
-                            # The 4 norm weights are packed 2-per-channel to keep the rms
-                            # tile's S2MM0 at <=4 packet ids (1 arbiter x 4 msels -> a port
-                            # demuxes at most 4; 6 silently deadlocks). g_wa=rmsW=[input|
-                            # post_attn], g_wb=rmsW2=[pre_ffn|post_ffn] (each 2K), sliced by
-                            # the lo/hi kernels. o-proj & down share g_sub, their norm-out
-                            # g_subn; residual2 reuses g_x (dead after residual1).
-                            g_x = AllocOp(rms_l1, [], [])
-                            ChannelGet("rmsX", g_x, indices=[idx(0)])
-                            g_wa = AllocOp(rms_w2k_l1, [], [])
-                            ChannelGet("rmsW", g_wa, indices=[idx(0)])
-                            g_wb = AllocOp(rms_w2k_l1, [], [])
-                            ChannelGet("rmsW2", g_wb, indices=[idx(0)])
-                            g_xn = AllocOp(rms_l1, [], [])
-                            g_sub = AllocOp(rms_l1, [], [])  # o-proj, then down
-                            g_subn = AllocOp(
-                                rms_l1, [], []
-                            )  # post-norm out (attn, then ffn)
-                            g_h = AllocOp(rms_l1, [], [])
-                            # step1: input_layernorm (g_wa lo) -> QKV X feed (ph0).
-                            # Normalize once, then re-broadcast the resident result
-                            # XN_REFEED times.
-                            CallOp(rms_norm_lo_aie, [g_xn, g_x, g_wa, _arm])
-                            _xn_refeed(g_xn, _arm)
-                            # step2 (residual1): h = x + post_attention_norm(o_proj) [g_wa hi]
-                            ChannelGet(
-                                "outY",
-                                g_sub,
-                                indices=[idx(0), idx(RMS_DEST)],
-                                offsets=[idx(0)],
-                                sizes=[idx(OPROJ_RNDS * PAYLOAD)],
-                                strides=[idx(1)],
+                        def _sel(voc_val, dec_thunk, ty_):
+                            return index_switch(
+                                [ty_],
+                                _arm_i,
+                                [0],
+                                case_body_builder=lambda op, i, cv: yield_([voc_val]),
+                                default_body_builder=lambda op: yield_([dec_thunk()]),
                             )
-                            CallOp(rms_norm_hi_aie, [g_subn, g_sub, g_wa, _arm])
-                            CallOp(residual_add_aie, [g_h, g_x, g_subn])
-                            DeallocOp(g_wa)
-                            # step3: pre_feedforward_norm(h) [g_wb lo] -> GLU X feed (ph2).
-                            # baked per-put refeed = GLU proj rounds that re-read X.
-                            CallOp(rms_norm_lo_aie, [g_xn, g_h, g_wb, _arm])
-                            refeed(
-                                REFEED[GATEUP_PHASE],
-                                lambda: ChannelPut(
-                                    "xnorm", g_xn, offsets=[0], sizes=[K], strides=[1]
+
+                        nph_v = _sel(idx(1), lambda: idx(NPH), idx_t)
+                        for ph in for_(idx(0), nph_v, idx(1)):
+                            _ephv = ph
+                            I2v = _sel(
+                                idx(VOCAB_I2),
+                                lambda: _psw(_ephv, i2c, idx_t),
+                                idx_t,
+                            )
+                            J2v = _sel(
+                                idx(VOCAB_J2),
+                                lambda: _psw(_ephv, j2c, idx_t),
+                                idx_t,
+                            )
+                            pktv = _sel(_id4, lambda: _psw(_ephv, pktc, idx_t), idx_t)
+                            if not PER_CLASS:
+                                for _v1 in for_(idx(0), I2v, idx(1)):
+                                    for _e in range(PAIR_ROWS):  # 1 (non-paired)
+                                        _emit(_gemv(J2v), pktv)
+                                    yield_([])  # v1
+                                yield_([])  # ph
+                                continue
+
+                            # Every wave keeps the build's round count and X
+                            # stream. Rounds past its class's I2w have no
+                            # weights; of the first 2*J2w*Xs X blocks, those
+                            # with j & Xm != 0 have none.
+                            def _per_arm(voc_val, of_arm):
+                                arms = [a for a in DEC_ARMS if a != 1]
+                                return index_switch(
+                                    [idx_t],
+                                    _arm_i,
+                                    [0] + arms,
+                                    case_body_builder=lambda op, i, cv: yield_(
+                                        [voc_val if i == 0 else of_arm(arms[i - 1])]
+                                    ),
+                                    default_body_builder=lambda op: yield_([of_arm(1)]),
+                                )
+
+                            def _tab(k):
+                                return lambda a: _psw(
+                                    _ephv, [idx(v) for v in CLASS_GEOM[a][k]], idx_t
+                                )
+
+                            I2w = _per_arm(idx(VOCAB_I2), _tab(0))
+                            J2w = _per_arm(idx(VOCAB_J2), _tab(1))
+                            # Weighted X blocks come in whole pairs, so the
+                            # double-buffered loop's two get sites alternate.
+                            Xm = _per_arm(
+                                idx(0),
+                                lambda a: _psw(
+                                    _ephv,
+                                    [
+                                        idx(0 if x == 1 else Q_HEADS_PER_CU)
+                                        for x in CLASS_GEOM[a][2]
+                                    ],
+                                    idx_t,
                                 ),
                             )
-                            DeallocOp(g_xn)
-                            # step4 (residual2): res2 = h + post_feedforward_norm(down) [g_wb hi].
-                            # reuse g_sub/g_subn, and g_x (dead) for result.
-                            ChannelGet(
-                                "outY",
-                                g_sub,
-                                indices=[idx(0), idx(RMS_DEST)],
-                                offsets=[idx(0)],
-                                sizes=[idx(DOWN_RNDS * PAYLOAD)],
-                                strides=[idx(1)],
+                            Xf = _per_arm(
+                                idx(1),
+                                lambda a: _psw(
+                                    _ephv,
+                                    [idx(x) for x in CLASS_GEOM[a][2]],
+                                    idx_t,
+                                ),
                             )
-                            CallOp(rms_norm_hi_aie, [g_subn, g_sub, g_wb, _arm])
-                            CallOp(residual_add_aie, [g_x, g_h, g_subn])
-                            DeallocOp(g_h)
-                            DeallocOp(g_sub)
-                            DeallocOp(g_subn)
-                            DeallocOp(g_wb)
-                            # Gemma3 stops here: res2 IS the layer output. Gemma4
-                            # adds a FIFTH norm on the per-layer-embedding branch,
-                            # so res2 is only the post-FFN residual and the layer
-                            # output is produced by the PLE up core -- hand res2
-                            # to @toPle instead of draining it.
-                            if PLE_SHARED_RES:
-                                # Straight into the shared L1 buffer the gate
-                                # core reads -- no channel, so this arm costs the
-                                # rms core no MM2S at all and @layerOut is left
-                                # to the vocab arm alone. The shared buffer is the
-                                # LAST memref operand, which is what marks this
-                                # core the producer (see the ple_res_out decl).
-                                # ONE call: AIR wraps each external call in its
-                                # own acquire/release, so a second one here would
-                                # signal twice against a gate core that waits
-                                # once.
-                                assert (
-                                    DOWN_RNDS * PAYLOAD == K
-                                ), "the shared residual buffer is K-wide"
-                                CallOp(ple_res_out, [g_x, _pleres_karg])
-                                if PLE_BYPASS == 6:
-                                    ChannelPut(
-                                        "layerOut",
-                                        g_x,
-                                        offsets=[idx(0)],
-                                        sizes=[idx(DOWN_RNDS * PAYLOAD)],
-                                        strides=[idx(1)],
+                            for _v1 in for_(idx(0), I2v, idx(1)):
+                                _nw = arith.select(
+                                    arith.cmpi(arith.CmpIPredicate.ult, _v1, I2w),
+                                    arith.muli(arith.muli(J2w, c2), Xf),
+                                    idx(0),
+                                )
+                                for _e in range(PAIR_ROWS):  # 1 (non-paired)
+                                    _emit(_gemv(J2v, _nw, Xm), pktv)
+                                yield_([])  # v1
+                            yield_([])  # ph
+
+                    return body
+
+                def _core_blk(base_cx):
+                    if PAIR_ROWS == 1:
+                        return _core_blk_np(base_cx)
+
+                    def body(_tx_ix, _ty_ix):
+                        tx, ty = _raw(_tx_ix), _raw(_ty_ix)
+                        # Flat tiles a vertical pair shares; kernels take them whole.
+                        c0a0, c0a1, c0b0, c0b1, c1a0, c1a1, c1b0, c1b1 = _blk_bufs
+                        _arm = _blk_arm.value
+
+                        # [2,4] block herd over TWO contiguous proj columns.
+                        # tx in {0,1} = the block's two columns (logical col =
+                        # base_cx + tx); ty in 0..3 = the four rows (row = 2 + ty).
+                        # 8 shared L1 buffers = 2 columns x 2 pairs x (y0,y1). Each
+                        # pair's (y0,y1) is shared only across its 2 adjacent cores.
+                        col0_pairA = [c0a0, c0a1]
+                        col0_pairB = [c0b0, c0b1]
+                        col1_pairA = [c1a0, c1a1]
+                        col1_pairB = [c1b0, c1b1]
+                        # gcx = logical column index (base_cx + tx). tx is a spatial
+                        # herd IV, so this bundle index spatially unrolls per column.
+                        gcx = arith.addi(idx(base_cx), tx)
+                        gcy = ty
+                        i2c = [idx(v) for v in I2P]
+                        j2c = [idx(v) for v in J2P]
+                        # Stamp the DESTINATION ORDINAL, not a packet id.
+                        # DEST[ph] is the same index the receiving gets sit at
+                        # (`indices=[0, p]`); air-annotate-packet-ids
+                        # allocates the ids and rewrites these constants to
+                        # match, so the wire number lives in exactly one
+                        # place instead of being written here and on the
+                        # channel and hoped to agree.
+                        pktc = [idx(d) for d in DEST]
+                        c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
+                        c1i = arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
+                        # fill=0 for every row-block after the phase's first
+                        _c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
+
+                        c2 = idx(2)
+
+                        # ONE GEMV pass: 2*J2 j-steps, single inX/wL2ToL1 get site
+                        # -> AIR 2-deep x_0/x_1 + w_0/w_1 rings (the reproducer's
+                        # resident 2-buffer alternation). Separate a_x0/a_x1 gets
+                        # would explode the core-mem BD count (>16).
+                        _pc = _blk_h.private()
+
+                        def _gemv(J2v, a_rc=None, fill=None):
+                            J2x2 = arith.muli(J2v, c2)
+                            a_acc = air_api.alloc([ROW_BLOCK], api_types.f32, scope=_pc)
+                            zero(a_acc, _arm)
+                            for _j in air_api.sequential(J2x2):
+                                a_x = air_api.alloc(
+                                    [COL_BLOCK], api_types.bf16, scope=_pc
+                                )
+                                _CH["inX"].get(a_x, indices=[gcx, gcy])
+                                a_w = air_api.alloc(
+                                    [BLOCK_BF16], api_types.bf16, scope=_pc
+                                )
+                                _CH["wL2ToL1"].get(a_w, indices=[gcx, gcy])
+                                if a_rc is None:
+                                    acc256(a_x, a_w, a_acc)
+                                else:
+                                    # slot = this col-block; fill only on the
+                                    # projection's first row-block.
+                                    _ji = arith.index_cast(i32, _j.materialize())
+                                    acc256_c(a_x, a_w, a_acc, a_rc, _ji, fill)
+                                air_api.dealloc(a_x)
+                                air_api.dealloc(a_w)
+                            return a_acc
+
+                        def _emit(a_acc, yb, pktv):
+                            # Nested exact-IV select: column by tx==0, pair by ty<2,
+                            # role by ty==const (even row = lead). Every guard is a
+                            # DIRECT tile-IV comparison (IV==const / IV<const) so it
+                            # folds per-tile at the air-to-aie clone -- reachableUnderIvs
+                            # folds only those (NOT tx&&ty, tx*2+.., ty%2, ty/2) --
+                            # keeping each pair's shared-L1 + owner-tile analysis exact.
+                            # scf.if (not index_switch): air-dependency's graph builder
+                            # has no IndexSwitchOp async case (Util/Dependency.cpp).
+                            def _role(bufs, lead_row, pp_c):
+                                _is_lead = arith.cmpi(
+                                    arith.CmpIPredicate.eq, ty, idx(lead_row)
+                                )
+                                _if = IfOp(_is_lead, [], has_else=True)
+                                with InsertionPoint(_if.thenRegion.blocks[0]):
+                                    flush_row(a_acc, bufs[yb], c0i)
+                                    _CH["outA"].put(
+                                        bufs[yb][14 : 14 + HDR + PAIR_PAY],
+                                        indices=[gcx, pp_c],
+                                        dest=pktv,
                                     )
-                            else:
-                                # The rms core's MM2S port can only carry a BD
-                                # ring that is the same shape on every
-                                # control-flow path, and it already multiplexes
-                                # @xnorm here. Adding a third flow for the PLE
-                                # hand-off makes the decode and vocab arms
-                                # deliver different BD sequences, and air-to-aie
-                                # rejects it ("the ring was built for one path's
-                                # transfers and will slip on the others"). So the
-                                # hand-off REUSES @layerOut and it is the CONSUMER
-                                # that differs by arm: the PLE gate core in
-                                # decode, the host in vocab. The real layer output
-                                # then leaves the PLE up core on @pleOut.
-                                ChannelPut(
-                                    "layerOut",
-                                    g_x,
-                                    offsets=[idx(0)],
-                                    sizes=[idx(DOWN_RNDS * PAYLOAD)],
-                                    strides=[idx(1)],
+                                    yield_([])
+                                with InsertionPoint(_if.elseRegion.blocks[0]):
+                                    flush_row(a_acc, bufs[yb], c1i)
+                                    yield_([])
+
+                            def _pairs(pA, pB):
+                                _lo = arith.cmpi(arith.CmpIPredicate.slt, ty, idx(2))
+                                _ifp = IfOp(_lo, [], has_else=True)
+                                with InsertionPoint(_ifp.thenRegion.blocks[0]):
+                                    _role(pA, 0, 0)
+                                    yield_([])
+                                with InsertionPoint(_ifp.elseRegion.blocks[0]):
+                                    _role(pB, 2, 1)
+                                    yield_([])
+
+                            _isc0 = arith.cmpi(arith.CmpIPredicate.eq, tx, idx(0))
+                            _ifc = IfOp(_isc0, [], has_else=True)
+                            with InsertionPoint(_ifc.thenRegion.blocks[0]):
+                                _pairs(col0_pairA, col0_pairB)
+                                yield_([])
+                            with InsertionPoint(_ifc.elseRegion.blocks[0]):
+                                _pairs(col1_pairA, col1_pairB)
+                                yield_([])
+                            air_api.dealloc(a_acc)
+
+                        # SHARED-DMA (the reference proj_main style): ONE _gemv/_emit structure
+                        # (one set of inX/wL2ToL1/outA ring BDs) with RTP-SELECTED
+                        # phase COUNT + per-phase params -- so decode + LM modes do
+                        # NOT double the tile BDs (index_switch over the dataflow
+                        # would -> >16). _arm==1 -> NPH decode phases; _arm==0 -> 1
+                        # vocab phase (I2=VOCAB_I2, J2=VOCAB_J2, pkt=id4=RMS_DEST).
+                        _arm_i = arith.index_cast(idx_t, _arm)
+                        _id4 = idx(DEST[OPROJ_PHASE])
+
+                        def _sel(voc_val, dec_thunk, ty):
+                            return index_switch(
+                                [ty],
+                                _arm_i,
+                                [0],
+                                case_body_builder=lambda op, i, cv: yield_([voc_val]),
+                                default_body_builder=lambda op: yield_([dec_thunk()]),
+                            )
+
+                        nph_v = _sel(idx(1), lambda: idx(NPH), idx_t)
+                        for ph in for_(idx(0), nph_v, idx(1)):
+                            _ephv = ph
+                            I2v = _sel(
+                                idx(VOCAB_I2),
+                                lambda: _psw(_ephv, i2c, idx_t),
+                                idx_t,
+                            )
+                            J2v = _sel(
+                                idx(VOCAB_J2),
+                                lambda: _psw(_ephv, j2c, idx_t),
+                                idx_t,
+                            )
+                            pktv = _sel(_id4, lambda: _psw(_ephv, pktc, idx_t), idx_t)
+                            # b_col_reduce_add cache: one per core, scoped to
+                            # the PROJECTION (x changes per phase, so it is
+                            # refilled on each phase's first row-block). The
+                            # rc_arm call is what holds the alloc at this
+                            # scope -- without a use outside the v1/j loops
+                            # AIR would sink it into the col-block loop and
+                            # the cache would reset every row-block.
+                            a_rc = None
+                            if PROJ_RC_CACHE:
+                                a_rc = air_api.alloc(
+                                    [RCACHE_LEN], api_types.bf16, scope=_pc
                                 )
-                            DeallocOp(g_x)
-                            return
-                        a_x = AllocOp(rms_l1, [], [])
-                        ChannelGet("rmsX", a_x, indices=[idx(0)])
-                        a_w = AllocOp(rms_l1, [], [])
-                        ChannelGet("rmsW", a_w, indices=[idx(0)])
-                        a_w2 = None
+                                rc_arm(a_rc, _arm)
+                            for _v1 in for_(idx(0), I2v, idx(1)):
+                                # PAIR_ROWS GEMV emits per v1 into the PAIR_ROWS y
+                                # buffers: paired (llama) -> y_0 then y_1 (2 blocks/
+                                # round, lead+partner); non-paired (gemma) -> y_0 only
+                                # (1 block/round per tile, handles odd blocks/tile).
+                                _fill0 = None
+                                if PROJ_RC_CACHE:
+                                    # row-block index = _v1*PAIR_ROWS + _e, so
+                                    # only (_v1==0, _e==0) is the phase's first.
+                                    _fill0 = (
+                                        c1i
+                                        if PROJ_RC_FILL_ALL
+                                        else arith.extui(
+                                            i32,
+                                            arith.cmpi(
+                                                arith.CmpIPredicate.eq, _v1, idx(0)
+                                            ),
+                                        )
+                                    )
+                                for _e in range(PAIR_ROWS):
+                                    _f = (
+                                        None
+                                        if not PROJ_RC_CACHE
+                                        else (
+                                            c1i
+                                            if PROJ_RC_FILL_ALL
+                                            else (_fill0 if _e == 0 else _c0i)
+                                        )
+                                    )
+                                    _emit(_gemv(J2v, a_rc, _f), _e, pktv)
+                                yield_([])  # v1
+                            if PROJ_RC_CACHE:
+                                air_api.dealloc(a_rc)
+                            yield_([])  # ph
+
+                    return body
+
+                _arm_proj = _core_arm if PER_CLASS else _seg_arm
+                # Fuse all 16 proj cores into TWO [2,4] block herds: west = logical
+                # cols 0,1 (phys 0,1), east = logical cols 2,3 (phys 6,7). Each block
+                # is a contiguous 2-col x 4-row rectangle. The two blocks cannot merge
+                # into one herd -- cols 2-5 (rms/rope/attn/glu) split them. Per block:
+                # 8 shared L1 buffers (2 cols x 2 pairs x y0/y1); each pair's buffers
+                # are shared only across its 2 vertically-adjacent cores; air-to-aie
+                # infers each from the per-pair cross-core RAW and owns it on the lead
+                # tile (outA-put DMA owner). Column (tx), pair (ty<2), and role (ty==0/2)
+                # all fold per-tile from the tile IVs at clone.
+                for blk in range(NCX // 2):
+                    base_cx = blk * 2  # logical col of tx=0
+                    # Segment lifetime, so air-to-aie sees the per-pair cross-core RAW.
+                    _blk_bufs = (
+                        []
+                        if PAIR_ROWS == 1
+                        else [
+                            air_api.alloc(
+                                [16 + PAIR_ROWS * ROW_BLOCK],
+                                api_types.bf16,
+                                scope=_seg.shared(),
+                            )
+                            for _ in range(8)
+                        ]
+                    )
+                    _blk_arm = air_api.rtp(_arm_proj)
+                    _blk_h = air_api.herd(
+                        [range(2), range(4)],
+                        name=f"proj_blk{blk}",
+                        at=(PCOL[base_cx], 2),
+                        link_with="proj_qmm.o",
+                        params=[_blk_arm],
+                    )
+                    _blk_h.body(_core_blk(base_cx))
+
+                # ===== rms producer core (reproducer core_2_2, tile_2_2) =====
+                # input-layernorm: raw X + rms weight -> normed X -> xnorm (re-fed
+                # on-chip REFEED times, see refeed() -> the X memtile).
+
+                OPROJ_RNDS = PAIR_ROWS * I2P[OPROJ_PHASE]  # 4 o-proj egress rounds
+                DOWN_RNDS = PAIR_ROWS * I2P[DOWN_PHASE]  # 4 down egress rounds
+
+                # per-token RTP ARM (the reference-faithful re-dispatch): scalar herd operand ->
+                # AIR emits __air_herd_rtp + __air_herd_lock acquired per token; the
+                # runtime re-arms it each dispatch so the core does 1 token/dispatch.
+                _arm_rms = _seg_arm
+
+                def _xn_refeed(buf, arm):
+                    """Re-broadcast the normed X once per mixer phase."""
+
+                    def _put():
+                        _CH["xnorm"].put(buf[0:K])
+
+                    refeed(XN_REFEED, _put)
+
+                def _rms_body(tx):
+                    _arm = _rms_h.params[0].value
+                    # Under PLE_SHARED_RES, the shared L1 residual this core
+                    # hands to the neighbouring PLE gate core.
+                    _pleres_karg = _pleres if PLE_SHARED_RES else None
+                    # DIAGNOSTIC (later43e): make rms SINGLE-mode in the LM_HEAD build
+                    # (standalone form). The dual-mode index_switch over DATAFLOW puts
+                    # BOTH branches' channel ops in the rms mem block -> doubled BDs on
+                    # the tile's 2 S2MM + 2 MM2S -> suspected over-subscription that
+                    # breaks the vocab compute. If single-mode rms (attention still
+                    # un-gated) makes vocab WORK, the fix is to rewrite rms dual-mode
+                    # the proj way (scalar _sel over one BD set), preserving CDO.
+                    _SINGLE_RMS = True  # fixed config
+
+                    def _rms_lm_head():
+                        # mode 0 (LM head): final rmsnorm(x) -> feed proj X
+                        # (refeed VOCAB_RNDS via xnorm), then forward the vocab
+                        # projection (id4/RMS_DEST) to shim as logits (1 channel =
+                        # layerOut) via a 2-deep ring (mirrors rms_residual.cc:211).
+                        # Gemma (N_NORMS>=4): rmsW/rmsW2 are 2K (two norms packed);
+                        # vocab feeds final_norm in rmsW's HI half (_uni_voc) -> use
+                        # rms_norm_hi_aie below. rmsW2 is a 2K dummy. No rmsW3/rmsW4.
+                        _rms_w_len = 2 * K if N_NORMS >= 4 else K
+                        _rms_final = rms_norm_hi_aie if N_NORMS >= 4 else rms_norm_aie
+                        _core = _rms_h.private()
+                        a_xl = air_api.alloc([K], api_types.bf16, scope=_core)
+                        _CH["rmsX"].get(a_xl, indices=[0])
+                        a_wl = air_api.alloc([_rms_w_len], api_types.bf16, scope=_core)
+                        _CH["rmsW"].get(a_wl, indices=[0])
                         if POST_RMS:
-                            # post_attention_layernorm weight (own channel).
-                            a_w2 = AllocOp(rms_l1, [], [])
-                            ChannelGet("rmsW2", a_w2, indices=[idx(0)])
-                        # step1: input layernorm -> X feed (re-fed RMS_REFEED via xnorm)
-                        a_xn = AllocOp(rms_l1, [], [])
-                        CallOp(rms_norm_aie, [a_xn, a_x, a_w, _arm])
-                        _xn_refeed(a_xn, _arm)
-                        # a_w and a_xn are kept for the ph2 (gate-up) emission (step2).
-                        if RMS_DEST < 0:
-                            # debug configs: original single-step rms (no residual).
-                            DeallocOp(a_x)
-                        else:
-                            # step2 (#4 residual1): h = input + o-proj output. The
-                            # o-proj output (id4 -> RMS_DEST) is CONSUMED here (faithful
-                            # rms cadence) not via the deadlocking memtile relay.
-                            a_op = AllocOp(rms_l1, [], [])
-                            # BD-COMPACTION TEST: single full-size get (the id-4 packet
-                            # flow reassembles the OPROJ_RNDS 512-packets into one 2048
-                            # dest BD) instead of OPROJ_RNDS per-round gets. Verifies
-                            # air-to-aie emits 1 BD (vs re-expanding).
-                            ChannelGet(
-                                "outY",
-                                a_op,
-                                indices=[idx(0), idx(RMS_DEST)],
-                                offsets=[idx(0)],
-                                sizes=[idx(OPROJ_RNDS * PAYLOAD)],
-                                strides=[idx(1)],
+                            # consume the vocab dummy rmsW2 (see _uni_voc) so the
+                            # shared rmsX/rmsW2 packet group has no vocab-mode hole.
+                            a_w2l = air_api.alloc(
+                                [_rms_w_len], api_types.bf16, scope=_core
                             )
-                            a_h = AllocOp(rms_l1, [], [])
-                            CallOp(residual_add_aie, [a_h, a_x, a_op])
-                            DeallocOp(a_x)
-                            DeallocOp(a_op)
-                            # FAITHFUL ph2 (reproducer core_2_2 step2): gate-up X
-                            # = rmsnorm(residual1) = rmsnorm(x + o-proj), emitted
-                            # AFTER o-proj (gates phase order) on the SAME @xnorm
-                            # channel as ph0, REUSING a_xn (single y buffer), with
-                            # a REFEED[ph2]-trip (32) re-broadcast loop. This is
-                            # the per-step single-channel re-feed (ph0 x6, ph2 x32)
-                            # -- replaces the invented buf_ph2 memtile stand-in.
-                            CallOp(
-                                rms_norm_aie,
-                                [a_xn, a_h, a_w2 if POST_RMS else a_w, _arm],
-                            )
+                            _CH["rmsW2"].get(a_w2l, indices=[0])
+                            air_api.dealloc(a_w2l)
+                        a_xnl = air_api.alloc([K], api_types.bf16, scope=_core)
+                        # x re-broadcast. Baking the WHOLE count N=VOCAB_RNDS into one
+                        # re-broadcast puts it in a single producer-side credit lock, and
+                        # the AIE-ML lock is 7-bit (max +63, xaie_locks_aieml.c 0x7F), so
+                        # N>63 (I2>=32) made AcquireGreaterEqual(N) unsatisfiable ->
+                        # DEADLOCK. That is why the count is split: the re-broadcast below
+                        # carries only XN_PER_BLK (=K/PAYLOAD=4) and the outer loop supplies
+                        # the rest, so the credit lock is a constant 4 -- independent of
+                        # VOCAB_I2, and the same 1/2/4 lock values the reference uses.
+                        # (Constraint 4 in the VOCAB_I2 derivation above therefore no longer
+                        # binds through this path; it has not been re-tested at larger I2.)
+                        # The sends are INTERLEAVED with the outY->layerOut relay -- this ONE
+                        # rms core both produces x and relays logits, and the reference does
+                        # the same on its rms tile CT02=tile(2,2) (x broadcast on MM2S DMA0
+                        # -> mem_tile_1_1, logits on MM2S DMA1 -> shim_noc_tile_3_0; AIR
+                        # mirrors that port split, layerOut on MM2S0 / xnorm on MM2S1). The
+                        # interleave keeps the producer from serializing ahead of the drain
+                        # and backpressure-deadlocking: XN_PER_BLK x-sends per
+                        # drained K-block. Total x-sends = VOCAB_RNDS, drain blocks =
+                        # VOCAB_RNDS*PAYLOAD/K. rms recompute per round is negligible vs
+                        # the vocab GEMV (matches the reference re-running rms per row-block).
+                        a_v = air_api.alloc([K], api_types.bf16, scope=_core)
+                        _voc_blks_2k = VOCAB_RNDS * PAYLOAD // K
+                        _xn_per_blk = K // PAYLOAD  # = VOCAB_RNDS // _voc_blks_2k
+                        # A floor-truncated round count emits too few xnorm
+                        # broadcasts and drains short -> the vocab wave
+                        # deadlocks on device. Catch it at build time.
+                        assert _voc_blks_2k * _xn_per_blk == VOCAB_RNDS, (
+                            f"VOCAB_CHUNK_I2={VOCAB_I2} gives VOCAB_RNDS="
+                            f"{VOCAB_RNDS}, not a multiple of K/PAYLOAD="
+                            f"{_xn_per_blk}"
+                        )
+                        # FLM-FAITHFUL final norm (rms_residual.cc, the
+                        # IS_ATTN[0]==0 branch): the reference calls rms_norm
+                        # ONCE for the whole LM head, before its vocab loop, and
+                        # the loop body then only re-AUTHORIZES DMA re-sends of
+                        # that one buffer (_lock_release(y_cons_lock,
+                        # y_repeats_per_round)) plus a memcpy relay of the
+                        # logits. It does NOT re-normalize per round -- the
+                        # earlier comment here claimed it did, and that is what
+                        # put the call inside the loop.
+                        # a_xl (raw x), a_wl (the norm weight) and _arm are all
+                        # loop-invariant, so every one of those calls recomputed
+                        # the identical bytes: VOCAB_RNDS per wave, 252 per token
+                        # at ~1.5k cycles each, sitting directly in front of each
+                        # x-send that the 16 proj cores wait on.
+                        _rms_final(a_xnl, a_xl, a_wl, _arm)
+
+                        def _send_x():
                             refeed(
-                                REFEED[GATEUP_PHASE],
-                                lambda: ChannelPut(
-                                    "xnorm",
-                                    a_xn,
-                                    offsets=[0],
-                                    sizes=[K],
-                                    strides=[1],
-                                ),
+                                _xn_per_blk,
+                                lambda: _CH["xnorm"].put(a_xnl[0:K]),
                             )
-                            DeallocOp(a_xn)
-                            DeallocOp(a_w)
-                            if POST_RMS:
-                                DeallocOp(a_w2)
-                            # step3 (#4 residual2): res2 = h + down -> layer out.
-                            a_dn = AllocOp(rms_l1, [], [])
-                            # BD-COMPACTION TEST: single full-size get (packet reassembly).
-                            ChannelGet(
-                                "outY",
-                                a_dn,
-                                indices=[idx(0), idx(RMS_DEST)],
-                                offsets=[idx(0)],
-                                sizes=[idx(DOWN_RNDS * PAYLOAD)],
-                                strides=[idx(1)],
-                            )
-                            a_r2 = AllocOp(rms_l1, [], [])
-                            CallOp(residual_add_aie, [a_r2, a_h, a_dn])
-                            DeallocOp(a_h)
-                            DeallocOp(a_dn)
-                            # The layer output. WITHOUT a PLE that is res2 and
-                            # the rms core drains it straight to the host.
-                            # WITH one, res2 is only the post-FFN residual: the
-                            # per-layer-embedding branch still has to be gated
-                            # in and normed on top of it, so res2 goes to the
-                            # PLE gate core and @layerOut is driven by the PLE
-                            # up core instead (see the plegate/pleproj/pleup
-                            # herds).
-                            if PLE_SHARED_RES:
-                                CallOp(ple_res_out, [a_r2, _pleres_karg])
-                            elif PLE:
-                                ChannelPut(
-                                    "toPle",
-                                    a_r2,
-                                    offsets=[idx(0)],
-                                    sizes=[idx(DOWN_RNDS * PAYLOAD)],
-                                    strides=[idx(1)],
+
+                        def _drain():
+                            _CH["outY"].get(a_v[0:K], indices=[0, RMS_DEST])
+                            if PLE_BYPASS != 3:
+                                # BISECT ONLY (3): drop the vocab arm's
+                                # @layerOut puts, leaving the channel with a
+                                # single put site and a single get site.
+                                # Tests whether the per-arm put count (1 in
+                                # decode, 9 here) is what makes air-to-aie
+                                # drop the relay flow. Vocab is expected to
+                                # hang; every DECODE wave should now run.
+                                _CH["layerOut"].put(a_v[0:K])
+
+                        if _voc_blks_2k > 1:
+                            # One batch of x ahead of the logit drain, so the
+                            # projection cores start a batch while this core
+                            # waits on the previous one's logits.
+                            _send_x()
+                        for _rv in for_(idx(0), idx(_voc_blks_2k), idx(1)):
+                            if _voc_blks_2k > 1:
+                                _more = arith.cmpi(
+                                    arith.CmpIPredicate.ult,
+                                    _rv,
+                                    idx(_voc_blks_2k - 1),
                                 )
-                            else:
-                                # BD-COMPACTION: single full-size layerOut put.
-                                ChannelPut(
-                                    "layerOut",
-                                    a_r2,
-                                    offsets=[idx(0)],
-                                    sizes=[idx(DOWN_RNDS * PAYLOAD)],
-                                    strides=[idx(1)],
-                                )
-                            DeallocOp(a_r2)
+                                _nx = IfOp(_more, [], has_else=False)
+                                with InsertionPoint(_nx.thenRegion.blocks[0]):
+                                    _send_x()
+                                    yield_([])
+                                _drain()
+                                yield_([])
+                                continue
+                            # a_xnl is now loop-invariant, so this IS a
+                            # re-broadcast: air-annotate-refeed collapses it to
+                            # one put whose credit is _xn_per_blk -- 4 (1B), 6
+                            # (3B), 5 (gemma), all far inside the 7-bit (max +63)
+                            # AIE-ML lock. Total productions stay
+                            # _voc_blks_2k*_xn_per_blk == VOCAB_RNDS, so the X
+                            # memtile's get count is untouched.
+                            #
+                            # No backpressure hazard, for a stronger reason than
+                            # the send/drain interleave (which is unchanged, but
+                            # is NOT what makes this safe -- gemma has
+                            # _voc_blks_2k=1, i.e. one group and one drain both
+                            # before and after the hoist, so there is no
+                            # interleave there to rely on). The rms core's three
+                            # @xnorm re-broadcasts SHARE one buf-free lock, and
+                            # the DECODE path's counts are larger in every model:
+                            # 1B 4 vs 6/32, 3B 6 vs 10/32, gemma 5 vs 8/40. The
+                            # lock init is that max (32/32/40) and is unchanged by
+                            # this hoist, so the LM-head AcquireGreaterEqual has
+                            # 6-8x credit slack and cannot block ahead of the
+                            # drain. More generally N x Acquire(1) and 1 x
+                            # Acquire(N) have identical liveness on a counting
+                            # semaphore when the credit supply is unchanged and
+                            # nothing else contends -- both hold here, so the
+                            # collapse can delay but never deadlock.
+                            #
+                            # Verified rather than argued: the pre/post lowering
+                            # diff shows zero aie.buffer / dma_bd / dma_start /
+                            # flow changes and a bit-identical 189-entry lock
+                            # table, and of 27 core ELFs exactly one (core_2_2,
+                            # this core) differs -- in all three models. On
+                            # device: llama-1B emits a bit-identical 64-token
+                            # greedy id sequence vs a pre-hoist control, 3B passes
+                            # top-5 verify, gemma passes its Paris gate.
+                            _send_x()
+                            _drain()
+                            yield_([])
+                        air_api.dealloc(a_xl)
+                        air_api.dealloc(a_wl)
+                        air_api.dealloc(a_xnl)
+                        air_api.dealloc(a_v)
 
-                    rms_h = herd(
-                        name="rms",
-                        sizes=[1, 1],
-                        operands=(
-                            [_arm_rms, _pleres.result] if PLE_SHARED_RES else [_arm_rms]
-                        ),
-                    )(_rms_body)
-                    rms_h.attributes["link_with"] = StringAttr.get("rms_residual.o")
-                    rms_h.attributes["x_loc"] = IntegerAttr.get(T.i64(), RMS_PCOL)
-                    rms_h.attributes["y_loc"] = IntegerAttr.get(T.i64(), 2)
+                    # FUSED: rms is always DUAL-mode (index_switch on arm) so the
+                    # device (mem_2_2 BDs) is IDENTICAL in the decode and lm_head
+                    # builds -> one shared CDO. arm=1 -> decode residual; arm=0 ->
+                    # vocab final-norm + logit forward.
+                    if _SINGLE_RMS and LM_HEAD:
+                        _rms_lm_head()
+                        return
 
-            # Emit the launch: single-layer (NLAYERS==1) with no scf.for and no IV
-            # (byte-identical to the original single-layer design), or NLAYERS
-            # dispatches wrapped in an AIR scf.for whose induction variable is threaded
-            # in as the last launch operand so the per-layer DDR offsets are
-            # loop-carried. The device inside the launch is identical either way --
-            # only the runtime sequence (insts) grows.
-            def _emit_wave_loop(lo, hi):
-                if lo >= hi:
-                    return
-                for _iv in for_(idx(lo), idx(hi), idx(1)):
-                    launch(
-                        sizes=[1, 1],
-                        operands=list(_fa) + [_iv],
-                        attributes={"air.preserve_shim_dma_order": UnitAttr.get()},
-                    )(launch_body)
-                    yield_([])
+                    def _rms_lm_case():
+                        _rms_lm_head()
+                        yield_([])  # index_switch case terminator
 
-            # ONE rolled loop, split or not. Peeling it per weight group was tried and
-            # abandoned: each peeled launch carries its own segment, which multiplies
-            # the device-level resources (segment symbols, locks, and packet ids --
-            # the 5-bit dma_bd Packet ID field caps that at ~4 launches). The split
-            # instead lives entirely in _feed_wcol's per-group index_switch.
-            _emit_wave_loop(UNI_WAVE_LO, UNI_WAVE_HI)
+                    def _rms_decode():
+                        _rms_decode_body(_arm, _pleres_karg)
+                        yield_([])  # index_switch default terminator
 
-    return build()
+                    _arm_i = arith.index_cast(idx_t, _arm)
+                    index_switch(
+                        [],
+                        _arm_i,
+                        [0],
+                        case_body_builder=lambda op, i, cv: _rms_lm_case(),
+                        default_body_builder=lambda op: _rms_decode(),
+                    )
+
+                def _rms_decode_body(_arm, _pleres_karg=None):
+                    if N_NORMS >= 4:
+                        # ===== Gemma sandwich (4 norms) =====================
+                        # input / post_attn / pre_ffn / post_ffn. The two "post"
+                        # norms are applied to the SUBLAYER OUTPUT (o-proj, down)
+                        # BEFORE the residual add (HF Gemma3; validated numpy ref):
+                        #   h    = x + post_attn_norm(o_proj)
+                        #   res2 = h + post_ffn_norm(down)
+                        # The 4 norm weights are packed 2-per-channel to keep the rms
+                        # tile's S2MM0 at <=4 packet ids (1 arbiter x 4 msels -> a port
+                        # demuxes at most 4; 6 silently deadlocks). g_wa=rmsW=[input|
+                        # post_attn], g_wb=rmsW2=[pre_ffn|post_ffn] (each 2K), sliced by
+                        # the lo/hi kernels. o-proj & down share g_sub, their norm-out
+                        # g_subn; residual2 reuses g_x (dead after residual1).
+                        _gcore = _rms_h.private()
+
+                        def _gbuf(n=None):
+                            return air_api.alloc([n or K], api_types.bf16, scope=_gcore)
+
+                        g_x = _gbuf()
+                        _CH["rmsX"].get(g_x, indices=[0])
+                        g_wa = _gbuf(2 * K)
+                        _CH["rmsW"].get(g_wa, indices=[0])
+                        g_wb = _gbuf(2 * K)
+                        _CH["rmsW2"].get(g_wb, indices=[0])
+                        g_xn = _gbuf()
+                        g_sub = _gbuf()  # o-proj, then down
+                        g_subn = _gbuf()  # post-norm out (attn, then ffn)
+                        g_h = _gbuf()
+                        # step1: input_layernorm (g_wa lo) -> QKV X feed (ph0).
+                        # Normalize once, then re-broadcast the resident result
+                        # XN_REFEED times.
+                        rms_norm_lo_aie(g_xn, g_x, g_wa, _arm)
+                        _xn_refeed(g_xn, _arm)
+                        # step2 (residual1): h = x + post_attention_norm(o_proj) [g_wa hi]
+                        _CH["outY"].get(
+                            g_sub[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
+                        )
+                        rms_norm_hi_aie(g_subn, g_sub, g_wa, _arm)
+                        residual_add_aie(g_h, g_x, g_subn)
+                        air_api.dealloc(g_wa)
+                        # step3: pre_feedforward_norm(h) [g_wb lo] -> GLU X feed (ph2).
+                        # baked per-put refeed = GLU proj rounds that re-read X.
+                        rms_norm_lo_aie(g_xn, g_h, g_wb, _arm)
+                        refeed(
+                            REFEED[GATEUP_PHASE],
+                            lambda: _CH["xnorm"].put(g_xn[0:K]),
+                        )
+                        air_api.dealloc(g_xn)
+                        # step4 (residual2): res2 = h + post_feedforward_norm(down) [g_wb hi].
+                        # reuse g_sub/g_subn, and g_x (dead) for result.
+                        _CH["outY"].get(
+                            g_sub[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
+                        )
+                        rms_norm_hi_aie(g_subn, g_sub, g_wb, _arm)
+                        residual_add_aie(g_x, g_h, g_subn)
+                        air_api.dealloc(g_h)
+                        air_api.dealloc(g_sub)
+                        air_api.dealloc(g_subn)
+                        air_api.dealloc(g_wb)
+                        # Gemma3 stops here: res2 IS the layer output. Gemma4
+                        # adds a FIFTH norm on the per-layer-embedding branch,
+                        # so res2 is only the post-FFN residual and the layer
+                        # output is produced by the PLE up core -- hand res2
+                        # to @toPle instead of draining it.
+                        if PLE_SHARED_RES:
+                            # Straight into the shared L1 buffer the gate
+                            # core reads -- no channel, so this arm costs the
+                            # rms core no MM2S at all and @layerOut is left
+                            # to the vocab arm alone. The shared buffer is the
+                            # LAST memref operand, which is what marks this
+                            # core the producer (see the ple_res_out decl).
+                            # ONE call: AIR wraps each external call in its
+                            # own acquire/release, so a second one here would
+                            # signal twice against a gate core that waits
+                            # once.
+                            assert (
+                                DOWN_RNDS * PAYLOAD == K
+                            ), "the shared residual buffer is K-wide"
+                            ple_res_out(g_x, _pleres_karg)
+                            if PLE_BYPASS == 6:
+                                _CH["layerOut"].put(g_x[0 : DOWN_RNDS * PAYLOAD])
+                        else:
+                            # The rms core's MM2S port can only carry a BD
+                            # ring that is the same shape on every
+                            # control-flow path, and it already multiplexes
+                            # @xnorm here. Adding a third flow for the PLE
+                            # hand-off makes the decode and vocab arms
+                            # deliver different BD sequences, and air-to-aie
+                            # rejects it ("the ring was built for one path's
+                            # transfers and will slip on the others"). So the
+                            # hand-off REUSES @layerOut and it is the CONSUMER
+                            # that differs by arm: the PLE gate core in
+                            # decode, the host in vocab. The real layer output
+                            # then leaves the PLE up core on @pleOut.
+                            _CH["layerOut"].put(g_x[0 : DOWN_RNDS * PAYLOAD])
+                        air_api.dealloc(g_x)
+                        return
+                    _core = _rms_h.private()
+
+                    def _rbuf():
+                        return air_api.alloc([K], api_types.bf16, scope=_core)
+
+                    a_x = _rbuf()
+                    _CH["rmsX"].get(a_x, indices=[0])
+                    a_w = _rbuf()
+                    _CH["rmsW"].get(a_w, indices=[0])
+                    a_w2 = None
+                    if POST_RMS:
+                        # post_attention_layernorm weight (own channel).
+                        a_w2 = _rbuf()
+                        _CH["rmsW2"].get(a_w2, indices=[0])
+                    # step1: input layernorm -> X feed (re-fed RMS_REFEED via xnorm)
+                    a_xn = _rbuf()
+                    rms_norm_aie(a_xn, a_x, a_w, _arm)
+                    _xn_refeed(a_xn, _arm)
+                    # a_w and a_xn are kept for the ph2 (gate-up) emission (step2).
+                    if RMS_DEST < 0:
+                        # debug configs: original single-step rms (no residual).
+                        air_api.dealloc(a_x)
+                    else:
+                        # step2 (#4 residual1): h = input + o-proj output. The
+                        # o-proj output (id4 -> RMS_DEST) is CONSUMED here (faithful
+                        # rms cadence) not via the deadlocking memtile relay.
+                        a_op = _rbuf()
+                        # BD-COMPACTION TEST: single full-size get (the id-4 packet
+                        # flow reassembles the OPROJ_RNDS 512-packets into one 2048
+                        # dest BD) instead of OPROJ_RNDS per-round gets. Verifies
+                        # air-to-aie emits 1 BD (vs re-expanding).
+                        _CH["outY"].get(
+                            a_op[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
+                        )
+                        a_h = _rbuf()
+                        residual_add_aie(a_h, a_x, a_op)
+                        air_api.dealloc(a_x)
+                        air_api.dealloc(a_op)
+                        # FAITHFUL ph2 (reproducer core_2_2 step2): gate-up X
+                        # = rmsnorm(residual1) = rmsnorm(x + o-proj), emitted
+                        # AFTER o-proj (gates phase order) on the SAME @xnorm
+                        # channel as ph0, REUSING a_xn (single y buffer), with
+                        # a REFEED[ph2]-trip (32) re-broadcast loop. This is
+                        # the per-step single-channel re-feed (ph0 x6, ph2 x32)
+                        # -- replaces the invented buf_ph2 memtile stand-in.
+                        rms_norm_aie(a_xn, a_h, (a_w2 if POST_RMS else a_w), _arm)
+                        refeed(
+                            REFEED[GATEUP_PHASE],
+                            lambda: _CH["xnorm"].put(a_xn[0:K]),
+                        )
+                        air_api.dealloc(a_xn)
+                        air_api.dealloc(a_w)
+                        if POST_RMS:
+                            air_api.dealloc(a_w2)
+                        # step3 (#4 residual2): res2 = h + down -> layer out.
+                        a_dn = _rbuf()
+                        # BD-COMPACTION TEST: single full-size get (packet reassembly).
+                        _CH["outY"].get(
+                            a_dn[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
+                        )
+                        a_r2 = _rbuf()
+                        residual_add_aie(a_r2, a_h, a_dn)
+                        air_api.dealloc(a_h)
+                        air_api.dealloc(a_dn)
+                        # The layer output. WITHOUT a PLE that is res2 and
+                        # the rms core drains it straight to the host.
+                        # WITH one, res2 is only the post-FFN residual: the
+                        # per-layer-embedding branch still has to be gated
+                        # in and normed on top of it, so res2 goes to the
+                        # PLE gate core and @layerOut is driven by the PLE
+                        # up core instead (see the plegate/pleproj/pleup
+                        # herds).
+                        if PLE_SHARED_RES:
+                            ple_res_out(a_r2, _pleres_karg)
+                        elif PLE:
+                            _CH["toPle"].put(a_r2[0 : DOWN_RNDS * PAYLOAD])
+                        else:
+                            # BD-COMPACTION: single full-size layerOut put.
+                            _CH["layerOut"].put(a_r2[0 : DOWN_RNDS * PAYLOAD])
+                        air_api.dealloc(a_r2)
+
+                _rms_h = air_api.herd(
+                    range(1),
+                    name="rms",
+                    at=(RMS_PCOL, 2),
+                    link_with="rms_residual.o",
+                    params=[air_api.rtp(_arm_rms)],
+                )
+                _rms_h.body(_rms_body)
+
+        # One dispatch: ids and sizes (unread), the tensors, then the wave.
+        launch_body(None, None, None, None, *[t.value for t in _tensors], _iv_val)
+
+    return _lch.build()
 
 
 def run():

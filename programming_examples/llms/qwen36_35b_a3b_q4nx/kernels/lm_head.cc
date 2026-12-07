@@ -15,6 +15,11 @@ namespace q36_q8 {
 #include "q8_mvm.cc"
 } // namespace q36_q8
 
+// RMSNorm epsilon, added to the mean square
+#ifndef RMS_NORM_EPS
+#define RMS_NORM_EPS 1e-6f
+#endif
+
 using bf16 = bfloat16;
 
 // Peano's scalar float ops, as FLM spells them
@@ -48,7 +53,7 @@ void rms_norm_inplace(bf16 *__restrict x, const bf16 *__restrict w) {
     sq = aie::mac_square(sq, aie::load_v<V>(x + V * i));
   float sum = aie::reduce_add(sq.template to_vector<float>());
   sum = LM_FMUL(sum, one_over_D);
-  sum = LM_FADD(sum, 1e-6f);
+  sum = LM_FADD(sum, RMS_NORM_EPS);
   const float threehalfs = 1.5f;
   float x2 = LM_FMUL(sum, 0.5f);
   float r = sum;

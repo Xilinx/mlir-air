@@ -5,6 +5,10 @@
 #include "aie_kernel_utils.h"
 #include "typedef.hpp"
 
+#ifndef RMS_NORM_EPS
+#define RMS_NORM_EPS 1e-6f
+#endif
+
 #ifdef HAS_QK_NORM
 ///@brief pseduo rms norm: y = x * w
 ///@param y: output
@@ -16,7 +20,7 @@ template <int N = DH>
 void qk_norm(const bf16 *restrict x, const bf16 *restrict w) {
   bf16 *it_x = const_cast<bf16 *>(x);
   bf16 *it_w = const_cast<bf16 *>(w);
-  const float epsilon = 1e-6;
+  const float epsilon = RMS_NORM_EPS;
 
   constexpr int vector_size = 16;
   constexpr float one_over_D = 1.0f / (float)N;
@@ -74,7 +78,7 @@ void v_norm(bf16 *restrict x, int dh_real) {
     sum_squares = aie::mac_square(sum_squares, aie::load_v<vector_size>(x + i));
   }
   float sum = aie::reduce_add(sum_squares.template to_vector<float>());
-  float divrms = aie::invsqrt(sum / (float)dh_real + 1e-6f);
+  float divrms = aie::invsqrt(sum / (float)dh_real + RMS_NORM_EPS);
   AIE_PREPARE_FOR_PIPELINING AIE_LOOP_RANGE(16) for (int i = 0; i < DH;
                                                      i += vector_size) {
     aie::vector<bf16, vector_size> x_vec = aie::load_v<vector_size>(x + i);
