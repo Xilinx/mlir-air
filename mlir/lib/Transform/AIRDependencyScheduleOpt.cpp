@@ -5265,6 +5265,12 @@ public:
     // Identify mergeable channel pairs and classify fusion type.
     for (unsigned i = 0; i < channelOps.size() - 1; i++) {
       for (unsigned j = i + 1; j < channelOps.size(); j++) {
+        // A channel already merged into another is merged no further: its
+        // transfers move with that channel's, which its pairs account for.
+        // (Three alike channels pair as (0, 1) and (0, 2), not also (1, 2).)
+        if (chan_merge_map.count(channelOps[i]) ||
+            chan_merge_map.count(channelOps[j]))
+          continue;
         // Check if channels [i] and [j] are temporally mergeable, and get the
         // merge type.
         auto [mergeable, mergeType] =
@@ -5322,8 +5328,22 @@ public:
         invalidateChannelIndex();
       }
     } else {
-      // Found enclosing regions → wrap them with scf.for loops.
-      wrapRegionsWithForLoops(rewriter, nfl_merge_regions);
+      // Found enclosing regions → wrap them with scf.for loops, one trip for
+      // the region's own channel and one for each channel merged into it.
+      SmallVector<int64_t> trips;
+      for (Region *region : nfl_merge_regions) {
+        int64_t n = 1;
+        for (auto &[destChan, srcChan] : nfl_merge_pairs) {
+          auto [toFuse, toErase] =
+              getChannelIfOpsFusableByFor(destChan, srcChan);
+          if (llvm::any_of(toFuse, [&](air::ChannelInterface c) {
+                return region->isAncestor(c->getParentRegion());
+              }))
+            n++;
+        }
+        trips.push_back(n);
+      }
+      wrapRegionsWithForLoops(rewriter, nfl_merge_regions, trips);
       invalidateChannelIndex();
       // Re-derive the ops to erase, rather than reusing a list collected
       // before the wrap. wrapRegionsWithForLoops clones each region's parent
@@ -7248,8 +7268,9 @@ private:
   /// Wraps the given regions with `scf.for` loops.
   ///
   /// For each region in `regions`, this function:
-  ///   1. Inserts a new `scf.for` loop with lower bound = 0, upper bound = 2,
-  ///   and step = 1
+  ///   1. Inserts a new `scf.for` loop with lower bound = 0, upper bound =
+  ///   the region's entry of `trips` (the channels merged into one), and
+  ///   step = 1
   ///      **before** the operation that owns the region.
   ///   2. Moves (clones) the parent operation of the region into the body of
   ///   the new loop.
@@ -7259,8 +7280,9 @@ private:
   ///   4. Replaces the original parent operation with the new loop and erases
   ///   the old op.
   void wrapRegionsWithForLoops(OpBuilder &builder,
-                               const SmallVector<Region *> &regions) {
-    for (Region *region : regions) {
+                               const SmallVector<Region *> &regions,
+                               ArrayRef<int64_t> trips) {
+    for (auto [region, n] : llvm::zip_equal(regions, trips)) {
       if (!region || region->empty())
         continue;
 
@@ -7277,10 +7299,10 @@ private:
       // Insert the new `scf.for` loop *before* the parent operation.
       builder.setInsertionPoint(parentOp);
 
-      // Create constant bounds: lb = 0, ub = 2, step = 1.
+      // Create constant bounds: lb = 0, ub = n, step = 1.
       auto loc = parentOp->getLoc();
       auto lb = arith::ConstantIndexOp::create(builder, loc, 0);
-      auto ub = arith::ConstantIndexOp::create(builder, loc, 2);
+      auto ub = arith::ConstantIndexOp::create(builder, loc, n);
       auto step = arith::ConstantIndexOp::create(builder, loc, 1);
 
       // Prepare to create the new loop. Also set up a remapping for SSA values
