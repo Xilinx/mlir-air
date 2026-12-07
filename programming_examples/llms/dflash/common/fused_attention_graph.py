@@ -259,8 +259,12 @@ class ParallelAttentionGraph:
                             self.mem(8192),
                         ]
                         k, v, m, c, s, y, l, o = [f.AllocOp(t, [], []) for t in types]
+                        # The joining core receives the cascade into its own
+                        # buffer: s is the sending core's, and a put and a get
+                        # on one buffer in the two branches cannot be ordered.
+                        r = f.AllocOp(self.mem(768), [], [])
                         q = o  # Query storage is dead when the joined output is formed.
-                        for buf in (q, k, v, m, c, s, y, l, o):
+                        for buf in (q, k, v, m, c, s, r, y, l, o):
                             buf.operation.attributes["air.disable_alloc_sink"] = (
                                 f.UnitAttr.get()
                             )
@@ -367,18 +371,18 @@ class ParallelAttentionGraph:
                         with f.InsertionPoint(join.elseRegion.blocks[0]):
                             for part in f.for_(ix(0), ix(8), ix(1)):
                                 f.ChannelGet(
-                                    "parallel_attention_cascade", s, indices=[ix(cu)]
+                                    "parallel_attention_cascade", r, indices=[ix(cu)]
                                 )
                                 f.CallOp(
                                     self.joinrecv,
-                                    [o, s, f.arith.index_cast(self.i32, part)],
+                                    [o, r, f.arith.index_cast(self.i32, part)],
                                 )
                                 f.yield_([])
                             f.ChannelPut(
                                 "parallel_attention_output", o, indices=[ix(cu)]
                             )
                             f.yield_([])
-                        for buf in (o, l, y, s, c, m, v, k):
+                        for buf in (o, l, y, r, s, c, m, v, k):
                             f.DeallocOp(buf)
                         f.yield_([])
 
