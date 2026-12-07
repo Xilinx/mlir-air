@@ -52,6 +52,9 @@ PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -DNDEBUG -DMODEL_TYPE=QWEN2_5_7B -D__AIE_API_AIE_ADF_HPP__ \
   -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
   -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
+# Round accum->bf16 to nearest instead of the power-up floor
+# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
+PEANO_KBASE += -DDECODE_ROUND_NEAREST
 
 # Qwen2.5-7B decode env (module-level constants read these): 28 layers, vocab-152064 chunking.
 DECODE_ENV := DECODE_MODEL=qwen2.5-7b UNIFIED=1 LM_HEAD=0 NLAYERS=1 DECODE_GOLDEN=1
