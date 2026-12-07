@@ -33,7 +33,10 @@ from air.ir import (
     AffineMap,
     AffineMapAttr,
     Attribute,
+    BF16Type,
     IndexType,
+    IntegerAttr,
+    IntegerType,
     VectorType,
 )
 from air.dialects import arith
@@ -53,6 +56,31 @@ from ._index import Leaf
 from .types import require_computable, require_signless
 
 __all__ = ["emit_elementwise", "emit_scalar_value"]
+
+# The ops that round their result and carry an arith roundingmode.
+_ROUNDING_OPS = (
+    arith.TruncFOp,
+    arith.AddFOp,
+    arith.SubFOp,
+    arith.MulFOp,
+    arith.DivFOp,
+)
+
+
+def _rounded(op):
+    """Give a vector op that rounds to bf16 the herd's rounding mode, if any."""
+    from . import _trace
+
+    mode = getattr(_trace._CURRENT_HERD, "rounding_mode", None)
+    if mode is None or not isinstance(op, _ROUNDING_OPS):
+        return op
+    ty = op.result.type
+    if isinstance(ty, VectorType) and isinstance(ty.element_type, BF16Type):
+        op.attributes["roundingmode"] = IntegerAttr.get(
+            IntegerType.get_signless(32), mode
+        )
+    return op
+
 
 _FLOAT_OPS = {
     "add": arith.AddFOp,
@@ -1351,7 +1379,7 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
         build = _conversion_op(
             source, region.dtype, narrowing_ok=narrowing_ok, signed=node.signed
         )
-        return _result(build(vec_ty if vectorized else ety, operand))
+        return _result(_rounded(build(vec_ty if vectorized else ety, operand)))
 
     if node.kind == "bitcast":
         from air.dialects.vector import bitcast as vector_bitcast
@@ -1438,6 +1466,13 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
             value = int(value)
         scalar = _result(arith.ConstantOp(ety, value))
         return _result(broadcast(vec_ty, scalar)) if vectorized else scalar
+
+    if node.kind == "unary" and node.op == "neg":
+        if ops is _INT_OPS:
+            from ._value import BufferExpr
+
+            return recur(BufferExpr("scalar", scalar=0) - node.args[0])
+        return _result(arith.NegFOp(recur(node.args[0])))
 
     if node.kind == "unary":
         fn = _FLOAT_UNARY_OPS.get(node.op)
@@ -1534,7 +1569,7 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
                 f"elementwise operator '{node.op}' is not supported for dtype "
                 f"{'float' if ops is _FLOAT_OPS else 'integer'}"
             )
-        return _result(op(recur(node.args[0]), recur(node.args[1])))
+        return _result(_rounded(op(recur(node.args[0]), recur(node.args[1]))))
 
     if node.kind == "reduce":
         # Reached only when a reduction is *nested*: emit_elementwise dispatches

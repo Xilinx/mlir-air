@@ -155,3 +155,14 @@ def f32_fma_is_emitted_but_needs_bf16_emulation():
 @run
 def the_unfused_pair_still_emits_two_ops():
     print(build(lambda b, c: 2.0 * b[:] + c[:]).mlir(target="npu1"))
+
+
+# CHECK-LABEL: TEST: fma_with_a_negated_factor
+# fma(-a, b, c) is c - a*b. The negate stays an arith.negf on the factor, which
+# the aievec lowering folds into a multiply-subtract.
+# CHECK: arith.negf {{.*}} : vector<16xbf16>
+# CHECK-NOT: arith.subf
+# CHECK: vector.fma {{.*}} : vector<16xbf16>
+@run
+def fma_with_a_negated_factor():
+    print(build(lambda b, c: air.ops.fma(-b[:], c[:], b[:])).mlir(target="npu1"))

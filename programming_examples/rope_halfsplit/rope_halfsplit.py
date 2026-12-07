@@ -54,23 +54,42 @@ from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
 
 
-def rope_rotate(x, lut, out, dims, rope_dims=None):
+def rope_rotate(x, lut, out, dims, rope_dims=None, x_off=0, out_off=0):
     """Half-split RoPE of one row: `out = rotate(x[:rope_dims])` by `lut`, rows
     of [cos | sin]; columns rope_dims..dims are copied through (partial rotary).
+    The row starts at x_off in x and at out_off in out.
 
-    Products and the sub/add are f32; the result is rounded once.
+    As aie::mul then aie::msc / aie::mac: x1's product starts the f32
+    accumulator and x2's is accumulated into it; the result is rounded once.
     """
     r = rope_dims or dims
+
+    def span(off, a, b):
+        if isinstance(off, int) and off == 0:
+            return slice(a, b)
+        return slice(off + a, off + b)
+
     h = r // 2
-    x1, x2, c, s = x[0:h], x[h:r], lut[0:h], lut[h:r]
+    x1, x2 = x[span(x_off, 0, h)], x[span(x_off, h, r)]
+    c, s = lut[0:h], lut[h:r]
 
     def f(v):
         return ops.cast(v, f32)
 
-    out[0:h] = ops.cast(f(x1) * f(c) - f(x2) * f(s), out.dtype)
-    out[h:r] = ops.cast(f(x1) * f(s) + f(x2) * f(c), out.dtype)
+    if h % out.vector_width:
+        # Halves that are not whole vectors are written by scalar loops,
+        # which have no fma.
+        out[span(out_off, 0, h)] = ops.cast(f(x1) * f(c) - f(x2) * f(s), out.dtype)
+        out[span(out_off, h, r)] = ops.cast(f(x1) * f(s) + f(x2) * f(c), out.dtype)
+    else:
+        out[span(out_off, 0, h)] = ops.cast(
+            ops.fma(-f(x2), f(s), f(x1) * f(c)), out.dtype
+        )
+        out[span(out_off, h, r)] = ops.cast(
+            ops.fma(f(x2), f(c), f(x1) * f(s)), out.dtype
+        )
     if r < dims:
-        out[r:dims] = x[r:dims]
+        out[span(out_off, r, dims)] = x[span(x_off, r, dims)]
 
 
 def build_module(rows, head_dim, herd_x=8, herd_y=1, dtype=bf16):
