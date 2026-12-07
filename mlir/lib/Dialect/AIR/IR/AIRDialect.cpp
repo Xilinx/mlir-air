@@ -493,6 +493,31 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return false;
   };
+  // The sink and the ops waiting for it, also through a yielded token: the
+  // parent's result waits for it. The parent itself is not added, as it holds
+  // ops that may run first.
+  std::optional<llvm::SetVector<Operation *>> sinkAndWaiters;
+  auto getSinkAndWaiters = [&]() -> llvm::SetVector<Operation *> & {
+    if (!sinkAndWaiters) {
+      sinkAndWaiters.emplace();
+      sinkAndWaiters->insert(op.getOperation());
+      SmallVector<Operation *> roots = {op.getOperation()};
+      while (!roots.empty()) {
+        llvm::SetVector<Operation *> found;
+        air::walkAsyncTokenConsumers(roots.pop_back_val(), found);
+        for (Operation *c : found) {
+          if (!sinkAndWaiters->insert(c))
+            continue;
+          Operation *parent = c->getParentOp();
+          if (isa<scf::YieldOp, affine::AffineYieldOp>(c) &&
+              isa<scf::IfOp, scf::ForOp, affine::AffineIfOp,
+                  affine::AffineForOp>(parent))
+            roots.push_back(parent);
+        }
+      }
+    }
+    return *sinkAndWaiters;
+  };
   // When an op holding channel transfers has finished, so have the accesses
   // of the transfers' other ends: a conflict of those with the sink orders
   // the op before the sink. Other ends in the sink, or in an op waiting for
@@ -516,7 +541,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       for (Operation *other : (*channelOps)[ch.getChanName()]) {
         if (isa<air::ChannelPutOp>(other) == isPut)
           continue;
-        if (llvm::any_of(getSinkAndConsumers(), [&](Operation *later) {
+        if (llvm::any_of(getSinkAndWaiters(), [&](Operation *later) {
               return later->isAncestor(other);
             }))
           continue;
