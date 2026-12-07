@@ -471,16 +471,19 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // Whether the sink, or an op waiting for it, uses a value (other than a
   // token) that `def` defines.
   std::optional<llvm::SetVector<Operation *>> sinkAndConsumers;
-  auto sinkUsesResultOf = [&](Operation *def) {
+  auto getSinkAndConsumers = [&]() -> llvm::SetVector<Operation *> & {
     if (!sinkAndConsumers) {
       sinkAndConsumers.emplace();
       sinkAndConsumers->insert(op.getOperation());
       air::walkAsyncTokenConsumers(op.getOperation(), *sinkAndConsumers);
     }
+    return *sinkAndConsumers;
+  };
+  auto sinkUsesResultOf = [&](Operation *def) {
     auto definedByDef = [def](Value v) {
       return v.getDefiningOp() == def && !isa<air::AsyncTokenType>(v.getType());
     };
-    for (Operation *user : *sinkAndConsumers) {
+    for (Operation *user : getSinkAndConsumers()) {
       if (llvm::any_of(user->getOperands(), definedByDef))
         return true;
       llvm::SetVector<Value> above;
@@ -492,7 +495,8 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   };
   // When an op holding channel transfers has finished, so have the accesses
   // of the transfers' other ends: a conflict of those with the sink orders
-  // the op before the sink.
+  // the op before the sink. Other ends in the sink, or in an op waiting for
+  // it, finish only after the sink has started, so they order nothing here.
   std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
   auto otherEndsConflict = [&](Operation *o) {
     llvm::SetVector<Value> reads, writes;
@@ -511,6 +515,10 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       bool isPut = isa<air::ChannelPutOp>(ch.getOperation());
       for (Operation *other : (*channelOps)[ch.getChanName()]) {
         if (isa<air::ChannelPutOp>(other) == isPut)
+          continue;
+        if (llvm::any_of(getSinkAndConsumers(), [&](Operation *later) {
+              return later->isAncestor(other);
+            }))
           continue;
         for (Value v : getAllReadAccess(other))
           reads.insert(v);

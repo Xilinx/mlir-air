@@ -30,9 +30,16 @@
 // CHECK: air.execute [%[[T0]]] {
 // CHECK-NEXT: memref.dealloc %[[BUF]]
 
+// The herd takes what the put sends: its own get is the put's other end, so
+// the put finishes only once the herd runs, and the herd must not wait for
+// it.
+// CHECK-LABEL: func.func @herd_takes_its_own_put
+// CHECK: air.herd @h async [%{{[a-z0-9_]+}}] tile
+
 air.channel @c [1, 1]
 air.channel @d [1, 1]
 air.channel @e [1, 1]
+air.channel @f [1, 1]
 func.func @dealloc_after_put_through_herd(%out: memref<64xi32>) {
   %c1 = arith.constant 1 : index
   %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%o=%out) : memref<64xi32> {
@@ -130,3 +137,27 @@ func.func @unrelated_channel_dropped(%out: memref<64xi32>) {
   return
 }
 
+func.func @herd_takes_its_own_put(%in: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%i=%in) : memref<64xi32> {
+    %ts = air.segment @seg async args(%si=%i) : memref<64xi32> {
+      %c1_s = arith.constant 1 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %t1, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 2 : i32>
+        air.execute_terminator %m : memref<64xi32, 2 : i32>
+      }
+      %p = air.channel.put async [%t0] @f[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+      %h = air.herd @h async [%t1, %p] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hl=%l1, %hi=%si) : memref<64xi32, 2 : i32>, memref<64xi32> {
+        %g = air.channel.get async @f[%x, %y] (%hl[] [] []) : (memref<64xi32, 2 : i32>)
+        %tc = air.execute [%g] {
+          memref.copy %hl, %hi : memref<64xi32, 2 : i32> to memref<64xi32>
+        }
+      }
+    }
+  }
+  return
+}
