@@ -5404,6 +5404,14 @@ public:
           ArmsRelation arms = armsRelation(channelOps[i], channelOps[j]);
           if (arms == ArmsRelation::Unlike)
             continue;
+          // A core's transfers of the two into one buffer, in loops one after
+          // the other (its passes over a row, each a block at a time into one
+          // buffer): interleaving would land one loop's blocks in that buffer
+          // while the other's are still in use. Such channels share one only
+          // by sequential-loops.
+          if (arms == ArmsRelation::None &&
+              inSiblingCoreLoops(channelOps[i], channelOps[j]))
+            continue;
           if (arms == ArmsRelation::None &&
               !mergeChannels(rewriter, channelOps[i], channelOps[j]))
             continue;
@@ -7044,6 +7052,34 @@ private:
       air::getAsyncTokenFromOp(b).replaceAllUsesWith(waitAll.getAsyncToken());
     }
     b->erase();
+  }
+
+  // Whether some core-side (in-herd) transfers of chan_a and chan_b move
+  // one buffer and sit in different loops, neither inside the other: loops
+  // a core runs one after the other.
+  bool inSiblingCoreLoops(air::ChannelOp chan_a, air::ChannelOp chan_b) {
+    auto coreOps = [&](air::ChannelOp c) {
+      SmallVector<air::ChannelInterface> out;
+      for (auto p : getChannelPutOpThroughSymbol(c))
+        if (p->getParentOfType<air::HerdOp>())
+          out.push_back(p);
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        if (g->getParentOfType<air::HerdOp>())
+          out.push_back(g);
+      return out;
+    };
+    for (air::ChannelInterface x : coreOps(chan_a))
+      for (air::ChannelInterface y : coreOps(chan_b)) {
+        if (x.getMemref() != y.getMemref())
+          continue;
+        auto lx = x->getParentOfType<scf::ForOp>();
+        auto ly = y->getParentOfType<scf::ForOp>();
+        if (!lx || !ly || lx == ly)
+          continue;
+        if (!lx->isAncestor(ly) && !ly->isAncestor(lx))
+          return true;
+      }
+    return false;
   }
 
   // Whether every transfer of b sits in another arm of an scf.if or
