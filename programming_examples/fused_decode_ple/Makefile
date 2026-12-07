@@ -29,10 +29,9 @@ DEC           := $(srcdir)/../fused_decode
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 
 # Per-kernel -O is LOAD-BEARING and is inherited verbatim from ../fused_decode:
-# proj_qmm/rms_residual/glu/rope MUST be -O2 (rope.cc at -O1 miscompiles and the
-# decode hangs), attn_qk/attn_kv MUST be -O1 (they hit a do-while deadlock at
-# -O2). ple.cc is this fork's own kernel and follows the -O2 group.
-NONATTN_KERNELS := proj_qmm rms_residual glu rope   # object .o, -O2, from ../fused_decode
+# proj_qmm/glu MUST be -O2, attn_qk/attn_kv MUST be -O1 (they hit a do-while
+# deadlock at -O2). ple.cc is this fork's own kernel and follows the -O2 group.
+NONATTN_KERNELS := proj_qmm glu   # object .o, -O2, from ../fused_decode
 ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 # The attn optimisation level. -O1 because -O2 was found to deadlock -- but that
 # was on an older Peano, and at -O1 the software pipeliner does not run AT ALL

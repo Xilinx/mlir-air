@@ -173,8 +173,7 @@ def parallel_(n):
 
 # The Q4NX packing codec is the BUNDLE's format, not a per-model choice -- every
 # FLM q4nx model, gemma4 included, packs identically -- so it is imported from
-# the sibling engine rather than duplicated here. This is the only thing this
-# builder borrows from fused_decode/; the rest of the fork stands alone.
+# the sibling engine rather than duplicated here, as are the rms and rope cores.
 import os.path as _osp
 import sys as _sys
 
@@ -326,6 +325,7 @@ _MODELS = {
         # residual add.
         N_NORMS=5,
         HAS_QK_NORM=True,
+        HAS_V_NORM=True,
         # --- PLE ---
         PLE_DIM=256,  # per_layer_input_dim
         # --- per-layer class map ---
@@ -373,6 +373,7 @@ _MODELS = {
         PAIR_ROWS=1,
         N_NORMS=5,
         HAS_QK_NORM=True,
+        HAS_V_NORM=True,
         PLE_DIM=256,
         FULL_LAYERS=(5, 11, 17, 23, 29, 35, 41),
         FIRST_KV_SHARED=24,
@@ -422,7 +423,7 @@ _MODELS = {
     # I2P/J2P carry over unchanged. Two things differ:
     #   - PARTIAL ROTARY. partial_rotary_factor=0.75 -> RoPE covers the leading
     #     96 of 128 head dims, the rest passes through. ROPE_DIM shrinks the
-    #     cos/sin LUT to 96 and selects rope.cc's partial path (FLM ships a
+    #     cos/sin LUT to 96 and selects the rope core's partial path (FLM ships a
     #     separate rope_phi4.cc for the same thing).
     #   - VOCAB 200064, which re-derives the chunking below.
     "phi4-mini": dict(
@@ -669,13 +670,17 @@ DH = MODEL["DH_A"]  # head dim (64 / 256)
 # per-head RMSNorm weights -> rope_w = [cos/sin, q_norm, k_norm] = 3*DH. The rope
 # kernel reads segments 2,3 behind #ifdef HAS_QK_NORM (already present).
 HAS_QK_NORM = MODEL.get("HAS_QK_NORM", False)
+# The rms core's RMSNorm epsilon.
+RMS_EPS = MODEL.get("RMS_EPS", 1e-6)
+# RMSNorm without a weight on V before it is cached (Gemma4 value_norm).
+HAS_V_NORM = MODEL.get("HAS_V_NORM", False)
 # Rotary width: DH for full rotary, less for a partial-rotary model (Phi-4 ropes
 # 96 of 128 and copies the tail), which also shrinks the cos/sin LUT to ROPE_DIM.
 # Must agree with PARTIAL_ROPE_DIM in the model's C++ header -- the kernel reads
 # sin at rope_w + ROPE_DIM/2. Partial rotary + qk-norm is rejected there.
 ROPE_DIM = MODEL.get("ROPE_DIM", DH)
-# Qwen2.5 has q/k/v_proj biases; the kernel adds them in-place before RoPE from a
-# [q(DQ)|k(DK)|v(DV)] slab it reads at rope_w+DH (rope.cc add_q_k_v_bias), so the
+# Qwen2.5 has q/k/v_proj biases; the rope core adds them in place before RoPE from a
+# [q(DQ)|k(DK)|v(DV)] slab it reads at rope_w+DH, so the
 # rope weight buffer carries the DH cos/sin LUT plus M = DQ+DK+DV bias elements.
 HAS_QKV_BIAS = MODEL.get("HAS_QKV_BIAS", False)
 # Attention's per-layer rope-weight payload: cos/sin LUT, plus q/k-norm or
@@ -714,6 +719,16 @@ DQ_PADDED_PER_CU = Q_HEADS_PADDED_PER_CU * DH  # per-CU q/o/y buffer 512 / 1024
 # this size or the rope overflows them.
 DQ_PADDED = MODEL["N_ATTN_CU"] * DQ_PADDED_PER_CU  # 2048 / 4096
 SSZ_BLK = ((Q_HEADS_PADDED_PER_CU * 16 + 16 + 63) // 64) * 64  # score buffer 192 / 128
+# The rope core's geometry and per-model steps (rope_core.rope_compute).
+ROPE_CONFIG = dict(
+    dh=DH,
+    rope_dim=ROPE_DIM,
+    kv_heads=NUM_KV_HEADS,
+    q_per_group=Q_HEADS_PER_GROUP,
+    q_pad=Q_HEADS_PER_GROUP_PADDED - Q_HEADS_PER_GROUP,
+    qk_norm="head" if HAS_QK_NORM else None,
+    qkv_bias=HAS_QKV_BIAS,
+)
 
 # ============================ faithful config ===============================
 # Reproducer: Llama-3.2-1B decode layer, single token. QKV proj = q(2048)+k(512)+
@@ -1656,7 +1671,7 @@ W_LAYER = sum(NCX * PER_COL_PH[p] * BLOCK_BF16 for p in range(NPH))  # weights /
 # only its class's real weights: a NARROW wave (own KV, INTER_NARROW FFN) its
 # real up/gate rounds and down columns, a WIDE wave (KV-shared) its q rows
 # without the k/v rounds. A SLIDING wave's heads are DH_SWA wide in a DH_A slot:
-# its q/k/v rows arrive compact (rope_compute_swa spreads them), and its v sits
+# its q/k/v rows arrive compact (the rope core spreads them), and its v sits
 # at the front of the slot, so only the first of each head's two o-proj X blocks
 # is nonzero and the o-proj streams weights for those only. Everything
 # downstream keeps the build's shape: the projection cores emit zero rounds for
@@ -1776,6 +1791,8 @@ KV_SLABS, KV_SLOT_WR, KV_SLOT_RD = kv_slots(KV_SRC, UNI_DEC)
 # kv_layout splits the KV cache to stay below this, and build_module() rejects
 # any operand that is still larger.
 from kv_bos import BO_REACH_ELEMS, kv_groups
+from rms_core import LANES, residual_add, rms_norm
+from rope_core import rope_compute, spread_swa_heads
 
 BO_REACH_BYTES = 2 * BO_REACH_ELEMS
 
@@ -1941,11 +1958,6 @@ def build_module():
         ypair_l1 = MemRefType.get(
             [16 + PAIR_ROWS * ROW_BLOCK], bf16, memory_space=l1  # 80 shared
         )
-        rms_l1 = MemRefType.get([K], bf16, memory_space=l1)  # rms in/out/weight (2048)
-        # Gemma 4-norm: two norm weights packed per channel (2K) so the rms tile
-        # keeps <=4 packet ids per S2MM port (1 arbiter x 4 msels). lo/hi kernels
-        # slice it. Only used when N_NORMS>=4.
-        rms_w2k_l1 = MemRefType.get([2 * K], bf16, memory_space=l1)
         if PLE:
             # PLE L1. The bf16 weight block is streamed one at a time (8192 bf16
             # = 16 KB); two of these plus the accumulators is what bounds these
@@ -1977,14 +1989,6 @@ def build_module():
             )
         glu_x_l1 = MemRefType.get([GLU_SLICE], bf16, memory_space=l1)  # 1024 [up|gate]
         glu_hid_l1 = MemRefType.get([GLU_HID], bf16, memory_space=l1)  # 512 silu*up
-        # ATTN S1 rope (reference rope_compute): qkv(3072 QKV out)+lut(64) -> q(2048),
-        # k(512), v(512) roped. tile_2_3.
-        qkv_l1 = MemRefType.get([M], bf16, memory_space=l1)
-        ropeq_l1 = MemRefType.get(
-            [DQ_PADDED], bf16, memory_space=l1
-        )  # rope emits padded Q
-        ropekv_l1 = MemRefType.get([DK], bf16, memory_space=l1)
-        ropelut_l1 = MemRefType.get([ROPE_LUT_LEN], bf16, memory_space=l1)
         # ATTN S3a flash-attn (1 CU; attn_iso proven shapes). DH=64, 8 Q heads,
         # 2 KV heads per CU -> DQ=OSZ=512, DK=128, k/v block 16x128, scores 192.
         aq_l1 = MemRefType.get([DQ_PADDED_PER_CU], bf16, memory_space=l1)  # q per CU
@@ -2077,34 +2081,9 @@ def build_module():
         flush_row = _kernel(
             "proj_qmm_flush_row", [yacc_l1, ypair_l1, i32], "proj_qmm.o"
         )
-        # input-layernorm producer kernel (reproducer rms_norm_aie_hdr, lock-free).
-        rms_norm_aie = _kernel(
-            "rms_norm_aie", [rms_l1, rms_l1, rms_l1, i32], "rms_residual.o"
-        )
-        if N_NORMS >= 4:
-            # Gemma: two norms per 2K weight channel. lo -> w[0:K], hi -> w[K:2K].
-            rms_norm_lo_aie = _kernel(
-                "rms_norm_lo_aie", [rms_l1, rms_l1, rms_w2k_l1, i32], "rms_residual.o"
-            )
-            rms_norm_hi_aie = _kernel(
-                "rms_norm_hi_aie", [rms_l1, rms_l1, rms_w2k_l1, i32], "rms_residual.o"
-            )
-        # #4 faithful residual stream (reproducer rms_residual.o): residual_add_aie
-        # (y = x_buf + x) for residual1 (input + o-proj-out) and residual2 (h + down-out).
-        residual_add_aie = _kernel(
-            "residual_add_aie", [rms_l1, rms_l1, rms_l1], "rms_residual.o"
-        )
         # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
         # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
         glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
-        # reference rope_compute(q,k,v, qkv, lut): rotate-half RoPE on Q,K (V copied).
-        # A model with sliding heads takes the entry that first spreads a
-        # sliding wave's compact heads into their slots (see CLASS_GEOM).
-        rope_compute = _kernel(
-            "rope_compute_swa" if SWA_HEADS else "rope_compute",
-            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-            "rope.o",
-        )
         if PLE:
             # kernels/ple.cc. Block-streamed bf16 mvm (zero/mac/flush, the
             # proj_qmm split) plus one tail per stage.
@@ -2152,9 +2131,6 @@ def build_module():
                 if PLE_FUSED_GATE:
                     ple_pf_out = _ple_fn("ple_pf_out", [plev_l1, plefw_l1, plepf_l1])
                     ple_pf_in = _ple_fn("ple_pf_in", [plepf_l1, plepk_l1])
-                ple_res_out = _kernel(
-                    "ple_res_out", [rms_l1, plex_l1], "rms_residual.o"
-                )
         # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
         # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
         # L=16..128); online-softmax state lives in L1 and persists across the
@@ -2938,7 +2914,7 @@ def build_module():
                         )
                         if N_NORMS >= 4:
                             # Gemma: rmsW/rmsW2 are 2K (two norms packed). Put final_norm
-                            # in rmsW's HI half (lm_head reads it via rms_norm_hi_aie); the
+                            # in rmsW's HI half (the lm_head norm reads that half); the
                             # LO half is the last rope-region K -- a harmless in-bounds
                             # dummy ([_final_norm_off-K .. +2K] is the BO's last 2K). rmsW2
                             # is a 2K dummy. Keeps the shared packet group hole-free.
@@ -3928,7 +3904,13 @@ def build_module():
                 # col-2 memtile that the vocab X-feed/rms share.
                 def _rope_body(_arm):
                     _rc = _rope_h.private()
-                    a_qkv = air_api.alloc([M], api_types.bf16, scope=_rc)
+
+                    def _rbuf(n):
+                        return air_api.alloc(
+                            [n], api_types.bf16, scope=_rc, vector=LANES
+                        )
+
+                    a_qkv = _rbuf(M)
                     # the reference-faithful (layer.mlir mem_2_3 S2MM0): the rope COMPUTE
                     # core assembles the 6 id1/dest0 demux rounds (512 each)
                     # directly into its own L1 3072 buffer -- NO col-2 memtile
@@ -3940,12 +3922,36 @@ def build_module():
                         _rn = PAYLOAD
                         _off = _rq * PAYLOAD
                         _CH["outY"].get(a_qkv[_off : _off + _rn], indices=[0, 0])
-                    a_lut = air_api.alloc([ROPE_LUT_LEN], api_types.bf16, scope=_rc)
+                    a_lut = _rbuf(ROPE_LUT_LEN)
                     _CH["ropeLUT"].get(a_lut, indices=[0])
-                    a_q = air_api.alloc([DQ_PADDED], api_types.bf16, scope=_rc)
-                    a_k = air_api.alloc([DK], api_types.bf16, scope=_rc)
-                    a_v = air_api.alloc([DK], api_types.bf16, scope=_rc)
-                    rope_compute(a_q, a_k, a_v, a_qkv, a_lut, _arm)
+                    a_q = _rbuf(DQ_PADDED)
+                    a_k = _rbuf(DK)
+                    a_v = _rbuf(DK)
+                    # 1/width of a V head, for the V norm.
+                    _v_norm = 1.0 / DH if HAS_V_NORM else None
+                    if SWA_HEADS:
+                        # A sliding wave's heads arrive DH_SWA wide.
+                        if HAS_V_NORM:
+                            _v_norm = air_api.alloc([1], api_types.f32, scope=_rc)
+                        _swa = arith.andi(_arm, arith.constant(T.i32(), SWA_ARM_BIT))
+                        with air_api.ops.switch(
+                            arith.index_cast(idx_t, _swa), cases=[SWA_ARM_BIT]
+                        ) as _swa_sw:
+                            if HAS_V_NORM:
+                                _v_norm[:] = 1.0 / DH
+                        with _swa_sw.case(SWA_ARM_BIT):
+                            spread_swa_heads(
+                                a_qkv,
+                                dh=DH,
+                                swa_dh=MODEL["DH_SWA"],
+                                kv_heads=NUM_KV_HEADS,
+                                q_per_group=Q_HEADS_PER_GROUP,
+                            )
+                            if HAS_V_NORM:
+                                _v_norm[:] = 1.0 / MODEL["DH_SWA"]
+                    rope_compute(
+                        a_q, a_k, a_v, a_qkv, a_lut, _rc, v_norm=_v_norm, **ROPE_CONFIG
+                    )
                     # S3a: feed flash attention (1 CU = CU0). q[0:512] -> qk
                     # tile directly (MM2S0). k[0:128]+v[0:128] (CU0's 2 KV
                     # heads) -> KV staging memtile on ONE MM2S (rope's 2nd
@@ -3990,7 +3996,7 @@ def build_module():
                     range(1),
                     name="rope",
                     at=(RMS_PCOL, 3),
-                    link_with="rope.o",
+                    rounding_mode=MODEL.get("ROUNDING", "downward"),
                     params=[air_api.rtp(_arm_rope)],
                 )
 
@@ -4938,7 +4944,7 @@ def build_module():
                     _pleres = None
                     if PLE_SHARED_RES:
                         _pleres = air_api.alloc(
-                            [K], api_types.bf16, scope=_seg.shared()
+                            [K], api_types.bf16, scope=_seg.shared(), vector=LANES
                         )
                     # proj (3,3) -> gate (3,2): pli, norm weight and scale.
                     _plepf = (
@@ -6072,14 +6078,17 @@ def build_module():
                         # projection (id4/RMS_DEST) to shim as logits (1 channel =
                         # layerOut) via a 2-deep ring (mirrors rms_residual.cc:211).
                         # Gemma (N_NORMS>=4): rmsW/rmsW2 are 2K (two norms packed);
-                        # vocab feeds final_norm in rmsW's HI half (_uni_voc) -> use
-                        # rms_norm_hi_aie below. rmsW2 is a 2K dummy. No rmsW3/rmsW4.
+                        # vocab feeds final_norm in rmsW's HI half (_uni_voc) -> the
+                        # hi half below. rmsW2 is a 2K dummy. No rmsW3/rmsW4.
                         _rms_w_len = 2 * K if N_NORMS >= 4 else K
-                        _rms_final = rms_norm_hi_aie if N_NORMS >= 4 else rms_norm_aie
                         _core = _rms_h.private()
-                        a_xl = air_api.alloc([K], api_types.bf16, scope=_core)
+                        a_xl = air_api.alloc(
+                            [K], api_types.bf16, scope=_core, vector=LANES
+                        )
                         _CH["rmsX"].get(a_xl, indices=[0])
-                        a_wl = air_api.alloc([_rms_w_len], api_types.bf16, scope=_core)
+                        a_wl = air_api.alloc(
+                            [_rms_w_len], api_types.bf16, scope=_core, vector=LANES
+                        )
                         _CH["rmsW"].get(a_wl, indices=[0])
                         if POST_RMS:
                             # consume the vocab dummy rmsW2 (see _uni_voc) so the
@@ -6089,7 +6098,9 @@ def build_module():
                             )
                             _CH["rmsW2"].get(a_w2l, indices=[0])
                             air_api.dealloc(a_w2l)
-                        a_xnl = air_api.alloc([K], api_types.bf16, scope=_core)
+                        a_xnl = air_api.alloc(
+                            [K], api_types.bf16, scope=_core, vector=LANES
+                        )
                         # x re-broadcast. Baking the WHOLE count N=VOCAB_RNDS into one
                         # re-broadcast puts it in a single producer-side credit lock, and
                         # the AIE-ML lock is 7-bit (max +63, xaie_locks_aieml.c 0x7F), so
@@ -6135,7 +6146,15 @@ def build_module():
                         # the identical bytes: VOCAB_RNDS per wave, 252 per token
                         # at ~1.5k cycles each, sitting directly in front of each
                         # x-send that the 16 proj cores wait on.
-                        _rms_final(a_xnl, a_xl, a_wl, _arm)
+                        rms_norm(
+                            a_xnl,
+                            a_xl,
+                            a_wl,
+                            K,
+                            RMS_EPS,
+                            _core,
+                            w_off=K if N_NORMS >= 4 else 0,
+                        )
 
                         def _send_x():
                             refeed(
@@ -6241,6 +6260,11 @@ def build_module():
                         default_body_builder=lambda op: _rms_decode(),
                     )
 
+                def _ple_res_out(src, shared):
+                    # One loop, so the shared buffer is handed over once.
+                    for i in air_api.sequential(0, K, LANES):
+                        shared[i : i + LANES] = src[i : i + LANES]
+
                 def _rms_decode_body(_arm, _pleres_karg=None):
                     if N_NORMS >= 4:
                         # ===== Gemma sandwich (4 norms) =====================
@@ -6258,7 +6282,9 @@ def build_module():
                         _gcore = _rms_h.private()
 
                         def _gbuf(n=None):
-                            return air_api.alloc([n or K], api_types.bf16, scope=_gcore)
+                            return air_api.alloc(
+                                [n or K], api_types.bf16, scope=_gcore, vector=LANES
+                            )
 
                         g_x = _gbuf()
                         _CH["rmsX"].get(g_x, indices=[0])
@@ -6273,18 +6299,18 @@ def build_module():
                         # step1: input_layernorm (g_wa lo) -> QKV X feed (ph0).
                         # Normalize once, then re-broadcast the resident result
                         # XN_REFEED times.
-                        rms_norm_lo_aie(g_xn, g_x, g_wa, _arm)
+                        rms_norm(g_xn, g_x, g_wa, K, RMS_EPS, _gcore)
                         _xn_refeed(g_xn, _arm)
                         # step2 (residual1): h = x + post_attention_norm(o_proj) [g_wa hi]
                         _CH["outY"].get(
                             g_sub[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        rms_norm_hi_aie(g_subn, g_sub, g_wa, _arm)
-                        residual_add_aie(g_h, g_x, g_subn)
+                        rms_norm(g_subn, g_sub, g_wa, K, RMS_EPS, _gcore, w_off=K)
+                        residual_add(g_h, g_x, g_subn, K)
                         air_api.dealloc(g_wa)
                         # step3: pre_feedforward_norm(h) [g_wb lo] -> GLU X feed (ph2).
                         # baked per-put refeed = GLU proj rounds that re-read X.
-                        rms_norm_lo_aie(g_xn, g_h, g_wb, _arm)
+                        rms_norm(g_xn, g_h, g_wb, K, RMS_EPS, _gcore)
                         refeed(
                             REFEED[GATEUP_PHASE],
                             lambda: _CH["xnorm"].put(g_xn[0:K]),
@@ -6295,8 +6321,8 @@ def build_module():
                         _CH["outY"].get(
                             g_sub[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        rms_norm_hi_aie(g_subn, g_sub, g_wb, _arm)
-                        residual_add_aie(g_x, g_h, g_subn)
+                        rms_norm(g_subn, g_sub, g_wb, K, RMS_EPS, _gcore, w_off=K)
+                        residual_add(g_x, g_h, g_subn, K)
                         air_api.dealloc(g_h)
                         air_api.dealloc(g_sub)
                         air_api.dealloc(g_subn)
@@ -6310,17 +6336,13 @@ def build_module():
                             # Straight into the shared L1 buffer the gate
                             # core reads -- no channel, so this arm costs the
                             # rms core no MM2S at all and @layerOut is left
-                            # to the vocab arm alone. The shared buffer is the
-                            # LAST memref operand, which is what marks this
-                            # core the producer (see the ple_res_out decl).
-                            # ONE call: AIR wraps each external call in its
-                            # own acquire/release, so a second one here would
-                            # signal twice against a gate core that waits
+                            # to the vocab arm alone. One write of the shared
+                            # buffer per layer, against a gate core that waits
                             # once.
                             assert (
                                 DOWN_RNDS * PAYLOAD == K
                             ), "the shared residual buffer is K-wide"
-                            ple_res_out(g_x, _pleres_karg)
+                            _ple_res_out(g_x, _pleres_karg)
                             if PLE_BYPASS == 6:
                                 _CH["layerOut"].put(g_x[0 : DOWN_RNDS * PAYLOAD])
                         else:
@@ -6342,7 +6364,9 @@ def build_module():
                     _core = _rms_h.private()
 
                     def _rbuf():
-                        return air_api.alloc([K], api_types.bf16, scope=_core)
+                        return air_api.alloc(
+                            [K], api_types.bf16, scope=_core, vector=LANES
+                        )
 
                     a_x = _rbuf()
                     _CH["rmsX"].get(a_x, indices=[0])
@@ -6355,7 +6379,7 @@ def build_module():
                         _CH["rmsW2"].get(a_w2, indices=[0])
                     # step1: input layernorm -> X feed (re-fed RMS_REFEED via xnorm)
                     a_xn = _rbuf()
-                    rms_norm_aie(a_xn, a_x, a_w, _arm)
+                    rms_norm(a_xn, a_x, a_w, K, RMS_EPS, _core)
                     _xn_refeed(a_xn, _arm)
                     # a_w and a_xn are kept for the ph2 (gate-up) emission (step2).
                     if RMS_DEST < 0:
@@ -6374,7 +6398,7 @@ def build_module():
                             a_op[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
                         a_h = _rbuf()
-                        residual_add_aie(a_h, a_x, a_op)
+                        residual_add(a_h, a_x, a_op, K)
                         air_api.dealloc(a_x)
                         air_api.dealloc(a_op)
                         # FAITHFUL ph2 (reproducer core_2_2 step2): gate-up X
@@ -6384,7 +6408,9 @@ def build_module():
                         # a REFEED[ph2]-trip (32) re-broadcast loop. This is
                         # the per-step single-channel re-feed (ph0 x6, ph2 x32)
                         # -- replaces the invented buf_ph2 memtile stand-in.
-                        rms_norm_aie(a_xn, a_h, (a_w2 if POST_RMS else a_w), _arm)
+                        rms_norm(
+                            a_xn, a_h, (a_w2 if POST_RMS else a_w), K, RMS_EPS, _core
+                        )
                         refeed(
                             REFEED[GATEUP_PHASE],
                             lambda: _CH["xnorm"].put(a_xn[0:K]),
@@ -6400,7 +6426,7 @@ def build_module():
                             a_dn[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
                         a_r2 = _rbuf()
-                        residual_add_aie(a_r2, a_h, a_dn)
+                        residual_add(a_r2, a_h, a_dn, K)
                         air_api.dealloc(a_h)
                         air_api.dealloc(a_dn)
                         # The layer output. WITHOUT a PLE that is res2 and
@@ -6412,7 +6438,7 @@ def build_module():
                         # up core instead (see the plegate/pleproj/pleup
                         # herds).
                         if PLE_SHARED_RES:
-                            ple_res_out(a_r2, _pleres_karg)
+                            _ple_res_out(a_r2, _pleres_karg)
                         elif PLE:
                             _CH["toPle"].put(a_r2[0 : DOWN_RNDS * PAYLOAD])
                         else:
@@ -6424,7 +6450,7 @@ def build_module():
                     range(1),
                     name="rms",
                     at=(RMS_PCOL, 2),
-                    link_with="rms_residual.o",
+                    rounding_mode=MODEL.get("ROUNDING", "downward"),
                     params=[air_api.rtp(_arm_rms)],
                 )
                 _rms_h.body(_rms_body)
