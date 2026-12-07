@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 //
 // REQUIRES: ryzen_ai, peano
+// XFAIL: ryzen_ai_npu3
+// The generated 4-column placement cannot fit on the 3-column NPU3 device.
 // RUN: mkdir -p test_peano
 // RUN: cd test_peano
 // RUN: export PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR

@@ -1,0 +1,40 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// Hy-Memory-30B-A3B verify: the router kernel on random and real logits; the
+// GLU / RMS / GEMV kernels' rounding and epsilon, with this model's flags and
+// without; a layer (the dense one, then a MoE one) and the LM head against the
+// CPU reference; the fused prefill's last logits against it; the prompt
+// prefilled into the 48-layer decode, its greedy tokens against the reference;
+// the prompt a token at a time across a read length boundary; the reference's
+// layers against HF transformers' fed the same weights; the top-k token-set
+// gate against HF bf16.
+//
+// REQUIRES: ryzen_ai_npu2, peano, hfweights_fastflowlm_hy_memory_30b_a3b_npu2, hfweights_tencent_hy_memory_30b_a3b
+//
+// RUN: mkdir -p test_peano_verify
+// RUN: cd test_peano_verify
+// RUN: make -f %S/Makefile clean
+// RUN: make -f %S/Makefile verify PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s
+// CHECK: dense flag ok
+// CHECK: PASS!
+// CHECK: picks match
+// CHECK: PASS!
+// CHECK: nearest: residual_add: 0 of
+// CHECK: default: residual_add: 0 of
+// CHECK: PASS!
+// CHECK: layer 0 layer out: cos
+// CHECK: layer 1 layer out: cos
+// CHECK: PASS!
+// CHECK: logits: cos
+// CHECK: PASS!
+// CHECK: tokens: logits cos
+// CHECK: PASS!
+// CHECK: prefill of {{[0-9]+}} tokens
+// CHECK: ' is Paris
+// CHECK: PASS!
+// CHECK: L=16: next
+// CHECK: L=17: next
+// CHECK: PASS!
+// CHECK: PASS!
+// CHECK: [verify] PASS

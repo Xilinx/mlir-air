@@ -10401,7 +10401,11 @@ private:
     // processed independently.
     const auto &tm = AIE::getTargetModel(device);
     bool isAIE1 = isa<AIE::AIE1TargetModel>(tm);
+    // The AIE2 family (npu1, npu2) and AIE4 (npu3) are treated alike at the
+    // n-d shim DMA level; AIE4's target model is not an AIE2 one, so it is
+    // named here. The limits themselves come from the target model.
     bool isAIE2 = isa<AIE::AIE2TargetModel>(tm);
+    bool isNDShimLikeAIE2 = isAIE2 || isa<AIE::AIE4TargetModel>(tm);
     DmaBdLimits limits = getDmaBdLimits(tm, MemorySpace::L3);
     bool enableForLoopUnrolling = !isAIE1;
 
@@ -10468,7 +10472,7 @@ private:
 
     for (Region *region : regionsToProcess) {
       foldChannelPutChains(region, air::MemorySpace::L3, limits);
-      if (isAIE2)
+      if (isNDShimLikeAIE2)
         air::applyAIRIsolateAsyncDmaLoopNestsPattern(region);
       SmallVector<scf::IfOp> guards = guardRunTimeLoops(region);
 

@@ -66,7 +66,7 @@ def clamp(x, lo, hi):
 # CHECK: arith.shrsi {{.*}} : vector<16xi32>
 @run
 def shl_and_shr():
-    print(build(i32, lambda a: (a[:] << 2) >> 1).mlir())
+    print(build(i32, lambda a: (a[:] << 2) >> 1).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: reflected_operands
@@ -79,14 +79,14 @@ def shl_and_shr():
 # CHECK: arith.shli {{.*}} : vector<16xi32>
 @run
 def reflected_operands():
-    print(build(i32, lambda a: 1 << a[:]).mlir())
+    print(build(i32, lambda a: 1 << a[:]).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: narrower_integer
 # CHECK: arith.shrsi {{.*}} : vector<16xi16>
 @run
 def narrower_integer():
-    print(build(i16, lambda a: a[:] >> 3).mlir())
+    print(build(i16, lambda a: a[:] >> 3).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: scalar_fallback
@@ -97,7 +97,7 @@ def narrower_integer():
 # CHECK: memref.store
 @run
 def scalar_fallback():
-    print(build(i32, lambda a: a[:] >> 4, N=192, tile=24, vector=0).mlir())
+    print(build(i32, lambda a: a[:] >> 4, N=192, tile=24, vector=0).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: srs_chain
@@ -117,7 +117,7 @@ def srs_chain():
             N=192,
             tile=24,
             vector=0,
-        ).mlir()
+        ).mlir(target="npu1")
     )
 
 
@@ -139,5 +139,5 @@ def clamped_narrowing_is_order_insensitive():
             N=192,
             tile=24,
             vector=0,
-        ).mlir()
+        ).mlir(target="npu1")
     )

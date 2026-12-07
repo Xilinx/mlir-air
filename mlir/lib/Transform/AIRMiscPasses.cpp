@@ -180,6 +180,7 @@ public:
   }
 
   // Helper: Build broadcast affine set constraints (extracted from lambda)
+  // extents[d] is the herd's size along dimension d.
   static void makeBroadcastAffineSetConstraints(
       ArrayRef<int64_t> dimSizes, int64_t specializeDim, int64_t specializeIdx,
       MLIRContext *ctx, SmallVectorImpl<AffineExpr> &exprs,

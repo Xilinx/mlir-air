@@ -26,11 +26,20 @@ from air import api as air
 from air.api.types import bf16, f32, i32
 
 
-def build(N, tile, body, dtype=bf16, herd_shape=None, vector=None, link_with=None):
+def build(
+    N,
+    tile,
+    body,
+    dtype=bf16,
+    herd_shape=None,
+    vector=None,
+    link_with=None,
+    target="npu1",
+):
     x = air.tensor([N], dtype)
     out = air.tensor([N], dtype)
 
-    with air.launch(name="tr", target="npu1") as launch:
+    with air.launch(name="tr", target=target) as launch:
 
         @launch.body
         def _():
@@ -189,6 +198,97 @@ def two_objects_on_one_core():
         return air.ops.exp(buf[:])
 
     print(build(65536, 1024, body, herd_shape=(4,), link_with="extern_func.o").mlir())
+
+
+# CHECK-LABEL: TEST: npu3_tanh_exp_afn_at_32
+# On npu3 air.api emits these with afn and holds a 64-lane request to its
+# transcendental width.
+# CHECK: math.tanh {{.*}} fastmath<afn> : vector<32xbf16>
+# CHECK: math.exp {{.*}} fastmath<afn> : vector<32xbf16>
+@run
+def npu3_tanh_exp_afn_at_32():
+    for op in (air.ops.tanh, air.ops.exp):
+        print(
+            build(
+                4096,
+                1024,
+                lambda b: op(b[:]),
+                herd_shape=(2,),
+                vector=64,
+                target="npu3",
+            ).mlir(target="npu3")
+        )
+
+
+# CHECK-LABEL: TEST: npu3_rsqrt_afn
+# rsqrt gets afn on npu3 too.
+# CHECK: math.rsqrt {{.*}} fastmath<afn> : vector<32xf32>
+@run
+def npu3_rsqrt_afn():
+    print(
+        build(
+            4096,
+            1024,
+            lambda b: air.ops.rsqrt(b[:]),
+            dtype=f32,
+            herd_shape=(2,),
+            vector=32,
+            target="npu3",
+        ).mlir(target="npu3")
+    )
+
+
+# CHECK-LABEL: TEST: npu2_tanh_unchanged
+# CHECK: math.tanh {{.*}} : vector<16xbf16>
+# CHECK-NOT: afn
+@run
+def npu2_tanh_unchanged():
+    print(
+        build(
+            4096,
+            1024,
+            lambda b: air.ops.tanh(b[:]),
+            herd_shape=(2,),
+            vector=32,
+            target="npu2",
+        ).mlir(target="npu2")
+    )
+
+
+# CHECK-LABEL: TEST: npu3_exp_default_width
+# Without an explicit width, f32 on npu3 uses air.api's width for it.
+# CHECK: math.exp {{.*}} fastmath<afn> : vector<32xf32>
+@run
+def npu3_exp_default_width():
+    print(
+        build(
+            4096,
+            1024,
+            lambda b: air.ops.exp(b[:]),
+            dtype=f32,
+            herd_shape=(2,),
+            target="npu3",
+        ).mlir(target="npu3")
+    )
+
+
+# CHECK-LABEL: TEST: npu3_scalar_exp_afn
+# The scalar path carries the flag too.
+# CHECK-NOT: vector.transfer_read
+# CHECK: math.exp {{.*}} fastmath<afn> : f32
+@run
+def npu3_scalar_exp_afn():
+    print(
+        build(
+            512,
+            64,
+            lambda b: air.ops.exp(b[:]),
+            dtype=f32,
+            herd_shape=(2,),
+            vector=0,
+            target="npu3",
+        ).mlir(target="npu3")
+    )
 
 
 # CHECK-LABEL: TEST: erf_vectorized

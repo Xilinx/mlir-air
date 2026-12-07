@@ -373,13 +373,16 @@ def ref_phase(args, adapter, hf_ref_model, bos, chat, cache_path):
 
     check_reference_env(adapter)
     pretrained = hf_ref_model
-    if trust_remote_code(adapter):
+    if trust_remote_code(adapter) or hasattr(adapter, "load_bf16"):
         # lm_eval's own loading passes from_pretrained arguments a pinned
         # older Transformers hands on to the checkpoint's model class, which
-        # rejects them; the model is loaded here instead.
-        from dequant_reference import load_bf16
+        # rejects them, and cannot apply an adapter's own loading; the model
+        # is loaded here instead.
+        from dequant_reference import load_reference
 
-        pretrained = load_bf16(hf_ref_model, trust_remote_code=True).eval()
+        pretrained = load_reference(
+            hf_ref_model, adapter, trust_remote_code(adapter)
+        ).eval()
     lm = HFLM(
         pretrained=pretrained,
         tokenizer=tokenizer_name(adapter, hf_ref_model),

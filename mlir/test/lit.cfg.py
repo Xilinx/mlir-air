@@ -113,5 +113,14 @@ llvm_config.add_tool_substitutions(tools, tool_dirs)
 
 if config.air_enable_aie:
     config.available_features.add("aie")
+    # mlir-aie builds with the AIE4 Vector->AIEVec lowering ship its headers
+    # (aircc turns it on by default for npu3 only then).
+    if os.path.exists(
+        os.path.join(
+            os.path.dirname(config.aie_tools_dir),
+            "include/aie/Dialect/AIEVec/Transforms/AIE4Staging.h",
+        )
+    ):
+        config.available_features.add("aie4_vectorization")
 if config.air_enable_gpu:
     config.available_features.add("gpu")

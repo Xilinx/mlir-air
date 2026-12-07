@@ -71,7 +71,11 @@ def run(f):
 # CHECK: vector.transfer_write {{.*}} vector<16xf32>
 @run
 def select_ge_float():
-    print(build(f32, lambda a, b: air.ops.select(a[:] >= b[:], a[:], b[:])).mlir())
+    print(
+        build(f32, lambda a, b: air.ops.select(a[:] >= b[:], a[:], b[:])).mlir(
+            target="npu1"
+        )
+    )
 
 
 # CHECK-LABEL: TEST: ordering_operators_are_ordered_predicates
@@ -90,7 +94,7 @@ def ordering_operators_are_ordered_predicates():
             + air.ops.select(a[:] >= b[:], a[:], b[:])
         )
 
-    print(build(f32, body).mlir())
+    print(build(f32, body).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: equal_and_not_equal_are_functions
@@ -105,7 +109,7 @@ def equal_and_not_equal_are_functions():
             air.ops.not_equal(a[:], b[:]), a[:], b[:]
         )
 
-    print(build(f32, body).mlir())
+    print(build(f32, body).mlir(target="npu1"))
 
 
 # CHECK-LABEL: TEST: select_integer_uses_signed_cmpi
@@ -115,7 +119,11 @@ def equal_and_not_equal_are_functions():
 # CHECK: arith.select {{.*}} vector<16xi1>, vector<16xi32>
 @run
 def select_integer_uses_signed_cmpi():
-    print(build(i32, lambda a, b: air.ops.select(a[:] > b[:], a[:], b[:])).mlir())
+    print(
+        build(i32, lambda a, b: air.ops.select(a[:] > b[:], a[:], b[:])).mlir(
+            target="npu1"
+        )
+    )
 
 
 # CHECK-LABEL: TEST: select_against_a_scalar_broadcasts
@@ -127,7 +135,11 @@ def select_integer_uses_signed_cmpi():
 # CHECK: arith.select
 @run
 def select_against_a_scalar_broadcasts():
-    print(build(f32, lambda a, b: air.ops.select(a[:] > 0.0, a[:], 0.0)).mlir())
+    print(
+        build(f32, lambda a, b: air.ops.select(a[:] > 0.0, a[:], 0.0)).mlir(
+            target="npu1"
+        )
+    )
 
 
 # CHECK-LABEL: TEST: select_composes_inside_a_larger_tree
@@ -145,7 +157,7 @@ def select_composes_inside_a_larger_tree():
         build(
             bf16,
             lambda a, b: 2.0 * air.ops.select(a[:] >= b[:], a[:], b[:]) + b[:],
-        ).mlir()
+        ).mlir(target="npu1")
     )
 
 
@@ -174,7 +186,7 @@ def scalar_fallback_no_vector_width():
             tile=24,
             vector=0,
             herd_shape=(2,),
-        ).mlir()
+        ).mlir(target="npu1")
     )
 
 
@@ -195,7 +207,7 @@ def scalar_fallback_tile_not_a_multiple():
             tile=24,
             vector=16,
             herd_shape=(2,),
-        ).mlir()
+        ).mlir(target="npu1")
     )
 
 
