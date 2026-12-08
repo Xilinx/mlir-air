@@ -146,11 +146,10 @@ def build_launch(M, N, dtype=bf16, vector=16, herd_x=1, ext=False, rows=4):
                         acc[:] = ops.reduce_add(ops.cast(row[:], f32))
                         mean[:] = ops.cast(acc[:] * (1.0 / N), dtype)
 
-                        # variance: the difference and its square are bf16 and
-                        # the accumulation f32 -- the predecessor's split.
-                        acc[:] = ops.reduce_add(
-                            ops.cast((row[:] - mean[:]) * (row[:] - mean[:]), f32)
-                        )
+                        # variance: the difference is bf16, its square and the
+                        # accumulation f32.
+                        d = ops.cast(row[:] - mean[:], f32)
+                        acc[:] = ops.reduce_add(d * d)
                         rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
 
                         out[:] = (row[:] - mean[:]) * rstd[:] * param[0:N] + param[
