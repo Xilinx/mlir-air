@@ -5889,8 +5889,16 @@ private:
       return true;
     };
     if (rename) {
-      // Renamed, the two are one channel of one shape: each must reach the
-      // same cores, under the same guards.
+      // Renamed, the two are one channel of one shape: each must move data
+      // the same way (into the cores, or out of them) and reach the same
+      // cores, under the same guards.
+      auto inHerd = [](auto &ops) {
+        return llvm::any_of(ops, [](auto op) {
+          return op->template getParentOfType<air::HerdOp>();
+        });
+      };
+      if (inHerd(a_gets) != inHerd(b_gets) || inHerd(a_puts) != inHerd(b_puts))
+        return false;
       if (chan_a.getSize() != chan_b.getSize() ||
           chan_a->getAttr("broadcast_shape") !=
               chan_b->getAttr("broadcast_shape"))
