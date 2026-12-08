@@ -6,6 +6,54 @@
 #include "aie_kernel_utils.h"
 #include "lut_based_ops.h"
 
+#if A_FUNC == A_SILU
+// SiLU on bf16 g. For a = |g|, sigmoid(a) = 0.5 (1 + tanh(a / 2)) and
+// sigmoid(-a) = exp(-a) sigmoid(a), with exp from the cores' exp2 and its
+// mantissa corrected as in exp_hw.
+static inline aie::vector<bf16, 32> silu_hw(aie::vector<bf16, 32> g) {
+  constexpr unsigned VW = 32;
+  const aie::vector<bfloat16, VW> half_v =
+      aie::broadcast<bfloat16, VW>((bfloat16)0.5f);
+  const aie::vector<bfloat16, VW> one_v =
+      aie::broadcast<bfloat16, VW>((bfloat16)1.0f);
+  const aie::vector<bfloat16, VW> zero_v = aie::zeros<bfloat16, VW>();
+  const bfloat16 l2e_hi = (bfloat16)-1.4453125f;
+  const bfloat16 l2e_lo = (bfloat16)0.002617459f;
+  const aie::vector<uint16, VW> man_v = aie::broadcast<uint16, VW>(0x007F);
+  const aie::vector<uint16, VW> one_bits = aie::broadcast<uint16, VW>(0x3F80);
+  const aie::vector<bfloat16, VW> c1_v =
+      aie::broadcast<bfloat16, VW>((bfloat16)-0.666678f);
+  const aie::vector<bfloat16, VW> c0_v =
+      aie::broadcast<bfloat16, VW>((bfloat16)1.434497f);
+  const bfloat16 c2 = (bfloat16)0.225742f;
+  aie::vector<bfloat16, VW> a = aie::abs(g);
+  aie::vector<bfloat16, VW> ah = aie::mul(half_v, a);
+  aie::accum<accfloat, VW> tanh_in;
+  tanh_in.from_vector(ah);
+  aie::vector<bfloat16, VW> tv =
+      aie::tanh<bfloat16>(tanh_in.template to_vector<float>());
+  aie::vector<bfloat16, VW> sp = aie::mul(half_v, aie::add(one_v, tv));
+  aie::accum<accfloat, VW> ex = aie::mul(a, l2e_hi);
+  ex = aie::mac(ex, a, l2e_lo);
+  aie::vector<bfloat16, VW> e =
+      aie::exp2<bfloat16>(ex.template to_vector<float>());
+  aie::vector<bfloat16, VW> m =
+      aie::bit_or(aie::bit_and(e.template cast_to<uint16>(), man_v), one_bits)
+          .template cast_to<bfloat16>();
+  aie::accum<accfloat, VW> ca;
+  ca.from_vector(c1_v);
+  ca = aie::mac(ca, m, c2);
+  aie::vector<bfloat16, VW> c = ca.template to_vector<bfloat16>();
+  ca.from_vector(c0_v);
+  ca = aie::mac(ca, c, m);
+  c = ca.template to_vector<bfloat16>();
+  e = aie::mul(e, c);
+  aie::vector<bfloat16, VW> sn = aie::mul(e, sp);
+  aie::vector<bfloat16, VW> sig = aie::select(sp, sn, aie::lt(g, zero_v));
+  return aie::mul(g, sig);
+}
+#endif
+
 template <int L>
 void pseduo_glu(bf16 *y, const bf16 *x) {
   // Set here rather than in each extern "C" entry point: all twelve of them
@@ -15,6 +63,14 @@ void pseduo_glu(bf16 *y, const bf16 *x) {
   bf16 *gate_ptr = const_cast<bf16 *>(x) + (L / 2);
   bf16 *hid_ptr = const_cast<bf16 *>(x);
   bf16 *y_ptr = y;
+#if A_FUNC == A_SILU
+  for (int i = 0; i < L / 2; i += 32) {
+    aie::vector<bf16, 32> gate_vec = aie::load_v<32>(gate_ptr + i);
+    aie::vector<bf16, 32> hid_vec = aie::load_v<32>(hid_ptr + i);
+    aie::vector<bf16, 32> y_vec = aie::mul(silu_hw(gate_vec), hid_vec);
+    aie::store_v(y_ptr + i, y_vec);
+  }
+#else
   for (int i = 0; i < L / 2; i += 16) {
     aie::vector<bf16, 16> gate_vec = aie::load_v<16>(gate_ptr + i);
     aie::vector<bf16, 16> hid_vec = aie::load_v<16>(hid_ptr + i);
@@ -23,6 +79,7 @@ void pseduo_glu(bf16 *y, const bf16 *x) {
     aie::vector<bf16, 16> y_vec = aie::mul(gate_vec, hid_vec);
     aie::store_v(y_ptr + i, y_vec);
   }
+#endif
 }
 
 constexpr int x_prod_lock = 0;

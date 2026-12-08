@@ -32,6 +32,9 @@ PEANO_KBASE    := -std=c++20 --target=aie2p-none-unknown-elf \
   -DNDEBUG -DMODEL_TYPE=LLAMA_3_2_1B -D__AIE_API_AIE_ADF_HPP__ \
   -I $(AIEOPT_DIR)/include -I $(srcdir)/kernels -I $(srcdir)/models \
   -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
+# Round accum->bf16 to nearest instead of the power-up floor
+# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
+PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # DECODE_GOLDEN=1 enables the post-attention-RMS decode path (a boolean flag; no
 # weight files are read at build time -- the compile is weight-free).
 # UNI_LM: overridable so the lm-head wave count can be varied at CONSTANT work

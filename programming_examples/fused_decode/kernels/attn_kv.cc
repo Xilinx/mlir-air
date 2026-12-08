@@ -3,6 +3,7 @@
 //
 #include "aie_array_layout.h"
 #include "aie_kernel_utils.h"
+#include "exp_hw.h"
 #include "lut_based_ops.h"
 
 // Hot-path inlining (see attn_qk.cc): tuned functions + entry wrappers are
@@ -292,7 +293,7 @@ __attribute__((noinline)) void scale_div_aie(bf16 *a, bf16 *o, float *l) {
   constexpr int o_tile = Q_HEADS_PER_CU * 8; // packed dim-tile stride in o
   bf16 invl[8];
   for (int h = 0; h < 8; h++)
-    invl[h] = (bf16)getInvBf16(l[h]);
+    invl[h] = (bf16)aie::inv(l[h]);
   for (int d = 0; d < F; d++) {
     bf16 *pa = a + d * vec_factor;
     bf16 *po = o + d * o_tile;
@@ -362,7 +363,7 @@ ATTN_HOT void scale_div_aie(bf16 *input, bf16 *output, float *denominator) {
   aie_round_nearest_even();
   bf16 inverse[4];
   for (int h = 0; h < 4; ++h)
-    inverse[h] = (bf16)getInvBf16(denominator[h]);
+    inverse[h] = (bf16)aie::inv(denominator[h]);
   for (int d = 0; d < N / 32; ++d)
     for (int h = 0; h < 4; ++h)
       for (int k = 0; k < 8; ++k)
@@ -545,7 +546,7 @@ void scale_div_aie(bf16 *a, bf16 *o, float *l) {
 
   bf16 invl[Q_HEADS_PADDED_PER_CU];
   for (int h = 0; h < Q_HEADS_PADDED_PER_CU; h++)
-    invl[h] = (bf16)getInvBf16(l[h]);
+    invl[h] = (bf16)aie::inv(l[h]);
   for (int d = 0; d < F; d++) {
     bf16 *pa = a + d * vec_factor;
     bf16 *po = o + d * o_tile;
@@ -770,21 +771,21 @@ void scale_div_aie(bf16 *a, bf16 *o, float *l) {
 
   bf16 *pA1 = a;
   bf16 *pO1 = o;
-  bf16 l00 = (bf16)getInvBf16(l[0]);
+  bf16 l00 = (bf16)aie::inv(l[0]);
   aie::vector<bf16, 8> L0 = aie::broadcast<bf16, 8>(l00);
-  bf16 l01 = (bf16)getInvBf16(l[1]);
+  bf16 l01 = (bf16)aie::inv(l[1]);
   aie::vector<bf16, 8> L1 = aie::broadcast<bf16, 8>(l01);
-  bf16 l02 = (bf16)getInvBf16(l[2]);
+  bf16 l02 = (bf16)aie::inv(l[2]);
   aie::vector<bf16, 8> L2 = aie::broadcast<bf16, 8>(l02);
-  bf16 l03 = (bf16)getInvBf16(l[3]);
+  bf16 l03 = (bf16)aie::inv(l[3]);
   aie::vector<bf16, 8> L3 = aie::broadcast<bf16, 8>(l03);
-  bf16 l04 = (bf16)getInvBf16(l[4]);
+  bf16 l04 = (bf16)aie::inv(l[4]);
   aie::vector<bf16, 8> L4 = aie::broadcast<bf16, 8>(l04);
-  bf16 l05 = (bf16)getInvBf16(l[5]);
+  bf16 l05 = (bf16)aie::inv(l[5]);
   aie::vector<bf16, 8> L5 = aie::broadcast<bf16, 8>(l05);
-  bf16 l06 = (bf16)getInvBf16(l[6]);
+  bf16 l06 = (bf16)aie::inv(l[6]);
   aie::vector<bf16, 8> L6 = aie::broadcast<bf16, 8>(l06);
-  bf16 l07 = (bf16)getInvBf16(l[7]);
+  bf16 l07 = (bf16)aie::inv(l[7]);
   aie::vector<bf16, 8> L7 = aie::broadcast<bf16, 8>(l07);
   auto L = aie::concat(L0, L1, L2, L3, L4, L5, L6, L7);
 
@@ -915,7 +916,7 @@ void attn_kv_fin_part(float *__restrict y_state, float *__restrict l_state,
   for (int h = 0; h < QH; h++) {
     float l = l_state[h];
     // An empty part has y == 0; the bias only keeps the inverse finite.
-    bf16 iv = (bf16)getInvBf16(l + 0x1p-100f);
+    bf16 iv = (bf16)aie::inv(l + 0x1p-100f);
     for (int k = 0; k < 8; k++)
       inv[h * 8 + k] = iv;
     tail[h] = l;
@@ -944,15 +945,15 @@ void attn_merge(bf16 *__restrict p0, bf16 *__restrict p1, bf16 *__restrict o) {
   aie::vector<bf16, 16> lo_c = aie::broadcast<bf16, 16>(-87.0f);
   aie::vector<bf16, 16> hi_c = aie::broadcast<bf16, 16>(88.0f);
   aie::accum<accfloat, 16> x0 =
-      getExpBf16(aie::clamp(aie::sub(m0, mx), lo_c, hi_c));
+      exp_hw(aie::clamp(aie::sub(m0, mx), lo_c, hi_c));
   aie::accum<accfloat, 16> x1 =
-      getExpBf16(aie::clamp(aie::sub(m1, mx), lo_c, hi_c));
+      exp_hw(aie::clamp(aie::sub(m1, mx), lo_c, hi_c));
   aie::vector<float, 16> e0 = x0.template to_vector<float>();
   aie::vector<float, 16> e1 = x1.template to_vector<float>();
   aie::vector<bf16, QH * 8> w0, w1;
   for (int h = 0; h < QH; h++) {
     float a0 = e0[h] * t0[h], a1 = e1[h] * t1[h];
-    float inv = getInvBf16(a0 + a1);
+    float inv = aie::inv(a0 + a1);
     bf16 b0 = (bf16)(a0 * inv), b1 = (bf16)(a1 * inv);
     for (int k = 0; k < 8; k++) {
       w0[h * 8 + k] = b0;

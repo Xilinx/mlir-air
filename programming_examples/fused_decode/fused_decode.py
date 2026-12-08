@@ -231,6 +231,8 @@ _MODELS = {
         # fewest lm-head waves this model can be built with. Each wave is a
         # host-armed barrier, hence "fewest" is the direction to want.
         UNI_LM=7,  # lm-head waves (vocab chunks) in the unified sequence
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Gemma3-4B (text): mirrors the ONE built FLM reference (gemma_npu_bin).
     # PAIR_ROWS=1 -> FLM-gemma NON-PAIRED proj egress (each CT emits 1 block ->
@@ -301,6 +303,8 @@ _MODELS = {
         # VOCAB_CHUNK_I2=9 (env) to match this UNI_LM.
         UNI_LM=14,  # vocab chunks per LM head (VOCAB_CHUNK_I2=9)
         VOCAB_CHUNK_I2=9,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Phi-4-mini-instruct. Attention topology and per-phase block counts are
     # IDENTICAL to llama-3.2-3b (K=3072, M=5120, 8 kv heads, 2x4x1, DH=128), so
@@ -335,6 +339,8 @@ _MODELS = {
         # Paired with VOCAB_CHUNK_I2=18 below; the assert after the
         # table holds the two together.
         UNI_LM=11,  # vocab chunks per LM head (VOCAB_CHUNK_I2=18)
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen3-8B: same paired-egress topology as the llama entries (ATTN_IMPL_2x4x1,
     # DH=128, PAIR_ROWS=2), plus Qwen3's per-head QK-norm. Only the dims grow.
@@ -371,6 +377,8 @@ _MODELS = {
         # 32 layers of K=4096 weights exceed the 4 GiB a uint32 BD offset can
         # address in ONE buffer (every logit came back NaN); split them.
         DECODE_WGROUP=9,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen2.5-7B-Instruct: the first HAS_QKV_BIAS model on this engine (q/k/v_proj
     # carry a bias, added in-place before RoPE from a slab at rope_w+DH -- see
@@ -409,6 +417,8 @@ _MODELS = {
         VOCAB_CHUNK_I2=7,
         DECODE_STACK=6144,  # K=4096, as qwen3-8b
         DECODE_WGROUP=7,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen2.5-3B-Instruct: same family as qwen2.5-7b, one third the width, and
     # the only entry with 2 kv heads -- so the only one whose attention herd is
@@ -445,6 +455,8 @@ _MODELS = {
         # decode dispatch on a Krackan NPU -- 0 of 13 complete, at every context
         # from 1024 to 32768; off completes 10 of 10. Costs ~16% decode on Strix.
         W_DUAL_CHAN=0,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen3-4B: the DFlash target (see docs/DFlashFeasibility.md). Qwen3 QK-norm
     # like qwen3-8b, but with the DECOUPLED q dim the bf16 llms/qwen3_4b example
@@ -484,6 +496,8 @@ _MODELS = {
         # table holds the two together.
         UNI_LM=10,  # vocab chunks per LM head (VOCAB_CHUNK_I2=30)
         VOCAB_CHUNK_I2=30,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Llama-3.1-8B: same attention topology as 1B/3B (2x4x1, 8 kv heads, DH=128),
     # so the per-CU KV geometry is unchanged; only the proj/FFN widths grow. Like
@@ -525,6 +539,8 @@ _MODELS = {
         # 32 layers + lm-head are 4.375 GiB, over the 4 GiB one BO can address
         # (it wrapped: every logit NaN). 8 gives four 0.9 GiB groups.
         DECODE_WGROUP=8,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # ===== LFM2-1.2B: a HYBRID conv-attention decoder, whole model ==========
     #
@@ -1223,6 +1239,10 @@ COALESCE = 1
 # Core stack. At K=4096 (qwen3-8b) the seven K-wide L1 activation buffers leave
 # under 8 KiB, so that geometry lowers it; every other model keeps 10240.
 STACK_SIZE = MODEL["DECODE_STACK"]
+# The rms herd calls no C++ kernel, so it does not need the stack the kernels'
+# deepest frame sets for the other herds, and its row buffers need the space at
+# K=4096. aiecc measures each core's stack and refuses one that is too small.
+RMS_STACK_SIZE = min(4096, STACK_SIZE)
 # The attention K and V memtile rings are decoupled (the reference mem_3_1:
 # separate k_mem_buffer / v_mem_buffer, filled by SEPARATE S2MM = inKV_K /
 # inKV_V), so the qk core's K supply is not lock-chained to the kv core's V
@@ -5230,6 +5250,7 @@ def build_module():
                     at=(RMS_PCOL, 2),
                     params=[air_api.rtp(_arm_rms)],
                     rounding_mode=MODEL.get("ROUNDING", "downward"),
+                    stack_size=RMS_STACK_SIZE,
                 )
                 _rms_h.body(_rms_body)
 
