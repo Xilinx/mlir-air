@@ -219,11 +219,10 @@ void copy_bf16_to_bf16(bfloat16 *y, const bfloat16 *y_bf16) {
 // core, but a core runs whichever kernels its herd assigns, so relying on some
 // other entry point having set it is how one path silently keeps flooring.
 //
-// Opt-in per model via -DDECODE_ROUND_NEAREST, and OFF by default, because
-// llama31_8b, qwen25_7b and qwen25_3b score WORSE under round-to-nearest than
-// under the power-up floor (8B top-k gate: 5/5 flooring, 4/5 nearest). The mode
-// a decode wants is a property of that model, not of the kernels. A new model
-// should measure both; if its gate moves, say which it picked in its Makefile.
+// Opt-in per model via -DDECODE_ROUND_NEAREST; without it a decode keeps the
+// power-up floor. Which mode a decode wants is a property of the model, so
+// measure both. A model built with the flag also sets ROUNDING in its
+// fused_decode.py entry, so the herds written in Python round the same way.
 static inline void aie_round_nearest_even() {
 #ifdef DECODE_ROUND_NEAREST
   ::aie::set_rounding(aie::rounding_mode::conv_even);
