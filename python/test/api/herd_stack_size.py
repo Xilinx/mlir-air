@@ -64,3 +64,17 @@ for bad in (0, -16, 1.5, True, "2k"):
 # CHECK: error: herd 'h': stack_size=1.5 is not a positive number of bytes
 # CHECK: error: herd 'h': stack_size=True is not a positive number of bytes
 # CHECK: error: herd 'h': stack_size='2k' is not a positive number of bytes
+
+for big in (2**31, 2**32):
+    try:
+        build(stack_size=big)
+    except ValueError as e:
+        print("error:", e)
+# CHECK: error: herd 'h': stack_size=2147483648 does not fit the i32 stack_size attribute
+# CHECK: error: herd 'h': stack_size=4294967296 does not fit the i32 stack_size attribute
+
+print(
+    "largest:",
+    "stack_size = 2147483647 : i32" in herd_line(build(stack_size=2**31 - 1)),
+)
+# CHECK: largest: True

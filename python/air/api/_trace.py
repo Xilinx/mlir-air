@@ -1996,6 +1996,12 @@ def _parse_stack_size(size, herd_name):
             f"herd '{herd_name or 'herd_0'}': stack_size={size!r} is not a "
             "positive number of bytes"
         )
+    # The attribute is an i32; a larger value would be truncated.
+    if size >= 2**31:
+        raise ValueError(
+            f"herd '{herd_name or 'herd_0'}': stack_size={size} does not fit "
+            "the i32 stack_size attribute"
+        )
     return size
 
 
