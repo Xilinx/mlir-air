@@ -23,6 +23,7 @@
 #include "mlir/IR/Iterators.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 
@@ -470,16 +471,19 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // Whether the sink, or an op waiting for it, uses a value (other than a
   // token) that `def` defines.
   std::optional<llvm::SetVector<Operation *>> sinkAndConsumers;
-  auto sinkUsesResultOf = [&](Operation *def) {
+  auto getSinkAndConsumers = [&]() -> llvm::SetVector<Operation *> & {
     if (!sinkAndConsumers) {
       sinkAndConsumers.emplace();
       sinkAndConsumers->insert(op.getOperation());
       air::walkAsyncTokenConsumers(op.getOperation(), *sinkAndConsumers);
     }
+    return *sinkAndConsumers;
+  };
+  auto sinkUsesResultOf = [&](Operation *def) {
     auto definedByDef = [def](Value v) {
       return v.getDefiningOp() == def && !isa<air::AsyncTokenType>(v.getType());
     };
-    for (Operation *user : *sinkAndConsumers) {
+    for (Operation *user : getSinkAndConsumers()) {
       if (llvm::any_of(user->getOperands(), definedByDef))
         return true;
       llvm::SetVector<Value> above;
@@ -488,6 +492,79 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
         return true;
     }
     return false;
+  };
+  // The sink and the ops waiting for it, also through a yielded token: the
+  // parent's result waits for it. The parent itself is not added, as it holds
+  // ops that may run first.
+  std::optional<llvm::SetVector<Operation *>> sinkAndWaiters;
+  auto getSinkAndWaiters = [&]() -> llvm::SetVector<Operation *> & {
+    if (!sinkAndWaiters) {
+      sinkAndWaiters.emplace();
+      sinkAndWaiters->insert(op.getOperation());
+      SmallVector<Operation *> roots = {op.getOperation()};
+      while (!roots.empty()) {
+        llvm::SetVector<Operation *> found;
+        air::walkAsyncTokenConsumers(roots.pop_back_val(), found);
+        for (Operation *c : found) {
+          if (!sinkAndWaiters->insert(c))
+            continue;
+          Operation *parent = c->getParentOp();
+          if (isa<scf::YieldOp, affine::AffineYieldOp>(c) &&
+              isa<scf::IfOp, scf::ForOp, affine::AffineIfOp,
+                  affine::AffineForOp>(parent))
+            roots.push_back(parent);
+        }
+      }
+    }
+    return *sinkAndWaiters;
+  };
+  // When an op holding channel transfers has finished, so have the accesses
+  // of the transfers' other ends: a conflict of those with the sink orders
+  // the op before the sink. Other ends in the sink, or in an op waiting for
+  // it, finish only after the sink has started, so they order nothing here.
+  std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
+  auto otherEndsConflict = [&](Operation *o) {
+    llvm::SetVector<Value> reads, writes;
+    o->walk([&](air::ChannelInterface ch) {
+      if (!channelOps) {
+        channelOps.emplace();
+        Operation *scope = op->template getParentOfType<FunctionOpInterface>();
+        if (!scope)
+          scope = op->template getParentOfType<ModuleOp>();
+        if (!scope)
+          return;
+        scope->walk([&](air::ChannelInterface c) {
+          (*channelOps)[c.getChanName()].push_back(c.getOperation());
+        });
+      }
+      bool isPut = isa<air::ChannelPutOp>(ch.getOperation());
+      for (Operation *other : (*channelOps)[ch.getChanName()]) {
+        if (isa<air::ChannelPutOp>(other) == isPut)
+          continue;
+        if (llvm::any_of(getSinkAndWaiters(), [&](Operation *later) {
+              return later->isAncestor(other);
+            }))
+          continue;
+        for (Value v : getAllReadAccess(other))
+          reads.insert(v);
+        for (Value v : getAllWriteAccess(other))
+          writes.insert(v);
+      }
+    });
+    if (reads.empty() && writes.empty())
+      return false;
+    analyzeSink();
+    auto anyAlias = [&](const llvm::SetVector<Value> &as,
+                        const llvm::SetVector<Value> &bs) {
+      for (Value a : as)
+        for (Value b : bs)
+          if (mayAlias(a, b))
+            return true;
+      return false;
+    };
+    return anyAlias(writes, *memrefsReadBySinkOp) ||
+           anyAlias(reads, *memrefsWrittenBySinkOp) ||
+           anyAlias(writes, *memrefsWrittenBySinkOp);
   };
   llvm::SetVector<Value> newAsyncDeps; // don't include duplicates
   SmallVector<Value> directDeps;
@@ -523,7 +600,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
             resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
               return llvm::is_contained(*resourcesUsedBySinkOp, r);
             });
-        if (!sharesResource) {
+        if (!sharesResource && !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;
@@ -550,7 +627,8 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
             });
         // No conflict with v's op itself, but the ops v waits for may
         // conflict: wait for those instead.
-        if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource) {
+        if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource &&
+            !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;
