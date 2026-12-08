@@ -5390,13 +5390,19 @@ public:
                                       getChannelGetOpThroughSymbol(c));
         return it->second;
       };
-      // Two phases: channels interleaved within loops first (a block step's
-      // several transfers on one channel), then whole channels concatenated
-      // across the loops a core runs one after the other.
-      for (int phase = 0; phase < 2; phase++)
+      // Three phases: first the channels that fill one L1 buffer, which must
+      // be one channel (two would each take the buffer when their own locks
+      // let them, out of the core's order); then channels interleaved within
+      // loops (a block step's several transfers on one channel); then whole
+      // channels concatenated across the loops a core runs one after the
+      // other.
+      for (int phase = 0; phase < 3; phase++)
         for (unsigned i = 0; i < channelOps.size() - 1; i++) {
           for (unsigned j = i + 1; j < channelOps.size(); j++) {
-            if (!checkIfMergeable(channelOps[i], channelOps[j]))
+            // (concatenation renames, moving no transfer: the two need not
+            // pair up)
+            bool sibling = inSiblingCoreLoops(channelOps[i], channelOps[j]);
+            if (!checkIfMergeable(channelOps[i], channelOps[j], sibling))
               continue;
             std::set<int64_t> merged = pinsOf(channelOps[i]);
             const std::set<int64_t> &jPins = pinsOf(channelOps[j]);
@@ -5408,15 +5414,17 @@ public:
             ArmsRelation arms = armsRelation(channelOps[i], channelOps[j]);
             if (arms == ArmsRelation::Unlike)
               continue;
+            bool oneBuffer = fillOneL1Buffer(channelOps[i], channelOps[j]);
+            if (phase == 0 && !oneBuffer)
+              continue;
             // A core's transfers of the two in loops one after the other that
             // move one buffer or do other work (a row's passes): interleaving
             // would land one loop's data before its loop runs. Such channels
             // share one by concatenation only: when every transfer of one
             // comes before every transfer of the other on both ends, the later
             // is renamed to the earlier, nothing moved.
-            if (arms == ArmsRelation::None &&
-                inSiblingCoreLoops(channelOps[i], channelOps[j])) {
-              if (phase == 0)
+            if (arms == ArmsRelation::None && sibling) {
+              if (phase == 1)
                 continue;
               int order = channelOrder(channelOps[i], channelOps[j]);
               if (order == 0)
@@ -5433,7 +5441,7 @@ public:
                 break;
               continue;
             }
-            if (phase == 1)
+            if (phase == 2)
               continue;
             if (arms == ArmsRelation::None &&
                 !mergeChannels(rewriter, channelOps[i], channelOps[j]))
@@ -5769,7 +5777,8 @@ private:
     return false;
   }
 
-  bool checkIfMergeable(air::ChannelOp chan_a, air::ChannelOp chan_b) {
+  bool checkIfMergeable(air::ChannelOp chan_a, air::ChannelOp chan_b,
+                        bool rename = false) {
     // Check if channels have the same channel_type
     if (!haveSameChannelType(chan_a, chan_b))
       return false;
@@ -5785,9 +5794,9 @@ private:
         getChannelGetOpThroughSymbol(chan_a);
     std::vector<air::ChannelGetOp> b_gets =
         getChannelGetOpThroughSymbol(chan_b);
-    if (a_puts.size() != b_puts.size())
+    if (!rename && a_puts.size() != b_puts.size())
       return false;
-    if (a_gets.size() != b_gets.size())
+    if (!rename && a_gets.size() != b_gets.size())
       return false;
     // A herd marked air.multiplex_l2 has its channels multiplexed in L2 as
     // well, whatever the function's spaces (a superkernel's attention cores,
@@ -5879,6 +5888,21 @@ private:
           return false;
       return true;
     };
+    if (rename) {
+      // Renamed, the two are one channel of one shape: each must reach the
+      // same cores, under the same guards.
+      if (chan_a.getSize() != chan_b.getSize() ||
+          chan_a->getAttr("broadcast_shape") !=
+              chan_b->getAttr("broadcast_shape"))
+        return false;
+      auto sameGuards = [&](auto &xs, auto &ys) {
+        return llvm::all_of(xs, [&](auto x) {
+          return llvm::all_of(
+              ys, [&](auto y) { return areUnderTheSameAffineIfCond(x, y); });
+        });
+      };
+      return sameGuards(a_puts, b_puts) && sameGuards(a_gets, b_gets);
+    }
     for (unsigned i = 0; i < a_puts.size(); i++)
       if (!sameOuterNest(a_puts[i], b_puts[i]))
         return false;
@@ -7158,6 +7182,20 @@ private:
   // row's passes, each using its blocks before the next arrive): moving one
   // loop's transfers into the other's would land its data before its loop
   // runs.
+  // Whether a core's transfers of the two fill one L1 buffer.
+  bool fillOneL1Buffer(air::ChannelOp chan_a, air::ChannelOp chan_b) {
+    auto coreGets = [&](air::ChannelOp c) {
+      SmallVector<Value> out;
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        if (g->getParentOfType<air::HerdOp>())
+          out.push_back(air::resolveBufferRoot(g.getMemref()));
+      return out;
+    };
+    SmallVector<Value> a = coreGets(chan_a);
+    return llvm::any_of(coreGets(chan_b),
+                        [&](Value b) { return llvm::is_contained(a, b); });
+  }
+
   bool inSiblingCoreLoops(air::ChannelOp chan_a, air::ChannelOp chan_b) {
     auto mover = [](scf::ForOp loop) {
       bool only = true;

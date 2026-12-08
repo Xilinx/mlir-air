@@ -317,6 +317,19 @@ air::getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps) {
   return uniqueBDPattern;
 }
 
+SmallVector<Operation *> air::getRerunChain(
+    ArrayRef<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts) {
+  SmallVector<Operation *> chain;
+  for (auto &[rep, task_ops] : repeatCounts)
+    for (int k = 0; k <= rep; k++)
+      for (Operation *op : task_ops)
+        chain.push_back(op);
+  llvm::SetVector<Operation *> unit = wholeCopiesUnit(chain);
+  if (!unit.empty())
+    return SmallVector<Operation *>(unit.begin(), unit.end());
+  return chain;
+}
+
 // The slot of `unit` each transfer of `ops` folds to, or -1. When the chain
 // repeats the unit (getUniqueBDPattern), the transfers take its slots by
 // position: a unit the chain is whole copies of may move one buffer in more

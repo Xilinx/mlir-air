@@ -9007,9 +9007,11 @@ public:
         int64_t bds = 0;
         for (auto &[dma_chan, memcpy_ops] : dma_memcpys_sorted) {
           auto counts = air::getRepeatCounts(memcpy_ops);
-          for (auto &[rep, task_ops] : counts)
-            bds += (counts.size() > 1 && rep > 0 ? rep + 1 : 1) *
-                   (int64_t)task_ops.size();
+          if (counts.size() > 1)
+            bds += air::getRerunChain(counts).size();
+          else
+            for (auto &[rep, task_ops] : counts)
+              bds += task_ops.size();
         }
         int64_t have = targetModel.getNumBDs(tileOp.getCol(), tileOp.getRow());
         if (bds > have && !reruns)
@@ -9205,12 +9207,7 @@ public:
       // releases them in.
       std::optional<SmallVector<Operation *>> unrolledChain;
       if (rerunChains && !infiniteBDLoopMode) {
-        SmallVector<Operation *> chain;
-        for (auto &[rep, task_ops] : repeat_counts)
-          for (int k = 0; k <= rep; k++)
-            for (Operation *op : task_ops)
-              chain.push_back(op);
-        unrolledChain = chain;
+        unrolledChain = air::getRerunChain(repeat_counts);
         infiniteBDLoopMode = true;
         auto all = repeat_counts.front();
         for (auto &rc : llvm::drop_begin(repeat_counts))
