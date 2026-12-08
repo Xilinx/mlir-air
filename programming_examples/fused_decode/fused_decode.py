@@ -1239,6 +1239,10 @@ COALESCE = 1
 # Core stack. At K=4096 (qwen3-8b) the seven K-wide L1 activation buffers leave
 # under 8 KiB, so that geometry lowers it; every other model keeps 10240.
 STACK_SIZE = MODEL["DECODE_STACK"]
+# The rms herd calls no C++ kernel, so it does not need the stack the kernels'
+# deepest frame sets for the other herds, and its row buffers need the space at
+# K=4096. aiecc measures each core's stack and refuses one that is too small.
+RMS_STACK_SIZE = min(4096, STACK_SIZE)
 # The attention K and V memtile rings are decoupled (the reference mem_3_1:
 # separate k_mem_buffer / v_mem_buffer, filled by SEPARATE S2MM = inKV_K /
 # inKV_V), so the qk core's K supply is not lock-chained to the kv core's V
@@ -5246,6 +5250,7 @@ def build_module():
                     at=(RMS_PCOL, 2),
                     params=[air_api.rtp(_arm_rms)],
                     rounding_mode=MODEL.get("ROUNDING", "downward"),
+                    stack_size=RMS_STACK_SIZE,
                 )
                 _rms_h.body(_rms_body)
 
