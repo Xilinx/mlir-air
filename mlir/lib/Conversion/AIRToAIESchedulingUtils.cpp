@@ -484,6 +484,13 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
+    // A core runs its loops one after the other: buffers rotated in two of
+    // them (each loop's ping-pong pair) are two rotations taken in turn, not
+    // one rotation over all four.
+    if ((firstOp->getParentOfType<air::HerdOp>() ||
+         firstOp->getParentOfType<AIE::CoreOp>()) &&
+        loopSiteCount.size() > 1)
+      return false;
 
     // Valid rotation: multiple unique buffers, total ops divisible by buffer
     // count
@@ -625,6 +632,41 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
       outerFactor = n.outer;
     }
 
+  // Whether `o`'s loops run one after the other: on a core, or feeding (or
+  // fed by) a core that takes the channel's transfers in loops one after the
+  // other -- a channel concatenated from two (air-fuse-channels), whose ends
+  // outside the core must keep the core's order.
+  auto onCore = [](Operation *x) {
+    return x->getParentOfType<air::HerdOp>() ||
+           x->getParentOfType<AIE::CoreOp>();
+  };
+  auto isSequential = [&](Operation *x) {
+    if (onCore(x))
+      return true;
+    auto ci = dyn_cast<air::ChannelInterface>(x);
+    if (!ci)
+      return false;
+    auto chan = air::getChannelDeclarationThroughSymbol(ci);
+    if (!chan)
+      return false;
+    // the outermost loops of the channel's transfers, per core (or herd: a
+    // herd's body may still be there beside the cores made from it)
+    llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
+    auto visit = [&](Operation *end) {
+      if (!onCore(end))
+        return;
+      Operation *outer = nullptr, *p = end->getParentOp();
+      for (; p && !isa<AIE::CoreOp, air::HerdOp>(p); p = p->getParentOp())
+        if (isa<scf::ForOp, affine::AffineForOp>(p))
+          outer = p;
+      loops[p].insert(outer);
+    };
+    for (auto g : air::getChannelGetOpThroughSymbol(chan))
+      visit(g);
+    for (auto p : air::getChannelPutOpThroughSymbol(chan))
+      visit(p);
+    return llvm::any_of(loops, [](auto &e) { return e.second.size() > 1; });
+  };
   std::optional<SmallVector<Value>> chainBounds;
   // The fixed loops the last task's transfers repeat in.
   Operation *taskLoop = nullptr;
@@ -654,10 +696,8 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     // trip counts run their transfers loop by loop, not interleaved trip by
     // trip. (A segment's loops are asynchronous: the chain takes sibling
     // loops' transfers in turn, as below.)
-    bool inCore =
-        o->getParentOfType<air::HerdOp>() || o->getParentOfType<AIE::CoreOp>();
     bool otherLoop =
-        inCore && rep > 0 && !n.runTime && n.fixedBelow != taskLoop;
+        rep > 0 && !n.runTime && n.fixedBelow != taskLoop && isSequential(o);
     if (repeatCounts.empty() || repeatCounts.back().first != rep || otherLoop)
       repeatCounts.emplace_back(rep, llvm::SetVector<Operation *>());
     taskLoop = n.runTime ? nullptr : n.fixedBelow;

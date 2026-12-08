@@ -157,6 +157,7 @@ module {
 // A launch of two iterations: a looping core runs its herd's body once per
 // iteration, so its chains are circular (unrolled) within one dispatch.
 
+// CHECK-LABEL: aie.device(npu2)
 // LOOP-LABEL: aie.device(npu2)
 // LOOP: aie.mem
 // LOOP: aie.dma_start(S2MM, 0, ^{{.*}}, ^{{.*}})
@@ -261,6 +262,123 @@ module {
           memref.dealloc %b1 : memref<256xi32, 2>
         }
         memref.dealloc %l2 : memref<1024xi32, 1>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A channel concatenated from two (one stream after the other into a core's
+// loops one after the other): the memtile's sibling put loops keep the core's
+// order, a task each, not interleaved trip by trip.
+
+// CHECK-LABEL: aie.device(npu2)
+// CHECK: aie.memtile_dma
+// CHECK: aie.dma_start(MM2S, 0, ^{{.*}}, ^{{.*}}, repeat_count = 3)
+// CHECK-NEXT: ^
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.dma_bd
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.next_bd
+// CHECK: aie.dma_start(MM2S, 0, ^{{.*}}, ^{{.*}}, repeat_count = 3)
+// LOOP-LABEL: aie.device(npu2)
+
+module {
+  air.channel @to_core [1, 1]
+  func.func @two_streams(%src: memref<1024xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg0) in (%arg1=%c1) args(%a=%src) : memref<1024xi32> {
+      air.segment @seg0 {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c256 = arith.constant 256 : index
+        %c1024 = arith.constant 1024 : index
+        %l2a = memref.alloc() : memref<1024xi32, 1>
+        %l2b = memref.alloc() : memref<1024xi32, 1>
+        scf.for %i = %c0 to %c1024 step %c256 {
+          air.channel.put @to_core[] (%l2a[%i] [%c256] [%c1_0]) {id = 1 : i32} : (memref<1024xi32, 1>)
+        }
+        scf.for %i = %c0 to %c1024 step %c256 {
+          air.channel.put @to_core[] (%l2b[%i] [%c256] [%c1_0]) {id = 2 : i32} : (memref<1024xi32, 1>)
+        }
+        air.herd @herd_0 tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c4_h = arith.constant 4 : index
+          %a1 = memref.alloc() : memref<256xi32, 2>
+          %b1 = memref.alloc() : memref<256xi32, 2>
+          scf.for %j = %c0_h to %c4_h step %c1_h {
+            air.channel.get @to_core[] (%a1[] [] []) {id = 3 : i32} : (memref<256xi32, 2>)
+          }
+          scf.for %j = %c0_h to %c4_h step %c1_h {
+            air.channel.get @to_core[] (%b1[] [] []) {id = 4 : i32} : (memref<256xi32, 2>)
+          }
+          memref.dealloc %a1 : memref<256xi32, 2>
+          memref.dealloc %b1 : memref<256xi32, 2>
+        }
+        memref.dealloc %l2a : memref<1024xi32, 1>
+        memref.dealloc %l2b : memref<1024xi32, 1>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Each of a core's two loops rotates a pair of buffers (ping-pong): two
+// rotations taken one after the other, not one rotation over all four.
+
+// CHECK-LABEL: aie.device(npu2)
+// CHECK: aie.mem(
+// CHECK: aie.dma_start(S2MM, 0, ^{{.*}}, ^{{.*}}, repeat_count = 1)
+// CHECK: aie.dma_start(S2MM, 0, ^{{.*}}, ^{{.*}}, repeat_count = 1)
+// LOOP-LABEL: aie.device(npu2)
+
+module {
+  air.channel @to_core [1, 1]
+  func.func @two_rotations(%src: memref<1024xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg0) in (%arg1=%c1) args(%a=%src) : memref<1024xi32> {
+      air.segment @seg0 {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c256 = arith.constant 256 : index
+        %c1024 = arith.constant 1024 : index
+        %l2a = memref.alloc() : memref<1024xi32, 1>
+        %l2b = memref.alloc() : memref<1024xi32, 1>
+        scf.for %i = %c0 to %c1024 step %c256 {
+          air.channel.put @to_core[] (%l2a[%i] [%c256] [%c1_0]) {id = 1 : i32} : (memref<1024xi32, 1>)
+        }
+        scf.for %i = %c0 to %c1024 step %c256 {
+          air.channel.put @to_core[] (%l2b[%i] [%c256] [%c1_0]) {id = 2 : i32} : (memref<1024xi32, 1>)
+        }
+        air.herd @herd_0 tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c4_h = arith.constant 4 : index
+          %a1 = memref.alloc() : memref<256xi32, 2>
+          %b1 = memref.alloc() : memref<256xi32, 2>
+          %c2_h = arith.constant 2 : index
+          %a2 = memref.alloc() : memref<256xi32, 2>
+          %b2 = memref.alloc() : memref<256xi32, 2>
+          scf.for %j = %c0_h to %c4_h step %c2_h {
+            air.channel.get @to_core[] (%a1[] [] []) {id = 3 : i32} : (memref<256xi32, 2>)
+            air.channel.get @to_core[] (%a2[] [] []) {id = 5 : i32} : (memref<256xi32, 2>)
+          }
+          scf.for %j = %c0_h to %c4_h step %c2_h {
+            air.channel.get @to_core[] (%b1[] [] []) {id = 4 : i32} : (memref<256xi32, 2>)
+            air.channel.get @to_core[] (%b2[] [] []) {id = 6 : i32} : (memref<256xi32, 2>)
+          }
+          memref.dealloc %a2 : memref<256xi32, 2>
+          memref.dealloc %b2 : memref<256xi32, 2>
+          memref.dealloc %a1 : memref<256xi32, 2>
+          memref.dealloc %b1 : memref<256xi32, 2>
+        }
+        memref.dealloc %l2a : memref<1024xi32, 1>
+        memref.dealloc %l2b : memref<1024xi32, 1>
       }
     }
     return
