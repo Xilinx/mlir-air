@@ -138,3 +138,28 @@ def zero_qkv(q, k, v, dq, dk):
     for buf, n in ((q, dq), (k, dk), (v, dk)):
         for i in air.sequential(0, n, LANES):
             buf[i : i + LANES] = 0.0
+
+
+def phi_rope(y, x, lut, heads, dh, x_off=0):
+    """y = x, with Phi-2's rotary pairs rotated in each dh-wide head.
+
+    Head h rotates x[(h % 2) * LANES + i] with x[(h % 2) * LANES + LANES + i]
+    for i < LANES, by lut = [cos | sin] (LANES each). Each product is rounded
+    to bf16 before the add.
+    """
+    for i in air.sequential(0, heads * dh, LANES):
+        y[i : i + LANES] = x[x_off + i : x_off + i + LANES]
+
+    def f(v):
+        return ops.cast(v, f32)
+
+    c, s = lut[0:LANES], lut[LANES : 2 * LANES]
+    for p in air.sequential(0, heads // 2):
+        for odd in range(2):
+            o = p * 2 * dh + odd * (dh + LANES)
+            a = x[x_off + o : x_off + o + LANES]
+            b = x[x_off + o + LANES : x_off + o + 2 * LANES]
+            ac, bs = ops.cast(f(a) * f(c), bf16), ops.cast(f(b) * f(s), bf16)
+            bc, as_ = ops.cast(f(b) * f(c), bf16), ops.cast(f(a) * f(s), bf16)
+            y[o : o + LANES] = ac - bs
+            y[o + LANES : o + 2 * LANES] = bc + as_
