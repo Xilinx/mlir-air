@@ -1736,98 +1736,56 @@ module {
 
 // -----
 
-// No-for-loop (NFL) mode: preserve async dependencies of multiple fused channe put/get ops, by fusing their parent regions.
+// Two matmuls in a row, the second reading the first one's result (%arg3)
+// where the first reads %arg0: their A channels (and B channels) move
+// different L3 buffers the same way. Not fused in time: a fused channel
+// would keep one of the puts, looped twice, and read %arg0 for both.
 
 // CHECK-LABEL: func13
-// CHECK: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// CHECK-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// CHECK-NEXT: affine.apply
-// CHECK-NEXT: air.channel.put async {{.*}} @channel_0
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-// CHECK: %[[FOR2:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// CHECK-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// CHECK-NEXT: affine.apply
-// CHECK-NEXT: air.channel.put async {{.*}} @channel_1
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.put async {{.*}} @channel_0[]
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.put async {{.*}} @channel_1[]
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.put async {{.*}} @channel_12[]
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.put async {{.*}} @channel_13[]
 // CHECK: air.segment
-// CHECK: %[[FOR3:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// CHECK-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// CHECK-NEXT: air.channel.get async {{.*}} @channel_0
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-// CHECK: %[[FOR4:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// CHECK-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// CHECK-NEXT: air.channel.get async {{.*}} @channel_1
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-// CHECK-NEXT: scf.yield
-// CHECK-NEXT: }
-
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.get async {{.*}} @channel_0[]
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.get async {{.*}} @channel_1[]
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.get async {{.*}} @channel_12[]
+// CHECK-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// CHECK: air.channel.get async {{.*}} @channel_13[]
 // AGGRESSIVE-LABEL: func13
-// AGGRESSIVE: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// AGGRESSIVE-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// AGGRESSIVE-NEXT: affine.apply
-// AGGRESSIVE-NEXT: air.channel.put async {{.*}} @channel_0
-// AGGRESSIVE-NEXT: affine.apply
-// AGGRESSIVE-NEXT: affine.apply
-// AGGRESSIVE-NEXT: air.channel.put async {{.*}} @channel_0
-// AGGRESSIVE-NEXT: air.wait_all
-// AGGRESSIVE-NEXT: scf.yield
-// AGGRESSIVE-NEXT: }
-// AGGRESSIVE-NEXT: scf.yield
-// AGGRESSIVE-NEXT: }
+// AGGRESSIVE: scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
+// AGGRESSIVE-COUNT-4: air.channel.put async {{.*}} @channel_0
 // AGGRESSIVE: air.segment
-// AGGRESSIVE: %[[FOR2:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// AGGRESSIVE-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
+// AGGRESSIVE: scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
 // AGGRESSIVE-NEXT: air.channel.get async {{.*}} @channel_0
 // AGGRESSIVE-NEXT: air.channel.get async {{.*}} @channel_0
-// AGGRESSIVE-NEXT: air.wait_all
-// AGGRESSIVE-NEXT: scf.yield
-// AGGRESSIVE-NEXT: }
-// AGGRESSIVE-NEXT: scf.yield
-// AGGRESSIVE-NEXT: }
-
+// AGGRESSIVE-NEXT: air.channel.get async {{.*}} @channel_0
+// AGGRESSIVE-NEXT: air.channel.get async {{.*}} @channel_0
 // AGGL1-LABEL: func13
-// AGGL1: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: affine.apply
-// AGGL1-NEXT: air.channel.put async {{.*}} @channel_0
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-// AGGL1: %[[FOR2:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: affine.apply
-// AGGL1-NEXT: air.channel.put async {{.*}} @channel_1
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.put async {{.*}} @channel_0[]
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.put async {{.*}} @channel_1[]
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.put async {{.*}} @channel_12[]
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.put async {{.*}} @channel_13[]
 // AGGL1: air.segment
-// AGGL1: %[[FOR3:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: air.channel.get async {{.*}} @channel_0
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-// AGGL1: %[[FOR4:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: %[[FOR1:.*]] = scf.for %{{.*}} = %c0{{.*}} to %c4{{.*}} step %c1{{.*}}
-// AGGL1-NEXT: air.channel.get async {{.*}} @channel_1
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-// AGGL1-NEXT: scf.yield
-// AGGL1-NEXT: }
-
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.get async {{.*}} @channel_0[]
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.get async {{.*}} @channel_1[]
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.get async {{.*}} @channel_12[]
+// AGGL1-NOT: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}}
+// AGGL1: air.channel.get async {{.*}} @channel_13[]
 #map = affine_map<()[s0] -> (s0 * 256)>
 #map1 = affine_map<()[s0] -> (s0 * 128)>
 #map2 = affine_map<()[s0] -> (s0 * 64)>

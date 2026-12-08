@@ -5390,36 +5390,59 @@ public:
                                       getChannelGetOpThroughSymbol(c));
         return it->second;
       };
-      for (unsigned i = 0; i < channelOps.size() - 1; i++) {
-        for (unsigned j = i + 1; j < channelOps.size(); j++) {
-          if (!checkIfMergeable(channelOps[i], channelOps[j]))
-            continue;
-          std::set<int64_t> merged = pinsOf(channelOps[i]);
-          const std::set<int64_t> &jPins = pinsOf(channelOps[j]);
-          merged.insert(jPins.begin(), jPins.end());
-          if (merged.size() > 1)
-            continue;
-          // Channels of exclusive arms merge by renaming when alike, and not
-          // at all otherwise; others by time multiplexing.
-          ArmsRelation arms = armsRelation(channelOps[i], channelOps[j]);
-          if (arms == ArmsRelation::Unlike)
-            continue;
-          // A core's transfers of the two into one buffer, in loops one after
-          // the other (its passes over a row, each a block at a time into one
-          // buffer): interleaving would land one loop's blocks in that buffer
-          // while the other's are still in use. Such channels share one only
-          // by sequential-loops.
-          if (arms == ArmsRelation::None &&
-              inSiblingCoreLoops(channelOps[i], channelOps[j]))
-            continue;
-          if (arms == ArmsRelation::None &&
-              !mergeChannels(rewriter, channelOps[i], channelOps[j]))
-            continue;
-          invalidateChannelIndex();
-          chan_merge_map[channelOps[j]] = channelOps[i];
-          pinsOf(channelOps[i]) = merged;
+      // Two phases: channels interleaved within loops first (a block step's
+      // several transfers on one channel), then whole channels concatenated
+      // across the loops a core runs one after the other.
+      for (int phase = 0; phase < 2; phase++)
+        for (unsigned i = 0; i < channelOps.size() - 1; i++) {
+          for (unsigned j = i + 1; j < channelOps.size(); j++) {
+            if (!checkIfMergeable(channelOps[i], channelOps[j]))
+              continue;
+            std::set<int64_t> merged = pinsOf(channelOps[i]);
+            const std::set<int64_t> &jPins = pinsOf(channelOps[j]);
+            merged.insert(jPins.begin(), jPins.end());
+            if (merged.size() > 1)
+              continue;
+            // Channels of exclusive arms merge by renaming when alike, and not
+            // at all otherwise; others by time multiplexing.
+            ArmsRelation arms = armsRelation(channelOps[i], channelOps[j]);
+            if (arms == ArmsRelation::Unlike)
+              continue;
+            // A core's transfers of the two in loops one after the other that
+            // move one buffer or do other work (a row's passes): interleaving
+            // would land one loop's data before its loop runs. Such channels
+            // share one by concatenation only: when every transfer of one
+            // comes before every transfer of the other on both ends, the later
+            // is renamed to the earlier, nothing moved.
+            if (arms == ArmsRelation::None &&
+                inSiblingCoreLoops(channelOps[i], channelOps[j])) {
+              if (phase == 0)
+                continue;
+              int order = channelOrder(channelOps[i], channelOps[j]);
+              if (order == 0)
+                continue;
+              air::ChannelOp first = order > 0 ? channelOps[i] : channelOps[j];
+              air::ChannelOp later = order > 0 ? channelOps[j] : channelOps[i];
+              (void)mlir::SymbolTable::replaceAllSymbolUses(
+                  later.getOperation(), mlir::SymbolTable::getSymbolName(first),
+                  later->getParentOfType<ModuleOp>());
+              invalidateChannelIndex();
+              chan_merge_map[later] = first;
+              pinsOf(first) = merged;
+              if (later == channelOps[i])
+                break;
+              continue;
+            }
+            if (phase == 1)
+              continue;
+            if (arms == ArmsRelation::None &&
+                !mergeChannels(rewriter, channelOps[i], channelOps[j]))
+              continue;
+            invalidateChannelIndex();
+            chan_merge_map[channelOps[j]] = channelOps[i];
+            pinsOf(channelOps[i]) = merged;
+          }
         }
-      }
       lastMergedAfter.clear();
       mergedClones.clear();
       movedTokens.clear();
@@ -5985,6 +6008,17 @@ private:
       return tiedOper;
     return nullptr;
   }
+  // Whether two memrefs are one buffer: the same value once hierarchy
+  // arguments are traced to the operands they are tied to.
+  bool memrefsAreTheSameBuffer(Value a, Value b) {
+    auto root = [&](Value v) {
+      while (Value o = getHierOperandFromHierBlockArgument(
+                 llvm::dyn_cast_if_present<BlockArgument>(v)))
+        v = o;
+      return v;
+    };
+    return root(a) == root(b);
+  }
   // Returns true if the two memref values are affinitive to the same DMA
   // channel. This is used to determine whether DMA operations between them can
   // share the same channel.
@@ -6172,6 +6206,19 @@ private:
     for (unsigned i = 0; i < a_gets.size(); i++)
       if ((!areUnderTheSameAffineIfCond(a_gets[i], b_gets[i])))
         return notMergeable;
+    // A temporal merge keeps one channel's transfers outside herds and erases
+    // the other's, so the two must move one buffer. Affinity is not enough:
+    // any two L3 buffers are affinitive to the shim's channels, and merging
+    // transfers into two of them would fill one twice and the other never.
+    auto sameBufferOutsideHerds = [&](auto aOp, auto bOp) {
+      if (aOp->template getParentOfType<air::HerdOp>() ||
+          bOp->template getParentOfType<air::HerdOp>())
+        return true;
+      return memrefsAreTheSameBuffer(aOp.getMemref(), bOp.getMemref());
+    };
+    if (!sameBufferOutsideHerds(a_puts[0], b_puts[0]) ||
+        !sameBufferOutsideHerds(a_gets[0], b_gets[0]))
+      return notMergeable;
     // Prevent temporal merge when channel puts read from the same non-L3
     // buffer (same SSA value) in sibling loops at the same nesting depth but
     // in different loop bodies. The buffer may contain different data in each
@@ -7054,10 +7101,74 @@ private:
     b->erase();
   }
 
-  // Whether some core-side (in-herd) transfers of chan_a and chan_b move
-  // one buffer and sit in different loops, neither inside the other: loops
-  // a core runs one after the other.
+  // 1 when every transfer of chan_a comes before every transfer of chan_b
+  // in program order on each end (their ancestors in the nearest common
+  // block, a's first), -1 the other way round, 0 otherwise.
+  int channelOrder(air::ChannelOp chan_a, air::ChannelOp chan_b) {
+    auto ops = [&](air::ChannelOp c) {
+      SmallVector<Operation *> out;
+      for (auto p : getChannelPutOpThroughSymbol(c))
+        out.push_back(p);
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        out.push_back(g);
+      return out;
+    };
+    auto before = [](Operation *x, Operation *y) -> int {
+      Region *common = x->getParentRegion();
+      while (common && !common->isAncestor(y->getParentRegion()))
+        common = common->getParentOp()
+                     ? common->getParentOp()->getParentRegion()
+                     : nullptr;
+      if (!common)
+        return 0;
+      Operation *ax = common->findAncestorOpInRegion(*x);
+      Operation *ay = common->findAncestorOpInRegion(*y);
+      if (!ax || !ay || ax == ay || ax->getBlock() != ay->getBlock())
+        return 0;
+      // (in one loop's body, the two alternate trip by trip: not one
+      // before the other)
+      for (Operation *p = common->getParentOp();
+           p &&
+           !isa<air::HerdOp, air::SegmentOp, air::LaunchOp, func::FuncOp>(p);
+           p = p->getParentOp())
+        if (isa<LoopLikeOpInterface>(p))
+          return 0;
+      return ax->isBeforeInBlock(ay) ? 1 : -1;
+    };
+    // Pairs on one end only: a put against the other's puts, a get against
+    // the other's gets (a put and a get of different ends are not ordered by
+    // program order).
+    int order = 0;
+    auto aOps = ops(chan_a), bOps = ops(chan_b);
+    for (Operation *x : aOps)
+      for (Operation *y : bOps) {
+        if (isa<air::ChannelPutOp>(x) != isa<air::ChannelPutOp>(y))
+          continue;
+        int o = before(x, y);
+        if (o == 0 || (order != 0 && o != order))
+          return 0;
+        order = o;
+      }
+    return order;
+  }
+
+  // Whether some core-side (in-herd) transfers of chan_a and chan_b sit in
+  // different loops, neither inside the other -- loops a core runs one after
+  // the other -- that move one buffer or do work besides moving data (a
+  // row's passes, each using its blocks before the next arrive): moving one
+  // loop's transfers into the other's would land its data before its loop
+  // runs.
   bool inSiblingCoreLoops(air::ChannelOp chan_a, air::ChannelOp chan_b) {
+    auto mover = [](scf::ForOp loop) {
+      bool only = true;
+      loop->walk([&](Operation *o) {
+        if (!isa<air::ChannelInterface, air::MemcpyInterface, scf::ForOp,
+                 scf::YieldOp, air::WaitAllOp>(o) &&
+            !air::isPure(o))
+          only = false;
+      });
+      return only;
+    };
     auto coreOps = [&](air::ChannelOp c) {
       SmallVector<air::ChannelInterface> out;
       for (auto p : getChannelPutOpThroughSymbol(c))
@@ -7070,13 +7181,13 @@ private:
     };
     for (air::ChannelInterface x : coreOps(chan_a))
       for (air::ChannelInterface y : coreOps(chan_b)) {
-        if (x.getMemref() != y.getMemref())
-          continue;
         auto lx = x->getParentOfType<scf::ForOp>();
         auto ly = y->getParentOfType<scf::ForOp>();
         if (!lx || !ly || lx == ly)
           continue;
-        if (!lx->isAncestor(ly) && !ly->isAncestor(lx))
+        if (lx->isAncestor(ly) || ly->isAncestor(lx))
+          continue;
+        if (x.getMemref() == y.getMemref() || !mover(lx) || !mover(ly))
           return true;
       }
     return false;

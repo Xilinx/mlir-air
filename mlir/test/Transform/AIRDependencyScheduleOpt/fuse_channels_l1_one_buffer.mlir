@@ -9,9 +9,10 @@
 
 // A core's two passes over a row, a block at a time into one L1 buffer, each
 // block used by the pass's work before the next arrives. Time-multiplexing
-// the two channels would interleave the second pass's gets into the first
-// loop, landing its blocks in the buffer the first pass still reads: the
-// channels stay apart (sequential-loops may share them later).
+// the two channels by interleaving would move the second pass's gets into the
+// first loop, landing its blocks in the buffer the first pass still reads.
+// The second channel is concatenated to the first instead: renamed, each get
+// left in its loop.
 // CHECK-LABEL: @two_passes_one_buffer
 // CHECK: air.herd
 // CHECK: scf.for
@@ -19,7 +20,7 @@
 // CHECK-NOT: air.channel.get
 // CHECK: scf.yield
 // CHECK: scf.for
-// CHECK-NEXT: air.channel.get {{.*}}@chan_b
+// CHECK-NEXT: air.channel.get {{.*}}@chan_a
 module {
   air.channel @chan_a [1, 1]
   air.channel @chan_b [1, 1]
