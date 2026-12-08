@@ -1380,6 +1380,7 @@ class HerdContext:
         at=None,
         params=None,
         rounding_mode=None,
+        stack_size=None,
     ):
         self.dims = parse_grid(iterable)
         if len(self.dims) > 2:
@@ -1389,6 +1390,7 @@ class HerdContext:
         self.name = name or "herd_0"
         self.at = _parse_herd_anchor(at)
         self.rounding_mode = _parse_rounding_mode(rounding_mode, name)
+        self.stack_size = _parse_stack_size(stack_size, name)
         self.params = _parse_herd_params(params, self.name)
         self.target = resolve_target(target) if target else current_target()
         self.grid = tuple(d.count for d in self.dims)
@@ -1790,6 +1792,16 @@ class HerdContext:
             herd_body.attributes["x_loc"] = IntegerAttr.get(_T.i64(), col)
             herd_body.attributes["y_loc"] = IntegerAttr.get(_T.i64(), row)
 
+        # stack_size sizes the herd's cores in air-to-aie, instead of the
+        # pass option's size for the whole design.
+        if herd_self.stack_size is not None:
+            from air.ir import IntegerAttr
+            from air.dialects.air import T as _T
+
+            herd_body.attributes["stack_size"] = IntegerAttr.get(
+                _T.i32(), herd_self.stack_size
+            )
+
         # After link_with, because pruning rebuilds the op and carries its
         # attributes across.
         prune_unused_operands(herd_body)
@@ -1914,6 +1926,7 @@ def herd(
     at=None,
     params=None,
     rounding_mode=None,
+    stack_size=None,
 ):
     """A herd of cores over ``iterable``, strip-mined onto the physical array.
 
@@ -1935,6 +1948,11 @@ def herd(
     ``arith`` rounding mode name ("downward", "to_nearest_even", ...): each
     such op carries it as its ``roundingmode``. Absent, the compiler chooses.
     A herd standing in for a C++ kernel passes the mode that kernel runs in.
+
+    ``stack_size=`` is the stack, in bytes, of each of the herd's cores. Absent,
+    the cores take the stack the compile gives the whole design, which has to
+    fit the deepest frame of any herd; a herd that needs less can give the
+    difference back to its buffers.
     """
     return HerdContext(
         iterable,
@@ -1945,6 +1963,7 @@ def herd(
         at=at,
         params=params,
         rounding_mode=rounding_mode,
+        stack_size=stack_size,
     )
 
 
@@ -1967,6 +1986,17 @@ def _parse_rounding_mode(mode, herd_name):
             f"arith rounding mode; use one of {sorted(_ROUNDING_MODES)}"
         )
     return _ROUNDING_MODES[mode]
+
+
+def _parse_stack_size(size, herd_name):
+    if size is None:
+        return None
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise ValueError(
+            f"herd '{herd_name or 'herd_0'}': stack_size={size!r} is not a "
+            "positive number of bytes"
+        )
+    return size
 
 
 def _require_allocatable(dtype, what):
