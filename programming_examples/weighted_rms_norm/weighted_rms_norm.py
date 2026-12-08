@@ -83,9 +83,8 @@ def build_launch(M, N, dtype=bf16, vector=16, herd_x=1):
                         r = it + tx * rows_per_tile
                         ops.load(row, X[r : r + 1, :])
 
-                        # The square is bf16 and the accumulation f32, which is
-                        # the predecessor's split.
-                        acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
+                        x = ops.cast(row[:], f32)
+                        acc[:] = ops.reduce_add(x * x)
                         rstd[:] = ops.cast(ops.rsqrt(acc[:] * (1.0 / N) + EPS), dtype)
 
                         out[:] = row[:] * rstd[:] * weight[:]
