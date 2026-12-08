@@ -948,12 +948,27 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       }
 
       // A herd in a loop -- of its segment, or around its launch in the host
-      // function -- runs its body several times in one dispatch.
-      for (Operation *p = h->getParentOp(); p; p = p->getParentOp())
-        if (isa<scf::ForOp, affine::AffineForOp, scf::WhileOp>(p)) {
+      // function -- runs its body several times in one dispatch; so does one
+      // in a launch of several iterations, its core looping (emit_while) over
+      // them.
+      auto severalIterations = [](air::LaunchOp launch) {
+        return llvm::any_of(launch.getSizeOperands(), [](Value size) {
+          auto n = getConstantIntValue(size);
+          return !n || *n > 1;
+        });
+      };
+      for (Operation *p = h->getParentOp(); p; p = p->getParentOp()) {
+        auto launch = dyn_cast<air::LaunchOp>(p);
+        if (isa<scf::ForOp, affine::AffineForOp, scf::WhileOp>(p) ||
+            (launch && options.emit_while && severalIterations(launch))) {
           core->setAttr("air.reruns", builder.getUnitAttr());
           break;
         }
+      }
+      // A core looping over its body (emit_while) runs it again in the next
+      // dispatch, on the DMA chains the first one left.
+      if (options.emit_while)
+        core->setAttr("air.loops", builder.getUnitAttr());
 
       // Collect IDs from all parent hierarchy ops (Launch, Segment, etc.).
       // These values become compile-time constants and don't need RTP slots.
@@ -8980,11 +8995,14 @@ public:
     // once, and the next run's transfers would never start. Each channel's
     // tasks are unrolled into one circular chain instead (below). The tile's
     // BDs are shared by all its channels, so the chains must fit together.
+    // A looping core runs its body again in the next dispatch, too: its
+    // chains are unrolled where they fit, and otherwise serve one dispatch.
     bool rerunChains = false;
     if constexpr (std::is_same_v<dmaAllocatorTy, air::TileDMAAllocator>) {
       auto tileOp = dyn_cast<AIE::TileOp>(tile.getOperation());
       AIE::CoreOp core = tileOp ? tileOp.getCoreOp() : AIE::CoreOp();
-      if (core && core->hasAttr("air.reruns")) {
+      bool reruns = core && core->hasAttr("air.reruns");
+      if (core && (reruns || core->hasAttr("air.loops"))) {
         rerunChains = true;
         int64_t bds = 0;
         for (auto &[dma_chan, memcpy_ops] : dma_memcpys_sorted) {
@@ -8994,7 +9012,9 @@ public:
                    (int64_t)task_ops.size();
         }
         int64_t have = targetModel.getNumBDs(tileOp.getCol(), tileOp.getRow());
-        if (bds > have)
+        if (bds > have && !reruns)
+          rerunChains = false;
+        else if (bds > have)
           return core.emitOpError("runs its herd's body several times in one "
                                   "dispatch, so each of its DMA channels "
                                   "chains its transfers, unrolled by their "

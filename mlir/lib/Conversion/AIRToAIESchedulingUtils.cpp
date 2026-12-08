@@ -309,6 +309,9 @@ air::getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps) {
     idx++;
     idx %= uniqueBDPattern.size();
   }
+  // A chain that stops inside a copy of the unit is not copies of it.
+  if (idx != 0)
+    return wholeCopiesUnit(memcpyIOps.getArrayRef());
 
   // Repeating BD chain successfully detected.
   return uniqueBDPattern;
@@ -360,6 +363,45 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   }
 
   auto uniqueMemcpyIPattern = getUniqueBDPattern(memcpyIOps);
+  // A core runs its loops one after the other: a transfer of one loop folds
+  // onto a BD of another only if the BD's task repeats it, so transfers in
+  // fixed loops fold only onto BDs of the same outermost fixed loop (below
+  // all the transfers' common region; run-time loops chain as below).
+  if (!uniqueMemcpyIPattern.empty()) {
+    SmallVector<Operation *> all(allOps.begin(), allOps.end());
+    Region *region = air::findCommonRegionContainingAllAncestors(all);
+    // The outermost fixed loop of `o` below `region`, or `o` itself when a
+    // run-time loop holds it (or no loop does) or it is not on a core.
+    auto fixedLoop = [&](Operation *o) -> Operation * {
+      if (!region || (!o->getParentOfType<air::HerdOp>() &&
+                      !o->getParentOfType<AIE::CoreOp>()))
+        return nullptr;
+      Operation *outer = nullptr;
+      for (Operation *p = o->getParentOp();
+           p && region->isAncestor(p->getParentRegion());
+           p = p->getParentOp()) {
+        auto scfFor = dyn_cast<scf::ForOp>(p);
+        auto affineFor = dyn_cast<affine::AffineForOp>(p);
+        if (scfFor && !air::getStaticScfForTripCountAsInt(scfFor))
+          return nullptr;
+        if ((affineFor && affineFor.hasConstantBounds()) || scfFor)
+          outer = p;
+        else if (affineFor)
+          return nullptr;
+      }
+      return outer;
+    };
+    auto slots = getUnitSlots(allOps, uniqueMemcpyIPattern.getArrayRef());
+    for (auto [o, slot] : llvm::zip_equal(allOps, slots)) {
+      if (slot < 0)
+        continue;
+      Operation *a = fixedLoop(o), *b = fixedLoop(uniqueMemcpyIPattern[slot]);
+      if (a && b && a != b) {
+        uniqueMemcpyIPattern.clear();
+        break;
+      }
+    }
+  }
   if (!uniqueMemcpyIPattern.empty())
     memcpyIOps = uniqueMemcpyIPattern;
 
@@ -571,6 +613,8 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     }
 
   std::optional<SmallVector<Value>> chainBounds;
+  // The fixed loops the last task's transfers repeat in.
+  Operation *taskLoop = nullptr;
   for (auto [o, n, same] : llvm::zip_equal(memcpyIOpVec, nests, foldsAlike)) {
     int tripCount = n.inner * (n.runTime && sameOuter ? 1 : n.outer);
     // In English, repeat count is trip count minus one.
@@ -592,8 +636,18 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     }
     if (!same)
       rep = air::kUnsupportedRunTimeRepeatCount;
-    if (repeatCounts.empty() || repeatCounts.back().first != rep)
+    // A core runs its loops one after the other, so there transfers repeated
+    // by fixed loops share a task only within one loop: two loops with equal
+    // trip counts run their transfers loop by loop, not interleaved trip by
+    // trip. (A segment's loops are asynchronous: the chain takes sibling
+    // loops' transfers in turn, as below.)
+    bool inCore =
+        o->getParentOfType<air::HerdOp>() || o->getParentOfType<AIE::CoreOp>();
+    bool otherLoop =
+        inCore && rep > 0 && !n.runTime && n.fixedBelow != taskLoop;
+    if (repeatCounts.empty() || repeatCounts.back().first != rep || otherLoop)
       repeatCounts.emplace_back(rep, llvm::SetVector<Operation *>());
+    taskLoop = n.runTime ? nullptr : n.fixedBelow;
     repeatCounts.back().second.insert(o);
   }
 
@@ -953,11 +1007,15 @@ bool air::buffersShareRotation(air::ChannelOp chan, Value a, Value b) {
     return true;
   air::ChannelInterface first;
   bool onA = false, onB = false, rotate = true;
+  // Which of the two buffers each block moves.
+  llvm::SmallDenseMap<Block *, std::pair<bool, bool>> byBlock;
   auto visit = [&](air::ChannelInterface op) {
     Value root = air::resolveBufferRoot(op.getMemref());
     if (root != a && root != b)
       return;
     (root == a ? onA : onB) = true;
+    auto &moved = byBlock[op->getBlock()];
+    (root == a ? moved.first : moved.second) = true;
     if (!first)
       first = op;
     else if (!air::chansPartOfSameRotation(first, op))
@@ -971,6 +1029,13 @@ bool air::buffersShareRotation(air::ChannelOp chan, Value a, Value b) {
     visit(get);
   for (auto put : getChannelPutOpThroughSymbol(chan))
     visit(put);
+  // A block that moves one of the buffers and not the other (a core's pass
+  // over one of them, as its loops one after the other do) could take every
+  // shared credit for that one, and refill it before its first fill is read.
+  if (llvm::any_of(byBlock, [](auto &entry) {
+        return entry.second.first != entry.second.second;
+      }))
+    rotate = false;
   return onA && onB && rotate;
 }
 
