@@ -193,3 +193,36 @@ func.func @put_awaited_through_if(%dst: memref<64xi32>, %other: memref<64xi32>, 
   }
   return
 }
+
+// The put reading %buf waits for the get that writes it, the other end of the
+// herd's put. The get orders the herd's transfer before the put, so the herd
+// is not kept as a dependency of its own (keeping it, a later pass leaves the
+// herd's L1 buffer outside the herd).
+// CHECK-LABEL: func.func @other_end_already_awaited
+// CHECK: %[[G:.*]] = air.channel.get async [%{{[a-z0-9_]+}}] @k[]
+// CHECK: air.channel.put async [%[[G]]] @l[]
+
+air.channel @k [1, 1]
+air.channel @l [1, 1]
+func.func @other_end_already_awaited(%out: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%o=%out) : memref<64xi32> {
+    %ts = air.segment @seg async args(%so=%o) : memref<64xi32> {
+      %c1_s = arith.constant 1 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %t1, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 2 : i32>
+        air.execute_terminator %m : memref<64xi32, 2 : i32>
+      }
+      %h = air.herd @h async [%t1] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hl=%l1) : memref<64xi32, 2 : i32> {
+        %p = air.channel.put async @k[%x, %y] (%hl[] [] []) : (memref<64xi32, 2 : i32>)
+      }
+      %g = air.channel.get async [%t0] @k[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+      %q = air.channel.put async [%g, %h] @l[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+    }
+  }
+  return
+}

@@ -522,6 +522,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // of the transfers' other ends: a conflict of those with the sink orders
   // the op before the sink. Other ends in the sink, or in an op waiting for
   // it, finish only after the sink has started, so they order nothing here.
+  // Nor do other ends in another op the sink waits for: that op orders them.
   std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
   auto otherEndsConflict = [&](Operation *o) {
     llvm::SetVector<Value> reads, writes;
@@ -543,6 +544,11 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
           continue;
         if (llvm::any_of(getSinkAndWaiters(), [&](Operation *later) {
               return later->isAncestor(other);
+            }))
+          continue;
+        if (llvm::any_of(op.getAsyncDependencies(), [&](Value dep) {
+              Operation *before = dep.getDefiningOp();
+              return before && before != o && before->isAncestor(other);
             }))
           continue;
         for (Value v : getAllReadAccess(other))
