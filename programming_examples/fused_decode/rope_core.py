@@ -7,6 +7,8 @@ import sys
 import types
 
 from air import api as air
+from air.api import ops
+from air.api.types import bf16, f32
 
 # programming_examples/ is imported as the air_examples package.
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
@@ -35,13 +37,16 @@ def rope_compute(
     qk_norm=None,
     qkv_bias=False,
     weight_last=False,
+    v_norm=None,
 ):
     """q, k, v = RoPE(q), RoPE(k), v of one token's qkv = [q | k | v].
 
     rope_w holds the [cos | sin] table of rope_dim, followed by the q and k
     norm weights (qk_norm "head": one dh row each; "full": dq then dk) or the
     [q | k | v] bias. q gets q_pad zero heads after each group of q_per_group.
-    The norm and the bias are applied to qkv in place.
+    v_norm, if given, is 1/d for d the width a V head really has (a float, or
+    a 1-element f32 buffer): each V head is RMS-normalized without a weight.
+    The norms and the bias are applied to qkv in place.
     """
     dq = kv_heads * q_per_group * dh
     dk = kv_heads * dh
@@ -72,8 +77,60 @@ def rope_compute(
             q[h * group + i : h * group + i + LANES] = 0.0
     for h in air.sequential(0, kv_heads):
         rope_rotate(qkv, rope_w, k, dh, rope_dim, x_off=dq + h * dh, out_off=h * dh)
+    if v_norm is not None:
+        _v_norm(qkv, dq + dk, dh, kv_heads, v_norm, scope)
     for i in air.sequential(0, dk, LANES):
         v[i : i + LANES] = qkv[dq + dk + i : dq + dk + i + LANES]
+
+
+def _v_norm(x, off, dh, heads, inv_d, scope):
+    """x[h] = x[h] * bf16(rsqrt(sum(x[h]^2) * inv_d + eps)) for each dh head."""
+    acc = air.alloc([LANES], f32, scope=scope, vector=LANES)
+    ss = air.alloc([1], f32, scope=scope)
+    r = air.alloc([1], bf16, scope=scope)
+    scale = inv_d if isinstance(inv_d, float) else inv_d[0:1]
+    for h in air.sequential(0, heads):
+        base = off + h * dh
+        ops.fill(acc, 0.0)
+        for i in air.sequential(0, dh, LANES):
+            xi = ops.cast(x[base + i : base + i + LANES], f32)
+            acc[:] = ops.fma(xi, xi, acc[:])
+        ss[:] = ops.reduce_add(acc[:])
+        r[:] = ops.cast(ops.rsqrt(ss[:] * scale + QK_NORM_EPS), bf16)
+        for i in air.sequential(0, dh, LANES):
+            x[base + i : base + i + LANES] = x[base + i : base + i + LANES] * r[0:1]
+    for buf in (acc, ss, r):
+        air.dealloc(buf)
+
+
+def spread_swa_heads(qkv, *, dh, swa_dh, kv_heads, q_per_group):
+    """Spread compact swa_dh-wide heads in place into their dh slots.
+
+    q and k become [lo | 0 | hi | 0], so the (i, i + dh/2) rotation pairs the
+    head's own (i, i + swa_dh/2); v becomes [v | 0]. The last head moves first,
+    so no slot is written before the compact head under it has moved.
+    """
+    half = swa_dh // 2
+    nqk = kv_heads * (q_per_group + 1)
+
+    def copy(dst, src, n):
+        for i in air.sequential(0, n, LANES):
+            qkv[dst + i : dst + i + LANES] = qkv[src + i : src + i + LANES]
+
+    def zero(dst, n):
+        for i in air.sequential(0, n, LANES):
+            qkv[dst + i : dst + i + LANES] = 0.0
+
+    for j in air.sequential(0, kv_heads):
+        h = nqk + kv_heads - 1 - j
+        copy(h * dh, h * swa_dh, swa_dh)
+        zero(h * dh + swa_dh, dh - swa_dh)
+    for j in air.sequential(0, nqk):
+        dst, src = (nqk - 1 - j) * dh, (nqk - 1 - j) * swa_dh
+        copy(dst + dh // 2, src + half, half)
+        copy(dst, src, half)
+        zero(dst + half, dh // 2 - half)
+        zero(dst + dh // 2 + half, dh // 2 - half)
 
 
 def zero_qkv(q, k, v, dq, dk):
