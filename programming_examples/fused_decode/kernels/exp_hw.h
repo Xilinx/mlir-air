@@ -27,6 +27,10 @@ static inline aie::accum<accfloat, 16> exp_hw(aie::vector<bf16, 16> x) {
   ca = aie::mac(ca, c, m);
   c = ca.template to_vector<bf16>();
   e = aie::mul(e, c).template to_vector<bf16>();
+  // Exactly 1 at x = 0: the softmax's correction for a block that leaves the
+  // running max where it was, which must keep the earlier keys' weight.
+  e = aie::select(e, aie::broadcast<bf16, 16>((bf16)1.0f),
+                  aie::eq(x, aie::zeros<bf16, 16>()));
   aie::accum<accfloat, 16> a;
   a.from_vector(e);
   return a;

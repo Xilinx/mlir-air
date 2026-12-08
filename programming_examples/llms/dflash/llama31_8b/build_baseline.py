@@ -76,6 +76,8 @@ def main():
             "-DMODEL_TYPE=LLAMA_3_1_8B",
             "-D__AIE_API_AIE_ADF_HPP__",
             "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
+            # As the upstream decode's Makefile builds them.
+            "-DDECODE_ROUND_NEAREST",
             "-DGLU_SLICE_EXPECTED=" + glu,
             "-I" + os.environ["MLIR_AIE_INSTALL_DIR"] + "/include",
             "-I" + str(FUSED / "kernels"),
