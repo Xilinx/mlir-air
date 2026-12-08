@@ -287,6 +287,10 @@ def build_module(nl):
                             stg = air.alloc([STG], f32, scope=p)
                             yp = air.alloc([YW], f32, scope=p)
                             cb = air.alloc([128], i32, scope=p)
+                            # core B receives the cascade into its own buffer:
+                            # a put and a get on one buffer in the two branches
+                            # cannot be ordered
+                            cr = air.alloc([128], i32, scope=p)
                             xr = air.alloc([512], f32, scope=p)
                             cnt = air.alloc([16], i32, scope=p)
                             gs = air.alloc([4 * (D // 32)], f32, scope=p)
@@ -303,8 +307,8 @@ def build_module(nl):
                                         rcasc.put(cb, indices=[0])
                                 with a_.otherwise():
                                     for k in air.sequential(0, n):
-                                        rcasc.get(cb, indices=[0])
-                                        res_gaddc(cb, hh, gs, k, nrg)
+                                        rcasc.get(cr, indices=[0])
+                                        res_gaddc(cr, hh, gs, k, nrg)
                                 res_ungrid(hh, gs)
 
                             res_init(cnt, lay)

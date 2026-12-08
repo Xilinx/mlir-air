@@ -94,21 +94,21 @@ DFlash examples (see [qwen3_8b](../qwen3_8b/README.md)): greedy decoding, a
 saved prefill states, prepared on the NPU with the drafter's taps. The B1
 baseline is [gpt_oss_20b_q4nx](../../gpt_oss_20b_q4nx)'s decode, all 24 layers
 and the LM head in one dispatch, built for the target's 4096 positions. Its
-cache length is compiled in and it reads the whole cache each step: 63.9 ms per
-token, against 56.3 ms for a build of 512 positions.
+cache length is compiled in and it reads the whole cache each step, so it is
+slower per token than a build for fewer positions would be.
 
 Full20 on one Strix Halo NPU2 machine (decode tokens per second):
 
 | Dataset | B1 | DFlash | Speedup | Tokens per round |
 |---|---|---|---|---|
-| GSM8K | 15.9 | 23.9 | 1.50x | 4.83 |
-| MATH-500 | 15.8 | 27.0 | 1.71x | 5.30 |
-| HumanEval | 15.8 | 19.9 | 1.26x | 4.09 |
-| MBPP | 15.9 | 24.9 | 1.57x | 5.04 |
-| MT-Bench | 15.8 | 18.3 | 1.16x | 3.56 |
-| All | 15.8 | 22.1 | 1.40x | 4.44 |
+| GSM8K | 16.4 | 23.9 | 1.46x | 4.83 |
+| MATH-500 | 16.3 | 27.1 | 1.66x | 5.30 |
+| HumanEval | 16.3 | 20.0 | 1.23x | 4.09 |
+| MBPP | 16.4 | 25.0 | 1.53x | 5.04 |
+| MT-Bench | 16.3 | 18.4 | 1.13x | 3.56 |
+| All | 16.3 | 22.2 | 1.36x | 4.44 |
 
-Over the study a round costs 167 ms of verification, 25 ms of drafting and 7 ms
+Over the study a round costs 166 ms of verification, 25 ms of drafting and 7 ms
 for the context prepass and its upload. `make profile`
 decodes its fixed prompt, whose long reasoning trace drafts poorly, at about 14
 tokens per second.
