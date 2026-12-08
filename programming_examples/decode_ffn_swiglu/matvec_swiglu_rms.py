@@ -362,13 +362,9 @@ def build_module(
                         src_sizes=[2, k],
                         src_strides=[k, 1],
                     )
-                    # Sum-of-squares: mul in bf16 (Peano AIE2P has no vector
-                    # f32 mul), extf to f32 between mul and add, accumulate in
-                    # f32 (avoids bf16 accumulator precision loss summing K
-                    # squared values — K=2048 lost ~9 % in pure bf16).
-                    # Use store/read on the bf16 product to break the aievec
-                    # mul→add chain (which the convert-vector-to-aievec pass
-                    # rejects).
+                    # Sum-of-squares in f32: the square of a widened bf16 is
+                    # one bf16 multiply into the accumulator, and summing K
+                    # squares in bf16 loses too much.
                     rms_vec_size = 16
                     rms_vecTy_bf16 = VectorType.get([rms_vec_size], xrt_dtype_in)
                     rms_vecTy_f32 = VectorType.get([rms_vec_size], f32_type)
@@ -385,13 +381,7 @@ def build_module(
                         element_type=f32_type,
                         memory_space=l1_mem_space,
                     )
-                    l1MemrefTyRmsTmpBf16 = MemRefType.get(
-                        shape=[rms_vec_size],
-                        element_type=xrt_dtype_in,
-                        memory_space=l1_mem_space,
-                    )
                     rms_acc = AllocOp(l1MemrefTyRmsAccF32, [], [])
-                    rms_tmp = AllocOp(l1MemrefTyRmsTmpBf16, [], [])
                     zero_vec_f32 = BroadcastOp(rms_vecTy_f32, rms_cst0_f32)
                     transfer_write(
                         None,
@@ -413,25 +403,8 @@ def build_module(
                             rms_cst0_bf16,
                             [True],
                         )
-                        # mul (bf16) → store → read to break aievec mul→add.
-                        v_sq_bf16 = arith.mulf(v_x, v_x)
-                        transfer_write(
-                            None,
-                            v_sq_bf16,
-                            rms_tmp,
-                            [c0],
-                            rms_identity_map,
-                            [True],
-                        )
-                        v_sq_rd_bf16 = transfer_read(
-                            rms_vecTy_bf16,
-                            rms_tmp,
-                            [c0],
-                            rms_identity_map,
-                            rms_cst0_bf16,
-                            [True],
-                        )
-                        v_sq_f32 = arith.extf(rms_vecTy_f32, v_sq_rd_bf16)
+                        v_x_f32 = arith.extf(rms_vecTy_f32, v_x)
+                        v_sq_f32 = arith.mulf(v_x_f32, v_x_f32)
                         v_acc = transfer_read(
                             rms_vecTy_f32,
                             rms_acc,
@@ -503,7 +476,6 @@ def build_module(
                         yield_([])
 
                     DeallocOp(rms_acc)
-                    DeallocOp(rms_tmp)
 
                     # head_set fires when cascade_row == n_cascade-1.
                     head_set = IntegerSet.get(
