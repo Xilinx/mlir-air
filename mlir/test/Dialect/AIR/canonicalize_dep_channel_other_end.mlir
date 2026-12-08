@@ -226,3 +226,76 @@ func.func @other_end_already_awaited(%out: memref<64xi32>) {
   }
   return
 }
+
+// As above, with the get in a loop that yields its token: the loop's result
+// waits for the get, so the herd is dropped as well.
+// CHECK-LABEL: func.func @other_end_awaited_through_loop
+// CHECK: %[[F:.*]] = scf.for
+// CHECK: air.channel.put async [%[[F]]] @n[]
+
+// The get sits in a branch that yields another token: waiting for the
+// branch's result does not wait for the get, so the herd is kept.
+// CHECK-LABEL: func.func @other_end_in_branch_not_yielded
+// CHECK: %[[H:.*]] = air.herd @h
+// CHECK: air.channel.put async [{{.*}}%[[H]]{{.*}}] @p[]
+
+air.channel @m [1, 1]
+air.channel @n [1, 1]
+func.func @other_end_awaited_through_loop(%out: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%o=%out) : memref<64xi32> {
+    %ts = air.segment @seg async args(%so=%o) : memref<64xi32> {
+      %c0_s = arith.constant 0 : index
+      %c1_s = arith.constant 1 : index
+      %c2_s = arith.constant 2 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %t1, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 2 : i32>
+        air.execute_terminator %m : memref<64xi32, 2 : i32>
+      }
+      %h = air.herd @h async [%t1] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hl=%l1) : memref<64xi32, 2 : i32> {
+        %p = air.channel.put async @m[%x, %y] (%hl[] [] []) : (memref<64xi32, 2 : i32>)
+      }
+      %f = scf.for %i = %c0_s to %c2_s step %c1_s iter_args(%it = %t0) -> (!air.async.token) {
+        %g = air.channel.get async [%it] @m[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+        scf.yield %g : !air.async.token
+      }
+      %q = air.channel.put async [%f, %h] @n[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+    }
+  }
+  return
+}
+
+air.channel @o [1, 1]
+air.channel @p [1, 1]
+func.func @other_end_in_branch_not_yielded(%out: memref<64xi32>, %cond: i1) {
+  %c1 = arith.constant 1 : index
+  %tl = air.launch async (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%o=%out, %co=%cond) : memref<64xi32>, i1 {
+    %ts = air.segment @seg async args(%so=%o, %cs=%co) : memref<64xi32>, i1 {
+      %c1_s = arith.constant 1 : index
+      %t0, %buf = air.execute -> (memref<64xi32, 1 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 1 : i32>
+        air.execute_terminator %m : memref<64xi32, 1 : i32>
+      }
+      %t1, %l1 = air.execute -> (memref<64xi32, 2 : i32>) {
+        %m = memref.alloc() : memref<64xi32, 2 : i32>
+        air.execute_terminator %m : memref<64xi32, 2 : i32>
+      }
+      %h = air.herd @h async [%t1] tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%hl=%l1) : memref<64xi32, 2 : i32> {
+        %p = air.channel.put async @o[%x, %y] (%hl[] [] []) : (memref<64xi32, 2 : i32>)
+      }
+      %b = scf.if %cs -> (!air.async.token) {
+        %g = air.channel.get async [%t0] @o[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+        %w = air.wait_all async [%t0]
+        scf.yield %w : !air.async.token
+      } else {
+        scf.yield %t0 : !air.async.token
+      }
+      %q = air.channel.put async [%b, %h] @p[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+    }
+  }
+  return
+}
