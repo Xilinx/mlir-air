@@ -13,16 +13,20 @@
 
 // The memtile sends the two chunks of B and then A, with no loop around
 // them, while the core takes A first. Renaming B onto A's channel would leave
-// the memtile and the core in different orders, and nothing can move B's
-// chunk loop after A without a loop that both share. The channels stay apart.
+// the memtile and the core in different orders, and no loop both share can
+// carry B's chunk loop after A. The core takes the two in two of its steps,
+// so the memtile's end is rebuilt in the core's order: A, then B's chunks.
 
 // CHECK-LABEL: func.func @b_chunks_before_a
 // CHECK: air.segment
-// CHECK: air.channel.put {{.*}} @b_l1[]
-// CHECK: air.channel.put {{.*}} @a_l1[]
+// CHECK-NOT: @b_l1
+// CHECK: air.channel.put {{.*}} @a_l1[] (%{{.*}}[] [] [])
+// CHECK: scf.for
+// CHECK: air.channel.put {{.*}} @a_l1[] (%{{.*}}[%{{.*}}]
 // CHECK: air.herd
 // CHECK: air.channel.get {{.*}} @a_l1[
-// CHECK: air.channel.get {{.*}} @b_l1[
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.get {{.*}} @a_l1[
 
 module {
   air.channel @a_in [1, 1]

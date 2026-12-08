@@ -8,18 +8,20 @@
 // RUN: air-opt %s -air-fuse-channels="aggressive-mode=L1" --split-input-file | FileCheck %s
 
 // A herd fills two L1 buffers from two channels in two loop nests, and the
-// second buffer is allocated between the nests. Time-multiplexing the channels
-// merges the second get into the first nest, so the second allocation moves
-// above that nest.
+// second buffer is allocated between the nests. The core takes the two in two
+// of its steps, so the memtile's end is rebuilt in the core's order (A's
+// loop, then B's) and the core's nests and allocations stay as they are.
 // CHECK-LABEL: @hoist_l1_alloc
 // CHECK: scf.for
-// CHECK: air.channel.put {{.*}}@chan_a
-// CHECK: air.channel.put {{.*}}@chan_a
+// CHECK-NEXT: air.channel.put {{.*}}@chan_a
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put {{.*}}@chan_a
 // CHECK: air.herd
 // CHECK: %{{.*}}, %[[A:.*]] = air.execute -> (memref<32xi32, 2>)
-// CHECK: %{{.*}}, %[[B:.*]] = air.execute -> (memref<32xi32, 2>)
 // CHECK: scf.for
 // CHECK-NEXT: air.channel.get {{.*}}@chan_a[{{.*}}] (%[[A]]
+// CHECK: %{{.*}}, %[[B:.*]] = air.execute -> (memref<32xi32, 2>)
+// CHECK: scf.for
 // CHECK-NEXT: air.channel.get {{.*}}@chan_a[{{.*}}] (%[[B]]
 module {
   air.channel @chan_a [1, 1]
@@ -82,15 +84,19 @@ module {
 
 // -----
 
-// The same, but the second allocation waits on the first nest, so it cannot
-// move above it. The channels are then not fused on either side: fusing only
-// the puts would interleave the two streams the gets still read in sequence.
+// The same, but the second allocation waits on the first nest. Nothing on
+// the core moves, so the two merge alike.
 // CHECK-LABEL: @alloc_waits_on_first_nest
-// CHECK: air.channel.put {{.*}}@chan_a
-// CHECK: air.channel.put {{.*}}@chan_b
+// CHECK-NOT: @chan_b
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put {{.*}}@chan_a
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put {{.*}}@chan_a
 // CHECK: air.herd
-// CHECK: air.channel.get {{.*}}@chan_a
-// CHECK: air.channel.get {{.*}}@chan_b
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.get {{.*}}@chan_a
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.get {{.*}}@chan_a
 module {
   air.channel @chan_a [1, 1]
   air.channel @chan_b [1, 1]

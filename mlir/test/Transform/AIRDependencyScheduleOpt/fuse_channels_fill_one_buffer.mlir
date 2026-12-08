@@ -10,16 +10,20 @@
 // A core's three passes over a row read its blocks into one L1 buffer, the
 // third pass beside a parameter's blocks into another. The row's channels
 // must be one (two channels filling one buffer would each take it when their
-// own locks let them, out of the core's order): concatenated, though the
-// third pass's transfer shares its loop with the parameter's, which keeps a
-// channel of its own.
+// own locks let them, out of the core's order): concatenated. The parameter's
+// joins them too: the core takes it in only one of its passes, so the
+// memtile's end is rebuilt in the core's order, the third pass's loop sending
+// a row block and then a parameter block.
 
 // CHECK-LABEL: func.func @passes_one_buffer
 // CHECK: air.segment
-// CHECK: air.channel.put{{.*}}@channel_0
-// CHECK: air.channel.put{{.*}}@channel_0
-// CHECK: air.channel.put{{.*}}@channel_0
-// CHECK: air.channel.put{{.*}}@channel_3
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[ROW:[a-z0-9_]+]][
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[ROW]][
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[ROW]][
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[PAR:[a-z0-9_]+]][
 // CHECK: air.herd
 // CHECK: scf.for
 // CHECK-NEXT: air.channel.get{{.*}}@channel_0
@@ -27,7 +31,7 @@
 // CHECK-NEXT: air.channel.get{{.*}}@channel_0
 // CHECK: scf.for
 // CHECK-NEXT: air.channel.get{{.*}}@channel_0
-// CHECK-NEXT: air.channel.get{{.*}}@channel_3
+// CHECK-NEXT: air.channel.get{{.*}}@channel_0
 
 module {
   air.channel @channel_0 [1, 1]
