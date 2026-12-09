@@ -13,14 +13,15 @@
 // own locks let them, out of the core's order): concatenated. The parameter's
 // joins them too: the core takes it in only one of its passes, so the
 // memtile's end is rebuilt in the core's order, the third pass's loop sending
-// a row block and then a parameter block.
+// a row block and then a parameter block. The first two passes are served
+// alike: one loop of the row's blocks, twice.
 
 // CHECK-LABEL: func.func @passes_one_buffer
 // CHECK: air.segment
-// CHECK: scf.for
+// CHECK: scf.for %{{.*}} = %c0 to %c2 step
+// CHECK-NEXT: scf.for
 // CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[ROW:[a-z0-9_]+]][
-// CHECK: scf.for
-// CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[ROW]][
+// CHECK-NOT: air.channel.put
 // CHECK: scf.for
 // CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[ROW]][
 // CHECK-NEXT: air.channel.put{{.*}}@channel_0[] (%[[PAR:[a-z0-9_]+]][
