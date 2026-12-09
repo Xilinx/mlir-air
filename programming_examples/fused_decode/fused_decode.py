@@ -701,6 +701,8 @@ _MODELS["phi2-local"] = dict(
     UNI_LM=5,
     VOCAB_CHUNK_I2=12,
     PARALLEL_RESIDUAL=True,
+    NORM_DIM=2560,
+    RMS_EPS=1e-5,
 )
 _MODELS["mistral7b-v03"] = dict(
     _MODELS["llama-3.1-8b"],
@@ -1642,8 +1644,8 @@ CONV_ST_LAYER = 2 * CONV_DIM if CONV_MIXER else 0
 # groups come after the weight groups. With a single group the emitted IR does
 # not change.
 from kv_bos import BO_REACH_ELEMS, kv_groups
-from rms_core import residual_add, rms_norm
-from rope_core import rope_compute, zero_qkv
+from rms_core import layer_norm, residual_add, rms_norm
+from rope_core import phi_rope, rope_compute, zero_qkv
 from shortconv import shortconv_compute, shortconv_stage
 
 
@@ -1940,22 +1942,7 @@ def build_module():
         # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
         # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
         if MODEL.get("PARALLEL_RESIDUAL"):
-            phi_norm = _kernel(
-                "phi_norm", [rms_l1, rms_l1, rms_l1, rms_l1, i32], "rms_residual.o"
-            )
-            phi_merge = _kernel(
-                "phi_merge", [rms_l1, rms_l1, rms_l1, rms_l1], "rms_residual.o"
-            )
-            phi_save_attention = _kernel(
-                "phi_save_attention", [rms_l1, rms_l1], "rms_residual.o"
-            )
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-            # Phi-2's own rope kernel (interleaved heads); the rest use rope_core.
-            phi_rope = _kernel(
-                "rope_compute",
-                [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-                "rope.o",
-            )
         else:
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
 
@@ -3456,7 +3443,9 @@ def build_module():
                     a_v = _rbuf(DK)
                     _rope_args = (a_q, a_k, a_v, a_qkv, a_lut, _scope)
                     if MODEL.get("PARALLEL_RESIDUAL"):
-                        phi_rope(a_q, a_k, a_v, a_qkv, a_lut, _arm)
+                        phi_rope(a_q, a_qkv, a_lut, DQ_PADDED // DH_A, DH_A)
+                        phi_rope(a_k, a_qkv, a_lut, DK // DH_A, DH_A, x_off=DQ_PADDED)
+                        a_v[0:DK] = a_qkv[DQ_PADDED + DK : DQ_PADDED + 2 * DK]
                     elif HYBRID_MIXER:
                         # A ShortConv wave has no attention, but q/k/v are
                         # sent on every wave, so they must be defined.
@@ -3501,7 +3490,6 @@ def build_module():
                         range(1),
                         name="rope",
                         at=(RMS_PCOL, 3),
-                        link_with="rope.o" if MODEL.get("PARALLEL_RESIDUAL") else None,
                         rounding_mode=MODEL.get("ROUNDING", "downward"),
                         params=[air_api.rtp(_arm_rope)],
                     )
@@ -5030,20 +5018,24 @@ def build_module():
                         # the second receive on outY reuses its physical L1 buffer.
                         def _pbuf():
                             return air_api.alloc(
-                                [K], api_types.bf16, scope=_rms_h.private()
+                                [K], api_types.bf16, scope=_rms_h.private(), vector=16
                             )
 
                         x, w, b, xn = (_pbuf() for _ in range(4))
                         _CH["rmsX"].get(x, indices=[0])
                         _CH["rmsW"].get(w, indices=[0])
                         _CH["rmsW2"].get(b, indices=[0])
-                        phi_norm(xn, x, w, b, _arm)
+                        d = MODEL["NORM_DIM"]
+                        layer_norm(xn, x, w, b, d, RMS_EPS, _rms_h.private())
+                        # The bias columns of every projection read a constant 1.
+                        xn[d:K] = 0.0
+                        xn[d : d + 1] = 1.0
                         _xn_refeed(xn, _arm)
                         op, saved = _pbuf(), _pbuf()
                         _CH["outY"].get(
                             op[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        phi_save_attention(saved, op)
+                        saved[0:K] = op[0:K]
                         air_api.dealloc(op)
                         refeed(REFEED[GATEUP_PHASE], lambda: _CH["xnorm"].put(xn[0:K]))
                         for buf in (xn, w, b):
@@ -5052,7 +5044,7 @@ def build_module():
                         _CH["outY"].get(
                             down[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        phi_merge(result, x, saved, down)
+                        result[0:K] = (saved[0:K] + down[0:K]) + x[0:K]
                         for buf in (x, saved, down):
                             air_api.dealloc(buf)
                         _CH["layerOut"].put(result[0 : DOWN_RNDS * PAYLOAD])

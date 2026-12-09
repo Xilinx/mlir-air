@@ -55,6 +55,44 @@ def rms_norm(y, x, w, dim, eps, scope, w_off=0, weight_last=False, off=0, heads=
         air.dealloc(buf)
 
 
+def layer_norm(y, x, w, b, dim, eps, scope, newton=3):
+    """y = (x - mean(x)) * r * w + b over ``dim``, r = 1/sqrt(var(x) + eps).
+
+    The mean and variance are taken in f32 and r is the bit-level estimate
+    refined by ``newton`` Newton steps, in scalar f32.
+    """
+    acc = air.alloc([LANES], f32, scope=scope, vector=LANES)
+    mean = air.alloc([1], f32, scope=scope)
+    var = air.alloc([1], f32, scope=scope)
+    bits = air.alloc([1], i32, scope=scope)
+    r = air.alloc([1], f32, scope=scope)
+
+    def centered(i):
+        return ops.cast(x[i : i + LANES], f32) - mean[0:1]
+
+    ops.fill(acc, 0.0)
+    for i in air.sequential(0, dim, LANES):
+        acc[:] = ops.fma(ops.cast(x[i : i + LANES], f32), 1.0, acc[:])
+    mean[:] = ops.reduce_add(acc[:])
+    mean[:] = mean[:] * (1.0 / dim)
+    ops.fill(acc, 0.0)
+    for i in air.sequential(0, dim, LANES):
+        z = centered(i)
+        acc[:] = acc[:] + z * z
+    var[:] = ops.reduce_add(acc[:])
+    var[:] = var[:] * (1.0 / dim) + eps
+    bits[:] = 0x5F3759DF - (ops.bitcast(var[:], i32) >> 1)
+    r[:] = ops.bitcast(bits[:], f32)
+    for _ in range(newton):
+        r[:] = r[:] * (1.5 - 0.5 * var[:] * r[:] * r[:])
+    for i in air.sequential(0, dim, LANES):
+        wi = ops.cast(w[i : i + LANES], f32)
+        bi = ops.cast(b[i : i + LANES], f32)
+        y[i : i + LANES] = ops.cast(centered(i) * r[0:1] * wi + bi, bf16)
+    for buf in (acc, mean, var, bits, r):
+        air.dealloc(buf)
+
+
 def residual_add(y, a, b, dim, multiplier=None):
     """y = a + b, or a + bf16(b * multiplier) with the product taken in f32."""
     if multiplier is None:

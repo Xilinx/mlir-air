@@ -4,27 +4,22 @@
 in one ELF."""
 
 import os
-from pathlib import Path
 import re
 import shutil
 import time
-from .common import ROOT, HERE, save_json, file_hash
+from .common import save_json, file_hash
 
 
-def norm_module(out, width=3072):
-    """One row's biased LayerNorm (phi_norm)."""
+def norm_module(width=3072, dim=2560):
+    """One row's biased LayerNorm over the first ``dim`` of ``width``."""
     from air import api as air
     from air.api import ops
+    from rms_core import layer_norm
 
     x = air.tensor([width], air.bf16)
     w = air.tensor([width], air.bf16)
     b = air.tensor([width], air.bf16)
     y = air.tensor([width], air.bf16)
-    fn = air.extern(
-        "phi_norm",
-        link_with=str((out / "rms_residual.o").resolve()),
-        scalars=[air.i32],
-    )
     with air.launch(name="phi_norm_rows") as launch:
 
         @launch.body
@@ -33,49 +28,22 @@ def norm_module(out, width=3072):
 
                 @herd.body
                 def _(tx):
-                    a = air.alloc([width], air.bf16, scope=herd.private())
-                    z = air.alloc([width], air.bf16, scope=herd.private())
-                    ps = [
-                        air.alloc([width], air.bf16, scope=herd.private())
-                        for _ in range(2)
-                    ]
-                    for dst, src in zip(ps, (w, b)):
-                        ops.load(dst, src[:])
+                    def buf():
+                        return air.alloc(
+                            [width], air.bf16, scope=herd.private(), vector=16
+                        )
+
+                    a, z, wb, bb = buf(), buf(), buf(), buf()
+                    ops.load(wb, w[:])
+                    ops.load(bb, b[:])
                     for i in air.sequential(1):
                         ops.load(a, x[:])
-                        fn(z, a, *ps, 0)
+                        layer_norm(z, a, wb, bb, dim, 1e-5, herd.private())
+                        z[dim:width] = 0.0
+                        z[dim : dim + 1] = 1.0
                         ops.store(z, y[:])
 
     return launch.build(target="npu2")
-
-
-def compile_objects(out):
-    from .build import run
-
-    src = ROOT / "programming_examples/fused_decode"
-    base = [
-        Path(os.environ["PEANO_INSTALL_DIR"]) / "bin/clang++",
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-O2",
-        "-c",
-        "-DNDEBUG",
-        "-include",
-        HERE / "kernels/phi2.h",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        "-I",
-        Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include",
-        "-I",
-        src / "kernels",
-        "-I",
-        src / "models",
-    ]
-    run(
-        base + [HERE / "kernels/rms_residual.cc", "-o", out / "rms_residual.o"],
-        out,
-        out / "rms_residual.log",
-    )
 
 
 def compile_one(cache, out, name, module, **kw):
@@ -108,9 +76,8 @@ def compile_head(out):
     out.mkdir(parents=True, exist_ok=True)
     os.chdir(out)
     start = time.perf_counter()
-    compile_objects(out)
     cache = KernelCache(cache_dir=str(out / "cache"), verbose=True)
-    norm = str(norm_module(out))
+    norm = str(norm_module())
     head = str(build_lm_head_gemv_module(3072, n_partitions=4, n_part=12800))
     types = ["memref<3072xbf16>"] * 3
     for i in range(4):
@@ -125,9 +92,7 @@ def compile_head(out):
         "phi_head",
         args,
         [
-            KernelSlice(
-                norm, "norm", {0: 0, 1: 1, 2: 2, 3: 11}, extern_syms={"@phi_norm"}
-            ),
+            KernelSlice(norm, "norm", {0: 0, 1: 1, 2: 2, 3: 11}),
             KernelSlice(
                 head,
                 "head",
