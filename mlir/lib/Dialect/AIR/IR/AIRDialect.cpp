@@ -522,6 +522,35 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // of the transfers' other ends: a conflict of those with the sink orders
   // the op before the sink. Other ends in the sink, or in an op waiting for
   // it, finish only after the sink has started, so they order nothing here.
+  // Nor do other ends that another op the sink waits for has itself waited
+  // for: that op orders them.
+  // Whether `before`'s token completes only after `inner`, an op nested in
+  // it: a hierarchy op finishes its body first; a loop, a branch or a
+  // parallel op only what its terminator's tokens wait for.
+  auto tokenAwaits = [](Operation *before, Operation *inner) {
+    Operation *root = inner;
+    for (Operation *p = inner; p && p != before; p = p->getParentOp())
+      if (isa<air::HierarchyInterface>(p))
+        root = p;
+    if (root == before || isa<air::HierarchyInterface>(before))
+      return true;
+    llvm::SmallPtrSet<Operation *, 4> seen;
+    SmallVector<Operation *> roots = {root};
+    while (!roots.empty()) {
+      llvm::SetVector<Operation *> found;
+      air::walkAsyncTokenConsumers(roots.pop_back_val(), found);
+      for (Operation *c : found) {
+        if (!isa<scf::YieldOp, affine::AffineYieldOp, scf::ReduceOp>(c))
+          continue;
+        Operation *parent = c->getParentOp();
+        if (parent == before)
+          return true;
+        if (before->isAncestor(parent) && seen.insert(parent).second)
+          roots.push_back(parent);
+      }
+    }
+    return false;
+  };
   std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
   auto otherEndsConflict = [&](Operation *o) {
     llvm::SetVector<Value> reads, writes;
@@ -543,6 +572,12 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
           continue;
         if (llvm::any_of(getSinkAndWaiters(), [&](Operation *later) {
               return later->isAncestor(other);
+            }))
+          continue;
+        if (llvm::any_of(op.getAsyncDependencies(), [&](Value dep) {
+              Operation *before = dep.getDefiningOp();
+              return before && before != o && before->isAncestor(other) &&
+                     tokenAwaits(before, other);
             }))
           continue;
         for (Value v : getAllReadAccess(other))
