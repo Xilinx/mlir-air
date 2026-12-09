@@ -165,26 +165,22 @@ def _resolve_safetensor_files(model_path: str) -> List[str]:
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     pattern_glob = "*.safetensors"
+    # original/ is Meta's own checkpoint (params.json, consolidated.*.pth),
+    # which nothing here reads and the CI's seeded cache leaves out. Offline,
+    # a requested file that is not cached fails the call, so don't request it.
+    patterns = dict(
+        allow_patterns=["*.safetensors", "*.json"], ignore_patterns=["original/*"]
+    )
     try:
-        local_dir = snapshot_download(
-            model_path,
-            allow_patterns=["*.safetensors", "*.json"],
-            local_files_only=True,
-        )
-        # local_files_only=True returns whatever subset of allow_patterns is
-        # already cached; it does NOT raise when some files match. A persistent
-        # CI runner that previously did `AutoConfig.from_pretrained` will have
-        # config.json cached but no safetensors. Force the network branch
-        # when no .safetensors are actually present.
+        local_dir = snapshot_download(model_path, local_files_only=True, **patterns)
+        # A cache can hold config.json but no safetensors (a runner that once
+        # ran `AutoConfig.from_pretrained`): take the network branch then.
         if not glob_module.glob(os.path.join(local_dir, pattern_glob)):
             raise LocalEntryNotFoundError(
                 f"local cache for {model_path} has no .safetensors"
             )
     except LocalEntryNotFoundError:
-        local_dir = snapshot_download(
-            model_path,
-            allow_patterns=["*.safetensors", "*.json"],
-        )
+        local_dir = snapshot_download(model_path, **patterns)
     files = sorted(glob_module.glob(os.path.join(local_dir, pattern_glob)))
     if not files:
         raise FileNotFoundError(
