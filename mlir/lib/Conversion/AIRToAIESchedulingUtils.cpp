@@ -2635,6 +2635,38 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
               return true;
         }
       }
+      // 4. A core running its herd's body several times in one dispatch
+      //    (air.reruns) chains each ring in one circular BD chain: a BD for
+      //    each transfer of the period its sequence repeats in. Flows taking
+      //    turns in no common period break that up (a core's passes, each
+      //    sending from its own buffer): alone each folds to a few BDs,
+      //    together the chain unrolls past the tile's BDs.
+      if (chain.order.size() >= 2) {
+        auto tileOp = dyn_cast_if_present<AIE::TileOp>(
+            (*allocs)[chain.allocIdxs.front()].dma_tile.getOperation());
+        AIE::CoreOp core = tileOp ? tileOp.getCoreOp() : AIE::CoreOp();
+        if (core && core->hasAttr("air.reruns")) {
+          auto bds = [](const std::vector<Operation *> &ops) -> size_t {
+            auto counts = air::getRepeatCounts(ops);
+            if (counts.size() > 1)
+              return air::getRerunChain(counts).size();
+            size_t n = 0;
+            for (auto &[rep, taskOps] : counts)
+              n += taskOps.size();
+            return n;
+          };
+          size_t apart = 0;
+          for (auto *d : chain.order) {
+            std::vector<Operation *> mine;
+            for (auto *o : chain.ops)
+              if (declOf(o) == d)
+                mine.push_back(o);
+            apart += bds(mine);
+          }
+          if (bds(chain.ops) > apart)
+            return true;
+        }
+      }
       // 3. The ring cannot stay in step with the transfers crossing it, by the
       //    emitter's own foldability oracle. repairS2MMChains already acts on
       //    this; verifyMM2SChains only refuses, and being refused is what made

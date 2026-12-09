@@ -67,6 +67,104 @@ using namespace mlir;
 namespace xilinx {
 namespace air {
 
+// A circular chain that repeats a unit of transfers, each copy at addresses a
+// fixed stride per slot past the last copy's, wrapping after `size` copies --
+// a memtile sending a pattern of buffers a block at a time over a row, say:
+// the unit and, per slot, its stride. Each BD then advances its address on
+// each run (aie.dma_bd iteration), as an objectFifo's deep pool does; the
+// chain's copies a whole number of wraps, each cycle starts where the last
+// did. None when the chain is not such copies.
+struct IteratingChain {
+  size_t unit;
+  int64_t size;
+  SmallVector<int64_t> strides;
+};
+static std::optional<IteratingChain>
+foldIteratingChain(ArrayRef<Operation *> ops) {
+  // A transfer's buffer, sizes and strides, and its constant start, in
+  // elements.
+  struct Shape {
+    Value memref;
+    SmallVector<int64_t> sizes, strides;
+    int64_t start;
+  };
+  auto shapeOf = [](Operation *op) -> std::optional<Shape> {
+    auto chan = dyn_cast<air::ChannelInterface>(op);
+    if (!chan)
+      return std::nullopt;
+    auto ty = dyn_cast<MemRefType>(chan.getMemref().getType());
+    if (!ty || !ty.hasStaticShape())
+      return std::nullopt;
+    Shape s{chan.getMemref(), {}, {}, 0};
+    for (OpFoldResult r : chan.getMixedSizes()) {
+      auto c = getConstantIntValue(r);
+      if (!c)
+        return std::nullopt;
+      s.sizes.push_back(*c);
+    }
+    for (OpFoldResult r : chan.getMixedStrides()) {
+      auto c = getConstantIntValue(r);
+      if (!c)
+        return std::nullopt;
+      s.strides.push_back(*c);
+    }
+    auto offsets = chan.getMixedOffsets();
+    if (offsets.size() != s.strides.size())
+      return offsets.empty() ? std::optional<Shape>(s) : std::nullopt;
+    for (auto [o, st] : llvm::zip_equal(offsets, s.strides)) {
+      auto c = getConstantIntValue(o);
+      if (!c)
+        return std::nullopt;
+      s.start += *c * st;
+    }
+    return s;
+  };
+  size_t m = ops.size();
+  SmallVector<Shape> shapes;
+  for (Operation *op : ops) {
+    auto s = shapeOf(op);
+    if (!s)
+      return std::nullopt;
+    shapes.push_back(*s);
+  }
+  for (size_t p = 1; 2 * p <= m; p++) {
+    if (m % p)
+      continue;
+    size_t copies = m / p;
+    bool alike = true;
+    for (size_t i = p; i < m && alike; i++) {
+      const Shape &a = shapes[i], &b = shapes[i % p];
+      alike =
+          a.memref == b.memref && a.sizes == b.sizes &&
+          a.strides == b.strides &&
+          isa<air::ChannelPutOp>(ops[i]) == isa<air::ChannelPutOp>(ops[i % p]);
+    }
+    if (!alike)
+      continue;
+    // The wrap: the first copy back at the unit's addresses.
+    size_t n = copies;
+    for (size_t c = 1; c < copies; c++)
+      if (llvm::all_of(llvm::seq<size_t>(0, p), [&](size_t u) {
+            return shapes[c * p + u].start == shapes[u].start;
+          })) {
+        n = c;
+        break;
+      }
+    if (n < 2 || copies % n)
+      continue;
+    SmallVector<int64_t> strides;
+    for (size_t u = 0; u < p; u++)
+      strides.push_back(shapes[p + u].start - shapes[u].start);
+    bool steps = llvm::all_of(llvm::seq<size_t>(0, m), [&](size_t i) {
+      size_t c = i / p, u = i % p;
+      return shapes[i].start == shapes[u].start + (int64_t)(c % n) * strides[u];
+    });
+    if (steps && llvm::all_of(strides, [](int64_t s) { return s >= 0; }))
+      return IteratingChain{p, (int64_t)n, strides};
+  }
+  return std::nullopt;
+}
+
 struct AIRToAIEConversionOptions {
   int64_t col_offset;
   int64_t row_offset;
@@ -9229,6 +9327,45 @@ public:
                 ? air::getCircularChainBDs(memcpy_ops, task_ops.getArrayRef(),
                                            sendsPerFill, timesPerTrip)
                 : SmallVector<Operation *>(task_ops.begin(), task_ops.end());
+        // (a circular chain of copies of a unit, each a stride on: the unit,
+        // its BDs iterating)
+        std::optional<IteratingChain> iterating;
+        if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
+          if (infiniteBDLoopMode)
+            iterating = foldIteratingChain(bd_ops);
+        // (each copy's transfer on its slot's buffer and locks)
+        if (iterating) {
+          auto bufAndLocks = [&](Operation *op)
+              -> std::optional<
+                  std::tuple<Operation *, Operation *, Operation *>> {
+            auto memcpyOp = cast<air::MemcpyInterface>(op);
+            auto buf =
+                dmaAlloc.getBuffer(BufferId,
+                                   dyn_cast<AIE::TileOp>(tile.getOperation())
+                                       ? cast<AIE::TileOp>(tile.getOperation())
+                                       : nullptr,
+                                   memcpyOp);
+            if (failed(buf))
+              return std::nullopt;
+            auto locks = dmaAlloc.getLockForDMA(
+                memcpyOp, tile, buf.value().getOperation(),
+                lockRaceConditionFix, lockRaceConditionFixV2);
+            if (failed(locks))
+              return std::nullopt;
+            return std::make_tuple(buf.value().getOperation(),
+                                   locks->first.getOperation(),
+                                   locks->second.getOperation());
+          };
+          for (size_t i = iterating->unit; i < bd_ops.size() && iterating;
+               i++) {
+            auto a = bufAndLocks(bd_ops[i]);
+            auto u = bufAndLocks(bd_ops[i % iterating->unit]);
+            if (!a || !u || *a != *u)
+              iterating.reset();
+          }
+        }
+        if (iterating)
+          bd_ops.resize(iterating->unit);
         // The block containing aie.dma_start
         Block *start_bb = new Block();
         mem.getBody().push_back(start_bb);
@@ -9366,6 +9503,9 @@ public:
           newBD.value()->setAttr(
               "task_id",
               IntegerAttr::get(IntegerType::get(b.getContext(), 32), taskId));
+          if (iterating && iterating->strides[i] > 0)
+            newBD.value().setIterationAttr(AIE::BDIterationAttr::get(
+                b.getContext(), iterating->size, iterating->strides[i], 0));
           for (auto [pair, count] : llvm::zip(heldPairs, heldCounts)) {
             appendBd();
             emitLockOnlyBd(pair, count, /*acquire=*/false);
