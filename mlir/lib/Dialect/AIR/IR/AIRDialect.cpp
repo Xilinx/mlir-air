@@ -326,36 +326,39 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return operands;
   };
-  // walkConsumers=true unions accesses from `o`'s transitive async-token
-  // consumers (required for sync primitives, #1559). Must be false on the
-  // source side or the source inherits its own sink's accesses.
-  auto getAllMemrefsAccessedByOp =
-      [](Operation *o, bool walkConsumers,
-         llvm::function_ref<SmallVector<Value>(Operation *)> accessFn) {
-        llvm::SetVector<Value> memrefs;
-        for (Value v : accessFn(o))
-          memrefs.insert(v);
-        SmallVector<Region *> regions;
-        for (auto &region : o->getRegions())
-          regions.push_back(&region);
-        if (walkConsumers && isa<air::AsyncOpInterface>(o)) {
-          llvm::SetVector<Operation *> consumers;
-          air::walkAsyncTokenConsumers(o, consumers);
-          for (auto user : consumers) {
-            for (Value v : accessFn(user))
-              memrefs.insert(v);
-            for (auto &region : user->getRegions())
-              regions.push_back(&region);
-          }
-        }
-        for (auto region : regions) {
-          visitUsedValuesDefinedAbove(*region, [&](OpOperand *use) {
-            if (llvm::is_contained(accessFn(use->getOwner()), use->get()))
-              memrefs.insert(use->get());
-          });
-        }
-        return memrefs;
-      };
+  // The memrefs `o` reads and writes, in its regions too. `consumers`, `o`'s
+  // transitive async-token consumers, add theirs (required for sync
+  // primitives, #1559); the source side passes none, or the source inherits
+  // its own sink's accesses.
+  auto getAllMemrefsAccessedByOp = [&getAllReadAccess, &getAllWriteAccess](
+                                       Operation *o,
+                                       ArrayRef<Operation *> consumers,
+                                       llvm::SetVector<Value> &reads,
+                                       llvm::SetVector<Value> &writes) {
+    SmallVector<Region *> regions;
+    for (Operation *x :
+         llvm::concat<Operation *const>(ArrayRef<Operation *>(o), consumers)) {
+      reads.insert_range(getAllReadAccess(x));
+      writes.insert_range(getAllWriteAccess(x));
+      for (auto &region : x->getRegions())
+        regions.push_back(&region);
+    }
+    llvm::DenseMap<Operation *,
+                   std::pair<SmallVector<Value>, SmallVector<Value>>>
+        accessesOf;
+    for (auto region : regions) {
+      visitUsedValuesDefinedAbove(*region, [&](OpOperand *use) {
+        Operation *owner = use->getOwner();
+        auto [it, fresh] = accessesOf.try_emplace(owner);
+        if (fresh)
+          it->second = {getAllReadAccess(owner), getAllWriteAccess(owner)};
+        if (llvm::is_contained(it->second.first, use->get()))
+          reads.insert(use->get());
+        if (llvm::is_contained(it->second.second, use->get()))
+          writes.insert(use->get());
+      });
+    }
+  };
   auto getAllSymbolRefAccess = [](Operation *o) {
     SmallVector<SymbolRefAttr> result;
     for (NamedAttribute attr : o->getAttrs()) {
@@ -416,6 +419,15 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // Nothing to drop or flatten.
   if (op.getAsyncDependencies().empty())
     return failure();
+  // The sink's transitive async-token consumers.
+  std::optional<llvm::SetVector<Operation *>> sinkConsumers;
+  auto getSinkConsumers = [&]() -> llvm::SetVector<Operation *> & {
+    if (!sinkConsumers) {
+      sinkConsumers.emplace();
+      air::walkAsyncTokenConsumers(op.getOperation(), *sinkConsumers);
+    }
+    return *sinkConsumers;
+  };
   // What the sink touches, worked out only once a dependency needs it.
   std::optional<llvm::SetVector<Value>> memrefsReadBySinkOp,
       memrefsWrittenBySinkOp;
@@ -423,10 +435,13 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   auto analyzeSink = [&]() {
     if (memrefsReadBySinkOp)
       return;
-    memrefsReadBySinkOp = getAllMemrefsAccessedByOp(
-        op.getOperation(), /*walkConsumers=*/true, getAllReadAccess);
-    memrefsWrittenBySinkOp = getAllMemrefsAccessedByOp(
-        op.getOperation(), /*walkConsumers=*/true, getAllWriteAccess);
+    memrefsReadBySinkOp.emplace();
+    memrefsWrittenBySinkOp.emplace();
+    getAllMemrefsAccessedByOp(op.getOperation(),
+                              isa<air::AsyncOpInterface>(op.getOperation())
+                                  ? getSinkConsumers().getArrayRef()
+                                  : ArrayRef<Operation *>(),
+                              *memrefsReadBySinkOp, *memrefsWrittenBySinkOp);
     resourcesUsedBySinkOp = getSymbolRefsUsedByOp(op.getOperation());
   };
   // make a list of new async token operands. Flatten transitive WaitAllOp
@@ -475,7 +490,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     if (!sinkAndConsumers) {
       sinkAndConsumers.emplace();
       sinkAndConsumers->insert(op.getOperation());
-      air::walkAsyncTokenConsumers(op.getOperation(), *sinkAndConsumers);
+      sinkAndConsumers->insert_range(getSinkConsumers());
     }
     return *sinkAndConsumers;
   };
@@ -613,10 +628,9 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       continue;
     // don't include any false (RAR) dependencies
     if (v.getDefiningOp() && !sinkUsesResultOf(v.getDefiningOp())) {
-      auto memrefsReadBySourceOp = getAllMemrefsAccessedByOp(
-          v.getDefiningOp(), /*walkConsumers=*/false, getAllReadAccess);
-      auto memrefsWrittenBySourceOp = getAllMemrefsAccessedByOp(
-          v.getDefiningOp(), /*walkConsumers=*/false, getAllWriteAccess);
+      llvm::SetVector<Value> memrefsReadBySourceOp, memrefsWrittenBySourceOp;
+      getAllMemrefsAccessedByOp(v.getDefiningOp(), {}, memrefsReadBySourceOp,
+                                memrefsWrittenBySourceOp);
       auto resourcesUsedBySourceOp = getSymbolRefsUsedByOp(v.getDefiningOp());
       bool sourceOpTouchesMemref =
           llvm::range_size(llvm::concat<Value>(memrefsReadBySourceOp,

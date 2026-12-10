@@ -3532,7 +3532,12 @@ void L2MemrefToMemTileMap(
     }
     return false;
   };
+  // Nothing below moves a channel op or a core, so each answer holds.
+  llvm::DenseMap<std::pair<StringRef, int>, int> otherSideCols;
   auto otherSideCoreCol = [&](StringRef channelName, bool weAreThePut) -> int {
+    auto [it, fresh] = otherSideCols.try_emplace({channelName, weAreThePut});
+    if (!fresh)
+      return it->second;
     int col = -1;
     m.walk([&](air::ChannelInterface chIf) {
       if (chIf.getChanName() != channelName)
@@ -3554,7 +3559,7 @@ void L2MemrefToMemTileMap(
         col = -2;
       return WalkResult::advance();
     });
-    return col < 0 ? -1 : col;
+    return it->second = col < 0 ? -1 : col;
   };
   // The column of the cores on the far side of `alloc`'s channels, if they
   // agree on one; -1 otherwise.
@@ -7682,29 +7687,34 @@ public:
     // channel op isn't).
     std::map<std::string, std::vector<air::allocation_info_t>>
         shimChanSymbolToAlloc;
+    // The ops at the other end of each shim-side channel op.
+    std::vector<std::vector<air::ChannelInterface>> tileSideOps;
+    for (air::MemcpyInterface memcpyIfOp : shimSideMemcpyIfOps) {
+      auto &ops = tileSideOps.emplace_back();
+      if (auto ci = dyn_cast_if_present<air::ChannelInterface>(
+              memcpyIfOp.getOperation()))
+        ops = air::getTheOtherChannelOpThroughSymbol(ci);
+    }
     for (air::allocation_info_t &t : allocs) {
       // Currently, air::allocation_info_t only links the shim allocations to
       // the "internal" (tile-side) data movement op ids.
-      auto memcpyIfOpIt = llvm::find_if(
-          shimSideMemcpyIfOps, [&](air::MemcpyInterface memcpyIfOp) {
-            if (auto ci = dyn_cast_if_present<air::ChannelInterface>(
-                    memcpyIfOp.getOperation())) {
-              for (auto tileSideChannelOp :
-                   air::getTheOtherChannelOpThroughSymbol(ci)) {
-                auto linkedTileSideDmaIds =
-                    getOriginalTileSideDmaIds(t, chanRenumberReverseMap);
-                if (llvm::is_contained(linkedTileSideDmaIds,
-                                       tileSideChannelOp.getId()))
-                  return true;
-              }
-            } else if (auto dmaOp = dyn_cast_if_present<air::DmaMemcpyNdOp>(
-                           memcpyIfOp.getOperation())) {
-              auto linkedTileSideDmaIds =
-                  getOriginalTileSideDmaIds(t, chanRenumberReverseMap);
-              return llvm::is_contained(linkedTileSideDmaIds, dmaOp.getId());
-            }
-            return false;
+      auto linkedTileSideDmaIds =
+          getOriginalTileSideDmaIds(t, chanRenumberReverseMap);
+      auto linked = [&](size_t i) {
+        Operation *op = shimSideMemcpyIfOps[i].getOperation();
+        if (isa_and_present<air::ChannelInterface>(op))
+          return llvm::any_of(tileSideOps[i], [&](auto tileSideChannelOp) {
+            return llvm::is_contained(linkedTileSideDmaIds,
+                                      tileSideChannelOp.getId());
           });
+        if (auto dmaOp = dyn_cast_if_present<air::DmaMemcpyNdOp>(op))
+          return llvm::is_contained(linkedTileSideDmaIds, dmaOp.getId());
+        return false;
+      };
+      auto memcpyIfOpIt = shimSideMemcpyIfOps.begin();
+      while (memcpyIfOpIt != shimSideMemcpyIfOps.end() &&
+             !linked(memcpyIfOpIt - shimSideMemcpyIfOps.begin()))
+        ++memcpyIfOpIt;
       if (memcpyIfOpIt != shimSideMemcpyIfOps.end()) {
         std::string dma_name = getDmaNameFromMemcpyIfOp(*memcpyIfOpIt);
         shimChanSymbolToAlloc[dma_name].push_back(t);
@@ -7728,7 +7738,7 @@ public:
       auto &allocVec = kv.second;
       if (allocVec.size() <= 1)
         continue;
-      auto getFarEndCoords = [](air::allocation_info_t &t) {
+      auto getFarEndCoords = [](const air::allocation_info_t &t) {
         std::pair<int64_t, int64_t> coords{-1, -1};
         if (!t.otherSideLTO)
           return coords;
@@ -7739,7 +7749,8 @@ public:
         return coords;
       };
       std::stable_sort(allocVec.begin(), allocVec.end(),
-                       [&](air::allocation_info_t a, air::allocation_info_t b) {
+                       [&](const air::allocation_info_t &a,
+                           const air::allocation_info_t &b) {
                          auto ca = getFarEndCoords(a);
                          auto cb = getFarEndCoords(b);
                          return ca < cb;
@@ -8222,7 +8233,8 @@ public:
   }
 
   /// Checks if an operation reads from or writes to the given buffer.
-  bool isReadOrWriteToBuffer(Operation *op, SetVector<Value> bufferViews) {
+  bool isReadOrWriteToBuffer(Operation *op,
+                             const SetVector<Value> &bufferViews) {
     if (!op)
       return false;
     if (air::isPure(op))
@@ -8313,6 +8325,11 @@ public:
     if (!root)
       return false;
     llvm::SmallPtrSet<Value, 4> seen;
+    if (auto *cache = air::ChannelLookupCacheScope::active())
+      return llvm::all_of(cache->indexFor(root).getGets(get.getChanName()),
+                          [&](air::ChannelGetOp g) {
+                            return seen.insert(g.getMemref()).second;
+                          });
     bool distinct = true;
     root->walk([&](air::ChannelGetOp g) {
       if (g.getChanName() == get.getChanName() &&
