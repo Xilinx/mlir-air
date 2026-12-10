@@ -631,7 +631,14 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       llvm::SetVector<Value> memrefsReadBySourceOp, memrefsWrittenBySourceOp;
       getAllMemrefsAccessedByOp(v.getDefiningOp(), {}, memrefsReadBySourceOp,
                                 memrefsWrittenBySourceOp);
-      auto resourcesUsedBySourceOp = getSymbolRefsUsedByOp(v.getDefiningOp());
+      // Whether v's op uses a symbol the sink uses; needs analyzeSink().
+      auto sharesResource = [&]() {
+        return !resourcesUsedBySinkOp->empty() &&
+               llvm::any_of(getSymbolRefsUsedByOp(v.getDefiningOp()),
+                            [&resourcesUsedBySinkOp](SymbolRefAttr r) {
+                              return resourcesUsedBySinkOp->contains(r);
+                            });
+      };
       bool sourceOpTouchesMemref =
           llvm::range_size(llvm::concat<Value>(memrefsReadBySourceOp,
                                                memrefsWrittenBySourceOp)) != 0;
@@ -645,11 +652,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       // a resource with the sink.
       if (i >= numListed && !(sourceOpTouchesMemref && sinkOpTouchesMemref)) {
         analyzeSink();
-        bool sharesResource = llvm::any_of(
-            resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
-              return llvm::is_contained(*resourcesUsedBySinkOp, r);
-            });
-        if (!sharesResource && !otherEndsConflict(v.getDefiningOp())) {
+        if (!sharesResource() && !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;
@@ -664,20 +667,12 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
                 return true;
           return false;
         };
-        bool RAWNotFound =
-            !anyAlias(memrefsWrittenBySourceOp, *memrefsReadBySinkOp);
-        bool WARNotFound =
-            !anyAlias(memrefsReadBySourceOp, *memrefsWrittenBySinkOp);
-        bool WAWNotFound =
-            !anyAlias(memrefsWrittenBySourceOp, *memrefsWrittenBySinkOp);
-        bool noSharedResource = llvm::none_of(
-            resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
-              return llvm::is_contained(*resourcesUsedBySinkOp, r);
-            });
-        // No conflict with v's op itself, but the ops v waits for may
-        // conflict: wait for those instead.
-        if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource &&
-            !otherEndsConflict(v.getDefiningOp())) {
+        // No RAW, WAR, WAW or resource conflict with v's op itself, but the
+        // ops v waits for may conflict: wait for those instead.
+        if (!anyAlias(memrefsWrittenBySourceOp, *memrefsReadBySinkOp) &&
+            !anyAlias(memrefsReadBySourceOp, *memrefsWrittenBySinkOp) &&
+            !anyAlias(memrefsWrittenBySourceOp, *memrefsWrittenBySinkOp) &&
+            !sharesResource() && !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;
