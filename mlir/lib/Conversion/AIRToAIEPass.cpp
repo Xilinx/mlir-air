@@ -9103,14 +9103,11 @@ public:
       if (core && (reruns || core->hasAttr("air.loops"))) {
         rerunChains = true;
         int64_t bds = 0;
-        for (auto &[dma_chan, memcpy_ops] : dma_memcpys_sorted) {
-          auto counts = air::getRepeatCounts(memcpy_ops);
-          if (counts.size() > 1)
-            bds += air::getRerunChain(counts).size();
-          else
-            for (auto &[rep, task_ops] : counts)
-              bds += task_ops.size();
-        }
+        // (each channel's chain folded to its unit, as it is emitted below: a
+        // single task too -- a rotation over the same buffers in each of the
+        // core's loops is one copy of its buffers)
+        for (auto &[dma_chan, memcpy_ops] : dma_memcpys_sorted)
+          bds += air::getRerunChain(air::getRepeatCounts(memcpy_ops)).size();
         int64_t have = targetModel.getNumBDs(tileOp.getCol(), tileOp.getRow());
         if (bds > have && !reruns)
           rerunChains = false;
