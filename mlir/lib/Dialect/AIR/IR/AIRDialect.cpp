@@ -494,17 +494,16 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return *sinkAndConsumers;
   };
+  // Found from the uses: by such an op, or inside one that `def` is not in.
   auto sinkUsesResultOf = [&](Operation *def) {
-    auto definedByDef = [def](Value v) {
-      return v.getDefiningOp() == def && !isa<air::AsyncTokenType>(v.getType());
-    };
-    for (Operation *user : getSinkAndConsumers()) {
-      if (llvm::any_of(user->getOperands(), definedByDef))
-        return true;
-      llvm::SetVector<Value> above;
-      getUsedValuesDefinedAbove(user->getRegions(), above);
-      if (llvm::any_of(above, definedByDef))
-        return true;
+    auto &users = getSinkAndConsumers();
+    for (Value v : def->getResults()) {
+      if (isa<air::AsyncTokenType>(v.getType()))
+        continue;
+      for (Operation *owner : v.getUsers())
+        for (Operation *a = owner; a; a = a->getParentOp())
+          if (users.contains(a) && (a == owner || !a->isAncestor(def)))
+            return true;
     }
     return false;
   };
