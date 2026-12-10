@@ -39,6 +39,7 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
 # a check's bound on the relative L2 error
@@ -62,7 +63,7 @@ def build_module():
     g_ = lambda n, s=(): air.extern(  # noqa: E731
         n, link_with="q38_ffn.o", scalars=list(s)
     )
-    glu_s, copy_r = g_("glu_shared_round", [i32]), g_("copy_round", [i32])
+    glu_s = g_("glu_shared_round", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -124,11 +125,11 @@ def build_module():
                         @ho.body
                         def _(tx):
                             p = ho.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            y = air.alloc([D], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            y = air.alloc([D], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_DN // NCOL):
                                 arr.out_y.get(u, indices=[0, OUT])
-                                copy_r(y, u, j)
+                                DL.copy_round(y, u, j)
                             out_ch.put(y)
 
                     def phases():

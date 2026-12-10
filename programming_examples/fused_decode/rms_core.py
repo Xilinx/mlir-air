@@ -93,6 +93,47 @@ def layer_norm(y, x, w, b, dim, eps, scope, newton=3):
         air.dealloc(buf)
 
 
+def rms_inv(inv, x, dim, eps, scope, off=0, t=0):
+    """inv[t] = 1 / sqrt(mean(x[off : off + dim]^2) + eps), as the MoE decodes'
+    rms_norm takes it: two f32 accumulators over 32-wide steps, the sum divided
+    by dim, the native inverse square root."""
+    acc = [air.alloc([LANES], f32, scope=scope, vector=LANES) for _ in range(2)]
+    for a in acc:
+        ops.fill(a, 0.0)
+    for i in air.sequential(0, dim, 2 * LANES):
+        for a, o in zip(acc, (off + i, off + i + LANES)):
+            xi = ops.cast(x[o : o + LANES], f32)
+            a[:] = ops.fma(xi, xi, a[:])
+    inv[t : t + 1] = ops.reduce_add(acc[0][:] + acc[1][:])
+    inv[t : t + 1] = ops.rsqrt(inv[t : t + 1] / float(dim) + eps)
+    for a in acc:
+        air.dealloc(a)
+
+
+def rms_apply(y, x, w, inv, n, off=0, w_off=0, t=0):
+    """y = bf16(f32(x * w) * inv[t]) over n elements of x and y from off."""
+    for i in air.sequential(0, n, LANES):
+        xw = ops.cast(x[off + i : off + i + LANES], f32) * ops.cast(
+            w[w_off + i : w_off + i + LANES], f32
+        )
+        y[off + i : off + i + LANES] = ops.cast(xw * inv[t : t + 1], bf16)
+
+
+def moe_rms_norm(y, x, w, dim, eps, scope):
+    """The MoE decodes' RMSNorm: y = bf16(f32(x * w) * rms_inv(x))."""
+    inv = air.alloc([1], f32, scope=scope)
+    rms_inv(inv, x, dim, eps, scope)
+    rms_apply(y, x, w, inv, dim)
+    air.dealloc(inv)
+
+
+def moe_residual_add(y, x, a, dim):
+    """The MoE decodes' residual add: x += a, and y a copy of the sum."""
+    for i in air.sequential(0, dim, LANES):
+        x[i : i + LANES] = x[i : i + LANES] + a[i : i + LANES]
+        y[i : i + LANES] = x[i : i + LANES]
+
+
 def residual_add(y, a, b, dim, multiplier=None):
     """y = a + b, or a + bf16(b * multiplier) with the product taken in f32."""
     if multiplier is None:

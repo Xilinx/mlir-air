@@ -60,7 +60,10 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import layer as DL  # noqa: E402
+from rms_core import rms_apply, rms_inv  # noqa: E402
 from rope import rope_weights  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 R, RB, CB, BB, D, I = G.R, G.RB, G.CB, G.BB, G.D, G.I
 NCOL, HD, NV, NCH, SLOT = G.NCOL, G.HD, G.NV, G.NCH, G.SLOT
@@ -102,10 +105,6 @@ def build_module(waves, maxl):
     )
     step2 = k_("q4k_mvm2", "q4k_step2", [i32] * 4)
     flush2 = k_("q4k_mvm2", "q4k_flush2", [i32])
-    x_rd = k_("q38_ffn", "x_round", [i32])
-    rms_inv = k_("q38_ffn", "rms_inv2", [i32])
-    rms_app = k_("q38_ffn", "rms_apply2", [i32, i32])
-    res2 = k_("q38_ffn", "residual_round2", [i32, i32])
     glu2 = k_("q38_ffn", "glu2_round", [i32, i32])
     conv2 = k_("gdn_prep2", "gdn_conv_cache2", [i32])
     l2n_t = k_("gdn_prep2", "gdn_l2norm_t", [i32, i32, i32])
@@ -119,10 +118,6 @@ def build_module(waves, maxl):
     dn = k_("gate2", "dn_norm_rhv")
     gsilu = k_("gate2", "gate_silu_tz", [i32, i32])
     gsig = k_("gate2", "gate_sigmoid_tz", [i32, i32])
-    rope_rd2 = k_("rope2", "rope_round2", [i32, i32])
-    rdrop = k_("rope2", "round_drop")
-    rope_t = k_("rope2", "rope_compute_t", [i32, i32])
-    qpack_t = k_("rope2", "q_pack_t", [i32, i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
@@ -294,17 +289,13 @@ def build_module(waves, maxl):
                     arr.gather(seg, pw * rounds)
                     arr.feed(seg, pw * G.G_DENSE)
 
-                    def herd(name, at, params=()):
-                        return air.herd(
-                            [range(1)],
-                            name=name,
-                            shape=(1,),
-                            at=at,
-                            params=list(params),
-                        )
+                    herd = DL.herd
 
                     # ---- RMS core
-                    with herd("rms", G.RMS_AT) as h:
+                    # the inline norms' frame is past the design's 2 KiB default
+                    with herd(
+                        "rms", G.RMS_AT, rounding_mode="downward", stack_size=4096
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -312,24 +303,35 @@ def build_module(waves, maxl):
                             # both tokens' x and normed x; x and the norm
                             # weights a round at a time into rw, the only
                             # buffer on its channel
-                            x = air.alloc([2 * D], bf16, scope=p)
-                            xn = air.alloc([2 * D], bf16, scope=p)
-                            rw = air.alloc([XR], bf16, scope=p)
+                            x = air.alloc([2 * D], bf16, scope=p, vector=16)
+                            xn = air.alloc([2 * D], bf16, scope=p, vector=16)
+                            rw = air.alloc([XR], bf16, scope=p, vector=16)
                             inv = air.alloc([16], f32, scope=p)
-                            u = air.alloc([rnd], bf16, scope=p)
+                            u = air.alloc([rnd], bf16, scope=p, vector=16)
                             for k in air.sequential(0, NXR):
                                 to_rms.get(rw)
-                                x_rd(x, rw, k)
+                                DL.copy_round(x, rw, k)
                             for j in wave_loop(pw):
                                 for nrd in (G.RG_O, G.RG_DN):
-                                    rms_inv(x, inv, D)
+                                    for t in range(2):
+                                        rms_inv(inv, x, D, W.EPS, p, off=t * D, t=t)
+                                    # the weights a round at a time, both tokens
                                     for k in air.sequential(0, NWR // 2):
                                         to_rms.get(rw)
-                                        rms_app(xn, x, inv, rw, k, D)
+                                        for t in range(2):
+                                            rms_apply(
+                                                xn,
+                                                x,
+                                                rw,
+                                                inv,
+                                                XR,
+                                                off=t * D + XR * k,
+                                                t=t,
+                                            )
                                     xn_ch.put(xn)
                                     for jj in air.sequential(0, nrd):
                                         arr.out_y.get(u, indices=[0, RMS])
-                                        res2(x, u, jj, D)
+                                        M2.add_round2(x, u, jj, D)
                             # the wave's output, once: x comes in once a wave
                             # and goes out once (xn sent on a second channel
                             # took the wrong channel's locks)
@@ -466,38 +468,58 @@ def build_module(waves, maxl):
                                     dbg_z.put(z)
 
                     # ---- RoPE (attention layers), both tokens
-                    with herd("rope", A.ROPE_AT) as h:
+                    with herd("rope", A.ROPE_AT, rounding_mode="to_nearest_even") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([rnd], bf16, scope=p)
-                            qkv = air.alloc([2 * NQKV], bf16, scope=p)
-                            rw = air.alloc([2 * 3 * DH], bf16, scope=p)
-                            q = air.alloc([DQP], bf16, scope=p)
-                            k = air.alloc([2 * DK], bf16, scope=p)
-                            v = air.alloc([2 * DK], bf16, scope=p)
+                            u = air.alloc([rnd], bf16, scope=p, vector=16)
+                            qkv = air.alloc([2 * NQKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([2 * 3 * DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQP], bf16, scope=p, vector=16)
+                            k = air.alloc([2 * DK], bf16, scope=p, vector=16)
+                            v = air.alloc([2 * DK], bf16, scope=p, vector=16)
                             rw_in.get(rw)
                             for jj in air.sequential(0, A.RG_KV):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd2(qkv, u, A.RG_Q + jj, NQKV)
+                                M2.copy2_round(qkv, u, A.RG_Q + jj, NQKV)
                             for jj in air.sequential(0, A.RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd2(qkv, u, jj, NQKV)
+                                M2.copy2_round(qkv, u, jj, NQKV)
+                            # the padded rows, not kept; the loop reads each
+                            # (one that only takes rounds loses its count)
+                            drop = air.alloc([16], bf16, scope=p, vector=16)
                             for jj in air.sequential(0, G.RG_QKV - A.RG_KV - A.RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rdrop(u)
+                                drop[:] = u[0:16]
                             for t in range(2):
-                                rope_t(q, k, v, qkv, rw, NQKV, t)
-                                qpack_t(qkv, q, NQKV, t)
-                            # K and V first: the units' KV read waits on them
+                                rope_compute(
+                                    q,
+                                    k,
+                                    v,
+                                    qkv,
+                                    rw,
+                                    p,
+                                    dh=DH,
+                                    rope_dim=W.ROPE_DIM,
+                                    kv_heads=NCU * KPU,
+                                    q_per_group=QR,
+                                    q_pad=QHP - QR,
+                                    qk_norm="head",
+                                    eps=W.EPS,
+                                    x_off=t * NQKV,
+                                    w_off=t * 3 * DH,
+                                    kv_off=t * DK,
+                                )
+                                # per KV head, in the units' layout: [DH / 8]
+                                # [8 query heads][8]; a core's DMA steps three
+                                # ways
+                                for hd in range(NCU * KPU):
+                                    qh = q[hd * QHP * DH : (hd + 1) * QHP * DH]
+                                    qh = qh.reshape(QHP, DH // 8, 8)
+                                    q_bc.put(qh.transpose(1, 0, 2), indices=[0])
                             k_out.put(k)
                             v_out.put(v)
-                            # per token, per KV head: [8 query heads][DH]
-                            for t in range(2):
-                                for hd in range(NCU * KPU):
-                                    o0 = t * NQKV + hd * QHP * DH
-                                    q_bc.put(qkv[o0 : o0 + QHP * DH], indices=[0])
 
                     # ---- the attention units: both tokens against each block
                     s_blk = [
@@ -722,7 +744,7 @@ def compile_all(maxl):
     """Kernels and the verify ELF (one wave), here."""
     for k in ("q4k_mvm2", "q38_ffn", "gdn_prep2", "gdn_decode2", "gate2", "router"):
         common.compile_kernel(k)
-    for k in ("rope2", "attn_qk", "attn_kv_q36"):
+    for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
     art = XRTBackend(instance_name="verify", output_format="elf").compile(
         build_module(1, maxl)

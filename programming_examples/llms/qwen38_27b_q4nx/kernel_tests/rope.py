@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: MIT
 #
 # q/k RMSNorm and partial RoPE (the leading 64 of each 256-wide head) on one
-# core, through fused_decode_gdn's rope kernel, on a layer's real projections.
+# core, through fused_decode's rope core, on a layer's real projections.
 import argparse
 import os
+import sys
 import tempfile
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -15,9 +17,12 @@ from ml_dtypes import bfloat16
 import common
 import qwen38_27b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, i32
+from air.api import bf16
 from air.backend.xrt import XRTBackend
 from reference import rmsnorm, rope
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "fused_decode"))
+from rope_core import rope_compute  # noqa: E402
 
 # the element-wise atol, over max |want|: about three times the worst
 # measured (1.1e-3)
@@ -32,7 +37,6 @@ DQP = NKV * QHP * DH
 
 
 def build_module():
-    rp = air.extern("rope_compute", link_with="rope.o", scalars=[i32])
     X = air.tensor([QKV], bf16)
     RW = air.tensor([3 * DH], bf16)
     Q = air.tensor([DQP], bf16)
@@ -56,19 +60,37 @@ def build_module():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="rope", shape=(1,)) as he:
+                    with air.herd(
+                        [range(1)],
+                        name="rope",
+                        shape=(1,),
+                        rounding_mode="to_nearest_even",
+                    ) as he:
 
                         @he.body
                         def _(tx):
                             p = he.private()
-                            qkv = air.alloc([QKV], bf16, scope=p)
-                            rw = air.alloc([3 * DH], bf16, scope=p)
-                            q = air.alloc([DQP], bf16, scope=p)
-                            k = air.alloc([DK], bf16, scope=p)
-                            v = air.alloc([DK], bf16, scope=p)
+                            qkv, rw, q, k, v = (
+                                air.alloc([n], bf16, scope=p, vector=16)
+                                for n in (QKV, 3 * DH, DQP, DK, DK)
+                            )
                             x_in.get(qkv)
                             x_in.get(rw)
-                            rp(q, k, v, qkv, rw, 0)
+                            rope_compute(
+                                q,
+                                k,
+                                v,
+                                qkv,
+                                rw,
+                                p,
+                                dh=DH,
+                                rope_dim=W.ROPE_DIM,
+                                kv_heads=NKV,
+                                q_per_group=QH,
+                                q_pad=QHP - QH,
+                                qk_norm="head",
+                                eps=W.EPS,
+                            )
                             q_out.put(q)
                             k_out.put(k)
                             v_out.put(v)
@@ -92,7 +114,6 @@ if __name__ == "__main__":
     ap.add_argument("--layer", type=int, default=3)
     ap.add_argument("--pos", type=int, default=1234)
     a = ap.parse_args()
-    common.compile_kernel("rope", engine=True)
     w = W.Qwen38Q4nx()
     q_w, _, k_w, v_w, _, qn, kn = w.attn(a.layer)
     x = w.embed([42])[0]
