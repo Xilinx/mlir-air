@@ -1999,10 +1999,10 @@
 "canonicalize", "cse"<br />
 <a href="#air-dependency-canonicalize">"air-dependency-canonicalize"</a><br />
 "canonicalize", "cse"<br />
-<a href="#air-split-l2-memref">'func.func(air-split-l2-memref)'</a><br />
+<a href="#air-split-l2-memref">'air-split-l2-memref'</a><br />
 <a href="#air-isolate-async-dma-loop-nests">"air-isolate-async-dma-loop-nests"</a><br />
 "canonicalize", "cse"<br />
-<a href="#air-loop-fusion">"func.func(air-loop-fusion)"</a><br />
+<a href="#air-loop-fusion">"air-loop-fusion"</a><br />
 <a href="#air-label-scf-for-to-ping-pong">"air-label-scf-for-to-ping-pong"</a><br />
 <a href="#air-ping-pong-transform">"air-ping-pong-transform"</a><br />
 "canonicalize", "cse"<br />
@@ -2054,12 +2054,12 @@
 </tr>
 <tr>
 <td style="text-align: left;">Outline L2 memrefs to memtile buffers</td>
-<td style="text-align: left;"><ul><li><code>func.func(air-split-l2-memref)</code></li></ul></td>
+<td style="text-align: left;"><ul><li><code>air-split-l2-memref</code></li></ul></td>
 <td style="text-align: left;">Tiling L2 memrefs based on parallelizable data movements, explicitly represented via <code>scf.parallel</code> or <code>air.channel.put/get</code> operations, in order to maximize memtile bandwidth utilization.</td>
 </tr>
 <tr>
 <td style="text-align: left;">Memtile DMA BD Optimization</td>
-<td style="text-align: left;"><ul><li><code>air-isolate-async-dma-loop-nests</code></li><li><code>func.func(air-loop-fusion)</code></li><li><code>air-specialize-channel-wrap-and-stride</code></li></ul></td>
+<td style="text-align: left;"><ul><li><code>air-isolate-async-dma-loop-nests</code></li><li><code>air-loop-fusion</code></li><li><code>air-specialize-channel-wrap-and-stride</code></li></ul></td>
 <td style="text-align: left;">Lowering L2 control flow program into finite-state machines made of Block Descriptors as states.</td>
 </tr>
 <tr>
