@@ -2712,7 +2712,10 @@ void AIRSplitL2MemrefForBufferConstraintPass::runOnFunction(func::FuncOp func) {
       signalPassFailure();
     erased.insert(par);
   }
-  // Update map after loop unrolling.
+  // Update map after loop unrolling. (The unrolled copies' entries are added
+  // after the loop: adding them while iterating would grow the map under its
+  // own iterator.)
+  SmallVector<std::pair<air::ChannelInterface, infoEntryTy>> unrolledEntries;
   for (auto &[oldOp, splitInfo] : opToSplitInfoMap) {
     Operation *o = oldOp;
     infoEntryTy info = splitInfo;
@@ -2724,10 +2727,12 @@ void AIRSplitL2MemrefForBufferConstraintPass::runOnFunction(func::FuncOp func) {
       continue;
     for (auto newOpAncestor : unrollMapEntry->second)
       newOpAncestor->walk(
-          [&opToSplitInfoMap, info](air::ChannelInterface newOp) {
-            opToSplitInfoMap[newOp] = info;
+          [&unrolledEntries, info](air::ChannelInterface newOp) {
+            unrolledEntries.push_back({newOp, info});
           });
   }
+  for (auto &[newOp, info] : unrolledEntries)
+    opToSplitInfoMap[newOp] = info;
 
   auto context = &getContext();
   RewritePatternSet canoPatterns(context);
