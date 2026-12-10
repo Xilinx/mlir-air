@@ -9207,7 +9207,14 @@ public:
   }
 
   void runOnOperation() override {
-    auto func = getOperation();
+    // A module pass, though it fuses one function at a time: it updates the
+    // declaration a func.call reaches, which other functions may call too.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp func) {
     runPreProcPatterns(func);
     RewritePatternSet patterns(func.getContext());
     if (clFusionScope == "segment")
@@ -9694,7 +9701,15 @@ public:
   }
 
   void runOnOperation() override {
-    auto func = getOperation();
+    // A module pass, though it optimizes one function at a time: deciding to
+    // unroll a loop counts a channel's puts in the whole module, which a pass
+    // run on other functions at the same time would be rewriting.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp func) {
 
     if (func.isExternal())
       return;
@@ -10952,7 +10967,15 @@ public:
   }
 
   void runOnOperation() override {
-    auto func = getOperation();
+    // A module pass, though it optimizes one function at a time: deciding to
+    // unroll a loop counts a channel's puts in the whole module, which a pass
+    // run on other functions at the same time would be rewriting.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp func) {
     auto device = AIE::symbolizeAIEDevice(clDevice);
     if (!device) {
       func.emitOpError("Invalid aie.device option");
@@ -11858,8 +11881,15 @@ public:
     registry.insert<scf::SCFDialect, air::airDialect>();
   }
   void runOnOperation() override {
+    // A module pass, though it shrinks one function at a time: it updates the
+    // declaration a func.call reaches, which other functions may call too.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp funcOp) {
     MLIRContext *ctx = &getContext();
-    auto funcOp = getOperation();
     RewritePatternSet patterns(&getContext());
     patterns.insert<ShrinkMemrefSizesByAccessPattern,
                     UpdateSubViewOutputTypeAfterMemrefShrinkage,

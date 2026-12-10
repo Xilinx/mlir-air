@@ -185,7 +185,7 @@ with air.ir.Context() as ctx, Location.unknown():
                 "canonicalize",
                 "cse",
                 ### Scaling to 4 AIE columns
-                "func.func(air-split-l2-memref)",
+                "air-split-l2-memref",
                 "canonicalize",
                 "cse",
                 "air-isolate-async-dma-loop-nests",
@@ -193,13 +193,13 @@ with air.ir.Context() as ctx, Location.unknown():
                 "canonicalize",
                 "cse",
                 "func.func(air-fuse-alloc-dealloc)",
-                "func.func(air-shrink-memref-sizes-by-access)",
-                "func.func(air-loop-fusion)",
+                "air-shrink-memref-sizes-by-access",
+                "air-loop-fusion",
                 "air-label-scf-for-to-ping-pong",
                 "air-ping-pong-transform",
                 "canonicalize",
                 "cse",
-                "func.func(air-opt-memtile-dma-bds{device=npu1})",
+                "air-opt-memtile-dma-bds{device=npu1}",
                 "canonicalize",
                 "cse",
             ]
@@ -256,7 +256,7 @@ with air.ir.Context() as ctx, Location.unknown():
         "builtin.module("
         + ",".join(
             [
-                "func.func(air-opt-shim-dma-bds{device=npu1})",
+                "air-opt-shim-dma-bds{device=npu1}",
                 "air-to-std",
                 "canonicalize",
                 "symbol-dce",
