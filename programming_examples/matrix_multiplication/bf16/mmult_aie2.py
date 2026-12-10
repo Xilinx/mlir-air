@@ -45,7 +45,7 @@ def mmult_runner(air_ir_string: str, herd_m: int = HERD_M, herd_n: int = HERD_N)
                 "cse",
                 "air-fuse-channels",
                 "func.func(air-fuse-alloc-dealloc)",
-                "func.func(air-shrink-memref-sizes-by-access)",
+                "air-shrink-memref-sizes-by-access",
                 "air-label-scf-for-to-ping-pong",
                 "air-ping-pong-transform",
                 "air-place-herds{num-rows="

@@ -14,9 +14,9 @@
 // RUN: ls %t/default/debug_ir | FileCheck %s --check-prefix=DEFAULT
 // RUN: ls %t/seq/debug_ir | FileCheck %s --check-prefix=SEQ
 
-// DEFAULT: after_func.func_air-split-l2-memref
+// DEFAULT: after_air-split-l2-memref
 // DEFAULT-NOT: after_air-fuse-channels
-// SEQ: after_func.func_air-split-l2-memref
+// SEQ: after_air-split-l2-memref
 // SEQ: after_air-fuse-channels
 
 module {

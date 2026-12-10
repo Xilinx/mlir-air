@@ -418,7 +418,7 @@ static std::vector<PassLogEntry> passLog;
 /// Examples:
 ///   "canonicalize" -> "canonicalize"
 ///   "air-to-aie{emit-while-loop=true...}" -> "air-to-aie"
-///   "func.func(air-split-l2-memref)" -> "func.func_air-split-l2-memref"
+///   "func.func(air-renumber-dma)" -> "func.func_air-renumber-dma"
 static std::string getPassShortName(StringRef passStr) {
   // Remove arguments in braces
   std::string name = passStr.split('{').first.str();
@@ -1037,9 +1037,9 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
     // resolvedNumCols already encodes per-device defaults; a non-positive
     // value disables the cap (legacy behavior).
     unsigned cap = resolvedNumCols > 0 ? unsigned(resolvedNumCols) * 2 : 0;
-    os << ",func.func(air-split-l2-memref{"
+    os << ",air-split-l2-memref{"
        << "max-launch-channels-mm2s=" << cap << " "
-       << "max-launch-channels-s2mm=" << cap << "})"
+       << "max-launch-channels-s2mm=" << cap << "}"
        << ",canonicalize,cse";
     os << ",air-isolate-async-dma-loop-nests{scope=launch},canonicalize,cse";
     if (fuseSequentialLoops)
@@ -1048,10 +1048,10 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
 
   // Loop fusion or alloc/dealloc optimization
   if (airLoopFusion) {
-    os << ",func.func(air-loop-fusion)";
+    os << ",air-loop-fusion";
   } else {
     os << ",func.func(air-fuse-alloc-dealloc)";
-    os << ",func.func(air-shrink-memref-sizes-by-access)";
+    os << ",air-shrink-memref-sizes-by-access";
   }
 
   // Ping-pong transform
@@ -1080,8 +1080,8 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
     os << ",func.func(convert-linalg-to-loops)";
   }
 
-  os << ",func.func(air-opt-memtile-dma-bds{device=" << deviceName.getValue()
-     << "}),canonicalize,cse";
+  os << ",air-opt-memtile-dma-bds{device=" << deviceName.getValue()
+     << "},canonicalize,cse";
 
   return pipeline;
 }
@@ -1397,7 +1397,7 @@ static LogicalResult runAieCompilation() {
   std::string shimBdPass;
   {
     raw_string_ostream os(shimBdPass);
-    os << "func.func(air-opt-shim-dma-bds{device=" << deviceName.getValue();
+    os << "air-opt-shim-dma-bds{device=" << deviceName.getValue();
     if (!runtimeLoopTilingSizes.empty()) {
       os << " shim-dma-tile-sizes=";
       for (size_t i = 0; i < runtimeLoopTilingSizes.size(); ++i) {
@@ -1406,7 +1406,7 @@ static LogicalResult runAieCompilation() {
         os << runtimeLoopTilingSizes[i];
       }
     }
-    os << "})";
+    os << "}";
   }
 
   // Build airrt-to-npu pass
