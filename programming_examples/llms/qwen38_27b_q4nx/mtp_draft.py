@@ -46,7 +46,10 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from rms_core import moe_rms_norm, residual_add  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 R, BB, D, I, NCOL = G.R, G.BB, G.D, G.I, G.NCOL
 DH, DQ, DK, NKV = A.DH, A.DQ, A.DK, A.NKV
@@ -78,13 +81,7 @@ def build_module(maxl):
     )
     step = k_("q4k_mvm", "q4k_step", [i32])
     flush = k_("q4k_mvm", "q4k_flush")
-    rms_norm = k_("q38_ffn", "rms_norm", [i32])
-    res_add = k_("q38_ffn", "residual_inplace", [i32])
-    copy_r = k_("q38_ffn", "copy_round", [i32])
     glu_s = k_("q38_ffn", "glu_shared_round", [i32])
-    rope_rd = k_("rope_rounds", "rope_round", [i32])
-    rope = k_("rope_rounds", "rope_compute", [i32])
-    q_pack = k_("rope_rounds", "q_pack")
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
@@ -196,7 +193,9 @@ def build_module(maxl):
                     )
                     arr.feed(seg, G_ALL)
 
-                    with air.herd([range(1)], name="rms", shape=(1,), at=G.RMS_AT) as h:
+                    with DL.herd(
+                        "rms", G.RMS_AT, rounding_mode="downward", stack_size=4096
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -204,52 +203,71 @@ def build_module(maxl):
                             # x (fc's rows), a norm weight, the normed x of
                             # the mixer and of the MLP, a projection's rows
                             x, w, xab, xn, mix = (
-                                air.alloc([D], bf16, scope=p) for _ in range(5)
+                                air.alloc([D], bf16, scope=p, vector=16)
+                                for _ in range(5)
                             )
-                            u = air.alloc([arr.round], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_FC):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(x, u, j)
+                                DL.copy_round(x, u, j)
                             to_rms.get(w)
-                            rms_norm(xab, x, w, D)
+                            moe_rms_norm(xab, x, w, D, W.EPS, p)
                             xn_ch.put(xab)
                             for j in air.sequential(0, A.RG_O):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(mix, u, j)
-                            res_add(x, mix, D)
+                                DL.copy_round(mix, u, j)
+                            residual_add(x, x, mix, D)
                             to_rms.get(w)
-                            rms_norm(xn, x, w, D)
+                            moe_rms_norm(xn, x, w, D, W.EPS, p)
                             xn_ch.put(xn)
                             for j in air.sequential(0, G.RG_DN):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(mix, u, j)
-                            res_add(x, mix, D)
+                                DL.copy_round(mix, u, j)
+                            residual_add(x, x, mix, D)
                             xs_ch.put(x)
 
-                    with air.herd(
-                        [range(1)], name="rope", shape=(1,), at=A.ROPE_AT
+                    with DL.herd(
+                        "rope", A.ROPE_AT, rounding_mode="to_nearest_even"
                     ) as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            qkv = air.alloc([A.QKV], bf16, scope=p)
-                            rw = air.alloc([3 * DH], bf16, scope=p)
-                            q = air.alloc([DQP], bf16, scope=p)
-                            k = air.alloc([DK], bf16, scope=p)
-                            v = air.alloc([DK], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            qkv = air.alloc([A.QKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([3 * DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQP], bf16, scope=p, vector=16)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             rw_in.get(rw)
                             # k and v come first, into [q | k | v]
                             for j in air.sequential(0, A.RG_KV):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, A.RG_Q + j)
+                                DL.copy_round(qkv, u, A.RG_Q + j)
                             for j in air.sequential(0, A.RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, j)
-                            rope(q, k, v, qkv, rw, 0)
-                            q_pack(qkv, q)
-                            q_bc.put(qkv[0:DQP], indices=[0])
+                                DL.copy_round(qkv, u, j)
+                            rope_compute(
+                                q,
+                                k,
+                                v,
+                                qkv,
+                                rw,
+                                p,
+                                dh=DH,
+                                rope_dim=W.ROPE_DIM,
+                                kv_heads=W.NKV,
+                                q_per_group=A.QR,
+                                q_pad=A.QHP - A.QR,
+                                qk_norm="head",
+                                eps=W.EPS,
+                            )
+                            # q in the units' layout, [unit][DH / 8][head][8],
+                            # one KV head a put: a core's DMA steps three ways
+                            for hd in range(W.NKV):
+                                qh = q[hd * A.QHP * DH : (hd + 1) * A.QHP * DH]
+                                qh = qh.reshape(A.QHP, DH // 8, 8)
+                                q_bc.put(qh.transpose(1, 0, 2), indices=[0])
                             k_out.put(k)
                             v_out.put(v)
 
@@ -283,7 +301,9 @@ def build_module(maxl):
                                     air.alloc([16], bf16, scope=p) for _ in range(KPU)
                                 ]
                                 cc = [air.alloc([8], f32, scope=p) for _ in range(KPU)]
-                                q_bc.get(qf, indices=[c])
+                                for hd in range(W.NKV):
+                                    qh = qf[hd * A.QHP * DH : (hd + 1) * A.QHP * DH]
+                                    q_bc.get(qh, indices=[c])
                                 for kk in range(KPU):
                                     hd = c * KPU + kk
                                     q[kk][:] = qf[hd * QHP * DH : (hd + 1) * QHP * DH]
@@ -412,7 +432,7 @@ def compile_mtp(maxl):
     """Kernels and the head's ELF, built in cwd; (artifact, params.txt)."""
     for k in ("q4k_mvm", "q38_ffn", "gate"):
         common.compile_kernel(k)
-    for k in ("rope_rounds", "attn_qk", "attn_kv_q36"):
+    for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
     art = XRTBackend(instance_name="mtp", output_format="elf").compile(
         build_module(maxl)

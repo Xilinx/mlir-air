@@ -46,6 +46,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 R, RB, CB, BB, D, I, E = A.R, A.RB, A.CB, A.BB, A.D, A.I, A.E
 NCOL, TURNS, SLICES = A.NCOL, A.TURNS, A.SLICES
@@ -84,31 +85,20 @@ def build_module(waves, maxl, cap=None):
     )
     step = k_("q4k_mvm", "q4k_step", [i32])
     flush = k_("q4k_mvm", "q4k_flush")
-    rms_norm = k_("moe_glu", "rms_norm", [i32])
-    res_add = k_("moe_glu", "residual_add", [i32])
-    copy_r = k_("moe_glu", "copy_round", [i32])
     glu_e = k_("moe_glu", "glu_expert_round", [i32])
     acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    copy_up = k_("moe_glu", "copy_up")
     acc_zero = k_("moe_glu", "acc_zero", [i32])
     out_k = k_("moe_glu", "moe_out_routed", [i32])
     r_zero = k_("router", "router_zero")
     r_mvm = k_("router", "router_mvm", [i32, i32])
     r_topk = k_("router", "router_topk_at", [i32, i32])
     r_slot = k_("router", "router_slot", [i32, i32, i32])
-    rope_rd = k_("rope_rounds", "rope_round", [i32])
-    rope = k_("rope_rounds", "rope_compute", [i32])
-    q_pack = k_("rope_rounds", "q_pack")
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     K = types.SimpleNamespace(
-        rms_norm=rms_norm,
-        res_add=res_add,
-        copy_r=copy_r,
         glu_e=glu_e,
         acc_r=acc_r,
-        copy_up=copy_up,
         acc_zero=acc_zero,
         out_k=out_k,
         r_zero=r_zero,
@@ -256,31 +246,46 @@ def build_module(waves, maxl, cap=None):
                         TURNS,
                         (to_rms, xn_ch, xs_ch, RMS),
                         K,
+                        eps=W.EPS,
                     )
 
                     # ---- RoPE
-                    with herd("rope", A.ROPE_AT) as h:
+                    with herd("rope", A.ROPE_AT, rounding_mode="to_nearest_even") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            qkv = air.alloc([QKV], bf16, scope=p)
-                            rw = air.alloc([3 * DH], bf16, scope=p)
-                            q = air.alloc([DQ], bf16, scope=p)
-                            qp = air.alloc([DQ], bf16, scope=p)
-                            k = air.alloc([DK], bf16, scope=p)
-                            v = air.alloc([DK], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            qkv = air.alloc([QKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([3 * DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQ], bf16, scope=p, vector=16)
+                            qp = air.alloc([DQ], bf16, scope=p, vector=8)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 rw_in.get(rw)
                                 for jj in air.sequential(0, RG_KV):
                                     arr.out_y.get(u, indices=[0, ROPE])
-                                    rope_rd(qkv, u, RG_Q + jj)
+                                    DL.copy_round(qkv, u, RG_Q + jj)
                                 for jj in air.sequential(0, RG_Q):
                                     arr.out_y.get(u, indices=[0, ROPE])
-                                    rope_rd(qkv, u, jj)
-                                rope(q, k, v, qkv, rw, 0)
-                                q_pack(qp, q)
+                                    DL.copy_round(qkv, u, jj)
+                                rope_compute(
+                                    q,
+                                    k,
+                                    v,
+                                    qkv,
+                                    rw,
+                                    p,
+                                    dh=DH,
+                                    rope_dim=DH,
+                                    kv_heads=NCU,
+                                    q_per_group=QH,
+                                    q_pad=0,
+                                    qk_norm="head",
+                                    eps=W.EPS,
+                                )
+                                DL.q_pack(qp, q, NCU, QH, DH)
                                 q_bc.put(qp, indices=[0])
                                 k_out.put(k)
                                 v_out.put(v)

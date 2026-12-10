@@ -76,17 +76,4 @@ void moe_acc_round(float *__restrict acc, bf16 *__restrict rnd,
   }
 }
 
-// dst[512 j ..] = rnd: a dense phase's round j is its rows 512 j ..
-void copy_round(bf16 *__restrict dst, bf16 *__restrict rnd, int j) {
-  decode_round_nearest();
-  for (int i = 0; i < NC * SL; i += V)
-    aie::store_v(dst + NC * SL * j + i, aie::load_v<V>(rnd + i));
-}
-
-// A round set aside, so the next one can land in the same buffer.
-void copy_up(bf16 *__restrict dst, bf16 *__restrict rnd) {
-  decode_round_nearest();
-  copy_round(dst, rnd, 0);
-}
-
 } // extern "C"

@@ -44,6 +44,7 @@ from ml_dtypes import bfloat16
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "kernel_tests"))
+sys.path.insert(0, str(HERE.parents[1] / "fused_decode"))
 # llms/ is imported as the air_examples package, not through sys.path
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(HERE.parents[1])
@@ -55,7 +56,9 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from rms_core import moe_rms_norm, residual_add  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.04
@@ -113,10 +116,6 @@ def build_module():
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    rms_norm, res_add = k_("q38_ffn", "rms_norm", [i32]), k_(
-        "q38_ffn", "residual_inplace", [i32]
-    )
-    copy_r = k_("q38_ffn", "copy_round", [i32])
     glu_s = k_("q38_ffn", "glu_shared_round", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
@@ -239,7 +238,9 @@ def build_module():
                     arr.gather(seg, RG_QKV + RG_Z + RG_O + RG_GU + RG_DN)
                     arr.feed(seg, G_DENSE)
 
-                    with air.herd([range(1)], name="rms", shape=(1,), at=RMS_AT) as h:
+                    with DL.herd(
+                        "rms", RMS_AT, rounding_mode="downward", stack_size=4096
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -250,25 +251,26 @@ def build_module():
                             # another is written once per layer: written again
                             # after its send, the compiler holds the send back
                             x, w, xab, xn, mix = (
-                                air.alloc([D], bf16, scope=p) for _ in range(5)
+                                air.alloc([D], bf16, scope=p, vector=16)
+                                for _ in range(5)
                             )
-                            u = air.alloc([arr.round], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             to_rms.get(x)
                             to_rms.get(w)
-                            rms_norm(xab, x, w, D)
+                            moe_rms_norm(xab, x, w, D, W.EPS, p)
                             xn_ch.put(xab)
                             xs_ch.put(xab)
                             for j in air.sequential(0, RG_O):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(mix, u, j)
-                            res_add(x, mix, D)
+                                DL.copy_round(mix, u, j)
+                            residual_add(x, x, mix, D)
                             to_rms.get(w)
-                            rms_norm(xn, x, w, D)
+                            moe_rms_norm(xn, x, w, D, W.EPS, p)
                             xn_ch.put(xn)
                             for j in air.sequential(0, RG_DN):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(mix, u, j)
-                            res_add(x, mix, D)
+                                DL.copy_round(mix, u, j)
+                            residual_add(x, x, mix, D)
                             xs_ch.put(x)
 
                     with air.herd([range(1)], name="ab", shape=(1,), at=AB_AT) as h:

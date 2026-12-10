@@ -54,10 +54,10 @@ from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
 
 
-def rope_rotate(x, lut, out, dims, rope_dims=None, x_off=0, out_off=0):
+def rope_rotate(x, lut, out, dims, rope_dims=None, x_off=0, out_off=0, lut_off=0):
     """Half-split RoPE of one row: `out = rotate(x[:rope_dims])` by `lut`, rows
     of [cos | sin]; columns rope_dims..dims are copied through (partial rotary).
-    The row starts at x_off in x and at out_off in out.
+    The row starts at x_off in x and at out_off in out, the table at lut_off.
 
     As aie::mul then aie::msc / aie::mac: x1's product starts the f32
     accumulator and x2's is accumulated into it; the result is rounded once.
@@ -71,7 +71,7 @@ def rope_rotate(x, lut, out, dims, rope_dims=None, x_off=0, out_off=0):
 
     h = r // 2
     x1, x2 = x[span(x_off, 0, h)], x[span(x_off, h, r)]
-    c, s = lut[0:h], lut[h:r]
+    c, s = lut[span(lut_off, 0, h)], lut[span(lut_off, h, r)]
 
     def f(v):
         return ops.cast(v, f32)

@@ -39,6 +39,7 @@ from ml_dtypes import bfloat16
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "kernel_tests"))
+sys.path.insert(0, str(HERE.parents[1] / "fused_decode"))
 # llms/ is imported as the air_examples package, not through sys.path
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(HERE.parents[1])
@@ -49,6 +50,7 @@ import qwen36_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
 # a check's bound on the relative L2 error
@@ -81,8 +83,7 @@ def build_module():
         n, link_with="moe_glu.o", scalars=list(s)
     )
     glu_s, glu_e = g_("glu_shared_round", [i32]), g_("glu_expert_round", [i32])
-    acc_r, copy_r = g_("moe_acc_round", [i32, i32]), g_("copy_round", [i32])
-    copy_up = g_("copy_up")
+    acc_r = g_("moe_acc_round", [i32, i32])
     acc_zero, sgate, out_k = (
         g_("acc_zero", [i32]),
         g_("shared_gate", [i32]),
@@ -222,13 +223,13 @@ def build_module():
                                 fetch(WGU)
                                 fetch(WDN)
 
-                    with air.herd([range(1)], name="glu", shape=(1,), at=GLU_AT) as hg:
+                    with DL.herd("glu", GLU_AT) as hg:
 
                         @hg.body
                         def _(tx):
                             p = hg.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            g = air.alloc([arr.round], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            g = air.alloc([arr.round], bf16, scope=p, vector=16)
                             hsl = air.alloc([I], bf16, scope=p)
                             h = air.alloc([NCOL * I], bf16, scope=p)
                             sdn = air.alloc([D], bf16, scope=p)
@@ -248,7 +249,7 @@ def build_module():
                                     # every round lands in u: the core's DMA
                                     # repeats one block, whatever the loop
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    copy_up(g, u)
+                                    g[:] = u[:]
                                     arr.out_y.get(u, indices=[0, GLU])
                                     glu_e(h, g, u, s)
                                 glu_out.put(h)
@@ -261,20 +262,20 @@ def build_module():
                             out_k(y, sdn, acc, D)
                             out_ch.put(y)
 
-                    with air.herd([range(1)], name="rms", shape=(1,), at=RMS_AT) as hm:
+                    with DL.herd("rms", RMS_AT, rounding_mode="downward") as hm:
 
                         @hm.body
                         def _(tx):
                             p = hm.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            sdn = air.alloc([D], bf16, scope=p)
-                            x = air.alloc([D], bf16, scope=p)
-                            wsg = air.alloc([D], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            sdn = air.alloc([D], bf16, scope=p, vector=16)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            wsg = air.alloc([D], bf16, scope=p, vector=16)
                             g_in.get(x)
                             g_in.get(wsg)
                             for j in air.sequential(0, RG_DN // NCOL):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(sdn, u, j)
+                                DL.copy_round(sdn, u, j)
                             sgate(x, wsg, sdn, D)
                             shared_ch.put(sdn)
 

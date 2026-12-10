@@ -37,7 +37,7 @@ GDN_ENGINE = EXAMPLE.parents[1] / "fused_decode_gdn"
 
 def compile_kernel(name, extra=(), engine=False):
     """kernels/<name>.cc -> ./<name>.o with Peano. engine=True compiles a
-    kernel of fused_decode_gdn's (attention, rope), or one of ours that
+    kernel of fused_decode_gdn's (attention), or one of ours that
     includes it, with that engine's flags and headers: -O1 for attention,
     -O2 for the rest."""
     peano = os.environ["PEANO_INSTALL_DIR"]

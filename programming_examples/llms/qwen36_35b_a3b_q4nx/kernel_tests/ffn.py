@@ -8,7 +8,9 @@
 #   stream   input norm, residual add of the mixer output, post norm, the
 #            gated shared expert plus the routed sum, final residual add
 import os
+import sys
 import tempfile
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -22,6 +24,9 @@ from air import api as air
 from air.api import bf16, f32, i32
 from air.backend.xrt import XRTBackend
 from reference import rmsnorm
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "fused_decode"))
+from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.02
@@ -84,7 +89,6 @@ def build_experts():
 
 
 def build_stream():
-    norm, res = ext("rms_norm", [i32]), ext("residual_add", [i32])
     sg, out = ext("shared_gate", [i32]), ext("moe_out", [i32])
     IN = air.tensor([6 * D], bf16)  # x, m, n1, n2, w_sg, s
     ACC = air.tensor([D], f32)
@@ -102,26 +106,35 @@ def build_stream():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="ffn", shape=(1,)) as he:
+                    # the norms and adds inline, in the mode ffn.o runs in; the
+                    # norms' frame is past the 2 KiB default stack
+                    with air.herd(
+                        [range(1)],
+                        name="ffn",
+                        shape=(1,),
+                        rounding_mode="downward",
+                        stack_size=4096,
+                    ) as he:
 
                         @he.body
                         def _(tx):
                             p = he.private()
                             xb, m, n1, n2, w, s, y = (
-                                air.alloc([D], bf16, scope=p) for _ in range(7)
+                                air.alloc([D], bf16, scope=p, vector=16)
+                                for _ in range(7)
                             )
                             acc = air.alloc([D], f32, scope=p)
                             for buf in (xb, m, n1, n2, w, s):
                                 b_in.get(buf)
                             a_in.get(acc)
-                            norm(y, xb, n1, D)
+                            moe_rms_norm(y, xb, n1, D, W.EPS, p)
                             y_out.put(y)
-                            res(m, xb, m, D)
-                            norm(y, xb, n2, D)
+                            moe_residual_add(m, xb, m, D)
+                            moe_rms_norm(y, xb, n2, D, W.EPS, p)
                             y_out.put(y)
                             sg(y, w, s, D)
                             out(m, s, acc, D)
-                            res(y, xb, m, D)
+                            moe_residual_add(y, xb, m, D)
                             y_out.put(y)
 
     return launch.build(target="npu2")

@@ -38,6 +38,10 @@ def rope_compute(
     qkv_bias=False,
     weight_last=False,
     v_norm=None,
+    eps=QK_NORM_EPS,
+    x_off=0,
+    w_off=0,
+    kv_off=0,
 ):
     """q, k, v = RoPE(q), RoPE(k), v of one token's qkv = [q | k | v].
 
@@ -46,20 +50,33 @@ def rope_compute(
     [q | k | v] bias. q gets q_pad zero heads after each group of q_per_group.
     v_norm, if given, is 1/d for d the width a V head really has (a float, or
     a 1-element f32 buffer): each V head is RMS-normalized without a weight.
-    The norms and the bias are applied to qkv in place.
+    eps is the q/k norms'. The norms and the bias are applied to qkv in place.
+    qkv, rope_w and k, v are read and written from x_off, w_off and kv_off.
     """
     dq = kv_heads * q_per_group * dh
     dk = kv_heads * dh
     if qkv_bias:
         for i in air.sequential(0, dq + 2 * dk, LANES):
-            qkv[i : i + LANES] = rope_w[dh + i : dh + i + LANES] + qkv[i : i + LANES]
-    norm = dict(eps=QK_NORM_EPS, scope=scope, weight_last=weight_last)
+            xi, wi = _at(x_off, i), _at(w_off + dh, i)
+            qkv[xi : xi + LANES] = rope_w[wi : wi + LANES] + qkv[xi : xi + LANES]
+    norm = dict(eps=eps, scope=scope, weight_last=weight_last)
     if qk_norm == "head":
-        rms_norm(qkv, qkv, rope_w, dh, w_off=dh, heads=dq // dh, **norm)
-        rms_norm(qkv, qkv, rope_w, dh, w_off=2 * dh, off=dq, heads=kv_heads, **norm)
+        rms_norm(
+            qkv, qkv, rope_w, dh, w_off=w_off + dh, off=x_off, heads=dq // dh, **norm
+        )
+        rms_norm(
+            qkv,
+            qkv,
+            rope_w,
+            dh,
+            w_off=w_off + 2 * dh,
+            off=x_off + dq,
+            heads=kv_heads,
+            **norm,
+        )
     elif qk_norm == "full":
-        rms_norm(qkv, qkv, rope_w, dq, w_off=dh, **norm)
-        rms_norm(qkv, qkv, rope_w, dk, w_off=dh + dq, off=dq, **norm)
+        rms_norm(qkv, qkv, rope_w, dq, w_off=w_off + dh, off=x_off, **norm)
+        rms_norm(qkv, qkv, rope_w, dk, w_off=w_off + dh + dq, off=x_off + dq, **norm)
 
     group = (q_per_group + q_pad) * dh
     for h in air.sequential(0, kv_heads):
@@ -70,17 +87,33 @@ def rope_compute(
                 q,
                 dh,
                 rope_dim,
-                x_off=(h * q_per_group + g) * dh,
+                x_off=_at(x_off, (h * q_per_group + g) * dh),
                 out_off=h * group + g * dh,
+                lut_off=w_off,
             )
         for i in air.sequential(q_per_group * dh, group, LANES):
             q[h * group + i : h * group + i + LANES] = 0.0
     for h in air.sequential(0, kv_heads):
-        rope_rotate(qkv, rope_w, k, dh, rope_dim, x_off=dq + h * dh, out_off=h * dh)
+        rope_rotate(
+            qkv,
+            rope_w,
+            k,
+            dh,
+            rope_dim,
+            x_off=x_off + dq + h * dh,
+            out_off=_at(kv_off, h * dh),
+            lut_off=w_off,
+        )
     if v_norm is not None:
-        _v_norm(qkv, dq + dk, dh, kv_heads, v_norm, scope)
+        _v_norm(qkv, x_off + dq + dk, dh, kv_heads, v_norm, scope)
     for i in air.sequential(0, dk, LANES):
-        v[i : i + LANES] = qkv[dq + dk + i : dq + dk + i + LANES]
+        vi, xi = _at(kv_off, i), x_off + dq + dk + i
+        v[vi : vi + LANES] = qkv[xi : xi + LANES]
+
+
+def _at(off, i):
+    """off + i, as i when off is the constant 0 (the IR then is unchanged)."""
+    return i if isinstance(off, int) and off == 0 else off + i
 
 
 def _v_norm(x, off, dh, heads, inv_d, scope):
