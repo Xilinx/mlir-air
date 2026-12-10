@@ -166,3 +166,113 @@ module {
     return
   }
 }
+
+// -----
+
+// A core's steps alternate two buffers (ping-pong): rows 0 and 2 into one,
+// 1 and 3 into the other, each step on a channel of its own, the memtile's
+// ends in scf.parallel nests. Renaming each buffer's channels into one first
+// would leave two channels whose steps interleave, served by two nests of
+// one channel; all four join instead, one nest sending each row to the
+// buffer the core takes it into.
+
+// CHECK-LABEL: func.func @ping_pong_steps
+// CHECK: air.segment
+// CHECK: %{{.*}}, %[[ROW:[a-z0-9_]+]] = air.execute
+// CHECK: scf.parallel
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[{{.*}}] (%[[ROW]][%{{.*}}, 0, 0]
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[{{.*}}] (%[[ROW]][%{{.*}}, 1, 0]
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[{{.*}}] (%[[ROW]][%{{.*}}, 3, 0]
+// CHECK-NEXT: air.channel.put{{.*}}@channel_0[{{.*}}] (%[[ROW]][%{{.*}}, 2, 0]
+// CHECK-NOT: air.channel.put
+// CHECK: air.herd
+// CHECK: %{{.*}}, %[[PING:[a-z0-9_]+]] = air.execute
+// CHECK: %{{.*}}, %[[PONG:[a-z0-9_]+]] = air.execute
+// CHECK: air.channel.get{{.*}}@channel_0[{{.*}}] (%[[PING]]
+// CHECK-NEXT: air.channel.get{{.*}}@channel_0[{{.*}}] (%[[PONG]]
+// CHECK-NEXT: air.channel.get{{.*}}@channel_0[{{.*}}] (%[[PONG]]
+// CHECK-NEXT: air.channel.get{{.*}}@channel_0[{{.*}}] (%[[PING]]
+
+module {
+  air.channel @channel_0 [2, 1]
+  air.channel @channel_1 [2, 1]
+  air.channel @channel_2 [2, 1]
+  air.channel @channel_3 [2, 1]
+  func.func @ping_pong_steps() {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%a0, %a1) in (%a2=%c1, %a3=%c1) {
+      %1 = air.segment @seg async {
+        %c0 = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c256 = arith.constant 256 : index
+        %c1024 = arith.constant 1024 : index
+        %tx, %row = air.execute -> (memref<2x4x256xf32, 1>) {
+          %al = memref.alloc() : memref<2x4x256xf32, 1>
+          air.execute_terminator %al : memref<2x4x256xf32, 1>
+        }
+        %2 = scf.parallel (%i, %j) = (%c0, %c0) to (%c2, %c1_s) step (%c1_s, %c1_s) init (%tx) -> !air.async.token {
+          %p = air.channel.put async [%tx] @channel_0[%i, %j] (%row[%i, 0, 0] [1, 1, 256] [1024, 256, 1]) : (memref<2x4x256xf32, 1>)
+          scf.reduce(%p : !air.async.token) {
+          ^bb0(%l: !air.async.token, %r: !air.async.token):
+            %w = air.wait_all async [%l, %r]
+            scf.reduce.return %w : !air.async.token
+          }
+        }
+        %3 = scf.parallel (%i, %j) = (%c0, %c0) to (%c2, %c1_s) step (%c1_s, %c1_s) init (%tx) -> !air.async.token {
+          %p = air.channel.put async [%tx] @channel_1[%i, %j] (%row[%i, 1, 0] [1, 1, 256] [1024, 256, 1]) : (memref<2x4x256xf32, 1>)
+          scf.reduce(%p : !air.async.token) {
+          ^bb0(%l: !air.async.token, %r: !air.async.token):
+            %w = air.wait_all async [%l, %r]
+            scf.reduce.return %w : !air.async.token
+          }
+        }
+        %4 = scf.parallel (%i, %j) = (%c0, %c0) to (%c2, %c1_s) step (%c1_s, %c1_s) init (%tx) -> !air.async.token {
+          %p = air.channel.put async [%tx] @channel_2[%i, %j] (%row[%i, 2, 0] [1, 1, 256] [1024, 256, 1]) : (memref<2x4x256xf32, 1>)
+          scf.reduce(%p : !air.async.token) {
+          ^bb0(%l: !air.async.token, %r: !air.async.token):
+            %w = air.wait_all async [%l, %r]
+            scf.reduce.return %w : !air.async.token
+          }
+        }
+        %5 = scf.parallel (%i, %j) = (%c0, %c0) to (%c2, %c1_s) step (%c1_s, %c1_s) init (%tx) -> !air.async.token {
+          %p = air.channel.put async [%tx] @channel_3[%i, %j] (%row[%i, 3, 0] [1, 1, 256] [1024, 256, 1]) : (memref<2x4x256xf32, 1>)
+          scf.reduce(%p : !air.async.token) {
+          ^bb0(%l: !air.async.token, %r: !air.async.token):
+            %w = air.wait_all async [%l, %r]
+            scf.reduce.return %w : !air.async.token
+          }
+        }
+        %6 = air.herd @h async tile (%x, %y) in (%sx=%c2, %sy=%c1_s) {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %ta, %ping = air.execute -> (memref<256xf32, 2>) {
+            %al = memref.alloc() : memref<256xf32, 2>
+            air.execute_terminator %al : memref<256xf32, 2>
+          }
+          %tb, %pong = air.execute -> (memref<256xf32, 2>) {
+            %al = memref.alloc() : memref<256xf32, 2>
+            air.execute_terminator %al : memref<256xf32, 2>
+          }
+          %g0 = scf.for %k = %c0_h to %c1_h step %c1_h iter_args(%t = %ta) -> (!air.async.token) {
+            %g = air.channel.get async [%t] @channel_0[%x, %y] (%ping[] [] []) : (memref<256xf32, 2>)
+            scf.yield %g : !air.async.token
+          }
+          %g1 = scf.for %k = %c0_h to %c1_h step %c1_h iter_args(%t = %tb) -> (!air.async.token) {
+            %g = air.channel.get async [%t] @channel_1[%x, %y] (%pong[] [] []) : (memref<256xf32, 2>)
+            scf.yield %g : !air.async.token
+          }
+          %g2 = scf.for %k = %c0_h to %c1_h step %c1_h iter_args(%t = %g0) -> (!air.async.token) {
+            %g = air.channel.get async [%t] @channel_2[%x, %y] (%ping[] [] []) : (memref<256xf32, 2>)
+            scf.yield %g : !air.async.token
+          }
+          %g3 = scf.for %k = %c0_h to %c1_h step %c1_h iter_args(%t = %g1) -> (!air.async.token) {
+            %g = air.channel.get async [%t] @channel_3[%x, %y] (%pong[] [] []) : (memref<256xf32, 2>)
+            scf.yield %g : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+}

@@ -5467,7 +5467,16 @@ public:
               return true;
             };
             bool oneBuffer = fillOneL1Buffer(channelOps[i], channelOps[j]);
-            if (phase == 0 && !oneBuffer)
+            // (a channel whose core transfers come between the two -- the
+            // other buffer of a ping-pong pair -- must join them in the core's
+            // order. The projection does that on ends in scf.for nests;
+            // elsewhere, renamed first, the two would keep it apart, while
+            // the later phases interleave all of them)
+            if (phase == 0 &&
+                (!oneBuffer ||
+                 (othersBetweenOnCore(channelOps[i], channelOps[j]) &&
+                  !(farEndInForNests(channelOps[i]) &&
+                    farEndInForNests(channelOps[j])))))
               continue;
             // (only the projection pads)
             if (pad) {
@@ -7285,6 +7294,53 @@ private:
     SmallVector<Value> a = coreGets(chan_a);
     return llvm::any_of(coreGets(chan_b),
                         [&](Value b) { return llvm::is_contained(a, b); });
+  }
+
+  // Whether a core takes a transfer of another channel between its first and
+  // its last transfer of the two, in program order.
+  bool othersBetweenOnCore(air::ChannelOp chan_a, air::ChannelOp chan_b) {
+    llvm::SmallPtrSet<Operation *, 8> herds;
+    for (air::ChannelOp c : {chan_a, chan_b})
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        if (auto herd = g->getParentOfType<air::HerdOp>())
+          herds.insert(herd);
+    for (Operation *herd : herds) {
+      SmallVector<std::pair<air::ChannelGetOp, bool>> gets;
+      herd->walk([&](air::ChannelGetOp g) {
+        StringRef name = g.getChanName();
+        gets.push_back(
+            {g, name == chan_a.getSymName() || name == chan_b.getSymName()});
+      });
+      auto first = llvm::find_if(gets, [](auto &e) { return e.second; });
+      auto last =
+          llvm::find_if(llvm::reverse(gets), [](auto &e) { return e.second; });
+      if (first == gets.end())
+        continue;
+      if (std::any_of(first, last.base(), [](auto &e) { return !e.second; }))
+        return true;
+    }
+    return false;
+  }
+
+  // Whether the channel's transfers outside cores sit in scf.for nests only,
+  // up to their segment (or launch).
+  bool farEndInForNests(air::ChannelOp chan) {
+    auto inFors = [](Operation *op) {
+      for (Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+        if (isa<air::SegmentOp, air::LaunchOp, func::FuncOp>(p))
+          return true;
+        if (!isa<scf::ForOp>(p))
+          return false;
+      }
+      return true;
+    };
+    for (auto put : getChannelPutOpThroughSymbol(chan))
+      if (!put->getParentOfType<air::HerdOp>() && !inFors(put))
+        return false;
+    for (auto get : getChannelGetOpThroughSymbol(chan))
+      if (!get->getParentOfType<air::HerdOp>() && !inFors(get))
+        return false;
+    return true;
   }
 
   bool inSiblingCoreLoops(air::ChannelOp chan_a, air::ChannelOp chan_b) {
