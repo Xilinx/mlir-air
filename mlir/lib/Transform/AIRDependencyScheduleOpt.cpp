@@ -28,6 +28,7 @@
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IntegerSet.h"
@@ -5086,6 +5087,9 @@ public:
   // so callers that index puts[0]/gets[0] see the same op.
   air::ChannelIndex chanIndex;
 
+  // The columns of the herds marked air.multiplex_l2 (see checkIfMergeable).
+  std::optional<std::set<int64_t>> multiplexL2Cols;
+
   // Call after ANY IR mutation that can add/remove/reparent a channel put/get.
   void invalidateChannelIndex() { chanIndex.clear(); }
 
@@ -5115,6 +5119,7 @@ public:
   void runOnFunction(func::FuncOp f, std::vector<air::ChannelOp> channelOps) {
     init_options();
     currentFunction = f;
+    multiplexL2Cols.reset();
     // The function's own multiplexing spaces, besides the option's.
     if (auto spaces =
             f->getAttrOfType<ArrayAttr>(air::attrs::ChannelMultiplexing))
@@ -5160,17 +5165,37 @@ public:
     auto renameSymbols =
         [this](std::vector<air::ChannelOp> &channelOps,
                std::map<air::ChannelOp, air::ChannelOp> chan_merge_map) {
-          for (unsigned i = 0; i < channelOps.size(); i++) {
-            for (auto chanKey : channelOps) {
-              if (!chan_merge_map.count(chanKey))
-                continue;
-              auto error = mlir::SymbolTable::replaceAllSymbolUses(
-                  chanKey.getOperation(),
-                  mlir::SymbolTable::getSymbolName(chan_merge_map[chanKey]),
-                  chanKey->getParentOfType<ModuleOp>());
-              // FIXME: what if this fails?
-              (void)error;
-            }
+          // Each merged channel's uses go to the end of its chain of merges,
+          // all in one walk of the module (a walk per channel and pass over
+          // the chains took minutes on a module of a thousand channels).
+          ModuleOp module;
+          llvm::DenseMap<StringAttr, FlatSymbolRefAttr> target;
+          for (auto chanKey : channelOps) {
+            if (!chan_merge_map.count(chanKey))
+              continue;
+            module = chanKey->getParentOfType<ModuleOp>();
+            air::ChannelOp root = chan_merge_map[chanKey];
+            // (bounded: a cycle of merges keeps the last step's name)
+            for (size_t n = 0;
+                 n < chan_merge_map.size() && chan_merge_map.count(root) &&
+                 chan_merge_map[root] != root;
+                 n++)
+              root = chan_merge_map[root];
+            target[chanKey.getSymNameAttr()] =
+                FlatSymbolRefAttr::get(root.getSymNameAttr());
+          }
+          if (module) {
+            AttrTypeReplacer replacer;
+            replacer.addReplacement(
+                [&](FlatSymbolRefAttr ref) -> std::optional<Attribute> {
+                  auto it = target.find(ref.getAttr());
+                  if (it == target.end())
+                    return std::nullopt;
+                  return it->second;
+                });
+            replacer.recursivelyReplaceElementsIn(module, /*replaceAttrs=*/true,
+                                                  /*replaceLocs=*/false,
+                                                  /*replaceTypes=*/false);
           }
           invalidateChannelIndex();
         };
@@ -5879,13 +5904,19 @@ private:
     // whose memtile has no channel to spare, among cores whose channels must
     // not be).
     // (its cores' ends, and its own L2 buffers: those pinned to its column)
-    std::set<int64_t> l2Cols;
-    if (auto f = chan_a->getParentOfType<ModuleOp>())
-      f.walk([&](air::HerdOp h) {
-        if (h->hasAttr("air.multiplex_l2"))
-          if (auto x = h->getAttrOfType<IntegerAttr>("x_loc"))
-            l2Cols.insert(x.getInt());
-      });
+    // (collected once per function: the pass makes no herds and sets none
+    // of these attributes, and a walk of the module per pair of channels
+    // took minutes on a module of a thousand channels)
+    if (!multiplexL2Cols) {
+      multiplexL2Cols.emplace();
+      if (auto f = chan_a->getParentOfType<ModuleOp>())
+        f.walk([&](air::HerdOp h) {
+          if (h->hasAttr("air.multiplex_l2"))
+            if (auto x = h->getAttrOfType<IntegerAttr>("x_loc"))
+              multiplexL2Cols->insert(x.getInt());
+        });
+    }
+    const std::set<int64_t> &l2Cols = *multiplexL2Cols;
     auto inL2Herd = [&](Operation *op) {
       if (auto h = op->getParentOfType<air::HerdOp>())
         return h->hasAttr("air.multiplex_l2");
