@@ -105,6 +105,10 @@ getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps);
 SmallVector<Operation *> getRerunChain(
     ArrayRef<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts);
 
+// The unit a circular chain is whole copies of, which it repeats alike, or the
+// chain itself.
+SmallVector<Operation *> getCircularChainUnit(ArrayRef<Operation *> chain);
+
 // The BDs, in order, of one circular chain whose repeating unit is `unit`.
 // A transfer re-fed n times (air.refeed_count) is one op but n sends per fill,
 // and a chain with one BD per op serves the ops round-robin. That is the wrong

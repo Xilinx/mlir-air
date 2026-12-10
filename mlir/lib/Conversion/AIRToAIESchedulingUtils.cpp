@@ -324,10 +324,15 @@ SmallVector<Operation *> air::getRerunChain(
     for (int k = 0; k <= rep; k++)
       for (Operation *op : task_ops)
         chain.push_back(op);
+  return getCircularChainUnit(chain);
+}
+
+SmallVector<Operation *>
+air::getCircularChainUnit(ArrayRef<Operation *> chain) {
   llvm::SetVector<Operation *> unit = wholeCopiesUnit(chain);
   if (!unit.empty())
     return SmallVector<Operation *>(unit.begin(), unit.end());
-  return chain;
+  return SmallVector<Operation *>(chain.begin(), chain.end());
 }
 
 // The slot of `unit` each transfer of `ops` folds to, or -1. When the chain
@@ -486,15 +491,29 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
       return false;
     // A core runs its loops one after the other: buffers rotated in two of
     // them (each loop's ping-pong pair) are two rotations taken in turn, not
-    // one rotation over all four.
+    // one rotation over all four -- unless each loop takes every buffer once
+    // per trip, in the same order, which is one rotation either way.
+    unsigned numBuffers = uniqueBuffers.size();
     if ((firstOp->getParentOfType<air::HerdOp>() ||
          firstOp->getParentOfType<AIE::CoreOp>()) &&
-        loopSiteCount.size() > 1)
-      return false;
+        loopSiteCount.size() > 1) {
+      llvm::MapVector<Operation *, SmallVector<Value>> perLoop;
+      for (auto *op : ops) {
+        auto loop = op->getParentOfType<LoopLikeOpInterface>();
+        if (!loop)
+          return false;
+        perLoop[loop.getOperation()].push_back(
+            cast<air::ChannelInterface>(op).getMemref());
+      }
+      ArrayRef<Value> first = perLoop.front().second;
+      if (first.size() != numBuffers || llvm::any_of(perLoop, [&](auto &e) {
+            return ArrayRef<Value>(e.second) != first;
+          }))
+        return false;
+    }
 
     // Valid rotation: multiple unique buffers, total ops divisible by buffer
     // count
-    unsigned numBuffers = uniqueBuffers.size();
     return numBuffers >= 2 && ops.size() % numBuffers == 0;
   };
 

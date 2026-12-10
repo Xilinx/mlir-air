@@ -9327,6 +9327,10 @@ public:
                 ? air::getCircularChainBDs(memcpy_ops, task_ops.getArrayRef(),
                                            sendsPerFill, timesPerTrip)
                 : SmallVector<Operation *>(task_ops.begin(), task_ops.end());
+        // (a rerun core's circular chain of copies of a unit -- a rotation
+        // over the same buffers in each of its loops: the unit)
+        if (rerunChains && infiniteBDLoopMode && !unrolledChain)
+          bd_ops = air::getCircularChainUnit(bd_ops);
         // (a circular chain of copies of a unit, each a stride on: the unit,
         // its BDs iterating)
         std::optional<IteratingChain> iterating;
