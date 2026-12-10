@@ -20,6 +20,9 @@
 
 #include "aie_kernels/aie_kernel_utils.h"
 #include "softplus_lut.h"
+#ifdef DECODE_F32_ACT
+#include "f32_math.h"
+#endif
 
 using bf16 = bfloat16;
 
@@ -70,6 +73,15 @@ aie::vector<float, N> softplus(aie::vector<bf16, N> x) {
 // e^x as FLM's exp2_bf16_noLUT: clamp, times log2(e) in bf16, exp2
 template <int N>
 aie::vector<bf16, N> exp_bf16(aie::vector<bf16, N> x) {
+#ifdef DECODE_F32_ACT
+  if constexpr (N == 16) {
+    aie::accum<accfloat, N> xa;
+    xa.from_vector(x);
+    aie::accum<accfloat, N> r;
+    r.from_vector(f32_math::exp_f32(xa.template to_vector<float>()));
+    return r.template to_vector<bf16>();
+  }
+#endif
   x = aie::clamp(x, aie::broadcast<bf16, N>(-87.0f),
                  aie::broadcast<bf16, N>(88.0f));
   aie::accum<accfloat, N> s = aie::mul(x, LOG2_E);
@@ -79,6 +91,10 @@ aie::vector<bf16, N> exp_bf16(aie::vector<bf16, N> x) {
 // (tanh(x / 2) + 1) / 2
 template <int N>
 aie::vector<float, N> sigmoid(aie::vector<float, N> x) {
+#ifdef DECODE_F32_ACT
+  if constexpr (N == 16)
+    return f32_math::sigmoid_f32(x);
+#endif
   aie::vector<float, N> half = aie::broadcast<float, N>(0.5f);
   aie::accum<accfloat, N> xh = aie::mul(x, half);
   aie::vector<bf16, N> t = aie::tanh<bf16>(xh.template to_vector<float>());
@@ -110,6 +126,10 @@ void gdn_conv(bf16 *__restrict wx, bf16 *__restrict y, int c) {
     aie::vector<float, V> yf = acc.template to_vector<float>();
     aie::vector<bf16, V> yb = acc.template to_vector<bf16>();
     // SiLU(y) = y / (1 + 2^(-y log2 e))
+#ifdef DECODE_F32_ACT
+    (void)yb;
+    aie::accum<accfloat, V> s = aie::mul(f32_math::sigmoid_f32(yf), yf);
+#else
     aie::vector<float, V> ys =
         aie::mul(yb, aie::broadcast<bf16, V>(-(bf16)LOG2_E));
     aie::accum<accfloat, V> den;
@@ -117,6 +137,7 @@ void gdn_conv(bf16 *__restrict wx, bf16 *__restrict y, int c) {
     den = aie::add(den, aie::broadcast<bf16, V>((bf16)1.0f));
     aie::vector<float, V> inv = aie::inv(den.template to_vector<float>());
     aie::accum<accfloat, V> s = aie::mul(inv, yf);
+#endif
     aie::store_v(y + i, s.template to_vector<bf16>());
   }
 }
@@ -140,6 +161,10 @@ void gdn_conv_cache(bf16 *__restrict hx, bf16 *__restrict rnd,
     acc = aie::mac(acc, xn, aie::load_v<V>(hx + 6 * HD + i));
     aie::vector<float, V> yf = acc.template to_vector<float>();
     aie::vector<bf16, V> yb = acc.template to_vector<bf16>();
+#ifdef DECODE_F32_ACT
+    (void)yb;
+    aie::accum<accfloat, V> s = aie::mul(f32_math::sigmoid_f32(yf), yf);
+#else
     aie::vector<float, V> ys =
         aie::mul(yb, aie::broadcast<bf16, V>(-(bf16)LOG2_E));
     aie::accum<accfloat, V> den;
@@ -147,6 +172,7 @@ void gdn_conv_cache(bf16 *__restrict hx, bf16 *__restrict rnd,
     den = aie::add(den, aie::broadcast<bf16, V>((bf16)1.0f));
     aie::vector<float, V> inv = aie::inv(den.template to_vector<float>());
     aie::accum<accfloat, V> s = aie::mul(inv, yf);
+#endif
     aie::store_v(y + i, s.template to_vector<bf16>());
     aie::store_v(ho + i, x1);
     aie::store_v(ho + HD + i, x2);

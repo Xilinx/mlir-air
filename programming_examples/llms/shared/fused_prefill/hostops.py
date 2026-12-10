@@ -17,14 +17,51 @@ _f = ctypes.c_float
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "hostops.c")
 
 
+def _flags(threads):
+    return [
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-fopenmp",
+        "-fno-trapping-math",
+        "-shared",
+        "-fPIC",
+        f"-DNT={threads}",
+    ]
+
+
+def build_lib(src, so, threads, deps=()):
+    """A model's own host C `src` (which includes `deps`) into the library
+    `so`, as hostops' own, unless a stamp next to it shows the same sources
+    and flags (a hash: modification times are unreliable when the sources
+    and the build sit on different machines)."""
+    import hashlib
+    import subprocess
+
+    flags = _flags(threads)
+    h = hashlib.sha256(" ".join(flags).encode())
+    for f in [src, *deps]:
+        with open(f, "rb") as fh:
+            h.update(fh.read())
+    stamp = str(so) + ".stamp"
+    if (
+        os.path.exists(so)
+        and os.path.exists(stamp)
+        and open(stamp).read() == h.hexdigest()
+    ):
+        return
+    subprocess.run(["gcc", *flags, str(src), "-o", str(so), "-lm"], check=True)
+    with open(stamp, "w") as f:
+        f.write(h.hexdigest())
+
+
 def build(out, threads):
     """kernels/hostops.c into out/libhostops.so with `threads` row threads,
     unless out already holds that build: the device build makes its own at
     the default count. A stamp next to the library records its flags."""
     import subprocess
 
-    flags = ["-O3", "-march=native", "-ffp-contract=off", "-fopenmp"]
-    flags += ["-fno-trapping-math", "-shared", "-fPIC", f"-DNT={threads}"]
+    flags = _flags(threads)
     so = os.path.join(out, "libhostops.so")
     stamp = os.path.join(out, "libhostops.flags")
     want = " ".join(flags)
@@ -58,6 +95,8 @@ def load(build_dir):
     _lib.glu_tile_a_n.argtypes = [_i, _i, _i, _i, _i, _p, _p, _p, _p, _p]
     _lib.scatter_add_rows_n.argtypes = [_p, _i, _i, _p, _i, _i, _p, _p, _p, _p, _p]
     _lib.bf16_to_f32.argtypes = [_p, _i, _i, _i, _p]
+    _lib.rs_untile.argtypes = [_p] + [_i] * 8 + [_p, _i]
+    _lib.rs_untile_f32.argtypes = [_p] + [_i] * 8 + [_p, _i]
     _lib.rms.argtypes = [_p, _i, _i, _p, _f, _p]
     _lib.add_rms.argtypes = [_p, _p, _i, _i, _p, _f, _p]
     _lib.rope.argtypes = [_p, _i, _i, _i, _i, _p, _p]
@@ -537,3 +576,26 @@ def q_bfp(q, tq, dst):
     """q bf16 [nh, M, dh] as bfp16 tiles of tq rows into dst (bytes)."""
     nh, m, dh = q.shape
     _lib.q_bfp(q.ctypes.data, nh, m, dh, tq, dst.ctypes.data)
+
+
+def rs_untile(c, rounds, mg, ty0, nty, t, n, dst):
+    """The row-split GEMM's tile-ordered output c (bf16 [GNC, ...], device.py
+    _gemm_rs) -> dst [t, >= n], bf16 or float32: core rows ty0 .. ty0 + nty -
+    1 in turn, their first t rows, the first n columns."""
+    from . import device as D
+
+    sz = dst.dtype.itemsize
+    assert sz in (2, 4) and dst.strides[1] == sz, (dst.dtype, dst.strides)
+    (_lib.rs_untile if sz == 2 else _lib.rs_untile_f32)(
+        c.ctypes.data,
+        D.GNC,
+        rounds,
+        mg,
+        D.HR,
+        ty0,
+        nty,
+        t,
+        n,
+        dst.ctypes.data,
+        dst.strides[0] // sz,
+    )

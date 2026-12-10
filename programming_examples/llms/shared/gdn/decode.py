@@ -13,20 +13,25 @@ from ..decode.layer import herd, l2, wave_loop
 
 def state_memtile(seg, ngw, g, chans):
     """Memtile 4: each GDN layer's state, head by head, out to the recurrence
-    column's R cores and back."""
-    s_l3, s_in, s_out, s_l3o = chans
+    column's R cores and back. With six channels, (s_l3, s_in, s_out, s_l3o,
+    s_l3b, s_l3ob), even heads come and go on the first host pair and odd
+    heads on the second: one shim channel each way carries ~8 GB/s, and the
+    2 MB a layer each way otherwise holds up the recurrence."""
+    s_l3, s_in, s_out, s_l3o = chans[:4]
+    pairs = [(s_l3, s_l3o)] + ([(chans[4], chans[5])] if len(chans) == 6 else [])
     for _j in wave_loop(ngw):
-        for _h in wave_loop(g.NV):
-            sb = l2(seg, [g.R, g.HD * 32], 4, f32)
-            s_l3.get(sb)
-            for r in range(g.R):
-                s_in.put(sb[r, :], indices=[r])
-            air.dealloc(sb)
-            ob = l2(seg, [g.R, g.HD * 32], 4, f32)
-            for r in range(g.R):
-                s_out.get(ob[r, :], indices=[r])
-            s_l3o.put(ob)
-            air.dealloc(ob)
+        for _h in wave_loop(g.NV // len(pairs)):
+            for src, dst in pairs:
+                sb = l2(seg, [g.R, g.HD * 32], 4, f32)
+                src.get(sb)
+                for r in range(g.R):
+                    s_in.put(sb[r, :], indices=[r])
+                air.dealloc(sb)
+                ob = l2(seg, [g.R, g.HD * 32], 4, f32)
+                for r in range(g.R):
+                    s_out.get(ob[r, :], indices=[r])
+                dst.put(ob)
+                air.dealloc(ob)
 
 
 def ab_core(pw, ngw, g, ab_sh, chans, k, router=None):

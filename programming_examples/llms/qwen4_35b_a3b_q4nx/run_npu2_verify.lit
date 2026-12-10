@@ -1,0 +1,24 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// Qwen4-35B-A3B verify: every kernel test; the HC core's stage against the
+// array; one wave against the CPU reference at a short context (every layer's
+// four streams) and past the sparse-attention indexer's dense range; the
+// prompt prefilled on the fused prefill device into the 40-layer decode, its
+// greedy tokens against the reference's; the reference's layers against HF
+// transformers' fed the same weights.
+//
+// REQUIRES: ryzen_ai_npu2, peano, hfweights_fastflowlm_qwen4_35b_a3b_npu2
+//
+// RUN: mkdir -p test_peano_verify
+// RUN: cd test_peano_verify
+// RUN: make -f %S/Makefile clean
+// RUN: make -f %S/Makefile verify PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s
+// CHECK: PASS!
+// CHECK: tokens: worst layer cos
+// CHECK-NEXT: PASS!
+// CHECK: PASS!
+// CHECK: npu prefill of {{[0-9]+}} tokens
+// CHECK: Time to first token (TTFT)
+// CHECK: PASS!
+// CHECK: PASS!

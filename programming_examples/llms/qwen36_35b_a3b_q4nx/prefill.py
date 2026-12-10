@@ -20,7 +20,6 @@ Gated DeltaNet layer the conv history and the state.
 """
 
 import ctypes
-import subprocess
 import sys
 import time
 import types
@@ -42,14 +41,16 @@ from air_examples.llms.qwen36_35b_a3b_q4nx import fused_spec as S  # noqa: E402
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
 from air_examples.llms.shared.fused_prefill import hostops as H  # noqa: E402
 from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
-    FROM,
     TO,
     Engine,
-    view,
     built_max_len,
+    expert_slack,
 )
 
 HOST_C = HERE / "kernels" / "q36_host.c"
+Q35_HOST_C = (
+    HERE.parent / "qwen35_0_8b_q4nx" / "kernels" / "q35_host.c"
+)  # HOST_C's body
 HOST_THREADS = 16
 BB = D.Q4K_BYTES
 GROUP = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group, laid out
@@ -57,16 +58,8 @@ E_GROUPS = MB.RG_GU * MB.NCB_X + MB.RG_DN * MB.NCB_H  # an expert's, in WE
 GU, DN = "gu", "down"
 NCB_O = S.DQ // D.Q4K_COLS  # column blocks of an o / out projection
 # WE needs this much past its last expert: the down GEMM's padded panels
-WE_SLACK = (S.npad(S.D_MODEL) - S.D_MODEL) // 128 * MB.NCB_H * GROUP
+WE_SLACK = expert_slack(S.SHAPES[DN])
 _p, _i = ctypes.c_void_p, ctypes.c_int
-
-
-def build_host(out):
-    """The model's host library, with HOST_THREADS row threads."""
-    flags = ["gcc", "-O3", "-march=native", "-ffp-contract=off", "-fopenmp"]
-    flags += ["-fno-trapping-math", "-shared", "-fPIC", f"-DNT={HOST_THREADS}"]
-    so = str(Path(out) / "libq36host.so")
-    subprocess.run(flags + [str(HOST_C), "-o", so, "-lm"], check=True)
 
 
 def row_groups(blocks):
@@ -93,8 +86,7 @@ class Qwen36Prefill(Engine):
     def __init__(self, build_dir, w, layers=None, we=None, threads=HOST_THREADS):
         H.build(build_dir, HOST_THREADS)
         so = Path(build_dir) / "libq36host.so"
-        if not so.exists() or so.stat().st_mtime < HOST_C.stat().st_mtime:
-            build_host(build_dir)
+        H.build_lib(HOST_C, so, HOST_THREADS, [Q35_HOST_C])
         max_len = built_max_len(build_dir, S.max_len)
         super().__init__(build_dir, S.config(max_len), max_len)
         self.w = w
@@ -125,14 +117,8 @@ class Qwen36Prefill(Engine):
         self.stream = we == "stream"
         if we not in (None, "stream"):
             raise ValueError(f"we is None or 'stream', not {we!r}")
-        import pyxrt as xrt
-
         held = 1 if self.stream else len(self.layers)
-        bo = xrt.ext.bo(self.dev, held * lb + WE_SLACK)
-        m = np.frombuffer(bo.map(), np.uint8)
-        m[held * lb :] = 0
-        self.we_bo, self.we_off, self.we_map = bo, 0, m
-        self.wsub = {}
+        m = self.hold_experts(held, MB.E, E_GROUPS * GROUP, S.SHAPES[DN])
         for j, L in enumerate(self.layers):
             raw = lambda part, n: self._raw(L, part, n)  # noqa: E731
             vec = lambda part: np.ascontiguousarray(  # noqa: E731
@@ -195,23 +181,12 @@ class Qwen36Prefill(Engine):
         self.kvb = {
             j: self.kv_bo("a") for j, L in enumerate(self.layers) if W.is_attention(L)
         }
-        self.slots = {}
         self.warm("0.sgu")
 
     def _wbo(self, j, e, part):
         """The sub-buffer of WE that expert e of layer j's part reads."""
-        j = 0 if self.stream else j
-        key = (j, e, part)
-        if key not in self.wsub:
-            import pyxrt as xrt
-
-            k, n = S.SHAPES[part]
-            ncb = k // D.Q4K_COLS
-            groups = (S.npad(n) // 128 - 1) * ncb + ncb
-            off = self.we_off + (j * MB.E + e) * E_GROUPS * GROUP
-            off += MB.RG_GU * MB.NCB_X * GROUP if part == DN else 0
-            self.wsub[key] = xrt.bo(self.we_bo, groups * GROUP, off)
-        return self.wsub[key]
+        off = MB.RG_GU * MB.NCB_X * GROUP if part == DN else 0
+        return self.expert_wbo(0 if self.stream else j, e, part, *S.SHAPES[part], off)
 
     # ---- a prompt ----
 
@@ -414,116 +389,18 @@ class Qwen36Prefill(Engine):
         self._t("router", t0)
         x += self._experts(j, h, top_i.numpy(), top_v.numpy(), score)
 
-    def _slot(self, part, i, pair):
-        """Dispatch slot i of `part`: its A and C buffers and run."""
-        key = (part, i, pair)
-        if key not in self.slots:
-            k, n = S.SHAPES[part]
-            npd = S.npad(n)
-            name = f"g_{k}_{npd}_0_3_{pair}"
-            ins = self._insts(name)
-            ib, _ = self.fp.insts(ins)
-            a, am = self._a_buf(k, 1 + pair)
-            c = self.fp.bo((1 + pair) * D.M * npd * 2, 2)
-            cm = view(c, bfloat16, ((1 + pair) * D.M, npd))
-            bos = list(self.dummy)
-            bos[0:3] = [a, self.dummy[1], c]
-            run = self.fp.run(ib, len(ins), bos)
-            steps = k // D.TK
-            self.slots[key] = dict(
-                a=a,
-                am=[am[:, :steps, h] for h in range(1 + pair)],
-                c=c,
-                cm=cm,
-                run=run,
-                npd=npd,
-                tag=part,
-            )
-        return self.slots[key]
-
-    def _start(self, st, wbo):
-        st["run"].set_arg(4, wbo)
-        # flush each chunk's first output line: unflushed, it can read back
-        # with the previous dispatch's bytes
-        chunk = D.M * st["npd"] * 2
-        for c in range(len(st["am"])):
-            st["c"].sync(TO, 64, c * chunk)
-        st["t0"] = time.perf_counter()
-        st["run"].r.start()
-
-    def _wait(self, st, t):
-        r = st["run"].r.wait()
-        dt = time.perf_counter() - st["t0"]
-        self.dev_t += dt
-        self.by_op[st["tag"]] = self.by_op.get(st["tag"], 0.0) + dt
-        if "COMPLETED" not in str(r):
-            raise RuntimeError(f"fused prefill {st['tag']}: {r}")
-        st["c"].sync(FROM, t * st["npd"] * 2, 0)
-        return st["cm"]
-
     def _experts(self, j, h, top_i, top_v, score):
         """The routed experts' weighted sum, and the shared expert's times
-        its score, of h [n, D]."""
-        n, M = h.shape[0], D.M
-        out = np.zeros((n, S.D_MODEL), np.float32)
-        zero = np.zeros(S.D_MODEL, np.float32)
-        blocks = []
-        # the busiest experts first
-        counts = np.bincount(top_i.ravel(), minlength=MB.E)
-        for e in np.argsort(-counts, kind="stable"):
-            if counts[e] == 0:
-                break
-            rows, slot = np.nonzero(top_i == e)
-            wt = top_v[rows, slot]
-            for r0 in range(0, len(rows), 2 * M):
-                blocks.append((e, rows[r0 : r0 + 2 * M], wt[r0 : r0 + 2 * M]))
-        rows = np.arange(n)
-        for r0 in range(0, n, 2 * M):
-            blocks.append((None, rows[r0 : r0 + 2 * M], score[r0 : r0 + 2 * M]))
+        its score, of h [n, D] (Engine.experts)."""
 
         def wbo(e, part):
             if e is None:
                 return self.sites[f"{j}.{'sgu' if part == GU else 'sdn'}"]["w"]
             return self._wbo(j, e, part)
 
-        def start_gu(i):
-            e, rows, _ = blocks[i]
-            pair = int(len(rows) > M)
-            st = self._slot(GU, i % 2, pair)
-            for hh in range(1 + pair):
-                H.tile_a_rows(h, rows[hh * M : (hh + 1) * M], st["am"][hh], D.TM, D.TK)
-            st["a"].sync(TO)
-            self._start(st, wbo(e, GU))
-            return st
-
-        def finish_dn(i, st):
-            e, rows, wt = blocks[i]
-            y = self._wait(st, len(rows))
-            t0 = time.perf_counter()
-            H.scatter_add_rows(out, y, rows, wt, zero, S.D_MODEL)
-            self._t("experts_host", t0)
-
-        gus = {0: start_gu(0)}
-        prev = None
-        for i, (e, rows, wt) in enumerate(blocks):
-            if i + 1 < len(blocks):
-                gus[i + 1] = start_gu(i + 1)
-            t = len(rows)
-            pair = int(t > M)
-            gu = self._wait(gus.pop(i), t)
-            t0 = time.perf_counter()
-            st = self._slot(DN, i % 2, pair)
-            for hh in range(1 + pair):
-                r = slice(hh * M, min(t, (hh + 1) * M))
-                H.glu_tile_a(gu[r], r.stop - r.start, S.I, st["am"][hh], D.TM, D.TK)
-            st["a"].sync(TO)
-            self._t("experts_host", t0)
-            self._start(st, wbo(e, DN))
-            if prev is not None:
-                finish_dn(*prev)
-            prev = (i, st)
-        finish_dn(*prev)
-        return out
+        return self.experts(
+            h, top_i, top_v, wbo, S.SHAPES[GU], S.SHAPES[DN], score, self.times
+        )
 
 
 def main():

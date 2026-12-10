@@ -134,9 +134,32 @@ def router_gemv(x, blk, lg, logits, to_ab, ab_w, k, nrb, ncb):
     logits[:] = lg[:]
 
 
-def router_core(arr, pw, at, ebase, lbase, n_experts, ncol, turns, wd, we, l1, k):
+def router_core(
+    arr,
+    pw,
+    at,
+    ebase,
+    lbase,
+    n_experts,
+    ncol,
+    turns,
+    wd,
+    we,
+    l1,
+    k,
+    logit_src=None,
+    dense_parts=None,
+    turn_loop=False,
+):
     """Each layer's dense weights, then its turns of experts, on the array's
-    shim channels."""
+    shim channels. The logits come from the router GEMV core's shared L1, or
+    with `logit_src(p)` (allocates in the core, returns a step `fill(lg)`)
+    from wherever the caller computes them. `dense_parts`: the dense units
+    as slices (lo, hi, when) sent in order, `when(j, put)` running put() for
+    the layers j of the wave that read the slice (under runtime loops), or
+    None for always: a layer kind with fewer units skips the slice its phases
+    do not read. `turn_loop`: the turns as one runtime loop (one copy of
+    their DMA issue code, for a core short of program memory)."""
     logits, scores, turn_go = l1
     with herd("router", at, params=[ebase, lbase]) as h:
 
@@ -147,23 +170,47 @@ def router_core(arr, pw, at, ebase, lbase, n_experts, ncol, turns, wd, we, l1, k
             idx = air.alloc([16], i32, scope=p)
             sc = air.alloc([16], f32, scope=p)
             go = air.alloc([16], f32, scope=p)
+            fill = logit_src(p) if logit_src else None
             for j in wave_loop(pw):
                 k.r_slot(idx, 8, lbase, j)
-                arr.put_weights(
-                    lambda i, hh: [wd[idx[8], i, :, 2 * hh : 2 * hh + 2, :]]
-                )
-                lg[:] = logits[:]
+                for lo, hi, when in dense_parts or [(None, None, None)]:
+
+                    def put(lo=lo, hi=hi):
+                        arr.put_weights(
+                            lambda i, hh: [wd[idx[8], i, lo:hi, 2 * hh : 2 * hh + 2, :]]
+                        )
+
+                    if when is None:
+                        put()
+                    else:
+                        when(j, put)
+                if fill:
+                    fill(lg)
+                else:
+                    lg[:] = logits[:]
                 k.r_topk(lg, idx, sc, ebase, j)
                 scores[:] = sc[:]
-                for t in range(turns):
-                    # turn 1 waits for the GLU core to finish turn 0's gate/up
-                    if t:
-                        go[:] = turn_go[:]
-                    arr.put_weights(
-                        lambda i, hh, t=t: [
-                            we[idx[ncol * t + i], :, 2 * hh : 2 * hh + 2, :]
-                        ]
-                    )
+                if turn_loop:
+                    for t in air.sequential(0, turns):
+                        # turns after the first wait for the GLU core to
+                        # finish the one before's gate/up (t trips: 0, then 1)
+                        for _w in air.sequential(0, t):
+                            go[:] = turn_go[:]
+                        arr.put_weights(
+                            lambda i, hh: [
+                                we[idx[ncol * t + i], :, 2 * hh : 2 * hh + 2, :]
+                            ]
+                        )
+                else:
+                    for t in range(turns):
+                        # turn 1 waits for the GLU core to finish turn 0's gate/up
+                        if t:
+                            go[:] = turn_go[:]
+                        arr.put_weights(
+                            lambda i, hh, t=t: [
+                                we[idx[ncol * t + i], :, 2 * hh : 2 * hh + 2, :]
+                            ]
+                        )
 
 
 def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):

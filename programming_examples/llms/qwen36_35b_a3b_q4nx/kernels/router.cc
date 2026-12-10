@@ -29,6 +29,7 @@ constexpr int BLOCK_COLS = 256;
 constexpr int HALF = BLOCK_ROWS / 2;
 
 // acc[0:16] += the 16 rows from `rows` of a column-major 32 x 256 block . x
+#ifndef ROUTER_CORE_ONLY
 inline void matvec_half(const bfloat16 *blk, int rows, const bfloat16 *x,
                         float *acc) {
   aie::accum<accfloat, HALF> a;
@@ -49,10 +50,21 @@ inline void matvec_half(const bfloat16 *blk, int rows, const bfloat16 *x,
   aie::store_v(acc, a.template to_vector<float>());
 }
 
+#endif
 } // namespace
+
+// ROUTER_CORE_ONLY: the router core's object alone (top-k, slots, logits
+// from the GEMV array), its kernels built for size (they run once a layer and
+// share program memory with the core's DMA issue code)
+#ifdef ROUTER_CORE_ONLY
+#define ROUTER_SIZE __attribute__((minsize))
+#else
+#define ROUTER_SIZE
+#endif
 
 extern "C" {
 
+#ifndef ROUTER_CORE_ONLY
 void router_zero(float *__restrict logits) {
   for (int i = 0; i < N_EXPERTS; i += 16)
     aie::store_v(logits + i, aie::zeros<float, 16>());
@@ -66,20 +78,38 @@ void router_mvm(bfloat16 *__restrict blk, bfloat16 *__restrict x_full,
                 logits + rb * BLOCK_ROWS + h * HALF);
 }
 
+#endif
+
 // index[0:TOP_K] = the experts of the TOP_K largest logits, largest first,
 // offset by base; score[0:TOP_K] = their softmax. FastFlowLM's selection: a
 // swap can move a lower expert behind an equal logit. logits is reordered in
 // place.
-void router_topk(float *__restrict logits, int32_t *__restrict index,
-                 float *__restrict score, int32_t base) {
+ROUTER_SIZE void router_topk(float *__restrict logits,
+                             int32_t *__restrict index, float *__restrict score,
+                             int32_t base) {
   int idx[N_EXPERTS];
   for (int i = 0; i < N_EXPERTS; i++)
     idx[i] = i;
+  // the scalar scan's max_j (the first position >= i of the largest logit),
+  // found with vector max-reductions and compares (~85k cycles -> ~1k)
+  constexpr int L = 16;
   for (int i = 0; i < TOP_K; i++) {
+    aie::vector<float, L> first = aie::load_v<L>(logits);
+    for (int l = 0; l < i; l++)
+      first[l] = -3.0e38f;
+    aie::vector<float, L> m = first;
+    for (int q = L; q < N_EXPERTS; q += L)
+      m = aie::max(m, aie::load_v<L>(logits + q));
+    const float mx = aie::reduce_max(m);
     int max_j = i;
-    for (int j = i + 1; j < N_EXPERTS; j++)
-      if (logits[j] > logits[max_j])
-        max_j = j;
+    for (int q = 0; q < N_EXPERTS; q += L) {
+      const uint32_t hit =
+          aie::eq(q ? aie::load_v<L>(logits + q) : first, mx).to_uint32();
+      if (hit) {
+        max_j = q + __builtin_ctz(hit);
+        break;
+      }
+    }
     if (max_j != i) {
       float td = logits[i];
       logits[i] = logits[max_j];
@@ -110,6 +140,14 @@ void router_topk(float *__restrict logits, int32_t *__restrict index,
 void router_topk_at(float *__restrict logits, int32_t *__restrict index,
                     float *__restrict score, int32_t a, int32_t b) {
   router_topk(logits, index, score, a + N_EXPERTS * b);
+}
+
+// logits[k] = u[2 k] + u[2 k + 1]: the logits as a GEMV array round of bf16
+// hi / lo pairs (Qwen4's mvm.cc bf16_step16)
+ROUTER_SIZE void router_logits_round(bfloat16 *__restrict u,
+                                     float *__restrict logits) {
+  for (int k = 0; k < N_EXPERTS; k++)
+    logits[k] = (float)u[2 * k] + (float)u[2 * k + 1];
 }
 
 // index[slot] = a + b: a row the core starts a transfer of

@@ -602,10 +602,15 @@ extern "C" {
 // NOTE arg order: s_block is the LAST memref so AIR's shared-L1 classifier tags
 // this (qk) call as the s PRODUCER, pairing with the kv consumer (s non-last
 // there) for a producer/consumer lock. m_state/c_state are local scratch/state.
-ATTN_ENTRY
-void attn_qk_blk(bf16 *__restrict q, bf16 *__restrict k_block,
+// attn_qk_blk, and with sel the keys of the pools sel drops (sel[p] == 0,
+// pool p = keys 4 p .. 4 p + 3) masked too: a sparse-attention indexer's
+// selection. A block whose pools are all dropped gives probabilities 0 and
+// corrections 1, which the kv side takes as is: it needs no selection of its
+// own.
+static inline void
+attn_qk_blk_impl(bf16 *__restrict q, bf16 *__restrict k_block,
                  bf16 *__restrict m_state, float *__restrict c_state,
-                 bf16 *__restrict s_block, int blk, int L) {
+                 bf16 *__restrict s_block, int blk, int L, const uint8_t *sel) {
   aie_round_nearest_even();
   const aie::vector<int, 16> idx = aie::vector<int, 16>(
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
@@ -634,6 +639,23 @@ void attn_qk_blk(bf16 *__restrict q, bf16 *__restrict k_block,
   // The block the window opens in: keys before `lo` are masked like the tail.
   if (lo > blk * 16)
     mask = mask & aie::gt(idx, lo - blk * 16);
+  if (sel) {
+    uint32_t keep = 0;
+    for (int p = 0; p < 4; p++)
+      if (sel[4 * blk + p])
+        keep |= 0xFu << (4 * p);
+    if (!keep) {
+      for (int i = 0; i < Q_HEADS_PADDED_PER_CU * 16; i += 16)
+        aie::store_v(s_block + i, aie::zeros<bf16, 16>());
+      float *c = (float *)(s_block + Q_HEADS_PADDED_PER_CU * 16);
+      aie::store_v(c, aie::broadcast<float, 8>(1.0f));
+#if ATTN_KV_PARTS > 1
+      aie::store_v(s_block + ATTN_S_M_OFF, aie::load_v<16>(m_state));
+#endif
+      return;
+    }
+    mask = mask & aie::mask<16>::from_uint32(keep);
+  }
   bool is_first = (blk == lo / 16);
   _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k_block, s_block, m_state, c_state,
                                         mask, is_first);
@@ -644,6 +666,21 @@ void attn_qk_blk(bf16 *__restrict q, bf16 *__restrict k_block,
   // sums with the other part's.
   aie::store_v(s_block + ATTN_S_M_OFF, aie::load_v<16>(m_state));
 #endif
+}
+
+ATTN_ENTRY
+void attn_qk_blk(bf16 *__restrict q, bf16 *__restrict k_block,
+                 bf16 *__restrict m_state, float *__restrict c_state,
+                 bf16 *__restrict s_block, int blk, int L) {
+  attn_qk_blk_impl(q, k_block, m_state, c_state, s_block, blk, L, nullptr);
+}
+
+ATTN_ENTRY
+void attn_qk_blk_sel(bf16 *__restrict q, bf16 *__restrict k_block,
+                     bf16 *__restrict m_state, float *__restrict c_state,
+                     uint8_t *__restrict sel, bf16 *__restrict s_block, int blk,
+                     int L) {
+  attn_qk_blk_impl(q, k_block, m_state, c_state, s_block, blk, L, sel);
 }
 
 #if ATTN_KV_PARTS > 1
