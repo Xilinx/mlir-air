@@ -3173,11 +3173,12 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
     }
 
     // With skipZeroStride a loop whose induction variable reaches no offset is
-    // folded as a dropped stride-0 dimension: one send per fill. A buffer
-    // filled once per launch iteration and re-sent every trip (an A- or
-    // B-stationary GEMM tile) needs every send, so leave the loop to
-    // AIRUnrollScfForIntoBDChain, which counts them in the memtile lock.
-    if (skipZeroStride && isa<air::ChannelPutOp>(channel_op)) {
+    // folded as a dropped stride-0 dimension: one transfer instead of one per
+    // trip. A buffer filled once per launch iteration and re-sent every trip
+    // (an A- or B-stationary GEMM tile) needs every send, and a get needs
+    // every receive, as many as its puts send; leave those loops to
+    // AIRUnrollScfForIntoBDChain, which keeps the count.
+    if (skipZeroStride) {
       Value iv = for_op.getInductionVar();
       auto reachesIV = [&](Value v) {
         SmallVector<Value> worklist{v};
@@ -3198,7 +3199,8 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
         return false;
       };
       if (llvm::none_of(offsets, reachesIV) &&
-          isFilledOncePerLaunchIteration(for_op))
+          (isa<air::ChannelGetOp>(channel_op) ||
+           isFilledOncePerLaunchIteration(for_op)))
         return failure();
     }
 
