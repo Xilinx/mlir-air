@@ -143,3 +143,87 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// A read that may go out of bounds, whose padding bf16 cannot represent.
+
+func.func @inexact_padding(%i: index) -> vector<16xf32> {
+  %tenth = arith.constant 0.1 : f32
+  %buf = memref.alloc() : memref<16xf32>
+  // expected-note @below {{this user}}
+  %r = vector.transfer_read %buf[%i], %tenth : memref<16xf32>, vector<16xf32>
+  return %r : vector<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %a = transform.structured.match ops{["memref.alloc"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    // expected-error @below {{cannot narrow a user of the buffer}}
+    %n = transform.air.narrow_buffer %a elem_type = bf16 : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A read that may go out of bounds, whose padding is not a constant.
+
+func.func @variable_padding(%i: index, %p: f32) -> vector<16xf32> {
+  %buf = memref.alloc() : memref<16xf32>
+  // expected-note @below {{this user}}
+  %r = vector.transfer_read %buf[%i], %p : memref<16xf32>, vector<16xf32>
+  return %r : vector<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %a = transform.structured.match ops{["memref.alloc"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    // expected-error @below {{cannot narrow a user of the buffer}}
+    %n = transform.air.narrow_buffer %a elem_type = bf16 : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A write inside vector.mask, with no mask operand of its own.
+
+func.func @in_vector_mask(%m: vector<16xi1>, %x: vector<16xf32>) {
+  %c0 = arith.constant 0 : index
+  %buf = memref.alloc() : memref<16xf32>
+  // expected-note @below {{this user}}
+  vector.mask %m { vector.transfer_write %x, %buf[%c0] {in_bounds = [true]} : vector<16xf32>, memref<16xf32> } : vector<16xi1>
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %a = transform.structured.match ops{["memref.alloc"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    // expected-error @below {{cannot narrow a user of the buffer}}
+    %n = transform.air.narrow_buffer %a elem_type = bf16 : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A read inside vector.mask.
+
+func.func @read_in_vector_mask(%m: vector<16xi1>) -> vector<16xf32> {
+  %c0 = arith.constant 0 : index
+  %p = arith.constant 0.0 : f32
+  %buf = memref.alloc() : memref<16xf32>
+  // expected-note @below {{this user}}
+  %r = vector.mask %m { vector.transfer_read %buf[%c0], %p {in_bounds = [true]} : memref<16xf32>, vector<16xf32> } : vector<16xi1> -> vector<16xf32>
+  return %r : vector<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %a = transform.structured.match ops{["memref.alloc"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    // expected-error @below {{cannot narrow a user of the buffer}}
+    %n = transform.air.narrow_buffer %a elem_type = bf16 : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}

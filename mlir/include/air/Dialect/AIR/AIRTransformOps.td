@@ -425,10 +425,10 @@ def RefillTensorCopiesOp : Op<Transform_Dialect, "air.refill_tensor_copies",
      DeclareOpInterfaceMethods<TransformOpInterface>]> {
   let summary = "Replace copies of a filled empty tensor with fills of their own";
   let description = [{
-    In the target, every `bufferization.alloc_tensor() copy(%f)` without a
-    memory space or a size hint, where `%f` is a `linalg.fill` of a
+    Inside the target, every `bufferization.alloc_tensor() copy(%f)` without
+    a memory space or a size hint, where `%f` is a `linalg.fill` of a
     `tensor.empty`, is replaced by a `linalg.fill` of the same value into a
-    new `tensor.empty`. The result holds the same values but no longer
+    copy of that `tensor.empty`. The result holds the same values but no longer
     depends on `%f`. The original fill is left for canonicalization to
     remove once it has no other users.
 
@@ -457,7 +457,9 @@ def NarrowBufferOp : Op<Transform_Dialect, "air.narrow_buffer",
     `memref.cast` views, which are recreated on the new buffer:
 
     * `vector.transfer_read` reads `elem_type` and extends the result to the
-      original vector type with `arith.extf`.
+      original vector type with `arith.extf`. A read that may go out of
+      bounds keeps its padding value, which must then be a constant that
+      `elem_type` represents exactly.
     * `vector.transfer_write` truncates the stored vector to `elem_type` with
       `arith.truncf`.
     * `memref.dealloc` deallocates the new buffer.
@@ -467,8 +469,9 @@ def NarrowBufferOp : Op<Transform_Dialect, "air.narrow_buffer",
     in local memory between calls can be stored as bf16 while the
     multiply-accumulate runs in f32.
 
-    Masked transfers and any other user are not supported: the op then fails
-    and leaves the IR unchanged.
+    Masked transfers (with a mask operand or inside `vector.mask`) and any
+    other user are not supported: the op then fails and leaves the IR
+    unchanged.
 
     Returns handles to the new allocs.
   }];

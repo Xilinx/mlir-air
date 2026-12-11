@@ -109,3 +109,54 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// A dynamically shaped fill: the new empty tensor keeps the dynamic size.
+
+// CHECK-LABEL: func.func @dynamic
+// CHECK-SAME: (%[[N:.*]]: index)
+// CHECK-NOT: bufferization.alloc_tensor
+// CHECK: linalg.fill
+// CHECK: %[[E:.*]] = tensor.empty(%[[N]]) : tensor<?x8xf32>
+// CHECK: %[[F:.*]] = linalg.fill ins(%{{.*}} : f32) outs(%[[E]] : tensor<?x8xf32>)
+// CHECK: return %[[F]]
+func.func @dynamic(%n: index) -> tensor<?x8xf32> {
+  %z = arith.constant 0.0 : f32
+  %e = tensor.empty(%n) : tensor<?x8xf32>
+  %f = linalg.fill ins(%z : f32) outs(%e : tensor<?x8xf32>) -> tensor<?x8xf32>
+  %a = bufferization.alloc_tensor() copy(%f) : tensor<?x8xf32>
+  return %a : tensor<?x8xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.refill_tensor_copies %f : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A target that is itself such a copy is kept, and the returned handle still
+// refers to it.
+
+// CHECK-LABEL: func.func @copy_as_target
+// CHECK: bufferization.alloc_tensor() copy(%{{.*}}) {still_here} : tensor<8xf32>
+func.func @copy_as_target() -> tensor<8xf32> {
+  %z = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<8xf32>
+  %f = linalg.fill ins(%z : f32) outs(%e : tensor<8xf32>) -> tensor<8xf32>
+  %a = bufferization.alloc_tensor() copy(%f) : tensor<8xf32>
+  return %a : tensor<8xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %c = transform.structured.match ops{["bufferization.alloc_tensor"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.refill_tensor_copies %c : (!transform.any_op) -> !transform.any_op
+    transform.annotate %r "still_here" : !transform.any_op
+    transform.yield
+  }
+}
