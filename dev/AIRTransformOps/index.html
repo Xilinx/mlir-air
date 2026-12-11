@@ -4511,7 +4511,9 @@ follows, also when they use the buffer through <code>memref.collapse_shape</code
 <code>memref.cast</code> views, which are recreated on the new buffer:</p>
 <ul>
 <li><code>vector.transfer_read</code> reads <code>elem_type</code> and extends the result to the
-  original vector type with <code>arith.extf</code>.</li>
+  original vector type with <code>arith.extf</code>. A read that may go out of
+  bounds keeps its padding value, which must then be a constant that
+  <code>elem_type</code> represents exactly.</li>
 <li><code>vector.transfer_write</code> truncates the stored vector to <code>elem_type</code> with
   <code>arith.truncf</code>.</li>
 <li><code>memref.dealloc</code> deallocates the new buffer.</li>
@@ -4520,8 +4522,9 @@ follows, also when they use the buffer through <code>memref.collapse_shape</code
 computation keeps the wider type. For example, a matmul accumulator kept
 in local memory between calls can be stored as bf16 while the
 multiply-accumulate runs in f32.</p>
-<p>Masked transfers and any other user are not supported: the op then fails
-and leaves the IR unchanged.</p>
+<p>Masked transfers (with a mask operand or inside <code>vector.mask</code>) and any
+other user are not supported: the op then fails and leaves the IR
+unchanged.</p>
 <p>Returns handles to the new allocs.</p>
 <p>Traits: <code>FunctionalStyleTransformOpTrait</code></p>
 <p>Interfaces: <code>MemoryEffectsOpInterface</code>, <code>TransformOpInterface</code></p>
@@ -4996,10 +4999,10 @@ non-unit strides is left unchanged.</p>
 <p>Syntax:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-75-1" name="__codelineno-75-1" href="#__codelineno-75-1"></a>operation ::= `transform.air.refill_tensor_copies` $target attr-dict `:` functional-type(operands, results)
 </code></pre></div>
-<p>In the target, every <code>bufferization.alloc_tensor() copy(%f)</code> without a
-memory space or a size hint, where <code>%f</code> is a <code>linalg.fill</code> of a
+<p>Inside the target, every <code>bufferization.alloc_tensor() copy(%f)</code> without
+a memory space or a size hint, where <code>%f</code> is a <code>linalg.fill</code> of a
 <code>tensor.empty</code>, is replaced by a <code>linalg.fill</code> of the same value into a
-new <code>tensor.empty</code>. The result holds the same values but no longer
+copy of that <code>tensor.empty</code>. The result holds the same values but no longer
 depends on <code>%f</code>. The original fill is left for canonicalization to
 remove once it has no other users.</p>
 <p>Several loop-carried accumulators that start from one zero tensor are
