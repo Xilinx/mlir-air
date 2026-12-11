@@ -1451,9 +1451,15 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
   // an explicitly-lowered air.dma_memcpy_nd that happens to be S2MM -- which
   // may carry its own pre-DMA wait_all with real ordering -- is never
   // reordered.
-  auto isDrain = [](airrt::DmaMemcpyNdOp dma) {
-    return dma->getNumResults() && dma->hasAttr("chan_name") &&
-           air::isDeviceToHostShimDMA(dma);
+  // Asked of the same DMAs many times; nothing here erases a DMA or changes
+  // what the answer depends on.
+  llvm::DenseMap<Operation *, bool> drains;
+  auto isDrain = [&drains](airrt::DmaMemcpyNdOp dma) {
+    auto [it, fresh] = drains.try_emplace(dma);
+    if (fresh)
+      it->second = dma->getNumResults() && dma->hasAttr("chan_name") &&
+                   air::isDeviceToHostShimDMA(dma);
+    return it->second;
   };
 
   module.walk([&](airrt::WaitAllOp launchEnd) {
