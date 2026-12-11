@@ -648,8 +648,9 @@ static bool stridesKeepInstancesApart(
   // two addresses of one footprint also are. A distance of zero between
   // distinct iterations means they start together.
   int64_t lo = footprint.front(), extent = footprint.back() - lo;
+  // A bit per address in reach, unless that is many words per address.
   llvm::BitVector inFootprint;
-  if (extent < (1 << 26)) {
+  if (extent / 64 < (int64_t)footprint.size()) {
     inFootprint.resize(extent + 1);
     for (int64_t a : footprint)
       inFootprint.set(a - lo);
