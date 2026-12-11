@@ -119,6 +119,21 @@ foldIteratingChain(ArrayRef<Operation *> ops) {
     }
     return s;
   };
+  // One BD sends a copy as it does the unit's transfer: so the copy must be
+  // on the same channel, to the same destination (indices), with the same
+  // padding -- the BD keeps the unit's packet header and padding.
+  auto sameRoute = [](Operation *x, Operation *y) {
+    auto cx = cast<air::ChannelInterface>(x);
+    auto cy = cast<air::ChannelInterface>(y);
+    return cx.getChanName() == cy.getChanName() &&
+           llvm::equal(cx.getIndices(), cy.getIndices(),
+                       [](Value a, Value b) {
+                         auto ca = getConstantIntValue(a);
+                         return a == b || (ca && ca == getConstantIntValue(b));
+                       }) &&
+           x->getAttr("pad_before") == y->getAttr("pad_before") &&
+           x->getAttr("pad_after") == y->getAttr("pad_after");
+  };
   size_t m = ops.size();
   SmallVector<Shape> shapes;
   for (Operation *op : ops) {
@@ -134,10 +149,11 @@ foldIteratingChain(ArrayRef<Operation *> ops) {
     bool alike = true;
     for (size_t i = p; i < m && alike; i++) {
       const Shape &a = shapes[i], &b = shapes[i % p];
-      alike =
-          a.memref == b.memref && a.sizes == b.sizes &&
-          a.strides == b.strides &&
-          isa<air::ChannelPutOp>(ops[i]) == isa<air::ChannelPutOp>(ops[i % p]);
+      alike = a.memref == b.memref && a.sizes == b.sizes &&
+              a.strides == b.strides &&
+              isa<air::ChannelPutOp>(ops[i]) ==
+                  isa<air::ChannelPutOp>(ops[i % p]) &&
+              sameRoute(ops[i], ops[i % p]);
     }
     if (!alike)
       continue;
@@ -9334,6 +9350,28 @@ public:
         if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
           if (infiniteBDLoopMode)
             iterating = foldIteratingChain(bd_ops);
+        // (only an iteration the target encodes: else the chain as it is)
+        if (iterating) {
+          auto tileType = tile.getTileType();
+          bool encodable =
+              targetModel.hasProperty(AIE::AIETargetModel::UsesBDIteration) &&
+              iterating->size <=
+                  (int64_t(1) << targetModel.getDmaBdIterBits(tileType));
+          for (size_t u = 0; u < iterating->unit && encodable; u++) {
+            int64_t stride = iterating->strides[u];
+            if (stride <= 0)
+              continue;
+            auto ty = cast<BaseMemRefType>(
+                cast<air::ChannelInterface>(bd_ops[u]).getMemref().getType());
+            int64_t bytes = stride * ty.getElementTypeBitWidth() / 8;
+            int64_t maxStep = int64_t(1)
+                              << targetModel.getDmaBdStepBits(tileType);
+            encodable =
+                bytes % 4 == 0 && bytes / 4 >= 1 && bytes / 4 <= maxStep;
+          }
+          if (!encodable)
+            iterating.reset();
+        }
         // (each copy's transfer on its slot's buffer and locks)
         if (iterating) {
           auto bufAndLocks = [&](Operation *op)
