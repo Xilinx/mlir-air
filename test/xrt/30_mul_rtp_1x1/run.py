@@ -67,7 +67,6 @@ def build_module(shape, idtype, odtype, tile_size):
         def launch_body(a, b, c):
             ChannelPut("ChanA", a)
             ChannelPut("ChanB", b)
-            ChannelGet("ChanC", c)
 
             @segment(name="segment_0")
             def segment_body():
@@ -104,6 +103,10 @@ def build_module(shape, idtype, odtype, tile_size):
                         DeallocOp(tile_b)
                         DeallocOp(tile_c)
                         yield_([])
+
+            # The result is read after the segment that produces it: read line
+            # by line, a read before it would wait for ever.
+            ChannelGet("ChanC", c)
 
 
 def run_test(size, idtype, odtype):

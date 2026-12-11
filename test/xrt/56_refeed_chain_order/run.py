@@ -76,10 +76,6 @@ def build_module(z_from_host):
         def launch_body(l3_a, l3_b, l3_y):
             ChannelPut("XIn", l3_a)
             ChannelPut("ZFill" if z_from_host else "BIn", l3_b)
-            for i in range_(NX + NZ):
-                off = arith.muli(i, arith.ConstantOp.create_index(LEN))
-                ChannelGet("YOut", l3_y, offsets=[off], sizes=[LEN], strides=[1])
-                yield_([])
 
             @segment(name="seg")
             def segment_body():
@@ -93,12 +89,19 @@ def build_module(z_from_host):
                 for _ in range_(NX):
                     ChannelPut("Out", x)
                     yield_([])
-                ChannelGet("ZFill", z)
-                for _ in range_(NZ):
-                    ChannelPut("Out", z)
-                    yield_([])
+                # By default the herd below fills z, after it has every copy of
+                # x. Run line by line, a get waiting for z here would keep the
+                # herd from starting, so z is received and sent with async ops.
+                z_got = ChannelGet("ZFill", z, async_token=AsyncTokenType.get())
+                for _, tok, z_sent in range_(NZ, iter_args=[z_got.async_token]):
+                    sent_z = ChannelPut(
+                        "Out",
+                        z,
+                        async_token=AsyncTokenType.get(),
+                        async_dependencies=[tok],
+                    )
+                    yield_([sent_z.async_token])
                 DeallocOp(x)
-                DeallocOp(z)
 
                 @herd(name="fwd", sizes=[1, 1])
                 def herd_body(tx, ty, sx, sy):
@@ -115,6 +118,16 @@ def build_module(z_from_host):
                         forward(NZ, blk, sent)
                     DeallocOp(blk)
                     DeallocOp(sent)
+
+                WaitAllOp(None, [z_sent])
+                DeallocOp(z)
+
+            # The outputs are read after the segment that produces them: read
+            # line by line, a read before it would wait for ever.
+            for i in range_(NX + NZ):
+                off = arith.muli(i, arith.ConstantOp.create_index(LEN))
+                ChannelGet("YOut", l3_y, offsets=[off], sizes=[LEN], strides=[1])
+                yield_([])
 
 
 if __name__ == "__main__":

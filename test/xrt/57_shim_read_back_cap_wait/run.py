@@ -55,7 +55,17 @@ def build_module(row, k, ntask, m):
 
         @launch(operands=[x, c, arena])
         def launch_body(x_l, c_l, arena_l):
-            ChannelGet("JobOut", arena_l, offsets=[0], sizes=[row], strides=[1])
+            # Both rows come back from the segment below. Run line by line, a
+            # get waiting for them here would keep it from starting, so the
+            # gets are async; the read-back of row 0 waits for the first.
+            row0 = ChannelGet(
+                "JobOut",
+                arena_l,
+                offsets=[0],
+                sizes=[row],
+                strides=[1],
+                async_token=AsyncTokenType.get(),
+            )
             for n in range(m):
                 ChannelPut(
                     "JobIn",
@@ -64,8 +74,24 @@ def build_module(row, k, ntask, m):
                     sizes=[row],
                     strides=[1],
                 )
-            ChannelGet("JobOut", arena_l, offsets=[row], sizes=[row], strides=[1])
-            ChannelPut("JobIn", arena_l, offsets=[0], sizes=[row], strides=[1])
+            row1 = ChannelGet(
+                "JobOut",
+                arena_l,
+                offsets=[row],
+                sizes=[row],
+                strides=[1],
+                async_token=AsyncTokenType.get(),
+                async_dependencies=[row0.async_token],
+            )
+            read_back = ChannelPut(
+                "JobIn",
+                arena_l,
+                offsets=[0],
+                sizes=[row],
+                strides=[1],
+                async_token=AsyncTokenType.get(),
+                async_dependencies=[row0.async_token],
+            )
             for n in range(ntask):
                 ChannelPut(
                     "JobC",
@@ -121,6 +147,8 @@ def build_module(row, k, ntask, m):
                     DeallocOp(tile_in)
                     DeallocOp(tile_c)
                     DeallocOp(acc)
+
+            WaitAllOp(None, [row1.async_token, read_back.async_token])
 
 
 if __name__ == "__main__":
