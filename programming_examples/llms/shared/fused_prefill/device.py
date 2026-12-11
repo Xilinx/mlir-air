@@ -311,6 +311,17 @@ def _gemm(
         k4kp = by_pair(lambda q: (ksteps // 2) * w3 * q)
         rtps += [k4k, k4kp]
         loops += [k4k, k4kp]
+    # The memtile's transfers in a wave, each as many as its other ends move:
+    # A in pairs of tiles (a K step's P per round), B in pairs of packets
+    # (two per K step for bf16 and Q4_K weights, else one), C one chunk of
+    # the column's core rows per round and chunk. Each is one loop on its
+    # channels, which air-to-aie lowers to the circular BD chain of one trip.
+    nbp = 2 if wq in (0, 3) else 1
+    assert ksteps * nbp % 2 == 0 and (ksteps % 2 == 0 or pair), (ksteps, wq, pair)
+    na = by_pair(lambda q: rounds * ksteps * (1 + q) // 2)
+    nb = air.rtp(wave * 0 + rounds * ksteps * nbp // 2)
+    nc = by_pair(lambda q: rounds * (1 + q))
+    rtps += [na, nb, nc]
 
     def body(seg):
         a_l2 = [
@@ -321,10 +332,11 @@ def _gemm(
             for ty in range(HR)
         ]
         for ty in range(HR):
-            for pp in range(2):
-                a_in.get(a_l2[ty][pp], indices=[ty])
-            for pp in range(2):
-                a2l1.put(a_l2[ty][pp], indices=[0, ty])
+            for _t in air.sequential(na):
+                for pp in range(2):
+                    a_in.get(a_l2[ty][pp], indices=[ty])
+                for pp in range(2):
+                    a2l1.put(a_l2[ty][pp], indices=[0, ty])
         b_l2 = [
             [
                 air.alloc([qb], i8, scope=seg.private(), column=GCOL0 + tx)
@@ -339,10 +351,11 @@ def _gemm(
             for tx in range(GNC)
         ]
         for tx in range(GNC):
-            for pp in range(2):
-                b_in.get(b_l2[tx][pp], indices=[tx])
-            for pp in range(2):
-                b2l1.put(b_l2[tx][pp], indices=[tx, 0])
+            for _t in air.sequential(nb):
+                for pp in range(2):
+                    b_in.get(b_l2[tx][pp], indices=[tx])
+                for pp in range(2):
+                    b2l1.put(b_l2[tx][pp], indices=[tx, 0])
 
         with air.herd(
             [range(GNC), range(HR)],
@@ -443,9 +456,10 @@ def _gemm(
                         c2l2.put(out.transpose(1, 2, 0, 3), indices=[tx, ty])
 
         for tx in range(GNC):
-            for ty in range(HR):
-                c2l2.get(c_l2[tx][ty, 0:TM, 0:TN], indices=[tx, ty])
-            c_out.put(c_l2[tx], indices=[tx])
+            for _t in air.sequential(nc):
+                for ty in range(HR):
+                    c2l2.get(c_l2[tx][ty, 0:TM, 0:TN], indices=[tx, ty])
+                c_out.put(c_l2[tx], indices=[tx])
 
     return body
 
