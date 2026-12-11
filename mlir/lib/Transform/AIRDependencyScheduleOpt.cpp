@@ -5354,19 +5354,31 @@ public:
       }
     } else {
       // Found enclosing regions → wrap them with scf.for loops, one trip for
-      // the region's own channel and one for each channel merged into it.
+      // each channel's own transfers and one for each channel merged into it.
+      // The region's channels repeat with its loop alike, so each must have
+      // the same number merged into it.
       SmallVector<int64_t> trips;
       for (Region *region : nfl_merge_regions) {
-        int64_t n = 1;
+        llvm::MapVector<Operation *, int64_t> mergedInto;
         for (auto &[destChan, srcChan] : nfl_merge_pairs) {
           auto [toFuse, toErase] =
               getChannelIfOpsFusableByFor(destChan, srcChan);
           if (llvm::any_of(toFuse, [&](air::ChannelInterface c) {
                 return region->isAncestor(c->getParentRegion());
               }))
-            n++;
+            mergedInto[destChan.getOperation()]++;
         }
-        trips.push_back(n);
+        std::optional<int64_t> n;
+        for (auto &[dest, count] : mergedInto) {
+          if (n && *n != count + 1) {
+            dest->emitOpError("channels merged in time into this one and into "
+                              "another channel of the same region would "
+                              "repeat different numbers of times");
+            return signalPassFailure();
+          }
+          n = count + 1;
+        }
+        trips.push_back(n.value_or(1));
       }
       wrapRegionsWithForLoops(rewriter, nfl_merge_regions, trips);
       invalidateChannelIndex();
@@ -7395,6 +7407,15 @@ private:
           out.push_back(g);
       return out;
     };
+    // Loops one after the other are one core's: every core end of the two
+    // must be in one herd (two herds' loops are other cores' routes, which
+    // their textual order does not sequence).
+    llvm::SmallPtrSet<Operation *, 2> herds;
+    for (air::ChannelOp c : {chan_a, chan_b})
+      for (air::ChannelInterface x : coreOps(c))
+        herds.insert(x->getParentOfType<air::HerdOp>());
+    if (herds.size() != 1)
+      return false;
     for (air::ChannelInterface x : coreOps(chan_a))
       for (air::ChannelInterface y : coreOps(chan_b)) {
         auto lx = x->getParentOfType<scf::ForOp>();
