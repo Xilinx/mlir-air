@@ -526,3 +526,63 @@ module {
     return
   }
 }
+
+// -----
+
+// A peeled sliding window (bottleneck's): each trip of an outer loop takes a,
+// then an inner loop takes b and a in turn. The outer loop holds the inner
+// one, so it moves both buffers: one rotation on one pair of locks of two
+// credits. (A pair each would leave the core and the DMA waiting on each
+// other's lock.)
+
+// CHECK-LABEL: aie.device(npu2)
+// CHECK-NOT: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 1
+// CHECK: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 2
+// CHECK-NOT: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 1
+// CHECK: aie.core(%tile_0_2)
+
+// LOOP-LABEL: aie.device(npu2)
+// LOOP: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 2
+
+module {
+  air.channel @rows [1, 1]
+  func.func @peeled_window(%src: memref<1024xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%arg0) in (%arg1=%c1) args(%a=%src) : memref<1024xi32> {
+      air.segment @seg0 {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c3 = arith.constant 3 : index
+        %c256 = arith.constant 256 : index
+        %l2 = memref.alloc() : memref<1024xi32, 1>
+        scf.for %o = %c0 to %c2 step %c1_0 {
+          air.channel.put @rows[] (%l2[%c0] [%c256] [%c1_0]) {id = 1 : i32} : (memref<1024xi32, 1>)
+          scf.for %i = %c0 to %c3 step %c1_0 {
+            air.channel.put @rows[] (%l2[%c256] [%c256] [%c1_0]) {id = 2 : i32} : (memref<1024xi32, 1>)
+            air.channel.put @rows[] (%l2[%c0] [%c256] [%c1_0]) {id = 3 : i32} : (memref<1024xi32, 1>)
+          }
+        }
+        air.herd @herd_0 tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c2_h = arith.constant 2 : index
+          %c3_h = arith.constant 3 : index
+          %a1 = memref.alloc() : memref<256xi32, 2>
+          %b1 = memref.alloc() : memref<256xi32, 2>
+          scf.for %o = %c0_h to %c2_h step %c1_h {
+            air.channel.get @rows[] (%a1[] [] []) {id = 4 : i32} : (memref<256xi32, 2>)
+            scf.for %j = %c0_h to %c3_h step %c1_h {
+              air.channel.get @rows[] (%b1[] [] []) {id = 5 : i32} : (memref<256xi32, 2>)
+              air.channel.get @rows[] (%a1[] [] []) {id = 6 : i32} : (memref<256xi32, 2>)
+            }
+          }
+          memref.dealloc %a1 : memref<256xi32, 2>
+          memref.dealloc %b1 : memref<256xi32, 2>
+        }
+        memref.dealloc %l2 : memref<1024xi32, 1>
+      }
+    }
+    return
+  }
+}

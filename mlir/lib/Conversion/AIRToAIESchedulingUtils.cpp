@@ -1118,17 +1118,19 @@ bool air::buffersShareRotation(air::ChannelOp chan, Value a, Value b) {
     return true;
   air::ChannelInterface first;
   bool onA = false, onB = false, rotate = true;
-  // Which of the two buffers each loop moves (the arms of a branch in a loop,
-  // taking the buffers in turn, are that loop's: not a pass over one).
-  llvm::SmallDenseMap<Operation *, std::pair<bool, bool>> byLoop;
+  // The loops holding the two's transfers, and the transfers of each buffer
+  // (the arms of a branch in a loop, taking the buffers in turn, are that
+  // loop's: not a pass over one).
+  llvm::SetVector<Operation *> loops;
+  SmallVector<Operation *> movesA, movesB;
   auto visit = [&](air::ChannelInterface op) {
     Value root = air::resolveBufferRoot(op.getMemref());
     if (root != a && root != b)
       return;
     (root == a ? onA : onB) = true;
-    Operation *loop = op->getParentOfType<LoopLikeOpInterface>();
-    auto &moved = byLoop[loop ? loop : op->getParentOp()];
-    (root == a ? moved.first : moved.second) = true;
+    if (Operation *loop = op->getParentOfType<LoopLikeOpInterface>())
+      loops.insert(loop);
+    (root == a ? movesA : movesB).push_back(op);
     if (!first)
       first = op;
     else if (!air::chansPartOfSameRotation(first, op))
@@ -1142,11 +1144,17 @@ bool air::buffersShareRotation(air::ChannelOp chan, Value a, Value b) {
     visit(get);
   for (auto put : getChannelPutOpThroughSymbol(chan))
     visit(put);
-  // A loop that moves one of the buffers and not the other (a core's pass
-  // over one of them, as its loops one after the other do) could take every
-  // shared credit for that one, and refill it before its first fill is read.
-  if (llvm::any_of(byLoop, [](auto &entry) {
-        return entry.second.first != entry.second.second;
+  // A loop that moves one of the buffers and not the other, counting the
+  // loops nested in it (a core's pass over one of them, as its loops one
+  // after the other do), could take every shared credit for that one, and
+  // refill it before its first fill is read. Transfers in a loop around a
+  // loop that moves both (the prologue of a peeled sliding window) are that
+  // rotation's.
+  auto movedIn = [](Operation *loop, ArrayRef<Operation *> ops) {
+    return llvm::any_of(ops, [&](Operation *o) { return loop->isAncestor(o); });
+  };
+  if (llvm::any_of(loops, [&](Operation *loop) {
+        return movedIn(loop, movesA) != movedIn(loop, movesB);
       }))
     rotate = false;
   return onA && onB && rotate;
