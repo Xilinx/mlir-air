@@ -272,15 +272,21 @@ bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
 
 // The shortest unit a chain of memcpy ops is two or more whole copies of, or
 // an empty vector. The unit may move one buffer more than once, as [k, v, v]
-// does.
-static llvm::SetVector<Operation *> wholeCopiesUnit(ArrayRef<Operation *> ops) {
+// does, and may hold one op more than once (an unrolled rerun chain's task
+// repeated in a row): it is kept in order, repeats and all.
+static SmallVector<Operation *> wholeCopiesUnit(ArrayRef<Operation *> ops) {
   for (size_t p = 1; 2 * p <= ops.size(); p++)
     if (ops.size() % p == 0 &&
         llvm::all_of(llvm::seq(p, ops.size()), [&](size_t i) {
           return air::memcpyIMappedToEquivalentBDs(ops[i], ops[i % p]);
         }))
-      return llvm::SetVector<Operation *>(ops.begin(), ops.begin() + p);
+      return SmallVector<Operation *>(ops.begin(), ops.begin() + p);
   return {};
+}
+
+// (the ops of getUniqueBDPattern's input are distinct, so are its unit's)
+static llvm::SetVector<Operation *> toSetVector(ArrayRef<Operation *> ops) {
+  return llvm::SetVector<Operation *>(ops.begin(), ops.end());
 }
 
 // Canonicalize a chain of memcpy ops as candidates to map to dma bds, by
@@ -304,14 +310,14 @@ air::getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps) {
   while (opIt != memcpyIOps.end()) {
     // BD repetition found. Check if repeating pattern.
     if (!memcpyIMappedToEquivalentBDs(*opIt, uniqueBDPattern[idx]))
-      return wholeCopiesUnit(memcpyIOps.getArrayRef());
+      return toSetVector(wholeCopiesUnit(memcpyIOps.getArrayRef()));
     opIt++;
     idx++;
     idx %= uniqueBDPattern.size();
   }
   // A chain that stops inside a copy of the unit is not copies of it.
   if (idx != 0)
-    return wholeCopiesUnit(memcpyIOps.getArrayRef());
+    return toSetVector(wholeCopiesUnit(memcpyIOps.getArrayRef()));
 
   // Repeating BD chain successfully detected.
   return uniqueBDPattern;
@@ -329,9 +335,9 @@ SmallVector<Operation *> air::getRerunChain(
 
 SmallVector<Operation *>
 air::getCircularChainUnit(ArrayRef<Operation *> chain) {
-  llvm::SetVector<Operation *> unit = wholeCopiesUnit(chain);
+  SmallVector<Operation *> unit = wholeCopiesUnit(chain);
   if (!unit.empty())
-    return SmallVector<Operation *>(unit.begin(), unit.end());
+    return unit;
   return SmallVector<Operation *>(chain.begin(), chain.end());
 }
 
