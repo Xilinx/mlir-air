@@ -435,8 +435,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // Nothing to drop or flatten.
   if (op.getAsyncDependencies().empty())
     return failure();
-  // The sink's transitive async-token consumers, found as
-  // walkAsyncTokenConsumers finds them, one token at a time.
+  // The sink's transitive async-token consumers, found one token at a time.
   llvm::SetVector<Operation *> sinkConsumers;
   llvm::SmallPtrSet<Value, 16> expandedTokens;
   SmallVector<Value> tokenWorklist;
@@ -467,10 +466,9 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return true;
   };
-  // What the sink touches: its own accesses and its consumers' (required for
-  // sync primitives, #1559), as getAllMemrefsAccessedByOp collects them, but
-  // only as far as a question needs. The questions ask whether some access
-  // exists, which accesses found later cannot change.
+  // What the sink and its consumers access (the consumers matter for sync
+  // primitives), gathered only as far as a question needs: each question asks
+  // whether some access exists, which later finds cannot undo.
   llvm::SetVector<Value> sinkReads, sinkWrites;
   size_t sinkOpsAdded = 0;
   llvm::DenseMap<Operation *, std::pair<SmallVector<Value>, SmallVector<Value>>>

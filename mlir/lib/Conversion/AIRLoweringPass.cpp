@@ -1451,8 +1451,7 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
   // an explicitly-lowered air.dma_memcpy_nd that happens to be S2MM -- which
   // may carry its own pre-DMA wait_all with real ordering -- is never
   // reordered.
-  // Asked of the same DMAs many times; nothing here erases a DMA or changes
-  // what the answer depends on.
+  // Asked of the same DMAs many times, none of which is erased here.
   llvm::DenseMap<Operation *, bool> drains;
   auto isDrain = [&drains](airrt::DmaMemcpyNdOp dma) {
     auto [it, fresh] = drains.try_emplace(dma);

@@ -707,3 +707,17 @@ module {
     return
   }
 }
+
+// -----
+// Each instance writes elements 0, 5 and 10 past its start, and the next
+// instance starts 7 later, between them: the spans overlap, the elements do not.
+module {
+  air.channel @channel_0 [1, 1]
+  func.func @strided_footprints_interleave(%arg0: memref<64xbf16>) {
+    %c2 = arith.constant 2 : index
+    air.launch (%x) in (%sx = %c2) args(%out = %arg0) : memref<64xbf16> {
+      air.channel.get @channel_0[] (%out[%x, 0] [1, 3] [7, 5]) : (memref<64xbf16>)
+    }
+    return
+  }
+}
