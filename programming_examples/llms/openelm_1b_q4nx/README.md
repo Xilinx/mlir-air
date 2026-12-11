@@ -39,8 +39,8 @@ and zero-pads its weights up to that shape, as the decode does.
 
 ## Implementation and measured results
 
-The decode uses OpenELM's local normalization kernels: normalize in FP32,
-round to BF16, then multiply by the learned BF16 weight. Decode source lookup
-gives the model's `kernels/` directory precedence over the shared kernels.
+The decode's RMSNorms keep OpenELM's order: normalize in FP32, round to BF16,
+then multiply by the learned BF16 weight (`weight_last` in
+`fused_decode/rms_core.py`).
 
 See the [architecture and source guide](../shared/AFFINE_Q4_IMPLEMENTATION.md) for the model-specific mapping and common infrastructure. [Fresh upstream verification and profiling](../shared/AFFINE_Q4_RESULTS.md) lists all native configurations as measured with the earlier per-op prefill; the accompanying JSON retains gate hashes and individual request samples.

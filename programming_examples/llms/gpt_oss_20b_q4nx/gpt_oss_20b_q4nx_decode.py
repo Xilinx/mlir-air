@@ -54,7 +54,10 @@ from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from attn_block import BLK, CU_LOC, DK, DQ, NCU, QH, QKV, SLAB, S_BLK  # noqa: E402
+from attn_block import ROPE  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
+from rms_core import residual_add, rms_norm  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.moe.ffn import Moe, MoeShape, router_kernels  # noqa: E402
 
@@ -135,10 +138,6 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
     )  # noqa: E731
     mx_flush = ex("mxfp4_flush_hdr")
     q_step, mx_step = ex("proj_qmm_step", [i32]), ex("mxfp4_step", [i32])
-    # writes the norm at y+16: a packet put sends from y+14, header first
-    rms = ex("rms_norm_aie_hdr", [i32], "rms_residual.o")
-    res = ex("residual_add_aie", (), "rms_residual.o")
-    rope = ex("rope_compute", [i32], "rope_q.o")
     pack_q = ex("pack_q_sinks", (), "rope_q.o")
     qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn_qk.o")
     kv = ex("gpt_attn_kv_blk", [i32], "attn.o")
@@ -324,26 +323,43 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
 
                     moe.shared_buffers(seg)
 
-                    def herd(name, at, params=()):
+                    def herd(name, at, params=(), rounding_mode=None):
                         return air.herd(
-                            [range(1)], name=name, shape=(1,), at=at, params=params
+                            [range(1)],
+                            name=name,
+                            shape=(1,),
+                            at=at,
+                            params=params,
+                            rounding_mode=rounding_mode,
                         )
 
                     # ---- RMS core
-                    with herd("rms", (1, 2)) as h:
+                    # to nearest: under the power-up floor every residual add
+                    # takes the stream half an ulp down, and that builds up
+                    with herd("rms", (1, 2), rounding_mode="to_nearest_even") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
                             x, w1, w2, wf = (
-                                air.alloc([g.D_PAD], bf16, scope=p) for _ in range(4)
-                            )
-                            bo = air.alloc([VEC], bf16, scope=p)
-                            o = air.alloc([VEC], bf16, scope=p)  # o rows, MoE out
-                            y1, y2, yr, yf = (
-                                air.alloc([16 + g.D_PAD], bf16, scope=p)
+                                air.alloc([g.D_PAD], bf16, scope=p, vector=16)
                                 for _ in range(4)
                             )
+                            bo = air.alloc([VEC], bf16, scope=p, vector=16)
+                            # o rows, MoE out
+                            o = air.alloc([VEC], bf16, scope=p, vector=16)
+                            y1, y2, yr, yf = (
+                                air.alloc([16 + g.D_PAD], bf16, scope=p, vector=16)
+                                for _ in range(4)
+                            )
+
+                            # the norm at y+16: a packet put sends from y+14,
+                            # header first
+                            def rms(y, xx, w):
+                                rms_norm(y, xx, w, g.D, g.RMS_EPS, p, y_off=16)
+
+                            def res(xx, a):
+                                residual_add(xx, xx, a, g.D)
 
                             def y_(y):
                                 return y[14 : 16 + g.D_PAD]
@@ -356,7 +372,7 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                             # the array reads D_PAD: the norms leave a zero tail
                             for yy in (y1, y2, yr, yf):
                                 air.ops.fill(yy, 0.0)
-                            rms(y1, x, w1, 0)
+                            rms(y1, x, w1)
                             rms_x.put(y_(y1), dest=PAD_DEST)
                             for r in air.sequential(0, NRG_O // 4):
                                 arr.out_y.get(
@@ -364,16 +380,16 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                                     indices=[0, RMS_DEST],
                                 )
                             # in place (elementwise): x = h = x + o + bo
-                            res(x, x, o)
-                            res(x, x, bo)
-                            rms(y2, x, w2, 0)
-                            rms(yr, x, w2, 0)
+                            res(x, o)
+                            res(x, bo)
+                            rms(y2, x, w2)
+                            rms(yr, x, w2)
                             rms_x.put(y_(y2), dest=PAD_DEST)
                             rms_x.put(y_(yr), dest=ROUTER_DEST)
                             mlp_out.get(o[0 : g.D_PAD])
-                            res(x, x, o)  # h + mlp
+                            res(x, o)  # h + mlp
                             # the final norm, for the LM head of the last wave
-                            rms(yf, x, wf, 0)
+                            rms(yf, x, wf)
                             rms_x.put(y_(yf), dest=PAD_DEST)
                             layer_out.put(x[0 : g.D])
 
@@ -401,18 +417,17 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                                 pad_x.put(b[k])
 
                     # ---- RoPE
-                    with herd("rope", (1, 4)) as h:
+                    with herd("rope", (1, 4), rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            qkv = air.alloc([QKV], bf16, scope=p)
-                            rw = air.alloc([DH + QKV + DH], bf16, scope=p)
-                            q = air.alloc([DQ], bf16, scope=p)
+                            qkv = air.alloc([QKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([DH + QKV + DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQ], bf16, scope=p, vector=16)
                             qp = air.alloc([NCU * UNIT_Q], bf16, scope=p)
-                            k, v = air.alloc([DK], bf16, scope=p), air.alloc(
-                                [DK], bf16, scope=p
-                            )
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             rw_in.get(rw[0:DH])
                             rw_in.get(rw[DH : DH + QKV + DH])
                             for r in air.sequential(0, NRG_QKV // 4):
@@ -420,7 +435,7 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                                     qkv[r * ROUND : (r + 1) * ROUND],
                                     indices=[0, ROPE_DEST],
                                 )
-                            rope(q, k, v, qkv, rw, 0)
+                            rope_compute(q, k, v, qkv, rw, p, **ROPE)
                             pack_q(q, rw, qp)
                             q_out.put(qp)
                             k_out.put(k)
@@ -537,7 +552,6 @@ def compile_decode(maxl, n_layers, out_dir, lm=True, lm_rounds=NRD_LM):
     os.chdir(out_dir)
     common.compile_kernel("mvm", model=True)
     common.compile_kernel("rope_q", model=True)
-    common.compile_kernel("rms_residual", shared=True, extra=common.RMS_FLAGS)
     common.compile_kernel("router", moe=True)
     for k in ("swiglu", "attn", "attn_qk"):
         common.compile_kernel(k)

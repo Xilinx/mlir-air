@@ -3,73 +3,46 @@
 """The decode's LM head: final RMSNorm and the BF16 tied head in one ELF."""
 
 import os
-from pathlib import Path
 import re
 import shutil
 import time
-from .common import ROOT, save_json, file_hash
+from .common import save_json, file_hash
 
 
-def row_module(m, object_path, width=2048):
+def row_module(m, width=2048):
     from air import api as air
     from air.api import ops
+    from ...fused_decode.rms_core import rms_norm
 
     # Single-row form has a 1D ABI for the fused final norm/head.
     shape = [width] if m == 1 else [m, width]
     x = air.tensor(shape, air.bf16)
     w = air.tensor([width], air.bf16)
     y = air.tensor(shape, air.bf16)
-    fn = air.extern(
-        "rms_norm_aie",
-        link_with=str(Path(object_path).resolve()),
-        scalars=[air.i32],
-    )
     cores = min(m, 8)
     with air.launch(name="openelm_norm") as launch:
 
         @launch.body
         def _():
-            with air.herd([range(cores)], shape=(cores,)) as herd:
+            with air.herd(
+                [range(cores)], shape=(cores,), rounding_mode="downward"
+            ) as herd:
 
                 @herd.body
                 def _(tx):
-                    a = air.alloc([width], air.bf16, scope=herd.private())
-                    b = air.alloc([width], air.bf16, scope=herd.private())
-                    out = air.alloc([width], air.bf16, scope=herd.private())
+                    p = herd.private()
+                    a, b, out = (
+                        air.alloc([width], air.bf16, scope=p, vector=16)
+                        for _ in range(3)
+                    )
                     ops.load(b, w[:])
                     for i in air.sequential(m // cores):
                         row = tx * (m // cores) + i
                         ops.load(a, x[:] if m == 1 else x[row : row + 1, :])
-                        fn(out, a, b, 0)
+                        rms_norm(out, a, b, width, 1e-6, p, weight_last=True)
                         ops.store(out, y[:] if m == 1 else y[row : row + 1, :])
 
     return launch.build(target="npu2")
-
-
-def compile_norm_objects(out):
-    from .build import run
-
-    src = ROOT / "programming_examples/fused_decode"
-    local = Path(__file__).resolve().parent / "kernels"
-    base = [
-        Path(os.environ["PEANO_INSTALL_DIR"]) / "bin/clang++",
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-O2",
-        "-c",
-        "-DNDEBUG",
-        "-DMODEL_TYPE=OPENELM_1B",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        "-I",
-        Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include",
-        "-I",
-        src / "kernels",
-        "-I",
-        src / "models",
-    ]
-    path = local / "rms_residual.cc"
-    run(base + [path, "-o", out / "norm.o"], out, out / "norm.log")
 
 
 def compile_one(cache, out, name, module, **kw):
@@ -99,9 +72,8 @@ def compile_head(out):
     out.mkdir(parents=True, exist_ok=True)
     os.chdir(out)
     start = time.perf_counter()
-    compile_norm_objects(out)
     cache = KernelCache(cache_dir=str(out / "cache"), verbose=True)
-    norm = str(row_module(1, out / "norm.o"))
+    norm = str(row_module(1))
     head = str(build_lm_head_gemv_module(2048, n_partitions=2))
     args = [
         FuncArg(f"%arg{i}", t)
@@ -121,9 +93,7 @@ def compile_head(out):
         "openelm_head",
         args,
         [
-            KernelSlice(
-                norm, "norm", {0: 0, 1: 1, 2: 6}, extern_syms={"@rms_norm_aie"}
-            ),
+            KernelSlice(norm, "norm", {0: 0, 1: 1, 2: 6}),
             KernelSlice(
                 head,
                 "head",

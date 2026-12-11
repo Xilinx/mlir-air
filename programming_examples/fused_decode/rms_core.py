@@ -9,9 +9,12 @@ from air.api.types import bf16, f32, i32
 LANES = 16
 
 
-def rms_norm(y, x, w, dim, eps, scope, w_off=0, weight_last=False, off=0, heads=1):
+def rms_norm(
+    y, x, w, dim, eps, scope, w_off=0, weight_last=False, off=0, heads=1, y_off=None
+):
     """y = x * w[w_off:] / sqrt(mean(x^2) + eps), on ``heads`` rows of ``dim``
-    starting at ``off`` of x and y, each normalized on its own.
+    starting at ``off`` of x and at ``y_off`` (default ``off``) of y, each
+    normalized on its own.
 
     The sum of squares accumulates in f32. The inverse square root is the
     bit-level estimate refined by two Newton steps, in scalar f32. The row is
@@ -22,9 +25,12 @@ def rms_norm(y, x, w, dim, eps, scope, w_off=0, weight_last=False, off=0, heads=
     bits = air.alloc([1], i32, scope=scope)
     r = air.alloc([1], f32, scope=scope)
 
-    def row(base):
-        def at(i):
-            return i if isinstance(base, int) and base == 0 else base + i
+    def row(base, y_base):
+        if y_base is None:
+            y_base = base
+
+        def at(i, b=base):
+            return i if isinstance(b, int) and b == 0 else b + i
 
         ops.fill(acc, 0.0)
         for i in air.sequential(0, dim, LANES):
@@ -40,17 +46,19 @@ def rms_norm(y, x, w, dim, eps, scope, w_off=0, weight_last=False, off=0, heads=
             xi = ops.cast(x[at(i) : at(i) + LANES], f32)
             wi = w[w_off + i : w_off + i + LANES]
             if weight_last:
-                y[at(i) : at(i) + LANES] = ops.cast(xi * r[0:1], bf16) * wi
+                y[at(i, y_base) : at(i, y_base) + LANES] = (
+                    ops.cast(xi * r[0:1], bf16) * wi
+                )
             else:
-                y[at(i) : at(i) + LANES] = ops.cast(
+                y[at(i, y_base) : at(i, y_base) + LANES] = ops.cast(
                     xi * ops.cast(wi, f32) * r[0:1], bf16
                 )
 
     if heads == 1:
-        row(off)
+        row(off, y_off)
     else:
         for h in air.sequential(0, heads):
-            row(off + h * dim)
+            row(off + h * dim, None if y_off is None else y_off + h * dim)
     for buf in (acc, ss, bits, r):
         air.dealloc(buf)
 

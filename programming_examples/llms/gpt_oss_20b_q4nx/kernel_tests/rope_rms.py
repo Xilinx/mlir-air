@@ -1,9 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# The dense kernels the other LLMs use, built for gpt-oss-20b: rope_compute
+# The rope and rms cores' ops the other LLMs use, for gpt-oss-20b: rope_compute
 # (q/k/v bias, then half-split RoPE with a YaRN table whose attention scale is
-# folded into cos/sin) and rms_norm_aie / residual_add_aie (eps 1e-5).
+# folded into cos/sin) and rms_norm / residual_add (eps 1e-5).
 import argparse
 import os
 import tempfile
@@ -16,9 +16,12 @@ from ml_dtypes import bfloat16
 import common  # noqa: F401  (sets sys.path)
 import gpt_oss_20b_q4nx_weights as g
 from air import api as air
-from air.api import bf16, i32
+from air.api import bf16
 from air.backend.xrt import XRTBackend
 from air.backend.xrt_runner import XRTRunner
+from attn_block import ROPE
+from rms_core import residual_add, rms_norm
+from rope_core import rope_compute
 
 DQ, DK = g.N_Q_HEADS * g.DH, g.N_KV_HEADS * g.DH
 QKV = DQ + 2 * DK
@@ -26,7 +29,6 @@ ROPE_W = g.DH + QKV  # cos[32] sin[32], then the q|k|v bias
 
 
 def build_rope():
-    rope = air.extern("rope_compute", link_with="rope.o", scalars=[i32])
     QKVT = air.tensor([QKV], bf16)
     RW = air.tensor([ROPE_W], bf16)
     OUT = air.tensor([QKV], bf16)  # q | k | v
@@ -42,18 +44,24 @@ def build_rope():
                     out.get(OUT[0:DQ])
                     out.get(OUT[DQ : DQ + DK])
                     out.get(OUT[DQ + DK : QKV])
-                    with air.herd([range(1)], name="rope", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)],
+                        name="rope",
+                        shape=(1,),
+                        rounding_mode="downward",
+                    ) as h:
 
                         @h.body
                         def _(tx):
-                            qkv = air.alloc([QKV], bf16, scope=h.private())
-                            rw = air.alloc([ROPE_W], bf16, scope=h.private())
-                            q = air.alloc([DQ], bf16, scope=h.private())
-                            k = air.alloc([DK], bf16, scope=h.private())
-                            v = air.alloc([DK], bf16, scope=h.private())
+                            p = h.private()
+                            qkv = air.alloc([QKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([ROPE_W], bf16, scope=p, vector=16)
+                            q = air.alloc([DQ], bf16, scope=p, vector=16)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             air.ops.load(qkv, QKVT[:])
                             air.ops.load(rw, RW[:])
-                            rope(q, k, v, qkv, rw, 0)
+                            rope_compute(q, k, v, qkv, rw, p, **ROPE)
                             out.put(q)
                             out.put(k)
                             out.put(v)
@@ -62,8 +70,6 @@ def build_rope():
 
 
 def build_rms():
-    rms = air.extern("rms_norm_aie", link_with="rms_residual.o", scalars=[i32])
-    res = air.extern("residual_add_aie", link_with="rms_residual.o")
     IN = air.tensor([3, g.D], bf16)  # x, branch, norm weight
     OUT = air.tensor([2, g.D], bf16)  # x + branch, rmsnorm(x + branch) * w
     a_in = air.channel("AIn")
@@ -80,20 +86,25 @@ def build_rms():
                         a_in.put(IN[i, :])
                     out.get(OUT[0, :])
                     out.get(OUT[1, :])
-                    with air.herd([range(1)], name="rms", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)],
+                        name="rms",
+                        shape=(1,),
+                        rounding_mode="to_nearest_even",
+                    ) as h:
 
                         @h.body
                         def _(tx):
-                            x = air.alloc([g.D], bf16, scope=h.private())
-                            br = air.alloc([g.D], bf16, scope=h.private())
-                            nw = air.alloc([g.D], bf16, scope=h.private())
-                            s = air.alloc([g.D], bf16, scope=h.private())
-                            y = air.alloc([g.D], bf16, scope=h.private())
+                            p = h.private()
+                            x, br, nw, s, y = (
+                                air.alloc([g.D], bf16, scope=p, vector=16)
+                                for _ in range(5)
+                            )
                             a_in.get(x)
                             a_in.get(br)
                             a_in.get(nw)
-                            res(s, x, br)
-                            rms(y, s, nw, 0)
+                            residual_add(s, x, br, g.D)
+                            rms_norm(y, s, nw, g.D, g.RMS_EPS, p)
                             out.put(s)
                             out.put(y)
 
@@ -115,7 +126,6 @@ def run_rope(layer, pos, seed):
     q = g.apply_rope(x[:DQ].reshape(-1, g.DH), bf(cos), bf(sin)).ravel()
     k = g.apply_rope(x[DQ : DQ + DK].reshape(-1, g.DH), bf(cos), bf(sin)).ravel()
     want = torch.cat((q, k, x[DQ + DK :]))
-    common.compile_kernel("rope", shared=True)
     return XRTRunner(instance_name="rope").run_test(
         build_rope(),
         inputs=[qkv.numpy().astype(bfloat16), rw.numpy().astype(bfloat16)],
@@ -135,7 +145,6 @@ def run_rms(layer, seed):
     nw = bf(w.norms(layer)[1])
     s = bf(x + br)
     want = g.rmsnorm(s, nw)
-    common.compile_kernel("rms_residual", shared=True, extra=common.RMS_FLAGS)
     backend = XRTBackend(instance_name="rms")
     compiled = backend.compile(build_rms())
     # The device is held from load to unload, as XRTRunner holds it.
