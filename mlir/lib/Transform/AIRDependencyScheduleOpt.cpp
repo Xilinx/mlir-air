@@ -8117,11 +8117,12 @@ struct ShrinkMemrefSizesByAccessPattern
         air::getDataAccessShapeFromMemcpyOp(memref, users);
     auto memref_shape = getTensorShape(memref.getType());
 
-    // The bounds come from sizes and strides alone: an offset that a loop
-    // walks is taken per trip. A nonzero constant offset is not, and can reach
-    // past those bounds (for example the slots of a buffer that holds several
-    // transfers), so such buffers are not shrunk below it.
-    if (!offsetsStayInBounds(users, memref_shape, overall_access_bounds))
+    // The bounds come from sizes and strides alone. An offset can reach past
+    // them (the slots of a buffer that holds several transfers, or the slices
+    // a loop of transfers fills for one read), so such buffers are not shrunk
+    // below it.
+    if (!offsetsStayInBounds(memref, users, memref_shape,
+                             overall_access_bounds))
       return failure();
 
     bool shrinkMemref = false;
@@ -8235,9 +8236,11 @@ struct ShrinkMemrefSizesByAccessPattern
 private:
   // Whether, in each memref dim, every channel op's offset, plus the op's
   // size, stays within `bounds`: a nonzero constant, and an offset computed
-  // from tile ids as the shrink rewrites it. Other offsets are taken per loop
-  // trip, as the bounds are.
-  static bool offsetsStayInBounds(ArrayRef<Operation *> users,
+  // from tile ids as the shrink rewrites it. Other offsets are taken per trip,
+  // as the bounds are, except one an scf.for walks while another access spans
+  // more than the op's slice: that access reads what several trips wrote, so
+  // the offset counts over every trip.
+  static bool offsetsStayInBounds(Value memref, ArrayRef<Operation *> users,
                                   ArrayRef<int> shape,
                                   ArrayRef<int64_t> bounds) {
     SmallVector<int64_t> natural(shape.size(), 1);
@@ -8250,17 +8253,40 @@ private:
       auto offs = chanOp.getMixedOffsets();
       auto sizes = chanOp.getMixedSizes();
       auto strides = chanOp.getMixedStrides();
+      SmallVector<int64_t> own;
       for (auto [o, sz, st] : llvm::zip(offs, sizes, strides)) {
+        auto stc = getConstantIntValue(st), szc = getConstantIntValue(sz);
+        std::optional<int64_t> d;
+        if (stc)
+          if (auto it = llvm::find(natural, *stc); it != natural.end())
+            d = it - natural.begin();
         std::optional<int64_t> hi = getConstantIntValue(o);
         if (!hi) {
           auto v = cast<Value>(o);
-          if (!air::dependsOnHerdId(v))
-            continue;
-          // The rewrite resets the whole offset in some cases (its defining
-          // op uses a tile id directly); it is then 0.
-          auto rewritten = air::getUpdatedOffsetsAfterShrinkage({1}, {1}, {v});
-          if (!rewritten.empty() && rewritten.front() == 0)
-            continue;
+          if (air::dependsOnHerdId(v)) {
+            // The rewrite resets the whole offset in some cases (its defining
+            // op uses a tile id directly); it is then 0.
+            auto rewritten =
+                air::getUpdatedOffsetsAfterShrinkage({1}, {1}, {v});
+            if (!rewritten.empty() && rewritten.front() == 0)
+              continue;
+          } else {
+            if (!walkedByForLoop(v))
+              continue;
+            if (own.empty())
+              own = air::getDataAccessShapeFromMemcpyOp(memref, {user});
+            if (own.size() != bounds.size())
+              continue;
+            // With no memref dim to count the trips in, only an op as wide as
+            // every other access is safe to take per trip.
+            if (!d) {
+              if (llvm::equal(own, bounds))
+                continue;
+              return false;
+            }
+            if (own[*d] >= bounds[*d])
+              continue;
+          }
           auto range = air::getShrunkOffsetRange(v);
           if (!range || range->first < 0)
             return false;
@@ -8268,18 +8294,31 @@ private:
         }
         if (*hi == 0)
           continue;
-        auto stc = getConstantIntValue(st), szc = getConstantIntValue(sz);
-        if (!stc || !szc)
+        if (!szc || !d)
           return false;
-        auto it = llvm::find(natural, *stc);
-        if (it == natural.end())
-          return false;
-        int64_t d = it - natural.begin();
-        if (*hi + *szc > bounds[d])
+        if (*hi + *szc > bounds[*d])
           return false;
       }
     }
     return true;
+  }
+
+  // Whether `v` is computed from an scf.for induction variable.
+  static bool walkedByForLoop(Value v) {
+    llvm::SmallPtrSet<Value, 8> seen;
+    SmallVector<Value> work{v};
+    while (!work.empty()) {
+      Value x = work.pop_back_val();
+      if (!seen.insert(x).second)
+        continue;
+      if (scf::getForInductionVarOwner(x))
+        return true;
+      if (Operation *def = x.getDefiningOp())
+        def->walk([&](Operation *op) {
+          llvm::append_range(work, op->getOperands());
+        });
+    }
+    return false;
   }
 
   LogicalResult getAllChanUsers(Value memref, SmallVector<Operation *> &users,
