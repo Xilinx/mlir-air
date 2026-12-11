@@ -1398,6 +1398,9 @@ class HerdContext:
         self.physical = self._resolve_physical(shape)
         self.repeats = tuple(g // p for g, p in zip(self.grid, self.physical))
         self._buffers = []
+        # the largest private L1 total any alloc in the body saw; checked with
+        # the segment's L1 buffers the body uses once the body has run
+        self._l1_private_peak = 0
         self._registered = False
         # Object files this herd links against: either called through
         # air.extern, or named by link_with= for a lowering that emits the call
@@ -1600,9 +1603,6 @@ class HerdContext:
         # has run it.
         enclosing = current_segment(required=False)
         staged = _staged_in_scope(enclosing)
-        # The herd is the first thing that knows how many of a shared buffer's
-        # leading dimensions are cores, so it is where their L1 charge is gated.
-        _charge_shared_l1(enclosing, len(self.grid), self.name)
         # Every coordinate in scope, threaded in for the same reason the L2
         # buffers are: air.herd is IsolatedFromAbove, so a body that offsets a
         # transfer by an enclosing coordinate cannot simply reference it.
@@ -1801,6 +1801,21 @@ class HerdContext:
             herd_body.attributes["stack_size"] = IntegerAttr.get(
                 _T.i32(), herd_self.stack_size
             )
+
+        # The herd is the first thing that knows how many of a shared buffer's
+        # leading dimensions are cores, and once its body has run, which of the
+        # segment's L1 buffers it touches: those are what its cores hold.
+        # Before pruning, while the staged buffers' block arguments still line
+        # up with `staged`.
+        block = herd_body.regions[0].blocks[0]
+        # block arguments: the two tile ids and two sizes, then the operands
+        first = 4 + len(outer) + len(tensors)
+        used = {
+            id(b) for i, b in enumerate(staged) if list(block.arguments[first + i].uses)
+        }
+        _charge_shared_l1(
+            enclosing, len(self.grid), self.name, used, self._l1_private_peak
+        )
 
         # After link_with, because pruning rebuilds the op and carries its
         # attributes across.
@@ -2210,26 +2225,13 @@ def alloc(
             + [(arm_path, nbytes)]
         )
         if space == "L1" and isinstance(owner, HerdContext):
-            # A core's 64 KB holds its private tiles *and* its slab of whatever
-            # the enclosing segment shares across the herd. Those are one
-            # budget, not two: charging them separately passes a design that
-            # overflows once they are added up, which surfaces later as a
-            # placement failure rather than as an air.alloc error.
-            enclosing = current_segment(required=False)
-            if enclosing is not None:
-                nlead = len(owner.grid)
-                # A shared buffer is charged by the slab this core owns; a
-                # per_core buffer by the whole of it, since every core has one.
-                for b in enclosing._buffers:
-                    if b.space != "L1" or b.released is not None:
-                        continue
-                    kind = getattr(b.scope, "kind", None)
-                    if kind == "shared":
-                        # Same two models as _charge_shared_l1: a declared slab
-                        # is charged per core, an inferred one whole.
-                        live += _buffer_bytes(b, nlead if len(b.shape) > nlead else 0)
-                    elif kind == "per_core":
-                        live += _buffer_bytes(b)
+            # A core's 64 KB also holds its slab of the segment's L1 buffers
+            # the herd uses, and the two are one budget: checked apart, a design
+            # that overflows only once they are added up would surface later
+            # as a placement failure. Which buffers the herd uses is known once
+            # the body has run, so they are checked together then
+            # (_charge_shared_l1), against the largest private total seen here.
+            owner._l1_private_peak = max(owner._l1_private_peak, live)
         if space == "L1":
             unit, verb = "a compute tile", "has"
         else:
@@ -2386,14 +2388,17 @@ def _buffer_bytes(buf, nlead=0):
     return n
 
 
-def _charge_shared_l1(segment, nlead, herd_name):
-    """Gate the L1 budget for herd-shared buffers, now that the herd is known.
+def _charge_shared_l1(segment, nlead, herd_name, used, private_peak=0):
+    """Gate a herd's L1 budget: its private buffers' peak and its slab of each
+    of the segment's L1 buffers its body uses (ids in ``used``).
 
     ``<segment>.shared()`` allocates at segment scope, where nothing yet says
-    how many of the buffer's leading dimensions are cores rather than tile. The
-    herd is what says, so the check waits until one is entered. Deferring it is
-    not a loosening: a shared buffer is unusable without a herd, so every one
-    of them reaches this.
+    how many of the buffer's leading dimensions are cores rather than tile, or
+    which herds touch it. The herd says both once its body has run, so the
+    check waits until then; every shared buffer that is used reaches it, since
+    only a herd can use one. A herd that does not touch a buffer holds none of
+    it: a segment of single-core herds, each sharing buffers with one
+    neighbour, fits only if each herd is charged for its own.
 
     ``per_core()`` buffers are counted here too. Their own charge needs no herd
     -- a core spends the whole of one -- but they share the 64 KB with the
@@ -2405,7 +2410,12 @@ def _charge_shared_l1(segment, nlead, herd_name):
     for b in segment._buffers:
         kind = getattr(b.scope, "kind", None)
         # A released buffer is not live, here as in alloc().
-        if b.space == "L1" and kind in ("shared", "per_core") and b.released is None:
+        if (
+            b.space == "L1"
+            and kind in ("shared", "per_core")
+            and b.released is None
+            and id(b) in used
+        ):
             kinds.setdefault(kind, []).append(b)
     shared = kinds.get("shared", [])
     per_core = kinds.get("per_core", [])
@@ -2431,16 +2441,16 @@ def _charge_shared_l1(segment, nlead, herd_name):
         return nlead if len(b.shape) > nlead else 0
 
     # There is deliberately no error for a shape that leaves no per-core tile.
-    # It cannot be decided here: this charges EVERY shared buffer in the segment
-    # against whichever herd is being emitted, and a segment may hold herds of
-    # different rank -- fused_decode's are 1-D and 2-D at once -- so the same
-    # buffer is rank-equal to one herd and rank-short of another. Sizing stays
-    # the check that matters, and it is sound either way because the inferred
+    # It cannot be decided here: a segment may hold herds of different rank
+    # that use the same buffer -- fused_decode's are 1-D and 2-D at once -- so
+    # it is rank-equal to one herd and rank-short of another. Sizing stays the
+    # check that matters, and it is sound either way because the inferred
     # reading is the conservative one.
 
-    live = sum(_buffer_bytes(b, _shared_lead(b)) for b in shared) + sum(
+    segment_l1 = sum(_buffer_bytes(b, _shared_lead(b)) for b in shared) + sum(
         _buffer_bytes(b) for b in per_core
     )
+    live = segment_l1 + private_peak
     budget = l1_bytes()
     if live > budget:
         detail = ", ".join(
@@ -2451,7 +2461,8 @@ def _charge_shared_l1(segment, nlead, herd_name):
         )
         raise ValueError(
             f"L1 budget exceeded: the buffers shared across herd {herd_name!r} "
-            f"come to {live / 1024:.1f} KB per core but a compute tile has "
+            f"come to {segment_l1 / 1024:.1f} KB per core, {live / 1024:.1f} KB "
+            f"with its private ones, but a compute tile has "
             f"{budget / 1024:.0f} KB -- {detail}; use a smaller tile"
         )
     trace = active_trace()

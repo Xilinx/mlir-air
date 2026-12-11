@@ -228,3 +228,65 @@ def per_core_grid_from_the_herd_that_uses_it():
                             air.ops.store(up, B)
 
     print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: shared_l1_charged_to_the_herds_that_use_it
+# Two single-core herds, each with a shared buffer of its own (40 KB a core;
+# 80 KB in the segment, more than npu2's 64 KB): each core holds only the one
+# its herd uses, so both fit, and each herd takes only its own as an operand.
+# CHECK: air.herd @h0 {{.*}} args(%{{[a-z0-9]+}}=%[[A:[a-z0-9_]+]]) : memref<1x1x20480xbf16, 2 : i32> attributes
+# CHECK: air.herd @h1 {{.*}} args(%{{[a-z0-9]+}}=%[[B:[a-z0-9_]+]]) : memref<1x1x20480xbf16, 2 : i32> attributes
+@run
+def shared_l1_charged_to_the_herds_that_use_it():
+    from air.api.types import bf16
+
+    fill = air.extern("fill_bf16", link_with="k.o")
+    air.tensor([1], bf16)
+    with air.launch(name="two", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    a = air.alloc([1, 1, 20480], bf16, scope=seg.shared())
+                    b = air.alloc([1, 1, 20480], bf16, scope=seg.shared())
+                    for name, buf in (("h0", a), ("h1", b)):
+                        with air.herd([range(1), range(1)], name=name) as h:
+
+                            @h.body
+                            def _(tx, ty):
+                                fill(buf)
+
+    print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: per_core_l1_charged_to_the_herds_that_use_it
+# The same for per_core buffers: each herd's cores hold only the one it uses.
+# CHECK: air.herd @p0 {{.*}} args(%{{[a-z0-9]+}}=%[[A:[a-z0-9_]+]]) : memref<1x1x20480xbf16, 2 : i32> attributes
+# CHECK: air.herd @p1 {{.*}} args(%{{[a-z0-9]+}}=%[[B:[a-z0-9_]+]]) : memref<1x1x20480xbf16, 2 : i32> attributes
+@run
+def per_core_l1_charged_to_the_herds_that_use_it():
+    from air.api.types import bf16
+
+    fill = air.extern("fill_pc_bf16", link_with="k.o")
+    air.tensor([1], bf16)
+    with air.launch(name="two_pc", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    a = air.alloc([20480], bf16, scope=seg.per_core())
+                    b = air.alloc([20480], bf16, scope=seg.per_core())
+                    for name, buf in (("p0", a), ("p1", b)):
+                        with air.herd([range(1), range(1)], name=name) as h:
+
+                            @h.body
+                            def _(tx, ty):
+                                fill(buf)
+
+    print(launch.mlir())
