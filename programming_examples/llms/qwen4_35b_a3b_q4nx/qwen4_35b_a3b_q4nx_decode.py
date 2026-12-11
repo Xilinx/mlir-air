@@ -215,7 +215,6 @@ def build_module(waves, maxl):
     sg_apply = k_("glu4", "shared_gate_apply", [i32])
     glu_s = k_("glu4", "glu_shared_round", [i32])
     glu_e = k_("glu4", "glu_expert_round_sc", [i32, i32])
-    copy_up = k_("glu4", "copy_up")
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
@@ -667,8 +666,8 @@ def build_module(waves, maxl):
                         @hg.body
                         def _(tx):
                             p = hg.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            g = air.alloc([arr.round], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            g = air.alloc([arr.round], bf16, scope=p, vector=16)
                             hs = air.alloc([I], bf16, scope=p)
                             hx = air.alloc([NCOL * I], bf16, scope=p)
                             # the shared-gate logit at gsc[0]
@@ -686,7 +685,7 @@ def build_module(waves, maxl):
                                 for t in range(TURNS):
                                     for s_ in air.sequential(0, RG_GU // 2):
                                         arr.out_y.get(u, indices=[0, GLU])
-                                        copy_up(g, u)
+                                        g[:] = u[:]
                                         arr.out_y.get(u, indices=[0, GLU])
                                         glu_e(hx, g, u, s_, sc, t)
                                     to_asm.put(hx)
