@@ -129,7 +129,14 @@ void air::copyChannelSteeringAttrs(Operation *src, Operation *dst) {
 }
 
 void air::addAsyncDependency(Operation *op, Value token) {
-  op->insertOperands(0, {token});
+  addAsyncDependencies(op, token);
+}
+
+void air::addAsyncDependencies(Operation *op, ValueRange tokens) {
+  if (tokens.empty())
+    return;
+  // Each token goes first, as addAsyncDependency would put it.
+  op->insertOperands(0, llvm::to_vector(llvm::reverse(tokens)));
   if (!op->template hasTrait<OpTrait::AttrSizedOperandSegments>())
     return;
   auto attrName =
@@ -140,7 +147,7 @@ void air::addAsyncDependency(Operation *op, Value token) {
   SmallVector<int32_t, 8> sizes;
   for (auto size : sizeAttr.asArrayRef())
     sizes.push_back(size);
-  ++sizes.front();
+  sizes.front() += tokens.size();
   op->setAttr(attrName, Builder(op->getContext()).getDenseI32ArrayAttr(sizes));
 }
 

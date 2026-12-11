@@ -230,6 +230,8 @@ namespace air {
 
 // Adds a `air.async.token` to the front of the argument list.
 void addAsyncDependency(Operation *op, Value token);
+// Same as adding each of `tokens` in turn.
+void addAsyncDependencies(Operation *op, ValueRange tokens);
 // Erases a `air.async.token` at position index of the argument list.
 void eraseAsyncDependency(Operation *op, unsigned index);
 
