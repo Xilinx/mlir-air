@@ -3235,20 +3235,27 @@ static bool isNarrowableView(Operation *op) {
              memref::ReinterpretCastOp, memref::CastOp>(op);
 }
 
-/// Returns the padding for the narrowed copy of `rd`: zero if `rd` is in
-/// bounds, otherwise its constant padding converted to `narrow`. Returns
-/// std::nullopt if that padding is not a constant or `narrow` cannot represent
-/// it exactly.
+/// Returns the padding for the narrowed copy of `rd`. An in-bounds read never
+/// uses its padding, so any value of `narrow` will do: zero, or one if
+/// `narrow` has no zero. Otherwise it is the constant padding of `rd`
+/// converted to `narrow`, or std::nullopt if that padding is not a constant or
+/// `narrow` cannot represent it exactly.
 static std::optional<APFloat> getNarrowPadding(vector::TransferReadOp rd,
                                                FloatType narrow) {
-  if (llvm::all_of(rd.getInBoundsValues(), [](bool b) { return b; }))
-    return APFloat::getZero(narrow.getFloatSemantics());
+  const llvm::fltSemantics &sem = narrow.getFloatSemantics();
+  if (llvm::all_of(rd.getInBoundsValues(), [](bool b) { return b; })) {
+    if (APFloat::semanticsHasZero(sem))
+      return APFloat::getZero(sem);
+    APFloat one(1.0);
+    bool losesInfo = false;
+    one.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
+    return one;
+  }
   APFloat pad(0.0);
   if (!matchPattern(rd.getPadding(), m_ConstantFloat(&pad)))
     return std::nullopt;
   bool losesInfo = false;
-  pad.convert(narrow.getFloatSemantics(), APFloat::rmNearestTiesToEven,
-              &losesInfo);
+  pad.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
   if (losesInfo)
     return std::nullopt;
   return pad;
