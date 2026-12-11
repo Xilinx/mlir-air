@@ -142,3 +142,57 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// Padding: a read that may go out of bounds keeps its padding (1.0 is exact
+// in bf16); a read that is in bounds does not need it (0.1 is not exact).
+
+// CHECK-LABEL: func.func @padding
+// CHECK: %[[ONE:.*]] = arith.constant 1.000000e+00 : bf16
+// CHECK: vector.transfer_read %{{.*}}[%{{.*}}], %[[ONE]] : memref<16xbf16>, vector<32xbf16>
+// CHECK: %[[ZERO:.*]] = arith.constant 0.000000e+00 : bf16
+// CHECK: vector.transfer_read %{{.*}}[%{{.*}}], %[[ZERO]] {in_bounds = [true]} : memref<16xbf16>, vector<8xbf16>
+func.func @padding(%i: index) -> (vector<32xf32>, vector<8xf32>) {
+  %c0 = arith.constant 0 : index
+  %one = arith.constant 1.0 : f32
+  %tenth = arith.constant 0.1 : f32
+  %buf = memref.alloc() : memref<16xf32>
+  %a = vector.transfer_read %buf[%i], %one : memref<16xf32>, vector<32xf32>
+  %b = vector.transfer_read %buf[%c0], %tenth {in_bounds = [true]} : memref<16xf32>, vector<8xf32>
+  return %a, %b : vector<32xf32>, vector<8xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %a = transform.structured.match ops{["memref.alloc"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %n = transform.air.narrow_buffer %a elem_type = bf16 : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// f8E8M0FNU has no zero: the in-bounds read, which never uses its padding,
+// gets one instead.
+
+// CHECK-LABEL: func.func @no_zero
+// CHECK: %[[B:.*]] = memref.alloc() : memref<16xf8E8M0FNU>
+// CHECK: %[[ONE:.*]] = arith.constant 1.000000e+00 : f8E8M0FNU
+// CHECK: %[[R:.*]] = vector.transfer_read %[[B]][%{{.*}}], %[[ONE]] {in_bounds = [true]} : memref<16xf8E8M0FNU>, vector<16xf8E8M0FNU>
+// CHECK: arith.extf %[[R]] : vector<16xf8E8M0FNU> to vector<16xf32>
+func.func @no_zero() -> vector<16xf32> {
+  %c0 = arith.constant 0 : index
+  %p = arith.constant 0.0 : f32
+  %buf = memref.alloc() : memref<16xf32>
+  %r = vector.transfer_read %buf[%c0], %p {in_bounds = [true]} : memref<16xf32>, vector<16xf32>
+  return %r : vector<16xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %a = transform.structured.match ops{["memref.alloc"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %n = transform.air.narrow_buffer %a elem_type = f8E8M0FNU : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}

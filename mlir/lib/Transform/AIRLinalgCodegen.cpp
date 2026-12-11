@@ -3201,7 +3201,8 @@ transform::RefillTensorCopiesOp::apply(transform::TransformRewriter &rewriter,
   for (Operation *target : targets) {
     SmallVector<bufferization::AllocTensorOp> copies;
     target->walk([&](bufferization::AllocTensorOp a) {
-      if (!a.getCopy() || !a.getDynamicSizes().empty() || a.getMemorySpace() ||
+      // The target itself stays, so that the returned handle remains valid.
+      if (a.getOperation() == target || !a.getCopy() || a.getMemorySpace() ||
           a.getSizeHint())
         return;
       auto fill = a.getCopy().getDefiningOp<linalg::FillOp>();
@@ -3212,12 +3213,12 @@ transform::RefillTensorCopiesOp::apply(transform::TransformRewriter &rewriter,
     });
     for (bufferization::AllocTensorOp a : copies) {
       auto fill = a.getCopy().getDefiningOp<linalg::FillOp>();
-      auto ty = cast<RankedTensorType>(a.getType());
+      auto empty = fill.getOutputs()[0].getDefiningOp<tensor::EmptyOp>();
       rewriter.setInsertionPoint(a);
-      Value e = tensor::EmptyOp::create(rewriter, a.getLoc(), ty.getShape(),
-                                        ty.getElementType());
+      // A clone keeps the dynamic sizes and the encoding of the original.
+      Operation *e = rewriter.clone(*empty);
       auto nf = linalg::FillOp::create(rewriter, a.getLoc(), fill.getInputs(),
-                                       ValueRange{e});
+                                       e->getResults());
       rewriter.replaceOp(a, nf.getResults());
     }
   }
@@ -3234,25 +3235,58 @@ static bool isNarrowableView(Operation *op) {
              memref::ReinterpretCastOp, memref::CastOp>(op);
 }
 
+/// Returns the padding for the narrowed copy of `rd`. An in-bounds read never
+/// uses its padding, so any value of `narrow` will do: zero, or one if
+/// `narrow` has no zero. Otherwise it is the constant padding of `rd`
+/// converted to `narrow`, or std::nullopt if that padding is not a constant or
+/// `narrow` cannot represent it exactly.
+static std::optional<APFloat> getNarrowPadding(vector::TransferReadOp rd,
+                                               FloatType narrow) {
+  const llvm::fltSemantics &sem = narrow.getFloatSemantics();
+  if (llvm::all_of(rd.getInBoundsValues(), [](bool b) { return b; })) {
+    if (APFloat::semanticsHasZero(sem))
+      return APFloat::getZero(sem);
+    APFloat one(1.0);
+    bool losesInfo = false;
+    one.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
+    return one;
+  }
+  APFloat pad(0.0);
+  if (!matchPattern(rd.getPadding(), m_ConstantFloat(&pad)))
+    return std::nullopt;
+  bool losesInfo = false;
+  pad.convert(sem, APFloat::rmNearestTiesToEven, &losesInfo);
+  if (losesInfo)
+    return std::nullopt;
+  return pad;
+}
+
+/// Returns true if `op` has a mask operand or is nested in a vector.mask.
+static bool isMaskedTransfer(VectorTransferOpInterface op) {
+  return op.getMask() || isa<vector::MaskingOpInterface>(op->getParentOp());
+}
+
 /// Returns the first user of `v`, directly or through views, that
 /// NarrowBufferOp cannot rewrite, or nullptr if there is none.
-static Operation *findUnnarrowableUser(Value v) {
+static Operation *findUnnarrowableUser(Value v, FloatType narrow) {
   for (OpOperand &use : v.getUses()) {
     Operation *u = use.getOwner();
     if (isa<memref::DeallocOp>(u))
       continue;
     if (auto rd = dyn_cast<vector::TransferReadOp>(u)) {
-      if (rd.getBase() == v && !rd.getMask())
+      if (rd.getBase() == v && !isMaskedTransfer(rd) &&
+          getNarrowPadding(rd, narrow))
         continue;
       return u;
     }
     if (auto wr = dyn_cast<vector::TransferWriteOp>(u)) {
-      if (wr.getBase() == v && wr.getValueToStore() != v && !wr.getMask())
+      if (wr.getBase() == v && wr.getValueToStore() != v &&
+          !isMaskedTransfer(wr))
         continue;
       return u;
     }
     if (isNarrowableView(u) && u->getOperand(0) == v) {
-      if (Operation *bad = findUnnarrowableUser(u->getResult(0)))
+      if (Operation *bad = findUnnarrowableUser(u->getResult(0), narrow))
         return bad;
       continue;
     }
@@ -3272,8 +3306,9 @@ static void narrowUsers(RewriterBase &rewriter, Value oldV, Value newV,
       rewriter.modifyOpInPlace(u, [&] { use.set(newV); });
     } else if (auto rd = dyn_cast<vector::TransferReadOp>(u)) {
       VectorType vt = rd.getVectorType();
-      Value pad = arith::ConstantOp::create(rewriter, loc, narrow,
-                                            rewriter.getFloatAttr(narrow, 0.0));
+      Value pad = arith::ConstantOp::create(
+          rewriter, loc, narrow,
+          FloatAttr::get(narrow, *getNarrowPadding(rd, narrow)));
       auto nrd = cast<vector::TransferReadOp>(rewriter.clone(*rd));
       rewriter.modifyOpInPlace(nrd, [&] {
         nrd.getBaseMutable().assign(newV);
@@ -3319,7 +3354,7 @@ transform::NarrowBufferOp::apply(transform::TransformRewriter &rewriter,
     if (!ft || ft.getWidth() <= narrow.getWidth())
       return emitDefiniteFailure()
              << "target is not a float buffer wider than " << narrow;
-    if (Operation *bad = findUnnarrowableUser(a.getResult())) {
+    if (Operation *bad = findUnnarrowableUser(a.getResult(), narrow)) {
       DiagnosedDefiniteFailure d = emitDefiniteFailure()
                                    << "cannot narrow a user of the buffer";
       d.attachNote(bad->getLoc()) << "this user: " << *bad;
