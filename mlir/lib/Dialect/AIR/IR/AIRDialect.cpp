@@ -152,8 +152,15 @@ void air::addAsyncDependencies(Operation *op, ValueRange tokens) {
 }
 
 void air::eraseAsyncDependency(Operation *op, unsigned index) {
-  assert(index + 1 <= op->getNumOperands() && "Index out of range");
-  op->eraseOperands(index);
+  eraseAsyncDependencies(op, index, 1);
+}
+
+void air::eraseAsyncDependencies(Operation *op, unsigned index,
+                                 unsigned count) {
+  if (!count)
+    return;
+  assert(index + count <= op->getNumOperands() && "Index out of range");
+  op->eraseOperands(index, count);
   if (!op->template hasTrait<OpTrait::AttrSizedOperandSegments>())
     return;
   auto attrName =
@@ -164,7 +171,7 @@ void air::eraseAsyncDependency(Operation *op, unsigned index) {
   SmallVector<int32_t, 8> sizes;
   for (auto size : sizeAttr.asArrayRef())
     sizes.push_back(size);
-  --sizes.front();
+  sizes.front() -= count;
   op->setAttr(attrName, Builder(op->getContext()).getDenseI32ArrayAttr(sizes));
 }
 
@@ -764,10 +771,8 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   if (newAsyncDeps.size() == op.getAsyncDependencies().size())
     return failure();
 
-  while (op.getAsyncDependencies().size())
-    op.eraseAsyncDependency(0);
-  for (auto v : newAsyncDeps)
-    op.addAsyncDependency(v);
+  air::eraseAsyncDependencies(op, 0, op.getAsyncDependencies().size());
+  air::addAsyncDependencies(op, newAsyncDeps.getArrayRef());
   auto newOp = rewriter.clone(*op.getOperation());
   rewriter.replaceOp(op, newOp->getResults());
   return success();

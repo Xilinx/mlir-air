@@ -234,6 +234,7 @@ void addAsyncDependency(Operation *op, Value token);
 void addAsyncDependencies(Operation *op, ValueRange tokens);
 // Erases a `air.async.token` at position index of the argument list.
 void eraseAsyncDependency(Operation *op, unsigned index);
+void eraseAsyncDependencies(Operation *op, unsigned index, unsigned count);
 
 // Collects ops transitively reachable from `root` via async-token use chains
 // into `consumers`. Follows both op-result uses and (for LoopLikeOpInterface
