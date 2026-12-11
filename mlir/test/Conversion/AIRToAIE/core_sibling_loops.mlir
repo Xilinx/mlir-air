@@ -467,3 +467,62 @@ module {
     return
   }
 }
+
+// -----
+
+// A core taking two buffers in turn as a branch in one loop picks them
+// (dflash's heads, the kernel toggling which one is next): the branch's arms
+// are that loop's, not a pass over one buffer each, so the buffers rotate on
+// one pair of locks of two credits.
+
+// CHECK-LABEL: aie.device(npu2)
+// CHECK-NOT: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 1
+// CHECK: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 2
+// CHECK-NOT: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 1
+// CHECK: aie.core(%tile_0_2)
+
+// LOOP-LABEL: aie.device(npu2)
+// LOOP: aie.lock(%tile_0_2, {{[0-9]+}}) {init = 2
+
+module {
+  air.channel @to_core [1, 1]
+  func.func @branch_ping_pong(%src: memref<1024xi32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    air.launch (%arg0) in (%arg1=%c2) args(%a=%src) : memref<1024xi32> {
+      air.segment @seg0 {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c256 = arith.constant 256 : index
+        %c1024 = arith.constant 1024 : index
+        %l2 = memref.alloc() : memref<1024xi32, 1>
+        scf.for %i = %c0 to %c1024 step %c256 {
+          air.channel.put @to_core[] (%l2[%i] [%c256] [%c1_0]) {id = 1 : i32} : (memref<1024xi32, 1>)
+        }
+        air.herd @herd_0 tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c4_h = arith.constant 4 : index
+          %c0_i32 = arith.constant 0 : i32
+          %a1 = memref.alloc() : memref<256xi32, 2>
+          %b1 = memref.alloc() : memref<256xi32, 2>
+          %flag = memref.alloc() : memref<1xi32, 2>
+          scf.for %j = %c0_h to %c4_h step %c1_h {
+            %f = memref.load %flag[%c0_h] : memref<1xi32, 2>
+            %even = arith.cmpi eq, %f, %c0_i32 : i32
+            scf.if %even {
+              air.channel.get @to_core[] (%a1[] [] []) {id = 2 : i32} : (memref<256xi32, 2>)
+            } else {
+              air.channel.get @to_core[] (%b1[] [] []) {id = 3 : i32} : (memref<256xi32, 2>)
+            }
+          }
+          memref.dealloc %a1 : memref<256xi32, 2>
+          memref.dealloc %b1 : memref<256xi32, 2>
+          memref.dealloc %flag : memref<1xi32, 2>
+        }
+        memref.dealloc %l2 : memref<1024xi32, 1>
+      }
+    }
+    return
+  }
+}
