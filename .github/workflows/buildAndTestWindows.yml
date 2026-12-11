@@ -68,6 +68,14 @@ jobs:
           # timeout per test not supported` the outcome, so no test runs at all.
           pip install lit PyYAML numpy nanobind psutil -c utils/requirements_dev.txt
 
+      # ccache-action's own Windows install extracts a zip with `unzip`,
+      # which Git for Windows no longer ships (windows-2022 image 20261207+),
+      # so the step dies with exit 127. With ccache already on PATH the
+      # action skips its install and only restores/saves the cache.
+      # https://github.com/hendrikmuhs/ccache-action/issues/487
+      - name: Install ccache
+        run: choco install ccache -y --no-progress
+
       - name: Ccache for C++ compilation
         uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -80,7 +88,8 @@ jobs:
           echo "MLIR wheel version: $VERSION"
           pip -q download mlir==$VERSION \
             -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
-          unzip -q mlir-*.whl
+          # No unzip in Git for Windows any more (see Install ccache above).
+          python -m zipfile -e mlir-*.whl .
 
       - name: Get mlir-aie
         run: |
