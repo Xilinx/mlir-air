@@ -210,13 +210,17 @@ module {
 
 // -----
 
-// Two passes filling one buffer, [a] x4 then [a] x4: two tasks for a core
-// that runs once; for a looping core, whose circular chain repeats them
-// alike, the unit they are whole copies of -- one BD.
+// Two passes filling one buffer, [a] x4 then [a] x4: every transfer is the
+// one BD's, which sends the same in any order, so the chain is that BD,
+// circular, whether the core runs once or loops.
 
 // CHECK-LABEL: aie.device(npu2)
-// CHECK: aie.dma_start(S2MM, 0, ^{{.*}}, ^{{.*}}, repeat_count = 3)
-// CHECK: aie.dma_start(S2MM, 0, ^{{.*}}, ^{{.*}}, repeat_count = 3)
+// CHECK: aie.dma_start(S2MM, 0, ^[[BD:.*]], ^{{.*}})
+// CHECK-NEXT: ^[[BD]]:
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.dma_bd
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.next_bd ^[[BD]]
 
 // LOOP-LABEL: aie.device(npu2)
 // LOOP: aie.dma_start(S2MM, 0, ^[[BD:.*]], ^{{.*}})

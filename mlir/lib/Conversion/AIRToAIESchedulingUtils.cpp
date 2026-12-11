@@ -384,8 +384,10 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   // A core runs its loops one after the other: a transfer of one loop folds
   // onto a BD of another only if the BD's task repeats it, so transfers in
   // fixed loops fold only onto BDs of the same outermost fixed loop (below
-  // all the transfers' common region; run-time loops chain as below).
-  if (!uniqueMemcpyIPattern.empty()) {
+  // all the transfers' common region; run-time loops chain as below). (A
+  // unit of one transfer sends the same in any order: every loop's transfers
+  // fold onto it.)
+  if (uniqueMemcpyIPattern.size() > 1) {
     SmallVector<Operation *> all(allOps.begin(), allOps.end());
     Region *region = air::findCommonRegionContainingAllAncestors(all);
     // The outermost fixed loop of `o` below `region`, or `o` itself when a
