@@ -22,10 +22,7 @@ class B16Owners:
         self.l1 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L1)
         self.l2 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L2)
 
-        def fn(name, args, obj):
-            op = f.FuncOp(name, (args, []), visibility="private")
-            op.attributes["link_with"] = f.StringAttr.get(obj)
-            return op
+        fn = f.extern
 
         self.scale = fn(
             "rms_scale_row_aie",
