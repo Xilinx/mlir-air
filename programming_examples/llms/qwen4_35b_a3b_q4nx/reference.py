@@ -329,6 +329,29 @@ class Reference:
             ]
         return Reference.mix(self, self.head_mixer, res, None)[0]
 
+    def handoff(self):
+        """The decode's inputs (Q4Decoder.seed's arguments) for every token so
+        far: per attention layer its K and V rows and raw indexer keys, per
+        GDN layer its conv history and state, the n-gram block's tokens and
+        history."""
+        att = [l for l in self.layers if W.is_attention(l)]
+        gdn = [l for l in self.layers if not W.is_attention(l)]
+        n = self.pos
+        return (
+            [
+                (
+                    self.kv[l][0].reshape(n, -1).numpy(),
+                    self.kv[l][1].reshape(n, -1).numpy(),
+                )
+                for l in att
+            ],
+            [self.conv[l].numpy() for l in gdn],
+            [self.state[l].numpy() for l in gdn],
+            self.tokens,
+            self.ple_hist.numpy(),
+            [self.idx_raw[l].numpy() for l in att],
+        )
+
     @torch.no_grad()
     def forward(self, ids, collect=None, lm=True):
         self.tokens += list(ids)

@@ -6,7 +6,10 @@
 # (idx_pool), the query heads (idx_q), the scores of NV pools (idx_score) and
 # the top-512 selection (idx_select), against float64 on the same inputs.
 # The raw keys and the query projection are the host's products rounded to
-# bf16, as the GEMV array hands them over.
+# bf16, as the GEMV array hands them over. The decode wave's indexer core
+# completes the pool of a token at a pool's fourth key itself (idx_pool_cur,
+# its three earlier keys from the host's weight block) and scores it in its
+# block (idx_score_blk): checked at L = LC, past the dense range.
 import argparse
 import os
 import tempfile
@@ -24,6 +27,8 @@ from air.backend.xrt import XRTBackend
 DH, NH, HALF = W.IDX_DH, W.IDX_NH, 32
 NP = 4  # pools to make
 KW = DH + 2 * HALF  # [norm | cos | sin]
+LC = 4 * (512 + 6)  # completes pool 517 (block 16, row 5)
+NSC = 32 * ((LC // 4 - 1) // 32 + 1)  # the scores up to that pool's block
 
 
 def build_module(nv):
@@ -32,18 +37,26 @@ def build_module(nv):
     k = lambda f, s=(): air.extern(
         f, link_with="indexer.o", scalars=list(s)
     )  # noqa: E731
-    pool, qk, score, select = (
+    pool, qk, score, select, cur_k, score_blk = (
         k("idx_pool"),
         k("idx_q"),
         k("idx_score", [i32]),
         k("idx_select", [i32, i32]),
+        k("idx_pool_cur", [i32]),
+        k("idx_score_blk", [i32, i32]),
     )
-    # f32 in: the pool cases' raw keys, their kw, then qw, q, the pools, s
-    FI = air.tensor([NP * 4 * DH + NP * KW + KW + NH * DH + n * DH + n], f32)
+    # f32 in: the pool cases' raw keys, their kw, then qw, q, the pools, s,
+    # then the completing token's weight block and its pool block
+    FI = air.tensor(
+        [NP * 4 * DH + NP * KW + KW + NH * DH + n * DH + n + 7 * DH + 32 * DH], f32
+    )
     QR = air.tensor([NH * DH], bf16)
-    FO = air.tensor([NP * DH + NH * DH + n], f32)
+    FO = air.tensor([NP * DH + NH * DH + n + DH + NSC], f32)
     SO = air.tensor([n], ui8)
-    names = "PoolIn KwIn PoolOut QwIn QrIn QOut ScQIn ScPIn ScOut SelIn SelOut".split()
+    U = air.tensor([DH], bf16)  # the completing token's raw key
+    names = "PoolIn KwIn PoolOut QwIn QrIn QOut ScQIn ScPIn ScOut SelIn SelOut"
+    names += " CurW CurU CurQ CurP CurOut CurSc"
+    names = names.split()
     ch = {c: air.channel(c) for c in names}
 
     with air.launch(name="idx") as launch:
@@ -58,12 +71,23 @@ def build_module(nv):
                 ("ScQIn", NH * DH),
                 ("ScPIn", n * DH),
                 ("SelIn", n),
+                ("CurW", 7 * DH),
+                ("CurP", 32 * DH),
             ):
                 ch[c].put(FI[o : o + sz])
                 o += sz
+            oq = NP * 4 * DH + NP * KW + KW  # q32, as ScQIn's
+            ch["CurQ"].put(FI[oq : oq + NH * DH])
             ch["QrIn"].put(QR)
+            ch["CurU"].put(U)
             o = 0
-            for c, sz in (("PoolOut", NP * DH), ("QOut", NH * DH), ("ScOut", n)):
+            for c, sz in (
+                ("PoolOut", NP * DH),
+                ("QOut", NH * DH),
+                ("ScOut", n),
+                ("CurOut", DH),
+                ("CurSc", NSC),
+            ):
                 ch[c].get(FO[o : o + sz])
                 o += sz
             ch["SelOut"].get(SO)
@@ -125,6 +149,26 @@ def build_module(nv):
                             select(sel, s, nv, n)
                             ch["SelOut"].put(sel)
 
+                    with air.herd([range(1)], name="h_cur", shape=(1,)) as he:
+
+                        @he.body
+                        def _(tx):
+                            p = he.private()
+                            w = air.alloc([7 * DH], f32, scope=p)
+                            u = air.alloc([DH], bf16, scope=p)
+                            q = air.alloc([NH * DH], f32, scope=p)
+                            cur = air.alloc([DH], f32, scope=p)
+                            pb = air.alloc([32 * DH], f32, scope=p)
+                            s = air.alloc([NSC], f32, scope=p)
+                            ch["CurW"].get(w)
+                            ch["CurU"].get(u)
+                            ch["CurQ"].get(q)
+                            ch["CurP"].get(pb)
+                            cur_k(cur, w, u, LC)
+                            ch["CurOut"].put(cur)
+                            score_blk(s, q, cur, pb, (LC // 4 - 1) // 32, LC)
+                            ch["CurSc"].put(s)
+
     return launch.build(target="npu2")
 
 
@@ -183,15 +227,39 @@ if __name__ == "__main__":
     if a.nv > 512:
         selwant[: a.nv] = 0
         selwant[order[:512]] = 1
+    # the completing token: its pool's three earlier raw keys in the weight
+    # block, its own key u; its pool block holds other pools and a stale slot
+    bc = LC // 4 - 1
+    # keys whose pool the query scores above 0, so that its score tells the
+    # completed record from the slot's zeros
+    while True:
+        raw_c = (rng.standard_normal((4, W.D)) @ ik_w.T).astype(bfloat16)
+        cwant, ccs = rope(rms(raw_c.astype(np.float64).mean(0)) * ikn, LC - 4)
+        if np.maximum(q32.astype(np.float64) @ cwant, 0).sum() > 1.0:
+            break
+    wblk = np.zeros((7, DH), np.float32)
+    wblk[2:5] = raw_c[:3].astype(np.float32)
+    wblk[5] = ikn
+    wblk[6, :64] = ccs
+    pblk = (rms(rng.standard_normal((32, DH))) * ikn).astype(np.float32)
+    pblk[bc % 32] = 0  # the slot the host has not filled yet
+    pblk_want = pblk.astype(np.float64)
+    pblk_want[bc % 32] = cwant
+    scw = np.maximum(q32.astype(np.float64) @ pblk_want.T, 0).sum(0) / np.sqrt(DH)
     fi = np.concatenate(
         [raw.ravel(), np.concatenate(kws), qw, q32.ravel(), pools.ravel(), s_in]
+        + [wblk.ravel(), pblk.ravel()]
     )
     be = XRTBackend(instance_name="idx")
     art = be.compile(build_module(a.nv))
     with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
         run = be.load(art)
         got = run(
-            fi, qr, np.zeros(NP * DH + NH * DH + n, np.float32), np.zeros(n, np.uint8)
+            fi,
+            qr,
+            np.zeros(NP * DH + NH * DH + n + DH + NSC, np.float32),
+            np.zeros(n, np.uint8),
+            raw_c[3],
         )
         be.unload()
     fo, so = got[2], got[3]
@@ -199,6 +267,11 @@ if __name__ == "__main__":
     ok &= common.check("q", fo[NP * DH : NP * DH + NH * DH], qwant.ravel(), atol=1e-3)
     ok &= common.check(
         "score", fo[NP * DH + NH * DH :][: a.nv], swant[: a.nv], atol=1e-3
+    )
+    oc = NP * DH + NH * DH + n
+    ok &= common.check("completed pool", fo[oc : oc + DH], cwant, atol=1e-3)
+    ok &= common.check(
+        "its block's scores", fo[oc + DH :][32 * (bc // 32) :][:32], scw, atol=1e-3
     )
     same = bool((so == selwant).all())
     print(

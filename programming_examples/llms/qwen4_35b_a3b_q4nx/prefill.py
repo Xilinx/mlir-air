@@ -545,22 +545,3 @@ class Qwen4Prefill(Reference):
             queued=queued,
         )
         return t(out)
-
-    def handoff(self):
-        """The decode's inputs (Q4Decoder.seed's arguments)."""
-        att = [l for l in self.layers if W.is_attention(l)]
-        gdn = [l for l in self.layers if not W.is_attention(l)]
-        n = self.pos
-        return (
-            [
-                (
-                    self.kv[l][0].reshape(n, -1).numpy(),
-                    self.kv[l][1].reshape(n, -1).numpy(),
-                )
-                for l in att
-            ],
-            [self.conv[l].numpy() for l in gdn],
-            [self.state[l].numpy() for l in gdn],
-            self.tokens,
-            self.ple_hist.numpy(),
-        )

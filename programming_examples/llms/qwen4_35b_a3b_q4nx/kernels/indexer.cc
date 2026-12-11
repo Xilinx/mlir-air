@@ -152,14 +152,42 @@ void idx_select(uint8_t *__restrict sel, float *__restrict s, int nv, int n) {
     sel[i] = 1;
 }
 
+// The pool the token completes (L = P + 1 a multiple of 4), when the token
+// selects: its last raw key u is this token's, so the host cannot have made
+// its record. w is the indexer's weight block, float32 rows: the pool's
+// three earlier raw keys in rows 2 .. 4, then [k_norm | cos | sin] at the
+// pool's first position in rows 5 and 6.
+void idx_pool_cur(float *__restrict cur, float *__restrict w,
+                  bf16 *__restrict u, int L) {
+  if (L % 4 || L / 4 <= TOPK)
+    return;
+  ::aie::set_rounding(aie::rounding_mode::conv_even);
+  // the mean as idx_pool takes it, summed in its order, without a copy of
+  // the four keys on the core's stack
+  alignas(32) float m[DH];
+  const fvec q = aie::broadcast<float, V>(0.25f);
+  for (int i = 0; i < DH; i += V) {
+    fvec s = aie::add(aie::add(aie::load_v<V>(w + 2 * DH + i),
+                               aie::load_v<V>(w + 3 * DH + i)),
+                      aie::add(aie::load_v<V>(w + 4 * DH + i), load_f(u + i)));
+    aie::store_v(m + i, fmul(s, q));
+  }
+  norm_rope(cur, m, w + 5 * DH, w + 6 * DH);
+}
+
 // The wave's indexer core (qwen4_35b_a3b_q4nx_decode.py): pool block pb's
 // scores, pools float32 [32][DH], while the token's complete pools number
 // more than TOPK (L = P + 1, nv = L / 4); else nothing (every pool is
-// selected)
+// selected). The pool the token completes is idx_pool_cur's cur.
 void idx_score_blk(float *__restrict s, float *__restrict q,
-                   float *__restrict pools, int pb, int L) {
+                   float *__restrict cur, float *__restrict pools, int pb,
+                   int L) {
   if (L / 4 <= TOPK)
     return;
+  const int b = L / 4 - 1;
+  if (L % 4 == 0 && b / 32 == pb)
+    for (int i = 0; i < DH; i += V)
+      aie::store_v(pools + (b % 32) * DH + i, aie::load_v<V>(cur + i));
   idx_score(s, q, pools, 2 * pb);
   idx_score(s, q, pools + 16 * DH, 2 * pb + 1);
 }

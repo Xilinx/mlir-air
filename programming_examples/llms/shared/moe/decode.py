@@ -175,6 +175,8 @@ def router_core(
     None for always: a layer kind with fewer units skips the slice its phases
     do not read. `turn_loop`: the turns as one runtime loop (one copy of
     their DMA issue code, for a core short of program memory)."""
+    # the GLU core signals once between turns; the looped turns wait t times
+    assert not turn_loop or turns <= 2, "turn_loop takes at most two turns"
     logits, scores, turn_go = l1
     with herd("router", at, params=[ebase, lbase]) as h:
 
@@ -207,8 +209,8 @@ def router_core(
                 scores[:] = sc[:]
                 if turn_loop:
                     for t in air.sequential(0, turns):
-                        # turns after the first wait for the GLU core to
-                        # finish the one before's gate/up (t trips: 0, then 1)
+                        # turn 1 waits for the GLU core to finish turn 0's
+                        # gate/up: t trips, which is once only while turns <= 2
                         for _w in air.sequential(0, t):
                             go[:] = turn_go[:]
                         arr.put_weights(

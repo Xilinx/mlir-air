@@ -16,9 +16,11 @@ decode steps at context --bench-l (Q4Decoder.bench).
 import argparse
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
+import filelock
 import numpy as np
 import torch
 
@@ -78,6 +80,12 @@ def main():
     print(f"Compilation passed. ({time.time() - t0:.0f} s)")
     if a.compile_only:
         return 0
+    # the device is held from the first context to the last dispatch
+    with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
+        return run(a, arts)
+
+
+def run(a, arts):
     if a.prefill == "npu" and a.fused_dir is None:
         sys.exit(
             "--prefill npu needs --fused-dir or FUSED_PREFILL_DIR (fused_build.py)"
@@ -121,20 +129,7 @@ def main():
         with torch.no_grad():
             res = src.forward(ids, lm=False)
         n = len(ids)
-        dec.seed(
-            [
-                (
-                    src.kv[l][0].reshape(n, -1).numpy(),
-                    src.kv[l][1].reshape(n, -1).numpy(),
-                )
-                for l in att
-            ],
-            [src.conv[l].numpy() for l in gdn],
-            [src.state[l].numpy() for l in gdn],
-            src.tokens,
-            src.ple_hist.numpy(),
-            [src.idx_raw[l].numpy() for l in att],
-        )
+        dec.seed(*src.handoff())
         # the first token from the decode's LM head on the prefill's last row
         logits = dec.lm(H.head_mix(w, res[-1].numpy().reshape(W.HC, W.D)))
         t_prefill = time.perf_counter() - t0

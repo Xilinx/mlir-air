@@ -228,6 +228,7 @@ def build_module(waves, maxl):
     bf16u = k_("mvm", "bf16_step", [i32])  # the indexer's projections
     i_q = k_("indexer", "idx_q")
     i_score = k_("indexer", "idx_score_blk", [i32, i32])
+    i_cur = k_("indexer", "idx_pool_cur", [i32])
     i_sel = k_("indexer", "idx_select_at", [i32, i32])
     assert NU_HU == 2
     r_slot = k_("router", "router_slot", [i32, i32, i32])
@@ -236,9 +237,11 @@ def build_module(waves, maxl):
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
     qk = k_("attn_qk", "attn_qk_blk_sel", [i32, i32])
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    o_nat = k_("attn_kv_q36", "o_natural")
+    # the values of the keys no head weights (a dropped pool's) zeroed before
+    # BFP16 blocks of 8 keys share an exponent (attn_kv_sel.cc)
+    kv = k_("attn_kv_sel", "attn_kv_blk_sel", [i32, i32])
+    fin = k_("attn_kv_sel", "attn_kv_fin")
+    o_nat = k_("attn_kv_sel", "o_natural")
     # the shared cores' kernels; the GDN output gate is sigmoid(z)
     K = types.SimpleNamespace(
         r_topk=r_topk,
@@ -600,6 +603,7 @@ def build_module(waves, maxl):
                             sc = air.alloc([NPOOL], f32, scope=p)
                             sel = air.alloc([NPOOL], ui8, scope=p)
                             rawb = air.alloc([W.IDX_DH], bf16, scope=p)
+                            cur = air.alloc([W.IDX_DH], f32, scope=p)
                             # the query's weights [q_norm | cos | sin], then
                             # its projections' rounds: the heads, the key
                             idx_in.get(blk)
@@ -610,9 +614,12 @@ def build_module(waves, maxl):
                             # which takes two gets, waits on both)
                             rawb[:] = u[0 : W.IDX_DH]
                             raw_out.put(rawb)
+                            # the pool this token completes, from the weight
+                            # block still in blk
+                            i_cur(cur, blk, u, Lp)
                             for pb in air.sequential(0, NPB):
                                 idx_in.get(blk)
-                                i_score(sc, q, blk, pb, Lp)
+                                i_score(sc, q, cur, blk, pb, Lp)
                             i_sel(sel, sc, Lp, NPOOL)
                             sel_ch.put(sel, indices=[0])
                             # the keys follow on the same stream: skipped,
@@ -1196,11 +1203,20 @@ class Q4Decoder(DL.Decoder):
         for i, (qn, kn) in enumerate(self.qkn):
             self.rwmap[i] = rope_weights(L - 1, qn, kn).astype(bfloat16)
         cs = H.idx_cs(L - 1)
-        for i, (iqn, _) in enumerate(self.idx_n):
+        # a token that completes a pool past the dense range: the pool's three
+        # earlier raw keys and its norm and RoPE, for the indexer core to make
+        # its record (indexer.cc idx_pool_cur)
+        completes = L % W.IDX_POOL == 0 and L // W.IDX_POOL > W.IDX_TOPK
+        for i, (iqn, ikn) in enumerate(self.idx_n):
             self.idxmap[i][0, :] = 0
             self.idxmap[i][0, : W.IDX_DH] = iqn
             self.idxmap[i][1, :64] = cs
-            self._idx_sync(i, 0, 2)
+            if completes:
+                assert len(self.idx_raw[i]) == W.IDX_POOL - 1
+                self.idxmap[i][2:5] = np.stack(self.idx_raw[i])
+                self.idxmap[i][5] = ikn
+                self.idxmap[i][6, :64] = H.idx_cs(L - W.IDX_POOL)
+            self._idx_sync(i, 0, 7 if completes else 2)
         for i in (self.B_X, self.B_PLR, self.B_RW):
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
         for name, fn in self.writers:
@@ -1357,7 +1373,7 @@ def compile_kernels():
     common.compile_kernel("router", ["-DROUTER_CORE_ONLY"])
     common.compile_kernel("indexer")
     common.compile_kernel("attn_qk", engine=True)
-    common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
+    common.compile_kernel("attn_kv_sel", ["-DATTN_LAZY_RESCALE=1"], engine=True)
 
 
 def compile_all(waves, maxl):
