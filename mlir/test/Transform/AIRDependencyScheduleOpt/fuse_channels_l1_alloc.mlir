@@ -88,9 +88,10 @@ module {
 // the core moves, so the two merge alike.
 // CHECK-LABEL: @alloc_waits_on_first_nest
 // CHECK-NOT: @chan_b
-// CHECK: scf.for
+// CHECK: %[[FIRST:.*]] = scf.for
 // CHECK-NEXT: air.channel.put {{.*}}@chan_a
-// CHECK: scf.for
+// CHECK: %[[AFTER:.*]] = air.wait_all async [{{.*}}%[[FIRST]]{{.*}}]
+// CHECK: scf.for {{.*}} iter_args(%{{.*}} = %[[AFTER]])
 // CHECK-NEXT: air.channel.put {{.*}}@chan_a
 // CHECK: air.herd
 // CHECK: scf.for

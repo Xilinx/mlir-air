@@ -13,7 +13,14 @@
 // first loop, landing its blocks in the buffer the first pass still reads.
 // The second channel is concatenated to the first instead: renamed, each get
 // left in its loop.
+// The memtile's two put loops, now on one channel, keep the core's order in
+// tokens: the second waits for the first.
 // CHECK-LABEL: @two_passes_one_buffer
+// CHECK: %[[FIRST:.*]] = scf.for
+// CHECK-NEXT: air.channel.put {{.*}}@chan_a
+// CHECK: %[[AFTER:.*]] = air.wait_all async [{{.*}}%[[FIRST]]{{.*}}]
+// CHECK: scf.for {{.*}} iter_args(%{{.*}} = %[[AFTER]])
+// CHECK-NEXT: air.channel.put {{.*}}@chan_a
 // CHECK: air.herd
 // CHECK: scf.for
 // CHECK-NEXT: air.channel.get {{.*}}@chan_a

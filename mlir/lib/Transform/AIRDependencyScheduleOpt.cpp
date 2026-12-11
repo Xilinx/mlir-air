@@ -5538,6 +5538,7 @@ public:
               }
               air::ChannelOp first = order > 0 ? channelOps[i] : channelOps[j];
               air::ChannelOp later = order > 0 ? channelOps[j] : channelOps[i];
+              orderConcatenation(first, later);
               (void)mlir::SymbolTable::replaceAllSymbolUses(
                   later.getOperation(), mlir::SymbolTable::getSymbolName(first),
                   later->getParentOfType<ModuleOp>());
@@ -7266,6 +7267,73 @@ private:
       air::getAsyncTokenFromOp(b).replaceAllUsesWith(waitAll.getAsyncToken());
     }
     b->erase();
+  }
+
+  // Renamed into one channel, `later`'s transfers must follow `first`'s on
+  // each end in the IR, not only in program order: the passes after this one
+  // keep only the order tokens give. On each end outside the cores (a core's
+  // order is its program's), each of `later`'s transfers waits for the last
+  // of `first`'s before it -- the ops holding them in their common block --
+  // unless a token path already orders the two.
+  void orderConcatenation(air::ChannelOp first, air::ChannelOp later) {
+    auto dependsOn = [](Operation *op, Operation *on) {
+      SmallVector<Operation *> work{op};
+      llvm::SmallPtrSet<Operation *, 16> seen;
+      while (!work.empty()) {
+        Operation *x = work.pop_back_val();
+        if (!seen.insert(x).second)
+          continue;
+        for (Value v : air::getAsyncDependenciesFromOp(x))
+          if (Operation *d = v.getDefiningOp()) {
+            if (d == on)
+              return true;
+            if (d->getBlock() == on->getBlock())
+              work.push_back(d);
+          }
+      }
+      return false;
+    };
+    auto ends = [&](air::ChannelOp c, bool puts) {
+      SmallVector<Operation *> out;
+      if (puts) {
+        for (auto p : getChannelPutOpThroughSymbol(c))
+          if (!p->getParentOfType<air::HerdOp>())
+            out.push_back(p);
+      } else {
+        for (auto g : getChannelGetOpThroughSymbol(c))
+          if (!g->getParentOfType<air::HerdOp>())
+            out.push_back(g);
+      }
+      return out;
+    };
+    for (bool puts : {true, false})
+      for (Operation *y : ends(later, puts)) {
+        Operation *ay = nullptr, *last = nullptr;
+        for (Operation *x : ends(first, puts)) {
+          Region *common = x->getParentRegion();
+          while (common && !common->isAncestor(y->getParentRegion()))
+            common = common->getParentOp()
+                         ? common->getParentOp()->getParentRegion()
+                         : nullptr;
+          if (!common)
+            continue;
+          Operation *ax = common->findAncestorOpInRegion(*x);
+          Operation *a = common->findAncestorOpInRegion(*y);
+          if (!ax || !a || ax == a || ax->getBlock() != a->getBlock() ||
+              !ax->isBeforeInBlock(a))
+            continue;
+          if (ay && ay != a)
+            continue;
+          ay = a;
+          if (!last || last->isBeforeInBlock(ax))
+            last = ax;
+        }
+        if (!ay || !last || !air::getAsyncTokenFromOp(last) ||
+            !air::isAsyncOp(ay) || dependsOn(ay, last))
+          continue;
+        air::addAsyncDependencyIfNew(ay, air::getAsyncTokenFromOp(last));
+      }
+    invalidateChannelIndex();
   }
 
   // 1 when every transfer of chan_a comes before every transfer of chan_b
