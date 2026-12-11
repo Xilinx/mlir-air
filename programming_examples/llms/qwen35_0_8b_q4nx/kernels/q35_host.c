@@ -178,7 +178,8 @@ void gdn_chunk_z(const uint16_t *lin, int ldl, const uint16_t *zs, int ldz,
     for (int a = 0; a < DK; a++)
       memcpy(state + ((long)h * DK + a) * DK + c0, S[a], sizeof(S[a]));
   }
-  // gated RMSNorm: bf16(rms(bf16(o))) * w * SiLU(z)
+  // gated RMSNorm: bf16(rms(bf16(o))) * w * SiLU(z) (sigmoid(z) with
+  // GDN_SIGMOID_GATE)
 #pragma omp parallel for num_threads(nt) schedule(static)
   for (int r = 0; r < t; r++)
     for (int h = 0; h < NV; h++) {
@@ -191,7 +192,11 @@ void gdn_chunk_z(const uint16_t *lin, int ldl, const uint16_t *zs, int ldz,
       const uint16_t *z = zs + (long)r * ldz + h * DK;
       for (int i = 0; i < DK; i++) {
         float zi = bf2f(z[i]);
+#ifdef GDN_SIGMOID_GATE
+        o[i] = rbf(rbf(o[i] * inv) * normw[i]) * sigm(zi);
+#else
         o[i] = rbf(rbf(o[i] * inv) * normw[i]) * (zi * sigm(zi));
+#endif
       }
     }
 }

@@ -20,62 +20,13 @@
 // the bf16 exp2 instruction: the bias decides between experts whose scores
 // are close, so the scores need float32 accuracy.
 
+#include "f32_math.h"
 #include "router.cc"
 
 namespace {
 
 constexpr float ROUTER_SCALE = 2.826f;
-constexpr int V = 16;
-using fvec = aie::vector<float, V>;
-using ivec = aie::vector<int32_t, V>;
-
-inline fvec fmul(fvec a, fvec b) {
-  return aie::mul(a, b).template to_vector<float>();
-}
-
-// e^x, x in [-87, 87] (clamped): x log2(e) = n + f with n an integer and
-// |f| <= 1, 2^f by its Taylor series to degree 9 (relative error < 1e-7),
-// 2^n added to the exponent bits.
-inline fvec exp_f32(fvec x) {
-  x = aie::max(aie::min(x, 87.0f), -87.0f);
-  fvec t = fmul(x, aie::broadcast<float, V>(1.44269504088896341f));
-  ivec n = aie::to_fixed<int32_t>(t, 0);
-  fvec f = aie::sub(t, aie::to_float<float>(n, 0));
-  // 2^f = sum (f ln2)^k / k!, Horner in f
-  constexpr float c[10] = {1.0f,
-                           0.69314718055994531f,
-                           0.24022650695910071f,
-                           0.05550410866482158f,
-                           0.00961812910762848f,
-                           0.00133335581464284f,
-                           0.00015403530393381f,
-                           0.00001525273380405f,
-                           0.00000132154867901f,
-                           0.00000010178086009f};
-  fvec p = aie::broadcast<float, V>(c[9]);
-  for (int k = 8; k >= 0; k--)
-    p = aie::add(fmul(p, f), aie::broadcast<float, V>(c[k]));
-  ivec bits = aie::vector_cast<int32_t>(p);
-  bits = aie::add(bits, aie::upshift(n, 23));
-  return aie::vector_cast<float>(bits);
-}
-
-// 1 / d, d >= 1: a bit-pattern first guess, then three Newton steps
-// r = r (2 - d r) (relative error < 1e-7)
-inline fvec recip_f32(fvec d) {
-  ivec b = aie::sub(aie::broadcast<int32_t, V>(0x7EF311C3),
-                    aie::vector_cast<int32_t>(d));
-  fvec r = aie::vector_cast<float>(b);
-  for (int i = 0; i < 3; i++)
-    r = fmul(r, aie::sub(aie::broadcast<float, V>(2.0f), fmul(d, r)));
-  return r;
-}
-
-inline fvec sigmoid_f32(fvec z) {
-  // -z as a product: Peano has no float vector negate on AIE2P
-  fvec e = exp_f32(fmul(z, aie::broadcast<float, V>(-1.0f)));
-  return recip_f32(aie::add(e, aie::broadcast<float, V>(1.0f)));
-}
+using namespace f32_math;
 
 } // namespace
 

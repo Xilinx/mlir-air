@@ -20,6 +20,9 @@
 #include <aie_api/aie.hpp>
 
 #include "aie_kernels/aie_kernel_utils.h"
+#ifdef DECODE_F32_ACT
+#include "f32_math.h"
+#endif
 
 // With -DDECODE_ROUND_NEAREST, accum -> bf16 conversions round to nearest
 // even; without it the core keeps its power-up mode, which floors. The mode is
@@ -37,11 +40,18 @@ namespace {
 constexpr int V = 16;
 
 aie::vector<bf16, V> sigmoid(aie::vector<bf16, V> x) {
+#ifdef DECODE_F32_ACT
+  ::aie::set_rounding(aie::rounding_mode::conv_even); // sigmoid_native's
+  aie::accum<accfloat, V> r;
+  r.from_vector(f32_math::sigmoid_native(x));
+  return r.template to_vector<bf16>();
+#else
   const aie::vector<bf16, V> half = aie::broadcast<bf16, V>(0.5f);
   aie::accum<accfloat, V> xh = aie::mul(x, half);
   aie::vector<bf16, V> t = aie::tanh<bf16>(xh.template to_vector<float>());
   t = aie::add(t, aie::broadcast<bf16, V>(1.0f));
   return aie::mul(t, half).template to_vector<bf16>();
+#endif
 }
 
 } // namespace

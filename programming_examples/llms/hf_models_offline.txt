@@ -73,3 +73,9 @@ z-lab/Qwen3-Coder-30B-A3B-DFlash@98ca0e3e2e6a372f2789d3a5e146566194084317
 openai/gpt-oss-20b@6cee5e81ee83917806bbde320786a8fb61efebee
 z-lab/gpt-oss-20b-DFlash@d53f6551543204c859e8bbaaddbd15d11b447af9
 AngelSlim/Gpt-oss-20b-dflare@7c4c0a31ad7b387a4c2c67350c3d86776844c034
+
+# Qwen4-35B-A3B (llms/qwen4_35b_a3b_q4nx): FastFlowLM's bundle at the revision
+# its loader pins, with its n-gram table. `make verify` checks its CPU reference
+# against HF transformers' Qwen4-MoE layers fed these same weights, so it needs
+# no bf16 checkpoint.
+FastFlowLM/Qwen4-35B-A3B-NPU2@f8c14a819f8dd62ee6d655e0b8e4e0751b6d2a6e

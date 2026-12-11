@@ -12,6 +12,9 @@
 #include <aie_api/aie.hpp>
 
 #include "aie_kernels/aie_kernel_utils.h"
+#ifdef DECODE_F32_ACT
+#include "f32_math.h"
+#endif
 #include "silu_lut.h"
 
 using bf16 = bfloat16;
@@ -26,11 +29,18 @@ constexpr int HD = 128; // a Gated DeltaNet value head
 #endif
 
 aie::vector<bf16, 16> sigmoid(aie::vector<bf16, 16> x) {
+#ifdef DECODE_F32_ACT
+  ::aie::set_rounding(aie::rounding_mode::conv_even); // sigmoid_native's
+  aie::accum<accfloat, 16> r;
+  r.from_vector(f32_math::sigmoid_native(x));
+  return r.template to_vector<bf16>();
+#else
   const aie::vector<bf16, 16> half = aie::broadcast<bf16, 16>(0.5f);
   aie::accum<accfloat, 16> xh = aie::mul(x, half);
   aie::vector<bf16, 16> t = aie::tanh<bf16>(xh.template to_vector<float>());
   t = aie::add(t, aie::broadcast<bf16, 16>(1.0f));
   return aie::mul(t, half);
+#endif
 }
 
 aie::vector<bf16, 16> silu(aie::vector<bf16, 16> x) {
@@ -102,8 +112,15 @@ void dn_norm_rhv(bf16 *__restrict y, bf16 *__restrict o, bf16 *__restrict w) {
         aie::vector<float, V> wx =
             aie::mul(aie::load_v<V>(o + r * NH * VC + h * VC + i),
                      aie::load_v<V>(w + r * VC + i));
+#ifdef DECODE_F32_ACT
+        // the float32 product as native bf16 hi / lo products (f32_math.h)
+        aie::accum<accfloat, V> yv;
+        yv.from_vector(f32_math::fmul16(wx, aie::broadcast<float, V>(inv)));
+        aie::store_v(y + h * HD + r * VC + i, yv.template to_vector<bf16>());
+#else
         aie::store_v(y + h * HD + r * VC + i,
                      aie::mul(wx, inv).template to_vector<bf16>());
+#endif
       }
   }
 }

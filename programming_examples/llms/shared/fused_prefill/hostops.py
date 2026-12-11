@@ -17,14 +17,51 @@ _f = ctypes.c_float
 _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "hostops.c")
 
 
+def _flags(threads):
+    return [
+        "-O3",
+        "-march=native",
+        "-ffp-contract=off",
+        "-fopenmp",
+        "-fno-trapping-math",
+        "-shared",
+        "-fPIC",
+        f"-DNT={threads}",
+    ]
+
+
+def build_lib(src, so, threads, deps=()):
+    """A model's own host C `src` (which includes `deps`) into the library
+    `so`, as hostops' own, unless a stamp next to it shows the same sources
+    and flags (a hash: modification times are unreliable when the sources
+    and the build sit on different machines)."""
+    import hashlib
+    import subprocess
+
+    flags = _flags(threads)
+    h = hashlib.sha256(" ".join(flags).encode())
+    for f in [src, *deps]:
+        with open(f, "rb") as fh:
+            h.update(fh.read())
+    stamp = str(so) + ".stamp"
+    if (
+        os.path.exists(so)
+        and os.path.exists(stamp)
+        and open(stamp).read() == h.hexdigest()
+    ):
+        return
+    subprocess.run(["gcc", *flags, str(src), "-o", str(so), "-lm"], check=True)
+    with open(stamp, "w") as f:
+        f.write(h.hexdigest())
+
+
 def build(out, threads):
     """kernels/hostops.c into out/libhostops.so with `threads` row threads,
     unless out already holds that build: the device build makes its own at
     the default count. A stamp next to the library records its flags."""
     import subprocess
 
-    flags = ["-O3", "-march=native", "-ffp-contract=off", "-fopenmp"]
-    flags += ["-fno-trapping-math", "-shared", "-fPIC", f"-DNT={threads}"]
+    flags = _flags(threads)
     so = os.path.join(out, "libhostops.so")
     stamp = os.path.join(out, "libhostops.flags")
     want = " ".join(flags)
@@ -56,8 +93,12 @@ def load(build_dir):
     _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.tile_a_rows_n.argtypes = [_p, _i, _i, _i, _i, _i, _p, _p, _p, _p, _p, _p]
     _lib.glu_tile_a_n.argtypes = [_i, _i, _i, _i, _i, _p, _p, _p, _p, _p]
+    _lib.txn_jobs.argtypes = [_p, _p, _i, _p, _i, _p, _p, _i, _p, _i]
+    _lib.rs_scatter_n.argtypes = [_p, _i, _i, _i, _p, _i, _i, _i, _i] + [_p] * 6
     _lib.scatter_add_rows_n.argtypes = [_p, _i, _i, _p, _i, _i, _p, _p, _p, _p, _p]
     _lib.bf16_to_f32.argtypes = [_p, _i, _i, _i, _p]
+    _lib.rs_untile.argtypes = [_p] + [_i] * 8 + [_p, _i]
+    _lib.rs_untile_f32.argtypes = [_p] + [_i] * 8 + [_p, _i]
     _lib.rms.argtypes = [_p, _i, _i, _p, _f, _p]
     _lib.add_rms.argtypes = [_p, _p, _i, _i, _p, _f, _p]
     _lib.rope.argtypes = [_p, _i, _i, _i, _i, _p, _p]
@@ -213,6 +254,43 @@ def scatter_add_rows_n(out, jobs, b, n):
         out.ctypes.data, out.shape[1], ldy, b.ctypes.data, n, len(jobs),
         y.ctypes.data, rows.ctypes.data, w.ctypes.data, r0.ctypes.data,
         t.ctypes.data,
+    )  # fmt: skip
+
+
+def txn_jobs(dst, tasks, waits, plus, parg, off):
+    """kernels/hostops.c txn_jobs: dst uint32 [jobs (L + Lw)], tasks uint32
+    [2, L], waits uint32 [Lw], plus int64 / parg int32 [k], off int64
+    [jobs, 3] (C order)."""
+    assert dst.dtype == np.uint32 and dst.flags.c_contiguous
+    assert dst.size == len(off) * (tasks.shape[1] + len(waits))
+    off = np.ascontiguousarray(off, np.int64)
+    _lib.txn_jobs(
+        dst.ctypes.data, tasks.ctypes.data, tasks.shape[1], waits.ctypes.data,
+        len(waits), plus.ctypes.data, parg.ctypes.data, len(plus),
+        off.ctypes.data, len(off),
+    )  # fmt: skip
+
+
+def rs_scatter_n(out, c, gnc, rounds, jobs, n):
+    """out[rows] += w y for each job (coff, mg, rows, w) in turn, y the
+    row-split GEMM's tile-ordered output (rs_untile's) at element coff of c
+    (bf16, the C buffer), its first n columns; one parallel region over out's
+    rows, each adding its jobs in job order."""
+    from . import device as D
+
+    if not jobs:
+        return
+    coff = np.asarray([j[0] for j in jobs], np.int64)
+    mg = np.asarray([j[1] for j in jobs], np.int32)
+    t = np.asarray([len(j[2]) for j in jobs], np.int32)
+    r0 = np.concatenate([[0], np.cumsum(t[:-1], dtype=np.int64)])
+    rows = np.ascontiguousarray(np.concatenate([j[2] for j in jobs]), np.int64)
+    w = np.ascontiguousarray(np.concatenate([j[3] for j in jobs]), np.float32)
+    assert out.dtype == np.float32 and out.flags.c_contiguous
+    _lib.rs_scatter_n(
+        out.ctypes.data, out.shape[1], out.shape[0], n, c.ctypes.data, gnc,
+        rounds, D.HR, len(jobs), coff.ctypes.data, mg.ctypes.data,
+        t.ctypes.data, r0.ctypes.data, rows.ctypes.data, w.ctypes.data,
     )  # fmt: skip
 
 
@@ -537,3 +615,26 @@ def q_bfp(q, tq, dst):
     """q bf16 [nh, M, dh] as bfp16 tiles of tq rows into dst (bytes)."""
     nh, m, dh = q.shape
     _lib.q_bfp(q.ctypes.data, nh, m, dh, tq, dst.ctypes.data)
+
+
+def rs_untile(c, rounds, mg, ty0, nty, t, n, dst):
+    """The row-split GEMM's tile-ordered output c (bf16 [gnc, ...], device.py
+    _gemm_rs) -> dst [t, >= n], bf16 or float32: core rows ty0 .. ty0 + nty -
+    1 in turn, their first t rows, the first n columns."""
+    from . import device as D
+
+    sz = dst.dtype.itemsize
+    assert sz in (2, 4) and dst.strides[1] == sz, (dst.dtype, dst.strides)
+    (_lib.rs_untile if sz == 2 else _lib.rs_untile_f32)(
+        c.ctypes.data,
+        c.shape[0],
+        rounds,
+        mg,
+        D.HR,
+        ty0,
+        nty,
+        t,
+        n,
+        dst.ctypes.data,
+        dst.strides[0] // sz,
+    )

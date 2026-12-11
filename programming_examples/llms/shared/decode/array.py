@@ -31,7 +31,7 @@ class Phase:
     width ``xw``, ``ncb`` column blocks per row group, ``step(x, w, acc, cb)``
     the kernel of one block, and the consumer ``dest`` of its rows. The input
     goes to the core's x buffer ``xbuf``; ``fresh=False`` reuses what an
-    earlier phase left there."""
+    earlier phase left there. ``col_x``: see the field."""
 
     xw: int
     npairs: object
@@ -40,6 +40,16 @@ class Phase:
     dest: int
     xbuf: int = 0
     fresh: bool = True
+    # with shared_x, an input that holds every column's x side by side:
+    # column c's is col_x column blocks in, and the step takes that offset as
+    # its last argument
+    col_x: object = None
+    # the phase xrep times over, a fresh x each (one loop, not xrep phases:
+    # a core's DMA has few buffer descriptors)
+    xrep: object = None
+    # when(body): runs body() for the layers that take the phase, under loops
+    # whose (affine) bounds select them; None: every layer
+    when: object = None
 
 
 class MvmArray:
@@ -55,7 +65,11 @@ class MvmArray:
         assemble_col=1,
         acc_words=None,
         columns=None,
+        shared_x=False,
     ):
+        """``shared_x``: every input goes to all the columns in one broadcast
+        (per-column inputs side by side, read with Phase.col_x), rather than
+        to each column apart; the assemble memtile then puts each once."""
         assert rows % 2 == 0, "a column's two shim channels split its rows"
         self.row_block, self.block_bytes = row_block, block_bytes
         self.cols, self.rows = cols, rows
@@ -68,6 +82,7 @@ class MvmArray:
         # a core's float32 accumulator between blocks: one row block unless
         # the block kernel carries more (Q4_K: its scale and min paths)
         self.acc_words = acc_words or row_block
+        self.shared_x = shared_x
 
     def channels(self, n_dests):
         """The array's channels; ``n_dests`` consumers share its egress."""
@@ -76,7 +91,10 @@ class MvmArray:
         c, r = self.cols, self.rows
         self.w_ex = ch("WEx", size=[c, 2])
         self.w_l1 = ch("WL1", size=[c, r])
-        self.x_b = ch("XB", size=[c, 1], broadcast_shape=[c, r])
+        if self.shared_x:
+            self.x_b = ch("XB", size=[1, 1], broadcast_shape=[c, r])
+        else:
+            self.x_b = ch("XB", size=[c, 1], broadcast_shape=[c, r])
         self.out_a = ch("OutA", size=[c, r], **pkt)
         self.to_main = ch("ToMain", size=[c], **pkt)
         self.out_y = ch("OutY", size=[1, 1], broadcast_shape=[1, n_dests], **pkt)
@@ -90,7 +108,12 @@ class MvmArray:
                     self.w_ex.put(s, indices=[i, h])
 
     def broadcast(self, src):
-        """Send each column the inputs ``src(col)`` lists, in order."""
+        """Send each column the inputs ``src(col)`` lists, in order (with
+        shared_x, every column src(0)'s)."""
+        if self.shared_x:
+            for b in src(0):
+                self.x_b.put(b, indices=[0, 0])
+            return
         for i in range(self.cols):
             for b in src(i):
                 self.x_b.put(b, indices=[i, 0])
@@ -184,22 +207,34 @@ class MvmArray:
                     self._phases(phases(), xs, wab, yacc, y, flush, tx, ty)
 
     def _phases(self, phases, xs, wab, yacc, y, flush, tx, ty):
-        rb = self.row_block
         for ph in phases:
-            # blocks two at a time; every phase has an even count, so each
-            # starts on buffer 0
-            x = xs[ph.xbuf]
-            if ph.fresh:
-                self.x_b.get(x[0 : ph.xw], indices=[tx, ty])
-            for k in air.sequential(0, ph.npairs):
-                for half, wb in enumerate(wab):
-                    cb = (k * 2 + half) % ph.ncb
-                    self.w_l1.get(wb, indices=[tx, ty])
+            if ph.when is not None:
+                ph.when(lambda ph=ph: self._phase(ph, xs, wab, yacc, y, flush, tx, ty))
+            elif ph.xrep:
+                for _r in air.sequential(0, ph.xrep):
+                    self._phase(ph, xs, wab, yacc, y, flush, tx, ty)
+            else:
+                self._phase(ph, xs, wab, yacc, y, flush, tx, ty)
+
+    def _phase(self, ph, xs, wab, yacc, y, flush, tx, ty):
+        rb = self.row_block
+        # blocks two at a time; every phase has an even count, so each starts
+        # on buffer 0
+        x = xs[ph.xbuf]
+        if ph.fresh:
+            self.x_b.get(x[0 : ph.xw], indices=[tx, ty])
+        for k in air.sequential(0, ph.npairs):
+            for half, wb in enumerate(wab):
+                cb = (k * 2 + half) % ph.ncb
+                self.w_l1.get(wb, indices=[tx, ty])
+                if ph.col_x is None:
                     ph.step(x, wb, yacc, cb)
-                    with air.ops.branch(cb == ph.ncb - 1):
-                        flush(yacc, y)
-                        self.out_a.put(
-                            y[16 - HDR : 16 + rb],
-                            indices=[tx, ty],
-                            dest=ph.dest,
-                        )
+                else:
+                    ph.step(x, wb, yacc, cb, tx * ph.col_x)
+                with air.ops.branch(cb == ph.ncb - 1):
+                    flush(yacc, y)
+                    self.out_a.put(
+                        y[16 - HDR : 16 + rb],
+                        indices=[tx, ty],
+                        dest=ph.dest,
+                    )

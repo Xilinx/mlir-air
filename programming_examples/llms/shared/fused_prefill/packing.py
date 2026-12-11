@@ -236,3 +236,34 @@ def a_layout(gemm_format, k, chunks=1):
         return bfloat16, (D.HR, steps, chunks, D.TM, D.TK)
     assert gemm_format == "bfp16", gemm_format
     return np.uint8, (D.HR, steps, chunks, D.A_BFP)
+
+
+def rs_pack_q8(q8, d, gnc):
+    """Q8_0 (q int8 [n, k], d [n, k / 32], bf16 values) as the row-split
+    GEMM of gnc columns (Config.gnc) reads it (device._gemm_rs):
+    [GNC, rounds * K steps * 4 * RS_QB]
+    uint8, column tx's panels (64 columns) r GNC + tx in turn, a panel's K
+    step four packets (pairs 0, 2, 1, 3), column pair pr's
+        int8 q[16 k blocks][2 column blocks][8 n][8 k], bf16 d[4][16 n]
+    (gemm_rs.cc rs_dq8) in RS_Q8P of RS_QB bytes. Columns past n are zero."""
+    from ml_dtypes import bfloat16
+
+    n, k = q8.shape
+    assert k % (2 * D.TK) == 0 and d.shape == (n, k // 32), (q8.shape, d.shape)
+    nr, ks = D.TN * gnc, k // D.TK
+    npd = -(-n // nr) * nr
+    rounds = npd // nr
+    q8 = np.pad(np.asarray(q8, np.int8), ((0, npd - n), (0, 0)))
+    d = np.pad(np.asarray(d, np.float32), ((0, npd - n), (0, 0)))
+    np_ = npd // D.TN
+    # [panel][pair][k step][k block][column block][8 n][8 k]
+    q = q8.reshape(np_, 4, 2, 8, ks, 16, 8).transpose(0, 4, 1, 5, 2, 3, 6)
+    q = q.reshape(np_, ks, 4, 2048).view(np.uint8)
+    s = d.astype(bfloat16).view(np.uint8).reshape(np_, 4, 16, ks, 4, 2)
+    s = s.transpose(0, 3, 1, 4, 2, 5).reshape(np_, ks, 4, 128)
+    out = np.zeros((rounds, gnc, ks, 4, D.RS_QB), np.uint8)
+    out.reshape(np_, ks, 4, D.RS_QB)[..., : D.RS_Q8P] = np.concatenate([q, s], -1)
+    # a K step as two memtile units [pair 0 | pair 2], [pair 1 | pair 3]: the
+    # column's two halves each receive their own two pairs (_gemm_rs)
+    out = out[:, :, :, [0, 2, 1, 3]]
+    return np.ascontiguousarray(out.swapaxes(0, 1)).reshape(gnc, -1)

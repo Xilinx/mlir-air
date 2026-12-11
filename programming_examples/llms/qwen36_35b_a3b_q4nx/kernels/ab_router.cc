@@ -9,6 +9,9 @@
 #include <aie_api/aie.hpp>
 
 #include "aie_kernels/aie_kernel_utils.h"
+#ifdef DECODE_F32_ACT
+#include "f32_math.h" // outside the namespaces below
+#endif
 
 namespace q36_prep {
 #include "gdn_prep.cc"

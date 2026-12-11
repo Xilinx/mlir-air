@@ -78,7 +78,11 @@ def op_name(op, shape):
 
 def ops(spec):
     """(op, shape) of every op of the spec's device."""
-    out = [("g", (*s, p)) for s in spec.gemm_shapes() for p in (0, 1)]
+    if spec.CFG.rs:
+        # the row-split GEMM: (k, n_pad, fmt, mg) of every shape it runs
+        out = [("r", s) for s in spec.rs_shapes()]
+    else:
+        out = [("g", (*s, p)) for s in spec.gemm_shapes() for p in (0, 1)]
     out += [("x", s) for s in getattr(spec, "expert_shapes", list)()]
     out += [(a, p) for a in D.attn_ops(spec.CFG) for p in spec.ATTN_POINTS.values()]
     return out
@@ -94,7 +98,7 @@ def seq_name(op, shape):
     """Name of the runtime sequence for an op. GEMMs get one per shape. An
     attention op's lengths are run-time arguments, so its points share one
     sequence, keyed by the first shape entry only."""
-    return op_name(op, shape if op in ("g", "x") else shape[:1])
+    return op_name(op, shape if op in ("g", "x", "r") else shape[:1])
 
 
 def _link(texts):
@@ -198,6 +202,21 @@ def build_kernels(out, cfg):
         ],
         [cc, *f, "-c", kern / "gemv_q4.cc", "-o", out / "gemv_q4.o"],
     ]
+    if cfg.rs:
+        jobs.append(
+            [
+                cc,
+                *f,
+                "-c",
+                kern / "gemm_rs.cc",
+                "-o",
+                out / D.RS_OBJ,
+                f"-DDIM_M={D.RS_TG}",
+                f"-DDIM_N={n}",
+                f"-DDIM_K={k}",
+                "-DGEMM_Q4K",
+            ]
+        )
     # one attention object per head_dim (and mode, D.attn_suffix); groups
     # sharing one must agree on how it is built
     built = {}
@@ -312,6 +331,7 @@ def main(spec_name, argv=None):
     manifest = dict(
         gemm=[op_name("g", s) for op, s in ops(spec) if op == "g"],
         experts=[op_name("x", s) for op, s in ops(spec) if op == "x"],
+        rs=[op_name("r", s) for op, s in ops(spec) if op == "r"],
         attn={a: seq_name(a, (heads,)) for a in D.attn_ops(spec.CFG)},
         heads=heads,
         lm="lm" if hasattr(spec, "lm_build") else None,
@@ -319,6 +339,6 @@ def main(spec_name, argv=None):
         max_len=getattr(spec, "max_len", None),
     )
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1))
-    nops = len(manifest["gemm"]) + len(manifest["experts"])
+    nops = len(manifest["gemm"]) + len(manifest["experts"]) + len(manifest["rs"])
     nops += len(manifest["attn"]) + bool(manifest["lm"])
     print(f"built {nops} ops into {out}")

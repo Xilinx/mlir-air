@@ -11,6 +11,7 @@
 #include <immintrin.h>
 #endif
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef NT
@@ -834,6 +835,59 @@ void tiles_bfp(const uint16_t *src, int t, int K, int TM, int TK, int k0,
 
 // rows[r] of x [*, ldx] f32, r < t, into the GEMM's A (tiles_bfp's layout),
 // rounded to bf16 as tile_a does; rows past t in the last 8 are zeros
+#ifdef __AVX512F__
+// bfp_group of each 8 consecutive values of one row, n groups (n even): f32
+// x, rounded to bf16 first; group j's 9 bytes at d + j * gs. Bit for bit
+// bfp_group's result.
+static inline void bfp_row_avx512(const float *x, int n, uint8_t *d, long gs) {
+  const __m512i rb = _mm512_set1_epi32(0x7FFF), one = _mm512_set1_epi32(1);
+  const __m512i hi = _mm512_set1_epi32((int)0xFFFF0000u);
+  for (int j = 0; j < n; j += 2) {
+    __m512i u = _mm512_castps_si512(_mm512_loadu_ps(x + 8 * j));
+    // round to nearest even bf16, kept as f32
+    u = _mm512_add_epi32(
+        u,
+        _mm512_add_epi32(rb, _mm512_and_si512(_mm512_srli_epi32(u, 16), one)));
+    u = _mm512_and_si512(u, hi);
+    __m512 xv = _mm512_castsi512_ps(u);
+    // the group's largest biased exponent, in every lane of the group
+    __m512i e =
+        _mm512_and_si512(_mm512_srli_epi32(u, 23), _mm512_set1_epi32(0xFF));
+    __m512i m1 = _mm512_max_epu32(e, _mm512_shuffle_epi32(e, _MM_PERM_CDAB));
+    m1 = _mm512_max_epu32(m1, _mm512_shuffle_epi32(m1, _MM_PERM_BADC));
+    __m512i em = _mm512_max_epu32(
+        m1, _mm512_shuffle_i32x4(m1, m1, _MM_SHUFFLE(2, 3, 0, 1)));
+    // 2^(6 - (emax - 127)); groups with emax < 8 are written as zeros below
+    __m512i emc = _mm512_max_epu32(em, _mm512_set1_epi32(8));
+    __m512 sc = _mm512_castsi512_ps(
+        _mm512_slli_epi32(_mm512_sub_epi32(_mm512_set1_epi32(260), emc), 23));
+    __m512 p = _mm512_mul_ps(xv, sc);
+    __m512i m = _mm512_cvtps_epi32(p); // round to nearest even
+    __m512i a = _mm512_abs_epi32(m);
+    __m512i t1 = _mm512_max_epi32(a, _mm512_shuffle_epi32(a, _MM_PERM_CDAB));
+    t1 = _mm512_max_epi32(t1, _mm512_shuffle_epi32(t1, _MM_PERM_BADC));
+    __m512i top = _mm512_max_epi32(
+        t1, _mm512_shuffle_i32x4(t1, t1, _MM_SHUFFLE(2, 3, 0, 1)));
+    // emax < 8: zeros and values too small to keep
+    __mmask16 small = _mm512_cmplt_epu32_mask(em, _mm512_set1_epi32(8));
+    __mmask16 up = _mm512_cmpgt_epi32_mask(top, _mm512_set1_epi32(127));
+    if (up) { // a mantissa rounded to 128: the group moves up an exponent
+      m = _mm512_mask_cvtps_epi32(m, up,
+                                  _mm512_mul_ps(p, _mm512_set1_ps(0.5f)));
+      em = _mm512_mask_add_epi32(em, up, em, one);
+    }
+    m = _mm512_maskz_mov_epi32(~small, m);
+    em = _mm512_maskz_mov_epi32(~small, em);
+    __m128i q = _mm512_cvtepi32_epi8(m);
+    uint8_t *d0 = d + j * gs, *d1 = d0 + gs;
+    d0[0] = (uint8_t)_mm_cvtsi128_si32(_mm512_castsi512_si128(em));
+    d1[0] = (uint8_t)_mm_cvtsi128_si32(_mm512_extracti32x4_epi32(em, 2));
+    _mm_storel_epi64((__m128i *)(d0 + 1), q);
+    _mm_storel_epi64((__m128i *)(d1 + 1), _mm_unpackhi_epi64(q, q));
+  }
+}
+#endif
+
 // one item rs (8 rows by one K step) of tile_a_rows
 static inline void tile_a_rows_rs(const float *x, int ldx, const int64_t *rows,
                                   int t, int K, int TM, int TK, uint8_t *dst,
@@ -842,6 +896,24 @@ static inline void tile_a_rows_rs(const float *x, int ldx, const int64_t *rows,
   long tile = 72L * (TM / 8) * (TK / 8);
   int rb = rs / ks, s = rs % ks, ty = rb / nb, b = rb % nb;
   uint8_t *d = dst + (ty * dr + s * dk) * tile + 72L * (b % 2);
+#ifdef __AVX512F__
+  static int scalar = -1; // HOSTOPS_SCALAR=1: the portable path (tests)
+  if (scalar < 0)
+    scalar = getenv("HOSTOPS_SCALAR") != NULL;
+  if (!scalar) {
+    uint8_t *db = d + 144L * ((b / 2) * (TK / 8));
+    for (int g = 0; g < 8; g++) {
+      int r = rb * 8 + g;
+      if (r < t)
+        bfp_row_avx512(x + rows[r] * (long)ldx + s * TK, TK / 8, db + 9 * g,
+                       144);
+      else
+        for (int kb = 0; kb < TK / 8; kb++)
+          memset(db + 9 * g + 144L * kb, 0, 9);
+    }
+    return;
+  }
+#endif
   for (int kb = 0; kb < TK / 8; kb++) {
     uint16_t blk[64];
     for (int g = 0; g < 8; g++) {
@@ -885,6 +957,31 @@ static inline void glu_tile_a_rs(const uint16_t *c, int ldc, int t, int n,
   long tile = 72L * (TM / 8) * (TK / 8);
   int rb = rs / ks, s = rs % ks, ty = rb / nb, b = rb % nb;
   uint8_t *d = dst + (ty * dr + s * dk) * tile + 72L * (b % 2);
+#ifdef __AVX512F__
+  static int scalar = -1;
+  if (scalar < 0)
+    scalar = getenv("HOSTOPS_SCALAR") != NULL;
+  if (!scalar && TK <= 256) {
+    uint8_t *db = d + 144L * ((b / 2) * (TK / 8));
+    float v[256];
+    for (int g = 0; g < 8; g++) {
+      int r = rb * 8 + g;
+      if (r >= t) {
+        for (int kb = 0; kb < TK / 8; kb++)
+          memset(db + 9 * g + 144L * kb, 0, 9);
+        continue;
+      }
+      const uint16_t *u = c + (long)r * ldc + 2 * s * TK;
+      for (int i = 0; i < TK; i++) {
+        float gv = bf2f(u[TK + i]);
+        float sg = 1.f / (1.f + vexp(-gv));
+        v[i] = bf2f(u[i]) * gv * sg;
+      }
+      bfp_row_avx512(v, TK / 8, db + 9 * g, 144);
+    }
+    return;
+  }
+#endif
   for (int kb = 0; kb < TK / 8; kb++) {
     uint16_t blk[64];
     for (int g = 0; g < 8; g++) {
@@ -971,5 +1068,139 @@ void q4k_prefill(const uint8_t *src, long n, uint8_t *dst) {
           cst[i] = f2bf((float)s[g * 32 + nn] * sf);
           cst[16 + i] = f2bf((float)s[256 + g * 32 + nn] * mf);
         }
+  }
+}
+
+// The row-split GEMM's output (device.py _gemm_rs), bf16 tiles [GNC][rounds]
+// [mg][HR][16][64], -> rows: core rows ty0 .. ty0 + nty - 1 in turn (16 mg
+// rows each, row 16 g + i of core row ty), the first t of them, columns < n,
+// into dst [t][ldd].
+void rs_untile(const uint16_t *c, int gnc, int rounds, int mg, int hr, int ty0,
+               int nty, int t, int n, uint16_t *dst, int ldd) {
+  const int rows = 16 * mg;
+#pragma omp parallel for num_threads(row_threads()) schedule(static)
+  for (int o = 0; o < t; o++) {
+    int ty = ty0 + o / rows, g = (o % rows) / 16, i = o % 16;
+    if (ty >= ty0 + nty)
+      continue;
+    uint16_t *d = dst + (long)o * ldd;
+    for (int p = 0; p < gnc * rounds && p * 64 < n; p++) {
+      int r = p / gnc, tx = p % gnc;
+      const uint16_t *s =
+          c + ((((long)tx * rounds + r) * mg + g) * hr + ty) * 1024 + i * 64;
+      int w = n - p * 64 < 64 ? n - p * 64 : 64;
+      memcpy(d + p * 64, s, 2 * w);
+    }
+  }
+}
+
+// out[rows[r0[j] + i], :n] += w[r0[j] + i] y_j[i, :n] for the t[j] rows of
+// each job j, y_j the row-split GEMM's tile-ordered output (rs_untile's c)
+// at c + coff[j] with mg[j] groups: in one parallel region over the output
+// rows, each adding its jobs' rows in job order (no races; the sums'
+// order fixed). nout: out's rows.
+void rs_scatter_n(float *out, int ldo, int nout, int n, const uint16_t *c,
+                  int gnc, int rounds, int hr, int nj, const int64_t *coff,
+                  const int32_t *mg, const int32_t *t, const int64_t *r0,
+                  const int64_t *rows, const float *w) {
+  long tot = r0[nj - 1] + t[nj - 1];
+  int *cnt = calloc(nout + 1, sizeof(int)), *pos = malloc(tot * sizeof(int));
+  int *job = malloc(tot * sizeof(int));
+  for (int j = 0; j < nj; j++)
+    for (int i = 0; i < t[j]; i++) {
+      job[r0[j] + i] = j;
+      cnt[rows[r0[j] + i] + 1]++;
+    }
+  for (int r = 0; r < nout; r++)
+    cnt[r + 1] += cnt[r];
+  int *fill = malloc(nout * sizeof(int));
+  memcpy(fill, cnt, nout * sizeof(int));
+  for (long q = 0; q < tot; q++) // ascending q: each row's jobs in order
+    pos[fill[rows[q]]++] = (int)q;
+#pragma omp parallel for num_threads(row_threads()) schedule(dynamic, 8)
+  for (int r = 0; r < nout; r++) {
+    float *o = out + (long)r * ldo;
+    for (int e = cnt[r]; e < cnt[r + 1]; e++) {
+      const long q = pos[e];
+      const int j = job[q], i = (int)(q - r0[j]), m = mg[j];
+      const int ty = i / (16 * m), g = (i % (16 * m)) / 16, ii = i % 16;
+      const float wi = w[q];
+      for (int p = 0; p < gnc * rounds && p * 64 < n; p++) {
+        const int rr = p / gnc, tx = p % gnc;
+        const uint16_t *src =
+            c + coff[j] +
+            ((((long)tx * rounds + rr) * m + g) * hr + ty) * 1024 + ii * 64;
+        const int wd = n - p * 64 < 64 ? n - p * 64 : 64;
+        int k = 0;
+#ifdef __AVX512F__
+        const __m512 wv = _mm512_set1_ps(wi);
+        for (; k + 16 <= wd; k += 16) {
+          __m512 y = _mm512_castsi512_ps(
+              _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                    (const __m256i *)(src + k))),
+                                16));
+          float *ok = o + p * 64 + k;
+          _mm512_storeu_ps(
+              ok, _mm512_add_ps(_mm512_loadu_ps(ok), _mm512_mul_ps(wv, y)));
+        }
+#endif
+        for (; k < wd; k++)
+          o[p * 64 + k] += wi * bf2f(src[k]);
+      }
+    }
+  }
+  free(cnt);
+  free(pos);
+  free(job);
+  free(fill);
+}
+
+// The jobs of one group of a batched row-split sequence (txn_batch.build):
+// job i's tasks (tasks + (i % 2) L, BD set i % 2) with off[3 i + a] added to
+// the 64-bit arg_plus at each word plus[k] of argument parg[k], and after
+// the tasks of job i > 0 the waits for job i - 1's C; the last job's waits
+// at the end. nj (L + Lw) words into dst.
+void txn_jobs(uint32_t *dst, const uint32_t *tasks, int L,
+              const uint32_t *waits, int Lw, const int64_t *plus,
+              const int32_t *parg, int np, const int64_t *off, int nj) {
+  for (int i = 0; i < nj; i++) {
+    uint32_t *d = dst + (long)i * (L + Lw) - (i ? Lw : 0);
+    if (i) {
+      memcpy(d, tasks + (i % 2) * (long)L, 4L * L);
+      memcpy(d + L, waits, 4L * Lw);
+    } else {
+      memcpy(d, tasks, 4L * L);
+    }
+    for (int k = 0; k < np; k++) {
+      uint32_t *w = d + plus[k];
+      uint64_t v =
+          ((uint64_t)w[1] << 32 | w[0]) + (uint64_t)off[3 * i + parg[k]];
+      w[0] = (uint32_t)v;
+      w[1] = (uint32_t)(v >> 32);
+    }
+  }
+  memcpy(dst + (long)nj * (L + Lw) - Lw, waits, 4L * Lw);
+}
+
+// rs_untile into float32 rows
+void rs_untile_f32(const uint16_t *c, int gnc, int rounds, int mg, int hr,
+                   int ty0, int nty, int t, int n, float *dst, int ldd) {
+  const int rows = 16 * mg;
+#pragma omp parallel for num_threads(row_threads()) schedule(static)
+  for (int o = 0; o < t; o++) {
+    int ty = ty0 + o / rows, g = (o % rows) / 16, i = o % 16;
+    if (ty >= ty0 + nty)
+      continue;
+    float *d = dst + (long)o * ldd;
+    for (int p = 0; p < gnc * rounds && p * 64 < n; p++) {
+      int r = p / gnc, tx = p % gnc;
+      const uint16_t *s =
+          c + ((((long)tx * rounds + r) * mg + g) * hr + ty) * 1024 + i * 64;
+      int w = n - p * 64 < 64 ? n - p * 64 : 64;
+      for (int j = 0; j < w; j++) {
+        uint32_t u = (uint32_t)s[j] << 16;
+        memcpy(d + p * 64 + j, &u, 4);
+      }
+    }
   }
 }
