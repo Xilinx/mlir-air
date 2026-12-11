@@ -6,12 +6,11 @@
 # reference's prefill of a --prompt-len token prompt (past IDX_DENSE, so each
 # token's indexer keeps IDX_TOPK of its pools) handed to the decode, then
 # --gen teacher-forced tokens. Per token, the attention layer's output streams
-# against the reference with its indexer and against one with dense attention
-# (the selection's effect is small next to the residual streams, so the test
-# is relative: closer to the sparse one at all but at most one of the
-# tokens, a single token's margin being within the bf16 noise), and the wave's
-# raw indexer key
-# against the reference's. Then the control: the same tokens with the host's
+# against the reference with its indexer and against one with dense attention.
+# The selection moves the streams little, so the test is relative: the output
+# must be closer to the sparse reference than to the dense one at all tokens
+# but at most one (a single token's margin is within the bf16 noise). The
+# wave's raw indexer key is checked against the reference's. Then the control: the same tokens with the host's
 # pools shuffled, which a working selection must notice (the output moves off
 # the sparse reference).
 import argparse

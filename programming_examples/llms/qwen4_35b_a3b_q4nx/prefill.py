@@ -266,8 +266,8 @@ class Qwen4Prefill(Reference):
 
     def forward(self, ids, collect=None, lm=True):
         """Reference.forward, with the n-gram block's key and value products
-        (they read only the tokens) on a side thread from the start, as
-        FastFlowLM's prefill does, so they run under the layers before it."""
+        (they read only the tokens) on a side thread from the start, so they
+        run under the layers before it."""
         self._ple = None
         if W.PLE_LAYER in self.layers:
             toks, p0, L = self.tokens + list(ids), self.pos, len(ids)
@@ -328,7 +328,7 @@ class Qwen4Prefill(Reference):
 
     def gdn_in(self, l, x):
         y = self._mm(f"{l}.in", x)
-        al_w, be_w = self.weights(l)["mix"][3:5]  # the host's, as FLM's prefill
+        al_w, be_w = self.weights(l)["mix"][3:5]  # 64 rows: the host's
         return y[:, : W.QKV], y[:, W.QKV :], x @ al_w.T, x @ be_w.T
 
     def gdn(self, l, x):
@@ -337,8 +337,7 @@ class Qwen4Prefill(Reference):
         in, as Qwen3.6's prefill) and the output GEMM: every chunk's input
         GEMM is queued first, and each chunk's output GEMM as soon as the
         host is through it, so the device's GEMMs of some chunks run under
-        the host's work on others (FastFlowLM's prefill splits it in two
-        halves for the same overlap)."""
+        the host's work on others."""
         e = self.eng
         conv_w, norm_w, a, dt = (
             np.ascontiguousarray(v.numpy(), np.float32)
@@ -355,7 +354,7 @@ class Qwen4Prefill(Reference):
             HO.tile_a_rows(xs, np.arange(r0, r0 + nr), ac[1], D.TM, D.TK)
             ac[0].sync(TO)
             pend.append(e.gemm_start(f"{l}.in", c))
-        # alpha and beta are the host's, as FLM's prefill
+        # alpha and beta (64 rows) are the host's
         al_w, be_w = self.weights(l)["mix"][3:5]
         al, be = x @ al_w.T, x @ be_w.T
         ba = np.ascontiguousarray(torch.cat([be, al], 1).numpy().astype(bfloat16))

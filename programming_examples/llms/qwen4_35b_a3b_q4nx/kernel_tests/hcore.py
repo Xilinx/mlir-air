@@ -3,8 +3,8 @@
 #
 # The HC core's kernels (kernels/hcore.cc) on one core, through one mixer, a
 # sublayer's combine and the n-gram block, as the decode wave runs them: the
-# streams in; xn two streams to a buffer; the inject dots; the down projection's two rounds
-# summed and its SiLU; the 16 mix rounds (the up projection's gates) with the
+# streams in; xn two streams to a buffer; the inject dots; the down
+# projection's two rounds summed and its SiLU; the 16 mix rounds (the up projection's gates) with the
 # inject sums; the shared-gate logit; a dense output's 4 rounds and two
 # routed-expert row groups combined; then the n-gram block's gates and
 # chunks. The rounds are the host's products rounded to bf16, as the GEMV

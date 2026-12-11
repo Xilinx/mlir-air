@@ -201,8 +201,7 @@ void hc_mix_tiles(const float *xn, const uint16_t *c, int gnc, int rounds,
 }
 
 // The router's logits out [L][E] = x [L][D] w^T, wt = w transposed [D][E]
-// (E a multiple of 64): blocks of 8 tokens x 64 experts, one d at a time
-// (FastFlowLM's prefill blocks its router likewise).
+// (E a multiple of 64): blocks of 8 tokens x 64 experts, one d at a time.
 void router_logits(const float *x, int L, int D, const float *wt, int E,
                    float *out, int nt) {
 #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)

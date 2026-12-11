@@ -17,7 +17,7 @@ constexpr int RS_GRP = DIM_M * DIM_N; // floats of one row group
 using RS_ACC32 = aie::accum<accfloat, 32>;
 
 // One Q4_K packet (32 columns by 128 k, 64 tiles). Not inlined: inlined into
-// a caller it compiles to about 1.7x the cycles.
+// its caller it compiles to markedly slower code.
 extern "C" __attribute__((noinline)) void rs_half(uint8_t *__restrict b,
                                                   uint8_t *__restrict out) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);

@@ -24,14 +24,14 @@
 #   projection (kernels/glu4.cc), and the HC core sums the rounds into the
 #   streams. The HC core takes x2 . wsg (wsg a record) and sends it on.
 #   Each core DMA channel carries one buffer, and no memtile channel loops
-#   over one buffer among others (both are lowered into DMA tasks that fall
-#   out of step after a layer or two): the HC core sends xn, the SiLU, x and
+#   over one buffer among others (the lowering does not keep either one's DMA
+#   tasks in step across layers): the HC core sends xn, the SiLU, x and
 #   the gate logit in one, the assemble memtile forwards x to the alpha / beta
 #   and router core and the logit to the GLU core, memtile 5 sends the HC
 #   core its records alone.
 #   The n-gram (PLE) block runs on the HC core between a wave's first two
 #   layers: the host computes the key and value products of the token's rows
-#   (as FastFlowLM's decode does on a side thread), the HC core the gates on
+#   (they read only the token ids), the HC core the gates on
 #   the streams and the conv and update; it is zero but in wave 0.
 #   The GDN output gate is sigmoid(z) (output_gate_type), the gate core's
 #   gate_sigmoid after the DeltaNet norm.
@@ -47,7 +47,7 @@
 # and sends the selection to both qk cores (attn_qk_blk_sel masks the keys
 # of the pools it drops), and sends the token's raw key out. The host keeps
 # the pools: when a pool's four raw keys are in, its mean, normed and roped
-# at the pool's start (as FastFlowLM's host does), into the indexer blocks
+# at the pool's start, into the indexer blocks
 # in front of the K rows (idx_layout), which memtile 3 streams to the
 # indexer core before the keys. Until a position has more than IDX_TOPK
 # complete pools (P < IDX_DENSE) every pool is selected.
@@ -616,9 +616,9 @@ def build_module(waves, maxl):
                                 i_score(sc, q, blk, pb, Lp)
                             i_sel(sel, sc, Lp, NPOOL)
                             sel_ch.put(sel, indices=[0])
-                            # the keys follow on the same stream: skipped
-                            # (read into junk: a loop of gets alone is
-                            # lowered as one get)
+                            # the keys follow on the same stream: skipped,
+                            # each read into junk (a get needs a use in the
+                            # loop body to be issued every trip)
                             junk = air.alloc([16], bf16, scope=p)
                             for _b in air.sequential(0, nb):
                                 idx_in.get(blk)
@@ -698,8 +698,8 @@ def build_module(waves, maxl):
                         is_att = j // ngw
                         # the HC core's inputs come DQ wide; the down projection
                         # two streams at a time, a stream a column (two phases:
-                        # a loop round an x get loses the get's DMA task after
-                        # the first layer)
+                        # an x get inside a runtime loop is not re-issued each
+                        # layer)
                         for _h in range(HC // 2):
                             yield Phase(
                                 DQ, RG_HD * NU_HD // 2, NU_HD, q8p, HCC, col_x=1
@@ -765,10 +765,6 @@ def build_module(waves, maxl):
 
                     arr.herd([DQ, NCOL * I], flush, phases, layers=pw)
 
-                    # The cores with buffers shared across herds (the
-                    # recurrence column's relay, the attention units') last:
-                    # the tracer charges a segment's shared L1 to every herd
-                    # traced after it is allocated.
                     # ---- the recurrence column (GDN layers)
                     relay = [
                         air.alloc([(R - r) * NV * 32], bf16, scope=seg.shared())
@@ -830,9 +826,9 @@ def build_module(waves, maxl):
                                 cc = air.alloc([8], f32, scope=p)
                                 sel = air.alloc([NPOOL], ui8, scope=p)
                                 q[:] = qsh[c][:]
-                                # the indexer's blocks come first: skipped
-                                # (a loop of gets alone is lowered as one
-                                # get: each block is read, into junk)
+                                # the indexer's blocks come first: skipped,
+                                # each read into junk (as the indexer core's
+                                # keys are)
                                 junk = air.alloc([16], bf16, scope=p)
                                 for _b in air.sequential(0, NPB + 1):
                                     k_cu.get(kb, indices=[c])
@@ -1347,8 +1343,8 @@ class Q4Decoder(DL.Decoder):
 def compile_kernels():
     """The wave's kernel objects, here."""
     # Qwen3.6's activations (FLM's tanh sigmoid, bf16 exp2) in float32 math
-    # (f32_math.h): FLM runs Qwen4's on the host in float32. The router
-    # core's top-k keeps the exp2 (its float32 exp hangs the core).
+    # (f32_math.h), the precision of Qwen4's reference. The router core's
+    # top-k keeps the bf16 exp2.
     act = lambda k: (
         ["-DDECODE_F32_ACT"] if k in ("glu4", "gate", "gdn_prep", "ab_router") else []
     )  # noqa: E731

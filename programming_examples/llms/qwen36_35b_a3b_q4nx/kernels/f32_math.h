@@ -5,7 +5,6 @@
 // exp by range reduction and a polynomial, the reciprocal by Newton steps
 // (relative error < 1e-7 each), for where the bf16 exp2 instruction's error
 // (about 0.4%) is too much: a router's scores, a gate that scales a residual.
-// Moved from Hy-Memory's router_hy.cc.
 // With -DDECODE_F32_ACT, ffn.cc's, gate.cc's and gdn_prep.cc's activations
 // (sigmoid, SiLU, exp) use these instead of the tanh and exp2 instructions
 // (ffn.cc's and gate.cc's sigmoid: sigmoid_native).
@@ -161,8 +160,8 @@ __attribute__((noinline)) inline fvec sigmoid_f32(fvec z) {
 }
 
 // 1 / sqrt(m), m > 0: the vector unit's estimate and two Newton steps
-// y (1.5 - 0.5 m y^2). Not inlined: inlined into some callers, Peano emits a
-// float vector multiply it cannot legalize (G_FMUL <16 x s32>).
+// y (1.5 - 0.5 m y^2). Not inlined: inlined into some callers, the float
+// vector multiply it becomes (G_FMUL <16 x s32>) does not legalize.
 __attribute__((noinline)) inline float rsqrt_f32(float m) {
   fvec mv = aie::broadcast<float, V>(m);
   fvec y = aie::invsqrt(mv);

@@ -90,8 +90,8 @@ ROUTER_SIZE void router_topk(float *__restrict logits,
   int idx[N_EXPERTS];
   for (int i = 0; i < N_EXPERTS; i++)
     idx[i] = i;
-  // the scalar scan's max_j (the first position >= i of the largest logit),
-  // found with vector max-reductions and compares (~85k cycles -> ~1k)
+  // max_j, the first position >= i of the largest logit, by vector
+  // max-reductions and compares
   constexpr int L = 16;
   for (int i = 0; i < TOP_K; i++) {
     aie::vector<float, L> first = aie::load_v<L>(logits);

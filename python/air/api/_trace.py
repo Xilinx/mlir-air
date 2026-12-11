@@ -1810,9 +1810,7 @@ class HerdContext:
         block = herd_body.regions[0].blocks[0]
         first = 4 + len(outer) + len(tensors)
         used = {
-            id(b)
-            for i, b in enumerate(staged)
-            if list(block.arguments[first + i].uses)
+            id(b) for i, b in enumerate(staged) if list(block.arguments[first + i].uses)
         }
         _charge_shared_l1(
             enclosing, len(self.grid), self.name, used, self._l1_private_peak
@@ -2394,9 +2392,9 @@ def _charge_shared_l1(segment, nlead, herd_name, used, private_peak=0):
     ``<segment>.shared()`` allocates at segment scope, where nothing yet says
     how many of the buffer's leading dimensions are cores rather than tile, or
     which herds touch it. The herd says both once its body has run, so the
-    check waits until then. Deferring it is not a loosening: a shared buffer is
-    unusable without a herd, so every one that is used reaches this. A herd
-    that does not touch a buffer holds none of it: a segment of single-core
+    check waits until then; every shared buffer that is used reaches it, since
+    only a herd can use one. A herd that does not touch a buffer holds none of
+    it: a segment of single-core
     herds, each sharing buffers with one neighbour, fits only if each herd is
     charged for its own.
 

@@ -888,10 +888,9 @@ class RSEngine(Engine):
         takes them, prefill.py) and one down run reading it (txn_batch), the
         blocks by mg, largest first. The blocks go in `parts` parts, so the
         host's tiling and scatter of one overlap the device's runs on the
-        others. dn_off: the
-        down weights' bytes into an expert. queued(), if given, runs once
-        every run is queued, before the waits for the down runs (a caller's
-        own device work then queues behind them)."""
+        others. dn_off: the down weights' bytes into an expert. queued(), if
+        given, runs once every run is queued, before the waits for the down
+        runs (a caller's own device work then queues behind them)."""
         hr, tg = D.HR, D.RS_TG
         cap = hr * tg * D.RS_MG
         blocks = []

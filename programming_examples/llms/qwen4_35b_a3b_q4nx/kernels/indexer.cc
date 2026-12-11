@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 //
 // The sparse-attention indexer of a full-attention layer, as FastFlowLM
-// computes it (FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_forward.cpp attn_block,
-// lines 1181-1253), float32:
+// computes it (FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_forward.cpp
+// attn_block), float32:
 //
 //   raw_P = idx_k . x_P                       (the GEMV array, every token)
 //   pool_b = rope(rms(mean(raw_4b .. raw_4b+3)) k_norm, 4 b)   (idx_pool)

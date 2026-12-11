@@ -27,9 +27,10 @@ void q8h_step_p(bf16 *__restrict x, uint8_t *__restrict w,
                 float *__restrict acc, int i, int col) {
   q8h_step(x + 2048 * (col & 1), w, acc, i);
 }
-// The router GEMV on the array (FastFlowLM computes the logits on its GEMV
-// cores): a core's 16 of the 256 logits over all of x, unit i = 2 cb + q
-// (rows 8 q .. of the 16, column block cb; bf16_step's layout). After the
+// The router GEMV on the array (the router core keeps only the top-k; see
+// router.cc ROUTER_CORE_ONLY): a core's 16 of the 256 logits over all of x,
+// unit i = 2 cb + q (rows 8 q .. of the 16, column block cb; bf16_step's
+// layout). After the
 // last unit the float32 sums become bf16 hi / lo pairs, acc[2 r] and
 // acc[2 r + 1] (acc[32:64] zero), which q4k_flush emits as they are: the
 // router core adds each pair back (router.cc router_logits_round).

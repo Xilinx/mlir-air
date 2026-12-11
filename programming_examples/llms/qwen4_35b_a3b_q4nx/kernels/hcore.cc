@@ -20,7 +20,7 @@
 // The up projection's rows come permuted so that round r (512 rows) holds
 // columns 128 r .. 128 r + 127 of all four streams' gates, [stream][128]: the
 // mix finishes x's columns there, with xn recomputed in float32 from res
-// (FLM's lean path does the same). The inject dots run after x is sent, on
+// (no float32 copy of xn is kept). The inject dots run after x is sent, on
 // res (only the combine needs them; the core waits for the sublayer then).
 // Float32 products on the hot paths are mac16 / fmul16 / fma16 (f32_math.h:
 // native bf16 hi/lo products, ~1e-5 relative; float32 multiplies are emulated).

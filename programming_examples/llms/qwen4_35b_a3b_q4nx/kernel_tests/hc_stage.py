@@ -6,8 +6,7 @@
 # mixer's records from the host through memtile 5 to the HC core (2, 2); the
 # streams' xn two to a buffer through the assemble memtile to the GEMV array
 # (the down projection a pair of streams a round, a stream a column, the HC
-# core summing the partials), the
-# SiLU the same way to the up projection; the mixed x through the assemble
+# core summing the partials), the SiLU the same way to the up projection; the mixed x through the assemble
 # memtile to the array's qkv projection, whose rounds go to a sink core
 # (2, 3), and a second time on to the host. The HC core sends all of it in
 # one buffer, as the decode wave does. Against float64 on layer 0's hc_attn

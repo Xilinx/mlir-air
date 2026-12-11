@@ -456,8 +456,9 @@ def _gemm(
 # column tx's weights come through its memtile, broadcast down the column. A
 # core owns mg groups of 16 rows (mg <= RS_MG, per runtime sequence) by a
 # 64-column panel, so a job is 4 x 16 mg rows and a dequantized K step serves
-# 16 mg rows. Every channel is one shim task per job (more tasks per channel
-# cost a few us each and the runtime sequence's awaits can deadlock them):
+# 16 mg rows. Every channel is one shim task per job (each further task per
+# channel adds dispatch cost, and the runtime sequence's awaits can deadlock
+# them):
 #   A  [HR][K step][group][AT]: core row ty's rows 16 (ty mg + g) + i,
 #      repeated per round
 #   W  Q4_K: the prefill's layout of the blocks (hostops.q4k_prefill), column
