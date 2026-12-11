@@ -191,6 +191,7 @@ def run(a, arts):
             seq.append(nxt)
     print(f"{a.prompt!r} -> {tok.decode(out)!r}")
     n_prompt = max(0, len(ids) - start)
+    print(f"Inference: prompt_len={len(ids)}, n_tokens={len(out)}")
     print(f"Time to first token (TTFT): {t_prefill + sum(times[:n_prompt]):.3f}s")
     if len(times) > n_prompt:
         gen = np.array(times[n_prompt:]) * 1e3
