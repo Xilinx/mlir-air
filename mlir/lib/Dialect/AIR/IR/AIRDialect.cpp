@@ -241,11 +241,13 @@ static void printAsyncDependencies(OpAsmPrinter &printer, Operation *op,
   if (!canSort) {
     llvm::interleaveComma(asyncDependenciesUnsorted, printer);
   } else {
-    SmallVector<Value> asyncDependencies(asyncDependenciesUnsorted);
-    llvm::sort(asyncDependencies, [&](Value a, Value b) {
-      return a.getDefiningOp()->isBeforeInBlock(b.getDefiningOp());
+    SmallVector<std::pair<Operation *, Value>> asyncDependencies;
+    for (Value v : asyncDependenciesUnsorted)
+      asyncDependencies.push_back({v.getDefiningOp(), v});
+    llvm::sort(asyncDependencies, [&](auto &a, auto &b) {
+      return a.first->isBeforeInBlock(b.first);
     });
-    llvm::interleaveComma(asyncDependencies, printer);
+    llvm::interleaveComma(llvm::make_second_range(asyncDependencies), printer);
   }
   printer << "] ";
 }
