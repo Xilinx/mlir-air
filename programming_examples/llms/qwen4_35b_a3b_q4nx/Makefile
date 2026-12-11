@@ -87,9 +87,11 @@ verify: kernels
 	$(MAKE) -f $(srcdir)/Makefile run
 	$(PYTHON) $(srcdir)/check_vs_hf.py
 
+# N_TOKENS and a prompt of up to 64 tokens; a longer prompt needs a MAXL
 profile: $(FUSED_DIR)/manifest.json
 	mkdir -p $(BUILD_DIR) && cd $(BUILD_DIR) && \
-		$(DRIVER) --maxl $$(( ($(N_TOKENS) + 64 + 15) / 16 * 16 )) \
+		n=$$(( ($(N_TOKENS) + 64 + 15) / 16 * 16 )) && \
+		$(DRIVER) --maxl $$(( n > $(MAXL) ? n : $(MAXL) )) \
 			--gen $(N_TOKENS) --no-ref --warm --prompt "$(PROMPT)"
 
 # The context is compiled in: one build per point, each at its own maxl.
