@@ -1281,6 +1281,7 @@ public:
   void runOnOperation() override;
 
 private:
+  void runOnFunction(func::FuncOp func);
   void partitionMemref(
       SmallVector<air::ChannelPutOp> &puts,
       SmallVector<air::ChannelGetOp> &gets, int memrefDim, Operation *allocOp,
@@ -2366,9 +2367,17 @@ AIRSplitL2MemrefForBufferConstraintPass::getTargetMemrefAllocs(
 
 // Check if each L2 memref shall violate buffer hardware constraint, and if so,
 // attempt to split it (in columns, per NPU device layout).
+// A module pass, though it splits one function at a time: splitting adds
+// air.channel symbols to the module, which a pass run on several functions at
+// once would do concurrently.
 void AIRSplitL2MemrefForBufferConstraintPass::runOnOperation() {
+  SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+  for (func::FuncOp func : funcs)
+    runOnFunction(func);
+}
+
+void AIRSplitL2MemrefForBufferConstraintPass::runOnFunction(func::FuncOp func) {
   SmallVector<air::HerdOp> herds;
-  auto func = getOperation();
   auto ctx = &getContext();
 
   // Helper lambda to compute tile count in a segment.

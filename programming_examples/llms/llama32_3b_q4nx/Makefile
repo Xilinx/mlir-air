@@ -60,6 +60,9 @@ PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -DNDEBUG -DMODEL_TYPE=LLAMA_3_2_3B -D__AIE_API_AIE_ADF_HPP__ \
   -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
   -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
+# Round accum->bf16 to nearest instead of the power-up floor
+# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
+PEANO_KBASE += -DDECODE_ROUND_NEAREST
 
 # 3B decode env: 28 layers, vocab chunked per its _MODELS entry. That value is NOT
 # free -- the vocab relay drains whole-K blocks, so (K/PAYLOAD)=6 must divide

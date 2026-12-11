@@ -420,6 +420,65 @@ def ForwardCopyIntoDestinationOp : Op<Transform_Dialect, "air.forward_copy_into_
       "functional-type(operands, results)";
 }
 
+def RefillTensorCopiesOp : Op<Transform_Dialect, "air.refill_tensor_copies",
+    [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
+     DeclareOpInterfaceMethods<TransformOpInterface>]> {
+  let summary = "Replace copies of a filled empty tensor with fills of their own";
+  let description = [{
+    In the target, every `bufferization.alloc_tensor() copy(%f)` without a
+    memory space or a size hint, where `%f` is a `linalg.fill` of a
+    `tensor.empty`, is replaced by a `linalg.fill` of the same value into a
+    new `tensor.empty`. The result holds the same values but no longer
+    depends on `%f`. The original fill is left for canonicalization to
+    remove once it has no other users.
+
+    Several loop-carried accumulators that start from one zero tensor are
+    each given such a copy. After the rewrite, a `linalg.pack` of each
+    accumulator can fold into its own fill.
+
+    Returns a handle to the target.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$target);
+  let results = (outs TransformHandleTypeInterface:$result);
+  let assemblyFormat = "$target attr-dict `:` functional-type(operands, results)";
+}
+
+def NarrowBufferOp : Op<Transform_Dialect, "air.narrow_buffer",
+    [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
+     DeclareOpInterfaceMethods<TransformOpInterface>]> {
+  let summary = "Store a float buffer in a narrower float type";
+  let description = [{
+    Each target must be a `memref.alloc` whose element type is a float type
+    wider than `elem_type`. The alloc is replaced by an alloc of `elem_type`
+    with the same shape, layout and memory space. Its users are rewritten as
+    follows, also when they use the buffer through `memref.collapse_shape`,
+    `memref.expand_shape`, `memref.subview`, `memref.reinterpret_cast` or
+    `memref.cast` views, which are recreated on the new buffer:
+
+    * `vector.transfer_read` reads `elem_type` and extends the result to the
+      original vector type with `arith.extf`.
+    * `vector.transfer_write` truncates the stored vector to `elem_type` with
+      `arith.truncf`.
+    * `memref.dealloc` deallocates the new buffer.
+
+    Values are rounded to `elem_type` when written; the rest of the
+    computation keeps the wider type. For example, a matmul accumulator kept
+    in local memory between calls can be stored as bf16 while the
+    multiply-accumulate runs in f32.
+
+    Masked transfers and any other user are not supported: the op then fails
+    and leaves the IR unchanged.
+
+    Returns handles to the new allocs.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$target,
+                   TypeAttr:$elem_type);
+  let results = (outs TransformHandleTypeInterface:$result);
+  let assemblyFormat = "$target `elem_type` `=` $elem_type attr-dict `:` functional-type(operands, results)";
+}
+
 def FoldExtractSliceOfInsertSliceOp : Op<Transform_Dialect, "air.fold_extract_slice_of_insert_slice",
     [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
      DeclareOpInterfaceMethods<TransformOpInterface>]> {

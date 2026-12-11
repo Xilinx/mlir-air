@@ -850,7 +850,7 @@ def AIRSplitLaunchForPadding: Pass<"air-split-launch-for-padding", "ModuleOp"> {
   ];
 }
 
-def AIRLoopFusion: Pass<"air-loop-fusion", "func::FuncOp"> {
+def AIRLoopFusion: Pass<"air-loop-fusion", "ModuleOp"> {
   let summary = "Hoist dma ops into perfectly nested loop";
   let constructor = "xilinx::air::createAIRLoopFusion()";
   let description = [{
@@ -866,7 +866,7 @@ def AIRLoopFusion: Pass<"air-loop-fusion", "func::FuncOp"> {
   ];
 }
 
-def AIROptimizeShimDMABDs: Pass<"air-opt-shim-dma-bds", "func::FuncOp"> {
+def AIROptimizeShimDMABDs: Pass<"air-opt-shim-dma-bds", "ModuleOp"> {
   let summary = "Optimize logical air.channel.put/get op into efficient AIE shim dma block descriptor (BD)";
   let constructor = "xilinx::air::createAIROptimizeShimDMABDs()";
   let description = [{
@@ -898,7 +898,7 @@ def AIROptimizeShimDMABDs: Pass<"air-opt-shim-dma-bds", "func::FuncOp"> {
   ];
 }
 
-def AIROptimizeMemtileDMABDs: Pass<"air-opt-memtile-dma-bds", "func::FuncOp"> {
+def AIROptimizeMemtileDMABDs: Pass<"air-opt-memtile-dma-bds", "ModuleOp"> {
   let summary = "Optimize logical air.channel.put/get op into efficient AIE memtile dma block descriptor (BD)";
   let constructor = "xilinx::air::createAIROptimizeMemtileDMABDs()";
   let description = [{
@@ -937,7 +937,7 @@ def AIRFuseAllocDealloc: Pass<"air-fuse-alloc-dealloc", "func::FuncOp"> {
   }];
 }
 
-def AIRShrinkMemrefSizesByAccess: Pass<"air-shrink-memref-sizes-by-access", "func::FuncOp"> {
+def AIRShrinkMemrefSizesByAccess: Pass<"air-shrink-memref-sizes-by-access", "ModuleOp"> {
   let summary = "Shrink the size of each memref based on the actual access pattern.";
   let constructor = "xilinx::air::createAIRShrinkMemrefSizesByAccess()";
   let description = [{
@@ -1137,7 +1137,7 @@ def AIRUnrollOuterPerfectlyNestedLoopsPass : Pass<"air-unroll-outer-affine-loops
   }];
 }
 
-def AIRSplitL2MemrefForBufferConstraintPass : Pass<"air-split-l2-memref", "func::FuncOp"> {
+def AIRSplitL2MemrefForBufferConstraintPass : Pass<"air-split-l2-memref", "ModuleOp"> {
   let summary = "Split L2 memref into smaller buffers to better fit with the data movement harware constraints";
   let constructor = "xilinx::air::createAIRSplitL2MemrefForBufferConstraintPass()";
   let description = [{

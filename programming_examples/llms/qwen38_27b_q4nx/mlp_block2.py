@@ -54,6 +54,33 @@ HALVES = 2
 IH = I // HALVES  # a K half of the down's input, per token
 # the element-wise atol, over max |want|
 ATOL = 2e-2
+TB = 32  # a core's rows of a two-token block
+
+
+def _blocks(j, n):
+    """(offset in [2][n], offset in the round) of each 16 rows of two-token
+    round j: a round is [column][core][token][32 rows], column c holding the
+    128-row group 4 j + c."""
+    for t in range(2):
+        for c in range(4):
+            for r in range(4):
+                for i in range(0, TB, 16):
+                    yield (
+                        t * n + 512 * j + 128 * c + TB * r + i,
+                        ((c * 4 + r) * 2 + t) * TB + i,
+                    )
+
+
+def copy2_round(dst, rnd, j, n):
+    """dst[t][512 j ..] = round j's rows of token t; dst is [2][n]."""
+    for d, s in _blocks(j, n):
+        dst[d : d + 16] = rnd[s : s + 16]
+
+
+def add_round2(x, rnd, j, n):
+    """x[t][512 j ..] += round j's rows of token t; x is [2][n]."""
+    for d, s in _blocks(j, n):
+        x[d : d + 16] = x[d : d + 16] + rnd[s : s + 16]
 
 
 @dataclass
@@ -113,8 +140,7 @@ def build_module():
     obj = dict(link_with="q4k_mvm2.o")
     step = air.extern("q4k_step2", scalars=[i32] * 4, **obj)
     flush = air.extern("q4k_flush2", scalars=[i32], **obj)
-    g_ = lambda n: air.extern(n, link_with="q38_ffn.o", scalars=[i32, i32])  # noqa
-    glu2, copy2 = g_("glu2_round"), g_("copy2_round")
+    glu2 = air.extern("glu2_round", link_with="q38_ffn.o", scalars=[i32, i32])
 
     arr = TwoTokenArray(
         step,
@@ -181,11 +207,11 @@ def build_module():
                         @ho.body
                         def _(tx):
                             p = ho.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            y = air.alloc([2 * D], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            y = air.alloc([2 * D], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_DN // NCOL):
                                 arr.out_y.get(u, indices=[0, OUT])
-                                copy2(y, u, j, D)
+                                copy2_round(y, u, j, D)
                             out_ch.put(y)
 
                     def phases():

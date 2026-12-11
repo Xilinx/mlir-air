@@ -1,12 +1,11 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 //
-// The residual stream and the MoE combine, transcribed from FastFlowLM's
-// FLM_Xclbin/Qwen3_6/qwen3_6_moe_decoding/kernels (rms_residual.cc, glu.cc,
-// nonLinearFunction.h):
+// The MoE combine, transcribed from FastFlowLM's
+// FLM_Xclbin/Qwen3_6/qwen3_6_moe_decoding/kernels (glu.cc,
+// nonLinearFunction.h). The residual stream's RMSNorm and adds are air.api ops
+// (fused_decode/rms_core.py).
 //
-//   rms_norm      y = RMSNorm(x) * w (the weight holds the model's 1 + w)
-//   residual_add  xbuf += x, y = xbuf
 //   shared_gate   s *= sigmoid(h . w), the dot product rounded to bf16
 //   glu_silu      y = SiLU(gate) * up, SiLU as x sigmoid(x), sigmoid via tanh
 //   score_acc     acc += score * x, float32 accumulation
@@ -23,11 +22,6 @@
 #include "aie_kernels/aie_kernel_utils.h"
 #ifdef DECODE_F32_ACT
 #include "f32_math.h"
-#endif
-
-// RMSNorm epsilon, added to the mean square
-#ifndef RMS_NORM_EPS
-#define RMS_NORM_EPS 1e-6f
 #endif
 
 // With -DDECODE_ROUND_NEAREST, accum -> bf16 conversions round to nearest
@@ -63,37 +57,6 @@ aie::vector<bf16, V> sigmoid(aie::vector<bf16, V> x) {
 } // namespace
 
 extern "C" {
-
-void rms_norm(bf16 *__restrict y, bf16 *__restrict x, bf16 *__restrict w,
-              int n) {
-  decode_round_nearest();
-  aie::accum<accfloat, V> s0 = aie::zeros<accfloat, V>();
-  aie::accum<accfloat, V> s1 = aie::zeros<accfloat, V>();
-  for (int i = 0; i < n; i += 2 * V) {
-    s0 = aie::mac_square(s0, aie::load_v<V>(x + i));
-    s1 = aie::mac_square(s1, aie::load_v<V>(x + i + V));
-  }
-  float sum = aie::reduce_add(
-      aie::add(s0.template to_vector<float>(), s1.template to_vector<float>()));
-  sum = sum / (float)n + RMS_NORM_EPS;
-  float inv = aie::invsqrt(aie::broadcast<float, V>(sum))[0];
-  for (int i = 0; i < n; i += V) {
-    aie::vector<float, V> wx =
-        aie::mul(aie::load_v<V>(x + i), aie::load_v<V>(w + i));
-    aie::store_v(y + i, aie::mul(wx, inv).template to_vector<bf16>());
-  }
-}
-
-void residual_add(bf16 *__restrict y, bf16 *__restrict xbuf, bf16 *__restrict x,
-                  int n) {
-  decode_round_nearest();
-  for (int i = 0; i < n; i += V) {
-    aie::vector<bf16, V> s =
-        aie::add(aie::load_v<V>(xbuf + i), aie::load_v<V>(x + i));
-    aie::store_v(xbuf + i, s);
-    aie::store_v(y + i, s);
-  }
-}
 
 void shared_gate(bf16 *__restrict h, bf16 *__restrict w, bf16 *__restrict s,
                  int n) {

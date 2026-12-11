@@ -3189,6 +3189,158 @@ DiagnosedSilenceableFailure transform::ForwardCopyIntoDestinationOp::apply(
 }
 
 //===----------------------------------------------------------------------===//
+// RefillTensorCopiesOp
+//===----------------------------------------------------------------------===//
+
+DiagnosedSilenceableFailure
+transform::RefillTensorCopiesOp::apply(transform::TransformRewriter &rewriter,
+                                       transform::TransformResults &results,
+                                       transform::TransformState &state) {
+  SmallVector<Operation *> targets =
+      llvm::to_vector(state.getPayloadOps(getTarget()));
+  for (Operation *target : targets) {
+    SmallVector<bufferization::AllocTensorOp> copies;
+    target->walk([&](bufferization::AllocTensorOp a) {
+      if (!a.getCopy() || !a.getDynamicSizes().empty() || a.getMemorySpace() ||
+          a.getSizeHint())
+        return;
+      auto fill = a.getCopy().getDefiningOp<linalg::FillOp>();
+      if (!fill || !fill.hasPureTensorSemantics() ||
+          !fill.getOutputs()[0].getDefiningOp<tensor::EmptyOp>())
+        return;
+      copies.push_back(a);
+    });
+    for (bufferization::AllocTensorOp a : copies) {
+      auto fill = a.getCopy().getDefiningOp<linalg::FillOp>();
+      auto ty = cast<RankedTensorType>(a.getType());
+      rewriter.setInsertionPoint(a);
+      Value e = tensor::EmptyOp::create(rewriter, a.getLoc(), ty.getShape(),
+                                        ty.getElementType());
+      auto nf = linalg::FillOp::create(rewriter, a.getLoc(), fill.getInputs(),
+                                       ValueRange{e});
+      rewriter.replaceOp(a, nf.getResults());
+    }
+  }
+  results.set(llvm::cast<OpResult>(getResult()), targets);
+  return DiagnosedSilenceableFailure::success();
+}
+
+//===----------------------------------------------------------------------===//
+// NarrowBufferOp
+//===----------------------------------------------------------------------===//
+
+static bool isNarrowableView(Operation *op) {
+  return isa<memref::CollapseShapeOp, memref::ExpandShapeOp, memref::SubViewOp,
+             memref::ReinterpretCastOp, memref::CastOp>(op);
+}
+
+/// Returns the first user of `v`, directly or through views, that
+/// NarrowBufferOp cannot rewrite, or nullptr if there is none.
+static Operation *findUnnarrowableUser(Value v) {
+  for (OpOperand &use : v.getUses()) {
+    Operation *u = use.getOwner();
+    if (isa<memref::DeallocOp>(u))
+      continue;
+    if (auto rd = dyn_cast<vector::TransferReadOp>(u)) {
+      if (rd.getBase() == v && !rd.getMask())
+        continue;
+      return u;
+    }
+    if (auto wr = dyn_cast<vector::TransferWriteOp>(u)) {
+      if (wr.getBase() == v && wr.getValueToStore() != v && !wr.getMask())
+        continue;
+      return u;
+    }
+    if (isNarrowableView(u) && u->getOperand(0) == v) {
+      if (Operation *bad = findUnnarrowableUser(u->getResult(0)))
+        return bad;
+      continue;
+    }
+    return u;
+  }
+  return nullptr;
+}
+
+/// Rewrites the users of `oldV` to use `newV`, whose element type is `narrow`.
+static void narrowUsers(RewriterBase &rewriter, Value oldV, Value newV,
+                        FloatType narrow) {
+  for (OpOperand &use : llvm::make_early_inc_range(oldV.getUses())) {
+    Operation *u = use.getOwner();
+    Location loc = u->getLoc();
+    rewriter.setInsertionPoint(u);
+    if (isa<memref::DeallocOp>(u)) {
+      rewriter.modifyOpInPlace(u, [&] { use.set(newV); });
+    } else if (auto rd = dyn_cast<vector::TransferReadOp>(u)) {
+      VectorType vt = rd.getVectorType();
+      Value pad = arith::ConstantOp::create(rewriter, loc, narrow,
+                                            rewriter.getFloatAttr(narrow, 0.0));
+      auto nrd = cast<vector::TransferReadOp>(rewriter.clone(*rd));
+      rewriter.modifyOpInPlace(nrd, [&] {
+        nrd.getBaseMutable().assign(newV);
+        nrd.getPaddingMutable().assign(pad);
+        nrd.getResult().setType(vt.clone(narrow));
+      });
+      rewriter.replaceOpWithNewOp<arith::ExtFOp>(rd, vt, nrd.getResult());
+    } else if (auto wr = dyn_cast<vector::TransferWriteOp>(u)) {
+      VectorType vt = cast<VectorType>(wr.getValueToStore().getType());
+      Value t = arith::TruncFOp::create(rewriter, loc, vt.clone(narrow),
+                                        wr.getValueToStore());
+      rewriter.modifyOpInPlace(wr, [&] {
+        wr.getBaseMutable().assign(newV);
+        wr.getValueToStoreMutable().assign(t);
+      });
+    } else {
+      // A view, as checked by findUnnarrowableUser: recreate it on the narrow
+      // buffer and rewrite its users.
+      IRMapping map;
+      map.map(oldV, newV);
+      Operation *nv = rewriter.clone(*u, map);
+      auto rt = cast<MemRefType>(u->getResult(0).getType());
+      nv->getResult(0).setType(rt.clone(narrow));
+      narrowUsers(rewriter, u->getResult(0), nv->getResult(0), narrow);
+      rewriter.eraseOp(u);
+    }
+  }
+}
+
+DiagnosedSilenceableFailure
+transform::NarrowBufferOp::apply(transform::TransformRewriter &rewriter,
+                                 transform::TransformResults &results,
+                                 transform::TransformState &state) {
+  auto narrow = dyn_cast<FloatType>(getElemType());
+  if (!narrow)
+    return emitDefiniteFailure() << "elem_type must be a float type";
+  SmallVector<memref::AllocOp> allocs;
+  for (Operation *op : state.getPayloadOps(getTarget())) {
+    auto a = dyn_cast<memref::AllocOp>(op);
+    if (!a)
+      return emitDefiniteFailure() << "expects memref.alloc targets";
+    auto ft = dyn_cast<FloatType>(a.getType().getElementType());
+    if (!ft || ft.getWidth() <= narrow.getWidth())
+      return emitDefiniteFailure()
+             << "target is not a float buffer wider than " << narrow;
+    if (Operation *bad = findUnnarrowableUser(a.getResult())) {
+      DiagnosedDefiniteFailure d = emitDefiniteFailure()
+                                   << "cannot narrow a user of the buffer";
+      d.attachNote(bad->getLoc()) << "this user: " << *bad;
+      return d;
+    }
+    allocs.push_back(a);
+  }
+  SmallVector<Operation *> out;
+  for (memref::AllocOp a : allocs) {
+    rewriter.setInsertionPoint(a);
+    auto na = cast<memref::AllocOp>(rewriter.clone(*a));
+    na.getResult().setType(cast<MemRefType>(a.getType().clone(narrow)));
+    narrowUsers(rewriter, a.getResult(), na.getResult(), narrow);
+    rewriter.eraseOp(a);
+    out.push_back(na);
+  }
+  results.set(llvm::cast<OpResult>(getResult()), out);
+  return DiagnosedSilenceableFailure::success();
+}
+
+//===----------------------------------------------------------------------===//
 // FoldExtractSliceOfInsertSliceOp
 //===----------------------------------------------------------------------===//
 

@@ -1,15 +1,16 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# The rounding mode and RMSNorm epsilon of the decode's GLU / RMS kernels
-# (moe_glu.o, with ffn.cc) and the Q4_K GEMV's output (q4k_mvm.o), each kernel
-# object built twice:
+# The rounding mode and RMSNorm epsilon of the decode's GLU / RMS cores: the
+# GLU kernels' object (moe_glu.o, with ffn.cc), the Q4_K GEMV's output
+# (q4k_mvm.o), and the inline residual add and RMSNorm, each built twice:
 #
-#   nearest  this example's flags (-DDECODE_ROUND_NEAREST, its RMS_NORM_EPS):
-#            every bf16 output must equal round-to-nearest-even of the exact
-#            value, bit for bit, and rms_norm must use this model's epsilon
-#   default  neither flag: every bf16 output must equal the exact value
-#            floored, bit for bit, and rms_norm must use the 1e-6 default
+#   nearest  this example's flags (-DDECODE_ROUND_NEAREST) and the herds'
+#            to_nearest_even, with its epsilon: every bf16 output must equal
+#            round-to-nearest-even of the exact value, bit for bit, and the
+#            norm must use this model's epsilon
+#   default  neither flag, the herds downward and the 1e-6 epsilon: every
+#            bf16 output must equal the exact value floored, bit for bit
 #
 # The inputs carry bits below bf16's last place in both signs, so the two
 # modes give different outputs; the residual add mixes values in the hundreds
@@ -28,18 +29,19 @@ from air import api as air
 from air.api import bf16, f32, i32
 from air.backend.xrt import XRTBackend
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "fused_decode"))
+from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
+
 N = 2048  # one hidden vector
 Q = 32  # q4k_flush's rows
 DEFAULT_EPS = 1e-6
 
 
-def build_module():
+def build_module(rounding, eps):
     def ext(obj, name, scalars=()):
         return air.extern(name, link_with=f"{obj}.o", scalars=list(scalars))
 
     routed = ext("moe_glu", "moe_out_routed", [i32])
-    res_add = ext("moe_glu", "residual_add", [i32])
-    rms = ext("moe_glu", "rms_norm", [i32])
     flush = ext("q4k_mvm", "q4k_flush")
     # host side, packed: [acc | qa] float32, [xb, x, xs, wn] and the three
     # vector outputs bf16, then q4k_flush's output
@@ -66,37 +68,47 @@ def build_module():
                 @seg.body
                 def _():
                     # two cores: one core's locks cover seven DMA buffers
-                    with air.herd([range(1)], name="narrow", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)], name="narrow", shape=(1,), rounding_mode=rounding
+                    ) as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
                             acc = air.alloc([N], f32, scope=p)
-                            xb = air.alloc([N], bf16, scope=p)
-                            x = air.alloc([N], bf16, scope=p)
+                            xb = air.alloc([N], bf16, scope=p, vector=16)
+                            x = air.alloc([N], bf16, scope=p, vector=16)
                             qa = air.alloc([2 * Q], f32, scope=p)
                             y0 = air.alloc([N], bf16, scope=p)
-                            y1 = air.alloc([N], bf16, scope=p)
+                            y1 = air.alloc([N], bf16, scope=p, vector=16)
                             yq = air.alloc([3 * 16], bf16, scope=p)
                             for i, b in zip((0, 1, 2, 5), (acc, xb, x, qa)):
                                 ch[i].get(b)
                             routed(y0, acc, N)
-                            res_add(y1, xb, x, N)
+                            moe_residual_add(y1, xb, x, N)
                             flush(qa, yq)
                             for i, b in zip((0, 1, 3), (y0, y1, yq)):
                                 out[i].put(b)
 
-                    with air.herd([range(1)], name="norm", shape=(1,)) as h:
+                    # the norm's frame is past the 2 KiB default stack
+                    with air.herd(
+                        [range(1)],
+                        name="norm",
+                        shape=(1,),
+                        rounding_mode=rounding,
+                        stack_size=4096,
+                    ) as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            xs = air.alloc([N], bf16, scope=p)
-                            wn = air.alloc([N], bf16, scope=p)
-                            y2 = air.alloc([N], bf16, scope=p)
+                            xs, wn, y2 = (
+                                air.alloc([N], bf16, scope=p, vector=16)
+                                for _ in range(3)
+                            )
                             ch[3].get(xs)
                             ch[4].get(wn)
-                            rms(y2, xs, wn, N)
+                            moe_rms_norm(y2, xs, wn, N, eps, p)
                             out[2].put(y2)
 
     return launch.build(target="npu2")
@@ -141,7 +153,7 @@ def rms_ref(xs, wn, eps):
     return xf / np.sqrt(np.mean(xf * xf) + eps) * wn.astype(np.float64)
 
 
-def run(build_dir, flags, args):
+def run(build_dir, flags, rounding, eps, args):
     build_dir.mkdir(parents=True, exist_ok=True)
     here = os.getcwd()
     os.chdir(build_dir)
@@ -149,7 +161,7 @@ def run(build_dir, flags, args):
         for k in ("moe_glu", "q4k_mvm"):
             common.q36_common.compile_kernel(k, flags)
         be = XRTBackend(instance_name="rounding")
-        art = be.compile(build_module())
+        art = be.compile(build_module(rounding, eps))
         outs = [np.zeros((3, N), bfloat16), np.zeros(48, bfloat16)]
         with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
             res = be.load(art)(*args, *outs)
@@ -196,9 +208,9 @@ def main():
             )
     args = [np.concatenate([acc, qa]), np.stack([xb, x, xs, wn])]
     here = Path.cwd()
-    nearest = run(here / "nearest", common.SIZES, args)
-    default = run(here / "default", [], args)
     eps = float(common.W.EPS)
+    nearest = run(here / "nearest", common.SIZES, "to_nearest_even", eps, args)
+    default = run(here / "default", [], "downward", DEFAULT_EPS, args)
     ok = check("nearest", nearest, want_near, xs, wn, eps, DEFAULT_EPS)
     ok &= check("default", default, want_floor, xs, wn, DEFAULT_EPS, eps)
     print("PASS!" if ok else "failed.")

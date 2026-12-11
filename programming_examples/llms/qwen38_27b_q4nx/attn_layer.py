@@ -35,6 +35,7 @@ from ml_dtypes import bfloat16
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "kernel_tests"))
+sys.path.insert(0, str(HERE.parents[1] / "fused_decode"))
 # llms/ is imported as the air_examples package, not through sys.path
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(HERE.parents[1])
@@ -46,6 +47,7 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from gdn_layer import (  # noqa: E402
     BB,
@@ -66,7 +68,9 @@ from gdn_layer import (  # noqa: E402
     by_column,
     corr,
 )
+from rms_core import moe_rms_norm, residual_add  # noqa: E402
 from rope import rope_weights  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.06
@@ -110,15 +114,7 @@ def build_module(L):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    rms_norm, res_add = k_("q38_ffn", "rms_norm", [i32]), k_(
-        "q38_ffn", "residual_inplace", [i32]
-    )
-    copy_r = k_("q38_ffn", "copy_round", [i32])
     glu_s = k_("q38_ffn", "glu_shared_round", [i32])
-    rope_rd, rope = k_("rope_rounds", "rope_round", [i32]), k_(
-        "rope_rounds", "rope_compute", [i32]
-    )
-    q_pack = k_("rope_rounds", "q_pack")
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv", "attn_kv_blk", [i32, i32])
     fin = k_("attn_kv", "attn_kv_fin")
@@ -252,7 +248,9 @@ def build_module(L):
                     arr.gather(seg, RG_KV + RG_Q + RG_G + RG_O + RG_GU + RG_DN)
                     arr.feed(seg, G_DENSE)
 
-                    with air.herd([range(1)], name="rms", shape=(1,), at=RMS_AT) as h:
+                    with DL.herd(
+                        "rms", RMS_AT, rounding_mode="downward", stack_size=4096
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -263,49 +261,68 @@ def build_module(L):
                             # another is written once per layer: written again
                             # after its send, the compiler holds the send back
                             x, w, xab, xn, mix = (
-                                air.alloc([D], bf16, scope=p) for _ in range(5)
+                                air.alloc([D], bf16, scope=p, vector=16)
+                                for _ in range(5)
                             )
-                            u = air.alloc([arr.round], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             to_rms.get(x)
                             to_rms.get(w)
-                            rms_norm(xab, x, w, D)
+                            moe_rms_norm(xab, x, w, D, W.EPS, p)
                             xn_ch.put(xab)
                             for j in air.sequential(0, RG_O):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(mix, u, j)
-                            res_add(x, mix, D)
+                                DL.copy_round(mix, u, j)
+                            residual_add(x, x, mix, D)
                             to_rms.get(w)
-                            rms_norm(xn, x, w, D)
+                            moe_rms_norm(xn, x, w, D, W.EPS, p)
                             xn_ch.put(xn)
                             for j in air.sequential(0, RG_DN):
                                 arr.out_y.get(u, indices=[0, RMS])
-                                copy_r(mix, u, j)
-                            res_add(x, mix, D)
+                                DL.copy_round(mix, u, j)
+                            residual_add(x, x, mix, D)
                             xs_ch.put(x)
 
-                    with air.herd([range(1)], name="rope", shape=(1,), at=ROPE_AT) as h:
+                    with DL.herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            # [q | k | v]; once roped, q in the units' layout
-                            qkv = air.alloc([QKV], bf16, scope=p)
-                            rw = air.alloc([3 * DH], bf16, scope=p)
-                            q = air.alloc([DQP], bf16, scope=p)
-                            k = air.alloc([DK], bf16, scope=p)
-                            v = air.alloc([DK], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            # [q | k | v]
+                            qkv = air.alloc([QKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([3 * DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQP], bf16, scope=p, vector=16)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             rw_in.get(rw)
                             # k and v come first, into [q | k | v]
                             for j in air.sequential(0, RG_KV):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, RG_Q + j)
+                                DL.copy_round(qkv, u, RG_Q + j)
                             for j in air.sequential(0, RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, j)
-                            rope(q, k, v, qkv, rw, 0)
-                            q_pack(qkv, q)
-                            q_bc.put(qkv, indices=[0])
+                                DL.copy_round(qkv, u, j)
+                            rope_compute(
+                                q,
+                                k,
+                                v,
+                                qkv,
+                                rw,
+                                p,
+                                dh=DH,
+                                rope_dim=W.ROPE_DIM,
+                                kv_heads=NKV,
+                                q_per_group=QR,
+                                q_pad=QHP - QR,
+                                qk_norm="head",
+                                eps=W.EPS,
+                            )
+                            # q in the units' layout, [unit][DH / 8][head][8],
+                            # one KV head a put: a core's DMA steps three ways
+                            for hd in range(NKV):
+                                qh = q[hd * QHP * DH : (hd + 1) * QHP * DH]
+                                qh = qh.reshape(QHP, DH // 8, 8)
+                                q_bc.put(qh.transpose(1, 0, 2), indices=[0])
                             k_out.put(k)
                             v_out.put(v)
 
@@ -357,7 +374,9 @@ def build_module(L):
                                 ll = [air.alloc([16], f32, scope=p) for _ in range(KPU)]
                                 o = air.alloc([QR * DH], bf16, scope=p)
                                 qf = air.alloc([DQP], bf16, scope=p)
-                                q_bc.get(qf, indices=[c])
+                                for hd in range(NKV):
+                                    qh = qf[hd * QHP * DH : (hd + 1) * QHP * DH]
+                                    q_bc.get(qh, indices=[c])
                                 for kk in range(KPU):
                                     hd = c * KPU + kk
                                     qsh[kk][:] = qf[hd * QHP * DH : (hd + 1) * QHP * DH]
@@ -447,7 +466,7 @@ def main():
         return 0
     for k in ("q4k_mvm", "q38_ffn", "gate"):
         common.compile_kernel(k)
-    for k in ("rope_rounds", "attn_qk", "attn_kv"):
+    for k in ("attn_qk", "attn_kv"):
         common.compile_kernel(k, engine=True)
 
     from reference import Reference, rmsnorm, t

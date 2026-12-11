@@ -88,7 +88,6 @@ def build_decode_kernels(out, capacity=1024):
             [Path(__file__).resolve().parent / "kernels", src / "kernels"],
             run,
             env,
-            objects=("proj_qmm", "rms_residual", "glu", "rope"),
         )
     )
     return settings, env, records

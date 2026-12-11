@@ -125,7 +125,7 @@ def _build_qknorm_2d(
       (in_2d: [outer_rows, outer_cols], weight: [head_dim], out_2d: same as in)
 
     Same row walk as _build_rope_2d, with a normalise in place of the rotate.
-    The accumulate is f32 -- the square is widened before the reduction and the
+    The accumulate is f32 -- the row is widened before it is squared, and the
     rsqrt runs in f32 -- which is where this differs from _build_rms_1d's bf16
     accumulate; that is numerics, so it is kept.
     """
@@ -184,7 +184,8 @@ def _build_qknorm_2d(
                                     local_row + (tx * herd_y + ty) * rows_per_tile
                                 ) * head_dim
                                 ops.load(row, in_flat[r : r + head_dim])
-                                acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
+                                x = ops.cast(row[:], f32)
+                                acc[:] = ops.reduce_add(x * x)
                                 rstd[:] = ops.cast(
                                     ops.rsqrt(acc[:] / head_dim + eps), dtype
                                 )
@@ -249,7 +250,8 @@ def _build_qknorm_1d(
                                     local_row + (tx * herd_y + ty) * rows_per_tile
                                 ) * head_dim
                                 ops.load(row, IN[r : r + head_dim])
-                                acc[:] = ops.reduce_add(ops.cast(row[:] * row[:], f32))
+                                x = ops.cast(row[:], f32)
+                                acc[:] = ops.reduce_add(x * x)
                                 rstd[:] = ops.cast(
                                     ops.rsqrt(acc[:] / head_dim + eps), dtype
                                 )

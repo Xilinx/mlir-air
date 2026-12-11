@@ -231,6 +231,8 @@ _MODELS = {
         # fewest lm-head waves this model can be built with. Each wave is a
         # host-armed barrier, hence "fewest" is the direction to want.
         UNI_LM=7,  # lm-head waves (vocab chunks) in the unified sequence
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Gemma3-4B (text): mirrors the ONE built FLM reference (gemma_npu_bin).
     # PAIR_ROWS=1 -> FLM-gemma NON-PAIRED proj egress (each CT emits 1 block ->
@@ -301,6 +303,8 @@ _MODELS = {
         # VOCAB_CHUNK_I2=9 (env) to match this UNI_LM.
         UNI_LM=14,  # vocab chunks per LM head (VOCAB_CHUNK_I2=9)
         VOCAB_CHUNK_I2=9,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Phi-4-mini-instruct. Attention topology and per-phase block counts are
     # IDENTICAL to llama-3.2-3b (K=3072, M=5120, 8 kv heads, 2x4x1, DH=128), so
@@ -335,6 +339,8 @@ _MODELS = {
         # Paired with VOCAB_CHUNK_I2=18 below; the assert after the
         # table holds the two together.
         UNI_LM=11,  # vocab chunks per LM head (VOCAB_CHUNK_I2=18)
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen3-8B: same paired-egress topology as the llama entries (ATTN_IMPL_2x4x1,
     # DH=128, PAIR_ROWS=2), plus Qwen3's per-head QK-norm. Only the dims grow.
@@ -371,6 +377,8 @@ _MODELS = {
         # 32 layers of K=4096 weights exceed the 4 GiB a uint32 BD offset can
         # address in ONE buffer (every logit came back NaN); split them.
         DECODE_WGROUP=9,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen2.5-7B-Instruct: the first HAS_QKV_BIAS model on this engine (q/k/v_proj
     # carry a bias, added in-place before RoPE from a slab at rope_w+DH -- see
@@ -409,6 +417,8 @@ _MODELS = {
         VOCAB_CHUNK_I2=7,
         DECODE_STACK=6144,  # K=4096, as qwen3-8b
         DECODE_WGROUP=7,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen2.5-3B-Instruct: same family as qwen2.5-7b, one third the width, and
     # the only entry with 2 kv heads -- so the only one whose attention herd is
@@ -445,6 +455,8 @@ _MODELS = {
         # decode dispatch on a Krackan NPU -- 0 of 13 complete, at every context
         # from 1024 to 32768; off completes 10 of 10. Costs ~16% decode on Strix.
         W_DUAL_CHAN=0,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Qwen3-4B: the DFlash target (see docs/DFlashFeasibility.md). Qwen3 QK-norm
     # like qwen3-8b, but with the DECOUPLED q dim the bf16 llms/qwen3_4b example
@@ -484,6 +496,8 @@ _MODELS = {
         # table holds the two together.
         UNI_LM=10,  # vocab chunks per LM head (VOCAB_CHUNK_I2=30)
         VOCAB_CHUNK_I2=30,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # Llama-3.1-8B: same attention topology as 1B/3B (2x4x1, 8 kv heads, DH=128),
     # so the per-CU KV geometry is unchanged; only the proj/FFN widths grow. Like
@@ -525,6 +539,8 @@ _MODELS = {
         # 32 layers + lm-head are 4.375 GiB, over the 4 GiB one BO can address
         # (it wrapped: every logit NaN). 8 gives four 0.9 GiB groups.
         DECODE_WGROUP=8,
+        # Its kernels are built with -DDECODE_ROUND_NEAREST.
+        ROUNDING="to_nearest_even",
     ),
     # ===== LFM2-1.2B: a HYBRID conv-attention decoder, whole model ==========
     #
@@ -685,6 +701,8 @@ _MODELS["phi2-local"] = dict(
     UNI_LM=5,
     VOCAB_CHUNK_I2=12,
     PARALLEL_RESIDUAL=True,
+    NORM_DIM=2560,
+    RMS_EPS=1e-5,
 )
 _MODELS["mistral7b-v03"] = dict(
     _MODELS["llama-3.1-8b"],
@@ -1223,6 +1241,10 @@ COALESCE = 1
 # Core stack. At K=4096 (qwen3-8b) the seven K-wide L1 activation buffers leave
 # under 8 KiB, so that geometry lowers it; every other model keeps 10240.
 STACK_SIZE = MODEL["DECODE_STACK"]
+# The rms herd calls no C++ kernel, so it does not need the stack the kernels'
+# deepest frame sets for the other herds, and its row buffers need the space at
+# K=4096. aiecc measures each core's stack and refuses one that is too small.
+RMS_STACK_SIZE = min(4096, STACK_SIZE)
 # The attention K and V memtile rings are decoupled (the reference mem_3_1:
 # separate k_mem_buffer / v_mem_buffer, filled by SEPARATE S2MM = inKV_K /
 # inKV_V), so the qk core's K supply is not lock-chained to the kv core's V
@@ -1622,8 +1644,8 @@ CONV_ST_LAYER = 2 * CONV_DIM if CONV_MIXER else 0
 # groups come after the weight groups. With a single group the emitted IR does
 # not change.
 from kv_bos import BO_REACH_ELEMS, kv_groups
-from rms_core import residual_add, rms_norm
-from rope_core import rope_compute, zero_qkv
+from rms_core import layer_norm, residual_add, rms_norm
+from rope_core import phi_rope, rope_compute, zero_qkv
 from shortconv import shortconv_compute, shortconv_stage
 
 
@@ -1920,22 +1942,7 @@ def build_module():
         # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
         # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
         if MODEL.get("PARALLEL_RESIDUAL"):
-            phi_norm = _kernel(
-                "phi_norm", [rms_l1, rms_l1, rms_l1, rms_l1, i32], "rms_residual.o"
-            )
-            phi_merge = _kernel(
-                "phi_merge", [rms_l1, rms_l1, rms_l1, rms_l1], "rms_residual.o"
-            )
-            phi_save_attention = _kernel(
-                "phi_save_attention", [rms_l1, rms_l1], "rms_residual.o"
-            )
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-            # Phi-2's own rope kernel (interleaved heads); the rest use rope_core.
-            phi_rope = _kernel(
-                "rope_compute",
-                [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-                "rope.o",
-            )
         else:
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
 
@@ -3436,7 +3443,9 @@ def build_module():
                     a_v = _rbuf(DK)
                     _rope_args = (a_q, a_k, a_v, a_qkv, a_lut, _scope)
                     if MODEL.get("PARALLEL_RESIDUAL"):
-                        phi_rope(a_q, a_k, a_v, a_qkv, a_lut, _arm)
+                        phi_rope(a_q, a_qkv, a_lut, DQ_PADDED // DH_A, DH_A)
+                        phi_rope(a_k, a_qkv, a_lut, DK // DH_A, DH_A, x_off=DQ_PADDED)
+                        a_v[0:DK] = a_qkv[DQ_PADDED + DK : DQ_PADDED + 2 * DK]
                     elif HYBRID_MIXER:
                         # A ShortConv wave has no attention, but q/k/v are
                         # sent on every wave, so they must be defined.
@@ -3481,7 +3490,6 @@ def build_module():
                         range(1),
                         name="rope",
                         at=(RMS_PCOL, 3),
-                        link_with="rope.o" if MODEL.get("PARALLEL_RESIDUAL") else None,
                         rounding_mode=MODEL.get("ROUNDING", "downward"),
                         params=[air_api.rtp(_arm_rope)],
                     )
@@ -5010,20 +5018,24 @@ def build_module():
                         # the second receive on outY reuses its physical L1 buffer.
                         def _pbuf():
                             return air_api.alloc(
-                                [K], api_types.bf16, scope=_rms_h.private()
+                                [K], api_types.bf16, scope=_rms_h.private(), vector=16
                             )
 
                         x, w, b, xn = (_pbuf() for _ in range(4))
                         _CH["rmsX"].get(x, indices=[0])
                         _CH["rmsW"].get(w, indices=[0])
                         _CH["rmsW2"].get(b, indices=[0])
-                        phi_norm(xn, x, w, b, _arm)
+                        d = MODEL["NORM_DIM"]
+                        layer_norm(xn, x, w, b, d, RMS_EPS, _rms_h.private())
+                        # The bias columns of every projection read a constant 1.
+                        xn[d:K] = 0.0
+                        xn[d : d + 1] = 1.0
                         _xn_refeed(xn, _arm)
                         op, saved = _pbuf(), _pbuf()
                         _CH["outY"].get(
                             op[0 : OPROJ_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        phi_save_attention(saved, op)
+                        saved[0:K] = op[0:K]
                         air_api.dealloc(op)
                         refeed(REFEED[GATEUP_PHASE], lambda: _CH["xnorm"].put(xn[0:K]))
                         for buf in (xn, w, b):
@@ -5032,7 +5044,7 @@ def build_module():
                         _CH["outY"].get(
                             down[0 : DOWN_RNDS * PAYLOAD], indices=[0, RMS_DEST]
                         )
-                        phi_merge(result, x, saved, down)
+                        result[0:K] = (saved[0:K] + down[0:K]) + x[0:K]
                         for buf in (x, saved, down):
                             air_api.dealloc(buf)
                         _CH["layerOut"].put(result[0 : DOWN_RNDS * PAYLOAD])
@@ -5230,6 +5242,7 @@ def build_module():
                     at=(RMS_PCOL, 2),
                     params=[air_api.rtp(_arm_rms)],
                     rounding_mode=MODEL.get("ROUNDING", "downward"),
+                    stack_size=RMS_STACK_SIZE,
                 )
                 _rms_h.body(_rms_body)
 

@@ -23,6 +23,7 @@
 #include "mlir/IR/Iterators.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 
@@ -325,36 +326,39 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return operands;
   };
-  // walkConsumers=true unions accesses from `o`'s transitive async-token
-  // consumers (required for sync primitives, #1559). Must be false on the
-  // source side or the source inherits its own sink's accesses.
-  auto getAllMemrefsAccessedByOp =
-      [](Operation *o, bool walkConsumers,
-         llvm::function_ref<SmallVector<Value>(Operation *)> accessFn) {
-        llvm::SetVector<Value> memrefs;
-        for (Value v : accessFn(o))
-          memrefs.insert(v);
-        SmallVector<Region *> regions;
-        for (auto &region : o->getRegions())
-          regions.push_back(&region);
-        if (walkConsumers && isa<air::AsyncOpInterface>(o)) {
-          llvm::SetVector<Operation *> consumers;
-          air::walkAsyncTokenConsumers(o, consumers);
-          for (auto user : consumers) {
-            for (Value v : accessFn(user))
-              memrefs.insert(v);
-            for (auto &region : user->getRegions())
-              regions.push_back(&region);
-          }
-        }
-        for (auto region : regions) {
-          visitUsedValuesDefinedAbove(*region, [&](OpOperand *use) {
-            if (llvm::is_contained(accessFn(use->getOwner()), use->get()))
-              memrefs.insert(use->get());
-          });
-        }
-        return memrefs;
-      };
+  // The memrefs `o` reads and writes, in its regions too. `consumers`, `o`'s
+  // transitive async-token consumers, add theirs (required for sync
+  // primitives, #1559); the source side passes none, or the source inherits
+  // its own sink's accesses.
+  auto getAllMemrefsAccessedByOp = [&getAllReadAccess, &getAllWriteAccess](
+                                       Operation *o,
+                                       ArrayRef<Operation *> consumers,
+                                       llvm::SetVector<Value> &reads,
+                                       llvm::SetVector<Value> &writes) {
+    SmallVector<Region *> regions;
+    for (Operation *x :
+         llvm::concat<Operation *const>(ArrayRef<Operation *>(o), consumers)) {
+      reads.insert_range(getAllReadAccess(x));
+      writes.insert_range(getAllWriteAccess(x));
+      for (auto &region : x->getRegions())
+        regions.push_back(&region);
+    }
+    llvm::DenseMap<Operation *,
+                   std::pair<SmallVector<Value>, SmallVector<Value>>>
+        accessesOf;
+    for (auto region : regions) {
+      visitUsedValuesDefinedAbove(*region, [&](OpOperand *use) {
+        Operation *owner = use->getOwner();
+        auto [it, fresh] = accessesOf.try_emplace(owner);
+        if (fresh)
+          it->second = {getAllReadAccess(owner), getAllWriteAccess(owner)};
+        if (llvm::is_contained(it->second.first, use->get()))
+          reads.insert(use->get());
+        if (llvm::is_contained(it->second.second, use->get()))
+          writes.insert(use->get());
+      });
+    }
+  };
   auto getAllSymbolRefAccess = [](Operation *o) {
     SmallVector<SymbolRefAttr> result;
     for (NamedAttribute attr : o->getAttrs()) {
@@ -415,6 +419,15 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // Nothing to drop or flatten.
   if (op.getAsyncDependencies().empty())
     return failure();
+  // The sink's transitive async-token consumers.
+  std::optional<llvm::SetVector<Operation *>> sinkConsumers;
+  auto getSinkConsumers = [&]() -> llvm::SetVector<Operation *> & {
+    if (!sinkConsumers) {
+      sinkConsumers.emplace();
+      air::walkAsyncTokenConsumers(op.getOperation(), *sinkConsumers);
+    }
+    return *sinkConsumers;
+  };
   // What the sink touches, worked out only once a dependency needs it.
   std::optional<llvm::SetVector<Value>> memrefsReadBySinkOp,
       memrefsWrittenBySinkOp;
@@ -422,10 +435,13 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   auto analyzeSink = [&]() {
     if (memrefsReadBySinkOp)
       return;
-    memrefsReadBySinkOp = getAllMemrefsAccessedByOp(
-        op.getOperation(), /*walkConsumers=*/true, getAllReadAccess);
-    memrefsWrittenBySinkOp = getAllMemrefsAccessedByOp(
-        op.getOperation(), /*walkConsumers=*/true, getAllWriteAccess);
+    memrefsReadBySinkOp.emplace();
+    memrefsWrittenBySinkOp.emplace();
+    getAllMemrefsAccessedByOp(op.getOperation(),
+                              isa<air::AsyncOpInterface>(op.getOperation())
+                                  ? getSinkConsumers().getArrayRef()
+                                  : ArrayRef<Operation *>(),
+                              *memrefsReadBySinkOp, *memrefsWrittenBySinkOp);
     resourcesUsedBySinkOp = getSymbolRefsUsedByOp(op.getOperation());
   };
   // make a list of new async token operands. Flatten transitive WaitAllOp
@@ -470,24 +486,134 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   // Whether the sink, or an op waiting for it, uses a value (other than a
   // token) that `def` defines.
   std::optional<llvm::SetVector<Operation *>> sinkAndConsumers;
-  auto sinkUsesResultOf = [&](Operation *def) {
+  auto getSinkAndConsumers = [&]() -> llvm::SetVector<Operation *> & {
     if (!sinkAndConsumers) {
       sinkAndConsumers.emplace();
       sinkAndConsumers->insert(op.getOperation());
-      air::walkAsyncTokenConsumers(op.getOperation(), *sinkAndConsumers);
+      sinkAndConsumers->insert_range(getSinkConsumers());
     }
-    auto definedByDef = [def](Value v) {
-      return v.getDefiningOp() == def && !isa<air::AsyncTokenType>(v.getType());
-    };
-    for (Operation *user : *sinkAndConsumers) {
-      if (llvm::any_of(user->getOperands(), definedByDef))
-        return true;
-      llvm::SetVector<Value> above;
-      getUsedValuesDefinedAbove(user->getRegions(), above);
-      if (llvm::any_of(above, definedByDef))
-        return true;
+    return *sinkAndConsumers;
+  };
+  // Found from the uses: by such an op, or inside one that `def` is not in.
+  auto sinkUsesResultOf = [&](Operation *def) {
+    auto &users = getSinkAndConsumers();
+    for (Value v : def->getResults()) {
+      if (isa<air::AsyncTokenType>(v.getType()))
+        continue;
+      for (Operation *owner : v.getUsers())
+        for (Operation *a = owner; a; a = a->getParentOp())
+          if (users.contains(a) && (a == owner || !a->isAncestor(def)))
+            return true;
     }
     return false;
+  };
+  // The sink and the ops waiting for it, also through a yielded token: the
+  // parent's result waits for it. The parent itself is not added, as it holds
+  // ops that may run first.
+  std::optional<llvm::SetVector<Operation *>> sinkAndWaiters;
+  auto getSinkAndWaiters = [&]() -> llvm::SetVector<Operation *> & {
+    if (!sinkAndWaiters) {
+      sinkAndWaiters.emplace();
+      sinkAndWaiters->insert(op.getOperation());
+      SmallVector<Operation *> roots = {op.getOperation()};
+      while (!roots.empty()) {
+        llvm::SetVector<Operation *> found;
+        air::walkAsyncTokenConsumers(roots.pop_back_val(), found);
+        for (Operation *c : found) {
+          if (!sinkAndWaiters->insert(c))
+            continue;
+          Operation *parent = c->getParentOp();
+          if (isa<scf::YieldOp, affine::AffineYieldOp>(c) &&
+              isa<scf::IfOp, scf::ForOp, affine::AffineIfOp,
+                  affine::AffineForOp>(parent))
+            roots.push_back(parent);
+        }
+      }
+    }
+    return *sinkAndWaiters;
+  };
+  // When an op holding channel transfers has finished, so have the accesses
+  // of the transfers' other ends: a conflict of those with the sink orders
+  // the op before the sink. Other ends in the sink, or in an op waiting for
+  // it, finish only after the sink has started, so they order nothing here.
+  // Nor do other ends that another op the sink waits for has itself waited
+  // for: that op orders them.
+  // Whether `before`'s token completes only after `inner`, an op nested in
+  // it: a hierarchy op finishes its body first; a loop, a branch or a
+  // parallel op only what its terminator's tokens wait for.
+  auto tokenAwaits = [](Operation *before, Operation *inner) {
+    Operation *root = inner;
+    for (Operation *p = inner; p && p != before; p = p->getParentOp())
+      if (isa<air::HierarchyInterface>(p))
+        root = p;
+    if (root == before || isa<air::HierarchyInterface>(before))
+      return true;
+    llvm::SmallPtrSet<Operation *, 4> seen;
+    SmallVector<Operation *> roots = {root};
+    while (!roots.empty()) {
+      llvm::SetVector<Operation *> found;
+      air::walkAsyncTokenConsumers(roots.pop_back_val(), found);
+      for (Operation *c : found) {
+        if (!isa<scf::YieldOp, affine::AffineYieldOp, scf::ReduceOp>(c))
+          continue;
+        Operation *parent = c->getParentOp();
+        if (parent == before)
+          return true;
+        if (before->isAncestor(parent) && seen.insert(parent).second)
+          roots.push_back(parent);
+      }
+    }
+    return false;
+  };
+  std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
+  auto otherEndsConflict = [&](Operation *o) {
+    llvm::SetVector<Value> reads, writes;
+    o->walk([&](air::ChannelInterface ch) {
+      if (!channelOps) {
+        channelOps.emplace();
+        Operation *scope = op->template getParentOfType<FunctionOpInterface>();
+        if (!scope)
+          scope = op->template getParentOfType<ModuleOp>();
+        if (!scope)
+          return;
+        scope->walk([&](air::ChannelInterface c) {
+          (*channelOps)[c.getChanName()].push_back(c.getOperation());
+        });
+      }
+      bool isPut = isa<air::ChannelPutOp>(ch.getOperation());
+      for (Operation *other : (*channelOps)[ch.getChanName()]) {
+        if (isa<air::ChannelPutOp>(other) == isPut)
+          continue;
+        if (llvm::any_of(getSinkAndWaiters(), [&](Operation *later) {
+              return later->isAncestor(other);
+            }))
+          continue;
+        if (llvm::any_of(op.getAsyncDependencies(), [&](Value dep) {
+              Operation *before = dep.getDefiningOp();
+              return before && before != o && before->isAncestor(other) &&
+                     tokenAwaits(before, other);
+            }))
+          continue;
+        for (Value v : getAllReadAccess(other))
+          reads.insert(v);
+        for (Value v : getAllWriteAccess(other))
+          writes.insert(v);
+      }
+    });
+    if (reads.empty() && writes.empty())
+      return false;
+    analyzeSink();
+    auto anyAlias = [&](const llvm::SetVector<Value> &as,
+                        const llvm::SetVector<Value> &bs) {
+      for (Value a : as)
+        for (Value b : bs)
+          if (mayAlias(a, b))
+            return true;
+      return false;
+    };
+    return anyAlias(writes, *memrefsReadBySinkOp) ||
+           anyAlias(reads, *memrefsWrittenBySinkOp) ||
+           anyAlias(writes, *memrefsWrittenBySinkOp);
   };
   llvm::SetVector<Value> newAsyncDeps; // don't include duplicates
   SmallVector<Value> directDeps;
@@ -501,11 +627,17 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       continue;
     // don't include any false (RAR) dependencies
     if (v.getDefiningOp() && !sinkUsesResultOf(v.getDefiningOp())) {
-      auto memrefsReadBySourceOp = getAllMemrefsAccessedByOp(
-          v.getDefiningOp(), /*walkConsumers=*/false, getAllReadAccess);
-      auto memrefsWrittenBySourceOp = getAllMemrefsAccessedByOp(
-          v.getDefiningOp(), /*walkConsumers=*/false, getAllWriteAccess);
-      auto resourcesUsedBySourceOp = getSymbolRefsUsedByOp(v.getDefiningOp());
+      llvm::SetVector<Value> memrefsReadBySourceOp, memrefsWrittenBySourceOp;
+      getAllMemrefsAccessedByOp(v.getDefiningOp(), {}, memrefsReadBySourceOp,
+                                memrefsWrittenBySourceOp);
+      // Whether v's op uses a symbol the sink uses; needs analyzeSink().
+      auto sharesResource = [&]() {
+        return !resourcesUsedBySinkOp->empty() &&
+               llvm::any_of(getSymbolRefsUsedByOp(v.getDefiningOp()),
+                            [&resourcesUsedBySinkOp](SymbolRefAttr r) {
+                              return resourcesUsedBySinkOp->contains(r);
+                            });
+      };
       bool sourceOpTouchesMemref =
           llvm::range_size(llvm::concat<Value>(memrefsReadBySourceOp,
                                                memrefsWrittenBySourceOp)) != 0;
@@ -519,11 +651,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
       // a resource with the sink.
       if (i >= numListed && !(sourceOpTouchesMemref && sinkOpTouchesMemref)) {
         analyzeSink();
-        bool sharesResource = llvm::any_of(
-            resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
-              return llvm::is_contained(*resourcesUsedBySinkOp, r);
-            });
-        if (!sharesResource) {
+        if (!sharesResource() && !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;
@@ -538,19 +666,12 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
                 return true;
           return false;
         };
-        bool RAWNotFound =
-            !anyAlias(memrefsWrittenBySourceOp, *memrefsReadBySinkOp);
-        bool WARNotFound =
-            !anyAlias(memrefsReadBySourceOp, *memrefsWrittenBySinkOp);
-        bool WAWNotFound =
-            !anyAlias(memrefsWrittenBySourceOp, *memrefsWrittenBySinkOp);
-        bool noSharedResource = llvm::none_of(
-            resourcesUsedBySourceOp, [&resourcesUsedBySinkOp](SymbolRefAttr r) {
-              return llvm::is_contained(*resourcesUsedBySinkOp, r);
-            });
-        // No conflict with v's op itself, but the ops v waits for may
-        // conflict: wait for those instead.
-        if (RAWNotFound && WARNotFound && WAWNotFound && noSharedResource) {
+        // No RAW, WAR, WAW or resource conflict with v's op itself, but the
+        // ops v waits for may conflict: wait for those instead.
+        if (!anyAlias(memrefsWrittenBySourceOp, *memrefsReadBySinkOp) &&
+            !anyAlias(memrefsReadBySourceOp, *memrefsWrittenBySinkOp) &&
+            !anyAlias(memrefsWrittenBySourceOp, *memrefsWrittenBySinkOp) &&
+            !sharesResource() && !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);
           continue;

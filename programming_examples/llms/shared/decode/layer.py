@@ -17,9 +17,47 @@ def wave_loop(n):
     return air.sequential(0, n)
 
 
-def herd(name, at, params=()):
-    """A one-core herd at `at`."""
-    return air.herd([range(1)], name=name, shape=(1,), at=at, params=list(params))
+def herd(name, at, params=(), rounding_mode=None, stack_size=None):
+    """A one-core herd at `at`; rounding_mode and stack_size as air.herd's."""
+    return air.herd(
+        [range(1)],
+        name=name,
+        shape=(1,),
+        at=at,
+        params=list(params),
+        rounding_mode=rounding_mode,
+        stack_size=stack_size,
+    )
+
+
+LANES = 16
+
+
+def copy_round(dst, rnd, j):
+    """dst[n j ..] = rnd, n = len(rnd): a round set into the buffer it assembles."""
+    n = rnd.shape[0]
+    for i in air.sequential(0, n, LANES):
+        dst[n * j + i : n * j + i + LANES] = rnd[i : i + LANES]
+
+
+def add_round(x, rnd, j):
+    """x[n j ..] += rnd, n = len(rnd): a projection's round added in place."""
+    n = rnd.shape[0]
+    for i in air.sequential(0, n, LANES):
+        x[n * j + i : n * j + i + LANES] = (
+            x[n * j + i : n * j + i + LANES] + rnd[i : i + LANES]
+        )
+
+
+def q_pack(qp, q, kv_heads, qh, dh):
+    """q [kv_heads * qh][dh] into the attention units' layout,
+    [unit][dh / 8][qh][8]. qp is allocated with vector=8."""
+    for u in air.sequential(0, kv_heads):
+        for h in air.sequential(0, qh):
+            for dc in air.sequential(0, dh // 8):
+                o = u * qh * dh + dc * qh * 8 + h * 8
+                s = (u * qh + h) * dh + dc * 8
+                qp[o : o + 8] = q[s : s + 8]
 
 
 def l2(seg, shape, col, dt=bf16):

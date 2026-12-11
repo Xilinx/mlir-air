@@ -322,6 +322,10 @@ def build_module(nl):
                             stg = air.alloc([STG], f32, scope=p)
                             yp = air.alloc([YW], f32, scope=p)
                             cb = air.alloc([128], i32, scope=p)
+                            # core B receives the cascade into its own buffer:
+                            # a put and a get on one buffer in the two branches
+                            # cannot be ordered
+                            cr = air.alloc([128], i32, scope=p)
                             # the sum phases' grid exponents, a byte per row and 8 dims
                             gs = air.alloc([4 * (D // 32)], f32, scope=p)
                             xr = air.alloc([512], f32, scope=p)
@@ -340,8 +344,8 @@ def build_module(nl):
                                         rcasc.put(cb, indices=[0])
                                 with a_.otherwise():
                                     for k in air.sequential(0, n):
-                                        rcasc.get(cb, indices=[0])
-                                        res_gaddc(cb, hh, gs, k, nrg)
+                                        rcasc.get(cr, indices=[0])
+                                        res_gaddc(cr, hh, gs, k, nrg)
                                 res_ungrid(hh, gs)
 
                             res_init(cnt, lay)
@@ -375,8 +379,8 @@ def build_module(nl):
                                 res_tfwd(cnt, cb)
                                 rcasc.put(cb, indices=[0])
                             with a_.otherwise():
-                                rcasc.get(cb, indices=[0])
-                                res_tget(cb, cnt)
+                                rcasc.get(cr, indices=[0])
+                                res_tget(cr, cnt)
                             for _t in air.sequential(0, coerce_index(cnt[8])):
                                 for k in air.sequential(0, NCB):
                                     res_x2(hh, n2, cnt, xr, k)

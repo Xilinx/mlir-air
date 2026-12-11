@@ -178,7 +178,7 @@ pipeline = (
             "cse",
             "air-fuse-channels",
             "func.func(air-fuse-alloc-dealloc)",
-            "func.func(air-shrink-memref-sizes-by-access)",
+            "air-shrink-memref-sizes-by-access",
             "air-label-scf-for-to-ping-pong",
             "air-ping-pong-transform",
             "air-place-herds{num-rows="

@@ -60,6 +60,7 @@ from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from rope import rope_weights  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 R, RB, BB, D, I, E = G.R, G.RB, G.BB, G.D, G.I, G.E
 NCOL, TURNS, HD, NV, NCH, SLOT = G.NCOL, G.TURNS, G.HD, G.NV, G.NCH, G.SLOT
@@ -90,15 +91,11 @@ def build_module(waves, maxl):
     )
     step = k_("q4k_mvm", "q4k_step", [i32])
     flush = k_("q4k_mvm", "q4k_flush")
-    rms_norm = k_("moe_glu", "rms_norm", [i32])
-    res_add = k_("moe_glu", "residual_add", [i32])
-    copy_r = k_("moe_glu", "copy_round", [i32])
     sg_dot = k_("moe_glu", "shared_gate_dot", [i32])
     sg_apply = k_("moe_glu", "shared_gate_apply", [i32])
     glu_s = k_("moe_glu", "glu_shared_round", [i32])
     glu_e = k_("moe_glu", "glu_expert_round", [i32])
     acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    copy_up = k_("moe_glu", "copy_up")
     acc_zero = k_("moe_glu", "acc_zero", [i32])
     out_k = k_("moe_glu", "moe_out", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
@@ -115,23 +112,16 @@ def build_module(waves, maxl):
     dn = k_("gate", "dn_norm_rhv")
     gsilu = k_("gate", "gate_silu", [i32])
     gsig = k_("gate", "gate_sigmoid", [i32])
-    rope_rd = k_("rope_rounds", "rope_round", [i32])
-    rope = k_("rope_rounds", "rope_compute", [i32])
-    q_pack = k_("rope_rounds", "q_pack")
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     o_nat = k_("attn_kv_q36", "o_natural")
     K = types.SimpleNamespace(
-        rms_norm=rms_norm,
-        res_add=res_add,
-        copy_r=copy_r,
         sg_dot=sg_dot,
         sg_apply=sg_apply,
         glu_s=glu_s,
         glu_e=glu_e,
         acc_r=acc_r,
-        copy_up=copy_up,
         acc_zero=acc_zero,
         out_k=out_k,
         r_zero=r_zero,
@@ -292,6 +282,7 @@ def build_module(waves, maxl):
                         (to_rms, xn_ch, xs_ch, RMS),
                         K,
                         shared=G.RG_SDN,
+                        eps=W.EPS,
                     )
 
                     # ---- alpha / beta (GDN layers) and the router GEMV
@@ -352,33 +343,49 @@ def build_module(waves, maxl):
                     GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), K, GATE)
 
                     # ---- RoPE (attention layers)
-                    with herd("rope", ROPE_AT) as h:
+                    with herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             # room for the padded rows too: a loop that
                             # only takes rounds loses its count
-                            qkv = air.alloc([G.RG_QKV * arr.round], bf16, scope=p)
-                            rw = air.alloc([3 * DH], bf16, scope=p)
-                            q = air.alloc([DQ], bf16, scope=p)
-                            qp = air.alloc([DQ], bf16, scope=p)
-                            k = air.alloc([DK], bf16, scope=p)
-                            v = air.alloc([DK], bf16, scope=p)
+                            qkv = air.alloc(
+                                [G.RG_QKV * arr.round], bf16, scope=p, vector=16
+                            )
+                            rw = air.alloc([3 * DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQ], bf16, scope=p, vector=16)
+                            qp = air.alloc([DQ], bf16, scope=p, vector=8)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             rw_in.get(rw)
                             for jj in air.sequential(0, A.RG_KV):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, A.RG_Q + jj)
+                                DL.copy_round(qkv, u, A.RG_Q + jj)
                             for jj in air.sequential(0, A.RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, jj)
+                                DL.copy_round(qkv, u, jj)
                             # the padded rows
                             for jj in air.sequential(0, G.RG_QKV - A.RG_KV - A.RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, A.RG_KV + A.RG_Q + jj)
-                            rope(q, k, v, qkv, rw, 0)
-                            q_pack(qp, q)
+                                DL.copy_round(qkv, u, A.RG_KV + A.RG_Q + jj)
+                            rope_compute(
+                                q,
+                                k,
+                                v,
+                                qkv,
+                                rw,
+                                p,
+                                dh=DH,
+                                rope_dim=W.ROPE_DIM,
+                                kv_heads=NCU,
+                                q_per_group=QH,
+                                q_pad=0,
+                                qk_norm="head",
+                                eps=W.EPS,
+                            )
+                            DL.q_pack(qp, q, NCU, QH, DH)
                             q_bc.put(qp, indices=[0])
                             k_out.put(k)
                             v_out.put(v)
@@ -677,8 +684,7 @@ def compile_all(waves, maxl):
         "ab_router",
     ):
         common.compile_kernel(k)
-    for k in ("rope_rounds", "attn_qk"):
-        common.compile_kernel(k, engine=True)
+    common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max
     common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
     art = XRTBackend(instance_name="decode", output_format="elf").compile(

@@ -3173,11 +3173,12 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
     }
 
     // With skipZeroStride a loop whose induction variable reaches no offset is
-    // folded as a dropped stride-0 dimension: one send per fill. A buffer
-    // filled once per launch iteration and re-sent every trip (an A- or
-    // B-stationary GEMM tile) needs every send, so leave the loop to
-    // AIRUnrollScfForIntoBDChain, which counts them in the memtile lock.
-    if (skipZeroStride && isa<air::ChannelPutOp>(channel_op)) {
+    // folded as a dropped stride-0 dimension: one transfer instead of one per
+    // trip. A buffer filled once per launch iteration and re-sent every trip
+    // (an A- or B-stationary GEMM tile) needs every send, and a core's get
+    // needs every receive, since the core takes each one; leave those loops
+    // to AIRUnrollScfForIntoBDChain, which keeps the count.
+    if (skipZeroStride) {
       Value iv = for_op.getInductionVar();
       auto reachesIV = [&](Value v) {
         SmallVector<Value> worklist{v};
@@ -3198,7 +3199,9 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
         return false;
       };
       if (llvm::none_of(offsets, reachesIV) &&
-          isFilledOncePerLaunchIteration(for_op))
+          ((isa<air::ChannelGetOp>(channel_op) &&
+            channel_op->getParentOfType<air::HerdOp>()) ||
+           isFilledOncePerLaunchIteration(for_op)))
         return failure();
     }
 
@@ -9207,7 +9210,14 @@ public:
   }
 
   void runOnOperation() override {
-    auto func = getOperation();
+    // A module pass, though it fuses one function at a time: it updates the
+    // declaration a func.call reaches, which other functions may call too.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp func) {
     runPreProcPatterns(func);
     RewritePatternSet patterns(func.getContext());
     if (clFusionScope == "segment")
@@ -9694,7 +9704,15 @@ public:
   }
 
   void runOnOperation() override {
-    auto func = getOperation();
+    // A module pass, though it optimizes one function at a time: deciding to
+    // unroll a loop counts a channel's puts in the whole module, which a pass
+    // run on other functions at the same time would be rewriting.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp func) {
 
     if (func.isExternal())
       return;
@@ -10952,7 +10970,15 @@ public:
   }
 
   void runOnOperation() override {
-    auto func = getOperation();
+    // A module pass, though it optimizes one function at a time: deciding to
+    // unroll a loop counts a channel's puts in the whole module, which a pass
+    // run on other functions at the same time would be rewriting.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp func) {
     auto device = AIE::symbolizeAIEDevice(clDevice);
     if (!device) {
       func.emitOpError("Invalid aie.device option");
@@ -11858,8 +11884,15 @@ public:
     registry.insert<scf::SCFDialect, air::airDialect>();
   }
   void runOnOperation() override {
+    // A module pass, though it shrinks one function at a time: it updates the
+    // declaration a func.call reaches, which other functions may call too.
+    SmallVector<func::FuncOp> funcs(getOperation().getOps<func::FuncOp>());
+    for (func::FuncOp f : funcs)
+      runOnFunction(f);
+  }
+
+  void runOnFunction(func::FuncOp funcOp) {
     MLIRContext *ctx = &getContext();
-    auto funcOp = getOperation();
     RewritePatternSet patterns(&getContext());
     patterns.insert<ShrinkMemrefSizesByAccessPattern,
                     UpdateSubViewOutputTypeAfterMemrefShrinkage,
