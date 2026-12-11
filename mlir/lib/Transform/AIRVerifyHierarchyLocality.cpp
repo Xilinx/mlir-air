@@ -20,6 +20,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
 using namespace mlir;
@@ -646,6 +647,14 @@ static bool stridesKeepInstancesApart(
   // Two iterations meet if their starts are a nonzero distance apart that
   // two addresses of one footprint also are. A distance of zero between
   // distinct iterations means they start together.
+  int64_t lo = footprint.front(), extent = footprint.back() - lo;
+  // A bit per address in reach, unless that is many words per address.
+  llvm::BitVector inFootprint;
+  if (extent / 64 < (int64_t)footprint.size()) {
+    inFootprint.resize(extent + 1);
+    for (int64_t a : footprint)
+      inFootprint.set(a - lo);
+  }
   unsigned zeros = 0;
   llvm::DenseSet<int64_t> checked;
   for (int64_t dist : distances) {
@@ -654,12 +663,18 @@ static bool stridesKeepInstancesApart(
         return false;
       continue;
     }
-    // -dist is the same pair the other way round.
-    if (dist < 0 || !checked.insert(dist).second)
+    // -dist is the same pair the other way round. No two addresses are
+    // further apart than the extent.
+    if (dist < 0 || dist > extent || !checked.insert(dist).second)
       continue;
-    for (int64_t a : footprint)
-      if (std::binary_search(footprint.begin(), footprint.end(), a + dist))
+    for (int64_t a : footprint) {
+      if (a + dist > footprint.back())
+        break;
+      if (inFootprint.empty()
+              ? std::binary_search(footprint.begin(), footprint.end(), a + dist)
+              : inFootprint.test(a + dist - lo))
         return false;
+    }
   }
   return true;
 }
