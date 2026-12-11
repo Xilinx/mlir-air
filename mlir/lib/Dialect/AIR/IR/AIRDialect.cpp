@@ -4443,20 +4443,16 @@ static LogicalResult FoldChannel(air::ChannelOp op, PatternRewriter &rewriter) {
       auto attr =
           op->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
 
-      std::vector<air::ChannelPutOp> puts;
-      std::vector<air::ChannelGetOp> gets;
-      st->walk([&](Operation *o) {
-        if (auto put = dyn_cast_if_present<air::ChannelPutOp>(o)) {
-          if (put.getChanName() == attr) {
-            puts.push_back(put);
-          }
-        } else if (auto get = dyn_cast_if_present<air::ChannelGetOp>(o)) {
-          if (get.getChanName() == attr) {
-            gets.push_back(get);
-          }
-        }
-      });
-      if (puts.empty() && gets.empty()) {
+      bool used = st->walk([&](Operation *o) {
+                      if (auto put = dyn_cast<air::ChannelPutOp>(o))
+                        if (put.getChanName() == attr)
+                          return WalkResult::interrupt();
+                      if (auto get = dyn_cast<air::ChannelGetOp>(o))
+                        if (get.getChanName() == attr)
+                          return WalkResult::interrupt();
+                      return WalkResult::advance();
+                    }).wasInterrupted();
+      if (!used) {
         rewriter.eraseOp(op);
         return success();
       }
