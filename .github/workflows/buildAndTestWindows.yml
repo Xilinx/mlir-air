@@ -88,7 +88,8 @@ jobs:
           echo "MLIR wheel version: $VERSION"
           pip -q download mlir==$VERSION \
             -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
-          unzip -q mlir-*.whl
+          # No unzip in Git for Windows any more (see Install ccache above).
+          python -m zipfile -e mlir-*.whl .
 
       - name: Get mlir-aie
         run: |
