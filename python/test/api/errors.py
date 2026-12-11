@@ -1082,28 +1082,60 @@ def _():
 # CHECK-LABEL: TEST: shared_alloc_is_sized_against_l1
 # A shared buffer's leading dimensions are the cores, one per herd axis, and
 # what remains is the slab each core owns -- so the charge waits for a herd,
-# since nothing at segment scope knows how many axes that is. A buffer with
-# FEWER dimensions than the herd has axes is not that form at all: its sharing
-# is whatever air-to-aie infers from the cross-core dependence (fused_decode's
-# proj pairs), and it is charged whole, which is the conservative reading.
+# since nothing at segment scope knows how many axes that is, or whether the
+# herd uses the buffer at all. A buffer with FEWER dimensions than the herd has
+# axes is not that form: its sharing is whatever air-to-aie infers from the
+# cross-core dependence (fused_decode's proj pairs), and it is charged whole,
+# which is the conservative reading.
 #
-# There is deliberately no error for a shape that leaves no per-core tile: this
-# charges every shared buffer in the segment against whichever herd is being
-# emitted, and a segment may hold herds of different rank, so the same buffer is
-# rank-equal to one and rank-short of another. Sizing is the check that matters.
+# There is deliberately no error for a shape that leaves no per-core tile: a
+# segment may hold herds of different rank that use the same buffer, so it is
+# rank-equal to one and rank-short of another. Sizing is the check that
+# matters.
 # CHECK: ValueError: L1 budget exceeded: the buffers shared across herd 'h'
 @expect(ValueError, "shared_alloc_is_sized_against_l1")
 def _():
+    fill = air.extern("fill_bf16", link_with="k.o")
+
     def body(seg, A, C):
         # Each core's 160 KB slab exceeds every supported target's L1.
-        air.alloc([2, 2, 80000], bf16, scope=seg.shared())
+        acc = air.alloc([2, 2, 80000], bf16, scope=seg.shared())
         with air.herd([range(2), range(2)], name="h") as h:
 
             @h.body
             def _(tx, ty):
-                pass
+                fill(acc)
 
     _staged(body)
+
+
+# CHECK-LABEL: TEST: shared_and_private_l1_add_up
+# A core holds its private buffers and its slab of every shared buffer its
+# herd uses at once: 40 KB of each fits npu2's 64 KB alone, not together.
+# CHECK: ValueError: L1 budget exceeded: the buffers shared across herd 'h' come to 40.0 KB per core, 80.0 KB with its private ones
+@expect(ValueError, "shared_and_private_l1_add_up")
+def _():
+    fill = air.extern("fill_bf16", link_with="k.o")
+    fill_slab = air.extern("fill_slab_bf16", link_with="k.o")
+    air.tensor([1], bf16)
+    with air.launch(name="k", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    acc = air.alloc([1, 1, 20480], bf16, scope=seg.shared())
+                    with air.herd([range(1), range(1)], name="h") as h:
+
+                        @h.body
+                        def _(tx, ty):
+                            mine = air.alloc([20480], bf16, scope=h.private())
+                            fill(mine)
+                            fill_slab(acc)
+
+    launch.mlir()
 
 
 # CHECK-LABEL: TEST: dot_kernel_must_be_a_name

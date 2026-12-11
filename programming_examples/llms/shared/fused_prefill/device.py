@@ -703,18 +703,9 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
             ]
             for _ in range(GNC)
         ]
-        # air.api charges every shared buffer of the segment to every herd;
-        # each herd here uses four, and aiecc checks each tile's real L1
-        import air.api._trace as _tr
-
-        budget = _tr.L1_BYTES
-        _tr.L1_BYTES = len(sh) * HR * 2 * RS_HALF + budget
-        try:
-            for tx in range(GNC):
-                for ty in range(HR):
-                    core(tx, ty, sh[tx][ty], sh[tx][ty ^ 1])
-        finally:
-            _tr.L1_BYTES = budget
+        for tx in range(GNC):
+            for ty in range(HR):
+                core(tx, ty, sh[tx][ty], sh[tx][ty ^ 1])
 
     return body
 
