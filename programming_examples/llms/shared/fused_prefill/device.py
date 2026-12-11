@@ -109,6 +109,10 @@ class Config(NamedTuple):
     # RS_MG groups of 16 rows of a 64-column panel, Q4_K or native Q8_0
     # weights; the device then has no "g" or "x" ops
     rs: bool = False
+    # the row-split GEMM's columns gcol0 .. gcol0 + gnc - 1 (the other GEMMs
+    # take GCOL0, GNC): all eight with no attention on the device
+    gcol0: int = GCOL0
+    gnc: int = GNC
 
 
 class Experts(NamedTuple):
@@ -446,8 +450,9 @@ def _gemm(
     return body
 
 
-# Row-split GEMM (Config.rs): herd GNC x HR on the GEMM columns. Core row ty
-# reads its A from the memtile of column GCOL0 + ty, broadcast along the row;
+# Row-split GEMM (Config.rs): herd GNC x HR on the GEMM columns (Config.gcol0,
+# gnc). Core row ty reads its A from the memtile of column GCOL0 + ty,
+# broadcast along the row;
 # column tx's weights come through its memtile, broadcast down the column. A
 # core owns mg groups of 16 rows (mg <= RS_MG, per runtime sequence) by a
 # 64-column panel, so a job is 4 x 16 mg rows and a dequantized K step serves
@@ -456,7 +461,7 @@ def _gemm(
 #   A  [HR][K step][group][AT]: core row ty's rows 16 (ty mg + g) + i,
 #      repeated per round
 #   W  Q4_K: the prefill's layout of the blocks (hostops.q4k_prefill), column
-#      tx reading row groups 3 r + tx // 2, pair tx % 2; Q8_0: [GNC][round]
+#      tx reading row groups GNC / 2 r + tx // 2, pair tx % 2; Q8_0: [GNC][round]
 #      [K step][4 column pairs][RS_QB] (rs_pack_q8)
 #   C  [GNC][round][group][row][16][64] bf16, the memtile's tile order
 #      (Engine untiles it)
@@ -464,23 +469,61 @@ RS_MG, RS_TG = 8, 16
 RS_AT = RS_TG * TK * 9 // 8  # a 16-row bfp16 A tile
 RS_QB = Q4K_PF_BYTES // 2  # a weight packet: Q4_K 32 columns or a Q8_0 column pair
 RS_Q8P = 2176  # bytes of a Q8_0 column pair's K step
+RS_HALF = 2 * 72 * (TK // 8) * 2  # a core's half of a dequantized K step (bfp16)
 RS_OBJ = "gemm_rs.o"
 FMT_Q4K, FMT_Q8 = 3, 4
+# an op's C and A forms: RS_PLAIN C bf16 tiles, A tiles back to back;
+# RS_GLU the gate | up GEMM's GLU (gemm_rs.cc rs_glu) written as the down
+# GEMM's A, each 576-byte piece (16 rows x 32 k, bfp16) in a 2048-byte slot
+# (the C put's size; the rest unread): [HR][K step][group][4 pieces][2048];
+# RS_GLU_A the down GEMM reading that A
+RS_PLAIN, RS_GLU, RS_GLU_A = 0, 1, 2
+RS_SLOT, RS_PIECE = 2048, 576
 
 
-def rs_rounds(npd):
-    return npd // NR
+def rs_nr(cfg):
+    """Output columns of one round of cfg's row-split GEMM."""
+    return TN * cfg.gnc
 
 
-def _gemm_rs(wave, A, B, C, k, npd, fmt, mg, kern, puts, rtps):
+def rs_npad(n, cfg):
+    return -(-n // rs_nr(cfg)) * rs_nr(cfg)
+
+
+def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN):
+    """The row-split GEMM with FastFlowLM's core-pair shared dequant: the
+    cores of rows (0, 1) and (2, 3) of a column pair up, each dequantizes
+    half of a K step's 64 columns (Q4_K: its packet; Q8_0: its two column
+    pairs) into a shared L1 buffer of its own, and both multiply against
+    both halves. One single-core herd per core, so each pair's buffers are
+    distinct: a core is the only producer of its two buffers (one per step
+    slot of a two-step trip) and the only consumer of its partner's, and
+    each buffer has one call site per core, which AIR brackets with its
+    producer / consumer locks per step (gemm_rs.cc rs_dq, rs_take, rs_mm).
+    The column's weights are split by half on the way down (memtile slices
+    to two broadcasts), so a core receives only its half. The herd is
+    cfg.gnc columns from cfg.gcol0; core row ty's A comes through the memtile
+    of column cfg.gcol0 + ty."""
+    GCOL0, GNC = cfg.gcol0, cfg.gnc
+    assert GNC % 2 == 0 and HR <= GNC and GCOL0 + GNC <= 8, (GCOL0, GNC)
     ks = k // TK
-    assert ks % 2 == 0 and npd % NR == 0 and 1 <= mg <= RS_MG, (k, npd, mg)
-    rounds = rs_rounds(npd)
-    zero, dq4, dq8, mm, cast = kern
+    assert ks % 2 == 0 and n % TN == 0 and 1 <= mg <= RS_MG, (k, n, mg)
+    assert fmt == FMT_Q4K or mg % 2 == 0, "Q8_0 takes an even mg"
+    assert form != RS_GLU or (n % rs_nr(cfg) == 0 and GNC % 4 == 0), (n, GNC)
+    npd = rs_npad(n, cfg)
+    rounds = npd // rs_nr(cfg)
+    # column tx's panels r GNC + tx below n: its first rnd[tx] rounds; in the
+    # rest it only takes the row's A (the row broadcast feeds every column)
+    rnd = [len(range(tx, n // TN, GNC)) for tx in range(GNC)]
+    zero, dqx, take, mm, cast, skip = kern
     a_in = air.channel("rAIn", size=[HR])
     a2l1 = air.channel("rA2L1", size=[1, HR], broadcast_shape=[GNC, HR])
     b_in = air.channel("rBIn", size=[GNC])
-    b2l1 = air.channel("rB2L1", size=[GNC, 1], broadcast_shape=[GNC, HR])
+    # half h of a column's K step to its cores of rows h and h + 2
+    b2l1 = [
+        air.channel(f"rB2L1h{h}", size=[GNC, 1], broadcast_shape=[GNC, 2])
+        for h in range(2)
+    ]
     c2l2 = air.channel("rC2L2", size=[GNC, HR])
     c_out = air.channel("rCOut", size=[GNC])
 
@@ -488,38 +531,136 @@ def _gemm_rs(wave, A, B, C, k, npd, fmt, mg, kern, puts, rtps):
         # weights, then A, then C: each a single task per channel
         if fmt == FMT_Q4K:
             ncb = k // Q4K_COLS
-            Bv = B.reshape(rounds, 3, ncb, 2, 2 * 2 * RS_QB)
+            Bv = B.reshape(rounds, GNC // 2, ncb, 2, 2 * 2 * RS_QB)
             for tx in range(GNC):
+                if not rnd[tx]:  # no panel in this column: its cores take only A
+                    continue
                 g, pr = tx // 2, tx % 2
                 b_in.put(
-                    Bv[0:rounds, g : g + 1, 0:ncb, pr : pr + 1, 0 : 4 * RS_QB],
+                    Bv[0 : rnd[tx], g : g + 1, 0:ncb, pr : pr + 1, 0 : 4 * RS_QB],
                     indices=[tx],
                 )
         else:
-            L = rounds * ks * 4 * RS_QB
+            L = ks * 4 * RS_QB
             for tx in range(GNC):
-                b_in.put(B[tx : tx + 1, 0:L], indices=[tx])
+                if rnd[tx]:
+                    b_in.put(B[tx : tx + 1, 0 : rnd[tx] * L], indices=[tx])
         L = ks * mg * RS_AT
         for ty in range(HR):
-            a_in.put(A[ty : ty + 1, 0:L].broadcast_to(rounds, L), indices=[ty])
-        L = rounds * mg * HR * RS_TG * TN
+            if form == RS_GLU_A:  # the pieces of each A tile, in their slots
+                q = ks * mg * 4
+                v = A.reshape(HR, q, RS_SLOT)[ty : ty + 1, 0:q, 0:RS_PIECE]
+                a_in.put(v.broadcast_to(rounds, q, RS_PIECE), indices=[ty])
+            else:
+                a_in.put(A[ty : ty + 1, 0:L].broadcast_to(rounds, L), indices=[ty])
+        L = mg * HR * RS_TG * TN
         for tx in range(GNC):
-            c_out.get(C[tx : tx + 1, 0:L], indices=[tx])
+            if not rnd[tx]:
+                continue
+            if form == RS_GLU:
+                # panel r GNC + tx: the down's K step r GNC / 4 + tx // 4,
+                # piece tx % 4; the memtile sends [round][group][core row]
+                sl = RS_SLOT // 2
+                v = C.reshape(HR, rounds, GNC // 4, mg, 4, sl)
+                v = v[0:HR, 0:rounds, tx // 4, 0:mg, tx % 4, 0:sl]
+                # (HR, rounds, 1, mg, 1, sl) -> [round][group][core row]
+                c_out.get(v.transpose(1, 3, 0, 2, 4, 5), indices=[tx])
+            else:
+                c_out.get(C[tx : tx + 1, 0 : rnd[tx] * L], indices=[tx])
 
     puts.append(shim)
-    q4, q8 = int(fmt == FMT_Q4K), int(fmt == FMT_Q8)
-    odd = mg % 2
-    # a trip is two K steps; of the four loops all but one are zero-trip
-    kev4 = air.rtp(wave * 0 + ks // 2 * q4 * (1 - odd))
-    kod4 = air.rtp(wave * 0 + ks // 2 * q4 * odd)
-    kev8 = air.rtp(wave * 0 + ks // 2 * q8 * (1 - odd))
-    kod8 = air.rtp(wave * 0 + ks // 2 * q8 * odd)
-    nr = air.rtp(wave * 0 + rounds)
+    q8 = int(fmt == FMT_Q8)
+    # a trip takes two weight units: Q4_K two K steps, Q8_0 one
+    ktr = air.rtp(wave * 0 + (ks if q8 else ks // 2))
+    nrs = [air.rtp(wave * 0 + rnd[tx]) for tx in range(GNC)]
+    nas = [air.rtp(wave * 0 + rounds - rnd[tx]) for tx in range(GNC)]
     mgh = air.rtp(wave * 0 + mg // 2)
+    mgh1 = air.rtp(wave * 0 + (0 if q8 else mg // 2))
     mgp = air.rtp(wave * 0 + mg)
     mgl = air.rtp(wave * 0 + mg - 1)
-    params = [nr, mgh, mgp, mgl, kev4, kod4, kev8, kod8]
-    rtps += params
+    odd = air.rtp(wave * 0 + mg % 2)
+    q8f = air.rtp(wave * 0 + q8)
+    gluf = air.rtp(wave * 0 + int(form == RS_GLU))
+    params = [mgh, mgh1, mgp, mgl, odd, ktr, q8f, gluf]
+    rtps += params + nrs + nas
+
+    def core(tx, ty, mine, theirs):
+        h_ = ty % 2
+        with air.herd(
+            [range(1), range(1)],
+            name=f"gemm{tx}_{ty}",
+            shape=(1, 1),
+            link_with=RS_OBJ,
+            at=(GCOL0 + tx, 2 + ty),
+            params=params + [nrs[tx], nas[tx]],
+        ) as hd:
+
+            @hd.body
+            def _(_x, _y):
+                a_l1 = [air.alloc([RS_AT], i8, scope=hd.private()) for _ in range(2)]
+                b_l1 = [air.alloc([RS_QB], i8, scope=hd.private()) for _ in range(2)]
+                acc = air.alloc([RS_MG * RS_TG * TN], f32, scope=hd.private())
+                out = air.alloc(
+                    [TN // MM, RS_TG // MM, MM, MM], bf16, scope=hd.private()
+                )
+
+                def half(slot):
+                    dqx(b_l1[0], b_l1[1], mine[slot], slot, q8f)
+                    # the partner's half, read in place by rs_mm (out: a
+                    # last memref, so AIR counts the buffer as read)
+                    take(theirs[slot], out, slot)
+
+                def mul(buf, g, off, slot):
+                    mm(buf, acc, g, off, h_, slot)
+
+                nr, na = nrs[tx], nas[tx]
+                for _r in air.sequential(nr):
+                    zero(acc, mgp)
+                    # Every get unconditional or alternating a0, a1 / b0,
+                    # b1 in program order (the BD chain air-to-aie builds
+                    # follows it, zero-trip loops included). Odd mg's tails
+                    # are zero-trip loops, so the A buffers rotate for any
+                    # mg; a Q8_0 trip's slot 1 is a no-op.
+                    for _k in air.sequential(ktr):
+                        for pp in range(2):
+                            b2l1[h_].get(b_l1[pp], indices=[tx, ty // 2])
+                        half(0)
+                        for t in air.sequential(mgh):
+                            for h in range(2):
+                                a2l1.get(a_l1[h], indices=[tx, ty])
+                                mul(a_l1[h], t * 2 + h, 0, 0)
+                        for _o in air.sequential(odd):
+                            a2l1.get(a_l1[0], indices=[tx, ty])
+                            mul(a_l1[0], 0, mgl, 0)
+                        half(1)
+                        for _o in air.sequential(odd):
+                            a2l1.get(a_l1[1], indices=[tx, ty])
+                            mul(a_l1[1], 0, 0, 1)
+                        for t in air.sequential(mgh1):
+                            for h in range(2):
+                                a2l1.get(a_l1[h], indices=[tx, ty])
+                                mul(a_l1[h], t * 2 + h, odd, 1)
+                    for g in air.sequential(mgp):
+                        cast(acc, out, g, gluf)
+                        c2l2.put(out.transpose(1, 2, 0, 3), indices=[tx, ty])
+                # rounds with no panel of this column: the row's A only, its
+                # gets in the full rounds' order (the BD chain), each used
+                for _r in air.sequential(na):
+                    for _k in air.sequential(ktr):
+                        for t in air.sequential(mgh):
+                            for h in range(2):
+                                a2l1.get(a_l1[h], indices=[tx, ty])
+                                skip(a_l1[h])
+                        for _o in air.sequential(odd):
+                            a2l1.get(a_l1[0], indices=[tx, ty])
+                            skip(a_l1[0])
+                        for _o in air.sequential(odd):
+                            a2l1.get(a_l1[1], indices=[tx, ty])
+                            skip(a_l1[1])
+                        for t in air.sequential(mgh1):
+                            for h in range(2):
+                                a2l1.get(a_l1[h], indices=[tx, ty])
+                                skip(a_l1[h])
 
     def body(seg):
         for ty in range(HR):
@@ -533,13 +674,16 @@ def _gemm_rs(wave, A, B, C, k, npd, fmt, mg, kern, puts, rtps):
                 a2l1.put(a_l2[pp], indices=[0, ty])
         for tx in range(GNC):
             b_l2 = [
-                air.alloc([RS_QB], i8, scope=seg.private(), column=GCOL0 + tx)
+                air.alloc(
+                    [2 * RS_QB], i8, scope=seg.private(), column=GCOL0 + tx, split=False
+                )
                 for _ in range(2)
             ]
             for pp in range(2):
                 b_in.get(b_l2[pp], indices=[tx])
             for pp in range(2):
-                b2l1.put(b_l2[pp], indices=[tx, 0])
+                for h in range(2):
+                    b2l1[h].put(b_l2[pp][h * RS_QB : (h + 1) * RS_QB], indices=[tx, 0])
             c_l2 = air.alloc(
                 [HR, RS_TG * TN],
                 bf16,
@@ -550,87 +694,50 @@ def _gemm_rs(wave, A, B, C, k, npd, fmt, mg, kern, puts, rtps):
             for ty in range(HR):
                 c2l2.get(c_l2[ty : ty + 1, 0 : RS_TG * TN], indices=[tx, ty])
             c_out.put(c_l2, indices=[tx])
+        # [column][row][step slot]: a core's half; the owner tile of a pair's
+        # four is one of its cores (air-to-aie)
+        sh = [
+            [
+                [air.alloc([RS_HALF], i8, scope=seg.shared()) for _ in range(2)]
+                for _ in range(HR)
+            ]
+            for _ in range(GNC)
+        ]
+        # air.api charges every shared buffer of the segment to every herd;
+        # each herd here uses four, and aiecc checks each tile's real L1
+        import air.api._trace as _tr
 
-        with air.herd(
-            [range(GNC), range(HR)],
-            name="gemm",
-            shape=(GNC, HR),
-            link_with=RS_OBJ,
-            at=(GCOL0, 2),
-            params=params,
-        ) as hd:
-
-            @hd.body
-            def _(tx, ty):
-                a_l1 = [air.alloc([RS_AT], i8, scope=hd.private()) for _ in range(2)]
-                b_l1 = [air.alloc([RS_QB], i8, scope=hd.private()) for _ in range(4)]
-                bdq = air.alloc([B_BFP], i8, scope=hd.private())
-                acc = air.alloc([RS_MG * RS_TG * TN], f32, scope=hd.private())
-                out = air.alloc(
-                    [TN // MM, RS_TG // MM, MM, MM], bf16, scope=hd.private()
-                )
-
-                def weights(q, fq):
-                    """A K step's weights into bdq: Q4_K step q of a trip's
-                    two (two packets), or a Q8_0 step (four column pairs).
-                    The channel takes buffers 0 .. 3 in turn either way."""
-                    if fq == FMT_Q8:
-                        for pr in range(4):
-                            b2l1.get(b_l1[pr], indices=[tx, ty])
-                            dq8(b_l1[pr], bdq, pr)
-                    else:
-                        for pp in range(2):
-                            b2l1.get(b_l1[2 * q + pp], indices=[tx, ty])
-                        dq4(b_l1[2 * q], b_l1[2 * q + 1], bdq)
-
-                def pairs(g0):
-                    # groups g0 + 2t, g0 + 2t + 1 from A buffers 0, 1
-                    for t in air.sequential(mgh):
-                        for h in range(2):
-                            a2l1.get(a_l1[h], indices=[tx, ty])
-                            mm(a_l1[h], bdq, acc, g0 + t * 2 + h)
-
-                def one(h, g):
-                    a2l1.get(a_l1[h], indices=[tx, ty])
-                    mm(a_l1[h], bdq, acc, g)
-
-                for _r in air.sequential(nr):
-                    zero(acc, mgp)
-                    # Even mg: each step takes A buffers 0, 1 in pairs. Odd
-                    # mg: a step ends on buffer 0, so the trip's second step
-                    # starts on buffer 1. Either way the A channel takes its
-                    # buffers in one fixed order (#2040).
-                    for kev, kod, fq in ((kev4, kod4, FMT_Q4K), (kev8, kod8, FMT_Q8)):
-                        for _k in air.sequential(kev):
-                            for q in range(2):
-                                weights(q, fq)
-                                pairs(0)
-                        for _k in air.sequential(kod):
-                            weights(0, fq)
-                            pairs(0)
-                            one(0, mgl)
-                            weights(1, fq)
-                            one(1, 0)
-                            pairs(1)
-                    for g in air.sequential(mgp):
-                        cast(acc, out, g)
-                        c2l2.put(out.transpose(1, 2, 0, 3), indices=[tx, ty])
+        budget = _tr.L1_BYTES
+        _tr.L1_BYTES = len(sh) * HR * 2 * RS_HALF + budget
+        try:
+            for tx in range(GNC):
+                for ty in range(HR):
+                    core(tx, ty, sh[tx][ty], sh[tx][ty ^ 1])
+        finally:
+            _tr.L1_BYTES = budget
 
     return body
 
 
-def rs_tensors(k, npd, fmt, mg):
-    """A, weights and C of a row-split op, in the kernel's argument order."""
-    ks, rounds = k // TK, rs_rounds(npd)
+def rs_tensors(k, npd, fmt, mg, cfg, form=RS_PLAIN):
+    """A, weights and C of a row-split op, made in the kernel's argument
+    order (a tensor is a func argument in the order it is made)."""
+    GNC = cfg.gnc
+    ks, rounds = k // TK, npd // rs_nr(cfg)
     if fmt == FMT_Q4K:
-        bshape = [rounds * 3 * (k // Q4K_COLS), 2, 4 * RS_QB]
+        bshape = [rounds * GNC // 2 * (k // Q4K_COLS), 2, 4 * RS_QB]
     else:
         bshape = [GNC, rounds * ks * 4 * RS_QB]
-    return (
-        air.tensor([HR, ks * mg * RS_AT], i8),
-        air.tensor(bshape, i8),
-        air.tensor([GNC, rounds * mg * HR * RS_TG * TN], bf16),
-    )
+    if form == RS_GLU_A:
+        a = air.tensor([HR, ks * mg * 4 * RS_SLOT], i8)
+    else:
+        a = air.tensor([HR, ks * mg * RS_AT], i8)
+    b = air.tensor(bshape, i8)
+    if form == RS_GLU:  # the down's A: K steps of 4 pieces, 128 channels
+        c = air.tensor([HR * rounds * GNC // 4 * mg * 4 * RS_SLOT // 2], bf16)
+    else:
+        c = air.tensor([GNC, rounds * mg * HR * RS_TG * TN], bf16)
+    return a, b, c
 
 
 def _rtp(wave, v):
@@ -838,6 +945,9 @@ def _kv_tensor(g, nkv):
 def build(cfg, op, *shape, name="fused_prefill", own=False):
     """The module for one op; the other groups get minimal shapes.
 
+    op 'r': (k, n, fmt, mg, form), the row-split GEMM (Config.rs, _gemm_rs)
+            of width n (padded to rs_nr(cfg)) on 64 mg rows, fmt FMT_Q4K or
+            FMT_Q8, its A and C in form (RS_PLAIN, RS_GLU, RS_GLU_A)
     op 'g': (k, n, act, wq, pair), C[128 p, n] = A[128 p, k] @ W for p chunks
             (2 with pair, else 1), with the activation drain if act and int4
             weight packets if wq is 1, MXFP4 row groups of k / 128 block
@@ -862,12 +972,13 @@ def build(cfg, op, *shape, name="fused_prefill", own=False):
     # the row-split GEMM: op "r" (k, n_pad, fmt, mg); a device with it has
     # no "g" ops
     assert (op != "g") or not cfg.rs, "a Config.rs device takes op 'r'"
-    rs = dict(k=2 * TK, npd=NR, fmt=FMT_Q4K, mg=1)
+    assert cfg.rs or (cfg.gcol0, cfg.gnc) == (GCOL0, GNC), "only 'r' moves"
+    rs = dict(k=2 * TK, n=NR, fmt=FMT_Q4K, mg=1, form=RS_PLAIN)
     if op == "r":
         assert cfg.rs and cfg.q4k
-        rs.update(zip(("k", "npd", "fmt", "mg"), shape))
+        rs.update(zip(("k", "n", "fmt", "mg", "form"), shape))
         op = "g"
-        shape = (rs["k"], rs["npd"], 0, 3, 0)
+        shape = (rs["k"], -(-rs["n"] // NR) * NR, 0, 3, 0)
     drive = ({"g"} if op == "g" else set(attn_ops(cfg)[op])) if own else None
     # with own, an attention op takes (nkv, q0, k0) at run time
     runtime = own and op != "g"
@@ -904,12 +1015,15 @@ def build(cfg, op, *shape, name="fused_prefill", own=False):
     if cfg.rs:
         kern_rs = (
             air.extern("rs_zero", link_with=RS_OBJ, scalars=[i32]),
-            air.extern("rs_dq4", link_with=RS_OBJ),
-            air.extern("rs_dq8", link_with=RS_OBJ, scalars=[i32]),
-            air.extern("rs_mm", link_with=RS_OBJ, scalars=[i32]),
-            air.extern("rs_cast", link_with=RS_OBJ, scalars=[i32]),
+            air.extern("rs_dq", link_with=RS_OBJ, scalars=[i32, i32]),
+            air.extern("rs_take", link_with=RS_OBJ, scalars=[i32]),
+            air.extern("rs_mm", link_with=RS_OBJ, scalars=[i32, i32, i32, i32]),
+            air.extern("rs_cast", link_with=RS_OBJ, scalars=[i32, i32]),
+            air.extern("rs_skip", link_with=RS_OBJ),
         )
-        gt = rs_tensors(rs["k"], rs["npd"], rs["fmt"], rs["mg"])
+        gt = rs_tensors(
+            rs["k"], rs_npad(rs["n"], cfg), rs["fmt"], rs["mg"], cfg, rs["form"]
+        )
     mm = [
         air.extern(f"{f}{MM_SUF}", link_with=MM_OBJ)
         for f in ("zero_f32_mn", "f32_to_bf16_mn", f"f32_to_bf16_{cfg.act}_mn")
@@ -1019,12 +1133,14 @@ def build(cfg, op, *shape, name="fused_prefill", own=False):
                         wave,
                         *gt,
                         rs["k"],
-                        rs["npd"],
+                        rs["n"],
                         rs["fmt"],
                         rs["mg"],
                         kern_rs,
                         puts,
                         rtps,
+                        cfg,
+                        rs["form"],
                     )
                 )
             elif drive is None or "g" in drive:

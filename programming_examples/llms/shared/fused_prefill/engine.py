@@ -23,6 +23,7 @@ from air.backend.txn_builder import TxnBuilder
 from . import device as D
 from . import hostops as H
 from . import packing as P
+from . import txn_batch as TB
 
 TO, FROM = (
     xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE,
@@ -697,10 +698,10 @@ class RSEngine(Engine):
     G = D.HR
 
     def gemm_site(self, site, k, n, packed, fmt):
-        """One weight matrix: fmt FMT_Q8, packed [GNC, ...] by
+        """One weight matrix: fmt FMT_Q8, packed [Config.gnc, ...] by
         packing.rs_pack_q8; FMT_Q4K, the prefill's layout of the Q4_K blocks
         [row groups * column blocks, 4, 5120] (rows past n read zeros)."""
-        npd = P.n_pad(n)
+        npd = D.rs_npad(n, self.cfg)
         if fmt == D.FMT_Q4K:
             need = npd // 128 * (k // D.Q4K_COLS)
             packed = np.pad(packed, ((0, need - len(packed)), (0, 0), (0, 0)))
@@ -718,8 +719,10 @@ class RSEngine(Engine):
         return a, am
 
     def _c_rs(self, npd, mg):
-        c = self.fp.bo(D.GNC * npd // D.NR * mg * D.HR * D.RS_TG * D.TN * 2, 2)
-        return c, view(c, bfloat16, (D.GNC, c.size() // (2 * D.GNC)))
+        c = self.fp.bo(
+            self.cfg.gnc * npd // D.rs_nr(self.cfg) * mg * D.HR * D.RS_TG * D.TN * 2, 2
+        )
+        return c, view(c, bfloat16, (self.cfg.gnc, c.size() // (2 * self.cfg.gnc)))
 
     def a_chunk(self, k, c):
         """Chunk c's A, the GEMM's 32-row tiles [4, K steps, tile] (a view of
@@ -741,7 +744,7 @@ class RSEngine(Engine):
         tag = site.split(".")[-1]
         role = role or tag
         g, slot = divmod(c, self.G)
-        name = f"r_{s['k']}_{s['npd']}_{s['fmt']}_{D.RS_MG}"
+        name = f"r_{s['k']}_{s['n']}_{s['fmt']}_{D.RS_MG}_{D.RS_PLAIN}"
         key = (name, role, g)
         if key not in self.chunk_runs:
             if name not in self.chunk_bufs:
@@ -770,16 +773,21 @@ class RSEngine(Engine):
 
     def gemm_wait_tiles(self, pend):
         """Wait for chunk pend's group; its output as the device wrote it:
-        (tiles bf16 [GNC, ...], rounds, mg, core row of the chunk)."""
+        (tiles bf16 [Config.gnc, ...], rounds, mg, core row of the chunk)."""
         self._finish(pend)
-        return pend["st"]["c"][1], pend["site"]["npd"] // D.NR, D.RS_MG, pend["slot"]
+        return (
+            pend["st"]["c"][1],
+            pend["site"]["npd"] // D.rs_nr(self.cfg),
+            D.RS_MG,
+            pend["slot"],
+        )
 
     def gemm_wait(self, pend, t, out=None):
         """Chunk pend's first t output rows, bf16 [M, n_pad] (row-major); with
         out (bf16 or float32 [t, >= n]), its first n columns there instead."""
         self._finish(pend)
         st, s = pend["st"], pend["site"]
-        rounds = s["npd"] // D.NR
+        rounds = s["npd"] // D.rs_nr(self.cfg)
         if out is not None:
             H.rs_untile(st["c"][1], rounds, D.RS_MG, pend["slot"], 1, t, s["n"], out)
             return out
@@ -808,134 +816,166 @@ class RSEngine(Engine):
         self.chunk_rows(1)
         self.gemm_wait(self.gemm_start(site, 0), 1)
 
-    # ---- routed experts ----
+    # ---- routed experts (FastFlowLM's moe(): a run per part over all jobs) ----
 
-    def expert_slot(self, part, k, n, i, mg, fmt=D.FMT_Q4K):
-        """Dispatch slot i of the expert GEMM `part` at mg: its A, C and run;
-        the weights are the run's argument 4, set per dispatch."""
-        key = (part, i, mg)
+    def layer_wbo(self, j):
+        """The sub-buffer of WE holding layer j's experts (hold_experts)."""
+        key = ("layer", j)
+        if key not in self.wsub:
+            lb = self.we_experts * self.we_bytes
+            size = min(lb + expert_slack(self._dn), self.we_bo.size() - j * lb)
+            self.wsub[key] = xrt.bo(self.we_bo, size, j * lb)
+        return self.wsub[key]
+
+    def hold_experts(self, layers, experts, expert_bytes, dn):
+        self._dn = dn
+        return super().hold_experts(layers, experts, expert_bytes, dn)
+
+    def _batch(self, k, n, mg, form):
+        """The batch template (txn_batch.Batch) of the expert op at mg."""
+        key = ("batch", k, n, mg, form)
         if key not in self.expert_slots:
-            npd = P.n_pad(n)
-            ins = self._insts(f"r_{k}_{npd}_{fmt}_{mg}")
-            ib, _ = self.fp.insts(ins)
-            a, am = self._a_rs(k, mg)
-            c, cm = self._c_rs(npd, mg)
-            bos = list(self.dummy)
-            bos[0:3] = [a, self.dummy[1], c]
-            self.expert_slots[key] = dict(
-                a=a,
-                am=am,
-                c=c,
-                cm=cm,
-                run=self.fp.run(ib, len(ins), bos),
-                npd=npd,
-                mg=mg,
-                tag=part,
-                rows=np.empty((D.HR * D.RS_TG * mg, npd), bfloat16),
-            )
+            rounds = D.rs_npad(n, self.cfg) // D.rs_nr(self.cfg)
+            ins = self._insts(f"r_{k}_{n}_{D.FMT_Q4K}_{mg}_{form}")
+            self.expert_slots[key] = TB.Batch(ins, rounds)
         return self.expert_slots[key]
 
-    def expert_start(self, st, wbo):
-        st["run"].set_arg(4, wbo)
-        st["c"].sync(TO, 64, 0)
-        st["t0"] = time.perf_counter()
-        st["run"].r.start()
+    def _bo(self, key, nbytes, arg):
+        """A buffer kept per key, grown (by a quarter more) when too small."""
+        b = self.expert_slots.get(key)
+        if b is None or b.size() < nbytes:
+            b = self.fp.bo(nbytes * 5 // 4, arg)
+            self.expert_slots[key] = b
+        return b
 
-    def expert_wait(self, st, t):
-        """The block's t output rows, bf16 [t, n_pad]."""
-        r = st["run"].r.wait()
-        dt = time.perf_counter() - st["t0"]
+    def _start_batch(self, key, groups, a, w, c):
+        """Start one run of the batched sequence of groups (txn_batch.build)
+        on A a, weights w and C c."""
+        n = TB.size(groups)
+        ent = self.expert_slots.get(("insts", key))
+        if ent is None or ent[1].size < n:
+            ib, iv = self.fp.insts(np.zeros(n * 5 // 4, np.uint32))
+            bos = list(self.dummy)
+            bos[0:3] = [a, w, c]
+            ent = (ib, iv, self.fp.run(ib, n, bos))
+            self.expert_slots[("insts", key)] = ent
+        ib, iv, run = ent
+        words = TB.build(groups, iv)  # straight into the insts buffer
+        ib.sync(TO, 4 * len(words), 0)
+        for i, v in enumerate((len(words), a, w, c)):
+            run.set_arg(2 + i, v)
+        c.sync(TO, 64, 0)
+        run.t0 = time.perf_counter()
+        run.r.start()
+        return run
+
+    def _wait_batch(self, run, tag, c, nbytes):
+        r = run.r.wait()
+        dt = time.perf_counter() - run.t0
         self.dev_t += dt
-        self.by_op[st["tag"]] = self.by_op.get(st["tag"], 0.0) + dt
+        self.by_op[tag] = self.by_op.get(tag, 0.0) + dt
         if "COMPLETED" not in str(r):
-            raise RuntimeError(f"fused prefill {st['tag']}: {r}")
-        st["c"].sync(FROM)
-        H.rs_untile(
-            st["cm"], st["npd"] // D.NR, st["mg"], 0, D.HR, t, st["npd"], st["rows"]
-        )
-        return st["rows"]
+            raise RuntimeError(f"fused prefill {tag}: {r}")
+        if nbytes:
+            c.sync(FROM, nbytes, 0)
 
-    @staticmethod
-    def _row_tiles(st, ty):
-        """core row ty's A as 16-row tiles [mg, K steps, tile]"""
-        return st["am"][ty].transpose(1, 0, 2)
-
-    def experts(self, h, top_i, top_v, wbo, gu, dn, score=None, times=None):
-        """Engine.experts on the row-split GEMM: per expert, busiest first,
-        blocks of up to 4 x 16 x RS_MG rows, core row ty taking rows
-        16 mg ty .. 16 mg (ty + 1)."""
-        assert score is None, "the shared expert runs as a dense site"
-        n = h.shape[0]
-        out = np.zeros((n, dn[1]), np.float32)
-        zero = np.zeros(dn[1], np.float32)
-        cap = D.HR * D.RS_TG * D.RS_MG
+    def experts(self, h, top_i, top_v, j, dn_off, gu, dn, parts=4, queued=None):
+        """The routed experts' weighted sum of layer j (hold_experts), as
+        FastFlowLM's prefill: per expert, busiest first, blocks of up to
+        4 x 16 x RS_MG rows (core row ty taking rows 16 mg ty .. 16 mg
+        (ty + 1)), all of them in one gate | up run whose GLU drain writes the
+        down's A (device.RS_GLU; the gate | up weights laid out as rs_glu
+        takes them, prefill.py) and one down run reading it (txn_batch), the
+        blocks by mg, largest first. The blocks go in `parts` parts (4: the
+        fastest of 2, 3, 4, 6, 8 at 1177 tokens), so the host's tiling and
+        scatter of one overlap the device's runs on the others. dn_off: the
+        down weights' bytes into an expert. queued(), if given, runs once
+        every run is queued, before the waits for the down runs (a caller's
+        own device work then queues behind them)."""
+        hr, tg = D.HR, D.RS_TG
+        cap = hr * tg * D.RS_MG
         blocks = []
-        counts = np.bincount(top_i.ravel(), minlength=int(top_i.max()) + 1)
+        # each expert's (row, slot)s in row-major order: one stable sort
+        flat = top_i.ravel()
+        counts = np.bincount(flat, minlength=int(flat.max()) + 1)
+        order = np.argsort(flat, kind="stable")
+        start = np.concatenate([[0], np.cumsum(counts)])
+        rows_all, wt_all = order // top_i.shape[1], top_v.ravel()[order]
         for e in np.argsort(-counts, kind="stable"):
             if counts[e] == 0:
                 break
-            rows, slot = np.nonzero(top_i == e)
-            wt = top_v[rows, slot]
+            rows = rows_all[start[e] : start[e + 1]]
+            wt = wt_all[start[e] : start[e + 1]]
             for r0 in range(0, len(rows), cap):
-                blocks.append((int(e), rows[r0 : r0 + cap], wt[r0 : r0 + cap]))
+                t = len(rows[r0 : r0 + cap])
+                mg = -(-t // (hr * tg))
+                blocks.append((mg, int(e), rows[r0 : r0 + cap], wt[r0 : r0 + cap]))
+        wl = self.layer_wbo(j)
+        npd = D.rs_npad(dn[1], self.cfg)
+        rd = npd // D.rs_nr(self.cfg)
+        ksg, ksd = gu[0] // D.TK, dn[0] // D.TK
+        assert gu[1] == 2 * dn[0], (gu, dn)
+        # bytes per mg unit: the gate | up's A, the down's A (RS_GLU's), its C
+        unit = dict(
+            ga=hr * ksg * D.RS_AT,
+            da=hr * ksd * 4 * D.RS_SLOT,
+            dc=self.cfg.gnc * rd * hr * tg * D.TN * 2,
+        )
 
-        def host(t0):
-            if times is not None:
-                times["experts_host"] = (
-                    times.get("experts_host", 0.0) + time.perf_counter() - t0
-                )
+        def groups(bl, order, mgs, off, k, nn, form, woff):
+            """per mg, largest first: (batch, [A, weights, C] offsets)"""
+            out_ = []
+            for mg in sorted(set(mgs.tolist()), reverse=True):
+                idx = np.nonzero(mgs == mg)[0]
+                es = np.array([bl[order[i]][1] for i in idx], np.int64)
+                o = np.stack([off[0][idx], es * self.we_bytes + woff, off[1][idx]], 1)
+                out_.append((self._batch(k, nn, mg, form), o))
+            return out_
 
-        def mg_of(t):
-            return -(-t // (D.HR * D.RS_TG))
-
-        def start_gu(i):
-            e, rows, _ = blocks[i]
-            mg = mg_of(len(rows))
-            st = self.expert_slot("gu", *gu, i % 2, mg)
-            per = D.RS_TG * mg
-            for ty in range(D.HR):
-                r = rows[ty * per : (ty + 1) * per]
-                if len(r):
-                    H.tile_a_rows(h, r, self._row_tiles(st, ty), D.RS_TG, D.TK)
-            st["a"].sync(TO)
-            self.expert_start(st, wbo(e, "gu"))
-            return st
-
-        def finish_dn(i, st):
-            e, rows, wt = blocks[i]
-            y = self.expert_wait(st, len(rows))
-            t0 = time.perf_counter()
-            H.scatter_add_rows(out, y, rows, wt, zero, dn[1])
-            host(t0)
-
-        gus = {0: start_gu(0)} if blocks else {}
-        prev = None
-        for i, (e, rows, wt) in enumerate(blocks):
-            if i + 1 < len(blocks):
-                gus[i + 1] = start_gu(i + 1)
-            t = len(rows)
-            mg = mg_of(t)
-            g = self.expert_wait(gus.pop(i), t)
-            t0 = time.perf_counter()
-            st = self.expert_slot("down", *dn, i % 2, mg)
-            per = D.RS_TG * mg
-            for ty in range(D.HR):
-                r0, r1 = ty * per, min(t, (ty + 1) * per)
-                if r1 > r0:
-                    H.glu_tile_a(
-                        g[r0:r1],
-                        r1 - r0,
-                        gu[1] // 2,
-                        self._row_tiles(st, ty),
-                        D.RS_TG,
-                        D.TK,
-                    )
-            st["a"].sync(TO)
-            host(t0)
-            self.expert_start(st, wbo(e, "down"))
-            if prev is not None:
-                finish_dn(*prev)
-            prev = (i, st)
-        if prev is not None:
-            finish_dn(*prev)
+        state = []
+        for p, bl in enumerate(blocks[i::parts] for i in range(parts)):
+            if not bl:
+                continue
+            order = sorted(range(len(bl)), key=lambda i: -bl[i][0])
+            mgs = np.array([bl[i][0] for i in order], np.int64)
+            o = {u: np.concatenate([[0], np.cumsum(mgs * b)]) for u, b in unit.items()}
+            ga = self._bo(("gu_a", p), int(o["ga"][-1]), 0)
+            da = self._bo(("dn_a", p), int(o["da"][-1]), 0)
+            dc = self._bo(("dn_c", p), int(o["dc"][-1]), 2)
+            m = np.frombuffer(ga.map(), np.uint8, count=int(o["ga"][-1]))
+            jobs = []
+            for i, b in enumerate(order):
+                mg, _, rows, _ = bl[b]
+                av = m[o["ga"][i] : o["ga"][i + 1]].reshape(hr, ksg, mg, D.RS_AT)
+                per = tg * mg
+                for ty in range(hr):
+                    r = rows[ty * per : (ty + 1) * per]
+                    if len(r):
+                        jobs.append((r, av[ty].transpose(1, 0, 2)))
+            H.tile_a_rows_n(h, jobs, tg, D.TK)
+            ga.sync(TO, int(o["ga"][-1]), 0)
+            g = groups(bl, order, mgs, (o["ga"], o["da"]), *gu, D.RS_GLU, 0)
+            run = self._start_batch(("gu", p), g, ga, wl, da)
+            state.append(dict(bl=bl, order=order, mgs=mgs, o=o, da=da, dc=dc, gu=run))
+        for p, s in enumerate(state):
+            # the down as soon as its gate | up is through
+            self._wait_batch(s["gu"], "egu", s["da"], 0)
+            o = s["o"]
+            g = groups(s["bl"], s["order"], s["mgs"], (o["da"], o["dc"]), *dn,
+                       D.RS_GLU_A, dn_off)  # fmt: skip
+            s["dn"] = self._start_batch(("dn", p), g, s["da"], wl, s["dc"])
+        if queued is not None:
+            queued()
+        # made while the device runs: fresh pages cost a zero fill
+        out = np.zeros((h.shape[0], dn[1]), np.float32)
+        for p, s in enumerate(state):
+            bl, order, o, c = s["bl"], s["order"], s["o"], s["dc"]
+            nb = int(o["dc"][-1])
+            self._wait_batch(s["dn"], "edn", c, nb)
+            cm = np.frombuffer(c.map(), bfloat16, count=nb // 2)
+            jobs = [
+                (int(o["dc"][i]) // 2, bl[b][0], bl[b][2], bl[b][3])
+                for i, b in enumerate(order)
+            ]
+            H.rs_scatter_n(out, cm, self.cfg.gnc, rd, jobs, dn[1])
         return out

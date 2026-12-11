@@ -136,10 +136,39 @@ void hc_combine_rows(float *res, const float *out, const float *inj, int L,
     }
 }
 
+#include <immintrin.h>
+
+// e^x of 16 lanes: x = n ln2 + r (ln2 in two parts), e^r by its degree-6
+// Taylor polynomial, scaled by 2^n
+static inline __m512 hc_exp16(__m512 x) {
+  const __m512 n =
+      _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)),
+                           _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+  r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-6f), r);
+  __m512 p = _mm512_set1_ps(1.0f / 720);
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+  p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+  return _mm512_scalef_ps(p, n);
+}
+
+// 1 / (1 + e^-x) of 16 lanes, x clamped to +-80
+static inline __m512 hc_sig16(__m512 x) {
+  x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-80.f)),
+                    _mm512_set1_ps(80.f));
+  const __m512 one = _mm512_set1_ps(1.f);
+  return _mm512_div_ps(
+      one, _mm512_add_ps(one, hc_exp16(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+
 // hc_mix_rows with the gate read from the row-split GEMM's output tiles
 // (shared/fused_prefill device.py _gemm_rs: bf16 [gnc][rounds][mg][hr][16]
 // [64]), core row `slot`'s first t rows: x = mean over the streams of xn_s
-// sigmoid(gate_s), without untiling the gate first.
+// sigmoid(gate_s), without untiling the gate first; 16 lanes at a time.
 void hc_mix_tiles(const float *xn, const uint16_t *c, int gnc, int rounds,
                   int mg, int hr, int slot, float *x, int t, int nt) {
 #pragma omp parallel for num_threads(nt) schedule(static)
@@ -147,22 +176,59 @@ void hc_mix_tiles(const float *xn, const uint16_t *c, int gnc, int rounds,
     const int g = o / 16, i = o % 16;
     const float *a = xn + (long)o * HC_W;
     float *dst = x + (long)o * HC_D;
-    for (int d = 0; d < HC_D; d++)
-      dst[d] = 0.f;
-    for (int s = 0; s < HC_N; s++)
-      for (int d0 = 0; d0 < HC_D; d0 += 64) {
+    for (int d0 = 0; d0 < HC_D; d0 += 64) {
+      __m512 acc[4];
+      for (int q = 0; q < 4; q++)
+        acc[q] = _mm512_setzero_ps();
+      for (int s = 0; s < HC_N; s++) {
         const int p = (s * HC_D + d0) / 64, r = p / gnc, tx = p % gnc;
         const uint16_t *src =
             c + ((((long)tx * rounds + r) * mg + g) * hr + slot) * 1024 +
             i * 64;
-        for (int j = 0; j < 64; j++) {
-          uint32_t u = (uint32_t)src[j] << 16;
-          float gv;
-          memcpy(&gv, &u, 4);
-          dst[d0 + j] += a[s * HC_D + d0 + j] * hc_sig(gv);
+        for (int q = 0; q < 4; q++) {
+          __m512i u = _mm512_cvtepu16_epi32(
+              _mm256_loadu_si256((const __m256i *)(src + 16 * q)));
+          __m512 gv = _mm512_castsi512_ps(_mm512_slli_epi32(u, 16));
+          acc[q] = _mm512_fmadd_ps(_mm512_loadu_ps(a + s * HC_D + d0 + 16 * q),
+                                   hc_sig16(gv), acc[q]);
         }
       }
-    for (int d = 0; d < HC_D; d++)
-      dst[d] *= 1.f / HC_N;
+      for (int q = 0; q < 4; q++)
+        _mm512_storeu_ps(dst + d0 + 16 * q,
+                         _mm512_mul_ps(acc[q], _mm512_set1_ps(1.f / HC_N)));
+    }
   }
 }
+
+// The router's logits out [L][E] = x [L][D] w^T, wt = w transposed [D][E]
+// (E a multiple of 64): blocks of 8 tokens x 64 experts, one d at a time
+// (FastFlowLM's prefill blocks its router likewise).
+void router_logits(const float *x, int L, int D, const float *wt, int E,
+                   float *out, int nt) {
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+  for (int b = 0; b < (L + 7) / 8 * (E / 64); b++) {
+    const int t0 = b / (E / 64) * 8, e0 = b % (E / 64) * 64;
+    const int nr = L - t0 < 8 ? L - t0 : 8;
+    __m512 acc[8][4];
+    for (int i = 0; i < 8; i++)
+      for (int q = 0; q < 4; q++)
+        acc[i][q] = _mm512_setzero_ps();
+    for (int d = 0; d < D; d++) {
+      const float *w = wt + (long)d * E + e0;
+      const __m512 w0 = _mm512_loadu_ps(w), w1 = _mm512_loadu_ps(w + 16),
+                   w2 = _mm512_loadu_ps(w + 32), w3 = _mm512_loadu_ps(w + 48);
+      for (int i = 0; i < nr; i++) {
+        const __m512 xv = _mm512_set1_ps(x[(long)(t0 + i) * D + d]);
+        acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+        acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+        acc[i][2] = _mm512_fmadd_ps(xv, w2, acc[i][2]);
+        acc[i][3] = _mm512_fmadd_ps(xv, w3, acc[i][3]);
+      }
+    }
+    for (int i = 0; i < nr; i++)
+      for (int q = 0; q < 4; q++)
+        _mm512_storeu_ps(out + (long)(t0 + i) * E + e0 + 16 * q, acc[i][q]);
+  }
+}
+
+#include "attn_host.c"

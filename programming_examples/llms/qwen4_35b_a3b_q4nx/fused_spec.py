@@ -8,7 +8,8 @@ experts read FastFlowLM's Q4_K blocks in the prefill's layout of them, the
 dense matrices their Q8_0 blocks natively (prefill_pack.q8_rs). A dense
 GEMM takes four 128-row chunks per dispatch (16 x 8 rows per core); an
 expert block's rows pick mg. Alpha and beta (64 rows of the GDN input) are the
-host's.
+host's. As FastFlowLM's prefill, the GEMM has all 32 cores (8 columns) and
+attention runs on the host (prefill.py), so the device has no attention op.
 """
 
 import sys
@@ -30,10 +31,6 @@ I = 512  # routed and shared expert width
 max_len = 4096
 
 
-def npad(v):
-    return -(-v // D.NR) * D.NR
-
-
 # site -> (depth, output width)
 SHAPES = {
     "hc_down": (HCD, RANK),
@@ -51,17 +48,9 @@ SHAPES = {
 
 
 def config(max_len):
-    """The device for prompts of up to max_len tokens (Qwen3.6's)."""
-    attn = D.Attn(
-        col=0, dh=DH, lkp=32, kv_heads=KV_HEADS // 2, max_blocks=-(-max_len // 32) + 1
-    )
-    return D.Config(
-        attn={"a0": attn, "a1": attn._replace(col=7)},
-        act="silu",
-        ops={"a": ("a0", "a1")},
-        q4k=True,
-        rs=True,
-    )
+    """The device for prompts of up to max_len tokens: the row-split GEMM on
+    every column, no attention."""
+    return D.Config(attn={}, act="silu", q4k=True, rs=True, gcol0=0, gnc=8)
 
 
 CFG = config(max_len)
@@ -72,15 +61,17 @@ EXPERT_SITES = ("gu", "down")
 
 
 def rs_shapes():
-    """(k, n_pad, fmt, mg) of every row-split op: the dense Q8 sites on four
-    chunks, the expert GEMMs at every mg."""
+    """(k, n, fmt, mg, form) of every row-split op: the dense Q8 sites on four
+    chunks; the experts at every mg, the gate | up GEMM with the GLU drain
+    writing the down GEMM's A (device.RS_GLU), the down reading it."""
     dense = {
-        (k, npad(n), D.FMT_Q8, D.RS_MG)
+        (k, n, D.FMT_Q8, D.RS_MG, D.RS_PLAIN)
         for s, (k, n) in SHAPES.items()
         if s not in EXPERT_SITES
     }
+    form = {"gu": D.RS_GLU, "down": D.RS_GLU_A}
     experts = {
-        (k, npad(n), D.FMT_Q4K, mg)
+        (k, n, D.FMT_Q4K, mg, form[s])
         for s, (k, n) in SHAPES.items()
         if s in EXPERT_SITES
         for mg in range(1, D.RS_MG + 1)

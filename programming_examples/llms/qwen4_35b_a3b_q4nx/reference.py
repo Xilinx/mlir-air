@@ -167,12 +167,18 @@ class Reference:
 
     # ---- n-gram block (forward.cpp ple_products / ple_block) -------------
 
-    def ple(self, l, res):
-        key_w, value_w, conv_w, nk, nq, nc = self.weights(l)["ple"]
-        L = res.shape[0]
+    def ple_kv(self, l, L):
+        """The n-gram block's key and value products of the last L tokens
+        ([L, HCD], [L, D]): they read only the tokens."""
+        key_w, value_w = self.weights(l)["ple"][:2]
         emb = t(self.w.ngram.embed(self.tokens, self.pos, L))
-        key = streams(emb @ key_w.T)  # [L, HC, D]
-        value = emb @ value_w.T  # [L, D]
+        return emb @ key_w.T, emb @ value_w.T
+
+    def ple(self, l, res):
+        _, _, conv_w, nk, nq, nc = self.weights(l)["ple"]
+        L = res.shape[0]
+        key, value = self.ple_kv(l, L)
+        key = streams(key)  # [L, HC, D]
         k = rmsnorm(key, nk.view(W.HC, W.D))
         q = rmsnorm(streams(res), nq.view(W.HC, W.D))
         sc = (k * q).sum(-1) / math.sqrt(W.D)  # [L, HC]
@@ -282,13 +288,19 @@ class Reference:
         o = o * torch.sigmoid(gate)
         return self.out_proj(l, o)
 
+    def router_logits(self, l, x):
+        return x @ self.weights(l)["router"][0].T
+
+    def route(self, l, x):
+        """Each row's TOP_K experts and their normalized weights."""
+        probs = self.router_logits(l, x).softmax(-1)
+        top, idx = probs.topk(W.TOP_K, -1)
+        return idx, top / top.sum(-1, keepdim=True)
+
     def moe(self, l, x):
         """The MoE block; also returns each row's (experts, weights)."""
-        p = self.weights(l)
-        router, sgate = p["router"]
-        probs = (x @ router.T).softmax(-1)
-        top, idx = probs.topk(W.TOP_K, -1)
-        top = top / top.sum(-1, keepdim=True)
+        sgate = self.weights(l)["router"][1]
+        idx, top = self.route(l, x)
         out = self.experts(l, x, idx, top)
         sg, su = self.shared_gu(l, x)
         shared = self.shared_down(l, F.silu(sg) * su)
