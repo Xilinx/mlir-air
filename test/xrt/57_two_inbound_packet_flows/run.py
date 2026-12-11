@@ -52,10 +52,6 @@ def build_module():
                 ChannelPut("XIn", l3_x, offsets=[off], sizes=[LEN], strides=[1])
                 ChannelPut("RIn", l3_r, offsets=[off], sizes=[LEN], strides=[1])
                 yield_([])
-            for i in range_(ROWS):
-                off = arith.muli(i, arith.ConstantOp.create_index(LEN))
-                ChannelGet("YOut", l3_y, offsets=[off], sizes=[LEN], strides=[1])
-                yield_([])
 
             @segment(name="seg")
             def segment_body():
@@ -77,6 +73,13 @@ def build_module():
                     DeallocOp(bx)
                     DeallocOp(br)
                     DeallocOp(by)
+
+            # The results are read after the segment that produces them: read
+            # line by line, a read before it would wait for ever.
+            for i in range_(ROWS):
+                off = arith.muli(i, arith.ConstantOp.create_index(LEN))
+                ChannelGet("YOut", l3_y, offsets=[off], sizes=[LEN], strides=[1])
+                yield_([])
 
 
 if __name__ == "__main__":
