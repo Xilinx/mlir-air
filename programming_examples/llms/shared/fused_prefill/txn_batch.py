@@ -19,7 +19,6 @@ two jobs in flight (a job's tasks wait for the C of the job two back).
 """
 
 import numpy as np
-from aie.utils.txn_trace import decode
 
 _BD_SET = 8  # the second BD set: ids + 8
 _BD_REGS = 0x20  # a shim BD's registers
@@ -31,6 +30,10 @@ _REG = (1 << 20) - 1
 
 class Batch:
     def __init__(self, words, rounds):
+        # here, not at the top: aie.utils imports the XRT runtime, which an
+        # engine imported without a device (the format tests) has no use for
+        from aie.utils.txn_trace import decode
+
         w = np.asarray(words, np.uint32)
         ops = decode(w)[1:]
         self.header = w[:4].copy()

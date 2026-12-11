@@ -17,13 +17,12 @@ at revision `f8c14a819f8dd62ee6d655e0b8e4e0751b6d2a6e`: `model.q4nx`
 quantized values are used as supplied; only their device layout changes. The
 vision tower is out of scope.
 
-- **prefill**: the prompt in 128-row chunks on the shared
-  [fused_prefill](../shared/fused_prefill) device: every projection, the
-  routed experts' GEMMs and the full-attention layers' attention (Qwen3.6's
-  op; on the host for a prompt reaching the indexer's sparse range) on the
-  NPU; the hyper-connection mix, the n-gram block, the Gated DeltaNet
-  recurrence, the indexer and the router on the host, as in FastFlowLM's
-  prefill.
+- **prefill**: as FastFlowLM's prefill, the GEMMs on the NPU and the rest on
+  the host. Every projection and the routed experts run on the shared
+  [fused_prefill](../shared/fused_prefill) device's row-split GEMM on all 32
+  cores; the hyper-connection mix, the n-gram block, the Gated DeltaNet
+  recurrence, the attention (dense and the indexer's sparse selection), the
+  indexer and the router run on the host.
 - **decode**: **one NPU dispatch per token for the 40 layers** (ten waves of
   three Gated DeltaNet layers and an attention layer, every core looping over
   the four), the router choosing and fetching each layer's experts on device,
@@ -71,6 +70,27 @@ recurrence column, gate, RoPE, the attention units, router, GLU). Qwen4 adds:
   back. Up to position 2050 every pool is selected.
 - the head mixer on the host (`hc_host.head_mix`), the LM head on its output.
 
+The prefill (`prefill.py`, `fused_spec.py`) runs the shared fused prefill
+device with the row-split GEMM (`device._gemm_rs`) on all eight columns: a
+core owns up to 8 groups of 16 rows of a 64-column panel, and the two cores of
+a pair each dequantize half of a K step into a shared L1 buffer and multiply
+against both halves. The dense projections read their Q8_0 blocks natively,
+four 128-row chunks per dispatch.
+
+- **routed experts**: per layer, one gate | up run and one down run over all
+  of the layer's experts (`shared/fused_prefill/txn_batch.py` writes the
+  jobs into one runtime sequence from the compiled single-job one). The gate
+  | up weights are laid out so each 64-column panel holds 32 channels' up and
+  gate rows, and the GEMM's drain writes SiLU(gate) * up straight into the
+  down GEMM's A tiles (`gemm_rs.cc rs_glu`).
+- **attention** on the host (`kernels/attn_host.c`): blocks of 16 tokens x
+  the 8 query heads of a KV head against 64 keys, every key up to a token's
+  own, or the indexer's selection.
+- **overlap**: the Gated DeltaNet's input and output GEMMs of some chunks run
+  under the host's recurrence on others; the shared expert's GEMMs run under
+  the routed experts' host work; the n-gram block's products on a side
+  thread.
+
 ## Correctness
 
 The CPU reference (`reference.py`, FastFlowLM's forward in float32) matches
@@ -81,17 +101,23 @@ rounding (rounding only the GEMM inputs drops the per-layer cosine to 0.5 -
 teacher-forced KL divergence of its logits from the float32 reference over
 three texts (605 positions): 0.0150 mean, 0.0036 median, top-1 agreement
 95.9%, against 0.0072 / 0.0015 / 95.9% for the reference with every GEMM
-input rounded to bf16.
+input rounded to bf16. The prefill's, on the same texts, is within 0.0105 -
+0.0142 mean KL and 95.0 - 96.5% top-1 (`make run` checks the prefill's KV
+cache and Gated DeltaNet states against the reference); that range is the
+spread of the measurement itself (perturbing every mixer output by 1e-6
+relative moves it that much).
 
 ## Results
 
-40 layers, short context, on a Strix Halo (NPU2):
+40 layers on a Strix Halo (NPU2), 5 s between requests (the first dispatch
+after about 10 s of idle costs another ~130 ms on both):
 
 | | this example | FastFlowLM v1.0.15, same node |
 |---|---|---|
 | decode | 69.5 ms / token (14.4 tok/s), host included | 67.5 ms / token (14.8 tok/s) |
-| prefill, 1130 tokens | 3.6 - 3.7 s | 2.07 s TTFT at 1180 tokens |
-| TTFT, 276 tokens (warm) | 1.3 s | 0.97 - 1.0 s |
+| prefill, 1177 tokens | 1.77 - 1.79 s | 2.05 - 2.08 s |
+| prefill, 2082 tokens | 3.02 - 3.10 s | 3.37 - 3.38 s |
+| TTFT, 276 tokens (warm) | 0.66 - 0.68 s | 0.97 - 1.0 s |
 
 ## Prerequisites
 
@@ -131,15 +157,11 @@ end (`make run`), and `check_vs_hf.py`.
 | `prefill.py`, `fused_spec.py`, `prefill_pack.py`, `fused_build.py` | the prefill on the fused prefill device |
 | `hc_host.py` | the host's records for the HC core, the n-gram rows, the indexer's pools, the head mixer |
 | `lm_head.py` | the Q8 LM head |
-| `kernels/` | `hcore.cc`, `indexer.cc`, `mvm.cc` (Q8 / Q4_K / bf16 units), `glu4.cc`, the host C (`q4_host.c`) |
+| `kernels/` | `hcore.cc`, `indexer.cc`, `mvm.cc` (Q8 / Q4_K / bf16 units), `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`) |
 | `check_vs_hf.py` | the reference against HF transformers |
 
 ## Known limitations
 
-- Prefill: the routed experts are a third of the time; the fused prefill
-  device runs one expert per dispatch on 128-row tiles, of which a typical
-  prompt fills about a third. The Q8 projections run as two Q4 matrices
-  against [x | x] (twice their depth).
 - The decode's attention reads the KV cache to the length it was built for
   (`--maxl`), not to the token's position.
 - No `make accuracy` / `make tasks` yet (they need the bf16 checkpoint as a

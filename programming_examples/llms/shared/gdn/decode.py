@@ -15,8 +15,8 @@ def state_memtile(seg, ngw, g, chans):
     """Memtile 4: each GDN layer's state, head by head, out to the recurrence
     column's R cores and back. With six channels, (s_l3, s_in, s_out, s_l3o,
     s_l3b, s_l3ob), even heads come and go on the first host pair and odd
-    heads on the second: one shim channel each way carries ~8 GB/s, and the
-    2 MB a layer each way otherwise holds up the recurrence."""
+    heads on the second: through one shim channel each way, the 2 MB a layer
+    each way holds up the recurrence."""
     s_l3, s_in, s_out, s_l3o = chans[:4]
     pairs = [(s_l3, s_l3o)] + ([(chans[4], chans[5])] if len(chans) == 6 else [])
     for _j in wave_loop(ngw):

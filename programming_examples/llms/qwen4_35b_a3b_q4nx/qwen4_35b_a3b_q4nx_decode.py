@@ -85,6 +85,7 @@ sys.path.insert(0, str(HERE.parent / "qwen36_35b_a3b_q4nx" / "kernel_tests"))
 W.Qwen36Q4nx = W.Qwen4Q4nx
 sys.modules.setdefault("qwen36_35b_a3b_q4nx_weights", W)
 from rope import rope_weights  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 sys.path.pop(0)
 
@@ -235,9 +236,6 @@ def build_module(waves, maxl):
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
-    rope_rd = k_("rope_rounds", "rope_round", [i32])
-    rope = k_("rope_rounds", "rope_compute", [i32])
-    q_pack = k_("rope_rounds", "q_pack")
     qk = k_("attn_qk", "attn_qk_blk_sel", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
@@ -548,27 +546,43 @@ def build_module(waves, maxl):
                     GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), K, GATE)
 
                     # ---- RoPE (attention layers)
-                    with herd("rope", ROPE_AT) as hr:
+                    with herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as hr:
 
                         @hr.body
                         def _(tx):
                             p = hr.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            qkv = air.alloc([RG_QKV * arr.round], bf16, scope=p)
-                            rw = air.alloc([3 * DH], bf16, scope=p)
-                            q = air.alloc([DQ], bf16, scope=p)
-                            qp = air.alloc([DQ], bf16, scope=p)
-                            k = air.alloc([DK], bf16, scope=p)
-                            v = air.alloc([DK], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            qkv = air.alloc(
+                                [RG_QKV * arr.round], bf16, scope=p, vector=16
+                            )
+                            rw = air.alloc([3 * DH], bf16, scope=p, vector=16)
+                            q = air.alloc([DQ], bf16, scope=p, vector=16)
+                            qp = air.alloc([DQ], bf16, scope=p, vector=8)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             rw_in.get(rw)
                             for jj in air.sequential(0, RG_KV):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, RG_Q + jj)
+                                DL.copy_round(qkv, u, RG_Q + jj)
                             for jj in air.sequential(0, RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
-                                rope_rd(qkv, u, jj)
-                            rope(q, k, v, qkv, rw, 0)
-                            q_pack(qp, q)
+                                DL.copy_round(qkv, u, jj)
+                            rope_compute(
+                                q,
+                                k,
+                                v,
+                                qkv,
+                                rw,
+                                p,
+                                dh=DH,
+                                rope_dim=W.ROPE_DIM,
+                                kv_heads=NCU,
+                                q_per_group=QH,
+                                q_pad=0,
+                                qk_norm="head",
+                                eps=W.EPS,
+                            )
+                            DL.q_pack(qp, q, NCU, QH, DH)
                             q_bc.put(qp, indices=[0])
                             k_out.put(k)
                             v_out.put(v)
@@ -1347,8 +1361,7 @@ def compile_kernels():
     # the router core's object alone (its logits come from the GEMV array)
     common.compile_kernel("router", ["-DROUTER_CORE_ONLY"])
     common.compile_kernel("indexer")
-    for k in ("rope_rounds", "attn_qk"):
-        common.compile_kernel(k, engine=True)
+    common.compile_kernel("attn_qk", engine=True)
     common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
 
 

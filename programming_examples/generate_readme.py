@@ -663,6 +663,7 @@ LLM_HF_MODELS = {
     "qwen3_8b_q4nx": "FastFlowLM/Qwen3-8B-NPU2",
     "qwen35_0_8b_q4nx": "FastFlowLM/Qwen3.5-0.8B-NPU2",
     "qwen36_35b_a3b_q4nx": "FastFlowLM/Qwen3.6-35B-A3B-NPU2",
+    "qwen4_35b_a3b_q4nx": "FastFlowLM/Qwen4-35B-A3B-NPU2",
     "qwen38_27b_q4nx": "FastFlowLM/Qwen3.8-27B-NPU2",
     "hy_memory_30b_a3b_q4nx": "FastFlowLM/Hy-Memory-30B-A3B-NPU2",
     # no pre-quantized bundle: the example quantizes this checkpoint to Q4_K once
@@ -688,6 +689,11 @@ _FLM_QWEN36 = (
 _FLM_QWEN38 = (
     "https://github.com/ROCm/FastFlowLM/blob/209282cb91722936a6a9a8b3de045f100d0f0225"
     "/src/common/AutoModel/modeling_qwen3_8mtp.cpp"
+)
+# Qwen4 likewise: its NPU forward pass, which the decode and prefill follow.
+_FLM_QWEN4 = (
+    "https://github.com/ROCm/FastFlowLM/blob/cff96dc6418ec341c25feaa6d93d25a218ebeaeb"
+    "/flm-dev-kit/FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_forward.cpp"
 )
 # Hy-Memory likewise.
 _FLM_HY_MEMORY = (
@@ -728,6 +734,7 @@ LLM_DISPLAY = {
     "qwen3_8b_q4nx": ("Qwen3-8B", "Q4NX", "qwen3"),
     "qwen35_0_8b_q4nx": ("Qwen3.5-0.8B", "Q4NX", "qwen3_5vl"),
     "qwen36_35b_a3b_q4nx": ("Qwen3.6-35B-A3B", "Q4NX, Q4_K experts", _FLM_QWEN36),
+    "qwen4_35b_a3b_q4nx": ("Qwen4-35B-A3B", "Q4NX, Q4_K experts", _FLM_QWEN4),
     "qwen38_27b_q4nx": ("Qwen3.8-27B", "Q4NX", _FLM_QWEN38),
     "hy_memory_30b_a3b_q4nx": (
         "Hy-Memory-30B-A3B",

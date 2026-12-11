@@ -70,8 +70,8 @@ inline fvec load_f_v(aie::vector<bf16, V> v) {
 
 // sigmoid of a float32 vector at about sigmoid_native's accuracy: that of
 // a's bf16 part h, corrected to first order by the rest l = a - h, s + s (1 -
-// s) l (dropping l would err by (1 - s) |a| 2^-9 relative; the float32
-// sigmoid_f32 is several times slower)
+// s) l (dropping l would err by (1 - s) |a| 2^-9 relative), cheaper than the
+// float32 sigmoid_f32
 inline fvec sigmoid_fine(fvec a) {
   const aie::vector<bf16, V> h = to_bf(a);
   const fvec l = aie::sub(a, load_f_v(h));

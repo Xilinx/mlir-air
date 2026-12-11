@@ -886,9 +886,9 @@ class RSEngine(Engine):
         (ty + 1)), all of them in one gate | up run whose GLU drain writes the
         down's A (device.RS_GLU; the gate | up weights laid out as rs_glu
         takes them, prefill.py) and one down run reading it (txn_batch), the
-        blocks by mg, largest first. The blocks go in `parts` parts (4: the
-        fastest of 2, 3, 4, 6, 8 at 1177 tokens), so the host's tiling and
-        scatter of one overlap the device's runs on the others. dn_off: the
+        blocks by mg, largest first. The blocks go in `parts` parts, so the
+        host's tiling and scatter of one overlap the device's runs on the
+        others. dn_off: the
         down weights' bytes into an expert. queued(), if given, runs once
         every run is queued, before the waits for the down runs (a caller's
         own device work then queues behind them)."""
