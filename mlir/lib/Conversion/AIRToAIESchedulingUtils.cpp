@@ -940,6 +940,37 @@ int air::computeStageIndexForMemcpyOp(Operation *memcpyOp, AIE::BufferOp buf) {
   return -1;
 }
 
+air::DMAAllocator::LockCheckpoint air::DMAAllocator::checkpointLocks() {
+  LockCheckpoint checkpoint;
+  checkpoint.numAllocations = lock_allocation_list.size();
+  checkpoint.passiveSideBufferUseCounters = passiveSideBufferUseCounters;
+  for (auto &entry : chain_lock_sets)
+    checkpoint.chainLockBuffers.insert(entry.first);
+  device.walk([&](AIE::LockOp lock) { checkpoint.locks.insert(lock); });
+  return checkpoint;
+}
+
+void air::DMAAllocator::rollbackLocks(const LockCheckpoint &checkpoint) {
+  lock_allocation_list.erase(lock_allocation_list.begin() +
+                                 checkpoint.numAllocations,
+                             lock_allocation_list.end());
+  passiveSideBufferUseCounters = checkpoint.passiveSideBufferUseCounters;
+  SmallVector<Operation *> newSets;
+  for (auto &entry : chain_lock_sets)
+    if (!checkpoint.chainLockBuffers.contains(entry.first))
+      newSets.push_back(entry.first);
+  for (Operation *buf : newSets)
+    chain_lock_sets.erase(buf);
+  SmallVector<AIE::LockOp> newLocks;
+  device.walk([&](AIE::LockOp lock) {
+    if (!checkpoint.locks.contains(lock))
+      newLocks.push_back(lock);
+  });
+  for (AIE::LockOp lock : newLocks)
+    if (lock->use_empty())
+      lock->erase();
+}
+
 FailureOr<air::ChainLockSet *>
 air::DMAAllocator::getOrCreateChainLockSet(AIE::BufferOp buf,
                                            AIE::TileLike tile) {

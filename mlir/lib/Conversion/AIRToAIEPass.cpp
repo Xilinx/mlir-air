@@ -9357,13 +9357,19 @@ public:
                                    locks->first.getOperation(),
                                    locks->second.getOperation());
           };
-          for (size_t i = iterating->unit; i < bd_ops.size() && iterating;
-               i++) {
+          // (looked up in program order, as the BDs are below, and undone:
+          // the lookups pair each transfer with the next free pair on the
+          // other side, so these would shift the pairs the BDs get)
+          auto checkpoint = dmaAlloc.checkpointLocks();
+          SmallVector<std::tuple<Operation *, Operation *, Operation *>> unit;
+          for (size_t i = 0; i < bd_ops.size() && iterating; i++) {
             auto a = bufAndLocks(bd_ops[i]);
-            auto u = bufAndLocks(bd_ops[i % iterating->unit]);
-            if (!a || !u || *a != *u)
+            if (!a || (i >= iterating->unit && *a != unit[i % iterating->unit]))
               iterating.reset();
+            else if (i < iterating->unit)
+              unit.push_back(*a);
           }
+          dmaAlloc.rollbackLocks(checkpoint);
         }
         if (iterating)
           bd_ops.resize(iterating->unit);

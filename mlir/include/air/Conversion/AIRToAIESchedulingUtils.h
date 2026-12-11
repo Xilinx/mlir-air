@@ -375,6 +375,19 @@ public:
   DenseSet<Operation *> heldLockBuffers, countedLockBuffers;
   // v2: one chain-lock set per shared L2 buffer (keyed on aie.buffer op).
   DenseMap<Operation *, ChainLockSet> chain_lock_sets;
+
+  // What getLockForDMA changes -- its allocations, the passive side's use
+  // counters, chain-lock sets and lock ops -- so that lookups made only to
+  // ask (do a chain's copies share their locks?) can be undone: they would
+  // shift the pairs the real lookups get.
+  struct LockCheckpoint {
+    size_t numAllocations;
+    DenseMap<Value, std::pair<int, int>> passiveSideBufferUseCounters;
+    DenseSet<Operation *> chainLockBuffers;
+    DenseSet<Operation *> locks;
+  };
+  LockCheckpoint checkpointLocks();
+  void rollbackLocks(const LockCheckpoint &checkpoint);
 };
 
 class TileDMAAllocator : public DMAAllocator {
