@@ -85,7 +85,7 @@ def main():
         ]
         objects = out / "objects"
         objects.mkdir()
-        for name in ("proj_qmm", "rms_residual", "glu", "rope", "attn_qk", "attn_kv"):
+        for name in ("proj_qmm", "glu", "attn_qk", "attn_kv"):
             attn = name.startswith("attn_")
             dest = objects / (name + (".ll" if attn else ".o"))
             run(

@@ -1,12 +1,14 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 //
-// The RoPE core's kernels: AIR's rope_compute, and the q hand-off to the four
-// attention units -- each unit's 16 heads in the attention kernel's layout
-// with their 16 sinks behind them, as FLM's RoPE core sends q (its q carries
-// the sinks too). Build with -DMODEL_TYPE=GPT_OSS_20B.
+// The RoPE core's q hand-off to the four attention units -- each unit's 16
+// heads in the attention kernel's layout with their 16 sinks behind them, as
+// FLM's RoPE core sends q (its q carries the sinks too). Build with
+// -DMODEL_TYPE=GPT_OSS_20B.
 
-#include "rope.cc"
+#include "aie_array_layout.h"
+#include "aie_kernel_utils.h"
+#include "typedef.hpp"
 
 extern "C" {
 

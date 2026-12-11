@@ -35,17 +35,27 @@ from ml_dtypes import bfloat16
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "kernel_tests"))
+sys.path.insert(0, str(HERE.parents[1] / "fused_decode"))
 
 import common  # noqa: E402
 import gpt_oss_20b_q4nx_weights as g  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from rope_core import rope_compute  # noqa: E402
 
 DH = g.DH
 DQ, DK = g.N_Q_HEADS * DH, g.N_KV_HEADS * DH
 QKV = DQ + 2 * DK
 ROPE_W = DH + QKV  # cos[32] sin[32], then the q|k|v bias
+ROPE = dict(
+    dh=DH,
+    rope_dim=DH,
+    kv_heads=g.N_KV_HEADS,
+    q_per_group=g.N_Q_HEADS // g.N_KV_HEADS,
+    q_pad=0,
+    qkv_bias=True,
+)
 NCU = 4
 QH = 16  # query heads per unit
 SLAB = 4 * DH  # one position of one cache region: 4 KV heads
@@ -70,7 +80,6 @@ def geometry(L, sliding):
 def build_module(L, sliding):
     slots, slot, nkeys = geometry(L, sliding)
     nb = (nkeys + 15) // 16
-    rope = air.extern("rope_compute", link_with="rope.o", scalars=[i32])
     qk = air.extern("gpt_attn_qk_blk", link_with="attn_qk.o", scalars=[i32, i32, i32])
     kv = air.extern("gpt_attn_kv_blk", link_with="attn.o", scalars=[i32])
     fin = air.extern("gpt_attn_kv_fin", link_with="attn.o")
@@ -173,18 +182,25 @@ def build_module(L, sliding):
                                 ]
                                 v_cu.put(vh.transpose(0, 2, 1, 3), indices=[c])
 
-                    with air.herd([range(1)], name="rope", shape=(1,), at=(1, 4)) as hr:
+                    with air.herd(
+                        [range(1)],
+                        name="rope",
+                        shape=(1,),
+                        at=(1, 4),
+                        rounding_mode="downward",
+                    ) as hr:
 
                         @hr.body
                         def _(tx):
-                            qkv = air.alloc([QKV], bf16, scope=hr.private())
-                            rw = air.alloc([ROPE_W], bf16, scope=hr.private())
-                            q = air.alloc([DQ], bf16, scope=hr.private())
-                            k = air.alloc([DK], bf16, scope=hr.private())
-                            v = air.alloc([DK], bf16, scope=hr.private())
+                            p = hr.private()
+                            qkv = air.alloc([QKV], bf16, scope=p, vector=16)
+                            rw = air.alloc([ROPE_W], bf16, scope=p, vector=16)
+                            q = air.alloc([DQ], bf16, scope=p, vector=16)
+                            k = air.alloc([DK], bf16, scope=p, vector=16)
+                            v = air.alloc([DK], bf16, scope=p, vector=16)
                             qkv_in.get(qkv)
                             rw_in.get(rw)
-                            rope(q, k, v, qkv, rw, 0)
+                            rope_compute(q, k, v, qkv, rw, p, **ROPE)
                             q_out.put(q)
                             k_out.put(k)
                             v_out.put(v)
@@ -282,7 +298,6 @@ def main():
         return 0
     common.compile_kernel("attn")
     common.compile_kernel("attn_qk")
-    common.compile_kernel("rope", shared=True)
 
     w = g.GptOssQ4nx()
     att = w.attn(a.layer)
