@@ -260,3 +260,33 @@ def shared_l1_charged_to_the_herds_that_use_it():
                                 fill(buf)
 
     print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: per_core_l1_charged_to_the_herds_that_use_it
+# The same for per_core buffers: each herd's cores hold only the one it uses.
+# CHECK: air.herd @p0 {{.*}} args(%{{[a-z0-9]+}}=%[[A:[a-z0-9_]+]]) : memref<1x1x20480xbf16, 2 : i32> attributes
+# CHECK: air.herd @p1 {{.*}} args(%{{[a-z0-9]+}}=%[[B:[a-z0-9_]+]]) : memref<1x1x20480xbf16, 2 : i32> attributes
+@run
+def per_core_l1_charged_to_the_herds_that_use_it():
+    from air.api.types import bf16
+
+    fill = air.extern("fill_pc_bf16", link_with="k.o")
+    air.tensor([1], bf16)
+    with air.launch(name="two_pc", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    a = air.alloc([20480], bf16, scope=seg.per_core())
+                    b = air.alloc([20480], bf16, scope=seg.per_core())
+                    for name, buf in (("p0", a), ("p1", b)):
+                        with air.herd([range(1), range(1)], name=name) as h:
+
+                            @h.body
+                            def _(tx, ty):
+                                fill(buf)
+
+    print(launch.mlir())

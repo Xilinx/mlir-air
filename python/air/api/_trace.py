@@ -1808,6 +1808,7 @@ class HerdContext:
         # Before pruning, while the staged buffers' block arguments still line
         # up with `staged`.
         block = herd_body.regions[0].blocks[0]
+        # block arguments: the two tile ids and two sizes, then the operands
         first = 4 + len(outer) + len(tensors)
         used = {
             id(b) for i, b in enumerate(staged) if list(block.arguments[first + i].uses)
@@ -2225,9 +2226,11 @@ def alloc(
         )
         if space == "L1" and isinstance(owner, HerdContext):
             # A core's 64 KB also holds its slab of the segment's L1 buffers
-            # the herd uses. Which those are is known once the body has run, so
-            # the two are checked together then (_charge_shared_l1), against
-            # the largest private total seen here.
+            # the herd uses, and the two are one budget: checked apart, a design
+            # that overflows only once they are added up would surface later
+            # as a placement failure. Which buffers the herd uses is known once
+            # the body has run, so they are checked together then
+            # (_charge_shared_l1), against the largest private total seen here.
             owner._l1_private_peak = max(owner._l1_private_peak, live)
         if space == "L1":
             unit, verb = "a compute tile", "has"
@@ -2394,9 +2397,8 @@ def _charge_shared_l1(segment, nlead, herd_name, used, private_peak=0):
     which herds touch it. The herd says both once its body has run, so the
     check waits until then; every shared buffer that is used reaches it, since
     only a herd can use one. A herd that does not touch a buffer holds none of
-    it: a segment of single-core
-    herds, each sharing buffers with one neighbour, fits only if each herd is
-    charged for its own.
+    it: a segment of single-core herds, each sharing buffers with one
+    neighbour, fits only if each herd is charged for its own.
 
     ``per_core()`` buffers are counted here too. Their own charge needs no herd
     -- a core spends the whole of one -- but they share the 64 KB with the

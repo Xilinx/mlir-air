@@ -1138,6 +1138,34 @@ def _():
     launch.mlir()
 
 
+# CHECK-LABEL: TEST: used_per_core_buffers_add_up
+# Two 40 KB per_core buffers in one herd: 80 KB a core, over npu2's 64 KB,
+# though each alone fits.
+# CHECK: ValueError: L1 budget exceeded: the buffers shared across herd 'h' come to 80.0 KB per core
+@expect(ValueError, "used_per_core_buffers_add_up")
+def _():
+    fill = air.extern("fill_pc_bf16", link_with="k.o")
+    air.tensor([1], bf16)
+    with air.launch(name="k", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    a = air.alloc([20480], bf16, scope=seg.per_core())
+                    b = air.alloc([20480], bf16, scope=seg.per_core())
+                    with air.herd([range(1), range(1)], name="h") as h:
+
+                        @h.body
+                        def _(tx, ty):
+                            fill(a)
+                            fill(b)
+
+    launch.mlir()
+
+
 # CHECK-LABEL: TEST: dot_kernel_must_be_a_name
 # CHECK: TypeError: air.api.ops.dot(kernel=...) takes the external function's symbol name
 @expect(TypeError, "dot_kernel_must_be_a_name")
