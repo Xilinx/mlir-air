@@ -250,3 +250,83 @@ module {
     return
   }
 }
+
+// -----
+
+// Two-row slices of a flat buffer: the walked offset is in rows of 32, which
+// no memref dim has. The slices reach 320 and the put sends 256, so the buffer
+// is not shrunk.
+
+// CHECK-LABEL: func.func @wrapped_rows
+// CHECK: memref.alloc() : memref<384xbf16, 1>
+// CHECK-NOT: air.shrinkage
+
+module {
+  air.channel @in [1, 1]
+  air.channel @out [1, 1]
+  func.func @wrapped_rows() {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%l) in (%ls=%c1) {
+      %1 = air.segment @seg async {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c5 = arith.constant 5 : index
+        %t, %buf = air.execute -> (memref<384xbf16, 1>) {
+          %a = memref.alloc() : memref<384xbf16, 1>
+          air.execute_terminator %a : memref<384xbf16, 1>
+        }
+        %g = scf.for %r = %c0 to %c5 step %c1_0 iter_args(%tok = %t) -> (!air.async.token) {
+          %off = affine.apply affine_map<(d0) -> (d0 * 2)>(%r)
+          %gi = air.channel.get async [%tok] @in[] (%buf[%off, %c0] [2, 32] [32, 1]) : (memref<384xbf16, 1>)
+          scf.yield %gi : !air.async.token
+        }
+        %p = air.channel.put async [%g] @out[] (%buf[0] [256] [1]) : (memref<384xbf16, 1>)
+        %4 = air.execute [%p] {
+          memref.dealloc %buf : memref<384xbf16, 1>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// The same slices, each sent on in its own trip: every access is one slice
+// wide, and the buffer holds one.
+
+// CHECK-LABEL: func.func @wrapped_rows_per_trip
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<64xbf16, 1>
+
+module {
+  air.channel @in [1, 1]
+  air.channel @out [1, 1]
+  func.func @wrapped_rows_per_trip() {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%l) in (%ls=%c1) {
+      %1 = air.segment @seg async {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c5 = arith.constant 5 : index
+        %t, %buf = air.execute -> (memref<384xbf16, 1>) {
+          %a = memref.alloc() : memref<384xbf16, 1>
+          air.execute_terminator %a : memref<384xbf16, 1>
+        }
+        %g = scf.for %r = %c0 to %c5 step %c1_0 iter_args(%tok = %t) -> (!air.async.token) {
+          %off = affine.apply affine_map<(d0) -> (d0 * 2)>(%r)
+          %gi = air.channel.get async [%tok] @in[] (%buf[%off, %c0] [2, 32] [32, 1]) : (memref<384xbf16, 1>)
+          scf.yield %gi : !air.async.token
+        }
+        %p = scf.for %r = %c0 to %c5 step %c1_0 iter_args(%tok = %t) -> (!air.async.token) {
+          %off = affine.apply affine_map<(d0) -> (d0 * 2)>(%r)
+          %pi = air.channel.put async [%tok] @out[] (%buf[%off, %c0] [2, 32] [32, 1]) : (memref<384xbf16, 1>)
+          scf.yield %pi : !air.async.token
+        }
+        %4 = air.execute [%p] {
+          memref.dealloc %buf : memref<384xbf16, 1>
+        }
+      }
+    }
+    return
+  }
+}

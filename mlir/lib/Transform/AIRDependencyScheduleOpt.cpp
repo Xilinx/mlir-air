@@ -8271,11 +8271,20 @@ private:
             if (!rewritten.empty() && rewritten.front() == 0)
               continue;
           } else {
-            if (!d || !walkedByForLoop(v))
+            if (!walkedByForLoop(v))
               continue;
             if (own.empty())
               own = air::getDataAccessShapeFromMemcpyOp(memref, {user});
-            if (own.size() != bounds.size() || own[*d] >= bounds[*d])
+            if (own.size() != bounds.size())
+              continue;
+            // With no memref dim to count the trips in, only an op as wide as
+            // every other access is safe to take per trip.
+            if (!d) {
+              if (llvm::equal(own, bounds))
+                continue;
+              return false;
+            }
+            if (own[*d] >= bounds[*d])
               continue;
           }
           auto range = air::getShrunkOffsetRange(v);
