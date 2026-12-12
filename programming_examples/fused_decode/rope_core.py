@@ -8,7 +8,7 @@ import types
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32
+from air.api.types import bf16, f32, i32
 
 # programming_examples/ is imported as the air_examples package.
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
@@ -46,10 +46,11 @@ def rope_compute(
     """q, k, v = RoPE(q), RoPE(k), v of one token's qkv = [q | k | v].
 
     rope_w holds the [cos | sin] table of rope_dim, followed by the q and k
-    norm weights (qk_norm "head": one dh row each; "full": dq then dk) or the
-    [q | k | v] bias. q gets q_pad zero heads after each group of q_per_group.
-    v_norm, if given, is 1/d for d the width a V head really has (a float, or
-    a 1-element f32 buffer): each V head is RMS-normalized without a weight.
+    norm weights (qk_norm "head" or "head_batched": one dh row each; "full": dq
+    then dk) or the [q | k | v] bias. q gets q_pad zero heads after each group
+    of q_per_group. v_norm, if given, is 1/d for d the width a V head really
+    has (a float, or a 1-element f32 buffer): each V head is RMS-normalized
+    without a weight.
     eps is the q/k norms'. The norms and the bias are applied to qkv in place.
     qkv, rope_w and k, v are read and written from x_off, w_off and kv_off.
     """
@@ -74,6 +75,9 @@ def rope_compute(
             heads=kv_heads,
             **norm,
         )
+    elif qk_norm == "head_batched":
+        assert not weight_last
+        _qk_norm_batched(qkv, rope_w, dq + dk, dq, dh, eps, scope, x_off, w_off)
     elif qk_norm == "full":
         rms_norm(qkv, qkv, rope_w, dq, w_off=w_off + dh, off=x_off, **norm)
         rms_norm(qkv, qkv, rope_w, dk, w_off=w_off + dh + dq, off=x_off + dq, **norm)
@@ -114,6 +118,74 @@ def rope_compute(
 def _at(off, i):
     """off + i, as i when off is the constant 0 (the IR then is unchanged)."""
     return i if isinstance(off, int) and off == 0 else off + i
+
+
+def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
+    """The "head" q/k norm with each head's factor computed 16 heads at a time.
+
+    The factor is the bit-level inverse square root estimate refined by two
+    Newton steps, in vector f32, then kept as two bf16 limbs; x * w, exact in
+    two bf16 limbs, is scaled by both with bf16 products accumulated in f32.
+    """
+    heads = n // dh
+    padded = (heads + LANES - 1) // LANES * LANES
+    lo_acc = air.alloc([LANES], f32, scope=scope, vector=LANES)
+    hi_acc = air.alloc([LANES], f32, scope=scope, vector=LANES)
+    ss = air.alloc([padded], f32, scope=scope, vector=LANES)
+    y = air.alloc([LANES], f32, scope=scope, vector=LANES)
+    x2 = air.alloc([LANES], f32, scope=scope, vector=LANES)
+    r_hi = air.alloc([padded], bf16, scope=scope, vector=LANES)
+    r_lo = air.alloc([padded], bf16, scope=scope, vector=LANES)
+    # x * w as two limbs, staged so that the scaling reads and writes different
+    # buffers.
+    t_hi = air.alloc([dh], bf16, scope=scope, vector=LANES)
+    t_lo = air.alloc([dh], bf16, scope=scope, vector=LANES)
+    # Two 16-lane halves keep a 32-lane accumulation's summation order.
+    for h in air.sequential(0, heads):
+        base = _at(x_off, h * dh)
+        ops.fill(lo_acc, 0.0)
+        ops.fill(hi_acc, 0.0)
+        for i in range(0, dh, 2 * LANES):
+            a = ops.cast(qkv[base + i : base + i + LANES], f32)
+            b = ops.cast(qkv[base + i + LANES : base + i + 2 * LANES], f32)
+            lo_acc[:] = ops.fma(a, a, lo_acc[:])
+            hi_acc[:] = ops.fma(b, b, hi_acc[:])
+        ss[h : h + 1] = ops.reduce_add(lo_acc[:] + hi_acc[:])
+    if padded > heads:
+        ss[heads:padded] = 1.0
+    for b in air.sequential(0, padded, LANES):
+        y[:] = ss[b : b + LANES] * (1.0 / dh) + eps
+        x2[:] = y[:] * 0.5
+        y[:] = ops.bitcast(0x5F3759DF - (ops.bitcast(y[:], i32) >> 1), f32)
+        for _ in range(2):
+            y[:] = y[:] * (1.5 - x2[:] * (y[:] * y[:]))
+        r_hi[b : b + LANES] = ops.cast(y[:], bf16)
+        r_lo[b : b + LANES] = ops.cast(y[:] - ops.cast(r_hi[b : b + LANES], f32), bf16)
+    # q heads take the q norm weight, k heads the k norm weight.
+    for first, last, w in (
+        (0, dq // dh, w_off + dh),
+        (dq // dh, heads, w_off + 2 * dh),
+    ):
+        for h in air.sequential(first, last):
+            base = _at(x_off, h * dh)
+            rh = ops.cast(r_hi[h : h + 1], f32)
+            rl = ops.cast(r_lo[h : h + 1], f32)
+            for i in range(0, dh, LANES):
+                xw = ops.cast(qkv[base + i : base + i + LANES], f32) * ops.cast(
+                    rope_w[w + i : w + i + LANES], f32
+                )
+                t_hi[i : i + LANES] = ops.cast(xw, bf16)
+                t_lo[i : i + LANES] = ops.cast(
+                    xw - ops.cast(t_hi[i : i + LANES], f32), bf16
+                )
+            for i in range(0, dh, LANES):
+                hi = ops.cast(t_hi[i : i + LANES], f32)
+                o = hi * rh
+                o = ops.fma(ops.cast(t_lo[i : i + LANES], f32), rh, o)
+                o = ops.fma(hi, rl, o)
+                qkv[base + i : base + i + LANES] = ops.cast(o, bf16)
+    for buf in (lo_acc, hi_acc, ss, y, x2, r_hi, r_lo, t_hi, t_lo):
+        air.dealloc(buf)
 
 
 def _v_norm(x, off, dh, heads, inv_d, scope):

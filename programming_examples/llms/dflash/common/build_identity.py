@@ -62,6 +62,8 @@ def identity_sources(kind, model_dirs):
             sources = per_model("build_baseline.py") + [
                 p for p in sources if fused in p.parents
             ]
+        # rope_core's rotation.
+        sources.append(EXAMPLES / "rope_halfsplit/rope_halfsplit.py")
     sources += [COMMON / "build_identity.py"] + per_model("paths.py", "model_spec.py")
     if kind == "decoder":
         sources += [
