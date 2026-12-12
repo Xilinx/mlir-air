@@ -285,20 +285,133 @@ module {
 
 // -----
 
-// Not clipped: two 32x128 slices of the 64x128 tile whose channel indices
-// differ in both dimensions, so neither numbers the slices.
+// The channel indices number the shims in the opposite order to their
+// rows: index 3 carries rows 0-63, index 0 rows 192-255. A slice's place is
+// read from its offset, not its index. M=440: in the last M tile, rows
+// 192-255 are past the output (index 0 is removed) and rows 128-183 are the
+// last 56 (index 1 is clipped).
 
-// CHECK-LABEL: func.func @slices_unnumbered
+// CHECK-LABEL: func.func @indices_reversed
+// CHECK: air.launch
+// CHECK: air.launch
+// CHECK-NOT: @chan_m_boundary[%c0
+// CHECK: channel.get {{.*}} @chan_m_boundary[%c3{{[_0-9]*}}, {{.*}}] ({{.*}} [%c64{{[_0-9]*}}, %c128{{[_0-9]*}}]
+// CHECK: channel.get {{.*}} @chan_m_boundary[%c2{{[_0-9]*}}, {{.*}}] ({{.*}} [%c64{{[_0-9]*}}, %c128{{[_0-9]*}}]
+// CHECK: channel.get {{.*}} @chan_m_boundary[%c1{{[_0-9]*}}, {{.*}}] ({{.*}} [56, 128]
+// CHECK-NOT: @chan_m_boundary[%c0
+// CHECK: air.segment
+// CHECK-NOT: @chan_m_boundary[%c0
+// CHECK: channel.put {{.*}} @chan_m_boundary[%c1{{[_0-9]*}}, {{.*}}] (%{{.*}}[0, 0] [56, 128] [128, 1])
+
+module {
+  air.channel @chan [4, 1]
+  func.func @indices_reversed(%arg0: memref<*xf32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    air.launch (%arg1, %arg2, %arg3) in (%arg4=%c2, %arg5=%c4, %arg6=%c1) args(%arg7=%arg0) : memref<*xf32> attributes {air.actual_sizes = array<i64: 440, 512, 1>} {
+      %c0_0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %c2_0 = arith.constant 2 : index
+      %c3_0 = arith.constant 3 : index
+      %c64 = arith.constant 64 : index
+      %c128 = arith.constant 128 : index
+      %c192 = arith.constant 192 : index
+      %c256 = arith.constant 256 : index
+      %c512 = arith.constant 512 : index
+      %offset_m = arith.muli %arg1, %c256 : index
+      %offset_n = arith.muli %arg2, %c128 : index
+      %m1 = arith.addi %offset_m, %c64 : index
+      %m2 = arith.addi %offset_m, %c128 : index
+      %m3 = arith.addi %offset_m, %c192 : index
+      %g3 = air.channel.get async @chan[%c3_0, %c0_0] (%arg7[%offset_m, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      %g2 = air.channel.get async @chan[%c2_0, %c0_0] (%arg7[%m1, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      %g1 = air.channel.get async @chan[%c1_0, %c0_0] (%arg7[%m2, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      %g0 = air.channel.get async @chan[%c0_0, %c0_0] (%arg7[%m3, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      air.segment @seg {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %c2_s = arith.constant 2 : index
+        %c3_s = arith.constant 3 : index
+        %b0 = memref.alloc() : memref<64x128xf32, 1>
+        %b1 = memref.alloc() : memref<64x128xf32, 1>
+        %b2 = memref.alloc() : memref<64x128xf32, 1>
+        %b3 = memref.alloc() : memref<64x128xf32, 1>
+        %p0 = air.channel.put async @chan[%c0_s, %c0_s] (%b0[] [] []) : (memref<64x128xf32, 1>)
+        %p1 = air.channel.put async @chan[%c1_s, %c0_s] (%b1[] [] []) : (memref<64x128xf32, 1>)
+        %p2 = air.channel.put async @chan[%c2_s, %c0_s] (%b2[] [] []) : (memref<64x128xf32, 1>)
+        %p3 = air.channel.put async @chan[%c3_s, %c0_s] (%b3[] [] []) : (memref<64x128xf32, 1>)
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A removed shim whose transfers are synchronous but wait on a token: a
+// blocking wait_all on that token takes each one's place. M=192 with
+// 128-row tiles: the last M tile has 64 rows, all in shim 0.
+
+// CHECK-LABEL: func.func @sync_dropped_shim
+// CHECK: air.launch
+// CHECK: air.launch
+// CHECK: %[[T:.*]] = air.wait_all async
+// CHECK-NOT: @chan_m_boundary[%c1
+// CHECK: air.wait_all [%[[T]]]
+// CHECK: air.segment
+// CHECK: %[[TS:.*]] = air.wait_all async
+// CHECK-NOT: @chan_m_boundary[%c1
+// CHECK: air.wait_all [%[[TS]]]
+
+module {
+  air.channel @chan [2, 1]
+  func.func @sync_dropped_shim(%arg0: memref<*xf32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    air.launch (%arg1, %arg2, %arg3) in (%arg4=%c2, %arg5=%c4, %arg6=%c1) args(%arg7=%arg0) : memref<*xf32> attributes {air.actual_sizes = array<i64: 192, 512, 1>} {
+      %c0_0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %c64 = arith.constant 64 : index
+      %c128 = arith.constant 128 : index
+      %c512 = arith.constant 512 : index
+      %offset_m = arith.muli %arg1, %c128 : index
+      %offset_n = arith.muli %arg2, %c128 : index
+      %m1 = arith.addi %offset_m, %c64 : index
+      %t = air.wait_all async
+      air.channel.get [%t] @chan[%c0_0, %c0_0] (%arg7[%offset_m, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      air.channel.get [%t] @chan[%c1_0, %c0_0] (%arg7[%m1, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      air.segment @seg {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ts = air.wait_all async
+        %b0 = memref.alloc() : memref<64x128xf32, 1>
+        %b1 = memref.alloc() : memref<64x128xf32, 1>
+        air.channel.put [%ts] @chan[%c0_s, %c0_s] (%b0[] [] []) : (memref<64x128xf32, 1>)
+        air.channel.put [%ts] @chan[%c1_s, %c0_s] (%b1[] [] []) : (memref<64x128xf32, 1>)
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Not clipped: the two slices' offsets have different bases, so their
+// places in the tile cannot be told.
+
+// CHECK-LABEL: func.func @slices_different_bases
 // CHECK: channel.get {{.*}} @chan_m_boundary[{{.*}}] ({{.*}} [%c32{{[_0-9]*}}, %c128{{[_0-9]*}}]
 // CHECK: channel.get {{.*}} @chan_m_boundary[{{.*}}] ({{.*}} [%c32{{[_0-9]*}}, %c128{{[_0-9]*}}]
 
 module {
-  air.channel @chan [2, 2]
-  func.func @slices_unnumbered(%arg0: memref<*xf32>) {
+  air.channel @chan [2, 1]
+  func.func @slices_different_bases(%arg0: memref<*xf32>, %row: index) {
     %c1 = arith.constant 1 : index
     %c2 = arith.constant 2 : index
     %c4 = arith.constant 4 : index
-    air.launch (%arg1, %arg2, %arg3) in (%arg4=%c2, %arg5=%c4, %arg6=%c1) args(%arg7=%arg0) : memref<*xf32> attributes {air.actual_sizes = array<i64: 100, 512, 1>} {
+    air.launch (%arg1, %arg2, %arg3) in (%arg4=%c2, %arg5=%c4, %arg6=%c1) args(%arg7=%arg0, %arg8=%row) : memref<*xf32>, index attributes {air.actual_sizes = array<i64: 100, 512, 1>} {
       %c0_0 = arith.constant 0 : index
       %c1_0 = arith.constant 1 : index
       %c32 = arith.constant 32 : index
@@ -307,18 +420,84 @@ module {
       %c512 = arith.constant 512 : index
       %offset_m = arith.muli %arg1, %c64 : index
       %offset_n = arith.muli %arg2, %c128 : index
-      %m1 = arith.addi %offset_m, %c32 : index
       // expected-warning@+1 {{cannot tell which slice of the tile this output transfer moves; not clipped}}
       %g0 = air.channel.get async @chan[%c0_0, %c0_0] (%arg7[%offset_m, %offset_n] [%c32, %c128] [%c512, %c1_0]) : (memref<*xf32>)
       // expected-warning@+1 {{cannot tell which slice of the tile this output transfer moves; not clipped}}
-      %g1 = air.channel.get async @chan[%c1_0, %c1_0] (%arg7[%m1, %offset_n] [%c32, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      %g1 = air.channel.get async @chan[%c1_0, %c0_0] (%arg7[%arg8, %offset_n] [%c32, %c128] [%c512, %c1_0]) : (memref<*xf32>)
       air.segment @seg {
         %c0_s = arith.constant 0 : index
         %c1_s = arith.constant 1 : index
         %b0 = memref.alloc() : memref<32x128xf32, 1>
         %b1 = memref.alloc() : memref<32x128xf32, 1>
         %p0 = air.channel.put async @chan[%c0_s, %c0_s] (%b0[] [] []) : (memref<32x128xf32, 1>)
-        %p1 = air.channel.put async @chan[%c1_s, %c1_s] (%b1[] [] []) : (memref<32x128xf32, 1>)
+        %p1 = air.channel.put async @chan[%c1_s, %c0_s] (%b1[] [] []) : (memref<32x128xf32, 1>)
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Not clipped: a square block with no unit stride in L3, so neither
+// dimension can be taken as N.
+
+// CHECK-LABEL: func.func @square_no_unit_stride
+// CHECK: channel.get {{.*}} @chan_m_boundary[{{.*}}] ({{.*}} [%c64{{[_0-9]*}}, %c64{{[_0-9]*}}] [%c256{{[_0-9]*}}, %c2{{[_0-9]*}}]
+
+module {
+  air.channel @chan [1, 1]
+  func.func @square_no_unit_stride(%arg0: memref<*xf32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    air.launch (%arg1, %arg2, %arg3) in (%arg4=%c2, %arg5=%c2, %arg6=%c1) args(%arg7=%arg0) : memref<*xf32> attributes {air.actual_sizes = array<i64: 100, 128, 1>} {
+      %c0_0 = arith.constant 0 : index
+      %c2_0 = arith.constant 2 : index
+      %c64 = arith.constant 64 : index
+      %c256 = arith.constant 256 : index
+      %offset_m = arith.muli %arg1, %c64 : index
+      %offset_n = arith.muli %arg2, %c64 : index
+      // expected-warning@+1 {{square output block without exactly one unit-stride dimension; not clipped}}
+      %g = air.channel.get async @chan[%c0_0, %c0_0] (%arg7[%offset_m, %offset_n] [%c64, %c64] [%c256, %c2_0]) : (memref<*xf32>)
+      air.segment @seg {
+        %c0_s = arith.constant 0 : index
+        %b = memref.alloc() : memref<64x64xf32, 1>
+        %p = air.channel.put async @chan[%c0_s, %c0_s] (%b[] [] []) : (memref<64x64xf32, 1>)
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Not clipped: the L2 put sends a strided view whole, and clipping it would
+// need its layout.
+
+// CHECK-LABEL: func.func @strided_l2
+// CHECK: channel.get {{.*}} @chan_m_boundary[{{.*}}] ({{.*}} [%c64{{[_0-9]*}}, %c128{{[_0-9]*}}]
+
+module {
+  air.channel @chan [1, 1]
+  func.func @strided_l2(%arg0: memref<*xf32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    air.launch (%arg1, %arg2, %arg3) in (%arg4=%c2, %arg5=%c4, %arg6=%c1) args(%arg7=%arg0) : memref<*xf32> attributes {air.actual_sizes = array<i64: 100, 512, 1>} {
+      %c0_0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %c64 = arith.constant 64 : index
+      %c128 = arith.constant 128 : index
+      %c512 = arith.constant 512 : index
+      %offset_m = arith.muli %arg1, %c64 : index
+      %offset_n = arith.muli %arg2, %c128 : index
+      // expected-warning@+1 {{no L2 put that sends this output block whole; not clipped}}
+      %g = air.channel.get async @chan[%c0_0, %c0_0] (%arg7[%offset_m, %offset_n] [%c64, %c128] [%c512, %c1_0]) : (memref<*xf32>)
+      air.segment @seg {
+        %c0_s = arith.constant 0 : index
+        %b = memref.alloc() : memref<64x256xf32, 1>
+        %v = memref.subview %b[0, 0] [64, 128] [1, 1] : memref<64x256xf32, 1> to memref<64x128xf32, strided<[256, 1]>, 1>
+        %p = air.channel.put async @chan[%c0_s, %c0_s] (%v[] [] []) : (memref<64x128xf32, strided<[256, 1]>, 1>)
       }
     }
     return
