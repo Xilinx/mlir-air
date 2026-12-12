@@ -15,6 +15,7 @@ counts how often it ran, so no toolchain or device is needed.
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -152,6 +153,12 @@ build(module=missing)
 build(debug_ir=True)
 # CHECK: ran aircc
 build(debug_ir=True)
+# A build the cache cannot keep whole still shares compiled cores.
+# CHECK: debug-ir build gets device cache: True
+print(
+    "debug-ir build gets device cache:",
+    f"--device-cache={cache / 'devices'}" in Path("aircc_args.txt").read_text(),
+)
 find_peano = xrt._find_peano_install_dir
 xrt._find_peano_install_dir = lambda: ""
 del os.environ["PEANO_INSTALL_DIR"]
@@ -176,6 +183,41 @@ print("params.txt restored:", Path("params.txt").exists())
 print("prune")
 # CHECK: device entries before: True
 print("device entries before:", any((cache / "devices").glob("*/core.elf")))
+# A build holding the device lock keeps prune off the device entries.
+holder = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import fcntl, sys; f = open(sys.argv[1], 'a');"
+        " fcntl.flock(f, fcntl.LOCK_SH); print('held', flush=True);"
+        " sys.stdin.read()",
+        str(cache / "devices.lock"),
+    ],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+)
+holder.stdout.readline()
+compile_cache.prune(cache, 0)
+# CHECK: device entries kept during a build: True
+print(
+    "device entries kept during a build:",
+    any((cache / "devices").glob("*/core.elf")),
+)
+holder.stdin.close()
+holder.wait()
+# Device entries go least recently used first: the newest file in an entry is
+# when aiecc last stored or reused it.
+devices = sorted(d for d in (cache / "devices").glob("*") if (d / "core.elf").exists())
+for age, d in enumerate(devices):
+    os.utime(d / "core.elf", (1e9 + age, 1e9 + age))
+os.utime(devices[0] / "core.elf", (2e9, 2e9))
+compile_cache.prune(cache, sum((d / "core.elf").stat().st_size for d in devices[:1]))
+# CHECK: most recently used device entry kept: True
+print(
+    "most recently used device entry kept:",
+    [d for d in devices if d.exists()] == devices[:1],
+)
 compile_cache.prune(cache, 0)
 # CHECK: entries left: 0
 print("entries left:", len(list(cache.glob("??/*/manifest.json"))))
