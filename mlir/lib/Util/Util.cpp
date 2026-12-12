@@ -144,7 +144,8 @@ static std::string getMangledType(const Type ty) {
     ret << "E";
   } else {
     Type t = ty;
-    t.dump();
+    t.print(llvm::errs());
+    llvm::errs() << "\n";
     assert(0 && "unhandled type in getMangledType");
   }
   return ret.str();

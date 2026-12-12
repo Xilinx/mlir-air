@@ -1253,10 +1253,12 @@ AIRRunner::AIRRunner(llvm::raw_ostream &trace_stream,
                      std::string launch_iterations, bool verbose) {
   impl = std::make_unique<AIRRunner_impl>(
       trace_stream, json_model, sim_granularity, launch_iterations, verbose);
+#ifndef NDEBUG
   if (verbose) {
     llvm::DebugFlag = true;
     llvm::setCurrentDebugType(DEBUG_TYPE);
   }
+#endif
 }
 
 AIRRunner::~AIRRunner() {}
