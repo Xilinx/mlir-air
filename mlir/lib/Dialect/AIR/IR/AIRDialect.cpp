@@ -27,6 +27,7 @@
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Transforms/RegionUtils.h"
 
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <iostream>
@@ -698,6 +699,61 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
   getDirectDependenciesGreedily(op.getAsyncDependencies(), directDeps);
   // Deps past this index were reached through a dropped dep, not listed.
   size_t numListed = directDeps.size();
+  // A wait_all that starts a loop air-fuse-channels has ordered after other
+  // loops on one of its channels (air.channel_order: the two were merged into
+  // one channel) carries that order: of the listed dependencies moving data
+  // into or out of a FIFO the loop does too, the last in program order is
+  // kept -- the FIFO's data order, which no memory access of theirs shows.
+  // (The earlier ones come before it through their own tokens.)
+  std::optional<llvm::SmallPtrSet<Operation *, 4>> orderingDeps;
+  auto ordersLoopChannel = [&](Operation *dep) {
+    if (!isa<air::WaitAllOp>(op.getOperation()))
+      return false;
+    if (!orderingDeps) {
+      orderingDeps.emplace();
+      // (a FIFO: "put:" or "get:", the channel's name and its constant
+      // indices; one at a run-time index matches none)
+      auto fifos = [](Operation *o, llvm::StringSet<> &out) {
+        o->walk([&](air::ChannelInterface ch) {
+          std::string key =
+              (isa<air::ChannelPutOp>(ch.getOperation()) ? "put:" : "get:") +
+              ch.getChanName().str();
+          for (Value i : ch.getIndices()) {
+            auto c = getConstantIntValue(i);
+            if (!c)
+              return;
+            key += "," + std::to_string(*c);
+          }
+          out.insert(key);
+        });
+      };
+      llvm::StringSet<> loopFifos;
+      for (Operation *user : op->getUsers())
+        if (isa<LoopLikeOpInterface>(user) &&
+            user->hasAttr("air.channel_order"))
+          fifos(user, loopFifos);
+      if (loopFifos.empty())
+        return false;
+      llvm::StringMap<Operation *> lastOnFifo;
+      for (size_t k = 0; k < numListed; ++k) {
+        Operation *d = directDeps[k].getDefiningOp();
+        if (!d || d->getBlock() != op->getBlock())
+          continue;
+        llvm::StringSet<> depFifos;
+        fifos(d, depFifos);
+        for (auto &f : depFifos) {
+          if (!loopFifos.contains(f.getKey()))
+            continue;
+          Operation *&last = lastOnFifo[f.getKey()];
+          if (!last || last->isBeforeInBlock(d))
+            last = d;
+        }
+      }
+      for (auto &f : lastOnFifo)
+        orderingDeps->insert(f.getValue());
+    }
+    return orderingDeps->contains(dep);
+  };
   llvm::DenseSet<Value> visitedDeps;
   for (size_t i = 0; i < directDeps.size(); ++i) {
     Value v = directDeps[i];
@@ -734,6 +790,7 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
         // ops v waits for may conflict: wait for those instead.
         if (!conflictsWithSink(memrefsReadBySourceOp,
                                memrefsWrittenBySourceOp) &&
+            !(i < numListed && ordersLoopChannel(v.getDefiningOp())) &&
             !sharesResource() && !otherEndsConflict(v.getDefiningOp())) {
           getDirectDependenciesGreedily(getIncomingTokens(v.getDefiningOp()),
                                         directDeps);

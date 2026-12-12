@@ -7332,6 +7332,9 @@ private:
             !air::isAsyncOp(ay) || dependsOn(ay, last))
           continue;
         air::addAsyncDependencyIfNew(ay, air::getAsyncTokenFromOp(last));
+        // (an order canonicalization keeps for a loop: see air.channel_order)
+        if (isa<scf::ForOp>(ay))
+          ay->setAttr("air.channel_order", UnitAttr::get(ay->getContext()));
       }
     invalidateChannelIndex();
   }
@@ -8311,9 +8314,13 @@ private:
         rewriter.setInsertionPointToStart(loop.getBody());
         inner = loop.getRegionIterArgs()[0];
       }
-      // (a step's nest, which foldAlikeCoreSteps may share with the next)
-      if (!nest.empty())
+      // (a step's nest, which foldAlikeCoreSteps may share with the next;
+      // after the last, an order canonicalization keeps)
+      if (!nest.empty()) {
         nest.front()->setAttr(kCoreStepAttr, rewriter.getUnitAttr());
+        if (prev)
+          nest.front()->setAttr("air.channel_order", rewriter.getUnitAttr());
+      }
       SmallVector<Value> tokens;
       for (Operation *g : gs) {
         Operation *p = partner[g];
