@@ -132,8 +132,9 @@ n-gram table is read per token: keep it on a local disk.
 make compile                   # the decode and LM head ELFs
 make compile-fused-prefill     # the fused prefill device (FUSED_DIR)
 make run                       # PROMPT prefilled, GEN tokens, against the reference
-make profile CTX=1024          # time per token, no reference
-make profile-prefill CTX=1024  # TTFT
+make profile                   # TTFT and decode tok/s of PROMPT, no reference
+make profile-decode            # decode tok/s at each of CONTEXTS
+make profile-prefill CTX=1024  # TTFT of a CTX-token prompt
 ```
 
 ## Tests

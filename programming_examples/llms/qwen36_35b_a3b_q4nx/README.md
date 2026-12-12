@@ -131,7 +131,7 @@ make compile                  # the decode ELF (MAXL = 64) and the LM head
 make compile-fused-prefill    # the prefill device
 make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
 make verify                   # the gate
-make profile CTX=1024         # decode time per token at a 1024-token context
+make profile                  # TTFT and decode tok/s of PROMPT, no reference
 make profile-decode           # decode tok/s at each of CONTEXTS
 make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
 make kernels                  # every kernel test
@@ -145,9 +145,9 @@ make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
 | --- | --- |
 | `run_npu2_compile.lit` | the decode and LM head ELFs compile; no NPU, no weights |
 | `run_npu2_verify.lit` | `make verify` |
-| `run_npu2_profile.lit` | decode time per token at a 1024-token context |
-| `run_npu2_sweep.lit` | decode tok/s at contexts 1024, 4096 and 8192 (`make profile-decode` through `bench/sweep_decode_runtime.py`) |
-| `run_npu2_prefill_sweep.lit` | TTFT at 128, 512 and 2048 tokens (`bench/sweep_prefill.py`) |
+| `run_npu2_profile.lit` | TTFT and decode tok/s into `qwen36_35b_a3b_q4nx.perf.json` (`make profile` through `bench/extract_perf.py`) |
+| `run_npu2_sweep.lit` | decode tok/s at contexts 2048, 8192, 32768 and 131072 (`make profile-decode` through `bench/sweep_decode_runtime.py`) |
+| `run_npu2_prefill_sweep.lit` | TTFT at 512 to 32768 tokens (`bench/sweep_prefill.py`) |
 | `run_npu2_accuracy.lit` | `make accuracy`: PPL and KL divergence of the decode and prefill paths against HF BF16 Qwen/Qwen3.6-35B-A3B and against it with the bundle's weights dequantized (informational) |
 | `run_npu2_tasks.lit` | `make tasks`: GSM8K and MMLU on the NPU and on HF BF16 (informational) |
 
