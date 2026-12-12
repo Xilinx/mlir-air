@@ -57,6 +57,11 @@ class FakeQwen35Bundle:
     def embed(self):
         return np.full((4, 8), 3, bfloat16)
 
+    def gemm_values(self, name, rows, K, path="decode"):
+        from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as W
+
+        return W.Q4nx.gemm_values(self, name, rows, K, path)
+
 
 class Qwen35DequantWeightsTest(unittest.TestCase):
     @classmethod
