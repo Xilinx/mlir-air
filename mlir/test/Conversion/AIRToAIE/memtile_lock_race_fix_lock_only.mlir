@@ -622,7 +622,9 @@ func.func @two_fanouts_one_reader_channel() {
 // -----
 
 // Two writes on one channel and one read. The writes share the channel's lock
-// pair, so the read waits for both on that pair, with no lock-only BDs.
+// pair, so the read waits for both on that pair, with no lock-only BDs. (The
+// writes are one BD, its address advancing to the second half on its second
+// run.)
 
 // CHECK-LABEL: aie.device({{.*}}) @seg_0_0
 // CHECK-NOT: len = 0
@@ -634,12 +636,7 @@ func.func @two_fanouts_one_reader_channel() {
 // CHECK: aie.dma_start(S2MM, 0
 // CHECK-NEXT: ^bb{{[0-9]+}}:
 // CHECK-NEXT: aie.use_lock(%[[P]], AcquireGreaterEqual, %c1_i32)
-// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<8xi32, 1> offset = 0 len = 4)
-// CHECK-NEXT: aie.use_lock(%[[C]], Release, %c1_i32)
-// CHECK-NEXT: aie.next_bd
-// CHECK-NEXT: ^bb{{[0-9]+}}:
-// CHECK-NEXT: aie.use_lock(%[[P]], AcquireGreaterEqual, %c1_i32)
-// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<8xi32, 1> offset = 4 len = 4)
+// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<8xi32, 1> offset = 0 len = 4) {iteration = #aie.bd_iteration<size = 2, stride = 4, current = 0>
 // CHECK-NEXT: aie.use_lock(%[[C]], Release, %c1_i32)
 // CHECK: func.func @writes_on_one_dynamic_endpoint
 

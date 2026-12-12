@@ -250,3 +250,92 @@ module {
     return
   }
 }
+
+// -----
+
+// The same order through an air.wait_all that starts a loop: air-fuse-channels
+// merged the two put loops into one channel and marked the second
+// air.channel_order. The wait_all stands for that loop, so the edge to the
+// first loop -- the FIFO's data order -- survives.
+
+// CHECK-LABEL: func.func @fifo_dep_marked_loop
+// CHECK: %[[L0:.*]] = scf.for
+// CHECK: air.channel.put{{.*}}@channel_3
+// CHECK: %[[W:.*]] = air.wait_all async [{{.*}}%[[L0]]{{.*}}]
+// CHECK: scf.for {{.*}} iter_args(%{{.*}} = %[[W]])
+// CHECK: air.channel.put{{.*}}@channel_3
+
+module {
+  air.channel @channel_3 [1]
+  func.func @fifo_dep_marked_loop() {
+    %c1 = arith.constant 1 : index
+    air.launch (%a, %b) in (%ax=%c1, %ay=%c1) {
+      air.segment @seg {
+        %c0 = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %c4 = arith.constant 4 : index
+        %t0, %r0 = air.execute -> (memref<8xi32, 1 : i32>) {
+          %m = memref.alloc() : memref<8xi32, 1 : i32>
+          air.execute_terminator %m : memref<8xi32, 1 : i32>
+        }
+        %t1, %r1 = air.execute -> (memref<8xi32, 1 : i32>) {
+          %m = memref.alloc() : memref<8xi32, 1 : i32>
+          air.execute_terminator %m : memref<8xi32, 1 : i32>
+        }
+        %l0 = scf.for %i = %c0 to %c4 step %c1_s iter_args(%t = %t0) -> (!air.async.token) {
+          %p = air.channel.put async [%t] @channel_3[%c0] (%r0[] [] []) : (memref<8xi32, 1 : i32>)
+          scf.yield %p : !air.async.token
+        }
+        %w = air.wait_all async [%t1, %l0]
+        %l1 = scf.for %i = %c0 to %c4 step %c1_s iter_args(%t = %w) -> (!air.async.token) {
+          %p = air.channel.put async [%t] @channel_3[%c0] (%r1[] [] []) : (memref<8xi32, 1 : i32>)
+          scf.yield %p : !air.async.token
+        } {air.channel_order}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Control: the same loops unmarked. Nothing in the loops' memory accesses
+// orders them, so the edge is dropped, as before.
+
+// CHECK-LABEL: func.func @fifo_dep_unmarked_loop
+// CHECK: scf.for
+// CHECK: air.channel.put{{.*}}@channel_3
+// CHECK-NOT: air.wait_all
+// CHECK: scf.for {{.*}} iter_args(%{{.*}} = %async_token_{{[0-9]+}})
+
+module {
+  air.channel @channel_3 [1]
+  func.func @fifo_dep_unmarked_loop() {
+    %c1 = arith.constant 1 : index
+    air.launch (%a, %b) in (%ax=%c1, %ay=%c1) {
+      air.segment @seg {
+        %c0 = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %c4 = arith.constant 4 : index
+        %t0, %r0 = air.execute -> (memref<8xi32, 1 : i32>) {
+          %m = memref.alloc() : memref<8xi32, 1 : i32>
+          air.execute_terminator %m : memref<8xi32, 1 : i32>
+        }
+        %t1, %r1 = air.execute -> (memref<8xi32, 1 : i32>) {
+          %m = memref.alloc() : memref<8xi32, 1 : i32>
+          air.execute_terminator %m : memref<8xi32, 1 : i32>
+        }
+        %l0 = scf.for %i = %c0 to %c4 step %c1_s iter_args(%t = %t0) -> (!air.async.token) {
+          %p = air.channel.put async [%t] @channel_3[%c0] (%r0[] [] []) : (memref<8xi32, 1 : i32>)
+          scf.yield %p : !air.async.token
+        }
+        %w = air.wait_all async [%t1, %l0]
+        %l1 = scf.for %i = %c0 to %c4 step %c1_s iter_args(%t = %w) -> (!air.async.token) {
+          %p = air.channel.put async [%t] @channel_3[%c0] (%r1[] [] []) : (memref<8xi32, 1 : i32>)
+          scf.yield %p : !air.async.token
+        }
+      }
+    }
+    return
+  }
+}

@@ -121,41 +121,10 @@ def q_proj_rows(rows, head_dim):
 
 def bundle_reader(Wt, path):
     """read(name, r0, r1, K): rows r0..r1 of bundle tensor `name`, float32
-    [r1 - r0, K], as the NPU runs them on `path`.
-
-    The decode runs the Q4K blocks exactly (d * sc * q + dmin * m). The
-    prefill's GEMMs run them on the affine Q4 grid, with d * sc and dmin * m
-    rounded to bf16 (hostops q4k_prefill; q35_weights.Q4nx.q4). Q8 is exact on
-    both paths."""
-    from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as Q
-
-    def read(name, r0, r1, K):
-        t = _rows(Wt, name, r0, r1)
-        n = r1 - r0 + r0 % Q.RB
-        if path == "decode" or Wt.kind(name) == "q8":
-            v = t.dequant(name, n, K)
-        else:
-            q, sc, mn = t.q4(name, n, K)
-            v = q * np.repeat(sc, Q.G, 1) + np.repeat(mn, Q.G, 1)
-        return v[r0 % Q.RB :]
-
-    return read
-
-
-def _rows(Wt, name, r0, r1):
-    """A reader of just the 32-row blocks holding rows r0..r1 of `name` (as
-    q35_weights.Q4nx.dequant_rows slices them), so an expert stack is read a
-    slab at a time rather than whole."""
-    from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as Q
-
-    nbi, nbj, nb = Wt.shape(name)
-    s, _ = Wt.hdr[name]["data_offsets"]
-    b0, b1 = r0 // Q.RB, -(-r1 // Q.RB)
-    sub = Wt.mm[Wt.off + s + b0 * nbj * nb : Wt.off + s + b1 * nbj * nb]
-    t = Q.Q4nx.__new__(Q.Q4nx)
-    t.hdr = {name: {"shape": [b1 - b0, nbj, nb], "data_offsets": [0, sub.size]}}
-    t.off, t.mm = 0, sub
-    return t
+    [r1 - r0, K], as the NPU runs them on `path` (q35_weights.Q4nx.
+    gemm_values), reading only the 32-row blocks that hold them, so an
+    expert stack is read a slab at a time rather than whole."""
+    return lambda name, r0, r1, K: Wt.dequant_rows(name, r0, r1, K, path)
 
 
 def dequant_weights(read, Wt, n_layers, slab=16, threads=8):

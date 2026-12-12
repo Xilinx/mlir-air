@@ -67,10 +67,19 @@ TASK_METRICS = {
 # plain few-shot prompt can make an instruct model end its turn before it
 # answers. Loglikelihood tasks score fixed continuations and stay plain.
 CHAT_TASKS = {"gsm8k"}
-# A template with a thinking mode would spend the generation budget on it;
-# templates without one ignore the argument. gpt-oss always reasons before it
-# answers, so its template gets the shortest setting it has instead.
-CHAT_ARGS = {"enable_thinking": False, "reasoning_effort": "low"}
+
+
+def chat_args(tokenizer):
+    """The thinking setting for `tokenizer`'s chat template. A thinking mode
+    would spend the generation budget, so a template that can switch it off
+    (enable_thinking) gets it off. One without that switch gets the shortest
+    reasoning_effort instead (gpt-oss always reasons before it answers); a
+    template taking both rejects a reasoning_effort that contradicts
+    enable_thinking, so it is given one of the two. A template with neither
+    ignores the argument."""
+    if "enable_thinking" in str(getattr(tokenizer, "chat_template", None) or ""):
+        return {"enable_thinking": False}
+    return {"reasoning_effort": "low"}
 
 
 def _lm_class():
@@ -110,7 +119,7 @@ def _lm_class():
                 tokenize=False,
                 add_generation_prompt=add_generation_prompt,
                 continue_final_message=not add_generation_prompt,
-                **CHAT_ARGS,
+                **chat_args(self.tok),
             )
 
         def _encode_pair(self, context, continuation):
@@ -269,7 +278,7 @@ def rendered_template(tokenizer):
         [{"role": "user", "content": "1 + 1 ="}],
         tokenize=False,
         add_generation_prompt=True,
-        **CHAT_ARGS,
+        **chat_args(tokenizer),
     )
 
 
@@ -383,9 +392,10 @@ def ref_phase(args, adapter, hf_ref_model, bos, chat, cache_path):
         pretrained = load_reference(
             hf_ref_model, adapter, trust_remote_code(adapter)
         ).eval()
+    ref_tokenizer = tokenizer_name(adapter, hf_ref_model)
     lm = HFLM(
         pretrained=pretrained,
-        tokenizer=tokenizer_name(adapter, hf_ref_model),
+        tokenizer=ref_tokenizer,
         trust_remote_code=trust_remote_code(adapter),
         dtype="bfloat16",
         device="cpu",
@@ -394,7 +404,7 @@ def ref_phase(args, adapter, hf_ref_model, bos, chat, cache_path):
         # The NPU's limit: requests longer than this are cut from the left
         # by the same rule on both sides.
         max_length=args.prefill_len,
-        chat_template_args=CHAT_ARGS,
+        chat_template_args=chat_args(_get_tokenizer(ref_tokenizer)),
     )
     plain_greedy(lm.model)
     samples, results, nshot = run_tasks(lm, args, chat)

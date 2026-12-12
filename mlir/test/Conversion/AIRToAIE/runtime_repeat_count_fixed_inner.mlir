@@ -69,16 +69,13 @@ func.func @runtime_repeat_with_fixed_inner(%n: i32) {
 
 // Each transfer is in a run-time loop inside a fixed loop of two trips. The
 // fixed loops repeat both transfers alike, which the circular chain does
-// anyway: one BD each.
+// anyway: one BD each, or one BD whose address advances a slot on each run
+// (offsets 0, 8, 0, 8, ...).
 // CHECK-LABEL: aie.device
 // CHECK: aie.memtile_dma
 // CHECK: aie.dma_start(MM2S, 0, ^[[BB:.*]], ^
 // CHECK: ^[[BB]]:
-// CHECK: aie.dma_bd({{.*}} offset = 0 len = 8)
-// CHECK-NEXT: aie.use_lock
-// CHECK-NEXT: aie.next_bd ^[[BB2:.*]]
-// CHECK: ^[[BB2]]:
-// CHECK: aie.dma_bd({{.*}} offset = 8 len = 8)
+// CHECK: aie.dma_bd({{.*}} offset = 0 len = 8) {iteration = #aie.bd_iteration<size = 2, stride = 8, current = 0>
 // CHECK-NEXT: aie.use_lock
 // CHECK-NEXT: aie.next_bd ^[[BB]]
 
