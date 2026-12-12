@@ -184,7 +184,6 @@ def main(
         }
     mapping = {
         "proj_qmm": "proj",
-        "rms_residual": "rms",
         "glu": "glu",
     }
     try:
@@ -192,7 +191,6 @@ def main(
         subprocess.run(["make", "-C", str(FUSED), "preflight-llvm-link"], check=True)
         for name in (
             "proj_qmm",
-            "rms_residual",
             "glu",
             "attn_fused",
             "norm_cache",
@@ -200,8 +198,6 @@ def main(
             src = COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")
             if name == "norm_cache":
                 src = COMMON / "kernels/norm_cache.cc"
-            if name == "rms_residual" and cfg.batch == 16:
-                src = COMMON / "kernels/rms_b16.cc"
             attn = name.startswith("attn_")
             out = objdir / (name + (".ll" if attn else ".o"))
             cmd = [str(clang), *flags, "-O1" if attn else "-O2"]
