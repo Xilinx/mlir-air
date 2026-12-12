@@ -70,3 +70,37 @@ module {
     }
   }
 }
+
+// -----
+
+// The loop also carries an offset. Only the !airrt.event iter_arg is dropped;
+// the offset stays loop-carried and feeds the DMA.
+
+// CHECK-LABEL: aie.runtime_sequence @func2
+// CHECK:         scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%[[OFF:.*]] = %{{.*}}) -> (index)
+// CHECK:           aiex.dma_configure_task_for @airMemcpyId3
+// CHECK:           aiex.dma_start_task
+// CHECK:           %[[NEXT:.*]] = arith.addi %[[OFF]]
+// CHECK:           scf.yield %[[NEXT]] : index
+module {
+  aie.device(npu1_1col) {
+    %tile_0_0 = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId3(%tile_0_0, MM2S, 0)
+    func.func @func2(%arg0: memref<256xi32>) {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c64 = arith.constant 64 : index
+      %z = arith.constant 0 : i64
+      %id = arith.constant 3 : i32
+      %e0 = airrt.wait_all : !airrt.event
+      %r:2 = scf.for %i = %c0 to %c4 step %c1 iter_args(%off = %c0, %e = %e0) -> (index, !airrt.event) {
+        %o = arith.index_cast %off : index to i64
+        %e1 = airrt.dma_memcpy_nd(%id, %z, %z, %arg0[0, 0, 0, %o], [1, 1, 1, 64], [0, 0, 0, 1]) {metadata = @airMemcpyId3} : (i32, i64, i64, memref<256xi32>) : !airrt.event
+        %next = arith.addi %off, %c64 : index
+        scf.yield %next, %e1 : index, !airrt.event
+      }
+      return
+    }
+  }
+}
