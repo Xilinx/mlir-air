@@ -15,13 +15,21 @@
 // awaits, the output would leave the core blocked on a full output buffer
 // while the feed waits for the core.
 
+// Each arm starts its output before it configures its feed, and awaits
+// nothing in between.
 // CHECK-LABEL: aie.runtime_sequence @ctrl
 // CHECK: scf.for
 // CHECK: scf.if
-// CHECK: aiex.dma_configure_task_for @outBack
+// CHECK: %[[OUT_T:.*]] = aiex.dma_configure_task_for @outBack
+// CHECK-NOT: aiex.dma_await_task
+// CHECK: aiex.dma_start_task(%[[OUT_T]])
+// CHECK-NOT: aiex.dma_await_task
 // CHECK: aiex.dma_configure_task_for @feedIn
 // CHECK: } else {
-// CHECK: aiex.dma_configure_task_for @outBack
+// CHECK: %[[OUT_E:.*]] = aiex.dma_configure_task_for @outBack
+// CHECK-NOT: aiex.dma_await_task
+// CHECK: aiex.dma_start_task(%[[OUT_E]])
+// CHECK-NOT: aiex.dma_await_task
 // CHECK: aiex.dma_configure_task_for @feedIn
 // CHECK: }
 // CHECK-NOT: scf.if
