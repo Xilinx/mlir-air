@@ -23,7 +23,7 @@ graph. A sliding layer's 256-wide heads sit in 512-wide slots, q and k as
 Each layer class streams only its real weights (`b8_config.class_geometry`):
 
 - a sliding layer's q/k/v rows arrive compact; the rope core spreads them
-  (`kernels/rope_b8.cc`);
+  (`b8_graph.rope_b8`);
 - the attention gather writes its output half-major, `[half][head][256]`, so a
   sliding layer's o projection takes weights for the first half of its x
   blocks only; a full layer's o weights are packed in the same column order;

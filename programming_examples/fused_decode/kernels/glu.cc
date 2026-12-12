@@ -87,9 +87,9 @@ constexpr int x_cons_lock = 1;
 constexpr int y_prod_lock = 2;
 constexpr int y_cons_lock = 3;
 // phase 1: qkv proj, D -> (D + D // 2) to RoPE
-// phase 2: o_proj, D -> D to rms_residual
+// phase 2: o_proj, D -> D to the rms core
 // phase 3: up/gate proj, D -> D * 8 to MT_GLU
-// phase 4: down proj, D * 4 -> D, to rms_residual
+// phase 4: down proj, D * 4 -> D, to the rms core
 // phase 4 is special, do not clear y to zero
 // GLU_SLICE is DERIVED, not a model fact: fused_decode.py fixes it from the
 // model's own egress-round parity, so a header that copies a neighbour's value

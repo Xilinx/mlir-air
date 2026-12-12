@@ -33,7 +33,7 @@ constexpr int GLU_SLICE = 1024;
 // actually rotates and attends over.
 constexpr int DH = 512;
 constexpr int SWA_DH = 256;
-// rope.cc's rope_compute_swa spreads a sliding wave's compact heads
+// rope_core's spread_swa_heads spreads a sliding wave's compact heads
 #define HAS_SWA_HEADS
 constexpr int SLIDING_WINDOW = 512;
 constexpr int VOCAB_SIZE = 262144;

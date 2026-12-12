@@ -66,7 +66,7 @@
 /// @note Every model shipped before this was introduced was validated against
 ///       1e-6, so that stays the default and their numerics are unchanged. A
 ///       model only needs to set it when its activations are small enough for
-///       eps to matter -- see the note in kernels/rms_residual.cc.
+///       eps to matter.
 #ifndef RMS_NORM_EPS
 #define RMS_NORM_EPS 1e-6f
 #endif

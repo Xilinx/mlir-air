@@ -6,7 +6,7 @@ Historical source scope: AIR `6746658f74200feb957f99ad4163297f3185739c`. Paths b
 
 ## Build and compiler compatibility
 
-The selected `fused_decode/Makefile` compiles `proj_qmm`, `rms_residual`, `glu`, and `rope` to objects at **-O2**, and `attn_qk`/`attn_kv` to inline LLVM IR at **-O1** with `-DDECODE_INLINE_ATTN`. Preserve that per-kernel distinction when reusing the seed. Source comments associate other settings with prior compiler failures; these are version-specific implementation constraints, not hardware laws.
+The selected `fused_decode/Makefile` compiles `proj_qmm` and `glu` to objects at **-O2**, and `attn_qk`/`attn_kv` to inline LLVM IR at **-O1** with `-DDECODE_INLINE_ATTN`. Preserve that per-kernel distinction when reusing the seed. Source comments associate other settings with prior compiler failures; these are version-specific implementation constraints, not hardware laws.
 
 The inline-attention merge resolves an external **llvm-link < 23** from PATH. The Makefile also checks the pinned `llvm-aie` package version; satisfying the linker major alone does not establish compiler compatibility. A linker-only directory avoids shadowing Peano's clang/opt/llc with a system LLVM installation. Inspect the selected build's actual resolved tools and flags. Do not install or replace tools merely because this reference names them.
 

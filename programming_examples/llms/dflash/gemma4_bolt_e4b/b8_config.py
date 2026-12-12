@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import paths  # noqa: F401  (dflash on sys.path)
+
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parents[2]
 FUSED = EXAMPLES / "fused_decode"
@@ -40,6 +42,8 @@ FULL_PERIOD = 6
 SLIDING_WINDOW = 512
 TAP_LAYERS = (5, 11, 17, 23, 35)
 DH = 512
+# a sliding layer's head width
+SWA_DH = 256
 KV_HEADS = 2
 Q_HEADS = 8
 # The per-layer embedding's width, padded to a whole projection row block per
