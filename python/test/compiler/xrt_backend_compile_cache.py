@@ -44,7 +44,7 @@ for a in args:
         entry = os.path.join(a.split("=", 1)[1], hashlib.sha256(text.encode()).hexdigest())
         os.makedirs(entry, exist_ok=True)
         open(os.path.join(entry, "core.elf"), "w").write("elf")
-        os.makedirs(os.path.join(a.split("=", 1)[1], "link-expansions"), exist_ok=True)
+        open(os.path.join(a.split("=", 1)[1], "link-expansion-0"), "w").write("ld.lld")
 with open({str(runs)!r}, "a") as f:
     f.write("x")
 """)
@@ -224,4 +224,4 @@ print("entries left:", len(list(cache.glob("??/*/manifest.json"))))
 # CHECK: device entries left: 0
 print("device entries left:", len(list((cache / "devices").glob("*/core.elf"))))
 # CHECK: linker commands kept: True
-print("linker commands kept:", (cache / "devices" / "link-expansions").is_dir())
+print("linker commands kept:", (cache / "devices" / "link-expansion-0").is_file())
