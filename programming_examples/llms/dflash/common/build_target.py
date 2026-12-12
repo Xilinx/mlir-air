@@ -86,6 +86,7 @@ def main(
         list(FUSED.glob("*.py"))
         + list((FUSED / "kernels").glob("*"))
         + list((FUSED / "models").glob("*"))
+        + [EXAMPLES / "rope_halfsplit/rope_halfsplit.py"]
     )
     manifest = {
         "build_identity": identity,
@@ -158,7 +159,6 @@ def main(
     ]
     flags += [
         "-DATTN_NORM_VECTOR",
-        "-DQK_NORM_BATCHED",
         f"-DPROJ_MM_BATCH={cfg.batch}",
         "-DDECODE_ROUND_NEAREST",
         "-DATTN_QUERY_TILE=4",
@@ -194,15 +194,10 @@ def main(
             "proj_qmm",
             "rms_residual",
             "glu",
-            "rope",
             "attn_fused",
             "norm_cache",
         ):
-            src = (
-                COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")
-                if name != "rope"
-                else FUSED / "kernels" / (name + ".cc")
-            )
+            src = COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")
             if name == "norm_cache":
                 src = COMMON / "kernels/norm_cache.cc"
             if name == "rms_residual" and cfg.batch == 16:
