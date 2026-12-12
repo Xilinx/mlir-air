@@ -94,8 +94,9 @@ def check(w, cfg, l, x, steps):
     for chunk in [x[:-steps]] + [x[i : i + 1] for i in range(len(x) - steps, len(x))]:
         n = chunk.shape[0]
         ids = torch.arange(pos, pos + n)[None]
+        # a GDN layer reads the mask as padding, and there is none
         mask = None
-        if n > 1:
+        if n > 1 and W.is_attention(l):
             mask = torch.full((n, pos + n), float("-inf")).triu(pos + 1)[None, None]
         h = layer(
             chunk[None],

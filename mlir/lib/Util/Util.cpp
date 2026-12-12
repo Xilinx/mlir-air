@@ -3137,12 +3137,15 @@ bool air::isDeviceToHostShimDMA(Operation *op) {
       return *dir;
   bool result = false;
   if (auto mod = op->getParentOfType<ModuleOp>())
-    mod.walk([&](AIE::DeviceOp d) {
+    mod.walk<WalkOrder::PreOrder>([&](Operation *o) {
+      auto d = dyn_cast<AIE::DeviceOp>(o);
+      if (!d)
+        return WalkResult::advance();
       if (auto dir = isS2MM(d)) {
         result = *dir;
         return WalkResult::interrupt();
       }
-      return WalkResult::advance();
+      return WalkResult::skip();
     });
   return result;
 #else
@@ -4816,15 +4819,20 @@ bool air::moveWithPureBackwardSlice(Operation *op, Operation *dest,
     if (a && (a->isBeforeInBlock(dest) || (after && a == dest)))
       return false;
   }
+  // The slice ops `op` lands ahead of, found before anything moves: each move
+  // may cost a renumbering of the block at the next order query.
+  SmallVector<Operation *> trailing;
+  for (Operation *s : slice)
+    if ((!after && s == dest) || dest->isBeforeInBlock(s))
+      trailing.push_back(s);
   if (after)
     op->moveAfter(dest);
   else
     op->moveBefore(dest);
   // getBackwardSlice yields deps-first order; pulling each trailing slice op to
   // just before `op` in that order keeps the operands' mutual order valid.
-  for (Operation *s : slice)
-    if (op->isBeforeInBlock(s))
-      s->moveBefore(op);
+  for (Operation *s : trailing)
+    s->moveBefore(op);
   return true;
 }
 

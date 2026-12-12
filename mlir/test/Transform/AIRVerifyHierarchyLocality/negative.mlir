@@ -570,3 +570,34 @@ module {
     return
   }
 }
+
+// -----
+// Each instance writes elements 0 and 5 past its start, and the next instance
+// starts 5 later: the two meet at the far end of the first one's footprint.
+module {
+  air.channel @channel_0 [1, 1]
+  func.func @neg_overlap_at_footprint_end(%arg0: memref<64xbf16>) {
+    %c2 = arith.constant 2 : index
+    // expected-error@+1 {{the strides let one iteration's access reach}}
+    air.launch (%x) in (%sx = %c2) args(%out = %arg0) : memref<64xbf16> {
+      // expected-note@+1 {{access here}}
+      air.channel.get @channel_0[] (%out[%x, 0] [1, 2] [5, 5]) : (memref<64xbf16>)
+    }
+    return
+  }
+}
+
+// -----
+// The same with elements 1000 apart, too sparse for a bit per address.
+module {
+  air.channel @channel_0 [1, 1]
+  func.func @neg_sparse_overlap_at_footprint_end(%arg0: memref<4096xbf16>) {
+    %c2 = arith.constant 2 : index
+    // expected-error@+1 {{the strides let one iteration's access reach}}
+    air.launch (%x) in (%sx = %c2) args(%out = %arg0) : memref<4096xbf16> {
+      // expected-note@+1 {{access here}}
+      air.channel.get @channel_0[] (%out[%x, 0] [1, 2] [1000, 1000]) : (memref<4096xbf16>)
+    }
+    return
+  }
+}

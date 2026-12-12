@@ -135,6 +135,7 @@ def main():
                 toks.append(nxt)
         print(repr(a.prompt), "->", repr(tok.decode(toks[len(ids) :])))
         n_prompt = max(0, len(ids) - first)
+        print(f"Inference: prompt_len={len(ids)}, n_tokens={len(toks) - len(ids)}")
         print(f"Time to first token (TTFT): {t_prefill + sum(times[:n_prompt]):.3f}s")
         if len(times) > n_prompt:
             gen = np.array(times[n_prompt:]) * 1e3

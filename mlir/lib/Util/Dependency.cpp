@@ -1185,16 +1185,31 @@ void preserveAsyncDependenciesAfterUnroll(Block &parentBlock) {
   // Pass 2: add async dependencies from each dominating unrolled op. Adding an
   // async-dependency operand does not change the CFG, so a single DominanceInfo
   // (and the op-order cache it relies on) stays valid across the whole loop.
+  // The tokens are gathered per user and added at once, as adding them one by
+  // one rewrites the user's operands each time.
   DominanceInfo domInfo(parentBlock.getParentOp());
+  llvm::MapVector<Operation *, llvm::SetVector<Value>> added;
   for (auto &[vec, asyncUser] : worklist) {
+    if (!air::isAsyncOp(asyncUser))
+      continue;
     for (Operation *op : *vec) {
       if (!air::isAsyncOp(op))
         continue;
       if (!domInfo.properlyDominates(op, asyncUser))
         continue;
-      air::addAsyncDependencyIfNew(asyncUser, air::getAsyncTokenFromOp(op));
+      Value token = air::getAsyncTokenFromOp(op);
+      if (!token || token.getDefiningOp() == asyncUser)
+        continue;
+      if (!isa<air::AsyncTokenType>(token.getType())) {
+        air::addAsyncDependencyIfNew(asyncUser, token);
+        continue;
+      }
+      if (!llvm::is_contained(asyncUser.getAsyncDependencies(), token))
+        added[asyncUser].insert(token);
     }
   }
+  for (auto &[user, tokens] : added)
+    air::addAsyncDependencies(user, tokens.getArrayRef());
 }
 
 // Returns the set of ops in herdBody that must be kept when performing a

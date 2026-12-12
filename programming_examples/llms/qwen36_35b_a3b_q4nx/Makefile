@@ -14,7 +14,8 @@
 #                        vs the CPU reference
 #   make verify          Each stage alone, prefill-fused, the decode, and the
 #                        reference against HF transformers' Qwen3.5-MoE layers
-#   make profile         Time per token at context CTX, no reference
+#   make profile         TTFT and decode tok/s of PROMPT, N_TOKENS tokens,
+#                        no reference
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 #   make profile-prefill TTFT of a CTX-token prompt
 #   make kernels         Every kernel test
@@ -35,6 +36,7 @@ comma := ,
 MAXL      ?= 64
 GEN       ?= 8
 PROMPT    ?= The capital of France
+N_TOKENS  ?= 32
 CTX       ?= 1024
 CONTEXTS  ?= 1024,4096,8192
 BENCH     ?= 20
@@ -82,9 +84,12 @@ verify:
 	$(MAKE) -f $(srcdir)/Makefile run
 	$(PYTHON) $(srcdir)/check_vs_hf.py
 
-profile:
-	mkdir -p build_ctx$(CTX) && cd build_ctx$(CTX) && \
-		$(DRIVER) --maxl $(CTX) --gen 2 --no-ref --bench $(BENCH) --bench-l $(CTX)
+# N_TOKENS and a prompt of up to 64 tokens; a longer prompt needs a MAXL
+profile: $(FUSED_DEP)
+	mkdir -p $(BUILD_DIR) && cd $(BUILD_DIR) && \
+		n=$$(( ($(N_TOKENS) + 64 + 15) / 16 * 16 )) && \
+		$(DRIVER) --maxl $$(( n > $(MAXL) ? n : $(MAXL) )) \
+			--gen $(N_TOKENS) --no-ref --warm --prompt "$(PROMPT)"
 
 # The context is compiled in: one build per point, each at its own maxl.
 profile-decode:

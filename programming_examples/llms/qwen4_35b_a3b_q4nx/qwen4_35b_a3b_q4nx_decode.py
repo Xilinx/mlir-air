@@ -1281,6 +1281,10 @@ class Q4Decoder(DL.Decoder):
         toks = np.random.default_rng(L).integers(1000, W.VOCAB - 1000, n + 1)
         tl, tm, tt = [], [], []
         for i in range(n + 1):
+            # every step is at L: the unfinished pool holds the raw keys
+            # of the positions before L - 1 in it
+            pend = [np.zeros(W.IDX_DH, np.float32)] * ((L - 1) % W.IDX_POOL)
+            self.idx_raw = [list(pend) for _ in self.idx_raw]
             t0 = time.perf_counter()
             self.step(int(toks[i]), L)
             tt.append(time.perf_counter() - t0)
