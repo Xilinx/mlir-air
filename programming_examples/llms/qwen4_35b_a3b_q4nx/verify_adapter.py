@@ -60,6 +60,30 @@ def _bundle_source():
 Q4NX_MODEL_SOURCE = _bundle_source()
 
 
+def _ngram_source():
+    """The n-gram table the NPU and the dequant reference read, as
+    W.Qwen4Q4nx.ngram finds it: $QWEN4_NGRAM_FILE, else the file the
+    bundle's metadata names next to it, else its cached download; the repo id
+    while neither is local. A weight source of its own, so the accuracy cache
+    keys on it."""
+    if os.environ.get("QWEN4_NGRAM_FILE"):
+        return os.environ["QWEN4_NGRAM_FILE"]
+    src = Path(Q4NX_MODEL_SOURCE)
+    bundle = src / "model.q4nx" if src.is_dir() else src
+    if not bundle.is_file():
+        return W.REPO
+    name = W.read_header(bundle)[1]["ple.table_file"]
+    if (bundle.parent / name).is_file():
+        return str(bundle.parent / name)
+    from huggingface_hub import try_to_load_from_cache
+
+    path = try_to_load_from_cache(W.REPO, name, revision=W.REVISION)
+    return path if isinstance(path, str) else W.REPO
+
+
+NGRAM_MODEL_SOURCE = _ngram_source()
+
+
 @dataclass
 class Qwen4Config:
     n_layers: int = W.N_LAYERS
@@ -82,7 +106,9 @@ def build_config():
 
 
 def resolve_model(model_choice_or_id: str) -> str:
-    """The pinned revision's local snapshot (downloaded on first use)."""
+    """The pinned revision's local snapshot (downloaded on first use), its
+    config and tokenizer files: the NPU and the dequant reference need no
+    more, and load_bf16 fetches the weights."""
     repo = MODEL_CHOICES.get(model_choice_or_id, model_choice_or_id)
     if repo != HF_REPO:
         return repo
@@ -91,24 +117,40 @@ def resolve_model(model_choice_or_id: str) -> str:
     return snapshot_download(
         repo,
         revision=HF_REVISION,
-        allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"],
+        allow_patterns=["*.json", "*.txt", "*.jinja"],
     )
 
 
 def tokenizer_name(model_name: str) -> str:
     """The bundle's tokenizer, the one the NPU driver encodes with (the
-    checkpoint's own needs its remote code)."""
+    checkpoint's own needs its remote code): next to the bundle, as
+    W.Qwen4Q4nx.tokenizer takes it, else W.REPO's at its pinned revision."""
     src = Path(Q4NX_MODEL_SOURCE)
-    if src.is_file():
-        return str(src.parent)
-    return str(src) if src.is_dir() else W.REPO
+    local = src if src.is_dir() else src.parent
+    if (local / "tokenizer.json").is_file():
+        return str(local)
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(
+        W.REPO,
+        revision=W.REVISION,
+        allow_patterns=["tokenizer*", "*.jinja"],
+    )
 
 
 def load_bf16(hf_ref_model: str):
-    """The checkpoint's text model in bf16 (hf_model.checkpoint_lm)."""
+    """The checkpoint's text model in bf16 (hf_model.checkpoint_lm), its
+    weights fetched into resolve_model's snapshot first."""
     import hf_model as H
 
-    return H.checkpoint_lm(hf_ref_model)
+    path = Path(hf_ref_model)
+    if not any(path.glob("*.safetensors")):
+        from huggingface_hub import snapshot_download
+
+        path = snapshot_download(
+            HF_REPO, revision=HF_REVISION, allow_patterns=["*.json", "*.safetensors"]
+        )
+    return H.checkpoint_lm(path)
 
 
 def build_dequant_hf_model(
