@@ -315,11 +315,12 @@ class Qwen4Q4nx(q35_weights.Q4nx):
         )
 
     @functools.lru_cache(maxsize=4096)
-    def expert(self, layer, e):
-        """(gate, up [I_EXP, D], down [D, I_EXP]) of expert e."""
+    def expert(self, layer, e, path="decode"):
+        """(gate, up [I_EXP, D], down [D, I_EXP]) of expert e, as the GEMMs
+        of `path` take them (q35_weights.Q4nx.gemm_values)."""
         m = "mlp."
         rows = lambda part, n, K: self.dequant_rows(  # noqa: E731
-            self.name(layer, m + part), e * n, (e + 1) * n, K
+            self.name(layer, m + part), e * n, (e + 1) * n, K, path
         )
         return (
             rows("gate_exps_proj.weight", I_EXP, D),

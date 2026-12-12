@@ -1,0 +1,22 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// qwen4_35b_a3b_q4nx accuracy against its own weights: teacher-forced PPL + KL
+// divergence of the NPU decode and prefill paths against transformers'
+// Qwen4-MoE model with the bundle's weights dequantized (one reference per
+// path, hf_model.text_model), on wikitext-2 (verify/accuracy.py).
+// Informational: this checks only that the measurement ran;
+// run_npu2_verify.lit is the gate.
+// Collected by check-programming-examples-llms-accuracy.
+//
+// REQUIRES: ryzen_ai_npu2, peano, hfweights_fastflowlm_qwen4_35b_a3b_npu2, hfweights_qwen_qwen4_35b_a3b, hfweights_ggml_org_ci
+//
+// RUN: mkdir -p test_npu2_accuracy_dequant
+// RUN: cd test_npu2_accuracy_dequant
+// RUN: make -f %S/Makefile clean
+// RUN: make -f %S/Makefile compile-fused-prefill PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR
+// RUN: make -f %S/Makefile accuracy ACC_REF=dequant ACC_PATH=decode ACC_JSON=qwen4_35b_a3b_q4nx.dequant.decode.accuracy.json PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR
+// RUN: make -f %S/Makefile accuracy ACC_REF=dequant ACC_PATH=prefill ACC_JSON=qwen4_35b_a3b_q4nx.dequant.prefill.accuracy.json PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR
+// RUN: FileCheck %s < qwen4_35b_a3b_q4nx.dequant.decode.accuracy.json
+// RUN: FileCheck %s < qwen4_35b_a3b_q4nx.dequant.prefill.accuracy.json
+// CHECK: "kld_mean"

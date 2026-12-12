@@ -111,13 +111,9 @@ def dequant_weights(Wt, layer_types, path, head_dim):
     rounded to bf16 (q35_weights.Q4nx.q4). Q8 tensors are exact on both paths.
     The embedding is tied to lm_head and holds lm_head's Q8 values rounded to
     bf16 (q35_weights.Q4nx.embed), which is what both paths look up."""
-    from air_examples.llms.qwen35_0_8b_q4nx import q35_weights as W
 
     def values(name, shape):
-        if path == "decode" or Wt.kind(name) == "q8":
-            return Wt.dequant(name, *shape)
-        q, sc, mn = Wt.q4(name, *shape)
-        return q * np.repeat(sc, W.G, 1) + np.repeat(mn, W.G, 1)
+        return Wt.gemm_values(name, *shape, path)
 
     def q_proj(name, shape):
         return values(name, shape)[q_proj_rows(shape[0], head_dim)]
