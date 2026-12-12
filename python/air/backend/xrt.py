@@ -868,8 +868,14 @@ class XRTBackend(AirBackend):
                 and self.trace_size == 0,
             )
             if cached is None or not cached.restore():
+                # Builds that miss still share compiled cores and linker
+                # commands through aiecc's device cache. Left out of the key:
+                # it changes how fast a build is, not what it produces.
+                device_cache = (
+                    [f"--device-cache={cached.devices_dir}"] if cached else []
+                )
                 result = subprocess.run(
-                    [str(aircc_exe)] + aircc_options,
+                    [str(aircc_exe)] + aircc_options + device_cache,
                     capture_output=True,
                     text=True,
                 )

@@ -14,6 +14,8 @@ when everything it was made from is identical:
 
 Each entry's manifest.json records all of those components, so a hit can be
 traced back to exactly what it matched on.
+Builds that miss share compiled cores through aiecc's device cache, kept under
+the same root (DEVICES); prune evicts its entries along with the builds.
 
     python compile_cache.py cc <compiler> <args>...   # a cached compile
     python compile_cache.py prune --max-gb 30
@@ -36,6 +38,8 @@ from pathlib import Path
 
 FORMAT = 1
 ENV = "AIR_COMPILE_CACHE"
+# aiecc's --device-cache, under the root: compiled cores any build may reuse.
+DEVICES = "devices"
 
 
 @functools.lru_cache(maxsize=None)
@@ -193,6 +197,7 @@ class Entry:
         blob = json.dumps(components, sort_keys=True).encode()
         self.key = hashlib.sha256(blob).hexdigest()
         self.dir = Path(root) / self.key[:2] / self.key
+        self.devices_dir = Path(root) / DEVICES
         self.outputs = outputs
         self.optional_dirs = optional_dirs
 
@@ -370,6 +375,11 @@ def prune(root, max_bytes):
         d = manifest.parent
         size = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
         entries.append((manifest.stat().st_mtime, size, d))
+    # aiecc names each device entry by its 64-hex-digit key.
+    for d in (Path(root) / DEVICES).glob("*"):
+        if d.is_dir() and re.fullmatch("[0-9a-f]{64}", d.name):
+            size = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
+            entries.append((d.stat().st_mtime, size, d))
     total = sum(e[1] for e in entries)
     for _, size, d in sorted(entries):
         if total <= max_bytes:

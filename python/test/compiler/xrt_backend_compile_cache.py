@@ -37,6 +37,13 @@ for flag in ("-o", "-i", "--elf-name"):
         open(args[args.index(flag) + 1], "w").write(flag + hashlib.sha256(text.encode()).hexdigest())
 if "--elf-name" in args:
     open("params.txt", "w").write("0\\n")
+open("aircc_args.txt", "w").write("\\n".join(args))
+for a in args:
+    if a.startswith("--device-cache="):
+        entry = os.path.join(a.split("=", 1)[1], hashlib.sha256(text.encode()).hexdigest())
+        os.makedirs(entry, exist_ok=True)
+        open(os.path.join(entry, "core.elf"), "w").write("elf")
+        os.makedirs(os.path.join(a.split("=", 1)[1], "link-expansions"), exist_ok=True)
 with open({str(runs)!r}, "a") as f:
     f.write("x")
 """)
@@ -69,6 +76,8 @@ print("cache off")
 build()
 # CHECK: ran aircc
 build()
+# CHECK: device cache passed: False
+print("device cache passed:", "--device-cache" in Path("aircc_args.txt").read_text())
 
 cache = work / "cache"
 os.environ["AIR_COMPILE_CACHE"] = str(cache)
@@ -91,6 +100,14 @@ print("components:", " ".join(sorted(manifest["components"])))
 print("peano recorded:", manifest["components"]["toolchain"]["peano"] is not None)
 # CHECK: peano path not in key: True
 print("peano path not in key:", str(peano) not in json.dumps(manifest["components"]))
+# A missed build hands aiecc the cache's device dir, which is not in the key.
+# CHECK: device cache passed: True
+print(
+    "device cache passed:",
+    f"--device-cache={cache / 'devices'}" in Path("aircc_args.txt").read_text(),
+)
+# CHECK: device cache not in key: True
+print("device cache not in key:", "device-cache" not in json.dumps(manifest))
 
 # CHECK-LABEL: verbose output does not change the key
 print("verbose output does not change the key")
@@ -157,6 +174,12 @@ print("params.txt restored:", Path("params.txt").exists())
 
 # CHECK-LABEL: prune
 print("prune")
+# CHECK: device entries before: True
+print("device entries before:", any((cache / "devices").glob("*/core.elf")))
 compile_cache.prune(cache, 0)
 # CHECK: entries left: 0
 print("entries left:", len(list(cache.glob("??/*/manifest.json"))))
+# CHECK: device entries left: 0
+print("device entries left:", len(list((cache / "devices").glob("*/core.elf"))))
+# CHECK: linker commands kept: True
+print("linker commands kept:", (cache / "devices" / "link-expansions").is_dir())
