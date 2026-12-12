@@ -272,15 +272,21 @@ bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
 
 // The shortest unit a chain of memcpy ops is two or more whole copies of, or
 // an empty vector. The unit may move one buffer more than once, as [k, v, v]
-// does.
-static llvm::SetVector<Operation *> wholeCopiesUnit(ArrayRef<Operation *> ops) {
+// does, and may hold one op more than once (an unrolled rerun chain's task
+// repeated in a row): it is kept in order, repeats and all.
+static SmallVector<Operation *> wholeCopiesUnit(ArrayRef<Operation *> ops) {
   for (size_t p = 1; 2 * p <= ops.size(); p++)
     if (ops.size() % p == 0 &&
         llvm::all_of(llvm::seq(p, ops.size()), [&](size_t i) {
           return air::memcpyIMappedToEquivalentBDs(ops[i], ops[i % p]);
         }))
-      return llvm::SetVector<Operation *>(ops.begin(), ops.begin() + p);
+      return SmallVector<Operation *>(ops.begin(), ops.begin() + p);
   return {};
+}
+
+// (the ops of getUniqueBDPattern's input are distinct, so are its unit's)
+static llvm::SetVector<Operation *> toSetVector(ArrayRef<Operation *> ops) {
+  return llvm::SetVector<Operation *>(ops.begin(), ops.end());
 }
 
 // Canonicalize a chain of memcpy ops as candidates to map to dma bds, by
@@ -304,14 +310,39 @@ air::getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps) {
   while (opIt != memcpyIOps.end()) {
     // BD repetition found. Check if repeating pattern.
     if (!memcpyIMappedToEquivalentBDs(*opIt, uniqueBDPattern[idx]))
-      return wholeCopiesUnit(memcpyIOps.getArrayRef());
+      return toSetVector(wholeCopiesUnit(memcpyIOps.getArrayRef()));
     opIt++;
     idx++;
     idx %= uniqueBDPattern.size();
   }
+  // A chain that stops inside a copy of the unit is not copies of it.
+  if (idx != 0)
+    return toSetVector(wholeCopiesUnit(memcpyIOps.getArrayRef()));
 
   // Repeating BD chain successfully detected.
   return uniqueBDPattern;
+}
+
+SmallVector<Operation *> air::getRerunChain(
+    ArrayRef<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts) {
+  // One task: its copies fold to the task's own unit, however many there
+  // are, so they are not unrolled.
+  if (repeatCounts.size() == 1)
+    return getCircularChainUnit(repeatCounts.front().second.getArrayRef());
+  SmallVector<Operation *> chain;
+  for (auto &[rep, task_ops] : repeatCounts)
+    for (int k = 0; k <= rep; k++)
+      for (Operation *op : task_ops)
+        chain.push_back(op);
+  return getCircularChainUnit(chain);
+}
+
+SmallVector<Operation *>
+air::getCircularChainUnit(ArrayRef<Operation *> chain) {
+  SmallVector<Operation *> unit = wholeCopiesUnit(chain);
+  if (!unit.empty())
+    return unit;
+  return SmallVector<Operation *>(chain.begin(), chain.end());
 }
 
 // The slot of `unit` each transfer of `ops` folds to, or -1. When the chain
@@ -360,6 +391,47 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   }
 
   auto uniqueMemcpyIPattern = getUniqueBDPattern(memcpyIOps);
+  // A core runs its loops one after the other: a transfer of one loop folds
+  // onto a BD of another only if the BD's task repeats it, so transfers in
+  // fixed loops fold only onto BDs of the same outermost fixed loop (below
+  // all the transfers' common region; run-time loops chain as below). (A
+  // unit of one transfer sends the same in any order: every loop's transfers
+  // fold onto it.)
+  if (uniqueMemcpyIPattern.size() > 1) {
+    SmallVector<Operation *> all(allOps.begin(), allOps.end());
+    Region *region = air::findCommonRegionContainingAllAncestors(all);
+    // The outermost fixed loop of `o` below `region`, or `o` itself when a
+    // run-time loop holds it (or no loop does) or it is not on a core.
+    auto fixedLoop = [&](Operation *o) -> Operation * {
+      if (!region || (!o->getParentOfType<air::HerdOp>() &&
+                      !o->getParentOfType<AIE::CoreOp>()))
+        return nullptr;
+      Operation *outer = nullptr;
+      for (Operation *p = o->getParentOp();
+           p && region->isAncestor(p->getParentRegion());
+           p = p->getParentOp()) {
+        auto scfFor = dyn_cast<scf::ForOp>(p);
+        auto affineFor = dyn_cast<affine::AffineForOp>(p);
+        if (scfFor && !air::getStaticScfForTripCountAsInt(scfFor))
+          return nullptr;
+        if ((affineFor && affineFor.hasConstantBounds()) || scfFor)
+          outer = p;
+        else if (affineFor)
+          return nullptr;
+      }
+      return outer;
+    };
+    auto slots = getUnitSlots(allOps, uniqueMemcpyIPattern.getArrayRef());
+    for (auto [o, slot] : llvm::zip_equal(allOps, slots)) {
+      if (slot < 0)
+        continue;
+      Operation *a = fixedLoop(o), *b = fixedLoop(uniqueMemcpyIPattern[slot]);
+      if (a && b && a != b) {
+        uniqueMemcpyIPattern.clear();
+        break;
+      }
+    }
+  }
   if (!uniqueMemcpyIPattern.empty())
     memcpyIOps = uniqueMemcpyIPattern;
 
@@ -429,10 +501,31 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
+    // A core runs its loops one after the other: buffers rotated in two of
+    // them (each loop's ping-pong pair) are two rotations taken in turn, not
+    // one rotation over all four -- unless each loop takes every buffer once
+    // per trip, in the same order, which is one rotation either way.
+    unsigned numBuffers = uniqueBuffers.size();
+    if ((firstOp->getParentOfType<air::HerdOp>() ||
+         firstOp->getParentOfType<AIE::CoreOp>()) &&
+        loopSiteCount.size() > 1) {
+      llvm::MapVector<Operation *, SmallVector<Value>> perLoop;
+      for (auto *op : ops) {
+        auto loop = op->getParentOfType<LoopLikeOpInterface>();
+        if (!loop)
+          return false;
+        perLoop[loop.getOperation()].push_back(
+            cast<air::ChannelInterface>(op).getMemref());
+      }
+      ArrayRef<Value> first = perLoop.front().second;
+      if (first.size() != numBuffers || llvm::any_of(perLoop, [&](auto &e) {
+            return ArrayRef<Value>(e.second) != first;
+          }))
+        return false;
+    }
 
     // Valid rotation: multiple unique buffers, total ops divisible by buffer
     // count
-    unsigned numBuffers = uniqueBuffers.size();
     return numBuffers >= 2 && ops.size() % numBuffers == 0;
   };
 
@@ -570,7 +663,44 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
       outerFactor = n.outer;
     }
 
+  // Whether `o`'s loops run one after the other: on a core, or feeding (or
+  // fed by) a core that takes the channel's transfers in loops one after the
+  // other -- a channel concatenated from two (air-fuse-channels), whose ends
+  // outside the core must keep the core's order.
+  auto onCore = [](Operation *x) {
+    return x->getParentOfType<air::HerdOp>() ||
+           x->getParentOfType<AIE::CoreOp>();
+  };
+  auto isSequential = [&](Operation *x) {
+    if (onCore(x))
+      return true;
+    auto ci = dyn_cast<air::ChannelInterface>(x);
+    if (!ci)
+      return false;
+    auto chan = air::getChannelDeclarationThroughSymbol(ci);
+    if (!chan)
+      return false;
+    // the outermost loops of the channel's transfers, per core (or herd: a
+    // herd's body may still be there beside the cores made from it)
+    llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
+    auto visit = [&](Operation *end) {
+      if (!onCore(end))
+        return;
+      Operation *outer = nullptr, *p = end->getParentOp();
+      for (; p && !isa<AIE::CoreOp, air::HerdOp>(p); p = p->getParentOp())
+        if (isa<scf::ForOp, affine::AffineForOp>(p))
+          outer = p;
+      loops[p].insert(outer);
+    };
+    for (auto g : air::getChannelGetOpThroughSymbol(chan))
+      visit(g);
+    for (auto p : air::getChannelPutOpThroughSymbol(chan))
+      visit(p);
+    return llvm::any_of(loops, [](auto &e) { return e.second.size() > 1; });
+  };
   std::optional<SmallVector<Value>> chainBounds;
+  // The fixed loops the last task's transfers repeat in.
+  Operation *taskLoop = nullptr;
   for (auto [o, n, same] : llvm::zip_equal(memcpyIOpVec, nests, foldsAlike)) {
     int tripCount = n.inner * (n.runTime && sameOuter ? 1 : n.outer);
     // In English, repeat count is trip count minus one.
@@ -592,8 +722,16 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     }
     if (!same)
       rep = air::kUnsupportedRunTimeRepeatCount;
-    if (repeatCounts.empty() || repeatCounts.back().first != rep)
+    // A core runs its loops one after the other, so there transfers repeated
+    // by fixed loops share a task only within one loop: two loops with equal
+    // trip counts run their transfers loop by loop, not interleaved trip by
+    // trip. (A segment's loops are asynchronous: the chain takes sibling
+    // loops' transfers in turn, as below.)
+    bool otherLoop =
+        rep > 0 && !n.runTime && n.fixedBelow != taskLoop && isSequential(o);
+    if (repeatCounts.empty() || repeatCounts.back().first != rep || otherLoop)
       repeatCounts.emplace_back(rep, llvm::SetVector<Operation *>());
+    taskLoop = n.runTime ? nullptr : n.fixedBelow;
     repeatCounts.back().second.insert(o);
   }
 
@@ -812,6 +950,37 @@ int air::computeStageIndexForMemcpyOp(Operation *memcpyOp, AIE::BufferOp buf) {
   return -1;
 }
 
+air::DMAAllocator::LockCheckpoint air::DMAAllocator::checkpointLocks() {
+  LockCheckpoint checkpoint;
+  checkpoint.numAllocations = lock_allocation_list.size();
+  checkpoint.passiveSideBufferUseCounters = passiveSideBufferUseCounters;
+  for (auto &entry : chain_lock_sets)
+    checkpoint.chainLockBuffers.insert(entry.first);
+  device.walk([&](AIE::LockOp lock) { checkpoint.locks.insert(lock); });
+  return checkpoint;
+}
+
+void air::DMAAllocator::rollbackLocks(const LockCheckpoint &checkpoint) {
+  lock_allocation_list.erase(lock_allocation_list.begin() +
+                                 checkpoint.numAllocations,
+                             lock_allocation_list.end());
+  passiveSideBufferUseCounters = checkpoint.passiveSideBufferUseCounters;
+  SmallVector<Operation *> newSets;
+  for (auto &entry : chain_lock_sets)
+    if (!checkpoint.chainLockBuffers.contains(entry.first))
+      newSets.push_back(entry.first);
+  for (Operation *buf : newSets)
+    chain_lock_sets.erase(buf);
+  SmallVector<AIE::LockOp> newLocks;
+  device.walk([&](AIE::LockOp lock) {
+    if (!checkpoint.locks.contains(lock))
+      newLocks.push_back(lock);
+  });
+  for (AIE::LockOp lock : newLocks)
+    if (lock->use_empty())
+      lock->erase();
+}
+
 FailureOr<air::ChainLockSet *>
 air::DMAAllocator::getOrCreateChainLockSet(AIE::BufferOp buf,
                                            AIE::TileLike tile) {
@@ -953,11 +1122,19 @@ bool air::buffersShareRotation(air::ChannelOp chan, Value a, Value b) {
     return true;
   air::ChannelInterface first;
   bool onA = false, onB = false, rotate = true;
+  // The loops holding the two's transfers, and the transfers of each buffer
+  // (the arms of a branch in a loop, taking the buffers in turn, are that
+  // loop's: not a pass over one).
+  llvm::SetVector<Operation *> loops;
+  SmallVector<Operation *> movesA, movesB;
   auto visit = [&](air::ChannelInterface op) {
     Value root = air::resolveBufferRoot(op.getMemref());
     if (root != a && root != b)
       return;
     (root == a ? onA : onB) = true;
+    if (Operation *loop = op->getParentOfType<LoopLikeOpInterface>())
+      loops.insert(loop);
+    (root == a ? movesA : movesB).push_back(op);
     if (!first)
       first = op;
     else if (!air::chansPartOfSameRotation(first, op))
@@ -971,6 +1148,19 @@ bool air::buffersShareRotation(air::ChannelOp chan, Value a, Value b) {
     visit(get);
   for (auto put : getChannelPutOpThroughSymbol(chan))
     visit(put);
+  // A loop that moves one of the buffers and not the other, counting the
+  // loops nested in it (a core's pass over one of them, as its loops one
+  // after the other do), could take every shared credit for that one, and
+  // refill it before its first fill is read. Transfers in a loop around a
+  // loop that moves both (the prologue of a peeled sliding window) are that
+  // rotation's.
+  auto movedIn = [](Operation *loop, ArrayRef<Operation *> ops) {
+    return llvm::any_of(ops, [&](Operation *o) { return loop->isAncestor(o); });
+  };
+  if (llvm::any_of(loops, [&](Operation *loop) {
+        return movedIn(loop, movesA) != movedIn(loop, movesB);
+      }))
+    rotate = false;
   return onA && onB && rotate;
 }
 
@@ -2515,6 +2705,38 @@ void air::TileDMAAllocator::spreadCollapsedPacketChannels(
           for (auto &kv : rateOf)
             if (kv.second != first)
               return true;
+        }
+      }
+      // 4. A core running its herd's body several times in one dispatch
+      //    (air.reruns) chains each ring in one circular BD chain: a BD for
+      //    each transfer of the period its sequence repeats in. Flows taking
+      //    turns in no common period break that up (a core's passes, each
+      //    sending from its own buffer): alone each folds to a few BDs,
+      //    together the chain unrolls past the tile's BDs.
+      if (chain.order.size() >= 2) {
+        auto tileOp = dyn_cast_if_present<AIE::TileOp>(
+            (*allocs)[chain.allocIdxs.front()].dma_tile.getOperation());
+        AIE::CoreOp core = tileOp ? tileOp.getCoreOp() : AIE::CoreOp();
+        if (core && core->hasAttr("air.reruns")) {
+          auto bds = [](const std::vector<Operation *> &ops) -> size_t {
+            auto counts = air::getRepeatCounts(ops);
+            if (counts.size() > 1)
+              return air::getRerunChain(counts).size();
+            size_t n = 0;
+            for (auto &[rep, taskOps] : counts)
+              n += taskOps.size();
+            return n;
+          };
+          size_t apart = 0;
+          for (auto *d : chain.order) {
+            std::vector<Operation *> mine;
+            for (auto *o : chain.ops)
+              if (declOf(o) == d)
+                mine.push_back(o);
+            apart += bds(mine);
+          }
+          if (bds(chain.ops) > apart)
+            return true;
         }
       }
       // 3. The ring cannot stay in step with the transfers crossing it, by the
