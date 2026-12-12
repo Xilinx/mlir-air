@@ -52,9 +52,10 @@ def build_module(nv):
     )
     QR = air.tensor([NH * DH], bf16)
     FO = air.tensor([NP * DH + NH * DH + n + DH + NSC], f32)
-    SO = air.tensor([n], ui8)
+    # the selection of the given scores, then of the device's own
+    SO = air.tensor([2 * n], ui8)
     U = air.tensor([DH], bf16)  # the completing token's raw key
-    names = "PoolIn KwIn PoolOut QwIn QrIn QOut ScQIn ScPIn ScOut SelIn SelOut"
+    names = "PoolIn KwIn PoolOut QwIn QrIn QOut ScQIn ScPIn ScOut ScSel SelIn SelOut"
     names += " CurW CurU CurQ CurP CurOut CurSc"
     names = names.split()
     ch = {c: air.channel(c) for c in names}
@@ -90,7 +91,8 @@ def build_module(nv):
             ):
                 ch[c].get(FO[o : o + sz])
                 o += sz
-            ch["SelOut"].get(SO)
+            ch["SelOut"].get(SO[0:n])
+            ch["ScSel"].get(SO[n : 2 * n])
             with air.segment(name="seg") as seg:
 
                 @seg.body
@@ -133,10 +135,13 @@ def build_module(nv):
                             pb = air.alloc([16 * DH], f32, scope=p)
                             s = air.alloc([n], f32, scope=p)
                             ch["ScQIn"].get(q)
+                            sel = air.alloc([n], ui8, scope=p)
                             for b in air.sequential(0, nb):
                                 ch["ScPIn"].get(pb)
                                 score(s, q, pb, b)
                             ch["ScOut"].put(s)
+                            select(sel, s, nv, n)
+                            ch["ScSel"].put(sel)
 
                     with air.herd([range(1)], name="h_sel", shape=(1,)) as he:
 
@@ -217,6 +222,19 @@ if __name__ == "__main__":
     pools = np.zeros((n, DH), np.float32)
     pools[: a.nv] = rms(rng.standard_normal((a.nv, DH))) * ikn
     q32 = qwant.astype(np.float32)
+    if a.nv > 512:
+        # pools at the top-512 cutoff: copies of the cutoff pool scaled by
+        # 1 +- 1e-4 and 3e-4 (its score scales with it), far closer than bf16
+        # products resolve, and two exact copies, one on each side of it
+        # (ties go to the lower pool)
+        sc = np.maximum(q32.astype(np.float64) @ pools[: a.nv].T, 0).sum(0)
+        rank = np.argsort(-sc, kind="stable")
+        cut = int(rank[511])
+        below = [int(i) for i in rank[512:]]
+        for f in (1 + 3e-4, 1 - 3e-4, 1 + 1e-4, 1 - 1e-4):
+            pools[below.pop(0)] = pools[cut] * np.float32(f)
+        pools[next(i for i in below if i < cut)] = pools[cut]
+        pools[next(i for i in below if i > cut)] = pools[cut]
     swant = np.maximum(q32.astype(np.float64) @ pools.astype(np.float64).T, 0).sum(
         0
     ) / np.sqrt(DH)
@@ -258,11 +276,11 @@ if __name__ == "__main__":
             fi,
             qr,
             np.zeros(NP * DH + NH * DH + n + DH + NSC, np.float32),
-            np.zeros(n, np.uint8),
+            np.zeros(2 * n, np.uint8),
             raw_c[3],
         )
         be.unload()
-    fo, so = got[2], got[3]
+    fo, so, own = got[2], got[3][:n], got[3][n:]
     ok = common.check("pool", fo[: NP * DH], np.ravel(pwant), atol=1e-3)
     ok &= common.check("q", fo[NP * DH : NP * DH + NH * DH], qwant.ravel(), atol=1e-3)
     ok &= common.check(
@@ -277,6 +295,12 @@ if __name__ == "__main__":
     print(
         f"select: {int(so[: a.nv].sum())} of {a.nv} pools, {'same set' if same else 'DIFFERENT'}"
         f" ({int((so != selwant).sum())} differ)"
+    )
+    ok &= same
+    same = bool((own == selwant).all())
+    print(
+        f"select on its own scores: {'same set' if same else 'DIFFERENT'}"
+        f" ({int((own != selwant).sum())} differ)"
     )
     ok &= same
     print("PASS!" if ok else "failed.")

@@ -98,6 +98,17 @@ bool buffersShareRotation(air::ChannelOp chan, Value a, Value b);
 llvm::SetVector<Operation *>
 getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps);
 
+// A rerun core's channel of several tasks as one circular chain: each task's
+// transfers as many times in a row as it repeats, in program order -- or the
+// unit that sequence is whole copies of, which the circular chain repeats
+// alike.
+SmallVector<Operation *> getRerunChain(
+    ArrayRef<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts);
+
+// The unit a circular chain is whole copies of, which it repeats alike, or the
+// chain itself.
+SmallVector<Operation *> getCircularChainUnit(ArrayRef<Operation *> chain);
+
 // The BDs, in order, of one circular chain whose repeating unit is `unit`.
 // A transfer re-fed n times (air.refeed_count) is one op but n sends per fill,
 // and a chain with one BD per op serves the ops round-robin. That is the wrong
@@ -364,6 +375,19 @@ public:
   DenseSet<Operation *> heldLockBuffers, countedLockBuffers;
   // v2: one chain-lock set per shared L2 buffer (keyed on aie.buffer op).
   DenseMap<Operation *, ChainLockSet> chain_lock_sets;
+
+  // What getLockForDMA changes -- its allocations, the passive side's use
+  // counters, chain-lock sets and lock ops -- so that lookups made only to
+  // ask (do a chain's copies share their locks?) can be undone: they would
+  // shift the pairs the real lookups get.
+  struct LockCheckpoint {
+    size_t numAllocations;
+    DenseMap<Value, std::pair<int, int>> passiveSideBufferUseCounters;
+    DenseSet<Operation *> chainLockBuffers;
+    DenseSet<Operation *> locks;
+  };
+  LockCheckpoint checkpointLocks();
+  void rollbackLocks(const LockCheckpoint &checkpoint);
 };
 
 class TileDMAAllocator : public DMAAllocator {

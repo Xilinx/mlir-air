@@ -58,15 +58,13 @@ func.func @runtime_repeat(%n: i32) {
 
 // One slot buffer filled by two async loops with the same run-time bounds that
 // do not wait for each other: their transfers run side by side, and one
-// circular BD chain takes them in turn.
+// circular BD chain takes them in turn -- one BD, its address advancing a slot
+// on each run (offsets 0, 8, 0, 8, ...).
 // CHECK-LABEL: aie.device
 // CHECK: aie.memtile_dma
 // CHECK: aie.dma_start(MM2S, 0, ^[[BB:.*]], ^
 // CHECK: ^[[BB]]:
-// CHECK: aie.dma_bd({{.*}} offset = 0 len = 8)
-// CHECK: aie.next_bd ^[[BB2:.*]]
-// CHECK: ^[[BB2]]:
-// CHECK: aie.dma_bd({{.*}} offset = 8 len = 8)
+// CHECK: aie.dma_bd({{.*}} offset = 0 len = 8) {iteration = #aie.bd_iteration<size = 2, stride = 8, current = 0>
 // CHECK: aie.next_bd ^[[BB]]
 
 air.channel @w0 [1, 1]

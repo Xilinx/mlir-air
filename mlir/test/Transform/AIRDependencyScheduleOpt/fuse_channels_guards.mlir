@@ -81,12 +81,14 @@ module {
 
 // chan_a and chan_b have the same guard, so their loops could be fused. The
 // fusion would also move the chan_d get next to the chan_c get, under the
-// column-0 guard, though chan_d feeds row 0. The loops stay apart.
+// column-0 guard, though chan_d feeds row 0. The loops stay apart; chan_b,
+// which fills chan_a's buffer in the loop after chan_a's, takes chan_a's
+// name (concatenated: renamed, nothing moved).
 // CHECK-LABEL: @other_pair_guards
 // CHECK: air.herd
 // CHECK: scf.for
 // CHECK: scf.for
-// CHECK: air.channel.get {{.*}}@chan_b
+// CHECK: air.channel.get {{.*}}@chan_a
 // CHECK: affine.if #[[ROW0:.*]]()
 // CHECK-NEXT: air.channel.get {{.*}}@chan_d
 #col0 = affine_set<()[s0, s1] : (s0 == 0, s1 >= 0, -s1 + 1 >= 0)>

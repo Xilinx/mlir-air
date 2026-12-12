@@ -152,11 +152,14 @@ func.func @fanin_fits() {
 // CHECK: %[[BUF:.*]] = aie.buffer(%[[MEM]]) {sym_name = "{{buf[0-9]+}}"} : memref<18x8xbf16, 1>
 // CHECK: aie.memtile_dma
 // CHECK: aie.dma_start(S2MM, 0
-// CHECK-COUNT-6: aie.use_lock(%[[E2]], AcquireGreaterEqual, %c1_i32)
+// CHECK: aie.use_lock(%[[E2]], AcquireGreaterEqual, %c1_i32)
+// CHECK-NEXT: aie.dma_bd({{.*}} {iteration = #aie.bd_iteration<size = 6, stride = 8, current = 0>
 // CHECK: aie.dma_start(S2MM, 1
-// CHECK-COUNT-6: aie.use_lock(%[[E1]], AcquireGreaterEqual, %c1_i32)
+// CHECK: aie.use_lock(%[[E1]], AcquireGreaterEqual, %c1_i32)
+// CHECK-NEXT: aie.dma_bd({{.*}} {iteration = #aie.bd_iteration<size = 6, stride = 8, current = 0>
 // CHECK: aie.dma_start(S2MM, 2
-// CHECK-COUNT-6: aie.use_lock(%[[E0]], AcquireGreaterEqual, %c1_i32)
+// CHECK: aie.use_lock(%[[E0]], AcquireGreaterEqual, %c1_i32)
+// CHECK-NEXT: aie.dma_bd({{.*}} {iteration = #aie.bd_iteration<size = 6, stride = 8, current = 0>
 // CHECK: aie.dma_start(MM2S, 0
 // CHECK: aie.use_lock(%[[F1]], AcquireGreaterEqual, %c6_i32)
 // CHECK-NEXT: aie.dma_bd(%[[BUF]] : memref<18x8xbf16, 1> offset = 0 len = 0)
@@ -302,9 +305,11 @@ func.func @fanin_several_per_channel() {
 // CHECK: %[[BUF:.*]] = aie.buffer(%[[MEM]]) {sym_name = "{{buf[0-9]+}}"} : memref<6x8xbf16, 1>
 // CHECK: aie.memtile_dma
 // CHECK: aie.dma_start(MM2S, 0
-// CHECK-COUNT-3: aie.use_lock(%[[F1]], AcquireGreaterEqual, %c1_i32)
+// CHECK: aie.use_lock(%[[F1]], AcquireGreaterEqual, %c1_i32)
+// CHECK-NEXT: aie.dma_bd({{.*}} {iteration = #aie.bd_iteration<size = 3, stride = 8, current = 0>
 // CHECK: aie.dma_start(MM2S, 1
-// CHECK-COUNT-3: aie.use_lock(%[[F0]], AcquireGreaterEqual, %c1_i32)
+// CHECK: aie.use_lock(%[[F0]], AcquireGreaterEqual, %c1_i32)
+// CHECK-NEXT: aie.dma_bd({{.*}} {iteration = #aie.bd_iteration<size = 3, stride = 8, current = 0>
 // CHECK: aie.dma_start(S2MM, 0
 // CHECK: aie.use_lock(%[[E0]], AcquireGreaterEqual, %c3_i32)
 // CHECK-NEXT: aie.dma_bd(%[[BUF]] : memref<6x8xbf16, 1> offset = 0 len = 0)
@@ -575,7 +580,8 @@ func.func @fanout_refed() {
 // CHECK: %[[BUF:.*]] = aie.buffer(%[[MEM]]) {sym_name = "{{buf[0-9]+}}"} : memref<4x8xbf16, 1>
 // CHECK: aie.memtile_dma
 // CHECK: aie.dma_start(S2MM, 0
-// CHECK-COUNT-3: aie.use_lock(%[[E0]], AcquireGreaterEqual, %c1_i32)
+// CHECK: aie.use_lock(%[[E0]], AcquireGreaterEqual, %c1_i32)
+// CHECK-NEXT: aie.dma_bd({{.*}} {iteration = #aie.bd_iteration<size = 3, stride = 8, current = 0>
 // CHECK: aie.dma_start(S2MM, 1
 // CHECK: aie.use_lock(%[[E1]], AcquireGreaterEqual, %c1_i32)
 // CHECK: aie.dma_start(MM2S, 0

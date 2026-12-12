@@ -4257,6 +4257,34 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(device, sym);
         return alloc && alloc.getChannelDir() == AIE::DMAChannelDir::S2MM;
       };
+      // A wave whose feeds and outputs sit in two adjacent `scf.if`s on one
+      // condition (the outputs' gets come after the segment, the feeds'
+      // puts before it) is one arm: merge them first, so the outputs are
+      // armed ahead of that arm's feeds as in a single if.
+      seq.getBody().walk([&](Block *b) {
+        for (Operation *o = b->empty() ? nullptr : &b->front(); o;
+             o = o->getNextNode()) {
+          auto first = dyn_cast<scf::IfOp>(o);
+          if (!first || first.getNumResults())
+            continue;
+          while (auto next =
+                     dyn_cast_or_null<scf::IfOp>(first->getNextNode())) {
+            if (next.getNumResults() ||
+                next.getCondition() != first.getCondition() ||
+                next.getElseRegion().empty() != first.getElseRegion().empty())
+              break;
+            auto append = [](Block *from, Block *to) {
+              to->getOperations().splice(to->getTerminator()->getIterator(),
+                                         from->getOperations(), from->begin(),
+                                         from->getTerminator()->getIterator());
+            };
+            append(next.thenBlock(), first.thenBlock());
+            if (!next.getElseRegion().empty())
+              append(next.elseBlock(), first.elseBlock());
+            next.erase();
+          }
+        }
+      });
       // Rolled, the wave is the loop IV, so key by block instead: within each
       // block the first input feed anchors that block's output arming. Same
       // rule, one level down.

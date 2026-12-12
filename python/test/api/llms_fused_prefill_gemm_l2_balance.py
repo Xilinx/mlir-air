@@ -46,13 +46,20 @@ def balance(ir):
     casts = dict(re.findall(r"(%\d+) = arith.index_cast (%arg\d+) : i32", ir))
     applies = dict(re.findall(r"(%\d+) = affine.apply #map\d*\(\)\[(%\d+)\]", ir))
     shim, mem = {}, {}
-    for l in lines[:seg]:
+    seg_ind = len(lines[seg]) - len(lines[seg].lstrip())
+    end = next(
+        i
+        for i in range(seg + 1, len(lines))
+        if lines[i].strip() == "}" and len(lines[i]) - len(lines[i].lstrip()) == seg_ind
+    )
+    # the launch's transfers: puts before the segment, gets after it
+    for l in lines[:seg] + lines[end + 1 :]:
         for _, ch, idx, sizes, shape in XFER.findall(l):
             key = (ch, int(idx))
             shim[key] = shim.get(key, 0) + elems(sizes, shape)
     trips = []  # (indent, trip count) of the enclosing segment loops
     herd = None  # the indent of the herd being skipped: its cores' side
-    for l in lines[seg + 1 :]:
+    for l in lines[seg + 1 : end]:
         ind = len(l) - len(l.lstrip())
         if herd is not None:
             if ind > herd or not l.strip().startswith("}"):

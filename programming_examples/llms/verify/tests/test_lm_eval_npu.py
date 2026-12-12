@@ -184,8 +184,41 @@ class StatsTest(unittest.TestCase):
         a, b = DatedTemplate("2026-12-02"), DatedTemplate("2026-12-03")
         self.assertNotEqual(le.rendered_template(a), le.rendered_template(b))
         self.assertEqual(le.rendered_template(a), le.rendered_template(a))
-        for k, v in le.CHAT_ARGS.items():
-            self.assertEqual(a.kwargs[k], v)
+        self.assertEqual(a.kwargs["reasoning_effort"], "low")
+
+    def test_thinking_goes_off_by_the_switch_the_template_has(self):
+        # Qwen4's template takes enable_thinking and reasoning_effort and
+        # rejects enable_thinking=False beside reasoning_effort=low.
+        both = (
+            "{% if enable_thinking is defined and not enable_thinking"
+            " and reasoning_effort is defined and reasoning_effort != 'off' %}"
+            "{{ raise_exception('Conflicting thinking settings') }}{% endif %}"
+            "{{ messages[-1]['content'] }}"
+        )
+        switch = "{% if enable_thinking %}<think>{% endif %}{{ messages }}"
+        effort = "Reasoning: {{ reasoning_effort }}"
+        for template, want in (
+            (both, {"enable_thinking": False}),
+            (switch, {"enable_thinking": False}),
+            (effort, {"reasoning_effort": "low"}),
+            (None, {"reasoning_effort": "low"}),
+        ):
+            got = le.chat_args(SimpleNamespace(chat_template=template))
+            self.assertEqual(got, want, template)
+        import jinja2
+
+        def raise_exception(msg):
+            raise jinja2.TemplateError(msg)
+
+        env = jinja2.Environment()
+        env.globals["raise_exception"] = raise_exception
+        msgs = [{"role": "user", "content": "1 + 1 ="}]
+        args = le.chat_args(SimpleNamespace(chat_template=both))
+        self.assertEqual(env.from_string(both).render(messages=msgs, **args), "1 + 1 =")
+        with self.assertRaises(jinja2.TemplateError):
+            env.from_string(both).render(
+                messages=msgs, enable_thinking=False, reasoning_effort="low"
+            )
 
     def test_a_date_change_during_the_run_stops_it(self):
         keyed = le.rendered_template(DatedTemplate("2026-12-02"))

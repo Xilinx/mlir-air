@@ -77,5 +77,7 @@ AngelSlim/Gpt-oss-20b-dflare@7c4c0a31ad7b387a4c2c67350c3d86776844c034
 # Qwen4-35B-A3B (llms/qwen4_35b_a3b_q4nx): FastFlowLM's bundle at the revision
 # its loader pins, with its n-gram table. `make verify` checks its CPU reference
 # against HF transformers' Qwen4-MoE layers fed these same weights, so it needs
-# no bf16 checkpoint.
+# no bf16 checkpoint; `make accuracy` and `make tasks` compare against the bf16
+# checkpoint the bundle was quantized from, pinned in verify_adapter.py.
 FastFlowLM/Qwen4-35B-A3B-NPU2@f8c14a819f8dd62ee6d655e0b8e4e0751b6d2a6e
+Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8

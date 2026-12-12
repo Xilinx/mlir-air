@@ -170,18 +170,22 @@ class NGramTable:
         return out
 
 
+def read_header(path):
+    """(tensor headers, metadata, data offset) of the bundle file `path`."""
+    import json
+
+    with open(path, "rb") as f:
+        n = int(np.frombuffer(f.read(8), "<u8")[0])
+        hdr = json.loads(f.read(n))
+    return hdr, hdr.pop("__metadata__", {}), 8 + n
+
+
 class Qwen4Q4nx(q35_weights.Q4nx):
     """The bundle by layer, as float32 numpy (dequantized) or raw blocks."""
 
     def __init__(self, path=None):
-        import json
-
         self.path = Path(bundle_path(path))
-        with open(self.path, "rb") as f:
-            n = int(np.frombuffer(f.read(8), "<u8")[0])
-            self.hdr = json.loads(f.read(n))
-        self.meta = self.hdr.pop("__metadata__", {})
-        self.off = 8 + n
+        self.hdr, self.meta, self.off = read_header(self.path)
         self.mm = np.memmap(self.path, np.uint8, "r")
         assert int(self.meta.get("ple.layers", -1)) == PLE_LAYER, self.meta
 
@@ -315,11 +319,12 @@ class Qwen4Q4nx(q35_weights.Q4nx):
         )
 
     @functools.lru_cache(maxsize=4096)
-    def expert(self, layer, e):
-        """(gate, up [I_EXP, D], down [D, I_EXP]) of expert e."""
+    def expert(self, layer, e, path="decode"):
+        """(gate, up [I_EXP, D], down [D, I_EXP]) of expert e, as the GEMMs
+        of `path` take them (q35_weights.Q4nx.gemm_values)."""
         m = "mlp."
         rows = lambda part, n, K: self.dequant_rows(  # noqa: E731
-            self.name(layer, m + part), e * n, (e + 1) * n, K
+            self.name(layer, m + part), e * n, (e + 1) * n, K, path
         )
         return (
             rows("gate_exps_proj.weight", I_EXP, D),

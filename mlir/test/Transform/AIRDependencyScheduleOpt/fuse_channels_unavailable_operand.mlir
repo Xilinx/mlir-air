@@ -8,9 +8,10 @@
 // RUN: air-opt %s -air-fuse-channels="aggressive-mode=L1" | FileCheck %s
 
 // A core runs two loops one after the other. Each computes into an L1 buffer
-// and then puts it, the put waiting on the computation. Merging channel b into
-// channel a would move b's put into a's loop, where the token it waits on is
-// not defined. The merge is refused and both channels stay.
+// and then puts it, the put waiting on the computation. Interleaving channel
+// b into channel a would move b's put into a's loop, where the token it waits
+// on is not defined. Every transfer of a comes before every one of b on both
+// ends, so b is concatenated instead: renamed to a, its put left in its loop.
 // CHECK-LABEL: @compute_then_put
 // CHECK: air.herd
 // CHECK: scf.for
@@ -18,7 +19,7 @@
 // CHECK: air.channel.put async [%[[CA]]] @a_out
 // CHECK: scf.for
 // CHECK: %[[CB:.*]] = scf.for
-// CHECK: air.channel.put async [%[[CB]]] @b_out
+// CHECK: air.channel.put async [%[[CB]]] @a_out
 module {
   air.channel @a_out [1, 1]
   air.channel @b_out [1, 1]
