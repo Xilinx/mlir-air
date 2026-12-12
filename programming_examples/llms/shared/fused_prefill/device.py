@@ -210,13 +210,10 @@ def _gemm(
             2, 0, 1, 3, 4
         )
 
-    def shim():
-        if blk is None:
-            feeds(a_whole, c_whole, P, 0)
-            return
-        # block i of its kind's A and C buffers
+    def blocks():
+        """Block i of each kind's A and C buffers: {pair: (a_of, c_of)}."""
         n1, i1, i0 = blk["n1"], blk["i1"], blk["i0"]
-        blocks = {
+        return {
             q: (
                 lambda ty, P, Ab=blk["A"][q], ib=ib: Ab[
                     ib, ty : ty + 1, 0:ksteps, 0:P, 0:A_BFP
@@ -227,14 +224,35 @@ def _gemm(
             )
             for q, ib in ((1, i1 + wave), (0, i0 + wave - n1))
         }
-        with ops.branch(blk["pair"]) as arm:
-            feeds(*blocks[1], 2, blk["e"])
-        with arm.otherwise():
-            feeds(*blocks[0], 1, blk["e"])
 
-    def feeds(a_of, c_of, P, b0):
-        """A, B and C of one block: a_of(ty, P) and c_of(tx, P) are its A put
-        and C get, b0 its weights' first row of B."""
+    def shim():
+        if blk is None:
+            feeds(a_whole, P, 0)
+            return
+        bl = blocks()
+        with ops.branch(blk["pair"]) as arm:
+            feeds(bl[1][0], 2, blk["e"])
+        with arm.otherwise():
+            feeds(bl[0][0], 1, blk["e"])
+
+    def drain():
+        """C, after the segment: a get waits for what the segment sends."""
+        if blk is None:
+            drains(c_whole, P)
+            return
+        bl = blocks()
+        with ops.branch(blk["pair"]) as arm:
+            drains(bl[1][1], 2)
+        with arm.otherwise():
+            drains(bl[0][1], 1)
+
+    def drains(c_of, P):
+        for tx in range(GNC):
+            c_out.get(c_of(tx, P), indices=[tx])
+
+    def feeds(a_of, P, b0):
+        """A and B of one block: a_of(ty, P) is its A put, b0 its weights'
+        first row of B."""
         L = ksteps * qb * npk
         for ty in range(HR):
             a_in.put(a_of(ty, P), indices=[ty])
@@ -270,10 +288,8 @@ def _gemm(
                 for tx in range(GNC):
                     i = r * GNC + tx
                     b_in.put(Bp[i : i + 1, 0:L], indices=[tx])
-        for tx in range(GNC):
-            c_out.get(c_of(tx, P), indices=[tx])
 
-    puts.append(shim)
+    puts.append((shim, drain))
     # computed in the launch, so the segment body does not depend on the shape
     w4, wb, wm = (int(wq == v) for v in (1, 0, 2))
 
@@ -543,7 +559,7 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
     c_out = air.channel("rCOut", size=[GNC])
 
     def shim():
-        # weights, then A, then C: each a single task per channel
+        # weights, then A (C after the segment): each a single task per channel
         if fmt == FMT_Q4K:
             ncb = k // Q4K_COLS
             Bv = B.reshape(rounds, GNC // 2, ncb, 2, 2 * 2 * RS_QB)
@@ -568,6 +584,9 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
                 a_in.put(v.broadcast_to(rounds, q, RS_PIECE), indices=[ty])
             else:
                 a_in.put(A[ty : ty + 1, 0:L].broadcast_to(rounds, L), indices=[ty])
+
+    def drain():
+        # after the segment: a get waits for what the segment sends
         L = mg * HR * RS_TG * TN
         for tx in range(GNC):
             if not rnd[tx]:
@@ -583,7 +602,7 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
             else:
                 c_out.get(C[tx : tx + 1, 0 : rnd[tx] * L], indices=[tx])
 
-    puts.append(shim)
+    puts.append((shim, drain))
     q8 = int(fmt == FMT_Q8)
     # a trip takes two weight units: Q4_K two K steps, Q8_0 one
     ktr = air.rtp(wave * 0 + (ks if q8 else ks // 2))
@@ -832,14 +851,22 @@ def _attention(name, gs, wave, puts, externs, rtps):
     gp2l2 = air.channel(f"{name}Gp2L2", size=[NQT])
     gpout = air.channel(f"{name}GpOut", size=[1])
 
-    def shim(g, Q, KV, O, nkv, rounds):
+    def shim(g, Q, KV, nkv, rounds):
         qin.put(Q[0 : rounds * NQT * qt])
         _kv_put(kvin, KV, g, nkv, rounds)
+
+    def drain(O, rounds):
+        # after the segment: a get waits for what the segment sends
         gpout.get(O[0 : rounds * NQT * ot])
 
     for g, Q, KV, O, n, _, _, _, rounds in gs:
         if rounds:
-            puts.append(lambda a=(g, Q, KV, O, n, rounds): shim(*a))
+            puts.append(
+                (
+                    lambda a=(g, Q, KV, n, rounds): shim(*a),
+                    lambda a=(O, rounds): drain(*a),
+                )
+            )
     if isinstance(nkv, int):
         assert nkv % 2 == 0, nkv
         nk2 = air.rtp(wave * 0 + nkv // 2)
@@ -1177,13 +1204,19 @@ def build(cfg, op, *shape, name="fused_prefill", own=False):
                     for a in names
                 ]
                 bodies.append(_attention("".join(names), gs, wave, puts, externs, rtps))
-            for p in puts:
-                p()
+            # Each op's puts, its segment, then its gets: the ops run in
+            # order, so a get before the segment would wait for data the
+            # segment has not started to send.
+            for feed, _ in puts:
+                feed()
             with air.segment(name="seg", params=rtps) as seg:
 
                 @seg.body
                 def _():
                     for b in bodies:
                         b(seg)
+
+            for _, drain in puts:
+                drain()
 
     return lch

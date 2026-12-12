@@ -48,7 +48,8 @@ rng = np.random.default_rng(0)
 # wave count, pair count, first blocks and experts are run-time scalars, so the
 # launch loop stays rolled, the wave's expert is picked by an index_switch over
 # the expert scalars, and the pairs' and single chunks' feeds are the two arms
-# of an scf.if on wave < n1, each on its own buffers of blocks.
+# of an scf.if on wave < n1, each on its own buffers of blocks; their C gets
+# the arms of a second one, after the segment.
 cfg = D.Config(
     attn={"a0": D.Attn(col=0, dh=128, lkp=32, kv_heads=2, max_blocks=4)},
     act="silu",
@@ -75,9 +76,12 @@ assert loop and not loop.group(1).startswith("%c"), loop
 assert f"arith.index_cast %arg{nb} : i32 to index" in x
 # kmax 3: cases 0 and 1, the last expert the default
 assert "scf.index_switch" in x and "case 1 {" in x and "case 2 {" not in x
-# pairs or single chunks: one scf.if, which keeps the stream free of
-# queue-space polls (an scf.index_switch arm gets one per transfer)
-assert len(re.findall(r"scf.if %\S+ \{", x)) == 1, re.findall(r"scf.if .*", x)
+# pairs or single chunks: an scf.if for the puts and one for the gets, which
+# keeps the stream free of queue-space polls (an scf.index_switch arm gets one
+# per transfer)
+assert len(re.findall(r"scf.if %\S+ \{", x)) == 2, re.findall(r"scf.if .*", x)
+# the gets wait for what the segment sends, so they come after it
+assert x.index("air.channel.get  @gCOut") > x.index("air.segment @seg"), "C get first"
 assert len(re.findall(r"air.channel.put  @gAIn", x)) == 2 * D.HR
 assert len(re.findall(r"air.channel.get  @gCOut", x)) == 2 * D.GNC
 print("x op ok")
