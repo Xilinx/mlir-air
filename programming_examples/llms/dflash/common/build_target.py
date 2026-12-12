@@ -86,6 +86,7 @@ def main(
         list(FUSED.glob("*.py"))
         + list((FUSED / "kernels").glob("*"))
         + list((FUSED / "models").glob("*"))
+        + [EXAMPLES / "rope_halfsplit/rope_halfsplit.py"]
     )
     manifest = {
         "build_identity": identity,
