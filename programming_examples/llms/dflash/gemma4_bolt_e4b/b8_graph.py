@@ -31,9 +31,28 @@ model's features from any layer boundary.
 
 def build_module(layout, attention):
     L = layout
+    air_api, api_types = L.air_api, L.api_types
+    el = L.ABI["elements"]
+    # one length per request: a request's tokens sit at positions
+    # [length - 1, length - 1 + its tokens)
+    _NREQ = L.REQUESTS
+    # Several requests also take each one's append row and a mask of
+    # the requests that have a token this step. An idle request attends
+    # one key and appends to a row the host keeps out of its context, and
+    # the projections skip its row.
+    _NSCAL = _NREQ if _NREQ == 1 else 2 * _NREQ + 1
+    tensors = [
+        air_api.tensor([el[name]], api_types.bf16)
+        for name in ("x", "w", "rms", "y", "kv", "pli")
+    ] + [air_api.tensor([], api_types.i32) for _ in range(_NSCAL)]
+    lch = air_api.launch(
+        name="gemma4_b8_decode",
+        repeat=range(L.UNI_WAVE_LO, L.UNI_WAVE_HI),
+        attrs=("air.preserve_shim_dma_order",),
+    )
 
-    @L.module_builder
-    def build():
+    @lch.body
+    def build(wave):
         bf16 = L.BF16Type.get()
         f32 = L.F32Type.get()
         i32 = L.IntegerType.get_signless(32)
@@ -41,13 +60,6 @@ def build_module(layout, attention):
         l1 = L.IntegerAttr.get(L.T.i32(), L.MemorySpace.L1)
         l2 = L.IntegerAttr.get(L.T.i32(), L.MemorySpace.L2)
         B, K = L.BATCH, L.K
-        el = L.ABI["elements"]
-        x_l3 = L.MemRefType.get([el["x"]], bf16)
-        w_l3 = L.MemRefType.get([el["w"]], bf16)
-        rms_l3 = L.MemRefType.get([el["rms"]], bf16)
-        y_l3 = L.MemRefType.get([el["y"]], bf16)
-        kv_l3 = L.MemRefType.get([el["kv"]], bf16)
-        pli_l3 = L.MemRefType.get([el["pli"]], bf16)
 
         def mem(n, dt=None, space=None):
             return L.MemRefType.get([n], dt or bf16, memory_space=space or l1)
@@ -76,10 +88,7 @@ def build_module(layout, attention):
         main_l2 = mem(L.MAIN_ROWS_B, space=l2)
         down_l2 = mem(B * L.GLU_OUT, space=l2)
 
-        def fn(name, args, obj):
-            f = L.FuncOp(name, (args, []), visibility="private")
-            f.attributes["link_with"] = L.StringAttr.get(obj)
-            return f
+        fn = L.extern
 
         mm_zero = fn("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
         mm_acc = fn(
@@ -222,20 +231,8 @@ def build_module(layout, attention):
                 (g * _cpg + lc, pp) for lc in range(_cpg) for pp in range(L.PAIRS_PC)
             ]
 
-        # one length per request: a request's tokens sit at positions
-        # [length - 1, length - 1 + its tokens)
-        _NREQ = L.REQUESTS
         _KVREQ = L.ABI["geometry"]["kv_request"]
 
-        # Several requests also take each one's append row and a mask of
-        # the requests that have a token this step. An idle request attends
-        # one key and appends to a row the host keeps out of its context, and
-        # the projections skip its row.
-        _NSCAL = _NREQ if _NREQ == 1 else 2 * _NREQ + 1
-
-        @L.FuncOp.from_py_func(
-            x_l3, w_l3, rms_l3, y_l3, kv_l3, pli_l3, *([i32] * _NSCAL)
-        )
         def gemma4_b8_decode(*_fa):
             def launch_body(*_la):
                 X, W, RMS, Y, KVC, PLI = _la[4:10]
@@ -501,8 +498,15 @@ def build_module(layout, attention):
                     default_body_builder=lambda op: _uni_dec(),
                 )
 
-                @L.segment(name="seg", operands=[iv] + L_rts + M_rt)
-                def seg(_seg_iv, *_seg_ops):
+                _seg = air_api.segment(name="seg")
+
+                @_seg.body
+                def seg():
+                    # Read in the order they become the segment's operands.
+                    _seg_iv = list(wave.leaves())[0].value
+                    _seg_ops = [t.value for t in tensors[6 : 6 + _NREQ]]
+                    if _NREQ > 1:
+                        _seg_ops.append(tensors[6 + 2 * _NREQ].value)
                     _seg_Ls = _seg_ops[:_NREQ]
                     _seg_M = list(_seg_ops[_NREQ:])
                     _cmp = L.arith.cmpi(
@@ -1249,12 +1253,8 @@ def build_module(layout, attention):
                     cache_h.attributes["x_loc"] = L.IntegerAttr.get(L.T.i64(), 2)
                     cache_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 3)
 
-            for _iv in L.for_(idx(L.UNI_WAVE_LO), idx(L.UNI_WAVE_HI), idx(1)):
-                L.launch(
-                    sizes=[1, 1],
-                    operands=list(_fa) + [_iv],
-                    attributes={"air.preserve_shim_dma_order": L.UnitAttr.get()},
-                )(launch_body)
-                L.yield_([])
+            launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)
 
-    return build()
+        gemma4_b8_decode(*[t.value for t in tensors])
+
+    return lch.build()

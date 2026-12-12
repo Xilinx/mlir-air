@@ -367,33 +367,23 @@ def load_layout(config, length=None):
         StringAttr,
         UnitAttr,
     )
-    from air.dialects.air import (
-        Channel,
-        ChannelGet,
-        ChannelPut,
-        herd,
-        launch,
-        module_builder,
-        segment,
-        channel,
-    )
+    from air.dialects.air import ChannelGet, ChannelPut, herd
     from air.dialects.func import FuncOp, CallOp
     from air.dialects.memref import AllocOp, DeallocOp
     from air.dialects.scf import IfOp
+    from common import decls
 
     ns.update(
         ArrayAttr=ArrayAttr,
         InsertionPoint=InsertionPoint,
         StringAttr=StringAttr,
         UnitAttr=UnitAttr,
-        Channel=Channel,
+        Channel=decls.channel,
         ChannelGet=ChannelGet,
         ChannelPut=ChannelPut,
         herd=herd,
-        launch=launch,
-        module_builder=module_builder,
-        segment=segment,
-        channel_decl=channel,
+        channel_decl=decls.channel,
+        extern=decls.extern,
         FuncOp=FuncOp,
         CallOp=CallOp,
         AllocOp=AllocOp,
