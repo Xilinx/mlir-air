@@ -7769,7 +7769,7 @@ private:
              });
     };
     // Two nests alike: loops of equal bounds and, in order, transfers of one
-    // channel and buffer at alike places.
+    // channel, buffer and padding at alike places.
     auto alike = [&](scf::ForOp a, scf::ForOp b) {
       SmallVector<Operation *> as, bs;
       a->walk<WalkOrder::PreOrder>([&](Operation *o) {
@@ -7816,7 +7816,9 @@ private:
             cx.getMemref() != cy.getMemref() || sx != sy ||
             !same(SmallVector<Value>(cx.getIndices()),
                   SmallVector<Value>(cy.getIndices())) ||
-            !same(vx, vy))
+            !same(vx, vy) ||
+            x->getAttr("pad_before") != y->getAttr("pad_before") ||
+            x->getAttr("pad_after") != y->getAttr("pad_after"))
           return false;
         // (computed in the nests: only from the loops' induction variables)
         for (Value v : vx)
@@ -7894,6 +7896,10 @@ private:
       remap.map(run.front().getInitArgs()[0], over.getRegionIterArgs()[0]);
       Operation *body = rewriter.clone(*run.front(), remap);
       body->removeAttr(kCoreStepAttr);
+      // (ordered after a step before the run: the order is now the new
+      // loop's, through its init)
+      if (run.front()->hasAttr("air.channel_order"))
+        over->setAttr("air.channel_order", rewriter.getUnitAttr());
       scf::YieldOp::create(rewriter, loc, body->getResult(0));
       for (scf::ForOp l : run)
         l.getResult(0).replaceUsesWithIf(over.getResult(0), [&](OpOperand &u) {
@@ -8080,13 +8086,19 @@ private:
       });
     };
     collectSteps();
-    // The tokens a nest waits for, from outside the erased ops.
+    // The tokens a nest waits for, from outside the erased ops: for an
+    // erased op, what it waits for (an erased nest is rebuilt in the core's
+    // order, which need not follow it, so what it waited for is waited for
+    // here directly).
+    llvm::SmallPtrSet<Operation *, 8> resolvedThrough;
     std::function<void(Value, llvm::SetVector<Value> &)> resolve =
         [&](Value v, llvm::SetVector<Value> &out) {
           Operation *def = v.getDefiningOp();
           if (def && def->getBlock() == farBlock && erased.contains(def)) {
-            if (auto wa = dyn_cast<air::WaitAllOp>(def))
-              for (Value d : wa.getAsyncDependencies())
+            if (!resolvedThrough.insert(def).second)
+              return;
+            for (Value d : def->getOperands())
+              if (isa<air::AsyncTokenType>(d.getType()))
                 resolve(d, out);
             return;
           }
@@ -8100,10 +8112,16 @@ private:
         Operation *farTop = farBlock->findAncestorOpInBlock(*p);
         SmallVector<scf::ForOp> loops;
         (void)forsBelow(p, farBlock, loops);
-        for (scf::ForOp l : loops)
+        for (scf::ForOp l : loops) {
           for (Value v : {l.getLowerBound(), l.getUpperBound(), l.getStep()})
             if (Operation *d = v.getDefiningOp(); d && farTop->isAncestor(d))
               return false;
+          // (the new nests carry a token only)
+          if (llvm::any_of(l.getInitArgs(), [](Value v) {
+                return !isa<air::AsyncTokenType>(v.getType());
+              }))
+            return false;
+        }
       }
 
     // With `pad`, each of the core's loop steps reads every buffer the two
@@ -8285,6 +8303,7 @@ private:
     for (Operation *step : steps) {
       SmallVector<Operation *> &gs = coreOpsOfStep[step];
       llvm::SetVector<Value> deps;
+      resolvedThrough.clear();
       if (prev)
         deps.insert(prev);
       for (Operation *g : gs) {

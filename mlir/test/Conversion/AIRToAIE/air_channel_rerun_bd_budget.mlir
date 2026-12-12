@@ -158,3 +158,51 @@ func.func @rerun_rotation() {
   }
   return
 }
+
+// -----
+
+// A rerun core filling one buffer 2^26 times a run: one task, whose copies
+// fold to its one BD without being unrolled first (a pointer a copy would
+// take half a gigabyte).
+
+// CHECK-LABEL: aie.device
+// CHECK: aie.mem
+// CHECK: aie.dma_start(S2MM, 0, ^[[BB0:.*]], ^
+// CHECK: ^[[BB0]]:
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<32x32xbf16, 2>
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.next_bd ^[[BB0]]
+
+air.channel @channel_2 [1, 1]
+func.func @rerun_long_task() {
+  %c1 = arith.constant 1 : index
+  %0 = air.launch async (%arg4, %arg5) in (%arg6=%c1, %arg7=%c1) {
+    %1 = air.segment async {
+      %c1_0 = arith.constant 1 : index
+      %c0_s = arith.constant 0 : index
+      %c2_s = arith.constant 2 : index
+      %t0 = air.wait_all async
+      %r = scf.for %w = %c0_s to %c2_s step %c1_0 iter_args(%t = %t0) -> (!air.async.token) {
+      %2 = air.herd @herd_2 async [%t] tile (%arg8, %arg9) in (%arg10=%c1_0, %arg11=%c1_0) {
+        %c0_h = arith.constant 0 : index
+        %c1_h = arith.constant 1 : index
+        %cn_h = arith.constant 67108864 : index
+        %async_token_0, %buf0 = air.execute -> (memref<32x32xbf16, 2>) {
+          %alloc = memref.alloc() : memref<32x32xbf16, 2>
+          air.execute_terminator %alloc : memref<32x32xbf16, 2>
+        }
+        %l0 = scf.for %i = %c0_h to %cn_h step %c1_h iter_args(%d = %async_token_0) -> (!air.async.token) {
+          %g0 = air.channel.get async [%d] @channel_2[] (%buf0[] [] []) : (memref<32x32xbf16, 2>)
+          scf.yield %g0 : !air.async.token
+        }
+        %async_token_d = air.execute [%l0] {
+          memref.dealloc %buf0 : memref<32x32xbf16, 2>
+        }
+      }
+      scf.yield %2 : !air.async.token
+      }
+    }
+  }
+  return
+}

@@ -325,6 +325,10 @@ air::getUniqueBDPattern(llvm::SetVector<Operation *> memcpyIOps) {
 
 SmallVector<Operation *> air::getRerunChain(
     ArrayRef<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts) {
+  // One task: its copies fold to the task's own unit, however many there
+  // are, so they are not unrolled.
+  if (repeatCounts.size() == 1)
+    return getCircularChainUnit(repeatCounts.front().second.getArrayRef());
   SmallVector<Operation *> chain;
   for (auto &[rep, task_ops] : repeatCounts)
     for (int k = 0; k <= rep; k++)
