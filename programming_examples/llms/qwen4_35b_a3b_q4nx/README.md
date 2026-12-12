@@ -135,6 +135,8 @@ make run                       # PROMPT prefilled, GEN tokens, against the refer
 make profile                   # TTFT and decode tok/s of PROMPT, no reference
 make profile-decode            # decode tok/s at each of CONTEXTS
 make profile-prefill CTX=1024  # TTFT of a CTX-token prompt
+make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
+make tasks TASKS=gsm8k         # GSM8K on the NPU and on HF BF16
 ```
 
 ## Tests
@@ -146,6 +148,13 @@ streams), one wave past the indexer's dense range (`sparse_wave.py`: a
 4100-token prompt; closer to the reference with the indexer than to one with
 dense attention, and a control with the pools shuffled), the 40 layers end to
 end (`make run`), and `check_vs_hf.py`.
+
+`make accuracy` measures teacher-forced PPL and KL divergence on wikitext-2
+against the bf16 checkpoint (`ACC_REF=bf16`) or against transformers' model
+with the bundle's own weights (`ACC_REF=dequant`), through the decode or the
+prefill (`ACC_PATH`); `make tasks` scores GSM8K and MMLU on the NPU and on
+the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
+`run_npu2_tasks.lit`). Both are informational; `make verify` is the gate.
 
 ## Files
 
@@ -160,10 +169,10 @@ end (`make run`), and `check_vs_hf.py`.
 | `lm_head.py` | the Q8 LM head |
 | `kernels/` | `hcore.cc`, `indexer.cc`, `mvm.cc` (Q8 / Q4_K / bf16 units), `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`) |
 | `check_vs_hf.py` | the reference against HF transformers |
+| `hf_model.py` | transformers' Qwen4-MoE model with the bundle's weights or the bf16 checkpoint's (`check_vs_hf.py`, `make accuracy`, `make tasks`) |
+| `verify_adapter.py` | the NPU and the references for `make accuracy` and `make tasks` (`verify/accuracy.py`, `verify/lm_eval_npu.py`) |
 
 ## Known limitations
 
 - The decode's attention reads the KV cache to the length it was built for
   (`--maxl`), not to the token's position.
-- No `make accuracy` / `make tasks` yet (they need the bf16 checkpoint as a
-  reference and a `verify_adapter.py`).

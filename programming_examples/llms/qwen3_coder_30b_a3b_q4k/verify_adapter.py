@@ -82,17 +82,6 @@ _ATTN = ("q_proj", "k_proj", "v_proj", "o_proj")
 _EXPERTS = {"gate_up_proj": ("gate", "up"), "down_proj": ("down",)}
 
 
-def q4k_values(reader, name, rows, K, path):
-    """The values the NPU's GEMMs take for the Q4_K tensor `name` on `path`.
-    The decode reads the blocks as stored, w = d * sc * q + dmin * m exactly.
-    The prefill device holds each group's d * sc and dmin * m rounded to bf16
-    (hostops q4k_prefill) and dequantizes from those."""
-    if path == "decode":
-        return reader.dequant(name, rows, K)
-    q, sc, mn = reader.q4(name, rows, K)
-    return q * np.repeat(sc, _w.G, 1) + np.repeat(mn, _w.G, 1)
-
-
 def expert_values(Wt, layer, parts, shape, path):
     """HF's stacked [experts, rows, K] parameter from the bundle's per-layer
     expert tensors, one expert at a time."""
@@ -103,15 +92,16 @@ def expert_values(Wt, layer, parts, shape, path):
         for i, p in enumerate(parts):
             name = _w.name(layer, f"mlp.{p}_exps_proj.weight")
             sub = Wt.rows(name, e * n, (e + 1) * n)
-            out[e, i * n : (i + 1) * n] = q4k_values(sub, name, n, K, path)
+            out[e, i * n : (i + 1) * n] = sub.gemm_values(name, n, K, path)
     return out
 
 
 def dequant_weights(Wt, n_layers, path):
     """(HF parameter, fn(shape) -> values) for every tensor the NPU runs from
     the bundle `Wt` in a form other than the checkpoint's: the attention
-    projections and experts (Q4_K, q4k_values) and the LM head (Q8, the same
-    on both paths: prefill rows go through the decode's LM head). The
+    projections and experts (Q4_K, as q35_weights.Q4nx.gemm_values) and the
+    LM head (Q8, the same on both paths: prefill rows go through the
+    decode's LM head). The
     embedding, norms and router are the checkpoint's bf16 values unchanged."""
     from dequant_reference import LM_HEAD
 
@@ -122,7 +112,7 @@ def dequant_weights(Wt, n_layers, path):
             weights.append(
                 (
                     f"model.layers.{l}.self_attn.{p}.weight",
-                    lambda shape, n=name: q4k_values(Wt, n, *shape, path),
+                    lambda shape, n=name: Wt.gemm_values(n, *shape, path),
                 )
             )
         for hf, parts in _EXPERTS.items():
