@@ -61,6 +61,29 @@ void norm_rope(float *__restrict y, const float *__restrict x,
     aie::store_v(y + i, aie::load_v<V>(t + i));
 }
 
+// x = hi + lo + O(2^-16 |x|), hi and lo bf16
+template <unsigned N>
+inline void split(aie::vector<float, N> x, aie::vector<bf16, N> &hi,
+                  aie::vector<bf16, N> &lo) {
+  aie::accum<accfloat, N> a;
+  a.from_vector(x);
+  hi = a.template to_vector<bf16>();
+  a.from_vector(hi);
+  a.from_vector(aie::sub(x, a.template to_vector<float>()));
+  lo = a.template to_vector<bf16>();
+}
+
+// count(u[0:nv] >= t), 16 at a time
+inline int count_ge(const int32_t *__restrict u, int nv, int32_t t) {
+  const aie::vector<int32_t, 16> tv = aie::broadcast<int32_t, 16>(t);
+  int cnt = 0, i = 0;
+  for (; i + 16 <= nv; i += 16)
+    cnt += aie::ge(aie::load_v<16>(u + i), tv).count();
+  for (; i < nv; i++)
+    cnt += u[i] >= t;
+  return cnt;
+}
+
 } // namespace
 
 extern "C" {
@@ -94,21 +117,52 @@ void idx_q(float *__restrict q, bf16 *__restrict qr, float *__restrict qw) {
   }
 }
 
-// s[16 blk ..] = the scores of 16 pools, pools float32 [16][DH]
+// s[16 blk ..] = the scores of 16 pools, pools float32 [16][DH]. Eight pools
+// at a time, the four heads' dot products are bf16 matrix products
+// accumulated in float32 over the dims eight at a time: (4 heads x 8 dims) x
+// (8 dims x 8 pools). Each float32 operand is split into bf16 hi + lo and the
+// product taken as hi hi + hi lo + lo hi, about float32's precision (the
+// lo lo term is below its rounding) at three bf16 products.
 void idx_score(float *__restrict s, float *__restrict q,
                float *__restrict pools, int blk) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);
-  for (int b = 0; b < 16; b++) {
-    float tot = 0.0f;
-    for (int j = 0; j < NH; j++) {
-      aie::accum<accfloat, V> a = aie::zeros<accfloat, V>();
-      for (int i = 0; i < DH; i += V)
-        a = aie::mac(a, aie::load_v<V>(q + j * DH + i),
-                     aie::load_v<V>(pools + b * DH + i));
-      const float d = aie::reduce_add(a.template to_vector<float>());
-      tot += d > 0.0f ? d : 0.0f;
+  using MM = aie::mmul<4, 8, 8, bf16, bf16, accfloat>;
+  for (int g = 0; g < 16; g += 8) {
+    const float *p = pools + g * DH;
+    MM c;
+    for (int k = 0; k < DH; k += 8) {
+      // [4 heads][8 dims] and [8 pools][8 dims], each row 8 floats
+      const aie::vector<float, 32> qa = aie::concat(
+          aie::load_v<8>(q + k), aie::load_v<8>(q + DH + k),
+          aie::load_v<8>(q + 2 * DH + k), aie::load_v<8>(q + 3 * DH + k));
+      const aie::vector<float, 64> pa = aie::concat(
+          aie::concat(aie::load_v<8>(p + k), aie::load_v<8>(p + DH + k),
+                      aie::load_v<8>(p + 2 * DH + k),
+                      aie::load_v<8>(p + 3 * DH + k)),
+          aie::concat(
+              aie::load_v<8>(p + 4 * DH + k), aie::load_v<8>(p + 5 * DH + k),
+              aie::load_v<8>(p + 6 * DH + k), aie::load_v<8>(p + 7 * DH + k)));
+      aie::vector<bf16, 32> qh, ql;
+      split(qa, qh, ql);
+      aie::vector<bf16, 64> ph, pl;
+      split(pa, ph, pl);
+      ph = aie::transpose(ph, 8, 8); // [8 dims][8 pools]
+      pl = aie::transpose(pl, 8, 8);
+      if (k == 0)
+        c.mul(qh, ph);
+      else
+        c.mac(qh, ph);
+      c.mac(qh, pl);
+      c.mac(ql, ph);
     }
-    s[16 * blk + b] = tot * 0.08838834764831845f; // 1 / sqrt(128)
+    // relu per head, then the heads summed in order, per pool
+    const aie::vector<float, 32> r =
+        aie::max(c.to_vector<float>(), aie::zeros<float, 32>());
+    aie::vector<float, 8> t = aie::add(
+        aie::add(aie::add(r.extract<8>(0), r.extract<8>(1)), r.extract<8>(2)),
+        r.extract<8>(3));
+    aie::store_v(s + 16 * blk + g,
+                 aie::mul(t, 0.08838834764831845f).to_vector<float>());
   }
 }
 
@@ -127,19 +181,13 @@ void idx_select(uint8_t *__restrict sel, float *__restrict s, int nv, int n) {
   int32_t lo = 0, hi = 0x7f800000; // count(>= lo) >= TOPK > count(>= hi)
   while (hi - lo > 1) {
     const int32_t mid = lo + (hi - lo) / 2;
-    int cnt = 0;
-    for (int i = 0; i < nv; i++)
-      cnt += u[i] >= mid;
-    if (cnt >= TOPK)
+    if (count_ge(u, nv, mid) >= TOPK)
       lo = mid;
     else
       hi = mid;
   }
   // every score above lo, then the lowest pools at lo up to TOPK
-  int above = 0;
-  for (int i = 0; i < nv; i++)
-    above += u[i] > lo;
-  int room = TOPK - above;
+  int room = TOPK - count_ge(u, nv, lo + 1);
   for (int i = 0; i < nv; i++) {
     uint8_t k = u[i] > lo;
     if (!k && u[i] == lo && room > 0) {
