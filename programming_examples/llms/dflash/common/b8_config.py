@@ -314,31 +314,21 @@ def load_layout(config, length=None):
     ns.update(extra)
     ns["ParallelAttentionGraph"] = ParallelAttentionGraph
     from air.ir import ArrayAttr, StringAttr, UnitAttr
-    from air.dialects.air import (
-        Channel,
-        ChannelGet,
-        ChannelPut,
-        herd,
-        launch,
-        module_builder,
-        segment,
-        channel,
-    )
+    from air.dialects.air import ChannelGet, ChannelPut, herd
     from air.dialects.func import FuncOp, CallOp
     from air.dialects.memref import AllocOp, DeallocOp
+    from common import decls
 
     ns.update(
         ArrayAttr=ArrayAttr,
         StringAttr=StringAttr,
         UnitAttr=UnitAttr,
-        Channel=Channel,
+        Channel=decls.channel,
         ChannelGet=ChannelGet,
         ChannelPut=ChannelPut,
         herd=herd,
-        launch=launch,
-        module_builder=module_builder,
-        segment=segment,
-        channel_decl=channel,
+        channel_decl=decls.channel,
+        extern=decls.extern,
         FuncOp=FuncOp,
         CallOp=CallOp,
         AllocOp=AllocOp,

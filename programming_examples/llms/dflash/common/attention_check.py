@@ -39,12 +39,19 @@ def module(cfg, load_layout):
     f.DYNSEQ_TRIP = True
     f.EARLY_KEY_RELEASE = cfg.attention_early_key_release
 
-    @f.module_builder
-    def build():
-        bf, i32 = f.BF16Type.get(), f.IntegerType.get_signless(32)
+    air_api, api_types = f.air_api, f.api_types
+    # Q, K, V and O, then the context length.
+    tensors = [
+        air_api.tensor([n], api_types.bf16)
+        for n in (8 * 4096, 2 * cfg.capacity * 512, 2 * cfg.capacity * 512, 8 * 4096)
+    ] + [air_api.tensor([], api_types.i32)]
+    # A grid opens the launch's region for the whole body, where the raw ops
+    # below emit.
+    lch = air_api.launch(range(1), name="attention")
 
-        def mem(n):
-            return f.MemRefType.get([n], bf)
+    @lch.body
+    def build(_):
+        i32 = f.IntegerType.get_signless(32)
 
         def ix(n):
             return f.arith.ConstantOp.create_index(n)
@@ -55,37 +62,27 @@ def module(cfg, load_layout):
         pa = ParallelAttentionGraph(f)
         for kind in ("K", "V"):
             f.channel_decl("inKV_" + kind, size=[2])
+        q, k, v, o, length = (t.value for t in tensors)
+        pa.query(q)
+        rounds = pa.rounds(length)
+        for group in range(2):
+            for kind, buf in (("K", k), ("V", v)):
+                f.ChannelPut(
+                    "inKV_" + kind,
+                    buf,
+                    indices=[ix(group)],
+                    offsets=[ix(0), ix(0), ix(group * cfg.capacity * 512)],
+                    sizes=[rounds, ix(16), ix(512)],
+                    strides=[ix(8192), ix(512), ix(1)],
+                )
+        pa.gather(o)
+        seg = air_api.segment(name="seg")
 
-        @f.FuncOp.from_py_func(
-            mem(8 * 4096),
-            mem(2 * cfg.capacity * 512),
-            mem(2 * cfg.capacity * 512),
-            mem(8 * 4096),
-            i32,
-        )
-        def attention(Q, K, V, O, L):
-            @f.launch(sizes=[1, 1], operands=[Q, K, V, O, L])
-            def launch(*args):
-                q, k, v, o, length = args[4:]
-                pa.query(q)
-                rounds = pa.rounds(length)
-                for group in range(2):
-                    for kind, buf in (("K", k), ("V", v)):
-                        f.ChannelPut(
-                            "inKV_" + kind,
-                            buf,
-                            indices=[ix(group)],
-                            offsets=[ix(0), ix(0), ix(group * cfg.capacity * 512)],
-                            sizes=[rounds, ix(16), ix(512)],
-                            strides=[ix(8192), ix(512), ix(1)],
-                        )
-                pa.gather(o)
+        @seg.body
+        def _():
+            pa.emit(tensors[-1].value, ci(1))
 
-                @f.segment(name="seg", operands=[length])
-                def seg(Ls):
-                    pa.emit(Ls, ci(1))
-
-    return build()
+    return lch.build()
 
 
 def build(a, config_type, load_layout):

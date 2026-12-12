@@ -14,9 +14,21 @@ normalized-activation caches. See README.md for its layout and stream ordering.
 
 
 def build_module(layout):
+    air_api, api_types = layout.air_api, layout.api_types
+    # The physical signature has one state BO and four bounded weight BOs,
+    # then the context length.
+    tensors = [
+        air_api.tensor([item["bytes"] // 2], api_types.bf16)
+        for item in layout.BUFFER_ABI["buffers"]
+    ] + [air_api.tensor([], api_types.i32)]
+    lch = air_api.launch(
+        name="q4nx_decode",
+        repeat=range(layout.UNI_WAVE_LO, layout.UNI_WAVE_HI),
+        attrs=("air.preserve_shim_dma_order",),
+    )
 
-    @layout.module_builder
-    def build():
+    @lch.body
+    def build(wave):
         bf16 = layout.BF16Type.get()
         f32 = layout.F32Type.get()
         i32 = layout.IntegerType.get_signless(32)
@@ -73,68 +85,42 @@ def build_module(layout):
         )
         RELAY_COLS = [layout.QKV_PCOL, 5, 4][: layout.NDEST]
         RELAY_COLS[0] = int(RELAY_COLS[0])
-        mm_zero = layout.FuncOp(
-            "proj_qmm_mm_zero", ([yacc_mm_l1, i32], []), visibility="private"
-        )
-        mm_zero.attributes["link_with"] = layout.StringAttr.get("proj_qmm.o")
-        mm_acc = layout.FuncOp(
+        mm_zero = layout.extern("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
+        mm_acc = layout.extern(
             "proj_qmm_mm_acc",
-            ([xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1], []),
-            visibility="private",
+            [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1],
+            "proj_qmm.o",
         )
-        mm_acc.attributes["link_with"] = layout.StringAttr.get("proj_qmm.o")
-        mm_flush = layout.FuncOp(
-            "proj_qmm_mm_flush_token",
-            ([yacc_mm_l1, ypair_mm_l1, i32, i32], []),
-            visibility="private",
+        mm_flush = layout.extern(
+            "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
         )
-        mm_flush.attributes["link_with"] = layout.StringAttr.get("proj_qmm.o")
-        rms_scale_row_aie = layout.FuncOp(
-            "rms_scale_row_aie",
-            ([rscl_l1, rmsb_l1, i32, i32], []),
-            visibility="private",
+        rms_scale_row_aie = layout.extern(
+            "rms_scale_row_aie", [rscl_l1, rmsb_l1, i32, i32], "rms_residual.o"
         )
-        rms_scale_row_aie.attributes["link_with"] = layout.StringAttr.get(
-            "rms_residual.o"
-        )
-        rms_chunk_aie = layout.FuncOp(
+        rms_chunk_aie = layout.extern(
             "rms_chunk_aie",
-            ([rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32], []),
-            visibility="private",
+            [rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32],
+            "rms_residual.o",
         )
-        rms_chunk_aie.attributes["link_with"] = layout.StringAttr.get("rms_residual.o")
-        residual_acc_row_aie = layout.FuncOp(
-            "residual_acc_row_aie",
-            ([rmsb_l1, rstg_l1, i32, i32, i32], []),
-            visibility="private",
+        residual_acc_row_aie = layout.extern(
+            "residual_acc_row_aie", [rmsb_l1, rstg_l1, i32, i32, i32], "rms_residual.o"
         )
-        residual_acc_row_aie.attributes["link_with"] = layout.StringAttr.get(
-            "rms_residual.o"
+        glu_row_aie = layout.extern(
+            "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
         )
-        glu_row_aie = layout.FuncOp(
-            "glu_row_aie", ([glu_hid_l1, glu_x_l1, i32, i32], []), visibility="private"
+        glu_copy_aie = layout.extern(
+            "glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o"
         )
-        glu_row_aie.attributes["link_with"] = layout.StringAttr.get("glu.o")
-        glu_copy_aie = layout.FuncOp(
-            "glu_copy_aie",
-            ([glu_hid_l1, glu_x_l1, i32, i32, i32], []),
-            visibility="private",
-        )
-        glu_copy_aie.attributes["link_with"] = layout.StringAttr.get("glu.o")
-        rope_compute = layout.FuncOp(
+        rope_compute = layout.extern(
             "rope_compute",
-            ([ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32], []),
-            visibility="private",
+            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
+            "rope.o",
         )
-        rope_compute.attributes["link_with"] = layout.StringAttr.get("rope.o")
         parallel_attention = layout.ParallelAttentionGraph(layout)
         assert layout.BATCH in (8, 16) and layout.XCHUNK == 512
-        cache_copy = layout.FuncOp(
-            "normalized_cache_chunk",
-            ([rstg_l1, rmsb_l1, i32], []),
-            visibility="private",
+        cache_copy = layout.extern(
+            "normalized_cache_chunk", [rstg_l1, rmsb_l1, i32], "norm_cache.o"
         )
-        cache_copy.attributes["link_with"] = layout.StringAttr.get("norm_cache.o")
         for owner in range(layout.BATCH // 4):
             for name in (
                 "owner_source",
@@ -159,38 +145,25 @@ def build_module(layout):
                 layout.UnitAttr.get()
             )
             layout.channel_decl("owner_source_host", size=[1])
-            owner_load = layout.FuncOp(
+            owner_load = layout.extern(
                 "owner_load_chunk",
-                (
-                    [
-                        layout.MemRefType.get([512], bf16, memory_space=l1),
-                        rmsb_l1,
-                        rms_l1,
-                        rms_l1,
-                        i32,
-                        i32,
-                    ],
-                    [],
-                ),
-                visibility="private",
+                [
+                    layout.MemRefType.get([512], bf16, memory_space=l1),
+                    rmsb_l1,
+                    rms_l1,
+                    rms_l1,
+                    i32,
+                    i32,
+                ],
+                "rms_residual.o",
             )
-            owner_load.attributes["link_with"] = layout.StringAttr.get("rms_residual.o")
-            owner_store = layout.FuncOp(
-                "owner_store_chunk", ([rstg_l1, rmsb_l1, i32], []), visibility="private"
+            owner_store = layout.extern(
+                "owner_store_chunk", [rstg_l1, rmsb_l1, i32], "rms_residual.o"
             )
-            owner_store.attributes["link_with"] = layout.StringAttr.get(
-                "rms_residual.o"
-            )
-            owner_copy_peer = layout.FuncOp(
+            owner_copy_peer = layout.extern(
                 "owner_copy_peer",
-                (
-                    [rstg_l1, layout.MemRefType.get([512], bf16, memory_space=l1), i32],
-                    [],
-                ),
-                visibility="private",
-            )
-            owner_copy_peer.attributes["link_with"] = layout.StringAttr.get(
-                "rms_residual.o"
+                [rstg_l1, layout.MemRefType.get([512], bf16, memory_space=l1), i32],
+                "rms_residual.o",
             )
         layout.channel_decl("xnorm", size=[1], channel_type="npu_dma_packet")
         _XCHUNK = layout.XCHUNK
@@ -269,15 +242,9 @@ def build_module(layout):
                     out.append((g * _cpg + lc, pp))
             return out
 
-        # The physical signature has one state BO and four bounded weight
-        # BOs. Subviews below express all logical tensor offsets in source IR.
+        # Subviews below express all logical tensor offsets in source IR.
         physical = layout.BUFFER_ABI
-        _fn_args = [
-            layout.MemRefType.get([item["bytes"] // 2], bf16)
-            for item in physical["buffers"]
-        ] + [i32]
 
-        @layout.FuncOp.from_py_func(*_fn_args)
         def q4nx_decode(*_fa):
 
             def launch_body(*_la):
@@ -881,12 +848,13 @@ def build_module(layout):
                         case_body_builder=lambda op, i, cv: _uni_voc(),
                         default_body_builder=lambda op: _select_dec(),
                     )
-                _seg_opers = ([a_iv] if a_iv is not None else []) + [L_rt]
+                _seg = air_api.segment(name="seg")
 
-                @layout.segment(name="seg", operands=_seg_opers)
-                def seg(*_sa):
-                    _seg_iv = _sa[0] if a_iv is not None else None
-                    _seg_L = _sa[-1]
+                @_seg.body
+                def seg():
+                    # Read in the order they become the segment's operands.
+                    _seg_iv = list(wave.leaves())[0].value
+                    _seg_L = tensors[-1].value
                     if _seg_iv is not None:
                         _seg_cmp = layout.arith.cmpi(
                             layout.arith.CmpIPredicate.slt, _seg_iv, idx(layout.UNI_DEC)
@@ -1695,19 +1663,8 @@ def build_module(layout):
                     )
                     owners.emit(_arm_rms)
 
-            def _emit_wave_loop(lo, hi):
-                if lo >= hi:
-                    return
-                for _iv in layout.for_(idx(lo), idx(hi), idx(1)):
-                    layout.launch(
-                        sizes=[1, 1],
-                        operands=list(_fa) + [_iv],
-                        attributes={
-                            "air.preserve_shim_dma_order": layout.UnitAttr.get()
-                        },
-                    )(launch_body)
-                    layout.yield_([])
+            launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)
 
-            _emit_wave_loop(layout.UNI_WAVE_LO, layout.UNI_WAVE_HI)
+        q4nx_decode(*[t.value for t in tensors])
 
-    return build()
+    return lch.build()

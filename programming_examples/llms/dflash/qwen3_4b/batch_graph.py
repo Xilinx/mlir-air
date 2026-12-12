@@ -10,44 +10,48 @@ parallel attention, while keeping projection weights quantized in DDR.
 
 
 def build_module(layout):
+    air_api, api_types = layout.air_api, layout.api_types
+    # This graph uses a single KV buffer and does not implement the decode
+    # engine's KV split, so it cannot go past 4 GiB (see kv_layout).
+    if layout.KV_BO_SPLIT:
+        raise SystemExit(
+            f"KV capacity {layout.ATTN_MAXL} puts the cache past the 4 GiB one "
+            f"buffer is addressable over, and the batch graph has no KV split"
+        )
+    _w_blocks = (
+        layout.UNI_DEC * layout.W_TOTAL_BLOCKS + layout.UNI_LM * layout.VOCAB_W_BLOCKS
+    )
+    _y_elems = (
+        (layout.HOST_ROUNDS + layout.LAYER_RNDS) * layout.PAYLOAD * layout.BATCH
+        + layout.UNI_LM * layout.VOCAB_SIZE_PADDED * layout.BATCH
+    )
+    # X, W, RMS, Y and KVC, then the context length.
+    tensors = [
+        air_api.tensor([n], api_types.bf16)
+        for n in (
+            layout.X_SLOTS * layout.BATCH * layout.K,
+            _w_blocks * layout.BLOCK_BF16,
+            layout.UNI_DEC * layout.RMS_LAYER
+            + layout.UNI_DEC * layout.ROPE_W_LEN * layout.BATCH
+            + layout.K,
+            _y_elems,
+            layout.UNI_DEC * layout.ATTN_MAXL * layout.KVSZ_TOK,
+        )
+    ] + [air_api.tensor([], api_types.i32)]
+    lch = air_api.launch(
+        name="q4nx_decode",
+        repeat=range(layout.UNI_WAVE_LO, layout.UNI_WAVE_HI),
+        attrs=("air.preserve_shim_dma_order",),
+    )
 
-    @layout.module_builder
-    def build():
+    @lch.body
+    def build(wave):
         bf16 = layout.BF16Type.get()
         f32 = layout.F32Type.get()
         i32 = layout.IntegerType.get_signless(32)
         idx_t = layout.IndexType.get()
         l1 = layout.IntegerAttr.get(layout.T.i32(), layout.MemorySpace.L1)
         l2 = layout.IntegerAttr.get(layout.T.i32(), layout.MemorySpace.L2)
-        x_l3 = layout.MemRefType.get([layout.X_SLOTS * layout.BATCH * layout.K], bf16)
-        _w_blocks = (
-            layout.UNI_DEC * layout.W_TOTAL_BLOCKS
-            + layout.UNI_LM * layout.VOCAB_W_BLOCKS
-        )
-        w_l3 = layout.MemRefType.get([_w_blocks * layout.BLOCK_BF16], bf16)
-        rms_l3 = layout.MemRefType.get(
-            [
-                layout.UNI_DEC * layout.RMS_LAYER
-                + layout.UNI_DEC * layout.ROPE_W_LEN * layout.BATCH
-                + layout.K
-            ],
-            bf16,
-        )
-        _y_elems = (
-            (layout.HOST_ROUNDS + layout.LAYER_RNDS) * layout.PAYLOAD * layout.BATCH
-            + layout.UNI_LM * layout.VOCAB_SIZE_PADDED * layout.BATCH
-        )
-        y_l3 = layout.MemRefType.get([_y_elems], bf16)
-        # This graph uses a single KV buffer and does not implement the decode
-        # engine's KV split, so it cannot go past 4 GiB (see kv_layout).
-        if layout.KV_BO_SPLIT:
-            raise SystemExit(
-                f"KV capacity {layout.ATTN_MAXL} puts the cache past the 4 GiB one "
-                f"buffer is addressable over, and the batch graph has no KV split"
-            )
-        kvc_l3 = layout.MemRefType.get(
-            [layout.UNI_DEC * layout.ATTN_MAXL * layout.KVSZ_TOK], bf16
-        )
         wblk_l1 = layout.MemRefType.get([layout.BLOCK_BF16], bf16, memory_space=l1)
         xblk_mm_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.COL_BLOCK], bf16, memory_space=l1
@@ -100,65 +104,40 @@ def build_module(layout):
             [layout.BATCH * layout.GLU_OUT], bf16, memory_space=l2
         )
         RELAY_COLS = [5 if layout.BATCH == 16 else 3, 5, 4][: layout.NDEST]
-        mm_zero = layout.FuncOp(
-            "proj_qmm_mm_zero", ([yacc_mm_l1, i32], []), visibility="private"
-        )
-        mm_zero.attributes["link_with"] = layout.StringAttr.get("proj_qmm.o")
-        mm_acc = layout.FuncOp(
+        mm_zero = layout.extern("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
+        mm_acc = layout.extern(
             "proj_qmm_mm_acc",
-            ([xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1], []),
-            visibility="private",
+            [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1],
+            "proj_qmm.o",
         )
-        mm_acc.attributes["link_with"] = layout.StringAttr.get("proj_qmm.o")
-        mm_flush = layout.FuncOp(
-            "proj_qmm_mm_flush_token",
-            ([yacc_mm_l1, ypair_mm_l1, i32, i32], []),
-            visibility="private",
+        mm_flush = layout.extern(
+            "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
         )
-        mm_flush.attributes["link_with"] = layout.StringAttr.get("proj_qmm.o")
         if layout.BATCH == 8:
-            rms_scale_row_aie = layout.FuncOp(
-                "rms_scale_row_aie",
-                ([rscl_l1, rmsb_l1, i32, i32], []),
-                visibility="private",
+            rms_scale_row_aie = layout.extern(
+                "rms_scale_row_aie", [rscl_l1, rmsb_l1, i32, i32], "rms_residual.o"
             )
-            rms_scale_row_aie.attributes["link_with"] = layout.StringAttr.get(
-                "rms_residual.o"
-            )
-            rms_chunk_aie = layout.FuncOp(
+            rms_chunk_aie = layout.extern(
                 "rms_chunk_aie",
-                ([rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32], []),
-                visibility="private",
+                [rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32],
+                "rms_residual.o",
             )
-            rms_chunk_aie.attributes["link_with"] = layout.StringAttr.get(
-                "rms_residual.o"
-            )
-            residual_acc_row_aie = layout.FuncOp(
+            residual_acc_row_aie = layout.extern(
                 "residual_acc_row_aie",
-                ([rmsb_l1, rstg_l1, i32, i32, i32], []),
-                visibility="private",
+                [rmsb_l1, rstg_l1, i32, i32, i32],
+                "rms_residual.o",
             )
-            residual_acc_row_aie.attributes["link_with"] = layout.StringAttr.get(
-                "rms_residual.o"
-            )
-        glu_row_aie = layout.FuncOp(
-            "glu_row_aie",
-            ([glu_hid_l1, glu_x_l1, i32, i32], []),
-            visibility="private",
+        glu_row_aie = layout.extern(
+            "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
         )
-        glu_row_aie.attributes["link_with"] = layout.StringAttr.get("glu.o")
-        glu_copy_aie = layout.FuncOp(
-            "glu_copy_aie",
-            ([glu_hid_l1, glu_x_l1, i32, i32, i32], []),
-            visibility="private",
+        glu_copy_aie = layout.extern(
+            "glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o"
         )
-        glu_copy_aie.attributes["link_with"] = layout.StringAttr.get("glu.o")
-        rope_compute = layout.FuncOp(
+        rope_compute = layout.extern(
             "rope_compute",
-            ([ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32], []),
-            visibility="private",
+            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
+            "rope.o",
         )
-        rope_compute.attributes["link_with"] = layout.StringAttr.get("rope.o")
         parallel_attention = layout.ParallelAttentionGraph(layout)
         from b16_owners import B16Owners
 
@@ -166,12 +145,9 @@ def build_module(layout):
         assert layout.BATCH in (8, 16)
         assert layout.XCHUNK == (256 if layout.BATCH == 16 else 512)
         if owners is None:
-            cache_copy = layout.FuncOp(
-                "normalized_cache_chunk",
-                ([rstg_l1, rmsb_l1, i32], []),
-                visibility="private",
+            cache_copy = layout.extern(
+                "normalized_cache_chunk", [rstg_l1, rmsb_l1, i32], "norm_cache.o"
             )
-            cache_copy.attributes["link_with"] = layout.StringAttr.get("norm_cache.o")
         layout.channel_decl("rmsX", size=[1], channel_type="npu_dma_packet")
         layout.channel_decl("rmsW", size=[1])
         layout.channel_decl("rmsW2", size=[1])
@@ -248,9 +224,6 @@ def build_module(layout):
                     out.append((g * _cpg + lc, pp))
             return out
 
-        _fn_args = [x_l3, w_l3, rms_l3, y_l3, kvc_l3, i32]
-
-        @layout.FuncOp.from_py_func(*_fn_args)
         def q4nx_decode(*_fa):
 
             def launch_body(*_la):
@@ -717,12 +690,13 @@ def build_module(layout):
                         case_body_builder=lambda op, i, cv: _uni_voc(),
                         default_body_builder=lambda op: _uni_dec(),
                     )
-                _seg_opers = ([a_iv] if a_iv is not None else []) + ([L_rt])
+                _seg = air_api.segment(name="seg")
 
-                @layout.segment(name="seg", operands=_seg_opers)
-                def seg(*_sa):
-                    _seg_iv = _sa[0] if a_iv is not None else None
-                    _seg_L = _sa[-1]
+                @_seg.body
+                def seg():
+                    # Read in the order they become the segment's operands.
+                    _seg_iv = list(wave.leaves())[0].value
+                    _seg_L = tensors[-1].value
 
                     def _seg_blocks():
                         r = _seg_rounds()
@@ -1732,19 +1706,8 @@ def build_module(layout):
                             layout.T.i64(), 3
                         )
 
-            def _emit_wave_loop(lo, hi):
-                if lo >= hi:
-                    return
-                for _iv in layout.for_(idx(lo), idx(hi), idx(1)):
-                    layout.launch(
-                        sizes=[1, 1],
-                        operands=list(_fa) + [_iv],
-                        attributes={
-                            "air.preserve_shim_dma_order": layout.UnitAttr.get()
-                        },
-                    )(launch_body)
-                    layout.yield_([])
+            launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)
 
-            _emit_wave_loop(layout.UNI_WAVE_LO, layout.UNI_WAVE_HI)
+        q4nx_decode(*[t.value for t in tensors])
 
-    return build()
+    return lch.build()

@@ -90,10 +90,7 @@ class ParallelAttentionGraph:
         return self.f.arith.ConstantOp(self.f.IntegerAttr.get(self.i32, n), None).result
 
     def function(self, name, args):
-        fn = self.f.FuncOp(name, (args, []), visibility="private")
-        fn.attributes["link_with"] = self.f.StringAttr.get("attn_fused.ll")
-        fn.attributes["link_with_mode"] = self.f.StringAttr.get("merge")
-        return fn
+        return self.f.extern(name, args, "attn_fused.ll", "merge")
 
     def query(self, slab, rows=None):
         f = self.f
