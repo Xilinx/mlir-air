@@ -80,10 +80,6 @@ def build_module(layout):
         glu_hid_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.GLU_HID], bf16, memory_space=l1
         )
-        qkv_l1 = layout.MemRefType.get([layout.M], bf16, memory_space=l1)
-        ropeq_l1 = layout.MemRefType.get([layout.DQ_PADDED], bf16, memory_space=l1)
-        ropekv_l1 = layout.MemRefType.get([layout.DK], bf16, memory_space=l1)
-        ropelut_l1 = layout.MemRefType.get([layout.ROPE_W_LEN], bf16, memory_space=l1)
         qmt_l2 = layout.MemRefType.get([8 * layout.DQ_PADDED], bf16, memory_space=l2)
         omt_l2 = layout.MemRefType.get(
             [layout.BATCH * layout.DQ], bf16, memory_space=l2
@@ -132,11 +128,6 @@ def build_module(layout):
         )
         glu_copy_aie = layout.extern(
             "glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o"
-        )
-        rope_compute = layout.extern(
-            "rope_compute",
-            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-            "rope.o",
         )
         parallel_attention = layout.ParallelAttentionGraph(layout)
         from b16_owners import B16Owners
@@ -977,55 +968,59 @@ def build_module(layout):
                             layout.yield_([])
                     _arm_rope = _seg_arm
 
-                    @layout.herd(name="rope", sizes=[1, 1], operands=[_arm_rope])
-                    def rope_h(tx, ty, _sx, _sy, _arm):
+                    # dflash computes the q/k norm factors 16 heads at a time.
+                    rope_config = dict(layout.ROPE_CONFIG)
+                    if rope_config["qk_norm"] == "head":
+                        rope_config["qk_norm"] = "head_batched"
+                    rope_h = air_api.herd(
+                        range(1),
+                        name="rope",
+                        at=(layout.RMS_PCOL, 5 if owners is not None else 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm_rope)],
+                    )
+
+                    @rope_h.body
+                    def _(tx):
+                        _arm = rope_h.params[0].value
+                        scope = rope_h.private()
+
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        a_qkv = buf(layout.M)
+                        a_lut = buf(layout.ROPE_W_LEN)
+                        a_q = buf(layout.DQ_PADDED)
+                        a_k = buf(layout.DK)
+                        a_v = buf(layout.DK)
 
                         def _dec_one():
-                            a_qkv = layout.AllocOp(qkv_l1, [], [])
                             layout.ChannelGet(
                                 "toRope",
-                                a_qkv,
+                                a_qkv.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(layout.M)],
                                 strides=[idx(1)],
                             )
-                            a_lut = layout.AllocOp(ropelut_l1, [], [])
-                            layout.ChannelGet("ropeLUT", a_lut, indices=[idx(0)])
-                            a_q = layout.AllocOp(ropeq_l1, [], [])
-                            a_k = layout.AllocOp(ropekv_l1, [], [])
-                            a_v = layout.AllocOp(ropekv_l1, [], [])
-                            layout.CallOp(
-                                rope_compute, [a_q, a_k, a_v, a_qkv, a_lut, _arm]
+                            layout.ChannelGet("ropeLUT", a_lut.value, indices=[idx(0)])
+                            layout.rope_compute(
+                                a_q, a_k, a_v, a_qkv, a_lut, scope, **rope_config
                             )
-                            layout.ChannelPut(
-                                "ropeQ",
-                                a_q,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(layout.DQ_PADDED)],
-                                strides=[idx(1)],
-                            )
-                            layout.ChannelPut(
-                                "appendK",
-                                a_k,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(layout.DK_TOT_A)],
-                                strides=[idx(1)],
-                            )
-                            layout.ChannelPut(
-                                "appendV",
-                                a_v,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(layout.DK_TOT_A)],
-                                strides=[idx(1)],
-                            )
-                            layout.DeallocOp(a_qkv)
-                            layout.DeallocOp(a_lut)
-                            layout.DeallocOp(a_q)
-                            layout.DeallocOp(a_k)
-                            layout.DeallocOp(a_v)
+                            for ch, b, n in (
+                                ("ropeQ", a_q, layout.DQ_PADDED),
+                                ("appendK", a_k, layout.DK_TOT_A),
+                                ("appendV", a_v, layout.DK_TOT_A),
+                            ):
+                                layout.ChannelPut(
+                                    ch,
+                                    b.value,
+                                    indices=[idx(0)],
+                                    offsets=[idx(0)],
+                                    sizes=[idx(n)],
+                                    strides=[idx(1)],
+                                )
 
                         def _dec():
                             for _t in layout.for_(idx(0), idx(layout.BATCH), idx(1)):
@@ -1043,14 +1038,8 @@ def build_module(layout):
                             case_body_builder=lambda op, i, cv: _voc(),
                             default_body_builder=lambda op: _dec(),
                         )
-
-                    rope_h.attributes["link_with"] = layout.StringAttr.get("rope.o")
-                    rope_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), layout.RMS_PCOL
-                    )
-                    rope_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), 5 if owners is not None else 3
-                    )
+                        for b in (a_qkv, a_lut, a_q, a_k, a_v):
+                            air_api.dealloc(b)
 
                     def _qmtb_wave():
                         qmtb = layout.AllocOp(qmt_l2, [], [])
