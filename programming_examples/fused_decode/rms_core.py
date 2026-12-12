@@ -32,16 +32,7 @@ def rms_norm(
         def at(i, b=base):
             return i if isinstance(b, int) and b == 0 else b + i
 
-        ops.fill(acc, 0.0)
-        for i in air.sequential(0, dim, LANES):
-            xi = ops.cast(x[at(i) : at(i) + LANES], f32)
-            acc[:] = ops.fma(xi, xi, acc[:])
-        ss[:] = ops.reduce_add(acc[:])
-        ss[:] = ss[:] * (1.0 / dim) + eps
-        bits[:] = 0x5F3759DF - (ops.bitcast(ss[:], i32) >> 1)
-        r[:] = ops.bitcast(bits[:], f32)
-        for _ in range(2):
-            r[:] = r[:] * (1.5 - ss[:] * 0.5 * r[:] * r[:])
+        _factor(r, slice(None), x, at, dim, eps, acc, ss, bits)
         for i in air.sequential(0, dim, LANES):
             xi = ops.cast(x[at(i) : at(i) + LANES], f32)
             wi = w[w_off + i : w_off + i + LANES]
@@ -61,6 +52,43 @@ def rms_norm(
             row(off + h * dim, None if y_off is None else y_off + h * dim)
     for buf in (acc, ss, bits, r):
         air.dealloc(buf)
+
+
+def _factor(r, t, x, at, dim, eps, acc, ss, bits):
+    """r[t] = rms_norm's 1 / sqrt(mean(x^2) + eps) of the dim elements at(0)."""
+    ops.fill(acc, 0.0)
+    for i in air.sequential(0, dim, LANES):
+        xi = ops.cast(x[at(i) : at(i) + LANES], f32)
+        acc[:] = ops.fma(xi, xi, acc[:])
+    ss[:] = ops.reduce_add(acc[:])
+    ss[:] = ss[:] * (1.0 / dim) + eps
+    bits[:] = 0x5F3759DF - (ops.bitcast(ss[:], i32) >> 1)
+    r[t] = ops.bitcast(bits[:], f32)
+    for _ in range(2):
+        r[t] = r[t] * (1.5 - ss[:] * 0.5 * r[t] * r[t])
+
+
+def rms_factor(r, x, dim, eps, acc, ss, bits, off=0, t=0):
+    """r[t] = 1 / sqrt(mean(x[off : off + dim]^2) + eps), as rms_norm takes it;
+    acc (16 f32), ss (1 f32) and bits (1 i32) are its temporaries."""
+    _factor(r, slice(t, t + 1), x, lambda i: off + i, dim, eps, acc, ss, bits)
+
+
+def split_limbs(v, hi, lo, at, n=LANES):
+    """hi[at:], lo[at:] = bf16(v), bf16(v - hi): f32 v as two bf16 limbs."""
+    hi[at : at + n] = ops.cast(v, bf16)
+    lo[at : at + n] = ops.cast(v - ops.cast(hi[at : at + n], f32), bf16)
+
+
+def scale_limbs(y, y_at, hi, lo, rh, rl, n, at=0):
+    """y[y_at:] = bf16(hi * rh + lo * rh + hi * rl) over n elements of the limbs
+    hi, lo from at, with rh, rl the factor's limbs as f32."""
+    for i in range(0, n, LANES):
+        h = ops.cast(hi[at + i : at + i + LANES], f32)
+        o = h * rh
+        o = ops.fma(ops.cast(lo[at + i : at + i + LANES], f32), rh, o)
+        o = ops.fma(h, rl, o)
+        y[y_at + i : y_at + i + LANES] = ops.cast(o, bf16)
 
 
 def layer_norm(y, x, w, b, dim, eps, scope, newton=3):
