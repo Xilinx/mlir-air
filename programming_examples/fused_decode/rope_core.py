@@ -16,7 +16,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 from air_examples.rope_halfsplit.rope_halfsplit import rope_rotate  # noqa: E402
 
-from rms_core import LANES, rms_norm  # noqa: E402
+from rms_core import LANES, rms_norm, scale_limbs, split_limbs  # noqa: E402
 
 QK_NORM_EPS = 1e-6
 
@@ -159,8 +159,7 @@ def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
         y[:] = ops.bitcast(0x5F3759DF - (ops.bitcast(y[:], i32) >> 1), f32)
         for _ in range(2):
             y[:] = y[:] * (1.5 - x2[:] * (y[:] * y[:]))
-        r_hi[b : b + LANES] = ops.cast(y[:], bf16)
-        r_lo[b : b + LANES] = ops.cast(y[:] - ops.cast(r_hi[b : b + LANES], f32), bf16)
+        split_limbs(y[:], r_hi, r_lo, b)
     # q heads take the q norm weight, k heads the k norm weight.
     for first, last, w in (
         (0, dq // dh, w_off + dh),
@@ -174,16 +173,8 @@ def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
                 xw = ops.cast(qkv[base + i : base + i + LANES], f32) * ops.cast(
                     rope_w[w + i : w + i + LANES], f32
                 )
-                t_hi[i : i + LANES] = ops.cast(xw, bf16)
-                t_lo[i : i + LANES] = ops.cast(
-                    xw - ops.cast(t_hi[i : i + LANES], f32), bf16
-                )
-            for i in range(0, dh, LANES):
-                hi = ops.cast(t_hi[i : i + LANES], f32)
-                o = hi * rh
-                o = ops.fma(ops.cast(t_lo[i : i + LANES], f32), rh, o)
-                o = ops.fma(hi, rl, o)
-                qkv[base + i : base + i + LANES] = ops.cast(o, bf16)
+                split_limbs(xw, t_hi, t_lo, i)
+            scale_limbs(qkv, base, t_hi, t_lo, rh, rl, dh)
     for buf in (lo_acc, hi_acc, ss, y, x2, r_hi, r_lo, t_hi, t_lo):
         air.dealloc(buf)
 

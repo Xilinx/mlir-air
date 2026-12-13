@@ -11,16 +11,13 @@ normalized halves into the original packet stream; the FFN intermediate
 cache moves from (3,1) to (5,1). Activation broadcast stays at (4,1). This split leaves each owner room for its gamma vectors and staging buffers.
 """
 
+from common import owner_ops
+
 
 class ShardedOwners:
-    def __init__(self, f, scale, norm, residual, replay):
+    def __init__(self, f, replay):
         self.f = f
-        self.scale, self.norm, self.residual, self.replay = (
-            scale,
-            norm,
-            residual,
-            replay,
-        )
+        self.replay = replay
         self.bf, self.fp, self.i32 = (
             f.BF16Type.get(),
             f.F32Type.get(),
@@ -130,56 +127,52 @@ class ShardedOwners:
 
         for owner in range(2):
 
-            @f.herd(name=f"rms_owner_{owner}", sizes=[1, 1], operands=[arm])
-            def rms(tx, ty, sx, sy, A, owner=owner):
-                xb = f.AllocOp(self.mem(4 * f.K), [], [])
-                weights = [f.AllocOp(self.mem(f.K), [], []) for _ in range(2)]
-                out, update = [f.AllocOp(self.mem(2048), [], []) for _ in range(2)]
-                scales = f.AllocOp(self.mem(4, dtype=self.fp), [], [])
-                all_buffers = [xb, *weights, out, update, scales]
-                for buf in all_buffers:
-                    buf.operation.attributes["air.disable_alloc_sink"] = (
+            air, T = f.air_api, f.api_types
+            rms = air.herd(
+                range(1),
+                name=f"rms_owner_{owner}",
+                at=(2 if owner == 0 else 5, 2),
+                rounding_mode="to_nearest_even",
+                stack_size=2048,
+                params=[air.rtp(arm)],
+            )
+
+            @rms.body
+            def _(tx):
+                A = rms.params[0].value
+                scope = rms.private()
+
+                def buf(n, dtype=T.bf16):
+                    b = air.alloc([n], dtype, scope=scope, vector=16)
+                    b.value.owner.attributes["air.disable_alloc_sink"] = (
                         f.UnitAttr.get()
                     )
-                for buf in [xb, *weights]:
-                    f.ChannelGet(f"owner_source_{owner}", buf)
+                    return b
+
+                xb = buf(4 * f.K)
+                weights = [buf(f.K) for _ in range(2)]
+                out, update = buf(2048), buf(2048)
+                tmp = owner_ops.OwnerScratch(scope)
+                all_buffers = [xb, *weights, out, update]
+                for b in [xb, *weights]:
+                    f.ChannelGet(f"owner_source_{owner}", b.value)
 
                 def normalized(w):
-                    for row in range(4):
-                        f.CallOp(self.scale, [scales, xb, ci(row), A])
-                    for chunk in f.for_(ix(0), ix(self.chunks), ix(1)):
-                        f.CallOp(
-                            self.norm,
-                            [
-                                out,
-                                xb,
-                                w,
-                                scales,
-                                ci(4),
-                                f.arith.index_cast(self.i32, chunk),
-                                ci(512),
-                            ],
-                        )
+                    owner_ops.owner_factors(tmp, xb, 4, f.K, f.RMS_EPS)
+                    for chunk in air.sequential(0, self.chunks):
+                        owner_ops.owner_norm_chunk(tmp, out, xb, w, 4, f.K, chunk, 512)
                         f.ChannelPut(
                             f"owner_fill_{owner}",
-                            out,
+                            out.value,
                             offsets=[0],
                             sizes=[2048],
                             strides=[1],
                         )
-                        f.yield_([])
 
                 def accumulated():
-                    for chunk in f.for_(ix(0), ix(self.chunks), ix(1)):
-                        f.ChannelGet(f"owner_update_{owner}", update)
-                        offset = f.arith.muli(
-                            f.arith.index_cast(self.i32, chunk), ci(512)
-                        )
-                        for row in range(4):
-                            f.CallOp(
-                                self.residual, [xb, update, ci(row), offset, ci(512)]
-                            )
-                        f.yield_([])
+                    for chunk in air.sequential(0, self.chunks):
+                        f.ChannelGet(f"owner_update_{owner}", update.value)
+                        owner_ops.owner_accumulate(xb, update, 4, f.K, chunk, 512)
 
                 normalized(weights[0])
 
@@ -189,21 +182,16 @@ class ShardedOwners:
                     accumulated()
                     f.ChannelPut(
                         f"owner_final_{owner}",
-                        xb,
+                        xb.value,
                         offsets=[0],
                         sizes=[4 * f.K],
                         strides=[1],
                     )
 
                 self.gate(A, decode_tail)
-                for buf in reversed(all_buffers):
-                    f.DeallocOp(buf)
-
-            rms.attributes["link_with"] = f.StringAttr.get("rms_residual.o")
-            rms.attributes["x_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 2 if owner == 0 else 5
-            )
-            rms.attributes["y_loc"] = f.IntegerAttr.get(f.T.i64(), 2)
+                tmp.free()
+                for b in reversed(all_buffers):
+                    air.dealloc(b)
 
             @f.herd(name=f"norm_cache_{owner}", sizes=[1, 1], operands=[arm])
             def cache(tx, ty, sx, sy, A, owner=owner):

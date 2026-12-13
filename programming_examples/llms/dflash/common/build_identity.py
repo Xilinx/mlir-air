@@ -50,7 +50,7 @@ def identity_sources(kind, model_dirs):
             "b16_owners.py",
             "selected_config.py",
         )
-        sources += [COMMON / "decls.py"]
+        sources += [COMMON / "decls.py", COMMON / "owner_ops.py"]
         sources += list((COMMON / "kernels").glob("*"))
         fused = EXAMPLES / "fused_decode"
         sources += (

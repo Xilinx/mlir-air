@@ -49,10 +49,8 @@ def build_module(layout):
         ypair_mm_l1 = layout.MemRefType.get(
             [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
         )
-        rms_l1 = layout.MemRefType.get([layout.K], bf16, memory_space=l1)
         rmsb_l1 = layout.MemRefType.get([4 * layout.K], bf16, memory_space=l1)
         rstg_l1 = layout.MemRefType.get([4 * layout.STG_W], bf16, memory_space=l1)
-        rscl_l1 = layout.MemRefType.get([4], layout.T.f32(), memory_space=l1)
         glu_x_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.GLU_SLICE], bf16, memory_space=l1
         )
@@ -90,17 +88,6 @@ def build_module(layout):
         mm_flush = layout.extern(
             "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
         )
-        rms_scale_row_aie = layout.extern(
-            "rms_scale_row_aie", [rscl_l1, rmsb_l1, i32, i32], "rms_residual.o"
-        )
-        rms_chunk_aie = layout.extern(
-            "rms_chunk_aie",
-            [rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32],
-            "rms_residual.o",
-        )
-        residual_acc_row_aie = layout.extern(
-            "residual_acc_row_aie", [rmsb_l1, rstg_l1, i32, i32, i32], "rms_residual.o"
-        )
         glu_row_aie = layout.extern(
             "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
         )
@@ -136,26 +123,6 @@ def build_module(layout):
                 layout.UnitAttr.get()
             )
             layout.channel_decl("owner_source_host", size=[1])
-            owner_load = layout.extern(
-                "owner_load_chunk",
-                [
-                    layout.MemRefType.get([512], bf16, memory_space=l1),
-                    rmsb_l1,
-                    rms_l1,
-                    rms_l1,
-                    i32,
-                    i32,
-                ],
-                "rms_residual.o",
-            )
-            owner_store = layout.extern(
-                "owner_store_chunk", [rstg_l1, rmsb_l1, i32], "rms_residual.o"
-            )
-            owner_copy_peer = layout.extern(
-                "owner_copy_peer",
-                [rstg_l1, layout.MemRefType.get([512], bf16, memory_space=l1), i32],
-                "rms_residual.o",
-            )
         layout.channel_decl("xnorm", size=[1], channel_type="npu_dma_packet")
         _XCHUNK = layout.XCHUNK
 
@@ -1634,22 +1601,7 @@ def build_module(layout):
                     _arm_rms = _seg_arm
                     # Two owners retain four residual rows apiece; paired
                     # cache cores replay normalized rows without recomputation.
-                    owners = layout.ShardedOwners(
-                        layout,
-                        rms_scale_row_aie,
-                        rms_chunk_aie,
-                        residual_acc_row_aie,
-                        cache_copy,
-                        **(
-                            {
-                                "load": owner_load,
-                                "store": owner_store,
-                                "copy_peer": owner_copy_peer,
-                            }
-                            if layout.NORM_DDR_CACHE
-                            else {}
-                        ),
-                    )
+                    owners = layout.ShardedOwners(layout, cache_copy)
                     owners.emit(_arm_rms)
 
             launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)

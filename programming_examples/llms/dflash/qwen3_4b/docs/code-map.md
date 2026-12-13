@@ -75,7 +75,7 @@ and placement are controlled by the Python builders above.
 |---|---|
 | [kernels/proj_batch.cc](../../common/kernels/proj_batch.cc) | Projection accumulator initialization, weight unpack + thin GEMM, and per-token packet output. Calls `q4k_mmul_small<..., 8>()`. |
 | [kernels/q4k_batch.h](../../common/kernels/q4k_batch.h) | Q4 unpacking into matrix layout and the B8 `aie::mmul<8,8,8>` microkernel with four output accumulators. |
-| [kernels/rms_batch.cc](../../common/kernels/rms_batch.cc) | `rms_scale_row_aie()`, `rms_chunk_aie()` and `residual_acc_row_aie()` implement independent row factors, normalized chunks and residual updates. |
+| [owner_ops.py](../../common/owner_ops.py) | `owner_factors()`, `owner_norm_chunk()` and `owner_accumulate()` implement independent row factors, normalized chunks and residual updates as air.api vector ops. |
 | [kernels/norm_cache.cc](../../common/kernels/norm_cache.cc) | `normalized_cache_chunk()` copies cached B8 normalized chunks bit-for-bit for projection refeed. The AIR `norm_cache` herd owns the full cached slab. |
 | [kernels/glu_batch.cc](../../common/kernels/glu_batch.cc) | Row-wise gate/up activation and elementwise combination for the MLP. |
 | [kernels/attn_fused_batch.cc](../../common/kernels/attn_fused_batch.cc) | Translation unit combining QK/PV wrappers, Q/K relay copies and output-join helpers. Provides `dflash_fused_qk()` and `dflash_fused_pv()`; compiled to LLVM IR for merging into shard cores. |

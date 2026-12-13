@@ -150,7 +150,7 @@ flowchart LR
 Source anchors in [batch_graph.py](../batch_graph.py):
 
 - `_rms_batched_norm()` computes each row factor and produces chunks through
-  `rms_chunk_aie()` in [rms_batch.cc](../../common/kernels/rms_batch.cc). Its selected callers
+  `owner_norm_chunk()` in [owner_ops.py](../../common/owner_ops.py). Its selected callers
   request one production pass per normalization stage.
 - The `rms` herd keeps the residual and applies O/down updates row by row.
 - The `norm_cache` herd receives `xnorm_fill`, then replays the slab according

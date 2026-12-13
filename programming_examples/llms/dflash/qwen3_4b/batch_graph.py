@@ -10,6 +10,8 @@ parallel attention, while keeping projection weights quantized in DDR.
 
 
 def build_module(layout):
+    from common import owner_ops
+
     air_api, api_types = layout.air_api, layout.api_types
     # This graph uses a single KV buffer and does not implement the decode
     # engine's KV split, so it cannot go past 4 GiB (see kv_layout).
@@ -66,14 +68,12 @@ def build_module(layout):
         ypair_mm_l1 = layout.MemRefType.get(
             [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
         )
-        rms_l1 = layout.MemRefType.get([layout.K], bf16, memory_space=l1)
         rmsb_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.K], bf16, memory_space=l1
         )
         rstg_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.STG_W], bf16, memory_space=l1
         )
-        rscl_l1 = layout.MemRefType.get([layout.BATCH], layout.T.f32(), memory_space=l1)
         glu_x_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.GLU_SLICE], bf16, memory_space=l1
         )
@@ -109,20 +109,6 @@ def build_module(layout):
         mm_flush = layout.extern(
             "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
         )
-        if layout.BATCH == 8:
-            rms_scale_row_aie = layout.extern(
-                "rms_scale_row_aie", [rscl_l1, rmsb_l1, i32, i32], "rms_residual.o"
-            )
-            rms_chunk_aie = layout.extern(
-                "rms_chunk_aie",
-                [rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32],
-                "rms_residual.o",
-            )
-            residual_acc_row_aie = layout.extern(
-                "residual_acc_row_aie",
-                [rmsb_l1, rstg_l1, i32, i32, i32],
-                "rms_residual.o",
-            )
         glu_row_aie = layout.extern(
             "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
         )
@@ -1468,47 +1454,35 @@ def build_module(layout):
                     DOWN_RNDS = layout.PAIR_ROWS * layout.I2P[layout.DOWN_PHASE]
                     _arm_rms = _seg_arm
 
-                    def _rms_body(tx, ty, _sx, _sy, _arm):
-                        _rms_batched(_arm)
-                        return
-
-                    def _rms_batched_norm(xb, stg, scl, wbuf, nrefeed, _arm):
+                    def _rms_batched_norm(xb, stg, tmp, wbuf, nrefeed):
                         _nchunk = layout.K // layout.XCHUNK
-
-                        def _i32(v):
-                            return layout.arith.ConstantOp(
-                                layout.IntegerAttr.get(i32, v), None
-                            ).result
-
-                        for t in range(layout.BATCH):
-                            layout.CallOp(rms_scale_row_aie, [scl, xb, _i32(t), _arm])
+                        owner_ops.owner_factors(
+                            tmp, xb, layout.BATCH, layout.K, layout.RMS_EPS
+                        )
                         _n = nrefeed if isinstance(nrefeed, int) else None
                         _bound = idx(_n) if _n is not None else nrefeed
                         for _r in layout.for_(idx(0), _bound, idx(1)):
-                            for _c in layout.for_(idx(0), idx(_nchunk), idx(1)):
-                                layout.CallOp(
-                                    rms_chunk_aie,
-                                    [
-                                        stg,
-                                        xb,
-                                        wbuf,
-                                        scl,
-                                        _i32(layout.BATCH),
-                                        layout.arith.index_cast(i32, _c),
-                                        _i32(layout.XCHUNK),
-                                    ],
+                            for _c in air_api.sequential(0, _nchunk):
+                                owner_ops.owner_norm_chunk(
+                                    tmp,
+                                    stg,
+                                    xb,
+                                    wbuf,
+                                    layout.BATCH,
+                                    layout.K,
+                                    _c,
+                                    layout.XCHUNK,
                                 )
                                 layout.ChannelPut(
                                     "xnorm_fill",
-                                    stg,
+                                    stg.value,
                                     offsets=[idx(0)],
                                     sizes=[idx(layout.BATCH * layout.XCHUNK)],
                                     strides=[idx(1)],
                                 )
-                                layout.yield_([])
                             layout.yield_([])
 
-                    def _rms_batched(_arm):
+                    def _rms_batched(_arm, scope):
                         assert (
                             layout.RMS_DEST >= 0
                         ), "DECODE_BATCH>1 needs the FULL4 residual path (RMS_DEST >= 0); the debug configs feed no o-proj"
@@ -1550,80 +1524,78 @@ def build_module(layout):
                                 body()
                                 layout.yield_([])
 
-                        xb = layout.AllocOp(rmsb_l1, [], [])
-                        layout.ChannelGet("rmsX", xb, indices=[idx(0)])
-                        stg = layout.AllocOp(rstg_l1, [], [])
-                        scl = layout.AllocOp(rscl_l1, [], [])
-                        w = layout.AllocOp(rms_l1, [], [])
-                        w2 = layout.AllocOp(rms_l1, [], [])
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        xb = buf(layout.BATCH * layout.K)
+                        layout.ChannelGet("rmsX", xb.value, indices=[idx(0)])
+                        stg = buf(layout.BATCH * layout.STG_W)
+                        tmp = owner_ops.OwnerScratch(scope)
+                        w = buf(layout.K)
+                        w2 = buf(layout.K)
 
                         def _emit_norm(wbuf, nrefeed):
-                            _rms_batched_norm(xb, stg, scl, wbuf, nrefeed, _arm)
+                            _rms_batched_norm(xb, stg, tmp, wbuf, nrefeed)
 
                         def _accumulate(nrnds, stage, guard=None):
                             offsets, sizes, strides = layout.outy_tokmajor(
                                 layout.PAYLOAD
                             )
-                            for row in layout.for_(idx(0), idx(nrnds), idx(1)):
+                            for row in air_api.sequential(0, nrnds):
                                 layout.ChannelGet(
                                     "outY",
-                                    stg,
+                                    stg.value,
                                     indices=[idx(0), idx(layout.RMS_DEST)],
                                     offsets=[idx(v) for v in offsets],
                                     sizes=[idx(v) for v in sizes],
                                     strides=[idx(v) for v in strides],
                                 )
-                                off = layout.arith.muli(
-                                    layout.arith.index_cast(i32, row),
-                                    _i32(layout.PAYLOAD),
+                                owner_ops.owner_accumulate(
+                                    xb,
+                                    stg,
+                                    layout.BATCH,
+                                    layout.K,
+                                    row,
+                                    layout.PAYLOAD,
                                 )
-                                for t in range(layout.BATCH):
-                                    layout.CallOp(
-                                        residual_acc_row_aie,
-                                        [
-                                            xb,
-                                            stg,
-                                            _i32(t),
-                                            off,
-                                            _i32(layout.PAYLOAD),
-                                        ],
-                                    )
-                                layout.yield_([])
 
                         def _layer_out():
                             layout.ChannelPut(
                                 "layerOut",
-                                xb,
+                                xb.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(layout.BATCH * layout.K)],
                                 strides=[idx(1)],
                             )
 
-                        layout.ChannelGet("rmsW", w, indices=[idx(0)])
+                        layout.ChannelGet("rmsW", w.value, indices=[idx(0)])
                         _emit_norm(w, 1)
-                        layout.ChannelGet("rmsW2", w2, indices=[idx(0)])
+                        layout.ChannelGet("rmsW2", w2.value, indices=[idx(0)])
                         _if_decode(lambda: _accumulate(OPROJ_RNDS, 1, guard=None))
                         _emit_norm(w2, _cnt(0, 1))
                         _if_decode(
                             lambda: _accumulate(DOWN_RNDS, 2), decode_only=bool(0)
                         )
                         _if_decode(_layer_out)
-                        for _b in (w2, w, scl, stg, xb):
-                            layout.DeallocOp(_b)
+                        tmp.free()
+                        for _b in (w2, w, stg, xb):
+                            air_api.dealloc(_b)
 
                     if owners is None:
-                        rms_h = layout.herd(
-                            name="rms", sizes=[1, 1], operands=[_arm_rms]
-                        )(_rms_body)
-                        rms_h.attributes["link_with"] = layout.StringAttr.get(
-                            "rms_residual.o"
+                        rms_h = air_api.herd(
+                            range(1),
+                            name="rms",
+                            at=(layout.RMS_PCOL, 2),
+                            rounding_mode="to_nearest_even",
+                            stack_size=2048,
+                            params=[air_api.rtp(_arm_rms)],
                         )
-                        rms_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                            layout.T.i64(), layout.RMS_PCOL
-                        )
-                        rms_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                            layout.T.i64(), 2
-                        )
+
+                        @rms_h.body
+                        def _(tx):
+                            _rms_batched(rms_h.params[0].value, rms_h.private())
 
                         @layout.herd(
                             name="norm_cache", sizes=[1, 1], operands=[_arm_rms]

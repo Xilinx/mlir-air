@@ -312,6 +312,9 @@ def load_layout(config, length=None):
 
     ns = vars(fd).copy()
     ns.update(extra)
+    ns["RMS_EPS"] = (
+        model.TARGET_RMS_EPS if config.role == "target" else model.DRAFT_RMS_EPS
+    )
     ns["ParallelAttentionGraph"] = ParallelAttentionGraph
     from air.ir import ArrayAttr, StringAttr, UnitAttr
     from air.dialects.air import ChannelGet, ChannelPut, herd
