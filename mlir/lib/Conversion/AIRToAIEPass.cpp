@@ -4247,8 +4247,10 @@ private:
       }
       return success();
     } else {
-      op->dump();
-      op.getMemref().dump();
+      op->print(llvm::errs(), OpPrintingFlags().useLocalScope());
+      llvm::errs() << "\n";
+      op.getMemref().print(llvm::errs(), OpPrintingFlags().useLocalScope());
+      llvm::errs() << "\n";
       return op.emitOpError("unsupported memory space");
     }
   }
