@@ -139,9 +139,9 @@ def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
     x2 = air.alloc([LANES], f32, scope=scope, vector=LANES)
     r_hi = air.alloc([padded], bf16, scope=scope, vector=LANES)
     r_lo = air.alloc([padded], bf16, scope=scope, vector=LANES)
-    # A head is unrolled up to _UNROLL elements; a wider one loops over blocks
-    # of that, so its live vectors don't spill.
-    blk = min(dh, _UNROLL)
+    # A head is unrolled up to _UNROLL elements; a wider one loops over the
+    # widest block that tiles it, so its live vectors don't spill.
+    blk = next(b for b in range(min(dh, _UNROLL), 0, -2 * LANES) if dh % b == 0)
 
     def blocks():
         return [0] if blk == dh else air.sequential(0, dh, blk)
