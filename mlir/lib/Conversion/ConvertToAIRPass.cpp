@@ -1512,7 +1512,8 @@ struct CopyToDmaPass : public air::impl::CopyToDmaBase<CopyToDmaPass> {
                                       std::move(stage2Patterns)))) {
       emitError(UnknownLoc::get(context), "error\n");
       signalPassFailure();
-      module.dump();
+      module->print(llvm::errs(), OpPrintingFlags().useLocalScope());
+      llvm::errs() << "\n";
     }
 
     std::vector<Operation *> waits;

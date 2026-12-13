@@ -15,6 +15,7 @@ counts how often it ran, so no toolchain or device is needed.
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -37,6 +38,13 @@ for flag in ("-o", "-i", "--elf-name"):
         open(args[args.index(flag) + 1], "w").write(flag + hashlib.sha256(text.encode()).hexdigest())
 if "--elf-name" in args:
     open("params.txt", "w").write("0\\n")
+open("aircc_args.txt", "w").write("\\n".join(args))
+for a in args:
+    if a.startswith("--device-cache="):
+        entry = os.path.join(a.split("=", 1)[1], hashlib.sha256(text.encode()).hexdigest())
+        os.makedirs(entry, exist_ok=True)
+        open(os.path.join(entry, "core.elf"), "w").write("elf")
+        open(os.path.join(a.split("=", 1)[1], "link-expansion-0"), "w").write("ld.lld")
 with open({str(runs)!r}, "a") as f:
     f.write("x")
 """)
@@ -69,6 +77,8 @@ print("cache off")
 build()
 # CHECK: ran aircc
 build()
+# CHECK: device cache passed: False
+print("device cache passed:", "--device-cache" in Path("aircc_args.txt").read_text())
 
 cache = work / "cache"
 os.environ["AIR_COMPILE_CACHE"] = str(cache)
@@ -91,6 +101,14 @@ print("components:", " ".join(sorted(manifest["components"])))
 print("peano recorded:", manifest["components"]["toolchain"]["peano"] is not None)
 # CHECK: peano path not in key: True
 print("peano path not in key:", str(peano) not in json.dumps(manifest["components"]))
+# A missed build hands aiecc the cache's device dir, which is not in the key.
+# CHECK: device cache passed: True
+print(
+    "device cache passed:",
+    f"--device-cache={cache / 'devices'}" in Path("aircc_args.txt").read_text(),
+)
+# CHECK: device cache not in key: True
+print("device cache not in key:", "device-cache" not in json.dumps(manifest))
 
 # CHECK-LABEL: verbose output does not change the key
 print("verbose output does not change the key")
@@ -135,6 +153,12 @@ build(module=missing)
 build(debug_ir=True)
 # CHECK: ran aircc
 build(debug_ir=True)
+# A build the cache cannot keep whole still shares compiled cores.
+# CHECK: debug-ir build gets device cache: True
+print(
+    "debug-ir build gets device cache:",
+    f"--device-cache={cache / 'devices'}" in Path("aircc_args.txt").read_text(),
+)
 find_peano = xrt._find_peano_install_dir
 xrt._find_peano_install_dir = lambda: ""
 del os.environ["PEANO_INSTALL_DIR"]
@@ -157,6 +181,47 @@ print("params.txt restored:", Path("params.txt").exists())
 
 # CHECK-LABEL: prune
 print("prune")
+# CHECK: device entries before: True
+print("device entries before:", any((cache / "devices").glob("*/core.elf")))
+# A build holding the device lock keeps prune off the device entries.
+holder = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import fcntl, sys; f = open(sys.argv[1], 'a');"
+        " fcntl.flock(f, fcntl.LOCK_SH); print('held', flush=True);"
+        " sys.stdin.read()",
+        str(cache / "devices.lock"),
+    ],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+)
+holder.stdout.readline()
+compile_cache.prune(cache, 0)
+# CHECK: device entries kept during a build: True
+print(
+    "device entries kept during a build:",
+    any((cache / "devices").glob("*/core.elf")),
+)
+holder.stdin.close()
+holder.wait()
+# Device entries go least recently used first: the newest file in an entry is
+# when aiecc last stored or reused it.
+devices = sorted(d for d in (cache / "devices").glob("*") if (d / "core.elf").exists())
+for age, d in enumerate(devices):
+    os.utime(d / "core.elf", (1e9 + age, 1e9 + age))
+os.utime(devices[0] / "core.elf", (2e9, 2e9))
+compile_cache.prune(cache, sum((d / "core.elf").stat().st_size for d in devices[:1]))
+# CHECK: most recently used device entry kept: True
+print(
+    "most recently used device entry kept:",
+    [d for d in devices if d.exists()] == devices[:1],
+)
 compile_cache.prune(cache, 0)
 # CHECK: entries left: 0
 print("entries left:", len(list(cache.glob("??/*/manifest.json"))))
+# CHECK: device entries left: 0
+print("device entries left:", len(list((cache / "devices").glob("*/core.elf"))))
+# CHECK: linker commands kept: True
+print("linker commands kept:", (cache / "devices" / "link-expansion-0").is_file())

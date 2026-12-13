@@ -385,6 +385,12 @@ static cl::opt<unsigned> stackSize(
              "kernels have deep call chains (e.g., scalar fdiv)."),
     cl::init(2048u), cl::cat(airCompilerOptions));
 
+static cl::opt<std::string> deviceCache(
+    "device-cache", cl::value_desc("dir"),
+    cl::desc("Pass <dir> to aiecc's --device-cache: reuse compiled cores and "
+             "linker commands across builds (Peano only)"),
+    cl::init(""), cl::cat(airCompilerOptions));
+
 // Arguments for the Peano `opt` and `llc` that compile the cores, handed to
 // aiecc's -Xopt and -Xllc: one argument per occurrence, never split at commas.
 static cl::list<std::string>
@@ -1504,6 +1510,11 @@ static LogicalResult runAieCompilation() {
     aieccCmd.push_back(xbridge ? "--xbridge" : "--xbridge=false");
   }
   aieccCmd.push_back("--tmpdir=" + tmpDir.getValue());
+  if (!deviceCache.empty()) {
+    llvm::SmallString<256> dir(deviceCache.getValue());
+    llvm::sys::fs::make_absolute(dir);
+    aieccCmd.push_back("--device-cache=" + std::string(dir));
+  }
   if (allowDeadlockProneRouting)
     aieccCmd.push_back("--allow-deadlock-prone-routing");
 

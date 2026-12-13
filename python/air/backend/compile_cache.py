@@ -14,12 +14,15 @@ when everything it was made from is identical:
 
 Each entry's manifest.json records all of those components, so a hit can be
 traced back to exactly what it matched on.
+Builds that miss share compiled cores through aiecc's device cache, kept under
+the same root (DEVICES); prune evicts its entries along with the builds.
 
     python compile_cache.py cc <compiler> <args>...   # a cached compile
     python compile_cache.py prune --max-gb 30
 """
 
 import argparse
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -36,6 +39,8 @@ from pathlib import Path
 
 FORMAT = 1
 ENV = "AIR_COMPILE_CACHE"
+# aiecc's --device-cache, under the root: compiled cores any build may reuse.
+DEVICES = "devices"
 
 
 @functools.lru_cache(maxsize=None)
@@ -277,6 +282,48 @@ class Entry:
             print(f"compile cache store skipped: {e}", flush=True)
 
 
+def devices_dir():
+    """aiecc's --device-cache under the cache root, or None if caching is off."""
+    root = os.environ.get(ENV, "").strip()
+    return Path(root) / DEVICES if root else None
+
+
+def devices_lock():
+    """Held by a build while aiecc may read device entries; see
+    _devices_lock_at."""
+    return _devices_lock_at(os.environ.get(ENV, "").strip(), exclusive=False)
+
+
+@contextlib.contextmanager
+def _devices_lock_at(root, exclusive):
+    """Held shared by builds while aiecc may read device entries, and
+    exclusively by prune to delete them: aiecc reads a reused entry's ELFs
+    after it finds the entry. Prune does not wait for builds. Yields whether
+    the lock is held: not while a build holds it, nor where flock is
+    unavailable."""
+    d = Path(root) / DEVICES if root else None
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if d is None or fcntl is None:
+        yield False
+        return
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d.parent / "devices.lock", "a") as f:
+        try:
+            fcntl.flock(
+                f, fcntl.LOCK_EX | fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH
+            )
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def entry_for(
     module_str, options, aircc, peano, outputs, optional_dirs=(), cacheable=True
 ):
@@ -370,12 +417,21 @@ def prune(root, max_bytes):
         d = manifest.parent
         size = sum(p.stat().st_size for p in d.rglob("*") if p.is_file())
         entries.append((manifest.stat().st_mtime, size, d))
-    total = sum(e[1] for e in entries)
-    for _, size, d in sorted(entries):
-        if total <= max_bytes:
-            break
-        shutil.rmtree(d, ignore_errors=True)
-        total -= size
+    with _devices_lock_at(root, exclusive=True) as held:
+        # aiecc names each device entry by its 64-hex-digit key and, reusing
+        # one, marks a file in it with the time: the newest file is when the
+        # entry was last stored or used.
+        for d in (Path(root) / DEVICES).glob("*") if held else ():
+            if d.is_dir() and re.fullmatch("[0-9a-f]{64}", d.name):
+                files = [p.stat() for p in d.rglob("*") if p.is_file()]
+                used = max((f.st_mtime for f in files), default=d.stat().st_mtime)
+                entries.append((used, sum(f.st_size for f in files), d))
+        total = sum(e[1] for e in entries)
+        for _, size, d in sorted(entries):
+            if total <= max_bytes:
+                break
+            shutil.rmtree(d, ignore_errors=True)
+            total -= size
     for tmp in Path(root).glob("??/.tmp-*"):
         shutil.rmtree(tmp, ignore_errors=True)
     return total

@@ -4353,7 +4353,7 @@ DiagnosedSilenceableFailure transform::ConvertDivfSqrtToRsqrtOp::apply(
   }
 
   SmallVector<Operation *> transformedOps;
-  int numTransformations = 0;
+  [[maybe_unused]] int numTransformations = 0;
 
   for (Operation *target : targets) {
     // Verify target has IsolatedFromAbove trait
@@ -4464,7 +4464,7 @@ transform::BroadcastBeforeUnaryOp::apply(transform::TransformRewriter &rewriter,
   }
 
   SmallVector<Operation *> transformedOps;
-  int numTransformations = 0;
+  [[maybe_unused]] int numTransformations = 0;
 
   // Get the optional op_name filter
   std::optional<StringRef> opNameFilter = std::nullopt;
