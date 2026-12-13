@@ -7520,9 +7520,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                              forOp.getUpperBound(), forOp.getStep(), keptInits);
       newFor->setAttrs(forOp->getAttrs());
       Block *newBody = newFor.getBody();
-      // scf.for materializes an scf.yield in an empty body; the moved body
-      // brings its own, with the event operands dropped below.
-      newBody->getTerminator()->erase();
+      // The moved body brings its own scf.yield, with the event operands
+      // dropped below. scf.for materializes one only for a loop without
+      // iter_args.
+      if (keptInits.empty())
+        newBody->getTerminator()->erase();
       SmallVector<Value> argRepl;
       argRepl.push_back(newFor.getInductionVar());
       builder.setInsertionPointToStart(newBody);
