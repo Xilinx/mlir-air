@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import paths  # noqa: F401  (dflash on sys.path)
+
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parents[2]
 FUSED = EXAMPLES / "fused_decode"
@@ -40,6 +42,8 @@ FULL_PERIOD = 6
 SLIDING_WINDOW = 512
 TAP_LAYERS = (5, 11, 17, 23, 35)
 DH = 512
+# a sliding layer's head width
+SWA_DH = 256
 KV_HEADS = 2
 Q_HEADS = 8
 # The per-layer embedding's width, padded to a whole projection row block per
@@ -367,33 +371,23 @@ def load_layout(config, length=None):
         StringAttr,
         UnitAttr,
     )
-    from air.dialects.air import (
-        Channel,
-        ChannelGet,
-        ChannelPut,
-        herd,
-        launch,
-        module_builder,
-        segment,
-        channel,
-    )
+    from air.dialects.air import ChannelGet, ChannelPut, herd
     from air.dialects.func import FuncOp, CallOp
     from air.dialects.memref import AllocOp, DeallocOp
     from air.dialects.scf import IfOp
+    from common import decls
 
     ns.update(
         ArrayAttr=ArrayAttr,
         InsertionPoint=InsertionPoint,
         StringAttr=StringAttr,
         UnitAttr=UnitAttr,
-        Channel=Channel,
+        Channel=decls.channel,
         ChannelGet=ChannelGet,
         ChannelPut=ChannelPut,
         herd=herd,
-        launch=launch,
-        module_builder=module_builder,
-        segment=segment,
-        channel_decl=channel,
+        channel_decl=decls.channel,
+        extern=decls.extern,
         FuncOp=FuncOp,
         CallOp=CallOp,
         AllocOp=AllocOp,

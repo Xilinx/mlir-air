@@ -60,6 +60,12 @@ def _factor(r, t, x, at, dim, eps, acc, ss, bits):
     for i in air.sequential(0, dim, LANES):
         xi = ops.cast(x[at(i) : at(i) + LANES], f32)
         acc[:] = ops.fma(xi, xi, acc[:])
+    inv_rms(r, t, dim, eps, acc, ss, bits)
+
+
+def inv_rms(r, t, dim, eps, acc, ss, bits):
+    """r[t] = 1 / sqrt(sum(acc) / dim + eps): acc holds the squares' 16 lane
+    sums. The bit-level estimate refined by two Newton steps, in scalar f32."""
     ss[:] = ops.reduce_add(acc[:])
     ss[:] = ss[:] * (1.0 / dim) + eps
     bits[:] = 0x5F3759DF - (ops.bitcast(ss[:], i32) >> 1)

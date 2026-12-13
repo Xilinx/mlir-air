@@ -120,6 +120,9 @@ def _at(off, i):
     return i if isinstance(off, int) and off == 0 else off + i
 
 
+_UNROLL = 128
+
+
 def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
     """The "head" q/k norm with each head's factor computed 16 heads at a time.
 
@@ -136,20 +139,29 @@ def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
     x2 = air.alloc([LANES], f32, scope=scope, vector=LANES)
     r_hi = air.alloc([padded], bf16, scope=scope, vector=LANES)
     r_lo = air.alloc([padded], bf16, scope=scope, vector=LANES)
+    # A head is unrolled up to _UNROLL elements; a wider one loops over blocks
+    # of that, so its live vectors don't spill.
+    blk = min(dh, _UNROLL)
+
+    def blocks():
+        return [0] if blk == dh else air.sequential(0, dh, blk)
+
     # x * w as two limbs, staged so that the scaling reads and writes different
     # buffers.
-    t_hi = air.alloc([dh], bf16, scope=scope, vector=LANES)
-    t_lo = air.alloc([dh], bf16, scope=scope, vector=LANES)
+    t_hi = air.alloc([blk], bf16, scope=scope, vector=LANES)
+    t_lo = air.alloc([blk], bf16, scope=scope, vector=LANES)
     # Two 16-lane halves keep a 32-lane accumulation's summation order.
     for h in air.sequential(0, heads):
         base = _at(x_off, h * dh)
         ops.fill(lo_acc, 0.0)
         ops.fill(hi_acc, 0.0)
-        for i in range(0, dh, 2 * LANES):
-            a = ops.cast(qkv[base + i : base + i + LANES], f32)
-            b = ops.cast(qkv[base + i + LANES : base + i + 2 * LANES], f32)
-            lo_acc[:] = ops.fma(a, a, lo_acc[:])
-            hi_acc[:] = ops.fma(b, b, hi_acc[:])
+        for i0 in blocks():
+            for i in range(0, blk, 2 * LANES):
+                at = base + i0 + i
+                a = ops.cast(qkv[at : at + LANES], f32)
+                b = ops.cast(qkv[at + LANES : at + 2 * LANES], f32)
+                lo_acc[:] = ops.fma(a, a, lo_acc[:])
+                hi_acc[:] = ops.fma(b, b, hi_acc[:])
         ss[h : h + 1] = ops.reduce_add(lo_acc[:] + hi_acc[:])
     if padded > heads:
         ss[heads:padded] = 1.0
@@ -169,12 +181,14 @@ def _qk_norm_batched(qkv, rope_w, n, dq, dh, eps, scope, x_off, w_off):
             base = _at(x_off, h * dh)
             rh = ops.cast(r_hi[h : h + 1], f32)
             rl = ops.cast(r_lo[h : h + 1], f32)
-            for i in range(0, dh, LANES):
-                xw = ops.cast(qkv[base + i : base + i + LANES], f32) * ops.cast(
-                    rope_w[w + i : w + i + LANES], f32
-                )
-                split_limbs(xw, t_hi, t_lo, i)
-            scale_limbs(qkv, base, t_hi, t_lo, rh, rl, dh)
+            for i0 in blocks():
+                for i in range(0, blk, LANES):
+                    at, w_at = base + i0 + i, w + i0 + i
+                    xw = ops.cast(qkv[at : at + LANES], f32) * ops.cast(
+                        rope_w[w_at : w_at + LANES], f32
+                    )
+                    split_limbs(xw, t_hi, t_lo, i)
+                scale_limbs(qkv, base + i0, t_hi, t_lo, rh, rl, blk)
     for buf in (lo_acc, hi_acc, ss, y, x2, r_hi, r_lo, t_hi, t_lo):
         air.dealloc(buf)
 

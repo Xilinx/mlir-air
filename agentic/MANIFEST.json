@@ -64,8 +64,8 @@
     },
     {
       "path": "references/fused-decode-compatibility.md",
-      "bytes": 7029,
-      "sha256": "31cdfe6f8806b5cb6427069f5e8b7b99f3c1ccb4c26ee8df7794f71d45a94445"
+      "bytes": 7004,
+      "sha256": "84c838fb6bd4616760bfca6303537f2bce40d36886327a4d86b2cffb7d284fdd"
     },
     {
       "path": "references/hardware/README.md",

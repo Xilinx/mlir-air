@@ -26,6 +26,7 @@ from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
+import paths  # noqa: E402,F401  (dflash on sys.path)
 from attention_graph import GemmaAttention, Q_PER_KV  # noqa: E402
 
 EXAMPLES = HERE.parents[2]
@@ -72,52 +73,53 @@ def namespace():
 
 def module(cap, window):
     f = namespace()
+    from air import api as air_api
+    from air.api import types as api_types
+    from common import decls
 
-    @f.module_builder
-    def build():
+    f.Channel = f.channel_decl = decls.channel
+    f.extern = decls.extern
+    # Q, KV and O, then each request's length.
+    tensors = [
+        air_api.tensor([n], api_types.bf16)
+        for n in (Q_ROWS * QROW, REQ * 2 * cap * KV * DH, TOK * QROW)
+    ] + [air_api.tensor([], api_types.i32) for _ in range(REQ)]
+    # A grid opens the launch's region for the whole body, where the raw ops
+    # below emit.
+    lch = air_api.launch(range(1), name="attention")
+
+    @lch.body
+    def build(_):
         bf = f.BF16Type.get()
         i32 = f.IntegerType.get_signless(32)
         l2 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L2)
         att = GemmaAttention(f)
         f.channel_decl("outO", size=[1])
 
-        def mem(n):
-            return f.MemRefType.get([n], bf)
-
         def const(v):
             return f.arith.ConstantOp(f.IntegerAttr.get(i32, v), None).result
 
-        def lau(lx, ly, lsx, lsy, q, kv, o, *lengths):
-            ix = f.arith.ConstantOp.create_index
-            att.put_query(q, ix(0))
-            for r, length in enumerate(lengths):
-                base = r * 2 * cap * KV * DH
-                att.put_kv(
-                    kv, ix(base), ix(base + cap * KV * DH), length, const(window), r
-                )
-            f.ChannelGet("outO", o)
+        q, kv, o, *lengths = (t.value for t in tensors)
+        ix = f.arith.ConstantOp.create_index
+        att.put_query(q, ix(0))
+        for r, length in enumerate(lengths):
+            base = r * 2 * cap * KV * DH
+            att.put_kv(kv, ix(base), ix(base + cap * KV * DH), length, const(window), r)
+        f.ChannelGet("outO", o)
+        seg = air_api.segment(name="seg")
 
-            @f.segment(name="seg", operands=list(lengths))
-            def seg(*Ls):
-                att.emit(list(Ls), const(1), const(window))
-                omtb = f.AllocOp(
-                    f.MemRefType.get([TOK * QROW], bf, memory_space=l2), [], []
-                )
-                omtb.operation.attributes["air.memtile_col"] = f.IntegerAttr.get(i32, 3)
-                att.gather(omtb, QROW)
-                f.ChannelPut("outO", omtb)
-                f.DeallocOp(omtb)
+        @seg.body
+        def _():
+            att.emit([t.value for t in tensors[3:]], const(1), const(window))
+            omtb = f.AllocOp(
+                f.MemRefType.get([TOK * QROW], bf, memory_space=l2), [], []
+            )
+            omtb.operation.attributes["air.memtile_col"] = f.IntegerAttr.get(i32, 3)
+            att.gather(omtb, QROW)
+            f.ChannelPut("outO", omtb)
+            f.DeallocOp(omtb)
 
-        @f.FuncOp.from_py_func(
-            mem(Q_ROWS * QROW),
-            mem(REQ * 2 * cap * KV * DH),
-            mem(TOK * QROW),
-            *([i32] * REQ),
-        )
-        def attention(Q, KVC, O, *Ls):
-            f.launch(sizes=[1, 1], operands=[Q, KVC, O, *Ls])(lau)
-
-    return build()
+    return lch.build()
 
 
 def compile_kernel(out):

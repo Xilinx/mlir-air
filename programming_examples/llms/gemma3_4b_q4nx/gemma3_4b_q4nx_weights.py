@@ -222,7 +222,7 @@ class Q4nxModel:
 
 def generate_rope_lut(position, theta, linear_factor=1.0):
     """Half-split (NEOX) RoPE cos/sin LUT for a single decode position, matching
-    fused_decode/kernels/rope.cc apply_rope: rope_w[:DH] = [cos(DH/2) ++ sin(DH/2)].
+    fused_decode/rope_core.py: rope_w[:DH] = [cos(DH/2) ++ sin(DH/2)].
 
     Gemma3 dual-theta: pass ROPE_LOCAL_THETA (local layers) or ROPE_GLOBAL_THETA
     with linear_factor=ROPE_GLOBAL_LINEAR_FACTOR (global layers)."""
@@ -238,7 +238,7 @@ def generate_rope_lut(position, theta, linear_factor=1.0):
 def rope_w_layer(position, layer_idx, qn, kn):
     """Assemble the 3*DH rope weight buffer for a (position, layer): the dual-theta
     cos/sin LUT (local vs global by the sliding-window pattern) followed by the
-    (1+w)-folded q_norm and k_norm. Matches rope.cc rope_w = [cos/sin, q_norm, k_norm].
+    (1+w)-folded q_norm and k_norm. Matches rope_core's rope_w = [cos/sin, q_norm, k_norm].
     """
     if is_global_layer(layer_idx):
         lut = generate_rope_lut(position, ROPE_GLOBAL_THETA, ROPE_GLOBAL_LINEAR_FACTOR)
@@ -256,8 +256,8 @@ def rope_w_layer(position, layer_idx, qn, kn):
 # AIR decode KV seed and (b) the per-position logits for the HF-cross-check
 # golden. Intermediates are bf16-rounded at each GEMM output to approximate the
 # device datapath (the seeded KV must be close to what the device would compute).
-# Math is matched to the kernels: rms_residual.cc (norm*w, eps 1e-6, plain -- the
-# 1+w fold is already in the weights), rope.cc (qk_norm RMSNorm(DH) before
+# Math is matched to the kernels: rms_core (norm*w, eps 1e-6, plain -- the
+# 1+w fold is already in the weights), rope_core (qk_norm RMSNorm(DH) before
 # half-split NEOX apply_rope), gelu.cc (gelu_tanh), attn scale 1/sqrt(256).
 ATTN_SCALE = 0.0625  # query_pre_attn_scalar=256 -> 1/sqrt(256)
 _DH_2 = DH // 2
@@ -272,7 +272,7 @@ def _rmsnorm(x, w, eps=RMS_EPS):
 
 
 def _apply_rope_halfsplit(x, cos, sin):
-    """Half-split NEOX rope on a [..., DH] vector, matching rope.cc apply_rope:
+    """Half-split NEOX rope on a [..., DH] vector, matching rope_core's rotation:
     y[:DH/2] = x1*cos - x2*sin ; y[DH/2:] = x1*sin + x2*cos (cos/sin length DH/2)."""
     x1 = x[..., :_DH_2]
     x2 = x[..., _DH_2:]

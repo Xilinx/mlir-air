@@ -26,10 +26,7 @@ FUSED = EXAMPLES / "fused_decode"
 COMMON = HERE.parent / "common"
 KERNELS = {
     "proj_qmm.o": COMMON / "kernels/proj_batch.cc",
-    "rms_b8.o": HERE / "kernels/rms_b8.cc",
-    "cache_b8.o": HERE / "kernels/cache_b8.cc",
     "glu.o": HERE / "kernels/glu_b8.cc",
-    "rope_b8.o": HERE / "kernels/rope_b8.cc",
     "attn_b8.o": HERE / "kernels/attn_b8.cc",
 }
 ARTIFACTS = ("decode.xclbin", "decode.txn.h")
@@ -66,9 +63,7 @@ def compile_kernels(out, fd):
         # GLU slices arrive [round][token][PAYLOAD]
         "-DGLU_BATCH_WAVE_LAYOUT=1",
         f"-DGLU_BATCH={fd.BATCH}",
-        f"-DNORM_CACHE_ROWS={fd.BATCH}",
         "-DDECODE_ROUND_NEAREST",
-        "-DQK_NORM_BATCHED",
         "-I" + str(Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"),
         "-I" + str(FUSED / "kernels"),
         "-I" + str(FUSED / "models"),

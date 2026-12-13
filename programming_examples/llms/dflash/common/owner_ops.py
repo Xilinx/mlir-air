@@ -9,7 +9,7 @@ from air import api as air
 from air.api import ops
 from air.api.types import bf16, f32, i32
 
-from rms_core import LANES, rms_factor, scale_limbs, split_limbs
+from rms_core import LANES, inv_rms, rms_factor, scale_limbs, split_limbs
 
 # Elements of x * w staged as two bf16 limbs before they are scaled.
 STAGE = 64
@@ -71,3 +71,51 @@ def owner_copy(dst, d_at, src, s_at, n):
     """dst[d_at : d_at + n] = src[s_at : s_at + n], 32 elements at a time."""
     for j in air.sequential(0, n, 2 * LANES):
         dst[d_at + j : d_at + j + 2 * LANES] = src[s_at + j : s_at + j + 2 * LANES]
+
+
+def owner_accumulate_weighted(xb, update, w, rows, dim, chunk, width):
+    """xb[row] += update[row] * w over the width elements of chunk `chunk`,
+    the product and the sum in f32."""
+    for row in air.sequential(0, rows):
+        for j in air.sequential(0, width, LANES):
+            at = row * dim + chunk * width + j
+            u = row * width + j
+            w_at = chunk * width + j
+            uw = ops.cast(update[u : u + LANES], f32) * ops.cast(
+                w[w_at : w_at + LANES], f32
+            )
+            xb[at : at + LANES] = ops.cast(
+                uw + ops.cast(xb[at : at + LANES], f32), bf16
+            )
+
+
+def owner_raw_chunk(y, xb, rows, dim, chunk, width):
+    """y[row] = xb[row] over the width elements of chunk `chunk`."""
+    for row in air.sequential(0, rows):
+        owner_copy(y, row * width, xb, row * dim + chunk * width, width)
+
+
+def slab_factors(tmp, slab, rows, dim, width, eps):
+    """owner_factors of a slab laid out [chunk][row][width]."""
+    ops.fill(tmp.r, 0.0)
+    for row in air.sequential(0, rows):
+        ops.fill(tmp.acc, 0.0)
+        for c in air.sequential(0, dim // width):
+            for j in air.sequential(0, width, LANES):
+                at = (c * rows + row) * width + j
+                xi = ops.cast(slab[at : at + LANES], f32)
+                tmp.acc[:] = ops.fma(xi, xi, tmp.acc[:])
+        inv_rms(tmp.r, slice(row, row + 1), dim, eps, tmp.acc, tmp.ss, tmp.bits)
+    split_limbs(tmp.r[:], tmp.f_hi, tmp.f_lo, 0)
+
+
+def slab_norm_chunk(tmp, y, slab, rows, chunk, width):
+    """y[row] = slab[chunk][row] * factor, without a weight."""
+    for row in air.sequential(0, rows):
+        rh = ops.cast(tmp.f_hi[row : row + 1], f32)
+        rl = ops.cast(tmp.f_lo[row : row + 1], f32)
+        for j in air.sequential(0, width, LANES):
+            at = (chunk * rows + row) * width + j
+            h = ops.cast(slab[at : at + LANES], f32)
+            o = ops.fma(h, rl, h * rh)
+            y[row * width + j : row * width + j + LANES] = ops.cast(o, bf16)

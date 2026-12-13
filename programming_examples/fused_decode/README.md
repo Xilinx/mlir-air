@@ -39,7 +39,7 @@ device, and both are built by `make compile-decode`:
 | `fused_decode.py` | Builds the fused decode AIR module (16 layers + LM head) and emits the xclbin + insts |
 | `decode_insts_gen.py` | Host per-token instruction patcher (`DecodeInstsGen`); serves any L from one template |
 | `proj_qmm_pack.py` | numpy Q4NX block packer + dequant reference |
-| `kernels/` | Peano decode kernel sources (`proj_qmm`, `rms_residual`, `glu`, `rope`, `attn_qk`, `attn_kv`, headers) |
+| `kernels/` | Peano decode kernel sources (`proj_qmm`, `glu`, `attn_qk`, `attn_kv`, headers) |
 | `models/` | model spec headers |
 | `q4_0_codec.py` | HF safetensors reader, Q4_0 quantizer and vectorized cascade packer, shared by the Q4_0 models |
 
@@ -252,9 +252,8 @@ make chat        # interactive chatbot (prefill fills KV, this decode generates)
 make gen         # prefill+decode Paris gate -> *** PARIS ***
 ```
 
-Per-kernel `-O` is load-bearing (encoded in the Makefile): `proj_qmm` / `rms_residual` /
-`glu` / `rope` at `-O2`; `attn_qk` / `attn_kv` at `-O1` (a `-O2` do-while deadlock; and
-`rope` at `-O1` miscompiles). The rolled 128-block decode loop is single-buffered:
+Per-kernel `-O` is load-bearing (encoded in the Makefile): `proj_qmm` / `glu` at `-O2`;
+`attn_qk` / `attn_kv` at `-O1` (a `-O2` do-while deadlock). The rolled 128-block decode loop is single-buffered:
 `air-label-scf-for-to-ping-pong` declines it, because the running max and accumulator are
 live across blocks and the score buffer is shared with the kv tile.
 Enable turbo for ~50 tok/s:
