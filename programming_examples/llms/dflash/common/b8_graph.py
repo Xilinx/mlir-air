@@ -49,8 +49,6 @@ def build_module(layout):
         ypair_mm_l1 = layout.MemRefType.get(
             [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
         )
-        rmsb_l1 = layout.MemRefType.get([4 * layout.K], bf16, memory_space=l1)
-        rstg_l1 = layout.MemRefType.get([4 * layout.STG_W], bf16, memory_space=l1)
         glu_x_l1 = layout.MemRefType.get(
             [layout.BATCH * layout.GLU_SLICE], bf16, memory_space=l1
         )
@@ -96,9 +94,6 @@ def build_module(layout):
         )
         parallel_attention = layout.ParallelAttentionGraph(layout)
         assert layout.BATCH in (8, 16) and layout.XCHUNK == 512
-        cache_copy = layout.extern(
-            "normalized_cache_chunk", [rstg_l1, rmsb_l1, i32], "norm_cache.o"
-        )
         for owner in range(layout.BATCH // 4):
             for name in (
                 "owner_source",
@@ -1601,7 +1596,7 @@ def build_module(layout):
                     _arm_rms = _seg_arm
                     # Two owners retain four residual rows apiece; paired
                     # cache cores replay normalized rows without recomputation.
-                    owners = layout.ShardedOwners(layout, cache_copy)
+                    owners = layout.ShardedOwners(layout)
                     owners.emit(_arm_rms)
 
             launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)

@@ -13,7 +13,7 @@ from common import owner_ops
 
 
 class B16Owners:
-    def __init__(self, f, replay):
+    def __init__(self, f):
         self.f = f
         self.bf, self.fp, self.i32 = (
             f.BF16Type.get(),

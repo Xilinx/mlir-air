@@ -193,11 +193,8 @@ def main(
             "proj_qmm",
             "glu",
             "attn_fused",
-            "norm_cache",
         ):
             src = COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")
-            if name == "norm_cache":
-                src = COMMON / "kernels/norm_cache.cc"
             attn = name.startswith("attn_")
             out = objdir / (name + (".ll" if attn else ".o"))
             cmd = [str(clang), *flags, "-O1" if attn else "-O2"]
