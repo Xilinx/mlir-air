@@ -15,9 +15,8 @@ from common import owner_ops
 
 
 class ShardedOwners:
-    def __init__(self, f, replay):
+    def __init__(self, f):
         self.f = f
-        self.replay = replay
         self.bf, self.fp, self.i32 = (
             f.BF16Type.get(),
             f.F32Type.get(),
@@ -193,44 +192,41 @@ class ShardedOwners:
                 for b in reversed(all_buffers):
                     air.dealloc(b)
 
-            @f.herd(name=f"norm_cache_{owner}", sizes=[1, 1], operands=[arm])
-            def cache(tx, ty, sx, sy, A, owner=owner):
-                slab, out = f.AllocOp(self.mem(4 * f.K), [], []), f.AllocOp(
-                    self.mem(2048), [], []
-                )
-                for buf in (slab, out):
-                    buf.operation.attributes["air.disable_alloc_sink"] = (
+            cache = air.herd(
+                range(1),
+                name=f"norm_cache_{owner}",
+                at=(2, 3) if owner == 0 else (5, 5),
+                rounding_mode="to_nearest_even",
+                params=[air.rtp(arm)],
+            )
+
+            @cache.body
+            def _(tx):
+                A = cache.params[0].value
+                scope = cache.private()
+                slab = air.alloc([4 * f.K], T.bf16, scope=scope, vector=16)
+                out = air.alloc([2048], T.bf16, scope=scope, vector=16)
+                for b in (slab, out):
+                    b.value.owner.attributes["air.disable_alloc_sink"] = (
                         f.UnitAttr.get()
                     )
 
                 def emit(count):
-                    f.ChannelGet(f"owner_fill_{owner}", slab)
+                    f.ChannelGet(f"owner_fill_{owner}", slab.value)
                     for _ in f.for_(ix(0), count, ix(1)):
-                        for chunk in f.for_(ix(0), ix(self.chunks), ix(1)):
-                            f.CallOp(
-                                self.replay,
-                                [out, slab, f.arith.index_cast(self.i32, chunk)],
-                            )
+                        for chunk in air.sequential(0, self.chunks):
+                            owner_ops.owner_copy(out, 0, slab, chunk * 2048, 2048, 64)
                             f.ChannelPut(
                                 f"owner_replay_{owner}",
-                                out,
+                                out.value,
                                 offsets=[0],
                                 sizes=[2048],
                                 strides=[1],
                             )
-                            f.yield_([])
                         f.yield_([])
 
                 decoding = f.arith.cmpi(f.arith.CmpIPredicate.ne, A, ci(0))
                 emit(f.arith.select(decoding, ix(f.REFEED[0]), ix(f.VOCAB_RNDS)))
                 self.gate(A, lambda: emit(ix(f.REFEED[2])))
-                f.DeallocOp(out)
-                f.DeallocOp(slab)
-
-            cache.attributes["link_with"] = f.StringAttr.get("norm_cache.o")
-            cache.attributes["x_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 2 if owner == 0 else 5
-            )
-            cache.attributes["y_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 3 if owner == 0 else 5
-            )
+                air.dealloc(out)
+                air.dealloc(slab)

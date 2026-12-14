@@ -154,9 +154,8 @@ Source anchors in [batch_graph.py](../batch_graph.py):
   request one production pass per normalization stage.
 - The `rms` herd keeps the residual and applies O/down updates row by row.
 - The `norm_cache` herd receives `xnorm_fill`, then replays the slab according
-  to `REFEED` or `VOCAB_RNDS`. Its
-  [normalized_cache_chunk()](../../common/kernels/norm_cache.cc) helper copies 4096 BF16
-  values per chunk; five chunks cover the eight rows of width 2560.
+  to `REFEED` or `VOCAB_RNDS`. It copies 4096 BF16 values per chunk with
+  [owner_copy()](../../common/owner_ops.py); five chunks cover the eight rows of width 2560.
 
 Thus normalization arithmetic stays with residual ownership, while storage and
 repeated supply of its result move to the cache tile. This removes repeated
@@ -257,7 +256,7 @@ on top of the multi-token decoder.
 
 | Constraint | Selected design | Where to inspect |
 |---|---|---|
-| 64 KiB L1 per compute tile | Separate residual and normalized-slab ownership; bounded chunks for replay and output. | `rms`, `norm_cache`, `rmsb_l1`, `rstg_l1` in `batch_graph.py`. |
+| 64 KiB L1 per compute tile | Separate residual and normalized-slab ownership; bounded chunks for replay and output. | `rms` and `norm_cache` in `batch_graph.py`. |
 | Weight/activation buffers and scratch need overlapping lifetimes | Preserve scratch/activation allocations outside reduction loops and pipeline weight transfer. | `_wscr_alloc()`, `_core_blk()`, `air.disable_alloc_sink`. |
 | MemTile capacity, six DMA channels per direction and packet/circuit routing compatibility | Explicit B8 placement: activation staging in column 4, main projection gather in column 2; distribute attention rings separately. | `target_config.load_layout()` and `air.memtile_col` annotations. |
 | DMA-owned storage must remain valid until consumption ends | Shared channel locks protect producer reuse; early K release exposes its actual last use; MemTile forwarding preserves its L2 owner. | Channel declarations, `ParallelAttentionGraph.emit()`, and the [compiler fixes](compatibility.md). |
