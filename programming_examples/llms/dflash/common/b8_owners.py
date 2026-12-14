@@ -215,7 +215,7 @@ class ShardedOwners:
                     f.ChannelGet(f"owner_fill_{owner}", slab.value)
                     for _ in f.for_(ix(0), count, ix(1)):
                         for chunk in air.sequential(0, self.chunks):
-                            owner_ops.owner_copy(out, 0, slab, chunk * 2048, 2048)
+                            owner_ops.owner_copy(out, 0, slab, chunk * 2048, 2048, 64)
                             f.ChannelPut(
                                 f"owner_replay_{owner}",
                                 out.value,

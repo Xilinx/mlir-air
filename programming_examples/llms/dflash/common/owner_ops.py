@@ -67,10 +67,11 @@ def owner_accumulate(xb, update, rows, dim, chunk, width):
             xb[at : at + LANES] = xb[at : at + LANES] + update[u : u + LANES]
 
 
-def owner_copy(dst, d_at, src, s_at, n):
-    """dst[d_at : d_at + n] = src[s_at : s_at + n], 32 elements at a time."""
-    for j in air.sequential(0, n, 2 * LANES):
-        dst[d_at + j : d_at + j + 2 * LANES] = src[s_at + j : s_at + j + 2 * LANES]
+def owner_copy(dst, d_at, src, s_at, n, step=2 * LANES):
+    """dst[d_at : d_at + n] = src[s_at : s_at + n], `step` elements at a time.
+    A step of 64 pipelines the loads and stores."""
+    for j in air.sequential(0, n, step):
+        dst[d_at + j : d_at + j + step] = src[s_at + j : s_at + j + step]
 
 
 def owner_accumulate_weighted(xb, update, w, rows, dim, chunk, width):

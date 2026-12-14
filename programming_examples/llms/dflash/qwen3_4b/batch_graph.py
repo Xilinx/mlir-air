@@ -1620,7 +1620,7 @@ def build_module(layout):
                                         0, layout.K // layout.XCHUNK
                                     ):
                                         owner_ops.owner_copy(
-                                            out, 0, slab, c * rows, rows
+                                            out, 0, slab, c * rows, rows, 64
                                         )
                                         layout.ChannelPut(
                                             "xnorm",

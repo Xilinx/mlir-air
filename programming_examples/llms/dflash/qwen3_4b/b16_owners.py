@@ -217,6 +217,7 @@ class B16Owners:
                                 slab,
                                 (chunk * 2 + sub) * 1024 + row * 128,
                                 128,
+                                64,
                             )
 
                 def emit(count):
@@ -237,7 +238,7 @@ class B16Owners:
                                     sizes=[2048],
                                     strides=[1],
                                 )
-                                owner_ops.owner_copy(out, 0, peer, 0, 2048)
+                                owner_ops.owner_copy(out, 0, peer, 0, 2048, 64)
                                 regroup(2048, chunk)
                                 f.ChannelPut("xnorm", out.value)
                         f.yield_([])
