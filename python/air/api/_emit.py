@@ -112,9 +112,9 @@ _AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "exp2", "rsqrt")}
 # npu3's approximate forms take a fixed width.
 _TRANSCENDENTAL_WIDTH = {"npu3": 32}
 
-# Transcendentals measured at the wide width: on npu2, tanh and exp2 give the
-# same bits at 32 lanes as at 16 for every bf16 input.
-_WIDE_UNARY_OPS = {"npu2": ("tanh", "exp2")}
+# Transcendentals measured above the narrow width, and the width: on npu2,
+# tanh and exp2 give the same bits at 32 lanes as at 16 for every bf16 input.
+_WIDE_UNARY_OPS = {"npu2": {"tanh": 32, "exp2": 32}}
 
 # Comparison predicates. The float side uses the *ordered* forms: ordered means
 # false when either operand is NaN, which is C's `>=` and what the hand-written
@@ -579,13 +579,14 @@ def _cap_by_regions(width, dtypes, target):
     return width
 
 
-def _has_transcendental(node, measured=()):
-    """Whether a ``math.*`` unary not in ``measured`` appears anywhere in the
-    expression."""
+def _transcendentals(node):
+    """The ``math.*`` unaries anywhere in the expression."""
+    found = set()
     if node.kind == "unary" and node.op in _FLOAT_UNARY_OPS:
-        if node.op not in measured:
-            return True
-    return any(_has_transcendental(arg, measured) for arg in node.args)
+        found.add(node.op)
+    for arg in node.args:
+        found |= _transcendentals(arg)
+    return found
 
 
 def _has_refused_op(node, dtype, target):
@@ -610,8 +611,8 @@ def _cap_by_ops(width, dst, expr):
     """Hold an operator to a width its lowering is measured at.
 
     Only the *arithmetic* widths were measured for the wide default, so a
-    transcendental holds the narrow width unless _WIDE_UNARY_OPS records it
-    as measured at the wide one for the target: a width is measured before it
+    transcendental holds the narrow width, or the width _WIDE_UNARY_OPS
+    records it as measured at for the target: a width is measured before it
     is used.
     """
     # A target with its own transcendental lowering records its width;
@@ -623,9 +624,9 @@ def _cap_by_ops(width, dst, expr):
         narrow = min((lanes for lanes in widths if lanes > 0), default=width)
     from ._trace import current_target
 
-    measured = _WIDE_UNARY_OPS.get(current_target(), ())
-    if width > narrow and _has_transcendental(expr, measured):
-        return narrow
+    measured = _WIDE_UNARY_OPS.get(current_target(), {})
+    for op in _transcendentals(expr):
+        width = min(width, max(narrow, measured.get(op, narrow)))
     return width
 
 

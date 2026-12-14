@@ -282,6 +282,25 @@ def npu3_rsqrt_afn():
     )
 
 
+# CHECK-LABEL: TEST: npu2_tanh_exp2_hold_their_measured_width
+# A 64-lane request on npu2 gets the 32 lanes tanh and exp2 were measured at.
+# CHECK: math.tanh {{.*}} : vector<32xbf16>
+# CHECK: math.exp2 {{.*}} : vector<32xbf16>
+@run
+def npu2_tanh_exp2_hold_their_measured_width():
+    for op in (air.ops.tanh, air.ops.exp2):
+        print(
+            build(
+                4096,
+                1024,
+                lambda b: op(b[:]),
+                herd_shape=(2,),
+                vector=64,
+                target="npu2",
+            ).mlir(target="npu2")
+        )
+
+
 # CHECK-LABEL: TEST: npu2_tanh_exp2_wide
 # tanh and exp2 are measured at 32 lanes on npu2; exp is not, and holds 16.
 # CHECK: math.tanh {{.*}} : vector<32xbf16>
