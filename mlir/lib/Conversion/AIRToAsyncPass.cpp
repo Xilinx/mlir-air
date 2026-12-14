@@ -723,18 +723,11 @@ public:
     auto module = getOperation();
     auto context = module.getContext();
 
-    // The transfers and L1/L2 allocations become calls to runtime functions
-    // named after their types: check every type has a name before lowering.
+    // The transfers become calls to runtime functions named after their types:
+    // check every type has a name before lowering.
     bool unnamed = false;
     module.walk([&](Operation *op) {
-      bool lowered =
-          isa<air::DmaMemcpyNdOp, air::ChannelGetOp, air::ChannelPutOp>(op);
-      if (auto alloc = dyn_cast<memref::AllocOp>(op))
-        lowered = !air::isL3(alloc.getType());
-      if (auto dealloc = dyn_cast<memref::DeallocOp>(op))
-        lowered =
-            !air::isL3(llvm::cast<MemRefType>(dealloc.getMemref().getType()));
-      if (!lowered)
+      if (!isa<air::DmaMemcpyNdOp, air::ChannelGetOp, air::ChannelPutOp>(op))
         return;
       for (Type t : llvm::concat<const Type>(op->getOperandTypes(),
                                              op->getResultTypes())) {

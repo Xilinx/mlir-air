@@ -176,9 +176,7 @@ getMangledFuncName(ModuleOp module, std::string prefix, FunctionType fnTy) {
   return ret;
 }
 
-bool air::hasMangledName(Type type) {
-  return getMangledType(type).has_value();
-}
+bool air::hasMangledName(Type type) { return getMangledType(type).has_value(); }
 
 func::FuncOp air::getMangledFunction(ModuleOp module, std::string prefix,
                                      ArrayRef<Value> operands,
