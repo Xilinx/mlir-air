@@ -11,6 +11,7 @@ parallel attention, while keeping projection weights quantized in DDR.
 
 def build_module(layout):
     from common import owner_ops
+    import glu_core
 
     air_api, api_types = layout.air_api, layout.api_types
     # This graph uses a single KV buffer and does not implement the decode
@@ -68,12 +69,6 @@ def build_module(layout):
         ypair_mm_l1 = layout.MemRefType.get(
             [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
         )
-        glu_x_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.GLU_SLICE], bf16, memory_space=l1
-        )
-        glu_hid_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.GLU_HID], bf16, memory_space=l1
-        )
         qmt_l2 = layout.MemRefType.get([8 * layout.DQ_PADDED], bf16, memory_space=l2)
         omt_l2 = layout.MemRefType.get(
             [layout.BATCH * layout.DQ], bf16, memory_space=l2
@@ -102,12 +97,6 @@ def build_module(layout):
         )
         mm_flush = layout.extern(
             "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
-        )
-        glu_row_aie = layout.extern(
-            "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
-        )
-        glu_copy_aie = layout.extern(
-            "glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o"
         )
         parallel_attention = layout.ParallelAttentionGraph(layout)
         from b16_owners import B16Owners
@@ -1100,8 +1089,24 @@ def build_module(layout):
                         _omtb_dec()
                     _arm_glu = _seg_arm
 
-                    @layout.herd(name="glu", sizes=[1, 1], operands=[_arm_glu])
-                    def glu_h(tx, ty, _sx, _sy, _arm):
+                    glu_h = air_api.herd(
+                        range(1),
+                        name="glu",
+                        at=(layout.GLU_PCOL, 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm_glu)],
+                    )
+
+                    @glu_h.body
+                    def _(tx):
+                        _arm = glu_h.params[0].value
+                        scope = glu_h.private()
+
+                        def _buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=glu_core.LANES
+                            )
+
                         _voc_arm = layout.BATCH > 1 and layout.GLU_DEST >= 0
 
                         def _get_slice(gx):
@@ -1112,7 +1117,7 @@ def build_module(layout):
                             )
                             layout.ChannelGet(
                                 "outY",
-                                gx,
+                                gx.value,
                                 indices=[idx(0), idx(layout.GLU_DEST)],
                                 offsets=[idx(v) for v in _go],
                                 sizes=[idx(v) for v in _gs],
@@ -1122,21 +1127,19 @@ def build_module(layout):
                         def _glu_slice(gx, mk_gh):
                             _get_slice(gx)
                             gh = mk_gh()
-                            for _t in range(layout.BATCH):
-                                layout.CallOp(
-                                    glu_row_aie,
-                                    [
-                                        gh,
-                                        gx,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _t), None
-                                        ).result,
-                                        _arm,
-                                    ],
+                            _hid, _slice = layout.GLU_HID, layout.GLU_SLICE
+                            for _t in air_api.sequential(0, layout.BATCH):
+                                glu_core.silu_glu(
+                                    gh,
+                                    _t * _hid,
+                                    gx,
+                                    _t * _slice,
+                                    _t * _slice + _hid,
+                                    _hid,
                                 )
                             layout.ChannelPut(
                                 "gluOut",
-                                gh,
+                                gh.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(layout.BATCH * layout.GLU_HID)],
                                 strides=[idx(1)],
@@ -1148,24 +1151,10 @@ def build_module(layout):
                             gh = mk_gh()
                             _half = layout.BATCH * layout.GLU_HID
                             for _h in range(2):
-                                layout.CallOp(
-                                    glu_copy_aie,
-                                    [
-                                        gh,
-                                        gx,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _h * _half),
-                                            None,
-                                        ).result,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _half), None
-                                        ).result,
-                                        _arm,
-                                    ],
-                                )
+                                owner_ops.owner_copy(gh, 0, gx, _h * _half, _half, 64)
                                 layout.ChannelPut(
                                     "vocOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
                                     sizes=[idx(_half)],
                                     strides=[idx(1)],
@@ -1179,12 +1168,12 @@ def build_module(layout):
                         def _dec():
 
                             def _slice():
-                                gx = layout.AllocOp(glu_x_l1, [], [])
+                                gx = _buf(layout.BATCH * layout.GLU_SLICE)
                                 gh = _glu_slice(
-                                    gx, lambda: layout.AllocOp(glu_hid_l1, [], [])
+                                    gx, lambda: _buf(layout.BATCH * layout.GLU_HID)
                                 )
-                                layout.DeallocOp(gx)
-                                layout.DeallocOp(gh)
+                                air_api.dealloc(gx)
+                                air_api.dealloc(gh)
 
                             for _s in layout.for_(
                                 idx(0), idx(layout.NGLU // 2), idx(1)
@@ -1207,8 +1196,12 @@ def build_module(layout):
                                 default_body_builder=lambda op: _dec_case(),
                             )
                         else:
-                            _gx = [layout.AllocOp(glu_x_l1, [], []) for _ in range(2)]
-                            _gh = [layout.AllocOp(glu_hid_l1, [], []) for _ in range(2)]
+                            _gx = [
+                                _buf(layout.BATCH * layout.GLU_SLICE) for _ in range(2)
+                            ]
+                            _gh = [
+                                _buf(layout.BATCH * layout.GLU_HID) for _ in range(2)
+                            ]
 
                             def _glu_dec_body():
                                 for _s in layout.for_(
@@ -1256,15 +1249,8 @@ def build_module(layout):
                                 if _outer is not None:
                                     layout.yield_([])
                             for _b in _gx + _gh:
-                                layout.DeallocOp(_b)
+                                air_api.dealloc(_b)
 
-                    glu_h.attributes["link_with"] = layout.StringAttr.get("glu.o")
-                    glu_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), layout.GLU_PCOL
-                    )
-                    glu_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), 3
-                    )
                     db = layout.AllocOp(down_l2, [], [])
                     db.operation.attributes["air.memtile_col"] = layout.IntegerAttr.get(
                         layout.T.i32(),

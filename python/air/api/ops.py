@@ -17,8 +17,8 @@ AIR builds its real asynchronous dependency graph from program order in the
 ``dependency=`` can be type-checked instead of silently ignored.
 
 Elementwise compute ops (``maximum``, ``minimum``, ``relu``, ``tanh``, ``exp``,
-``rsqrt``, and the ``sigmoid``/``silu``/``gelu`` compositions built on them)
-build lazy expression nodes instead, and return a
+``exp2``, ``rsqrt``, and the ``sigmoid``/``silu``/``gelu`` compositions built
+on them) build lazy expression nodes instead, and return a
 :class:`~air.api._value.BufferExpr`.
 
 ``reduce_add`` and ``reduce_max`` build such a node too, but it is the one whose
@@ -72,6 +72,7 @@ __all__ = [
     "tanh",
     "erf",
     "exp",
+    "exp2",
     "rsqrt",
     "sigmoid",
     "silu",
@@ -1438,6 +1439,11 @@ def exp(x):
     On npu1 this needs air.herd(link_with="extern_func.o"); see above.
     """
     return _unary("exp", x)
+
+
+def exp2(x):
+    """Elementwise 2**x. Lowers to math.exp2. Float only; native on npu2."""
+    return _unary("exp2", x)
 
 
 def rsqrt(x):
