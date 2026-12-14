@@ -108,6 +108,11 @@ MemorySpace moreLocal(MemorySpace a, MemorySpace b);
 
 // ===----------------------------------------------------------------------===//
 
+// Whether `type` has a name in getMangledFunction's function names.
+bool hasMangledName(Type type);
+
+// The runtime function named after `fnName` and the operand and result types,
+// declared in `module` if it is not yet; null if a type has no name in it.
 func::FuncOp getMangledFunction(ModuleOp module, std::string fnName,
                                 ArrayRef<Value> operands,
                                 ArrayRef<Type> retTys);

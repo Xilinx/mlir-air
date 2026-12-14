@@ -160,7 +160,9 @@ void air::eraseAsyncDependencies(Operation *op, unsigned index,
                                  unsigned count) {
   if (!count)
     return;
-  assert(index + count <= op->getNumOperands() && "Index out of range");
+  if (index + count > op->getNumOperands())
+    llvm::reportFatalInternalError(
+        "eraseAsyncDependencies: operand index out of range");
   op->eraseOperands(index, count);
   if (!op->template hasTrait<OpTrait::AttrSizedOperandSegments>())
     return;
@@ -2603,10 +2605,9 @@ static void combineMixedOffsetsInPlace(
     bool applyStrideWhenFoldingOffsets = false) {
 
   const auto loc = rewriter.getUnknownLoc();
-  assert(offsets.size() == strides.size() &&
-         "offsets/strides must have same length");
-  assert(offsets.size() == mixedOffsets.size() &&
-         "offsets/strides must match the memref op's rank");
+  if (offsets.size() != strides.size() || offsets.size() != mixedOffsets.size())
+    llvm::reportFatalInternalError("combineMixedOffsetsInPlace: offsets, "
+                                   "strides and mixed offsets differ in rank");
 
   auto makeIndexCst = [&](int64_t v) -> Value {
     return getValueOrCreateConstantIndexOp(rewriter, loc,

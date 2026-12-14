@@ -235,6 +235,9 @@ static func::CallOp convertOpToFunction(Operation *op, ArrayRef<Value> operands,
 
   auto fn = air::getMangledFunction(op->getParentOfType<ModuleOp>(),
                                     fnName.str(), callops, retTys);
+  if (!fn)
+    llvm::reportFatalInternalError(
+        "air-to-async: runOnOperation checks that every type has a name");
 
   func::CallOp call = nullptr;
   SmallVector<Value, 4> results;
@@ -710,14 +713,41 @@ public:
   AIRToAsyncPass(const AIRToAsyncPass &pass) {}
 
   void getDependentDialects(::mlir::DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect>();
-    registry.insert<async::AsyncDialect>();
+    registry
+        .insert<affine::AffineDialect, arith::ArithDialect, async::AsyncDialect,
+                func::FuncDialect, memref::MemRefDialect>();
   }
 
   void runOnOperation() override {
 
     auto module = getOperation();
     auto context = module.getContext();
+
+    // The transfers and L1/L2 allocations become calls to runtime functions
+    // named after their types: check every type has a name before lowering.
+    bool unnamed = false;
+    module.walk([&](Operation *op) {
+      bool lowered =
+          isa<air::DmaMemcpyNdOp, air::ChannelGetOp, air::ChannelPutOp>(op);
+      if (auto alloc = dyn_cast<memref::AllocOp>(op))
+        lowered = !air::isL3(alloc.getType());
+      if (auto dealloc = dyn_cast<memref::DeallocOp>(op))
+        lowered =
+            !air::isL3(llvm::cast<MemRefType>(dealloc.getMemref().getType()));
+      if (!lowered)
+        return;
+      for (Type t : llvm::concat<const Type>(op->getOperandTypes(),
+                                             op->getResultTypes())) {
+        if (isa<air::AsyncTokenType>(t) || air::hasMangledName(t))
+          continue;
+        op->emitOpError("has type ")
+            << t << ", which no runtime function is named for";
+        unnamed = true;
+        return;
+      }
+    });
+    if (unnamed)
+      return signalPassFailure();
 
     TypeConverter converter;
     converter.addConversion([&](Type type) -> std::optional<Type> {

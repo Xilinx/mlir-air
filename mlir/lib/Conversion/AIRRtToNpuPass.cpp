@@ -2625,9 +2625,9 @@ AIE::DeviceOp createMainDeviceWrapper(
   // Add arguments to runtime_sequence based on first device's signature
   // (all devices should have the same signature)
   if (!deviceSequences.empty()) {
-    assert(deviceSequences[0].argTypes.size() ==
-               deviceSequences[0].argLocs.size() &&
-           "argTypes and argLocs must be parallel arrays");
+    if (deviceSequences[0].argTypes.size() != deviceSequences[0].argLocs.size())
+      llvm::reportFatalInternalError(
+          "runtime sequence argument types and locations differ in number");
     for (unsigned i = 0; i < deviceSequences[0].argTypes.size(); ++i) {
       mainSeq.getBody().addArgument(deviceSequences[0].argTypes[i],
                                     deviceSequences[0].argLocs[i]);
@@ -2856,8 +2856,9 @@ static void replaceTransferEvent(airrt::DmaMemcpyNdOp transfer,
   Value event = transfer->getResult(0);
   SmallVector<Operation *> users(event.getUsers());
   for (Operation *user : users) {
-    assert(isa<airrt::WaitAllOp>(user) &&
-           "a shim transfer's event is only waited on");
+    if (!isa<airrt::WaitAllOp>(user))
+      llvm::reportFatalInternalError(
+          "split transfer's event used by something other than wait_all");
     SmallVector<Value> operands;
     for (Value v : user->getOperands()) {
       if (v != event) {

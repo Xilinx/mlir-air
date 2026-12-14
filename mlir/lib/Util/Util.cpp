@@ -117,7 +117,9 @@ air::MemorySpace air::moreLocal(air::MemorySpace a, air::MemorySpace b) {
 const StringLiteral air::LinalgTransforms::kLinalgTransformMarker =
     "__internal_linalg_transform__";
 
-static std::string getMangledType(const Type ty) {
+// The type's spelling in a runtime function name, or nothing for a type with
+// none.
+static std::optional<std::string> getMangledType(const Type ty) {
   std::stringstream ret;
 
   if (const MemRefType mrt = llvm::dyn_cast_if_present<const MemRefType>(ty)) {
@@ -130,8 +132,10 @@ static std::string getMangledType(const Type ty) {
     } else if (mrt.hasRank()) {
       ret << "D" << mrt.getRank();
     }
-    const Type elem = mrt.getElementType();
-    ret << getMangledType(elem);
+    std::optional<std::string> elem = getMangledType(mrt.getElementType());
+    if (!elem)
+      return std::nullopt;
+    ret << *elem;
   } else if (FloatType ft = llvm::dyn_cast_if_present<FloatType>(ty)) {
     ret << "F" << ft.getWidth();
   } else if (const IntegerType it =
@@ -143,28 +147,37 @@ static std::string getMangledType(const Type ty) {
   } else if (llvm::dyn_cast_if_present<air::AsyncTokenType>(ty)) {
     ret << "E";
   } else {
-    Type t = ty;
-    t.print(llvm::errs());
-    llvm::errs() << "\n";
-    assert(0 && "unhandled type in getMangledType");
+    return std::nullopt;
   }
   return ret.str();
 }
 
-static std::string getMangledFuncName(ModuleOp module, std::string prefix,
-                                      FunctionType fnTy) {
+static std::optional<std::string>
+getMangledFuncName(ModuleOp module, std::string prefix, FunctionType fnTy) {
   std::string sep = "_";
 
   auto resultTy = fnTy.getResults();
   auto operTy = fnTy.getInputs();
 
   std::string ret = prefix;
-  for (const Type t : resultTy)
-    ret = ret + sep + "r" + getMangledType(t);
-  for (const Type t : operTy)
-    ret = ret + sep + getMangledType(t);
+  for (const Type t : resultTy) {
+    std::optional<std::string> name = getMangledType(t);
+    if (!name)
+      return std::nullopt;
+    ret = ret + sep + "r" + *name;
+  }
+  for (const Type t : operTy) {
+    std::optional<std::string> name = getMangledType(t);
+    if (!name)
+      return std::nullopt;
+    ret = ret + sep + *name;
+  }
 
   return ret;
+}
+
+bool air::hasMangledName(Type type) {
+  return getMangledType(type).has_value();
 }
 
 func::FuncOp air::getMangledFunction(ModuleOp module, std::string prefix,
@@ -178,11 +191,13 @@ func::FuncOp air::getMangledFunction(ModuleOp module, std::string prefix,
 
   auto fnTy = builder.getFunctionType(tys, retTys);
 
-  std::string fnName = getMangledFuncName(module, prefix, fnTy);
-  auto fn = module.lookupSymbol<func::FuncOp>(fnName);
+  std::optional<std::string> fnName = getMangledFuncName(module, prefix, fnTy);
+  if (!fnName)
+    return {};
+  auto fn = module.lookupSymbol<func::FuncOp>(*fnName);
 
   if (!fn) {
-    fn = func::FuncOp::create(builder.getUnknownLoc(), fnName, fnTy);
+    fn = func::FuncOp::create(builder.getUnknownLoc(), *fnName, fnTy);
     fn.setPrivate();
     module.push_back(fn);
   }
@@ -2128,8 +2143,9 @@ llvm::DenseSet<StringRef> air::getChannelsStartedByCores(Operation *root) {
 
 int64_t air::getLinearOffset(ArrayRef<int64_t> offsets,
                              ArrayRef<int64_t> strides) {
-  assert(offsets.size() == strides.size() &&
-         "offsets and strides must have the same length");
+  if (offsets.size() != strides.size())
+    llvm::reportFatalInternalError(
+        "getLinearOffset: offsets and strides differ in length");
   int64_t offset = 0;
   for (auto [o, s] : llvm::zip_equal(offsets, strides))
     offset += o * s;
@@ -2235,7 +2251,8 @@ static thread_local air::ChannelLookupCacheScope *activeChannelLookupCache =
     nullptr;
 
 air::ChannelLookupCacheScope::ChannelLookupCacheScope() {
-  assert(!activeChannelLookupCache && "ChannelLookupCacheScope does not nest");
+  if (activeChannelLookupCache)
+    llvm::reportFatalInternalError("ChannelLookupCacheScope does not nest");
   activeChannelLookupCache = this;
 }
 
@@ -3020,7 +3037,8 @@ LogicalResult eraseWrapNStrideDim(OpBuilder builder,
 // Find the largest factor of 'num' which is not larger than 'max'. Ref:
 // https://github.com/nod-ai/iree-amd-aie/blob/main/compiler/plugins/target/AMD-AIE/iree-amd-aie/Transforms/AMDAIEUtils.cpp#L334
 int air::findLargestFactor(int num, int max) {
-  assert(max > 0 && "No factors less than or equal to 0 exist");
+  if (max <= 0)
+    llvm::reportFatalInternalError("findLargestFactor: max must be positive");
 
   // Do O(1) instead of O(sqrt(num)) computation for this common case.
   if (num <= max) {

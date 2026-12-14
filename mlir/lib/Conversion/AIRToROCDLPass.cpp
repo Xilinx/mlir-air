@@ -552,7 +552,9 @@ struct ConvertAIRToROCDLPass
                                 ArrayRef<Value> indices,
                                 ArrayRef<int64_t> shape) {
     int rank = indices.size();
-    assert(rank == (int)shape.size());
+    if (rank != (int)shape.size())
+      llvm::reportFatalInternalError(
+          "linearizeIndices: indices and shape differ in rank");
     Value flat = arith::ConstantIndexOp::create(b, loc, 0);
     for (int i = 0; i < rank; ++i) {
       int64_t stride = 1;
