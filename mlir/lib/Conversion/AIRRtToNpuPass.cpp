@@ -2780,6 +2780,12 @@ static void minimizeUnrolledBdCount(SmallVector<OpFoldResult> &offsets,
     newW.push_back(w[j]);
     newS.push_back(s[j]);
   }
+  // The airrt op holds exactly dimCount dims, and a run merged into a single
+  // BD can leave fewer; fill the front with unit dims.
+  while (newW.size() < dimCount) {
+    newW.insert(newW.begin(), 1);
+    newS.insert(newS.begin(), 0);
+  }
 
   // Validate the descriptor the unroller will actually emit. It peels leading
   // dims until dimCount remain, so the positional wrap bounds and the
