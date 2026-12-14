@@ -15,8 +15,6 @@ def kernel_defines(cfg):
     return [
         "-DMODEL_TYPE=" + (model_spec.TARGET_CXX if target else model_spec.DRAFT_CXX),
         f"-DRMS_NORM_EPS={eps}f",
-        "-DGLU_BATCH_WAVE_LAYOUT=1",
-        f"-DGLU_BATCH={cfg.batch}",
     ]
 
 

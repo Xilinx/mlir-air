@@ -76,6 +76,8 @@ def rope_b8(L, q, k, v, qkv, lut, scope):
 
 def build_module(layout, attention):
     from common import owner_ops
+    import act_lut
+    import glu_core
 
     L = layout
     air_api, api_types = L.air_api, L.api_types
@@ -117,8 +119,6 @@ def build_module(layout, attention):
         wscr_mm_l1 = mem(L.ROW_BLOCK * L.COL_BLOCK)
         _YPAIR = 16 + L.ROW_BLOCK
         ypair_mm_l1 = mem(_YPAIR + -_YPAIR % L.L1_VEC_BF16)
-        glu_x_l1 = mem(B * L.GLU_SLICE)
-        glu_hid_l1 = mem(B * L.GLU_HID)
         omt_l2 = mem(B * L.DQ, space=l2)
         qkvmt_l2 = mem(B * L.M, space=l2)
         xmt_l2 = mem(B * L.XCHUNK, space=l2)
@@ -146,9 +146,6 @@ def build_module(layout, attention):
         mm_flush = fn(
             "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
         )
-        glu_row = fn("glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        glu_copy = fn("glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o")
-        ple_act = fn("ple_act_aie", [glu_hid_l1, glu_x_l1, glu_hid_l1, i32], "glu.o")
         att = attention(L)
 
         # ---- channels ----
@@ -782,13 +779,33 @@ def build_module(layout, attention):
 
                     # ---- GLU core: the MLP's GLU, the per-layer embedding's
                     # gate, and the LM head's drain ----
-                    @L.herd(name="glu", sizes=[1, 1], operands=[_arm])
-                    def glu_h(tx, ty, _sx, _sy, arm):
+                    glu_h = air_api.herd(
+                        range(1),
+                        name="glu",
+                        at=(L.GLU_PCOL, 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm)],
+                    )
+
+                    @glu_h.body
+                    def _(tx):
+                        arm = glu_h.params[0].value
+                        scope = glu_h.private()
+
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        # A slice arrives as an up wave and a gate wave,
+                        # [wave][token][GLU_HID].
+                        _wave = B * L.GLU_HID
+
                         def _get_slice(gx):
                             # in arrival order, [round][token][PAYLOAD]
                             L.ChannelGet(
                                 "outY",
-                                gx,
+                                gx.value,
                                 indices=[idx(0), idx(L.GLU_DEST)],
                                 offsets=[idx(0)],
                                 sizes=[idx(B * L.GLU_SLICE)],
@@ -796,28 +813,37 @@ def build_module(layout, attention):
                             )
 
                         def _rows(gh, gx):
-                            for _t in range(B):
-                                L.CallOp(glu_row, [gh, gx, c32(_t), arm])
+                            glu_core.lut_glu(act_lut.GELU, gh, 0, gx, 0, _wave, _wave)
                             L.ChannelPut(
                                 "gluOut",
-                                gh,
+                                gh.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(B * L.GLU_HID)],
                                 strides=[idx(1)],
                             )
 
                         def _voc_slice(gx, gh):
+                            # Each half restores half the tokens to
+                            # [token][GLU_SLICE].
                             _get_slice(gx)
-                            _half = B * L.GLU_HID
+                            _hid, _rows_h = L.GLU_HID, B // 2
                             for _h in range(2):
-                                L.CallOp(
-                                    glu_copy, [gh, gx, c32(_h * _half), c32(_half), arm]
-                                )
+                                for _r in air_api.sequential(0, _rows_h):
+                                    _t = _h * _rows_h + _r
+                                    for _w in range(2):
+                                        owner_ops.owner_copy(
+                                            gh,
+                                            _r * L.GLU_SLICE + _w * _hid,
+                                            gx,
+                                            _w * _wave + _t * _hid,
+                                            _hid,
+                                            64,
+                                        )
                                 L.ChannelPut(
                                     "vocOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
-                                    sizes=[idx(_half)],
+                                    sizes=[idx(_wave)],
                                     strides=[idx(1)],
                                 )
 
@@ -825,14 +851,14 @@ def build_module(layout, attention):
                         # embedding's gate and the LM head's drain then use the
                         # same transfer, so each channel is one circular BD
                         # in decode and LM-head waves alike.
-                        gx = L.AllocOp(glu_x_l1, [], [])
-                        gh = L.AllocOp(glu_hid_l1, [], [])
+                        gx = buf(B * L.GLU_SLICE)
+                        gh = buf(B * L.GLU_HID)
                         # the LM head's drain has its own: two output channels
                         # on one buffer would both wait on its lock, and the
                         # wrong one can take it
-                        gv = L.AllocOp(glu_hid_l1, [], [])
+                        gv = buf(B * L.GLU_HID)
                         # the per-layer input: a buffer that only DMA writes
-                        gp = L.AllocOp(glu_hid_l1, [], [])
+                        gp = buf(B * L.GLU_HID)
 
                         def _dec_body():
                             for _s in L.for_(idx(0), idx(L.NGLU), idx(1)):
@@ -841,14 +867,19 @@ def build_module(layout, attention):
                                 L.yield_([])
                             # per-layer embedding: the gate arrives as a slice
                             # whose first round holds it; GELU(gate) * pli
-                            L.ChannelGet("pliIn", gp)
+                            L.ChannelGet("pliIn", gp.value)
                             _get_slice(gx)
-                            L.CallOp(ple_act, [gh, gx, gp, c32(B * L.PLE_PAD)])
+                            _n = B * L.PLE_PAD
+                            for i in air_api.sequential(0, _n, 16):
+                                g = air_api.ops.linear_approx(
+                                    gx[i : i + 16], act_lut.GELU
+                                )
+                                gh[i : i + 16] = g * gp[i : i + 16]
                             # once per term of the projection's input, [g | g]
                             for _ in range(L.PLE_TERMS_G):
                                 L.ChannelPut(
                                     "gluOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
                                     sizes=[idx(B * L.GLU_HID)],
                                     strides=[idx(1)],
@@ -870,14 +901,8 @@ def build_module(layout, attention):
                         with L.InsertionPoint(_ifa.elseRegion.blocks[0]):
                             _voc_body()
                             L.yield_([])
-                        L.DeallocOp(gx)
-                        L.DeallocOp(gh)
-                        L.DeallocOp(gv)
-                        L.DeallocOp(gp)
-
-                    glu_h.attributes["link_with"] = L.StringAttr.get("glu.o")
-                    glu_h.attributes["x_loc"] = L.IntegerAttr.get(L.T.i64(), L.GLU_PCOL)
-                    glu_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 3)
+                        for b in (gx, gh, gv, gp):
+                            air_api.dealloc(b)
 
                     # ---- GLU outputs to the down and per-layer projections ----
                     db = L.AllocOp(down_l2, [], [])

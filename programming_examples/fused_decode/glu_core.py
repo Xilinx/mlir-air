@@ -42,3 +42,11 @@ def silu_glu(y, y_at, x, up_at, gate_at, n):
             i = j + k
             g = x[gate_at + i : gate_at + i + LANES]
             y[y_at + i : y_at + i + LANES] = silu(g) * x[up_at + i : up_at + i + LANES]
+
+
+def lut_glu(act, y, y_at, x, up_at, gate_at, n):
+    """y[y_at:] = act(gate) * up over n elements of x's up and gate, act an
+    ops.Lut."""
+    for i in air.sequential(0, n, 16):
+        g = ops.linear_approx(x[gate_at + i : gate_at + i + 16], act)
+        y[y_at + i : y_at + i + 16] = g * x[up_at + i : up_at + i + 16]

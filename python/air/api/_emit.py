@@ -116,6 +116,9 @@ _TRANSCENDENTAL_WIDTH = {"npu3": 32}
 # tanh and exp2 give the same bits at 32 lanes as at 16 for every bf16 input.
 _WIDE_UNARY_OPS = {"npu2": {"tanh": 32, "exp2": 32}}
 
+# The lanes of one aievec.linear_approx.
+_LINEAR_APPROX_LANES = 16
+
 # Comparison predicates. The float side uses the *ordered* forms: ordered means
 # false when either operand is NaN, which is C's `>=` and what the hand-written
 # vector_select kernel named (CmpFPredicate.OGE). The integer side uses the
@@ -589,6 +592,13 @@ def _transcendentals(node):
     return found
 
 
+def _has_linear_approx(node):
+    """Whether an ``ops.linear_approx`` appears anywhere in the expression."""
+    if node.kind == "unary" and node.op == "linear_approx":
+        return True
+    return any(_has_linear_approx(arg) for arg in node.args)
+
+
 def _has_refused_op(node, dtype, target):
     """Does ``node`` contain an operator ``target`` has no vector form for?
 
@@ -627,6 +637,8 @@ def _cap_by_ops(width, dst, expr):
     measured = _WIDE_UNARY_OPS.get(current_target(), {})
     for op in _transcendentals(expr):
         width = min(width, max(narrow, measured.get(op, narrow)))
+    if _has_linear_approx(expr):
+        width = min(width, _LINEAR_APPROX_LANES)
     return width
 
 
@@ -1344,6 +1356,45 @@ def _result(v):
     return v.result if hasattr(v, "result") else v
 
 
+def _linear_approx(node, x, region, vectorized):
+    """aievec.linear_approx of ``x`` over ``node``'s table, rounded to bf16."""
+    from air.ir import F32Type, IntegerAttr, IntegerType, Operation, VectorType
+    from air.dialects.memref import get_global
+    from ._trace import current_target
+    from .types import bf16
+
+    target = current_target()
+    if target != "npu2":
+        raise NotImplementedError(
+            f"air.api.ops.linear_approx is an npu2 lookup; the target is {target}"
+        )
+    if region.dtype is not bf16:
+        raise TypeError(
+            f"air.api.ops.linear_approx reads bf16, got {region.dtype.name}"
+        )
+    if not vectorized or region.vec_ty.shape[0] != _LINEAR_APPROX_LANES:
+        raise NotImplementedError(
+            f"air.api.ops.linear_approx computes {_LINEAR_APPROX_LANES} lanes "
+            f"at a time; give the destination a tile shape that is a multiple "
+            f"of {_LINEAR_APPROX_LANES} (air.alloc(..., vector=W) with "
+            f"shape[-1] % W == 0)"
+        )
+    table = node.scalar
+    tables = [_result(get_global(ty, name)) for name, ty in table._globals()]
+    i32 = IntegerType.get_signless(32)
+    f32_ty = VectorType.get([_LINEAR_APPROX_LANES], F32Type.get())
+    approx = Operation.create(
+        "aievec.linear_approx",
+        results=[f32_ty],
+        operands=[x, *tables],
+        attributes={
+            "step_bits": IntegerAttr.get(i32, table.step_bits),
+            "bias": IntegerAttr.get(i32, table.bias),
+        },
+    ).result
+    return _result(_rounded(arith.TruncFOp(region.vec_ty, approx)))
+
+
 def _eval(node, ivs, region, regions, vectorized, load, reads=None):
     ops, ety = region.ops, region.ety
     vec_ty, pad = region.vec_ty, region.pad
@@ -1481,6 +1532,9 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
         if ops is _INT_OPS:
             raise NotImplementedError("abs is not supported for integer buffers")
         return _result(math_dialect.absf(recur(node.args[0])))
+
+    if node.kind == "unary" and node.op == "linear_approx":
+        return _linear_approx(node, recur(node.args[0]), region, vectorized)
 
     if node.kind == "unary" and node.op == "neg":
         if ops is _INT_OPS:

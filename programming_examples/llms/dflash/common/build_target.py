@@ -184,14 +184,12 @@ def main(
         }
     mapping = {
         "proj_qmm": "proj",
-        "glu": "glu",
     }
     try:
         # The ABI of Peano's lifetime intrinsics requires llvm-link <23.
         subprocess.run(["make", "-C", str(FUSED), "preflight-llvm-link"], check=True)
         for name in (
             "proj_qmm",
-            "glu",
             "attn_fused",
         ):
             src = COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")

@@ -1349,6 +1349,36 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       } else
         AIE::EndOp::create(core_builder, hloc);
 
+      // A constant global the herd reads becomes the core's own copy, read
+      // in the herd's memory space as the herd's buffers are.
+      SmallVector<memref::GetGlobalOp> reads;
+      core.walk([&](memref::GetGlobalOp read) {
+        if (!aie_device.lookupSymbol(read.getNameAttr()))
+          reads.push_back(read);
+      });
+      ModuleOp parentModule = aie_device->getParentOfType<ModuleOp>();
+      for (memref::GetGlobalOp read : reads) {
+        auto global = parentModule
+                          ? parentModule.lookupSymbol<memref::GlobalOp>(
+                                read.getNameAttr())
+                          : memref::GlobalOp();
+        if (!global)
+          return read.emitOpError("refers to ")
+                 << read.getNameAttr() << ", which is not a module global";
+        FailureOr<memref::GlobalOp> copy =
+            copyConstantGlobal(aie_device, global, read);
+        if (failed(copy))
+          return failure();
+        OpBuilder b(read);
+        Value value = memref::GetGlobalOp::create(
+            b, read.getLoc(), copy->getType(), copy->getSymName());
+        if (value.getType() != read.getType())
+          value = memref::MemorySpaceCastOp::create(b, read.getLoc(),
+                                                    read.getType(), value);
+        read.replaceAllUsesWith(value);
+        read.erase();
+      }
+
       bool calleeFailed = false;
       core.walk([&](func::CallOp call) {
         auto fn = aie_device.lookupSymbol<func::FuncOp>(call.getCallee());
