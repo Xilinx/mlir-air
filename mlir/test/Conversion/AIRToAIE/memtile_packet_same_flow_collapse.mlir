@@ -21,7 +21,7 @@
 
 // CHECK: aie.memtile_dma
 // CHECK: aie.dma_start(S2MM, 0
-// CHECK: aie.dma_bd(%{{.*}} : memref<2x8xbf16, 1> offset = 0 len = 8) {iteration = #aie.bd_iteration<size = 2, stride = 8, current = 0>, packet = #aie.packet_info<pkt_id = 0>
+// CHECK: aie.dma_bd(%{{.*}} : memref<2x8xbf16, 1> offset = 0 len = 8) {iteration = #aie.bd_iteration<size = 2, stride = 8, current = 0>, {{.*}}packet = #aie.packet_info<pkt_id = 0>
 // CHECK-NOT: aie.dma_start(S2MM, 1
 
 air.channel @w0 [1, 1] {channel_type = "npu_dma_packet"}
