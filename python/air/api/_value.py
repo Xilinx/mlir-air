@@ -970,6 +970,9 @@ class BufferSlice(_StridedView):
     def __neg__(self):
         return -self._as_leaf()
 
+    def __abs__(self):
+        return abs(self._as_leaf())
+
     # Comparisons and bitwise, completing the operator surface a region shares
     # with a whole-buffer read.
     #
@@ -1282,6 +1285,10 @@ class BufferExpr:
 
     def __neg__(self):
         return BufferExpr("unary", op="neg", args=(self,))
+
+    def __abs__(self):
+        """Elementwise magnitude. Lowers to math.absf. Float only."""
+        return BufferExpr("unary", op="abs", args=(self,))
 
     # Comparisons build a *predicate* node, not a value node. Its result type is
     # i1 (vector<Wxi1> when vectorised), not the element type every other node

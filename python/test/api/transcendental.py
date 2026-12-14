@@ -91,6 +91,49 @@ def rsqrt_vectorized():
     )
 
 
+# CHECK-LABEL: TEST: exp2_vectorized
+# CHECK: math.exp2 {{.*}} : vector<16xf32>
+# CHECK-NOT: afn
+@run
+def exp2_vectorized():
+    print(
+        build(
+            4096,
+            1024,
+            lambda b: air.ops.exp2(b[:]),
+            dtype=f32,
+            herd_shape=(2,),
+            vector=16,
+            target="npu2",
+        ).mlir(target="npu2")
+    )
+
+
+# CHECK-LABEL: TEST: abs_is_absf_at_the_wide_width
+# abs is not a transcendental, so it takes the full npu2 bf16 width, on a whole
+# buffer and on a narrower slice alike.
+# CHECK: math.absf {{.*}} : vector<32xbf16>
+# CHECK: math.absf {{.*}} : vector<32xbf16>
+@run
+def abs_is_absf_at_the_wide_width():
+    for body in (lambda b: abs(b[:]), lambda b: abs(b[0:512]) * 2.0):
+        print(
+            build(4096, 512, body, herd_shape=(2,), vector=32, target="npu2").mlir(
+                target="npu2"
+            )
+        )
+
+
+# CHECK-LABEL: TEST: abs_of_an_integer_buffer
+# CHECK: NotImplementedError: abs is not supported for integer buffers
+@run
+def abs_of_an_integer_buffer():
+    try:
+        build(4096, 512, lambda b: abs(b[:]), dtype=i32, herd_shape=(2,)).mlir()
+    except NotImplementedError as e:
+        print(f"NotImplementedError: {e}")
+
+
 # CHECK-LABEL: TEST: rsqrt_scalar
 # Unlike tanh, rsqrt has a scalar form that legalizes -- on npu2, in f32. That
 # is what vector_rsqrt's version 2 exists to exercise, so the emitter's scalar
@@ -205,9 +248,10 @@ def two_objects_on_one_core():
 # transcendental width.
 # CHECK: math.tanh {{.*}} fastmath<afn> : vector<32xbf16>
 # CHECK: math.exp {{.*}} fastmath<afn> : vector<32xbf16>
+# CHECK: math.exp2 {{.*}} fastmath<afn> : vector<32xbf16>
 @run
 def npu3_tanh_exp_afn_at_32():
-    for op in (air.ops.tanh, air.ops.exp):
+    for op in (air.ops.tanh, air.ops.exp, air.ops.exp2):
         print(
             build(
                 4096,
@@ -238,21 +282,25 @@ def npu3_rsqrt_afn():
     )
 
 
-# CHECK-LABEL: TEST: npu2_tanh_unchanged
-# CHECK: math.tanh {{.*}} : vector<16xbf16>
+# CHECK-LABEL: TEST: npu2_tanh_exp2_wide
+# tanh and exp2 are measured at 32 lanes on npu2; exp is not, and holds 16.
+# CHECK: math.tanh {{.*}} : vector<32xbf16>
 # CHECK-NOT: afn
+# CHECK: math.exp2 {{.*}} : vector<32xbf16>
+# CHECK: math.exp {{.*}} : vector<16xbf16>
 @run
-def npu2_tanh_unchanged():
-    print(
-        build(
-            4096,
-            1024,
-            lambda b: air.ops.tanh(b[:]),
-            herd_shape=(2,),
-            vector=32,
-            target="npu2",
-        ).mlir(target="npu2")
-    )
+def npu2_tanh_exp2_wide():
+    for op in (air.ops.tanh, air.ops.exp2, air.ops.exp):
+        print(
+            build(
+                4096,
+                1024,
+                lambda b: op(b[:]),
+                herd_shape=(2,),
+                vector=32,
+                target="npu2",
+            ).mlir(target="npu2")
+        )
 
 
 # CHECK-LABEL: TEST: npu3_exp_default_width

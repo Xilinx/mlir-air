@@ -100,16 +100,21 @@ _FLOAT_UNARY_OPS = {
     "tanh": math_dialect.tanh,
     "erf": math_dialect.erf,
     "exp": math_dialect.exp,
+    "exp2": math_dialect.exp2,
     "rsqrt": math_dialect.rsqrt,
 }
 
-# npu3 lowers tanh, exp and rsqrt only to approximate forms, so these ops
+# npu3 lowers tanh, exp, exp2 and rsqrt only to approximate forms, so these ops
 # carry fastmath<afn>, which permits the approximation.
-_AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "rsqrt")}
+_AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "exp2", "rsqrt")}
 
 # Transcendental widths for targets whose lowering is not the AIE2 one.
 # npu3's approximate forms take a fixed width.
 _TRANSCENDENTAL_WIDTH = {"npu3": 32}
+
+# Transcendentals measured at the wide width: on npu2, tanh and exp2 give the
+# same bits at 32 lanes as at 16 for every bf16 input.
+_WIDE_UNARY_OPS = {"npu2": ("tanh", "exp2")}
 
 # Comparison predicates. The float side uses the *ordered* forms: ordered means
 # false when either operand is NaN, which is C's `>=` and what the hand-written
@@ -574,11 +579,13 @@ def _cap_by_regions(width, dtypes, target):
     return width
 
 
-def _has_transcendental(node):
-    """Whether a ``math.*`` unary appears anywhere in the expression."""
+def _has_transcendental(node, measured=()):
+    """Whether a ``math.*`` unary not in ``measured`` appears anywhere in the
+    expression."""
     if node.kind == "unary" and node.op in _FLOAT_UNARY_OPS:
-        return True
-    return any(_has_transcendental(arg) for arg in node.args)
+        if node.op not in measured:
+            return True
+    return any(_has_transcendental(arg, measured) for arg in node.args)
 
 
 def _has_refused_op(node, dtype, target):
@@ -602,11 +609,10 @@ def _has_refused_op(node, dtype, target):
 def _cap_by_ops(width, dst, expr):
     """Hold an operator to a width its lowering is measured at.
 
-    Only the *arithmetic* widths were measured for the wide default. bf16 ``math.tanh`` at the wide width compiles and runs and is
-    quietly less accurate -- the gelu example, whose whole body is one tanh,
-    goes from exact to 734 of 65536 elements outside its bf16 tolerance. exp and
-    rsqrt are held to the same width for the same reason: unmeasured there, and
-    this file's rule is that a width is measured before it is used.
+    Only the *arithmetic* widths were measured for the wide default, so a
+    transcendental holds the narrow width unless _WIDE_UNARY_OPS records it
+    as measured at the wide one for the target: a width is measured before it
+    is used.
     """
     # A target with its own transcendental lowering records its width;
     # otherwise use the dtype's narrowest vector width (0, scalar, is skipped),
@@ -615,7 +621,10 @@ def _cap_by_ops(width, dst, expr):
     if narrow is None:
         widths = getattr(dst.dtype, "vector_widths", {}).values()
         narrow = min((lanes for lanes in widths if lanes > 0), default=width)
-    if width > narrow and _has_transcendental(expr):
+    from ._trace import current_target
+
+    measured = _WIDE_UNARY_OPS.get(current_target(), ())
+    if width > narrow and _has_transcendental(expr, measured):
         return narrow
     return width
 
@@ -1466,6 +1475,11 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
             value = int(value)
         scalar = _result(arith.ConstantOp(ety, value))
         return _result(broadcast(vec_ty, scalar)) if vectorized else scalar
+
+    if node.kind == "unary" and node.op == "abs":
+        if ops is _INT_OPS:
+            raise NotImplementedError("abs is not supported for integer buffers")
+        return _result(math_dialect.absf(recur(node.args[0])))
 
     if node.kind == "unary" and node.op == "neg":
         if ops is _INT_OPS:

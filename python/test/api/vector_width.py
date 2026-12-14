@@ -96,14 +96,19 @@ def fill_vectorises():
 
 
 # CHECK-LABEL: TEST: a_transcendental_holds_the_narrow_width
-# Only the arithmetic widths were measured for the wide default. bf16 math.tanh
-# at 512 bits compiles and is quietly less accurate -- gelu, whose body is one
-# tanh, goes from exact to 734 of 65536 elements outside its bf16 tolerance --
-# so an expression containing one stays at the width its lowering is measured
-# at. exp and rsqrt are held there too, as unmeasured rather than known-bad.
-# CHECK: math.tanh {{.*}} : vector<16xbf16>
+# Only the arithmetic widths were measured for the wide default, so an
+# expression containing an unmeasured transcendental stays at the narrow width.
+# CHECK: math.exp {{.*}} : vector<16xbf16>
 @run
 def a_transcendental_holds_the_narrow_width():
+    print(build(lambda a, o: o.__setitem__(slice(None), ops.exp(a[:]))))
+
+
+# CHECK-LABEL: TEST: a_measured_transcendental_takes_the_wide_width
+# tanh on npu2 gives the same bits at 32 lanes as at 16.
+# CHECK: math.tanh {{.*}} : vector<32xbf16>
+@run
+def a_measured_transcendental_takes_the_wide_width():
     print(build(lambda a, o: o.__setitem__(slice(None), ops.tanh(a[:]))))
 
 
