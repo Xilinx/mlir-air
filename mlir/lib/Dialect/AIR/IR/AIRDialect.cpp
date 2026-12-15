@@ -124,9 +124,12 @@ void air::copyChannelSteeringAttrs(Operation *src, Operation *dst) {
   // is narrowed to the one entry by SpecializeChannelBundlePattern.
   if (auto pin = src->getAttr(attrs::ShimDmaChannel))
     dst->setAttr(attrs::ShimDmaChannel, pin);
-  // The pairing with the air.channel.issue that patches and starts the op.
+  // The pairing with the air.channel.issue that patches and starts the op,
+  // and the number of starts the host waits for.
   if (auto issue = src->getAttr("air.device_issue"))
     dst->setAttr("air.device_issue", issue);
+  if (auto count = src->getAttr("air.device_issue_count"))
+    dst->setAttr("air.device_issue_count", count);
 }
 
 void air::addAsyncDependency(Operation *op, Value token) {
