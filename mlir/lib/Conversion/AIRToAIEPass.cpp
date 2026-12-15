@@ -652,12 +652,13 @@ static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   call->erase();
 }
 
-// A private constant in `device` with the type, value and alignment of
-// `global`, which `user` in a cloned function refers to: one already there, or
-// a new copy. Each core gets its own copy, so `global` must be a constant with
-// an initial value. The copy is in the default memory space, as the cloned
-// function's memrefs are, and is named apart from every symbol of the device
-// and the module, so that the two can be lowered into one symbol table.
+// The device's copy of `global`, which `user` in a cloned function refers to:
+// one already there, or a new private constant with its type, value and
+// alignment. Each core gets its own copy, so `global` must be a constant with
+// an initial value. Copies of two globals stay apart even when equal, as each
+// global has its own address. The copy is in the default memory space, as the
+// cloned function's memrefs are, and is named apart from every symbol of the
+// device and the module, so that the two can be lowered into one symbol table.
 static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
                                                       memref::GlobalOp global,
                                                       Operation *user) {
@@ -670,14 +671,15 @@ static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
   MemRefType t = global.getType();
   auto type =
       MemRefType::get(t.getShape(), t.getElementType(), t.getLayout(), nullptr);
+  constexpr StringLiteral copyOf = "air.copy_of";
+  auto source = FlatSymbolRefAttr::get(global.getSymNameAttr());
   for (auto g : device.getOps<memref::GlobalOp>())
-    if (g.getConstant() && g.getType() == type &&
-        g.getInitialValueAttr() == global.getInitialValueAttr() &&
-        g.getAlignmentAttr() == global.getAlignmentAttr())
+    if (g->getAttr(copyOf) == source)
       return g;
   auto copy = cast<memref::GlobalOp>(global->clone());
   copy.setType(type);
   copy.setSymVisibility("private");
+  copy->setAttr(copyOf, source);
   auto taken = [](Operation *table, const std::string &name) {
     return table && createSymbolName(table, name) != name;
   };
@@ -1350,12 +1352,13 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         AIE::EndOp::create(core_builder, hloc);
 
       // A constant global the herd reads becomes the core's own copy, read
-      // in the herd's memory space as the herd's buffers are.
+      // in the herd's memory space as the herd's buffers are. Only the
+      // herd's own blocks are walked: the operand reads above name device
+      // globals.
       SmallVector<memref::GetGlobalOp> reads;
-      core.walk([&](memref::GetGlobalOp read) {
-        if (!aie_device.lookupSymbol(read.getNameAttr()))
-          reads.push_back(read);
-      });
+      for (Block &b : r)
+        remap.lookup(&b)->walk(
+            [&](memref::GetGlobalOp read) { reads.push_back(read); });
       ModuleOp parentModule = aie_device->getParentOfType<ModuleOp>();
       for (memref::GetGlobalOp read : reads) {
         auto global = parentModule

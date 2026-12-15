@@ -7,17 +7,18 @@
 
 // RUN: air-opt %s -air-to-aie='device=npu2 row-offset=2' | FileCheck %s
 
-// Globals a called function reads share a copy in the device when their
-// type, value and alignment match (@a and @b, of different memory spaces),
-// and get their own when the alignment differs (@c).
+// Each global a called function reads gets its own copy in the device, even
+// when its type, value and alignment match another's (@a and @b, of different
+// memory spaces): the two are different objects.
 
 // CHECK-LABEL: aie.device
 // CHECK: func.func private @tile_body
 // CHECK: memref.get_global @a_0 : memref<16xi32>
-// CHECK: memref.get_global @a_0 : memref<16xi32>
+// CHECK: memref.get_global @b_0 : memref<16xi32>
 // CHECK: memref.get_global @c_0 : memref<16xi32>
-// CHECK: memref.global "private" constant @a_0 : memref<16xi32> = dense<7>{{$}}
-// CHECK-NEXT: memref.global "private" constant @c_0 : memref<16xi32> = dense<7> alignment = 64
+// CHECK: memref.global "private" constant @a_0 : memref<16xi32> = dense<7> {air.copy_of = @a}
+// CHECK-NEXT: memref.global "private" constant @b_0 : memref<16xi32> = dense<7> {air.copy_of = @b}
+// CHECK-NEXT: memref.global "private" constant @c_0 : memref<16xi32> = dense<7> alignment = 64 {air.copy_of = @c}
 // CHECK-NEXT: }
 module {
   memref.global "private" constant @a : memref<16xi32, 2> = dense<7>
