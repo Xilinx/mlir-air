@@ -3600,6 +3600,18 @@ void AIRAnnotatePacketIDsPass::runOnOperation() {
           break;
         }
       }
+      // A loop or branch that writes the buffer does so in an air.execute
+      // inside it; that execute is the section the store has to join. The
+      // loop's own body is outside every section.
+      if (writer && !isa<air::ExecuteOp>(writer)) {
+        air::ExecuteOp last;
+        writer->walk([&](air::ExecuteOp e) {
+          if (touchesSrc(e))
+            last = e;
+        });
+        if (last)
+          writer = last;
+      }
       OpBuilder b(writer ? writer : put.getOperation());
       Location loc = put.getLoc();
       auto i32Ty = b.getI32Type();
