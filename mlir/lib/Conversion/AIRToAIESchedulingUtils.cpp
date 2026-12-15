@@ -220,6 +220,73 @@ static bool chansMappedToEquivalentBDs(air::ChannelInterface chanA,
   return wrapsAndStridesAllEquivalent;
 }
 
+// Whether `ops`, the transfers of one channel on a segment's DMA channel,
+// come in phases: sibling loops (transfers outside any loop count as one more
+// phase), no loop enclosing transfers of two phases, and no buffer used by
+// more than one phase. The stream delivers the phases one after the other, so
+// each needs a task of its own. A single chain cycling over all their buffers
+// would hand each phase the wrong blocks. Phases that share buffers are one
+// rotation spread over loops and stay one chain.
+static bool segmentPhasesOwnBuffers(ArrayRef<Operation *> ops) {
+  if (ops.size() < 2)
+    return false;
+  // The loops around `op`, innermost first.
+  auto loopsAround = [](Operation *op) {
+    SmallVector<Operation *> loops;
+    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+      if (isa<LoopLikeOpInterface>(p))
+        loops.push_back(p);
+    return loops;
+  };
+  air::ChannelOp chan = nullptr;
+  // per phase (its loop, or null outside any), its buffers
+  llvm::MapVector<Operation *, llvm::SmallDenseSet<Value>> phases;
+  DenseMap<Operation *, Operation *> phaseOf;
+  for (Operation *op : ops) {
+    auto ci = dyn_cast<air::ChannelInterface>(op);
+    if (!ci || op->getParentOfType<air::HerdOp>() ||
+        op->getParentOfType<AIE::CoreOp>())
+      return false;
+    auto c = air::getChannelDeclarationThroughSymbol(ci);
+    if (!c || (chan && c != chan))
+      return false;
+    chan = c;
+    auto loops = loopsAround(op);
+    Operation *phase = loops.empty() ? nullptr : loops.front();
+    phaseOf[op] = phase;
+    phases[phase].insert(ci.getMemref());
+  }
+  if (phases.size() < 2)
+    return false;
+  // A segment run several times in one dispatch (in a loop, or a launch of
+  // several iterations) runs its phases again each time; its cores say so
+  // (air.reruns). Tasks configured once cannot follow.
+  if (auto device = ops.front()->getParentOfType<AIE::DeviceOp>()) {
+    bool reruns = false;
+    device.walk([&](AIE::CoreOp core) {
+      if (core->hasAttr("air.reruns"))
+        reruns = true;
+    });
+    if (reruns)
+      return false;
+  }
+  // Loops inside a shared loop alternate on every trip of it. Tasks run one
+  // after the other cannot express that.
+  for (Operation *op : ops)
+    for (Operation *loop : loopsAround(op))
+      for (Operation *other : ops)
+        if (phaseOf[other] != phaseOf[op] && loop->isProperAncestor(other))
+          return false;
+  llvm::SmallDenseSet<Value> seen;
+  for (auto &e : phases) {
+    for (Value b : e.second)
+      if (seen.contains(b))
+        return false;
+    seen.insert(e.second.begin(), e.second.end());
+  }
+  return true;
+}
+
 // Check if two channel operations are part of an N-buffer rotation pattern.
 // They are part of the same rotation if:
 // 1. They belong to the same air.channel declaration
@@ -501,6 +568,9 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
+    if (segmentPhasesOwnBuffers(
+            SmallVector<Operation *>(ops.begin(), ops.end())))
+      return false;
     // A core runs its loops one after the other: buffers rotated in two of
     // them (each loop's ping-pong pair) are two rotations taken in turn, not
     // one rotation over all four -- unless each loop takes every buffer once
@@ -666,13 +736,15 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   // Whether `o`'s loops run one after the other: on a core, or feeding (or
   // fed by) a core that takes the channel's transfers in loops one after the
   // other -- a channel concatenated from two (air-fuse-channels), whose ends
-  // outside the core must keep the core's order.
+  // outside the core must keep the core's order -- or in a segment's phases
+  // (segmentPhasesOwnBuffers).
   auto onCore = [](Operation *x) {
     return x->getParentOfType<air::HerdOp>() ||
            x->getParentOfType<AIE::CoreOp>();
   };
+  bool phases = segmentPhasesOwnBuffers(memcpyIOpVec);
   auto isSequential = [&](Operation *x) {
-    if (onCore(x))
+    if (onCore(x) || phases)
       return true;
     auto ci = dyn_cast<air::ChannelInterface>(x);
     if (!ci)
@@ -726,7 +798,8 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     // by fixed loops share a task only within one loop: two loops with equal
     // trip counts run their transfers loop by loop, not interleaved trip by
     // trip. (A segment's loops are asynchronous: the chain takes sibling
-    // loops' transfers in turn, as below.)
+    // loops' transfers in turn, as below, unless they are phases with
+    // buffers of their own.)
     bool otherLoop =
         rep > 0 && !n.runTime && n.fixedBelow != taskLoop && isSequential(o);
     if (repeatCounts.empty() || repeatCounts.back().first != rep || otherLoop)
