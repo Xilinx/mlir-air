@@ -78,28 +78,27 @@ The active call chain is:
 
 ```text
 batch_graph: _mm()
-  -> proj_qmm_mm_zero()
-  -> proj_qmm_mm_acc() for each reduction block
-       -> q4k_unpack_block()
-       -> q4k_mmul_small<..., 8>()
-  -> proj_qmm_mm_flush_token() for each output token
+  -> zero the accumulator
+  -> proj_ops.mm_acc() for each reduction block
+       -> proj_ops.dequant()
+       -> ops.dot(..., inline=True)
+  -> proj_ops.flush_token() for each output token
 ```
 
-The C++ functions are in [proj_batch.cc](../../common/kernels/proj_batch.cc) and
-[q4k_batch.h](../../common/kernels/q4k_batch.h). The matrix primitive is
-`aie::mmul<8,8,8>`: each invocation covers eight token rows, eight reduction
-elements and eight output channels. Four accumulators cover 32 output channels
-while reusing a loaded activation operand. The build enables the standard
-BF16-to-BFP16 matrix path and retains FP32 accumulators.
+These are air.api ops in [proj_ops.py](../../common/proj_ops.py). The matrix
+primitive is an 8x8x8 `vector.contract`, lowered to the BFP16 matrix
+instruction: each covers eight token rows, eight reduction elements and eight
+output channels, with FP32 accumulators. Each 16-row half of the block is one
+loop over the reduction with two accumulators live.
 
-This also requires new layouts. The microkernel receives activations as
-`[K/8, token, 8]` and unpacked weights as `[output/8, K/8, 8, 8]`; its accumulator
-is `[output/8, token, 8]`. `target_config.load_layout()` and the AIR channel
+This also requires new layouts. The contraction receives activations as
+`[K/8, token, 8]` and dequantized weights as `[row half, K/8, 8, 16 rows]`; its
+accumulator is `[output/8, token, 8]`. `target_config.load_layout()` and the AIR channel
 offsets/strides connect these layouts to the rest of the graph. The selected
 output path drains one token per short packet while the GEMM accumulator stays
 resident. It avoids multiplying every packet buffer by eight.
 
-Weight ping-pong overlaps transfer and computation. `_wscr_alloc()` keeps
+Weight ping-pong overlaps transfer and computation. `proj_ops.Scratch` keeps
 dequantization scratch outside the inner reduction loop using
 `air.disable_alloc_sink`; the accompanying compiler fix preserves this lifetime
 so the scratch allocation does not obstruct the weight-buffer transformation.

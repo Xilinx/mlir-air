@@ -9,8 +9,8 @@ sixteen-row update in two dispatches. No new checkpoint download is needed.
 
 | Path | B8 | B16 |
 |---|---|---|
-| Projections | One token group × four output subtiles | Two eight-token groups × two output subtiles |
-| Matrix primitive | BF16/BFP `mmul<8,8,8>` | Same primitive; each unpacked weight serves both groups |
+| Projections | One token group × two output subtiles per row half | Two eight-token groups × two output subtiles per row half |
+| Matrix primitive | BF16/BFP 8x8x8 `vector.contract` | Same primitive; each dequantized weight serves both groups |
 | Full hidden activation | 40 KiB | 80 KiB, partitioned between two owners |
 | Residual and normalization | One eight-row owner plus one cache | Two eight-row owners plus two caches |
 | Attention | One eight-row wave | Two waves through the same eight shards |
