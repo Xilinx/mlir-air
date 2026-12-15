@@ -115,7 +115,7 @@ class AccuracyColumns(unittest.TestCase):
         )
         cells = row(generate_readme.render_llm_sweep([sweep()], accuracy=acc))
         self.assertEqual(
-            [text(c) for c in cells[-4:-1]], ["0.0300", "80 / 75", "72 / 73"]
+            [text(c) for c in cells[-4:-1]], ["0.0300", "80% / 75%", "72% / 73%"]
         )
         self.assertEqual(cells[1], KRACKAN)
 

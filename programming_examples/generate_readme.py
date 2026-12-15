@@ -1069,7 +1069,7 @@ def _task_cell(r):
         f"on the reference {r['ref_only_right']}; McNemar p = "
         f"{r['mcnemar_p']:.3f}; {_measured_on(r)}"
     )
-    return f'<span title="{tip}">{100 * r["npu"]:.0f} / {100 * r["ref"]:.0f}</span>'
+    return f'<span title="{tip}">{100 * r["npu"]:.0f}% / {100 * r["ref"]:.0f}%</span>'
 
 
 def _decode_accuracy(model, acc):
