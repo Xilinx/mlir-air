@@ -100,3 +100,39 @@ module {
     return
   }
 }
+
+// -----
+
+// The run can also fold into a single BD with fewer dims than the op holds.
+// Splitting the 2048 wrap gives [2, 2, 4, 512, 2] x [16384, 8192, 2048, 4, 1];
+// dims 0-3 are one 8192-step extent at stride 4, which fits as 16 x 512. The
+// result is padded back to four dims with a leading unit dim.
+
+// CHECK-LABEL: aie.device(npu1)
+// CHECK: aie.dma_bd(%arg0 : memref<32768xi32> offset = 0 len = 16384 sizes = [16, 512, 2] strides = [2048, 4, 1])
+// CHECK-NOT: aie.dma_bd
+
+module {
+  aie.device(npu1) {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    aie.shim_dma_allocation @airMemcpyId4(%shim_noc_tile_0_0, MM2S, 0)
+  } {sym_name = "forward_0"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "forward_0"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 0 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @forward(%arg0: memref<32768xi32>) {
+    %c0_i64 = arith.constant 0 : i64
+    %c2_i64 = arith.constant 2 : i64
+    %c4_i64 = arith.constant 4 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c2048_i64 = arith.constant 2048 : i64
+    %c8192_i64 = arith.constant 8192 : i64
+    %c16384_i64 = arith.constant 16384 : i64
+    %c4_i32 = arith.constant 4 : i32
+    %p = airrt.segment_load "forward_0" : i64
+    %0 = airrt.dma_memcpy_nd(%c4_i32, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c2_i64, %c2_i64, %c2048_i64, %c2_i64], [%c16384_i64, %c8192_i64, %c4_i64, %c1_i64]) {metadata = @airMemcpyId4} : (i32, i64, i64, memref<32768xi32>) : !airrt.event
+    return
+  }
+}
