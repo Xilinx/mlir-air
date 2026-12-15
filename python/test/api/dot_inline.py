@@ -1,0 +1,138 @@
+# ./python/test/api/dot_inline.py -*- Python -*-
+
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# RUN: %PYTHON %s | FileCheck %s
+
+"""air.api lowers ops.dot(inline=True) to vector.contract over blocked views.
+
+Leading axes are batch axes: each batch index gets its own K loop carrying
+its accumulator blocks. b's N/n blocks interleaved into one contiguous run are
+read once and split with vector.shuffle.
+"""
+
+from air import api as air
+from air.api import ops
+from air.api.types import bf16, f32
+
+
+def build(body, x_shape=(32, 8, 8), w_shape=(8192,), acc_shape=(4, 8, 8)):
+    out = air.tensor(list(acc_shape), f32)
+
+    with air.launch(name="dot", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.herd([range(1)], name="h") as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    x = air.alloc(list(x_shape), bf16, scope=p)
+                    w = air.alloc(list(w_shape), bf16, scope=p)
+                    acc = air.alloc(list(acc_shape), f32, scope=p)
+                    body(x, w, acc)
+                    air.ops.store(acc, out)
+
+    return launch.mlir(target="npu2")
+
+
+def run(f):
+    print("\nTEST:", f.__name__)
+    try:
+        f()
+    except Exception as e:
+        print(f"{type(e).__name__}: {e}")
+    return f
+
+
+def rows_by_half(x, w, acc):
+    ops.dot(
+        x.reshape(32, 1, 8, 8).broadcast_to(2, 32, 1, 8, 8),
+        w.reshape(2, 32, 8, 2, 8).transpose(0, 3, 1, 2, 4),
+        acc=acc.reshape(2, 2, 1, 8, 8),
+        inline=True,
+    )
+
+
+# CHECK-LABEL: TEST: interleaved
+# CHECK: memref.collapse_shape {{.*}} into memref<2048xbf16, 2 : i32>
+# CHECK: memref.collapse_shape {{.*}} into memref<256xf32, 2 : i32>
+# CHECK: vector.transfer_read {{.*}} vector<64xf32>
+# CHECK: vector.transfer_read {{.*}} vector<64xf32>
+# CHECK: scf.for {{.*}} = %c0{{.*}} to %c32 step %c1{{.*}} iter_args({{.*}}) -> (vector<8x8xf32>, vector<8x8xf32>)
+# CHECK: vector.transfer_read {{.*}} vector<64xbf16>
+# CHECK: vector.transfer_read {{.*}} vector<128xbf16>
+# CHECK: vector.shuffle {{.*}} [0, 1, 2, 3, 4, 5, 6, 7, 16, 17
+# CHECK: vector.shuffle {{.*}} [8, 9, 10, 11, 12, 13, 14, 15, 24, 25
+# CHECK-COUNT-2: vector.contract
+# CHECK: scf.yield
+# CHECK-COUNT-2: vector.transfer_write {{.*}} vector<64xf32>
+# CHECK: scf.for
+# CHECK-COUNT-2: vector.contract
+# CHECK-NOT: scf.for
+@run
+def interleaved():
+    print(build(rows_by_half))
+
+
+# CHECK-LABEL: TEST: contiguous_blocks
+# One read per block, no shuffle, and four accumulators for 2x2 blocks.
+# CHECK: scf.for {{.*}} -> (vector<8x8xf32>, vector<8x8xf32>, vector<8x8xf32>, vector<8x8xf32>)
+# CHECK-NOT: vector.shuffle
+# CHECK-COUNT-4: vector.contract
+@run
+def contiguous_blocks():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(4, 2, 8, 8), w.reshape(2, 4, 8, 8), acc=acc, inline=True
+            ),
+            x_shape=(512,),
+            w_shape=(512,),
+            acc_shape=(2, 2, 8, 8),
+        )
+    )
+
+
+# CHECK-LABEL: TEST: batch_mismatch
+# CHECK: ValueError: air.api.ops.dot batch axes differ: a's are (1,), b's are (2,)
+@run
+def batch_mismatch():
+    build(
+        lambda x, w, acc: ops.dot(
+            x.reshape(1, 32, 1, 8, 8),
+            w.reshape(2, 32, 8, 2, 8).transpose(0, 3, 1, 2, 4),
+            acc=acc.reshape(2, 2, 1, 8, 8),
+            inline=True,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: broadcast_acc
+# CHECK: TypeError: air.api.ops.dot: acc is a broadcast view, which is read-only
+@run
+def broadcast_acc():
+    build(
+        lambda x, w, acc: ops.dot(
+            x.reshape(32, 1, 8, 8).broadcast_to(2, 32, 1, 8, 8),
+            w.reshape(2, 32, 8, 2, 8).transpose(0, 3, 1, 2, 4),
+            acc=acc[0:2, :, :].reshape(2, 1, 8, 8).broadcast_to(2, 2, 1, 8, 8),
+            inline=True,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: scattered_b
+# CHECK: NotImplementedError: air.api.ops.dot(inline=True): b's blocks are neither contiguous nor interleaved
+@run
+def scattered_b():
+    build(
+        lambda x, w, acc: ops.dot(
+            x.reshape(32, 1, 8, 8).broadcast_to(2, 32, 1, 8, 8),
+            w.reshape(2, 32, 8, 2, 8).transpose(3, 0, 1, 2, 4),
+            acc=acc.reshape(2, 2, 1, 8, 8),
+            inline=True,
+        )
+    )
