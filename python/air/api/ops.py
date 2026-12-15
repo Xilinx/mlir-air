@@ -1971,7 +1971,7 @@ def _flat_memref(buf):
 def _dot_inline(a, b, acc):
     """``acc += a @ b`` over blocked operands with leading batch axes, as
     ``vector.contract``s in one ``scf.for`` over K/k per batch index."""
-    import itertools
+    import contextlib
 
     from air.dialects import arith, vector
     from air.dialects.scf import ForOp, yield_
@@ -2092,14 +2092,27 @@ def _dot_inline(a, b, acc):
     kinds = ArrayAttr.get([par, par, red])
     acc_type = VectorType.get([m, n], etype["acc"])
 
-    def offset(name, index):
-        s = ops_[name][3]
-        return sum(i * st for i, st in zip(index, s))
-
     sa = ops_["a"][3]
-    for bi in itertools.product(*(range(e) for e in batch)):
+    # One scf.for per batch axis around each K loop: every batch index has
+    # only its own accumulator blocks live, and the K loop is emitted once.
+    nest = contextlib.ExitStack()
+    with nest:
+        ivs = []
+        for extent in batch:
+            outer = ForOp(const(0), const(extent), const(1))
+            nest.enter_context(InsertionPoint(outer.body))
+            nest.callback(yield_, [])
+            ivs.append(outer.induction_variable)
+
+        def batch_terms(name):
+            return list(zip(ivs, ops_[name][3]))
+
+        def offset(name, index):
+            s = ops_[name][3][len(batch) :]
+            return sum(i * st for i, st in zip(index, s))
+
         cs = [
-            address(ops_["acc"][1], [], offset("acc", bi + (t, i)))
+            address(ops_["acc"][1], batch_terms("acc"), offset("acc", (t, i)))
             for t in range(nt)
             for i in range(mt)
         ]
@@ -2110,29 +2123,29 @@ def _dot_inline(a, b, acc):
             av = [
                 read(
                     "a",
-                    address(ops_["a"][1], [(kb, sa[-4])], offset("a", bi + (0, i))),
+                    address(
+                        ops_["a"][1],
+                        batch_terms("a") + [(kb, sa[-4])],
+                        offset("a", (0, i)),
+                    ),
                     m * k,
                     [m, k],
                 )
                 for i in range(mt)
             ]
+            b_at = batch_terms("b") + [(kb, sb[-3])]
             if b_masks is None:
                 bv = [
                     read(
                         "b",
-                        address(ops_["b"][1], [(kb, sb[-3])], offset("b", bi + (t,))),
+                        address(ops_["b"][1], b_at, offset("b", (t,))),
                         k * n,
                         [k, n],
                     )
                     for t in range(nt)
                 ]
             else:
-                run = read(
-                    "b",
-                    address(ops_["b"][1], [(kb, sb[-3])], offset("b", bi)),
-                    nt * k * n,
-                    None,
-                )
+                run = read("b", address(ops_["b"][1], b_at, 0), nt * k * n, None)
                 bv = [
                     vector.shape_cast(
                         VectorType.get([k, n], etype["b"]),

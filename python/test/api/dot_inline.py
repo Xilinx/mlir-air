@@ -7,8 +7,8 @@
 
 """air.api lowers ops.dot(inline=True) to vector.contract over blocked views.
 
-Leading axes are batch axes: each batch index gets its own K loop carrying
-its accumulator blocks. b's N/n blocks interleaved into one contiguous run are
+Leading axes are batch axes, each an scf.for around the K loop, which carries
+only that batch index's accumulator blocks. b's N/n blocks interleaved into one contiguous run are
 read once and split with vector.shuffle.
 """
 
@@ -59,6 +59,7 @@ def rows_by_half(x, w, acc):
 # CHECK-LABEL: TEST: interleaved
 # CHECK: memref.collapse_shape {{.*}} into memref<2048xbf16, 2 : i32>
 # CHECK: memref.collapse_shape {{.*}} into memref<256xf32, 2 : i32>
+# CHECK: scf.for %[[R:.*]] = %c0{{.*}} to %c2 step
 # CHECK: vector.transfer_read {{.*}} vector<64xf32>
 # CHECK: vector.transfer_read {{.*}} vector<64xf32>
 # CHECK: scf.for {{.*}} = %c0{{.*}} to %c32 step %c1{{.*}} iter_args({{.*}}) -> (vector<8x8xf32>, vector<8x8xf32>)
@@ -69,9 +70,8 @@ def rows_by_half(x, w, acc):
 # CHECK-COUNT-2: vector.contract
 # CHECK: scf.yield
 # CHECK-COUNT-2: vector.transfer_write {{.*}} vector<64xf32>
-# CHECK: scf.for
-# CHECK-COUNT-2: vector.contract
-# CHECK-NOT: scf.for
+# CHECK-NEXT: }
+# CHECK-NOT: vector.contract
 @run
 def interleaved():
     print(build(rows_by_half))
