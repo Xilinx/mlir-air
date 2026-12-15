@@ -3104,17 +3104,27 @@ static bool forwardCopyIntoDestination(RewriterBase &rewriter,
   return true;
 }
 
+namespace {
+static Value memrefRoot(Value v);
+static bool mayAlias(Value a, Value b);
+} // namespace
+
 // Rewrites `memref.copy %src, %buf` and `bufferization.to_tensor %buf
-// restrict` as `bufferization.to_tensor %src restrict`, `%src` a view of a
-// buffer the function allocates; see ForwardCopyIntoDestinationOp.
-static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b) {
+// restrict` as `bufferization.to_tensor %src restrict`, where `%src` is a
+// view of a buffer allocated in the function or, with `arguments`, of a
+// function argument; see ForwardCopyIntoDestinationOp.
+static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b,
+                        bool arguments) {
   if (!b.read.getRestrict())
     return false;
   Value source = b.fill.getSource();
   Value root = source;
   while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
     root = view.getViewSource();
-  if (!root.getDefiningOp<memref::AllocOp>())
+  auto arg = dyn_cast<BlockArgument>(root);
+  bool isArg = arg && arg.getOwner()->isEntryBlock() &&
+               isa<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  if (!root.getDefiningOp<memref::AllocOp>() && !(arguments && isArg))
     return false;
   // A writable tensor of the source buffer, or of a view of it, may be
   // written by tensor ops, which show no memref effect: then the buffer may
@@ -3130,6 +3140,19 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b) {
         if (view.getViewSource() == v)
           views.push_back(view->getResult(0));
     }
+  }
+  // The same holds for a writable tensor of another argument that may alias
+  // the source. Two arguments are assumed to alias unless one of them is
+  // marked `llvm.noalias`.
+  if (isArg) {
+    WalkResult w =
+        arg.getOwner()->getParentOp()->walk([&](bufferization::ToTensorOp t) {
+          if (t.getWritable() && mayAlias(memrefRoot(t.getBuffer()), root))
+            return WalkResult::interrupt();
+          return WalkResult::advance();
+        });
+    if (w.wasInterrupted())
+      return false;
   }
   // The readers, through the values that alias the tensor, and the last of
   // them. A reader inside an asynchronous op may still read after the op.
@@ -3167,6 +3190,12 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b) {
   return true;
 }
 
+LogicalResult transform::ForwardCopyIntoDestinationOp::verify() {
+  if (getArguments() && !getReadInPlace())
+    return emitOpError("`arguments` needs `read_in_place`");
+  return success();
+}
+
 DiagnosedSilenceableFailure transform::ForwardCopyIntoDestinationOp::apply(
     transform::TransformRewriter &rewriter,
     transform::TransformResults &results, transform::TransformState &state) {
@@ -3181,7 +3210,96 @@ DiagnosedSilenceableFailure transform::ForwardCopyIntoDestinationOp::apply(
     for (memref::AllocOp alloc : allocs)
       if (std::optional<CopiedBuffer> b = matchCopiedBuffer(alloc))
         if (!forwardCopyIntoDestination(rewriter, *b) && getReadInPlace())
-          readInPlace(rewriter, *b);
+          readInPlace(rewriter, *b, getArguments());
+    targets.push_back(target);
+  }
+  results.set(llvm::cast<OpResult>(getResult()), targets);
+  return DiagnosedSilenceableFailure::success();
+}
+
+//===----------------------------------------------------------------------===//
+// RestrictStoresOp
+//===----------------------------------------------------------------------===//
+
+// Returns true if no op in the function of `store`, other than `store` and
+// view-like ops, uses a memref that may alias the destination of `store`.
+static bool storeIsSoleAccess(bufferization::MaterializeInDestinationOp store) {
+  Value root = memrefRoot(store.getDest());
+  auto arg = dyn_cast<BlockArgument>(root);
+  bool isArg = arg && arg.getOwner()->isEntryBlock() &&
+               isa<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  if (!isArg && !root.getDefiningOp<memref::AllocOp>())
+    return false;
+  auto fn = store->getParentOfType<FunctionOpInterface>();
+  if (!fn)
+    return false;
+  WalkResult w = fn->walk([&](Operation *op) {
+    if (op == store.getOperation() || isa<ViewLikeOpInterface>(op))
+      return WalkResult::advance();
+    for (Value v : op->getOperands())
+      if (isa<BaseMemRefType>(v.getType()) && mayAlias(memrefRoot(v), root))
+        return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return !w.wasInterrupted();
+}
+
+DiagnosedSilenceableFailure
+transform::RestrictStoresOp::apply(transform::TransformRewriter &rewriter,
+                                   transform::TransformResults &results,
+                                   transform::TransformState &state) {
+  SmallVector<Operation *> targets;
+  for (Operation *target : state.getPayloadOps(getTarget())) {
+    target->walk([&](bufferization::MaterializeInDestinationOp store) {
+      auto type = dyn_cast<ShapedType>(store.getSource().getType());
+      if (getMinElements() &&
+          (!type || !type.hasStaticShape() ||
+           type.getNumElements() < (int64_t)*getMinElements()))
+        return;
+      if (!store.getRestrict() &&
+          isa<BaseMemRefType>(store.getDest().getType()) &&
+          storeIsSoleAccess(store))
+        rewriter.modifyOpInPlace(store, [&] { store.setRestrict(true); });
+    });
+    targets.push_back(target);
+  }
+  results.set(llvm::cast<OpResult>(getResult()), targets);
+  return DiagnosedSilenceableFailure::success();
+}
+
+//===----------------------------------------------------------------------===//
+// CopyLoadedStoresOp
+//===----------------------------------------------------------------------===//
+
+DiagnosedSilenceableFailure
+transform::CopyLoadedStoresOp::apply(transform::TransformRewriter &rewriter,
+                                     transform::TransformResults &results,
+                                     transform::TransformState &state) {
+  SmallVector<Operation *> targets;
+  for (Operation *target : state.getPayloadOps(getTarget())) {
+    SmallVector<bufferization::MaterializeInDestinationOp> stores;
+    target->walk([&](bufferization::MaterializeInDestinationOp store) {
+      // The copy's init is a tensor.empty, which needs a static shape.
+      if (store.getSource().getDefiningOp<bufferization::ToTensorOp>() &&
+          cast<RankedTensorType>(store.getSource().getType()).hasStaticShape())
+        stores.push_back(store);
+    });
+    for (auto store : stores) {
+      Value src = store.getSource();
+      auto type = cast<RankedTensorType>(src.getType());
+      rewriter.setInsertionPoint(store);
+      Value empty = tensor::EmptyOp::create(
+          rewriter, store.getLoc(), type.getShape(), type.getElementType());
+      Value copy = linalg::CopyOp::create(rewriter, store.getLoc(), src, empty)
+                       .getResult(0);
+      // Clear `restrict`: otherwise empty tensor elimination would replace
+      // the copy's init with the destination, which turns the copy back into
+      // a memory-to-memory copy.
+      rewriter.modifyOpInPlace(store, [&] {
+        store.getSourceMutable().assign(copy);
+        store.setRestrict(false);
+      });
+    }
     targets.push_back(target);
   }
   results.set(llvm::cast<OpResult>(getResult()), targets);
@@ -3770,6 +3888,227 @@ static bool commonRefinement(ArrayRef<int64_t> a, ArrayRef<int64_t> b,
     push(1, a.size() - 1, j);
   }
   return true;
+}
+
+//===----------------------------------------------------------------------===//
+// ReuseHerdAllocsOp
+//===----------------------------------------------------------------------===//
+
+namespace {
+// For one use of a buffer: the op containing the use in each block between
+// the use and the herd body, innermost block first.
+using UseChain = SmallVector<std::pair<Block *, Operation *>>;
+
+// An L1 allocation in a herd, with the use chains of all its uses, the
+// buffers that DMAs copy into it from, and whether a DMA copies out of it.
+struct HerdAlloc {
+  memref::AllocOp alloc;
+  SmallVector<UseChain> uses;
+  SmallVector<Value> sources;
+  bool sent = false;
+};
+
+// A buffer shared by one or more allocations: the allocation that is kept,
+// the use chains of each allocation merged into it, and the DMA properties
+// that every member must have in common.
+struct SharedSlot {
+  Type type;
+  memref::AllocOp kept;
+  SmallVector<SmallVector<UseChain>> members;
+  SmallVector<Value> sources;
+  bool sent;
+  bool freed;
+};
+} // namespace
+
+static UseChain useChain(Operation *op, Operation *herd) {
+  UseChain chain;
+  for (Operation *cur = op; cur && cur != herd; cur = cur->getParentOp())
+    chain.push_back({cur->getBlock(), cur});
+  return chain;
+}
+
+// Returns the innermost block that all chains pass through.
+static Block *commonBlock(ArrayRef<UseChain> chains) {
+  for (auto &entry : chains.front()) {
+    Block *block = entry.first;
+    if (llvm::all_of(chains.drop_front(), [&](const UseChain &c) {
+          return llvm::any_of(c, [&](auto &p) { return p.first == block; });
+        }))
+      return block;
+  }
+  return nullptr;
+}
+
+// Returns the first and the last op in `block` that contains one of the uses.
+static std::pair<Operation *, Operation *> useSpan(ArrayRef<UseChain> chains,
+                                                   Block *block) {
+  Operation *first = nullptr, *last = nullptr;
+  for (const UseChain &c : chains)
+    for (auto &[b, op] : c)
+      if (b == block) {
+        if (!first || op->isBeforeInBlock(first))
+          first = op;
+        if (!last || last->isBeforeInBlock(op))
+          last = op;
+        break;
+      }
+  return {first, last};
+}
+
+// Returns the buffer outside `herd` that a DMA reads `v` from. Views are
+// looked through, and a herd argument is replaced by the operand it is bound
+// to. The resolution stops there: two buffers outside the herd are two
+// sources even if they hold parts of the same tensor.
+static Value herdDmaSource(Value v, Operation *herd) {
+  while (auto view = v.getDefiningOp<ViewLikeOpInterface>())
+    v = view.getViewSource();
+  if (auto arg = dyn_cast<BlockArgument>(v))
+    if (arg.getOwner()->getParentOp() == herd)
+      if (Value outer =
+              cast<xilinx::air::HerdOp>(herd).getTiedKernelOperand(arg))
+        v = outer;
+  return v;
+}
+
+// Collects the uses of `alloc`, including uses through views. Returns
+// nullopt if the allocation cannot be shared: it has no uses, a channel op
+// uses it, or it is deallocated through a view.
+static std::optional<HerdAlloc> herdAlloc(memref::AllocOp alloc,
+                                          Operation *herd) {
+  HerdAlloc h{alloc, {}, {}, false};
+  SmallVector<Value> views{alloc.getResult()};
+  DenseSet<Value> viewSet{alloc.getResult()};
+  for (size_t i = 0; i < views.size(); i++) {
+    for (Operation *user : views[i].getUsers()) {
+      if (isa<memref::DeallocOp>(user)) {
+        if (i != 0)
+          return std::nullopt;
+        continue;
+      }
+      if (isa<xilinx::air::ChannelInterface>(user))
+        return std::nullopt;
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
+        if (view.getViewSource() == views[i]) {
+          for (Value r : user->getResults())
+            if (viewSet.insert(r).second)
+              views.push_back(r);
+        }
+      h.uses.push_back(useChain(user, herd));
+    }
+  }
+  for (Value v : views)
+    for (Operation *user : v.getUsers()) {
+      auto copy = dyn_cast<xilinx::air::MemcpyInterface>(user);
+      if (!copy)
+        continue;
+      Value src = copy.getSrcMemref(), dst = copy.getDstMemref();
+      if (src && viewSet.contains(src)) {
+        h.sent = true;
+      } else if (src && dst && viewSet.contains(dst)) {
+        Value root = herdDmaSource(src, herd);
+        if (!llvm::is_contained(h.sources, root))
+          h.sources.push_back(root);
+      }
+    }
+  if (h.uses.empty())
+    return std::nullopt;
+  return h;
+}
+
+static bool eraseDeallocs(RewriterBase &rewriter, memref::AllocOp alloc) {
+  bool any = false;
+  for (Operation *user : llvm::make_early_inc_range(alloc->getUsers()))
+    if (isa<memref::DeallocOp>(user)) {
+      rewriter.eraseOp(user);
+      any = true;
+    }
+  return any;
+}
+
+static void reuseHerdAllocs(RewriterBase &rewriter, xilinx::air::HerdOp herd,
+                            std::optional<StringRef> keep) {
+  SmallVector<HerdAlloc> allocs;
+  herd.walk([&](memref::AllocOp alloc) {
+    MemRefType t = alloc.getType();
+    if (t.getMemorySpaceAsInt() != (int)xilinx::air::MemorySpace::L1 ||
+        !t.hasStaticShape() || !alloc->getOperands().empty() ||
+        (keep && alloc->hasAttr(*keep)))
+      return;
+    if (std::optional<HerdAlloc> h = herdAlloc(alloc, herd))
+      allocs.push_back(*h);
+  });
+  auto sameSources = [](ArrayRef<Value> a, ArrayRef<Value> b) {
+    return a.size() == b.size() &&
+           llvm::all_of(a, [&](Value v) { return llvm::is_contained(b, v); });
+  };
+  SmallVector<SharedSlot> slots;
+  for (HerdAlloc &h : allocs) {
+    // Only buffers that DMAs copy out of and never into are grouped as sent;
+    // a buffer that is also filled by a DMA is grouped by its sources.
+    bool sendsOnly = h.sent && h.sources.empty();
+    SharedSlot *slot = nullptr;
+    for (SharedSlot &s : slots) {
+      if (s.type != h.alloc.getType() || s.sent != sendsOnly ||
+          !sameSources(s.sources, h.sources))
+        continue;
+      bool apart = llvm::all_of(s.members, [&](ArrayRef<UseChain> member) {
+        SmallVector<UseChain> both(member);
+        llvm::append_range(both, h.uses);
+        Block *block = commonBlock(both);
+        if (!block)
+          return false;
+        auto [f1, l1] = useSpan(member, block);
+        auto [f2, l2] = useSpan(h.uses, block);
+        return f1 && f2 && (l1->isBeforeInBlock(f2) || l2->isBeforeInBlock(f1));
+      });
+      if (apart) {
+        slot = &s;
+        break;
+      }
+    }
+    if (!slot) {
+      slots.push_back(
+          {h.alloc.getType(), h.alloc, {h.uses}, h.sources, sendsOnly, false});
+      continue;
+    }
+    slot->members.push_back(h.uses);
+    slot->freed |= eraseDeallocs(rewriter, h.alloc);
+    rewriter.replaceAllUsesWith(h.alloc.getResult(), slot->kept.getResult());
+    rewriter.eraseOp(h.alloc);
+  }
+  // A shared buffer is allocated at the start of the herd body, so that it
+  // dominates every use, and freed once at its end if any member was freed.
+  Block &body = herd.getBody().front();
+  for (SharedSlot &s : llvm::reverse(slots)) {
+    if (s.members.size() < 2)
+      continue;
+    s.freed |= eraseDeallocs(rewriter, s.kept);
+    rewriter.moveOpBefore(s.kept, &body, body.begin());
+    if (s.freed) {
+      rewriter.setInsertionPoint(body.getTerminator());
+      memref::DeallocOp::create(rewriter, s.kept.getLoc(), s.kept.getResult());
+    }
+  }
+}
+
+DiagnosedSilenceableFailure
+transform::ReuseHerdAllocsOp::apply(transform::TransformRewriter &rewriter,
+                                    transform::TransformResults &results,
+                                    transform::TransformState &state) {
+  SmallVector<Operation *> targets;
+  std::optional<StringRef> keep;
+  if (getKeep())
+    keep = *getKeep();
+  for (Operation *op : state.getPayloadOps(getTarget())) {
+    auto herd = dyn_cast<xilinx::air::HerdOp>(op);
+    if (!herd)
+      return emitDefiniteFailure() << "target must be an air.herd";
+    reuseHerdAllocs(rewriter, herd, keep);
+    targets.push_back(op);
+  }
+  results.set(llvm::cast<OpResult>(getResult()), targets);
+  return DiagnosedSilenceableFailure::success();
 }
 
 DiagnosedSilenceableFailure
@@ -5272,10 +5611,42 @@ void transform::FuseTruncfLinalgOp::getEffects(
 // ReuseInputAsInitOp
 //===----------------------------------------------------------------------===//
 
+// Returns true if `v` is a region iter_arg of the scf.for that directly
+// contains `op`, and `op` is its only user.
+static bool carriedOnlyInto(Value v, Operation *op) {
+  auto arg = dyn_cast<BlockArgument>(v);
+  auto loop = dyn_cast_if_present<scf::ForOp>(op->getParentOp());
+  if (!arg || !loop || arg.getOwner() != loop.getBody() ||
+      !llvm::is_contained(loop.getRegionIterArgs(), arg))
+    return false;
+  return llvm::all_of(arg.getUsers(),
+                      [&](Operation *user) { return user == op; });
+}
+
 DiagnosedSilenceableFailure transform::ReuseInputAsInitOp::applyToOne(
     transform::TransformRewriter &rewriter, linalg::LinalgOp target,
     transform::ApplyToEachResultList &results,
     transform::TransformState &state) {
+  if (getCarried()) {
+    // A target without a carried input is left unchanged.
+    bool any = target.hasPureTensorSemantics() &&
+               target.getNumDpsInits() == 1 &&
+               target.getNumParallelLoops() == target.getNumLoops() &&
+               !target.payloadUsesValueFromOperand(target.getDpsInitOperand(0));
+    if (any) {
+      OpOperand *out = target.getDpsInitOperand(0);
+      any = llvm::any_of(target.getDpsInputOperands(), [&](OpOperand *in) {
+        return in->get().getType() == out->get().getType() &&
+               target.getMatchingIndexingMap(in) ==
+                   target.getMatchingIndexingMap(out) &&
+               carriedOnlyInto(in->get(), target);
+      });
+    }
+    if (!any) {
+      results.push_back(target);
+      return DiagnosedSilenceableFailure::success();
+    }
+  }
   if (!target.hasPureTensorSemantics() || target.getNumDpsInits() != 1)
     return emitDefaultSilenceableFailure(target)
            << "expected a linalg op on tensors with one output";
@@ -5289,7 +5660,8 @@ DiagnosedSilenceableFailure transform::ReuseInputAsInitOp::applyToOne(
   auto fits = [&](OpOperand *in) {
     return in->get().getType() == out->get().getType() &&
            target.getMatchingIndexingMap(in) ==
-               target.getMatchingIndexingMap(out);
+               target.getMatchingIndexingMap(out) &&
+           (!getCarried() || carriedOnlyInto(in->get(), target));
   };
   OpOperand *in = nullptr;
   if (std::optional<uint64_t> i = getInput()) {
@@ -7542,8 +7914,9 @@ static Value memrefRoot(Value v) {
   return v;
 }
 
-// Whether the memrefs viewing the roots `a` and `b` may overlap: unless they
-// are two allocations, or an allocation and a function's argument.
+// Returns true if memrefs rooted at `a` and `b` may overlap. They do not if
+// they are two allocations, an allocation and a function argument, or two
+// function arguments one of which is marked `llvm.noalias`.
 static bool mayAlias(Value a, Value b) {
   if (a == b)
     return true;
@@ -7555,9 +7928,20 @@ static bool mayAlias(Value a, Value b) {
     return arg && arg.getOwner()->isEntryBlock() &&
            isa<FunctionOpInterface>(arg.getOwner()->getParentOp());
   };
+  auto isNoAlias = [&](Value v) {
+    if (!isFuncArg(v))
+      return false;
+    auto arg = cast<BlockArgument>(v);
+    return static_cast<bool>(
+        cast<FunctionOpInterface>(arg.getOwner()->getParentOp())
+            .getArgAttr(arg.getArgNumber(),
+                        LLVM::LLVMDialect::getNoAliasAttrName()));
+  };
   if (isAlloc(a) && (isAlloc(b) || isFuncArg(b)))
     return false;
   if (isAlloc(b) && isFuncArg(a))
+    return false;
+  if (isFuncArg(a) && isFuncArg(b) && (isNoAlias(a) || isNoAlias(b)))
     return false;
   return true;
 }
