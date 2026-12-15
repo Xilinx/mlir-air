@@ -13,8 +13,10 @@
 #include <immintrin.h>
 #include <math.h>
 #include <omp.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define A_NQ 16
 #define A_NKV 2
@@ -311,4 +313,261 @@ void idx_select(const float *score, int lds, int P0, int L, int pool, int topk,
     free(idx);
     free(keep);
   }
+}
+
+// keys j < nk of the block: rows pos[j] (or j0 + j without pos) of k and v,
+// bf16 [n][ldk], KV head kvh; as ab_load
+static void ab_load_bf16(const uint16_t *k, const uint16_t *v, int ldk, int kvh,
+                         const int *pos, int j0, int nk, attn_scr *w) {
+  for (int j = 0; j < AK; j++) {
+    if (j < nk) {
+      long r = pos ? pos[j] : j0 + j;
+      const uint16_t *kr = k + r * ldk + kvh * A_DH;
+      const uint16_t *vr = v + r * ldk + kvh * A_DH;
+      for (int d = 0; d < A_DH; d += 16) {
+        __m512 kf = _mm512_castsi512_ps(
+            _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                  (const __m256i *)(kr + d))),
+                              16));
+        _mm512_store_ps(w->v + j * A_DH + d,
+                        _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_cvtepu16_epi32(
+                                _mm256_loadu_si256((const __m256i *)(vr + d))),
+                            16)));
+        float tmp[16];
+        _mm512_storeu_ps(tmp, kf);
+        for (int i = 0; i < 16; i++)
+          w->kt[(d + i) * AK + j] = tmp[i];
+      }
+    } else {
+      memset(w->v + j * A_DH, 0, A_DH * 4);
+      for (int d = 0; d < A_DH; d++)
+        w->kt[d * AK + j] = 0.0f;
+    }
+  }
+}
+
+// One decode token's attention, the keys split among the threads.
+//   q, g  [NQ DH] float: the query (normed, rotated) and the output gate
+//   k, v  bf16 [rows][ldk]: KV head h at h DH
+//   sel   the n rows the token attends to (NULL: rows 0 .. n - 1)
+//   o     [NQ DH] float: sigmoid(gate) * softmax(q k^T / sqrt(DH)) v, or
+//         without the gate when g is NULL
+// Each thread runs both KV heads' rows over its share of the keys; the
+// shares' running maxima, sums and outputs are merged at the end.
+void attn_decode(const float *q, const float *g, const uint16_t *k,
+                 const uint16_t *v, int ldk, const int *sel, int n, float *o,
+                 int nt) {
+  static attn_scr *scr[256];
+  static float *part_o;
+  static float part_m[256][A_NQ], part_l[256][A_NQ];
+  if (!part_o)
+    part_o = aligned_alloc(64, sizeof(float) * 256 * A_NQ * A_DH);
+  const float scale = 1.0f / sqrtf((float)A_DH);
+  // whole key blocks per thread, at most nt shares
+  const int blocks = (n + AK - 1) / AK;
+  const int shares = blocks < nt ? blocks : nt;
+#pragma omp parallel num_threads(shares)
+  {
+    const int me = omp_get_thread_num();
+    if (!scr[me])
+      scr[me] = aligned_alloc(64, sizeof(attn_scr));
+    attn_scr *w = scr[me];
+    const int b0 = (int)((long)blocks * me / shares);
+    const int b1 = (int)((long)blocks * (me + 1) / shares);
+    for (int kvh = 0; kvh < A_NKV; kvh++) {
+      ab_begin(q, A_NQ * A_DH, 0, AG, kvh, scale, w);
+      for (int b = b0; b < b1; b++) {
+        const int kb = b * AK, nk = n - kb < AK ? n - kb : AK;
+        ab_load_bf16(k, v, ldk, kvh, sel ? sel + kb : NULL, kb, nk, w);
+        ab_scores(w, AG);
+        for (int r = 0; r < AG; r++)
+          ab_softmax(w, r, nk);
+        ab_pv(w, AG, nk);
+      }
+      for (int r = 0; r < AG; r++) {
+        const int h = kvh * AG + r;
+        part_m[me][h] = w->m[r];
+        part_l[me][h] = w->l[r];
+        memcpy(part_o + ((long)me * A_NQ + h) * A_DH, w->o + r * A_DH,
+               A_DH * 4);
+      }
+    }
+  }
+  for (int h = 0; h < A_NQ; h++) {
+    float mx = -1e30f;
+    for (int s = 0; s < shares; s++)
+      mx = part_m[s][h] > mx ? part_m[s][h] : mx;
+    float l = 0.0f;
+    float acc[A_DH];
+    for (int d = 0; d < A_DH; d++)
+      acc[d] = 0.0f;
+    for (int s = 0; s < shares; s++) {
+      const float a = expf(part_m[s][h] - mx);
+      l += part_l[s][h] * a;
+      const float *po = part_o + ((long)s * A_NQ + h) * A_DH;
+      for (int d = 0; d < A_DH; d++)
+        acc[d] += po[d] * a;
+    }
+    const float inv = 1.0f / l;
+    for (int d = 0; d < A_DH; d++)
+      o[h * A_DH + d] =
+          acc[d] * inv * (g ? 1.0f / (1.0f + expf(-g[h * A_DH + d])) : 1.0f);
+  }
+}
+
+// ---- a decode attention layer's host side, in one call (Q4Decoder.attend):
+// the NPU's buffers are host memory it writes and reads without the host's
+// syncs, so the lines are written back and evicted here (_mm_clflush), as
+// FastFlowLM's persistent decode does.
+
+#define I_NH 4
+#define I_DH 128
+
+static void flush_lines(const void *p, size_t n) {
+  for (size_t i = 0; i < n; i += 64)
+    _mm_clflush((const char *)p + i);
+  _mm_clflush((const char *)p + n - 1);
+  _mm_mfence();
+}
+
+// bf2f, f2bf: q35_host.c's (round to nearest even)
+
+// y[0:dh] = rope(x / rms(x) * w) at position pos (rotate-half on the first
+// 64 dims), in double, as hc_host.head_norm_rope
+static void norm_rope_head(float *y, const double *x, const float *w, int dh,
+                           double eps, double theta, long pos) {
+  double ss = 0.0;
+  for (int i = 0; i < dh; i++)
+    ss += x[i] * x[i];
+  const double r = 1.0 / sqrt(ss / dh + eps);
+  double m[A_DH];
+  for (int i = 0; i < dh; i++)
+    m[i] = x[i] * r * w[i];
+  for (int i = 0; i < 32; i++) {
+    const double f = (double)pos * pow(theta, -(2.0 * i) / 64.0);
+    const double c = (double)(float)cos(f), s = (double)(float)sin(f);
+    y[i] = (float)(m[i] * c - m[i + 32] * s);
+    y[i + 32] = (float)(m[i + 32] * c + m[i] * s);
+  }
+  for (int i = 64; i < dh; i++)
+    y[i] = (float)m[i];
+}
+
+// One attention layer's answer for the token at position L - 1.
+//   att   the layer's row of ATT: bf16 q | k | v projections [DQ + 2 DK]
+//   ixo   the layer's row of IXO: bf16 [2][round] (query heads, raw key)
+//   kc vc the layer's bf16 caches [rows][DK]; pools [rows / 4 + 1][I_DH]
+//   pend  [4][I_DH] the unfinished pool's raw keys, *npend of them
+//   ob    OB row 0 [DQ] bf16, cmd CMD word 0, set to seq once ob is out
+// Waits (until timeout_s) for the first and last words of att and of ixo's
+// second round to lose the sentinel the host put there. Returns 0, or -1 on
+// the timeout.
+int attend_layer(const uint16_t *att, const uint16_t *ixo, int round,
+                 uint16_t *kc, uint16_t *vc, float *pools, float *pend,
+                 int *npend, const float *qn, const float *kn, const float *iqn,
+                 const float *ikn, int L, double eps, double theta, int topk,
+                 uint16_t *ob, int32_t *cmd, int32_t seq, uint16_t sent,
+                 double timeout_s, int nt) {
+  const int dq = A_NQ * A_DH, dk = A_NKV * A_DH, P = L - 1;
+  const uint16_t *raw = ixo + round;
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  for (;;) {
+    _mm_clflush(att);
+    _mm_clflush(att + dq + 2 * dk - 1);
+    _mm_clflush(raw);
+    _mm_clflush(raw + round - 1);
+    _mm_mfence();
+    if (att[0] != sent && att[dq + 2 * dk - 1] != sent && raw[0] != sent &&
+        raw[round - 1] != sent)
+      break;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if ((t1.tv_sec - t0.tv_sec) + 1e-9 * (t1.tv_nsec - t0.tv_nsec) > timeout_s)
+      return -1;
+  }
+  flush_lines(att, (size_t)(dq + 2 * dk) * 2);
+  flush_lines(ixo, (size_t)2 * round * 2);
+
+  // q and k normed and roped; the token's key and value into the caches
+  static float q[A_NQ * A_DH];
+  double x[A_DH];
+  for (int h = 0; h < A_NQ; h++) {
+    for (int i = 0; i < A_DH; i++)
+      x[i] = bf2f(att[h * A_DH + i]);
+    norm_rope_head(q + h * A_DH, x, qn, A_DH, eps, theta, P);
+  }
+  for (int h = 0; h < A_NKV; h++) {
+    float k[A_DH];
+    for (int i = 0; i < A_DH; i++)
+      x[i] = bf2f(att[dq + h * A_DH + i]);
+    norm_rope_head(k, x, kn, A_DH, eps, theta, P);
+    for (int i = 0; i < A_DH; i++)
+      kc[(long)P * dk + h * A_DH + i] = f2bf(k[i]);
+  }
+  memcpy(vc + (long)P * dk, att + dq + dk, (size_t)dk * 2);
+
+  // the raw indexer key; at a pool's fourth, the pool (hc_host.idx_pool)
+  for (int i = 0; i < I_DH; i++)
+    pend[*npend * I_DH + i] = bf2f(raw[i]);
+  if (++*npend == 4) {
+    const int b = P / 4;
+    for (int i = 0; i < I_DH; i++)
+      x[i] = ((double)pend[i] + pend[I_DH + i] + pend[2 * I_DH + i] +
+              pend[3 * I_DH + i]) /
+             4.0;
+    norm_rope_head(pools + (long)b * I_DH, x, ikn, I_DH, eps, theta, 4L * b);
+    *npend = 0;
+  }
+
+  // past the dense range: the indexer's query, its pools' scores, the top
+  // pools (idx_select)
+  const int nv = L / 4;
+  static int off[2];
+  static int *sel;
+  static float *score;
+  static int cap;
+  const int *keys = NULL;
+  int n = L;
+  if (nv > topk) {
+    if (nv > cap) {
+      cap = nv;
+      score = realloc(score, sizeof(float) * cap);
+      if (!sel)
+        sel = malloc(sizeof(int) * (topk * 4 + 4));
+    }
+    static float iq[I_NH * I_DH];
+    for (int h = 0; h < I_NH; h++) {
+      for (int i = 0; i < I_DH; i++)
+        x[i] = bf2f(ixo[h * I_DH + i]);
+      norm_rope_head(iq + h * I_DH, x, iqn, I_DH, eps, theta, P);
+    }
+    const float scale = 1.0f / sqrtf((float)I_DH);
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int b = 0; b < nv; b++) {
+      const float *pb = pools + (long)b * I_DH;
+      float s = 0.0f;
+      for (int h = 0; h < I_NH; h++) {
+        __m512 acc = _mm512_setzero_ps();
+        for (int i = 0; i < I_DH; i += 16)
+          acc = _mm512_fmadd_ps(_mm512_loadu_ps(iq + h * I_DH + i),
+                                _mm512_loadu_ps(pb + i), acc);
+        const float d = _mm512_reduce_add_ps(acc);
+        s += d > 0.0f ? d : 0.0f;
+      }
+      score[b] = s * scale;
+    }
+    idx_select(score, nv, P, 1, 4, topk, off, sel, nt);
+    keys = sel;
+    n = off[1];
+  }
+
+  static float o[A_NQ * A_DH];
+  attn_decode(q, NULL, kc, vc, dk, keys, n, o, nt);
+  for (int i = 0; i < dq; i++)
+    ob[i] = f2bf(o[i]);
+  flush_lines(ob, (size_t)dq * 2);
+  cmd[0] = seq;
+  flush_lines(cmd, 4);
+  return 0;
 }

@@ -40,17 +40,16 @@
 # (hc_host.head_mix), and the LM head ELF (lm_head.py) takes that x with its
 # norm weight set to rms(x), the identity: Qwen4 has no final norm.
 #
-# The sparse-attention indexer (FastFlowLM's attn_block; kernels/indexer.cc):
-# the attention layer's indexer projections run on the array (RG_IDX rounds
-# in its unused q k v rounds) to the indexer core (2, 5), which norms and
-# ropes the query heads, scores the layer's pools, selects the top IDX_TOPK
-# and sends the selection to both qk cores (attn_qk_blk_sel masks the keys
-# of the pools it drops), and sends the token's raw key out. The host keeps
-# the pools: when a pool's four raw keys are in, its mean, normed and roped
-# at the pool's start, into the indexer blocks
-# in front of the K rows (idx_layout), which memtile 3 streams to the
-# indexer core before the keys. Until a position has more than IDX_TOPK
-# complete pools (P < IDX_DENSE) every pool is selected.
+# The attention layers' attention runs on the host, as FastFlowLM's decode
+# does it (attn_block, attn_decode), in one dispatch with the layers: one
+# core sends the layer's q, k, v projections out and the indexer core its
+# projections (the indexer's rounds run on the array in the unused q k v
+# rounds); the host norms and ropes q and k, keeps the KV caches and the
+# indexer's pools, selects the top IDX_TOPK pools past the dense range and
+# attends (Q4Decoder.attend), writes the output and then a sequence number,
+# which two cores read in a loop (core-started transfers) and pass on to the
+# gate core.
+import ctypes
 import os
 import sys
 import time
@@ -74,20 +73,10 @@ import hc_host as H  # noqa: E402
 import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
-from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
-
-# Qwen3.6's RoPE row (its kernel test's rope_weights), on this model's sizes
-sys.path.insert(0, str(HERE.parent / "qwen36_35b_a3b_q4nx" / "kernel_tests"))
-W.Qwen36Q4nx = W.Qwen4Q4nx
-sys.modules.setdefault("qwen36_35b_a3b_q4nx_weights", W)
-from rope import rope_weights  # noqa: E402
-from rope_core import rope_compute  # noqa: E402
-
-sys.path.pop(0)
 
 # ---- sizes and the tile map (Qwen3.6's, gdn_layer.py / attn_layer.py)
 R, RB, CB, BB = 4, 32, 256, W.UNIT
@@ -101,8 +90,14 @@ COLUMNS, ASM = [0, 1, 6, 7], 2
 HC_AT, ROPE_AT, GATE_AT = (2, 2), (2, 3), (2, 4)
 CONV_AT, AB_AT, STEP_COL = (5, 2), (5, 3), 4
 ROUTER_AT, GLU_AT = (5, 4), (5, 5)
-CU_LOC = [(3, 2), (3, 4)]  # each attention unit's qk core; its kv core above
-IDX_AT = (2, 5)  # the sparse-attention indexer (attention layers)
+# the host's attention: the cores reading its answer (neighbours: they share
+# L1), and the core sending the indexer's projections out
+ISSUE_AT, RECV_AT = (3, 2), (3, 3)
+IDX_AT = (2, 5)
+# bounds of the read loop for the host's answer (POLL_MAX ** POLL_DEPTH reads)
+POLL_MAX, POLL_DEPTH = 64, 3
+# the array's output round: the indexer's query heads fill one
+IDX_ROUND = W.IDX_NH * W.IDX_DH
 CONV, GATE, HCC, GLU, ROPE, ROUTER, IDX = range(7)  # the array's consumers
 I, E, TURNS = W.I_EXP, W.N_EXPERTS, W.TOP_K // 4
 DH, NQ, NKV = W.DH, W.NQ, W.NKV
@@ -179,21 +174,11 @@ for _n, _sz in (
 MISC_LEN = _at
 
 
-def idx_layout(maxl):
-    """(NPB, NPOOL, NPR): the indexer's pool blocks (16 K rows each, 32
-    float32 pools of IDX_DH), its selection's length, the K plane's rows in
-    front of the keys (a block of the query's weights, then the pool blocks)."""
-    npb = -(-maxl // (4 * 32))
-    return npb, 32 * npb, 16 * (npb + 1)
-
-
-def build_module(waves, maxl):
-    """`waves` x (3 GDN layers, then an attention one), for a context of up to
-    `maxl` positions."""
+def build_module(waves):
+    """`waves` x (3 GDN layers, then an attention one). The attention runs on
+    the host, so the module does not depend on the context length."""
     pw, ngw = PER_WAVE, NG_WAVE
     nl, ng = pw * waves, ngw * waves
-    assert maxl % 16 == 0
-    nb = maxl // 16
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
@@ -226,22 +211,12 @@ def build_module(waves, maxl):
     # a mixer's up projection, its sigmoid applied (one column block)
     q8sig = k_("mvm", "q8h_step_sig", [i32])
     bf16u = k_("mvm", "bf16_step", [i32])  # the indexer's projections
-    i_q = k_("indexer", "idx_q")
-    i_score = k_("indexer", "idx_score_blk", [i32, i32])
-    i_cur = k_("indexer", "idx_pool_cur", [i32])
-    i_sel = k_("indexer", "idx_select_at", [i32, i32])
     assert NU_HU == 2
     r_slot = k_("router", "router_slot", [i32, i32, i32])
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
-    qk = k_("attn_qk", "attn_qk_blk_sel", [i32, i32])
-    # the values of the keys no head weights (a dropped pool's) zeroed before
-    # BFP16 blocks of 8 keys share an exponent (attn_kv_sel.cc)
-    kv = k_("attn_kv_sel", "attn_kv_blk_sel", [i32, i32])
-    fin = k_("attn_kv_sel", "attn_kv_fin")
-    o_nat = k_("attn_kv_sel", "o_natural")
     # the shared cores' kernels; the GDN output gate is sigmoid(z)
     K = types.SimpleNamespace(
         r_topk=r_topk,
@@ -267,6 +242,7 @@ def build_module(waves, maxl):
         shared_x=True,
     )
 
+    assert arr.round == IDX_ROUND, arr.round
     WE = air.tensor([nl * E, G_EXP, R, BB], ui8)
     # [wave][layer] streams, as HC core records: a wave takes its input from
     # its predecessor's last layer
@@ -277,16 +253,19 @@ def build_module(waves, maxl):
     PLR = air.tensor([waves, pw, H.N_PLE, H.REC], f32)
     CWI = air.tensor([ng, NCH, 7 * HD], bf16)
     SI = air.tensor([ng, NV // 2, 2, R, HD * 32], f32)
-    # an attention layer's K plane starts with NPR rows of the indexer's
-    # blocks (idx_layout); the V plane's are unused
-    NPB, NPOOL, NPR = idx_layout(maxl)
-    KV = air.tensor([waves, 2, NPR + maxl, DK], bf16, inout=True)
-    RW = air.tensor([waves, 3 * DH], bf16)
+    # an attention layer's q, k and v projections, out to the host, which
+    # norms and ropes them, keeps the KV cache and runs the attention
+    ATT = air.tensor([waves, DQ + 2 * DK], bf16)
     CWO = air.tensor([ng, NCH, 7 * HD], bf16)
     SO = air.tensor([ng, NV // 2, 2, R, HD * 32], f32)
-    # the attention layers' raw indexer keys of the token (bf16)
-    RAWK = air.tensor([waves, W.IDX_DH], bf16)
-    SEQ = air.tensor([], i32, name="L")
+    # the attention layers' indexer projections of the token: the query
+    # heads' round, then the raw key's
+    IXO = air.tensor([waves, 2, IDX_ROUND], bf16)
+    # the host's answer to an attention layer: CMD word 0 is the sequence
+    # number (lbase + 1 for the wave), written after OB, the attention output
+    # (natural head order)
+    CMD = air.tensor([1, 16], i32)
+    OB = air.tensor([1, DQ], bf16)
 
     ch = air.channel
     pkt = dict(channel_type="npu_dma_packet")
@@ -301,13 +280,8 @@ def build_module(waves, maxl):
     s_l3b, s_l3ob = ch("SL3B"), ch("SL3OutB")  # odd heads (GD.state_memtile)
     m_dn, o_in = ch("MDn"), ch("OIn")
     og_ch = ch("OG", **pkt)
-    rw_in = ch("RwIn")
-    q_bc = ch("QBc", size=[1], broadcast_shape=[NCU])
-    k_out, v_out = ch("KOut", **pkt), ch("VOut", **pkt)
-    k_rd, v_rd = ch("KRd"), ch("VRd")
-    idx_in, raw_out = ch("IdxIn"), ch("RawOut")
-    sel_ch = ch("Sel", size=[1], broadcast_shape=[NCU])
-    k_cu, v_cu = ch("KCu", size=[NCU]), ch("VCu", size=[NCU])
+    att_out, raw_out = ch("AttOut"), ch("RawOut")
+    poll, ob_in = ch("Poll"), ch("OBIn")
     arr.channels(n_dests=7)
 
     with air.launch(name="decode", repeat=waves) as launch:
@@ -315,8 +289,7 @@ def build_module(waves, maxl):
         def body(w):
             ebase = air.rtp(w * (pw * E))
             lbase = air.rtp(w * pw)
-            Lp = air.rtp(SEQ.value)
-            with air.segment(name="seg", params=[ebase, lbase, Lp]) as seg:
+            with air.segment(name="seg", params=[ebase, lbase]) as seg:
 
                 @seg.body
                 def _():
@@ -375,28 +348,6 @@ def build_module(waves, maxl):
                         og_ch.get(og)
                         o_in.put(dnw3)
                         o_in.put(og)
-                    km, vm = l2([16, DK], 3), l2([16, DK], 3)
-                    # the K plane: the indexer's blocks (its weights, then
-                    # the pools), then the keys, every block to the indexer
-                    # core and to both qk cores, each skipping what it does
-                    # not read (a memtile DMA cycles over its buffers: two
-                    # consumers taking turns at one buffer would race)
-                    for _b in air.sequential(0, NPB + 1 + nb):
-                        k_rd.get(km)
-                        idx_in.put(km)
-                        for u in range(NCU):
-                            kh = km.reshape(16, DK // 8, 8)[
-                                :, u * DH // 8 : (u + 1) * DH // 8, :
-                            ]
-                            k_cu.put(kh.transpose(1, 0, 2), indices=[u])
-                    for _b in wave_loop(nb):
-                        v_rd.get(vm)
-                        for u in range(NCU):
-                            vh = vm.reshape(2, 8, DK // 8, 8)[
-                                :, :, u * DH // 8 : (u + 1) * DH // 8, :
-                            ]
-                            v_cu.put(vh.transpose(0, 2, 1, 3), indices=[u])
-
                     # ---- memtile 4: the GDN state, head by head
                     G = types.SimpleNamespace(R=R, HD=HD, NV=NV)
                     GD.state_memtile(
@@ -547,88 +498,37 @@ def build_module(waves, maxl):
                     gtc = types.SimpleNamespace(GATE_AT=GATE_AT, RG_Z=RG_Z, HD=HD)
                     GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), K, GATE)
 
-                    # ---- RoPE (attention layers)
-                    with herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as hr:
+                    # ---- the attention layer's q, k, v projections, as the
+                    # array gives them, to the host (it norms and ropes them)
+                    with herd("qkv", ROPE_AT) as hr:
 
                         @hr.body
                         def _(tx):
                             p = hr.private()
                             u = air.alloc([arr.round], bf16, scope=p, vector=16)
-                            qkv = air.alloc(
-                                [RG_QKV * arr.round], bf16, scope=p, vector=16
-                            )
-                            rw = air.alloc([3 * DH], bf16, scope=p, vector=16)
-                            q = air.alloc([DQ], bf16, scope=p, vector=16)
-                            qp = air.alloc([DQ], bf16, scope=p, vector=8)
-                            k = air.alloc([DK], bf16, scope=p, vector=16)
-                            v = air.alloc([DK], bf16, scope=p, vector=16)
-                            rw_in.get(rw)
+                            qkv = air.alloc([DQ + 2 * DK], bf16, scope=p, vector=16)
                             for jj in air.sequential(0, RG_KV):
                                 arr.out_y.get(u, indices=[0, ROPE])
                                 DL.copy_round(qkv, u, RG_Q + jj)
                             for jj in air.sequential(0, RG_Q):
                                 arr.out_y.get(u, indices=[0, ROPE])
                                 DL.copy_round(qkv, u, jj)
-                            rope_compute(
-                                q,
-                                k,
-                                v,
-                                qkv,
-                                rw,
-                                p,
-                                dh=DH,
-                                rope_dim=W.ROPE_DIM,
-                                kv_heads=NCU,
-                                q_per_group=QH,
-                                q_pad=0,
-                                qk_norm="head",
-                                eps=W.EPS,
-                            )
-                            DL.q_pack(qp, q, NCU, QH, DH)
-                            q_bc.put(qp, indices=[0])
-                            k_out.put(k)
-                            v_out.put(v)
+                            att_out.put(qkv)
 
-                    # ---- the sparse-attention indexer (attention layers)
-                    with herd("idx", IDX_AT, params=[Lp]) as hx:
+                    # ---- the indexer's projections (attention layers): the
+                    # query heads' round and the raw key's, to the host
+                    with herd("idx", IDX_AT) as hx:
 
                         @hx.body
                         def _(tx):
                             p = hx.private()
                             u = air.alloc([arr.round], bf16, scope=p)
-                            blk = air.alloc(
-                                [16 * DK], bf16, scope=p
-                            )  # float32 [32][IDX_DH]
-                            q = air.alloc([W.IDX_NH * W.IDX_DH], f32, scope=p)
-                            sc = air.alloc([NPOOL], f32, scope=p)
-                            sel = air.alloc([NPOOL], ui8, scope=p)
-                            rawb = air.alloc([W.IDX_DH], bf16, scope=p)
-                            cur = air.alloc([W.IDX_DH], f32, scope=p)
-                            # the query's weights [q_norm | cos | sin], then
-                            # its projections' rounds: the heads, the key
-                            idx_in.get(blk)
+                            ix = air.alloc([2 * arr.round], bf16, scope=p)
                             arr.out_y.get(u, indices=[0, IDX])
-                            i_q(q, u, blk)
+                            ix[0 : arr.round] = u[:]
                             arr.out_y.get(u, indices=[0, IDX])
-                            # out from a buffer of its own (a put from u,
-                            # which takes two gets, waits on both)
-                            rawb[:] = u[0 : W.IDX_DH]
-                            raw_out.put(rawb)
-                            # the pool this token completes, from the weight
-                            # block still in blk
-                            i_cur(cur, blk, u, Lp)
-                            for pb in air.sequential(0, NPB):
-                                idx_in.get(blk)
-                                i_score(sc, q, cur, blk, pb, Lp)
-                            i_sel(sel, sc, Lp, NPOOL)
-                            sel_ch.put(sel, indices=[0])
-                            # the keys follow on the same stream: skipped,
-                            # each read into junk (a get needs a use in the
-                            # loop body to be issued every trip)
-                            junk = air.alloc([16], bf16, scope=p)
-                            for _b in air.sequential(0, nb):
-                                idx_in.get(blk)
-                                junk[:] = blk[0:16]
+                            ix[arr.round :] = u[:]
+                            raw_out.put(ix)
 
                     # ---- router: each layer's dense weights, then its turns
                     def logit_src(p):
@@ -809,70 +709,58 @@ def build_module(waves, maxl):
                     for r in range(R):
                         step_core(r)
 
-                    # ---- the attention units (attention layers)
-                    s_blk = [
-                        air.alloc([S_BLK], bf16, scope=seg.shared()) for _ in range(NCU)
-                    ]
-                    qsh = [
-                        air.alloc([QH * DH], bf16, scope=seg.shared())
-                        for _ in range(NCU)
-                    ]
-                    o_k1 = air.alloc([QH * DH], bf16, scope=seg.shared())
-                    o_q1 = air.alloc([QH * DH], bf16, scope=seg.shared())
+                    # ---- the host's attention (attention layers). The issuer
+                    # reads CMD again and again (a core-started transfer)
+                    # until its sequence word is the wave's, the receiver
+                    # takes each read and hands it back; then the issuer
+                    # starts the read of OB, the receiver sends it to the gate
+                    # core as the attention output. The reads are bounded
+                    # (POLL_MAX ** POLL_DEPTH): air.api has no while loop.
+                    seen = air.alloc([16], i32, scope=seg.shared())
 
-                    def unit(c, col, row):
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                    def polled(cmd, lb, body):
+                        def nest(d):
+                            for _a in air.sequential(0, POLL_MAX):
+                                with air.ops.branch(cmd[0] < lb.as_index() + 1):
+                                    if d > 1:
+                                        nest(d - 1)
+                                    else:
+                                        body()
 
-                            @hq.body
-                            def _(tx):
-                                p = hq.private()
-                                q = air.alloc([QH * DH], bf16, scope=p)
-                                kb = air.alloc([BLK], bf16, scope=p)
-                                mm = air.alloc([16], bf16, scope=p)
-                                cc = air.alloc([8], f32, scope=p)
-                                sel = air.alloc([NPOOL], ui8, scope=p)
-                                q[:] = qsh[c][:]
-                                # the indexer's blocks come first: skipped,
-                                # each read into junk (as the indexer core's
-                                # keys are)
-                                junk = air.alloc([16], bf16, scope=p)
-                                for _b in air.sequential(0, NPB + 1):
-                                    k_cu.get(kb, indices=[c])
-                                    junk[:] = kb[0:16]
-                                sel_ch.get(sel, indices=[c])
-                                for b in air.sequential(0, nb):
-                                    k_cu.get(kb, indices=[c])
-                                    qk(q, kb, mm, cc, sel, s_blk[c], b, Lp)
-                                if c == 1:
-                                    o_q1[:] = o_k1[:]
+                        air.ops.fill(cmd, 0)
+                        nest(POLL_DEPTH)
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                    with herd("issuer", ISSUE_AT, params=[lbase]) as hi:
 
-                            @hk.body
-                            def _(tx):
-                                p = hk.private()
-                                vb = air.alloc([BLK], bf16, scope=p)
-                                yy = air.alloc([QH * DH], f32, scope=p)
-                                ll = air.alloc([16], f32, scope=p)
-                                o = air.alloc([QH * DH], bf16, scope=p)
-                                on = air.alloc([QH * DH], bf16, scope=p)
-                                qf = air.alloc([DQ], bf16, scope=p)
-                                q_bc.get(qf, indices=[c])
-                                qsh[c][:] = qf[c * QH * DH : (c + 1) * QH * DH]
-                                for b in air.sequential(0, nb):
-                                    v_cu.get(vb, indices=[c])
-                                    kv(s_blk[c], vb, yy, ll, b, Lp)
-                                fin(yy, ll, o)
-                                o_nat(on, o)
-                                if c == 1:
-                                    o_k1[:] = on[:]
-                                else:
-                                    qf[0 : QH * DH] = on[:]
-                                    qf[QH * DH :] = o_q1[:]
-                                    og_ch.put(qf)
+                        @hi.body
+                        def _(tx):
+                            p = hi.private()
+                            cmd = air.alloc([16], i32, scope=p)
+                            zero = air.alloc([16], i32, scope=p)
+                            air.ops.fill(zero, 0)
 
-                    for c, (col, row) in enumerate(CU_LOC):
-                        unit(c, col, row)
+                            def read():
+                                poll.put(CMD[zero[0], :])
+                                cmd[:] = seen[:]
+
+                            polled(cmd, lbase, read)
+                            ob_in.put(OB[zero[0], :])
+
+                    with herd("receiver", RECV_AT, params=[lbase]) as hr2:
+
+                        @hr2.body
+                        def _(tx):
+                            p = hr2.private()
+                            cmd = air.alloc([16], i32, scope=p)
+                            o = air.alloc([DQ], bf16, scope=p)
+
+                            def take():
+                                poll.get(cmd)
+                                seen[:] = cmd[:]
+
+                            polled(cmd, lbase, take)
+                            ob_in.get(o)
+                            og_ch.put(o)
 
                     # ---- host side, per wave: the conv caches out, the
                     # wave's input streams and the layers' outputs, the GDN
@@ -898,14 +786,8 @@ def build_module(waves, maxl):
                         ab_w.put(M[lay, MISC["adt"][0] : MISC["ab"][1]])
                         m_dn.put(M[lay, MISC["dnw"][0] : MISC["dnw"][1]])
                         if is_att:
-                            rw_in.put(RW[w, :])
-                            pos = Lp.as_index() - 1 + NPR
-                            k_out.get(KV[w, 0, pos, :])
-                            v_out.get(KV[w, 1, pos, :])
-                            # the K plane's NPR rows of indexer blocks, then the keys
-                            k_rd.put(KV[w, 0, :, :])
-                            v_rd.put(KV[w, 1, NPR:, :])
-                            raw_out.get(RAWK[w, :])
+                            att_out.get(ATT[w, :])
+                            raw_out.get(IXO[w, :, :])
 
         launch.body(body)
 
@@ -1050,22 +932,36 @@ def state_chunks(s):
 
 class Q4Decoder(DL.Decoder):
     """The layers' ELF and the LM head's, their buffers, and a run of each.
-    Per token the host writes the wave's input streams, the n-gram block's
-    records, the attention layers' RoPE rows and L, and swaps the conv caches'
-    and the GDN states' in and out buffers; after the layers it mixes the last
-    streams into the LM head's input."""
+    Per token the host writes the wave's input streams and the n-gram block's
+    records, and swaps the conv caches' and the GDN states' in and out
+    buffers. While the layers run it answers each attention layer (attend):
+    it keeps the KV caches and the indexer's pools, selects and attends as
+    FastFlowLM's attn_decode does. After the layers it mixes the last streams
+    into the LM head's input."""
 
     # buffer indices
-    B_WE, B_X, B_WD, B_M, B_HCR, B_PLR, B_CWI, B_SI, B_KV, B_RW, B_CWO, B_SO, B_RAWK = (
-        range(13)
-    )
+    (
+        B_WE,
+        B_X,
+        B_WD,
+        B_M,
+        B_HCR,
+        B_PLR,
+        B_CWI,
+        B_SI,
+        B_ATT,
+        B_CWO,
+        B_SO,
+        B_IXO,
+        B_CMD,
+        B_OB,
+    ) = range(14)
+    # marks the host puts in an attention layer's outputs, which the NPU's
+    # writes replace (bf16 NaN: not a value the layers produce)
+    SENT = 0xFFFF
 
     def __init__(self, arts, w, layers, waves, maxl):
         import lm_head as LM
-        from decode_elf import param_writers
-        from aie.utils.hostruntime.xrtruntime.parameter_scratchpad import (
-            ParameterScratchpad,
-        )
 
         pw = PER_WAVE
         super().__init__(waves, pw, D, LM.unpack_logits)
@@ -1097,46 +993,42 @@ class Q4Decoder(DL.Decoder):
             [conv_cache(np.zeros((3, QKV), np.float32), c) for c in self.conv_w]
         )
         s = np.zeros((ng, NV, R, HD * 32), np.float32)
-        self.npb, self.npool, self.npr = idx_layout(maxl)
-        kvc = np.zeros((waves, 2, self.npr + maxl, DK), bfloat16)
         xs = np.zeros((waves + 1, pw, HC, H.REC), np.float32)
         plr = np.zeros((waves, pw, H.N_PLE, H.REC), np.float32)
-        rw = np.zeros((waves, 3 * DH), bfloat16)
-        rawk = np.zeros((waves, W.IDX_DH), bfloat16)
-        args = [xs, None, M, hcr, plr, cw, s, kvc, rw, cw.copy(), s.copy(), rawk]
+        att = np.zeros((waves, DQ + 2 * DK), bfloat16)
+        ixo = np.zeros((waves, 2, IDX_ROUND), bfloat16)
+        cmd = np.zeros((1, 16), np.int32)
+        ob = np.zeros((1, DQ), bfloat16)
+        args = [xs, None, M, hcr, plr, cw, s, att, cw.copy(), s.copy(), ixo]
+        args += [cmd, ob]
         self.bos = [we_bo] + [wd_bo if a is None else self.bo(a) for a in args]
-        self.ctx, kern = self.kernel(arts[0])
-        self.run = self.xrt.run(kern)
-        for i, b in enumerate(self.bos):
-            self.run.set_arg(i, b)
-        params = arts[2]
-        self.params = ParameterScratchpad(self.run, str(params))
-        self.writers = param_writers(params, {"L": len(self.bos)})
-        self.xmap = np.frombuffer(self.bos[self.B_X].map(), np.float32).reshape(
-            waves + 1, pw, HC, H.REC
-        )
-        self.plmap = np.frombuffer(self.bos[self.B_PLR].map(), np.float32).reshape(
-            waves, pw, H.N_PLE, H.REC
-        )
-        self.rwmap = np.frombuffer(self.bos[self.B_RW].map(), bfloat16).reshape(
-            waves, 3 * DH
-        )
-        # the K planes' indexer blocks as float32 rows of IDX_DH: row 0 the
-        # query's weights, then pool b at row 32 + b (idx_layout)
-        self.kvrow = (self.npr + maxl) * DK * 2  # a plane's bytes
-        self.idxmap = [
-            np.frombuffer(
-                self.bos[self.B_KV].map(),
-                np.float32,
-                self.npr * DK // 2,
-                2 * i * self.kvrow,
-            ).reshape(-1, W.IDX_DH)
-            for i in range(waves)
+        decs, lart = arts
+        self.attach_layers(decs)
+        view = lambda i, dt, *shape: np.frombuffer(  # noqa: E731
+            self.bos[i].map(), dt
+        ).reshape(*shape)
+        self.xmap = view(self.B_X, np.float32, waves + 1, pw, HC, H.REC)
+        self.plmap = view(self.B_PLR, np.float32, waves, pw, H.N_PLE, H.REC)
+        self.attmap = view(self.B_ATT, np.uint16, waves, DQ + 2 * DK)
+        self.ixomap = view(self.B_IXO, np.uint16, waves, 2, IDX_ROUND)
+        self.cmdmap = view(self.B_CMD, np.int32, 1, 16)
+        self.obmap = view(self.B_OB, bfloat16, 1, DQ)
+        # the host's side of the attention layers: KV caches (bf16 bits),
+        # the indexer's pools and the unfinished pool's raw keys
+        na = len(self.idx_n)
+        self.kc = np.zeros((na, maxl, DK), np.uint16)
+        self.vc = np.zeros((na, maxl, DK), np.uint16)
+        self.pools = np.zeros((na, maxl // W.IDX_POOL + 1, W.IDX_DH), np.float32)
+        self.pend = np.zeros((na, W.IDX_POOL, W.IDX_DH), np.float32)
+        self.npend = np.zeros(na, np.int32)
+        self.hl = H.host_lib()
+        p_, i_, d_ = ctypes.c_void_p, ctypes.c_int, ctypes.c_double
+        self.hl.attend_layer.argtypes = [p_, p_, i_] + [p_] * 9
+        self.hl.attend_layer.argtypes += [i_, d_, d_, i_, p_, p_, i_, i_, d_, i_]
+        self.norms = [
+            [np.ascontiguousarray(t, np.float32) for t in (*qk, *ix)]
+            for qk, ix in zip(self.qkn, self.idx_n)
         ]
-        self.rawmap = np.frombuffer(self.bos[self.B_RAWK].map(), bfloat16).reshape(
-            waves, W.IDX_DH
-        )
-        self.idx_raw = [[] for _ in range(waves)]  # the unfinished pool's raw keys
         self.ple = H.Ple(w)
         self.ple_on = W.PLE_LAYER in layers
         # the LM head: x (bf16), its norm weight, the weights, the logits
@@ -1147,7 +1039,7 @@ class Q4Decoder(DL.Decoder):
             self.bo(LM.pack_weights(w)),
             self.bo(y),
         ]
-        self.lctx, lkern = self.kernel(arts[1])
+        self.lctx, lkern = self.kernel(lart)
         self.lrun = self.xrt.run(lkern)
         for i, b in enumerate(self.lbos):
             self.lrun.set_arg(i, b)
@@ -1156,7 +1048,7 @@ class Q4Decoder(DL.Decoder):
         """A new sequence: the caches and the states zero, the n-gram block's
         history empty."""
         xrt = self.xrt
-        for i in (self.B_KV, self.B_SI, self.B_SO):
+        for i in (self.B_SI, self.B_SO):
             m = np.frombuffer(self.bos[i].map(), np.uint8)
             m[:] = 0
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
@@ -1168,31 +1060,10 @@ class Q4Decoder(DL.Decoder):
                 cw[g] = conv_cache(np.zeros((3, QKV), np.float32), c)
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
         self.ple.reset()
-        self.idx_raw = [[] for _ in range(self.waves)]
-
-    def _idx_sync(self, i, row, n=1):
-        """Wave i's indexer rows [row, row + n) (float32 IDX_DH each) to the
-        device, as whole K rows."""
-        rb = DK * 2  # a K row's bytes: 2 indexer rows
-        lo, hi = row * W.IDX_DH * 4 // rb, -(-(row + n) * W.IDX_DH * 4 // rb)
-        self.bos[self.B_KV].sync(
-            self.xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE,
-            (hi - lo) * rb,
-            2 * i * self.kvrow + lo * rb,
-        )
-
-    def _idx_key(self, i, P, raw):
-        """Wave i's attention layer's raw indexer key at position P: at the
-        last of a pool's four, the pool into its block."""
-        self.idx_raw[i].append(np.asarray(raw, np.float32))
-        if len(self.idx_raw[i]) == W.IDX_POOL:
-            b = P // W.IDX_POOL
-            assert b < self.npool
-            self.idxmap[i][32 + b] = H.idx_pool(
-                np.stack(self.idx_raw[i]), self.idx_n[i][1], b * W.IDX_POOL
-            )
-            self._idx_sync(i, 32 + b)
-            self.idx_raw[i] = []
+        self.kc[:] = 0
+        self.vc[:] = 0
+        self.pools[:] = 0
+        self.npend[:] = 0
 
     def _set(self, tok, L):
         xrt = self.xrt
@@ -1200,34 +1071,12 @@ class Q4Decoder(DL.Decoder):
         self.xmap[0, self.pw - 1, :, :D] = x[None]
         if self.ple_on:
             self.plmap[0, W.PLE_LAYER] = self.ple.records(tok)
-        for i, (qn, kn) in enumerate(self.qkn):
-            self.rwmap[i] = rope_weights(L - 1, qn, kn).astype(bfloat16)
-        cs = H.idx_cs(L - 1)
-        # a token that completes a pool past the dense range: the pool's three
-        # earlier raw keys and its norm and RoPE, for the indexer core to make
-        # its record (indexer.cc idx_pool_cur)
-        completes = L % W.IDX_POOL == 0 and L // W.IDX_POOL > W.IDX_TOPK
-        for i, (iqn, ikn) in enumerate(self.idx_n):
-            self.idxmap[i][0, :] = 0
-            self.idxmap[i][0, : W.IDX_DH] = iqn
-            self.idxmap[i][1, :64] = cs
-            if completes:
-                assert len(self.idx_raw[i]) == W.IDX_POOL - 1
-                self.idxmap[i][2:5] = np.stack(self.idx_raw[i])
-                self.idxmap[i][5] = ikn
-                self.idxmap[i][6, :64] = H.idx_cs(L - W.IDX_POOL)
-            self._idx_sync(i, 0, 7 if completes else 2)
-        for i in (self.B_X, self.B_PLR, self.B_RW):
+        for i in (self.B_X, self.B_PLR):
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-        for name, fn in self.writers:
-            self.params.write(name, np.int32(fn({len(self.bos): L})))
-        self.params.sync()
+        self.use_read(L)
 
     def _swap(self):
-        for a, b in ((self.B_CWI, self.B_CWO), (self.B_SI, self.B_SO)):
-            self.bos[a], self.bos[b] = self.bos[b], self.bos[a]
-            self.run.set_arg(a, self.bos[a])
-            self.run.set_arg(b, self.bos[b])
+        self.swap_args((self.B_CWI, self.B_CWO), (self.B_SI, self.B_SO))
 
     def _layer_out(self, wave, j):
         """Layer j of wave `wave`'s output streams [HC, D] (float32)."""
@@ -1243,13 +1092,58 @@ class Q4Decoder(DL.Decoder):
         self.bos[self.B_X].sync(self.xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE)
         return self.xmap[1:, :, :, :D].copy()
 
+    def attend(self, i, L):
+        """Attention layer i's answer for the token at position L - 1, in
+        host C (attn_host.c attend_layer): once its q, k, v and indexer
+        projections are in, q and k normed and roped in float32, the KV
+        caches (bf16) and the pools take the token's, past the dense range
+        the indexer's top IDX_TOPK pools, attn_decode; the output into OB,
+        then the layer's sequence number into CMD."""
+        ptr = lambda a: a.ctypes.data  # noqa: E731
+        qn, kn, iqn, ikn = self.norms[i]
+        rc = self.hl.attend_layer(
+            ptr(self.attmap[i]),
+            ptr(self.ixomap[i]),
+            IDX_ROUND,
+            ptr(self.kc[i]),
+            ptr(self.vc[i]),
+            ptr(self.pools[i]),
+            ptr(self.pend[i]),
+            ptr(self.npend[i:]),
+            ptr(qn),
+            ptr(kn),
+            ptr(iqn),
+            ptr(ikn),
+            L,
+            W.EPS,
+            W.THETA,
+            W.IDX_TOPK,
+            ptr(self.obmap),
+            ptr(self.cmdmap),
+            i * self.pw + 1,
+            self.SENT,
+            5.0,
+            H.HOST_THREADS,
+        )
+        if rc:
+            raise RuntimeError(f"attention layer {i}: no q, k, v at L={L}")
+
     def step(self, tok, L):
-        """Decode token tok at position L - 1: the layers, the head mixer on
-        the host, the LM head; returns the logits."""
+        """Decode token tok at position L - 1: the layers, the host answering
+        their attention layers, the head mixer on the host, the LM head;
+        returns the logits."""
         xrt = self.xrt
         self._set(tok, L)
+        to = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
+        self.attmap[:, [0, -1]] = self.SENT
+        self.ixomap[:, 1, [0, -1]] = self.SENT
+        self.cmdmap[0, 0] = 0
+        for i in (self.B_ATT, self.B_IXO, self.B_CMD):
+            self.bos[i].sync(to)
         t0 = time.perf_counter()
         self.run.start()
+        for i in range(len(self.idx_n)):
+            self.attend(i, L)
         st = self.run.wait(120000)
         self.t_layers = time.perf_counter() - t0
         if st != xrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
@@ -1258,13 +1152,6 @@ class Q4Decoder(DL.Decoder):
         # layer's) and the last layer's, not every layer's (layers_out)
         if self.ple_on:
             self.ple.advance(self._layer_out(0, 0))
-        # the attention layers' raw indexer keys: the host keeps the pools
-        if self.idx_n:
-            self.bos[self.B_RAWK].sync(
-                xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
-            )
-            for i in range(len(self.idx_n)):
-                self._idx_key(i, L - 1, self.rawmap[i].astype(np.float32))
         logits = self.lm(
             H.head_mix(self.w, self._layer_out(self.waves - 1, self.pw - 1))
         )
@@ -1283,8 +1170,7 @@ class Q4Decoder(DL.Decoder):
         for i in range(n + 1):
             # every step is at L: the unfinished pool holds the raw keys
             # of the positions before L - 1 in it
-            pend = [np.zeros(W.IDX_DH, np.float32)] * ((L - 1) % W.IDX_POOL)
-            self.idx_raw = [list(pend) for _ in self.idx_raw]
+            self.npend[:] = (L - 1) % W.IDX_POOL
             t0 = time.perf_counter()
             self.step(int(toks[i]), L)
             tt.append(time.perf_counter() - t0)
@@ -1307,31 +1193,31 @@ class Q4Decoder(DL.Decoder):
         [3, QKV] and its state [NV, 128, 128]; the n-gram block's tokens and
         history (Qwen3.6's Q36Decoder.seed)."""
         xrt, n = self.xrt, len(ple_tokens)
-        kvm = np.frombuffer(self.bos[self.B_KV].map(), bfloat16).reshape(
-            self.waves, 2, -1, DK
-        )
         cw = np.frombuffer(self.bos[self.B_CWI].map(), bfloat16).reshape(
             len(self.conv_w), NCH, -1
         )
         s = np.frombuffer(self.bos[self.B_SI].map(), np.float32).reshape(
             len(self.conv_w), NV, R, HD * 32
         )
-        npr = self.npr
+        bits = lambda t: (  # noqa: E731
+            np.asarray(t, np.float32).astype(bfloat16).view(np.uint16)
+        )
         for i, (k, v) in enumerate(kv):
-            kvm[i, 0, npr : npr + n] = np.asarray(k, np.float32).astype(bfloat16)
-            kvm[i, 1, npr : npr + n] = np.asarray(v, np.float32).astype(bfloat16)
+            self.kc[i, :n] = bits(k)
+            self.vc[i, :n] = bits(v)
         for i, raw in enumerate(idx_raw):
             raw = np.asarray(raw, np.float32)
             nv = n // W.IDX_POOL
             for b in range(nv):
-                self.idxmap[i][32 + b] = H.idx_pool(
+                self.pools[i, b] = H.idx_pool(
                     raw[4 * b : 4 * b + 4], self.idx_n[i][1], 4 * b
                 )
-            self.idx_raw[i] = list(raw[4 * nv : n])
+            self.npend[i] = n - 4 * nv
+            self.pend[i, : n - 4 * nv] = raw[4 * nv : n]
         for g, (h, st) in enumerate(zip(conv, state)):
             cw[g] = conv_cache(np.asarray(h, np.float32), self.conv_w[g])
             s[g] = state_chunks(st)
-        for i in (self.B_KV, self.B_CWI, self.B_SI):
+        for i in (self.B_CWI, self.B_SI):
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
         self.ple.tokens = list(ple_tokens)
         self.ple.hist = np.asarray(ple_hist, np.float32).copy()
@@ -1375,24 +1261,20 @@ def compile_kernels():
         common.compile_kernel(k, act(k))
     # the router core's object alone (its logits come from the GEMV array)
     common.compile_kernel("router", ["-DROUTER_CORE_ONLY"])
-    common.compile_kernel("indexer")
-    common.compile_kernel("attn_qk", engine=True)
-    common.compile_kernel("attn_kv_sel", ["-DATTN_LAZY_RESCALE=1"], engine=True)
 
 
 def compile_all(waves, maxl):
-    """Kernels, the layers' ELF here and the LM head's in lm/."""
+    """Kernels, the layers' ELF (one, whatever the context: the host attends)
+    and the LM head's in lm/. Returns (the layers' ELFs as
+    DL.compile_reads gives them, the LM head's artifact)."""
     import lm_head as LM
 
     compile_kernels()
-    art = XRTBackend(instance_name="decode", output_format="elf").compile(
-        build_module(waves, maxl)
-    )
-    art.output_binary = os.path.abspath(art.output_binary)
+    decs = DL.compile_reads(lambda r: build_module(waves), maxl)
     here = os.getcwd()
     os.makedirs("lm", exist_ok=True)
     os.chdir("lm")
     lart = LM.compile_lm_head()
     lart.output_binary = os.path.abspath(lart.output_binary)
     os.chdir(here)
-    return art, lart, Path(here) / "params.txt"
+    return decs, lart

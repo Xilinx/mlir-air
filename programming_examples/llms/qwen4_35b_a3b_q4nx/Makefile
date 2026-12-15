@@ -57,10 +57,9 @@ KERNEL_TESTS := \
 	"mvm.py --tensor ple_value" \
 	"q36_reuse.py gdn_prep --layer 0" "q36_reuse.py gdn_prep --layer 37" \
 	"q36_reuse.py gdn_decode" "q36_reuse.py gate" "q36_reuse.py router --layer 0" \
-	"q36_reuse.py router --layer 21" "q36_reuse.py rope --layer 3" \
-	"q36_reuse.py rope --layer 39" "q36_reuse.py attn" \
+	"q36_reuse.py router --layer 21" \
 	"hcore.py" "hcore.py --layer 38 --mixer hc_ffn" \
-	"indexer.py --nv 800" "indexer.py --nv 300" "attn_sel.py" \
+	"host_attn.py" "host_attn.py --L 1025" \
 	"router_array.py --layer 0" "router_array.py --layer 21"
 
 .PHONY: compile compile-fused-prefill run verify profile profile-decode \

@@ -160,23 +160,44 @@ def rms(a):
     return a / np.sqrt((a * a).mean(-1, keepdims=True) + W.EPS)
 
 
-def idx_cs(pos):
-    """The indexer's RoPE at position pos: float32 [cos 32 | sin 32] (NEOX on
-    the first 64 of IDX_DH dims, kernels/indexer.cc)."""
+def rope_cs(pos):
+    """Qwen4's RoPE at position pos: float32 [cos 32 | sin 32], on the first
+    64 dims (rotate-half pairs i, i + 32) of an attention head and of the
+    indexer's (reference.py rope)."""
     f = pos * (1.0 / (W.THETA ** (np.arange(0, 64, 2) / 64)))
     return np.concatenate([np.cos(f), np.sin(f)]).astype(np.float32)
+
+
+def rope(m, pos):
+    """RoPE at position pos on m [..., head dim] (float64)."""
+    cs = rope_cs(pos).astype(np.float64)
+    c, s_ = cs[:32], cs[32:]
+    y = m.copy()
+    y[..., :32] = m[..., :32] * c - m[..., 32:64] * s_
+    y[..., 32:64] = m[..., 32:64] * c + m[..., :32] * s_
+    return y
+
+
+def head_norm_rope(x, norm, heads, pos):
+    """x [heads * head dim] -> rope(rms(head) * norm) at pos, float32 [heads,
+    head dim]: an attention layer's q and k, as reference.py attention takes
+    them, in float32 from the array's projections (FastFlowLM's attn_block)."""
+    h = np.asarray(x, np.float64).reshape(heads, -1)
+    return rope(rms(h) * np.asarray(norm, np.float64), pos).astype(np.float32)
 
 
 def idx_pool(raw, k_norm, start):
     """A pool of the indexer's keys: raw [IDX_POOL, IDX_DH] -> rope(rms(mean)
     * k_norm) at the pool's first position (reference.py selection), float32."""
     m = rms(np.asarray(raw, np.float64).mean(0)) * np.asarray(k_norm, np.float64)
-    cs = idx_cs(start).astype(np.float64)
-    c, s_ = cs[:32], cs[32:]
-    y = m.copy()
-    y[:32] = m[:32] * c - m[32:64] * s_
-    y[32:64] = m[32:64] * c + m[:32] * s_
-    return y.astype(np.float32)
+    return rope(m, start).astype(np.float32)
+
+
+def idx_query(qr, q_norm, pos):
+    """The indexer's query heads: qr [IDX_NH * IDX_DH] (the projection) ->
+    rope(rms(head) * q_norm) at the token's position, float32 [IDX_NH, IDX_DH]
+    (reference.py selection)."""
+    return head_norm_rope(qr, q_norm, W.IDX_NH, pos)
 
 
 class Ple:

@@ -38,6 +38,27 @@ def cos(a, b):
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
+# A greedy token other than the reference's is a near-tie, not a failure,
+# when the reference leads with its own by at most this many logits: about
+# the median lead at which the reference itself, with its GEMM inputs rounded
+# to bf16, picks the other token (README, Tests).
+NEAR_TIE = 0.2
+
+
+def same_token(nxt, rnxt, rlog, what):
+    """Whether the NPU's greedy token nxt passes against the reference's
+    rnxt (rlog its logits): equal, or a near-tie; prints any difference."""
+    if nxt == rnxt:
+        return True
+    lead = float(rlog[rnxt] - rlog[nxt])
+    tie = lead <= NEAR_TIE
+    print(
+        f"  {what}: npu {nxt} vs reference {rnxt}, the reference's logit lead "
+        f"{lead:.4f}" + (" (a near-tie)" if tie else "")
+    )
+    return tie
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--waves", type=int, default=W.N_LAYERS // Q.PER_WAVE)
@@ -154,8 +175,7 @@ def run(a, arts):
             print(
                 f"  first token {nxt} (reference {rnxt}), logits cos {cos(logits, rlog):.6f}"
             )
-            if nxt != rnxt:
-                ok = False
+            ok &= same_token(nxt, rnxt, rlog, "first token")
             nxt = rnxt
         seq.append(nxt)
         start = n
@@ -184,9 +204,7 @@ def run(a, arts):
         if i >= len(ids) - 1:
             out.append(nxt)
             if ref is not None:
-                if nxt != rnxt:
-                    ok = False
-                    print(f"  token {len(out)}: npu {nxt} vs reference {rnxt}")
+                ok &= same_token(nxt, rnxt, rlog, f"token {len(out)}")
                 nxt = rnxt  # follow the reference, so the checks stay aligned
             seq.append(nxt)
     print(f"{a.prompt!r} -> {tok.decode(out)!r}")

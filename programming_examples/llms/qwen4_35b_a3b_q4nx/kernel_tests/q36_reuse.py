@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # Run one of Qwen3.6-35B-A3B's kernel tests on Qwen4's weights: the kernels
-# Qwen4 takes unchanged (GDN prep and step, the output gates, router, RoPE,
-# attention) checked on this bundle's tensors, with the test as Qwen3.6 has
-# it. Qwen4's GDN gate is sigmoid(z) (output_gate_type), gate_sigmoid after
+# Qwen4 takes unchanged (GDN prep and step, the output gates, router) checked
+# on this bundle's tensors, with the test as Qwen3.6 has it. Qwen4's GDN gate is sigmoid(z) (output_gate_type), gate_sigmoid after
 # dn_norm: gate.py checks both kernels.
 #
 #   python q36_reuse.py <test> [its args]     e.g. q36_reuse.py router --layer 5
@@ -21,7 +20,7 @@ import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 W.Qwen36Q4nx = W.Qwen4Q4nx
 sys.modules["qwen36_35b_a3b_q4nx_weights"] = W
 
-REUSED = ("gdn_prep", "gdn_decode", "gate", "router", "rope", "attn")
+REUSED = ("gdn_prep", "gdn_decode", "gate", "router")
 
 if __name__ == "__main__":
     test = sys.argv[1]
