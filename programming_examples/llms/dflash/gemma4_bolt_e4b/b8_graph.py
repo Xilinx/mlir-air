@@ -75,7 +75,7 @@ def rope_b8(L, q, k, v, qkv, lut, scope):
 
 
 def build_module(layout, attention):
-    from common import owner_ops
+    from common import owner_ops, proj_ops
     import act_lut
     import glu_core
 
@@ -116,9 +116,7 @@ def build_module(layout, attention):
         wblk_l1 = mem(L.BLOCK_BF16)
         xblk_mm_l1 = mem(B * L.COL_BLOCK)
         yacc_mm_l1 = mem(B * L.ROW_BLOCK, f32)
-        wscr_mm_l1 = mem(L.ROW_BLOCK * L.COL_BLOCK)
         _YPAIR = 16 + L.ROW_BLOCK
-        ypair_mm_l1 = mem(_YPAIR + -_YPAIR % L.L1_VEC_BF16)
         omt_l2 = mem(B * L.DQ, space=l2)
         qkvmt_l2 = mem(B * L.M, space=l2)
         xmt_l2 = mem(B * L.XCHUNK, space=l2)
@@ -129,23 +127,22 @@ def build_module(layout, attention):
 
         fn = L.extern
 
-        mm_zero = fn("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
-        mm_acc = fn(
-            "proj_qmm_mm_acc",
-            [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1],
-            "proj_qmm.o",
-        )
-        # several requests: the mask of rows that have a token
-        mm_acc_m = None
-        if L.REQUESTS > 1:
-            mm_acc_m = fn(
-                "proj_qmm_mm_acc_m",
-                [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1, i32],
+        # Two tokens are too few for the mmul: B2 stays a C++ gemv for now,
+        # which leaves its scratch argument unused; the block stands in.
+        mm_acc = mm_acc_m = None
+        if B == 2:
+            mm_acc = fn(
+                "proj_qmm_mm_acc",
+                [xblk_mm_l1, wblk_l1, yacc_mm_l1, wblk_l1],
                 "proj_qmm.o",
             )
-        mm_flush = fn(
-            "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
-        )
+            # several requests: the mask of rows that have a token
+            if L.REQUESTS > 1:
+                mm_acc_m = fn(
+                    "proj_qmm_mm_acc_m",
+                    [xblk_mm_l1, wblk_l1, yacc_mm_l1, wblk_l1, i32],
+                    "proj_qmm.o",
+                )
         att = attention(L)
 
         # ---- channels ----
@@ -953,17 +950,27 @@ def build_module(layout, attention):
                             default_body_builder=lambda op: L.yield_([vals[-1]]),
                         )
 
-                    def _core_blk(base_cx):
-                        def body(tx, ty, _sx, _sy, arm, *mask):
-                            gcx = L.arith.addi(idx(base_cx), tx)
-                            gcy = ty
+                    def _core_blk(base_cx, blk_h):
+                        def body(tx, ty):
+                            arm = blk_h.params[0].value
+                            mask = [p.value for p in blk_h.params[1:]]
+                            scope = blk_h.private()
+                            gcx = L.arith.addi(idx(base_cx), tx.materialize())
+                            gcy = ty.materialize()
                             i2c = [idx(v) for v in L.I2P]
                             j2c = [idx(v) for v in L.J2P]
                             pktc = [idx(d) for d in L.DEST]
-                            scratch = L.AllocOp(wscr_mm_l1, [], [])
-                            scratch.operation.attributes["air.disable_alloc_sink"] = (
-                                L.UnitAttr.get()
-                            )
+                            if B == 2:
+                                scratch = None
+                            else:
+                                scratch = proj_ops.Scratch(scope)
+                                for _b in scratch.buffers():
+                                    _b.value.owner.attributes[
+                                        "air.disable_alloc_sink"
+                                    ] = L.UnitAttr.get()
+
+                            def _alloc(n, dt):
+                                return air_api.alloc([n], dt, scope=scope, vector=16)
 
                             def _mm(J2v, nw):
                                 """One round: 2 J2v x blocks, of which the
@@ -971,8 +978,8 @@ def build_module(layout, attention):
                                 nw is 0. Blocks go by pairs, each weight get in
                                 a 0/1-trip loop of the pair's bound, so the x
                                 and weight buffers keep alternating."""
-                                a_acc = L.AllocOp(yacc_mm_l1, [], [])
-                                L.CallOp(mm_zero, [a_acc, arm])
+                                a_acc = _alloc(B * L.ROW_BLOCK, api_types.f32)
+                                a_acc[:] = 0.0
                                 # x for the round only if it has weights
                                 _span = L.arith.select(
                                     L.arith.cmpi(L.arith.CmpIPredicate.ne, nw, idx(0)),
@@ -988,52 +995,56 @@ def build_module(layout, attention):
                                         idx(0),
                                     )
                                     for _o in range(2):
-                                        a_x = L.AllocOp(xblk_mm_l1, [], [])
-                                        L.ChannelGet("inX", a_x, indices=[gcx, gcy])
+                                        a_x = _alloc(B * L.COL_BLOCK, api_types.bf16)
+                                        L.ChannelGet(
+                                            "inX", a_x.value, indices=[gcx, gcy]
+                                        )
                                         for _w in L.for_(idx(0), _hw, idx(1)):
-                                            a_w = L.AllocOp(wblk_l1, [], [])
+                                            a_w = _alloc(L.BLOCK_BF16, api_types.bf16)
                                             L.ChannelGet(
-                                                "wL2ToL1", a_w, indices=[gcx, gcy]
+                                                "wL2ToL1",
+                                                a_w.value,
+                                                indices=[gcx, gcy],
                                             )
-                                            if mask:
-                                                L.CallOp(
-                                                    mm_acc_m,
-                                                    [a_x, a_w, a_acc, scratch, mask[0]],
+                                            if scratch is not None:
+                                                proj_ops.mm_acc(
+                                                    a_x, a_w, a_acc, scratch, B
                                                 )
                                             else:
                                                 L.CallOp(
-                                                    mm_acc, [a_x, a_w, a_acc, scratch]
+                                                    mm_acc_m if mask else mm_acc,
+                                                    [
+                                                        a_x.value,
+                                                        a_w.value,
+                                                        a_acc.value,
+                                                        a_w.value,
+                                                    ]
+                                                    + mask,
                                                 )
-                                            L.DeallocOp(a_w)
+                                            air_api.dealloc(a_w)
                                             L.yield_([])
-                                        L.DeallocOp(a_x)
+                                        air_api.dealloc(a_x)
                                     L.yield_([])
                                 return a_acc
 
                             def _emit(a_acc, destv):
-                                for token in L.for_(idx(0), idx(B), idx(1)):
-                                    yb = L.AllocOp(ypair_mm_l1, [], [])
-                                    L.CallOp(
-                                        mm_flush,
-                                        [
-                                            a_acc,
-                                            yb,
-                                            L.arith.index_cast(i32, token),
-                                            c32(1),
-                                        ],
+                                for token in air_api.sequential(0, B):
+                                    yb = _alloc(
+                                        _YPAIR + -_YPAIR % L.L1_VEC_BF16,
+                                        api_types.bf16,
                                     )
+                                    proj_ops.flush_token(a_acc, yb, token, B)
                                     L.ChannelPut(
                                         "outA",
-                                        yb,
-                                        indices=[gcx, ty],
+                                        yb.value,
+                                        indices=[gcx, gcy],
                                         offsets=[idx(14)],
                                         sizes=[idx(L.HDR + L.PAIR_PAY)],
                                         strides=[idx(1)],
                                         dest=destv,
                                     )
-                                    L.DeallocOp(yb)
-                                    L.yield_([])
-                                L.DeallocOp(a_acc)
+                                    air_api.dealloc(yb)
+                                air_api.dealloc(a_acc)
 
                             _ai = L.arith.index_cast(idx_t, arm)
 
@@ -1101,16 +1112,15 @@ def build_module(layout, attention):
 
                     for blk_i in range(L.NCX // 2):
                         base_cx = blk_i * 2
-                        blk_h = L.herd(
+                        blk_h = air_api.herd(
+                            [range(2), range(4)],
                             name=f"proj_blk{blk_i}",
-                            sizes=[2, 4],
-                            operands=[_arm] + _seg_M,
-                        )(_core_blk(base_cx))
-                        blk_h.attributes["link_with"] = L.StringAttr.get("proj_qmm.o")
-                        blk_h.attributes["x_loc"] = L.IntegerAttr.get(
-                            L.T.i64(), L.PCOL[base_cx]
+                            at=(int(L.PCOL[base_cx]), 2),
+                            rounding_mode="to_nearest_even",
+                            params=[air_api.rtp(v) for v in [_arm] + _seg_M],
+                            link_with="proj_qmm.o" if B == 2 else None,
                         )
-                        blk_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 2)
+                        blk_h.body(_core_blk(base_cx, blk_h))
 
                     _nchunk = K // L.XCHUNK
 
