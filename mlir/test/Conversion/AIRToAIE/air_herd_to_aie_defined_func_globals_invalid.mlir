@@ -83,3 +83,26 @@ module {
     return
   }
 }
+
+// -----
+
+// The same holds for a global the herd reads directly.
+
+module {
+  memref.global "private" @state : memref<16xi32, 2> = dense<0>
+  func.func @foo() {
+    %c1 = arith.constant 1 : index
+    air.launch (%ix, %iy) in (%sx=%c1, %sy=%c1) {
+      air.segment @seg {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%tx, %ty) in (%hx=%c1_0, %hy=%c1_0) attributes {x_loc = 0 : i64, y_loc = 2 : i64} {
+          %out = memref.alloc() : memref<16xi32, 2>
+          // expected-error @+1 {{refers to "state", which a core can only have a copy of if it is a constant with an initial value}}
+          %g = memref.get_global @state : memref<16xi32, 2>
+          memref.copy %g, %out : memref<16xi32, 2> to memref<16xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}

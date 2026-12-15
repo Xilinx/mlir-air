@@ -14,6 +14,10 @@ normalized-activation caches. See README.md for its layout and stream ordering.
 
 
 def build_module(layout):
+    from common import owner_ops
+    import act_lut
+    import glu_core
+
     air_api, api_types = layout.air_api, layout.api_types
     # The physical signature has one state BO and four bounded weight BOs,
     # then the context length.
@@ -49,12 +53,6 @@ def build_module(layout):
         ypair_mm_l1 = layout.MemRefType.get(
             [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
         )
-        glu_x_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.GLU_SLICE], bf16, memory_space=l1
-        )
-        glu_hid_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.GLU_HID], bf16, memory_space=l1
-        )
         qkvmt_l2 = layout.MemRefType.get([layout.M], bf16, memory_space=l2)
         qmt_l2 = layout.MemRefType.get([8 * layout.DQ_PADDED], bf16, memory_space=l2)
         omt_l2 = layout.MemRefType.get(
@@ -85,12 +83,6 @@ def build_module(layout):
         )
         mm_flush = layout.extern(
             "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
-        )
-        glu_row_aie = layout.extern(
-            "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
-        )
-        glu_copy_aie = layout.extern(
-            "glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o"
         )
         parallel_attention = layout.ParallelAttentionGraph(layout)
         assert layout.BATCH in (8, 16) and layout.XCHUNK == 512
@@ -1243,15 +1235,34 @@ def build_module(layout):
                         _omtb_dec()
                     _arm_glu = _seg_arm
 
-                    @layout.herd(name="glu", sizes=[1, 1], operands=[_arm_glu])
-                    def glu_h(tx, ty, _sx, _sy, _arm):
+                    glu_h = air_api.herd(
+                        range(1),
+                        name="glu",
+                        at=(layout.GLU_PCOL, 5 if layout.BATCH == 16 else 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm_glu)],
+                    )
+
+                    @glu_h.body
+                    def _(tx):
+                        _arm = glu_h.params[0].value
+                        scope = glu_h.private()
+
+                        def _buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
                         _voc_arm = layout.BATCH > 1 and layout.GLU_DEST >= 0
+                        # A slice arrives as an up wave and a gate wave,
+                        # [wave][token][GLU_HID].
+                        _wave = layout.BATCH * layout.GLU_HID
 
                         def _get_slice(gx):
                             assert layout.GLU_SLICE % layout.PAYLOAD == 0
                             layout.ChannelGet(
                                 "outY",
-                                gx,
+                                gx.value,
                                 indices=[idx(0), idx(layout.GLU_DEST)],
                                 offsets=[0],
                                 sizes=[layout.BATCH * layout.GLU_SLICE],
@@ -1261,21 +1272,10 @@ def build_module(layout):
                         def _glu_slice(gx, mk_gh):
                             _get_slice(gx)
                             gh = mk_gh()
-                            for _t in range(layout.BATCH):
-                                layout.CallOp(
-                                    glu_row_aie,
-                                    [
-                                        gh,
-                                        gx,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _t), None
-                                        ).result,
-                                        _arm,
-                                    ],
-                                )
+                            glu_core.lut_glu(act_lut.SILU, gh, 0, gx, 0, _wave, _wave)
                             layout.ChannelPut(
                                 "gluOut",
-                                gh,
+                                gh.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(layout.BATCH * layout.GLU_HID)],
                                 strides=[idx(1)],
@@ -1283,30 +1283,28 @@ def build_module(layout):
                             return gh
 
                         def _voc_slice(gx, mk_gh):
+                            # Each half restores half the tokens to
+                            # [token][GLU_SLICE].
                             _get_slice(gx)
                             gh = mk_gh()
-                            _half = layout.BATCH * layout.GLU_HID
+                            _hid, _rows = layout.GLU_HID, layout.BATCH // 2
                             for _h in range(2):
-                                layout.CallOp(
-                                    glu_copy_aie,
-                                    [
-                                        gh,
-                                        gx,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _h * _half),
-                                            None,
-                                        ).result,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _half), None
-                                        ).result,
-                                        _arm,
-                                    ],
-                                )
+                                for _r in air_api.sequential(0, _rows):
+                                    _t = _h * _rows + _r
+                                    for _w in range(2):
+                                        owner_ops.owner_copy(
+                                            gh,
+                                            _r * layout.GLU_SLICE + _w * _hid,
+                                            gx,
+                                            _w * _wave + _t * _hid,
+                                            _hid,
+                                            64,
+                                        )
                                 layout.ChannelPut(
                                     "vocOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
-                                    sizes=[idx(_half)],
+                                    sizes=[idx(_wave)],
                                     strides=[idx(1)],
                                 )
                             return gh
@@ -1318,12 +1316,12 @@ def build_module(layout):
                         def _dec():
 
                             def _slice():
-                                gx = layout.AllocOp(glu_x_l1, [], [])
+                                gx = _buf(layout.BATCH * layout.GLU_SLICE)
                                 gh = _glu_slice(
-                                    gx, lambda: layout.AllocOp(glu_hid_l1, [], [])
+                                    gx, lambda: _buf(layout.BATCH * layout.GLU_HID)
                                 )
-                                layout.DeallocOp(gx)
-                                layout.DeallocOp(gh)
+                                air_api.dealloc(gx)
+                                air_api.dealloc(gh)
 
                             for _s in layout.for_(
                                 idx(0), idx(layout.NGLU // 2), idx(1)
@@ -1351,10 +1349,12 @@ def build_module(layout):
                             # B8 retains its two-slot pipeline.
                             slots = 1 if layout.BATCH == 16 else 2
                             _gx = [
-                                layout.AllocOp(glu_x_l1, [], []) for _ in range(slots)
+                                _buf(layout.BATCH * layout.GLU_SLICE)
+                                for _ in range(slots)
                             ]
                             _gh = [
-                                layout.AllocOp(glu_hid_l1, [], []) for _ in range(slots)
+                                _buf(layout.BATCH * layout.GLU_HID)
+                                for _ in range(slots)
                             ]
 
                             def _glu_dec_body():
@@ -1403,15 +1403,8 @@ def build_module(layout):
                                 if _outer is not None:
                                     layout.yield_([])
                             for _b in _gx + _gh:
-                                layout.DeallocOp(_b)
+                                air_api.dealloc(_b)
 
-                    glu_h.attributes["link_with"] = layout.StringAttr.get("glu.o")
-                    glu_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), layout.GLU_PCOL
-                    )
-                    glu_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), 5 if layout.BATCH == 16 else 3
-                    )
                     db = layout.AllocOp(down_l2, [], [])
                     db.operation.attributes["air.memtile_col"] = layout.IntegerAttr.get(
                         layout.T.i32(), layout.DOWN_PCOL

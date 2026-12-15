@@ -74,6 +74,8 @@ __all__ = [
     "exp",
     "exp2",
     "rsqrt",
+    "Lut",
+    "linear_approx",
     "sigmoid",
     "silu",
     "gelu",
@@ -1452,6 +1454,101 @@ def rsqrt(x):
     On npu1 this needs air.herd(link_with="extern_func.o"); see above.
     """
     return _unary("rsqrt", x)
+
+
+class Lut:
+    """A piecewise-linear table for :func:`linear_approx`.
+
+    ``words`` are the table ``aie::lut<4, float, bfloat16>`` takes, four f32
+    words per segment in its parallel-lookup layout; ``step_bits`` is the
+    segment width's exponent and ``bias`` the segment of ``x = 0``. Each core
+    that reads the table holds two copies of it, so that the lookup can read
+    both at once.
+    """
+
+    def __init__(self, words, step_bits, bias, name="lut"):
+        words = tuple(float(w) for w in words)
+        if not words or len(words) % 4:
+            raise ValueError(
+                f"air.api.ops.Lut needs four words per segment, got {len(words)}"
+            )
+        if not 0 <= bias < len(words) // 4:
+            raise ValueError(
+                f"air.api.ops.Lut bias {bias} is not a segment of the "
+                f"{len(words) // 4}-segment table"
+            )
+        self.words, self.step_bits, self.bias = words, int(step_bits), int(bias)
+        self.name = name
+        self._module, self._symbols = None, None
+
+    def _globals(self):
+        """The symbols of the two copies, declared in the traced module once."""
+        import numpy as np
+        from air.ir import (
+            DenseElementsAttr,
+            F32Type,
+            IntegerAttr,
+            IntegerType,
+            MemRefType,
+            RankedTensorType,
+        )
+        from air.dialects import memref
+
+        from ._extern import _after_declarations
+        from ._trace import active_trace
+
+        module = active_trace().module
+        if self._module is module:
+            return self._symbols
+        f32 = F32Type.get()
+        n = len(self.words)
+        ty = MemRefType.get(
+            [n], f32, memory_space=IntegerAttr.get(IntegerType.get_signless(32), 2)
+        )
+        value = DenseElementsAttr.get(
+            np.array(self.words, dtype=np.float32), type=RankedTensorType.get([n], f32)
+        )
+        taken = {
+            op.attributes["sym_name"].value
+            for op in module.body.operations
+            if "sym_name" in op.attributes
+        }
+        symbols = []
+        with _after_declarations(module):
+            for copy in ("ab", "cd"):
+                name, i = f"{self.name}_{copy}", 0
+                while name in taken:
+                    i += 1
+                    name = f"{self.name}_{copy}_{i}"
+                taken.add(name)
+                # Aligned to a vector register, as the lookup reads it.
+                memref.GlobalOp(
+                    sym_name=name,
+                    type_=ty,
+                    sym_visibility="private",
+                    initial_value=value,
+                    constant=True,
+                    alignment=64,
+                )
+                symbols.append((name, ty))
+        self._module, self._symbols = module, symbols
+        return symbols
+
+
+def linear_approx(x, table):
+    """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16.
+
+    Computes ``aie::to_vector<bfloat16>(aie::linear_approx(table).compute(x))``
+    with ``aievec.linear_approx``: 16 lanes at a time, npu2 only.
+    """
+    if not isinstance(table, Lut):
+        raise TypeError(
+            f"air.api.ops.linear_approx needs an air.api.ops.Lut, got "
+            f"{type(table).__name__}"
+        )
+    expr = _unary("linear_approx", BufferExpr.coerce(x))
+    expr.scalar = table
+    return expr
 
 
 # The three activations below are compositions, not new primitives. Each is
