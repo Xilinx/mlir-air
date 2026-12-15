@@ -986,7 +986,7 @@ def fma(a, b, c):
     operand order; there is no operator spelling because Python has none.
     """
     for operand, pos in ((a, "first"), (b, "second"), (c, "third")):
-        if not isinstance(operand, (Buffer, BufferExpr, int, float)):
+        if not isinstance(operand, (Buffer, BufferSlice, BufferExpr, int, float)):
             raise TypeError(
                 f"air.api.ops.fma expects a buffer slice or a numeric scalar "
                 f"as its {pos} argument, got {type(operand).__name__}"
