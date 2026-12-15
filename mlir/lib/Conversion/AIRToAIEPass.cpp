@@ -9583,9 +9583,17 @@ public:
           newBD.value()->setAttr(
               "task_id",
               IntegerAttr::get(IntegerType::get(b.getContext(), 32), taskId));
-          if (iterating && iterating->strides[i] > 0)
+          if (iterating && iterating->strides[i] > 0) {
             newBD.value().setIterationAttr(AIE::BDIterationAttr::get(
                 b.getContext(), iterating->size, iterating->strides[i], 0));
+            // Each BD advances an address of its own: two of a unit sending
+            // the same block (a core taking it into several buffers) must
+            // stay two BDs, which canonicalization would otherwise fold as
+            // identical blocks into one, advancing on each of their runs.
+            newBD.value()->setAttr(
+                "iteration_slot",
+                IntegerAttr::get(IntegerType::get(b.getContext(), 32), i));
+          }
           for (auto [pair, count] : llvm::zip(heldPairs, heldCounts)) {
             appendBd();
             emitLockOnlyBd(pair, count, /*acquire=*/false);
