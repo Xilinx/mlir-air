@@ -1122,7 +1122,28 @@ def _prefill_accuracy(model, acc):
     return [_kld_cell(r)]
 
 
-_ACCURACY_LEGEND = """\
+def _task_counts(accuracy, models):
+    """The question counts of the shown models' GSM8K and MMLU scores, for
+    the legend: the count when every model ran the same number of questions,
+    else their range."""
+    parts, varies = [], False
+    for task, name in (("gsm8k", "GSM8K"), ("mmlu", "MMLU")):
+        ns = sorted(
+            {accuracy.get(m, {}).get(task, {}).get("n") for m in models} - {None}
+        )
+        if ns:
+            varies |= len(ns) > 1
+            parts.append(
+                f"{name} {ns[0]}" if len(ns) == 1 else f"{name} {ns[0]} - {ns[-1]}"
+            )
+    counts = ", ".join(parts)
+    if varies:
+        counts += ", by model; each cell's tooltip has its count"
+    return counts
+
+
+def _accuracy_legend(counts):
+    return f"""\
 **Accuracy** (the decode table's KLD, GSM8K and MMLU; the prefill table's KLD).
 The NPU is compared with the same model on the CPU (PyTorch): on wikitext-2 the
 way llama.cpp's `llama-perplexity --kl-divergence` does, and on benchmark
@@ -1134,8 +1155,8 @@ machine. Hover over a number for its details.
   identical. It measures the NPU implementation alone. n/a for the decision
   models, which output a choice among a question's options, not a next token.
 - **GSM8K / MMLU**: % correct, NPU / original bf16 checkpoint on the CPU, on
-  the same questions (GSM8K 100, MMLU 570). For 4-bit models this includes the
-  cost of the 4-bit weights.
+  the same questions ({counts}). For 4-bit models this includes the cost of
+  the 4-bit weights.
 """
 
 
@@ -1175,8 +1196,9 @@ def render_llm_sweep(recs, base_url="", accuracy=None):
         + ":------:|"
     )
 
-    rows, markers = [], set()
+    rows, markers, models = [], set(), []
     for d in _by_model(recs):
+        models.append(d.get("model"))
         acc_cells = []
         if accuracy:
             acc_cells = _decode_accuracy(
@@ -1226,7 +1248,7 @@ Steady-state decode throughput at increasing KV-cache depth.
 
 {legend}
 
-{_ACCURACY_LEGEND if accuracy else ""}"""
+{_accuracy_legend(_task_counts(accuracy, models)) if accuracy else ""}"""
 
 
 def load_llm_prefill_sweep_history(path):

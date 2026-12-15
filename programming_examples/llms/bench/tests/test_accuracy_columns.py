@@ -64,14 +64,14 @@ def accuracy(ref, path, kld, ctx=2048, hardware="krackan-point", day=1):
     }
 
 
-def task(name, npu, ref, hardware="krackan-point"):
+def task(name, npu, ref, hardware="krackan-point", n=100, model=MODEL):
     return {
-        "model": MODEL,
+        "model": model,
         "hardware": hardware,
         "timestamp_utc": "2026-11-01T00:00:00Z",
         "air_sha": "0123456789",
         "task": name,
-        "n": 100,
+        "n": n,
         "npu": npu,
         "ref": ref,
         "npu_only_right": 2,
@@ -118,6 +118,29 @@ class AccuracyColumns(unittest.TestCase):
             [text(c) for c in cells[-4:-1]], ["0.0300", "80% / 75%", "72% / 73%"]
         )
         self.assertEqual(cells[1], KRACKAN)
+
+    def test_legend_gives_the_question_counts(self):
+        acc = load([], [task("gsm8k", 0.80, 0.75), task("mmlu", 0.72, 0.73, n=570)])
+        page = generate_readme.render_llm_sweep([sweep()], accuracy=acc)
+        self.assertIn("same questions (GSM8K 100, MMLU 570)", page)
+
+    def test_legend_gives_a_range_when_the_counts_differ(self):
+        other = "qwen3_1_7b"
+        acc = load(
+            [],
+            [
+                task("gsm8k", 0.80, 0.75),
+                task("gsm8k", 0.60, 0.62, n=50, model=other),
+            ],
+        )
+        page = generate_readme.render_llm_sweep(
+            [sweep(), sweep(model=other)], accuracy=acc
+        )
+        self.assertIn(
+            "same questions (GSM8K 50 - 100, by model; each cell's tooltip has "
+            "its count)",
+            " ".join(page.split()),
+        )
 
     def test_prefill_row_shows_prefill_kld(self):
         acc = load([accuracy("dequant", "prefill", 0.0033)])
