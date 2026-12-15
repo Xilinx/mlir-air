@@ -3908,18 +3908,20 @@ struct HerdAlloc {
   bool sent = false;
 };
 
-// A buffer shared by one or more allocations: the allocation that is kept,
-// the use chains of each allocation merged into it, and the DMA properties
-// that every member must have in common.
+// A buffer shared by one or more allocations: the allocations, the use
+// chains of each, and the DMA properties that every member has in common.
 struct SharedSlot {
   Type type;
-  memref::AllocOp kept;
+  SmallVector<memref::AllocOp> allocs;
   SmallVector<SmallVector<UseChain>> members;
   SmallVector<Value> sources;
   bool sent;
-  bool freed;
 };
 } // namespace
+
+static FailureOr<memref::AllocOp> shareAllocs(RewriterBase &rewriter,
+                                              ArrayRef<memref::AllocOp> allocs,
+                                              std::string &why);
 
 static UseChain useChain(Operation *op, Operation *herd) {
   UseChain chain;
@@ -3971,11 +3973,28 @@ static Value herdDmaSource(Value v, Operation *herd) {
   return v;
 }
 
+// Whether `op` runs asynchronously: it returns an async token, so the ops
+// after it may run before it completes.
+static bool isAsync(Operation *op) {
+  auto async = dyn_cast<xilinx::air::AsyncOpInterface>(op);
+  return async && async.getAsyncToken();
+}
+
 // Collects the uses of `alloc`, including uses through views. Returns
-// nullopt if the allocation cannot be shared: it has no uses, a channel op
-// uses it, or it is deallocated through a view.
+// nullopt if the allocation cannot be shared:
+// - it has no uses, or a channel op uses it;
+// - it is deallocated through a view;
+// and, where the order of the ops in the herd body does not show when it is
+// live:
+// - an op yields it, or returns a value other than a view that may alias
+//   it, so that its uses through that value are not seen;
+// - one of its uses is in an asynchronous op, or is one;
+// - it is allocated in a parallel loop, where each iteration has its own.
 static std::optional<HerdAlloc> herdAlloc(memref::AllocOp alloc,
                                           Operation *herd) {
+  for (Operation *p = alloc->getParentOp(); p != herd; p = p->getParentOp())
+    if (isa<scf::ParallelOp, scf::ForallOp>(p))
+      return std::nullopt;
   HerdAlloc h{alloc, {}, {}, false};
   SmallVector<Value> views{alloc.getResult()};
   DenseSet<Value> viewSet{alloc.getResult()};
@@ -3986,15 +4005,22 @@ static std::optional<HerdAlloc> herdAlloc(memref::AllocOp alloc,
           return std::nullopt;
         continue;
       }
-      if (isa<xilinx::air::ChannelInterface>(user))
+      if (isa<xilinx::air::ChannelInterface>(user) ||
+          user->hasTrait<OpTrait::IsTerminator>())
         return std::nullopt;
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
-        if (view.getViewSource() == views[i]) {
-          for (Value r : user->getResults())
-            if (viewSet.insert(r).second)
-              views.push_back(r);
-        }
-      h.uses.push_back(useChain(user, herd));
+      auto view = dyn_cast<ViewLikeOpInterface>(user);
+      if (view && view.getViewSource() == views[i]) {
+        for (Value r : user->getResults())
+          if (viewSet.insert(r).second)
+            views.push_back(r);
+      } else if (llvm::any_of(user->getResultTypes(),
+                              llvm::IsaPred<BaseMemRefType>)) {
+        return std::nullopt;
+      }
+      UseChain chain = useChain(user, herd);
+      if (llvm::any_of(chain, [](auto &p) { return isAsync(p.second); }))
+        return std::nullopt;
+      h.uses.push_back(std::move(chain));
     }
   }
   for (Value v : views)
@@ -4026,14 +4052,17 @@ static bool eraseDeallocs(RewriterBase &rewriter, memref::AllocOp alloc) {
   return any;
 }
 
-static void reuseHerdAllocs(RewriterBase &rewriter, xilinx::air::HerdOp herd,
-                            std::optional<StringRef> keep) {
+static LogicalResult reuseHerdAllocs(RewriterBase &rewriter,
+                                     xilinx::air::HerdOp herd,
+                                     std::optional<StringRef> keep,
+                                     std::string &why) {
   SmallVector<HerdAlloc> allocs;
   herd.walk([&](memref::AllocOp alloc) {
     MemRefType t = alloc.getType();
     if (t.getMemorySpaceAsInt() != (int)xilinx::air::MemorySpace::L1 ||
-        !t.hasStaticShape() || !alloc->getOperands().empty() ||
-        (keep && alloc->hasAttr(*keep)))
+        !t.hasStaticShape() || !t.getLayout().isIdentity() ||
+        t.getRank() == 0 || t.getNumElements() == 0 ||
+        !alloc->getOperands().empty() || (keep && alloc->hasAttr(*keep)))
       return;
     if (std::optional<HerdAlloc> h = herdAlloc(alloc, herd))
       allocs.push_back(*h);
@@ -4044,12 +4073,9 @@ static void reuseHerdAllocs(RewriterBase &rewriter, xilinx::air::HerdOp herd,
   };
   SmallVector<SharedSlot> slots;
   for (HerdAlloc &h : allocs) {
-    // Only buffers that DMAs copy out of and never into are grouped as sent;
-    // a buffer that is also filled by a DMA is grouped by its sources.
-    bool sendsOnly = h.sent && h.sources.empty();
     SharedSlot *slot = nullptr;
     for (SharedSlot &s : slots) {
-      if (s.type != h.alloc.getType() || s.sent != sendsOnly ||
+      if (s.type != h.alloc.getType() || s.sent != h.sent ||
           !sameSources(s.sources, h.sources))
         continue;
       bool apart = llvm::all_of(s.members, [&](ArrayRef<UseChain> member) {
@@ -4069,27 +4095,33 @@ static void reuseHerdAllocs(RewriterBase &rewriter, xilinx::air::HerdOp herd,
     }
     if (!slot) {
       slots.push_back(
-          {h.alloc.getType(), h.alloc, {h.uses}, h.sources, sendsOnly, false});
+          {h.alloc.getType(), {h.alloc}, {h.uses}, h.sources, h.sent});
       continue;
     }
+    slot->allocs.push_back(h.alloc);
     slot->members.push_back(h.uses);
-    slot->freed |= eraseDeallocs(rewriter, h.alloc);
-    rewriter.replaceAllUsesWith(h.alloc.getResult(), slot->kept.getResult());
-    rewriter.eraseOp(h.alloc);
   }
-  // A shared buffer is allocated at the start of the herd body, so that it
-  // dominates every use, and freed once at its end if any member was freed.
+  // The members of a shared buffer are allocated at the start of the herd
+  // body, so that the buffer dominates every use, and merged there; it is
+  // freed once at the end of the body if any member was freed.
   Block &body = herd.getBody().front();
   for (SharedSlot &s : llvm::reverse(slots)) {
-    if (s.members.size() < 2)
+    if (s.allocs.size() < 2)
       continue;
-    s.freed |= eraseDeallocs(rewriter, s.kept);
-    rewriter.moveOpBefore(s.kept, &body, body.begin());
-    if (s.freed) {
+    bool freed = false;
+    for (memref::AllocOp a : llvm::reverse(s.allocs)) {
+      freed |= eraseDeallocs(rewriter, a);
+      rewriter.moveOpBefore(a, &body, body.begin());
+    }
+    FailureOr<memref::AllocOp> kept = shareAllocs(rewriter, s.allocs, why);
+    if (failed(kept))
+      return failure();
+    if (freed) {
       rewriter.setInsertionPoint(body.getTerminator());
-      memref::DeallocOp::create(rewriter, s.kept.getLoc(), s.kept.getResult());
+      memref::DeallocOp::create(rewriter, kept->getLoc(), kept->getResult());
     }
   }
+  return success();
 }
 
 DiagnosedSilenceableFailure
@@ -4104,32 +4136,29 @@ transform::ReuseHerdAllocsOp::apply(transform::TransformRewriter &rewriter,
     auto herd = dyn_cast<xilinx::air::HerdOp>(op);
     if (!herd)
       return emitDefiniteFailure() << "target must be an air.herd";
-    reuseHerdAllocs(rewriter, herd, keep);
+    std::string why;
+    if (failed(reuseHerdAllocs(rewriter, herd, keep, why)))
+      return emitDefiniteFailure() << why;
     targets.push_back(op);
   }
   results.set(llvm::cast<OpResult>(getResult()), targets);
   return DiagnosedSilenceableFailure::success();
 }
 
-DiagnosedSilenceableFailure
-transform::ShareAllocOp::apply(transform::TransformRewriter &rewriter,
-                               transform::TransformResults &results,
-                               transform::TransformState &state) {
-  SmallVector<memref::AllocOp> allocs;
-  for (Operation *op : state.getPayloadOps(getTarget())) {
-    auto alloc = dyn_cast<memref::AllocOp>(op);
-    if (!alloc)
-      return emitDefiniteFailure() << "target must be a memref.alloc";
-    allocs.push_back(alloc);
-  }
-  if (allocs.empty()) {
-    results.set(llvm::cast<OpResult>(getResult()), {});
-    return DiagnosedSilenceableFailure::success();
-  }
+// Replaces `allocs`, which are in one block, by one buffer; see ShareAllocOp.
+// Returns the kept alloc, or sets `why` and fails without changing the IR if
+// the allocations cannot be merged.
+static FailureOr<memref::AllocOp> shareAllocs(RewriterBase &rewriter,
+                                              ArrayRef<memref::AllocOp> allocs,
+                                              std::string &why) {
+  auto fail = [&](StringRef msg) {
+    why = msg.str();
+    return failure();
+  };
   Block *block = allocs.front()->getBlock();
   for (auto a : allocs)
     if (a->getBlock() != block)
-      return emitDefiniteFailure() << "targets must be in one block";
+      return fail("targets must be in one block");
   // The shared buffer is freed once, after the last free of a target, which
   // needs every target freed directly, or none.
   int freed = 0;
@@ -4145,55 +4174,38 @@ transform::ShareAllocOp::apply(transform::TransformRewriter &rewriter,
       Value v = aliases.pop_back_val();
       for (Operation *u : v.getUsers()) {
         if (isa<memref::DeallocOp>(u))
-          return emitDefiniteFailure()
-                 << "targets must not be freed through a view or cast";
+          return fail("targets must not be freed through a view or cast");
         if (isa<ViewLikeOpInterface, CastOpInterface>(u))
           llvm::append_range(aliases, u->getResults());
       }
     }
   }
   if (freed != 0 && freed != (int)allocs.size())
-    return emitDefiniteFailure() << "either every target or none must be freed";
-  // Keep the first target, moved ahead of the others in the block.
-  memref::AllocOp kept = allocs.front();
-  for (auto a : allocs)
-    if (a->isBeforeInBlock(kept))
-      rewriter.moveOpBefore(kept, a);
-  MemRefType keptTy = kept.getType();
+    return fail("either every target or none must be freed");
   auto plain = [](MemRefType t) {
     return t.hasStaticShape() && t.getLayout().isIdentity() &&
            t.getRank() > 0 && t.getNumElements() > 0;
   };
-  if (!plain(keptTy))
-    return emitDefiniteFailure() << "targets must have static, non-empty "
-                                    "shapes and identity layouts";
-  for (auto a : ArrayRef(allocs).drop_front()) {
+  MemRefType firstTy = memref::AllocOp(allocs.front()).getType();
+  for (memref::AllocOp a : allocs) {
     MemRefType t = a.getType();
-    if (!plain(t) || t.getElementType() != keptTy.getElementType() ||
-        t.getMemorySpace() != keptTy.getMemorySpace())
-      return emitDefiniteFailure()
-             << "targets must have one element type and memory space";
+    if (!plain(t))
+      return fail("targets must have static, non-empty shapes and identity "
+                  "layouts");
+    if (t.getElementType() != firstTy.getElementType() ||
+        t.getMemorySpace() != firstTy.getMemorySpace())
+      return fail("targets must have one element type and memory space");
   }
-  // A smaller target takes the start of a larger kept buffer.
+  // The first of the largest targets is kept; a smaller target takes the
+  // start of it.
+  memref::AllocOp kept = allocs.front();
   for (auto a : allocs)
     if (a.getType().getNumElements() > kept.getType().getNumElements())
       kept = a;
-  for (auto a : allocs)
-    if (a->isBeforeInBlock(kept))
-      rewriter.moveOpBefore(kept, a);
-  keptTy = kept.getType();
+  MemRefType keptTy = kept.getType();
   for (auto a : allocs)
     if (keptTy.getNumElements() % a.getType().getNumElements())
-      return emitDefiniteFailure()
-             << "a target's element count must divide the largest's";
-  // The kept buffer takes the largest alignment asked for, and is freed
-  // where the last of the buffers was.
-  std::optional<uint64_t> align;
-  for (auto a : allocs)
-    if (auto al = a.getAlignment())
-      align = std::max(align.value_or(0), *al);
-  if (align)
-    rewriter.modifyOpInPlace(kept, [&] { kept.setAlignment(*align); });
+      return fail("a target's element count must divide the largest's");
   SmallVector<memref::DeallocOp> deallocs;
   for (auto a : allocs)
     for (Operation *user : a->getUsers())
@@ -4202,10 +4214,22 @@ transform::ShareAllocOp::apply(transform::TransformRewriter &rewriter,
   Operation *lastFree = nullptr;
   for (memref::DeallocOp d : deallocs) {
     if (d->getBlock() != block)
-      return emitDefiniteFailure() << "targets must be freed in their block";
+      return fail("targets must be freed in their block");
     if (!lastFree || lastFree->isBeforeInBlock(d))
       lastFree = d;
   }
+  // The kept buffer goes ahead of the others in the block, takes the
+  // largest alignment asked for, and is freed where the last of the buffers
+  // was.
+  for (auto a : allocs)
+    if (a->isBeforeInBlock(kept))
+      rewriter.moveOpBefore(kept, a);
+  std::optional<uint64_t> align;
+  for (auto a : allocs)
+    if (auto al = a.getAlignment())
+      align = std::max(align.value_or(0), *al);
+  if (align)
+    rewriter.modifyOpInPlace(kept, [&] { kept.setAlignment(*align); });
   if (lastFree) {
     rewriter.setInsertionPointAfter(lastFree);
     memref::DeallocOp::create(rewriter, lastFree->getLoc(), kept.getResult());
@@ -4278,7 +4302,29 @@ transform::ShareAllocOp::apply(transform::TransformRewriter &rewriter,
     }
     rewriter.replaceOp(a, v);
   }
-  results.set(llvm::cast<OpResult>(getResult()), {kept.getOperation()});
+  return kept;
+}
+
+DiagnosedSilenceableFailure
+transform::ShareAllocOp::apply(transform::TransformRewriter &rewriter,
+                               transform::TransformResults &results,
+                               transform::TransformState &state) {
+  SmallVector<memref::AllocOp> allocs;
+  for (Operation *op : state.getPayloadOps(getTarget())) {
+    auto alloc = dyn_cast<memref::AllocOp>(op);
+    if (!alloc)
+      return emitDefiniteFailure() << "target must be a memref.alloc";
+    allocs.push_back(alloc);
+  }
+  if (allocs.empty()) {
+    results.set(llvm::cast<OpResult>(getResult()), {});
+    return DiagnosedSilenceableFailure::success();
+  }
+  std::string why;
+  FailureOr<memref::AllocOp> kept = shareAllocs(rewriter, allocs, why);
+  if (failed(kept))
+    return emitDefiniteFailure() << why;
+  results.set(llvm::cast<OpResult>(getResult()), {kept->getOperation()});
   return DiagnosedSilenceableFailure::success();
 }
 

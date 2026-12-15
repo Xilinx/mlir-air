@@ -676,9 +676,18 @@ def ReuseHerdAllocsOp : Op<Transform_Dialect, "air.reuse_herd_allocs",
     through views included, deallocations excluded): two allocations are
     disjoint if every use of one comes before every use of the other.
 
-    A shared buffer is allocated at the start of the herd body, so that it
-    dominates every use, and freed once at the end of the body if any of the
+    The allocations of a group are moved to the start of the herd body, so
+    that the shared buffer dominates every use, and merged as by
+    `transform.air.share_alloc`, which keeps the largest alignment asked
+    for. The buffer is freed once at the end of the body if any of the
     merged allocations was freed.
+
+    Order in the body shows when a buffer is live only if all its uses are
+    seen and run in that order. An allocation is not changed if an op
+    yields it or returns a value other than a view that may alias it, if it
+    is used in or by an asynchronous op (one that returns an async token),
+    or if it is allocated in an `scf.parallel` or `scf.forall`, where each
+    iteration has its own buffer.
 
     DMAs restrict the grouping further. A buffer that a DMA copies out of is
     only shared with other such buffers, because the core writes it while

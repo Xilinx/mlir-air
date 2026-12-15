@@ -251,3 +251,145 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// The merged buffer keeps the largest alignment of its members.
+
+// CHECK-LABEL: func.func @alignment
+// CHECK: air.herd
+// CHECK-NEXT: memref.alloc() alignment = 64 : memref<16xf32, 2 : i32>
+// CHECK-NOT: memref.alloc
+func.func @alignment() {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) {
+    %c0 = arith.constant 0 : index
+    %f = arith.constant 1.0 : f32
+    %a = memref.alloc() alignment = 16 : memref<16xf32, 2 : i32>
+    memref.store %f, %a[%c0] : memref<16xf32, 2 : i32>
+    %b = memref.alloc() alignment = 64 : memref<16xf32, 2 : i32>
+    memref.store %f, %b[%c0] : memref<16xf32, 2 : i32>
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %h = transform.structured.match ops{["air.herd"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.reuse_herd_allocs %h : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// A buffer that DMAs both fill and copy out of is not shared with a buffer
+// only filled from the same source.
+
+// CHECK-LABEL: func.func @filled_and_sent
+// CHECK: air.herd
+// CHECK-COUNT-2: memref.alloc()
+func.func @filled_and_sent(%in: memref<64xf32>, %out: memref<64xf32>) {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) args(%i=%in, %o=%out) : memref<64xf32>, memref<64xf32> {
+    %c0 = arith.constant 0 : index
+    %c1_h = arith.constant 1 : index
+    %c16 = arith.constant 16 : index
+    %a = memref.alloc() : memref<16xf32, 2 : i32>
+    air.dma_memcpy_nd (%a[] [] [], %i[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+    air.dma_memcpy_nd (%o[%c0] [%c16] [%c1_h], %a[] [] []) : (memref<64xf32>, memref<16xf32, 2 : i32>)
+    %b = memref.alloc() : memref<16xf32, 2 : i32>
+    air.dma_memcpy_nd (%b[] [] [], %i[%c16] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+    %v = memref.load %b[%c0] : memref<16xf32, 2 : i32>
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %h = transform.structured.match ops{["air.herd"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.reuse_herd_allocs %h : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// Not shared, though their uses come one after the other in the body: an
+// allocation an `scf.if` yields, one passed into a loop's iter_args, and two
+// used by asynchronous DMAs, which may still run when the next op starts.
+
+// CHECK-LABEL: func.func @uses_not_seen_in_order
+// CHECK: air.herd
+// CHECK-COUNT-5: memref.alloc()
+func.func @uses_not_seen_in_order(%in: memref<64xf32>, %c: i1) {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) args(%i=%in, %cond=%c) : memref<64xf32>, i1 {
+    %c0 = arith.constant 0 : index
+    %c1_h = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c16 = arith.constant 16 : index
+    %f = arith.constant 1.0 : f32
+    %y0 = scf.if %cond -> (memref<16xf32, 2 : i32>) {
+      %a = memref.alloc() : memref<16xf32, 2 : i32>
+      scf.yield %a : memref<16xf32, 2 : i32>
+    } else {
+      %a2 = memref.alloc() : memref<16xf32, 2 : i32>
+      scf.yield %a2 : memref<16xf32, 2 : i32>
+    }
+    memref.store %f, %y0[%c0] : memref<16xf32, 2 : i32>
+    %b = memref.alloc() : memref<16xf32, 2 : i32>
+    %r = scf.for %k = %c0 to %c4 step %c1_h iter_args(%it = %b) -> (memref<16xf32, 2 : i32>) {
+      scf.yield %it : memref<16xf32, 2 : i32>
+    }
+    memref.store %f, %r[%c0] : memref<16xf32, 2 : i32>
+    %d = memref.alloc() : memref<16xf32, 2 : i32>
+    %t0 = air.dma_memcpy_nd async (%d[] [] [], %i[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+    %e = memref.alloc() : memref<16xf32, 2 : i32>
+    %t1 = air.dma_memcpy_nd async (%e[] [] [], %i[%c16] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %h = transform.structured.match ops{["air.herd"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.reuse_herd_allocs %h : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// Temporaries allocated in an `scf.parallel` belong to its iterations, which
+// may run at the same time; they stay where they are.
+
+// CHECK-LABEL: func.func @in_parallel_loop
+// CHECK: air.herd
+// CHECK: scf.parallel
+// CHECK-COUNT-2: memref.alloc()
+func.func @in_parallel_loop() {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) {
+    %c0 = arith.constant 0 : index
+    %c1_h = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %f = arith.constant 1.0 : f32
+    scf.parallel (%p) = (%c0) to (%c4) step (%c1_h) {
+      %a = memref.alloc() : memref<16xf32, 2 : i32>
+      memref.store %f, %a[%c0] : memref<16xf32, 2 : i32>
+      %b = memref.alloc() : memref<16xf32, 2 : i32>
+      memref.store %f, %b[%c0] : memref<16xf32, 2 : i32>
+      scf.reduce
+    }
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %h = transform.structured.match ops{["air.herd"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.reuse_herd_allocs %h : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
