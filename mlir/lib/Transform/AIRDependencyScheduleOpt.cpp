@@ -8602,8 +8602,9 @@ private:
       // single result carries the async token. A multi-result parent (e.g. a
       // multi-result scf.if) would leave results #1.. with dangling uses after
       // the erase. Callers must filter such ops out before reaching here.
-      assert(parentOp->getNumResults() <= 1 &&
-             "wrapRegionsWithForLoops: parent op must have at most one result");
+      if (parentOp->getNumResults() > 1)
+        llvm::reportFatalInternalError(
+            "wrapRegionsWithForLoops: parent op has more than one result");
 
       // Insert the new `scf.for` loop *before* the parent operation.
       builder.setInsertionPoint(parentOp);
@@ -11282,7 +11283,8 @@ public:
         // No CLI, no attribute -> skip tiling (pre-#1616 default).
         continue;
       }
-      assert(!perLoopTileSizes.empty());
+      if (perLoopTileSizes.empty())
+        llvm::reportFatalInternalError("shim DMA tiling: no tile sizes");
       if (enclosingLaunch)
         tiledLaunches.insert(enclosingLaunch);
       SmallVector<Value> actualTileSizes =
@@ -11750,7 +11752,8 @@ private:
     for (auto chan : tagged) {
       int64_t id = chan->getAttrOfType<IntegerAttr>(kRolledBaseAttr).getInt();
       Value base = rolledBases.lookup(id);
-      assert(base && "tagged transfer without a base");
+      if (!base)
+        llvm::reportFatalInternalError("rolled transfer without a base");
       chan->removeAttr(kRolledBaseAttr);
       // Clone the ops computing the base right before the transfer.
       rewriter.setInsertionPoint(chan);

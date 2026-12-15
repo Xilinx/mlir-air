@@ -1136,9 +1136,6 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
             air::allocateLockOp(aie_device, tile, /*init=*/0, /*id=*/0, name);
       }
 
-      assert((h.getBody().getBlocks().size() == 1) &&
-             "Launch body can only contain one Block");
-
       // set insertion point for anything below created on behalf of the core
       builder.setInsertionPoint(core);
 
@@ -6634,8 +6631,9 @@ public:
           dyn_cast_if_present<air::AsyncOpInterface>(templateOp);
       auto templateChanIf =
           dyn_cast_if_present<air::ChannelInterface>(templateOp);
-      assert(templateAsyncIf && templateChanIf &&
-             "Expected valid async/channel op");
+      if (!templateAsyncIf || !templateChanIf)
+        llvm::reportFatalInternalError(
+            "dummy channel op template is not an async channel op");
 
       for (unsigned i = 0; i < numOpsToClone; ++i) {
         if (isa<air::ChannelPutOp>(templateOp)) {

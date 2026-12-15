@@ -99,6 +99,10 @@ void AffineLoopOptPass::runOnOperation() {
 
   init_options();
   auto func = getOperation();
+  if (llvm::is_contained(optTileSizes, 0u)) {
+    func.emitError("affine-opt-tile-sizes values must be > 0");
+    return signalPassFailure();
+  }
 
   // Bands of loops to tile.
   std::vector<SmallVector<affine::AffineForOp, 6>> bands;
