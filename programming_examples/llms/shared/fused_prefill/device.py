@@ -653,8 +653,10 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
                     # Every get unconditional or alternating a0, a1 / b0,
                     # b1 in program order (the BD chain air-to-aie builds
                     # follows it, zero-trip loops included). Odd mg's tails
-                    # are zero-trip loops, so the A buffers rotate for any
-                    # mg; a Q8_0 trip's slot 1 is a no-op.
+                    # are branches in the K loop, which moves both A
+                    # buffers: they rotate for any mg and share one lock
+                    # pair (a loop taking one of them alone would not). A
+                    # Q8_0 trip's slot 1 is a no-op.
                     for _k in air.sequential(ktr):
                         for pp in range(2):
                             b2l1[h_].get(b_l1[pp], indices=[tx, ty // 2])
@@ -663,11 +665,11 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
                             for h in range(2):
                                 a2l1.get(a_l1[h], indices=[tx, ty])
                                 mul(a_l1[h], t * 2 + h, 0, 0)
-                        for _o in air.sequential(odd):
+                        with air.ops.branch(odd.as_index() == 1):
                             a2l1.get(a_l1[0], indices=[tx, ty])
                             mul(a_l1[0], 0, mgl, 0)
                         half(1)
-                        for _o in air.sequential(odd):
+                        with air.ops.branch(odd.as_index() == 1):
                             a2l1.get(a_l1[1], indices=[tx, ty])
                             mul(a_l1[1], 0, 0, 1)
                         for t in air.sequential(mgh1):
@@ -685,10 +687,10 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
                             for h in range(2):
                                 a2l1.get(a_l1[h], indices=[tx, ty])
                                 skip(a_l1[h])
-                        for _o in air.sequential(odd):
+                        with air.ops.branch(odd.as_index() == 1):
                             a2l1.get(a_l1[0], indices=[tx, ty])
                             skip(a_l1[0])
-                        for _o in air.sequential(odd):
+                        with air.ops.branch(odd.as_index() == 1):
                             a2l1.get(a_l1[1], indices=[tx, ty])
                             skip(a_l1[1])
                         for t in air.sequential(mgh1):
