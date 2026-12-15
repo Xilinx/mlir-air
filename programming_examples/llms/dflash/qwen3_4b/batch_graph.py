@@ -1327,11 +1327,8 @@ def build_module(layout):
 
                             def _emit(a_acc, destv):
                                 for token in air_api.sequential(0, layout.BATCH):
-                                    yb = air_api.alloc(
-                                        [_YPAIR + -_YPAIR % layout.L1_VEC_BF16],
-                                        api_types.bf16,
-                                        scope=scope,
-                                        vector=16,
+                                    yb = proj_ops.packet(
+                                        scope, _YPAIR + -_YPAIR % layout.L1_VEC_BF16
                                     )
                                     proj_ops.flush_token(a_acc, yb, token, layout.BATCH)
                                     layout.ChannelPut(

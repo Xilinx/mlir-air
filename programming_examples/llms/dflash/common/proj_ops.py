@@ -65,6 +65,16 @@ def mm_acc(x, blk, acc, s, batch):
         acc=acc.reshape(2, 2, batch // 8, 8, 8),
         inline=True,
     )
+    # A last read of the block holds it until the contraction is done, as the
+    # C++ kernel did; released after the dequant, the next block's DMA runs
+    # ahead of the weight stream and the decode step is slower.
+    s.se[0:16] = blk[0:16]
+
+
+def packet(scope, size):
+    """A drain packet. Its writes are one token's 8 rows of a row tile, so it
+    is 8 lanes wide: a wider buffer would write them element by element."""
+    return air.alloc([size], bf16, scope=scope, vector=8)
 
 
 def flush_token(acc, packet, token, batch):
