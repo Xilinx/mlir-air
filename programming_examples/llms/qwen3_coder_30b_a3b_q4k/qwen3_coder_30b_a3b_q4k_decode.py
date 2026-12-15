@@ -41,7 +41,6 @@ import moe_block as MB  # noqa: E402
 import qwen3_coder_30b_a3b_q4k_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
-from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
@@ -424,11 +423,7 @@ class Q3CDecoder(DL.Decoder):
         we_slack: bytes past the experts that a reader of WE other than this
         decode may touch."""
         import lm_head as LM
-        from decode_elf import param_writers
         from kv_bos import KVBuffers
-        from aie.utils.hostruntime.xrtruntime.parameter_scratchpad import (
-            ParameterScratchpad,
-        )
 
         super().__init__(waves, pw, D, LM.unpack_logits)
         xrt = self.xrt
@@ -454,21 +449,7 @@ class Q3CDecoder(DL.Decoder):
         layout = types.SimpleNamespace(kv_layout=lambda c: kv_layout(c, waves * pw))
         self.cap, self.kv = cap, KVBuffers(layout, cap, zeros)
         self.bos = bos[:4] + [self.kv.kvc] + bos[4:] + list(self.kv.extra)
-        self.decs = []
-        for read, art, params in sorted(decs, key=lambda d: d[0]):
-            ctx, kern = self.kernel(art)
-            run = xrt.run(kern)
-            for i, b in enumerate(self.bos):
-                run.set_arg(i, b)
-            self.decs.append(
-                dict(
-                    read=read,
-                    ctx=ctx,
-                    run=run,
-                    params=ParameterScratchpad(run, str(params)),
-                    writers=param_writers(params, {"L": len(self.bos)}),
-                )
-            )
+        self.attach_layers(decs)
         self.rwmap = np.frombuffer(self.bos[5].map(), bfloat16).reshape(-1, 3 * DH)
         self.attach_lm(lart, lm_args)
 
@@ -479,13 +460,7 @@ class Q3CDecoder(DL.Decoder):
             self.rwmap[i] = A.rope_weights(L - 1, qn, kn)
         for i in (1, 5):
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-        dec = next((d for d in self.decs if d["read"] >= L), None)
-        if dec is None:
-            raise ValueError(f"L={L} is past the cache ({self.decs[-1]['read']})")
-        for name, fn in dec["writers"]:
-            dec["params"].write(name, np.int32(fn({len(self.bos): L})))
-        dec["params"].sync()
-        self.run = dec["run"]
+        self.use_read(L)
 
     def step(self, x, L):
         """Decode x at position L - 1; returns the logits."""
@@ -513,21 +488,8 @@ def compile_all(waves, maxl, reads=()):
     import lm_head as LM
 
     A.compile_kernels()
+    decs = DL.compile_reads(lambda r: build_module(waves, r, maxl), maxl, reads)
     here = os.getcwd()
-    decs = []
-    for read in sorted({*reads, maxl}):
-        d = here if read == maxl else os.path.join(here, f"read{read}")
-        os.makedirs(d, exist_ok=True)
-        os.chdir(d)
-        for o in Path(here).glob("*.o"):
-            if d != here and not Path(o.name).exists():
-                os.symlink(o, o.name)
-        art = XRTBackend(instance_name="decode", output_format="elf").compile(
-            build_module(waves, read, maxl)
-        )
-        art.output_binary = os.path.abspath(art.output_binary)
-        decs.append((read, art, Path(d) / "params.txt"))
-        os.chdir(here)
     os.makedirs("lm", exist_ok=True)
     os.chdir("lm")
     lart = LM.compile_lm_head()
