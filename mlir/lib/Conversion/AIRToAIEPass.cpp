@@ -10783,14 +10783,19 @@ public:
         return failure();
       }
     }
-    for (auto &alloc : memTileDmaAlloc.mm2s_allocs) {
-      auto tile = alloc.getDmaTile();
-      if (tile.isMemTile())
-        push_back_if_unique<AIE::TileLike>(memTileTiles, tile);
-      else {
-        tile->emitOpError(
-            "tile is logged for memtile DMA allocation, but is not memtile.");
-        return failure();
+    // A memtile may only receive: the buffer of an output block that lies
+    // past the problem bounds is filled by the cores and never sent on.
+    for (auto *allocs :
+         {&memTileDmaAlloc.mm2s_allocs, &memTileDmaAlloc.s2mm_allocs}) {
+      for (auto &alloc : *allocs) {
+        auto tile = alloc.getDmaTile();
+        if (tile.isMemTile())
+          push_back_if_unique<AIE::TileLike>(memTileTiles, tile);
+        else {
+          tile->emitOpError(
+              "tile is logged for memtile DMA allocation, but is not memtile.");
+          return failure();
+        }
       }
     }
 
