@@ -54,6 +54,7 @@ import moe_block  # noqa: E402
 import qwen36_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
@@ -583,11 +584,15 @@ class Q36Decoder(DL.Decoder):
     swaps the conv caches' and the GDN states' in and out buffers."""
 
     def __init__(self, arts, w, layers, lm_args, waves, pw, maxl, we_slack=0):
-        """arts: compile_all's (layers' ELFs, LM head's). The
+        """arts: compile_all's (layers' ELF, LM head's, params.txt). The
         weights of `layers` go into their buffers layer by layer; the KV cache
         holds maxl positions. we_slack: bytes past the experts that a reader of
         WE other than this decode may touch."""
         import lm_head as LM
+        from decode_elf import param_writers
+        from aie.utils.hostruntime.xrtruntime.parameter_scratchpad import (
+            ParameterScratchpad,
+        )
 
         super().__init__(waves, pw, D, LM.unpack_logits)
         xrt, nl = self.xrt, len(layers)
@@ -608,7 +613,13 @@ class Q36Decoder(DL.Decoder):
         rw = np.zeros((waves, 3 * DH), bfloat16)
         args = [xs, wd, M, cw, s, kv, rw, cw.copy(), s.copy()]
         self.bos = [we_bo] + [self.bo(t) for t in args]
-        self.attach_layers(arts[0])
+        self.ctx, kern = self.kernel(arts[0])
+        self.run = self.xrt.run(kern)
+        for i, b in enumerate(self.bos):
+            self.run.set_arg(i, b)
+        params = arts[2]
+        self.params = ParameterScratchpad(self.run, str(params))
+        self.writers = param_writers(params, {"L": len(self.bos)})
         self.rwmap = np.frombuffer(self.bos[7].map(), bfloat16).reshape(waves, 3 * DH)
         self.attach_lm(arts[1], lm_args)
 
@@ -619,11 +630,16 @@ class Q36Decoder(DL.Decoder):
             self.rwmap[i] = rope_weights(L - 1, qn, kn).astype(bfloat16)
         for i in (1, 7):
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-        self.use_read(L)
+        for name, fn in self.writers:
+            self.params.write(name, np.int32(fn({len(self.bos): L})))
+        self.params.sync()
 
     def _swap(self):
         """This token's outputs are the next one's inputs."""
-        self.swap_args((4, 8), (5, 9))
+        for a, b in ((4, 8), (5, 9)):
+            self.bos[a], self.bos[b] = self.bos[b], self.bos[a]
+            self.run.set_arg(a, self.bos[a])
+            self.run.set_arg(b, self.bos[b])
 
     def step(self, x, L):
         """Decode x at position L - 1; returns the logits."""
@@ -655,8 +671,7 @@ class Q36Decoder(DL.Decoder):
 
 
 def compile_all(waves, maxl):
-    """Kernels, the layers' ELF here (DL.compile_reads) and the LM head's in
-    lm/."""
+    """Kernels, the layers' ELF here and the LM head's in lm/."""
     import lm_head as LM
 
     for k in (
@@ -672,11 +687,14 @@ def compile_all(waves, maxl):
     common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max
     common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
-    decs = DL.compile_reads(lambda r: build_module(waves, maxl), maxl)
+    art = XRTBackend(instance_name="decode", output_format="elf").compile(
+        build_module(waves, maxl)
+    )
+    art.output_binary = os.path.abspath(art.output_binary)
     here = os.getcwd()
     os.makedirs("lm", exist_ok=True)
     os.chdir("lm")
     lart = LM.compile_lm_head()
     lart.output_binary = os.path.abspath(lart.output_binary)
     os.chdir(here)
-    return decs, lart
+    return art, lart, Path(here) / "params.txt"

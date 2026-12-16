@@ -55,6 +55,7 @@ import mlp_block  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
@@ -647,7 +648,11 @@ class Q38Decoder(DL.Decoder):
         """arts: compile_all's ([(positions read, ELF artifact, params.txt)]
         per layers' ELF, all on the same buffers, the LM head's artifact)."""
         import lm_head as LM
+        from decode_elf import param_writers
         from kv_bos import KVBuffers
+        from aie.utils.hostruntime.xrtruntime.parameter_scratchpad import (
+            ParameterScratchpad,
+        )
 
         super().__init__(waves, PER_WAVE, D, LM.unpack_logits)
         xrt = self.xrt
@@ -702,7 +707,22 @@ class Q38Decoder(DL.Decoder):
             o.sync(to_dev)
 
         decs, lart = arts
-        self.attach_layers(decs)
+        self.decs = []
+        for read, art, params in sorted(decs, key=lambda d: d[0]):
+            ctx, kern = self.kernel(art)
+            run = xrt.run(kern)
+            for i, b in enumerate(self.bos):
+                run.set_arg(i, b)
+            self.decs.append(
+                dict(
+                    read=read,
+                    ctx=ctx,
+                    run=run,
+                    params=ParameterScratchpad(run, str(params)),
+                    writers=param_writers(params, {"L": len(self.bos)}),
+                )
+            )
+        self.run = self.decs[-1]["run"]
         self.rwmap = maps[self.RW].view(bfloat16).reshape(waves, 3 * DH)
         self.attach_lm(lart, lm_args)
 
@@ -713,11 +733,21 @@ class Q38Decoder(DL.Decoder):
             self.rwmap[i] = rope_weights(L - 1, qn, kn).astype(bfloat16)
         for i in (self.X, self.RW):
             self.bos[i].sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
-        self.use_read(L)
+        dec = next((d for d in self.decs if d["read"] >= L), None)
+        if dec is None:
+            raise ValueError(f"L={L} is past the cache ({self.decs[-1]['read']})")
+        for name, fn in dec["writers"]:
+            dec["params"].write(name, np.int32(fn({len(self.bos): L})))
+        dec["params"].sync()
+        self.run = dec["run"]
 
     def _swap(self):
         """This token's outputs are the next one's inputs."""
-        self.swap_args((self.CWI, self.CWO), (self.SI, self.SO))
+        for a, b in ((self.CWI, self.CWO), (self.SI, self.SO)):
+            self.bos[a], self.bos[b] = self.bos[b], self.bos[a]
+            for d in self.decs:
+                d["run"].set_arg(a, self.bos[a])
+                d["run"].set_arg(b, self.bos[b])
 
     def seed(self, pf):
         """A prefill's state as the next token's inputs: each attention
@@ -778,8 +808,22 @@ def compile_all(waves, maxl, reads=()):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
-    decs = DL.compile_reads(lambda r: build_module(waves, r, maxl), maxl, reads)
     here = os.getcwd()
+    decs = []
+    for read in sorted({*reads, maxl}):
+        assert read <= maxl, f"a read of {read} is past maxl {maxl}"
+        d = here if read == maxl else os.path.join(here, f"read{read}")
+        os.makedirs(d, exist_ok=True)
+        os.chdir(d)
+        for o in Path(here).glob("*.o"):
+            if d != here and not Path(o.name).exists():
+                os.symlink(o, o.name)
+        art = XRTBackend(instance_name="decode", output_format="elf").compile(
+            build_module(waves, read, maxl)
+        )
+        art.output_binary = os.path.abspath(art.output_binary)
+        decs.append((read, art, Path(d) / "params.txt"))
+        os.chdir(here)
     os.makedirs("lm", exist_ok=True)
     os.chdir("lm")
     lart = LM.compile_lm_head()

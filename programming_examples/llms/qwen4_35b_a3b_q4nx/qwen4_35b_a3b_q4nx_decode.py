@@ -261,11 +261,13 @@ def build_module(waves):
     # the attention layers' indexer projections of the token: the query
     # heads' round, then the raw key's
     IXO = air.tensor([waves, 2, IDX_ROUND], bf16)
-    # the host's answer to an attention layer: CMD word 0 is the sequence
-    # number (lbase + 1 for the wave), written after OB, the attention output
-    # (natural head order)
-    CMD = air.tensor([1, 16], i32)
-    OB = air.tensor([1, DQ], bf16)
+    # the host's answer to an attention layer: CMD row 0 word 0 is the
+    # sequence number (lbase + 1 for the wave), written after OB row 0, the
+    # attention output (natural head order). Two rows each: canonicalization
+    # folds a one-row source to the whole buffer and drops the transfer's
+    # start count (air.device_issue_count), which hangs its second start.
+    CMD = air.tensor([2, 16], i32)
+    OB = air.tensor([2, DQ], bf16)
 
     ch = air.channel
     pkt = dict(channel_type="npu_dma_packet")
@@ -997,8 +999,8 @@ class Q4Decoder(DL.Decoder):
         plr = np.zeros((waves, pw, H.N_PLE, H.REC), np.float32)
         att = np.zeros((waves, DQ + 2 * DK), bfloat16)
         ixo = np.zeros((waves, 2, IDX_ROUND), bfloat16)
-        cmd = np.zeros((1, 16), np.int32)
-        ob = np.zeros((1, DQ), bfloat16)
+        cmd = np.zeros((2, 16), np.int32)
+        ob = np.zeros((2, DQ), bfloat16)
         args = [xs, None, M, hcr, plr, cw, s, att, cw.copy(), s.copy(), ixo]
         args += [cmd, ob]
         self.bos = [we_bo] + [wd_bo if a is None else self.bo(a) for a in args]
@@ -1011,8 +1013,8 @@ class Q4Decoder(DL.Decoder):
         self.plmap = view(self.B_PLR, np.float32, waves, pw, H.N_PLE, H.REC)
         self.attmap = view(self.B_ATT, np.uint16, waves, DQ + 2 * DK)
         self.ixomap = view(self.B_IXO, np.uint16, waves, 2, IDX_ROUND)
-        self.cmdmap = view(self.B_CMD, np.int32, 1, 16)
-        self.obmap = view(self.B_OB, bfloat16, 1, DQ)
+        self.cmdmap = view(self.B_CMD, np.int32, 2, 16)
+        self.obmap = view(self.B_OB, bfloat16, 2, DQ)
         # the host's side of the attention layers: KV caches (bf16 bits),
         # the indexer's pools and the unfinished pool's raw keys
         na = len(self.idx_n)
