@@ -88,11 +88,12 @@ batch_graph: _mm()
 These are air.api ops in [proj_ops.py](../../common/proj_ops.py). The matrix
 primitive is an 8x8x8 `vector.contract`, lowered to the BFP16 matrix
 instruction: each covers eight token rows, eight reduction elements and eight
-output channels, with FP32 accumulators. Each 16-row half of the block is one
-loop over the reduction with two accumulators live.
+output channels, with FP32 accumulators. Each loop over the reduction keeps
+four accumulator blocks live: B8 covers all four 8-row tiles of the block in
+one loop, B16 two tiles for both token groups in each of two loops.
 
 This also requires new layouts. The contraction receives activations as
-`[K/8, token, 8]` and dequantized weights as `[row half, K/8, 8, 16 rows]`; its
+`[K/8, token, 8]` and dequantized weights as `[row tile, K/8, 8, 8]`; its
 accumulator is `[output/8, token, 8]`. `target_config.load_layout()` and the AIR channel
 offsets/strides connect these layouts to the rest of the graph. The selected
 output path drains one token per short packet while the GEMM accumulator stays
