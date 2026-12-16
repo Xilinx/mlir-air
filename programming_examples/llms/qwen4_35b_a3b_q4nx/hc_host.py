@@ -164,27 +164,28 @@ def rms(a):
 
 
 def rope_cs(pos):
-    """Qwen4's RoPE at position pos: float32 [cos 32 | sin 32], on the first
-    64 dims (rotate-half pairs i, i + 32) of an attention head and of the
+    """Qwen4's RoPE at position pos: float32 [cos | sin], ROPE_DIM / 2 each,
+    on the first ROPE_DIM dims (rotate-half) of an attention head and of the
     indexer's (reference.py rope)."""
-    f = pos * (1.0 / (W.THETA ** (np.arange(0, 64, 2) / 64)))
+    f = pos * (1.0 / (W.THETA ** (np.arange(0, W.ROPE_DIM, 2) / W.ROPE_DIM)))
     return np.concatenate([np.cos(f), np.sin(f)]).astype(np.float32)
 
 
 def rope(m, pos):
     """RoPE at position pos on m [..., head dim] (float64)."""
+    h = W.ROPE_DIM // 2
     cs = rope_cs(pos).astype(np.float64)
-    c, s_ = cs[:32], cs[32:]
+    c, s_ = cs[:h], cs[h:]
     y = m.copy()
-    y[..., :32] = m[..., :32] * c - m[..., 32:64] * s_
-    y[..., 32:64] = m[..., 32:64] * c + m[..., :32] * s_
+    y[..., :h] = m[..., :h] * c - m[..., h : 2 * h] * s_
+    y[..., h : 2 * h] = m[..., h : 2 * h] * c + m[..., :h] * s_
     return y
 
 
 def head_norm_rope(x, norm, heads, pos):
     """x [heads * head dim] -> rope(rms(head) * norm) at pos, float32 [heads,
     head dim]: an attention layer's q and k, as reference.py attention takes
-    them, in float32 from the array's projections (FastFlowLM's attn_block)."""
+    them, in float32 from the array's projections."""
     h = np.asarray(x, np.float64).reshape(heads, -1)
     return rope(rms(h) * np.asarray(norm, np.float64), pos).astype(np.float32)
 

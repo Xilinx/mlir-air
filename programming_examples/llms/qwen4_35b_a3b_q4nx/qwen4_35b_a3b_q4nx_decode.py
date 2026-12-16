@@ -40,15 +40,14 @@
 # (hc_host.head_mix), and the LM head ELF (lm_head.py) takes that x with its
 # norm weight set to rms(x), the identity: Qwen4 has no final norm.
 #
-# The attention layers' attention runs on the host, as FastFlowLM's decode
-# does it (attn_block, attn_decode), in one dispatch with the layers: one
-# core sends the layer's q, k, v projections out and the indexer core its
-# projections (the indexer's rounds run on the array in the unused q k v
-# rounds); the host norms and ropes q and k, keeps the KV caches and the
-# indexer's pools, selects the top IDX_TOPK pools past the dense range and
-# attends (Q4Decoder.attend), writes the output and then a sequence number,
-# which two cores read in a loop (core-started transfers) and pass on to the
-# gate core.
+# The attention layers' attention runs on the host, in one dispatch with
+# the layers: one core sends the layer's q, k, v projections out and the
+# indexer core its projections (the indexer's rounds run on the array in the
+# unused q k v rounds); the host norms and ropes q and k, keeps the KV caches
+# and the indexer's pools, selects the top IDX_TOPK pools past the dense
+# range and attends (Q4Decoder.attend), writes the output and then a
+# sequence number, which two cores read in a loop (core-started transfers)
+# and pass on to the gate core.
 import ctypes
 import os
 import sys
@@ -937,9 +936,8 @@ class Q4Decoder(DL.Decoder):
     Per token the host writes the wave's input streams and the n-gram block's
     records, and swaps the conv caches' and the GDN states' in and out
     buffers. While the layers run it answers each attention layer (attend):
-    it keeps the KV caches and the indexer's pools, selects and attends as
-    FastFlowLM's attn_decode does. After the layers it mixes the last streams
-    into the LM head's input."""
+    it keeps the KV caches and the indexer's pools, selects and attends.
+    After the layers it mixes the last streams into the LM head's input."""
 
     # buffer indices
     (

@@ -421,11 +421,13 @@ void attn_decode(const float *q, const float *g, const uint16_t *k,
 
 // ---- a decode attention layer's host side, in one call (Q4Decoder.attend):
 // the NPU's buffers are host memory it writes and reads without the host's
-// syncs, so the lines are written back and evicted here (_mm_clflush), as
-// FastFlowLM's persistent decode does.
+// syncs, so the lines are written back and evicted here (_mm_clflush).
 
+// qwen4_35b_a3b_q4nx_weights.py's ROPE_DIM, IDX_NH, IDX_DH, IDX_POOL
+#define ROPE_DIM 64
 #define I_NH 4
 #define I_DH 128
+#define I_POOL 4
 
 static void flush_lines(const void *p, size_t n) {
   for (size_t i = 0; i < n; i += 64)
@@ -437,7 +439,7 @@ static void flush_lines(const void *p, size_t n) {
 // bf2f, f2bf: q35_host.c's (round to nearest even)
 
 // y[0:dh] = rope(x / rms(x) * w) at position pos (rotate-half on the first
-// 64 dims), in double, as hc_host.head_norm_rope
+// ROPE_DIM dims), in double, as hc_host.head_norm_rope
 static void norm_rope_head(float *y, const double *x, const float *w, int dh,
                            double eps, double theta, long pos) {
   double ss = 0.0;
@@ -447,21 +449,22 @@ static void norm_rope_head(float *y, const double *x, const float *w, int dh,
   double m[A_DH];
   for (int i = 0; i < dh; i++)
     m[i] = x[i] * r * w[i];
-  for (int i = 0; i < 32; i++) {
-    const double f = (double)pos * pow(theta, -(2.0 * i) / 64.0);
+  const int half = ROPE_DIM / 2;
+  for (int i = 0; i < half; i++) {
+    const double f = (double)pos * pow(theta, -(2.0 * i) / ROPE_DIM);
     const double c = (double)(float)cos(f), s = (double)(float)sin(f);
-    y[i] = (float)(m[i] * c - m[i + 32] * s);
-    y[i + 32] = (float)(m[i + 32] * c + m[i] * s);
+    y[i] = (float)(m[i] * c - m[i + half] * s);
+    y[i + half] = (float)(m[i + half] * c + m[i] * s);
   }
-  for (int i = 64; i < dh; i++)
+  for (int i = ROPE_DIM; i < dh; i++)
     y[i] = (float)m[i];
 }
 
 // One attention layer's answer for the token at position L - 1.
 //   att   the layer's row of ATT: bf16 q | k | v projections [DQ + 2 DK]
 //   ixo   the layer's row of IXO: bf16 [2][round] (query heads, raw key)
-//   kc vc the layer's bf16 caches [rows][DK]; pools [rows / 4 + 1][I_DH]
-//   pend  [4][I_DH] the unfinished pool's raw keys, *npend of them
+//   kc vc the layer's bf16 caches [rows][DK]; pools [rows / I_POOL + 1][I_DH]
+//   pend  [I_POOL][I_DH] the unfinished pool's raw keys, *npend of them
 //   ob    OB row 0 [DQ] bf16, cmd CMD word 0, set to seq once ob is out
 // Waits (until timeout_s) for the first and last words of att and of ixo's
 // second round to lose the sentinel the host put there. Returns 0, or -1 on
@@ -510,22 +513,26 @@ int attend_layer(const uint16_t *att, const uint16_t *ixo, int round,
   }
   memcpy(vc + (long)P * dk, att + dq + dk, (size_t)dk * 2);
 
-  // the raw indexer key; at a pool's fourth, the pool (hc_host.idx_pool)
+  // the raw indexer key; once a pool has all its keys, the pool
+  // (hc_host.idx_pool)
   for (int i = 0; i < I_DH; i++)
     pend[*npend * I_DH + i] = bf2f(raw[i]);
-  if (++*npend == 4) {
-    const int b = P / 4;
-    for (int i = 0; i < I_DH; i++)
-      x[i] = ((double)pend[i] + pend[I_DH + i] + pend[2 * I_DH + i] +
-              pend[3 * I_DH + i]) /
-             4.0;
-    norm_rope_head(pools + (long)b * I_DH, x, ikn, I_DH, eps, theta, 4L * b);
+  if (++*npend == I_POOL) {
+    const int b = P / I_POOL;
+    for (int i = 0; i < I_DH; i++) {
+      double sum = 0.0;
+      for (int j = 0; j < I_POOL; j++)
+        sum += pend[j * I_DH + i];
+      x[i] = sum / I_POOL;
+    }
+    norm_rope_head(pools + (long)b * I_DH, x, ikn, I_DH, eps, theta,
+                   (long)I_POOL * b);
     *npend = 0;
   }
 
   // past the dense range: the indexer's query, its pools' scores, the top
   // pools (idx_select)
-  const int nv = L / 4;
+  const int nv = L / I_POOL;
   static int off[2];
   static int *sel;
   static float *score;
@@ -537,7 +544,7 @@ int attend_layer(const uint16_t *att, const uint16_t *ixo, int round,
       cap = nv;
       score = realloc(score, sizeof(float) * cap);
       if (!sel)
-        sel = malloc(sizeof(int) * (topk * 4 + 4));
+        sel = malloc(sizeof(int) * (topk + 1) * I_POOL);
     }
     static float iq[I_NH * I_DH];
     for (int h = 0; h < I_NH; h++) {
@@ -560,7 +567,7 @@ int attend_layer(const uint16_t *att, const uint16_t *ixo, int round,
       }
       score[b] = s * scale;
     }
-    idx_select(score, nv, P, 1, 4, topk, off, sel, nt);
+    idx_select(score, nv, P, 1, I_POOL, topk, off, sel, nt);
     keys = sel;
     n = off[1];
   }
