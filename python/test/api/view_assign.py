@@ -16,7 +16,7 @@ addresses one read.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32, i4, i16
+from air.api.types import bf16, f16, f32, i4, i16, ui8
 
 
 def build(body, widths=(32, 32), dtypes=(bf16, bf16)):
@@ -134,3 +134,62 @@ def nibbles_at_half_width():
         d.reshape(4, 64)[0:2, 0:32].reshape(2, 4, 8).transpose(1, 0, 2)[...] = q
 
     print(build(body, widths=(32, 16)))
+
+
+# CHECK-LABEL: TEST: views_with_one_base
+# Two views from the same element but of different sizes are different reads.
+# CHECK-COUNT-2: vector.transfer_read {{.*}} vector<4xbf16>
+# CHECK: vector.shuffle {{.*}} : vector<4xbf16>, vector<4xbf16>
+# CHECK-COUNT-4: vector.transfer_read {{.*}} vector<2xbf16>
+# CHECK: vector.shuffle {{.*}} : vector<4xbf16>, vector<4xbf16>
+# CHECK: arith.addf {{.*}} : vector<8xbf16>
+@run
+def views_with_one_base():
+    def body(d, s):
+        d.reshape(16, 16)[0:2, 0:4].transpose(1, 0)[...] = (
+            s.reshape(32, 8)[0:2, 0:4] + s.reshape(32, 8)[0:4, 0:2]
+        )
+
+    print(build(body, widths=(8, 8)))
+
+
+# CHECK-LABEL: TEST: broadcast_element
+# A one-element operand is read once and splat.
+# CHECK: memref.load
+# CHECK: vector.broadcast {{.*}} : bf16 to vector<16xbf16>
+@run
+def broadcast_element():
+    def body(d, s):
+        d.reshape(16, 16)[0:2, 0:8].transpose(1, 0)[...] = s[0:1]
+
+    print(build(body, widths=(16, 16)))
+
+
+# CHECK-LABEL: TEST: f16_view_copy
+# CHECK-COUNT-2: vector.transfer_write {{.*}} vector<8xf16>
+@run
+def f16_view_copy():
+    def body(d, s):
+        d.reshape(16, 16)[0:2, 0:8].transpose(1, 0)[...] = s[0:16]
+
+    print(build(body, widths=(16, 16), dtypes=(f16, f16)))
+
+
+# CHECK-LABEL: TEST: f16_view_arithmetic
+# CHECK: NotImplementedError: an elementwise operator or broadcast scalar {{.*}} is not supported for air.api.f16
+@run
+def f16_view_arithmetic():
+    def body(d, s):
+        d.reshape(16, 16)[0:2, 0:8].transpose(1, 0)[...] = s[0:16] + 1.0
+
+    build(body, widths=(16, 16), dtypes=(f16, f16))
+
+
+# CHECK-LABEL: TEST: unsigned_view
+# CHECK: NotImplementedError: an assignment into a view is not supported for air.api.ui8
+@run
+def unsigned_view():
+    def body(d, s):
+        d.reshape(16, 16)[0:2, 0:8].transpose(1, 0)[...] = s[0:16]
+
+    build(body, widths=(16, 16), dtypes=(ui8, ui8))

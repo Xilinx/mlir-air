@@ -444,7 +444,10 @@ def _read_key(leaf):
     buffer = getattr(leaf, "buffer", leaf)
     key = None if base is None else tuple(_offset_key(o) for o in base)
     strides = tuple(getattr(leaf, "strides", ()))
-    return (id(buffer), key, tuple(leaf.shape), strides)
+    # A flattened view has the run's shape; its own sizes tell views apart.
+    sizes = getattr(getattr(leaf, "view", leaf), "sizes", None)
+    sizes = None if sizes is None else tuple(sizes)
+    return (id(buffer), key, tuple(leaf.shape), strides, sizes)
 
 
 def _check_region(node, dst, dtype, expected=None):
@@ -837,6 +840,16 @@ def emit_scatter(view, expr):
     """
     from .ops import _flat_memref
 
+    # The same dtype rules as emit_elementwise; the vector path an assignment
+    # into a view always takes has no unsigned copy either.
+    if not view.dtype.computes and expr.kind != "buffer":
+        require_computable(
+            view.dtype,
+            "an elementwise operator or broadcast scalar (a plain copy, "
+            "dst[:] = src[:], is)",
+        )
+    if view.dtype.is_unsigned:
+        require_signless(view.dtype, "an assignment into a view")
     _resolve_switches(expr, view.dtype)
     flat = _Flat(view)
     (n,) = flat.shape
@@ -1002,6 +1015,11 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             step = start_of["lane"] // width * per
             return _result(vector_shuffle(whole, whole, list(range(step, step + per))))
         index = _leaf_index(buf, flat.shape, ivs, zero)
+        if not (buf.shape and buf.shape[-1] == n):
+            # A broadcast operand: one element, splat.
+            return _result(
+                broadcast(region.vec_ty, _result(memref_load(buf.value, index)))
+            )
         return _result(
             transfer_read(
                 region.vec_ty,

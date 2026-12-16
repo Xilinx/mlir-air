@@ -3602,12 +3602,14 @@ void AIRAnnotatePacketIDsPass::runOnOperation() {
       }
       // A loop writes the buffer in an air.execute inside it; the store has
       // to join that execute, since the loop body is outside every section.
+      // Only an execute directly in the body runs on every trip.
       if (writer && isa<LoopLikeOpInterface>(writer)) {
         air::ExecuteOp last;
-        writer->walk([&](air::ExecuteOp e) {
-          if (touchesSrc(e))
-            last = e;
-        });
+        for (Region &r : writer->getRegions())
+          for (Block &blk : r)
+            for (Operation &o : blk)
+              if (auto e = dyn_cast<air::ExecuteOp>(o); e && touchesSrc(e))
+                last = e;
         if (last)
           writer = last;
       }
