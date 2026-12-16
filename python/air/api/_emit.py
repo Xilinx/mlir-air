@@ -910,29 +910,104 @@ def _view_addresses(view):
     return addrs
 
 
-def _require_aligned(base, at, lanes, ety, what):
-    """A vector access the core can make: one of n bytes starts at a multiple
-    of n. Checked where the start is known when emitting; a misaligned wide
-    access is not an error on the core, it quietly lands on the aligned
-    address below."""
-    if not isinstance(base, int):
+def _vector_alignment(lanes, bits):
+    """Bytes a vector access of `lanes` must start at a multiple of: its own
+    size, up to 64 (a wider one is made of 64-byte accesses). A misaligned
+    access is not an error on the core; it lands on the aligned address
+    below."""
+    return min(lanes * bits // 8, 64)
+
+
+def _misaligned_error(lanes, at, align, what):
+    return NotImplementedError(
+        f"a {lanes}-lane {what} at element {at} is not aligned to {align} "
+        "bytes; give the buffer a vector width whose accesses are"
+    )
+
+
+def _require_aligned(start, at, lanes, bits, what):
+    """Raise for a vector access at `start + at` elements that is misaligned
+    for every value of the offsets in `start`."""
+    from ._index import coerce_index
+
+    start = coerce_index(start) + at
+    nbytes = lanes * bits // 8
+    align = _vector_alignment(lanes, bits) * 8 // bits
+    if nbytes & (nbytes - 1):
+        raise _misaligned_error(lanes, start.const, nbytes, what)
+    if all(int(c) % align == 0 for c in start.terms.values()) and start.const % align:
+        raise _misaligned_error(lanes, start.const, align * bits // 8, what)
+
+
+def _require_vector_aligned(leaf, dst_shape, lanes, what, walks=True):
+    """Raise if some trip of a nest over `dst_shape` reads or writes `leaf` with
+    a misaligned `lanes`-wide access: when its first element is misaligned for
+    every value of the offsets, or a walked outer axis steps by a misaligned
+    stride. `walks=False` is a single access at the leaf's base."""
+    from ._index import coerce_index
+
+    buf = getattr(leaf, "buffer", leaf)
+    nbytes = lanes * leaf.dtype.bits // 8
+    sizes, dropped, base = _axes_of(leaf)
+    if nbytes & (nbytes - 1) or len(sizes) != len(buf.strides):
         return
-    nbytes = lanes * ety.width // 8
-    if nbytes & (nbytes - 1) or ((base + at) * ety.width // 8) % nbytes:
-        raise NotImplementedError(
-            f"a {lanes}-lane {what} at element {base + at} is not aligned to its "
-            f"{nbytes} bytes; give the buffer a vector width whose accesses are"
+    align = _vector_alignment(lanes, leaf.dtype.bits) * 8 // leaf.dtype.bits
+    shape = [s for s, drop in zip(sizes, dropped) if not drop]
+    offset = _broadcast_offset(shape, dst_shape) if walks else None
+    start = coerce_index(0)
+    kept = 0
+    for i, (extent, stride) in enumerate(zip(sizes, buf.strides)):
+        if base is not None:
+            start = start + coerce_index(base[i]) * stride
+        if dropped[i]:
+            continue
+        walked = (
+            offset is not None and extent > 1 and extent == dst_shape[kept + offset]
         )
+        kept += 1
+        if walked and i < len(sizes) - 1 and stride % align:
+            raise NotImplementedError(
+                f"a {lanes}-lane {what} steps {stride} elements from one row to "
+                f"the next, so not every row starts aligned to "
+                f"{align * leaf.dtype.bits // 8} bytes; give the buffer a vector "
+                "width whose accesses are"
+            )
+    _require_aligned(start, 0, lanes, leaf.dtype.bits, what)
 
 
-def _static_base(view):
-    """The view's first element offset if it is known when emitting."""
+def _view_start(view):
+    """The view's first element offset, as an index expression."""
     from ._index import coerce_index
 
     base = coerce_index(0)
     for off, stride in zip(view.offsets, view.strides):
         base = base + coerce_index(off) * stride
-    return base.as_const()
+    return base
+
+
+def _require_reads_aligned(node, dst_shape, width):
+    """Raise, before any loop is opened, for a vector read in `node` that some
+    trip of a nest over `dst_shape` at `width` lanes makes misaligned. A
+    broadcast operand is read one element at a time and is not checked."""
+    if _is_repack(node):
+        ratio = node.args[0].element_dtype().bits // node.dtype.bits
+        leaf = node.args[0].buffer
+        if not isinstance(leaf, _FlatLeaf):
+            _require_vector_aligned(
+                leaf, dst_shape, width // ratio, "read", walks=False
+            )
+        return
+    if node.kind == "buffer":
+        leaf = node.buffer
+        if (
+            not isinstance(leaf, _FlatLeaf)
+            and leaf.shape
+            and (leaf.shape[-1] == dst_shape[-1])
+        ):
+            _require_vector_aligned(leaf, dst_shape, width, "read")
+        return
+    for a in node.args:
+        _require_reads_aligned(a, dst_shape, width)
 
 
 def _base_alignment(view):
@@ -966,6 +1041,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             f"assigning into a view of {n} elements needs a whole number of "
             f"{width}-lane vectors"
         )
+    _require_reads_aligned(expr, flat.shape, width)
     regions = {d: _Region(d, width, True) for d in _regions_in(expr, view.dtype, [])}
     zero = _zero_index_if(_pins_for(expr, flat.shape))
 
@@ -1001,6 +1077,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             # contiguous share.
             key = ("whole", _read_key(buf))
             if key not in shared_reads:
+                _require_vector_aligned(buf, flat.shape, size, "read", walks=False)
                 shared_reads[key] = _result(
                     transfer_read(
                         VectorType.get([size], region.ety),
@@ -1035,7 +1112,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
     if len(set(addrs)) != n:
         raise TypeError("cannot assign into a view that names an element twice")
     base = _view_base(view)
-    static_base = _static_base(view)
+    view_start = _view_start(view)
     mem = _flat_memref(view.buffer)
     start_of = {}
     # Reads every vector of the assignment shares: a run read once.
@@ -1059,7 +1136,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             key = (at[run[0]], len(run))
             if key not in reads:
                 _require_aligned(
-                    _static_base(v), key[0], key[1], region.ety, "read of a view"
+                    _view_start(v), key[0], key[1], region.ety.width, "read of a view"
                 )
                 addr = (
                     vbase
@@ -1159,7 +1236,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             if run != list(range(width)):
                 part = _result(vector_shuffle(value, value, run))
             at = addrs[start + run[0]]
-            _require_aligned(static_base, at, len(run), ety, "store into a view")
+            _require_aligned(view_start, at, len(run), ety.width, "store into a view")
             at = _result(arith.AddIOp(base, _index_constant(at))) if at else base
             transfer_write(None, part, mem, [at], _minor(1), [True])
 
@@ -1609,6 +1686,8 @@ def _emit_vector(dst, expr, width):
     # Hoisted above the nest, like the padding constants, so a broadcast costs
     # one constant for the whole kernel rather than one per trip.
     zero = _zero_index_if(_pins_for(expr, shape))
+    _require_vector_aligned(dst, shape, width, "store")
+    _require_reads_aligned(expr, shape, width)
 
     def load(buf, ivs, region, packed=False):
         if packed:
