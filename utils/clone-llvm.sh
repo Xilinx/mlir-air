@@ -19,7 +19,7 @@
 ##===----------------------------------------------------------------------===##
 
 export commithash=22f299a62c1e91f23bef9aad84e4ff23ea5a393b
-DATETIME=2026110106
+DATETIME=2026121607
 WHEEL_VERSION=24.0.0.$DATETIME+${commithash:0:8}
 
 if [ x"$1" == x--get-wheel-version ]; then

@@ -31,7 +31,7 @@ VERSION=$($(dirname ${SCRIPT_PATH})/clone-llvm.sh --get-wheel-version)
 mkdir -p my_install
 pushd my_install
 pip -q download mlir==$VERSION \
-    -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+    -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
 unzip -q -u mlir-*.whl
 popd
 WHL_MLIR_DIR=`realpath my_install/mlir`
