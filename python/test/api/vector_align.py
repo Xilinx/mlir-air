@@ -110,3 +110,39 @@ def wide_f32_at_64_bytes():
         d[0:64] = s[16:80]
 
     print(build(body, dtype=T.f32))
+
+
+# CHECK-LABEL: TEST: view_store_at_core_offset
+# Every core's start is 32 elements apart plus 16: never 64-byte aligned.
+# CHECK: NotImplementedError: a 32-lane store into a view at element 16 is not aligned to 64 bytes
+@run
+def view_store_at_core_offset():
+    def body(d, s, tx):
+        d[tx * 32 + 16 : tx * 32 + 48] = s.reshape(4, 8, 8)[:, 3:4, :]
+
+    build(body)
+
+
+# CHECK-LABEL: TEST: view_assign_misaligned_read
+# CHECK: NotImplementedError: a 32-lane read at element 16 is not aligned to 64 bytes
+@run
+def view_assign_misaligned_read():
+    def body(d, s, tx):
+        d.reshape(2, 8, 2, 8)[0:2, 0:1, 0:2, :].transpose(1, 2, 0, 3)[...] = s[16:48]
+
+    build(body, shape=(256,), width=32)
+
+
+# CHECK-LABEL: TEST: refused_before_the_nest
+# The read is refused before any loop is opened, so the body can go on.
+# CHECK: func.func
+# CHECK: vector.transfer_read {{.*}} vector<32xbf16>
+@run
+def refused_before_the_nest():
+    def body(d, s, tx):
+        try:
+            d[0:64] = s[16:80]
+        except NotImplementedError:
+            d[0:64] = s[0:64]
+
+    print(build(body))
