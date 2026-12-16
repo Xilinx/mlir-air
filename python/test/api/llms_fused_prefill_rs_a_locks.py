@@ -30,24 +30,36 @@ from air_examples.llms.qwen4_35b_a3b_q4nx import fused_spec as S  # noqa: E402
 A_CHANNEL = "rA2L1"
 
 
-def walk(op, fn):
-    fn(op)
+def a_gets(op, scope=(), out=None):
+    """{n: (name, the L1 buffers its region gets A tiles into)} for the n-th
+    scf.for / scf.if under op, and op's whole region's buffers under key
+    None, in one walk."""
+    if out is None:
+        out = {None: (None, set())}
+    if op.name in ("scf.for", "scf.if"):
+        key = len(out)
+        out[key] = (op.name, set())
+        scope = scope + (key,)
+    if op.name == "air.channel.get" and A_CHANNEL in str(op.attributes["chan_name"]):
+        dst = [v for v in op.operands if str(v.type).startswith("memref")]
+        for key in (None,) + scope:
+            out[key][1].add(dst[0])
     for region in op.regions:
         for block in region.blocks:
             for o in block.operations:
-                walk(o.operation, fn)
+                a_gets(o.operation, scope, out)
+    return out
 
 
-def a_buffers(op):
-    """The L1 buffers op's region (op included) gets A tiles into."""
-    out = set()
-
-    def visit(o):
-        if o.name == "air.channel.get" and A_CHANNEL in str(o.attributes["chan_name"]):
-            dst = [v for v in o.operands if str(v.type).startswith("memref")]
-            out.add(dst[0].get_name())
-
-    walk(op, visit)
+def herds(op, out):
+    if op.name == "air.herd":
+        if str(op.attributes["sym_name"]).startswith('"gemm'):
+            out.append(op)
+        return out
+    for region in op.regions:
+        for block in region.blocks:
+            for o in block.operations:
+                herds(o.operation, out)
     return out
 
 
@@ -55,30 +67,15 @@ for name, form in (("gu", D.RS_GLU), ("down", D.RS_PLAIN)):
     k, n = S.SHAPES[name]
     module = D.build(S.CFG, "r", k, n, D.FMT_Q4K, 1, form, name=name, own=True)
     module = module.build(target="npu2")
-    herds, loops, alone = [], [], 0
-    walk(
-        module.operation,
-        lambda o: (
-            herds.append(o)
-            if o.name == "air.herd"
-            and str(o.attributes["sym_name"]).startswith('"gemm')
-            else None
-        ),
-    )
-    for herd in herds:
-        bufs = a_buffers(herd)
-        assert len(bufs) == 2, bufs
-
-        def visit(o):
-            global alone
-            if o.name == "scf.for":
-                loops.append(len(a_buffers(o)))
-            if o.name == "scf.if" and len(a_buffers(o)) == 1:
-                alone += 1
-
-        walk(herd, visit)
-    print(f"{name}: loops with one A buffer alone:", loops.count(1))
-    print(f"{name}: tails present:", alone > 0)
+    one_in_loop, tails = 0, 0
+    for herd in herds(module.operation, []):
+        gets = a_gets(herd)
+        assert len(gets[None][1]) == 2, gets[None]
+        for kind, bufs in gets.values():
+            one_in_loop += kind == "scf.for" and len(bufs) == 1
+            tails += kind == "scf.if" and len(bufs) == 1
+    print(f"{name}: loops with one A buffer alone:", one_in_loop)
+    print(f"{name}: tails present:", tails > 0)
 # CHECK: gu: loops with one A buffer alone: 0
 # CHECK: gu: tails present: True
 # CHECK: down: loops with one A buffer alone: 0
