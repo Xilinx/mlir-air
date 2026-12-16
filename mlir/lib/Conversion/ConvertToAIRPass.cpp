@@ -1150,10 +1150,10 @@ FailureOr<hierTy> ScfParToAIRHierarchyConversionImpl(
   for (auto id : ids)
     dims.push_back(arith::ConstantIndexOp::create(rewriter, loc, bounds[id]));
   auto hierOp = hierTy::create(rewriter, op.getLoc(), dims, args);
-  // Transfer air.actual_sizes attribute from scf.parallel to air hierarchy op.
-  if (auto actualSizes =
-          op->getAttrOfType<DenseI64ArrayAttr>("air.actual_sizes"))
-    hierOp->setAttr("air.actual_sizes", actualSizes);
+  // Transfer the padding attributes from scf.parallel to air hierarchy op.
+  for (StringRef name : {"air.actual_sizes", "air.tile_sizes"})
+    if (auto sizes = op->getAttrOfType<DenseI64ArrayAttr>(name))
+      hierOp->setAttr(name, sizes);
   auto &body = op.getBody()->getOperations();
   if (auto herdOp = dyn_cast_if_present<air::HerdOp>(hierOp.getOperation()))
     propagateLinkWith(op, herdOp);
@@ -2241,13 +2241,17 @@ void AIRWrapFuncWithParallelPass::runOnOperation() {
     (void)applyOpPatternsGreedily(
         SmallVector<Operation *>{funcOp.getOperation()}, wrapParPatterns);
 
-    // Attach actual-sizes attribute on the created scf.parallel if specified.
-    if (!clActualSizes.empty()) {
-      SmallVector<int64_t> actualSizesVec(clActualSizes.begin(),
-                                          clActualSizes.end());
+    // Attach the actual-sizes and tile-sizes attributes on the created
+    // scf.parallel if specified.
+    for (const auto &entry :
+         {std::make_pair("air.actual_sizes", &clActualSizes),
+          std::make_pair("air.tile_sizes", &clTileSizes)}) {
+      StringRef name = entry.first;
+      if (entry.second->empty())
+        continue;
+      SmallVector<int64_t> sizes(entry.second->begin(), entry.second->end());
       funcOp.walk([&](scf::ParallelOp parOp) {
-        parOp->setAttr("air.actual_sizes",
-                       DenseI64ArrayAttr::get(context, actualSizesVec));
+        parOp->setAttr(name, DenseI64ArrayAttr::get(context, sizes));
       });
     }
 

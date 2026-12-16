@@ -9,8 +9,10 @@
 
 // M=300, M_TILE=128 → launchM=3, last M-block has 44 rows (300-2*128=44)
 // N=300, N_TILE=256 → launchN=2, last N-block has 44 cols (300-256=44)
-// L2→L1 A: sizes [8, 64, 8] strides [8, 64, 1] → padDimIdx=1 (M-rows), innerBlock=1
-//   shim 0: 44 actual rows → pad 20 (≤31, hardware ok)
+// A's L3->L2 put has the M offset in its dim 1 ([%c0, %offset_a]), so its
+// L2 buffer holds M along dim 1 too.
+// L2→L1 A: sizes [8, 64, 8] strides [8, 64, 1] → dim 0 walks M in blocks of 8
+//   shim 0: 44 actual M → 6 blocks, pad 2
 //   shim 1: 0 actual rows → skip (all garbage)
 // L2→L1 B: sizes [4, 8, 64, 8] strides [0, 8, 64, 1] → padDimIdx=1 (N-blocks), innerBlock=8
 //   shim 0-2: full → no pad
@@ -142,14 +144,14 @@ module {
 // Interior launch has multi-iteration grid (2x1)
 // CHECK-DAG: air.launch ({{.*}}) in ({{.*}}=%c2{{[_0-9]*}}, {{.*}}=%c1{{[_0-9]*}}, {{.*}}=%c1{{[_0-9]*}})
 
-// M-boundary: A shim 0 has 44 actual M-rows, pad 20
-// CHECK-DAG: @channel_A_l2l1_0_m_boundary[] {{.*}} pad_after = array<i32: 0, 20, 0>
+// M-boundary: A shim 0 has 44 actual M, ceil(44/8)=6 blocks, pad 2
+// CHECK-DAG: @channel_A_l2l1_0_m_boundary[] {{.*}} [6, %c64{{.*}}, %c8{{.*}}] {{.*}} pad_after = array<i32: 2, 0, 0>
 
 // N-boundary: B shim 0 has ceil(44/8)=6 blocks, pad 2
 // CHECK-DAG: @channel_B_l2l1_0_n_boundary[] {{.*}} pad_after = array<i32: 0, 2, 0, 0>
 
 // Corner: both A and B padding
-// CHECK-DAG: @channel_A_l2l1_0_corner[] {{.*}} pad_after = array<i32: 0, 20, 0>
+// CHECK-DAG: @channel_A_l2l1_0_corner[] {{.*}} pad_after = array<i32: 2, 0, 0>
 // CHECK-DAG: @channel_B_l2l1_0_corner[] {{.*}} pad_after = array<i32: 0, 2, 0, 0>
 
 // L3→L2 shim DMA sizes reduced for boundary blocks:
@@ -165,8 +167,9 @@ module {
 // CHECK-DAG: channel.put {{.*}} @channel_B_l3_n_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c64{{[_0-9]*}}, %c64
 
 // L3→L2 channel.get with explicit strides for boundary shims (memtile S2MM):
-// A boundary: shim 0 gets sizes [44, 64] with strides [64, 1]
-// CHECK-DAG: channel.get {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%alloc{{[^)]*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c44{{[_0-9]*}}, %c64{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c1
+// A boundary: shim 0 gets sizes [64, 44] with strides [64, 1], as its put
+// sends them (64 rows of 44 M)
+// CHECK-DAG: channel.get {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%alloc{{[^)]*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c44{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c1
 // B boundary: shim 0 gets sizes [64, 44] with strides [64, 1]
 // CHECK-DAG: channel.get {{.*}} @channel_B_l3_n_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%alloc{{[^)]*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c44{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c1
 // Non-boundary shims: no explicit strides added (empty sizes)

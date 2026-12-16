@@ -804,7 +804,8 @@ def AIRSplitLaunchForPadding: Pass<"air-split-launch-for-padding", "ModuleOp"> {
 
     Reads the `air.actual_sizes` attribute from air.launch to determine
     actual data dimensions. If absent, the launch is left unchanged.
-    Tile sizes are inferred from arith.muli offset computations in the
+    Tile sizes are read from the `air.tile_sizes` attribute when present,
+    and otherwise inferred from arith.muli offset computations in the
     launch body.
 
     Three orthogonal axes control behavior:
