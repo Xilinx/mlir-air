@@ -69,6 +69,9 @@ def compile_kernels(out, fd):
     ]
     cmds = []
     for obj, src in KERNELS.items():
+        # only two tokens use the C++ projection; B8 contracts on air.api
+        if obj == "proj_qmm.o" and fd.BATCH != 2:
+            continue
         cmd = [str(clang), *flags, "-c", str(src), "-o", str(out / obj)]
         print("compiling", obj, flush=True)
         subprocess.run(cmd, check=True)

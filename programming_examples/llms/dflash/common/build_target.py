@@ -159,7 +159,6 @@ def main(
     ]
     flags += [
         "-DATTN_NORM_VECTOR",
-        f"-DPROJ_MM_BATCH={cfg.batch}",
         "-DDECODE_ROUND_NEAREST",
         "-DATTN_QUERY_TILE=4",
         "-DATTN_NATIVE_KEY=" + str(int(cfg.attention_native_key)),
@@ -182,17 +181,11 @@ def main(
             "path": str(args.reuse_objects / "manifest.json"),
             "sha256": sha(args.reuse_objects / "manifest.json"),
         }
-    mapping = {
-        "proj_qmm": "proj",
-    }
     try:
         # The ABI of Peano's lifetime intrinsics requires llvm-link <23.
         subprocess.run(["make", "-C", str(FUSED), "preflight-llvm-link"], check=True)
-        for name in (
-            "proj_qmm",
-            "attn_fused",
-        ):
-            src = COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")
+        for name in ("attn_fused",):
+            src = COMMON / "kernels" / (name + "_batch.cc")
             attn = name.startswith("attn_")
             out = objdir / (name + (".ll" if attn else ".o"))
             cmd = [str(clang), *flags, "-O1" if attn else "-O2"]

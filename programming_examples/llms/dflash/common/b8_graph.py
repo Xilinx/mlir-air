@@ -14,7 +14,7 @@ normalized-activation caches. See README.md for its layout and stream ordering.
 
 
 def build_module(layout):
-    from common import owner_ops
+    from common import owner_ops, proj_ops
     import act_lut
     import glu_core
 
@@ -34,25 +34,10 @@ def build_module(layout):
     @lch.body
     def build(wave):
         bf16 = layout.BF16Type.get()
-        f32 = layout.F32Type.get()
         i32 = layout.IntegerType.get_signless(32)
         idx_t = layout.IndexType.get()
-        l1 = layout.IntegerAttr.get(layout.T.i32(), layout.MemorySpace.L1)
         l2 = layout.IntegerAttr.get(layout.T.i32(), layout.MemorySpace.L2)
-        wblk_l1 = layout.MemRefType.get([layout.BLOCK_BF16], bf16, memory_space=l1)
-        xblk_mm_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.COL_BLOCK], bf16, memory_space=l1
-        )
-        yacc_mm_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.ROW_BLOCK], f32, memory_space=l1
-        )
-        wscr_mm_l1 = layout.MemRefType.get(
-            [layout.ROW_BLOCK * layout.COL_BLOCK], bf16, memory_space=l1
-        )
         _YPAIR = 16 + layout.PAIR_ROWS * layout.ROW_BLOCK * layout.PACKET_BATCH
-        ypair_mm_l1 = layout.MemRefType.get(
-            [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
-        )
         qkvmt_l2 = layout.MemRefType.get([layout.M], bf16, memory_space=l2)
         qmt_l2 = layout.MemRefType.get([8 * layout.DQ_PADDED], bf16, memory_space=l2)
         omt_l2 = layout.MemRefType.get(
@@ -75,15 +60,6 @@ def build_module(layout):
         )
         RELAY_COLS = [layout.QKV_PCOL, 5, 4][: layout.NDEST]
         RELAY_COLS[0] = int(RELAY_COLS[0])
-        mm_zero = layout.extern("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
-        mm_acc = layout.extern(
-            "proj_qmm_mm_acc",
-            [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1],
-            "proj_qmm.o",
-        )
-        mm_flush = layout.extern(
-            "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
-        )
         parallel_attention = layout.ParallelAttentionGraph(layout)
         assert layout.BATCH in (8, 16) and layout.XCHUNK == 512
         for owner in range(layout.BATCH // 4):
@@ -1437,91 +1413,79 @@ def build_module(layout):
                             default_body_builder=lambda op: layout.yield_([vals[-1]]),
                         )
 
-                    def _wscr_alloc():
-                        scratch = layout.AllocOp(wscr_mm_l1, [], [])
-                        scratch.operation.attributes["air.disable_alloc_sink"] = (
-                            layout.UnitAttr.get()
-                        )
-                        return scratch
+                    def _core_blk(base_cx, blk_h):
 
-                    def _core_blk_np(base_cx):
-
-                        def body(tx, ty, _sx, _sy, _arm):
-                            gcx = layout.arith.addi(idx(base_cx), tx)
-                            gcy = ty
+                        def body(tx, ty):
+                            _arm = blk_h.params[0].value
+                            scope = blk_h.private()
+                            gcx = layout.arith.addi(idx(base_cx), tx.materialize())
+                            gcy = ty.materialize()
                             i2c = [idx(v) for v in layout.I2P]
                             j2c = [idx(v) for v in layout.J2P]
                             pktc = [idx(d) for d in layout.DEST]
                             c2 = idx(2)
-                            c0i = layout.arith.ConstantOp(
-                                layout.IntegerAttr.get(i32, 0), None
-                            ).result
-                            _ws = _wscr_alloc()
-
-                            def _wscr():
-                                return _ws
+                            _ws = proj_ops.Scratch(scope)
+                            for _b in _ws.buffers():
+                                _b.value.owner.attributes["air.disable_alloc_sink"] = (
+                                    layout.UnitAttr.get()
+                                )
 
                             def _mm(J2v):
                                 J2x2 = layout.arith.muli(J2v, c2)
-                                a_acc = layout.AllocOp(yacc_mm_l1, [], [])
-                                a_ws = _wscr()
-                                layout.CallOp(mm_zero, [a_acc, _arm])
-                                a_x_resident = None
-                                a_x_resident = layout.AllocOp(xblk_mm_l1, [], [])
-                                a_x_resident.operation.attributes[
-                                    "air.disable_alloc_sink"
-                                ] = layout.UnitAttr.get()
+                                a_acc = air_api.alloc(
+                                    [layout.BATCH * layout.ROW_BLOCK],
+                                    api_types.f32,
+                                    scope=scope,
+                                    vector=16,
+                                )
+                                a_acc[:] = 0.0
+                                a_x = air_api.alloc(
+                                    [layout.BATCH * layout.COL_BLOCK],
+                                    api_types.bf16,
+                                    scope=scope,
+                                    vector=16,
+                                )
+                                a_x.value.owner.attributes["air.disable_alloc_sink"] = (
+                                    layout.UnitAttr.get()
+                                )
                                 for _j in layout.for_(idx(0), J2x2, idx(1)):
-                                    a_x = (
-                                        a_x_resident
-                                        if a_x_resident is not None
-                                        else layout.AllocOp(xblk_mm_l1, [], [])
-                                    )
-                                    layout.ChannelGet("inX", a_x, indices=[gcx, gcy])
-                                    a_w = layout.AllocOp(wblk_l1, [], [])
                                     layout.ChannelGet(
-                                        "wL2ToL1", a_w, indices=[gcx, gcy]
+                                        "inX", a_x.value, indices=[gcx, gcy]
                                     )
-                                    layout.CallOp(mm_acc, [a_x, a_w, a_acc, a_ws])
-                                    if a_x_resident is None:
-                                        layout.DeallocOp(a_x)
-                                    layout.DeallocOp(a_w)
+                                    a_w = air_api.alloc(
+                                        [layout.BLOCK_BF16],
+                                        api_types.bf16,
+                                        scope=scope,
+                                        vector=16,
+                                    )
+                                    layout.ChannelGet(
+                                        "wL2ToL1", a_w.value, indices=[gcx, gcy]
+                                    )
+                                    proj_ops.mm_acc(a_x, a_w, a_acc, _ws, layout.BATCH)
+                                    air_api.dealloc(a_w)
                                     layout.yield_([])
-                                if a_x_resident is not None:
-                                    layout.DeallocOp(a_x_resident)
+                                air_api.dealloc(a_x)
                                 return a_acc
 
                             _proj = _mm
-                            _tokstr = layout.arith.ConstantOp(
-                                layout.IntegerAttr.get(i32, layout.PAIR_ROWS), None
-                            ).result
 
                             def _emit(a_acc, destv):
-                                for token in layout.for_(
-                                    idx(0), idx(layout.BATCH), idx(1)
-                                ):
-                                    yb = layout.AllocOp(ypair_mm_l1, [], [])
-                                    layout.CallOp(
-                                        mm_flush,
-                                        [
-                                            a_acc,
-                                            yb,
-                                            layout.arith.index_cast(i32, token),
-                                            _tokstr,
-                                        ],
+                                for token in air_api.sequential(0, layout.BATCH):
+                                    yb = proj_ops.packet(
+                                        scope, _YPAIR + -_YPAIR % layout.L1_VEC_BF16
                                     )
+                                    proj_ops.flush_token(a_acc, yb, token, layout.BATCH)
                                     layout.ChannelPut(
                                         "outA",
-                                        yb,
-                                        indices=[gcx, ty],
+                                        yb.value,
+                                        indices=[gcx, gcy],
                                         offsets=[idx(14)],
                                         sizes=[idx(layout.HDR + layout.PAIR_PAY)],
                                         strides=[idx(1)],
                                         dest=destv,
                                     )
-                                    layout.DeallocOp(yb)
-                                    layout.yield_([])
-                                layout.DeallocOp(a_acc)
+                                    air_api.dealloc(yb)
+                                air_api.dealloc(a_acc)
                                 return
 
                             _arm_i = layout.arith.index_cast(idx_t, _arm)
@@ -1567,25 +1531,16 @@ def build_module(layout):
 
                         return body
 
-                    def _core_blk(base_cx):
-                        return _core_blk_np(base_cx)
-
-                    _arm_proj = _seg_arm
                     for blk in range(layout.NCX // 2):
                         base_cx = blk * 2
-                        _ops = [_arm_proj]
-                        blk_h = layout.herd(
-                            name=f"proj_blk{blk}", sizes=[2, 4], operands=_ops
-                        )(_core_blk(base_cx))
-                        blk_h.attributes["link_with"] = layout.StringAttr.get(
-                            "proj_qmm.o"
+                        blk_h = air_api.herd(
+                            [range(2), range(4)],
+                            name=f"proj_blk{blk}",
+                            at=(int(layout.PCOL[base_cx]), 2),
+                            rounding_mode="to_nearest_even",
+                            params=[air_api.rtp(_seg_arm)],
                         )
-                        blk_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                            layout.T.i64(), layout.PCOL[base_cx]
-                        )
-                        blk_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                            layout.T.i64(), 2
-                        )
+                        blk_h.body(_core_blk(base_cx, blk_h))
                     _arm_rms = _seg_arm
                     # Two owners retain four residual rows apiece; paired
                     # cache cores replay normalized rows without recomputation.
