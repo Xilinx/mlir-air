@@ -94,7 +94,7 @@ def strided_rows_into_a_run():
 
 # CHECK-LABEL: TEST: misaligned_store
 # A 64-byte store 32 bytes in would land on the 64-byte boundary below.
-# CHECK: NotImplementedError: a 32-lane store into a view at element 16 is not aligned to its 64 bytes
+# CHECK: NotImplementedError: a 32-lane store into a view at element 16 is not aligned to 64 bytes
 @run
 def misaligned_store():
     def body(d, s):

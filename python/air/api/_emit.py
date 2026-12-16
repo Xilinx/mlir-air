@@ -910,19 +910,67 @@ def _view_addresses(view):
     return addrs
 
 
+def _vector_alignment(lanes, bits):
+    """Bytes a vector access of `lanes` must start at a multiple of: its own
+    size, up to 64 (a wider one is made of 64-byte accesses). A misaligned
+    access is not an error on the core; it lands on the aligned address
+    below."""
+    return min(lanes * bits // 8, 64)
+
+
+def _misaligned_error(lanes, at, align, what):
+    return NotImplementedError(
+        f"a {lanes}-lane {what} at element {at} is not aligned to {align} "
+        "bytes; give the buffer a vector width whose accesses are"
+    )
+
+
 def _require_aligned(base, at, lanes, ety, what):
-    """A vector access the core can make: one of n bytes starts at a multiple
-    of n. Checked where the start is known when emitting; a misaligned wide
-    access is not an error on the core, it quietly lands on the aligned
-    address below."""
+    """Raise for a vector access whose start, known when emitting, is not
+    aligned."""
     if not isinstance(base, int):
         return
     nbytes = lanes * ety.width // 8
-    if nbytes & (nbytes - 1) or ((base + at) * ety.width // 8) % nbytes:
-        raise NotImplementedError(
-            f"a {lanes}-lane {what} at element {base + at} is not aligned to its "
-            f"{nbytes} bytes; give the buffer a vector width whose accesses are"
+    align = _vector_alignment(lanes, ety.width)
+    if nbytes & (nbytes - 1) or ((base + at) * ety.width // 8) % align:
+        raise _misaligned_error(lanes, base + at, align, what)
+
+
+def _require_vector_aligned(leaf, dst_shape, lanes, what, walks=True):
+    """Raise if some trip of a nest over `dst_shape` reads or writes `leaf` with
+    a misaligned `lanes`-wide access: when its first element is misaligned for
+    every value of the offsets, or a walked outer axis steps by a misaligned
+    stride. `walks=False` is a single access at the leaf's base."""
+    from ._index import coerce_index
+
+    buf = getattr(leaf, "buffer", leaf)
+    nbytes = lanes * leaf.dtype.bits // 8
+    sizes, dropped, base = _axes_of(leaf)
+    if nbytes & (nbytes - 1) or len(sizes) != len(buf.strides):
+        return
+    align = _vector_alignment(lanes, leaf.dtype.bits) * 8 // leaf.dtype.bits
+    shape = [s for s, drop in zip(sizes, dropped) if not drop]
+    offset = _broadcast_offset(shape, dst_shape) if walks else None
+    start = coerce_index(0)
+    kept = 0
+    for i, (extent, stride) in enumerate(zip(sizes, buf.strides)):
+        if base is not None:
+            start = start + coerce_index(base[i]) * stride
+        if dropped[i]:
+            continue
+        walked = (
+            offset is not None and extent > 1 and extent == dst_shape[kept + offset]
         )
+        kept += 1
+        if walked and i < len(sizes) - 1 and stride % align:
+            raise NotImplementedError(
+                f"a {lanes}-lane {what} steps {stride} elements from one row to "
+                f"the next, so not every row starts aligned to "
+                f"{align * leaf.dtype.bits // 8} bytes; give the buffer a vector "
+                "width whose accesses are"
+            )
+    if all(int(c) % align == 0 for c in start.terms.values()) and start.const % align:
+        raise _misaligned_error(lanes, start.const, align * leaf.dtype.bits // 8, what)
 
 
 def _static_base(view):
@@ -1609,6 +1657,7 @@ def _emit_vector(dst, expr, width):
     # Hoisted above the nest, like the padding constants, so a broadcast costs
     # one constant for the whole kernel rather than one per trip.
     zero = _zero_index_if(_pins_for(expr, shape))
+    _require_vector_aligned(dst, shape, width, "store")
 
     def load(buf, ivs, region, packed=False):
         if packed:
@@ -1618,6 +1667,9 @@ def _emit_vector(dst, expr, width):
             # axis at the region's own base, which is the right index only while
             # the nest makes a single trip -- checked by `_check_repack` before
             # any of this was emitted.
+            _require_vector_aligned(
+                buf, shape, region.vec_ty.shape[0], "read", walks=False
+            )
             return _result(
                 transfer_read(
                     region.vec_ty,
@@ -1635,6 +1687,7 @@ def _emit_vector(dst, expr, width):
             # the destination's unless leading axes were broadcast away. The
             # permutation map is over the *memref's* rank, which is wider than
             # the element shape when an integer subscript dropped an axis.
+            _require_vector_aligned(buf, shape, region.vec_ty.shape[0], "read")
             return _result(
                 transfer_read(
                     region.vec_ty,
