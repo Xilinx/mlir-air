@@ -1,8 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The B8/B16 projection core on air.api: one packed Q4 32x256 block
-(fused_decode/proj_qmm_pack.py) dequantized and contracted into an f32
-accumulator [row tile 4][token][8], drained one token per packet."""
+"""The projection core on air.api: one packed Q4 32x256 block
+(fused_decode/proj_qmm_pack.py) accumulated into an f32 [row tile 4][token][8],
+drained one token per packet. B8 and B16 dequantize the block and contract it
+with the mmul; B2 has too few tokens for that and takes a gemv."""
 
 from air import api as air
 from air.api import ops
@@ -69,6 +70,94 @@ def mm_acc(x, blk, acc, s, batch):
     contract(x, s, acc, batch)
     # A last read of the block holds its lock through the contraction, so the
     # next block's DMA does not run ahead of the weight stream.
+    s.hold[:] = blk[0:16]
+
+
+class ScratchB2:
+    """A core's buffers for the two-token gemv: x by token, the group sums of
+    x, one group's q as [column][row], the column sums t and the accumulators."""
+
+    def __init__(self, scope):
+        self.xt = air.alloc([2, COLS // 32, 32], bf16, scope=scope, vector=32)
+        self.xs = air.alloc([2, COLS // 32], bf16, scope=scope, vector=16)
+        self.q = air.alloc([COLS * ROWS], bf16, scope=scope, vector=32)
+        self.t = air.alloc([2, ROWS], f32, scope=scope, vector=32)
+        self.a = air.alloc([2, ROWS], f32, scope=scope, vector=32)
+        self.hold = air.alloc([16], bf16, scope=scope, vector=16)
+
+    def buffers(self):
+        return (
+            self.xt,
+            self.xs,
+            self.q,
+            self.t,
+            self.a,
+            self.hold,
+        )
+
+
+def mm_acc_b2(x, blk, acc, s, mask=None):
+    """acc += x @ block^T for two tokens, which are too few for the mmul. With
+    `mask` (a runtime 1, 2 or 3), only the tokens whose bit is set are
+    computed; the other's rows are left as they are."""
+    if mask is None:
+        _gemv_b2(x, blk, acc, s, (0, 1))
+        return
+    with ops.switch(mask, cases=[1, 2]) as arm:
+        _gemv_b2(x, blk, acc, s, (0, 1))
+    with arm.case(1):
+        _gemv_b2(x, blk, acc, s, (0,))
+    with arm.case(2):
+        _gemv_b2(x, blk, acc, s, (1,))
+
+
+def _gemv_b2(x, blk, acc, s, tokens):
+    """mm_acc_b2 for the given tokens. Per 32-column group: t = sum of q * x in
+    f32, one column at a time, then acc += bf16(t) * scale + min * bf16(sum
+    of x)."""
+    xt, t, a = s.xt, s.t, s.a
+    rows = acc.reshape(ROWS // 8, 2, 8)
+    xt.reshape(2, COLS // 8, 8).transpose(1, 0, 2)[...] = x.reshape(COLS // 8, 2, 8)
+    for token in tokens:
+        a[token, :] = rows[:, token : token + 1, :]
+    # The whole block's q in one loop, as [column][row]: two columns of one
+    # row half a trip.
+    for j in air.sequential(0, COLS // 2):
+        for R in range(2):
+            at = 512 + R * 1024 + 8 * j
+            s.q.reshape(COLS // 2, 2, 2, 16)[j, :, R, :][...] = ops.cast(
+                ops.cast(ops.bitcast(blk[at : at + 8], i4), i16, signed=False), bf16
+            )
+    for g in air.sequential(0, COLS // 32):
+        # A chain is taken 8 columns a trip, so that few values are live at once.
+        for token in tokens:
+            s.xs[token, g : g + 1] = ops.reduce_add(xt[token, g : g + 1, :])
+        for seg in range(4):
+            for token in tokens:
+                v = 0.0 if seg == 0 else t[token, :]
+                for c in range(8):
+                    k = 8 * seg + c
+                    v = ops.fma(
+                        ops.cast(
+                            s.q[(32 * g + k) * ROWS : (32 * g + k + 1) * ROWS], f32
+                        ),
+                        ops.cast(xt[token, g, k : k + 1], f32),
+                        v,
+                    )
+                t[token, :] = v
+        for token in tokens:
+            a[token, :] = ops.fma(
+                ops.cast(blk[256 + 32 * g : 256 + 32 * g + 32], f32),
+                ops.cast(s.xs[token, g : g + 1], f32),
+                ops.fma(
+                    ops.cast(ops.cast(t[token, :], bf16), f32),
+                    ops.cast(blk[32 * g : 32 * g + 32], f32),
+                    a[token, :],
+                ),
+            )
+    for token in tokens:
+        rows[:, token : token + 1, :][...] = a[token, :]
+    # As mm_acc: hold the block until the last use of what was read from it.
     s.hold[:] = blk[0:16]
 
 
