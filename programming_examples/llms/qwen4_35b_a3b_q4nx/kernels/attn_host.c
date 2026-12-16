@@ -366,9 +366,12 @@ void attn_decode(const float *q, const float *g, const uint16_t *k,
   const float scale = 1.0f / sqrtf((float)A_DH);
   // whole key blocks per thread, at most nt shares
   const int blocks = (n + AK - 1) / AK;
-  const int shares = blocks < nt ? blocks : nt;
+  int shares = blocks < nt ? blocks : nt;
 #pragma omp parallel num_threads(shares)
   {
+    // the runtime may give a smaller team than asked for
+#pragma omp single
+    shares = omp_get_num_threads();
     const int me = omp_get_thread_num();
     if (!scr[me])
       scr[me] = aligned_alloc(64, sizeof(attn_scr));

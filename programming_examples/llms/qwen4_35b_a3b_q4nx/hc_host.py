@@ -51,7 +51,10 @@ def host_lib():
         HERE / "kernels" / "q4_host.c",
         so,
         HOST_THREADS,
-        [HERE.parent / "qwen35_0_8b_q4nx" / "kernels" / "q35_host.c"],
+        [
+            HERE.parent / "qwen35_0_8b_q4nx" / "kernels" / "q35_host.c",
+            HERE / "kernels" / "attn_host.c",
+        ],
     )
     lib = ctypes.CDLL(str(so))
     p, i = ctypes.c_void_p, ctypes.c_int
