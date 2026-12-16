@@ -3600,10 +3600,9 @@ void AIRAnnotatePacketIDsPass::runOnOperation() {
           break;
         }
       }
-      // A loop or branch that writes the buffer does so in an air.execute
-      // inside it; that execute is the section the store has to join. The
-      // loop's own body is outside every section.
-      if (writer && !isa<air::ExecuteOp>(writer)) {
+      // A loop writes the buffer in an air.execute inside it; the store has
+      // to join that execute, since the loop body is outside every section.
+      if (writer && isa<LoopLikeOpInterface>(writer)) {
         air::ExecuteOp last;
         writer->walk([&](air::ExecuteOp e) {
           if (touchesSrc(e))

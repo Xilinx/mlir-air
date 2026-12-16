@@ -127,7 +127,7 @@ def build_module(layout, attention):
 
         fn = L.extern
 
-        # Two tokens are too few for the mmul: B2 stays a C++ gemv for now,
+        # Two tokens are too few for the mmul: B2 stays a C++ gemv,
         # which leaves its scratch argument unused; the block stands in.
         mm_acc = mm_acc_m = None
         if B == 2:

@@ -943,10 +943,8 @@ class BufferSlice(_StridedView):
     def _as_leaf(self):
         """This region as an elementwise leaf, or a TypeError saying why not."""
         self.buffer._require_compute("read")
-        # A view -- a region that walks the buffer with other strides -- is
-        # still a leaf. Only an assignment into a view reads one, in the view's
-        # row-major order; every other destination refuses it when it is
-        # emitted (see _emit._refuse_views).
+        # A view (a region that walks the buffer with other strides) is still
+        # a leaf; only an assignment into a view can read one.
         return BufferExpr.leaf(self)
 
     def _require_buffer_walk(self, how):

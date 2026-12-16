@@ -728,11 +728,8 @@ def _is_view(leaf):
 def _refuse_views(node):
     """Only an assignment into a view reads one; refuse it anywhere else."""
     if node.kind == "buffer" and _is_view(node.buffer):
-        # The test is the strides, not the is_view flag. is_view is also set by
-        # subscripting a region -- gu[0:2, :][1, :] -- which is an ordinary
-        # region that reads perfectly well. What disqualifies a region is
-        # walking memory differently from the buffer: an index into it is not
-        # an index into the buffer.
+        # Test the strides, not is_view: a subscripted region such as
+        # gu[0:2, :][1, :] sets is_view but walks the buffer as it is.
         node.buffer._require_buffer_walk("elementwise")
     for a in node.args:
         _refuse_views(a)

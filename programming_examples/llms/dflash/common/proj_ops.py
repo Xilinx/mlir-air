@@ -67,15 +67,14 @@ def mm_acc(x, blk, acc, s, batch):
     """acc += x @ block^T for one packed block."""
     dequant(blk, s)
     contract(x, s, acc, batch)
-    # A last read of the block holds it until the contraction is done, as the
-    # C++ kernel did; released after the dequant, the next block's DMA runs
-    # ahead of the weight stream and the decode step is slower.
+    # A last read of the block holds its lock through the contraction, so the
+    # next block's DMA does not run ahead of the weight stream.
     s.hold[:] = blk[0:16]
 
 
 def packet(scope, size):
-    """A drain packet. Its payload starts 16 elements in, past the header, so
-    it is written 16 lanes at a time: the alignment a wider store would need."""
+    """A drain packet. Its payload starts 16 elements (32 bytes) in, past the
+    header, so it is written 16 lanes at a time; a 32-lane store needs 64."""
     return air.alloc([size], bf16, scope=scope, vector=16)
 
 

@@ -11,6 +11,7 @@
 // air.execute, not the loop body around it, where it would have no section and
 // no token.
 
+// CHECK-LABEL: func.func @loop
 // CHECK: scf.for
 // CHECK: air.execute
 // CHECK: vector.transfer_write
@@ -20,7 +21,7 @@
 
 module {
   air.channel @egress [1, 1] {broadcast_shape = [1 : index, 2 : index], channel_type = "npu_dma_packet", keep_pkt_header}
-  func.func @f(%ph: index, %v: vector<8xbf16>) {
+  func.func @loop(%ph: index, %v: vector<8xbf16>) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c8 = arith.constant 8 : index
