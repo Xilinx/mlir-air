@@ -78,6 +78,16 @@ def fma_of_three_buffer_operands():
     print(build(lambda b, c: air.ops.fma(b[:], c[:], b[:])).mlir(target="npu1"))
 
 
+# CHECK-LABEL: TEST: fma_of_regions
+# A region of a buffer is an operand like the whole buffer, in any position.
+# CHECK: vector.fma {{.*}} : vector<16xbf16>
+@run
+def fma_of_regions():
+    print(
+        build(lambda b, c: air.ops.fma(b[0:1024], 2.0, c[0:1024])).mlir(target="npu1")
+    )
+
+
 # CHECK-LABEL: TEST: fma_reads_a_repeated_buffer_once
 # b appears twice above and again here. The emitter's per-iteration read cache
 # is keyed on the buffer, so a buffer named more than once in one tree is read

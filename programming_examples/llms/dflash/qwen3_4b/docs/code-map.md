@@ -73,8 +73,7 @@ and placement are controlled by the Python builders above.
 
 | File | Responsibility in the selected B8 path |
 |---|---|
-| [kernels/proj_batch.cc](../../common/kernels/proj_batch.cc) | Projection accumulator initialization, weight unpack + thin GEMM, and per-token packet output. Calls `q4k_mmul_small<..., 8>()`. |
-| [kernels/q4k_batch.h](../../common/kernels/q4k_batch.h) | Q4 unpacking into matrix layout and the B8 `aie::mmul<8,8,8>` microkernel with four output accumulators. |
+| [proj_ops.py](../../common/proj_ops.py) | The projection core as air.api ops: Q4 dequantization, the blocked `ops.dot` contraction, and per-token packet output. |
 | [owner_ops.py](../../common/owner_ops.py) | `owner_factors()`, `owner_norm_chunk()` and `owner_accumulate()` implement independent row factors, normalized chunks and residual updates as air.api vector ops. `owner_copy()` replays cached normalized chunks bit-for-bit for projection refeed; the AIR `norm_cache` herd owns the full cached slab. |
 | [glu_core.py](../../../../fused_decode/glu_core.py) | The GLU core's gate activation and gate/up product as air.api ops. |
 | [kernels/attn_fused_batch.cc](../../common/kernels/attn_fused_batch.cc) | Translation unit combining QK/PV wrappers, Q/K relay copies and output-join helpers. Provides `dflash_fused_qk()` and `dflash_fused_pv()`; compiled to LLVM IR for merging into shard cores. |
@@ -151,7 +150,7 @@ are described with their regression tests in [compatibility](compatibility.md).
 
 `selected_config.py` and `target_config.py` select the explicit B8 or B16
 profile. `b16_owners.py` owns B16's two residual/cache pairs. Shared
-`common/kernels/q4k_batch.h` implements the additional 2×2 projection schedule;
+`common/proj_ops.py` contracts both token groups per weight block;
 `common/fused_attention_graph.py` runs and drains the two attention waves.
 The runtime loads block size from the saved manifest. `Makefile` separates
 artifacts, tests, and performance filenames through `BLOCK_SIZE`. See

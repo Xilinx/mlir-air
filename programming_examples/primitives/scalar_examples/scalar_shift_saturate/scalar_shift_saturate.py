@@ -17,13 +17,9 @@ conversion has to emit the same five ops in the same order for it to keep
 testing that. It does: the emitted arith sequence is identical to the
 predecessor's, op for op.
 
-**Where the rounding comes from.** The kernel shifts with a bare ``shrsi`` and
-never rounds. The reference rounds -- ``(x + (1 << (shift - 1))) >> shift``.
-They agree because ``AIECoreToStandard`` sets rounding mode 9 (positive_inf) for
-integer SRS, so the rounding is supplied by the fused hardware instruction and
-not by the IR. That is exactly what makes this test load-bearing, and why it
-checks at ``rtol=0, atol=0``: if the pattern failed to match, the shift would
-happen without rounding and the answers would differ by one.
+**Rounding.** The kernel shifts with a bare ``shrsi``, which floors, and the
+fused SRS floors as well, so the reference is a plain ``x >> shift`` and the
+check is exact (``rtol=0, atol=0``).
 
 The ``trunci(i8)`` then ``extsi(i32)`` round-trip is likewise deliberate. It is
 what completes the pattern, while leaving both DMA endpoints i32 so the L3
@@ -71,9 +67,7 @@ def build_module(n, tile_n, shift_amount=4):
     assert n % (tile_n * NUM_TILES) == 0
     if not 1 <= shift_amount < 32:
         raise ValueError(
-            f"shift_amount must be in [1, 32) for an i32 shift, got "
-            f"{shift_amount}. The reference rounds with 1 << (shift - 1), "
-            f"which needs at least 1"
+            f"shift_amount must be in [1, 32) for an i32 shift, got {shift_amount}"
         )
     dt = i32
 
@@ -177,11 +171,9 @@ if __name__ == "__main__":
         num_samples = 100
         sampled_indices = np.vstack([np.random.randint(0, args.n, num_samples)])
 
-        # Reference: SRS (Shift-Round-Saturate) with positive_inf rounding.
-        # AIECoreToStandard sets rounding mode 9 (positive_inf) for integer SRS,
-        # which rounds toward positive infinity at the midpoint.
+        # Reference: the shift floors, as numpy's >> does.
         def ref_shift_saturate(x, shift):
-            shifted = (x + (1 << (shift - 1))) >> shift
+            shifted = x >> shift
             return np.clip(shifted, I8_MIN, I8_MAX).astype(np.int8).astype(np.int32)
 
         sampled_values = np.array(

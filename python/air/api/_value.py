@@ -817,6 +817,33 @@ class BufferSlice(_StridedView):
     def value(self):
         return self.buffer.value
 
+    def __setitem__(self, key, value):
+        """``region[...] = expr``: the whole region, elementwise.
+
+        A region that walks its buffer is an ordinary destination. A reshaped
+        or transposed view takes the value's elements in its own row-major
+        order -- as a transfer between a view and a buffer matches element
+        counts, not axes -- so a vector computed in one order is stored in
+        another, which is how a lane layout is changed on the way to memory.
+        """
+        from ._emit import emit_elementwise, emit_scatter
+
+        if key is not Ellipsis and not Buffer._is_whole(key):
+            raise TypeError(
+                "assign to a whole region, region[...] = ...; subscript the "
+                "buffer or view first to pick the region"
+            )
+        if self.readonly:
+            raise TypeError(
+                "cannot assign into a broadcast view: it names an element more "
+                "than once"
+            )
+        self.buffer._require_compute("write")
+        if list(self.strides) == list(self.buffer.strides):
+            emit_elementwise(self, BufferExpr.coerce(value))
+        else:
+            emit_scatter(self, BufferExpr.coerce(value))
+
     # -- reading a region elementwise ---------------------------------------
     #
     # A partial subscript is primarily a DMA access pattern, and that is still
@@ -916,14 +943,8 @@ class BufferSlice(_StridedView):
     def _as_leaf(self):
         """This region as an elementwise leaf, or a TypeError saying why not."""
         self.buffer._require_compute("read")
-        # The test is the strides, not the is_view flag. is_view is also set by
-        # subscripting a region -- gu[0:2, :][1, :] -- which is an ordinary
-        # region that reads perfectly well, and gating on the flag rejected it.
-        # What actually disqualifies a region is walking memory differently from
-        # the buffer: a reshape changes the rank, a transpose permutes the
-        # strides, and in either case an index into the region is not an index
-        # into the buffer.
-        self._require_buffer_walk("elementwise")
+        # A view (a region that walks the buffer with other strides) is still
+        # a leaf; only an assignment into a view can read one.
         return BufferExpr.leaf(self)
 
     def _require_buffer_walk(self, how):
