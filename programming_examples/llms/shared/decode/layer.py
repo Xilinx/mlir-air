@@ -3,8 +3,10 @@
 #
 # The parts of a decode on FastFlowLM's Qwen3.5 tile map that do not depend
 # on its mixer or FFN: one-core herds, memtile buffers, the wave's x traffic,
-# and the host side's LM head run and timing loop.
+# and the host side's layers' and LM head runs and timing loop.
+import os
 import time
+from pathlib import Path
 
 import numpy as np
 from ml_dtypes import bfloat16
@@ -73,10 +75,36 @@ def wave_x(m_in, out_ch, x, w, pw):
     out_ch.get(x[w + 1, :, :])
 
 
+def compile_reads(build, maxl, reads=()):
+    """The layers' ELFs of a decode built for maxl cache positions: one
+    reading all of them back, here, and one per entry of reads reading only
+    that many, in read<n>/ (build(read) gives the module; the kernels' objects
+    are here). Returns [(positions read, ELF artifact, params.txt)]."""
+    from air.backend.xrt import XRTBackend
+
+    here = os.getcwd()
+    decs = []
+    for read in sorted({*reads, maxl}):
+        assert read <= maxl, f"a read of {read} is past maxl {maxl}"
+        d = here if read == maxl else os.path.join(here, f"read{read}")
+        os.makedirs(d, exist_ok=True)
+        os.chdir(d)
+        for o in Path(here).glob("*.o"):
+            if d != here and not Path(o.name).exists():
+                os.symlink(o, o.name)
+        art = XRTBackend(instance_name="decode", output_format="elf").compile(
+            build(read)
+        )
+        art.output_binary = os.path.abspath(art.output_binary)
+        decs.append((read, art, Path(d) / "params.txt"))
+        os.chdir(here)
+    return decs
+
+
 class Decoder:
-    """The LM head's ELF on the last layer's output, and the timing loop.
-    Subclasses build self.bos (bos[X] the layers' x and outputs) and
-    self.run, then call attach_lm."""
+    """The layers' ELFs (attach_layers) and the LM head's on the last
+    layer's output (attach_lm), and the timing loop. Subclasses build
+    self.bos (bos[X] the layers' x and outputs), then attach both."""
 
     X = 1
 
@@ -104,6 +132,54 @@ class Decoder:
             return ctx, xrt.ext.kernel(ctx, art.kernel)
         except RuntimeError:  # a repeated launch's kernel sits in the segment
             return ctx, xrt.ext.kernel(ctx, art.kernel.replace("main:", "seg:"))
+
+    def attach_layers(self, decs):
+        """A run of each of compile_reads' layers' ELFs over self.bos; the
+        longest read's is self.run until use_read picks one."""
+        from decode_elf import param_writers
+        from aie.utils.hostruntime.xrtruntime.parameter_scratchpad import (
+            ParameterScratchpad,
+        )
+
+        self.decs = []
+        for read, art, params in sorted(decs, key=lambda d: d[0]):
+            ctx, kern = self.kernel(art)
+            run = self.xrt.run(kern)
+            for i, b in enumerate(self.bos):
+                run.set_arg(i, b)
+            writers = param_writers(params, {"L": len(self.bos)})
+            self.decs.append(
+                dict(
+                    read=read,
+                    ctx=ctx,
+                    run=run,
+                    # a module without run-time scalars has no scratchpad
+                    params=ParameterScratchpad(run, str(params)) if writers else None,
+                    writers=writers,
+                )
+            )
+        self.run = self.decs[-1]["run"]
+
+    def use_read(self, L):
+        """The layers' ELF with the fewest positions read that covers L, its
+        L written: self.run from here."""
+        dec = next((d for d in self.decs if d["read"] >= L), None)
+        if dec is None:
+            raise ValueError(f"L={L} is past the cache ({self.decs[-1]['read']})")
+        for name, fn in dec["writers"]:
+            dec["params"].write(name, np.int32(fn({len(self.bos): L})))
+        if dec["params"]:
+            dec["params"].sync()
+        self.run = dec["run"]
+
+    def swap_args(self, *pairs):
+        """Swap the buffers of each pair of argument indices, in every
+        layers' run."""
+        for a, b in pairs:
+            self.bos[a], self.bos[b] = self.bos[b], self.bos[a]
+            for d in self.decs:
+                d["run"].set_arg(a, self.bos[a])
+                d["run"].set_arg(b, self.bos[b])
 
     def attach_lm(self, lart, lm_args):
         waves, pw, d = self.waves, self.pw, self.d
