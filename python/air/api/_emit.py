@@ -28,6 +28,8 @@ type, the arith table, the vector type and the padding constant) so they can be
 looked up per node rather than threaded down the walk.
 """
 
+import math
+
 from air.ir import (
     AffineDimExpr,
     AffineMap,
@@ -48,6 +50,7 @@ from air.dialects.vector import (
     broadcast,
     fma as vector_fma,
     reduction,
+    shuffle as vector_shuffle,
     transfer_read,
     transfer_write,
 )
@@ -440,7 +443,8 @@ def _read_key(leaf):
     base = _base_of(leaf)
     buffer = getattr(leaf, "buffer", leaf)
     key = None if base is None else tuple(_offset_key(o) for o in base)
-    return (id(buffer), key, tuple(leaf.shape))
+    strides = tuple(getattr(leaf, "strides", ()))
+    return (id(buffer), key, tuple(leaf.shape), strides)
 
 
 def _check_region(node, dst, dtype, expected=None):
@@ -715,8 +719,40 @@ def _resolve_switches(node, dtype):
         _resolve_switches(arg, dtype)
 
 
+def _is_view(leaf):
+    """Does this leaf walk its buffer with strides other than the buffer's?"""
+    buffer = getattr(leaf, "buffer", None)
+    return buffer is not None and list(leaf.strides) != list(buffer.strides)
+
+
+def _refuse_views(node):
+    """Only an assignment into a view reads one; refuse it anywhere else."""
+    if node.kind == "buffer" and _is_view(node.buffer):
+        # The test is the strides, not the is_view flag. is_view is also set by
+        # subscripting a region -- gu[0:2, :][1, :] -- which is an ordinary
+        # region that reads perfectly well. What disqualifies a region is
+        # walking memory differently from the buffer: an index into it is not
+        # an index into the buffer.
+        node.buffer._require_buffer_walk("elementwise")
+    for a in node.args:
+        _refuse_views(a)
+
+
+def _has_views(node):
+    if node.kind == "buffer" and _is_view(node.buffer):
+        return True
+    return any(_has_views(a) for a in node.args)
+
+
 def emit_elementwise(dst, expr):
     """Emit ``dst[:] = expr`` as a loop nest over ``dst``'s shape."""
+    if len(dst.shape) == 1 and _has_views(expr):
+        # A run of elements read through a view, in its row-major order: the
+        # destination is a view that happens to walk the buffer.
+        view = dst if hasattr(dst, "offsets") else dst._whole_view()
+        emit_scatter(view, expr)
+        return
+    _refuse_views(expr)
     _resolve_switches(expr, dst.dtype)
     # A reduction is the one right-hand side whose shape is not the
     # destination's, so it is dispatched before the elementwise shape check
@@ -775,6 +811,342 @@ def emit_elementwise(dst, expr):
         _emit_vector(dst, expr, width)
     else:
         _emit_scalar(dst, expr)
+
+
+class _Flat:
+    """A view's elements as one contiguous run, in the view's row-major order:
+    what the value assigned to a view is computed against."""
+
+    def __init__(self, view):
+        n = 1
+        for e in view.sizes:
+            n *= e
+        self.shape = (n,)
+        self.sizes = None
+        self.dtype = view.dtype
+        self.vector_width = view.vector_width
+        self.vector_width_explicit = view.vector_width_explicit
+        self.target = view.target
+
+
+def emit_scatter(view, expr):
+    """Emit ``view[...] = expr`` for a view that does not walk its buffer.
+
+    The value is computed as for a contiguous run of the view's elements, a
+    vector at a time; each vector's lanes are then grouped by where the view
+    puts them, and every run of consecutive addresses is one store of the
+    lanes that land there -- picked out with a vector.shuffle unless they are
+    already adjacent.
+    """
+    from .ops import _flat_memref
+
+    _resolve_switches(expr, view.dtype)
+    flat = _Flat(view)
+    (n,) = flat.shape
+    swapped = _flatten_view_leaves(expr, n)
+    try:
+        _emit_scatter(view, expr, flat, _flat_memref)
+    finally:
+        for node, leaf in swapped:
+            node.buffer = leaf
+
+
+class _FlatLeaf:
+    """A view read as the run of its elements in row-major order."""
+
+    def __init__(self, view, n):
+        self.view = view
+        self.shape = (n,)
+        self.dtype = view.dtype
+        self.vector_width = view.vector_width
+        self.target = view.target
+        self.buffer = view.buffer
+        self.strides = tuple(view.strides)
+        self.sizes = None
+        self.base = view.base
+
+    def __getattr__(self, name):
+        return getattr(self.view, name)
+
+
+def _flatten_view_leaves(node, n):
+    """Swap each view leaf of ``node`` for a :class:`_FlatLeaf` of ``n``
+    elements, returning what to put back."""
+    swapped = []
+    if (
+        node.kind == "buffer"
+        and not isinstance(node.buffer, _FlatLeaf)
+        and _is_view(node.buffer)
+    ):
+        count = 1
+        for e in node.buffer.sizes:
+            count *= e
+        if count != n:
+            raise ValueError(
+                f"a view read into a view of {n} elements has {count} of its own"
+            )
+        swapped.append((node, node.buffer))
+        node.buffer = _FlatLeaf(node.buffer, n)
+    for a in node.args:
+        swapped += _flatten_view_leaves(a, n)
+    return swapped
+
+
+def _view_addresses(view):
+    """Element offset of each of a view's elements, in row-major order."""
+    addrs = [0]
+    for extent, stride in zip(view.sizes, view.strides):
+        addrs = [a + i * stride for a in addrs for i in range(extent)]
+    return addrs
+
+
+def _require_aligned(base, at, lanes, ety, what):
+    """A vector access the core can make: one of n bytes starts at a multiple
+    of n. Checked where the start is known when emitting; a misaligned wide
+    access is not an error on the core, it quietly lands on the aligned
+    address below."""
+    if not isinstance(base, int):
+        return
+    nbytes = lanes * ety.width // 8
+    if nbytes & (nbytes - 1) or ((base + at) * ety.width // 8) % nbytes:
+        raise NotImplementedError(
+            f"a {lanes}-lane {what} at element {base + at} is not aligned to its "
+            f"{nbytes} bytes; give the buffer a vector width whose accesses are"
+        )
+
+
+def _static_base(view):
+    """The view's first element offset if it is known when emitting."""
+    from ._index import coerce_index
+
+    base = coerce_index(0)
+    for off, stride in zip(view.offsets, view.strides):
+        base = base + coerce_index(off) * stride
+    return base.as_const()
+
+
+def _base_alignment(view):
+    """The largest power of two, in elements, every value of the view's first
+    element offset is a multiple of."""
+    from ._index import coerce_index
+
+    base = coerce_index(0)
+    for off, stride in zip(view.offsets, view.strides):
+        base = base + coerce_index(off) * stride
+    g = 0
+    for coeff in list(base.terms.values()) + [base.const]:
+        g = math.gcd(g, int(coeff))
+    return g & -g if g else 1 << 30
+
+
+def _view_base(view):
+    base = None
+    for off, stride in zip(view.offsets, view.strides):
+        term = off * stride
+        base = term if base is None else base + term
+    return _materialize_index(base)
+
+
+def _emit_scatter(view, expr, flat, _flat_memref):
+    _check_region(expr, flat, view.dtype)
+    (n,) = flat.shape
+    width = _nest_width(flat, expr)
+    if width <= 0 or n % width:
+        raise NotImplementedError(
+            f"assigning into a view of {n} elements needs a whole number of "
+            f"{width}-lane vectors"
+        )
+    regions = {d: _Region(d, width, True) for d in _regions_in(expr, view.dtype, [])}
+    zero = _zero_index_if(_pins_for(expr, flat.shape))
+
+    def load(buf, ivs, region, packed=False):
+        if isinstance(buf, _FlatLeaf):
+            return _read_view(buf, region)
+        if packed:
+            # A repack's run of memory spans the whole assignment; each vector
+            # of it reads its own share, at an offset known when emitting.
+            index = _pinned_index(buf, zero)
+            per = region.vec_ty.shape[0]
+            size = 1
+            for e in buf.shape:
+                size *= e
+            if size != per * (n // width):
+                raise NotImplementedError(
+                    f"air.api.ops.bitcast in an assignment into a view: the "
+                    f"reinterpreted region has {size} elements, not the "
+                    f"{per * (n // width)} that cover the view's {n}"
+                )
+            if size == per:
+                return _result(
+                    transfer_read(
+                        region.vec_ty,
+                        buf.value,
+                        index,
+                        _minor(len(_axes_of(buf)[0])),
+                        region.pad,
+                        [True],
+                    )
+                )
+            # The whole run in one read, each vector taking its own
+            # contiguous share.
+            key = ("whole", _read_key(buf))
+            if key not in shared_reads:
+                shared_reads[key] = _result(
+                    transfer_read(
+                        VectorType.get([size], region.ety),
+                        buf.value,
+                        index,
+                        _minor(len(_axes_of(buf)[0])),
+                        region.pad,
+                        [True],
+                    )
+                )
+            whole = shared_reads[key]
+            step = start_of["lane"] // width * per
+            return _result(vector_shuffle(whole, whole, list(range(step, step + per))))
+        index = _leaf_index(buf, flat.shape, ivs, zero)
+        return _result(
+            transfer_read(
+                region.vec_ty,
+                buf.value,
+                index,
+                _minor(len(_axes_of(buf)[0])),
+                region.pad,
+                [True],
+            )
+        )
+
+    addrs = _view_addresses(view)
+    if len(set(addrs)) != n:
+        raise TypeError("cannot assign into a view that names an element twice")
+    base = _view_base(view)
+    static_base = _static_base(view)
+    mem = _flat_memref(view.buffer)
+    start_of = {}
+    # Reads every vector of the assignment shares: a run read once.
+    shared_reads = {}
+
+    def _read_view(leaf, region):
+        """One trip's lanes of a view leaf: each distinct run of consecutive
+        addresses read once, the lanes assembled by vector.shuffle."""
+        v = leaf.view
+        at = _view_addresses(v)[start_of["lane"] : start_of["lane"] + width]
+        runs = [[0]]
+        for lane in range(1, width):
+            if at[lane] == at[runs[-1][-1]] + 1:
+                runs[-1].append(lane)
+            else:
+                runs.append([lane])
+        vbase = _view_base(v)
+        vmem = _flat_memref(v.buffer)
+        reads = shared_reads.setdefault(("view", _read_key(leaf)), {})
+        for run in runs:
+            key = (at[run[0]], len(run))
+            if key not in reads:
+                _require_aligned(
+                    _static_base(v), key[0], key[1], region.ety, "read of a view"
+                )
+                addr = (
+                    vbase
+                    if not key[0]
+                    else _result(arith.AddIOp(vbase, _index_constant(key[0])))
+                )
+                reads[key] = _result(
+                    transfer_read(
+                        VectorType.get([key[1]], region.ety),
+                        vmem,
+                        [addr],
+                        _minor(1),
+                        region.pad,
+                        [True],
+                    )
+                )
+        parts = [reads[at[run[0]], len(run)] for run in runs]
+        if len(parts) == 1:
+            return parts[0]
+        # concatenate pairwise until one vector of `width` lanes is left
+        while len(parts) > 1:
+            nxt = []
+            for i in range(0, len(parts), 2):
+                if i + 1 == len(parts):
+                    nxt.append(parts[i])
+                    continue
+                a, b = parts[i], parts[i + 1]
+                la = VectorType(a.type).shape[0]
+                lb = VectorType(b.type).shape[0]
+                nxt.append(_result(vector_shuffle(a, b, list(range(la + lb)))))
+            parts = nxt
+        return parts[0]
+
+    ety = view.dtype.mlir()
+    values = []
+    for start in range(0, n, width):
+        start_of["lane"] = start
+        values.append(
+            _eval(
+                expr,
+                [_index_constant(start)],
+                regions[view.dtype],
+                regions,
+                True,
+                load,
+                {},
+            )
+        )
+
+    # The vectors are computed at the buffer's width; the stores see them
+    # joined, up to one accumulator's worth, so a run that crosses from one
+    # vector into the next is still one store -- as long as every store the
+    # joined vectors split into is one the base's alignment allows.
+    def runs_of(start, lanes):
+        order = sorted(range(lanes), key=lambda l: addrs[start + l])
+        runs = [[order[0]]]
+        for l in order[1:]:
+            if addrs[start + l] == addrs[start + runs[-1][-1]] + 1:
+                runs[-1].append(l)
+            else:
+                runs.append([l])
+        return runs
+
+    def stores_aligned(lanes):
+        for start in range(0, n, lanes):
+            for run in runs_of(start, lanes):
+                at = math.gcd(aligned, addrs[start + run[0]]) or aligned
+                if len(run) & (len(run) - 1) or at % len(run):
+                    return False
+        return True
+
+    group = width
+    aligned = _base_alignment(view)
+    while (
+        group < n
+        and group * 2 * ety.width <= 2048
+        and n % (group * 2) == 0
+        and stores_aligned(group * 2)
+    ):
+        values = [
+            _result(vector_shuffle(a, b, list(range(2 * group))))
+            for a, b in zip(values[0::2], values[1::2])
+        ]
+        group *= 2
+    for k, value in enumerate(values):
+        start = k * group
+        width = group
+        lanes = sorted(range(width), key=lambda l: addrs[start + l])
+        runs = [[lanes[0]]]
+        for l in lanes[1:]:
+            if addrs[start + l] == addrs[start + runs[-1][-1]] + 1:
+                runs[-1].append(l)
+            else:
+                runs.append([l])
+        for run in runs:
+            part = value
+            if run != list(range(width)):
+                part = _result(vector_shuffle(value, value, run))
+            at = addrs[start + run[0]]
+            _require_aligned(static_base, at, len(run), ety, "store into a view")
+            at = _result(arith.AddIOp(base, _index_constant(at))) if at else base
+            transfer_write(None, part, mem, [at], _minor(1), [True])
 
 
 # ---------------------------------------------------------------------------
@@ -1285,6 +1657,7 @@ def emit_scalar_value(expr, dtype):
     load per leaf, one value out. An expression of any other rank has more than
     one value and no single answer to give.
     """
+    _refuse_views(expr)
     shape = tuple(expr_shape(expr))
     if shape != ():
         raise ValueError(
