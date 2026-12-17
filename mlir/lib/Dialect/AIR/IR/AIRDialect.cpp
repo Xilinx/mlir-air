@@ -3283,9 +3283,18 @@ ComposeMemrefOpOnDmaMemcpyNdSrc(air::DmaMemcpyNdOp op,
     return failure();
   Value input_memref = memref;
   // Bail out before materializing anything if there is nothing to rewrite.
-  if (!memcpyAccessPatternNeedsRewrite(memref, op.getMixedSrcOffsets(),
-                                       op.getMixedSrcSizes(),
-                                       op.getMixedSrcStrides()))
+  // Padding is given per dimension of the source pattern, so with padding
+  // the pattern is kept explicit (as on channels) and only a composable
+  // memref chain can make this pattern apply.
+  bool hasPadding = op.getPadBeforeAttr() || op.getPadAfterAttr();
+  bool explicitPattern = !op.getMixedSrcOffsets().empty() ||
+                         !op.getMixedSrcSizes().empty() ||
+                         !op.getMixedSrcStrides().empty();
+  if (hasPadding
+          ? !chainComposable(getComposableMemrefChain(memref), explicitPattern)
+          : !memcpyAccessPatternNeedsRewrite(memref, op.getMixedSrcOffsets(),
+                                             op.getMixedSrcSizes(),
+                                             op.getMixedSrcStrides()))
     return failure();
   // ComposeMemrefOp works on index Values; materialize the static entries and
   // fold them back into the static arrays when rebuilding the op below.
@@ -3299,9 +3308,11 @@ ComposeMemrefOpOnDmaMemcpyNdSrc(air::DmaMemcpyNdOp op,
 
   auto composeMemrefRes =
       ComposeMemrefOp(memref, rewriter, input_memref, offsets, sizes, strides);
-  auto canonicalizeListsRes = canonicalizeEmptyLists(
-      offsets, sizes, strides,
-      dyn_cast_if_present<BaseMemRefType>(input_memref.getType()));
+  LogicalResult canonicalizeListsRes = failure();
+  if (!hasPadding)
+    canonicalizeListsRes = canonicalizeEmptyLists(
+        offsets, sizes, strides,
+        dyn_cast_if_present<BaseMemRefType>(input_memref.getType()));
 
   if (failed(composeMemrefRes) && failed(canonicalizeListsRes))
     return failure();
