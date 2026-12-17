@@ -34,6 +34,12 @@ if(AIR_ENABLE_AIE)
   target_link_libraries(op_reordering PRIVATE AIRUtil AIRDialect AIE
     MLIRParser ${dialect_libs})
   list(APPEND AIR_CPP_UNIT_TESTS op_reordering)
+
+  add_executable(noop_pattern_matches noop_pattern_matches.cpp)
+  add_test(NAME NoopPatternMatches COMMAND noop_pattern_matches)
+  target_link_libraries(noop_pattern_matches PRIVATE AIRTransformPasses
+    AIRUtil AIRDialect AIE MLIRParser ${dialect_libs})
+  list(APPEND AIR_CPP_UNIT_TESTS noop_pattern_matches)
 endif()
 
 add_custom_target(check-air-cpp COMMAND ${CMAKE_CTEST_COMMAND} DEPENDS ${AIR_CPP_UNIT_TESTS})

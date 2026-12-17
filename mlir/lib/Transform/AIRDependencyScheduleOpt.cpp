@@ -380,6 +380,7 @@ struct AnnotateFrontAndBackOpsInForPattern
     // Check if the for loop is targetted for unrolling
     if (!for_op->hasAttr("unroll"))
       return failure();
+    OperationFingerPrint before(for_op);
 
     // Check if the for loop is async
     SmallVector<Value> iterTokens;
@@ -506,6 +507,10 @@ struct AnnotateFrontAndBackOpsInForPattern
         op->removeAttr("async_front");
     }
 
+    // The annotations are set unconditionally; report a rewrite only if
+    // this match changed them.
+    if (OperationFingerPrint(for_op) == before)
+      return failure();
     return success();
   }
 
@@ -4220,9 +4225,8 @@ public:
       const AIRAnnotateFrontAndBackOpsInForPattern &pass){};
 
   void runOptPatterns(func::FuncOp funcOp) {
-    MLIRContext *ctx = funcOp.getContext();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<AnnotateFrontAndBackOpsInForPattern>(ctx);
+    populateAIRAnnotateFrontAndBackOpsInForPatterns(patterns);
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 
@@ -4395,9 +4399,8 @@ public:
   }
 
   void runOpAnnotationPatterns(func::FuncOp funcOp) {
-    MLIRContext *ctx = funcOp.getContext();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<AnnotateFrontAndBackOpsInForPattern>(ctx);
+    populateAIRAnnotateFrontAndBackOpsInForPatterns(patterns);
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 
@@ -12966,6 +12969,9 @@ struct AIRFuseAllocDeallocToLoopLike : public OpRewritePattern<OpTy> {
     if (failed(fuseAllocDeallocExecsIntoBlock(opBlock, rewriter, remap,
                                               allocDeallocExecs)))
       return failure();
+    // The call above drops the execs it cannot move.
+    if (allocDeallocExecs.empty() && allocsDeallocs.empty())
+      return failure();
 
     // Fuse non-async allocs and deallocs.
     for (auto [alloc, dealloc] : allocsDeallocs) {
@@ -13234,11 +13240,7 @@ public:
     auto func = getOperation();
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
-    patterns.insert<AIRFuseAllocDeallocToLoopLike<scf::ForOp>,
-                    AIRFuseAllocDeallocToLoopLike<scf::ParallelOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::HerdOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::SegmentOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::LaunchOp>>(ctx);
+    populateAIRFuseAllocDeallocPatterns(patterns);
     (void)applyPatternsGreedily(func, std::move(patterns));
   }
 
@@ -13457,6 +13459,20 @@ FailureOr<scf::ForOp> foldAffineApplyIntoLoopBounds(scf::ForOp forOp,
 
   // Reuse the existing utility function
   return foldSingleAffineApplyIntoScfForBounds(forOp, targetApply, rewriter);
+}
+
+void populateAIRFuseAllocDeallocPatterns(RewritePatternSet &patterns) {
+  patterns.insert<AIRFuseAllocDeallocToLoopLike<scf::ForOp>,
+                  AIRFuseAllocDeallocToLoopLike<scf::ParallelOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::HerdOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::SegmentOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::LaunchOp>>(
+      patterns.getContext());
+}
+
+void populateAIRAnnotateFrontAndBackOpsInForPatterns(
+    RewritePatternSet &patterns) {
+  patterns.insert<AnnotateFrontAndBackOpsInForPattern>(patterns.getContext());
 }
 
 void populateAIRCanonicalizeChannelWrapAndStridePatterns(
