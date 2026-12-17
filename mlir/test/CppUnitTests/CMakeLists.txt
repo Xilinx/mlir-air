@@ -23,6 +23,12 @@ if(AIR_ENABLE_AIE)
     AIRUtil AIRDialect AIE MLIRParser ${dialect_libs})
   list(APPEND AIR_CPP_UNIT_TESTS circular_chain_bds)
 
+  add_executable(access_shape access_shape.cpp)
+  add_test(NAME AccessShape COMMAND access_shape)
+  target_link_libraries(access_shape PRIVATE AIRUtil AIRDialect AIE
+    MLIRParser ${dialect_libs})
+  list(APPEND AIR_CPP_UNIT_TESTS access_shape)
+
   add_executable(repeat_counts repeat_counts.cpp)
   add_test(NAME RepeatCounts COMMAND repeat_counts)
   target_link_libraries(repeat_counts PRIVATE AIRConversionPasses
@@ -34,12 +40,6 @@ if(AIR_ENABLE_AIE)
   target_link_libraries(op_reordering PRIVATE AIRUtil AIRDialect AIE
     MLIRParser ${dialect_libs})
   list(APPEND AIR_CPP_UNIT_TESTS op_reordering)
-
-  add_executable(access_shape access_shape.cpp)
-  add_test(NAME AccessShape COMMAND access_shape)
-  target_link_libraries(access_shape PRIVATE AIRUtil AIRDialect AIE
-    MLIRParser ${dialect_libs})
-  list(APPEND AIR_CPP_UNIT_TESTS access_shape)
 endif()
 
 add_custom_target(check-air-cpp COMMAND ${CMAKE_CTEST_COMMAND} DEPENDS ${AIR_CPP_UNIT_TESTS})
