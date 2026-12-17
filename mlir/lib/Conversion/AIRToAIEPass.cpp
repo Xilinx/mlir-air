@@ -43,6 +43,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -969,6 +970,9 @@ cloneDefinedCallee(AIE::DeviceOp device, AIE::CoreOp core, func::FuncOp orig) {
   return *top;
 }
 
+void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm);
+void lowerScfAirTokensIn(Region &region);
+
 LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
                               air::HerdOp h,
                               AIRToAIEConversionOptions &options) {
@@ -1002,6 +1006,29 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   else
     h->setAttr(row_name,
                IntegerAttr::get(IntegerType::get(ctx, 32), row_offset));
+
+  // What lowerAirExecute and lowerScfAirTokens do to a core body does not
+  // depend on where the core is, so do it once, to a copy of the herd, and
+  // clone that into every core. The copy sits in the device until then, so
+  // that the channels its ops name resolve as they do from the cores.
+  // A herd given an L1 buffer from outside keeps its body as it is: whether
+  // that buffer is shared between cores is decided from the cores' accesses
+  // to it before these lowerings run, and they can drop an access.
+  air::HerdOp tmpl = h;
+  bool takesL1Buffer = llvm::any_of(h.getKernelOperands(), [](Value v) {
+    auto ty = dyn_cast<MemRefType>(v.getType());
+    return ty && air::isL1(ty);
+  });
+  if (!takesL1Buffer) {
+    OpBuilder templateBuilder(aie_device.getBody()->getTerminator());
+    tmpl = cast<air::HerdOp>(templateBuilder.clone(*h));
+    lowerAirExecuteIn(tmpl.getRegion(), aie_device.getTargetModel());
+    lowerScfAirTokensIn(tmpl.getRegion());
+  }
+  llvm::scope_exit eraseTmpl([&] {
+    if (tmpl != h)
+      tmpl->erase();
+  });
 
   for (auto y = 0; y < herd_size_y; y++) {
     for (auto x = 0; x < herd_size_x; x++) {
@@ -1173,14 +1200,14 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       }
 
       // map the tile ids and herd size to constants
-      remap.map(h.getIds()[0],
+      remap.map(tmpl.getIds()[0],
                 arith::ConstantIndexOp::create(core_builder, hloc, x));
-      remap.map(h.getIds()[1],
+      remap.map(tmpl.getIds()[1],
                 arith::ConstantIndexOp::create(core_builder, hloc, y));
-      remap.map(h.getSize()[0], arith::ConstantIndexOp::create(
-                                    core_builder, hloc, herd_size_x));
-      remap.map(h.getSize()[1], arith::ConstantIndexOp::create(
-                                    core_builder, hloc, herd_size_y));
+      remap.map(tmpl.getSize()[0], arith::ConstantIndexOp::create(
+                                       core_builder, hloc, herd_size_x));
+      remap.map(tmpl.getSize()[1], arith::ConstantIndexOp::create(
+                                       core_builder, hloc, herd_size_y));
 
       // Map segment unroll IDs to constants if the herd is in an unrolled
       // segment. Handle dimension-by-dimension to support 1-D segments.
@@ -1222,7 +1249,7 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
 
       unsigned rtp_slot = 0;
       for (unsigned ki = 0, ke = h.getNumKernelOperands(); ki < ke; ki++) {
-        BlockArgument karg = h.getKernelArgument(ki);
+        BlockArgument karg = tmpl.getKernelArgument(ki);
 
         // If the kernel operand is already mapped (e.g., segment unroll ID),
         // use the mapped constant value instead of RTP load. This ensures that
@@ -1322,7 +1349,7 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         remap.map(karg, m);
       }
 
-      Region &r = h.getRegion();
+      Region &r = tmpl.getRegion();
       r.cloneInto(&core.getBody(), remap);
 
       Block *launch_bb = remap.lookup(&r.front());
@@ -3245,11 +3272,10 @@ struct LowerAIRExecutePattern : public OpRewritePattern<air::ExecuteOp> {
   }
 };
 
-void lowerAirExecute(AIE::DeviceOp d) {
-  auto ctx = d->getContext();
+void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm) {
+  auto ctx = region.getContext();
   RewritePatternSet patterns(ctx);
-  air::DmaBdLimits limits =
-      air::getDmaBdLimits(AIE::getTargetModel(d), air::MemorySpace::L3);
+  air::DmaBdLimits limits = air::getDmaBdLimits(tm, air::MemorySpace::L3);
   patterns.insert<LowerAIRExecutePattern>(ctx);
   bool enableRepeatAtHighestDim = false;
   air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
@@ -3257,9 +3283,13 @@ void lowerAirExecute(AIE::DeviceOp d) {
   // Region simplification walks the whole device after every iteration; the
   // canonicalizations later in the pipeline clean up what it would.
   (void)applyPatternsGreedily(
-      d, std::move(patterns),
+      region, std::move(patterns),
       GreedyRewriteConfig().setRegionSimplificationLevel(
           GreedySimplifyRegionLevel::Disabled));
+}
+
+void lowerAirExecute(AIE::DeviceOp d) {
+  lowerAirExecuteIn(d.getRegion(), d.getTargetModel());
 }
 
 struct LowerScfTokenPattern : public OpRewritePattern<scf::ForOp> {
@@ -3453,14 +3483,16 @@ struct AttachMustProgressPattern : public OpRewritePattern<scf::ForOp> {
   }
 };
 
-void lowerScfAirTokens(AIE::DeviceOp m) {
-  auto ctx = m->getContext();
+void lowerScfAirTokensIn(Region &region) {
+  auto ctx = region.getContext();
   RewritePatternSet patterns(ctx);
   patterns.insert<LowerScfTokenPattern, LowerScfBranchTokenPattern<scf::IfOp>,
                   LowerScfBranchTokenPattern<scf::IndexSwitchOp>>(ctx);
   patterns.insert<AttachMustProgressPattern>(ctx);
-  (void)applyPatternsGreedily(m, std::move(patterns));
+  (void)applyPatternsGreedily(region, std::move(patterns));
 }
+
+void lowerScfAirTokens(AIE::DeviceOp m) { lowerScfAirTokensIn(m.getRegion()); }
 
 struct AllocL1BuffersPattern : public OpRewritePattern<memref::AllocOp> {
   using OpRewritePattern<memref::AllocOp>::OpRewritePattern;
