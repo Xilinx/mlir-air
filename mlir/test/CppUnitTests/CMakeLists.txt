@@ -34,6 +34,12 @@ if(AIR_ENABLE_AIE)
   target_link_libraries(op_reordering PRIVATE AIRUtil AIRDialect AIE
     MLIRParser ${dialect_libs})
   list(APPEND AIR_CPP_UNIT_TESTS op_reordering)
+
+  add_executable(wrap_stride_patterns wrap_stride_patterns.cpp)
+  add_test(NAME WrapStridePatterns COMMAND wrap_stride_patterns)
+  target_link_libraries(wrap_stride_patterns PRIVATE AIRTransformPasses
+    AIRUtil AIRDialect AIE MLIRParser ${dialect_libs})
+  list(APPEND AIR_CPP_UNIT_TESTS wrap_stride_patterns)
 endif()
 
 add_custom_target(check-air-cpp COMMAND ${CMAKE_CTEST_COMMAND} DEPENDS ${AIR_CPP_UNIT_TESTS})
