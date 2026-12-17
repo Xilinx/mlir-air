@@ -271,22 +271,6 @@ static void markDevicesNeedingLockReset(mlir::ModuleOp module) {
 
 namespace {
 
-// The core placed at (x, y) in this device, or null. AIRToAIE stamps each core
-// with `air.herd_name`, which is how the herd a tile belongs to is recovered
-// here without rebuilding a tile-to-herd map.
-static xilinx::AIE::CoreOp getCoreAt(xilinx::AIE::DeviceOp device, int x,
-                                     int y) {
-  xilinx::AIE::CoreOp found = nullptr;
-  device.walk([&](xilinx::AIE::CoreOp core) {
-    if (found)
-      return;
-    auto tile = core.getTileOp();
-    if (tile.getCol() == x && tile.getRow() == y)
-      found = core;
-  });
-  return found;
-}
-
 // True when AIRToAIE routed this herd slot through the scratchpad rather than
 // the RTP buffer. The declaration it emits at module scope is the contract
 // between the two passes; see the comment on isRuntimeHerdOperand in
@@ -1995,6 +1979,32 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
   HerdLoadToNpuPattern(MLIRContext *context, PatternBenefit benefit = 1)
       : OpConversionPattern<airrt::HerdLoadOp>(context, benefit) {}
 
+  // A device's cores by tile and its buffers by name, the first of each in
+  // walk order as getCoreAt and lookupBySymName find them. Built once per
+  // device: every herd load asks about every core of its herd, and this
+  // conversion adds no cores or buffers.
+  struct DeviceIndex {
+    llvm::DenseMap<std::pair<int, int>, AIE::CoreOp> cores;
+    llvm::StringMap<AIE::BufferOp> buffers;
+  };
+  const DeviceIndex &indexOf(AIE::DeviceOp device) const {
+    auto inserted = indexes.try_emplace(device.getOperation());
+    DeviceIndex &index = inserted.first->second;
+    if (inserted.second) {
+      device.walk([&](AIE::CoreOp core) {
+        auto tile = core.getTileOp();
+        index.cores.try_emplace({tile.getCol(), tile.getRow()}, core);
+      });
+      device.walk([&](AIE::BufferOp buffer) {
+        if (auto name = buffer->getAttrOfType<StringAttr>(
+                SymbolTable::getSymbolAttrName()))
+          index.buffers.try_emplace(name.getValue(), buffer);
+      });
+    }
+    return index;
+  }
+  mutable llvm::DenseMap<Operation *, DeviceIndex> indexes;
+
   LogicalResult
   matchAndRewrite(airrt::HerdLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -2101,13 +2111,11 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
         // just answer whether the buffer exists somewhere.
         AIE::DeviceOp owningDevice = device;
         if (device) {
-          rtpBufferExists = static_cast<bool>(
-              air::lookupBySymName<AIE::BufferOp>(device, name));
+          rtpBufferExists = indexOf(device).buffers.contains(name);
         } else {
           // Fallback for IR without segment_name: search all AIE::DeviceOp's.
           module.walk([&](AIE::DeviceOp d) {
-            if (!rtpBufferExists &&
-                air::lookupBySymName<AIE::BufferOp>(d, name)) {
+            if (!rtpBufferExists && indexOf(d).buffers.contains(name)) {
               rtpBufferExists = true;
               owningDevice = d;
             }
@@ -2115,8 +2123,9 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
         }
 
         xilinx::AIE::CoreOp coreOp =
-            owningDevice ? getCoreAt(owningDevice, phys_x, phys_y)
-                         : xilinx::AIE::CoreOp();
+            owningDevice
+                ? indexOf(owningDevice).cores.lookup({phys_x, phys_y})
+                : xilinx::AIE::CoreOp();
         if (rtpBufferExists) {
           unsigned rtp_slot = 0;
           for (int i = 0, e = op.getNumOperands(); i < e; i++) {
