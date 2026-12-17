@@ -3691,34 +3691,29 @@ void L2MemrefToMemTileMap(
     }
     return false;
   };
-  // Nothing below moves a channel op or a core, so each answer holds.
-  llvm::DenseMap<std::pair<StringRef, int>, int> otherSideCols;
+  // The column of the cores that put into (true) or get from (false) each
+  // channel: -2 if they are in several columns. Nothing below moves a channel
+  // op or a core, so one walk serves every query.
+  std::optional<llvm::DenseMap<std::pair<StringRef, int>, int>> coreCols;
   auto otherSideCoreCol = [&](StringRef channelName, bool weAreThePut) -> int {
-    auto [it, fresh] = otherSideCols.try_emplace({channelName, weAreThePut});
-    if (!fresh)
-      return it->second;
-    int col = -1;
-    m.walk([&](air::ChannelInterface chIf) {
-      if (chIf.getChanName() != channelName)
-        return WalkResult::advance();
-      bool isOurSide = (weAreThePut == isa<air::ChannelPutOp>(*chIf));
-      if (isOurSide)
-        return WalkResult::advance();
-      auto core = chIf->getParentOfType<AIE::CoreOp>();
-      if (!core)
-        return WalkResult::advance();
-      auto tile =
-          dyn_cast_if_present<AIE::TileOp>(core.getTile().getDefiningOp());
-      if (!tile)
-        return WalkResult::advance();
-      int c = tile.getCol();
-      if (col == -1)
-        col = c;
-      else if (col != c)
-        col = -2;
-      return WalkResult::advance();
-    });
-    return it->second = col < 0 ? -1 : col;
+    if (!coreCols) {
+      coreCols.emplace();
+      m.walk([&](AIE::CoreOp core) {
+        auto tile =
+            dyn_cast_if_present<AIE::TileOp>(core.getTile().getDefiningOp());
+        if (!tile)
+          return;
+        int c = tile.getCol();
+        core.walk([&](air::ChannelInterface chIf) {
+          auto [it, fresh] = coreCols->try_emplace(
+              {chIf.getChanName(), int(isa<air::ChannelPutOp>(*chIf))}, c);
+          if (!fresh && it->second != c)
+            it->second = -2;
+        });
+      });
+    }
+    auto it = coreCols->find({channelName, int(!weAreThePut)});
+    return it == coreCols->end() || it->second < 0 ? -1 : it->second;
   };
   // The column of the cores on the far side of `alloc`'s channels, if they
   // agree on one; -1 otherwise.
