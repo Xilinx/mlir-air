@@ -584,23 +584,25 @@ bool isVolumeEqualToMemrefVolume(SmallVector<Value> memcpy_sizes,
 // Get the memref size along a given dimension, that the access pattern actually
 // covers.
 SmallVector<int64_t>
+getEffectiveMemrefSizeFromAccessPattern(ArrayRef<int> memref_shape,
+                                        ArrayRef<OpFoldResult> sizes,
+                                        ArrayRef<OpFoldResult> strides);
+SmallVector<int64_t>
 getEffectiveMemrefSizeFromAccessPattern(SmallVector<int> memref_shape,
                                         SmallVector<Value> sizes,
                                         SmallVector<Value> strides);
 
 // Get the overall data access pattern from air.channel ops which access the
-// memref.
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-writeAccessPattern(air::ChannelInterface chanOp);
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-writeAccessPattern(memref::SubViewOp subview);
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-writeAccessPattern(VectorTransferOpInterface transfer);
-SmallVector<int64_t> getDataAccessShapeFromMemcpyOp(
-    Value memref,
-    SmallVector<
-        std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>>
-        patterns);
+// memref. The patterns are offsets, sizes and strides; reading them creates
+// no IR.
+using AccessPattern =
+    std::tuple<SmallVector<OpFoldResult>, SmallVector<OpFoldResult>,
+               SmallVector<OpFoldResult>>;
+AccessPattern writeAccessPattern(air::ChannelInterface chanOp);
+AccessPattern writeAccessPattern(memref::SubViewOp subview);
+AccessPattern writeAccessPattern(VectorTransferOpInterface transfer);
+SmallVector<int64_t>
+getDataAccessShapeFromMemcpyOp(Value memref, ArrayRef<AccessPattern> patterns);
 SmallVector<int64_t>
 getDataAccessShapeFromMemcpyOp(Value memref, SmallVector<Operation *> users);
 
