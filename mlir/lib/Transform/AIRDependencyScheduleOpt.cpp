@@ -380,6 +380,11 @@ struct AnnotateFrontAndBackOpsInForPattern
     // Check if the for loop is targetted for unrolling
     if (!for_op->hasAttr("unroll"))
       return failure();
+    // The attributes of each op this match touches, as they were before. The
+    // annotations are set unconditionally, so only a difference from these,
+    // or a barrier inserted, is a rewrite.
+    llvm::MapVector<Operation *, DictionaryAttr> touched;
+    bool inserted = false;
 
     // Check if the for loop is async
     SmallVector<Value> iterTokens;
@@ -431,12 +436,12 @@ struct AnnotateFrontAndBackOpsInForPattern
         continue;
 
       if (!dep_list.size())
-        setBoolAttrForAsyncOp(&op, "async_front");
+        setBoolAttrForAsyncOp(&op, "async_front", touched);
       for (auto dep : dep_list) {
         // Token is in iter_args
         if (llvm::any_of(iterTokens,
                          [dep](Value token) { return token == dep; }))
-          setBoolAttrForAsyncOp(&op, "async_front");
+          setBoolAttrForAsyncOp(&op, "async_front", touched);
       }
       // Token is declared outside of for loop
       if (llvm::any_of(dep_list, [for_op](Value token) {
@@ -445,7 +450,7 @@ struct AnnotateFrontAndBackOpsInForPattern
               return false;
             return !for_op->isProperAncestor(tokenDefOp);
           })) {
-        setBoolAttrForAsyncOp(&op, "async_front");
+        setBoolAttrForAsyncOp(&op, "async_front", touched);
       }
     }
 
@@ -481,15 +486,15 @@ struct AnnotateFrontAndBackOpsInForPattern
         if (isa<memref::DeallocOp>(child_op)) {
           for (auto d : exec_op.getAsyncDependencies()) {
             back_candidates.push_back(
-                getOpAsBackOpCandidate(rewriter, d.getDefiningOp()));
+                getOpAsBackOpCandidate(rewriter, d.getDefiningOp(), inserted));
           }
         } else {
           back_candidates.push_back(
-              getOpAsBackOpCandidate(rewriter, back_candidate));
+              getOpAsBackOpCandidate(rewriter, back_candidate, inserted));
         }
       } else {
         back_candidates.push_back(
-            getOpAsBackOpCandidate(rewriter, back_candidate));
+            getOpAsBackOpCandidate(rewriter, back_candidate, inserted));
       }
     }
     LLVM_DEBUG(llvm::dbgs()
@@ -500,13 +505,20 @@ struct AnnotateFrontAndBackOpsInForPattern
         continue;
       }
       LLVM_DEBUG(llvm::dbgs() << "  setting async_back on: " << *op << "\n");
-      setBoolAttrForAsyncOp(op, "async_back");
+      setBoolAttrForAsyncOp(op, "async_back", touched);
       if (op->hasAttr("async_front"))
         // An op cannot be both "async_back" and "async_front".
         op->removeAttr("async_front");
     }
 
-    return success();
+    bool changed = inserted;
+    for (auto [op, attrs] : touched) {
+      if (op->getAttrDictionary() == attrs)
+        continue;
+      changed = true;
+      rewriter.modifyOpInPlace(op, [] {});
+    }
+    return success(changed);
   }
 
 private:
@@ -531,24 +543,34 @@ private:
     return result;
   }
 
-  void setBoolAttrForAsyncOp(Operation *op, std::string attr) const {
+  void setBoolAttrForAsyncOp(
+      Operation *op, std::string attr,
+      llvm::MapVector<Operation *, DictionaryAttr> &touched) const {
     if (!op)
       return;
+    auto touch = [&](Operation *o) {
+      touched.try_emplace(o, o->getAttrDictionary());
+    };
     auto boolAttr = BoolAttr::get(op->getContext(), true);
     if (auto aif = dyn_cast_if_present<affine::AffineIfOp>(op)) {
       if (aif.getThenBlock())
-        aif.getThenBlock()->walk(
-            [&](Operation *child_op) { child_op->setAttr(attr, boolAttr); });
+        aif.getThenBlock()->walk([&](Operation *child_op) {
+          touch(child_op);
+          child_op->setAttr(attr, boolAttr);
+        });
       if (aif.hasElse() && aif.getElseBlock())
-        aif.getElseBlock()->walk(
-            [&](Operation *child_op) { child_op->setAttr(attr, boolAttr); });
+        aif.getElseBlock()->walk([&](Operation *child_op) {
+          touch(child_op);
+          child_op->setAttr(attr, boolAttr);
+        });
     } else {
+      touch(op);
       op->setAttr(attr, boolAttr);
     }
   }
 
-  Operation *getOpAsBackOpCandidate(PatternRewriter &builder,
-                                    Operation *op) const {
+  Operation *getOpAsBackOpCandidate(PatternRewriter &builder, Operation *op,
+                                    bool &inserted) const {
     if (auto for_candidate = dyn_cast_if_present<scf::ForOp>(op)) {
       // Note: if back candidate is scf.for, then since scf.yield is non
       // blocking, an air.wait_all barrier needs to be inserted here
@@ -560,6 +582,7 @@ private:
       replaceAllUsesInRegionWith(for_candidate->getResult(0),
                                  wa_op.getAsyncToken(), *op->getParentRegion());
       wa_op.addAsyncDependency(for_candidate->getResult(0));
+      inserted = true;
       return wa_op.getOperation();
     } else
       return op;
@@ -4255,9 +4278,8 @@ public:
       const AIRAnnotateFrontAndBackOpsInForPattern &pass){};
 
   void runOptPatterns(func::FuncOp funcOp) {
-    MLIRContext *ctx = funcOp.getContext();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<AnnotateFrontAndBackOpsInForPattern>(ctx);
+    populateAIRAnnotateFrontAndBackOpsInForPatterns(patterns);
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 
@@ -4430,9 +4452,8 @@ public:
   }
 
   void runOpAnnotationPatterns(func::FuncOp funcOp) {
-    MLIRContext *ctx = funcOp.getContext();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<AnnotateFrontAndBackOpsInForPattern>(ctx);
+    populateAIRAnnotateFrontAndBackOpsInForPatterns(patterns);
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 
@@ -13510,6 +13531,9 @@ struct AIRFuseAllocDeallocToLoopLike : public OpRewritePattern<OpTy> {
     if (failed(fuseAllocDeallocExecsIntoBlock(opBlock, rewriter, remap,
                                               allocDeallocExecs)))
       return failure();
+    // The call above drops the execs it cannot move.
+    if (allocDeallocExecs.empty() && allocsDeallocs.empty())
+      return failure();
 
     // Fuse non-async allocs and deallocs.
     for (auto [alloc, dealloc] : allocsDeallocs) {
@@ -13778,11 +13802,7 @@ public:
     auto func = getOperation();
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
-    patterns.insert<AIRFuseAllocDeallocToLoopLike<scf::ForOp>,
-                    AIRFuseAllocDeallocToLoopLike<scf::ParallelOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::HerdOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::SegmentOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::LaunchOp>>(ctx);
+    populateAIRFuseAllocDeallocPatterns(patterns);
     (void)applyPatternsGreedily(func, std::move(patterns));
   }
 
@@ -14001,6 +14021,20 @@ FailureOr<scf::ForOp> foldAffineApplyIntoLoopBounds(scf::ForOp forOp,
 
   // Reuse the existing utility function
   return foldSingleAffineApplyIntoScfForBounds(forOp, targetApply, rewriter);
+}
+
+void populateAIRFuseAllocDeallocPatterns(RewritePatternSet &patterns) {
+  patterns.insert<AIRFuseAllocDeallocToLoopLike<scf::ForOp>,
+                  AIRFuseAllocDeallocToLoopLike<scf::ParallelOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::HerdOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::SegmentOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::LaunchOp>>(
+      patterns.getContext());
+}
+
+void populateAIRAnnotateFrontAndBackOpsInForPatterns(
+    RewritePatternSet &patterns) {
+  patterns.insert<AnnotateFrontAndBackOpsInForPattern>(patterns.getContext());
 }
 
 void populateAIRCanonicalizeChannelWrapAndStridePatterns(
