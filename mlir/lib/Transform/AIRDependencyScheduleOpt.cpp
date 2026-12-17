@@ -5734,24 +5734,24 @@ private:
     if (a_vec.empty())
       return false;
     Value memref = a_vec[0].getMemref();
-    SmallVector<Value> offsets = air::getOffsetsAsValues(a_vec[0]);
-    SmallVector<Value> sizes = air::getSizesAsValues(a_vec[0]);
-    SmallVector<Value> strides = air::getStridesAsValues(a_vec[0]);
+    SmallVector<OpFoldResult> offsets = a_vec[0].getMixedOffsets();
+    SmallVector<OpFoldResult> sizes = a_vec[0].getMixedSizes();
+    SmallVector<OpFoldResult> strides = a_vec[0].getMixedStrides();
     for (unsigned i = 1; i < a_vec.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(memref, a_vec[i].getMemref())) ||
           (!areTheSameSSAValueLists(offsets,
-                                    air::getOffsetsAsValues(a_vec[i]))) ||
-          (!areTheSameSSAValueLists(sizes, air::getSizesAsValues(a_vec[i]))) ||
+                                    a_vec[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(sizes, a_vec[i].getMixedSizes())) ||
           (!areTheSameSSAValueLists(strides,
-                                    air::getStridesAsValues(a_vec[i]))))
+                                    a_vec[i].getMixedStrides())))
         return false; // Inconsistent memory use for all puts
     for (unsigned i = 0; i < b_vec.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(memref, b_vec[i].getMemref())) ||
           (!areTheSameSSAValueLists(offsets,
-                                    air::getOffsetsAsValues(b_vec[i]))) ||
-          (!areTheSameSSAValueLists(sizes, air::getSizesAsValues(b_vec[i]))) ||
+                                    b_vec[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(sizes, b_vec[i].getMixedSizes())) ||
           (!areTheSameSSAValueLists(strides,
-                                    air::getStridesAsValues(b_vec[i]))))
+                                    b_vec[i].getMixedStrides())))
         return false; // Inconsistent memory use between a puts and b puts
     return true;
   }
@@ -6259,7 +6259,10 @@ private:
     return false;
   }
   // Check if two ssa value lists are identical.
-  bool areTheSameSSAValueLists(SmallVector<Value> a, SmallVector<Value> b) {
+  // Whether the lists agree on every entry both give as a constant; the
+  // others are not compared.
+  bool areTheSameSSAValueLists(ArrayRef<OpFoldResult> a,
+                               ArrayRef<OpFoldResult> b) {
     if (a.size() != b.size())
       return false;
     for (unsigned i = 0; i < a.size(); i++) {
@@ -6338,62 +6341,62 @@ private:
       return notMergeable;
     // Check for identical src and dst memrefs, offset, size and stride lists
     Value aMemref = a_puts[0].getMemref();
-    SmallVector<Value> aOffsets = air::getOffsetsAsValues(a_puts[0]);
-    SmallVector<Value> aSizes = air::getSizesAsValues(a_puts[0]);
-    SmallVector<Value> aStrides = air::getStridesAsValues(a_puts[0]);
+    SmallVector<OpFoldResult> aOffsets = a_puts[0].getMixedOffsets();
+    SmallVector<OpFoldResult> aSizes = a_puts[0].getMixedSizes();
+    SmallVector<OpFoldResult> aStrides = a_puts[0].getMixedStrides();
     for (unsigned i = 1; i < a_puts.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(aMemref,
                                               a_puts[i].getMemref())) ||
           (!areTheSameSSAValueLists(aOffsets,
-                                    air::getOffsetsAsValues(a_puts[i]))) ||
+                                    a_puts[i].getMixedOffsets())) ||
           (!areTheSameSSAValueLists(aSizes,
-                                    air::getSizesAsValues(a_puts[i]))) ||
+                                    a_puts[i].getMixedSizes())) ||
           (!areTheSameSSAValueLists(aStrides,
-                                    air::getStridesAsValues(a_puts[i]))))
+                                    a_puts[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all puts
     Value bMemref = b_puts[0].getMemref();
-    SmallVector<Value> bOffsets = air::getOffsetsAsValues(b_puts[0]);
-    SmallVector<Value> bSizes = air::getSizesAsValues(b_puts[0]);
-    SmallVector<Value> bStrides = air::getStridesAsValues(b_puts[0]);
+    SmallVector<OpFoldResult> bOffsets = b_puts[0].getMixedOffsets();
+    SmallVector<OpFoldResult> bSizes = b_puts[0].getMixedSizes();
+    SmallVector<OpFoldResult> bStrides = b_puts[0].getMixedStrides();
     for (unsigned i = 1; i < b_puts.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(bMemref,
                                               b_puts[i].getMemref())) ||
           (!areTheSameSSAValueLists(bOffsets,
-                                    air::getOffsetsAsValues(b_puts[i]))) ||
+                                    b_puts[i].getMixedOffsets())) ||
           (!areTheSameSSAValueLists(bSizes,
-                                    air::getSizesAsValues(b_puts[i]))) ||
+                                    b_puts[i].getMixedSizes())) ||
           (!areTheSameSSAValueLists(bStrides,
-                                    air::getStridesAsValues(b_puts[i]))))
+                                    b_puts[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all puts
     if ((!memrefsAreAffinitiveToSameChannel(aMemref, bMemref)))
       return notMergeable;
     aMemref = a_gets[0].getMemref();
-    aOffsets = air::getOffsetsAsValues(a_gets[0]);
-    aSizes = air::getSizesAsValues(a_gets[0]);
-    aStrides = air::getStridesAsValues(a_gets[0]);
+    aOffsets = a_gets[0].getMixedOffsets();
+    aSizes = a_gets[0].getMixedSizes();
+    aStrides = a_gets[0].getMixedStrides();
     for (unsigned i = 1; i < a_gets.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(aMemref,
                                               a_gets[i].getMemref())) ||
           (!areTheSameSSAValueLists(aOffsets,
-                                    air::getOffsetsAsValues(a_gets[i]))) ||
+                                    a_gets[i].getMixedOffsets())) ||
           (!areTheSameSSAValueLists(aSizes,
-                                    air::getSizesAsValues(a_gets[i]))) ||
+                                    a_gets[i].getMixedSizes())) ||
           (!areTheSameSSAValueLists(aStrides,
-                                    air::getStridesAsValues(a_gets[i]))))
+                                    a_gets[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all gets
     bMemref = b_gets[0].getMemref();
-    bOffsets = air::getOffsetsAsValues(b_gets[0]);
-    bSizes = air::getSizesAsValues(b_gets[0]);
-    bStrides = air::getStridesAsValues(b_gets[0]);
+    bOffsets = b_gets[0].getMixedOffsets();
+    bSizes = b_gets[0].getMixedSizes();
+    bStrides = b_gets[0].getMixedStrides();
     for (unsigned i = 1; i < b_gets.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(bMemref,
                                               b_gets[i].getMemref())) ||
           (!areTheSameSSAValueLists(bOffsets,
-                                    air::getOffsetsAsValues(b_gets[i]))) ||
+                                    b_gets[i].getMixedOffsets())) ||
           (!areTheSameSSAValueLists(bSizes,
-                                    air::getSizesAsValues(b_gets[i]))) ||
+                                    b_gets[i].getMixedSizes())) ||
           (!areTheSameSSAValueLists(bStrides,
-                                    air::getStridesAsValues(b_gets[i]))))
+                                    b_gets[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all gets
     if ((!memrefsAreAffinitiveToSameChannel(aMemref, bMemref)) ||
         (!areTheSameSSAValueLists(aOffsets, bOffsets)) ||
