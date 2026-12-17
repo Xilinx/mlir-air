@@ -3899,10 +3899,32 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
       deps = op.getAsyncDependencies();
     }
 
-    // Extract offsets, sizes, and strides from the op.
-    SmallVector<Value> offsets = air::getOffsetsAsValues(op);
-    SmallVector<Value> sizes = air::getSizesAsValues(op);
-    SmallVector<Value> strides = air::getStridesAsValues(op);
+    // Extract offsets, sizes, and strides from the op. Static entries become
+    // constants made through the rewriter, and a match that declines erases
+    // the ones it made: left behind, they would be folded away by the driver,
+    // which counts that as a change and sweeps the whole region again.
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    SmallVector<Operation *> made;
+    auto materialize = [&](ArrayRef<OpFoldResult> list) {
+      SmallVector<Value> values;
+      for (OpFoldResult ofr : list) {
+        values.push_back(
+            getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), ofr));
+        if (isa<Attribute>(ofr))
+          made.push_back(values.back().getDefiningOp());
+      }
+      return values;
+    };
+    auto decline = [&]() {
+      for (Operation *c : llvm::reverse(made))
+        if (c->use_empty())
+          rewriter.eraseOp(c);
+      return failure();
+    };
+    SmallVector<Value> offsets = materialize(op.getMixedOffsets());
+    SmallVector<Value> sizes = materialize(op.getMixedSizes());
+    SmallVector<Value> strides = materialize(op.getMixedStrides());
 
     // Detect if highest-dimension repeat logic should be applied.
     // This is true when:
@@ -3925,14 +3947,14 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
     // If highest-dimension repeat is active but the op already has the maximum
     // number of dimensions, no rewrite is needed.
     if (highestDimRepeatActive && (int)offsets.size() == maxNumDims) {
-      return failure();
+      return decline();
     } else {
       // Skip wrap/stride canonicalization when padding is present, as padding
       // requires explicit sizes/strides in the generated DMA BD.
       auto padBeforeCheck =
           op->template getAttrOfType<DenseI32ArrayAttr>("pad_before");
       if (padBeforeCheck)
-        return failure();
+        return decline();
       // Canonicalize offsets/sizes/strides using a helper function.
       auto memrefTy = llvm::dyn_cast<BaseMemRefType>(op.getMemref().getType());
       int innerAlignment =
@@ -3941,7 +3963,7 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
               rewriter, offsets, sizes, strides,
               air::getTensorVolume(op.getMemref().getType()), limits,
               innerAlignment)))
-        return failure();
+        return decline();
 
       // When highest-dimension repeat is active, pad offsets/sizes/strides to
       // match maxNumDims by inserting:
