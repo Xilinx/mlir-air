@@ -48,6 +48,7 @@ from air.dialects.scf import for_ as range_, yield_
 from air.dialects.vector import (
     CombiningKind,
     broadcast,
+    extract as vector_extract,
     fma as vector_fma,
     reduction,
     shuffle as vector_shuffle,
@@ -1725,9 +1726,12 @@ def _emit_vector(dst, expr, width):
                 )
             )
         # The innermost axis is the broadcast one, so there is no run of
-        # contiguous elements to read: take the single element the whole vector
-        # is made of and splat it. This is what the hand-written
-        # vector_broadcast_scalar kernel spells as memref.load + vector.broadcast.
+        # contiguous elements to read: splat the single element. At a known
+        # column it is a lane of the aligned row, so elements of one row share
+        # a read; otherwise load it on its own.
+        lane = _lane_read(buf, index, region)
+        if lane is not None:
+            return lane
         return _result(broadcast(region.vec_ty, _result(memref_load(buf.value, index))))
 
     def body(ivs):
@@ -1781,6 +1785,38 @@ def expr_shape(node):
     """
     shapes = [leaf.shape for leaf in node.leaves()]
     return _broadcast_shape(shapes) if shapes else ()
+
+
+def _lane_read(buf, index, region):
+    """A one-element operand at a column known when emitting, as a lane of the
+    aligned vector around it: elements of one row then share a read, and each
+    is broadcast from its lane. None when the column is not known, or when
+    the row is not a whole number of power-of-two reads, so that some row
+    would start misaligned."""
+    from ._index import coerce_index
+
+    sizes, _, base = _axes_of(buf)
+    if not sizes:
+        return None
+    col = 0 if base is None else coerce_index(base[-1]).as_const()
+    extent = getattr(buf, "buffer", buf).shape[-1]
+    lanes = min(extent, 512 // region.ety.width)
+    if not isinstance(col, int) or lanes < 2 or lanes & (lanes - 1) or extent % lanes:
+        return None
+    at = list(index[:-1]) + [_index_constant(col - col % lanes)]
+    row = _result(
+        transfer_read(
+            VectorType.get([lanes], region.ety),
+            buf.value,
+            at,
+            _minor(len(sizes)),
+            region.pad,
+            [True],
+        )
+    )
+    return _result(
+        broadcast(region.vec_ty, _result(vector_extract(row, [], [col % lanes])))
+    )
 
 
 def _emit_scalar(dst, expr):

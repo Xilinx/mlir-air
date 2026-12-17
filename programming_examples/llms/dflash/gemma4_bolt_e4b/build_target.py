@@ -25,7 +25,6 @@ EXAMPLES = HERE.parents[2]
 FUSED = EXAMPLES / "fused_decode"
 COMMON = HERE.parent / "common"
 KERNELS = {
-    "proj_qmm.o": COMMON / "kernels/proj_batch.cc",
     "attn_b8.o": HERE / "kernels/attn_b8.cc",
 }
 ARTIFACTS = ("decode.xclbin", "decode.txn.h")
@@ -58,7 +57,6 @@ def compile_kernels(out, fd):
         "-D__AIE_API_AIE_ADF_HPP__",
         "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
         f"-DGLU_SLICE_EXPECTED={fd.GLU_SLICE}",
-        f"-DPROJ_MM_BATCH={fd.BATCH}",
         "-DDECODE_ROUND_NEAREST",
         "-I" + str(Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"),
         "-I" + str(FUSED / "kernels"),
@@ -69,9 +67,6 @@ def compile_kernels(out, fd):
     ]
     cmds = []
     for obj, src in KERNELS.items():
-        # only two tokens use the C++ projection; B8 contracts on air.api
-        if obj == "proj_qmm.o" and fd.BATCH != 2:
-            continue
         cmd = [str(clang), *flags, "-c", str(src), "-o", str(out / obj)]
         print("compiling", obj, flush=True)
         subprocess.run(cmd, check=True)
