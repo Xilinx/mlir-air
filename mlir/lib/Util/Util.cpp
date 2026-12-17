@@ -572,7 +572,8 @@ private:
   using TupleGen = std::function<bool(const IvMap &, TupleFn)>;
   // Like a TupleGen, but each element is given as its row-major position in
   // the leaf instead of as a tuple.
-  using LinearGen = std::function<bool(const IvMap &, function_ref<bool(int64_t)>)>;
+  using LinearGen =
+      std::function<bool(const IvMap &, function_ref<bool(int64_t)>)>;
 
   struct Access {
     Operation *user;
@@ -1412,10 +1413,9 @@ private:
 
   // forEachElement's shortcut for the accesses whose elements it can compute
   // without tuples; `visit` gets each element's position in the buffer.
-  std::optional<bool>
-  forEachElementDirect(const Access &acc, const IvMap &iv, int64_t base,
-                       ArrayRef<int64_t> step,
-                       function_ref<bool(int64_t)> visit) {
+  std::optional<bool> forEachElementDirect(const Access &acc, const IvMap &iv,
+                                           int64_t base, ArrayRef<int64_t> step,
+                                           function_ref<bool(int64_t)> visit) {
     int64_t leafRank = step.size();
     // A pattern over a leaf laid out row-major in the buffer: the tuple `gen`
     // builds from a row-major position `lin` maps back to base + lin modulo
@@ -1447,21 +1447,22 @@ private:
       }
       int64_t r = at.size(), k = x.shape.size();
       if (r == leafRank) {
-        int64_t first = base;
-        for (int64_t d = 0; d < r; ++d)
-          first += at[d] * step[d];
         SmallVector<int64_t> lane(k, 0);
         for (int64_t c = 0, n = computeProduct(x.shape); c < n; ++c) {
           bool inBounds = true;
-          int64_t e = first;
           for (int64_t j = 0; j < k; ++j) {
             int64_t pos = at[r - k + j] + lane[j];
             if (!x.leafShape.empty())
               inBounds &= pos >= 0 && pos < x.leafShape[r - k + j];
-            e += lane[j] * step[r - k + j];
           }
-          if (inBounds && !visit(e))
-            return false;
+          // A lane outside the leaf has no position to compute.
+          if (inBounds) {
+            int64_t e = base;
+            for (int64_t d = 0; d < r; ++d)
+              e += (at[d] + (d >= r - k ? lane[d - (r - k)] : 0)) * step[d];
+            if (!visit(e))
+              return false;
+          }
           for (int64_t j = k - 1; j >= 0; --j) {
             if (++lane[j] < x.shape[j])
               break;
@@ -1515,7 +1516,8 @@ private:
       f(e);
       return true;
     };
-    if (std::optional<bool> done = forEachElementDirect(acc, iv, base, step, visit))
+    if (std::optional<bool> done =
+            forEachElementDirect(acc, iv, base, step, visit))
       return *done;
     return acc.gen(iv, [&](Tuple &t) {
       int64_t e = base;
