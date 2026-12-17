@@ -86,6 +86,11 @@ class LaunchContext:
         stage writes, the next reads, with one dispatch for all of them."""
 
         def decorator(fn):
+            if self._module is not None:
+                raise RuntimeError(
+                    f"launch '{self.name}' is already built; register every "
+                    "body before mlir() or compile()"
+                )
             self._bodies.append(fn)
             return fn
 
@@ -160,6 +165,8 @@ class LaunchContext:
                     previous_launch = set_launch(None)
                     try:
                         for body in self._bodies:
+                            # A parameter is a value in its own launch's region.
+                            trace.rtps.clear()
                             state = LaunchState(self)
                             set_launch(state)
                             self._run_body(state, body)
@@ -306,14 +313,17 @@ class LaunchContext:
         """Compile through the XRT backend, returning a callable kernel."""
         module = self.build(target=target)
         self._check_interface()
-        if len(self._bodies) > 1 and output_format != "elf":
+
+        from air.backend.xrt import XRTBackend, _is_aie4
+
+        # None is the target's own format, which only AIE4 makes an ELF.
+        fmt = output_format or ("elf" if _is_aie4(self.target) else "xclbin")
+        if len(self._bodies) > 1 and fmt != "elf":
             raise ValueError(
                 f"launch '{self.name}' has {len(self._bodies)} bodies, which run "
                 "as one dispatch only from an ELF: compile it with "
                 "output_format='elf'"
             )
-
-        from air.backend.xrt import XRTBackend
 
         backend = XRTBackend(
             verbose=verbose,
