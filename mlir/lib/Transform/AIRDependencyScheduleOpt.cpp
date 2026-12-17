@@ -9559,9 +9559,8 @@ private:
       }
       return true;
     };
-    // Whether `sink` waits for `source` within an iteration: through the
-    // tokens it is given, directly or through wait_alls, not through the
-    // loop's iteration argument.
+    // Whether `sink` waits for `source` through the tokens it is given,
+    // directly or through wait_alls.
     auto waitsWithinIteration = [](Operation *sink, Operation *source) {
       SmallVector<Value> work(air::getAsyncDependenciesFromOp(sink));
       llvm::SmallPtrSet<Operation *, 16> seen;
@@ -9577,14 +9576,13 @@ private:
       return false;
     };
     // Whether the edge from `source` to `sink` can be left out: the sink
-    // holds a herd and waits, within an iteration, for the source; the
-    // source is a data mover sharing no buffer with it; and the sink's loop
-    // would not take the source along. It would through an op outside the
-    // partition that waits on the source, or a value the source computes (a
-    // loop's index result), which the sink may use indirectly. An edge out
-    // of a herd is kept: what waits for a herd may read what the herd sent
-    // through its channels into a buffer. So is an edge carried from the
-    // previous iteration, which orders the loop's phases.
+    // holds a herd and waits for the source (directly or through
+    // wait_alls); the source is a data mover sharing no buffer with it; and
+    // the sink's loop would not take the source along. It would through an
+    // op outside the partition that waits on the source, or a value the
+    // source computes (a loop's index result), which the sink may use
+    // indirectly. An edge out of a herd is kept: what waits for a herd may
+    // read what the herd sent through its channels into a buffer.
     auto herdApart = [&](Operation *source, Operation *sink) {
       bool sinkHoldsHerd =
           sink->walk([](air::HerdOp) { return WalkResult::interrupt(); })

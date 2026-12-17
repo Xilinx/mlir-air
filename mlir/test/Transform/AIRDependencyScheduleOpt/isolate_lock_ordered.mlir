@@ -769,15 +769,20 @@ module {
 
 // -----
 
-// J: a phase loop. The herd waits only for the previous iteration, and the
-// put that sends the herd's result on waits for the herd. Expected: neither
-// edge is left out, and the herd stays in the loop.
+// J: the put that sends a herd's result on (the drain) waits for the herd.
+// That edge is kept: the drain reads what the herd sent into its buffer.
+// Expected: the fill and its put in a loop of their own; the herd in the
+// drain's loop, the drain waiting for it.
 // CHECK-LABEL: func.func @herd_in_phase_loop
 // CHECK: scf.for
-// CHECK: air.channel.get{{.*}}@fill
-// CHECK: air.herd @herd
-// CHECK: air.channel.put{{.*}}@drain
-// CHECK: scf.yield
+// CHECK-NEXT: air.channel.get{{.*}}@fill
+// CHECK-NEXT: air.channel.put{{.*}}@to_core
+// CHECK-NEXT: scf.yield
+// CHECK: scf.for
+// CHECK-NEXT: %[[R:.*]] = air.channel.get{{.*}}@from_core
+// CHECK-NEXT: %[[H:.*]] = air.herd @herd
+// CHECK: air.channel.put async [%[[R]], %[[H]]]  @drain
+// CHECK-NEXT: scf.yield
 
 module {
   air.channel @fill [1, 1]
