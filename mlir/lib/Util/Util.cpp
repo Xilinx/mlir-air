@@ -570,6 +570,9 @@ private:
   // the given values; false if an index cannot be evaluated or the callback
   // stopped it.
   using TupleGen = std::function<bool(const IvMap &, TupleFn)>;
+  // Like a TupleGen, but each element is given as its row-major position in
+  // the leaf instead of as a tuple.
+  using LinearGen = std::function<bool(const IvMap &, function_ref<bool(int64_t)>)>;
 
   struct Access {
     Operation *user;
@@ -580,6 +583,16 @@ private:
     // The footprint is the whole of `leaf`.
     bool whole = false;
     TupleGen gen;
+    // For a pattern access, the elements `gen` gives as row-major positions
+    // in `leaf`.
+    LinearGen linear;
+    // For a vector transfer: its indices, the vector's shape, and the shape
+    // of `leaf` if lanes outside it are to be dropped.
+    struct Transfer {
+      SmallVector<Value> indices;
+      SmallVector<int64_t> shape, leafShape;
+    };
+    std::optional<Transfer> transfer;
     // The access's own operands `gen` reads: its indices, or its offsets,
     // sizes and strides.
     SmallVector<Value> operands;
@@ -976,10 +989,12 @@ private:
   // Index tuples of `leaf` covered by an access pattern on it, in row-major
   // element order of `leaf`. Three empty lists mean the whole memref; fewer
   // offsets than sizes are leading zeros.
-  TupleGen patternTuples(Value leaf, SmallVector<OpFoldResult> offsets,
-                         SmallVector<OpFoldResult> sizes,
-                         SmallVector<OpFoldResult> strides) {
-    return [offsets, sizes, strides, leaf, this](const IvMap &vals, TupleFn f) {
+  // The elements a pattern access touches, as row-major positions in `leaf`.
+  LinearGen patternLinear(Value leaf, SmallVector<OpFoldResult> offsets,
+                          SmallVector<OpFoldResult> sizes,
+                          SmallVector<OpFoldResult> strides) {
+    return [offsets, sizes, strides, leaf,
+            this](const IvMap &vals, function_ref<bool(int64_t)> f) {
       std::optional<SmallVector<int64_t>> shape = leafShape(leaf, vals);
       if (!shape)
         return false;
@@ -1014,12 +1029,7 @@ private:
         int64_t lin = 0;
         for (unsigned d = 0; d < s.size(); ++d)
           lin += (o[d] + i[d]) * st[d];
-        Tuple t(shape->size());
-        for (int d = shape->size() - 1; d >= 0; --d) {
-          t[d] = lin % (*shape)[d];
-          lin /= (*shape)[d];
-        }
-        if (!f(t))
+        if (!f(lin))
           return false;
         for (int d = s.size() - 1; d >= 0; --d) {
           if (++i[d] < s[d])
@@ -1028,6 +1038,22 @@ private:
         }
       }
       return true;
+    };
+  }
+
+  TupleGen patternTuples(LinearGen linear, Value leaf) {
+    return [linear, leaf, this](const IvMap &vals, TupleFn f) {
+      std::optional<SmallVector<int64_t>> shape = leafShape(leaf, vals);
+      if (!shape)
+        return false;
+      return linear(vals, [&](int64_t lin) {
+        Tuple t(shape->size());
+        for (int d = shape->size() - 1; d >= 0; --d) {
+          t[d] = lin % (*shape)[d];
+          lin /= (*shape)[d];
+        }
+        return f(t);
+      });
     };
   }
 
@@ -1056,7 +1082,8 @@ private:
       }
       if (known)
         a.pattern = std::move(key);
-      a.gen = patternTuples(leaf, offsets, sizes, strides);
+      a.linear = patternLinear(leaf, offsets, sizes, strides);
+      a.gen = patternTuples(a.linear, leaf);
     };
     auto indexTuple = [this](ValueRange indices) -> TupleGen {
       SmallVector<Value> idx(indices);
@@ -1107,6 +1134,7 @@ private:
       SmallVector<int64_t> leafShape;
       if (leafTy.hasStaticShape())
         llvm::append_range(leafShape, leafTy.getShape());
+      a.transfer = Access::Transfer{idx, shape, leafShape};
       a.gen = [this, idx, shape, leafShape](const IvMap &vals, TupleFn f) {
         Tuple base;
         for (Value i : idx) {
@@ -1175,7 +1203,8 @@ private:
         }
       (last == leaf ? a.wr : a.rd) = true;
       a.whole = true;
-      a.gen = patternTuples(leaf, {}, {}, {});
+      a.linear = patternLinear(leaf, {}, {}, {});
+      a.gen = patternTuples(a.linear, leaf);
       return a;
     }
     // An op known by its memory effects: the whole operand is a bound. A
@@ -1190,7 +1219,8 @@ private:
               linalgOp.getMatchingIndexingMap(&init).isProjectedPermutation())
             a.must = a.wr;
       a.whole = true;
-      a.gen = patternTuples(leaf, {}, {}, {});
+      a.linear = patternLinear(leaf, {}, {}, {});
+      a.gen = patternTuples(a.linear, leaf);
       return a;
     }
     return std::nullopt;
@@ -1380,6 +1410,70 @@ private:
     return true;
   }
 
+  // forEachElement's shortcut for the accesses whose elements it can compute
+  // without tuples; `visit` gets each element's position in the buffer.
+  std::optional<bool>
+  forEachElementDirect(const Access &acc, const IvMap &iv, int64_t base,
+                       ArrayRef<int64_t> step,
+                       function_ref<bool(int64_t)> visit) {
+    int64_t leafRank = step.size();
+    // A pattern over a leaf laid out row-major in the buffer: the tuple `gen`
+    // builds from a row-major position `lin` maps back to base + lin modulo
+    // the leaf's size.
+    if (acc.linear) {
+      std::optional<SmallVector<int64_t>> shape = leafShape(acc.leaf, iv);
+      if (shape && (int64_t)shape->size() == leafRank) {
+        int64_t total = computeProduct(*shape);
+        bool rowMajor = total > 0;
+        for (int64_t k = leafRank - 1, s = 1; rowMajor && k >= 0; --k) {
+          rowMajor = step[k] == s;
+          s *= (*shape)[k];
+        }
+        if (rowMajor)
+          return acc.linear(
+              iv, [&](int64_t lin) { return visit(base + lin % total); });
+      }
+    }
+    // A vector transfer: its lanes are its indices plus the lane's position
+    // in the innermost dimensions.
+    if (acc.transfer) {
+      const Access::Transfer &x = *acc.transfer;
+      SmallVector<int64_t> at;
+      for (Value i : x.indices) {
+        std::optional<int64_t> v = eval(i, iv);
+        if (!v)
+          return false;
+        at.push_back(*v);
+      }
+      int64_t r = at.size(), k = x.shape.size();
+      if (r == leafRank) {
+        int64_t first = base;
+        for (int64_t d = 0; d < r; ++d)
+          first += at[d] * step[d];
+        SmallVector<int64_t> lane(k, 0);
+        for (int64_t c = 0, n = computeProduct(x.shape); c < n; ++c) {
+          bool inBounds = true;
+          int64_t e = first;
+          for (int64_t j = 0; j < k; ++j) {
+            int64_t pos = at[r - k + j] + lane[j];
+            if (!x.leafShape.empty())
+              inBounds &= pos >= 0 && pos < x.leafShape[r - k + j];
+            e += lane[j] * step[r - k + j];
+          }
+          if (inBounds && !visit(e))
+            return false;
+          for (int64_t j = k - 1; j >= 0; --j) {
+            if (++lane[j] < x.shape[j])
+              break;
+            lane[j] = 0;
+          }
+        }
+        return true;
+      }
+    }
+    return std::nullopt;
+  }
+
   // Calls `f` with each element of the buffer `acc` touches under `iv`. False
   // if the elements cannot be computed or the budget runs out.
   bool forEachElement(const Access &acc, const IvMap &iv,
@@ -1410,16 +1504,24 @@ private:
         return false;
       step[k] -= base;
     }
-    return acc.gen(iv, [&](Tuple &t) {
+    // Each element as `gen` would give it, without building its tuple: the
+    // same elements in the same order, with the same budget and bounds
+    // checks. std::nullopt where the access has no such shortcut.
+    auto visit = [&](int64_t e) {
       if (--budget < 0)
         return false;
-      int64_t e = base;
-      for (int64_t k = 0; k < leafRank; ++k)
-        e += t[k] * step[k];
       if (e < 0 || e >= numElements)
         return false;
       f(e);
       return true;
+    };
+    if (std::optional<bool> done = forEachElementDirect(acc, iv, base, step, visit))
+      return *done;
+    return acc.gen(iv, [&](Tuple &t) {
+      int64_t e = base;
+      for (int64_t k = 0; k < leafRank; ++k)
+        e += t[k] * step[k];
+      return visit(e);
     });
   }
 
