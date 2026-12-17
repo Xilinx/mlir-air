@@ -1047,10 +1047,14 @@ module {
 
 // -----
 
-// Ensure redundant shim DMA allocations do not occur
+// Ensure redundant shim DMA allocations do not occur. The memtile, whose
+// buffers are filled and never read out, drains both fills.
 //
 // CHECK:         aie.flow
-// CHECK-NEXT: aie.shim_dma_allocation @air_channel_2(%{{.*}}, MM2S, 0)
+// CHECK:      aie.memtile_dma
+// CHECK-COUNT-2: aie.dma_bd({{.*}} : memref<1024xi32, 1> offset = 0 len = 1024)
+// CHECK:      aie.shim_dma_allocation @air_channel_2(%{{.*}}, MM2S, 0)
+// CHECK-NOT:  aie.shim_dma_allocation
 // CHECK: @func15
 // RACECONDFIX: @func15
 air.channel @channel_2 [1, 1]
