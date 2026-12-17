@@ -4010,12 +4010,20 @@ SmallVector<int64_t>
 air::getEffectiveMemrefSizeFromAccessPattern(SmallVector<int> memref_shape,
                                              SmallVector<Value> sizes,
                                              SmallVector<Value> strides) {
+  return getEffectiveMemrefSizeFromAccessPattern(
+      memref_shape, getAsOpFoldResult(sizes), getAsOpFoldResult(strides));
+}
+
+SmallVector<int64_t>
+air::getEffectiveMemrefSizeFromAccessPattern(ArrayRef<int> memref_shape,
+                                             ArrayRef<OpFoldResult> sizes,
+                                             ArrayRef<OpFoldResult> strides) {
   SmallVector<int64_t> access_bounds(memref_shape.size(), 1);
   // A runtime-valued size or stride has no constant to divide by, so there is
   // no access bound to compute: keep the memref at its declared shape instead
   // of dereferencing an empty optional.
   for (auto vals : {sizes, strides})
-    for (Value v : vals)
+    for (OpFoldResult v : vals)
       if (!getConstantIntValue(v))
         return SmallVector<int64_t>(memref_shape.begin(), memref_shape.end());
   for (int i = sizes.size() - 1; i >= 0; i--) {
@@ -4037,11 +4045,9 @@ air::getEffectiveMemrefSizeFromAccessPattern(SmallVector<int> memref_shape,
 
 // Get the overall data access pattern from air.channel ops which access the
 // memref.
-SmallVector<int64_t> air::getDataAccessShapeFromMemcpyOp(
-    Value memref,
-    SmallVector<
-        std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>>
-        patterns) {
+SmallVector<int64_t>
+air::getDataAccessShapeFromMemcpyOp(Value memref,
+                                    ArrayRef<AccessPattern> patterns) {
   auto memref_shape = getTensorShape(memref.getType());
   SmallVector<int64_t> overall_access_bounds(memref_shape.size(), 1);
   for (auto pattern : patterns) {
@@ -4062,21 +4068,9 @@ SmallVector<int64_t> air::getDataAccessShapeFromMemcpyOp(
   return overall_access_bounds;
 }
 
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-air::writeAccessPattern(air::ChannelInterface chanOp) {
-  std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-      pattern;
-  // The access pattern is stored as mixed static/dynamic entries; materialize
-  // the static ones, matching what the memref.subview overload below does.
-  OpBuilder builder(chanOp);
-  auto loc = chanOp.getLoc();
-  std::get<0>(pattern) =
-      getValueOrCreateConstantIndexOp(builder, loc, chanOp.getMixedOffsets());
-  std::get<1>(pattern) =
-      getValueOrCreateConstantIndexOp(builder, loc, chanOp.getMixedSizes());
-  std::get<2>(pattern) =
-      getValueOrCreateConstantIndexOp(builder, loc, chanOp.getMixedStrides());
-  return pattern;
+air::AccessPattern air::writeAccessPattern(air::ChannelInterface chanOp) {
+  return {chanOp.getMixedOffsets(), chanOp.getMixedSizes(),
+          chanOp.getMixedStrides()};
 }
 
 namespace {
@@ -4302,7 +4296,7 @@ bool air::dependsOnHerdId(Value v) {
 // extent, paired with that dimension's own stride. An unknown offset or extent,
 // or an offset that can go negative, gives the full dimension; an empty pattern
 // means the whole memref.
-static std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
+static air::AccessPattern
 writeExtentPattern(Operation *op, Value base, ArrayRef<OpFoldResult> offsets,
                    ArrayRef<std::optional<int64_t>> accessExtents) {
   auto memrefTy = llvm::dyn_cast<MemRefType>(base.getType());
@@ -4312,9 +4306,8 @@ writeExtentPattern(Operation *op, Value base, ArrayRef<OpFoldResult> offsets,
       failed(memrefTy.getStridesAndOffset(memrefStrides, memrefOffset)))
     return {};
 
-  auto loc = op->getLoc();
-  OpBuilder builder(op);
-  SmallVector<Value> offsetVals, sizes, strides;
+  Builder builder(op->getContext());
+  SmallVector<OpFoldResult> offsetVals, sizes, strides;
   for (auto [dim, offset, accessExtent] :
        llvm::enumerate(offsets, accessExtents)) {
     int64_t dimSize = memrefTy.getDimSize(dim);
@@ -4333,17 +4326,15 @@ writeExtentPattern(Operation *op, Value base, ArrayRef<OpFoldResult> offsets,
     int64_t extent = dimSize;
     if (maxOffset && accessExtent)
       extent = std::min(dimSize, *maxOffset + *accessExtent);
-    offsetVals.push_back(getValueOrCreateConstantIndexOp(builder, loc, offset));
-    sizes.push_back(arith::ConstantIndexOp::create(builder, loc, extent));
-    strides.push_back(
-        arith::ConstantIndexOp::create(builder, loc, memrefStrides[dim]));
+    offsetVals.push_back(offset);
+    sizes.push_back(builder.getIndexAttr(extent));
+    strides.push_back(builder.getIndexAttr(memrefStrides[dim]));
   }
   return {offsetVals, sizes, strides};
 }
 
 // A memref.subview covers (size - 1) * stride + 1 elements from its offset.
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-air::writeAccessPattern(memref::SubViewOp subview) {
+air::AccessPattern air::writeAccessPattern(memref::SubViewOp subview) {
   SmallVector<std::optional<int64_t>> accessExtents;
   for (auto [size, stride] :
        llvm::zip_equal(subview.getMixedSizes(), subview.getMixedStrides())) {
@@ -4361,8 +4352,7 @@ air::writeAccessPattern(memref::SubViewOp subview) {
 // A vector transfer covers the slice getTransferChunkAccessed gives: the
 // vector's size along each memref dimension its permutation map names, one
 // element along the others, and nothing extra for a broadcast dimension.
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-air::writeAccessPattern(VectorTransferOpInterface transfer) {
+air::AccessPattern air::writeAccessPattern(VectorTransferOpInterface transfer) {
   if (transfer.getVectorType().isScalable())
     return {};
   auto accessExtents = llvm::to_vector_of<std::optional<int64_t>>(
@@ -4377,9 +4367,7 @@ air::getDataAccessShapeFromMemcpyOp(Value memref,
                                     SmallVector<Operation *> users) {
   if (users.empty())
     return SmallVector<int64_t>();
-  SmallVector<
-      std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>>
-      accessPatterns;
+  SmallVector<AccessPattern> accessPatterns;
   for (auto user : users) {
     if (auto chanUser = dyn_cast_if_present<air::ChannelInterface>(user))
       accessPatterns.push_back(writeAccessPattern(chanUser));
