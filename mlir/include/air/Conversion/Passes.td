@@ -499,6 +499,12 @@ def AIRWrapFuncWithParallelPass : Pass<"air-wrap-func-with-parallel", "ModuleOp"
                "Actual data sizes per launch dimension (for DMA padding). "
                "Attached as 'air.actual_sizes' on the created loop.",
                "llvm::cl::ZeroOrMore">,
+    ListOption<"clTileSizes", "tile-sizes", "unsigned",
+               "Tile size per launch dimension: how far one step of the "
+               "dimension moves the data (for DMA padding, when the offsets "
+               "do not show it). Attached as 'air.tile_sizes' on the created "
+               "loop.",
+               "llvm::cl::ZeroOrMore">,
   ];
 }
 

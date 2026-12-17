@@ -21,6 +21,8 @@
 
 #include "llvm/ADT/MapVector.h"
 
+#include <limits>
+
 using namespace mlir;
 using namespace xilinx::air;
 
@@ -122,6 +124,12 @@ static int64_t inferTileSize(LaunchOp launchOp, unsigned dimIdx) {
   auto ids = launchOp.getIds();
   if (dimIdx >= ids.size())
     return 0;
+
+  // A tile size given on the launch takes precedence. A launch dimension of
+  // size 1 has no offset computation to infer the tile size from.
+  if (auto given = launchOp->getAttrOfType<DenseI64ArrayAttr>("air.tile_sizes"))
+    if (dimIdx < given.size() && given[dimIdx] > 0)
+      return given[dimIdx];
 
   SmallVector<int64_t> candidates;
   collectThroughHierarchy(ids[dimIdx], candidates);
@@ -401,15 +409,92 @@ public:
     return -1;
   }
 
-  // Find the padded dimension in L2->L1 channel sizes/strides.
-  static int64_t findPadDimInChannelSizes(ArrayRef<OpFoldResult> sizes,
-                                          ArrayRef<OpFoldResult> strides,
-                                          int64_t shimIdx,
-                                          int64_t dimActualLast,
-                                          int64_t defaultDim = 1) {
+  // Returns [lo, hi), the strides an access pattern dimension can have when
+  // it walks dimension `dim` of `type`: at least the stride of `dim` and less
+  // than the stride of the next outer dimension. None unless `type` is
+  // statically shaped with an identity layout.
+  static std::optional<std::pair<int64_t, int64_t>>
+  strideRangeOfMemrefDim(MemRefType type, int64_t dim) {
+    if (!type || !type.hasStaticShape() || !type.getLayout().isIdentity() ||
+        dim < 0 || dim >= type.getRank())
+      return std::nullopt;
+    auto shape = type.getShape();
+    int64_t lo = 1;
+    for (int64_t d = type.getRank() - 1; d > dim; --d)
+      lo *= shape[d];
+    int64_t hi =
+        dim == 0 ? std::numeric_limits<int64_t>::max() : lo * shape[dim];
+    return std::make_pair(lo, hi);
+  }
+
+  // Padding of an L2 buffer, derived from an L3->L2 put that fills it: `dim`
+  // is the padded buffer dimension and `actual` the number of its `extent`
+  // rows that lie inside the matrix. With leading unit dimensions dropped
+  // from both, the put's padded dimension (`padDimIdx`) and the buffer
+  // dimension at the same position must have the same extent.
+  struct L2PadInfo {
+    int64_t dim;
+    int64_t actual;
+    int64_t extent;
+  };
+  static std::optional<L2PadInfo> l2PadInfo(air::ChannelPutOp l3Put,
+                                            MemRefType buf, int64_t padDimIdx,
+                                            int64_t shimIdx,
+                                            int64_t dimActualLast) {
+    auto sizes = l3Put.getMixedSizes();
+    if (!buf || !buf.hasStaticShape() || padDimIdx < 0 ||
+        padDimIdx >= (int64_t)sizes.size())
+      return std::nullopt;
+    SmallVector<int64_t> putShape;
+    for (OpFoldResult size : sizes) {
+      auto s = getConstantIntValue(size);
+      if (!s)
+        return std::nullopt;
+      putShape.push_back(*s);
+    }
+    // Only leading unit dimensions are dropped: a unit size further in (a K
+    // step of one element) still lines up with its buffer dimension.
+    auto leadingUnits = [](ArrayRef<int64_t> shape) {
+      return llvm::find_if(shape, [](int64_t e) { return e != 1; }) -
+             shape.begin();
+    };
+    int64_t putLead = leadingUnits(putShape);
+    int64_t bufLead = leadingUnits(buf.getShape());
+    ArrayRef<int64_t> put = ArrayRef(putShape).drop_front(putLead);
+    ArrayRef<int64_t> bufShape = buf.getShape().drop_front(bufLead);
+    // The put may cover only part of the buffer in other dimensions (the
+    // partial last step of a K loop), but must cover the padded one fully.
+    if (padDimIdx < putLead || put.size() != bufShape.size())
+      return std::nullopt;
+    for (auto [p, b] : llvm::zip(put, bufShape))
+      if (p > b)
+        return std::nullopt;
+    int64_t at = padDimIdx - putLead;
+    if (put[at] != bufShape[at])
+      return std::nullopt;
+    int64_t dim = bufLead + at;
+    int64_t extent = buf.getShape()[dim];
+    int64_t actual = std::max(
+        int64_t(0), std::min(extent, dimActualLast - shimIdx * extent));
+    return L2PadInfo{dim, actual, extent};
+  }
+
+  // Find the padded dimension in L2->L1 channel sizes/strides. With
+  // `strideRange`, only dimensions whose stride lies in it are considered:
+  // those that walk the padded dimension of the L2 buffer.
+  static int64_t findPadDimInChannelSizes(
+      ArrayRef<OpFoldResult> sizes, ArrayRef<OpFoldResult> strides,
+      int64_t shimIdx, int64_t dimActualLast, int64_t defaultDim = 1,
+      std::optional<std::pair<int64_t, int64_t>> strideRange = std::nullopt) {
     auto checkDim = [&](int64_t d) -> bool {
       if (d < 0 || d >= (int64_t)sizes.size())
         return false;
+      if (strideRange) {
+        auto strideOpt = getConstantIntValue(strides[d]);
+        if (!strideOpt || *strideOpt < strideRange->first ||
+            *strideOpt >= strideRange->second)
+          return false;
+      }
       auto sizeOpt = getConstantIntValue(sizes[d]);
       if (!sizeOpt || *sizeOpt <= 1)
         return false;
@@ -1292,6 +1377,198 @@ public:
   // Memtile padding helpers
   // ===--------------------------------------------------------------------===//
 
+  // Finds the access pattern dimension that steps along dimension `dim` of
+  // `bufType`. If several do, the one with the largest stride is taken and
+  // the others must stay within one of its steps. Returns that pattern
+  // dimension, the buffer rows one of its steps covers, and the first row the
+  // pattern touches. None if no dimension walks `dim` or a value is not
+  // constant.
+  static std::optional<std::tuple<int64_t, int64_t, int64_t>>
+  walkOfDim(MemRefType bufType, int64_t dim, ArrayRef<OpFoldResult> offsets,
+            ArrayRef<OpFoldResult> sizes, ArrayRef<OpFoldResult> strides) {
+    auto range = strideRangeOfMemrefDim(bufType, dim);
+    if (!range)
+      return std::nullopt;
+    int64_t padDim = -1, start = 0, outer = 0;
+    SmallVector<std::pair<int64_t, int64_t>> walking; // stride, size
+    for (auto [d, size] : llvm::enumerate(sizes)) {
+      auto stride = getConstantIntValue(strides[d]);
+      auto sz = getConstantIntValue(size);
+      if (!stride || !sz)
+        return std::nullopt;
+      if (d < offsets.size()) {
+        auto off = getConstantIntValue(offsets[d]);
+        if (!off)
+          return std::nullopt;
+        start += *off * *stride;
+      }
+      if (*sz > 1 && *stride >= range->first && *stride < range->second) {
+        // This dimension also walks the next outer one; not supported.
+        if (*stride * *sz > range->second)
+          return std::nullopt;
+        walking.push_back({*stride, *sz});
+        if (padDim < 0 || *stride > outer) {
+          padDim = d;
+          outer = *stride;
+        }
+      }
+    }
+    if (padDim < 0)
+      return std::nullopt;
+    for (auto [stride, sz] : walking)
+      if (stride != outer && stride * sz > outer)
+        return std::nullopt;
+    int64_t extent = bufType.getShape()[dim];
+    return std::make_tuple(padDim, outer / range->first,
+                           (start / range->first) % extent);
+  }
+
+  // Shrinks `getOp`, an L3->L2 get that fills part of an L2 buffer, to the
+  // rows along pad.dim that lie inside the matrix. This matches Step 4, which
+  // shrinks the put on the other end.
+  void cutGetOfL2Buffer(air::ChannelGetOp getOp, const L2PadInfo &pad) {
+    if (pad.actual >= pad.extent || pad.actual <= 0)
+      return;
+    auto bufType = dyn_cast<MemRefType>(getOp.getMemref().getType());
+    SmallVector<OpFoldResult> offsets = getOp.getMixedOffsets();
+    SmallVector<OpFoldResult> sizes = getOp.getMixedSizes();
+    SmallVector<OpFoldResult> strides = getOp.getMixedStrides();
+    if (!bufType || !bufType.hasStaticShape())
+      return;
+    OpBuilder attrs(getOp);
+    // Empty offsets mean all zeros.
+    if (offsets.empty())
+      offsets.assign(sizes.size(), attrs.getIndexAttr(0));
+    // The canonicalizer may have folded a contiguous run of whole rows into
+    // a single dimension (size n, stride 1, offset o). Expand it back to the
+    // buffer's shape, leading unit dimensions left out, so that the padded
+    // dimension can be found.
+    ArrayRef<int64_t> shape = bufType.getShape();
+    while (!shape.empty() && shape.front() == 1)
+      shape = shape.drop_front();
+    if (sizes.size() == 1 && shape.size() > 1 &&
+        getConstantIntValue(strides[0]) == 1) {
+      auto o = getConstantIntValue(offsets[0]);
+      auto n = getConstantIntValue(sizes[0]);
+      int64_t row = 1;
+      for (int64_t e : shape.drop_front())
+        row *= e;
+      if (o && n && *o % row == 0 && *n % row == 0) {
+        offsets = {attrs.getIndexAttr(*o / row)};
+        sizes = {attrs.getIndexAttr(*n / row)};
+        strides = {attrs.getIndexAttr(row)};
+        int64_t inner = row;
+        for (int64_t e : shape.drop_front()) {
+          inner /= e;
+          offsets.push_back(attrs.getIndexAttr(0));
+          sizes.push_back(attrs.getIndexAttr(e));
+          strides.push_back(attrs.getIndexAttr(inner));
+        }
+      }
+    }
+    // Merge neighbouring pattern dimensions that both walk pad.dim and
+    // together cover one contiguous run of its rows (blocks of rows, then the
+    // rows of a block), so that the cut can end inside a block.
+    auto range = strideRangeOfMemrefDim(bufType, pad.dim);
+    if (!range)
+      return;
+    for (size_t i = 0; i + 1 < sizes.size();) {
+      auto so = getConstantIntValue(strides[i]);
+      auto si = getConstantIntValue(strides[i + 1]);
+      auto no = getConstantIntValue(sizes[i]);
+      auto ni = getConstantIntValue(sizes[i + 1]);
+      auto oo = getConstantIntValue(offsets[i]);
+      auto oi = getConstantIntValue(offsets[i + 1]);
+      auto walks = [&](int64_t s) {
+        return s >= range->first && s < range->second;
+      };
+      if (!so || !si || !no || !ni || !oo || !oi || !walks(*so) ||
+          !walks(*si) || *so != *si * *ni) {
+        ++i;
+        continue;
+      }
+      offsets[i] = attrs.getIndexAttr(*oo * *ni + *oi);
+      sizes[i] = attrs.getIndexAttr(*no * *ni);
+      strides[i] = attrs.getIndexAttr(*si);
+      offsets.erase(offsets.begin() + i + 1);
+      sizes.erase(sizes.begin() + i + 1);
+      strides.erase(strides.begin() + i + 1);
+    }
+    auto walk = walkOfDim(bufType, pad.dim, offsets, sizes, strides);
+    if (!walk)
+      return;
+    auto [d, step, row] = *walk;
+    int64_t full = *getConstantIntValue(sizes[d]);
+    int64_t rows =
+        std::max(int64_t(0), std::min(full * step, pad.actual - row));
+    int64_t cut = llvm::divideCeilSigned(rows, step);
+    if (cut == full || cut <= 0)
+      return;
+    // The put sends exactly `rows` rows; a get of whole steps would wait for
+    // more.
+    if (cut * step != rows) {
+      getOp.emitOpError("cannot receive ")
+          << rows << " rows of the padded dimension in steps of " << step;
+      signalPassFailure();
+      return;
+    }
+    OpBuilder builder(getOp);
+    Location loc = getOp.getLoc();
+    auto values = [&](ArrayRef<OpFoldResult> fs) {
+      SmallVector<Value> out;
+      for (OpFoldResult f : fs)
+        out.push_back(getValueOrCreateConstantIndexOp(builder, loc, f));
+      return out;
+    };
+    sizes[d] = builder.getIndexAttr(cut);
+    auto newGet = air::ChannelGetOp::create(
+        builder, loc,
+        getOp.getAsyncToken() ? getOp.getAsyncToken().getType() : Type(),
+        getOp.getAsyncDependencies(), getOp.getChanName(), getOp.getIndices(),
+        getOp.getMemref(), values(offsets), values(sizes), values(strides),
+        getOp.getPadBeforeAttr(), getOp.getPadAfterAttr());
+    newGet->setAttrs(getOp->getDiscardableAttrDictionary());
+    if (getOp.getAsyncToken())
+      getOp.getAsyncToken().replaceAllUsesWith(newGet.getAsyncToken());
+    getOp.erase();
+  }
+
+  // Pads `putOp`, an L2->L1 put from an L2 buffer with known padding `pad`.
+  // The pattern dimension that walks pad.dim is cut to the rows inside the
+  // matrix, counted from where the put starts, and the rest is zero padded.
+  void padPutOfL2Buffer(air::ChannelPutOp putOp, const L2PadInfo &pad,
+                        int64_t shimIdx) {
+    if (pad.actual >= pad.extent || pad.actual <= 0)
+      return;
+    // A put that is already padded (the last block of a K loop) is left
+    // alone: its rows past the matrix only feed outputs that are not stored.
+    if (putOp.getPadAfterAttr() || putOp.getPadBeforeAttr())
+      return;
+    auto bufType = dyn_cast<MemRefType>(putOp.getMemref().getType());
+    auto sizes = putOp.getMixedSizes();
+    auto walk = walkOfDim(bufType, pad.dim, putOp.getMixedOffsets(), sizes,
+                          putOp.getMixedStrides());
+    if (!walk)
+      return;
+    auto [padDim, step, row] = *walk;
+    int64_t fullBlocks = *getConstantIntValue(sizes[padDim]);
+    int64_t actualRows =
+        std::max(int64_t(0), std::min(fullBlocks * step, pad.actual - row));
+    int64_t actualBlocks = llvm::divideCeilSigned(actualRows, step);
+    int64_t padBlocks = fullBlocks - actualBlocks;
+    if (padBlocks <= 0 || actualBlocks <= 0)
+      return;
+    if (padBlocks > 31) {
+      putOp.emitRemark("memtile padding of ")
+          << padBlocks << " blocks exceeds hardware limit of 31; "
+          << "host-side zero-padded buffers required for this shim";
+      return;
+    }
+    ShimPadInfo info{shimIdx, fullBlocks, actualBlocks, padBlocks, padDim};
+    reduceChannelSizes(cast<air::ChannelInterface>(putOp.getOperation()), info);
+    addMemtilePadding(putOp, padDim, padBlocks);
+  }
+
   void addMemtilePaddingForChannels(air::LaunchOp launch, bool padM, bool padN,
                                     int64_t mActualLast, int64_t nActualLast,
                                     int64_t padDimIdxA, int64_t padDimIdxB) {
@@ -1307,9 +1584,41 @@ public:
       }
     });
 
-    // Step 2: Map L2 buffers to their source input via segment-level gets.
+    // The L3->L2 puts, by channel and shim index.
+    DenseMap<std::pair<StringRef, int64_t>, SmallVector<air::ChannelPutOp>>
+        l3Puts;
+    launch.walk([&](air::ChannelPutOp putOp) {
+      if (putOp->getParentOfType<air::SegmentOp>() ||
+          !chanToArgIdx.count(putOp.getChanName()))
+        return;
+      int64_t shimIdx = 0;
+      if (!putOp.getIndices().empty()) {
+        auto idx = getConstantIntValue(putOp.getIndices()[0]);
+        if (!idx)
+          return;
+        shimIdx = *idx;
+      }
+      l3Puts[{putOp.getChanName(), shimIdx}].push_back(putOp);
+    });
+
+    // Step 2: Map L2 buffers to their source input via segment-level gets,
+    // and, where an L3->L2 put shows it, to their padding.
     DenseMap<Value, unsigned> l2BufToArgIdx;
     DenseMap<Value, int64_t> l2BufToShimIdx;
+    DenseMap<Value, L2PadInfo> l2BufToPad;
+    // L2 buffers some get writes out of order (a transpose): the put's
+    // dimensions then do not line up with the buffer's.
+    DenseSet<Value> reordered;
+    auto inOrder = [](air::ChannelGetOp getOp) {
+      std::optional<int64_t> prev;
+      for (OpFoldResult stride : getOp.getMixedStrides()) {
+        auto s = getConstantIntValue(stride);
+        if (!s || (prev && *s > *prev))
+          return false;
+        prev = s;
+      }
+      return true;
+    };
     launch.walk([&](air::ChannelGetOp getOp) {
       if (!getOp->getParentOfType<air::SegmentOp>())
         return;
@@ -1322,6 +1631,46 @@ public:
         auto shimIdxOpt = getConstantIntValue(indices[0]);
         if (shimIdxOpt)
           l2BufToShimIdx[getOp.getMemref()] = *shimIdxOpt;
+      }
+      int64_t shimIdx = l2BufToShimIdx.lookup(getOp.getMemref());
+      if (argIdx > 1)
+        return;
+      // Padding a buffer filled out of order would need the padded dimension
+      // traced through the get's pattern, which is not done: such a buffer
+      // is rejected rather than cut along the wrong dimension.
+      auto reject = [&](const L2PadInfo &info) {
+        if (info.actual <= 0 || info.actual >= info.extent)
+          return;
+        getOp.emitOpError("fills an L2 buffer that needs padding out of order");
+        signalPassFailure();
+      };
+      if (!inOrder(getOp))
+        reordered.insert(getOp.getMemref());
+      if (auto it = l2BufToPad.find(getOp.getMemref());
+          it != l2BufToPad.end()) {
+        if (reordered.contains(getOp.getMemref()))
+          reject(it->second);
+        return;
+      }
+      bool isA = argIdx == 0;
+      // A channel can carry several transfers into the buffer (the steps of
+      // a K loop, then its partial last step). The first one that covers the
+      // whole padded dimension is used.
+      for (air::ChannelPutOp put :
+           l3Puts.lookup({getOp.getChanName(), shimIdx})) {
+        int64_t padDimIdx =
+            isA ? padDimIdxA
+                : (padDimIdxB >= 0 ? padDimIdxB
+                                   : (int64_t)put.getMixedSizes().size() - 1);
+        if (auto info = l2PadInfo(
+                put, dyn_cast<MemRefType>(getOp.getMemref().getType()),
+                padDimIdx, shimIdx, isA ? mActualLast : nActualLast)) {
+          if (reordered.contains(getOp.getMemref()))
+            reject(*info);
+          else
+            l2BufToPad[getOp.getMemref()] = *info;
+          break;
+        }
       }
     });
 
@@ -1349,9 +1698,28 @@ public:
       if (sizes.empty() || strides.empty())
         return;
 
+      if (auto padIt = l2BufToPad.find(srcBuf); padIt != l2BufToPad.end()) {
+        padPutOfL2Buffer(putOp, padIt->second, shimIdx);
+        return;
+      }
+
       int64_t dimActualLast = isA ? mActualLast : nActualLast;
-      int64_t l2l1PadDimIdx = findPadDimInChannelSizes(
-          sizes, strides, shimIdx, dimActualLast, /*defaultDim=*/1);
+      // Pad the pattern dimension that walks the padded buffer dimension
+      // (the one Step 5 clips on the L3->L2 get). Sizes alone are ambiguous
+      // when another pattern dimension has the same extent, so match strides
+      // as well.
+      std::optional<std::pair<int64_t, int64_t>> strideRange;
+      if (auto bufType = dyn_cast<MemRefType>(srcBuf.getType())) {
+        if (bufType.hasStaticShape() && bufType.getRank() >= 2) {
+          int64_t padDimInMemref = findPadDimInMemrefShape(
+              bufType.getShape(), shimIdx, dimActualLast,
+              /*searchForward=*/isA);
+          strideRange = strideRangeOfMemrefDim(bufType, padDimInMemref);
+        }
+      }
+      int64_t l2l1PadDimIdx =
+          findPadDimInChannelSizes(sizes, strides, shimIdx, dimActualLast,
+                                   /*defaultDim=*/1, strideRange);
       if (l2l1PadDimIdx < 0 || l2l1PadDimIdx >= (int64_t)sizes.size())
         return;
 
@@ -1418,16 +1786,24 @@ public:
 
     // Step 5: Add explicit sizes/strides to L3->L2 channel.get.
     SmallVector<S2MMReplaceInfo> getsToReplace;
+    SmallVector<std::pair<air::ChannelGetOp, L2PadInfo>> getsToCut;
     launch.walk([&](air::ChannelGetOp getOp) {
       if (!getOp->getParentOfType<air::SegmentOp>())
         return;
       if (!chanToArgIdx.count(getOp.getChanName()))
         return;
-      if (!getOp.getMixedSizes().empty())
-        return;
       unsigned argIdx = chanToArgIdx.lookup(getOp.getChanName());
       if (skipInput(argIdx, padM, padN))
         return;
+      if (!getOp.getMixedSizes().empty()) {
+        // A get that fills part of the buffer (the partial last step of a K
+        // loop). Its rows past the matrix, which the put no longer sends,
+        // are cut.
+        if (auto padIt = l2BufToPad.find(getOp.getMemref());
+            padIt != l2BufToPad.end())
+          getsToCut.push_back({getOp, padIt->second});
+        return;
+      }
       bool isA = (argIdx == 0);
       auto memrefType = dyn_cast<MemRefType>(getOp.getMemref().getType());
       if (!memrefType || memrefType.getRank() < 2)
@@ -1441,20 +1817,29 @@ public:
       if (shimIt != l2BufToShimIdx.end())
         shimIdx = shimIt->second;
 
-      int64_t padDimInMemref = findPadDimInMemrefShape(
-          shape, shimIdx, dimActualLast, /*searchForward=*/isA);
-      if (padDimInMemref < 0)
-        return;
-
-      int64_t chunkSize = shape[padDimInMemref];
-      int64_t shimOffset = shimIdx * chunkSize;
-      int64_t actualForShim =
-          std::max(int64_t(0), std::min(chunkSize, dimActualLast - shimOffset));
+      int64_t padDimInMemref, actualForShim, chunkSize;
+      if (auto padIt = l2BufToPad.find(getOp.getMemref());
+          padIt != l2BufToPad.end()) {
+        padDimInMemref = padIt->second.dim;
+        actualForShim = padIt->second.actual;
+        chunkSize = padIt->second.extent;
+      } else {
+        padDimInMemref = findPadDimInMemrefShape(shape, shimIdx, dimActualLast,
+                                                 /*searchForward=*/isA);
+        if (padDimInMemref < 0)
+          return;
+        chunkSize = shape[padDimInMemref];
+        int64_t shimOffset = shimIdx * chunkSize;
+        actualForShim = std::max(
+            int64_t(0), std::min(chunkSize, dimActualLast - shimOffset));
+      }
       if (actualForShim >= chunkSize || actualForShim <= 0)
         return;
 
       getsToReplace.push_back({getOp, padDimInMemref, shimIdx, actualForShim});
     });
+    for (auto [getOp, pad] : getsToCut)
+      cutGetOfL2Buffer(getOp, pad);
     for (auto &replaceInfo : getsToReplace) {
       auto getOp = replaceInfo.getOp;
       auto memrefType = cast<MemRefType>(getOp.getMemref().getType());
