@@ -96,8 +96,7 @@ compiled object/LLVM IR used by each herd or function.
 | [bfp_context_prepass.py](../bfp_context_prepass.py) | `BFPContextPrepass` loads the ELF, packs BF16 matrices and uploads resident weights. `BF16ContextReference` supplies the CPU reference and checkpoint tensors. |
 | [prepass_runtime.py](../../common/prepass_runtime.py) | Shared host dispatch/buffer handling: `chunk()` processes up to eight committed positions, and `run()` chunks longer prompt features. |
 | [context_reference.py](../../common/context_reference.py) | CPU RMSNorm/RoPE and context-K/V reference operations. |
-| [kernels/context_prepass_bfp.cc](../../common/kernels/context_prepass_bfp.cc) | BF16/BFP projection microkernel, FP32 partial sums, output layout conversion and hidden normalization. Includes the key helpers below. |
-| [kernels/context_prepass.cc](../../common/kernels/context_prepass.cc) | Key-head normalization and RoPE functions for the standalone prepass. |
+| [prepass_ops.py](../../common/prepass_ops.py) | The prepass cores' arithmetic on air.api: BFP16 projection blocks, hidden and key-head RMSNorm, key RoPE and DFlare layer fusion. |
 
 ## Checkpoints and weight preparation
 

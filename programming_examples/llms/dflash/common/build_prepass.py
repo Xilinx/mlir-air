@@ -1,9 +1,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""B8 context prepass using the standard BF16/BFP matrix primitive.
+"""B8 context prepass on air.api.
 
-Projection layout follows the BF16-in/FP32-out GEMM example, specialized to one
-8-row matrix tile. The four-stage ELF follows the llama32_1b multi-launch flow.
+The projections are the BF16-in/FP32-out GEMM example's BFP16 8x8x8
+contraction, specialized to one 8-row matrix tile. Each stage is a launch of
+its own, run in order from one ELF, as in the llama32_1b multi-launch flow.
 """
 
 import argparse
@@ -15,24 +16,11 @@ import shutil
 
 COMMON = Path(__file__).resolve().parent
 from .build_identity import build_identity, check_existing
+from . import prepass_ops as po
 
-from air.backend.compile_cache import run_compiler
-from air.ir import MemRefType, F32Type, BF16Type, IntegerAttr, StringAttr
-from air.dialects.air import (
-    module_builder,
-    launch,
-    segment,
-    herd,
-    dma_memcpy_nd,
-    MemorySpace,
-    T,
-)
-from air.dialects.func import FuncOp, CallOp
-from air.dialects.memref import AllocOp, DeallocOp
-from air.dialects.scf import for_ as range_, yield_
-from air.dialects import arith
-from air.dialects.affine import apply as affine_apply
-from air.ir import AffineMapAttr
+from air import api as air
+from air.api import ops
+from air.api.types import bf16, f32
 
 BACKEND = dict(
     omit_while_true_loop=False,
@@ -40,234 +28,162 @@ BACKEND = dict(
     instance_name="context_prepass",
     omit_pingpong="all",
     use_lock_race_condition_fix_v2=True,
-    stack_size=12288,
+    stack_size=4096,
     target_device="npu2",
 )
 
+# The base program's K/V rows: five layers of eight K heads then eight V heads.
+KV_ROW = 5 * 2048
+# Each LUT row: the five layers' K-norm weights, then the row's RoPE cosines
+# and sines.
+LUT_ROW = 5 * 128 + 128
 
-class _Parts:
-    """Types, kernel declarations and the projection stage shared by both
-    prepass programs. Construct inside a module builder."""
 
-    def __init__(self, k_tile, n_tile, cores_count, hidden_size):
-        self.k_tile, self.n_tile, self.cores_count = k_tile, n_tile, cores_count
-        self.f32 = f32 = F32Type.get()
-        self.bf16 = bf16 = BF16Type.get()
-        self.l1 = IntegerAttr.get(T.i32(), MemorySpace.L1)
-        self.zero = self.private("bfp_prepass_zero", [[8, n_tile]])
-        self.project = self.private(
-            "bfp_prepass_project",
-            [[8, k_tile], [k_tile, n_tile], [8, n_tile]],
-            [bf16, bf16, f32],
-        )
-        self.flush = self.private("bfp_prepass_flush", [[8, n_tile], [8, n_tile]])
-        self.norm = self.private(
-            "bfp_prepass_norm",
-            [[hidden_size], [hidden_size], [hidden_size]],
-            [f32, f32, bf16],
-        )
+def projection(name, x, w, y, k, n, k_tile, n_tile, cores, waves_per_input=None):
+    """y[8, n] = x @ w as a segment of its own. w is laid out [wave, core,
+    k chunk, k, n]. With waves_per_input, x stacks one 8-row input per group
+    of that many output waves. The DMA packs x into row blocks and lays the
+    accumulator's blocks out as rows."""
+    chunks = k // k_tile
+    with air.segment(name=name) as seg:
 
-    def mem(self, shape, space=None, dtype=None):
-        return MemRefType.get(shape, dtype or self.f32, memory_space=space)
+        @seg.body
+        def _():
+            with air.herd(
+                [range(8), range(cores // 8)],
+                name=name + "_cores",
+                shape=(8, cores // 8),
+            ) as h:
 
-    @staticmethod
-    def idx(expression, *values):
-        names = ",".join(f"d{i}" for i in range(len(values)))
-        return affine_apply(
-            AffineMapAttr.parse(f"affine_map<({names})->({expression})>").value,
-            list(values),
-        )
-
-    def private(self, name, shapes, dtypes=None, scalars=0):
-        """Declare a kernel taking L1 memrefs, then `scalars` i32 values."""
-        dtypes = dtypes or [self.f32] * len(shapes)
-        args = [self.mem(s, self.l1, t) for s, t in zip(shapes, dtypes)]
-        op = FuncOp(
-            name,
-            (args + [T.i32()] * scalars, []),
-            visibility="private",
-        )
-        op.attributes["link_with"] = StringAttr.get("context_prepass_bfp.o")
-        return op
-
-    def alloc(self, shape, dtype=None):
-        return AllocOp(self.mem(shape, self.l1, dtype), [], [])
-
-    def projection(self, name, x, w, y, k, n, waves_per_input=None):
-        """Y[8, n] = X @ W. With waves_per_input, X stacks one 8-row input
-        per group of that many output waves."""
-        k_tile, n_tile, cores_count = self.k_tile, self.n_tile, self.cores_count
-        idx, alloc, bf16 = self.idx, self.alloc, self.bf16
-
-        @launch(sizes=[1, 1], operands=[x, w, y])
-        def launched(_a, _b, _c, _d, X, W, Y):
-            @segment(name=name, operands=[X, W, Y])
-            def segmented(X, W, Y):
-                @herd(
-                    name=name + "_cores",
-                    sizes=[8, cores_count // 8],
-                    operands=[X, W, Y],
-                    link_with="context_prepass_bfp.o",
-                )
-                def cores(tx, ty, sx, sy, X, W, Y):
-                    a, b, c, d = (
-                        alloc([8, k_tile], bf16),
-                        alloc([k_tile, n_tile], bf16),
-                        alloc([8, n_tile]),
-                        alloc([8, n_tile]),
-                    )
-                    core = idx("d0+8*d1", tx, ty)
-                    for wave in range_(n // (cores_count * n_tile)):
-                        column = idx(f"(d0*{cores_count}+d1)*{n_tile}", wave, core)
+                @h.body
+                def _(tx, ty):
+                    p = h.private()
+                    a = air.alloc([k_tile // 8, 8, 8], bf16, scope=p, vector=32)
+                    b = air.alloc([k_tile * n_tile], bf16, scope=p, vector=32)
+                    c = air.alloc([n_tile // 8, 8, 8], f32, scope=p, vector=16)
+                    core = tx + 8 * ty
+                    for wave in air.sequential(0, n // (cores * n_tile)):
+                        tile = wave * cores + core
                         row = (
                             0
                             if waves_per_input is None
-                            else idx(f"(d0 floordiv {waves_per_input})*8", wave)
+                            else wave // waves_per_input * 8
                         )
-                        CallOp(self.zero, [c])
-                        for chunk in range_(k // k_tile):
-                            off = idx(f"d0*{k_tile}", chunk)
-                            # W layout is [wave, core, Kchunk, K, N].
-                            woff = idx(
-                                f"((d0*{cores_count}+d1)*{k//k_tile}+d2)*{k_tile*n_tile}",
-                                wave,
-                                core,
-                                chunk,
+                        ops.fill(c, 0.0)
+                        for chunk in air.sequential(0, chunks):
+                            ops.load(
+                                a.transpose(1, 0, 2),
+                                x[row : row + 8, chunk * k_tile : (chunk + 1) * k_tile],
                             )
-                            dma_memcpy_nd(
-                                a,
-                                X,
-                                src_offsets=[row, off],
-                                src_sizes=[8, k_tile],
-                                src_strides=[k, 1],
-                            )
-                            dma_memcpy_nd(
-                                b,
-                                W,
-                                src_offsets=[woff],
-                                src_sizes=[k_tile * n_tile],
-                                src_strides=[1],
-                            )
-                            CallOp(self.project, [a, b, c])
-                            yield_([])
-                        CallOp(self.flush, [c, d])
-                        dma_memcpy_nd(
-                            Y,
-                            d,
-                            dst_offsets=[0, column],
-                            dst_sizes=[8, n_tile],
-                            dst_strides=[n, 1],
+                            at = (tile * chunks + chunk) * k_tile * n_tile
+                            ops.load(b, w[at : at + k_tile * n_tile])
+                            po.project(a, b, c, k_tile, n_tile)
+                        ops.store(
+                            c.transpose(1, 0, 2),
+                            y[0:8, tile * n_tile : (tile + 1) * n_tile],
                         )
-                        yield_([])
-                    for buf in (a, b, c, d):
-                        DeallocOp(buf)
 
 
-@module_builder
 def build_module(k_tile=256, n_tile=64, cores_count=8, hidden_size=2560):
-    parts = _Parts(k_tile, n_tile, cores_count, hidden_size)
-    bf16, mem, alloc = parts.bf16, parts.mem, parts.alloc
-    norm, projection = parts.norm, parts.projection
-    key = parts.private("prepass_key_row", [[10240], [768]])
+    h = hidden_size
+    X = air.tensor([8, 5 * h], bf16)
+    FC = air.tensor([5 * h * h], bf16)
+    NORM = air.tensor([h + 640], f32)
+    KV = air.tensor([h * KV_ROW], bf16)
+    LUT = air.tensor([8, LUT_ROW], f32)
+    RAW = air.tensor([8, h], f32)
+    F = air.tensor([8, h], bf16)
+    RAWKV = air.tensor([8, KV_ROW], f32)
+    KOUT = air.tensor([8, KV_ROW // 2], f32)
 
-    @FuncOp.from_py_func(
-        mem([8, (5 * hidden_size)], dtype=bf16),
-        mem([(5 * hidden_size) * hidden_size], dtype=bf16),
-        mem([hidden_size + 640]),
-        mem([hidden_size * 10240], dtype=bf16),
-        mem([8, 768]),
-        mem([8, hidden_size]),
-        mem([8, hidden_size], dtype=bf16),
-        mem([8, 10240]),
-        mem([8, 5120]),
-    )
-    def context_prepass(X, FC, NORM, KV, LUT, RAW, F, RAWKV, KOUT):
-        projection("feature_projection", X, FC, RAW, (5 * hidden_size), hidden_size)
+    with air.launch(name="context_prepass") as lch:
 
-        @launch(sizes=[1, 1], operands=[RAW, NORM, F])
-        def norm_launch(_a, _b, _c, _d, X, W, Y):
-            @segment(name="feature_norm", operands=[X, W, Y])
-            def norm_segment(X, W, Y):
-                @herd(
-                    name="feature_norm_cores",
-                    sizes=[8, 1],
-                    operands=[X, W, Y],
-                    link_with="context_prepass_bfp.o",
-                )
-                def norm_herd(tx, ty, sx, sy, X, W, Y):
-                    a, b, c = (
-                        alloc([hidden_size]),
-                        alloc([hidden_size]),
-                        alloc([hidden_size], bf16),
-                    )
-                    dma_memcpy_nd(
-                        a,
-                        X,
-                        src_offsets=[tx, 0],
-                        src_sizes=[1, hidden_size],
-                        src_strides=[hidden_size, 1],
-                    )
-                    dma_memcpy_nd(
-                        b, W, src_offsets=[0], src_sizes=[hidden_size], src_strides=[1]
-                    )
-                    CallOp(norm, [a, b, c])
-                    dma_memcpy_nd(
-                        Y,
-                        c,
-                        dst_offsets=[tx, 0],
-                        dst_sizes=[1, hidden_size],
-                        dst_strides=[hidden_size, 1],
-                    )
-                    for buf in (a, b, c):
-                        DeallocOp(buf)
+        @lch.body
+        def _():
+            projection(
+                "feature_projection", X, FC, RAW, 5 * h, h, k_tile, n_tile, cores_count
+            )
 
-        projection("context_projection", F, KV, RAWKV, hidden_size, 10240)
+        @lch.body
+        def _():
+            with air.segment(name="feature_norm") as seg:
 
-        @launch(sizes=[1, 1], operands=[RAWKV, NORM, LUT, KOUT])
-        def key_launch(_a, _b, _c, _d, X, W, L, Y):
-            @segment(name="key_norm_rope", operands=[X, W, L, Y])
-            def key_segment(X, W, L, Y):
-                @herd(
-                    name="key_norm_rope_cores",
-                    sizes=[8, 1],
-                    operands=[X, W, L, Y],
-                    link_with="context_prepass_bfp.o",
-                )
-                def key_herd(tx, ty, sx, sy, X, W, L, Y):
-                    # Complete row fits in L1; one transfer per input avoids
-                    # interleaving five K blocks with five norm blocks on one
-                    # physical packet stream. The microkernel compacts K in-place.
-                    a, b = alloc([10240]), alloc([768])
-                    dma_memcpy_nd(
-                        a,
-                        X,
-                        src_offsets=[tx, 0],
-                        src_sizes=[1, 10240],
-                        src_strides=[10240, 1],
-                    )
-                    dma_memcpy_nd(
-                        b,
-                        L,
-                        src_offsets=[tx, 0],
-                        src_sizes=[1, 768],
-                        src_strides=[768, 1],
-                    )
-                    CallOp(key, [a, b])
-                    dma_memcpy_nd(
-                        Y,
-                        a,
-                        dst_offsets=[tx, 0],
-                        dst_sizes=[1, 5120],
-                        dst_strides=[5120, 1],
-                        src_offsets=[0],
-                        src_sizes=[5120],
-                        src_strides=[1],
-                    )
-                    DeallocOp(a)
-                    DeallocOp(b)
+                @seg.body
+                def _():
+                    with air.herd(
+                        [range(8)],
+                        name="feature_norm_cores",
+                        shape=(8,),
+                        rounding_mode="to_nearest_even",
+                    ) as hd:
+
+                        @hd.body
+                        def _(tx):
+                            p = hd.private()
+                            a = air.alloc([h], f32, scope=p, vector=16)
+                            w = air.alloc([h], f32, scope=p, vector=16)
+                            o = air.alloc([h], bf16, scope=p, vector=16)
+                            s = po.Scratch(p)
+                            ops.load(a, RAW[tx : tx + 1, :])
+                            ops.load(w, NORM[0:h])
+                            po.norm(o, a, w, h, s)
+                            ops.store(o, F[tx : tx + 1, :])
+
+        @lch.body
+        def _():
+            projection(
+                "context_projection",
+                F,
+                KV,
+                RAWKV,
+                h,
+                KV_ROW,
+                k_tile,
+                n_tile,
+                cores_count,
+            )
+
+        @lch.body
+        def _():
+            with air.segment(name="key_norm_rope") as seg:
+
+                @seg.body
+                def _():
+                    # No rounding mode: the K heads' f32 products round their
+                    # bf16 parts as the C++ kernel's did, with the core's reset
+                    # mode.
+                    with air.herd(
+                        [range(8)], name="key_norm_rope_cores", shape=(8,)
+                    ) as hd:
+
+                        @hd.body
+                        def _(tx):
+                            p = hd.private()
+                            # The whole row fits in L1, one transfer per input.
+                            # The heads are compacted in place.
+                            kv = air.alloc([KV_ROW], f32, scope=p, vector=32)
+                            lut = air.alloc([LUT_ROW], f32, scope=p, vector=32)
+                            s = po.Scratch(p, key=True)
+                            ops.load(kv, RAWKV[tx : tx + 1, :])
+                            ops.load(lut, LUT[tx : tx + 1, :])
+                            for layer in air.sequential(0, 5):
+                                for head in air.sequential(0, 8):
+                                    po.key_head(
+                                        kv,
+                                        layer * 1024 + head * 128,
+                                        kv,
+                                        layer * 2048 + head * 128,
+                                        lut,
+                                        layer * 128,
+                                        lut,
+                                        640,
+                                        s,
+                                    )
+                            ops.store(kv[0 : KV_ROW // 2], KOUT[tx : tx + 1, :])
+
+    return lch.build(target="npu2")
 
 
-@module_builder
 def build_dflare_module(
     k_tile=256, n_tile=64, cores_count=8, hidden_size=2560, layers=7, taps=9
 ):
@@ -280,162 +196,125 @@ def build_dflare_module(
     one buffer up front and one stream; a third input stream per core makes
     the routing deadlock-prone.
     """
-    parts = _Parts(k_tile, n_tile, cores_count, hidden_size)
-    f32, bf16, mem, alloc, idx = (
-        parts.f32,
-        parts.bf16,
-        parts.mem,
-        parts.alloc,
-        parts.idx,
-    )
     h = hidden_size
     kv = 2048
     coefficients = 64
     assert layers * taps <= coefficients
     lut_width = layers * 128 + 128
-    fuse_zero = parts.private("dflare_fuse_zero", [[h]])
-    fuse_acc = parts.private(
-        "dflare_fuse_acc", [[h], [h], [coefficients + h]], [f32, bf16, f32], 2
-    )
-    fuse_norm = parts.private(
-        "dflare_fuse_norm", [[h], [coefficients + h], [h]], [f32, f32, bf16]
-    )
-    key = parts.private(
-        "dflare_key_layer", [[kv // 2], [lut_width], [kv // 2]], scalars=2
-    )
+    X = air.tensor([8, taps * h], bf16)
+    PARAMS = air.tensor([coefficients + h], f32)
+    KV = air.tensor([h * layers * kv], bf16)
+    LUT = air.tensor([8, lut_width], f32)
+    F = air.tensor([layers * 8, h], bf16)
+    RAWKV = air.tensor([8, layers * kv], f32)
+    KOUT = air.tensor([8, layers * kv // 2], f32)
 
-    def i32(value):
-        return (
-            arith.ConstantOp(T.i32(), value)
-            if isinstance(value, int)
-            else (arith.index_cast(T.i32(), value))
-        )
+    with air.launch(name="context_prepass") as lch:
 
-    @FuncOp.from_py_func(
-        mem([8, taps * h], dtype=bf16),
-        mem([coefficients + h]),
-        mem([h * layers * kv], dtype=bf16),
-        mem([8, lut_width]),
-        mem([layers * 8, h], dtype=bf16),
-        mem([8, layers * kv]),
-        mem([8, layers * kv // 2]),
-    )
-    def context_prepass(X, PARAMS, KV, LUT, F, RAWKV, KOUT):
-        @launch(sizes=[1, 1], operands=[X, PARAMS, F])
-        def fuse_launch(_a, _b, _c, _d, X, P, Y):
-            @segment(name="layer_fusion", operands=[X, P, Y])
-            def fuse_segment(X, P, Y):
-                @herd(
-                    name="layer_fusion_cores",
-                    sizes=[8, 1],
-                    operands=[X, P, Y],
-                    link_with="context_prepass_bfp.o",
-                )
-                def fuse_herd(tx, ty, sx, sy, X, P, Y):
-                    acc, tap, params, out = (
-                        alloc([h]),
-                        alloc([h], bf16),
-                        alloc([coefficients + h]),
-                        alloc([h], bf16),
-                    )
-                    dma_memcpy_nd(
-                        params,
-                        P,
-                        src_offsets=[0],
-                        src_sizes=[coefficients + h],
-                        src_strides=[1],
-                    )
-                    for layer in range_(layers):
-                        CallOp(fuse_zero, [acc])
-                        for t in range_(taps):
-                            dma_memcpy_nd(
-                                tap,
-                                X,
-                                src_offsets=[tx, idx(f"d0*{h}", t)],
-                                src_sizes=[1, h],
-                                src_strides=[taps * h, 1],
+        @lch.body
+        def _():
+            with air.segment(name="layer_fusion") as seg:
+
+                @seg.body
+                def _():
+                    with air.herd(
+                        [range(8)],
+                        name="layer_fusion_cores",
+                        shape=(8,),
+                        rounding_mode="to_nearest_even",
+                    ) as hd:
+
+                        @hd.body
+                        def _(tx):
+                            p = hd.private()
+                            acc = air.alloc([h], f32, scope=p, vector=32)
+                            tap = air.alloc([h], bf16, scope=p, vector=32)
+                            params = air.alloc(
+                                [coefficients + h], f32, scope=p, vector=16
                             )
-                            index = idx(f"d0*{taps}+d1", layer, t)
-                            last = arith.cmpi(
-                                arith.CmpIPredicate.eq,
-                                t,
-                                arith.ConstantOp.create_index(taps - 1),
-                            )
-                            CallOp(
-                                fuse_acc,
-                                [
-                                    acc,
-                                    tap,
-                                    params,
-                                    i32(index),
-                                    arith.extui(T.i32(), last),
-                                ],
-                            )
-                            yield_([])
-                        CallOp(fuse_norm, [acc, params, out])
-                        dma_memcpy_nd(
-                            Y,
-                            out,
-                            dst_offsets=[idx("d0*8+d1", layer, tx), 0],
-                            dst_sizes=[1, h],
-                            dst_strides=[h, 1],
-                        )
-                        yield_([])
-                    for buf in (acc, tap, params, out):
-                        DeallocOp(buf)
+                            out = air.alloc([h], bf16, scope=p, vector=16)
+                            coef = air.alloc([1], bf16, scope=p)
+                            s = po.Scratch(p)
+                            ops.load(params, PARAMS)
 
-        parts.projection(
-            "context_projection",
-            F,
-            KV,
-            RAWKV,
-            h,
-            layers * kv,
-            kv // (cores_count * n_tile),
-        )
+                            def fuse(layer, t, last):
+                                ops.load(tap, X[tx : tx + 1, t * h : (t + 1) * h])
+                                po.fuse_tap(
+                                    acc, tap, params, layer * taps + t, h, coef, last
+                                )
 
-        @launch(sizes=[1, 1], operands=[RAWKV, LUT, KOUT])
-        def key_launch(_a, _b, _c, _d, X, L, Y):
-            @segment(name="key_norm_rope", operands=[X, L, Y])
-            def key_segment(X, L, Y):
-                @herd(
-                    name="key_norm_rope_cores",
-                    sizes=[8, 1],
-                    operands=[X, L, Y],
-                    link_with="context_prepass_bfp.o",
-                )
-                def key_herd(tx, ty, sx, sy, X, L, Y):
-                    k, lut, out = (
-                        alloc([kv // 2]),
-                        alloc([lut_width]),
-                        alloc([kv // 2]),
-                    )
-                    dma_memcpy_nd(
-                        lut,
-                        L,
-                        src_offsets=[tx, 0],
-                        src_sizes=[1, lut_width],
-                        src_strides=[lut_width, 1],
-                    )
-                    for layer in range_(layers):
-                        dma_memcpy_nd(
-                            k,
-                            X,
-                            src_offsets=[tx, idx(f"d0*{kv}", layer)],
-                            src_sizes=[1, kv // 2],
-                            src_strides=[layers * kv, 1],
-                        )
-                        CallOp(key, [k, lut, out, i32(layer), i32(layers)])
-                        dma_memcpy_nd(
-                            Y,
-                            out,
-                            dst_offsets=[tx, idx(f"d0*{kv // 2}", layer)],
-                            dst_sizes=[1, kv // 2],
-                            dst_strides=[layers * kv // 2, 1],
-                        )
-                        yield_([])
-                    for buf in (k, lut, out):
-                        DeallocOp(buf)
+                            for layer in air.sequential(0, layers):
+                                ops.fill(acc, 0.0)
+                                for t in air.sequential(0, taps - 1):
+                                    fuse(layer, t, False)
+                                fuse(layer, taps - 1, True)
+                                po.norm(out, acc, params, h, s, w_off=coefficients)
+                                ops.store(
+                                    out, F[layer * 8 + tx : layer * 8 + tx + 1, :]
+                                )
+
+        @lch.body
+        def _():
+            projection(
+                "context_projection",
+                F,
+                KV,
+                RAWKV,
+                h,
+                layers * kv,
+                k_tile,
+                n_tile,
+                cores_count,
+                kv // (cores_count * n_tile),
+            )
+
+        @lch.body
+        def _():
+            with air.segment(name="key_norm_rope") as seg:
+
+                @seg.body
+                def _():
+                    # No rounding mode, as in build_module's K stage.
+                    with air.herd(
+                        [range(8)], name="key_norm_rope_cores", shape=(8,)
+                    ) as hd:
+
+                        @hd.body
+                        def _(tx):
+                            p = hd.private()
+                            k = air.alloc([kv // 2], f32, scope=p, vector=32)
+                            lut = air.alloc([lut_width], f32, scope=p, vector=32)
+                            out = air.alloc([kv // 2], f32, scope=p, vector=32)
+                            s = po.Scratch(p, key=True)
+                            ops.load(lut, LUT[tx : tx + 1, :])
+                            for layer in air.sequential(0, layers):
+                                ops.load(
+                                    k,
+                                    RAWKV[
+                                        tx : tx + 1, layer * kv : layer * kv + kv // 2
+                                    ],
+                                )
+                                for head in air.sequential(0, 8):
+                                    po.key_head(
+                                        out,
+                                        head * 128,
+                                        k,
+                                        head * 128,
+                                        lut,
+                                        layer * 128,
+                                        lut,
+                                        layers * 128,
+                                        s,
+                                    )
+                                ops.store(
+                                    out,
+                                    KOUT[
+                                        tx : tx + 1,
+                                        layer * (kv // 2) : (layer + 1) * (kv // 2),
+                                    ],
+                                )
+
+    return lch.build(target="npu2")
 
 
 def main(model_dir, hidden_size, *, dflare_layers=None, dflare_taps=None):
@@ -461,38 +340,16 @@ def main(model_dir, hidden_size, *, dflare_layers=None, dflare_taps=None):
             raise ValueError("Prepass configuration differs; choose a fresh BUILD_DIR")
         return
     out.mkdir(parents=True, exist_ok=False)
-    source = COMMON / "kernels/context_prepass_bfp.cc"
-    command = [
-        os.environ["PEANO_INSTALL_DIR"] + "/bin/clang++",
-        "-O2",
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-Wno-attributes",
-        "-Wno-parentheses",
-        "-Wno-macro-redefined",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-DNDEBUG",
-        f"-DBFP_PREPASS_HIDDEN={hidden_size}",
-        f"-DBFP_PREPASS_K={args.projection_k}",
-        f"-DBFP_PREPASS_N={args.projection_n}",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        "-I" + os.environ["MLIR_AIE_INSTALL_DIR"] + "/include",
-        "-c",
-        str(source),
-        "-o",
-        str(out / "context_prepass_bfp.o"),
-    ]
     record = dict(
         build_identity=identity,
         status="building",
         backend=BACKEND,
-        command=command,
         compiler_sha256=hashlib.sha256(
             Path(shutil.which("air-opt")).read_bytes()
         ).hexdigest(),
         source_sha256={
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (Path(__file__), source, COMMON / "kernels/context_prepass.cc")
+            for p in (Path(__file__), COMMON / "prepass_ops.py")
         },
         precision="BF16 weights/input, BFP16 8x8x8 matrix products, FP32 accumulators; BF16 normalized features",
         interface=(
@@ -518,7 +375,6 @@ def main(model_dir, hidden_size, *, dflare_layers=None, dflare_taps=None):
 
     save()
     try:
-        run_compiler(command, check=True)
         if dflare_layers is None:
             module = build_module(
                 args.projection_k, args.projection_n, args.cores, hidden_size

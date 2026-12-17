@@ -38,8 +38,7 @@ def identity_sources(kind, model_dirs):
     if kind == "prepass":
         sources = per_model("build_bfp_prepass.py") + [
             COMMON / "build_prepass.py",
-            COMMON / "kernels/context_prepass_bfp.cc",
-            COMMON / "kernels/context_prepass.cc",
+            COMMON / "prepass_ops.py",
         ]
     else:
         sources = per_model(
