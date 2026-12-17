@@ -87,7 +87,7 @@ jobs:
           VERSION=$(utils/clone-llvm.sh --get-wheel-version)
           echo "MLIR wheel version: $VERSION"
           pip -q download mlir==$VERSION \
-            -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+            -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
           # No unzip in Git for Windows any more (see Install ccache above).
           python -m zipfile -e mlir-*.whl .
 

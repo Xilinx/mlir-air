@@ -150,7 +150,7 @@ jobs:
 
           VERSION=$(utils/clone-llvm.sh --get-wheel-version)
           pip -q download mlir==$VERSION \
-            -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+            -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
           unzip -q mlir-*.whl
           find mlir -exec touch -a -m -t 201108231405.14 {} \;
 

@@ -262,7 +262,7 @@ jobs:
 
             VERSION=$(utils/clone-llvm.sh --get-wheel-version)
             pip -q download --no-deps "mlir$NO_RTTI==$VERSION" \
-              -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+              -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
             unzip -q mlir*.whl
             find mlir$NO_RTTI_UNDERSCORE -exec touch -a -m -t 201108231405.14 {} \;
             export MLIR_INSTALL_ABS_PATH=$PWD/mlir$NO_RTTI_UNDERSCORE
@@ -420,7 +420,7 @@ jobs:
 
           VERSION=$(utils/clone-llvm.sh --get-wheel-version)
           pip -q download --no-deps "mlir${NO_RTTI}==${VERSION}" \
-            -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+            -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
           # Extract to a short path to keep linker .rsp file paths under
           # MSVC limits.  Junction links don't help because CMake resolves
           # them to the real path internally.
