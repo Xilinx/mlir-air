@@ -127,3 +127,31 @@ func.func @pack_padded_not_lowered(%src: memref<16x4xbf16, 1>, %src2: memref<12x
   linalg.pack %src2 padding_value(%zero : bf16) inner_dims_pos = [0, 1] inner_tiles = [8, 8] into %dst : memref<12x8xbf16, 1> -> memref<2x1x8x8xbf16, 2>
   return
 }
+
+// A padded pack of a contiguous view of the whole buffer: the source pattern
+// stays explicit, as the padding is given per dimension of it.
+// CHECK-LABEL: func.func @pack_padded_contiguous
+// CHECK: air.dma_memcpy_nd (%{{.*}}[] [] [], %{{.*}}[0, 0] [4, 8] [8, 1]) {pad_after = array<i32: 4, 0>, pad_before = array<i32: 0, 0>}
+func.func @pack_padded_contiguous(%buf: memref<32xbf16, 1>, %dst: memref<1x1x8x8xbf16, 2>) {
+  %zero = arith.constant 0.0 : bf16
+  %v = memref.expand_shape %buf [[0, 1]] output_shape [4, 8] : memref<32xbf16, 1> into memref<4x8xbf16, 1>
+  linalg.pack %v padding_value(%zero : bf16) inner_dims_pos = [0, 1] inner_tiles = [8, 8] into %dst : memref<4x8xbf16, 1> -> memref<1x1x8x8xbf16, 2>
+  return
+}
+
+// Not lowered: inner tiles in another order than the source's dims, a
+// padding value of -0.0 (the DMA pads with +0.0), and padding past what a DMA
+// can express.
+// CHECK-LABEL: func.func @pack_padded_not_lowered_2
+// CHECK: linalg.pack
+// CHECK: linalg.pack
+// CHECK: linalg.pack
+func.func @pack_padded_not_lowered_2(%src: memref<4x8xbf16, 1>, %dst: memref<1x1x8x8xbf16, 2>, %src2: memref<1xf32, 1>, %dst2: memref<1x65537xf32, 2>) {
+  %zero = arith.constant 0.0 : bf16
+  %nz = arith.constant -0.0 : bf16
+  %zero32 = arith.constant 0.0 : f32
+  linalg.pack %src padding_value(%zero : bf16) inner_dims_pos = [1, 0] inner_tiles = [8, 8] into %dst : memref<4x8xbf16, 1> -> memref<1x1x8x8xbf16, 2>
+  linalg.pack %src padding_value(%nz : bf16) inner_dims_pos = [0, 1] inner_tiles = [8, 8] into %dst : memref<4x8xbf16, 1> -> memref<1x1x8x8xbf16, 2>
+  linalg.pack %src2 padding_value(%zero32 : f32) inner_dims_pos = [0] inner_tiles = [65537] into %dst2 : memref<1xf32, 1> -> memref<1x65537xf32, 2>
+  return
+}

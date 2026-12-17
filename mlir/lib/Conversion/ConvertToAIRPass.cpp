@@ -404,12 +404,14 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
       return failure();
 
     // A padding value fills the source up to whole tiles. The DMA moves the
-    // source and pads the rest with zeros, so only a zero padding value can
-    // be lowered.
+    // source and pads the rest with zero bits, so only a padding value of
+    // zero bits can be lowered (not -0.0).
     Value paddingValue = op.getPaddingValue();
-    if (paddingValue && !matchPattern(paddingValue, m_AnyZeroFloat()) &&
+    if (paddingValue && !matchPattern(paddingValue, m_PosZeroFloat()) &&
         !matchPattern(paddingValue, m_Zero()))
       return failure();
+    // The most a DMA pads a dimension by.
+    constexpr int64_t kMaxPad = 65535;
 
     Location loc = op->getLoc();
     auto innerDimsPos = op.getInnerDimsPos();
@@ -456,7 +458,7 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
           int64_t tiles = stripMinedShape[outer];
           if (size == tiles * tileSize)
             continue;
-          if (tiles != 1)
+          if (tiles != 1 || tileSize - size > kMaxPad)
             return failure();
           stripMinedShape[inner] = size;
           padAfter[inner] = tileSize - size;
@@ -470,15 +472,19 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
       tile = op.getSource();
       transpPerm = getPackUnpackNormalizedPerm(srcType.getRank(), innerDimsPos);
       // Every tiled dim is a single tile here, so its padding is the part
-      // past the source.
+      // past the source. The padding is placed by source dim, which holds
+      // only when the inner tiles keep the source's dim order.
       if (paddingValue) {
         padAfter.assign(srcType.getRank(), 0);
         for (auto [i, pos] : llvm::enumerate(innerDimsPos)) {
           int64_t size = srcType.getDimSize(pos);
-          if (ShapedType::isDynamic(size))
+          if (ShapedType::isDynamic(size) || innerTiles[i] - size > kMaxPad)
             return failure();
           padAfter[pos] = innerTiles[i] - size;
         }
+        if (llvm::any_of(padAfter, [](int32_t p) { return p != 0; }) &&
+            !llvm::is_sorted(innerDimsPos))
+          return failure();
       }
     }
     DenseI32ArrayAttr padBeforeAttr, padAfterAttr;
