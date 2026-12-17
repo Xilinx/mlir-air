@@ -1801,6 +1801,7 @@ is. The pass runs on the module because deciding that reads every function.</p>
 <p><strong>Options</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>-loop-bounds  : Specify upper bounds for scf.parallel loops
 <a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>-actual-sizes : Actual data sizes per launch dimension (for DMA padding). Attached as 'air.actual_sizes' on the created loop.
+<a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>-tile-sizes   : Tile size per launch dimension: how far one step of the dimension moves the data (for DMA padding, when the offsets do not show it). Attached as 'air.tile_sizes' on the created loop.
 </code></pre></div>
 <h3 id="-airrt-to-npu"><code>-airrt-to-npu</code><a class="headerlink" href="#-airrt-to-npu" title="Permanent link">&para;</a></h3>
 <p><em>Lower AIRRt dialect to AIEX.npu dialect</em></p>

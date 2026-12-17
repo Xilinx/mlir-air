@@ -3135,7 +3135,8 @@ into more optimized versions that are aware of the broadcast semantics.</p>
 DMA padding on boundary tiles.</p>
 <p>Reads the <code>air.actual_sizes</code> attribute from air.launch to determine
 actual data dimensions. If absent, the launch is left unchanged.
-Tile sizes are inferred from arith.muli offset computations in the
+Tile sizes are read from the <code>air.tile_sizes</code> attribute when present,
+and otherwise inferred from arith.muli offset computations in the
 launch body.</p>
 <p>Three orthogonal axes control behavior:</p>
 <p><strong>Split mode</strong> (<code>split-mode</code> option):</p>
