@@ -1790,7 +1790,9 @@ def expr_shape(node):
 def _lane_read(buf, index, region):
     """A one-element operand at a column known when emitting, as a lane of the
     aligned vector around it: elements of one row then share a read, and each
-    is broadcast from its lane. None when the column is not known."""
+    is broadcast from its lane. None when the column is not known, or when
+    the row is not a whole number of power-of-two reads, so that some row
+    would start misaligned."""
     from ._index import coerce_index
 
     sizes, _, base = _axes_of(buf)
@@ -1799,7 +1801,7 @@ def _lane_read(buf, index, region):
     col = 0 if base is None else coerce_index(base[-1]).as_const()
     extent = getattr(buf, "buffer", buf).shape[-1]
     lanes = min(extent, 512 // region.ety.width)
-    if not isinstance(col, int) or lanes < 2 or extent % lanes:
+    if not isinstance(col, int) or lanes < 2 or lanes & (lanes - 1) or extent % lanes:
         return None
     at = list(index[:-1]) + [_index_constant(col - col % lanes)]
     row = _result(

@@ -92,3 +92,16 @@ def row_of_one():
         d[:] = s[3, 0:1] * 2.0
 
     print(build(body, src_shape=(64, 1)))
+
+
+# CHECK-LABEL: TEST: unaligned_rows
+# Rows of 24 bf16 are 48 bytes: no power-of-two read covers one, and the
+# second starts off a 32-byte boundary.
+# CHECK: memref.load
+# CHECK-NOT: vector.extract
+@run
+def unaligned_rows():
+    def body(d, s, tx):
+        d[:] = s[1, 0:1] * 2.0
+
+    print(build(body, src_shape=(2, 24)))
