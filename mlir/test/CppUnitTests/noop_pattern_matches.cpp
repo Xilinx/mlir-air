@@ -81,6 +81,32 @@ static const char *annotateIR = R"mlir(
     return
   })mlir";
 
+// The loop yields a token made before it, so its back is outside the loop.
+static const char *outsideBackIR = R"mlir(
+  air.channel @channel_0 [1, 1]
+  func.func @f() {
+    %c1 = arith.constant 1 : index
+    %h = air.herd @herd_0 async tile (%x, %y) in (%sx = %c1, %sy = %c1) {
+      %c0 = arith.constant 0 : index
+      %c64 = arith.constant 64 : index
+      %c512 = arith.constant 512 : index
+      %t0 = air.wait_all async
+      %w = air.wait_all async {tag = "outside"}
+      %l = scf.for %i = %c0 to %c512 step %c64 iter_args(%t = %t0) -> (!air.async.token) {
+        %ta, %buf = air.execute [%t] -> (memref<32x32xbf16, 2>) {
+          %alloc = memref.alloc() : memref<32x32xbf16, 2>
+          air.execute_terminator %alloc : memref<32x32xbf16, 2>
+        }
+        %g = air.channel.get async [%ta] @channel_0[] (%buf[] [] []) : (memref<32x32xbf16, 2>)
+        %td = air.execute [%g] {
+          memref.dealloc %buf : memref<32x32xbf16, 2>
+        }
+        scf.yield %w : !air.async.token
+      } {unroll = 2 : i32}
+    }
+    return
+  })mlir";
+
 static bool hasAttr(ModuleOp m, StringRef name) {
   bool found = false;
   m.walk([&](Operation *op) { found |= op->hasAttr(name); });
@@ -108,6 +134,31 @@ static void check(MLIRContext &ctx, const std::string &name, const char *ir,
   expect(name + ": second run reports no change", !changed);
 }
 
+// An annotation that lands outside the loop is still a rewrite.
+static void checkBackOutsideLoop(MLIRContext &ctx) {
+  auto m = parseSourceString<ModuleOp>(outsideBackIR, &ctx);
+  expect("outside back: parses", !!m);
+  if (!m)
+    return;
+  Operation *outside = nullptr;
+  m->walk([&](Operation *op) {
+    if (op->hasAttr("tag"))
+      outside = op;
+  });
+  RewritePatternSet set(&ctx);
+  air::populateAIRAnnotateFrontAndBackOpsInForPatterns(set);
+  FrozenRewritePatternSet patterns(std::move(set));
+  (void)applyPatternsGreedily(m->getOperation(), patterns);
+  expect("outside back: annotated", outside->hasAttr("async_back"));
+  // Everything in the loop is annotated already; only the outside op changes.
+  outside->removeAttr("async_back");
+  bool changed = false;
+  (void)applyPatternsGreedily(m->getOperation(), patterns,
+                              GreedyRewriteConfig(), &changed);
+  expect("outside back: re-annotated", outside->hasAttr("async_back"));
+  expect("outside back: reported as a change", changed);
+}
+
 int main() {
   MLIRContext ctx;
   ctx.loadDialect<air::airDialect, arith::ArithDialect, func::FuncDialect,
@@ -124,6 +175,7 @@ int main() {
         air::populateAIRAnnotateFrontAndBackOpsInForPatterns, [](ModuleOp m) {
           return hasAttr(m, "async_front") && hasAttr(m, "async_back");
         });
+  checkBackOutsideLoop(ctx);
   if (failures) {
     std::cerr << failures << " check(s) failed\n";
     return 1;
