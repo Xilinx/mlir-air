@@ -9559,18 +9559,38 @@ private:
       }
       return true;
     };
-    // Whether the edge from `source` to `sink` can be left out: one of them
-    // holds a herd, the other is a data mover, they share no buffer, and the
-    // sink's loop would not take the source along. It would through an op
-    // outside the partition that waits on the source, or a value the source
-    // computes (a loop's index result), which the sink may use indirectly.
+    // Whether `sink` waits for `source` through the tokens it is given,
+    // directly or through wait_alls.
+    auto waitsWithinIteration = [](Operation *sink, Operation *source) {
+      SmallVector<Value> work(air::getAsyncDependenciesFromOp(sink));
+      llvm::SmallPtrSet<Operation *, 16> seen;
+      while (!work.empty()) {
+        Operation *def = work.pop_back_val().getDefiningOp();
+        if (def == source)
+          return true;
+        auto wait = dyn_cast_if_present<air::WaitAllOp>(def);
+        if (wait && def->getBlock() == sink->getBlock() &&
+            seen.insert(def).second)
+          llvm::append_range(work, wait.getAsyncDependencies());
+      }
+      return false;
+    };
+    // Whether the edge from `source` to `sink` can be left out: the sink
+    // holds a herd and waits for the source (directly or through
+    // wait_alls); the source is a data mover sharing no buffer with it; and
+    // the sink's loop would not take the source along. It would through an
+    // op outside the partition that waits on the source, or a value the
+    // source computes (a loop's index result), which the sink may use
+    // indirectly. An edge out of a herd is kept: what waits for a herd may
+    // read what the herd sent through its channels into a buffer.
     auto herdApart = [&](Operation *source, Operation *sink) {
-      auto holdsHerd = [](Operation *op) {
-        return op->walk([](air::HerdOp) { return WalkResult::interrupt(); })
-            .wasInterrupted();
-      };
+      bool sinkHoldsHerd =
+          sink->walk([](air::HerdOp) { return WalkResult::interrupt(); })
+              .wasInterrupted();
+      if (!sinkHoldsHerd || !waitsWithinIteration(sink, source))
+        return false;
       const auto &x = access[source], &y = access[sink];
-      if (!(holdsHerd(source) && y.mover) && !(holdsHerd(sink) && x.mover))
+      if (!x.mover)
         return false;
       bool usedValue = llvm::any_of(source->getResults(), [](Value r) {
         return !isa<air::AsyncTokenType>(r.getType()) && !r.use_empty();

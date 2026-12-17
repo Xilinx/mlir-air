@@ -766,3 +766,63 @@ module {
     return
   }
 }
+
+// -----
+
+// J: the put that sends a herd's result on (the drain) waits for the herd.
+// That edge is kept: the drain reads what the herd sent into its buffer.
+// Expected: the fill and its put in a loop of their own; the herd in the
+// drain's loop, the drain waiting for it.
+// CHECK-LABEL: func.func @herd_in_phase_loop
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.get{{.*}}@fill
+// CHECK-NEXT: air.channel.put{{.*}}@to_core
+// CHECK-NEXT: scf.yield
+// CHECK: scf.for
+// CHECK-NEXT: %[[R:.*]] = air.channel.get{{.*}}@from_core
+// CHECK-NEXT: %[[H:.*]] = air.herd @herd
+// CHECK: air.channel.put async [%[[R]], %[[H]]]  @drain
+// CHECK-NEXT: scf.yield
+
+module {
+  air.channel @fill [1, 1]
+  air.channel @to_core [1, 1]
+  air.channel @from_core [1, 1]
+  air.channel @drain [1, 1]
+  func.func @herd_in_phase_loop() {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%a, %b) in (%sa=%c1, %sb=%c1) {
+      %1 = air.segment @seg async {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %t0, %buf = air.execute -> (memref<64xbf16, 1>) {
+          %m = memref.alloc() : memref<64xbf16, 1>
+          air.execute_terminator %m : memref<64xbf16, 1>
+        }
+        %t1, %out = air.execute -> (memref<64xbf16, 1>) {
+          %m = memref.alloc() : memref<64xbf16, 1>
+          air.execute_terminator %m : memref<64xbf16, 1>
+        }
+        %t2, %l1 = air.execute -> (memref<64xbf16, 2>) {
+          %m = memref.alloc() : memref<64xbf16, 2>
+          air.execute_terminator %m : memref<64xbf16, 2>
+        }
+        %init = air.wait_all async [%t0, %t1, %t2]
+        %2 = scf.for %k = %c0 to %c2 step %c1_0 iter_args(%it = %init) -> (!air.async.token) {
+          %g = air.channel.get async [%it] @fill[] (%buf[] [] []) : (memref<64xbf16, 1>)
+          %p = air.channel.put async [%g] @to_core[%c0, %c0] (%buf[] [] []) : (memref<64xbf16, 1>)
+          %r = air.channel.get async [%it] @from_core[%c0, %c0] (%out[] [] []) : (memref<64xbf16, 1>)
+          %h = air.herd @herd async [%it] tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hb=%l1) : memref<64xbf16, 2> {
+            %i = air.channel.get async @to_core[%x, %y] (%hb[] [] []) : (memref<64xbf16, 2>)
+            %o = air.channel.put async [%i] @from_core[%x, %y] (%hb[] [] []) : (memref<64xbf16, 2>)
+          }
+          %d = air.channel.put async [%r, %h] @drain[] (%out[] [] []) : (memref<64xbf16, 1>)
+          %w = air.wait_all async [%p, %d]
+          scf.yield %w : !air.async.token
+        }
+      }
+    }
+    return
+  }
+}
