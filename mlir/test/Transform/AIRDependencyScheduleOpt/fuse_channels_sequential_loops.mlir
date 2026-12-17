@@ -909,3 +909,158 @@ module {
     return
   }
 }
+
+// -----
+
+// A loop followed by its peeled last step (the partial last step of a K
+// loop): one transfer after the loop, from the same memtile buffer into the
+// same core buffer. The peeled put moves a partial tile padded to full size.
+// Expected: one channel carries both the loop's transfers and the peeled one.
+
+// CHECK-LABEL: func.func @peeled_last_step
+// CHECK: scf.for
+// CHECK: air.channel.put {{.*}} @chan_a[]
+// CHECK: air.channel.put {{.*}} @chan_a[] (%{{.*}}[0] [2048] [1]) {pad_after = array<i32: 512>
+// CHECK: air.herd
+// CHECK: scf.for
+// CHECK: air.channel.get {{.*}} @chan_a[]
+// CHECK: air.channel.get {{.*}} @chan_a[]
+
+module {
+  air.channel @chan_a [1, 1]
+  air.channel @chan_b [1, 1]
+  func.func @peeled_last_step(%nq: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%l) in (%ls=%c1) args(%aq=%nq) : index {
+      %1 = air.segment @seg async args(%sq=%aq) : index {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %tq, %p = air.execute -> (memref<2560xi16, 1>) {
+          %a = memref.alloc() : memref<2560xi16, 1>
+          air.execute_terminator %a : memref<2560xi16, 1>
+        }
+        %2 = scf.for %k = %c0 to %sq step %c1_0 iter_args(%d = %tq) -> (!air.async.token) {
+          %p0 = air.channel.put async [%d] @chan_a[] (%p[] [] []) : (memref<2560xi16, 1>)
+          scf.yield %p0 : !air.async.token
+        }
+        %3 = air.channel.put async [%2] @chan_b[] (%p[0] [2048] [1]) {pad_after = array<i32: 512>, pad_before = array<i32: 0>} : (memref<2560xi16, 1>)
+        %5 = air.herd @herd async tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hq=%sq) : index {
+          %c0_1 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %ta, %ba = air.execute -> (memref<2560xi16, 2>) {
+            %a = memref.alloc() : memref<2560xi16, 2>
+            air.execute_terminator %a : memref<2560xi16, 2>
+          }
+          %6 = scf.for %k = %c0_1 to %hq step %c1_1 iter_args(%d = %ta) -> (!air.async.token) {
+            %g0 = air.channel.get async [%d] @chan_a[] (%ba[] [] []) : (memref<2560xi16, 2>)
+            scf.yield %g0 : !air.async.token
+          }
+          %7 = air.channel.get async [%6] @chan_b[] (%ba[] [] []) : (memref<2560xi16, 2>)
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A memtile buffer filled from DDR by a loop, then partly filled by one more
+// transfer (the partial last tile of a K loop). Outside the cores the two may
+// move different volumes, because the memtile runs one channel's descriptors
+// as a chain in program order. Expected: one channel carries both.
+
+// CHECK-LABEL: func.func @partial_last_fill
+// CHECK: scf.for
+// CHECK: air.channel.put {{.*}} @chan_a[]
+// CHECK: air.channel.put {{.*}} @chan_a[] (%{{.*}}[0, 0] [2, 1280]
+// CHECK: air.segment
+// CHECK: scf.for
+// CHECK: air.channel.get {{.*}} @chan_a[]
+// CHECK: air.channel.get {{.*}} @chan_a[] (%{{.*}}[0, 0] [2, 1280]
+
+module {
+  air.channel @chan_a [1, 1]
+  air.channel @chan_b [1, 1]
+  func.func @partial_last_fill(%arg0: memref<2x2560xi16>, %nq: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%l) in (%ls=%c1) args(%src=%arg0, %aq=%nq) : memref<2x2560xi16>, index {
+      %c0_l = arith.constant 0 : index
+      %c1_l = arith.constant 1 : index
+      %t0 = air.wait_all async
+      %2 = scf.for %k = %c0_l to %aq step %c1_l iter_args(%d = %t0) -> (!air.async.token) {
+        %p0 = air.channel.put async [%d] @chan_a[] (%src[] [] []) : (memref<2x2560xi16>)
+        scf.yield %p0 : !air.async.token
+      }
+      %3 = air.channel.put async [%2] @chan_b[] (%src[0, 0] [2, 1280] [2560, 1]) : (memref<2x2560xi16>)
+      %1 = air.segment @seg async args(%sq=%aq) : index {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %tq, %p = air.execute -> (memref<2x2560xi16, 1>) {
+          %a = memref.alloc() : memref<2x2560xi16, 1>
+          air.execute_terminator %a : memref<2x2560xi16, 1>
+        }
+        %4 = scf.for %k = %c0 to %sq step %c1_0 iter_args(%d = %tq) -> (!air.async.token) {
+          %g0 = air.channel.get async [%d] @chan_a[] (%p[] [] []) : (memref<2x2560xi16, 1>)
+          scf.yield %g0 : !air.async.token
+        }
+        %5 = air.channel.get async [%4] @chan_b[] (%p[0, 0] [2, 1280] [2560, 1]) : (memref<2x2560xi16, 1>)
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// The transfer after the loop reads a different memtile buffer, so it is
+// another stream rather than the loop's last step. Expected: the channels
+// stay separate.
+
+// CHECK-LABEL: func.func @single_of_other_buffer
+// CHECK: air.channel.put {{.*}} @chan_a[]
+// CHECK: air.channel.put {{.*}} @chan_b[]
+// CHECK: air.herd
+// CHECK: air.channel.get {{.*}} @chan_a[]
+// CHECK: air.channel.get {{.*}} @chan_b[]
+
+module {
+  air.channel @chan_a [1, 1]
+  air.channel @chan_b [1, 1]
+  func.func @single_of_other_buffer(%nq: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%l) in (%ls=%c1) args(%aq=%nq) : index {
+      %1 = air.segment @seg async args(%sq=%aq) : index {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %tq, %p = air.execute -> (memref<2560xi16, 1>) {
+          %a = memref.alloc() : memref<2560xi16, 1>
+          air.execute_terminator %a : memref<2560xi16, 1>
+        }
+        %tz, %z = air.execute -> (memref<2560xi16, 1>) {
+          %a = memref.alloc() : memref<2560xi16, 1>
+          air.execute_terminator %a : memref<2560xi16, 1>
+        }
+        %2 = scf.for %k = %c0 to %sq step %c1_0 iter_args(%d = %tq) -> (!air.async.token) {
+          %p0 = air.channel.put async [%d] @chan_a[] (%p[] [] []) : (memref<2560xi16, 1>)
+          scf.yield %p0 : !air.async.token
+        }
+        %3 = air.channel.put async [%2, %tz] @chan_b[] (%z[] [] []) : (memref<2560xi16, 1>)
+        %5 = air.herd @herd async tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hq=%sq) : index {
+          %c0_1 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %ta, %ba = air.execute -> (memref<2560xi16, 2>) {
+            %a = memref.alloc() : memref<2560xi16, 2>
+            air.execute_terminator %a : memref<2560xi16, 2>
+          }
+          %6 = scf.for %k = %c0_1 to %hq step %c1_1 iter_args(%d = %ta) -> (!air.async.token) {
+            %g0 = air.channel.get async [%d] @chan_a[] (%ba[] [] []) : (memref<2560xi16, 2>)
+            scf.yield %g0 : !air.async.token
+          }
+          %7 = air.channel.get async [%6] @chan_b[] (%ba[] [] []) : (memref<2560xi16, 2>)
+        }
+      }
+    }
+    return
+  }
+}
