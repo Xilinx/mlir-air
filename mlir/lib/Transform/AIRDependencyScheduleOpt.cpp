@@ -865,6 +865,12 @@ FailureOr<air::HerdOp> hoistAIRHerdInForImpl(air::HerdOp herdOp,
   auto newHerdOp = air::HerdOp::create(builder, loc, forRegionIterOperands,
                                        herdOp.getSizeOperands(), herdOperands,
                                        true, herdOp->getAttrs());
+  // Tokens from outside the nest the herd waited for (the allocations of its
+  // arguments, say): the hoisted herd waits for them before it starts, as its
+  // first run did. They complete once, so later runs need no wait.
+  for (Value dep : herdOp.getAsyncDependencies())
+    if (!outerMostLoop.getRegion().isAncestor(dep.getParentRegion()))
+      air::addAsyncDependencyIfNew(newHerdOp, dep);
   outerMostLoop->moveBefore(newHerdOp.getBody().front().getTerminator());
   builder.setInsertionPoint(outerMostLoop);
   for (unsigned i = 0; i < sparseKernelArgIndices.size(); i++)
@@ -1182,7 +1188,13 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
       lastAsyncTokenPerHerd[herdIdx] = lastToken;
     }
 
-    // Erase original herds; replace async token uses if async.
+    // Erase the original herds and replace their async tokens. Each herd but
+    // the last becomes a wait_all on its own dependencies, which are outside
+    // the merged herd and need no remapping. `remap` must not be used: its
+    // keys include values of the erased herd bodies, and an op created at the
+    // address of one of them would be mapped into the merged herd. For the
+    // same reason each herd gets a mapping of its own: the replacement maps
+    // the erased herd's token.
     for (auto it = herdsWithSameName.begin(); it != herdsWithSameName.end();
          it++) {
       if (!it->getAsyncToken()) {
@@ -1194,7 +1206,8 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
         rewriter.replaceOp(*it, newMergedHerd.getAsyncToken());
         continue;
       }
-      auto newWaitAll = air::replaceAsyncOpWithWaitAll(rewriter, remap, *it);
+      IRMapping noRemap;
+      auto newWaitAll = air::replaceAsyncOpWithWaitAll(rewriter, noRemap, *it);
       rewriter.replaceOp(*it, newWaitAll.getAsyncToken());
     }
 
@@ -9262,11 +9275,11 @@ struct IsolateAsyncDmaLoopNestInSCFForPattern
     // Identify target child ops for hoisting.
     SmallVector<llvm::SetVector<Operation *>> target_ops_sets;
 
-    SmallVector<std::pair<Operation *, Operation *>> lockOrdered;
-    identifyTargetOpsInSCFFor(f, for_op, target_ops_sets, lockOrdered);
+    SmallVector<std::pair<Operation *, Operation *>> leftOut;
+    identifyTargetOpsInSCFFor(f, for_op, target_ops_sets, leftOut);
     if (target_ops_sets.size() < 2)
       return failure();
-    dropCrossLoopDependencies(rewriter, for_op, target_ops_sets, lockOrdered);
+    dropCrossLoopDependencies(rewriter, for_op, target_ops_sets, leftOut);
 
     // Mark the allocs to hoist only now that we know this loop will be split,
     // so every marked alloc sits under this loop and the seeding walk below is
@@ -9329,12 +9342,13 @@ struct IsolateAsyncDmaLoopNestInSCFForPattern
 private:
   // Build a set of child ops from the body of one scf.for op, each of which is
   // to be hoisted into a new loop.
-  // `lockOrdered` receives, as (source, sink) pairs, the dependency edges left
-  // out of the partition because the hardware keeps their order.
+  // `leftOut` receives, as (source, sink) pairs, the dependency edges left
+  // out of the partition because the hardware keeps their order or nothing
+  // needs it.
   void identifyTargetOpsInSCFFor(
       func::FuncOp f, scf::ForOp for_op,
       SmallVector<llvm::SetVector<Operation *>> &target_ops_sets,
-      SmallVector<std::pair<Operation *, Operation *>> &lockOrdered) const {
+      SmallVector<std::pair<Operation *, Operation *>> &leftOut) const {
     int for_op_token_count = 0;
     for (auto v : for_op->getResults())
       if (isa<air::AsyncTokenType>(v.getType()))
@@ -9449,7 +9463,11 @@ private:
     // - Endpoints of the same channel slot stay together, since only tokens
     //   order the slot's FIFO.
     // - A dependency edge keeps its ops together unless the source is a loop
-    //   and the edge is lock-ordered (see LoopBodyAccess::lockOrdered).
+    //   and the edge is lock-ordered (see LoopBodyAccess::lockOrdered), or
+    //   the edge is between a herd and a transfer that share no buffer (see
+    //   herdApart). A herd's cores reach memory only through their own
+    //   buffers and their channels, and a channel keeps the order of its
+    //   transfers.
     // - If either op is not a data mover, a buffer conflict between them keeps
     //   them together even without an edge, since nothing else would order
     //   them across iterations.
@@ -9516,6 +9534,51 @@ private:
                             [&](Value v) { return z.writes.contains(v); });
       });
     };
+    // Whether only partitioned ops, wait_alls and the yield wait on `op`. An
+    // op outside the partition that waits on it (an alloc ordered after it)
+    // is cloned into every new loop that uses it, and would take `op` along.
+    auto waitedOnInPartition = [&](Operation *op) {
+      SmallVector<Value> tokens;
+      for (Value r : op->getResults())
+        if (isa<air::AsyncTokenType>(r.getType()))
+          tokens.push_back(r);
+      llvm::SmallPtrSet<Operation *, 16> seen;
+      while (!tokens.empty()) {
+        Value t = tokens.pop_back_val();
+        for (Operation *user : t.getUsers()) {
+          if (candidates.contains(user) ||
+              user->hasTrait<OpTrait::IsTerminator>())
+            continue;
+          // A blocking wait_all has no token to follow.
+          auto wait = dyn_cast<air::WaitAllOp>(user);
+          if (!wait || !wait.getAsyncToken())
+            return false;
+          if (seen.insert(user).second)
+            tokens.push_back(wait.getAsyncToken());
+        }
+      }
+      return true;
+    };
+    // Whether the edge from `source` to `sink` can be left out: one of them
+    // holds a herd, the other is a data mover, they share no buffer, and the
+    // sink's loop would not take the source along. It would through an op
+    // outside the partition that waits on the source, or a value the source
+    // computes (a loop's index result), which the sink may use indirectly.
+    auto herdApart = [&](Operation *source, Operation *sink) {
+      auto holdsHerd = [](Operation *op) {
+        return op->walk([](air::HerdOp) { return WalkResult::interrupt(); })
+            .wasInterrupted();
+      };
+      const auto &x = access[source], &y = access[sink];
+      if (!(holdsHerd(source) && y.mover) && !(holdsHerd(sink) && x.mover))
+        return false;
+      bool usedValue = llvm::any_of(source->getResults(), [](Value r) {
+        return !isa<air::AsyncTokenType>(r.getType()) && !r.use_empty();
+      });
+      return !usedValue && waitedOnInPartition(source) &&
+             !LoopBodyAccess::readWrite(x, y) &&
+             !LoopBodyAccess::writeWrite(x, y);
+    };
     llvm::MapVector<Operation *, SmallVector<Operation *>> depGraph;
     for (auto op : candidate_ops)
       depGraph[op] = SmallVector<Operation *>{};
@@ -9533,11 +9596,13 @@ private:
         // buffer (a gather by scf.parallel, a transfer and the one forwarding
         // it), the lowering derives the buffer's lock counts from the loop
         // body they share.
-        if (isa<LoopLikeOpInterface>(sourceOp) && isSingleEndpoint(sourceOp) &&
-            isSingleEndpoint(sinkOp) && !usesNonTokenResult(sourceOp, sinkOp) &&
-            LoopBodyAccess::lockOrdered(access[sourceOp], access[sinkOp]) &&
-            soleWriter(sourceOp, sinkOp))
-          lockOrdered.push_back({sourceOp, sinkOp});
+        if ((isa<LoopLikeOpInterface>(sourceOp) && isSingleEndpoint(sourceOp) &&
+             isSingleEndpoint(sinkOp) &&
+             !usesNonTokenResult(sourceOp, sinkOp) &&
+             LoopBodyAccess::lockOrdered(access[sourceOp], access[sinkOp]) &&
+             soleWriter(sourceOp, sinkOp)) ||
+            herdApart(sourceOp, sinkOp))
+          leftOut.push_back({sourceOp, sinkOp});
         else
           depGraph[sinkOp].push_back(sourceOp);
       }
@@ -9576,7 +9641,8 @@ private:
       sortSetVectorByOpOrder(setVec);
   }
 
-  // Removes lock-ordered dependencies between ops placed in different loops.
+  // Removes the dependencies left out of the partition between ops placed in
+  // different loops.
   // The new loops cannot use each other's tokens, and keeping the edge would
   // make hoisting clone the source into the sink's loop. The sink's token
   // operands are rebuilt as a wait_all of the tokens that remain valid in its
@@ -9584,14 +9650,14 @@ private:
   void dropCrossLoopDependencies(
       PatternRewriter &rewriter, scf::ForOp for_op,
       SmallVector<llvm::SetVector<Operation *>> &target_ops_sets,
-      SmallVector<std::pair<Operation *, Operation *>> &lockOrdered) const {
+      SmallVector<std::pair<Operation *, Operation *>> &leftOut) const {
     Block *body = for_op.getBody();
     llvm::DenseMap<Operation *, unsigned> loopOf;
     for (auto [i, set] : llvm::enumerate(target_ops_sets))
       for (auto op : set)
         loopOf[op] = i;
     llvm::SetVector<Operation *> sinks;
-    for (auto [source, sink] : lockOrdered)
+    for (auto [source, sink] : leftOut)
       if (loopOf.lookup(source) != loopOf.lookup(sink))
         sinks.insert(sink);
     // Collects the tokens reachable from `token` that `sink`'s loop can still
