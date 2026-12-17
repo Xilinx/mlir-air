@@ -50,7 +50,8 @@ static const char *canonicalIR = R"mlir(
 static FrozenRewritePatternSet makePatterns(MLIRContext &ctx) {
   air::DmaBdLimits limits = air::getDmaBdLimits(
       AIE::getTargetModel(AIE::AIEDevice::npu2), air::MemorySpace::L2);
-  bool repeatAtHighestDim = false;
+  // The patterns keep a reference to this flag.
+  static bool repeatAtHighestDim = false;
   RewritePatternSet patterns(&ctx);
   air::populateAIRCanonicalizeChannelWrapAndStridePatterns(patterns, limits,
                                                            repeatAtHighestDim);
