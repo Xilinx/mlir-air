@@ -865,6 +865,12 @@ FailureOr<air::HerdOp> hoistAIRHerdInForImpl(air::HerdOp herdOp,
   auto newHerdOp = air::HerdOp::create(builder, loc, forRegionIterOperands,
                                        herdOp.getSizeOperands(), herdOperands,
                                        true, herdOp->getAttrs());
+  // Tokens from outside the nest the herd waited for (the allocations of its
+  // arguments, say): the hoisted herd waits for them before it starts, as its
+  // first run did. They complete once, so later runs need no wait.
+  for (Value dep : herdOp.getAsyncDependencies())
+    if (!outerMostLoop.getRegion().isAncestor(dep.getParentRegion()))
+      air::addAsyncDependencyIfNew(newHerdOp, dep);
   outerMostLoop->moveBefore(newHerdOp.getBody().front().getTerminator());
   builder.setInsertionPoint(outerMostLoop);
   for (unsigned i = 0; i < sparseKernelArgIndices.size(); i++)

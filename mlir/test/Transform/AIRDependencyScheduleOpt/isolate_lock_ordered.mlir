@@ -517,7 +517,7 @@ module {
         %2 = scf.for %k = %c0 to %c4 step %c1_0 iter_args(%it = %t0) -> (!air.async.token) {
           %g = air.channel.get async [%it] @fill[%c0, %c0] (%buf[] [] []) : (memref<64xbf16, 1>)
           %p = air.channel.put async [%g] @to_core[%c0, %c0] (%buf[] [] []) : (memref<64xbf16, 1>)
-          %h = air.herd @herd async [%g] tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hb=%l1) : memref<64xbf16, 2> {
+          %h = air.herd @herd async [%g, %t1] tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hb=%l1) : memref<64xbf16, 2> {
             %r = air.channel.get async @to_core[%x, %y] (%hb[] [] []) : (memref<64xbf16, 2>)
           }
           %w = air.wait_all async [%p, %h]
@@ -714,6 +714,54 @@ module {
           scf.yield %w : !air.async.token
         }
       }
+    }
+    return
+  }
+}
+
+// -----
+
+// I: D with a complete input: the fill fed from L3, the herd sending what it
+// gets back to L3, and the herd waiting for the allocation of the L1 buffer
+// it is passed. Expected: the herd leaves the loop and still waits for that
+// allocation.
+// CHECK-LABEL: func.func @herd_apart_from_fill_complete
+// CHECK: %[[T1:.*]], %[[L1:.*]] = air.execute -> (memref<64xbf16, 2>)
+// CHECK: scf.for
+// CHECK: air.herd @herd async [{{.*}}%[[T1]]{{.*}}] {{.*}} args(%{{.*}}=%[[L1]])
+
+module {
+  air.channel @fill [1, 1]
+  air.channel @to_core [1, 1]
+  air.channel @out [1, 1]
+  func.func @herd_apart_from_fill_complete(%in: memref<256xbf16>, %res: memref<256xbf16>) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%a, %b) in (%sa=%c1, %sb=%c1) args(%i=%in, %o=%res) : memref<256xbf16>, memref<256xbf16> {
+      %pf = air.channel.put async @fill[] (%i[] [] []) : (memref<256xbf16>)
+      %1 = air.segment @seg async {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c4 = arith.constant 4 : index
+        %t0, %buf = air.execute -> (memref<64xbf16, 1>) {
+          %m = memref.alloc() : memref<64xbf16, 1>
+          air.execute_terminator %m : memref<64xbf16, 1>
+        }
+        %t1, %l1 = air.execute -> (memref<64xbf16, 2>) {
+          %m = memref.alloc() : memref<64xbf16, 2>
+          air.execute_terminator %m : memref<64xbf16, 2>
+        }
+        %2 = scf.for %k = %c0 to %c4 step %c1_0 iter_args(%it = %t0) -> (!air.async.token) {
+          %g = air.channel.get async [%it] @fill[%c0, %c0] (%buf[] [] []) : (memref<64xbf16, 1>)
+          %p = air.channel.put async [%g] @to_core[%c0, %c0] (%buf[] [] []) : (memref<64xbf16, 1>)
+          %h = air.herd @herd async [%g, %t1] tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hb=%l1) : memref<64xbf16, 2> {
+            %r = air.channel.get async @to_core[%x, %y] (%hb[] [] []) : (memref<64xbf16, 2>)
+            %q = air.channel.put async [%r] @out[%x, %y] (%hb[] [] []) : (memref<64xbf16, 2>)
+          }
+          %w = air.wait_all async [%p, %h]
+          scf.yield %w : !air.async.token
+        }
+      }
+      %go = air.channel.get async @out[] (%o[] [] []) : (memref<256xbf16>)
     }
     return
   }
