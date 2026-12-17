@@ -1186,8 +1186,9 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
     // the last becomes a wait_all on its own dependencies, which are outside
     // the merged herd and need no remapping. `remap` must not be used: its
     // keys include values of the erased herd bodies, and an op created at the
-    // address of one of them would be mapped into the merged herd.
-    IRMapping noRemap;
+    // address of one of them would be mapped into the merged herd. For the
+    // same reason each herd gets a mapping of its own: the replacement maps
+    // the erased herd's token.
     for (auto it = herdsWithSameName.begin(); it != herdsWithSameName.end();
          it++) {
       if (!it->getAsyncToken()) {
@@ -1199,6 +1200,7 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
         rewriter.replaceOp(*it, newMergedHerd.getAsyncToken());
         continue;
       }
+      IRMapping noRemap;
       auto newWaitAll = air::replaceAsyncOpWithWaitAll(rewriter, noRemap, *it);
       rewriter.replaceOp(*it, newWaitAll.getAsyncToken());
     }
@@ -9083,27 +9085,34 @@ private:
           if (candidates.contains(user) ||
               user->hasTrait<OpTrait::IsTerminator>())
             continue;
-          if (!isa<air::WaitAllOp>(user))
+          // A blocking wait_all has no token to follow.
+          auto wait = dyn_cast<air::WaitAllOp>(user);
+          if (!wait || !wait.getAsyncToken())
             return false;
           if (seen.insert(user).second)
-            tokens.push_back(cast<air::WaitAllOp>(user).getAsyncToken());
+            tokens.push_back(wait.getAsyncToken());
         }
       }
       return true;
     };
-    // Whether one of a and b holds a herd that only partitioned ops wait on,
-    // the other is a data mover, and they share no buffer.
-    auto herdApart = [&](Operation *a, Operation *b) {
-      auto holdsHerd = [&](Operation *op) {
-        return op->walk([](air::HerdOp) {
-                   return WalkResult::interrupt();
-                 }).wasInterrupted() &&
-               waitedOnInPartition(op);
+    // Whether the edge from `source` to `sink` can be left out: one of them
+    // holds a herd, the other is a data mover, they share no buffer, and the
+    // sink's loop would not take the source along. It would through an op
+    // outside the partition that waits on the source, or a value the source
+    // computes (a loop's index result), which the sink may use indirectly.
+    auto herdApart = [&](Operation *source, Operation *sink) {
+      auto holdsHerd = [](Operation *op) {
+        return op->walk([](air::HerdOp) { return WalkResult::interrupt(); })
+            .wasInterrupted();
       };
-      const auto &x = access[a], &y = access[b];
-      if (!(holdsHerd(a) && y.mover) && !(holdsHerd(b) && x.mover))
+      const auto &x = access[source], &y = access[sink];
+      if (!(holdsHerd(source) && y.mover) && !(holdsHerd(sink) && x.mover))
         return false;
-      return !usesNonTokenResult(a, b) && !LoopBodyAccess::readWrite(x, y) &&
+      bool usedValue = llvm::any_of(source->getResults(), [](Value r) {
+        return !isa<air::AsyncTokenType>(r.getType()) && !r.use_empty();
+      });
+      return !usedValue && waitedOnInPartition(source) &&
+             !LoopBodyAccess::readWrite(x, y) &&
              !LoopBodyAccess::writeWrite(x, y);
     };
     llvm::MapVector<Operation *, SmallVector<Operation *>> depGraph;
