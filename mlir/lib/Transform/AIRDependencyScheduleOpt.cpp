@@ -5200,6 +5200,7 @@ public:
           invalidateChannelIndex();
         };
     std::map<air::ChannelOp, air::ChannelOp> chan_merge_map;
+    SmallVector<Unpeel> unpeels;
     std::vector<std::pair<air::ChannelOp, air::ChannelOp>> nfl_merge_pairs;
 
     // wrapRegionsWithForLoops (used by the NFL merge below) can only wrap a
@@ -5308,8 +5309,10 @@ public:
           // Case 1: Merge via loop unpeeling (recover missing first/last
           // iterations).
           sortChannelsByLoopNests(chanA, chanB);
-          mergeChannelOpsTemporally(chanA, chanB, mergeType);
-          invalidateChannelIndex();
+          // Applied once every merge into the loop's bounds is known.
+          unpeels.push_back({chanA, chanB, mergeType});
+          for (auto [a, b] : unpeelMoves(chanA, chanB))
+            pendingSteps[{a, mergeType == "LB" ? 1u : 0u}]++;
           chan_merge_map[chanB] = chanA;
         } else if (mergeType == "NFL") {
           // Case 2: Fuse channels into a new loop (requires creating an
@@ -5324,6 +5327,8 @@ public:
         }
       }
     }
+
+    applyUnpeels(unpeels, chan_merge_map);
 
     // Collect the channel interface ops to fuse. The ops to *erase* are
     // deliberately not collected here -- see the NFL branch below.
@@ -5573,8 +5578,8 @@ public:
     // Extend each loop that peeled iterations were merged into by the number
     // of iterations merged. The channel ops in the loop must all agree on
     // that number, since they share the loop's iterations.
-    auto extend = [](scf::ForOp fop, StringRef mark, StringRef count,
-                     unsigned operand, int64_t sign) {
+    auto extend = [this](scf::ForOp fop, StringRef mark, StringRef count,
+                         unsigned operand, int64_t sign) {
       if (!fop->hasAttr(mark))
         return;
       fop->removeAttr(mark);
@@ -5593,9 +5598,11 @@ public:
       });
       auto bound = getConstantIntValue(fop->getOperand(operand));
       auto step = getConstantIntValue(fop.getStep());
-      if (!same)
-        fop->emitWarning("channel ops in this loop merged different numbers "
-                         "of peeled iterations; loop bounds left unchanged");
+      if (!same) {
+        fop->emitOpError("channel ops in this loop merged different numbers "
+                         "of peeled iterations");
+        signalPassFailure();
+      }
       if (!same || !n || !*n || !bound || !step)
         return;
       OpBuilder builder(fop);
@@ -6576,7 +6583,13 @@ private:
       bound = "UB";
     else
       return std::nullopt;
-    int64_t at = bound == "LB" ? *lb - *step : *ub;
+    // The iteration the merge adds: before the first, or after the last,
+    // past those already merged into this bound.
+    int64_t pending =
+        pendingSteps.lookup({inLoop.getOperation(), bound == "LB" ? 1u : 0u});
+    int64_t trips = *ub > *lb ? llvm::divideCeilSigned(*ub - *lb, *step) : 0;
+    int64_t at = bound == "LB" ? *lb - (pending + 1) * *step
+                               : *lb + (trips + pending) * *step;
 
     // The loops enclosing `op` below `until`, innermost first.
     auto loopsOf = [](Operation *op, Operation *until) {
@@ -6660,32 +6673,134 @@ private:
         !equal(inLoop.getMixedSizes(), peeled.getMixedSizes()) ||
         !equal(inLoop.getMixedStrides(), peeled.getMixedStrides()))
       return std::nullopt;
-
-    auto between =
-        bound == "UB" ? opsBetween(loop, peeled) : opsBetween(peeled, loop);
-    if (!between)
-      return std::nullopt;
-    // The merge moves the transfer to the loop's start (or end), so nothing
-    // in between may write the buffer. Reads are fine; they are usually the
-    // peeled iteration's other transfers, which merge the same way. A
-    // transfer inside a herd is only renamed, not moved, so it is exempt.
-    if (peeled->getParentOfType<air::HerdOp>())
-      return bound;
-    Value buffer = bufferOf(peeled.getMemref());
-    for (Operation *o : *between) {
-      bool writes = false;
-      o->walk([&](Operation *in) {
-        for (OpOperand &use : in->getOpOperands()) {
-          Value v = use.get();
-          if (isa<BaseMemRefType>(v.getType()) && bufferOf(v) == buffer &&
-              !onlyReads(in, use))
-            writes = true;
-        }
-      });
-      if (writes)
-        return std::nullopt;
-    }
+    // What the transfer crosses on its way into the loop is checked with the
+    // other merges into the same bound (unpeelGroupValid).
     return bound;
+  }
+
+  // A merge of channel `b` into a bound of `a`'s loops, found by the pairing
+  // in runOnFunction and applied by applyUnpeels.
+  struct Unpeel {
+    air::ChannelOp a, b;
+    std::string bound;
+  };
+
+  // The (in-loop op, peeled op) pairs an Unpeel erases the second of: a
+  // core's peeled op is renamed, not erased.
+  SmallVector<std::pair<Operation *, Operation *>>
+  unpeelMoves(air::ChannelOp a, air::ChannelOp b) {
+    SmallVector<std::pair<Operation *, Operation *>> moves;
+    auto aPuts = getChannelPutOpThroughSymbol(a);
+    auto bPuts = getChannelPutOpThroughSymbol(b);
+    auto aGets = getChannelGetOpThroughSymbol(a);
+    auto bGets = getChannelGetOpThroughSymbol(b);
+    if (!aPuts.empty() && !bPuts.empty() &&
+        !bPuts[0]->getParentOfType<air::HerdOp>())
+      moves.push_back({aPuts[0], bPuts[0]});
+    if (!aGets.empty() && !bGets.empty() &&
+        !bGets[0]->getParentOfType<air::HerdOp>())
+      moves.push_back({aGets[0], bGets[0]});
+    return moves;
+  }
+
+  // Whether the merges `members` (in-loop op, peeled op) into the lower
+  // (`lb`) or upper bound of `loop` can all be applied.
+  bool unpeelGroupValid(scf::ForOp loop, bool lb,
+                        ArrayRef<std::pair<Operation *, Operation *>> members) {
+    // The channel ops of the loop (cores aside) share its iterations, so
+    // each must take the same number of added ones.
+    DenseMap<Operation *, int64_t> count;
+    llvm::SmallPtrSet<Operation *, 8> moving;
+    for (auto [a, b] : members) {
+      count[a]++;
+      moving.insert(b);
+    }
+    std::optional<int64_t> n;
+    bool same = true;
+    loop->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<air::HerdOp>(op))
+        return WalkResult::skip();
+      if (isa<air::ChannelInterface>(op)) {
+        int64_t k = count.lookup(op);
+        same &= !n || *n == k;
+        n = k;
+      }
+      return WalkResult::advance();
+    });
+    if (!same)
+      return false;
+    // Each peeled transfer moves to the loop's start (or end). Nothing it
+    // crosses may write its buffer, nor, for a get, use it at all, apart
+    // from the peeled transfers moving with it.
+    for (auto [a, b] : members) {
+      auto between = lb ? opsBetween(b, loop) : opsBetween(loop, b);
+      if (!between)
+        return false;
+      Value buffer = bufferOf(cast<air::ChannelInterface>(b).getMemref());
+      bool isGet = isa<air::ChannelGetOp>(b);
+      for (Operation *o : *between) {
+        bool conflict = false;
+        o->walk([&](Operation *in) {
+          if (moving.contains(in))
+            return;
+          for (OpOperand &use : in->getOpOperands()) {
+            Value v = use.get();
+            if (!isa<BaseMemRefType>(v.getType()) || bufferOf(v) != buffer)
+              continue;
+            if (isGet ? !isa<ViewLikeOpInterface, air::HierarchyInterface>(in)
+                      : !onlyReads(in, use))
+              conflict = true;
+          }
+        });
+        if (conflict)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // Applies the merges into loop bounds, all of a loop's bound or none: a
+  // merge that cannot be applied takes back every other merge into the
+  // bounds it touches, as their added iterations were counted with it.
+  void applyUnpeels(ArrayRef<Unpeel> unpeels,
+                    std::map<air::ChannelOp, air::ChannelOp> &chan_merge_map) {
+    SmallVector<bool> declined(unpeels.size(), false);
+    for (bool changed = true; changed;) {
+      changed = false;
+      llvm::MapVector<
+          std::pair<Operation *, unsigned>,
+          SmallVector<std::pair<unsigned, std::pair<Operation *, Operation *>>>>
+          groups;
+      for (auto [i, u] : llvm::enumerate(unpeels)) {
+        if (declined[i])
+          continue;
+        for (auto move : unpeelMoves(u.a, u.b)) {
+          scf::ForOp loop = mismatchLoop(move.first, move.second);
+          groups[{loop.getOperation(), u.bound == "LB" ? 1u : 0u}].push_back(
+              {i, move});
+        }
+      }
+      for (auto &[key, members] : groups) {
+        SmallVector<std::pair<Operation *, Operation *>> moves;
+        for (auto &m : members)
+          moves.push_back(m.second);
+        if (key.first && unpeelGroupValid(cast<scf::ForOp>(key.first),
+                                          key.second == 1, moves))
+          continue;
+        for (auto &m : members)
+          if (!declined[m.first])
+            declined[m.first] = changed = true;
+      }
+    }
+    for (auto [i, u] : llvm::enumerate(unpeels)) {
+      if (declined[i]) {
+        chan_merge_map.erase(u.b);
+        continue;
+      }
+      mergeChannelOpsTemporally(u.a, u.b, u.bound);
+      invalidateChannelIndex();
+    }
+    pendingSteps.clear();
   }
 
   // Whether `op` only reads the memref passed as `use`: a put, a load, a
@@ -7266,6 +7381,9 @@ private:
   // The tokens of the ops a dry run found it would move. Those ops are moved
   // before any later op that waits for them, which then waits for the clone.
   llvm::DenseSet<Value> dryMovedTokens;
+  // Merges into a loop bound accepted so far, by in-loop op and bound
+  // (1: lower, 0: upper), not yet applied.
+  DenseMap<std::pair<Operation *, unsigned>, int64_t> pendingSteps;
   // The outermost scf.for around b that a's nest has no counterpart for, if
   // b sits deeper than a; b itself otherwise. Such loops run b several times
   // for each run of a, and move with it. Null if they hold another channel
