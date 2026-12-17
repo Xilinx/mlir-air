@@ -970,7 +970,8 @@ cloneDefinedCallee(AIE::DeviceOp device, AIE::CoreOp core, func::FuncOp orig) {
   return *top;
 }
 
-void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm);
+void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm,
+                       bool canonicalizeChannels);
 void lowerScfAirTokensIn(Region &region);
 
 LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
@@ -1022,7 +1023,13 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   if (!takesL1Buffer) {
     OpBuilder templateBuilder(aie_device.getBody()->getTerminator());
     tmpl = cast<air::HerdOp>(templateBuilder.clone(*h));
-    lowerAirExecuteIn(tmpl.getRegion(), aie_device.getTargetModel());
+    // Unnamed, so that it holds no name in the device's symbol table while
+    // names for the cores' globals are picked.
+    tmpl->removeAttr(SymbolTable::getSymbolAttrName());
+    // The channels' wrap-and-stride lists are left to the cores, where the
+    // tile indices are constants.
+    lowerAirExecuteIn(tmpl.getRegion(), aie_device.getTargetModel(),
+                      /*canonicalizeChannels=*/false);
     lowerScfAirTokensIn(tmpl.getRegion());
   }
   llvm::scope_exit eraseTmpl([&] {
@@ -3272,14 +3279,16 @@ struct LowerAIRExecutePattern : public OpRewritePattern<air::ExecuteOp> {
   }
 };
 
-void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm) {
+void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm,
+                       bool canonicalizeChannels) {
   auto ctx = region.getContext();
   RewritePatternSet patterns(ctx);
   air::DmaBdLimits limits = air::getDmaBdLimits(tm, air::MemorySpace::L3);
   patterns.insert<LowerAIRExecutePattern>(ctx);
   bool enableRepeatAtHighestDim = false;
-  air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
-      patterns, limits, enableRepeatAtHighestDim);
+  if (canonicalizeChannels)
+    air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
+        patterns, limits, enableRepeatAtHighestDim);
   // Region simplification walks the whole device after every iteration; the
   // canonicalizations later in the pipeline clean up what it would.
   (void)applyPatternsGreedily(
@@ -3289,7 +3298,8 @@ void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm) {
 }
 
 void lowerAirExecute(AIE::DeviceOp d) {
-  lowerAirExecuteIn(d.getRegion(), d.getTargetModel());
+  lowerAirExecuteIn(d.getRegion(), d.getTargetModel(),
+                    /*canonicalizeChannels=*/true);
 }
 
 struct LowerScfTokenPattern : public OpRewritePattern<scf::ForOp> {
