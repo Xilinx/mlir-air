@@ -1974,10 +1974,10 @@ states, since that is the host setup both repositories share.</p>
 <a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>python -c <span class="s2">"import re;s=open('utils/clone-llvm.sh').read();g=lambda p:re.search(p,s).group(1);print(g(r'WHEEL_VERSION=(\S+)').replace('$DATETIME',g(r'DATETIME=(\d+)')).replace('${commithash:0:8}',g(r'commithash=(\w+)')[:8]))"</span>
 <a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="c1">REM prints the version, e.g. 24.0.0.DATETIME+HASH8</span>
 </code></pre></div>
-<p>Then download and unpack it:</p>
+<p>Then download and unpack it. It comes from <code>mlir-distro-no-assert</code>, not <code>mlir-distro</code>: the <code>mlir_aie</code> wheel is built on MLIR without assertions, and linking it against the assertions build fails on <code>llvm::DisableABIBreakingChecks</code>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="k">mkdir</span> my_install
 <a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="k">cd</span> my_install
-<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a>pip download mlir==<span class="p">&lt;</span>version printed above<span class="p">&gt;</span> -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a>pip download mlir==<span class="p">&lt;</span>version printed above<span class="p">&gt;</span> -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
 <a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a>python -c <span class="s2">"import zipfile,glob;zipfile.ZipFile(glob.glob('mlir-*.whl')[0]).extractall('.')"</span>
 <a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="k">cd</span> ..
 <a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a>python utils\fixup-llvm-diaguids.py my_install\mlir
@@ -1988,7 +1988,7 @@ that built it — <code>diaguids.lib</code>, the DIA SDK import library
 failure naming a Visual Studio directory you do not have. The script is
 idempotent, so re-running it after a re-extract is harmless.</p>
 <p>(If you do have Git Bash handy, <code>bash utils\clone-llvm.sh --get-wheel-version</code> prints the same string.)</p>
-<p>If you already staged this wheel for a MLIR-AIE source build, check whether the version matches (<code>utils\clone-llvm.sh --get-wheel-version</code> in each repo) and reuse that tree rather than downloading 1 GB again.</p>
+<p>If you already staged this wheel for a MLIR-AIE source build, reuse that tree rather than downloading 1 GB again, but only if it is the same version (<code>utils\clone-llvm.sh --get-wheel-version</code> in each repo) and also came from <code>mlir-distro-no-assert</code>. A MLIR-AIE source build normally takes the assertions wheel from <code>mlir-distro</code>, which does not link here.</p>
 <h3 id="configure-and-build">Configure and Build<a class="headerlink" href="#configure-and-build" title="Permanent link">&para;</a></h3>
 <p>Invoke CMake directly, as MLIR-AIR's own Windows CI does. Save this as
 <code>configure.cmd</code> and adjust the paths. <code>vswhere</code> finds Visual Studio whatever its

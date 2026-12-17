@@ -1,4 +1,4 @@
 {
-  "llvm-version": "24.0.0.2026110106+22f299a6",
-  "mlir-aie-version": "faa52d38f65c7bfa1366ccf6149269565299e385"
+  "llvm-version": "24.0.0.2026121607+22f299a6",
+  "mlir-aie-version": "71d6643b0d6ca0b404a0b19ad9cf54d5efb6fd83"
 }
