@@ -9,7 +9,7 @@
 
 High-level index of the leaf kernels validated for decoder-only LLM deployment on AMD NPU2 (Strix, AIE2P): which kernels are covered, which shapes have been tested, and the best measured performance. Per-kernel detail (datapath, tunable parameters, tolerances, how to reproduce) lives in `details/<KERNEL>.md`.
 
-This is **documentation, not executable code** — it records results produced by the `programming_examples/` kernels, run on real NPU2. See [`README.md`](README.md) for scope and methodology.
+It records results produced by the `programming_examples/` kernels, run on real NPU2. The `details/*.json` configs are also read at build time, through [`registry_lookup.py`](registry_lookup.py). See [`README.md`](README.md) for scope and methodology.
 
 **Status legend**: ✅ verified on real NPU2, accuracy in line with the bf16 standard · ⚠️ verified on real NPU2 but with a documented precision/coverage caveat · ❌ broken/missing
 

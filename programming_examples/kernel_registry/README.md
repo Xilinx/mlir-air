@@ -9,7 +9,7 @@
 
 A documentation database of the leaf kernels used to deploy decoder-only LLMs on AMD NPU2 (Strix, AIE2P): what kernels exist, what shapes have been validated, their tile configs, and measured accuracy + performance.
 
-This is **documentation, not executable code** — nothing here compiles or runs. It records results produced by the kernels under `programming_examples/`, measured on real NPU2 hardware.
+It records results produced by the kernels under `programming_examples/`, measured on real NPU2 hardware. Most of it is documentation. The exception is the `details/*.json` files: LLM model code reads them at build time, through [`registry_lookup.py`](registry_lookup.py), to get the best measured config for a shape.
 
 ## Scope
 
