@@ -4016,7 +4016,20 @@ void allocL2Buffers(AIE::DeviceOp m,
     L2MemrefToMemTileMap(m, memrefToTileMap);
     patterns.insert<AllocL2BuffersPattern>(ctx, memrefToTileMap,
                                            bufferToMemtileMap, BufferId);
-    (void)applyPatternsGreedily(m, std::move(patterns));
+    // L2 allocs sit outside the cores, whose bodies make up most of the
+    // device; leave those out of the worklist.
+    SmallVector<Operation *> ops;
+    m.getBody()->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<AIE::CoreOp>(op))
+        return WalkResult::skip();
+      ops.push_back(op);
+      return WalkResult::advance();
+    });
+    (void)applyOpPatternsGreedily(
+        ops, std::move(patterns),
+        GreedyRewriteConfig()
+            .setScope(&m.getRegion())
+            .setStrictness(GreedyRewriteStrictness::AnyOp));
   }
 
   // Remove L2 temporary buffer allocs now that
