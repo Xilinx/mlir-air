@@ -69,7 +69,7 @@ class LaunchContext:
         PENDING_TENSORS.clear()
         self.symbols = list(PENDING_SYMBOLS)
         PENDING_SYMBOLS.clear()
-        self._body = None
+        self._bodies = []
         self._module = None
         self._l1_peak = 0
 
@@ -81,10 +81,12 @@ class LaunchContext:
 
     @property
     def body(self):
+        """Register the launch body. A second body is a second air.launch in the
+        same kernel, run after the first and on the same tensors: what one
+        stage writes, the next reads, with one dispatch for all of them."""
+
         def decorator(fn):
-            if self._body is not None:
-                raise RuntimeError("launch body registered twice")
-            self._body = fn
+            self._bodies.append(fn)
             return fn
 
         return decorator
@@ -108,7 +110,7 @@ class LaunchContext:
         """Trace the body into an MLIR module (cached after the first call)."""
         if self._module is not None:
             return self._module
-        if self._body is None:
+        if not self._bodies:
             raise RuntimeError(
                 "launch has no body; decorate one with @launch.body before "
                 "calling mlir() or compile()"
@@ -155,10 +157,12 @@ class LaunchContext:
                     trace = Trace(self.tensors, module=module)
                     previous = set_active_trace(trace)
                     previous_target = set_target(self.target)
-                    state = LaunchState(self)
-                    previous_launch = set_launch(state)
+                    previous_launch = set_launch(None)
                     try:
-                        self._run_body(state)
+                        for body in self._bodies:
+                            state = LaunchState(self)
+                            set_launch(state)
+                            self._run_body(state, body)
                     finally:
                         set_launch(previous_launch)
                         self._l1_peak = trace.l1_peak
@@ -192,7 +196,7 @@ class LaunchContext:
                 f"in the kernel:\n{e}"
             ) from e
 
-    def _run_body(self, state):
+    def _run_body(self, state, body):
         """Run the launch body, opening air.launch first if this launch has a grid.
 
         With no grid there is nothing for air.launch to say, so nothing is
@@ -201,9 +205,9 @@ class LaunchContext:
         hand-written predecessor had.
         """
         n_expected = len(self.dims) + (1 if self.repeat is not None else 0)
-        if _positional_arity(self._body) != n_expected:
+        if _positional_arity(body) != n_expected:
             raise TypeError(
-                f"launch body takes {_positional_arity(self._body)} coordinate "
+                f"launch body takes {_positional_arity(body)} coordinate "
                 f"argument(s) but the launch iteration space is {n_expected}-D"
                 + (
                     "; a launch with no grid runs once and its body takes no "
@@ -219,7 +223,7 @@ class LaunchContext:
                 )
             )
         if not self.dims and self.repeat is None:
-            self._body()
+            body()
             return
         # air.launch takes as many sizes as it is given, and a 1-D grid pads to
         # two so that it emits what it always has. Three occurs: the attention
@@ -231,7 +235,7 @@ class LaunchContext:
             state,
             self.tensors,
             counts,
-            lambda: self._body(*state.coords, *([state.wave] if state.wave else [])),
+            lambda: body(*state.coords, *([state.wave] if state.wave else [])),
             repeat=self.repeat,
             attrs=self.attrs,
         )
@@ -302,6 +306,12 @@ class LaunchContext:
         """Compile through the XRT backend, returning a callable kernel."""
         module = self.build(target=target)
         self._check_interface()
+        if len(self._bodies) > 1 and output_format != "elf":
+            raise ValueError(
+                f"launch '{self.name}' has {len(self._bodies)} bodies, which run "
+                "as one dispatch only from an ELF: compile it with "
+                "output_format='elf'"
+            )
 
         from air.backend.xrt import XRTBackend
 
