@@ -7,8 +7,6 @@
 
 """air.api emits the same IR shape as the hand-written eltwise_add kernel."""
 
-from itertools import product
-
 from air import api as air
 from air.api.types import bf16, f32
 
@@ -22,7 +20,7 @@ def build(M, N, tile, herd_shape=None, dtype=bf16):
 
         @launch.body
         def _():
-            grid = product(range(0, M, tile), range(0, N, tile))
+            grid = [range(0, M, tile), range(0, N, tile)]
             with air.herd(grid, shape=herd_shape) as h:
 
                 @h.body
