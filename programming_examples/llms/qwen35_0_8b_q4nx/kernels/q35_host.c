@@ -127,7 +127,10 @@ void gdn_chunk_z(const uint16_t *lin, int ldl, const uint16_t *zs, int ldz,
   for (int task = 0; task < NV * (DK / VB); task++) {
     int h = task / (DK / VB), c0 = task % (DK / VB) * VB;
     int kh = h / (NV / NK);
-    _mm_setcsr(_mm_getcsr() | 0x8040); // flush denormals (decaying states)
+    // flush denormals (decaying states) in the rule only: MXCSR is the
+    // thread's, so restore it before the task returns
+    unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr | 0x8040);
     float S[DK][VB] __attribute__((aligned(64)));
     for (int a = 0; a < DK; a++)
       memcpy(S[a], state + ((long)h * DK + a) * DK + c0, sizeof(S[a]));
@@ -177,6 +180,7 @@ void gdn_chunk_z(const uint16_t *lin, int ldl, const uint16_t *zs, int ldz,
     }
     for (int a = 0; a < DK; a++)
       memcpy(state + ((long)h * DK + a) * DK + c0, S[a], sizeof(S[a]));
+    _mm_setcsr(csr);
   }
   // gated RMSNorm: bf16(rms(bf16(o))) * w * SiLU(z) (sigmoid(z) with
   // GDN_SIGMOID_GATE)
