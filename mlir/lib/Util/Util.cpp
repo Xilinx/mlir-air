@@ -3644,10 +3644,13 @@ LogicalResult air::canonicalizeWrapAndStrideList(
   }
 
   // If default data access pattern, then clear the offsets, sizes and strides.
+  // An unranked memref has volume 1 here: a one-element transfer from it at an
+  // offset moves that element, not the first one, and keeps its pattern.
   if (offsets.size() == 1 && sizes.size() == 1 && strides.size() == 1) {
     if (getConstantIntValue(offsets[0]) && getConstantIntValue(sizes[0]) &&
         getConstantIntValue(strides[0])) {
-      if (*getConstantIntValue(strides[0]) == 1 &&
+      if ((memref_volume != 1 || *getConstantIntValue(offsets[0]) == 0) &&
+          *getConstantIntValue(strides[0]) == 1 &&
           *getConstantIntValue(sizes[0]) == memref_volume) {
         offsets.erase(offsets.begin());
         sizes.erase(sizes.begin());
