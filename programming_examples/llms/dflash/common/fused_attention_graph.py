@@ -18,54 +18,6 @@ class ParallelAttentionGraph:
         )
         self.l1 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L1)
         self.l2 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L2)
-        self.qk = self.function(
-            "dflash_fused_qk",
-            [
-                self.mem(8192),
-                self.mem(4096),
-                self.mem(64),
-                self.mem(32, dtype=self.fp),
-                self.mem(768),
-                self.i32,
-                self.i32,
-                self.i32,
-                self.i32,
-            ],
-        )
-        self.pv = self.function(
-            "dflash_fused_pv",
-            [
-                self.mem(768),
-                self.mem(4096),
-                self.mem(4096, dtype=self.fp),
-                self.mem(64, dtype=self.fp),
-                self.i32,
-                self.i32,
-                self.i32,
-            ],
-        )
-        self.fin = self.function(
-            "attn_kv_fin_tile",
-            [
-                self.mem(4096, dtype=self.fp),
-                self.mem(64, dtype=self.fp),
-                self.mem(8192),
-                self.i32,
-            ],
-        )
-        self.copy = self.function("dflash_copy_query", [self.mem(8192), self.mem(4096)])
-        self.relayq = self.function(
-            "dflash_relay_query", [self.mem(8192), self.mem(8192)]
-        )
-        self.relayk = self.function(
-            "dflash_relay_key", [self.mem(8192), self.mem(8192)]
-        )
-        self.joinsend = self.function(
-            "dflash_join_send", [self.mem(768), self.mem(8192), self.i32]
-        )
-        self.joinrecv = self.function(
-            "dflash_join_receive", [self.mem(8192), self.mem(768), self.i32]
-        )
         f.channel_decl("parallel_attention_output", size=[4])
         f.channel_decl(
             "parallel_attention_cascade", size=[4], channel_type="npu_cascade"
@@ -78,6 +30,17 @@ class ParallelAttentionGraph:
                 ch = f.Channel(f"{name}{cu}", size=[1, 1], broadcast_shape=[1, 2])
                 ch.operation.attributes["air.shared_resident_ring"] = f.UnitAttr.get()
 
+    # each shard core's stack: the attention arithmetic's frame
+    STACK = 6656
+
+    def buffer(self, h, n, dtype=None, vector=32):
+        """An L1 buffer of the herd h, kept where it is allocated."""
+        b = self.f.air_api.alloc(
+            [n], dtype or self.f.api_types.bf16, scope=h.private(), vector=vector
+        )
+        b.value.owner.attributes["air.disable_alloc_sink"] = self.f.UnitAttr.get()
+        return b
+
     def mem(self, n, space=None, dtype=None):
         return self.f.MemRefType.get(
             [n], dtype or self.bf, memory_space=space or self.l1
@@ -88,9 +51,6 @@ class ParallelAttentionGraph:
 
     def ci(self, n):
         return self.f.arith.ConstantOp(self.f.IntegerAttr.get(self.i32, n), None).result
-
-    def function(self, name, args):
-        return self.f.extern(name, args, "attn_fused.ll", "merge")
 
     def query(self, slab, rows=None):
         f = self.f
@@ -131,7 +91,6 @@ class ParallelAttentionGraph:
     def emit(self, length, arm):
         f = self.f
         ix = self.ix
-        ci = self.ci
         for group in range(2):
 
             def memory(group=group):
@@ -199,197 +158,165 @@ class ParallelAttentionGraph:
 
             self.gate(arm, memory)
 
-            def relay(tx, ty, sx, sy, L, A, group=group):
-                def run():
-                    qi, ki, stage = [
-                        f.AllocOp(self.mem(8192), [], []) for _ in range(3)
-                    ]
-                    for buf in (qi, ki, stage):
-                        buf.operation.attributes["air.disable_alloc_sink"] = (
-                            f.UnitAttr.get()
-                        )
-                    frames = f.arith.addi(self.rounds(L), ix(2))
-                    for frame in f.for_(
-                        ix(0), f.arith.muli(frames, ix(f.BATCH // 8)), ix(1)
-                    ):
-                        local_frame = f.arith.remui(frame, frames)
-                        branch = f.IfOp(
-                            f.arith.cmpi(f.arith.CmpIPredicate.ult, local_frame, ix(2)),
-                            [],
-                            has_else=True,
-                        )
-                        with f.InsertionPoint(branch.thenRegion.blocks[0]):
-                            f.ChannelGet(f"pqcol{group}", qi)
-                            f.CallOp(self.relayq, [stage, qi])
-                            f.yield_([])
-                        with f.InsertionPoint(branch.elseRegion.blocks[0]):
-                            f.ChannelGet(f"pkcol{group}", ki)
-                            f.CallOp(self.relayk, [stage, ki])
-                            f.yield_([])
-                        f.ChannelPut(f"pqkout{group}", stage)
-                        f.yield_([])
-                    for buf in (stage, ki, qi):
-                        f.DeallocOp(buf)
-
-                self.gate(A, run)
-
-            rh = f.herd(name=f"qk_relay{group}", sizes=[1, 1], operands=[length, arm])(
-                relay
-            )
-            rh.attributes["x_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 2 if group == 0 else 5
-            )
-            rh.attributes["y_loc"] = f.IntegerAttr.get(f.T.i64(), 4)
+            self.relay(group, length, arm)
 
         for cu in range(4):
+            self.shard(cu, length, arm)
 
-            def shard(tx, ty, sx, sy, L, A, cu=cu):
-                def run():
-                    # Each wave owns its query/output slab until output DMA
-                    # releases it; the next wave must not overwrite pending output.
-                    for wave_id in f.for_(ix(0), ix(f.BATCH // 8), ix(1)):
-                        types = [self.mem(n) for n in (4096, 4096, 64)] + [
-                            self.mem(32, dtype=self.fp),
-                            self.mem(768),
-                            self.mem(4096, dtype=self.fp),
-                            self.mem(64, dtype=self.fp),
-                            self.mem(8192),
-                        ]
-                        k, v, m, c, s, y, l, o = [f.AllocOp(t, [], []) for t in types]
-                        # The joining core receives the cascade into its own
-                        # buffer: s is the sending core's, and a put and a get
-                        # on one buffer in the two branches cannot be ordered.
-                        r = f.AllocOp(self.mem(768), [], [])
-                        q = o  # Query storage is dead when the joined output is formed.
-                        for buf in (q, k, v, m, c, s, r, y, l, o):
-                            buf.operation.attributes["air.disable_alloc_sink"] = (
-                                f.UnitAttr.get()
-                            )
-                        first = f.arith.muli(f.arith.index_cast(self.i32, ty), ci(4))
-                        frames = f.arith.addi(self.rounds(L), ix(2))
-                        for local_frame in f.for_(ix(0), frames, ix(1)):
-                            wave = f.arith.index_cast(self.i32, wave_id)
-                            delta = (
-                                f.arith.addi(first, f.arith.muli(wave, ci(8)))
-                                if f.CAUSAL
-                                else ci(f.BATCH - 1)
-                            )
-                            mask_length = f.arith.addi(L, delta)
+    def relay(self, group, length, arm):
+        """KV group `group`'s relay core: per wave the two query frames, then
+        the key blocks, onto its two shards' memory tile stage."""
+        f, ix = self.f, self.ix
+        air_api = f.air_api
+        from common import attn_ops
 
-                            def consume_value(block):
-                                f.ChannelGet(f"pv{cu}", v, indices=[ix(0), ty])
-                                f.CallOp(
-                                    self.pv,
-                                    [
-                                        s,
-                                        v,
-                                        y,
-                                        l,
-                                        block,
-                                        mask_length,
-                                        ci(int(f.CAUSAL)),
-                                    ],
-                                )
+        h = air_api.herd(
+            range(1),
+            name=f"qk_relay{group}",
+            at=(2 if group == 0 else 5, 4),
+            params=[air_api.rtp(length), air_api.rtp(arm)],
+        )
 
-                            f.ChannelGet(f"pk{cu}", k, indices=[ix(0), ty])
-                            branch = f.IfOp(
-                                f.arith.cmpi(
-                                    f.arith.CmpIPredicate.ult, local_frame, ix(2)
-                                ),
-                                [],
-                                has_else=True,
-                            )
-                            with f.InsertionPoint(branch.thenRegion.blocks[0]):
-                                keep = f.IfOp(
-                                    f.arith.cmpi(
-                                        f.arith.CmpIPredicate.eq, local_frame, ty
-                                    ),
-                                    [],
-                                    has_else=False,
-                                )
-                                with f.InsertionPoint(keep.thenRegion.blocks[0]):
-                                    f.CallOp(self.copy, [q, k])
-                                    f.yield_([])
-                                f.yield_([])
-                            with f.InsertionPoint(branch.elseRegion.blocks[0]):
-                                block = f.arith.index_cast(
-                                    self.i32, f.arith.subi(local_frame, ix(2))
-                                )
-                                f.CallOp(
-                                    self.qk,
-                                    [
-                                        q,
-                                        k,
-                                        m,
-                                        c,
-                                        s,
-                                        block,
-                                        mask_length,
-                                        ci(0),
-                                        ci(int(f.CAUSAL)),
-                                    ],
-                                )
-                                if not f.EARLY_KEY_RELEASE:
-                                    consume_value(block)
-                                f.yield_([])
-                            if f.EARLY_KEY_RELEASE:
-                                # Finish K's last-use region before acquiring V.
-                                consume = f.IfOp(
-                                    f.arith.cmpi(
-                                        f.arith.CmpIPredicate.uge, local_frame, ix(2)
-                                    ),
-                                    [],
-                                    has_else=False,
-                                )
-                                with f.InsertionPoint(consume.thenRegion.blocks[0]):
-                                    block = f.arith.index_cast(
-                                        self.i32, f.arith.subi(local_frame, ix(2))
-                                    )
-                                    consume_value(block)
-                                    f.yield_([])
-                            f.yield_([])
-                        f.CallOp(self.fin, [y, l, o, first])
-                        join = f.IfOp(
-                            f.arith.cmpi(f.arith.CmpIPredicate.eq, ty, ix(1)),
-                            [],
-                            has_else=True,
-                        )
-                        with f.InsertionPoint(join.thenRegion.blocks[0]):
-                            for part in f.for_(ix(0), ix(8), ix(1)):
-                                f.CallOp(
-                                    self.joinsend,
-                                    [s, o, f.arith.index_cast(self.i32, part)],
-                                )
-                                f.ChannelPut(
-                                    "parallel_attention_cascade", s, indices=[ix(cu)]
-                                )
-                                f.yield_([])
-                            f.yield_([])
-                        with f.InsertionPoint(join.elseRegion.blocks[0]):
-                            for part in f.for_(ix(0), ix(8), ix(1)):
-                                f.ChannelGet(
-                                    "parallel_attention_cascade", r, indices=[ix(cu)]
-                                )
-                                f.CallOp(
-                                    self.joinrecv,
-                                    [o, r, f.arith.index_cast(self.i32, part)],
-                                )
-                                f.yield_([])
-                            f.ChannelPut(
-                                "parallel_attention_output", o, indices=[ix(cu)]
-                            )
-                            f.yield_([])
-                        for buf in (o, l, y, r, s, c, m, v, k):
-                            f.DeallocOp(buf)
+        @h.body
+        def _(tx):
+            L, A = h.params[0].value, h.params[1].value
+            qi, ki, stage = [self.buffer(h, 8192) for _ in range(3)]
+
+            def run():
+                frames = f.arith.addi(self.rounds(L), ix(2))
+                for frame in f.for_(
+                    ix(0), f.arith.muli(frames, ix(f.BATCH // 8)), ix(1)
+                ):
+                    local_frame = f.arith.remui(frame, frames)
+                    branch = f.IfOp(
+                        f.arith.cmpi(f.arith.CmpIPredicate.ult, local_frame, ix(2)),
+                        [],
+                        has_else=True,
+                    )
+                    with f.InsertionPoint(branch.thenRegion.blocks[0]):
+                        f.ChannelGet(f"pqcol{group}", qi.value)
+                        attn_ops.relay_query(stage, qi)
                         f.yield_([])
+                    with f.InsertionPoint(branch.elseRegion.blocks[0]):
+                        f.ChannelGet(f"pkcol{group}", ki.value)
+                        attn_ops.relay_key(stage, ki)
+                        f.yield_([])
+                    f.ChannelPut(f"pqkout{group}", stage.value)
+                    f.yield_([])
 
-                self.gate(A, run)
+            self.gate(A, run)
+            for b in (stage, ki, qi):
+                air_api.dealloc(b)
 
-            core = f.herd(
-                name=f"attention_shards{cu}", sizes=[1, 2], operands=[length, arm]
-            )(shard)
-            core.attributes["x_loc"] = f.IntegerAttr.get(f.T.i64(), 3 + cu // 2)
-            core.attributes["y_loc"] = f.IntegerAttr.get(f.T.i64(), 2 + 2 * (cu % 2))
+    def shard(self, cu, length, arm):
+        """Shard cu's two cores, four queries of its eight heads each; the
+        second joins its output rows into the first's over the cascade."""
+        f, ix = self.f, self.ix
+        air_api, api_types = f.air_api, f.api_types
+        from air.api import ops
+        from air.api._index import coerce_index, materialize_index
+        from common import attn_ops
+
+        causal = int(f.CAUSAL)
+        h = air_api.herd(
+            [range(1), range(2)],
+            name=f"attention_shards{cu}",
+            shape=(1, 2),
+            at=(3 + cu // 2, 2 + 2 * (cu % 2)),
+            rounding_mode="to_nearest_even",
+            params=[air_api.rtp(length), air_api.rtp(arm)],
+            stack_size=self.STACK,
+        )
+
+        @h.body
+        def _(tx, ty):
+            L, A = h.params[0].value, h.params[1].value
+            k, v, o = self.buffer(h, 4096), self.buffer(h, 4096), self.buffer(h, 8192)
+            s, r = self.buffer(h, 768), self.buffer(h, 768)
+            # the running max, corrections and denominators are read 16 lanes
+            # at a time
+            m = self.buffer(h, 64, vector=16)
+            c = self.buffer(h, 32, api_types.f32, vector=16)
+            den = self.buffer(h, 64, api_types.i32, vector=16)
+            y, y2 = self.buffer(h, 2048, api_types.f32), self.buffer(
+                h, 2048, api_types.f32
+            )
+            sc = attn_ops.Scratch(h.private(), causal)
+            # The query lives in the output's first half until the output is
+            # formed.
+            q = o[0:4096]
+            first = ty * 4
+            ty_v = materialize_index(ty)
+            length_i = coerce_index(h.params[0])
+
+            def run():
+                # Each wave owns its query/output slab until output DMA
+                # releases it; the next wave must not overwrite pending output.
+                for wave in f.for_(ix(0), ix(f.BATCH // 8), ix(1)):
+                    mask_length = (
+                        length_i + first + coerce_index(wave) * 8
+                        if causal
+                        else length_i + (f.BATCH - 1)
+                    )
+                    frames = f.arith.addi(self.rounds(L), ix(2))
+                    for local_frame in f.for_(ix(0), frames, ix(1)):
+                        frame = coerce_index(local_frame)
+                        block = frame - 2
+
+                        def consume_value():
+                            f.ChannelGet(f"pv{cu}", v.value, indices=[ix(0), ty_v])
+                            attn_ops.pv_tile(
+                                s,
+                                v,
+                                y,
+                                y2,
+                                den,
+                                c,
+                                block,
+                                mask_length,
+                                causal,
+                                sc,
+                                reuse=bool(f.PV_REUSE),
+                            )
+
+                        f.ChannelGet(f"pk{cu}", k.value, indices=[ix(0), ty_v])
+                        with ops.branch(frame < 2) as head:
+                            with ops.branch(frame == ty):
+                                attn_ops.copy_query(o, k)
+                        with head.otherwise():
+                            attn_ops.qk_tile(
+                                q, k, m, c, s, block, mask_length, causal, sc
+                            )
+                            if not f.EARLY_KEY_RELEASE:
+                                consume_value()
+                        if f.EARLY_KEY_RELEASE:
+                            # Finish K's last-use region before acquiring V.
+                            with ops.branch(frame >= 2):
+                                consume_value()
+                        f.yield_([])
+                    attn_ops.fin_tile(y, y2, den, o, first, sc)
+                    with ops.branch(ty == 1) as send:
+                        for part in f.for_(ix(0), ix(8), ix(1)):
+                            attn_ops.join_send(s, o, coerce_index(part))
+                            f.ChannelPut(
+                                "parallel_attention_cascade", s.value, indices=[ix(cu)]
+                            )
+                            f.yield_([])
+                    with send.otherwise():
+                        for part in f.for_(ix(0), ix(8), ix(1)):
+                            f.ChannelGet(
+                                "parallel_attention_cascade", r.value, indices=[ix(cu)]
+                            )
+                            attn_ops.join_receive(o, r, coerce_index(part))
+                            f.yield_([])
+                        f.ChannelPut(
+                            "parallel_attention_output", o.value, indices=[ix(cu)]
+                        )
+                    f.yield_([])
+
+            self.gate(A, run)
+            for b in (den, y2, y, c, m, r, s, o, v, k):
+                air_api.dealloc(b)
 
     def gather(self, slab):
         f = self.f

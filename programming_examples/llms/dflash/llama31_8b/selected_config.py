@@ -22,7 +22,6 @@ def selected_config(role: str, block_size: int = BATCH) -> TargetConfig:
         role=role,
         batch=block_size,
         projection_schedule="2x2" if block_size == 16 else "groups",
-        attention_native_key=block_size == 16,
         attention_early_key_release=block_size == 16,
         attention_pv_reuse=block_size == 16,
         capacity=CAPACITY,

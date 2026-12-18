@@ -89,7 +89,7 @@ package-resolved `aircc`, which runs passes in-process; replacing only
 - `owner_ops.py`: the owners' RMS factors, normalized chunks, residual
   updates and bit-preserving input/output copies.
 - `build_target.py`: normal compilation and manifests. Model entry scripts
-  provide the role-specific configuration and kernel defines.
+  provide the role-specific configuration.
 - `check_decoder.py`, `verify_loop.py`, `check_model.py`: shared state,
   matching-arithmetic sequential-loop, and HF mutual-top-5 checks.
 

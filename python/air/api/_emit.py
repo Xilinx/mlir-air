@@ -1121,21 +1121,38 @@ def _emit_scatter(view, expr, flat, _flat_memref):
 
     def _read_view(leaf, region):
         """One trip's lanes of a view leaf: each distinct run of consecutive
-        addresses read once, the lanes assembled by vector.shuffle."""
+        addresses read once, and each run of one address repeated (a broadcast
+        axis) one element splat; the lanes assembled by vector.shuffle."""
         v = leaf.view
         at = _view_addresses(v)[start_of["lane"] : start_of["lane"] + width]
         runs = [[0]]
         for lane in range(1, width):
-            if at[lane] == at[runs[-1][-1]] + 1:
-                runs[-1].append(lane)
+            run = runs[-1]
+            step = at[lane] - at[run[-1]]
+            if step in (0, 1) and (len(run) == 1 or at[run[1]] - at[run[0]] == step):
+                run.append(lane)
             else:
                 runs.append([lane])
         vbase = _view_base(v)
         vmem = _flat_memref(v.buffer)
         reads = shared_reads.setdefault(("view", _read_key(leaf)), {})
+
+        def splat(run):
+            return len(run) > 1 and at[run[1]] == at[run[0]]
+
         for run in runs:
-            key = (at[run[0]], len(run))
-            if key not in reads:
+            key = (at[run[0]], len(run), splat(run))
+            if key not in reads and key[2]:
+                addr = (
+                    vbase
+                    if not key[0]
+                    else _result(arith.AddIOp(vbase, _index_constant(key[0])))
+                )
+                one = _result(memref_load(vmem, [addr]))
+                reads[key] = _result(
+                    broadcast(VectorType.get([key[1]], region.ety), one)
+                )
+            elif key not in reads:
                 _require_aligned(
                     _view_start(v), key[0], key[1], region.ety.width, "read of a view"
                 )
@@ -1154,7 +1171,7 @@ def _emit_scatter(view, expr, flat, _flat_memref):
                         [True],
                     )
                 )
-        parts = [reads[at[run[0]], len(run)] for run in runs]
+        parts = [reads[at[run[0]], len(run), splat(run)] for run in runs]
         if len(parts) == 1:
             return parts[0]
         # concatenate pairwise until one vector of `width` lanes is left

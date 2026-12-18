@@ -17,7 +17,9 @@ from air.api import ops
 from air.api.types import bf16, f32
 
 
-def build(body, x_shape=(32, 8, 8), w_shape=(8192,), acc_shape=(4, 8, 8)):
+def build(
+    body, x_shape=(32, 8, 8), w_shape=(8192,), acc_shape=(4, 8, 8), acc_vector=None
+):
     out = air.tensor(list(acc_shape), f32)
 
     with air.launch(name="dot", target="npu2") as launch:
@@ -31,7 +33,12 @@ def build(body, x_shape=(32, 8, 8), w_shape=(8192,), acc_shape=(4, 8, 8)):
                     p = h.private()
                     x = air.alloc(list(x_shape), bf16, scope=p)
                     w = air.alloc(list(w_shape), bf16, scope=p)
-                    acc = air.alloc(list(acc_shape), f32, scope=p)
+                    acc = air.alloc(
+                        list(acc_shape),
+                        f32,
+                        scope=p,
+                        **({"vector": acc_vector} if acc_vector else {}),
+                    )
                     body(x, w, acc)
                     air.ops.store(acc, out)
 
@@ -62,7 +69,7 @@ def rows_by_half(x, w, acc):
 # CHECK: scf.for %[[R:.*]] = %c0{{.*}} to %c2 step
 # CHECK: vector.transfer_read {{.*}} vector<64xf32>
 # CHECK: vector.transfer_read {{.*}} vector<64xf32>
-# CHECK: scf.for {{.*}} = %c0{{.*}} to %c32 step %c1{{.*}} iter_args({{.*}}) -> (vector<8x8xf32>, vector<8x8xf32>)
+# CHECK: scf.for {{.*}} = %c0{{.*}} to %c32{{.*}} step %c1{{.*}} iter_args({{.*}}) -> (vector<8x8xf32>, vector<8x8xf32>)
 # CHECK: vector.transfer_read {{.*}} vector<64xbf16>
 # CHECK: vector.transfer_read {{.*}} vector<128xbf16>
 # CHECK: vector.shuffle {{.*}} [0, 1, 2, 3, 4, 5, 6, 7, 16, 17
@@ -134,5 +141,94 @@ def scattered_b():
             w.reshape(2, 32, 8, 2, 8).transpose(3, 0, 1, 2, 4),
             acc=acc.reshape(2, 2, 1, 8, 8),
             inline=True,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: short_k_unrolled
+# Two K steps are two contractions in line: no K loop.
+# CHECK-NOT: scf.for
+# CHECK-COUNT-2: vector.contract
+# CHECK-NOT: scf.for
+# CHECK-LABEL: TEST: transposed_a_block
+@run
+def short_k_unrolled():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(2, 1, 8, 8), w.reshape(1, 2, 8, 8), acc=acc, inline=True
+            ),
+            x_shape=(128,),
+            w_shape=(128,),
+            acc_shape=(1, 1, 8, 8),
+        )
+    )
+
+
+# A transposed a block is one contiguous read put in order by a shuffle.
+# CHECK: scf.for {{.*}} to %c4
+# CHECK: vector.transfer_read {{.*}} vector<64xbf16>
+# CHECK-NEXT: vector.shuffle {{.*}} [0, 8, 16, 24, 32, 40, 48, 56, 1, 9,
+# CHECK: vector.contract
+@run
+def transposed_a_block():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(4, 1, 8, 8).transpose(0, 1, 3, 2),
+                w.reshape(1, 4, 8, 8),
+                acc=acc,
+                inline=True,
+            ),
+            x_shape=(256,),
+            w_shape=(256,),
+            acc_shape=(1, 1, 8, 8),
+        )
+    )
+
+
+# CHECK-LABEL: TEST: acc_at_vector_width
+# An acc buffer whose vector width fills an accumulator register, 32 f32
+# lanes, moves its blocks at that width.
+# CHECK-COUNT-2: vector.transfer_read {{.*}} vector<32xf32>
+# CHECK: vector.contract
+# CHECK-COUNT-2: vector.transfer_write {{.*}} vector<32xf32>
+@run
+def acc_at_vector_width():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(4, 1, 8, 8),
+                w.reshape(1, 4, 8, 8),
+                acc=acc.reshape(1, 1, 8, 8),
+                inline=True,
+            ),
+            x_shape=(256,),
+            w_shape=(256,),
+            acc_shape=(64,),
+            acc_vector=32,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: acc_not_halved
+# Three accumulator registers do not halve evenly: the block moves whole.
+# CHECK: vector.transfer_read {{.*}} vector<96xf32>
+# CHECK: vector.contract
+# CHECK: vector.transfer_write {{.*}} vector<96xf32>
+@run
+def acc_not_halved():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(4, 1, 8, 8),
+                w.reshape(1, 4, 8, 12),
+                acc=acc.reshape(1, 1, 8, 12),
+                inline=True,
+            ),
+            x_shape=(256,),
+            w_shape=(384,),
+            acc_shape=(96,),
+            acc_vector=32,
         )
     )

@@ -56,10 +56,6 @@ def draft_environment(config, length):
 target_config.builder_environment = draft_environment
 
 
-def kernel_defines(cfg):
-    return ["-DMODEL_TYPE=QWEN3_4B"]
-
-
 def _identity(kind, model_dir):
     """The shared builder's identity over the graph it builds (qwen3_4b's),
     plus this file, which sets the drafter's geometry."""
@@ -76,4 +72,4 @@ if __name__ == "__main__":
     # which the shared paths module resolves to this directory.
     target_config.HERE = QWEN
     build_target.build_identity = _identity
-    main(target_config, selected_config, kernel_defines=kernel_defines)
+    main(target_config, selected_config)
