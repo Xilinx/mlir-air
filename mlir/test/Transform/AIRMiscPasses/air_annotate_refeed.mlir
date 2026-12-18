@@ -335,3 +335,71 @@ func.func @l2_no_alloc(%m: memref<64xi32, 1>) {
   }
   return
 }
+
+// -----
+
+// A memtile buffer filled before a loop and sent on every trip of it, beside
+// other transfers (so the loop stays): 4 sends a fill land on the alloc.
+// CHECK-LABEL: @resident_reads
+// CHECK: memref.alloc() {air.refeed_count = 4 : i32} : memref<64xi32, 1>
+// CHECK: scf.for
+// CHECK: air.channel.put @out[] (%{{.*}}[] [] [])
+air.channel @in [1]
+air.channel @in2 [1]
+air.channel @out [1]
+func.func @resident_reads() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %b = memref.alloc() : memref<64xi32, 1>
+  %m = memref.alloc() : memref<64xi32, 1>
+  air.channel.get @in[] (%b[] [] []) : (memref<64xi32, 1>)
+  scf.for %i = %c0 to %c4 step %c1 {
+    air.channel.get @in2[] (%m[] [] []) : (memref<64xi32, 1>)
+    air.channel.put @out[] (%m[] [] []) : (memref<64xi32, 1>)
+    air.channel.put @out[] (%b[] [] []) : (memref<64xi32, 1>)
+  }
+  return
+}
+
+// -----
+
+// The fill inside the loop: one send a fill, nothing to record.
+// CHECK-LABEL: @refilled
+// CHECK-NOT: air.refeed_count
+// CHECK: return
+air.channel @in [1]
+air.channel @out [1]
+func.func @refilled() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %b = memref.alloc() : memref<64xi32, 1>
+  scf.for %i = %c0 to %c4 step %c1 {
+    air.channel.get @in[] (%b[] [] []) : (memref<64xi32, 1>)
+    air.channel.put @out[] (%b[] [] []) : (memref<64xi32, 1>)
+  }
+  return
+}
+
+// -----
+
+// Filled in two transfers and re-sent four times: warned, since air-to-aie
+// would let the sends start after the first transfer.
+// CHECK-LABEL: @pieced_fill
+air.channel @in [1]
+air.channel @out [1]
+func.func @pieced_fill() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c32 = arith.constant 32 : index
+  // expected-warning @+1 {{this memtile buffer is filled in 2 transfers and sent 4 times a fill}}
+  %b = memref.alloc() : memref<64xi32, 1>
+  air.channel.get @in[] (%b[%c0] [%c32] [%c1]) : (memref<64xi32, 1>)
+  air.channel.get @in[] (%b[%c32] [%c32] [%c1]) : (memref<64xi32, 1>)
+  scf.for %i = %c0 to %c4 step %c1 {
+    air.channel.put @out[] (%b[] [] []) : (memref<64xi32, 1>)
+  }
+  return
+}
