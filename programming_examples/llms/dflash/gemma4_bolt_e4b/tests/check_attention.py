@@ -15,7 +15,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -122,35 +121,8 @@ def module(cap, window):
     return lch.build()
 
 
-def compile_kernel(out):
-    clang = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin/clang++"
-    cmd = [
-        str(clang),
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-Wno-parentheses",
-        "-Wno-attributes",
-        "-Wno-macro-redefined",
-        "-Wno-deprecated-declarations",
-        "-DNDEBUG",
-        "-DMODEL_TYPE=GEMMA4_E4B",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        "-I" + str(Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"),
-        "-I" + str(EXAMPLES / "fused_decode/kernels"),
-        "-I" + str(EXAMPLES / "fused_decode/models"),
-        "-O2",
-        "-c",
-        str(HERE / "kernels/attn_b8.cc"),
-        "-o",
-        str(out / "attn_b8.o"),
-    ]
-    subprocess.run(cmd, check=True)
-
-
 def build(out, cap, window):
     out.mkdir(parents=True, exist_ok=True)
-    compile_kernel(out)
     mod = module(cap, window)
     assert mod.operation.verify()
     from air.backend.xrt import XRTBackend

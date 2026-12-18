@@ -31,9 +31,9 @@ Each layer class streams only its real weights (`b8_config.class_geometry`):
 - the projection cores keep the build's rounds and x blocks and take no
   weights past their class's, and no x for a round without weights.
 
-Attention (`attention_graph.py`, `kernels/attn_b8.cc`) runs four shards per KV
-head; each shard computes two tokens' four query heads, eight rows of an
-`mmul<8,8,8>`. K and V stream from DDR in eight-key blocks through ring memory
+Attention (`attention_graph.py`, `attention_ops.py`) runs four shards per KV
+head; each shard computes two tokens' four query heads, eight rows of an 8x8
+block product. K and V stream from DDR in eight-key blocks through ring memory
 tiles. The softmax's running max moves only when a score passes it by a fixed
 margin, so the output's rescale is rare.
 
@@ -73,7 +73,7 @@ is the block's embeddings, its per-layer inputs and its rope rows.
 
 | File | Role |
 |---|---|
-| `b8_config.py`, `b8_graph.py`, `attention_graph.py`, `kernels/` | Target geometry, graph and kernels |
+| `b8_config.py`, `b8_graph.py`, `attention_graph.py`, `attention_ops.py` | Target geometry, graph and attention arithmetic |
 | `build_target.py`, `build_draft.py`, `build_baseline.py`, `npu_prefill.py` | Builds |
 | `weights_b8.py` | Target weight packing and host inputs |
 | `target_runtime.py` | Target runtime and the shared loop's decoder constructor |

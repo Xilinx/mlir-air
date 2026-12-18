@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Gemma4 attention of the eight-token decoder (kernels/attn_b8.cc).
+"""Gemma4 attention of the eight-token decoder (attention_ops.py).
 
 Each KV head has one shard per two tokens; a shard computes two tokens' four
 query heads.
@@ -14,6 +14,10 @@ Q frames are read from DDR, where the rope core's output lands in frame
 order, [shard][token][q head % 4][KV head][DH]; tests/check_attention.py
 checks this graph on its own.
 """
+
+from air import api as air_api
+from air.api import ops
+from air.api.types import bf16, f32
 
 TOKENS_PER_SHARD = 2
 Q_PER_KV = 4
@@ -50,21 +54,6 @@ class GemmaAttention:
         self.l2 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L2)
         self.rw = kv_heads * dh  # one KV row
         self.frame = 8 * dh  # eight keys of one head, or one shard's Q
-        n = self.frame
-        self.start = self.function(
-            "g8_start",
-            [self.mem(n), self.mem(n), self.mem(n, self.fp)]
-            + [self.mem(16, self.fp)] * 2,
-        )
-        self.block = self.function(
-            "g8_block",
-            [self.mem(n)] * 3
-            + [self.mem(n, self.fp), self.mem(16, self.fp), self.mem(16, self.fp)]
-            + [self.i32, self.i32, self.i32],
-        )
-        self.finish = self.function(
-            "g8_finish", [self.mem(n, self.fp), self.mem(16, self.fp), self.mem(n)]
-        )
         for st in range(self.reqs):
             f.channel_decl(self.stream("inK", st), size=[1])
             f.channel_decl(self.stream("inV", st), size=[1])
@@ -94,9 +83,6 @@ class GemmaAttention:
 
     def ci(self, n):
         return self.f.arith.ConstantOp(self.f.IntegerAttr.get(self.i32, n), None).result
-
-    def function(self, name, args):
-        return self.f.extern(name, args, "attn_b8.o")
 
     def blocks(self, length):
         """Eight-key blocks a stream's last token sees: length + tokens - 1
@@ -219,95 +205,91 @@ class GemmaAttention:
         self.gate(arm, rings)
 
         for h in range(self.kv):
-
-            def shard(tx, ty, sx, sy, *ops, h=h):
-                *Ls, A, W = ops
-
-                def run():
-                    n = self.frame
-                    kb = f.AllocOp(self.mem(n), [], [])
-                    vb = f.AllocOp(self.mem(n), [], [])
-                    qs = f.AllocOp(self.mem(n), [], [])
-                    y = f.AllocOp(self.mem(n, self.fp), [], [])
-                    m = f.AllocOp(self.mem(16, self.fp), [], [])
-                    ls = f.AllocOp(self.mem(16, self.fp), [], [])
-                    if self.reqs > 1:
-                        # this shard's request: its own length
-                        L = Ls[0]
-                        for st in range(1, self.reqs):
-                            L = f.arith.select(
-                                f.arith.cmpi(f.arith.CmpIPredicate.eq, ty, ix(st)),
-                                Ls[st],
-                                L,
-                            )
-                        vis = L
-                    else:
-                        (L,) = Ls
-                        vis = f.arith.addi(
-                            L, f.arith.muli(f.arith.index_cast(self.i32, ty), ci(2))
-                        )
-                    nq = self.stream_frames
-                    # one get on K's channel for every frame: a runtime trip
-                    # count cannot share the channel with another
-                    b0 = self.first_block(L, W)
-                    frames = f.arith.addi(f.arith.subi(self.blocks(L), b0), ix(nq))
-                    for fr in f.for_(ix(0), frames, ix(1)):
-                        f.ChannelGet(f"pk{h}", kb, indices=[tx, ty])
-                        is_q = f.IfOp(
-                            f.arith.cmpi(f.arith.CmpIPredicate.ult, fr, ix(nq)),
-                            [],
-                            has_else=True,
-                        )
-                        with f.InsertionPoint(is_q.thenRegion.blocks[0]):
-                            # a stream of its own carries one frame, this shard's
-                            mine = f.IfOp(
-                                f.arith.cmpi(
-                                    f.arith.CmpIPredicate.eq,
-                                    fr,
-                                    ix(0) if self.reqs > 1 else ty,
-                                ),
-                                [],
-                                has_else=False,
-                            )
-                            with f.InsertionPoint(mine.thenRegion.blocks[0]):
-                                f.CallOp(self.start, [kb, qs, y, m, ls])
-                                f.yield_([])
-                            f.yield_([])
-                        with f.InsertionPoint(is_q.elseRegion.blocks[0]):
-                            f.ChannelGet(f"pv{h}", vb, indices=[tx, ty])
-                            b = f.arith.index_cast(
-                                self.i32, f.arith.addi(f.arith.subi(fr, ix(nq)), b0)
-                            )
-                            f.CallOp(self.block, [qs, kb, vb, y, m, ls, b, vis, W])
-                            f.yield_([])
-                        f.yield_([])
-                    f.CallOp(self.finish, [y, ls, kb])
-                    if self.reqs > 1:
-                        # the token's four heads; the frame's other half is
-                        # padding
-                        f.ChannelPut(
-                            f"po{h}",
-                            kb,
-                            indices=[tx, ty],
-                            offsets=[ix(0)],
-                            sizes=[ix(Q_PER_KV * self.dh)],
-                            strides=[ix(1)],
-                        )
-                    else:
-                        f.ChannelPut(f"po{h}", kb, indices=[tx, ty])
-                    for buf in (kb, vb, qs, y, m, ls):
-                        f.DeallocOp(buf)
-
-                self.gate(A, run)
-
-            hd = f.herd(
+            hd = air_api.herd(
+                [range(1), range(self.shards)],
                 name=f"attn_h{h}",
-                sizes=[1, self.shards],
-                operands=list(lengths) + [arm, window],
-            )(shard)
-            hd.attributes["link_with"] = f.StringAttr.get("attn_b8.o")
-            hd.attributes["x_loc"] = f.IntegerAttr.get(f.T.i64(), self.cols[h])
-            hd.attributes["y_loc"] = f.IntegerAttr.get(f.T.i64(), 2)
+                shape=(1, self.shards),
+                at=(self.cols[h], 2),
+                rounding_mode="to_nearest_even",
+                params=[air_api.rtp(n) for n in lengths]
+                + [air_api.rtp(arm), air_api.rtp(window)],
+            )
+            self.shard(hd, h)
+
+    def shard(self, hd, h):
+        """KV head h's shards: each keeps its Q frame, takes the K and V
+        blocks its tokens see, and sends its rows' outputs."""
+        f, ix = self.f, self.ix
+        from air.api._index import coerce_index, materialize_index
+        import attention_ops
+
+        @hd.body
+        def _(tx, ty):
+            *Ls, A, W = (p.value for p in hd.params)
+            scope = hd.private()
+
+            def buf(n, dtype=bf16, vector=32):
+                return air_api.alloc([n], dtype, scope=scope, vector=vector)
+
+            n = self.frame
+            kb, vb, qs = buf(n), buf(n), buf(n)
+            y = buf(n, f32)
+            m, ls = buf(16, f32, 16), buf(16, f32, 16)
+            sc = attention_ops.Scratch(scope)
+            tx_v, ty_v = materialize_index(tx), materialize_index(ty)
+
+            def run():
+                if self.reqs > 1:
+                    # this shard's request: its own length
+                    L = Ls[0]
+                    for st in range(1, self.reqs):
+                        L = f.arith.select(
+                            f.arith.cmpi(f.arith.CmpIPredicate.eq, ty_v, ix(st)),
+                            Ls[st],
+                            L,
+                        )
+                    visible = coerce_index(f.arith.index_cast(f.IndexType.get(), L))
+                else:
+                    (L,) = Ls
+                    visible = coerce_index(hd.params[0]) + ty * 2
+                window = coerce_index(hd.params[-1])
+                nq = self.stream_frames
+                # one get on K's channel for every frame: a runtime trip
+                # count cannot share the channel with another
+                b0 = self.first_block(L, W)
+                frames = f.arith.addi(f.arith.subi(self.blocks(L), b0), ix(nq))
+                for fr in f.for_(ix(0), frames, ix(1)):
+                    f.ChannelGet(f"pk{h}", kb.value, indices=[tx_v, ty_v])
+                    frame = coerce_index(fr)
+                    with ops.branch(frame < nq) as is_q:
+                        # a stream of its own carries one frame, this shard's
+                        with ops.branch(frame == (0 if self.reqs > 1 else ty)):
+                            attention_ops.start(kb, qs, y, m, ls, sc)
+                    with is_q.otherwise():
+                        f.ChannelGet(f"pv{h}", vb.value, indices=[tx_v, ty_v])
+                        block = frame - nq + coerce_index(b0)
+                        attention_ops.block(
+                            qs, kb, vb, y, m, ls, block, visible, window, sc
+                        )
+                    f.yield_([])
+                attention_ops.finish(y, ls, kb, sc)
+                if self.reqs > 1:
+                    # the token's four heads; the frame's other half is
+                    # padding
+                    f.ChannelPut(
+                        f"po{h}",
+                        kb.value,
+                        indices=[tx_v, ty_v],
+                        offsets=[ix(0)],
+                        sizes=[ix(Q_PER_KV * self.dh)],
+                        strides=[ix(1)],
+                    )
+                else:
+                    f.ChannelPut(f"po{h}", kb.value, indices=[tx_v, ty_v])
+
+            self.gate(A, run)
+            for b in (ls, m, y, qs, vb, kb):
+                air_api.dealloc(b)
 
     def gather(self, slab, qrow):
         """Every shard's output into slab, [token][half][q head][DH / 2]:
