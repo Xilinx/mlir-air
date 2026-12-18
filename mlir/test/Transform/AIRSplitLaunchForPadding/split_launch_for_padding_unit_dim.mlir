@@ -91,7 +91,12 @@ module {
 }
 
 // CHECK-LABEL: func.func @matmul_unit_dim
-// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [1, %c64
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[ROW0:c0[_0-9]*]], {{.*}} [1, %c64
+// Shims 1 to 3 hold no row of A: they read shim 0's row instead of rows 16 to
+// 63, which are past A's end.
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[ROW0]], {{.*}} [1, %c64
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c2{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[ROW0]], {{.*}} [1, %c64
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c3{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[ROW0]], {{.*}} [1, %c64
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c1{{[_0-9]*}}, %c64{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c1
 // CHECK: @channel_A_l2l1_0_m_boundary[] {{.*}} [%c8{{[_0-9]*}}, 1, %c8{{[_0-9]*}}] {{.*}} pad_after = array<i32: 0, 15, 0>
 
