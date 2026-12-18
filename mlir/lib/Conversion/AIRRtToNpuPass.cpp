@@ -1142,27 +1142,49 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
 
   // A channel the core queues itself is the core's to rearm.
   SmallVector<RearmChannel *> finite;
+  // Zero-init locks a finite task acquires that a circular channel also
+  // uses: not set back (see below).
+  llvm::SmallPtrSet<Operation *, 8> shared;
   for (auto &[key, ch] : channels)
     if (ch.finite && !ch.corePushes)
       finite.push_back(&ch);
   if (finite.empty())
     return false;
 
+  // A device left as it is hangs on its second dispatch on one hardware
+  // context; say why at compile time.
+  auto leave = [&](RearmChannel *ch, StringRef why) {
+    device.emitWarning("finite DMA tasks of tile (")
+        << ch->tile.getCol() << ", " << ch->tile.getRow() << ") "
+        << stringifyDMAChannelDir(ch->dir) << " " << ch->index
+        << " are not re-armed (" << why
+        << "): a second dispatch of this design on one hardware context "
+           "hangs, unless another design runs in between";
+    return false;
+  };
   for (RearmChannel *ch : finite) {
     // A core-tile MM2S task drains data its core produces, and a core that
     // is not held until the run starts may have produced and signalled it
     // already: resetting the channel and its locks would drop that output.
     if (ch->onCoreTile && ch->dir == xilinx::AIE::DMAChannelDir::MM2S)
-      return false;
+      return leave(ch, "a core-tile MM2S channel may hold its core's output");
     // Setting a lock back to its initial value is only sound when every
     // user of the lock is re-armed with it: a circular or core-queued channel
-    // may hold a credit of it at this point.
+    // may hold a credit of it at this point. A lock that starts at zero is
+    // the exception, and is left alone rather than set: no task can have
+    // taken it before the run starts, and a run that completed gave every
+    // credit of it back (a buffer's "full" lock once all its fills are read).
     for (auto &[key, other] : channels) {
       if (&other == ch || (other.finite && !other.corePushes))
         continue;
-      for (xilinx::AIE::LockOp lock : ch->acquired)
-        if (other.used.contains(lock))
-          return false;
+      for (xilinx::AIE::LockOp lock : ch->acquired) {
+        if (!other.used.contains(lock))
+          continue;
+        if (lock.getInit().value_or(0) != 0)
+          return leave(ch, "a lock it takes starts above zero and a circular "
+                           "channel uses it too");
+        shared.insert(lock.getOperation());
+      }
     }
   }
 
@@ -1184,6 +1206,8 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
     for (RearmChannel *ch : finite)
       locks.insert(ch->acquired.begin(), ch->acquired.end());
     for (xilinx::AIE::LockOp lock : locks) {
+      if (shared.contains(lock.getOperation()))
+        continue;
       Value init = arith::ConstantOp::create(
           b, loc, i32, b.getI32IntegerAttr(lock.getInit().value_or(0)));
       xilinx::AIEX::SetLockOp::create(b, loc, lock.getResult(), init);
