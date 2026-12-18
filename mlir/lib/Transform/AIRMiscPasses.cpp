@@ -3319,6 +3319,9 @@ public:
   AIRAnnotateRefeedPass() = default;
   AIRAnnotateRefeedPass(const AIRAnnotateRefeedPass &pass) {}
   void runOnOperation() override;
+
+private:
+  void annotateResidentReads(ModuleOp module);
 };
 
 void AIRAnnotateRefeedPass::runOnOperation() {
@@ -3380,6 +3383,107 @@ void AIRAnnotateRefeedPass::runOnOperation() {
     if (carrier)
       accumulateRefeed(carrier, put, *tripCount, perPut);
   }
+
+  annotateResidentReads(module);
+
+  // A re-fed memtile buffer filled in several transfers is counted wrong by
+  // air-to-aie: every transfer of the fill releases the count, so the sends
+  // start before the buffer is whole. Say so rather than miscompile quietly.
+  module.walk([&](memref::AllocOp alloc) {
+    if (!air::isL2(alloc.getType()) ||
+        air::getRefeedCount(alloc.getOperation()) <= 1)
+      return;
+    int64_t fills = llvm::count_if(alloc->getUsers(), [&](Operation *u) {
+      auto get = dyn_cast<air::ChannelGetOp>(u);
+      return get && get.getDstMemref() == alloc.getResult();
+    });
+    if (fills > 1)
+      alloc.emitWarning("this memtile buffer is filled in ")
+          << fills << " transfers and sent "
+          << air::getRefeedCount(alloc.getOperation())
+          << " times a fill; air-to-aie cannot count that (fill it in one "
+             "transfer, or every send but the first reads a partial fill)";
+  });
+}
+
+// A memtile (L2) buffer filled outside a loop and sent inside it is sent
+// several times a fill, though no loop around a lone put shows it (the loop
+// also moves other data, so it stays). Record the sends a fill as
+// air.refeed_count on the alloc, as for a folded re-feed loop: air-to-aie makes
+// the fill release that many credits and each send take one. Without it each
+// send consumes a fill and the second waits for a fill that never comes.
+// Only the plain shape: one fill, every send on one channel endpoint, the
+// loops between a send and the fill's block with static trip counts, and no
+// count on the alloc already. A fill in several transfers is warned about.
+void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
+  module.walk([&](memref::AllocOp alloc) {
+    if (!air::isL2(alloc.getType()) || alloc->hasAttr(air::attrs::RefeedCount))
+      return;
+    SmallVector<air::ChannelGetOp> fills;
+    SmallVector<air::ChannelPutOp> sends;
+    for (Operation *user : alloc->getUsers()) {
+      if (auto get = dyn_cast<air::ChannelGetOp>(user)) {
+        if (get.getDstMemref() == alloc.getResult())
+          fills.push_back(get);
+      } else if (auto put = dyn_cast<air::ChannelPutOp>(user)) {
+        if (put.getSrcMemref() == alloc.getResult())
+          sends.push_back(put);
+      }
+    }
+    if (fills.empty() || sends.empty())
+      return;
+    Block *fillBlock = fills.front()->getBlock();
+    if (llvm::any_of(fills, [&](air::ChannelGetOp g) {
+          return g->getBlock() != fillBlock;
+        }))
+      return;
+    auto endpoint = air::getChannelEndpointKey(
+        cast<air::ChannelInterface>(sends.front().getOperation()));
+    int64_t total = 0;
+    bool repeated = false;
+    for (air::ChannelPutOp put : sends) {
+      if (!air::sameChannelEndpoint(
+              endpoint, air::getChannelEndpointKey(
+                            cast<air::ChannelInterface>(put.getOperation()))))
+        return;
+      // The trip counts of the loops between the send and the fills' block.
+      int64_t sendsPerFill = 1;
+      Operation *op = put->getParentOp();
+      for (; op && !op->isAncestor(fillBlock->getParentOp()) &&
+             op != fillBlock->getParentOp();
+           op = op->getParentOp()) {
+        if (!isa<scf::ForOp, affine::AffineForOp>(op))
+          continue;
+        std::optional<int64_t> trips =
+            isa<scf::ForOp>(op)
+                ? air::getStaticScfForTripCountAsInt(cast<scf::ForOp>(op))
+                : air::getStaticAffineForTripCountAsInt(
+                      cast<affine::AffineForOp>(op));
+        if (!trips || *trips < 1)
+          return;
+        sendsPerFill *= *trips;
+      }
+      // The send must be under the fills' block (in it or nested in it).
+      if (!fillBlock->getParentOp()->isAncestor(put))
+        return;
+      repeated |= sendsPerFill > 1;
+      total += sendsPerFill;
+    }
+    if (!repeated || total > std::numeric_limits<int32_t>::max())
+      return;
+    // A fill in several transfers releases the count once per transfer, so
+    // the sends would start before the buffer is whole: not lowered right.
+    if (fills.size() > 1) {
+      alloc.emitWarning("this memtile buffer is filled in ")
+          << fills.size() << " transfers and sent " << total
+          << " times a fill; air-to-aie cannot count that (fill it in one "
+             "transfer, or every send but the first reads a partial fill)";
+      return;
+    }
+    alloc->setAttr(
+        air::attrs::RefeedCount,
+        IntegerAttr::get(IntegerType::get(alloc.getContext(), 32), total));
+  });
 }
 
 namespace {
