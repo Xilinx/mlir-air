@@ -276,9 +276,15 @@ public:
         if (follows[0] == follows[1])
           return;
         InputRole role{follows[0], follows[0] ? dim[0] : dim[1]};
+        // Transfers of one input agree on its role; the padded dimension
+        // is taken from whichever of them shows it.
         auto [it, inserted] = found.try_emplace(argIdx, role);
-        if (!inserted && it->second && it->second->alongM != role.alongM)
+        if (inserted || !it->second)
+          return;
+        if (it->second->alongM != role.alongM)
           it->second = std::nullopt;
+        else if (it->second->l3PadDim < 0)
+          it->second->l3PadDim = role.l3PadDim;
       };
       launchOp.walk([&](Operation *op) {
         if (op->getParentOfType<air::SegmentOp>())
@@ -582,11 +588,17 @@ public:
     if (auto c = getConstantIntValue(offset))
       return {Value(), *c};
     Value v = cast<Value>(offset);
+    // The base is split in turn, so that a constant base folds into the
+    // constant: 0 and 0 + 16 then have the same (null) base.
+    auto plus = [](OpFoldResult base, int64_t c) {
+      auto [b, k] = splitOffset(base);
+      return std::make_pair(b, k + c);
+    };
     if (auto add = v.getDefiningOp<arith::AddIOp>()) {
       if (auto c = getConstantIntValue(add.getRhs()))
-        return {add.getLhs(), *c};
+        return plus(add.getLhs(), *c);
       if (auto c = getConstantIntValue(add.getLhs()))
-        return {add.getRhs(), *c};
+        return plus(add.getRhs(), *c);
     }
     // affine.apply of x + c, as air-split-l2-memref offsets its parts.
     if (auto apply = v.getDefiningOp<affine::AffineApplyOp>()) {
@@ -596,7 +608,7 @@ public:
           bin.getKind() == AffineExprKind::Add &&
           isa<AffineDimExpr, AffineSymbolExpr>(bin.getLHS()))
         if (auto c = dyn_cast<AffineConstantExpr>(bin.getRHS()))
-          return {apply->getOperand(0), c.getValue()};
+          return plus(apply->getOperand(0), c.getValue());
     }
     return {v, 0};
   }
