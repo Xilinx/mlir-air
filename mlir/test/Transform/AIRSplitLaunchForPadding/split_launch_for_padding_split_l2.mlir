@@ -93,12 +93,14 @@ module {
 }
 
 // CHECK-LABEL: func.func @matmul_split_l2
-// M-boundary L3->L2: shims 0, 1 and 3 keep 16 rows, shim 2 reads 12.
-// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c64
+// M-boundary L3->L2: shims 0 and 1 keep 16 rows, shim 2 reads 12. Shim 3,
+// past the matrix, reads the tile's first 16 rows, as shim 0 does, instead
+// of 16 rows past the end of A.
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[FIRST:[0-9]+]], {{.*}}] [%c16{{[_0-9]*}}, %c64
 // CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c64
 // CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c2{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [12, %c64
-// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c3{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c64
-// Its L2 buffer takes the 12 rows; the others are written whole.
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c3{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[FIRST]], {{.*}}] [%c16{{[_0-9]*}}, %c64
+// Shim 2's L2 buffer takes the 12 rows; the others are written whole.
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[] [] [])
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[] [] [])
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c2{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c12{{[_0-9]*}}, %c64{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c1
