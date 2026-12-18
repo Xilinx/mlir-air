@@ -1047,7 +1047,7 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
        << "max-launch-channels-mm2s=" << cap << " "
        << "max-launch-channels-s2mm=" << cap << "}"
        << ",canonicalize,cse";
-    os << ",air-isolate-async-dma-loop-nests{scope=launch},canonicalize,cse";
+    os << ",air-isolate-async-dma-loop-nests{scope=launch},canonicalize";
     if (fuseSequentialLoops)
       os << ",air-fuse-channels{sequential-loops=true},canonicalize,cse";
   }
@@ -1087,7 +1087,7 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
   }
 
   os << ",air-opt-memtile-dma-bds{device=" << deviceName.getValue()
-     << "},canonicalize,cse";
+     << "},canonicalize";
 
   return pipeline;
 }
@@ -1286,7 +1286,6 @@ static LogicalResult runAieCompilation() {
     os << " row-anchor=" << resolvedRowOffset;
     os << " col-anchor=" << (resolvedColOffset + traceColOffset);
     os << "}";
-    os << ",canonicalize,cse";
     // Preserve air.channel FIFO order across temporally-reused channels. Runs
     // after fusion+canonicalize so it adds direct op-to-op deps (which survive)
     // rather than loop-carried ordering deps (which canonicalize strips). No
