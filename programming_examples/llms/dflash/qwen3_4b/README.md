@@ -105,7 +105,7 @@ checkpoint and context-preparation weights, not all decoder projections.
   scheduling, two-wave attention and block-size-specific commands.
 - [speculative.py](../common/speculative.py): complete greedy draft/verify/commit loop.
 - [batch_graph.py](batch_graph.py), [fused_attention_graph.py](../common/fused_attention_graph.py),
-  [kernels/](../common/kernels): AIR mapping and compute-tile implementation.
+  [attn_ops.py](../common/attn_ops.py): AIR mapping and compute-tile implementation.
 - [Benchmark inputs](benchmark/README.md): readable prompts and measurement.
 - [Compatibility](docs/compatibility.md): current upstream integration evidence.
 - [Validation](docs/validation.md): checks, reports and timing boundaries.

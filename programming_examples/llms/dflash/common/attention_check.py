@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Full-output B8 attention check on the graph and object the runtime uses.
+"""Full-output B8 attention check on the graph the runtime uses.
 
 Reference: FP32 SDPA cast BF16, rtol=.016 / atol=.1, zero outliers.
 Repeat, row-isolation and visibility probes compare all applicable BF16 words.
@@ -38,6 +38,7 @@ def module(cfg, load_layout):
     f.CAUSAL = cfg.causal
     f.DYNSEQ_TRIP = True
     f.EARLY_KEY_RELEASE = cfg.attention_early_key_release
+    f.PV_REUSE = cfg.attention_pv_reuse
 
     air_api, api_types = f.air_api, f.api_types
     # Q, K, V and O, then the context length.
@@ -96,7 +97,6 @@ def build(a, config_type, load_layout):
         layers=config_type().layers if a.causal else 5,
     )
     assert cfg.batch == 8
-    obj = a.source / "objects/attn_fused.ll"
     m = dict(
         status="building",
         batch=8,
@@ -105,7 +105,7 @@ def build(a, config_type, load_layout):
         pv_reuse=cfg.attention_pv_reuse,
         source_artifact=str(a.source.resolve()),
         source_manifest_sha256=sha(a.source / "manifest.json"),
-        object_sha256=sha(obj),
+        ops_sha256=sha(COMMON / "attn_ops.py"),
         source_sha256=sha(__file__),
         graph_sha256=sha(COMMON / "fused_attention_graph.py"),
         gate=dict(
@@ -113,7 +113,6 @@ def build(a, config_type, load_layout):
         ),
     )
     write(out / "manifest.json", m)
-    shutil.copy2(obj, out / "attn_fused.ll")
     shutil.copy2(__file__, out / "source_probe.py")
     try:
         graph = module(cfg, load_layout)

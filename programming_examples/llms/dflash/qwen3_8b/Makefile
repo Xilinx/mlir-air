@@ -64,7 +64,7 @@ compile-target:
 	$(PYTHON) $(srcdir)/build_target.py --output $(BUILD_DIR)/target --role target --block-size $(BLOCK_SIZE) --check-existing
 
 compile-draft: compile-target
-	$(PYTHON) $(srcdir)/build_target.py --output $(BUILD_DIR)/draft --role drafter --block-size $(BLOCK_SIZE) --reuse-objects $(BUILD_DIR)/target --check-existing
+	$(PYTHON) $(srcdir)/build_target.py --output $(BUILD_DIR)/draft --role drafter --block-size $(BLOCK_SIZE) --check-existing
 
 compile-prepass:
 	$(PYTHON) $(srcdir)/build_bfp_prepass.py --output $(BUILD_DIR)/prepass --check-existing

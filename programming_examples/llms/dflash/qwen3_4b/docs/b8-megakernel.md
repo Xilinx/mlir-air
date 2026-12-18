@@ -6,8 +6,8 @@ adds per-position attention visibility and RoPE, and changes on-chip storage and
 data supply to support the larger working set.
 
 The implementation has two parts: [batch_graph.py](../batch_graph.py) describes
-the complete AIR dataflow, and [kernels/](../../common/kernels) contains the operations
-executed on each compute tile. [fused_attention_graph.py](../../common/fused_attention_graph.py)
+the complete AIR dataflow, and the air.api modules in the [code map](code-map.md)
+contain the operations executed on each compute tile. [fused_attention_graph.py](../../common/fused_attention_graph.py)
 defines the attention subgraph. Use the [code map](code-map.md) to follow the
 build and runtime entry points.
 
@@ -210,20 +210,20 @@ within the available tile DMA and routing resources. V uses its own channels.
 
 Two further changes reduce work inside this mapping:
 
-- **Native K layout and early release.** `dflash_qk_pair_raw()` in
-  [attn_pair_qk.h](../../common/kernels/attn_pair_qk.h) consumes K using BFP operands and
+- **Native K layout and early release.** `qk_tile()` in
+  [attn_ops.py](../../common/attn_ops.py) consumes K using BFP operands and
   the matrix transpose modifier. The selected path avoids materializing the
   BF16 8-by-8 transpose. In the graph, the K last-use region ends before the
   shard acquires V, allowing the K input buffer to be reused earlier.
 - **P/V operand reuse.** For a fully visible key block,
-  [dflash_pv_reuse_v()](../../common/kernels/attn_reuse_pv.h) prepares probabilities for
+  `pv_tile()` in [attn_ops.py](../../common/attn_ops.py) prepares probabilities for
   two query pairs outside the head-dimension loop and shares each loaded V
   operand between the pairs. It preserves the separate FP32 rescale and add.
 
 At a partial causal boundary, different queries need different valid V values.
 BFP shares exponents across groups of eight reduction elements, so a masked
-future V could otherwise affect conversion of a visible value. The wrapper in
-[attn_kv_batch.cc](../../common/kernels/attn_kv_batch.cc) clears invalid V elements before
+future V could otherwise affect conversion of a visible value. `pv_tile()`
+clears invalid V elements before
 conversion and processes queries from the least to the most restrictive mask.
 Fully visible blocks take the shared-operand path; boundary blocks retain this
 per-query handling. The visibility tests exercise this distinction.
@@ -260,7 +260,7 @@ on top of the multi-token decoder.
 | Weight/activation buffers and scratch need overlapping lifetimes | Preserve scratch/activation allocations outside reduction loops and pipeline weight transfer. | `_wscr_alloc()`, `_core_blk()`, `air.disable_alloc_sink`. |
 | MemTile capacity, six DMA channels per direction and packet/circuit routing compatibility | Explicit B8 placement: activation staging in column 4, main projection gather in column 2; distribute attention rings separately. | `target_config.load_layout()` and `air.memtile_col` annotations. |
 | DMA-owned storage must remain valid until consumption ends | Shared channel locks protect producer reuse; early K release exposes its actual last use; MemTile forwarding preserves its L2 owner. | Channel declarations, `ParallelAttentionGraph.emit()`, and the [compiler fixes](compatibility.md). |
-| Shard outputs must join without borrowing live input storage | Reuse the dead score slab for the cascade output join. | `dflash_join_send()` / `dflash_join_receive()` in `attn_fused_batch.cc`. |
+| Shard outputs must join without borrowing live input storage | Reuse the dead score slab for the cascade output join. | `join_send()` / `join_receive()` in `attn_ops.py`. |
 
 The AIR compiler allocates buffers and locks and routes the declared channels.
 Build directories retain `compile_L*/input.mlir`, lowered intermediates and

@@ -232,6 +232,7 @@ def load_layout(config, length=None):
         "ATTENTION_QUERY_TILE": config.attention_query_tile,
         "PARALLEL_ATTENTION": config.attention_layout == "fused-shards",
         "EARLY_KEY_RELEASE": config.attention_early_key_release,
+        "PV_REUSE": config.attention_pv_reuse,
         "KV_QUERY_GROUPS": (
             b // 8
             if config.attention_layout == "fused-shards"

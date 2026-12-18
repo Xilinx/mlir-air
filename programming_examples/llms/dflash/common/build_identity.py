@@ -53,8 +53,8 @@ def identity_sources(kind, model_dirs):
             COMMON / "decls.py",
             COMMON / "owner_ops.py",
             COMMON / "proj_ops.py",
+            COMMON / "attn_ops.py",
         ]
-        sources += list((COMMON / "kernels").glob("*"))
         fused = EXAMPLES / "fused_decode"
         sources += (
             list(fused.glob("*.py"))

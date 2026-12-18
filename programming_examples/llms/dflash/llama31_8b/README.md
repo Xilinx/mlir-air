@@ -99,7 +99,7 @@ The B8 implementation is in
 two four-row residual owners, each with a separate normalized-activation
 cache. Eight hidden rows of width4096 occupy64KiB, so placing all residual
 state on one compute tile would leave no room for weights, staging or stack.
-The projection and attention primitives are shared under `common/kernels/`.
+The projection and attention primitives are shared as air.api modules under `common/`.
 The models compile separate target and drafter programs.
 
 | Property | Target | Drafter |
