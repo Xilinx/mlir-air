@@ -5,9 +5,10 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: air-opt -airrt-to-npu="output-elf=true" %s -split-input-file | FileCheck %s
+// RUN: air-opt -airrt-to-npu="output-elf=true" %s -split-input-file -verify-diagnostics | FileCheck %s
 
-// Devices whose finite tasks cannot be re-armed safely are left as they are.
+// Devices whose finite tasks cannot be re-armed safely are left as they are,
+// with a warning: their second dispatch on one hardware context hangs.
 
 // A finite MM2S task on a core tile drains data the core produces, and a core
 // may produce before the run starts.
@@ -17,6 +18,7 @@
 // CHECK: aiex.dma_configure_task_for @feedIn
 
 module {
+  // expected-warning @+1 {{finite DMA tasks of tile (0, 2) MM2S 0 are not re-armed (a core-tile MM2S channel may hold its core's output)}}
   aie.device(npu3) @seg {
     %shim = aie.tile(0, 0)
     aie.shim_dma_allocation @feedIn(%shim, MM2S, 0)
@@ -92,6 +94,7 @@ module {
 // CHECK: aiex.dma_configure_task_for @feedIn
 
 module {
+  // expected-warning @+1 {{finite DMA tasks of tile (0, 2) S2MM 0 are not re-armed (a lock it takes starts above zero and a circular channel uses it too)}}
   aie.device(npu3) @seg {
     %shim = aie.tile(0, 0)
     aie.shim_dma_allocation @feedIn(%shim, MM2S, 0)
