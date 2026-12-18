@@ -63,7 +63,7 @@ compile: compile-target compile-draft compile-prepass compile-prefill
 compile-target:
 	$(PYTHON) $(srcdir)/build_target.py --output $(BUILD_DIR)/target --role target --block-size $(BLOCK_SIZE) --check-existing
 
-compile-draft: compile-target
+compile-draft:
 	$(PYTHON) $(srcdir)/build_target.py --output $(BUILD_DIR)/draft --role drafter --block-size $(BLOCK_SIZE) --check-existing
 
 compile-prepass:

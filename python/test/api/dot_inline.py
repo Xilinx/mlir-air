@@ -209,3 +209,26 @@ def acc_at_vector_width():
             acc_vector=32,
         )
     )
+
+
+# CHECK-LABEL: TEST: acc_not_halved
+# Three accumulator registers do not halve evenly: the block moves whole.
+# CHECK: vector.transfer_read {{.*}} vector<96xf32>
+# CHECK: vector.contract
+# CHECK: vector.transfer_write {{.*}} vector<96xf32>
+@run
+def acc_not_halved():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(4, 1, 8, 8),
+                w.reshape(1, 4, 8, 12),
+                acc=acc.reshape(1, 1, 8, 12),
+                inline=True,
+            ),
+            x_shape=(256,),
+            w_shape=(384,),
+            acc_shape=(96,),
+            acc_vector=32,
+        )
+    )

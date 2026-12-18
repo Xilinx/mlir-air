@@ -2095,7 +2095,13 @@ def _dot_inline(a, b, acc):
     # them in, not back from memory. Narrower moves cost more than they save.
     acc_w = ops_["acc"][0].vector_width
     acc_reg = 1024 // etype["acc"].width
-    chunk = acc_w if acc_reg <= acc_w < m * n and (m * n) % acc_w == 0 else m * n
+    parts = (m * n) // acc_w if acc_reg <= acc_w < m * n else 1
+    # (joined pairwise, so a power of two of them)
+    chunk = (
+        acc_w
+        if parts > 1 and parts * acc_w == m * n and not parts & (parts - 1)
+        else m * n
+    )
 
     def at_plus(at, j):
         return arith.addi(at, const(j)) if j else at

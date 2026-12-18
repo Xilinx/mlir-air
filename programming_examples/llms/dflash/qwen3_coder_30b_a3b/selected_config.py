@@ -20,7 +20,6 @@ def selected_config(role: str, block_size: int = BATCH) -> TargetConfig:
         role=role,
         batch=BATCH,
         projection_schedule="groups",
-        attention_native_key=False,
         attention_early_key_release=False,
         attention_pv_reuse=False,
         capacity=CAPACITY,

@@ -44,7 +44,6 @@ class TargetConfig:
     attention_optimization: str = "pv"
     q4k_unpack_fma: bool = False
     q4k_unpack_unroll: int = 0
-    attention_native_key: bool = True
     attention_early_key_release: bool = True
     attention_pv_reuse: bool = True
     projection_schedule: str = "groups"
@@ -82,6 +81,9 @@ class TargetConfig:
             raise ValueError("Layer count exceeds the supported checkpoints")
         if self.capacity < 16 or self.capacity % 16:
             raise ValueError("KV capacity must be a positive multiple of 16")
+        # attention counts a block's visible keys in i16 lanes
+        if self.capacity > 32752:
+            raise ValueError("KV capacity must be at most 32752")
 
     @property
     def build_length(self):

@@ -11,7 +11,7 @@ with its own weights and physical layout.
 | [decoder.py](decoder.py), [decode_dynseq.py](decode_dynseq.py) | Dispatch, hidden/logit access and KV state operations | Artifact geometry, ordered BO binding and weight provider |
 | [buffers.py](buffers.py) | Bounded physical ABI and logical tensor views | 8B's grouped weights and state layout |
 | [weight_io.py](weight_io.py), [q4nx_blocks.py](q4nx_blocks.py) | Packed upload and raw Q4NX block helpers | Each model's packing policy |
-| [attn_ops.py](attn_ops.py) | The attention shard's arithmetic, relays and output join | Dimensions; scale, causality and P/V reuse from the configuration |
+| [attn_ops.py](attn_ops.py) | The attention shard's arithmetic, relays and output join | Fixed: DH 128, two KV heads of four query heads per shard, scale bf16(1/sqrt(128)); causality and P/V reuse from the configuration |
 | [fused_attention_graph.py](fused_attention_graph.py) | Query/KV supply, attention shards and output gathering | Layout, placement and selected attention options |
 | [build_prepass.py](build_prepass.py), [prepass.py](prepass.py), [prepass_runtime.py](prepass_runtime.py) | Standalone NPU context preparation | Hidden/feature widths and learned FC/KV weights |
 | [context_reference.py](context_reference.py), [prefill_reference.py](prefill_reference.py) | CPU arithmetic references and tapped prefill | Model weights and semantic parameters |

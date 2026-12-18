@@ -90,6 +90,11 @@ def build(a, config_type, load_layout):
     out = a.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     seed = json.loads((a.source / "manifest.json").read_text())
+    # The probe compiles this checkout's attention: the artifact must be its.
+    built = seed.get("source_hashes", {})
+    for p in (COMMON / "attn_ops.py", COMMON / "fused_attention_graph.py"):
+        if built.get(f"llms/dflash/common/{p.name}") != sha(p):
+            raise SystemExit(f"{a.source} was not built from this {p.name}")
     cfg = replace(
         config_type(**seed["config"]),
         causal=a.causal,
