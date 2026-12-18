@@ -11,7 +11,7 @@ Nothing here emits IR until a herd body is registered. A DSL program looks like:
     with air.launch() as launch:
         @launch.body
         def _():
-            with air.herd(product(range(...), range(...))) as h:
+            with air.herd([range(...), range(...)]) as h:
                 @h.body
                 def _(tx, ty):
                     ...
@@ -725,55 +725,19 @@ def _dim_from_range(r):
     return _Dim(r.step, len(r))
 
 
-def _dim_from_values(values):
-    """Recover (step, count) from a materialised sequence of offsets.
-
-    Only the offsets survive itertools.product, so unlike a range there is no
-    extent here to check the last tile against -- that check belongs to the
-    caller, which knows the tensor shape.
-    """
-    if len(values) == 0:
-        raise ValueError("empty iteration range")
-    _reject_nonzero_start(values[0], f"{list(values[:4])}...")
-    if len(values) == 1:
-        # itertools.product materialises its inputs, so a one-element axis
-        # arrives as `(0,)` and its step is simply gone -- range(0, 32, 32) and
-        # range(0, 32, 1)[:1] are indistinguishable here. Guessing 1 is what the
-        # tile size then becomes, and the kernel quietly computes on 1x1 tiles.
-        raise ValueError(
-            "air.herd cannot recover the tile size of a single-tile axis from "
-            "an itertools.product: product materialises its inputs, so "
-            "range(0, N, N) reaches the DSL as just (0,) with no step. Pass the "
-            "grid as a list of ranges instead -- air.herd([range(0, M, tm), "
-            "range(0, N, tn)]) -- which keeps the steps, or use a 1-D "
-            "air.herd(range(...)) if the other axis is trivial."
-        )
-    step = values[1] - values[0]
-    for a, b in zip(values, values[1:]):
-        if b - a != step:
-            raise ValueError(
-                "air.api requires a uniformly strided iteration space; got a "
-                f"non-constant step in {list(values[:4])}..."
-            )
-    return _Dim(step, len(values))
-
-
 def parse_grid(iterable):
-    """Parse a range / product-of-ranges into per-dimension :class:`_Dim`s."""
+    """Parse a range / list of ranges into per-dimension :class:`_Dim`s."""
     if isinstance(iterable, range):
         return [_dim_from_range(iterable)]
 
     if isinstance(iterable, itertools.product):
-        # product materialises its inputs at construction; __reduce__ hands them
-        # back as tuples, giving exact starts and steps without consuming the
-        # iterator or costing anything product has not already paid.
-        args = iterable.__reduce__()[1]
-        if not args or not all(isinstance(a, tuple) for a in args):
-            raise TypeError(
-                "air.api could not introspect this itertools.product; pass a "
-                "product of range() objects"
-            )
-        return [_dim_from_values(a) for a in args]
+        # A product does not expose its input ranges (Python 3.14 removed the
+        # __reduce__ that used to return them), so their steps are gone.
+        raise TypeError(
+            "air.api cannot read the ranges back out of an itertools.product; "
+            "pass the grid as a list of ranges instead -- air.herd([range(0, "
+            "M, tm), range(0, N, tn)])"
+        )
 
     if isinstance(iterable, (list, tuple)) and all(
         isinstance(r, range) for r in iterable
@@ -782,7 +746,7 @@ def parse_grid(iterable):
 
     raise TypeError(
         f"cannot use {type(iterable).__name__} as a herd iteration space; "
-        "air.api accepts range(...) or itertools.product(range(...), ...)"
+        "air.api accepts range(...) or a list of ranges [range(...), ...]"
     )
 
 
