@@ -57,6 +57,16 @@ module attributes {transform.with_named_sequence} {
   %func10 = transform.structured.match ops{["func.func"]} attributes{sym_name = "multi_reduction_single_output"} in %arg1 : (!transform.any_op) -> !transform.any_op
   %multi_red10 = transform.structured.match ops{["vector.multi_reduction"]} in %func10 : (!transform.any_op) -> !transform.any_op
   %result10 = transform.air.vector_type_cast %multi_red10 <{target_element_type = f16}> : (!transform.any_op) -> !transform.any_op
+
+  // Test case 11: reductions into a scalar accumulator
+  %func11 = transform.structured.match ops{["func.func"]} attributes{sym_name = "reduction_scalar_acc"} in %arg1 : (!transform.any_op) -> !transform.any_op
+  %red11 = transform.structured.match ops{["vector.multi_reduction", "vector.reduction"]} in %func11 : (!transform.any_op) -> !transform.any_op
+  %result11 = transform.air.vector_type_cast %red11 <{target_element_type = bf16}> : (!transform.any_op) -> !transform.any_op
+
+  // Test case 12: a select's scalar condition keeps its type
+  %func12 = transform.structured.match ops{["func.func"]} attributes{sym_name = "select_scalar_condition"} in %arg1 : (!transform.any_op) -> !transform.any_op
+  %sel12 = transform.structured.match ops{["arith.select"]} in %func12 : (!transform.any_op) -> !transform.any_op
+  %result12 = transform.air.vector_type_cast %sel12 <{target_element_type = i8}> : (!transform.any_op) -> !transform.any_op
     transform.yield
   }
 }
