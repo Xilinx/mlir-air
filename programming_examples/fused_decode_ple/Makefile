@@ -28,17 +28,9 @@ DECODE_DRIVER := $(srcdir)/fused_decode_ple.py
 DEC           := $(srcdir)/../fused_decode
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 
-# Per-kernel -O is LOAD-BEARING and is inherited verbatim from ../fused_decode:
-# proj_qmm MUST be -O2, attn_qk/attn_kv MUST be -O1 (they hit a do-while
-# deadlock at -O2). ple.cc is this fork's own kernel and follows the -O2 group.
+# Per-kernel -O is inherited verbatim from ../fused_decode: proj_qmm MUST be
+# -O2. ple.cc is this fork's own kernel and follows it.
 NONATTN_KERNELS := proj_qmm   # object .o, -O2, from ../fused_decode
-ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
-# The attn optimisation level. -O1 because -O2 was found to deadlock -- but that
-# was on an older Peano, and at -O1 the software pipeliner does not run AT ALL
-# (zero remarks), so the attention loops are the one place in the design it never
-# reaches. Overridable so the constraint can be re-tested against a newer Peano:
-#   make compile-decode ATTN_OPT=O2
-ATTN_OPT ?= O1
 PLE_KERNELS     := ple                              # object .o, -O2, this dir's kernels/
 
 # Gemma4-E2B is the only model this fork exists for; the others build here only
@@ -73,21 +65,13 @@ DECODE_ENV := DECODE_MODEL=$(DECODE_MODEL) VOCAB_CHUNK_I2=$(VOCAB_CHUNK_I2) \
               $(if $(KV_SRC),DECODE_KV_SRC=$(KV_SRC),) \
               $(if $(LAYERS),DECODE_LAYERS=$(LAYERS),)
 
-# What the decode build adds to DECODE_ENV; compile-decode-elf sets it, and its
-# kernels prerequisite sees the same value.
+# What the decode build adds to DECODE_ENV; compile-decode-elf sets it.
 BUILD_ENV =
-
-# Split attention across KV positions: the kernels need the builder's part count,
-# which depends on the build's settings, so it is read per target.
-ATTN_KV_PARTS = $(shell $(DECODE_ENV) $(BUILD_ENV) FUSED_DECODE_PRINT_CONST=KV_PARTS $(PYTHON) $(DECODE_DRIVER) 2>/dev/null | tail -1)
-PEANO_KFLAGS = $(PEANO_KBASE) $(if $(ATTN_KV_PARTS),-DATTN_KV_PARTS=$(ATTN_KV_PARTS))
 
 KERNEL_DIR      := $(srcdir)
 KERNEL_SRC_DIRS := $(srcdir)/kernels $(DEC)/kernels
-KERNEL_FLAGS     = $(PEANO_KFLAGS)
+KERNEL_FLAGS     = $(PEANO_KBASE)
 O2_KERNELS      := $(NONATTN_KERNELS) $(PLE_KERNELS)
-LL_KERNELS      := $(ATTN_LL_KERNELS)
-LL_OPT           = $(ATTN_OPT)
 include $(DEC)/decode_kernels.mk
 
 .PHONY: help compile-decode compile-decode-elf kernels preflight-peano clean
@@ -129,14 +113,11 @@ preflight-peano:
 	    exit 1; \
 	  fi
 
-## Peano kernels. The non-attn and attn sets come from ../fused_decode (shared
-## with every other model); ple.cc is this fork's own.
+## Peano kernels. proj_qmm comes from ../fused_decode (shared with every other
+## model); ple.cc is this fork's own.
 kernels: preflight-peano
 	@echo ">>> decode kernels"
-	@# BUILD_ENV is target-specific (compile-decode-elf) and decides ATTN_KV_PARTS,
-	@# so the sub-make must see the same value.
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels \
-	  BUILD_ENV="$(BUILD_ENV)"
+	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 
 ## Kernels + one decode template into this dir (decode.xclbin + decode.insts.bin).
 ## Weight-free: weights are runtime BOs, so no bundle is read at build time.

@@ -50,11 +50,9 @@ DRIVER := $(srcdir)/llama32_3b_q4nx_inference.py
 DEC           := $(srcdir)/../../fused_decode
 DECODE_DRIVER := $(DEC)/fused_decode.py
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
-# Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/
-# glu -O2; attn_qk/attn_kv inline .ll -O1. 3B differs only by
+# proj_qmm is -O2 (see fused_decode/Makefile). 3B differs only by
 # -DMODEL_TYPE=LLAMA_3_2_3B (the header sets the dims, DH=128, ATTN_IMPL, vocab).
 NONATTN_KERNELS := proj_qmm
-ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
   -DNDEBUG -DMODEL_TYPE=LLAMA_3_2_3B -D__AIE_API_AIE_ADF_HPP__ \
@@ -75,7 +73,6 @@ KERNEL_DIR      := $(DEC)
 KERNEL_SRC_DIRS := $(DEC)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
 O2_KERNELS      := $(NONATTN_KERNELS)
-LL_KERNELS      := $(ATTN_LL_KERNELS)
 include $(DEC)/decode_kernels.mk
 
 # ATTN_MAXL to build for. 2048 = production; a small value builds fast for a gate.
@@ -307,8 +304,7 @@ clean:
 	rm -f $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin 2>/dev/null || true
 	rm -f $(srcdir)/decode_scratchpad.elf $(srcdir)/decode_scratchpad.params.txt $(srcdir)/decode_scratchpad.args $(srcdir)/decode_scratchpad.maxl $(DECODE_ELF_STAMP) 2>/dev/null || true
 	rm -f $(DECODE_FLAGS_STAMP) 2>/dev/null || true
-	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) \
-	      $(addprefix $(DEC)/,$(addsuffix .ll,$(ATTN_LL_KERNELS))) 2>/dev/null || true
+	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) 2>/dev/null || true
 	rm -rf $(BUILD_DIR) $(srcdir)/__pycache__ $(srcdir)/_q4nx_cache_seq* 2>/dev/null || true
 	rm -rf $(srcdir)/../verify/reports 2>/dev/null || true
 	@echo "Decode templates, build dirs, shared-dir kernels and verify/reports/ removed."

@@ -392,6 +392,8 @@ _MODELS = {
     #   I2P = [M, D, 2*INTER, D]/(ROW_BLOCK*NCX*NCY*PAIR_ROWS) = [9,7,74,7]
     #   J2P = [K, DQ, K, INTER]/(2*COL_BLOCK)                  = [7,7,7,37]
     "qwen2.5-7b": dict(
+        # q k in bf16 products rather than bfp16 ones
+        ATTN_QK_BF16=True,
         K=3584,
         M=4608,  # DQ+DK+DV = 3584+512+512
         DH_A=128,
@@ -624,9 +626,11 @@ _MODELS["llama-3.1-8b-dflash-drafter"] = dict(
 # Model-specific arithmetic is selected by the corresponding kernel header.
 _MODELS["granite-3.3-2b"] = dict(
     _MODELS["llama-3.2-1b"],
+    # granite's attention multiplier, not 1/sqrt(DH)
+    ATTN_SCALE=0.015625,
     # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
-    # GLU kernel rounded downward
-    GLU_ROUNDING="downward",
+    # GLU and attention kernels rounded downward
+    KERNEL_ROUNDING="downward",
     RMS_EPS=1e-5,
     RESIDUAL_MULTIPLIER=0.22,
     VOCAB_SIZE=49159,
@@ -636,6 +640,9 @@ _MODELS["granite-3.3-2b"] = dict(
     VOCAB_CHUNK_I2=10,
 )
 _MODELS["smollm3-3b"] = dict(
+    # each row's score sum is a reduction, and a block's product is added to
+    # y after rather than accumulated onto it
+    ATTN_SUM_REDUCE=True,
     K=2048,
     M=3072,
     DH_A=128,
@@ -681,8 +688,8 @@ _MODELS["olmo2-1b"] = dict(
 _MODELS["openelm-1b"] = dict(
     _MODELS["llama-3.2-1b"],
     # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
-    # GLU kernel rounded downward
-    GLU_ROUNDING="downward",
+    # GLU and attention kernels rounded downward
+    KERNEL_ROUNDING="downward",
     HAS_QK_NORM=True,
     RMS_WEIGHT_LAST=True,
     VOCAB_SIZE=32000,
@@ -716,8 +723,8 @@ _MODELS["phi2-local"] = dict(
 _MODELS["mistral7b-v03"] = dict(
     _MODELS["llama-3.1-8b"],
     # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
-    # GLU kernel rounded downward
-    GLU_ROUNDING="downward",
+    # GLU and attention kernels rounded downward
+    KERNEL_ROUNDING="downward",
     RMS_EPS=1e-5,
     VOCAB_SIZE=32768,
     UNI_DEC=32,
@@ -1259,6 +1266,9 @@ STACK_SIZE = MODEL["DECODE_STACK"]
 # deepest frame sets for the other herds, and its row buffers need the space at
 # K=4096. aiecc measures each core's stack and refuses one that is too small.
 RMS_STACK_SIZE = min(4096, STACK_SIZE)
+# The attention herd's inline code can spill more than the kernels' deepest
+# frame (qwen2.5's split scores most), and its cores' L1 has room for it.
+ATTN_STACK_SIZE = max(STACK_SIZE, 8192)
 # The attention K and V memtile rings are decoupled (the reference mem_3_1:
 # separate k_mem_buffer / v_mem_buffer, filled by SEPARATE S2MM = inKV_K /
 # inKV_V), so the qk core's K supply is not lock-chained to the kv core's V
@@ -1661,7 +1671,31 @@ from kv_bos import BO_REACH_ELEMS, kv_groups
 from rms_core import layer_norm, residual_add, rms_norm
 from rope_core import phi_rope, rope_compute, zero_qkv
 import act_lut
+import decode_attn_ops
 import glu_core
+
+# How the GLU and attention herds round: as the model's kernels were built.
+KERNEL_ROUNDING = MODEL.get("KERNEL_ROUNDING", MODEL.get("ROUNDING", "downward"))
+# The attention herd's arithmetic (decode_attn_ops), as the model's kernel
+# header lays it out: with one kv head per CU each block's product
+# accumulates onto y, and in groups of four the denominators are scalar.
+_ATTN_REDUCE = MODEL.get("ATTN_SUM_REDUCE", False)
+ATTN_OPS = dict(
+    dh=DH,
+    kv=MODEL["KV_PER_CU"],
+    hg=Q_HEADS_PER_GROUP_PADDED,
+    heads=Q_HEADS_PER_GROUP,
+    scale=float(bfloat16(MODEL.get("ATTN_SCALE", DH**-0.5))),
+    seeded=MODEL["KV_PER_CU"] == 1 and not _ATTN_REDUCE,
+    scalar_l=MODEL["KV_PER_CU"] == 1 and _GSEG == 4 and not _ATTN_REDUCE,
+    split=HAS_QKV_BIAS and _GSEG == 8,
+    native=MODEL.get("ATTN_QK_BF16", False),
+    reduce_l=_ATTN_REDUCE,
+)
+# o's rows, [DH / 8][rows][8], of which the first Q_HEADS_PER_CU are read
+ATTN_O_ROWS = decode_attn_ops.o_rows(
+    MODEL["KV_PER_CU"], Q_HEADS_PER_GROUP_PADDED, Q_HEADS_PER_GROUP
+)
 from shortconv import shortconv_compute, shortconv_stage
 
 
@@ -1959,32 +1993,21 @@ def build_module():
         if MODEL.get("PARALLEL_RESIDUAL"):
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
 
-        # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
-        # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
-        # L=16..128); online-softmax state lives in L1 and persists across the
-        # in-core block loop (reset on blk==0 inside the kernels).
-        #   qk: m_state(16 bf16 running max) + c_state(8 f32)
-        #   kv: y_state(512 f32 accumulator) + l_state(16 f32 denominator)
-        m_l1 = MemRefType.get([16], bf16, memory_space=l1)
-        c_l1 = MemRefType.get([8], f32, memory_space=l1)
-        y_l1 = MemRefType.get([DQ_PADDED_PER_CU], f32, memory_space=l1)
-        lden_l1 = MemRefType.get([16], f32, memory_space=l1)
-        attn_qk_blk = _attn_kernel(
-            "attn_qk_blk", [aq_l1, ak_l1, m_l1, c_l1, as_l1, i32, i32], "attn_qk"
-        )
-        attn_kv_blk = _attn_kernel(
-            "attn_kv_blk", [as_l1, av_l1, y_l1, lden_l1, i32, i32], "attn_kv"
-        )
-        attn_kv_fin = _attn_kernel("attn_kv_fin", [y_l1, lden_l1, ao_l1], "attn_kv")
-        if MIX_TO_CU:
-            # Hybrid only: overwrite this CU's o with its slice of the ShortConv
-            # mixer output when the wave's arm says ShortConv. The pick has to
-            # happen in a CORE, not at the o-gather memtile: a memtile is segment
-            # scope and cannot see the arm, so it cannot select between two
-            # sources per wave.
-            conv_o_pass = _attn_kernel(
-                "conv_o_pass", [convo_l1, ao_l1, i32, i32], "attn_kv"
+        # The attention of the natural-layout models (olmo2, phi-2) is their
+        # own kernels'; the others' is inline (decode_attn_ops). Online-softmax
+        # state lives in L1 and persists across the in-core block loop.
+        if MODEL.get("NATURAL_ATTN"):
+            m_l1 = MemRefType.get([16], bf16, memory_space=l1)
+            c_l1 = MemRefType.get([8], f32, memory_space=l1)
+            y_l1 = MemRefType.get([DQ_PADDED_PER_CU], f32, memory_space=l1)
+            lden_l1 = MemRefType.get([16], f32, memory_space=l1)
+            attn_qk_blk = _attn_kernel(
+                "attn_qk_blk", [aq_l1, ak_l1, m_l1, c_l1, as_l1, i32, i32], "attn_qk"
             )
+            attn_kv_blk = _attn_kernel(
+                "attn_kv_blk", [as_l1, av_l1, y_l1, lden_l1, i32, i32], "attn_kv"
+            )
+            attn_kv_fin = _attn_kernel("attn_kv_fin", [y_l1, lden_l1, ao_l1], "attn_kv")
 
         # ---- channels ----
         # Declared eagerly: every endpoint here is still a raw air.channel.put /
@@ -3869,7 +3892,7 @@ def build_module():
                         # infers the pair from the cross-core RAW, so there is
                         # no per-core slab to declare -- see <segment>.shared().
                         a_sh = air_api.alloc(
-                            [SSZ_BLK], api_types.bf16, scope=_seg.shared()
+                            [SSZ_BLK], api_types.bf16, scope=_seg.shared(), vector=32
                         )
 
                         # ===== reproducer model A: online-softmax block loop
@@ -4032,12 +4055,26 @@ def build_module():
 
                         def _qk_body(sh, Lh, _c, _arm=None):
                             _ac = _attn_h.private()
+                            natural = MODEL.get("NATURAL_ATTN")
                             a_q = air_api.alloc(
                                 [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
                             )
                             _CH["toAttnQ"].get(a_q, indices=[_c])
-                            a_m = air_api.alloc([16], api_types.bf16, scope=_ac)
-                            a_cc = air_api.alloc([8], api_types.f32, scope=_ac)
+                            if natural:
+                                a_m = air_api.alloc([16], api_types.bf16, scope=_ac)
+                                a_cc = air_api.alloc([8], api_types.f32, scope=_ac)
+                            else:
+                                # the running max, and with split its low parts
+                                a_m = air_api.alloc(
+                                    [32], api_types.bf16, scope=_ac, vector=16
+                                )
+                                sc = decode_attn_ops.Scratch(
+                                    _ac,
+                                    **ATTN_OPS,
+                                    window=_seg_win_rt is not None,
+                                    role="qk",
+                                )
+                                rtp = _cidx(arith.index_cast(idx_t, Lh))
                             # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
                             # block-arg (opaque region arg -> not const-folded -> stays a
                             # runtime scf.for bound; the AIE core loops per the RTP-L the
@@ -4054,22 +4091,43 @@ def build_module():
                                     [16 * KVPC_DH], api_types.bf16, scope=_ac
                                 )
                                 _CH["toK"].get(a_k, indices=[_c])
-                                blk_c = arith.index_cast(i32, _blk.materialize())
-                                attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
+                                if natural:
+                                    blk_c = arith.index_cast(i32, _blk.materialize())
+                                    attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
+                                else:
+                                    decode_attn_ops.qk_blk(
+                                        a_q, a_k, a_m, sh, _blk, rtp, sc
+                                    )
                                 air_api.dealloc(a_k)
                             air_api.dealloc(a_q)
                             air_api.dealloc(a_m)
-                            air_api.dealloc(a_cc)
+                            if natural:
+                                air_api.dealloc(a_cc)
 
                         def _kv_body(sh, Lh, _c, _arm=None):
                             _ac = _attn_h.private()
+                            natural = MODEL.get("NATURAL_ATTN")
                             a_y = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac
+                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac, vector=32
                             )
-                            a_l = air_api.alloc([16], api_types.f32, scope=_ac)
+                            # the denominator, [rows][8] inline
+                            a_l = air_api.alloc(
+                                [16 if natural else 8 * Q_HEADS_PADDED_PER_CU],
+                                api_types.f32,
+                                scope=_ac,
+                                vector=None if natural else 32,
+                            )
                             a_o = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
+                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac, vector=32
                             )
+                            if not natural:
+                                sc = decode_attn_ops.Scratch(
+                                    _ac,
+                                    **ATTN_OPS,
+                                    window=_seg_win_rt is not None,
+                                    role="kv",
+                                )
+                                rtp = _cidx(arith.index_cast(idx_t, Lh))
                             # RUNTIME-L block count = ceil(Lh/16) (see _qk_body). Core
                             # loops per RTP-L; matched by the shim readback push count.
                             _nblk_kv = _core_rounds(Lh)
@@ -4081,18 +4139,25 @@ def build_module():
                                     [16 * KVPC_DH], api_types.bf16, scope=_ac
                                 )
                                 _CH["toV"].get(a_v, indices=[_c])
-                                blk_c = arith.index_cast(i32, _blk.materialize())
-                                attn_kv_blk(sh, a_v, a_y, a_l, blk_c, Lh)
+                                if natural:
+                                    blk_c = arith.index_cast(i32, _blk.materialize())
+                                    attn_kv_blk(sh, a_v, a_y, a_l, blk_c, Lh)
+                                else:
+                                    decode_attn_ops.kv_blk(
+                                        sh, a_v, a_y, a_l, _blk, rtp, sc
+                                    )
                                 air_api.dealloc(a_v)
-                            attn_kv_fin(a_y, a_l, a_o)
+                            if natural:
+                                attn_kv_fin(a_y, a_l, a_o)
+                            else:
+                                decode_attn_ops.kv_fin(a_y, a_l, a_o, sc)
                             if MIX_TO_CU:
                                 # Take the mixer's broadcast and, on a
                                 # ShortConv wave, overwrite o with this
                                 # CU's slice. The get is UNGATED to match
                                 # the mixer's ungated put; the pick is the
-                                # kernel's `arm != 1` early-out, which is
-                                # the reference's IS_ATTN and the only
-                                # layer-type branch left in a core.
+                                # arm, which is the reference's IS_ATTN and
+                                # the only layer-type branch left in a core.
                                 a_mix = air_api.alloc(
                                     [CONV_DIM if CONV_MIXER else 1],
                                     api_types.bf16,
@@ -4104,13 +4169,12 @@ def build_module():
                                 # what makes air-to-aie keep all four
                                 # destinations on the one flow.
                                 _CH["mixToCU"].get(a_mix[0:CONV_DIM], indices=[0, _c])
-                                conv_o_pass(
+                                decode_attn_ops.conv_o(
                                     a_mix,
                                     a_o,
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(i32, _c), None
-                                    ).result,
-                                    _arm,
+                                    _c,
+                                    _cidx(arith.index_cast(idx_t, _arm)),
+                                    sc,
                                 )
                                 air_api.dealloc(a_mix)
 
@@ -4125,9 +4189,12 @@ def build_module():
                                 # the first two axes back. A walk, not a
                                 # copy -- the same reshape/transpose pair a
                                 # blocked matmul operand uses.
+                                # ATTN_O_ROWS rows, a padding row skipped
                                 _CH["attnO"].put(
-                                    a_o[0 : Q_HEADS_PER_CU * DH]
-                                    .reshape(DH // 8, Q_HEADS_PER_CU, 8)
+                                    a_o[0 : ATTN_O_ROWS * DH]
+                                    .reshape(DH // 8, ATTN_O_ROWS, 8)[
+                                        :, 0:Q_HEADS_PER_CU, :
+                                    ]
                                     .transpose(1, 0, 2),
                                     indices=[_c],
                                 )
@@ -4216,6 +4283,15 @@ def build_module():
                         if _seg_win_rt is not None
                         else []
                     )
+                    # the natural-layout models' own kernels set their own
+                    # rounding, and need no more stack than the rest
+                    _attn_kind = (
+                        {}
+                        if MODEL.get("NATURAL_ATTN")
+                        else dict(
+                            rounding_mode=KERNEL_ROUNDING, stack_size=ATTN_STACK_SIZE
+                        )
+                    )
 
                     def _with_window(h, Lh):
                         """L with this wave's window word packed above it."""
@@ -4231,6 +4307,7 @@ def build_module():
                             at=(ATTN_CU_LOC[0][0], 2),
                             params=[air_api.rtp(_Lc), air_api.rtp(_core_arm)]
                             + _win_params,
+                            **_attn_kind,
                         )
 
                         @_attn_h.body
@@ -4280,6 +4357,7 @@ def build_module():
                             name="attn_blk",
                             at=(ATTN_CU_LOC[0][0], 2),
                             params=[air_api.rtp(_Lc)] + _win_params,
+                            **_attn_kind,
                         )
 
                         @_attn_h.body
@@ -4388,11 +4466,7 @@ def build_module():
                     _glu_kind = (
                         dict(link_with="glu.o")
                         if MODEL.get("PARALLEL_RESIDUAL")
-                        else dict(
-                            rounding_mode=MODEL.get(
-                                "GLU_ROUNDING", MODEL.get("ROUNDING", "downward")
-                            )
-                        )
+                        else dict(rounding_mode=KERNEL_ROUNDING)
                     )
                     _glu_h = air_api.herd(
                         range(1),
