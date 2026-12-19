@@ -1526,6 +1526,40 @@ static bool isSameChannelFifo(air::MemcpyInterface a, air::MemcpyInterface b) {
   });
 }
 
+// Whether `send`, a send of a re-fed memtile buffer counted `n` sends a fill,
+// is made once on each trip of the static loops between it and the buffer's
+// fill: those loops' trips multiply to n.
+static bool isSentOnceATrip(Operation *send, int64_t n) {
+  auto memcpy = dyn_cast<air::MemcpyInterface>(send);
+  if (!memcpy || !memcpy.getSrcMemref())
+    return false;
+  Value buf = memcpy.getSrcMemref();
+  Operation *fill = nullptr;
+  for (Operation *user : buf.getUsers())
+    if (auto get = dyn_cast<air::ChannelGetOp>(user))
+      if (get.getDstMemref() == buf) {
+        fill = user;
+        break;
+      }
+  if (!fill)
+    return false;
+  int64_t trips = 1;
+  for (Operation *op = send->getParentOp(); op && !op->isAncestor(fill);
+       op = op->getParentOp()) {
+    std::optional<int64_t> t;
+    if (auto f = dyn_cast<scf::ForOp>(op))
+      t = air::getStaticScfForTripCountAsInt(f);
+    else if (auto f = dyn_cast<affine::AffineForOp>(op))
+      t = air::getStaticAffineForTripCountAsInt(f);
+    else
+      continue;
+    if (!t)
+      return false;
+    trips *= *t;
+  }
+  return trips == n;
+}
+
 SmallVector<Operation *> air::getCircularChainBDs(
     ArrayRef<Operation *> ops, ArrayRef<Operation *> unit,
     llvm::function_ref<std::optional<int64_t>(Operation *)> sendsPerFill,
@@ -1545,6 +1579,14 @@ SmallVector<Operation *> air::getCircularChainBDs(
     }
     sends.push_back(*n);
   }
+  // A send of a re-fed memtile buffer made once on every trip of the loops
+  // between it and the buffer's fill (air-annotate-refeed counts those trips)
+  // goes out once a trip, in program order with the trip's other transfers:
+  // one BD, the chain's passes being the trips. Only a send whose count is not
+  // its loops' trips (a folded re-send loop) is several sends back to back.
+  for (size_t i = 0; i < unit.size(); i++)
+    if (sends[i] > 1 && isSentOnceATrip(unit[i], sends[i]))
+      sends[i] = 1;
   bool refed = llvm::any_of(sends, [](int64_t n) { return n != 1; });
   if (!refed && llvm::all_of(times, [](int64_t n) { return n == 1; }))
     return bds;
