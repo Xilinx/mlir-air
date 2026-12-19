@@ -39,6 +39,7 @@
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Debug.h"
 
 #include <set>
@@ -3398,6 +3399,62 @@ private:
   void annotateResidentReads(ModuleOp module);
 };
 
+// Every channel transfer of a memtile buffer: the gets into it (fills) and
+// the puts from it (sends), through views of it and air.execute results that
+// yield it. Fails on any other use of the buffer (a call, a hierarchy
+// operand, ...): a transfer this cannot see would make a count wrong.
+static LogicalResult
+collectTransfers(memref::AllocOp alloc,
+                 SmallVectorImpl<air::ChannelGetOp> &fills,
+                 SmallVectorImpl<air::ChannelPutOp> &sends) {
+  llvm::SmallDenseSet<Value> seen;
+  SmallVector<Value> worklist{alloc.getResult()};
+  seen.insert(alloc.getResult());
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      auto follow = [&](Value r) {
+        if (seen.insert(r).second)
+          worklist.push_back(r);
+      };
+      if (auto get = dyn_cast<air::ChannelGetOp>(user)) {
+        if (get.getDstMemref() != v)
+          return failure();
+        fills.push_back(get);
+      } else if (auto put = dyn_cast<air::ChannelPutOp>(user)) {
+        if (put.getSrcMemref() != v)
+          return failure();
+        sends.push_back(put);
+      } else if (auto view = dyn_cast<ViewLikeOpInterface>(user)) {
+        if (view.getViewSource() != v)
+          return failure();
+        follow(view->getResult(0));
+      } else if (isa<air::ExecuteTerminatorOp>(user)) {
+        // air.execute yields (token, results...): operand i is result i + 1
+        follow(user->getParentOp()->getResult(use.getOperandNumber() + 1));
+      } else if (!isa<memref::DeallocOp>(user)) {
+        return failure();
+      }
+    }
+  }
+  return success();
+}
+
+// Warn, and return true, when the buffer is filled in more than one transfer:
+// air-to-aie's counted lock releases the count on each, so the sends start on
+// a partial fill (on one channel or several: AIR bug repro r6, r7).
+static bool warnPiecedFill(memref::AllocOp alloc,
+                           ArrayRef<air::ChannelGetOp> fills, int64_t sends) {
+  if (fills.size() <= 1)
+    return false;
+  alloc.emitWarning("this memtile buffer is filled in ")
+      << fills.size() << " transfers and sent " << sends
+      << " times a fill; air-to-aie cannot count that (fill it in one "
+         "transfer, or every send but the first reads a partial fill)";
+  return true;
+}
+
 void AIRAnnotateRefeedPass::runOnOperation() {
   ModuleOp module = getOperation();
   // Counts this run has attributed to each put, so a re-fold of the same put
@@ -3467,16 +3524,10 @@ void AIRAnnotateRefeedPass::runOnOperation() {
     if (!air::isL2(alloc.getType()) ||
         air::getRefeedCount(alloc.getOperation()) <= 1)
       return;
-    int64_t fills = llvm::count_if(alloc->getUsers(), [&](Operation *u) {
-      auto get = dyn_cast<air::ChannelGetOp>(u);
-      return get && get.getDstMemref() == alloc.getResult();
-    });
-    if (fills > 1)
-      alloc.emitWarning("this memtile buffer is filled in ")
-          << fills << " transfers and sent "
-          << air::getRefeedCount(alloc.getOperation())
-          << " times a fill; air-to-aie cannot count that (fill it in one "
-             "transfer, or every send but the first reads a partial fill)";
+    SmallVector<air::ChannelGetOp> fills;
+    SmallVector<air::ChannelPutOp> sends;
+    if (succeeded(collectTransfers(alloc, fills, sends)))
+      warnPiecedFill(alloc, fills, air::getRefeedCount(alloc.getOperation()));
   });
 }
 
@@ -3486,31 +3537,25 @@ void AIRAnnotateRefeedPass::runOnOperation() {
 // air.refeed_count on the alloc, as for a folded re-feed loop: air-to-aie makes
 // the fill release that many credits and each send take one. Without it each
 // send consumes a fill and the second waits for a fill that never comes.
-// Only the plain shape: one fill, every send on one channel endpoint, the
-// loops between a send and the fill's block with static trip counts, and no
-// count on the alloc already. A fill in several transfers is warned about.
+// Only the plain shape: every transfer of the buffer found (collectTransfers),
+// one fill (several are warned about), every send on one channel endpoint,
+// only static scf.for / affine.for loops between a send and the fill's block,
+// and no count on the alloc already.
 void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
   module.walk([&](memref::AllocOp alloc) {
     if (!air::isL2(alloc.getType()) || alloc->hasAttr(air::attrs::RefeedCount))
       return;
     SmallVector<air::ChannelGetOp> fills;
     SmallVector<air::ChannelPutOp> sends;
-    for (Operation *user : alloc->getUsers()) {
-      if (auto get = dyn_cast<air::ChannelGetOp>(user)) {
-        if (get.getDstMemref() == alloc.getResult())
-          fills.push_back(get);
-      } else if (auto put = dyn_cast<air::ChannelPutOp>(user)) {
-        if (put.getSrcMemref() == alloc.getResult())
-          sends.push_back(put);
-      }
-    }
-    if (fills.empty() || sends.empty())
+    if (failed(collectTransfers(alloc, fills, sends)) || fills.empty() ||
+        sends.empty())
       return;
     Block *fillBlock = fills.front()->getBlock();
     if (llvm::any_of(fills, [&](air::ChannelGetOp g) {
           return g->getBlock() != fillBlock;
         }))
       return;
+    Operation *fillParent = fillBlock->getParentOp();
     auto endpoint = air::getChannelEndpointKey(
         cast<air::ChannelInterface>(sends.front().getOperation()));
     int64_t total = 0;
@@ -3520,40 +3565,39 @@ void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
               endpoint, air::getChannelEndpointKey(
                             cast<air::ChannelInterface>(put.getOperation()))))
         return;
+      // The send must be under the fills' block (in it or nested in it).
+      if (!fillParent->isAncestor(put))
+        return;
       // The trip counts of the loops between the send and the fills' block.
+      // Any other op between them (an scf.if, an scf.while, ...) runs its
+      // region a number of times this does not model: no count.
       int64_t sendsPerFill = 1;
-      Operation *op = put->getParentOp();
-      for (; op && !op->isAncestor(fillBlock->getParentOp()) &&
-             op != fillBlock->getParentOp();
+      for (Operation *op = put->getParentOp(); op != fillParent;
            op = op->getParentOp()) {
-        if (!isa<scf::ForOp, affine::AffineForOp>(op))
-          continue;
-        std::optional<int64_t> trips =
-            isa<scf::ForOp>(op)
-                ? air::getStaticScfForTripCountAsInt(cast<scf::ForOp>(op))
-                : air::getStaticAffineForTripCountAsInt(
-                      cast<affine::AffineForOp>(op));
+        std::optional<int64_t> trips;
+        if (auto f = dyn_cast<scf::ForOp>(op))
+          trips = air::getStaticScfForTripCountAsInt(f);
+        else if (auto f = dyn_cast<affine::AffineForOp>(op))
+          trips = air::getStaticAffineForTripCountAsInt(f);
+        else
+          return;
         if (!trips || *trips < 1)
           return;
-        sendsPerFill *= *trips;
+        std::optional<int64_t> product = llvm::checkedMul(sendsPerFill, *trips);
+        if (!product || *product > std::numeric_limits<int32_t>::max())
+          return;
+        sendsPerFill = *product;
       }
-      // The send must be under the fills' block (in it or nested in it).
-      if (!fillBlock->getParentOp()->isAncestor(put))
-        return;
       repeated |= sendsPerFill > 1;
-      total += sendsPerFill;
+      std::optional<int64_t> sum = llvm::checkedAdd(total, sendsPerFill);
+      if (!sum || *sum > std::numeric_limits<int32_t>::max())
+        return;
+      total = *sum;
     }
-    if (!repeated || total > std::numeric_limits<int32_t>::max())
+    if (!repeated)
       return;
-    // A fill in several transfers releases the count once per transfer, so
-    // the sends would start before the buffer is whole: not lowered right.
-    if (fills.size() > 1) {
-      alloc.emitWarning("this memtile buffer is filled in ")
-          << fills.size() << " transfers and sent " << total
-          << " times a fill; air-to-aie cannot count that (fill it in one "
-             "transfer, or every send but the first reads a partial fill)";
+    if (warnPiecedFill(alloc, fills, total))
       return;
-    }
     alloc->setAttr(
         air::attrs::RefeedCount,
         IntegerAttr::get(IntegerType::get(alloc.getContext(), 32), total));
