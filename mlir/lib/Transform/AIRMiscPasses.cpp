@@ -63,7 +63,9 @@ namespace {
 class SpecializeChannelBroadcastPattern
     : public OpRewritePattern<air::ChannelOp> {
 public:
-  using OpRewritePattern<air::ChannelOp>::OpRewritePattern;
+  // `invalid` is set when a channel's users cannot be specialized.
+  SpecializeChannelBroadcastPattern(MLIRContext *ctx, bool &invalid)
+      : OpRewritePattern(ctx), invalid(invalid) {}
 
   // Helper: Check if all elements of an ArrayAttr are IntegerAttr and fill
   // vector
@@ -128,10 +130,7 @@ public:
                               rewriter, loc, rewriter.getIndexAttr(0)));
       } else if (!idxOpt) {
         // Dynamic index: generate scf.if dispatch to specialized channels.
-        // Puts must be async (produce a token) for result forwarding through
-        // the scf.if chain.
-        assert(!put.getResultTypes().empty() &&
-               "dynamic-index channel.put dispatch requires async put");
+        // matchAndRewrite has checked that the put is async.
         auto numSegments = (int64_t)specializedChannels.size();
         auto zeroIdx = arith::ConstantIndexOp::create(rewriter, loc, 0);
         Value result;
@@ -165,8 +164,9 @@ public:
             newPut->setAttrs(put->getDiscardableAttrDictionary());
             scf::YieldOp::create(rewriter, loc, newPut->getResults());
             rewriter.setInsertionPointToStart(ifOp.elseBlock());
-            assert(result.getDefiningOp() &&
-                   "expected result to have a defining op");
+            if (!result.getDefiningOp())
+              llvm::reportFatalInternalError(
+                  "broadcast put dispatch: the else value has no defining op");
             result.getDefiningOp()->moveBefore(ifOp.elseBlock(),
                                                ifOp.elseBlock()->begin());
             scf::YieldOp::create(rewriter, loc, ValueRange{result});
@@ -410,6 +410,21 @@ public:
     if (specializeDim < 0 || numSegments <= 1)
       return failure();
 
+    // A put with a run-time index along the specialized dimension is
+    // dispatched through an scf.if chain that forwards its token.
+    for (auto put : air::getChannelPutOpThroughSymbol(
+             channelOp, channelOp->getParentOfType<ModuleOp>())) {
+      if (put.getIndices().size() > (size_t)specializeDim &&
+          !getConstantIntValue(put.getIndices()[specializeDim]) &&
+          put.getResultTypes().empty()) {
+        put.emitOpError("puts to broadcast channel @")
+            << channelOp.getSymName()
+            << " with a run-time index, so it must be async";
+        invalid = true;
+        return failure();
+      }
+    }
+
     // Create specialized channels
     SmallVector<air::ChannelOp, 4> specializedChannels;
     auto moduleOp = channelOp->getParentOfType<ModuleOp>();
@@ -453,6 +468,9 @@ public:
     rewriter.eraseOp(channelOp);
     return success();
   }
+
+private:
+  bool &invalid;
 };
 
 /**
@@ -789,8 +807,12 @@ public:
     }
     {
       RewritePatternSet patterns(module.getContext());
-      patterns.add<SpecializeChannelBroadcastPattern>(module.getContext());
+      bool invalid = false;
+      patterns.add<SpecializeChannelBroadcastPattern>(module.getContext(),
+                                                      invalid);
       (void)applyPatternsGreedily(module, std::move(patterns));
+      if (invalid)
+        signalPassFailure();
     }
   }
 
@@ -3600,6 +3622,19 @@ void AIRAnnotatePacketIDsPass::runOnOperation() {
           writer = o;
           break;
         }
+      }
+      // A loop writes the buffer in an air.execute inside it; the store has
+      // to join that execute, since the loop body is outside every section.
+      // Only an execute directly in the body runs on every trip.
+      if (writer && isa<LoopLikeOpInterface>(writer)) {
+        air::ExecuteOp last;
+        for (Region &r : writer->getRegions())
+          for (Block &blk : r)
+            for (Operation &o : blk)
+              if (auto e = dyn_cast<air::ExecuteOp>(o); e && touchesSrc(e))
+                last = e;
+        if (last)
+          writer = last;
       }
       OpBuilder b(writer ? writer : put.getOperation());
       Location loc = put.getLoc();

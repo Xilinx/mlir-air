@@ -21,7 +21,7 @@ package re-exports, so one import reaches the whole DSL::
     with air.launch() as launch:
         @launch.body
         def _():
-            with air.herd(product(range(0, M, tm), range(0, N, tn))) as h:
+            with air.herd([range(0, M, tm), range(0, N, tn)]) as h:
                 @h.body
                 def _(tx, ty):
                     a = air.alloc([tm, tn], bf16, scope=h.private())

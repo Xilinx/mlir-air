@@ -59,8 +59,8 @@ Sharing source does not silently enable new arithmetic or mapping optimizations.
 | [batch_graph.py](../batch_graph.py) → [common/b8_graph.py](../../common/b8_graph.py) | Complete AIR graph: weight feed, activation fanout, projection packets, RoPE, KV append, attention and GLU |
 | [owner_graph.py](../owner_graph.py) → [common/b8_owners.py](../../common/b8_owners.py) | Two residual owners, two caches, four-row update routing and normalized-input join |
 | [common/fused_attention_graph.py](../../common/fused_attention_graph.py) | Shared query/KV distribution, query/head shards and output gather |
-| [common/kernels/](../../common/kernels/) | Shared projection, attention, RMS/residual, cache, GLU and context-prepass arithmetic |
-| [build_target.py](../build_target.py), [common/build_target.py](../../common/build_target.py), [build_bfp_prepass.py](../build_bfp_prepass.py) | This model's kernel defines; shared Peano objects and standard AIR compilation, source/artifact/tool identities and optional compatible object reuse |
+| [common/attn_ops.py](../../common/attn_ops.py), [common/proj_ops.py](../../common/proj_ops.py), [common/owner_ops.py](../../common/owner_ops.py), [common/prepass_ops.py](../../common/prepass_ops.py) | Shared attention, projection, RMS/residual and context-prepass arithmetic on air.api |
+| [build_target.py](../build_target.py), [common/build_target.py](../../common/build_target.py), [build_bfp_prepass.py](../build_bfp_prepass.py) | Standard AIR compilation and source/artifact/tool identities |
 | [target_runtime.py](../target_runtime.py), [common/decoder.py](../../common/decoder.py) | Model-specific BO/weight binding; shared dispatch, logits/hidden access and KV operations |
 | [common/buffers.py](../../common/buffers.py) | Disjoint logical tensor views in bounded physical BOs; offsets originate in AIR subviews |
 | [dflash_model.py](../dflash_model.py), [common/runtime.py](../../common/runtime.py), [common/run.py](../../common/run.py) | This model's decoders and caches; shared initialization, NPU prefill, single-prompt streaming and resident chat |

@@ -354,3 +354,82 @@ module {
     return
   }
 }
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// Scenario 6: ops between the herds. A wait_all and a dealloc outside the
+// herds wait for one herd, and the next herd waits for them; each herd body
+// has loops of its own. Each herd but the last becomes a wait_all on its own
+// dependencies, which stay outside the merged herd.
+//===----------------------------------------------------------------------===//
+
+// The wait_alls have no users left and fold away. The module would not
+// verify if a token of the merged body were used outside it.
+// CHECK-LABEL: func.func @ops_between
+// CHECK: %[[A:.*]], %{{.*}} = air.execute -> (memref<8xi16, 2 : i32>)
+// CHECK: %[[H:.*]] = air.herd @herd_0 async [%[[A]]]
+// CHECK-COUNT-3: scf.for
+// CHECK-NOT: air.herd @herd_0
+// CHECK: air.execute [%[[H]]]
+// CHECK-NEXT: memref.dealloc
+
+module {
+  func.func @ops_between(%arg0: memref<8xi16>) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg1, %arg2) in (%arg3=%c1, %arg4=%c1) {
+      %1 = air.segment @seg async {
+        %c1_0 = arith.constant 1 : index
+        %t0, %buf = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %h0 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf) : memref<8xi16, 2 : i32> {
+          %c0 = arith.constant 0 : index
+          %c2 = arith.constant 2 : index
+          %c1_1 = arith.constant 1 : index
+          %cst = arith.constant 0 : i16
+          %w = air.wait_all async
+          %l = scf.for %i = %c0 to %c2 step %c1_1 iter_args(%d = %w) -> (!air.async.token) {
+            %e = air.execute [%d] {
+              linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+            }
+            scf.yield %e : !air.async.token
+          }
+        }
+        %w0 = air.wait_all async [%h0]
+        %h1 = air.herd @herd_0 async [%w0] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf) : memref<8xi16, 2 : i32> {
+          %c0 = arith.constant 0 : index
+          %c2 = arith.constant 2 : index
+          %c1_1 = arith.constant 1 : index
+          %cst = arith.constant 1 : i16
+          %w = air.wait_all async
+          %l = scf.for %i = %c0 to %c2 step %c1_1 iter_args(%d = %w) -> (!air.async.token) {
+            %e = air.execute [%d] {
+              linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+            }
+            scf.yield %e : !air.async.token
+          }
+        }
+        %w1 = air.wait_all async [%h1]
+        %h2 = air.herd @herd_0 async [%w1] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf) : memref<8xi16, 2 : i32> {
+          %c0 = arith.constant 0 : index
+          %c2 = arith.constant 2 : index
+          %c1_1 = arith.constant 1 : index
+          %cst = arith.constant 2 : i16
+          %w = air.wait_all async
+          %l = scf.for %i = %c0 to %c2 step %c1_1 iter_args(%d = %w) -> (!air.async.token) {
+            %e = air.execute [%d] {
+              linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+            }
+            scf.yield %e : !air.async.token
+          }
+        }
+        %t3 = air.execute [%h2] {
+          memref.dealloc %buf : memref<8xi16, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}

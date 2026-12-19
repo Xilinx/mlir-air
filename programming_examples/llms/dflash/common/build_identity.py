@@ -38,8 +38,7 @@ def identity_sources(kind, model_dirs):
     if kind == "prepass":
         sources = per_model("build_bfp_prepass.py") + [
             COMMON / "build_prepass.py",
-            COMMON / "kernels/context_prepass_bfp.cc",
-            COMMON / "kernels/context_prepass.cc",
+            COMMON / "prepass_ops.py",
         ]
     else:
         sources = per_model(
@@ -50,8 +49,12 @@ def identity_sources(kind, model_dirs):
             "b16_owners.py",
             "selected_config.py",
         )
-        sources += [COMMON / "decls.py"]
-        sources += list((COMMON / "kernels").glob("*"))
+        sources += [
+            COMMON / "decls.py",
+            COMMON / "owner_ops.py",
+            COMMON / "proj_ops.py",
+            COMMON / "attn_ops.py",
+        ]
         fused = EXAMPLES / "fused_decode"
         sources += (
             list(fused.glob("*.py"))
@@ -62,6 +65,8 @@ def identity_sources(kind, model_dirs):
             sources = per_model("build_baseline.py") + [
                 p for p in sources if fused in p.parents
             ]
+        # rope_core's rotation.
+        sources.append(EXAMPLES / "rope_halfsplit/rope_halfsplit.py")
     sources += [COMMON / "build_identity.py"] + per_model("paths.py", "model_spec.py")
     if kind == "decoder":
         sources += [

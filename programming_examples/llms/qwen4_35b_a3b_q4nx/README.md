@@ -26,9 +26,10 @@ vision tower is out of scope.
 - **decode**: **one NPU dispatch per token for the 40 layers** (ten waves of
   three Gated DeltaNet layers and an attention layer, every core looping over
   the four), the router choosing and fetching each layer's experts on device,
-  then a second dispatch for the Q8 LM head. The KV cache, the indexer's
-  pools, the conv caches and the Gated DeltaNet states stay on the device
-  across tokens.
+  then a second dispatch for the Q8 LM head. As in FastFlowLM's decode, the
+  attention layers' attention runs on the host while the dispatch waits for
+  it: the host keeps the KV caches and the indexer's pools, the conv caches
+  and the Gated DeltaNet states stay on the device across tokens.
 
 ## Architecture
 
@@ -48,7 +49,7 @@ The decode is Qwen3.6's wave (`qwen4_35b_a3b_q4nx_decode.py`): the 16-core
 GEMV array (`shared/decode/array.py`) streams every dense projection, Q8_0 in
 FastFlowLM's 16-row half-block units (`kernels/q8h_mvm.cc`), and the routed
 experts (Q4_K); the cores around it are Qwen3.6's (conv, alpha / beta, the
-recurrence column, gate, RoPE, the attention units, router, GLU). Qwen4 adds:
+recurrence column, gate, router, GLU). Qwen4 adds:
 
 - **the HC core** (2, 2), `kernels/hcore.cc`: it holds the four float32
   streams in L1 for the wave, norms them for each mixer's down projection,
@@ -61,13 +62,19 @@ recurrence column, gate, RoPE, the attention units, router, GLU). Qwen4 adds:
 - **the n-gram block** on the HC core at layer 1; the host reads the token's
   rows (parallel `pread`) and takes their key and value products, as
   FastFlowLM's host does.
-- **the indexer core** (2, 5), `kernels/indexer.cc`: the attention layer's
-  indexer projections run on the array (bf16, in the q k v rounds the layer
-  does not use); the core norms and ropes the query heads, scores the pools
-  (memtile 3 streams them ahead of the keys), selects the top 512 and sends
-  the selection to both qk cores (`attn_qk_blk_sel` masks the dropped pools'
-  keys); the host completes each pool from the four raw keys the core sends
-  back. Up to position 2050 every pool is selected.
+- **the attention on the host**, in the decode's dispatch (FastFlowLM's
+  persistent decode): the attention layer's q, k, v projections (core (2, 3))
+  and the indexer's projections (core (2, 5), run on the array in the q k v
+  rounds the layer does not use) go to host memory; the host
+  (`kernels/attn_host.c attend_layer`, one call per layer) norms and ropes
+  q and k in float32, appends the token to the bf16 KV cache and the
+  indexer's pools, past position 2050 scores the pools and keeps the top
+  512, attends over the selected keys split among its threads, and writes
+  the output and then a sequence number. Cores (3, 2) and (3, 3) read that
+  number in a loop (a core-started transfer) and pass the output to the gate
+  core. The host polls and writes back the shared lines itself
+  (`_mm_clflush`), without the runtime's syncs. The module does not depend
+  on the context length.
 - the head mixer on the host (`hc_host.head_mix`), the LM head on its output.
 
 The prefill (`prefill.py`, `fused_spec.py`) runs the shared fused prefill
@@ -99,8 +106,8 @@ cosine 1.0000000). This model's hidden states are chaotic under bf16
 rounding (rounding only the GEMM inputs drops the per-layer cosine to 0.5 -
 0.7 at some positions), so the decode's accuracy is measured as
 teacher-forced KL divergence of its logits from the float32 reference over
-three texts (605 positions): 0.0150 mean, 0.0036 median, top-1 agreement
-95.9%, against 0.0072 / 0.0015 / 95.9% for the reference with every GEMM
+three texts (605 positions): 0.0142 mean, 0.0035 median, top-1 agreement
+96.4%, against 0.0072 / 0.0015 / 95.9% for the reference with every GEMM
 input rounded to bf16. The prefill's, on the same texts, is within 0.0105 -
 0.0142 mean KL and 95.0 - 96.5% top-1 (`make run` checks the prefill's KV
 cache and Gated DeltaNet states against the reference); that range is the
@@ -114,7 +121,7 @@ after about 10 s of idle costs another ~130 ms on both):
 
 | | this example | FastFlowLM v1.0.15, same node |
 |---|---|---|
-| decode | 69.5 ms / token (14.4 tok/s), host included | 67.5 ms / token (14.8 tok/s) |
+| decode at a 2K / 8K / 32K context, host included | 68.3 / 69.3 / 69.7 ms per token | 66.8 - 67.1 / 67.9 - 68.8 / 69.3 - 70.5 ms per token |
 | prefill, 1177 tokens | 1.77 - 1.79 s | 2.05 - 2.08 s |
 | prefill, 2082 tokens | 3.02 - 3.10 s | 3.37 - 3.38 s |
 | TTFT, 276 tokens (warm) | 0.66 - 0.68 s | 0.97 - 1.0 s |
@@ -135,6 +142,8 @@ make run                       # PROMPT prefilled, GEN tokens, against the refer
 make profile                   # TTFT and decode tok/s of PROMPT, no reference
 make profile-decode            # decode tok/s at each of CONTEXTS
 make profile-prefill CTX=1024  # TTFT of a CTX-token prompt
+make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
+make tasks TASKS=gsm8k         # GSM8K on the NPU and on HF BF16
 ```
 
 ## Tests
@@ -142,10 +151,30 @@ make profile-prefill CTX=1024  # TTFT of a CTX-token prompt
 `make verify` runs every kernel test (`kernel_tests/`, `make kernels`), the
 HC core's stage against the array (`hc_stage.py`), one wave against the
 reference at a short context (`--waves 1 --verify`: every layer's four
-streams), one wave past the indexer's dense range (`sparse_wave.py`: a
-4100-token prompt; closer to the reference with the indexer than to one with
-dense attention, and a control with the pools shuffled), the 40 layers end to
-end (`make run`), and `check_vs_hf.py`.
+streams and the greedy tokens), one wave past the indexer's dense range
+(`sparse_wave.py`: a 4100-token prompt; closer to the reference with the
+indexer than to one with dense attention, and a control with the pools
+shuffled), the 40 layers end to end (`make run`), and `check_vs_hf.py`.
+
+A greedy token that differs from the reference's passes as a near-tie when
+the reference leads with its own by at most 0.2 logits (`NEAR_TIE` in the
+driver); the driver prints the lead either way. The bound is about the
+median lead at which the reference itself, with every GEMM input rounded to
+bf16, picks a different token: over the three accuracy texts (605
+positions) it does so at 25, with leads from 0.006 to 1.18 logits, median
+0.21. The one-wave check needs it at its default prompt: at position 8,
+layer 3's 8th and 9th experts differ by 0.4% in the reference's routing
+probabilities, and the decode's attention output (cosine 0.99985 to the
+reference's, from the array's bf16 projections) swaps them, as does the
+reference with that attention output substituted; the four layers then pick
+a token the reference trails by 0.064 logits.
+
+`make accuracy` measures teacher-forced PPL and KL divergence on wikitext-2
+against the bf16 checkpoint (`ACC_REF=bf16`) or against transformers' model
+with the bundle's own weights (`ACC_REF=dequant`), through the decode or the
+prefill (`ACC_PATH`); `make tasks` scores GSM8K and MMLU on the NPU and on
+the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
+`run_npu2_tasks.lit`). Both are informational; `make verify` is the gate.
 
 ## Files
 
@@ -156,14 +185,16 @@ end (`make run`), and `check_vs_hf.py`.
 | `qwen4_35b_a3b_q4nx_weights.py` | the bundle and n-gram table reader |
 | `reference.py` | the float32 CPU reference |
 | `prefill.py`, `fused_spec.py`, `prefill_pack.py`, `fused_build.py` | the prefill on the fused prefill device |
-| `hc_host.py` | the host's records for the HC core, the n-gram rows, the indexer's pools, the head mixer |
+| `hc_host.py` | the host's records for the HC core, the n-gram rows, the indexer's pools, RoPE, the head mixer |
 | `lm_head.py` | the Q8 LM head |
-| `kernels/` | `hcore.cc`, `indexer.cc`, `mvm.cc` (Q8 / Q4_K / bf16 units), `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`) |
+| `kernels/` | `hcore.cc`, `mvm.cc` (Q8 / Q4_K / bf16 units), `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`: the prefill's and the decode's attention) |
 | `check_vs_hf.py` | the reference against HF transformers |
+| `hf_model.py` | transformers' Qwen4-MoE model with the bundle's weights or the bf16 checkpoint's (`check_vs_hf.py`, `make accuracy`, `make tasks`) |
+| `verify_adapter.py` | the NPU and the references for `make accuracy` and `make tasks` (`verify/accuracy.py`, `verify/lm_eval_npu.py`) |
 
 ## Known limitations
 
-- The decode's attention reads the KV cache to the length it was built for
-  (`--maxl`), not to the token's position.
-- No `make accuracy` / `make tasks` yet (they need the bf16 checkpoint as a
-  reference and a `verify_adapter.py`).
+- The host's KV caches and pools are sized for `--maxl` positions.
+- The cores waiting for the host's attention read its answer a bounded number
+  of times (`POLL_MAX ** POLL_DEPTH`: air.api has no while loop); a host
+  that has not answered by then leaves the layer with the previous output.

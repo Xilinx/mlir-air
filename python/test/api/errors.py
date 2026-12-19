@@ -48,9 +48,7 @@ def _trace(body, tensors=3, shape=(2, 2), grid=(128, 128, 64), compile=False):
 
         @launch.body
         def _():
-            with air.herd(
-                product(range(0, M, tile), range(0, N, tile)), shape=shape
-            ) as h:
+            with air.herd([range(0, M, tile), range(0, N, tile)], shape=shape) as h:
 
                 @h.body
                 def _(tx, ty):
@@ -134,7 +132,7 @@ def _():
 
         @launch.body
         def _():
-            with air.herd(product(range(0, M, 64), range(0, N, 64))) as h:
+            with air.herd([range(0, M, 64), range(0, N, 64)]) as h:
 
                 @h.body
                 def _(tx):
@@ -175,7 +173,7 @@ def _():
 
         @launch.body
         def _():
-            with air.herd(product(range(0, M, 64), range(0, N, 64)), shape=(2, 2)) as h:
+            with air.herd([range(0, M, 64), range(0, N, 64)], shape=(2, 2)) as h:
 
                 @h.body
                 def _(tx, ty):
@@ -435,12 +433,13 @@ def _():
     air.herd(range(1024, 3072, 1024))
 
 
-# The product path keeps only the offsets, so the start is still checked there.
-# CHECK-LABEL: TEST: nonzero_start_product
-# CHECK: NotImplementedError: air.api requires a herd iteration space starting at 0
-@expect(NotImplementedError, "nonzero_start_product")
+# An itertools.product does not give its ranges back (Python 3.14 removed the
+# __reduce__ that did), so their steps are lost; a list of ranges keeps them.
+# CHECK-LABEL: TEST: product_grid
+# CHECK: TypeError: air.api cannot read the ranges back out of an itertools.product
+@expect(TypeError, "product_grid")
 def _():
-    air.herd(product(range(0, 128, 64), range(64, 192, 64)))
+    air.herd(product(range(0, 128, 64), range(0, 128, 64)))
 
 
 # CHECK-LABEL: TEST: bad_dependency
@@ -529,15 +528,6 @@ def _():
 # ---------------------------------------------------------------------------
 # air.sequential and the K reduction
 # ---------------------------------------------------------------------------
-
-
-# CHECK-LABEL: TEST: product_single_tile_axis
-# itertools.product materialises its inputs, so a one-tile axis arrives as (0,)
-# with its step gone. Guessing 1 would silently compute on 1x1 tiles.
-# CHECK: ValueError: air.herd cannot recover the tile size of a single-tile axis
-@expect(ValueError, "product_single_tile_axis")
-def _():
-    air.herd(product(range(0, 64, 64), range(0, 128, 32)))
 
 
 # CHECK-LABEL: TEST: sequential_partial_trip
@@ -786,7 +776,7 @@ def _():
 # CHECK: NotImplementedError: an air.segment iteration space is 1-D or 2-D; got 3-D
 @expect(NotImplementedError, "segment_grid_too_deep")
 def _():
-    air.segment(product(range(0, 128, 64), range(0, 128, 64), range(0, 128, 64)))
+    air.segment([range(0, 128, 64), range(0, 128, 64), range(0, 128, 64)])
 
 
 # CHECK-LABEL: TEST: launch_body_arity
@@ -2429,7 +2419,7 @@ def _():
 
         @launch.body
         def _():
-            with air.segment(product(range(0, 128, 64)), name="seg") as seg:
+            with air.segment([range(0, 128, 64)], name="seg") as seg:
 
                 @seg.body
                 def _(sx):

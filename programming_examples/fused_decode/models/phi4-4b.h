@@ -12,7 +12,7 @@
 ///       only the leading 96 of the 128 head dims and the trailing 32 pass
 ///       through untouched (FastFlowLM ships a whole separate kernel,
 ///       kernels/rope_phi4.cc, for this). Here it is PARTIAL_ROPE_DIM, which
-///       model_spec.h turns into ROPE_DIM and rope.cc's apply_rope honours; the
+///       model_spec.h turns into ROPE_DIM and rope_core's rope_dim honours; the
 ///       rope weight buffer is correspondingly ROPE_DIM (96), not DH.
 ///
 ///       LongRoPE: the bundle carries rope.short/long.weight[48] factor tables.

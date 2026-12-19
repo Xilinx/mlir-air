@@ -72,6 +72,14 @@ void populateAIRCanonicalizeChannelWrapAndStridePatterns(
     RewritePatternSet &patterns, const DmaBdLimits &limits,
     bool &enableRepeatAtHighestDim);
 
+// Populate the patterns of air-fuse-alloc-dealloc.
+void populateAIRFuseAllocDeallocPatterns(RewritePatternSet &patterns);
+
+// Populate the pattern that marks the ops at the front and back of the
+// dependency graph of each scf.for marked for unrolling.
+void populateAIRAnnotateFrontAndBackOpsInForPatterns(
+    RewritePatternSet &patterns);
+
 // Apply AIRSpecializeChannelWrapAndStridePattern on region.
 void applyAIRSpecializeChannelWrapAndStridePattern(
     Region *region, const DmaBdLimits &limits, bool enableForLoopUnrolling,

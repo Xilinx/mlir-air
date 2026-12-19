@@ -3,10 +3,12 @@
 """Two eight-row residual owners and normalized caches for Qwen3-4B B16.
 
 Owner storage: 40 KiB residual, 10 KiB gamma, two 2 KiB staging buffers,
-a 1-KiB source buffer, 32-byte factors and a 6080-byte stack. Fill chunks
+a 1-KiB source buffer, the owner ops' scratch and a 2-KiB stack. Fill chunks
 are 128 elements per row. Two caches join 256-wide projection packets with
 separate receive/output storage to preserve DMA ownership.
 """
+
+from common import owner_ops
 
 
 class B16Owners:
@@ -22,53 +24,6 @@ class B16Owners:
         self.l1 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L1)
         self.l2 = f.IntegerAttr.get(f.T.i32(), f.MemorySpace.L2)
 
-        fn = f.extern
-
-        self.scale = fn(
-            "rms_scale_row_aie",
-            [self.mem(8, dtype=self.fp), self.mem(8 * f.K), self.i32, self.i32],
-            "rms_residual.o",
-        )
-        self.norm = fn(
-            "rms_chunk_aie",
-            [
-                self.mem(1024),
-                self.mem(8 * f.K),
-                self.mem(f.K),
-                self.mem(8, dtype=self.fp),
-                self.i32,
-                self.i32,
-                self.i32,
-            ],
-            "rms_residual.o",
-        )
-        self.residual = fn(
-            "residual_acc_row_aie",
-            [self.mem(8 * f.K), self.mem(1024), self.i32, self.i32, self.i32],
-            "rms_residual.o",
-        )
-        self.replay = fn(
-            "b16_normalized_cache_chunk",
-            [self.mem(2048), self.mem(8 * f.K), self.i32],
-            "norm_cache.o",
-        )
-        self.join = fn(
-            "b16_normalized_cache_join",
-            [self.mem(4096), self.mem(2048), self.mem(8 * f.K), self.i32],
-            "norm_cache.o",
-        )
-        self.load = fn(
-            "owner_load_chunk",
-            [
-                self.mem(512),
-                self.mem(8 * f.K),
-                self.mem(f.K),
-                self.mem(f.K),
-                self.i32,
-                self.i32,
-            ],
-            "rms_residual.o",
-        )
         f.channel_decl("owner_source_host", size=[1])
         broadcast = f.Channel("owner_source_all", size=[1, 1], broadcast_shape=[2, 1])
         broadcast.operation.attributes["air.shared_resident_ring"] = f.UnitAttr.get()
@@ -154,62 +109,66 @@ class B16Owners:
 
         for owner in range(2):
 
-            @f.herd(name=f"rms_owner_{owner}", sizes=[1, 1], operands=[arm])
-            def rms(tx, ty, sx, sy, A, owner=owner):
-                xb = f.AllocOp(self.mem(8 * f.K), [], [])
-                weights = [f.AllocOp(self.mem(f.K), [], []) for _ in range(2)]
-                out, update = [f.AllocOp(self.mem(1024), [], []) for _ in range(2)]
-                scales = f.AllocOp(self.mem(8, dtype=self.fp), [], [])
-                source = f.AllocOp(self.mem(512), [], [])
-                buffers = [xb, *weights, out, update, scales, source]
-                for buf in buffers:
-                    buf.operation.attributes["air.disable_alloc_sink"] = (
+            air, T = f.air_api, f.api_types
+            rms = air.herd(
+                range(1),
+                name=f"rms_owner_{owner}",
+                at=(2 if owner == 0 else 5, 2),
+                rounding_mode="to_nearest_even",
+                stack_size=2048,
+                params=[air.rtp(arm)],
+            )
+
+            @rms.body
+            def _(tx):
+                A = rms.params[0].value
+                scope = rms.private()
+
+                def buf(n, dtype=T.bf16):
+                    b = air.alloc([n], dtype, scope=scope, vector=16)
+                    b.value.owner.attributes["air.disable_alloc_sink"] = (
                         f.UnitAttr.get()
                     )
-                for chunk in f.for_(ix(0), ix(90), ix(1)):
-                    f.ChannelGet("owner_source_all", source, indices=[ix(owner), ix(0)])
-                    f.CallOp(
-                        self.load,
-                        [
-                            source,
-                            xb,
-                            *weights,
-                            f.arith.index_cast(self.i32, chunk),
-                            ci(owner),
-                        ],
-                    )
-                    f.yield_([])
+                    return b
+
+                xb = buf(8 * f.K)
+                weights = [buf(f.K) for _ in range(2)]
+                out, update = buf(1024), buf(1024)
+                source = buf(512)
+                tmp = owner_ops.OwnerScratch(scope)
+                buffers = [xb, *weights, out, update, source]
+
+                # The host stream carries both owners' rows, then the two
+                # gamma vectors; each owner keeps its own rows.
+                def receive(dst=None, n=1):
+                    for c in air.sequential(0, n):
+                        f.ChannelGet(
+                            "owner_source_all",
+                            source.value,
+                            indices=[ix(owner), ix(0)],
+                        )
+                        if dst is not None:
+                            owner_ops.owner_copy(dst, c * 512, source, 0, 512)
+
+                rows = 8 * f.K // 512
+                if owner:
+                    receive(n=rows)
+                receive(xb, rows)
+                if not owner:
+                    receive(n=rows)
+                for w in weights:
+                    receive(w, f.K // 512)
 
                 def normalized(w):
-                    for row in range(8):
-                        f.CallOp(self.scale, [scales, xb, ci(row), A])
-                    for chunk in f.for_(ix(0), ix(20), ix(1)):
-                        f.CallOp(
-                            self.norm,
-                            [
-                                out,
-                                xb,
-                                w,
-                                scales,
-                                ci(8),
-                                f.arith.index_cast(self.i32, chunk),
-                                ci(128),
-                            ],
-                        )
-                        f.ChannelPut(f"owner_fill_{owner}", out)
-                        f.yield_([])
+                    owner_ops.owner_factors(tmp, xb, 8, f.K, f.RMS_EPS)
+                    for chunk in air.sequential(0, 20):
+                        owner_ops.owner_norm_chunk(tmp, out, xb, w, 8, f.K, chunk, 128)
+                        f.ChannelPut(f"owner_fill_{owner}", out.value)
 
                 def accumulated():
-                    for chunk in f.for_(ix(0), ix(20), ix(1)):
-                        f.ChannelGet(f"owner_update_{owner}", update)
-                        offset = f.arith.muli(
-                            f.arith.index_cast(self.i32, chunk), ci(128)
-                        )
-                        for row in range(8):
-                            f.CallOp(
-                                self.residual, [xb, update, ci(row), offset, ci(128)]
-                            )
-                        f.yield_([])
+                    for chunk in air.sequential(0, 20):
+                        f.ChannelGet(f"owner_update_{owner}", update.value)
+                        owner_ops.owner_accumulate(xb, update, 8, f.K, chunk, 128)
 
                 normalized(weights[0])
 
@@ -217,75 +176,77 @@ class B16Owners:
                     accumulated()
                     normalized(weights[1])
                     accumulated()
-                    f.ChannelPut(f"owner_final_{owner}", xb)
+                    f.ChannelPut(f"owner_final_{owner}", xb.value)
 
                 self.gate(A, tail)
-                for buf in reversed(buffers):
-                    f.DeallocOp(buf)
+                tmp.free()
+                for b in reversed(buffers):
+                    air.dealloc(b)
 
-            rms.attributes["link_with"] = f.StringAttr.get("rms_residual.o")
-            rms.attributes["x_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 2 if owner == 0 else 5
+            cache = air.herd(
+                range(1),
+                name=f"norm_cache_{owner}",
+                at=(2, 3) if owner == 0 else (5, 5),
+                rounding_mode="to_nearest_even",
+                params=[air.rtp(arm)],
             )
-            rms.attributes["y_loc"] = f.IntegerAttr.get(f.T.i64(), 2)
 
-            @f.herd(name=f"norm_cache_{owner}", sizes=[1, 1], operands=[arm])
-            def cache(tx, ty, sx, sy, A, owner=owner):
-                slab, out = f.AllocOp(self.mem(8 * f.K), [], []), f.AllocOp(
-                    self.mem(2048 if owner == 0 else 4096), [], []
-                )
-                peer = f.AllocOp(self.mem(2048), [], []) if owner else None
-                for buf in (slab, out, *([peer] if peer is not None else [])):
-                    buf.operation.attributes["air.disable_alloc_sink"] = (
+            @cache.body
+            def _(tx):
+                A = cache.params[0].value
+                scope = cache.private()
+
+                def buf(n):
+                    b = air.alloc([n], T.bf16, scope=scope, vector=16)
+                    b.value.owner.attributes["air.disable_alloc_sink"] = (
                         f.UnitAttr.get()
                     )
+                    return b
+
+                slab = buf(8 * f.K)
+                out = buf(2048 if owner == 0 else 4096)
+                peer = buf(2048) if owner else None
+
+                # Two [row8,128] chunks regrouped into one [row8,256] packet.
+                def regroup(at, chunk):
+                    for sub in range(2):
+                        for row in air.sequential(0, 8):
+                            owner_ops.owner_copy(
+                                out,
+                                at + row * 256 + sub * 128,
+                                slab,
+                                (chunk * 2 + sub) * 1024 + row * 128,
+                                128,
+                                64,
+                            )
 
                 def emit(count):
-                    f.ChannelGet(f"owner_fill_{owner}", slab)
+                    f.ChannelGet(f"owner_fill_{owner}", slab.value)
                     for _ in f.for_(ix(0), count, ix(1)):
-                        for chunk in f.for_(ix(0), ix(10), ix(1)):
+                        for chunk in air.sequential(0, 10):
                             if owner == 0:
-                                f.CallOp(
-                                    self.replay,
-                                    [out, slab, f.arith.index_cast(self.i32, chunk)],
-                                )
-                                f.ChannelPut("owner_replay_0", out)
+                                regroup(0, chunk)
+                                f.ChannelPut("owner_replay_0", out.value)
                             else:
                                 # Receive the first eight rows, then fill our
                                 # eight rows in the same output packet. This
                                 # fits in L1 and removes the L2 join entirely.
                                 f.ChannelGet(
                                     "owner_replay_0",
-                                    peer,
+                                    peer.value,
                                     offsets=[0],
                                     sizes=[2048],
                                     strides=[1],
                                 )
-                                f.CallOp(
-                                    self.join,
-                                    [
-                                        out,
-                                        peer,
-                                        slab,
-                                        f.arith.index_cast(self.i32, chunk),
-                                    ],
-                                )
-                                f.ChannelPut("xnorm", out)
-                            f.yield_([])
+                                owner_ops.owner_copy(out, 0, peer, 0, 2048, 64)
+                                regroup(2048, chunk)
+                                f.ChannelPut("xnorm", out.value)
                         f.yield_([])
 
                 decoding = f.arith.cmpi(f.arith.CmpIPredicate.ne, A, ci(0))
                 emit(f.arith.select(decoding, ix(f.REFEED[0]), ix(f.VOCAB_RNDS)))
                 self.gate(A, lambda: emit(ix(f.REFEED[f.GATEUP_PHASE])))
                 if peer is not None:
-                    f.DeallocOp(peer)
-                f.DeallocOp(out)
-                f.DeallocOp(slab)
-
-            cache.attributes["link_with"] = f.StringAttr.get("norm_cache.o")
-            cache.attributes["x_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 2 if owner == 0 else 5
-            )
-            cache.attributes["y_loc"] = f.IntegerAttr.get(
-                f.T.i64(), 3 if owner == 0 else 5
-            )
+                    air.dealloc(peer)
+                air.dealloc(out)
+                air.dealloc(slab)

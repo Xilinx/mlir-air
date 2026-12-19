@@ -42,8 +42,6 @@ def build(M, N, K, tm, tn, tk, herd_shape=None):
 
         @launch.body
         def _():
-            # A list of ranges, not itertools.product: product materialises its
-            # inputs, so a single-tile axis loses its step. See errors.py.
             with air.herd([range(0, M, tm), range(0, N, tn)], shape=herd_shape) as h:
 
                 @h.body

@@ -403,11 +403,24 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
                      [](int64_t s) { return ShapedType::isDynamic(s); }))
       return failure();
 
+    // A padding value fills the source up to whole tiles. The DMA moves the
+    // source and pads the rest with zero bits, so only a padding value of
+    // zero bits can be lowered (not -0.0).
+    Value paddingValue = op.getPaddingValue();
+    if (paddingValue && !matchPattern(paddingValue, m_PosZeroFloat()) &&
+        !matchPattern(paddingValue, m_Zero()))
+      return failure();
+    // The most a DMA pads a dimension by.
+    constexpr int64_t kMaxPad = 65535;
+
     Location loc = op->getLoc();
     auto innerDimsPos = op.getInnerDimsPos();
+    auto innerTiles = op.getStaticInnerTiles();
     auto destShape = dstType.getShape();
     SmallVector<int64_t> transpPerm;
     Value tile = nullptr;
+    // Padding per dimension of `tile`, before the transpose.
+    SmallVector<int32_t> padAfter;
 
     // The pack is a plain transpose when every tiled dim has one outer tile
     // and the outer dims keep their order. destShape is indexed by outer
@@ -428,6 +441,29 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
       auto perm = linalg::getPackInverseDestPerm(op, packMeta);
       SmallVector<int64_t> stripMinedShape(destShape);
       applyPermutationToVector(stripMinedShape, perm);
+      // A pack pads less than one tile, so a padded dim ends inside its last
+      // tile. When that is its only tile, the padding is the part of the
+      // inner dim past the source. With whole tiles before it, the padding
+      // would span two dims, which one DMA cannot express.
+      if (paddingValue) {
+        padAfter.assign(stripMinedShape.size(), 0);
+        for (auto [i, pos] : llvm::enumerate(innerDimsPos)) {
+          int64_t size = srcType.getDimSize(pos);
+          int64_t tileSize = innerTiles[i];
+          if (ShapedType::isDynamic(size))
+            return failure();
+          int64_t inner = packMeta.insertPositions[i];
+          ArrayRef<int64_t> group = packMeta.reassociations[pos];
+          int64_t outer = group[0] == inner ? group[1] : group[0];
+          int64_t tiles = stripMinedShape[outer];
+          if (size == tiles * tileSize)
+            continue;
+          if (tiles != 1 || tileSize - size > kMaxPad)
+            return failure();
+          stripMinedShape[inner] = size;
+          padAfter[inner] = tileSize - size;
+        }
+      }
       tile = memref::ExpandShapeOp::create(rewriter, loc, stripMinedShape,
                                            op.getSource(),
                                            packMeta.reassociations);
@@ -435,6 +471,30 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
     } else {
       tile = op.getSource();
       transpPerm = getPackUnpackNormalizedPerm(srcType.getRank(), innerDimsPos);
+      // Every tiled dim is a single tile here, so its padding is the part
+      // past the source. The padding is placed by source dim, which holds
+      // only when the inner tiles keep the source's dim order.
+      if (paddingValue) {
+        padAfter.assign(srcType.getRank(), 0);
+        for (auto [i, pos] : llvm::enumerate(innerDimsPos)) {
+          int64_t size = srcType.getDimSize(pos);
+          if (ShapedType::isDynamic(size) || innerTiles[i] - size > kMaxPad)
+            return failure();
+          padAfter[pos] = innerTiles[i] - size;
+        }
+        if (llvm::any_of(padAfter, [](int32_t p) { return p != 0; }) &&
+            !llvm::is_sorted(innerDimsPos))
+          return failure();
+      }
+    }
+    DenseI32ArrayAttr padBeforeAttr, padAfterAttr;
+    if (llvm::any_of(padAfter, [](int32_t p) { return p != 0; })) {
+      SmallVector<int32_t> transposed;
+      for (int64_t d : transpPerm)
+        transposed.push_back(padAfter[d]);
+      padBeforeAttr = rewriter.getDenseI32ArrayAttr(
+          SmallVector<int32_t>(transposed.size(), 0));
+      padAfterAttr = rewriter.getDenseI32ArrayAttr(transposed);
     }
 
     auto transposeOp = memref::TransposeOp::create(
@@ -445,7 +505,7 @@ class LinalgPackToAIRDma : public OpRewritePattern<linalg::PackOp> {
     xilinx::air::DmaMemcpyNdOp::create(
         rewriter, loc, SmallVector<Type, 1>{}, empty, op.getDest(), empty,
         empty, empty, transposeOp.getResult(), empty, empty, empty,
-        /*pad_before=*/nullptr, /*pad_after=*/nullptr);
+        /*pad_before=*/padBeforeAttr, /*pad_after=*/padAfterAttr);
     rewriter.eraseOp(op);
     return success();
   }
@@ -1151,10 +1211,10 @@ FailureOr<hierTy> ScfParToAIRHierarchyConversionImpl(
   for (auto id : ids)
     dims.push_back(arith::ConstantIndexOp::create(rewriter, loc, bounds[id]));
   auto hierOp = hierTy::create(rewriter, op.getLoc(), dims, args);
-  // Transfer air.actual_sizes attribute from scf.parallel to air hierarchy op.
-  if (auto actualSizes =
-          op->getAttrOfType<DenseI64ArrayAttr>("air.actual_sizes"))
-    hierOp->setAttr("air.actual_sizes", actualSizes);
+  // Transfer the padding attributes from scf.parallel to air hierarchy op.
+  for (StringRef name : {"air.actual_sizes", "air.tile_sizes"})
+    if (auto sizes = op->getAttrOfType<DenseI64ArrayAttr>(name))
+      hierOp->setAttr(name, sizes);
   auto &body = op.getBody()->getOperations();
   if (auto herdOp = dyn_cast_if_present<air::HerdOp>(hierOp.getOperation()))
     propagateLinkWith(op, herdOp);
@@ -1513,7 +1573,8 @@ struct CopyToDmaPass : public air::impl::CopyToDmaBase<CopyToDmaPass> {
                                       std::move(stage2Patterns)))) {
       emitError(UnknownLoc::get(context), "error\n");
       signalPassFailure();
-      module.dump();
+      module->print(llvm::errs(), OpPrintingFlags().useLocalScope());
+      llvm::errs() << "\n";
     }
 
     std::vector<Operation *> waits;
@@ -2241,13 +2302,17 @@ void AIRWrapFuncWithParallelPass::runOnOperation() {
     (void)applyOpPatternsGreedily(
         SmallVector<Operation *>{funcOp.getOperation()}, wrapParPatterns);
 
-    // Attach actual-sizes attribute on the created scf.parallel if specified.
-    if (!clActualSizes.empty()) {
-      SmallVector<int64_t> actualSizesVec(clActualSizes.begin(),
-                                          clActualSizes.end());
+    // Attach the actual-sizes and tile-sizes attributes on the created
+    // scf.parallel if specified.
+    for (const auto &entry :
+         {std::make_pair("air.actual_sizes", &clActualSizes),
+          std::make_pair("air.tile_sizes", &clTileSizes)}) {
+      StringRef name = entry.first;
+      if (entry.second->empty())
+        continue;
+      SmallVector<int64_t> sizes(entry.second->begin(), entry.second->end());
       funcOp.walk([&](scf::ParallelOp parOp) {
-        parOp->setAttr("air.actual_sizes",
-                       DenseI64ArrayAttr::get(context, actualSizesVec));
+        parOp->setAttr(name, DenseI64ArrayAttr::get(context, sizes));
       });
     }
 

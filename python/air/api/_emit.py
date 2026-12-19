@@ -28,6 +28,8 @@ type, the arith table, the vector type and the padding constant) so they can be
 looked up per node rather than threaded down the walk.
 """
 
+import math
+
 from air.ir import (
     AffineDimExpr,
     AffineMap,
@@ -46,8 +48,10 @@ from air.dialects.scf import for_ as range_, yield_
 from air.dialects.vector import (
     CombiningKind,
     broadcast,
+    extract as vector_extract,
     fma as vector_fma,
     reduction,
+    shuffle as vector_shuffle,
     transfer_read,
     transfer_write,
 )
@@ -100,16 +104,24 @@ _FLOAT_UNARY_OPS = {
     "tanh": math_dialect.tanh,
     "erf": math_dialect.erf,
     "exp": math_dialect.exp,
+    "exp2": math_dialect.exp2,
     "rsqrt": math_dialect.rsqrt,
 }
 
-# npu3 lowers tanh, exp and rsqrt only to approximate forms, so these ops
+# npu3 lowers tanh, exp, exp2 and rsqrt only to approximate forms, so these ops
 # carry fastmath<afn>, which permits the approximation.
-_AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "rsqrt")}
+_AFN_UNARY_OPS = {"npu3": ("tanh", "exp", "exp2", "rsqrt")}
 
 # Transcendental widths for targets whose lowering is not the AIE2 one.
 # npu3's approximate forms take a fixed width.
 _TRANSCENDENTAL_WIDTH = {"npu3": 32}
+
+# Transcendentals measured above the narrow width, and the width: on npu2,
+# tanh and exp2 give the same bits at 32 lanes as at 16 for every bf16 input.
+_WIDE_UNARY_OPS = {"npu2": {"tanh": 32, "exp2": 32}}
+
+# The lanes of one aievec.linear_approx.
+_LINEAR_APPROX_LANES = 16
 
 # Comparison predicates. The float side uses the *ordered* forms: ordered means
 # false when either operand is NaN, which is C's `>=` and what the hand-written
@@ -432,7 +444,11 @@ def _read_key(leaf):
     base = _base_of(leaf)
     buffer = getattr(leaf, "buffer", leaf)
     key = None if base is None else tuple(_offset_key(o) for o in base)
-    return (id(buffer), key, tuple(leaf.shape))
+    strides = tuple(getattr(leaf, "strides", ()))
+    # A flattened view has the run's shape; its own sizes tell views apart.
+    sizes = getattr(getattr(leaf, "view", leaf), "sizes", None)
+    sizes = None if sizes is None else tuple(sizes)
+    return (id(buffer), key, tuple(leaf.shape), strides, sizes)
 
 
 def _check_region(node, dst, dtype, expected=None):
@@ -574,11 +590,21 @@ def _cap_by_regions(width, dtypes, target):
     return width
 
 
-def _has_transcendental(node):
-    """Whether a ``math.*`` unary appears anywhere in the expression."""
+def _transcendentals(node):
+    """The ``math.*`` unaries anywhere in the expression."""
+    found = set()
     if node.kind == "unary" and node.op in _FLOAT_UNARY_OPS:
+        found.add(node.op)
+    for arg in node.args:
+        found |= _transcendentals(arg)
+    return found
+
+
+def _has_linear_approx(node):
+    """Whether an ``ops.linear_approx`` appears anywhere in the expression."""
+    if node.kind == "unary" and node.op == "linear_approx":
         return True
-    return any(_has_transcendental(arg) for arg in node.args)
+    return any(_has_linear_approx(arg) for arg in node.args)
 
 
 def _has_refused_op(node, dtype, target):
@@ -602,11 +628,10 @@ def _has_refused_op(node, dtype, target):
 def _cap_by_ops(width, dst, expr):
     """Hold an operator to a width its lowering is measured at.
 
-    Only the *arithmetic* widths were measured for the wide default. bf16 ``math.tanh`` at the wide width compiles and runs and is
-    quietly less accurate -- the gelu example, whose whole body is one tanh,
-    goes from exact to 734 of 65536 elements outside its bf16 tolerance. exp and
-    rsqrt are held to the same width for the same reason: unmeasured there, and
-    this file's rule is that a width is measured before it is used.
+    Only the *arithmetic* widths were measured for the wide default, so a
+    transcendental holds the narrow width, or the width _WIDE_UNARY_OPS
+    records it as measured at for the target: a width is measured before it
+    is used.
     """
     # A target with its own transcendental lowering records its width;
     # otherwise use the dtype's narrowest vector width (0, scalar, is skipped),
@@ -615,8 +640,13 @@ def _cap_by_ops(width, dst, expr):
     if narrow is None:
         widths = getattr(dst.dtype, "vector_widths", {}).values()
         narrow = min((lanes for lanes in widths if lanes > 0), default=width)
-    if width > narrow and _has_transcendental(expr):
-        return narrow
+    from ._trace import current_target
+
+    measured = _WIDE_UNARY_OPS.get(current_target(), {})
+    for op in _transcendentals(expr):
+        width = min(width, max(narrow, measured.get(op, narrow)))
+    if _has_linear_approx(expr):
+        width = min(width, _LINEAR_APPROX_LANES)
     return width
 
 
@@ -693,8 +723,37 @@ def _resolve_switches(node, dtype):
         _resolve_switches(arg, dtype)
 
 
+def _is_view(leaf):
+    """Does this leaf walk its buffer with strides other than the buffer's?"""
+    buffer = getattr(leaf, "buffer", None)
+    return buffer is not None and list(leaf.strides) != list(buffer.strides)
+
+
+def _refuse_views(node):
+    """Only an assignment into a view reads one; refuse it anywhere else."""
+    if node.kind == "buffer" and _is_view(node.buffer):
+        # Test the strides, not is_view: a subscripted region such as
+        # gu[0:2, :][1, :] sets is_view but walks the buffer as it is.
+        node.buffer._require_buffer_walk("elementwise")
+    for a in node.args:
+        _refuse_views(a)
+
+
+def _has_views(node):
+    if node.kind == "buffer" and _is_view(node.buffer):
+        return True
+    return any(_has_views(a) for a in node.args)
+
+
 def emit_elementwise(dst, expr):
     """Emit ``dst[:] = expr`` as a loop nest over ``dst``'s shape."""
+    if len(dst.shape) == 1 and _has_views(expr):
+        # A run of elements read through a view, in its row-major order: the
+        # destination is a view that happens to walk the buffer.
+        view = dst if hasattr(dst, "offsets") else dst._whole_view()
+        emit_scatter(view, expr)
+        return
+    _refuse_views(expr)
     _resolve_switches(expr, dst.dtype)
     # A reduction is the one right-hand side whose shape is not the
     # destination's, so it is dispatched before the elementwise shape check
@@ -753,6 +812,451 @@ def emit_elementwise(dst, expr):
         _emit_vector(dst, expr, width)
     else:
         _emit_scalar(dst, expr)
+
+
+class _Flat:
+    """A view's elements as one contiguous run, in the view's row-major order:
+    what the value assigned to a view is computed against."""
+
+    def __init__(self, view):
+        n = 1
+        for e in view.sizes:
+            n *= e
+        self.shape = (n,)
+        self.sizes = None
+        self.dtype = view.dtype
+        self.vector_width = view.vector_width
+        self.vector_width_explicit = view.vector_width_explicit
+        self.target = view.target
+
+
+def emit_scatter(view, expr):
+    """Emit ``view[...] = expr`` for a view that does not walk its buffer.
+
+    The value is computed as for a contiguous run of the view's elements, a
+    vector at a time; each vector's lanes are then grouped by where the view
+    puts them, and every run of consecutive addresses is one store of the
+    lanes that land there -- picked out with a vector.shuffle unless they are
+    already adjacent.
+    """
+    from .ops import _flat_memref
+
+    # The same dtype rules as emit_elementwise; the vector path an assignment
+    # into a view always takes has no unsigned copy either.
+    if not view.dtype.computes and expr.kind != "buffer":
+        require_computable(
+            view.dtype,
+            "an elementwise operator or broadcast scalar (a plain copy, "
+            "dst[:] = src[:], is)",
+        )
+    if view.dtype.is_unsigned:
+        require_signless(view.dtype, "an assignment into a view")
+    _resolve_switches(expr, view.dtype)
+    flat = _Flat(view)
+    (n,) = flat.shape
+    swapped = _flatten_view_leaves(expr, n)
+    try:
+        _emit_scatter(view, expr, flat, _flat_memref)
+    finally:
+        for node, leaf in swapped:
+            node.buffer = leaf
+
+
+class _FlatLeaf:
+    """A view read as the run of its elements in row-major order."""
+
+    def __init__(self, view, n):
+        self.view = view
+        self.shape = (n,)
+        self.dtype = view.dtype
+        self.vector_width = view.vector_width
+        self.target = view.target
+        self.buffer = view.buffer
+        self.strides = tuple(view.strides)
+        self.sizes = None
+        self.base = view.base
+
+    def __getattr__(self, name):
+        return getattr(self.view, name)
+
+
+def _flatten_view_leaves(node, n):
+    """Swap each view leaf of ``node`` for a :class:`_FlatLeaf` of ``n``
+    elements, returning what to put back."""
+    swapped = []
+    if (
+        node.kind == "buffer"
+        and not isinstance(node.buffer, _FlatLeaf)
+        and _is_view(node.buffer)
+    ):
+        count = 1
+        for e in node.buffer.sizes:
+            count *= e
+        if count != n:
+            raise ValueError(
+                f"a view read into a view of {n} elements has {count} of its own"
+            )
+        swapped.append((node, node.buffer))
+        node.buffer = _FlatLeaf(node.buffer, n)
+    for a in node.args:
+        swapped += _flatten_view_leaves(a, n)
+    return swapped
+
+
+def _view_addresses(view):
+    """Element offset of each of a view's elements, in row-major order."""
+    addrs = [0]
+    for extent, stride in zip(view.sizes, view.strides):
+        addrs = [a + i * stride for a in addrs for i in range(extent)]
+    return addrs
+
+
+def _vector_alignment(lanes, bits):
+    """Bytes a vector access of `lanes` must start at a multiple of: its own
+    size, up to 64 (a wider one is made of 64-byte accesses). A misaligned
+    access is not an error on the core; it lands on the aligned address
+    below."""
+    return min(lanes * bits // 8, 64)
+
+
+def _misaligned_error(lanes, at, align, what):
+    return NotImplementedError(
+        f"a {lanes}-lane {what} at element {at} is not aligned to {align} "
+        "bytes; give the buffer a vector width whose accesses are"
+    )
+
+
+def _require_aligned(start, at, lanes, bits, what):
+    """Raise for a vector access at `start + at` elements that is misaligned
+    for every value of the offsets in `start`."""
+    from ._index import coerce_index
+
+    start = coerce_index(start) + at
+    nbytes = lanes * bits // 8
+    align = _vector_alignment(lanes, bits) * 8 // bits
+    if nbytes & (nbytes - 1):
+        raise _misaligned_error(lanes, start.const, nbytes, what)
+    if all(int(c) % align == 0 for c in start.terms.values()) and start.const % align:
+        raise _misaligned_error(lanes, start.const, align * bits // 8, what)
+
+
+def _require_vector_aligned(leaf, dst_shape, lanes, what, walks=True):
+    """Raise if some trip of a nest over `dst_shape` reads or writes `leaf` with
+    a misaligned `lanes`-wide access: when its first element is misaligned for
+    every value of the offsets, or a walked outer axis steps by a misaligned
+    stride. `walks=False` is a single access at the leaf's base."""
+    from ._index import coerce_index
+
+    buf = getattr(leaf, "buffer", leaf)
+    nbytes = lanes * leaf.dtype.bits // 8
+    sizes, dropped, base = _axes_of(leaf)
+    if nbytes & (nbytes - 1) or len(sizes) != len(buf.strides):
+        return
+    align = _vector_alignment(lanes, leaf.dtype.bits) * 8 // leaf.dtype.bits
+    shape = [s for s, drop in zip(sizes, dropped) if not drop]
+    offset = _broadcast_offset(shape, dst_shape) if walks else None
+    start = coerce_index(0)
+    kept = 0
+    for i, (extent, stride) in enumerate(zip(sizes, buf.strides)):
+        if base is not None:
+            start = start + coerce_index(base[i]) * stride
+        if dropped[i]:
+            continue
+        walked = (
+            offset is not None and extent > 1 and extent == dst_shape[kept + offset]
+        )
+        kept += 1
+        if walked and i < len(sizes) - 1 and stride % align:
+            raise NotImplementedError(
+                f"a {lanes}-lane {what} steps {stride} elements from one row to "
+                f"the next, so not every row starts aligned to "
+                f"{align * leaf.dtype.bits // 8} bytes; give the buffer a vector "
+                "width whose accesses are"
+            )
+    _require_aligned(start, 0, lanes, leaf.dtype.bits, what)
+
+
+def _view_start(view):
+    """The view's first element offset, as an index expression."""
+    from ._index import coerce_index
+
+    base = coerce_index(0)
+    for off, stride in zip(view.offsets, view.strides):
+        base = base + coerce_index(off) * stride
+    return base
+
+
+def _require_reads_aligned(node, dst_shape, width):
+    """Raise, before any loop is opened, for a vector read in `node` that some
+    trip of a nest over `dst_shape` at `width` lanes makes misaligned. A
+    broadcast operand is read one element at a time and is not checked."""
+    if _is_repack(node):
+        ratio = node.args[0].element_dtype().bits // node.dtype.bits
+        leaf = node.args[0].buffer
+        if not isinstance(leaf, _FlatLeaf):
+            _require_vector_aligned(
+                leaf, dst_shape, width // ratio, "read", walks=False
+            )
+        return
+    if node.kind == "buffer":
+        leaf = node.buffer
+        if (
+            not isinstance(leaf, _FlatLeaf)
+            and leaf.shape
+            and (leaf.shape[-1] == dst_shape[-1])
+        ):
+            _require_vector_aligned(leaf, dst_shape, width, "read")
+        return
+    for a in node.args:
+        _require_reads_aligned(a, dst_shape, width)
+
+
+def _base_alignment(view):
+    """The largest power of two, in elements, every value of the view's first
+    element offset is a multiple of."""
+    from ._index import coerce_index
+
+    base = coerce_index(0)
+    for off, stride in zip(view.offsets, view.strides):
+        base = base + coerce_index(off) * stride
+    g = 0
+    for coeff in list(base.terms.values()) + [base.const]:
+        g = math.gcd(g, int(coeff))
+    return g & -g if g else 1 << 30
+
+
+def _view_base(view):
+    base = None
+    for off, stride in zip(view.offsets, view.strides):
+        term = off * stride
+        base = term if base is None else base + term
+    return _materialize_index(base)
+
+
+def _emit_scatter(view, expr, flat, _flat_memref):
+    _check_region(expr, flat, view.dtype)
+    (n,) = flat.shape
+    width = _nest_width(flat, expr)
+    if width <= 0 or n % width:
+        raise NotImplementedError(
+            f"assigning into a view of {n} elements needs a whole number of "
+            f"{width}-lane vectors"
+        )
+    _require_reads_aligned(expr, flat.shape, width)
+    regions = {d: _Region(d, width, True) for d in _regions_in(expr, view.dtype, [])}
+    zero = _zero_index_if(_pins_for(expr, flat.shape))
+
+    def load(buf, ivs, region, packed=False):
+        if isinstance(buf, _FlatLeaf):
+            return _read_view(buf, region)
+        if packed:
+            # A repack's run of memory spans the whole assignment; each vector
+            # of it reads its own share, at an offset known when emitting.
+            index = _pinned_index(buf, zero)
+            per = region.vec_ty.shape[0]
+            size = 1
+            for e in buf.shape:
+                size *= e
+            if size != per * (n // width):
+                raise NotImplementedError(
+                    f"air.api.ops.bitcast in an assignment into a view: the "
+                    f"reinterpreted region has {size} elements, not the "
+                    f"{per * (n // width)} that cover the view's {n}"
+                )
+            if size == per:
+                return _result(
+                    transfer_read(
+                        region.vec_ty,
+                        buf.value,
+                        index,
+                        _minor(len(_axes_of(buf)[0])),
+                        region.pad,
+                        [True],
+                    )
+                )
+            # The whole run in one read, each vector taking its own
+            # contiguous share.
+            key = ("whole", _read_key(buf))
+            if key not in shared_reads:
+                _require_vector_aligned(buf, flat.shape, size, "read", walks=False)
+                shared_reads[key] = _result(
+                    transfer_read(
+                        VectorType.get([size], region.ety),
+                        buf.value,
+                        index,
+                        _minor(len(_axes_of(buf)[0])),
+                        region.pad,
+                        [True],
+                    )
+                )
+            whole = shared_reads[key]
+            step = start_of["lane"] // width * per
+            return _result(vector_shuffle(whole, whole, list(range(step, step + per))))
+        index = _leaf_index(buf, flat.shape, ivs, zero)
+        if not (buf.shape and buf.shape[-1] == n):
+            # A broadcast operand: one element, splat.
+            return _result(
+                broadcast(region.vec_ty, _result(memref_load(buf.value, index)))
+            )
+        return _result(
+            transfer_read(
+                region.vec_ty,
+                buf.value,
+                index,
+                _minor(len(_axes_of(buf)[0])),
+                region.pad,
+                [True],
+            )
+        )
+
+    addrs = _view_addresses(view)
+    if len(set(addrs)) != n:
+        raise TypeError("cannot assign into a view that names an element twice")
+    base = _view_base(view)
+    view_start = _view_start(view)
+    mem = _flat_memref(view.buffer)
+    start_of = {}
+    # Reads every vector of the assignment shares: a run read once.
+    shared_reads = {}
+
+    def _read_view(leaf, region):
+        """One trip's lanes of a view leaf: each distinct run of consecutive
+        addresses read once, and each run of one address repeated (a broadcast
+        axis) one element splat; the lanes assembled by vector.shuffle."""
+        v = leaf.view
+        at = _view_addresses(v)[start_of["lane"] : start_of["lane"] + width]
+        runs = [[0]]
+        for lane in range(1, width):
+            run = runs[-1]
+            step = at[lane] - at[run[-1]]
+            if step in (0, 1) and (len(run) == 1 or at[run[1]] - at[run[0]] == step):
+                run.append(lane)
+            else:
+                runs.append([lane])
+        vbase = _view_base(v)
+        vmem = _flat_memref(v.buffer)
+        reads = shared_reads.setdefault(("view", _read_key(leaf)), {})
+
+        def splat(run):
+            return len(run) > 1 and at[run[1]] == at[run[0]]
+
+        for run in runs:
+            key = (at[run[0]], len(run), splat(run))
+            if key not in reads and key[2]:
+                addr = (
+                    vbase
+                    if not key[0]
+                    else _result(arith.AddIOp(vbase, _index_constant(key[0])))
+                )
+                one = _result(memref_load(vmem, [addr]))
+                reads[key] = _result(
+                    broadcast(VectorType.get([key[1]], region.ety), one)
+                )
+            elif key not in reads:
+                _require_aligned(
+                    _view_start(v), key[0], key[1], region.ety.width, "read of a view"
+                )
+                addr = (
+                    vbase
+                    if not key[0]
+                    else _result(arith.AddIOp(vbase, _index_constant(key[0])))
+                )
+                reads[key] = _result(
+                    transfer_read(
+                        VectorType.get([key[1]], region.ety),
+                        vmem,
+                        [addr],
+                        _minor(1),
+                        region.pad,
+                        [True],
+                    )
+                )
+        parts = [reads[at[run[0]], len(run), splat(run)] for run in runs]
+        if len(parts) == 1:
+            return parts[0]
+        # concatenate pairwise until one vector of `width` lanes is left
+        while len(parts) > 1:
+            nxt = []
+            for i in range(0, len(parts), 2):
+                if i + 1 == len(parts):
+                    nxt.append(parts[i])
+                    continue
+                a, b = parts[i], parts[i + 1]
+                la = VectorType(a.type).shape[0]
+                lb = VectorType(b.type).shape[0]
+                nxt.append(_result(vector_shuffle(a, b, list(range(la + lb)))))
+            parts = nxt
+        return parts[0]
+
+    ety = view.dtype.mlir()
+    values = []
+    for start in range(0, n, width):
+        start_of["lane"] = start
+        values.append(
+            _eval(
+                expr,
+                [_index_constant(start)],
+                regions[view.dtype],
+                regions,
+                True,
+                load,
+                {},
+            )
+        )
+
+    # The vectors are computed at the buffer's width; the stores see them
+    # joined, up to one accumulator's worth, so a run that crosses from one
+    # vector into the next is still one store -- as long as every store the
+    # joined vectors split into is one the base's alignment allows.
+    def runs_of(start, lanes):
+        order = sorted(range(lanes), key=lambda l: addrs[start + l])
+        runs = [[order[0]]]
+        for l in order[1:]:
+            if addrs[start + l] == addrs[start + runs[-1][-1]] + 1:
+                runs[-1].append(l)
+            else:
+                runs.append([l])
+        return runs
+
+    def stores_aligned(lanes):
+        for start in range(0, n, lanes):
+            for run in runs_of(start, lanes):
+                at = math.gcd(aligned, addrs[start + run[0]]) or aligned
+                if len(run) & (len(run) - 1) or at % len(run):
+                    return False
+        return True
+
+    group = width
+    aligned = _base_alignment(view)
+    while (
+        group < n
+        and group * 2 * ety.width <= 2048
+        and n % (group * 2) == 0
+        and stores_aligned(group * 2)
+    ):
+        values = [
+            _result(vector_shuffle(a, b, list(range(2 * group))))
+            for a, b in zip(values[0::2], values[1::2])
+        ]
+        group *= 2
+    for k, value in enumerate(values):
+        start = k * group
+        width = group
+        lanes = sorted(range(width), key=lambda l: addrs[start + l])
+        runs = [[lanes[0]]]
+        for l in lanes[1:]:
+            if addrs[start + l] == addrs[start + runs[-1][-1]] + 1:
+                runs[-1].append(l)
+            else:
+                runs.append([l])
+        for run in runs:
+            part = value
+            if run != list(range(width)):
+                part = _result(vector_shuffle(value, value, run))
+            at = addrs[start + run[0]]
+            _require_aligned(view_start, at, len(run), ety.width, "store into a view")
+            at = _result(arith.AddIOp(base, _index_constant(at))) if at else base
+            transfer_write(None, part, mem, [at], _minor(1), [True])
 
 
 # ---------------------------------------------------------------------------
@@ -1200,6 +1704,8 @@ def _emit_vector(dst, expr, width):
     # Hoisted above the nest, like the padding constants, so a broadcast costs
     # one constant for the whole kernel rather than one per trip.
     zero = _zero_index_if(_pins_for(expr, shape))
+    _require_vector_aligned(dst, shape, width, "store")
+    _require_reads_aligned(expr, shape, width)
 
     def load(buf, ivs, region, packed=False):
         if packed:
@@ -1237,9 +1743,12 @@ def _emit_vector(dst, expr, width):
                 )
             )
         # The innermost axis is the broadcast one, so there is no run of
-        # contiguous elements to read: take the single element the whole vector
-        # is made of and splat it. This is what the hand-written
-        # vector_broadcast_scalar kernel spells as memref.load + vector.broadcast.
+        # contiguous elements to read: splat the single element. At a known
+        # column it is a lane of the aligned row, so elements of one row share
+        # a read; otherwise load it on its own.
+        lane = _lane_read(buf, index, region)
+        if lane is not None:
+            return lane
         return _result(broadcast(region.vec_ty, _result(memref_load(buf.value, index))))
 
     def body(ivs):
@@ -1263,6 +1772,7 @@ def emit_scalar_value(expr, dtype):
     load per leaf, one value out. An expression of any other rank has more than
     one value and no single answer to give.
     """
+    _refuse_views(expr)
     shape = tuple(expr_shape(expr))
     if shape != ():
         raise ValueError(
@@ -1292,6 +1802,38 @@ def expr_shape(node):
     """
     shapes = [leaf.shape for leaf in node.leaves()]
     return _broadcast_shape(shapes) if shapes else ()
+
+
+def _lane_read(buf, index, region):
+    """A one-element operand at a column known when emitting, as a lane of the
+    aligned vector around it: elements of one row then share a read, and each
+    is broadcast from its lane. None when the column is not known, or when
+    the row is not a whole number of power-of-two reads, so that some row
+    would start misaligned."""
+    from ._index import coerce_index
+
+    sizes, _, base = _axes_of(buf)
+    if not sizes:
+        return None
+    col = 0 if base is None else coerce_index(base[-1]).as_const()
+    extent = getattr(buf, "buffer", buf).shape[-1]
+    lanes = min(extent, 512 // region.ety.width)
+    if not isinstance(col, int) or lanes < 2 or lanes & (lanes - 1) or extent % lanes:
+        return None
+    at = list(index[:-1]) + [_index_constant(col - col % lanes)]
+    row = _result(
+        transfer_read(
+            VectorType.get([lanes], region.ety),
+            buf.value,
+            at,
+            _minor(len(sizes)),
+            region.pad,
+            [True],
+        )
+    )
+    return _result(
+        broadcast(region.vec_ty, _result(vector_extract(row, [], [col % lanes])))
+    )
 
 
 def _emit_scalar(dst, expr):
@@ -1332,6 +1874,45 @@ def _result(v):
     builder's output into the next.
     """
     return v.result if hasattr(v, "result") else v
+
+
+def _linear_approx(node, x, region, vectorized):
+    """aievec.linear_approx of ``x`` over ``node``'s table, rounded to bf16."""
+    from air.ir import F32Type, IntegerAttr, IntegerType, Operation, VectorType
+    from air.dialects.memref import get_global
+    from ._trace import current_target
+    from .types import bf16
+
+    target = current_target()
+    if target != "npu2":
+        raise NotImplementedError(
+            f"air.api.ops.linear_approx is an npu2 lookup; the target is {target}"
+        )
+    if region.dtype is not bf16:
+        raise TypeError(
+            f"air.api.ops.linear_approx reads bf16, got {region.dtype.name}"
+        )
+    if not vectorized or region.vec_ty.shape[0] != _LINEAR_APPROX_LANES:
+        raise NotImplementedError(
+            f"air.api.ops.linear_approx computes {_LINEAR_APPROX_LANES} lanes "
+            f"at a time; give the destination a tile shape that is a multiple "
+            f"of {_LINEAR_APPROX_LANES} (air.alloc(..., vector=W) with "
+            f"shape[-1] % W == 0)"
+        )
+    table = node.scalar
+    tables = [_result(get_global(ty, name)) for name, ty in table._globals()]
+    i32 = IntegerType.get_signless(32)
+    f32_ty = VectorType.get([_LINEAR_APPROX_LANES], F32Type.get())
+    approx = Operation.create(
+        "aievec.linear_approx",
+        results=[f32_ty],
+        operands=[x, *tables],
+        attributes={
+            "step_bits": IntegerAttr.get(i32, table.step_bits),
+            "bias": IntegerAttr.get(i32, table.bias),
+        },
+    ).result
+    return _result(_rounded(arith.TruncFOp(region.vec_ty, approx)))
 
 
 def _eval(node, ivs, region, regions, vectorized, load, reads=None):
@@ -1466,6 +2047,14 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
             value = int(value)
         scalar = _result(arith.ConstantOp(ety, value))
         return _result(broadcast(vec_ty, scalar)) if vectorized else scalar
+
+    if node.kind == "unary" and node.op == "abs":
+        if ops is _INT_OPS:
+            raise NotImplementedError("abs is not supported for integer buffers")
+        return _result(math_dialect.absf(recur(node.args[0])))
+
+    if node.kind == "unary" and node.op == "linear_approx":
+        return _linear_approx(node, recur(node.args[0]), region, vectorized)
 
     if node.kind == "unary" and node.op == "neg":
         if ops is _INT_OPS:

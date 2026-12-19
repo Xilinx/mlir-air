@@ -23,13 +23,7 @@ from common.build_identity import build_identity, check_existing, digest
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parents[2]
 FUSED = EXAMPLES / "fused_decode"
-COMMON = HERE.parent / "common"
 KERNELS = {
-    "proj_qmm.o": COMMON / "kernels/proj_batch.cc",
-    "rms_b8.o": HERE / "kernels/rms_b8.cc",
-    "cache_b8.o": HERE / "kernels/cache_b8.cc",
-    "glu.o": HERE / "kernels/glu_b8.cc",
-    "rope_b8.o": HERE / "kernels/rope_b8.cc",
     "attn_b8.o": HERE / "kernels/attn_b8.cc",
 }
 ARTIFACTS = ("decode.xclbin", "decode.txn.h")
@@ -62,18 +56,11 @@ def compile_kernels(out, fd):
         "-D__AIE_API_AIE_ADF_HPP__",
         "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
         f"-DGLU_SLICE_EXPECTED={fd.GLU_SLICE}",
-        f"-DPROJ_MM_BATCH={fd.BATCH}",
-        # GLU slices arrive [round][token][PAYLOAD]
-        "-DGLU_BATCH_WAVE_LAYOUT=1",
-        f"-DGLU_BATCH={fd.BATCH}",
-        f"-DNORM_CACHE_ROWS={fd.BATCH}",
         "-DDECODE_ROUND_NEAREST",
-        "-DQK_NORM_BATCHED",
         "-I" + str(Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"),
         "-I" + str(FUSED / "kernels"),
         "-I" + str(FUSED / "models"),
         "-I" + str(EXAMPLES),
-        "-I" + str(COMMON / "kernels"),
         "-O2",
     ]
     cmds = []

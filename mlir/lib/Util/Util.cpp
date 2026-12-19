@@ -117,7 +117,9 @@ air::MemorySpace air::moreLocal(air::MemorySpace a, air::MemorySpace b) {
 const StringLiteral air::LinalgTransforms::kLinalgTransformMarker =
     "__internal_linalg_transform__";
 
-static std::string getMangledType(const Type ty) {
+// The type's spelling in a runtime function name, or nothing for a type with
+// none.
+static std::optional<std::string> getMangledType(const Type ty) {
   std::stringstream ret;
 
   if (const MemRefType mrt = llvm::dyn_cast_if_present<const MemRefType>(ty)) {
@@ -130,8 +132,10 @@ static std::string getMangledType(const Type ty) {
     } else if (mrt.hasRank()) {
       ret << "D" << mrt.getRank();
     }
-    const Type elem = mrt.getElementType();
-    ret << getMangledType(elem);
+    std::optional<std::string> elem = getMangledType(mrt.getElementType());
+    if (!elem)
+      return std::nullopt;
+    ret << *elem;
   } else if (FloatType ft = llvm::dyn_cast_if_present<FloatType>(ty)) {
     ret << "F" << ft.getWidth();
   } else if (const IntegerType it =
@@ -143,28 +147,36 @@ static std::string getMangledType(const Type ty) {
   } else if (llvm::dyn_cast_if_present<air::AsyncTokenType>(ty)) {
     ret << "E";
   } else {
-    Type t = ty;
-    t.dump();
-    assert(0 && "unhandled type in getMangledType");
+    return std::nullopt;
   }
   return ret.str();
 }
 
-static std::string getMangledFuncName(ModuleOp module, std::string prefix,
-                                      FunctionType fnTy) {
+static std::optional<std::string>
+getMangledFuncName(ModuleOp module, std::string prefix, FunctionType fnTy) {
   std::string sep = "_";
 
   auto resultTy = fnTy.getResults();
   auto operTy = fnTy.getInputs();
 
   std::string ret = prefix;
-  for (const Type t : resultTy)
-    ret = ret + sep + "r" + getMangledType(t);
-  for (const Type t : operTy)
-    ret = ret + sep + getMangledType(t);
+  for (const Type t : resultTy) {
+    std::optional<std::string> name = getMangledType(t);
+    if (!name)
+      return std::nullopt;
+    ret = ret + sep + "r" + *name;
+  }
+  for (const Type t : operTy) {
+    std::optional<std::string> name = getMangledType(t);
+    if (!name)
+      return std::nullopt;
+    ret = ret + sep + *name;
+  }
 
   return ret;
 }
+
+bool air::hasMangledName(Type type) { return getMangledType(type).has_value(); }
 
 func::FuncOp air::getMangledFunction(ModuleOp module, std::string prefix,
                                      ArrayRef<Value> operands,
@@ -177,11 +189,13 @@ func::FuncOp air::getMangledFunction(ModuleOp module, std::string prefix,
 
   auto fnTy = builder.getFunctionType(tys, retTys);
 
-  std::string fnName = getMangledFuncName(module, prefix, fnTy);
-  auto fn = module.lookupSymbol<func::FuncOp>(fnName);
+  std::optional<std::string> fnName = getMangledFuncName(module, prefix, fnTy);
+  if (!fnName)
+    return {};
+  auto fn = module.lookupSymbol<func::FuncOp>(*fnName);
 
   if (!fn) {
-    fn = func::FuncOp::create(builder.getUnknownLoc(), fnName, fnTy);
+    fn = func::FuncOp::create(builder.getUnknownLoc(), *fnName, fnTy);
     fn.setPrivate();
     module.push_back(fn);
   }
@@ -556,6 +570,10 @@ private:
   // the given values; false if an index cannot be evaluated or the callback
   // stopped it.
   using TupleGen = std::function<bool(const IvMap &, TupleFn)>;
+  // Like a TupleGen, but each element is given as its row-major position in
+  // the leaf instead of as a tuple.
+  using LinearGen =
+      std::function<bool(const IvMap &, function_ref<bool(int64_t)>)>;
 
   struct Access {
     Operation *user;
@@ -566,6 +584,16 @@ private:
     // The footprint is the whole of `leaf`.
     bool whole = false;
     TupleGen gen;
+    // For a pattern access, the elements `gen` gives as row-major positions
+    // in `leaf`.
+    LinearGen linear;
+    // For a vector transfer: its indices, the vector's shape, and the shape
+    // of `leaf` if lanes outside it are to be dropped.
+    struct Transfer {
+      SmallVector<Value> indices;
+      SmallVector<int64_t> shape, leafShape;
+    };
+    std::optional<Transfer> transfer;
     // The access's own operands `gen` reads: its indices, or its offsets,
     // sizes and strides.
     SmallVector<Value> operands;
@@ -962,10 +990,12 @@ private:
   // Index tuples of `leaf` covered by an access pattern on it, in row-major
   // element order of `leaf`. Three empty lists mean the whole memref; fewer
   // offsets than sizes are leading zeros.
-  TupleGen patternTuples(Value leaf, SmallVector<OpFoldResult> offsets,
-                         SmallVector<OpFoldResult> sizes,
-                         SmallVector<OpFoldResult> strides) {
-    return [offsets, sizes, strides, leaf, this](const IvMap &vals, TupleFn f) {
+  // The elements a pattern access touches, as row-major positions in `leaf`.
+  LinearGen patternLinear(Value leaf, SmallVector<OpFoldResult> offsets,
+                          SmallVector<OpFoldResult> sizes,
+                          SmallVector<OpFoldResult> strides) {
+    return [offsets, sizes, strides, leaf,
+            this](const IvMap &vals, function_ref<bool(int64_t)> f) {
       std::optional<SmallVector<int64_t>> shape = leafShape(leaf, vals);
       if (!shape)
         return false;
@@ -1000,12 +1030,7 @@ private:
         int64_t lin = 0;
         for (unsigned d = 0; d < s.size(); ++d)
           lin += (o[d] + i[d]) * st[d];
-        Tuple t(shape->size());
-        for (int d = shape->size() - 1; d >= 0; --d) {
-          t[d] = lin % (*shape)[d];
-          lin /= (*shape)[d];
-        }
-        if (!f(t))
+        if (!f(lin))
           return false;
         for (int d = s.size() - 1; d >= 0; --d) {
           if (++i[d] < s[d])
@@ -1014,6 +1039,22 @@ private:
         }
       }
       return true;
+    };
+  }
+
+  TupleGen patternTuples(LinearGen linear, Value leaf) {
+    return [linear, leaf, this](const IvMap &vals, TupleFn f) {
+      std::optional<SmallVector<int64_t>> shape = leafShape(leaf, vals);
+      if (!shape)
+        return false;
+      return linear(vals, [&](int64_t lin) {
+        Tuple t(shape->size());
+        for (int d = shape->size() - 1; d >= 0; --d) {
+          t[d] = lin % (*shape)[d];
+          lin /= (*shape)[d];
+        }
+        return f(t);
+      });
     };
   }
 
@@ -1042,7 +1083,8 @@ private:
       }
       if (known)
         a.pattern = std::move(key);
-      a.gen = patternTuples(leaf, offsets, sizes, strides);
+      a.linear = patternLinear(leaf, offsets, sizes, strides);
+      a.gen = patternTuples(a.linear, leaf);
     };
     auto indexTuple = [this](ValueRange indices) -> TupleGen {
       SmallVector<Value> idx(indices);
@@ -1093,6 +1135,7 @@ private:
       SmallVector<int64_t> leafShape;
       if (leafTy.hasStaticShape())
         llvm::append_range(leafShape, leafTy.getShape());
+      a.transfer = Access::Transfer{idx, shape, leafShape};
       a.gen = [this, idx, shape, leafShape](const IvMap &vals, TupleFn f) {
         Tuple base;
         for (Value i : idx) {
@@ -1159,7 +1202,8 @@ private:
         if (o.get() == leaf)
           air::getCallOperandAccess(call, o.getOperandNumber(), a.rd, a.wr);
       a.whole = true;
-      a.gen = patternTuples(leaf, {}, {}, {});
+      a.linear = patternLinear(leaf, {}, {}, {});
+      a.gen = patternTuples(a.linear, leaf);
       return a;
     }
     // An op known by its memory effects: the whole operand is a bound. A
@@ -1174,7 +1218,8 @@ private:
               linalgOp.getMatchingIndexingMap(&init).isProjectedPermutation())
             a.must = a.wr;
       a.whole = true;
-      a.gen = patternTuples(leaf, {}, {}, {});
+      a.linear = patternLinear(leaf, {}, {}, {});
+      a.gen = patternTuples(a.linear, leaf);
       return a;
     }
     return std::nullopt;
@@ -1364,6 +1409,70 @@ private:
     return true;
   }
 
+  // forEachElement's shortcut for the accesses whose elements it can compute
+  // without tuples; `visit` gets each element's position in the buffer.
+  std::optional<bool> forEachElementDirect(const Access &acc, const IvMap &iv,
+                                           int64_t base, ArrayRef<int64_t> step,
+                                           function_ref<bool(int64_t)> visit) {
+    int64_t leafRank = step.size();
+    // A pattern over a leaf laid out row-major in the buffer: the tuple `gen`
+    // builds from a row-major position `lin` maps back to base + lin modulo
+    // the leaf's size.
+    if (acc.linear) {
+      std::optional<SmallVector<int64_t>> shape = leafShape(acc.leaf, iv);
+      if (shape && (int64_t)shape->size() == leafRank) {
+        int64_t total = computeProduct(*shape);
+        bool rowMajor = total > 0;
+        for (int64_t k = leafRank - 1, s = 1; rowMajor && k >= 0; --k) {
+          rowMajor = step[k] == s;
+          s *= (*shape)[k];
+        }
+        if (rowMajor)
+          return acc.linear(
+              iv, [&](int64_t lin) { return visit(base + lin % total); });
+      }
+    }
+    // A vector transfer: its lanes are its indices plus the lane's position
+    // in the innermost dimensions.
+    if (acc.transfer) {
+      const Access::Transfer &x = *acc.transfer;
+      SmallVector<int64_t> at;
+      for (Value i : x.indices) {
+        std::optional<int64_t> v = eval(i, iv);
+        if (!v)
+          return false;
+        at.push_back(*v);
+      }
+      int64_t r = at.size(), k = x.shape.size();
+      if (r == leafRank) {
+        SmallVector<int64_t> lane(k, 0);
+        for (int64_t c = 0, n = computeProduct(x.shape); c < n; ++c) {
+          bool inBounds = true;
+          for (int64_t j = 0; j < k; ++j) {
+            int64_t pos = at[r - k + j] + lane[j];
+            if (!x.leafShape.empty())
+              inBounds &= pos >= 0 && pos < x.leafShape[r - k + j];
+          }
+          // A lane outside the leaf has no position to compute.
+          if (inBounds) {
+            int64_t e = base;
+            for (int64_t d = 0; d < r; ++d)
+              e += (at[d] + (d >= r - k ? lane[d - (r - k)] : 0)) * step[d];
+            if (!visit(e))
+              return false;
+          }
+          for (int64_t j = k - 1; j >= 0; --j) {
+            if (++lane[j] < x.shape[j])
+              break;
+            lane[j] = 0;
+          }
+        }
+        return true;
+      }
+    }
+    return std::nullopt;
+  }
+
   // Calls `f` with each element of the buffer `acc` touches under `iv`. False
   // if the elements cannot be computed or the budget runs out.
   bool forEachElement(const Access &acc, const IvMap &iv,
@@ -1394,16 +1503,25 @@ private:
         return false;
       step[k] -= base;
     }
-    return acc.gen(iv, [&](Tuple &t) {
+    // Each element as `gen` would give it, without building its tuple: the
+    // same elements in the same order, with the same budget and bounds
+    // checks. std::nullopt where the access has no such shortcut.
+    auto visit = [&](int64_t e) {
       if (--budget < 0)
         return false;
-      int64_t e = base;
-      for (int64_t k = 0; k < leafRank; ++k)
-        e += t[k] * step[k];
       if (e < 0 || e >= numElements)
         return false;
       f(e);
       return true;
+    };
+    if (std::optional<bool> done =
+            forEachElementDirect(acc, iv, base, step, visit))
+      return *done;
+    return acc.gen(iv, [&](Tuple &t) {
+      int64_t e = base;
+      for (int64_t k = 0; k < leafRank; ++k)
+        e += t[k] * step[k];
+      return visit(e);
     });
   }
 
@@ -2209,8 +2327,9 @@ llvm::DenseSet<StringRef> air::getChannelsStartedByCores(Operation *root) {
 
 int64_t air::getLinearOffset(ArrayRef<int64_t> offsets,
                              ArrayRef<int64_t> strides) {
-  assert(offsets.size() == strides.size() &&
-         "offsets and strides must have the same length");
+  if (offsets.size() != strides.size())
+    llvm::reportFatalInternalError(
+        "getLinearOffset: offsets and strides differ in length");
   int64_t offset = 0;
   for (auto [o, s] : llvm::zip_equal(offsets, strides))
     offset += o * s;
@@ -2316,7 +2435,8 @@ static thread_local air::ChannelLookupCacheScope *activeChannelLookupCache =
     nullptr;
 
 air::ChannelLookupCacheScope::ChannelLookupCacheScope() {
-  assert(!activeChannelLookupCache && "ChannelLookupCacheScope does not nest");
+  if (activeChannelLookupCache)
+    llvm::reportFatalInternalError("ChannelLookupCacheScope does not nest");
   activeChannelLookupCache = this;
 }
 
@@ -3101,7 +3221,8 @@ LogicalResult eraseWrapNStrideDim(OpBuilder builder,
 // Find the largest factor of 'num' which is not larger than 'max'. Ref:
 // https://github.com/nod-ai/iree-amd-aie/blob/main/compiler/plugins/target/AMD-AIE/iree-amd-aie/Transforms/AMDAIEUtils.cpp#L334
 int air::findLargestFactor(int num, int max) {
-  assert(max > 0 && "No factors less than or equal to 0 exist");
+  if (max <= 0)
+    llvm::reportFatalInternalError("findLargestFactor: max must be positive");
 
   // Do O(1) instead of O(sqrt(num)) computation for this common case.
   if (num <= max) {
@@ -3605,10 +3726,13 @@ LogicalResult air::canonicalizeWrapAndStrideList(
   }
 
   // If default data access pattern, then clear the offsets, sizes and strides.
+  // An unranked memref has volume 1 here: a one-element transfer from it at an
+  // offset moves that element, not the first one, and keeps its pattern.
   if (offsets.size() == 1 && sizes.size() == 1 && strides.size() == 1) {
     if (getConstantIntValue(offsets[0]) && getConstantIntValue(sizes[0]) &&
         getConstantIntValue(strides[0])) {
-      if (*getConstantIntValue(strides[0]) == 1 &&
+      if ((memref_volume != 1 || *getConstantIntValue(offsets[0]) == 0) &&
+          *getConstantIntValue(strides[0]) == 1 &&
           *getConstantIntValue(sizes[0]) == memref_volume) {
         offsets.erase(offsets.begin());
         sizes.erase(sizes.begin());
@@ -4075,12 +4199,20 @@ SmallVector<int64_t>
 air::getEffectiveMemrefSizeFromAccessPattern(SmallVector<int> memref_shape,
                                              SmallVector<Value> sizes,
                                              SmallVector<Value> strides) {
+  return getEffectiveMemrefSizeFromAccessPattern(
+      memref_shape, getAsOpFoldResult(sizes), getAsOpFoldResult(strides));
+}
+
+SmallVector<int64_t>
+air::getEffectiveMemrefSizeFromAccessPattern(ArrayRef<int> memref_shape,
+                                             ArrayRef<OpFoldResult> sizes,
+                                             ArrayRef<OpFoldResult> strides) {
   SmallVector<int64_t> access_bounds(memref_shape.size(), 1);
   // A runtime-valued size or stride has no constant to divide by, so there is
   // no access bound to compute: keep the memref at its declared shape instead
   // of dereferencing an empty optional.
   for (auto vals : {sizes, strides})
-    for (Value v : vals)
+    for (OpFoldResult v : vals)
       if (!getConstantIntValue(v))
         return SmallVector<int64_t>(memref_shape.begin(), memref_shape.end());
   for (int i = sizes.size() - 1; i >= 0; i--) {
@@ -4102,11 +4234,9 @@ air::getEffectiveMemrefSizeFromAccessPattern(SmallVector<int> memref_shape,
 
 // Get the overall data access pattern from air.channel ops which access the
 // memref.
-SmallVector<int64_t> air::getDataAccessShapeFromMemcpyOp(
-    Value memref,
-    SmallVector<
-        std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>>
-        patterns) {
+SmallVector<int64_t>
+air::getDataAccessShapeFromMemcpyOp(Value memref,
+                                    ArrayRef<AccessPattern> patterns) {
   auto memref_shape = getTensorShape(memref.getType());
   SmallVector<int64_t> overall_access_bounds(memref_shape.size(), 1);
   for (auto pattern : patterns) {
@@ -4127,21 +4257,9 @@ SmallVector<int64_t> air::getDataAccessShapeFromMemcpyOp(
   return overall_access_bounds;
 }
 
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-air::writeAccessPattern(air::ChannelInterface chanOp) {
-  std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-      pattern;
-  // The access pattern is stored as mixed static/dynamic entries; materialize
-  // the static ones, matching what the memref.subview overload below does.
-  OpBuilder builder(chanOp);
-  auto loc = chanOp.getLoc();
-  std::get<0>(pattern) =
-      getValueOrCreateConstantIndexOp(builder, loc, chanOp.getMixedOffsets());
-  std::get<1>(pattern) =
-      getValueOrCreateConstantIndexOp(builder, loc, chanOp.getMixedSizes());
-  std::get<2>(pattern) =
-      getValueOrCreateConstantIndexOp(builder, loc, chanOp.getMixedStrides());
-  return pattern;
+air::AccessPattern air::writeAccessPattern(air::ChannelInterface chanOp) {
+  return {chanOp.getMixedOffsets(), chanOp.getMixedSizes(),
+          chanOp.getMixedStrides()};
 }
 
 namespace {
@@ -4367,7 +4485,7 @@ bool air::dependsOnHerdId(Value v) {
 // extent, paired with that dimension's own stride. An unknown offset or extent,
 // or an offset that can go negative, gives the full dimension; an empty pattern
 // means the whole memref.
-static std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
+static air::AccessPattern
 writeExtentPattern(Operation *op, Value base, ArrayRef<OpFoldResult> offsets,
                    ArrayRef<std::optional<int64_t>> accessExtents) {
   auto memrefTy = llvm::dyn_cast<MemRefType>(base.getType());
@@ -4377,9 +4495,8 @@ writeExtentPattern(Operation *op, Value base, ArrayRef<OpFoldResult> offsets,
       failed(memrefTy.getStridesAndOffset(memrefStrides, memrefOffset)))
     return {};
 
-  auto loc = op->getLoc();
-  OpBuilder builder(op);
-  SmallVector<Value> offsetVals, sizes, strides;
+  Builder builder(op->getContext());
+  SmallVector<OpFoldResult> offsetVals, sizes, strides;
   for (auto [dim, offset, accessExtent] :
        llvm::enumerate(offsets, accessExtents)) {
     int64_t dimSize = memrefTy.getDimSize(dim);
@@ -4398,17 +4515,15 @@ writeExtentPattern(Operation *op, Value base, ArrayRef<OpFoldResult> offsets,
     int64_t extent = dimSize;
     if (maxOffset && accessExtent)
       extent = std::min(dimSize, *maxOffset + *accessExtent);
-    offsetVals.push_back(getValueOrCreateConstantIndexOp(builder, loc, offset));
-    sizes.push_back(arith::ConstantIndexOp::create(builder, loc, extent));
-    strides.push_back(
-        arith::ConstantIndexOp::create(builder, loc, memrefStrides[dim]));
+    offsetVals.push_back(offset);
+    sizes.push_back(builder.getIndexAttr(extent));
+    strides.push_back(builder.getIndexAttr(memrefStrides[dim]));
   }
   return {offsetVals, sizes, strides};
 }
 
 // A memref.subview covers (size - 1) * stride + 1 elements from its offset.
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-air::writeAccessPattern(memref::SubViewOp subview) {
+air::AccessPattern air::writeAccessPattern(memref::SubViewOp subview) {
   SmallVector<std::optional<int64_t>> accessExtents;
   for (auto [size, stride] :
        llvm::zip_equal(subview.getMixedSizes(), subview.getMixedStrides())) {
@@ -4426,8 +4541,7 @@ air::writeAccessPattern(memref::SubViewOp subview) {
 // A vector transfer covers the slice getTransferChunkAccessed gives: the
 // vector's size along each memref dimension its permutation map names, one
 // element along the others, and nothing extra for a broadcast dimension.
-std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>
-air::writeAccessPattern(VectorTransferOpInterface transfer) {
+air::AccessPattern air::writeAccessPattern(VectorTransferOpInterface transfer) {
   if (transfer.getVectorType().isScalable())
     return {};
   auto accessExtents = llvm::to_vector_of<std::optional<int64_t>>(
@@ -4442,9 +4556,7 @@ air::getDataAccessShapeFromMemcpyOp(Value memref,
                                     SmallVector<Operation *> users) {
   if (users.empty())
     return SmallVector<int64_t>();
-  SmallVector<
-      std::tuple<SmallVector<Value>, SmallVector<Value>, SmallVector<Value>>>
-      accessPatterns;
+  SmallVector<AccessPattern> accessPatterns;
   for (auto user : users) {
     if (auto chanUser = dyn_cast_if_present<air::ChannelInterface>(user))
       accessPatterns.push_back(writeAccessPattern(chanUser));

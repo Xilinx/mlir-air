@@ -86,10 +86,10 @@ package-resolved `aircc`, which runs passes in-process; replacing only
 - `b8_config.py`: block-specific mapping and logical/physical buffer ABI.
 - `b8_graph.py`: shared decoder phases, channels and host DMA supply.
 - `b16_owners.py`: four owners, cascade pairing and output framing.
-- `kernels/rms_b16.cc`: bit-preserving input/output framing around existing RMS
-  and residual arithmetic; `kernels/glu_batch.cc`: block-aware gate/up layout.
+- `owner_ops.py`: the owners' RMS factors, normalized chunks, residual
+  updates and bit-preserving input/output copies.
 - `build_target.py`: normal compilation and manifests. Model entry scripts
-  provide the role-specific configuration and kernel defines.
+  provide the role-specific configuration.
 - `check_decoder.py`, `verify_loop.py`, `check_model.py`: shared state,
   matching-arithmetic sequential-loop, and HF mutual-top-5 checks.
 

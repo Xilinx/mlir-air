@@ -22,6 +22,10 @@
 #   make profile-decode  Decode tok/s at each of CONTEXTS (one build each)
 #   make profile-prefill TTFT of a CTX-token prompt
 #   make kernels         Every kernel test
+#   make accuracy        PPL + KL divergence against HF BF16 Qwen/Qwen4-35B-A3B,
+#                        or with ACC_REF=dequant against it with the bundle's
+#                        weights, on wikitext-2
+#   make tasks           GSM8K / MMLU on the NPU and on HF BF16
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 PYTHON ?= python3
@@ -53,10 +57,9 @@ KERNEL_TESTS := \
 	"mvm.py --tensor ple_value" \
 	"q36_reuse.py gdn_prep --layer 0" "q36_reuse.py gdn_prep --layer 37" \
 	"q36_reuse.py gdn_decode" "q36_reuse.py gate" "q36_reuse.py router --layer 0" \
-	"q36_reuse.py router --layer 21" "q36_reuse.py rope --layer 3" \
-	"q36_reuse.py rope --layer 39" "q36_reuse.py attn" \
+	"q36_reuse.py router --layer 21" \
 	"hcore.py" "hcore.py --layer 38 --mixer hc_ffn" \
-	"indexer.py --nv 800" "indexer.py --nv 300" "attn_sel.py" \
+	"host_attn.py" "host_attn.py --L 1025" \
 	"router_array.py --layer 0" "router_array.py --layer 21"
 
 .PHONY: compile compile-fused-prefill run verify profile profile-decode \
@@ -113,3 +116,15 @@ kernels:
 
 clean:
 	rm -rf $(BUILD_DIR) build_* $(FUSED_DIR) *.o
+
+## `make accuracy` (teacher-forced PPL + KL divergence on wikitext-2 against
+## HF BF16, or with ACC_REF=dequant against transformers' model with the
+## bundle's weights) and `make tasks` (GSM8K / MMLU scores on the NPU and on
+## HF BF16), verify/accuracy.mk. They run in build_acc, where the adapter
+## builds the decode for the tool's sequence length, and prefill on FUSED_DIR.
+RUNNER_ADAPTER := qwen4_35b_a3b_q4nx.verify_adapter
+ACC_DIR := build_acc
+
+include $(srcdir)/../verify/accuracy.mk
+
+accuracy tasks: $(FUSED_DIR)/manifest.json

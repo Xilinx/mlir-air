@@ -380,6 +380,11 @@ struct AnnotateFrontAndBackOpsInForPattern
     // Check if the for loop is targetted for unrolling
     if (!for_op->hasAttr("unroll"))
       return failure();
+    // The attributes of each op this match touches, as they were before. The
+    // annotations are set unconditionally, so only a difference from these,
+    // or a barrier inserted, is a rewrite.
+    llvm::MapVector<Operation *, DictionaryAttr> touched;
+    bool inserted = false;
 
     // Check if the for loop is async
     SmallVector<Value> iterTokens;
@@ -431,12 +436,12 @@ struct AnnotateFrontAndBackOpsInForPattern
         continue;
 
       if (!dep_list.size())
-        setBoolAttrForAsyncOp(&op, "async_front");
+        setBoolAttrForAsyncOp(&op, "async_front", touched);
       for (auto dep : dep_list) {
         // Token is in iter_args
         if (llvm::any_of(iterTokens,
                          [dep](Value token) { return token == dep; }))
-          setBoolAttrForAsyncOp(&op, "async_front");
+          setBoolAttrForAsyncOp(&op, "async_front", touched);
       }
       // Token is declared outside of for loop
       if (llvm::any_of(dep_list, [for_op](Value token) {
@@ -445,7 +450,7 @@ struct AnnotateFrontAndBackOpsInForPattern
               return false;
             return !for_op->isProperAncestor(tokenDefOp);
           })) {
-        setBoolAttrForAsyncOp(&op, "async_front");
+        setBoolAttrForAsyncOp(&op, "async_front", touched);
       }
     }
 
@@ -481,15 +486,15 @@ struct AnnotateFrontAndBackOpsInForPattern
         if (isa<memref::DeallocOp>(child_op)) {
           for (auto d : exec_op.getAsyncDependencies()) {
             back_candidates.push_back(
-                getOpAsBackOpCandidate(rewriter, d.getDefiningOp()));
+                getOpAsBackOpCandidate(rewriter, d.getDefiningOp(), inserted));
           }
         } else {
           back_candidates.push_back(
-              getOpAsBackOpCandidate(rewriter, back_candidate));
+              getOpAsBackOpCandidate(rewriter, back_candidate, inserted));
         }
       } else {
         back_candidates.push_back(
-            getOpAsBackOpCandidate(rewriter, back_candidate));
+            getOpAsBackOpCandidate(rewriter, back_candidate, inserted));
       }
     }
     LLVM_DEBUG(llvm::dbgs()
@@ -500,13 +505,20 @@ struct AnnotateFrontAndBackOpsInForPattern
         continue;
       }
       LLVM_DEBUG(llvm::dbgs() << "  setting async_back on: " << *op << "\n");
-      setBoolAttrForAsyncOp(op, "async_back");
+      setBoolAttrForAsyncOp(op, "async_back", touched);
       if (op->hasAttr("async_front"))
         // An op cannot be both "async_back" and "async_front".
         op->removeAttr("async_front");
     }
 
-    return success();
+    bool changed = inserted;
+    for (auto [op, attrs] : touched) {
+      if (op->getAttrDictionary() == attrs)
+        continue;
+      changed = true;
+      rewriter.modifyOpInPlace(op, [] {});
+    }
+    return success(changed);
   }
 
 private:
@@ -531,24 +543,34 @@ private:
     return result;
   }
 
-  void setBoolAttrForAsyncOp(Operation *op, std::string attr) const {
+  void setBoolAttrForAsyncOp(
+      Operation *op, std::string attr,
+      llvm::MapVector<Operation *, DictionaryAttr> &touched) const {
     if (!op)
       return;
+    auto touch = [&](Operation *o) {
+      touched.try_emplace(o, o->getAttrDictionary());
+    };
     auto boolAttr = BoolAttr::get(op->getContext(), true);
     if (auto aif = dyn_cast_if_present<affine::AffineIfOp>(op)) {
       if (aif.getThenBlock())
-        aif.getThenBlock()->walk(
-            [&](Operation *child_op) { child_op->setAttr(attr, boolAttr); });
+        aif.getThenBlock()->walk([&](Operation *child_op) {
+          touch(child_op);
+          child_op->setAttr(attr, boolAttr);
+        });
       if (aif.hasElse() && aif.getElseBlock())
-        aif.getElseBlock()->walk(
-            [&](Operation *child_op) { child_op->setAttr(attr, boolAttr); });
+        aif.getElseBlock()->walk([&](Operation *child_op) {
+          touch(child_op);
+          child_op->setAttr(attr, boolAttr);
+        });
     } else {
+      touch(op);
       op->setAttr(attr, boolAttr);
     }
   }
 
-  Operation *getOpAsBackOpCandidate(PatternRewriter &builder,
-                                    Operation *op) const {
+  Operation *getOpAsBackOpCandidate(PatternRewriter &builder, Operation *op,
+                                    bool &inserted) const {
     if (auto for_candidate = dyn_cast_if_present<scf::ForOp>(op)) {
       // Note: if back candidate is scf.for, then since scf.yield is non
       // blocking, an air.wait_all barrier needs to be inserted here
@@ -560,6 +582,7 @@ private:
       replaceAllUsesInRegionWith(for_candidate->getResult(0),
                                  wa_op.getAsyncToken(), *op->getParentRegion());
       wa_op.addAsyncDependency(for_candidate->getResult(0));
+      inserted = true;
       return wa_op.getOperation();
     } else
       return op;
@@ -865,6 +888,12 @@ FailureOr<air::HerdOp> hoistAIRHerdInForImpl(air::HerdOp herdOp,
   auto newHerdOp = air::HerdOp::create(builder, loc, forRegionIterOperands,
                                        herdOp.getSizeOperands(), herdOperands,
                                        true, herdOp->getAttrs());
+  // Tokens from outside the nest the herd waited for (the allocations of its
+  // arguments, say): the hoisted herd waits for them before it starts, as its
+  // first run did. They complete once, so later runs need no wait.
+  for (Value dep : herdOp.getAsyncDependencies())
+    if (!outerMostLoop.getRegion().isAncestor(dep.getParentRegion()))
+      air::addAsyncDependencyIfNew(newHerdOp, dep);
   outerMostLoop->moveBefore(newHerdOp.getBody().front().getTerminator());
   builder.setInsertionPoint(outerMostLoop);
   for (unsigned i = 0; i < sparseKernelArgIndices.size(); i++)
@@ -1182,7 +1211,13 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
       lastAsyncTokenPerHerd[herdIdx] = lastToken;
     }
 
-    // Erase original herds; replace async token uses if async.
+    // Erase the original herds and replace their async tokens. Each herd but
+    // the last becomes a wait_all on its own dependencies, which are outside
+    // the merged herd and need no remapping. `remap` must not be used: its
+    // keys include values of the erased herd bodies, and an op created at the
+    // address of one of them would be mapped into the merged herd. For the
+    // same reason each herd gets a mapping of its own: the replacement maps
+    // the erased herd's token.
     for (auto it = herdsWithSameName.begin(); it != herdsWithSameName.end();
          it++) {
       if (!it->getAsyncToken()) {
@@ -1194,7 +1229,8 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
         rewriter.replaceOp(*it, newMergedHerd.getAsyncToken());
         continue;
       }
-      auto newWaitAll = air::replaceAsyncOpWithWaitAll(rewriter, remap, *it);
+      IRMapping noRemap;
+      auto newWaitAll = air::replaceAsyncOpWithWaitAll(rewriter, noRemap, *it);
       rewriter.replaceOp(*it, newWaitAll.getAsyncToken());
     }
 
@@ -3899,10 +3935,32 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
       deps = op.getAsyncDependencies();
     }
 
-    // Extract offsets, sizes, and strides from the op.
-    SmallVector<Value> offsets = air::getOffsetsAsValues(op);
-    SmallVector<Value> sizes = air::getSizesAsValues(op);
-    SmallVector<Value> strides = air::getStridesAsValues(op);
+    // Extract offsets, sizes, and strides from the op. Static entries become
+    // constants made through the rewriter, and a match that declines erases
+    // the ones it made: left behind, they would be folded away by the driver,
+    // which counts that as a change and sweeps the whole region again.
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(op);
+    SmallVector<Operation *> made;
+    auto materialize = [&](ArrayRef<OpFoldResult> list) {
+      SmallVector<Value> values;
+      for (OpFoldResult ofr : list) {
+        values.push_back(
+            getValueOrCreateConstantIndexOp(rewriter, op.getLoc(), ofr));
+        if (isa<Attribute>(ofr))
+          made.push_back(values.back().getDefiningOp());
+      }
+      return values;
+    };
+    auto decline = [&]() {
+      for (Operation *c : llvm::reverse(made))
+        if (c->use_empty())
+          rewriter.eraseOp(c);
+      return failure();
+    };
+    SmallVector<Value> offsets = materialize(op.getMixedOffsets());
+    SmallVector<Value> sizes = materialize(op.getMixedSizes());
+    SmallVector<Value> strides = materialize(op.getMixedStrides());
 
     // Detect if highest-dimension repeat logic should be applied.
     // This is true when:
@@ -3925,14 +3983,14 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
     // If highest-dimension repeat is active but the op already has the maximum
     // number of dimensions, no rewrite is needed.
     if (highestDimRepeatActive && (int)offsets.size() == maxNumDims) {
-      return failure();
+      return decline();
     } else {
       // Skip wrap/stride canonicalization when padding is present, as padding
       // requires explicit sizes/strides in the generated DMA BD.
       auto padBeforeCheck =
           op->template getAttrOfType<DenseI32ArrayAttr>("pad_before");
       if (padBeforeCheck)
-        return failure();
+        return decline();
       // Canonicalize offsets/sizes/strides using a helper function.
       auto memrefTy = llvm::dyn_cast<BaseMemRefType>(op.getMemref().getType());
       int innerAlignment =
@@ -3941,7 +3999,7 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
               rewriter, offsets, sizes, strides,
               air::getTensorVolume(op.getMemref().getType()), limits,
               innerAlignment)))
-        return failure();
+        return decline();
 
       // When highest-dimension repeat is active, pad offsets/sizes/strides to
       // match maxNumDims by inserting:
@@ -4220,9 +4278,8 @@ public:
       const AIRAnnotateFrontAndBackOpsInForPattern &pass){};
 
   void runOptPatterns(func::FuncOp funcOp) {
-    MLIRContext *ctx = funcOp.getContext();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<AnnotateFrontAndBackOpsInForPattern>(ctx);
+    populateAIRAnnotateFrontAndBackOpsInForPatterns(patterns);
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 
@@ -4395,9 +4452,8 @@ public:
   }
 
   void runOpAnnotationPatterns(func::FuncOp funcOp) {
-    MLIRContext *ctx = funcOp.getContext();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<AnnotateFrontAndBackOpsInForPattern>(ctx);
+    populateAIRAnnotateFrontAndBackOpsInForPatterns(patterns);
     (void)applyPatternsGreedily(funcOp, std::move(patterns));
   }
 
@@ -5200,6 +5256,7 @@ public:
           invalidateChannelIndex();
         };
     std::map<air::ChannelOp, air::ChannelOp> chan_merge_map;
+    SmallVector<Unpeel> unpeels;
     std::vector<std::pair<air::ChannelOp, air::ChannelOp>> nfl_merge_pairs;
 
     // wrapRegionsWithForLoops (used by the NFL merge below) can only wrap a
@@ -5308,8 +5365,10 @@ public:
           // Case 1: Merge via loop unpeeling (recover missing first/last
           // iterations).
           sortChannelsByLoopNests(chanA, chanB);
-          mergeChannelOpsTemporally(chanA, chanB, mergeType);
-          invalidateChannelIndex();
+          // Applied once every merge into the loop's bounds is known.
+          unpeels.push_back({chanA, chanB, mergeType});
+          for (auto [a, b] : unpeelMoves(chanA, chanB))
+            pendingSteps[{a, mergeType == "LB" ? 1u : 0u}]++;
           chan_merge_map[chanB] = chanA;
         } else if (mergeType == "NFL") {
           // Case 2: Fuse channels into a new loop (requires creating an
@@ -5324,6 +5383,8 @@ public:
         }
       }
     }
+
+    applyUnpeels(unpeels, chan_merge_map);
 
     // Collect the channel interface ops to fuse. The ops to *erase* are
     // deliberately not collected here -- see the NFL branch below.
@@ -5570,60 +5631,47 @@ public:
       foldAlikeCoreSteps(f);
     }
     renameSymbols(channelOps, chan_merge_map);
-    // Walk the region and mutate scf.for loop bounds based on "setLB" and
-    // "setUB" attributes;
-    auto getNewBoundValue = [](scf::ForOp fop, std::string attrNameInStr) {
-      std::optional<int> setBound;
-      SmallVector<Operation *> chanOpRange;
-      fop.walk<WalkOrder::PreOrder, ForwardDominanceIterator<>>(
-          [fop, &chanOpRange](Operation *o) {
-            if (isa<scf::ForOp>(o) && o != fop)
-              WalkResult::skip();
-            if (isa<air::ChannelInterface>(o))
-              chanOpRange.push_back(o);
-            WalkResult::advance();
-          });
-      if (chanOpRange.empty())
-        return setBound;
-      if (llvm::any_of(chanOpRange, [attrNameInStr](Operation *o) {
-            return !o->hasAttr(attrNameInStr);
-          }))
-        return setBound;
-      setBound = (*chanOpRange.begin())
-                     ->getAttrOfType<IntegerAttr>(attrNameInStr)
-                     .getInt();
-      if (llvm::any_of(chanOpRange, [&setBound, attrNameInStr](Operation *o) {
-            return o->getAttrOfType<IntegerAttr>(attrNameInStr).getInt() !=
-                   *setBound;
-          })) {
-        fop->emitOpError("contains op marked to set its lower bound, but the "
-                         "set value isn't consistent");
-        return setBound;
-      }
-      return setBound;
-    };
-    auto clearAttrsInBlk = [](Block *blk, std::string attrNameInStr) {
-      blk->walk([attrNameInStr](air::ChannelInterface chanOp) {
-        chanOp->removeAttr(attrNameInStr);
+    // Extend each loop that peeled iterations were merged into by the number
+    // of iterations merged. The channel ops in the loop must all agree on
+    // that number, since they share the loop's iterations.
+    auto extend = [this](scf::ForOp fop, StringRef mark, StringRef count,
+                         unsigned operand, int64_t sign) {
+      if (!fop->hasAttr(mark))
+        return;
+      fop->removeAttr(mark);
+      std::optional<int64_t> n;
+      bool same = true;
+      fop->walk<WalkOrder::PreOrder>([&](Operation *op) {
+        if (isa<air::HerdOp>(op))
+          return WalkResult::skip();
+        if (isa<air::ChannelInterface>(op)) {
+          auto c = op->getAttrOfType<IntegerAttr>(count);
+          int64_t k = c ? c.getInt() : 0;
+          same &= !n || *n == k;
+          n = k;
+        }
+        return WalkResult::advance();
       });
+      auto bound = getConstantIntValue(fop->getOperand(operand));
+      auto step = getConstantIntValue(fop.getStep());
+      if (!same) {
+        fop->emitOpError("channel ops in this loop merged different numbers "
+                         "of peeled iterations");
+        signalPassFailure();
+      }
+      if (!same || !n || !*n || !bound || !step)
+        return;
+      OpBuilder builder(fop);
+      fop->getOpOperand(operand).assign(arith::ConstantIndexOp::create(
+          builder, fop->getLoc(), *bound + sign * *n * *step));
     };
-    f.walk([getNewBoundValue, clearAttrsInBlk](scf::ForOp fop) {
-      auto setLB = getNewBoundValue(fop, "setLB");
-      if (!setLB)
-        return;
-      OpBuilder builder(fop);
-      fop->getOpOperand(0).assign(
-          arith::ConstantIndexOp::create(builder, fop->getLoc(), *setLB));
-      clearAttrsInBlk(fop.getBody(), "setLB");
+    f.walk([&](scf::ForOp fop) {
+      extend(fop, kExtendLB, kLBSteps, 0, -1);
+      extend(fop, kExtendUB, kUBSteps, 1, 1);
     });
-    f.walk([getNewBoundValue, clearAttrsInBlk](scf::ForOp fop) {
-      auto setUB = getNewBoundValue(fop, "setUB");
-      if (!setUB)
-        return;
-      OpBuilder builder(fop);
-      fop->getOpOperand(1).assign(
-          arith::ConstantIndexOp::create(builder, fop->getLoc(), *setUB));
-      clearAttrsInBlk(fop.getBody(), "setUB");
+    f.walk([](air::ChannelInterface op) {
+      op->removeAttr(kLBSteps);
+      op->removeAttr(kUBSteps);
     });
   }
 
@@ -5686,24 +5734,20 @@ private:
     if (a_vec.empty())
       return false;
     Value memref = a_vec[0].getMemref();
-    SmallVector<Value> offsets = air::getOffsetsAsValues(a_vec[0]);
-    SmallVector<Value> sizes = air::getSizesAsValues(a_vec[0]);
-    SmallVector<Value> strides = air::getStridesAsValues(a_vec[0]);
+    SmallVector<OpFoldResult> offsets = a_vec[0].getMixedOffsets();
+    SmallVector<OpFoldResult> sizes = a_vec[0].getMixedSizes();
+    SmallVector<OpFoldResult> strides = a_vec[0].getMixedStrides();
     for (unsigned i = 1; i < a_vec.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(memref, a_vec[i].getMemref())) ||
-          (!areTheSameSSAValueLists(offsets,
-                                    air::getOffsetsAsValues(a_vec[i]))) ||
-          (!areTheSameSSAValueLists(sizes, air::getSizesAsValues(a_vec[i]))) ||
-          (!areTheSameSSAValueLists(strides,
-                                    air::getStridesAsValues(a_vec[i]))))
+          (!areTheSameSSAValueLists(offsets, a_vec[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(sizes, a_vec[i].getMixedSizes())) ||
+          (!areTheSameSSAValueLists(strides, a_vec[i].getMixedStrides())))
         return false; // Inconsistent memory use for all puts
     for (unsigned i = 0; i < b_vec.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(memref, b_vec[i].getMemref())) ||
-          (!areTheSameSSAValueLists(offsets,
-                                    air::getOffsetsAsValues(b_vec[i]))) ||
-          (!areTheSameSSAValueLists(sizes, air::getSizesAsValues(b_vec[i]))) ||
-          (!areTheSameSSAValueLists(strides,
-                                    air::getStridesAsValues(b_vec[i]))))
+          (!areTheSameSSAValueLists(offsets, b_vec[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(sizes, b_vec[i].getMixedSizes())) ||
+          (!areTheSameSSAValueLists(strides, b_vec[i].getMixedStrides())))
         return false; // Inconsistent memory use between a puts and b puts
     return true;
   }
@@ -6150,7 +6194,7 @@ private:
       visit(op.getMemref());
     return cols;
   }
-  Value getHierOperandFromHierBlockArgument(BlockArgument arg) {
+  static Value getHierOperandFromHierBlockArgument(BlockArgument arg) {
     if (!arg)
       return nullptr;
     auto hierArgOwner = air::getHierarchyArgOwner(arg);
@@ -6211,7 +6255,10 @@ private:
     return false;
   }
   // Check if two ssa value lists are identical.
-  bool areTheSameSSAValueLists(SmallVector<Value> a, SmallVector<Value> b) {
+  // Whether the lists agree on every entry both give as a constant; the
+  // others are not compared.
+  bool areTheSameSSAValueLists(ArrayRef<OpFoldResult> a,
+                               ArrayRef<OpFoldResult> b) {
     if (a.size() != b.size())
       return false;
     for (unsigned i = 0; i < a.size(); i++) {
@@ -6290,62 +6337,50 @@ private:
       return notMergeable;
     // Check for identical src and dst memrefs, offset, size and stride lists
     Value aMemref = a_puts[0].getMemref();
-    SmallVector<Value> aOffsets = air::getOffsetsAsValues(a_puts[0]);
-    SmallVector<Value> aSizes = air::getSizesAsValues(a_puts[0]);
-    SmallVector<Value> aStrides = air::getStridesAsValues(a_puts[0]);
+    SmallVector<OpFoldResult> aOffsets = a_puts[0].getMixedOffsets();
+    SmallVector<OpFoldResult> aSizes = a_puts[0].getMixedSizes();
+    SmallVector<OpFoldResult> aStrides = a_puts[0].getMixedStrides();
     for (unsigned i = 1; i < a_puts.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(aMemref,
                                               a_puts[i].getMemref())) ||
-          (!areTheSameSSAValueLists(aOffsets,
-                                    air::getOffsetsAsValues(a_puts[i]))) ||
-          (!areTheSameSSAValueLists(aSizes,
-                                    air::getSizesAsValues(a_puts[i]))) ||
-          (!areTheSameSSAValueLists(aStrides,
-                                    air::getStridesAsValues(a_puts[i]))))
+          (!areTheSameSSAValueLists(aOffsets, a_puts[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(aSizes, a_puts[i].getMixedSizes())) ||
+          (!areTheSameSSAValueLists(aStrides, a_puts[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all puts
     Value bMemref = b_puts[0].getMemref();
-    SmallVector<Value> bOffsets = air::getOffsetsAsValues(b_puts[0]);
-    SmallVector<Value> bSizes = air::getSizesAsValues(b_puts[0]);
-    SmallVector<Value> bStrides = air::getStridesAsValues(b_puts[0]);
+    SmallVector<OpFoldResult> bOffsets = b_puts[0].getMixedOffsets();
+    SmallVector<OpFoldResult> bSizes = b_puts[0].getMixedSizes();
+    SmallVector<OpFoldResult> bStrides = b_puts[0].getMixedStrides();
     for (unsigned i = 1; i < b_puts.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(bMemref,
                                               b_puts[i].getMemref())) ||
-          (!areTheSameSSAValueLists(bOffsets,
-                                    air::getOffsetsAsValues(b_puts[i]))) ||
-          (!areTheSameSSAValueLists(bSizes,
-                                    air::getSizesAsValues(b_puts[i]))) ||
-          (!areTheSameSSAValueLists(bStrides,
-                                    air::getStridesAsValues(b_puts[i]))))
+          (!areTheSameSSAValueLists(bOffsets, b_puts[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(bSizes, b_puts[i].getMixedSizes())) ||
+          (!areTheSameSSAValueLists(bStrides, b_puts[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all puts
     if ((!memrefsAreAffinitiveToSameChannel(aMemref, bMemref)))
       return notMergeable;
     aMemref = a_gets[0].getMemref();
-    aOffsets = air::getOffsetsAsValues(a_gets[0]);
-    aSizes = air::getSizesAsValues(a_gets[0]);
-    aStrides = air::getStridesAsValues(a_gets[0]);
+    aOffsets = a_gets[0].getMixedOffsets();
+    aSizes = a_gets[0].getMixedSizes();
+    aStrides = a_gets[0].getMixedStrides();
     for (unsigned i = 1; i < a_gets.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(aMemref,
                                               a_gets[i].getMemref())) ||
-          (!areTheSameSSAValueLists(aOffsets,
-                                    air::getOffsetsAsValues(a_gets[i]))) ||
-          (!areTheSameSSAValueLists(aSizes,
-                                    air::getSizesAsValues(a_gets[i]))) ||
-          (!areTheSameSSAValueLists(aStrides,
-                                    air::getStridesAsValues(a_gets[i]))))
+          (!areTheSameSSAValueLists(aOffsets, a_gets[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(aSizes, a_gets[i].getMixedSizes())) ||
+          (!areTheSameSSAValueLists(aStrides, a_gets[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all gets
     bMemref = b_gets[0].getMemref();
-    bOffsets = air::getOffsetsAsValues(b_gets[0]);
-    bSizes = air::getSizesAsValues(b_gets[0]);
-    bStrides = air::getStridesAsValues(b_gets[0]);
+    bOffsets = b_gets[0].getMixedOffsets();
+    bSizes = b_gets[0].getMixedSizes();
+    bStrides = b_gets[0].getMixedStrides();
     for (unsigned i = 1; i < b_gets.size(); i++)
       if ((!memrefsAreAffinitiveToSameChannel(bMemref,
                                               b_gets[i].getMemref())) ||
-          (!areTheSameSSAValueLists(bOffsets,
-                                    air::getOffsetsAsValues(b_gets[i]))) ||
-          (!areTheSameSSAValueLists(bSizes,
-                                    air::getSizesAsValues(b_gets[i]))) ||
-          (!areTheSameSSAValueLists(bStrides,
-                                    air::getStridesAsValues(b_gets[i]))))
+          (!areTheSameSSAValueLists(bOffsets, b_gets[i].getMixedOffsets())) ||
+          (!areTheSameSSAValueLists(bSizes, b_gets[i].getMixedSizes())) ||
+          (!areTheSameSSAValueLists(bStrides, b_gets[i].getMixedStrides())))
         return notMergeable; // Inconsistent memory use for all gets
     if ((!memrefsAreAffinitiveToSameChannel(aMemref, bMemref)) ||
         (!areTheSameSSAValueLists(aOffsets, bOffsets)) ||
@@ -6428,11 +6463,401 @@ private:
     }
     if (overallNFLMergeable)
       return mergeableNoForLoop;
-    else if (overallLBMergeable)
-      return mergeableToLB;
-    else if (overallUBMergeable)
-      return mergeableToUB;
-    return notMergeable;
+    // Merging into a loop bound erases one channel's ops and adds an
+    // iteration to the other channel's loop. Each erased op must do what the
+    // loop's op would do in that added iteration. Whether the op comes before
+    // or after the loop decides which bound is extended.
+    if (!overallLBMergeable && !overallUBMergeable)
+      return notMergeable;
+    SmallVector<air::ChannelInterface> xs, ys;
+    xs.append(a_puts.begin(), a_puts.end());
+    xs.append(a_gets.begin(), a_gets.end());
+    ys.append(b_puts.begin(), b_puts.end());
+    ys.append(b_gets.begin(), b_gets.end());
+    std::optional<std::string> bound;
+    for (auto [x, y] : llvm::zip(xs, ys)) {
+      auto side = peeledMatchesLoop(x, y);
+      if (!side || (bound && *bound != *side))
+        return notMergeable;
+      bound = side;
+    }
+    return *bound == "LB" ? mergeableToLB : mergeableToUB;
+  }
+
+  // Expresses index value `v` as an affine expression. `iv` is replaced by
+  // the constant `ivValue`, induction variables in `same` by the ones they
+  // map to, and air.execute results by the value the execute yields. Values
+  // not computed by affine or integer arithmetic become symbols, collected in
+  // `syms`. None if `v` is not affine in these.
+  static std::optional<AffineExpr> asAffine(Value v, Value iv, int64_t ivValue,
+                                            const IRMapping &same,
+                                            SmallVectorImpl<Value> &syms,
+                                            unsigned depth = 0) {
+    MLIRContext *ctx = v.getContext();
+    if (depth > 32)
+      return std::nullopt;
+    v = same.lookupOrDefault(v);
+    if (iv && v == iv)
+      return getAffineConstantExpr(ivValue, ctx);
+    if (auto c = getConstantIntValue(v))
+      return getAffineConstantExpr(*c, ctx);
+    auto symbol = [&]() {
+      auto it = llvm::find(syms, v);
+      unsigned n = it - syms.begin();
+      if (it == syms.end())
+        syms.push_back(v);
+      return getAffineSymbolExpr(n, ctx);
+    };
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return symbol();
+    auto operand = [&](Value x) {
+      return asAffine(x, iv, ivValue, same, syms, depth + 1);
+    };
+    if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+      unsigned n = cast<OpResult>(v).getResultNumber();
+      if (n == 0)
+        return std::nullopt; // async token
+      return operand(exec.getBody().getTerminator()->getOperand(n - 1));
+    }
+    if (auto apply = dyn_cast<affine::AffineApplyOp>(def)) {
+      SmallVector<AffineExpr> operands;
+      for (Value x : apply.getMapOperands()) {
+        auto e = operand(x);
+        if (!e)
+          return std::nullopt;
+        operands.push_back(*e);
+      }
+      AffineMap map = apply.getAffineMap();
+      return map.getResult(0).replaceDimsAndSymbols(
+          ArrayRef(operands).take_front(map.getNumDims()),
+          ArrayRef(operands).drop_front(map.getNumDims()));
+    }
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(def))
+      return operand(def->getOperand(0));
+    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(def)) {
+      auto l = operand(def->getOperand(0)), r = operand(def->getOperand(1));
+      if (!l || !r)
+        return std::nullopt;
+      if (isa<arith::AddIOp>(def))
+        return *l + *r;
+      if (isa<arith::SubIOp>(def))
+        return *l - *r;
+      if (!isa<AffineConstantExpr>(*l) && !isa<AffineConstantExpr>(*r))
+        return std::nullopt;
+      return *l * *r;
+    }
+    return symbol();
+  }
+
+  // The memref underlying `v`, looking through views and hierarchy op block
+  // arguments.
+  static Value bufferOf(Value v) {
+    for (unsigned step = 0; v && step < 64; ++step) {
+      if (auto view = v.getDefiningOp<ViewLikeOpInterface>()) {
+        v = view.getViewSource();
+        continue;
+      }
+      Value outer = getHierOperandFromHierBlockArgument(
+          llvm::dyn_cast_if_present<BlockArgument>(v));
+      if (!outer)
+        return v;
+      v = outer;
+    }
+    return v;
+  }
+
+  // Collects the ops that run after `first` and before `second`: walking up
+  // from `first` to the closest region containing both, across to the
+  // ancestor of `second` there, then down to `second`. None if `second` does
+  // not come after `first` in program order.
+  std::optional<SmallVector<Operation *>> opsBetween(Operation *first,
+                                                     Operation *second) {
+    Region *common = first->getParentRegion();
+    while (common && !common->isAncestor(second->getParentRegion()))
+      common = common->getParentOp() ? common->getParentOp()->getParentRegion()
+                                     : nullptr;
+    if (!common)
+      return std::nullopt;
+    Operation *a = common->findAncestorOpInRegion(*first);
+    Operation *b = common->findAncestorOpInRegion(*second);
+    if (!a || !b || a == b || a->getBlock() != b->getBlock() ||
+        !a->isBeforeInBlock(b))
+      return std::nullopt;
+    SmallVector<Operation *> ops;
+    for (Operation *x = first; x != a; x = x->getParentOp())
+      for (Operation *o = x->getNextNode(); o; o = o->getNextNode())
+        ops.push_back(o);
+    for (Operation *o = a->getNextNode(); o != b; o = o->getNextNode())
+      ops.push_back(o);
+    for (Operation *x = second; x != b; x = x->getParentOp())
+      for (Operation &o : *x->getBlock()) {
+        if (&o == x)
+          break;
+        ops.push_back(&o);
+      }
+    return ops;
+  }
+
+  // One of `x` and `y` is in a loop and the other just outside it. Returns
+  // the loop bound the outside op can be merged into: "LB" if it comes before
+  // the loop, "UB" if after. The outside op must move exactly what the loop's
+  // op would move in the added iteration (lb - step, or ub): the same buffer,
+  // offsets, sizes, strides and padding, under loops with the same bounds.
+  // None otherwise.
+  std::optional<std::string> peeledMatchesLoop(air::ChannelInterface x,
+                                               air::ChannelInterface y) {
+    bool xInLoop = getParentLoopNest(x).size() > getParentLoopNest(y).size();
+    air::ChannelInterface inLoop = xInLoop ? x : y;
+    air::ChannelInterface peeled = xInLoop ? y : x;
+    scf::ForOp loop = findMismatchControlLoop(getParentLoopNest(inLoop),
+                                              getParentLoopNest(peeled));
+    if (!loop)
+      return std::nullopt;
+    auto lb = getConstantIntValue(loop.getLowerBound());
+    auto ub = getConstantIntValue(loop.getUpperBound());
+    auto step = getConstantIntValue(loop.getStep());
+    if (!lb || !ub || !step)
+      return std::nullopt;
+    std::string bound;
+    if (opsBetween(peeled, loop))
+      bound = "LB";
+    else if (opsBetween(loop, peeled))
+      bound = "UB";
+    else
+      return std::nullopt;
+    // The iteration the merge adds: before the first, or after the last,
+    // past those already merged into this bound.
+    int64_t pending =
+        pendingSteps.lookup({inLoop.getOperation(), bound == "LB" ? 1u : 0u});
+    int64_t trips = *ub > *lb ? llvm::divideCeilSigned(*ub - *lb, *step) : 0;
+    int64_t at = bound == "LB" ? *lb - (pending + 1) * *step
+                               : *lb + (trips + pending) * *step;
+
+    // The loops enclosing `op` below `until`, innermost first.
+    auto loopsOf = [](Operation *op, Operation *until) {
+      SmallVector<LoopLikeOpInterface> loops;
+      for (Operation *p = op->getParentOp(); p && p != until;
+           p = p->getParentOp())
+        if (isa<scf::ForOp, scf::ParallelOp>(p))
+          loops.push_back(cast<LoopLikeOpInterface>(p));
+      return loops;
+    };
+    // Pair the loops around the in-loop op, minus `loop` itself, with the
+    // loops around the peeled op. Paired loops that are different ops must
+    // have the same bounds; their induction variables are then treated as
+    // equal.
+    SmallVector<LoopLikeOpInterface> inner = loopsOf(inLoop, loop);
+    SmallVector<LoopLikeOpInterface> outer = loopsOf(loop, nullptr);
+    inner.append(outer.begin(), outer.end());
+    SmallVector<LoopLikeOpInterface> peeledLoops = loopsOf(peeled, nullptr);
+    if (peeledLoops.size() != inner.size())
+      return std::nullopt;
+    auto sameValues = [](std::optional<SmallVector<OpFoldResult>> a,
+                         std::optional<SmallVector<OpFoldResult>> b) {
+      if (!a || !b || a->size() != b->size())
+        return false;
+      for (auto [x, y] : llvm::zip(*a, *b)) {
+        auto cx = getConstantIntValue(x), cy = getConstantIntValue(y);
+        if (x != y && (!cx || !cy || *cx != *cy))
+          return false;
+      }
+      return true;
+    };
+    IRMapping same;
+    for (auto [f, g] : llvm::zip(inner, peeledLoops)) {
+      if (f == g)
+        continue;
+      if (f->getName() != g->getName() ||
+          !sameValues(f.getLoopLowerBounds(), g.getLoopLowerBounds()) ||
+          !sameValues(f.getLoopUpperBounds(), g.getLoopUpperBounds()) ||
+          !sameValues(f.getLoopSteps(), g.getLoopSteps()))
+        return std::nullopt;
+      auto fv = f.getLoopInductionVars(), gv = g.getLoopInductionVars();
+      if (!fv || !gv || fv->size() != gv->size())
+        return std::nullopt;
+      for (auto [a, b] : llvm::zip(*fv, *gv))
+        same.map(b, a);
+    }
+
+    if (bufferOf(inLoop.getMemref()) != bufferOf(peeled.getMemref()) ||
+        inLoop->getAttr("pad_before") != peeled->getAttr("pad_before") ||
+        inLoop->getAttr("pad_after") != peeled->getAttr("pad_after"))
+      return std::nullopt;
+    Value iv = loop.getInductionVar();
+    auto equal = [&](ArrayRef<OpFoldResult> a, ArrayRef<OpFoldResult> b) {
+      if (a.size() != b.size())
+        return false;
+      for (auto [fa, fb] : llvm::zip(a, b)) {
+        SmallVector<Value> syms;
+        auto expr = [&](OpFoldResult f) -> std::optional<AffineExpr> {
+          if (auto c = getConstantIntValue(f))
+            return getAffineConstantExpr(*c, iv.getContext());
+          return asAffine(cast<Value>(f), iv, at, same, syms);
+        };
+        auto ea = expr(fa), eb = expr(fb);
+        if (!ea || !eb ||
+            simplifyAffineExpr(*ea, 0, syms.size()) !=
+                simplifyAffineExpr(*eb, 0, syms.size()))
+          return false;
+      }
+      return true;
+    };
+    // Empty offsets mean all zeros.
+    auto offsets = [&](air::ChannelInterface op, size_t rank) {
+      SmallVector<OpFoldResult> o = op.getMixedOffsets();
+      if (o.empty())
+        o.assign(rank, OpBuilder(op).getIndexAttr(0));
+      return o;
+    };
+    size_t rank = std::max(inLoop.getMixedOffsets().size(),
+                           peeled.getMixedOffsets().size());
+    if (!equal(offsets(inLoop, rank), offsets(peeled, rank)) ||
+        !equal(inLoop.getMixedSizes(), peeled.getMixedSizes()) ||
+        !equal(inLoop.getMixedStrides(), peeled.getMixedStrides()))
+      return std::nullopt;
+    // What the transfer crosses on its way into the loop is checked with the
+    // other merges into the same bound (unpeelGroupValid).
+    return bound;
+  }
+
+  // A merge of channel `b` into a bound of `a`'s loops, found by the pairing
+  // in runOnFunction and applied by applyUnpeels.
+  struct Unpeel {
+    air::ChannelOp a, b;
+    std::string bound;
+  };
+
+  // The (in-loop op, peeled op) pairs an Unpeel erases the second of: a
+  // core's peeled op is renamed, not erased.
+  SmallVector<std::pair<Operation *, Operation *>>
+  unpeelMoves(air::ChannelOp a, air::ChannelOp b) {
+    SmallVector<std::pair<Operation *, Operation *>> moves;
+    auto aPuts = getChannelPutOpThroughSymbol(a);
+    auto bPuts = getChannelPutOpThroughSymbol(b);
+    auto aGets = getChannelGetOpThroughSymbol(a);
+    auto bGets = getChannelGetOpThroughSymbol(b);
+    if (!aPuts.empty() && !bPuts.empty() &&
+        !bPuts[0]->getParentOfType<air::HerdOp>())
+      moves.push_back({aPuts[0], bPuts[0]});
+    if (!aGets.empty() && !bGets.empty() &&
+        !bGets[0]->getParentOfType<air::HerdOp>())
+      moves.push_back({aGets[0], bGets[0]});
+    return moves;
+  }
+
+  // Whether the merges `members` (in-loop op, peeled op) into the lower
+  // (`lb`) or upper bound of `loop` can all be applied.
+  bool unpeelGroupValid(scf::ForOp loop, bool lb,
+                        ArrayRef<std::pair<Operation *, Operation *>> members) {
+    // The channel ops of the loop (cores aside) share its iterations, so
+    // each must take the same number of added ones.
+    DenseMap<Operation *, int64_t> count;
+    llvm::SmallPtrSet<Operation *, 8> moving;
+    for (auto [a, b] : members) {
+      count[a]++;
+      moving.insert(b);
+    }
+    std::optional<int64_t> n;
+    bool same = true;
+    loop->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<air::HerdOp>(op))
+        return WalkResult::skip();
+      if (isa<air::ChannelInterface>(op)) {
+        int64_t k = count.lookup(op);
+        same &= !n || *n == k;
+        n = k;
+      }
+      return WalkResult::advance();
+    });
+    if (!same)
+      return false;
+    // Each peeled transfer moves to the loop's start (or end). Nothing it
+    // crosses may write its buffer, nor, for a get, use it at all, apart
+    // from the peeled transfers moving with it.
+    for (auto [a, b] : members) {
+      auto between = lb ? opsBetween(b, loop) : opsBetween(loop, b);
+      if (!between)
+        return false;
+      Value buffer = bufferOf(cast<air::ChannelInterface>(b).getMemref());
+      bool isGet = isa<air::ChannelGetOp>(b);
+      for (Operation *o : *between) {
+        bool conflict = false;
+        o->walk([&](Operation *in) {
+          if (moving.contains(in))
+            return;
+          for (OpOperand &use : in->getOpOperands()) {
+            Value v = use.get();
+            if (!isa<BaseMemRefType>(v.getType()) || bufferOf(v) != buffer)
+              continue;
+            if (isGet ? !isa<ViewLikeOpInterface, air::HierarchyInterface>(in)
+                      : !onlyReads(in, use))
+              conflict = true;
+          }
+        });
+        if (conflict)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // Applies the merges into loop bounds, all of a loop's bound or none: a
+  // merge that cannot be applied takes back every other merge into the
+  // bounds it touches, as their added iterations were counted with it.
+  void applyUnpeels(ArrayRef<Unpeel> unpeels,
+                    std::map<air::ChannelOp, air::ChannelOp> &chan_merge_map) {
+    SmallVector<bool> declined(unpeels.size(), false);
+    for (bool changed = true; changed;) {
+      changed = false;
+      llvm::MapVector<
+          std::pair<Operation *, unsigned>,
+          SmallVector<std::pair<unsigned, std::pair<Operation *, Operation *>>>>
+          groups;
+      for (auto [i, u] : llvm::enumerate(unpeels)) {
+        if (declined[i])
+          continue;
+        for (auto move : unpeelMoves(u.a, u.b)) {
+          scf::ForOp loop = mismatchLoop(move.first, move.second);
+          groups[{loop.getOperation(), u.bound == "LB" ? 1u : 0u}].push_back(
+              {i, move});
+        }
+      }
+      for (auto &[key, members] : groups) {
+        SmallVector<std::pair<Operation *, Operation *>> moves;
+        for (auto &m : members)
+          moves.push_back(m.second);
+        if (key.first && unpeelGroupValid(cast<scf::ForOp>(key.first),
+                                          key.second == 1, moves))
+          continue;
+        for (auto &m : members)
+          if (!declined[m.first])
+            declined[m.first] = changed = true;
+      }
+    }
+    for (auto [i, u] : llvm::enumerate(unpeels)) {
+      if (declined[i]) {
+        chan_merge_map.erase(u.b);
+        continue;
+      }
+      mergeChannelOpsTemporally(u.a, u.b, u.bound);
+      invalidateChannelIndex();
+    }
+    pendingSteps.clear();
+  }
+
+  // Whether `op` only reads the memref passed as `use`: a put, a load, a
+  // linalg input. Views and hierarchy ops count as reads here because the
+  // caller walks into the ops that use them.
+  static bool onlyReads(Operation *op, OpOperand &use) {
+    if (isa<air::ChannelPutOp, memref::LoadOp, vector::TransferReadOp,
+            ViewLikeOpInterface, air::HierarchyInterface>(op))
+      return true;
+    if (auto dma = dyn_cast<air::DmaMemcpyNdOp>(op))
+      return use.get() == dma.getSrcMemref() && use.get() != dma.getDstMemref();
+    if (auto linalg = dyn_cast<linalg::LinalgOp>(op))
+      return linalg.isDpsInput(&use);
+    return false;
   }
   std::vector<Block *> getParentLoopNest(Operation *op) {
     std::vector<Block *> parent_loop_nest;
@@ -6794,6 +7219,7 @@ private:
       return air::getMemorySpace(
           cast<BaseMemRefType>(op.getMemref().getType()));
     };
+    // The elements an op moves through the channel, padding included.
     auto volume = [](air::ChannelInterface op) -> std::optional<int64_t> {
       auto sizes = op.getMixedSizes();
       if (sizes.empty()) {
@@ -6802,28 +7228,51 @@ private:
           return std::nullopt;
         return ty.getNumElements();
       }
+      auto padBefore = op->getAttrOfType<DenseI32ArrayAttr>("pad_before");
+      auto padAfter = op->getAttrOfType<DenseI32ArrayAttr>("pad_after");
       int64_t v = 1;
-      for (OpFoldResult sz : sizes) {
+      for (auto [i, sz] : llvm::enumerate(sizes)) {
         auto c = getConstantIntValue(sz);
         if (!c)
           return std::nullopt;
-        v *= *c;
+        int64_t n = *c;
+        if (padBefore && (int64_t)i < padBefore.size())
+          n += padBefore[i];
+        if (padAfter && (int64_t)i < padAfter.size())
+          n += padAfter[i];
+        v *= n;
       }
       return v;
     };
-    // Compares the loops holding x and y: their ancestors in the innermost
-    // block that contains both must be two different scf.for ops. Returns 1
-    // if x's loop comes first, -1 if y's does, and 0 otherwise.
-    auto loopsOrder = [](Operation *x, Operation *y) {
+    // The ancestors of x and y in the innermost region containing both.
+    auto phases = [](Operation *x,
+                     Operation *y) -> std::pair<Operation *, Operation *> {
       Region *r = x->getParentRegion();
       while (r && !r->isAncestor(y->getParentRegion()))
         r = r->getParentOp()->getParentRegion();
       if (!r)
+        return {nullptr, nullptr};
+      return {r->findAncestorOpInRegion(*x), r->findAncestorOpInRegion(*y)};
+    };
+    // Whether x or y is a lone transfer rather than inside a loop of its
+    // own.
+    auto single = [&](Operation *x, Operation *y) {
+      auto [ax, ay] = phases(x, y);
+      return !isa_and_present<scf::ForOp>(ax) ||
+             !isa_and_present<scf::ForOp>(ay);
+    };
+    // Orders the phases holding x and y, each a loop or a lone transfer (for
+    // example a loop's peeled last step). Lone transfers are only ordered
+    // when x and y move the same buffer: lone transfers of different buffers
+    // are more likely two streams (A and B) than two phases of one stream.
+    // Returns 1 if x's phase comes first, -1 if y's does, and 0 otherwise.
+    auto loopsOrder = [&](Operation *x, Operation *y) {
+      auto [ax, ay] = phases(x, y);
+      if (!ax || !ay || ax == ay || ax->getBlock() != ay->getBlock())
         return 0;
-      Operation *ax = r->findAncestorOpInRegion(*x);
-      Operation *ay = r->findAncestorOpInRegion(*y);
-      if (!ax || !ay || ax == ay || ax->getBlock() != ay->getBlock() ||
-          !isa<scf::ForOp>(ax) || !isa<scf::ForOp>(ay))
+      if (single(x, y) &&
+          bufferOf(cast<air::ChannelInterface>(x).getMemref()) !=
+              bufferOf(cast<air::ChannelInterface>(y).getMemref()))
         return 0;
       return ax->isBeforeInBlock(ay) ? 1 : -1;
     };
@@ -6859,8 +7308,19 @@ private:
           v.push_back(volume(op));
         return repeatingUnit(v);
       };
+      // Outside the cores, lone transfers of one buffer may move different
+      // volumes (a K loop's L2 tile, then its partial last tile), since a
+      // channel's descriptors there run as a chain in program order. Core
+      // transfers must match in volume, as loops must.
+      bool singles =
+          sp != air::MemorySpace::L1 && llvm::all_of(xs, [&](auto x) {
+            return llvm::all_of(ys, [&](auto y) {
+              return single(x.getOperation(), y.getOperation());
+            });
+          });
       auto vx = volumes(xs);
-      if (llvm::is_contained(vx, std::nullopt) || vx != volumes(ys))
+      if (llvm::is_contained(vx, std::nullopt) ||
+          (!singles && vx != volumes(ys)))
         return 0;
       std::set<SmallVector<const void *>> wx, wy;
       for (auto x : xs)
@@ -6964,6 +7424,9 @@ private:
   // The tokens of the ops a dry run found it would move. Those ops are moved
   // before any later op that waits for them, which then waits for the clone.
   llvm::DenseSet<Value> dryMovedTokens;
+  // Merges into a loop bound accepted so far, by in-loop op and bound
+  // (1: lower, 0: upper), not yet applied.
+  DenseMap<std::pair<Operation *, unsigned>, int64_t> pendingSteps;
   // The outermost scf.for around b that a's nest has no counterpart for, if
   // b sits deeper than a; b itself otherwise. Such loops run b several times
   // for each run of a, and move with it. Null if they hold another channel
@@ -7227,38 +7690,49 @@ private:
       return x.second == y.second && guardSameCores(x.first, y.first);
     });
   }
+  // The loop that one of `a` and `b` is in and the other is just outside.
+  scf::ForOp mismatchLoop(Operation *a, Operation *b) {
+    scf::ForOp loop =
+        findMismatchControlLoop(getParentLoopNest(a), getParentLoopNest(b));
+    if (!loop)
+      loop =
+          findMismatchControlLoop(getParentLoopNest(b), getParentLoopNest(a));
+    return loop;
+  }
+
+  // Erases `b` and gives the loop around `a` one more iteration to do b's
+  // transfer.
   void mergeChannelOpsTemporally(air::ChannelInterface a,
                                  air::ChannelInterface b,
                                  std::string mergeByLBOrUB) {
-    scf::ForOp mismatchScfFor =
-        findMismatchControlLoop(getParentLoopNest(a), getParentLoopNest(b));
-    if (!mismatchScfFor)
-      mismatchScfFor =
-          findMismatchControlLoop(getParentLoopNest(b), getParentLoopNest(a));
+    scf::ForOp mismatchScfFor = mismatchLoop(a, b);
     if (!mismatchScfFor)
       return;
 
+    // The bound is not changed here: the loop is marked and `a` counts the
+    // merged iterations. The bounds are updated at the end of the pass.
     OpBuilder builder(mismatchScfFor);
-    if (mergeByLBOrUB == "LB") {
-      int originalLB = *getConstantIntValue(mismatchScfFor.getLowerBound());
-      if (originalLB <= 0) {
-        mismatchScfFor->emitOpError("non-positive loop lower bound, NYI.");
-        return;
-      }
-      int currLB = originalLB;
-      if (a->hasAttr("setLB"))
-        currLB = a->getAttrOfType<IntegerAttr>("setLB").getInt();
-      a->setAttr("setLB", builder.getI32IntegerAttr(currLB - 1));
-    } else if (mergeByLBOrUB == "UB") {
-      int originalUB = *getConstantIntValue(mismatchScfFor.getUpperBound());
-      int currUB = originalUB;
-      if (a->hasAttr("setUB"))
-        currUB = a->getAttrOfType<IntegerAttr>("setUB").getInt();
-      a->setAttr("setUB", builder.getI32IntegerAttr(currUB + 1));
-    } else {
+    auto step = getConstantIntValue(mismatchScfFor.getStep());
+    if (!step) {
+      mismatchScfFor->emitOpError("non-constant loop step, NYI.");
+      return;
+    }
+    if (mergeByLBOrUB != "LB" && mergeByLBOrUB != "UB") {
       mismatchScfFor->emitOpError("invalid mergeByLBOrUB flag.");
       return;
     }
+    bool lb = mergeByLBOrUB == "LB";
+    StringRef count = lb ? kLBSteps : kUBSteps;
+    int64_t n = 1;
+    if (auto c = a->getAttrOfType<IntegerAttr>(count))
+      n += c.getInt();
+    if (lb &&
+        *getConstantIntValue(mismatchScfFor.getLowerBound()) - n * *step < 0) {
+      mismatchScfFor->emitOpError("non-positive loop lower bound, NYI.");
+      return;
+    }
+    a->setAttr(count, builder.getI64IntegerAttr(n));
+    mismatchScfFor->setAttr(lb ? kExtendLB : kExtendUB, builder.getUnitAttr());
     // Erase b.
     if (air::isAsyncOp(b)) {
       IRMapping remap;
@@ -7729,6 +8203,13 @@ private:
   }
 
   static constexpr StringLiteral kCoreStepAttr = "air.core_step";
+  // Set by mergeChannelOpsTemporally: kExtendLB / kExtendUB mark a loop whose
+  // lower / upper bound takes merged iterations, and kLBSteps / kUBSteps on
+  // a channel op count the iterations merged into it.
+  static constexpr StringLiteral kExtendLB = "air.extend_lb";
+  static constexpr StringLiteral kExtendUB = "air.extend_ub";
+  static constexpr StringLiteral kLBSteps = "air.merged_lb_steps";
+  static constexpr StringLiteral kUBSteps = "air.merged_ub_steps";
 
   // Shares one nest among consecutive core-step nests the projection built
   // (projectChannelsOnCoreSteps) that move the same transfers in the same
@@ -8463,13 +8944,11 @@ private:
     // in this pass reaches here with an empty list, and there is simply
     // nothing to do for that half -- indexing it is out of bounds.
     if (!a_puts.empty() && !b_puts.empty() &&
-        !b_puts[0]->getParentOfType<air::HerdOp>()) {
+        !b_puts[0]->getParentOfType<air::HerdOp>())
       mergeChannelOpsTemporally(a_puts[0], b_puts[0], mergeByLBOrUB);
-    }
     if (!a_gets.empty() && !b_gets.empty() &&
-        !b_gets[0]->getParentOfType<air::HerdOp>()) {
+        !b_gets[0]->getParentOfType<air::HerdOp>())
       mergeChannelOpsTemporally(a_gets[0], b_gets[0], mergeByLBOrUB);
-    }
   }
   void remapAllParentLoopArgs(IRMapping &remap, Operation *a, Operation *b) {
     auto a_loop_nest = getParentLoopNest(a);
@@ -8602,8 +9081,9 @@ private:
       // single result carries the async token. A multi-result parent (e.g. a
       // multi-result scf.if) would leave results #1.. with dangling uses after
       // the erase. Callers must filter such ops out before reaching here.
-      assert(parentOp->getNumResults() <= 1 &&
-             "wrapRegionsWithForLoops: parent op must have at most one result");
+      if (parentOp->getNumResults() > 1)
+        llvm::reportFatalInternalError(
+            "wrapRegionsWithForLoops: parent op has more than one result");
 
       // Insert the new `scf.for` loop *before* the parent operation.
       builder.setInsertionPoint(parentOp);
@@ -8803,11 +9283,11 @@ struct IsolateAsyncDmaLoopNestInSCFForPattern
     // Identify target child ops for hoisting.
     SmallVector<llvm::SetVector<Operation *>> target_ops_sets;
 
-    SmallVector<std::pair<Operation *, Operation *>> lockOrdered;
-    identifyTargetOpsInSCFFor(f, for_op, target_ops_sets, lockOrdered);
+    SmallVector<std::pair<Operation *, Operation *>> leftOut;
+    identifyTargetOpsInSCFFor(f, for_op, target_ops_sets, leftOut);
     if (target_ops_sets.size() < 2)
       return failure();
-    dropCrossLoopDependencies(rewriter, for_op, target_ops_sets, lockOrdered);
+    dropCrossLoopDependencies(rewriter, for_op, target_ops_sets, leftOut);
 
     // Mark the allocs to hoist only now that we know this loop will be split,
     // so every marked alloc sits under this loop and the seeding walk below is
@@ -8870,12 +9350,13 @@ struct IsolateAsyncDmaLoopNestInSCFForPattern
 private:
   // Build a set of child ops from the body of one scf.for op, each of which is
   // to be hoisted into a new loop.
-  // `lockOrdered` receives, as (source, sink) pairs, the dependency edges left
-  // out of the partition because the hardware keeps their order.
+  // `leftOut` receives, as (source, sink) pairs, the dependency edges left
+  // out of the partition because the hardware keeps their order or nothing
+  // needs it.
   void identifyTargetOpsInSCFFor(
       func::FuncOp f, scf::ForOp for_op,
       SmallVector<llvm::SetVector<Operation *>> &target_ops_sets,
-      SmallVector<std::pair<Operation *, Operation *>> &lockOrdered) const {
+      SmallVector<std::pair<Operation *, Operation *>> &leftOut) const {
     int for_op_token_count = 0;
     for (auto v : for_op->getResults())
       if (isa<air::AsyncTokenType>(v.getType()))
@@ -8990,7 +9471,11 @@ private:
     // - Endpoints of the same channel slot stay together, since only tokens
     //   order the slot's FIFO.
     // - A dependency edge keeps its ops together unless the source is a loop
-    //   and the edge is lock-ordered (see LoopBodyAccess::lockOrdered).
+    //   and the edge is lock-ordered (see LoopBodyAccess::lockOrdered), or
+    //   the edge is between a herd and a transfer that share no buffer (see
+    //   herdApart). A herd's cores reach memory only through their own
+    //   buffers and their channels, and a channel keeps the order of its
+    //   transfers.
     // - If either op is not a data mover, a buffer conflict between them keeps
     //   them together even without an edge, since nothing else would order
     //   them across iterations.
@@ -9057,6 +9542,71 @@ private:
                             [&](Value v) { return z.writes.contains(v); });
       });
     };
+    // Whether only partitioned ops, wait_alls and the yield wait on `op`. An
+    // op outside the partition that waits on it (an alloc ordered after it)
+    // is cloned into every new loop that uses it, and would take `op` along.
+    auto waitedOnInPartition = [&](Operation *op) {
+      SmallVector<Value> tokens;
+      for (Value r : op->getResults())
+        if (isa<air::AsyncTokenType>(r.getType()))
+          tokens.push_back(r);
+      llvm::SmallPtrSet<Operation *, 16> seen;
+      while (!tokens.empty()) {
+        Value t = tokens.pop_back_val();
+        for (Operation *user : t.getUsers()) {
+          if (candidates.contains(user) ||
+              user->hasTrait<OpTrait::IsTerminator>())
+            continue;
+          // A blocking wait_all has no token to follow.
+          auto wait = dyn_cast<air::WaitAllOp>(user);
+          if (!wait || !wait.getAsyncToken())
+            return false;
+          if (seen.insert(user).second)
+            tokens.push_back(wait.getAsyncToken());
+        }
+      }
+      return true;
+    };
+    // Whether `sink` waits for `source` through the tokens it is given,
+    // directly or through wait_alls.
+    auto waitsWithinIteration = [](Operation *sink, Operation *source) {
+      SmallVector<Value> work(air::getAsyncDependenciesFromOp(sink));
+      llvm::SmallPtrSet<Operation *, 16> seen;
+      while (!work.empty()) {
+        Operation *def = work.pop_back_val().getDefiningOp();
+        if (def == source)
+          return true;
+        auto wait = dyn_cast_if_present<air::WaitAllOp>(def);
+        if (wait && def->getBlock() == sink->getBlock() &&
+            seen.insert(def).second)
+          llvm::append_range(work, wait.getAsyncDependencies());
+      }
+      return false;
+    };
+    // Whether the edge from `source` to `sink` can be left out: the sink
+    // holds a herd and waits for the source (directly or through
+    // wait_alls); the source is a data mover sharing no buffer with it; and
+    // the sink's loop would not take the source along. It would through an
+    // op outside the partition that waits on the source, or a value the
+    // source computes (a loop's index result), which the sink may use
+    // indirectly. An edge out of a herd is kept: what waits for a herd may
+    // read what the herd sent through its channels into a buffer.
+    auto herdApart = [&](Operation *source, Operation *sink) {
+      bool sinkHoldsHerd =
+          sink->walk([](air::HerdOp) { return WalkResult::interrupt(); })
+              .wasInterrupted();
+      if (!sinkHoldsHerd || !waitsWithinIteration(sink, source))
+        return false;
+      const auto &x = access[source], &y = access[sink];
+      if (!x.mover)
+        return false;
+      bool usedValue = llvm::any_of(source->getResults(), [](Value r) {
+        return !isa<air::AsyncTokenType>(r.getType()) && !r.use_empty();
+      });
+      return !usedValue && waitedOnInPartition(source) &&
+             !LoopBodyAccess::readWrite(x, y) &&
+             !LoopBodyAccess::writeWrite(x, y);
+    };
     llvm::MapVector<Operation *, SmallVector<Operation *>> depGraph;
     for (auto op : candidate_ops)
       depGraph[op] = SmallVector<Operation *>{};
@@ -9074,11 +9624,13 @@ private:
         // buffer (a gather by scf.parallel, a transfer and the one forwarding
         // it), the lowering derives the buffer's lock counts from the loop
         // body they share.
-        if (isa<LoopLikeOpInterface>(sourceOp) && isSingleEndpoint(sourceOp) &&
-            isSingleEndpoint(sinkOp) && !usesNonTokenResult(sourceOp, sinkOp) &&
-            LoopBodyAccess::lockOrdered(access[sourceOp], access[sinkOp]) &&
-            soleWriter(sourceOp, sinkOp))
-          lockOrdered.push_back({sourceOp, sinkOp});
+        if ((isa<LoopLikeOpInterface>(sourceOp) && isSingleEndpoint(sourceOp) &&
+             isSingleEndpoint(sinkOp) &&
+             !usesNonTokenResult(sourceOp, sinkOp) &&
+             LoopBodyAccess::lockOrdered(access[sourceOp], access[sinkOp]) &&
+             soleWriter(sourceOp, sinkOp)) ||
+            herdApart(sourceOp, sinkOp))
+          leftOut.push_back({sourceOp, sinkOp});
         else
           depGraph[sinkOp].push_back(sourceOp);
       }
@@ -9117,7 +9669,8 @@ private:
       sortSetVectorByOpOrder(setVec);
   }
 
-  // Removes lock-ordered dependencies between ops placed in different loops.
+  // Removes the dependencies left out of the partition between ops placed in
+  // different loops.
   // The new loops cannot use each other's tokens, and keeping the edge would
   // make hoisting clone the source into the sink's loop. The sink's token
   // operands are rebuilt as a wait_all of the tokens that remain valid in its
@@ -9125,14 +9678,14 @@ private:
   void dropCrossLoopDependencies(
       PatternRewriter &rewriter, scf::ForOp for_op,
       SmallVector<llvm::SetVector<Operation *>> &target_ops_sets,
-      SmallVector<std::pair<Operation *, Operation *>> &lockOrdered) const {
+      SmallVector<std::pair<Operation *, Operation *>> &leftOut) const {
     Block *body = for_op.getBody();
     llvm::DenseMap<Operation *, unsigned> loopOf;
     for (auto [i, set] : llvm::enumerate(target_ops_sets))
       for (auto op : set)
         loopOf[op] = i;
     llvm::SetVector<Operation *> sinks;
-    for (auto [source, sink] : lockOrdered)
+    for (auto [source, sink] : leftOut)
       if (loopOf.lookup(source) != loopOf.lookup(sink))
         sinks.insert(sink);
     // Collects the tokens reachable from `token` that `sink`'s loop can still
@@ -11282,7 +11835,8 @@ public:
         // No CLI, no attribute -> skip tiling (pre-#1616 default).
         continue;
       }
-      assert(!perLoopTileSizes.empty());
+      if (perLoopTileSizes.empty())
+        llvm::reportFatalInternalError("shim DMA tiling: no tile sizes");
       if (enclosingLaunch)
         tiledLaunches.insert(enclosingLaunch);
       SmallVector<Value> actualTileSizes =
@@ -11750,7 +12304,8 @@ private:
     for (auto chan : tagged) {
       int64_t id = chan->getAttrOfType<IntegerAttr>(kRolledBaseAttr).getInt();
       Value base = rolledBases.lookup(id);
-      assert(base && "tagged transfer without a base");
+      if (!base)
+        llvm::reportFatalInternalError("rolled transfer without a base");
       chan->removeAttr(kRolledBaseAttr);
       // Clone the ops computing the base right before the transfer.
       rewriter.setInsertionPoint(chan);
@@ -12963,6 +13518,9 @@ struct AIRFuseAllocDeallocToLoopLike : public OpRewritePattern<OpTy> {
     if (failed(fuseAllocDeallocExecsIntoBlock(opBlock, rewriter, remap,
                                               allocDeallocExecs)))
       return failure();
+    // The call above drops the execs it cannot move.
+    if (allocDeallocExecs.empty() && allocsDeallocs.empty())
+      return failure();
 
     // Fuse non-async allocs and deallocs.
     for (auto [alloc, dealloc] : allocsDeallocs) {
@@ -13231,11 +13789,7 @@ public:
     auto func = getOperation();
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
-    patterns.insert<AIRFuseAllocDeallocToLoopLike<scf::ForOp>,
-                    AIRFuseAllocDeallocToLoopLike<scf::ParallelOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::HerdOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::SegmentOp>,
-                    AIRFuseAllocDeallocToAIRHierarchy<air::LaunchOp>>(ctx);
+    populateAIRFuseAllocDeallocPatterns(patterns);
     (void)applyPatternsGreedily(func, std::move(patterns));
   }
 
@@ -13454,6 +14008,20 @@ FailureOr<scf::ForOp> foldAffineApplyIntoLoopBounds(scf::ForOp forOp,
 
   // Reuse the existing utility function
   return foldSingleAffineApplyIntoScfForBounds(forOp, targetApply, rewriter);
+}
+
+void populateAIRFuseAllocDeallocPatterns(RewritePatternSet &patterns) {
+  patterns.insert<AIRFuseAllocDeallocToLoopLike<scf::ForOp>,
+                  AIRFuseAllocDeallocToLoopLike<scf::ParallelOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::HerdOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::SegmentOp>,
+                  AIRFuseAllocDeallocToAIRHierarchy<air::LaunchOp>>(
+      patterns.getContext());
+}
+
+void populateAIRAnnotateFrontAndBackOpsInForPatterns(
+    RewritePatternSet &patterns) {
+  patterns.insert<AnnotateFrontAndBackOpsInForPattern>(patterns.getContext());
 }
 
 void populateAIRCanonicalizeChannelWrapAndStridePatterns(

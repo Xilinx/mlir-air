@@ -46,7 +46,6 @@ class TargetConfig:
     attention_optimization: str = "pv"
     q4k_unpack_fma: bool = False
     q4k_unpack_unroll: int = 0
-    attention_native_key: bool = False
     attention_early_key_release: bool = False
     attention_pv_reuse: bool = False
     projection_schedule: str = "groups"
@@ -63,7 +62,6 @@ class TargetConfig:
             "causal",
             "batch",
             "projection_schedule",
-            "attention_native_key",
             "attention_early_key_release",
             "attention_pv_reuse",
         }
@@ -72,7 +70,6 @@ class TargetConfig:
         if self.projection_schedule != ("2x2" if self.batch == 16 else "groups"):
             raise ValueError("Projection schedule does not match block size")
         for name in (
-            "attention_native_key",
             "attention_early_key_release",
             "attention_pv_reuse",
         ):
@@ -98,6 +95,9 @@ class TargetConfig:
             raise ValueError("Layer count exceeds the selected checkpoint")
         if self.capacity < 16 or self.capacity % 16:
             raise ValueError("KV capacity must be a positive multiple of 16")
+        # attention counts a block's visible keys in i16 lanes
+        if self.capacity > 32752:
+            raise ValueError("KV capacity must be at most 32752")
 
     @property
     def build_length(self):
@@ -279,6 +279,7 @@ def load_layout(config, length=None):
         "ATTENTION_QUERY_TILE": config.attention_query_tile,
         "PARALLEL_ATTENTION": config.attention_layout == "fused-shards",
         "EARLY_KEY_RELEASE": config.attention_early_key_release,
+        "PV_REUSE": config.attention_pv_reuse,
         "KV_QUERY_GROUPS": (
             b // 8
             if config.attention_layout == "fused-shards"
@@ -312,6 +313,9 @@ def load_layout(config, length=None):
 
     ns = vars(fd).copy()
     ns.update(extra)
+    ns["RMS_EPS"] = (
+        model.TARGET_RMS_EPS if config.role == "target" else model.DRAFT_RMS_EPS
+    )
     ns["ParallelAttentionGraph"] = ParallelAttentionGraph
     from air.ir import ArrayAttr, StringAttr, UnitAttr
     from air.dialects.air import ChannelGet, ChannelPut, herd

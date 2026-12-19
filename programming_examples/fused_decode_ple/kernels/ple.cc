@@ -56,7 +56,7 @@ void mvm_blk(float *acc, bf16 *w, bf16 *x) {
 // RMSNorm y = x * rsqrt(mean(x^2) + eps) * w.
 //
 // Uses the same fast inverse square root FastFlowLM's kernels use (magic
-// constant + two Newton steps) rather than this repo's rms_residual.cc path,
+// constant + two Newton steps) rather than the rms core's path,
 // so the PLE branch stays bit-comparable with the reference implementation it
 // was ported from. Two Newton iterations land well inside bf16 resolution.
 template <int N>
@@ -277,8 +277,8 @@ void ple_up_tail_pk(bf16 *restrict y, bf16 *restrict packed, int _arm) {
               packed + 2 * MODEL_DIM + PLI_D, _arm);
 }
 
-// The consumer half of the shared-L1 residual hand-off (rms_residual.cc's
-// ple_res_out is the producer). The shared buffer is FIRST and the packed
+// The consumer half of the shared-L1 residual hand-off (the rms core is the
+// producer). The shared buffer is FIRST and the packed
 // buffer LAST, because AIR reads the last memref of an external call as the
 // written one and that is what marks this core the consumer.
 void ple_res_in(bf16 *restrict shared, bf16 *restrict packed) {

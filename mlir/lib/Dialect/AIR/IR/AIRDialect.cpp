@@ -160,7 +160,9 @@ void air::eraseAsyncDependencies(Operation *op, unsigned index,
                                  unsigned count) {
   if (!count)
     return;
-  assert(index + count <= op->getNumOperands() && "Index out of range");
+  if (index + count > op->getNumOperands())
+    llvm::reportFatalInternalError(
+        "eraseAsyncDependencies: operand index out of range");
   op->eraseOperands(index, count);
   if (!op->template hasTrait<OpTrait::AttrSizedOperandSegments>())
     return;
@@ -2603,10 +2605,9 @@ static void combineMixedOffsetsInPlace(
     bool applyStrideWhenFoldingOffsets = false) {
 
   const auto loc = rewriter.getUnknownLoc();
-  assert(offsets.size() == strides.size() &&
-         "offsets/strides must have same length");
-  assert(offsets.size() == mixedOffsets.size() &&
-         "offsets/strides must match the memref op's rank");
+  if (offsets.size() != strides.size() || offsets.size() != mixedOffsets.size())
+    llvm::reportFatalInternalError("combineMixedOffsetsInPlace: offsets, "
+                                   "strides and mixed offsets differ in rank");
 
   auto makeIndexCst = [&](int64_t v) -> Value {
     return getValueOrCreateConstantIndexOp(rewriter, loc,
@@ -3282,9 +3283,18 @@ ComposeMemrefOpOnDmaMemcpyNdSrc(air::DmaMemcpyNdOp op,
     return failure();
   Value input_memref = memref;
   // Bail out before materializing anything if there is nothing to rewrite.
-  if (!memcpyAccessPatternNeedsRewrite(memref, op.getMixedSrcOffsets(),
-                                       op.getMixedSrcSizes(),
-                                       op.getMixedSrcStrides()))
+  // Padding is given per dimension of the source pattern, so with padding
+  // the pattern is kept explicit (as on channels) and only a composable
+  // memref chain can make this pattern apply.
+  bool hasPadding = op.getPadBeforeAttr() || op.getPadAfterAttr();
+  bool explicitPattern = !op.getMixedSrcOffsets().empty() ||
+                         !op.getMixedSrcSizes().empty() ||
+                         !op.getMixedSrcStrides().empty();
+  if (hasPadding
+          ? !chainComposable(getComposableMemrefChain(memref), explicitPattern)
+          : !memcpyAccessPatternNeedsRewrite(memref, op.getMixedSrcOffsets(),
+                                             op.getMixedSrcSizes(),
+                                             op.getMixedSrcStrides()))
     return failure();
   // ComposeMemrefOp works on index Values; materialize the static entries and
   // fold them back into the static arrays when rebuilding the op below.
@@ -3298,9 +3308,11 @@ ComposeMemrefOpOnDmaMemcpyNdSrc(air::DmaMemcpyNdOp op,
 
   auto composeMemrefRes =
       ComposeMemrefOp(memref, rewriter, input_memref, offsets, sizes, strides);
-  auto canonicalizeListsRes = canonicalizeEmptyLists(
-      offsets, sizes, strides,
-      dyn_cast_if_present<BaseMemRefType>(input_memref.getType()));
+  LogicalResult canonicalizeListsRes = failure();
+  if (!hasPadding)
+    canonicalizeListsRes = canonicalizeEmptyLists(
+        offsets, sizes, strides,
+        dyn_cast_if_present<BaseMemRefType>(input_memref.getType()));
 
   if (failed(composeMemrefRes) && failed(canonicalizeListsRes))
     return failure();

@@ -422,17 +422,84 @@ def ForwardCopyIntoDestinationOp : Op<Transform_Dialect, "air.forward_copy_into_
     store, and the same conditions on the source and the readers as above
     hold.
 
+    With `arguments` as well, the source may also be a view of a function
+    argument, i.e. memory outside the function such as DDR. A schedule that
+    tiles the tensor then copies each tile from that memory, instead of
+    first copying the whole tensor into a local buffer. In addition to the
+    conditions above, there must be no `writable` tensor of another function
+    argument that may alias the source. Two arguments are assumed to alias
+    unless one of them is marked `llvm.noalias`.
+
     Anything else is left unchanged.
 
     Returns the target.
   }];
 
   let arguments = (ins TransformHandleTypeInterface:$target,
-                   UnitAttr:$read_in_place);
+                   UnitAttr:$read_in_place, UnitAttr:$arguments);
   let results = (outs TransformHandleTypeInterface:$result);
   let assemblyFormat =
-      "$target (`read_in_place` $read_in_place^)? attr-dict `:` "
-      "functional-type(operands, results)";
+      "$target (`read_in_place` $read_in_place^)? (`arguments` $arguments^)? "
+      "attr-dict `:` functional-type(operands, results)";
+  let hasVerifier = 1;
+}
+
+def RestrictStoresOp : Op<Transform_Dialect, "air.restrict_stores",
+    [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
+     DeclareOpInterfaceMethods<TransformOpInterface>]> {
+  let summary = "Set `restrict` on stores to memory nothing else accesses";
+  let description = [{
+    Sets `restrict` on each `bufferization.materialize_in_destination` in the
+    target whose destination is a memref that no other op in the enclosing
+    function accesses. Accesses are traced through view-like ops back to the
+    root buffer, a function argument or a `memref.alloc`. Two function
+    arguments are assumed to alias unless one of them is marked
+    `llvm.noalias`.
+
+    A `restrict` store allows `transform.bufferization.eliminate_empty_tensors`
+    to replace the `tensor.empty` that the stored value is computed into
+    with the destination itself. The computation then writes the destination
+    directly, and a schedule that tiles it writes each tile there, rather
+    than into a temporary buffer that is copied out afterwards.
+
+    If `min_elements` is set, stores of fewer elements are left unchanged.
+    This keeps small results that a schedule does not tile in a local buffer:
+    with the destination as their init, that buffer would first be filled
+    from the destination.
+
+    Returns the target.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$target,
+                   OptionalAttr<I64Attr>:$min_elements);
+  let results = (outs TransformHandleTypeInterface:$result);
+  let assemblyFormat = "$target (`min_elements` `=` $min_elements^)? attr-dict "
+                       "`:` functional-type(operands, results)";
+}
+
+def CopyLoadedStoresOp : Op<Transform_Dialect, "air.copy_loaded_stores",
+    [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
+     DeclareOpInterfaceMethods<TransformOpInterface>]> {
+  let summary = "Store a value loaded from memory through a linalg.copy";
+  let description = [{
+    Rewrites each `bufferization.materialize_in_destination` in the target
+    whose source is a statically shaped `bufferization.to_tensor`, i.e. a
+    value loaded from memory and stored unchanged, to store a `linalg.copy`
+    of that value into a new `tensor.empty` instead. `restrict` is cleared
+    on the rewritten store, so that empty tensor elimination keeps the
+    copy's own init.
+
+    Left as it is, such a store bufferizes to a copy from memory to memory,
+    which an AIE core cannot perform when both buffers are in external
+    memory. As a `linalg.copy` it can be tiled by a schedule like any other
+    result and moved through local memory.
+
+    Returns the target.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$target);
+  let results = (outs TransformHandleTypeInterface:$result);
+  let assemblyFormat = "$target attr-dict `:` functional-type(operands, results)";
 }
 
 def RefillTensorCopiesOp : Op<Transform_Dialect, "air.refill_tensor_copies",
@@ -609,6 +676,54 @@ def UnswitchLoopOp : Op<Transform_Dialect, "air.unswitch_loop",
   let arguments = (ins TransformHandleTypeInterface:$target);
   let results = (outs TransformHandleTypeInterface:$result);
   let assemblyFormat = "$target attr-dict `:` functional-type(operands, results)";
+}
+
+def ReuseHerdAllocsOp : Op<Transform_Dialect, "air.reuse_herd_allocs",
+    [FunctionalStyleTransformOpTrait, MemoryEffectsOpInterface,
+     DeclareOpInterfaceMethods<TransformOpInterface>]> {
+  let summary = "Share one L1 buffer among herd allocations that are never live together";
+  let description = [{
+    In each target `air.herd`, every statically shaped `memref.alloc` in L1
+    memory becomes a separate buffer on the core, so the temporaries of a
+    kernel with several phases can exhaust L1. This op merges allocations of
+    the same type whose lifetimes do not overlap. Lifetimes are compared in
+    the innermost block that contains all uses of both allocations (uses
+    through views included, deallocations excluded): two allocations are
+    disjoint if every use of one comes before every use of the other.
+
+    The allocations of a group are moved to the start of the herd body, so
+    that the shared buffer dominates every use, and merged as by
+    `transform.air.share_alloc`, which keeps the largest alignment asked
+    for. The buffer is freed once at the end of the body if any of the
+    merged allocations was freed.
+
+    Order in the body shows when a buffer is live only if all its uses are
+    seen and run in that order. An allocation is not changed if an op
+    yields it or returns a value other than a view that may alias it, if it
+    is used in or by an asynchronous op (one that returns an async token),
+    or if it is allocated in an `scf.parallel` or `scf.forall`, where each
+    iteration has its own buffer.
+
+    DMAs restrict the grouping further. A buffer that a DMA copies out of is
+    only shared with other such buffers, because the core writes it while
+    holding that DMA's lock, which a temporary's writes would not acquire. A
+    buffer that DMAs copy into is only shared with buffers filled from the
+    same source buffers, since a buffer filled through two channels could be
+    overwritten by one channel while data from the other is still in use.
+    Allocations used by channel ops are not changed.
+
+    Allocations that carry the attribute named by `keep` are not changed.
+    This is for buffers whose contents persist from one execution of the
+    herd body to the next, which the uses within one execution do not show.
+
+    Returns the targets.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$target,
+                   OptionalAttr<StrAttr>:$keep);
+  let results = (outs TransformHandleTypeInterface:$result);
+  let assemblyFormat = "$target (`keep` `=` $keep^)? attr-dict `:` "
+                       "functional-type(operands, results)";
 }
 
 def ShareAllocOp : Op<Transform_Dialect, "air.share_alloc",
@@ -902,14 +1017,21 @@ def ReuseInputAsInitOp
     }
     ```
 
+    With `carried`, only an input that is a region iter_arg of the `scf.for`
+    directly enclosing the target, and that has no other users, is used. No
+    other op can then observe the in-place update, as for an accumulator
+    (`acc = acc + x`). Targets without such an input are left unchanged and
+    do not cause a failure, so the op can be applied to all elementwise ops
+    of a schedule.
+
     Returns a handle to the updated op. Fails silenceably if the target does
     not qualify.
   }];
   let arguments = (ins TransformHandleTypeInterface:$target,
-      OptionalAttr<I64Attr>:$input);
+      OptionalAttr<I64Attr>:$input, UnitAttr:$carried);
   let results = (outs TransformHandleTypeInterface:$transformed);
-  let assemblyFormat = "$target (`input` `=` $input^)? attr-dict `:` "
-                       "functional-type(operands, results)";
+  let assemblyFormat = "$target (`input` `=` $input^)? (`carried` $carried^)? "
+                       "attr-dict `:` functional-type(operands, results)";
 
   let extraClassDeclaration = [{
     ::mlir::DiagnosedSilenceableFailure applyToOne(

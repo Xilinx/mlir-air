@@ -2625,9 +2625,9 @@ AIE::DeviceOp createMainDeviceWrapper(
   // Add arguments to runtime_sequence based on first device's signature
   // (all devices should have the same signature)
   if (!deviceSequences.empty()) {
-    assert(deviceSequences[0].argTypes.size() ==
-               deviceSequences[0].argLocs.size() &&
-           "argTypes and argLocs must be parallel arrays");
+    if (deviceSequences[0].argTypes.size() != deviceSequences[0].argLocs.size())
+      llvm::reportFatalInternalError(
+          "runtime sequence argument types and locations differ in number");
     for (unsigned i = 0; i < deviceSequences[0].argTypes.size(); ++i) {
       mainSeq.getBody().addArgument(deviceSequences[0].argTypes[i],
                                     deviceSequences[0].argLocs[i]);
@@ -2780,6 +2780,12 @@ static void minimizeUnrolledBdCount(SmallVector<OpFoldResult> &offsets,
     newW.push_back(w[j]);
     newS.push_back(s[j]);
   }
+  // The airrt op holds exactly dimCount dims, and a run merged into a single
+  // BD can leave fewer; fill the front with unit dims.
+  while (newW.size() < dimCount) {
+    newW.insert(newW.begin(), 1);
+    newS.insert(newS.begin(), 0);
+  }
 
   // Validate the descriptor the unroller will actually emit. It peels leading
   // dims until dimCount remain, so the positional wrap bounds and the
@@ -2856,8 +2862,9 @@ static void replaceTransferEvent(airrt::DmaMemcpyNdOp transfer,
   Value event = transfer->getResult(0);
   SmallVector<Operation *> users(event.getUsers());
   for (Operation *user : users) {
-    assert(isa<airrt::WaitAllOp>(user) &&
-           "a shim transfer's event is only waited on");
+    if (!isa<airrt::WaitAllOp>(user))
+      llvm::reportFatalInternalError(
+          "split transfer's event used by something other than wait_all");
     SmallVector<Value> operands;
     for (Value v : user->getOperands()) {
       if (v != event) {
@@ -7520,9 +7527,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                              forOp.getUpperBound(), forOp.getStep(), keptInits);
       newFor->setAttrs(forOp->getAttrs());
       Block *newBody = newFor.getBody();
-      // scf.for materializes an scf.yield in an empty body; the moved body
-      // brings its own, with the event operands dropped below.
-      newBody->getTerminator()->erase();
+      // The moved body brings its own scf.yield, with the event operands
+      // dropped below. scf.for materializes one only for a loop without
+      // iter_args.
+      if (keptInits.empty())
+        newBody->getTerminator()->erase();
       SmallVector<Value> argRepl;
       argRepl.push_back(newFor.getInductionVar());
       builder.setInsertionPointToStart(newBody);

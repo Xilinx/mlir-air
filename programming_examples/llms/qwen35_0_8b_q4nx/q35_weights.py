@@ -172,6 +172,17 @@ class Q4nx:
         q, sc = self.q8(name, rows, K)
         return q * np.repeat(sc, G, 1)
 
+    def gemm_values(self, name, rows, K, path="decode"):
+        """The values the NPU's GEMMs take for `name` on `path`, float32
+        [rows, K]. The decode reads the blocks as stored (dequant()). The fused
+        prefill holds each Q4K group's d * sc and dmin * m rounded to bf16
+        (q4(), as hostops q4k_prefill packs them) and dequantizes from those;
+        a Q8 tensor it takes exactly."""
+        if path == "decode" or self.kind(name) == "q8":
+            return self.dequant(name, rows, K)
+        q, sc, mn = self.q4(name, rows, K)
+        return q * np.repeat(sc, G, 1) + np.repeat(mn, G, 1)
+
     def as_q4(self, name, rows, K):
         """The matrix on the GEMM's Q4 grid: (q, scale, min) of depth K for a
         Q4 tensor, of depth 2K (q8_as_q4) for a Q8 tensor."""
@@ -194,8 +205,8 @@ class Q4nx:
             out[r0:r1] = self.dequant_rows("lm_head.weight", r0, r1, D).astype(bfloat16)
         return out
 
-    def dequant_rows(self, name, r0, r1, K):
-        """dequant() of rows r0..r1 (multiples of 32 but the last)."""
+    def dequant_rows(self, name, r0, r1, K, path="decode"):
+        """gemm_values() of rows r0..r1 (multiples of 32 but the last)."""
         nbi, nbj, nb = self.shape(name)
         s, _ = self.hdr[name]["data_offsets"]
         b0, b1 = r0 // RB, -(-r1 // RB)
@@ -209,7 +220,7 @@ class Q4nx:
             }
         }
         t.off, t.mm = 0, sub
-        return t.dequant(name, r1 - b0 * RB, K)[r0 - b0 * RB :]
+        return t.gemm_values(name, r1 - b0 * RB, K, path)[r0 - b0 * RB :]
 
 
 def q8_as_q4(q, sc):

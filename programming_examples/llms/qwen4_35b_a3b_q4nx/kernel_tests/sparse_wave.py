@@ -10,9 +10,9 @@
 # The selection moves the streams little, so the test is relative: the output
 # must be closer to the sparse reference than to the dense one at all tokens
 # but at most one (a single token's margin is within the bf16 noise). The
-# wave's raw indexer key is checked against the reference's. Then the control: the same tokens with the host's
-# pools shuffled, which a working selection must notice (the output moves off
-# the sparse reference).
+# wave's raw indexer key is checked against the reference's. Then the
+# control: the same tokens with the host's pools shuffled, which a working
+# selection must notice (the output moves off the sparse reference).
 import argparse
 import os
 import sys
@@ -22,6 +22,7 @@ from pathlib import Path
 import filelock
 import numpy as np
 import torch
+from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -109,7 +110,8 @@ def main():
                 sparse.forward([ids[i]], collect=cs, lm=False)
                 dense.forward([ids[i]], collect=cd, lm=False)
             s_, d_ = (c[3]["out"][-1].numpy().reshape(got.shape) for c in (cs, cd))
-            rk = cos(dec.rawmap[0].astype(np.float32), sparse.idx_raw[3][-1].numpy())
+            raw = dec.ixomap[0, 1, : W.IDX_DH].view(bfloat16).astype(np.float32)
+            rk = cos(raw, sparse.idx_raw[3][-1].numpy())
             print(
                 f"P {i}: nv {(i + 1) // 4}: layer 3 cos vs sparse {cos(got, s_):.6f}, vs dense "
                 f"{cos(got, d_):.6f}; raw key cos {rk:.5f}"

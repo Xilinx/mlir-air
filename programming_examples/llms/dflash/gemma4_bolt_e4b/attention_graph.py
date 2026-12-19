@@ -96,9 +96,7 @@ class GemmaAttention:
         return self.f.arith.ConstantOp(self.f.IntegerAttr.get(self.i32, n), None).result
 
     def function(self, name, args):
-        fn = self.f.FuncOp(name, (args, []), visibility="private")
-        fn.attributes["link_with"] = self.f.StringAttr.get("attn_b8.o")
-        return fn
+        return self.f.extern(name, args, "attn_b8.o")
 
     def blocks(self, length):
         """Eight-key blocks a stream's last token sees: length + tokens - 1

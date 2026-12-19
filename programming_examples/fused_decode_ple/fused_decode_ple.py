@@ -1303,7 +1303,7 @@ PAYLOAD = N_PAIRS * PAIR_PAY  # 512 payload elems per round (16 rows)
 # cover VOCAB_SIZE_PADDED rows, emitting on the RMS_DEST id (=id4, pkt_id_to_rms_norm)
 # -- the exact route the reference proj kernel uses -- so NO new proj-side flow. The
 # rms core (mode 0) does final rmsnorm(x)->feed proj X, then forwards the vocab
-# chunks it gets back (id4) out to shim as logits (see rms_residual.cc:211).
+# chunks it gets back (id4) out to shim as logits.
 VOCAB_SIZE = MODEL["VOCAB_SIZE"]  # llama-3.2-1b (models/llama3.2-1b.h)
 MODEL_DIM = K  # 2048
 # FULL vocab (host side): the whole LM-head output.
@@ -6076,7 +6076,7 @@ def build_module():
                         # mode 0 (LM head): final rmsnorm(x) -> feed proj X
                         # (refeed VOCAB_RNDS via xnorm), then forward the vocab
                         # projection (id4/RMS_DEST) to shim as logits (1 channel =
-                        # layerOut) via a 2-deep ring (mirrors rms_residual.cc:211).
+                        # layerOut) via a 2-deep ring (as FLM's rms_residual.cc does).
                         # Gemma (N_NORMS>=4): rmsW/rmsW2 are 2K (two norms packed);
                         # vocab feeds final_norm in rmsW's HI half (_uni_voc) -> the
                         # hi half below. rmsW2 is a 2K dummy. No rmsW3/rmsW4.
@@ -6132,7 +6132,7 @@ def build_module():
                             f"{VOCAB_RNDS}, not a multiple of K/PAYLOAD="
                             f"{_xn_per_blk}"
                         )
-                        # FLM-FAITHFUL final norm (rms_residual.cc, the
+                        # FLM-FAITHFUL final norm (FLM's rms_residual.cc, the
                         # IS_ATTN[0]==0 branch): the reference calls rms_norm
                         # ONCE for the whole LM head, before its vocab loop, and
                         # the loop body then only re-AUTHORIZES DMA re-sends of

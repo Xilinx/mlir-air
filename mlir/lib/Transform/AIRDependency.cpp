@@ -1478,7 +1478,9 @@ private:
       pushDepsAtCurrentScope<T>(operand.memrefValue, sink_air_op,
                                 dep_tracing_mode, &operand);
 
-      // Check if operand is returned from memref.subview
+      // If the operand is a view, the accesses of its source buffer count
+      // too: a subview's tile of the source, or all of it for other views
+      // (reshapes, casts).
       if (auto subview =
               operand.memrefValue.getDefiningOp<memref::SubViewOp>()) {
         partialMemref subview_tile(
@@ -1486,6 +1488,13 @@ private:
             subview.getMixedSizes(), subview.getMixedStrides());
         SmallVector<partialMemref, 1> subview_operands = {subview_tile};
         traceDeps<T>(subview_operands, sink_air_op, dep_type);
+      } else if (auto view =
+                     operand.memrefValue.getDefiningOp<ViewLikeOpInterface>()) {
+        if (isa<BaseMemRefType>(view.getViewSource().getType())) {
+          SmallVector<partialMemref, 1> source_operands = {
+              partialMemref(view.getViewSource())};
+          traceDeps<T>(source_operands, sink_air_op, dep_type);
+        }
       }
     }
   }

@@ -329,8 +329,7 @@ def main():
     # --- weights. The vocab region is never READ by this test -- it scores the
     # layer output, not logits -- but it must not be ZERO. The decode wave is
     # followed by UNI_LM vocab waves, and this design routes packets by a header
-    # the kernels compute from the data (rms_residual.cc's
-    # residual_add_aie_hdr). All-zero weights there can produce a zero header,
+    # the rms core computes from the data. All-zero weights there can produce a zero header,
     # misroute a packet and hang a dispatch that is otherwise fine. Filling it
     # with a nonzero pattern makes the logits garbage, which is what we want. ---
     Wbuf = np.full(n_w, 0x1111, np.int16)

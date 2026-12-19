@@ -4,6 +4,8 @@
 
 #include "air/Util/DirectedAdjacencyMap.h"
 
+#include "llvm/Support/ErrorHandling.h"
+
 namespace xilinx {
 namespace air {
 
@@ -40,8 +42,8 @@ std::vector<VertexId> DirectedAdjacencyMap::getSchedule() const {
 }
 
 void DirectedAdjacencyMap::addEdge(VertexId src, VertexId dst) {
-  assert(src < numVertices());
-  assert(dst < numVertices());
+  if (src >= numVertices() || dst >= numVertices())
+    llvm::reportFatalInternalError("DirectedAdjacencyMap: no such vertex");
   fwdEdges[src].insert(dst);
   bwdEdges[dst].insert(src);
 }

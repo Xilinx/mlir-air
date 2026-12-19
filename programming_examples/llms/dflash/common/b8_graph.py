@@ -14,6 +14,10 @@ normalized-activation caches. See README.md for its layout and stream ordering.
 
 
 def build_module(layout):
+    from common import owner_ops, proj_ops
+    import act_lut
+    import glu_core
+
     air_api, api_types = layout.air_api, layout.api_types
     # The physical signature has one state BO and four bounded weight BOs,
     # then the context length.
@@ -30,39 +34,10 @@ def build_module(layout):
     @lch.body
     def build(wave):
         bf16 = layout.BF16Type.get()
-        f32 = layout.F32Type.get()
         i32 = layout.IntegerType.get_signless(32)
         idx_t = layout.IndexType.get()
-        l1 = layout.IntegerAttr.get(layout.T.i32(), layout.MemorySpace.L1)
         l2 = layout.IntegerAttr.get(layout.T.i32(), layout.MemorySpace.L2)
-        wblk_l1 = layout.MemRefType.get([layout.BLOCK_BF16], bf16, memory_space=l1)
-        xblk_mm_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.COL_BLOCK], bf16, memory_space=l1
-        )
-        yacc_mm_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.ROW_BLOCK], f32, memory_space=l1
-        )
-        wscr_mm_l1 = layout.MemRefType.get(
-            [layout.ROW_BLOCK * layout.COL_BLOCK], bf16, memory_space=l1
-        )
         _YPAIR = 16 + layout.PAIR_ROWS * layout.ROW_BLOCK * layout.PACKET_BATCH
-        ypair_mm_l1 = layout.MemRefType.get(
-            [_YPAIR + -_YPAIR % layout.L1_VEC_BF16], bf16, memory_space=l1
-        )
-        rms_l1 = layout.MemRefType.get([layout.K], bf16, memory_space=l1)
-        rmsb_l1 = layout.MemRefType.get([4 * layout.K], bf16, memory_space=l1)
-        rstg_l1 = layout.MemRefType.get([4 * layout.STG_W], bf16, memory_space=l1)
-        rscl_l1 = layout.MemRefType.get([4], layout.T.f32(), memory_space=l1)
-        glu_x_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.GLU_SLICE], bf16, memory_space=l1
-        )
-        glu_hid_l1 = layout.MemRefType.get(
-            [layout.BATCH * layout.GLU_HID], bf16, memory_space=l1
-        )
-        qkv_l1 = layout.MemRefType.get([layout.M], bf16, memory_space=l1)
-        ropeq_l1 = layout.MemRefType.get([layout.DQ_PADDED], bf16, memory_space=l1)
-        ropekv_l1 = layout.MemRefType.get([layout.DK], bf16, memory_space=l1)
-        ropelut_l1 = layout.MemRefType.get([layout.ROPE_W_LEN], bf16, memory_space=l1)
         qkvmt_l2 = layout.MemRefType.get([layout.M], bf16, memory_space=l2)
         qmt_l2 = layout.MemRefType.get([8 * layout.DQ_PADDED], bf16, memory_space=l2)
         omt_l2 = layout.MemRefType.get(
@@ -85,42 +60,8 @@ def build_module(layout):
         )
         RELAY_COLS = [layout.QKV_PCOL, 5, 4][: layout.NDEST]
         RELAY_COLS[0] = int(RELAY_COLS[0])
-        mm_zero = layout.extern("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
-        mm_acc = layout.extern(
-            "proj_qmm_mm_acc",
-            [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1],
-            "proj_qmm.o",
-        )
-        mm_flush = layout.extern(
-            "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
-        )
-        rms_scale_row_aie = layout.extern(
-            "rms_scale_row_aie", [rscl_l1, rmsb_l1, i32, i32], "rms_residual.o"
-        )
-        rms_chunk_aie = layout.extern(
-            "rms_chunk_aie",
-            [rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32],
-            "rms_residual.o",
-        )
-        residual_acc_row_aie = layout.extern(
-            "residual_acc_row_aie", [rmsb_l1, rstg_l1, i32, i32, i32], "rms_residual.o"
-        )
-        glu_row_aie = layout.extern(
-            "glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o"
-        )
-        glu_copy_aie = layout.extern(
-            "glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o"
-        )
-        rope_compute = layout.extern(
-            "rope_compute",
-            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-            "rope.o",
-        )
         parallel_attention = layout.ParallelAttentionGraph(layout)
         assert layout.BATCH in (8, 16) and layout.XCHUNK == 512
-        cache_copy = layout.extern(
-            "normalized_cache_chunk", [rstg_l1, rmsb_l1, i32], "norm_cache.o"
-        )
         for owner in range(layout.BATCH // 4):
             for name in (
                 "owner_source",
@@ -145,26 +86,6 @@ def build_module(layout):
                 layout.UnitAttr.get()
             )
             layout.channel_decl("owner_source_host", size=[1])
-            owner_load = layout.extern(
-                "owner_load_chunk",
-                [
-                    layout.MemRefType.get([512], bf16, memory_space=l1),
-                    rmsb_l1,
-                    rms_l1,
-                    rms_l1,
-                    i32,
-                    i32,
-                ],
-                "rms_residual.o",
-            )
-            owner_store = layout.extern(
-                "owner_store_chunk", [rstg_l1, rmsb_l1, i32], "rms_residual.o"
-            )
-            owner_copy_peer = layout.extern(
-                "owner_copy_peer",
-                [rstg_l1, layout.MemRefType.get([512], bf16, memory_space=l1), i32],
-                "rms_residual.o",
-            )
         layout.channel_decl("xnorm", size=[1], channel_type="npu_dma_packet")
         _XCHUNK = layout.XCHUNK
 
@@ -1117,55 +1038,59 @@ def build_module(layout):
                             layout.yield_([])
                     _arm_rope = _seg_arm
 
-                    @layout.herd(name="rope", sizes=[1, 1], operands=[_arm_rope])
-                    def rope_h(tx, ty, _sx, _sy, _arm):
+                    # dflash computes the q/k norm factors 16 heads at a time.
+                    rope_config = dict(layout.ROPE_CONFIG)
+                    if rope_config["qk_norm"] == "head":
+                        rope_config["qk_norm"] = "head_batched"
+                    rope_h = air_api.herd(
+                        range(1),
+                        name="rope",
+                        at=(layout.RMS_PCOL, 5),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm_rope)],
+                    )
+
+                    @rope_h.body
+                    def _(tx):
+                        _arm = rope_h.params[0].value
+                        scope = rope_h.private()
+
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        a_qkv = buf(layout.M)
+                        a_lut = buf(layout.ROPE_W_LEN)
+                        a_q = buf(layout.DQ_PADDED)
+                        a_k = buf(layout.DK)
+                        a_v = buf(layout.DK)
 
                         def _dec_one():
-                            a_qkv = layout.AllocOp(qkv_l1, [], [])
                             layout.ChannelGet(
                                 "toRope",
-                                a_qkv,
+                                a_qkv.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(layout.M)],
                                 strides=[idx(1)],
                             )
-                            a_lut = layout.AllocOp(ropelut_l1, [], [])
-                            layout.ChannelGet("ropeLUT", a_lut, indices=[idx(0)])
-                            a_q = layout.AllocOp(ropeq_l1, [], [])
-                            a_k = layout.AllocOp(ropekv_l1, [], [])
-                            a_v = layout.AllocOp(ropekv_l1, [], [])
-                            layout.CallOp(
-                                rope_compute, [a_q, a_k, a_v, a_qkv, a_lut, _arm]
+                            layout.ChannelGet("ropeLUT", a_lut.value, indices=[idx(0)])
+                            layout.rope_compute(
+                                a_q, a_k, a_v, a_qkv, a_lut, scope, **rope_config
                             )
-                            layout.ChannelPut(
-                                "ropeQ",
-                                a_q,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(layout.DQ_PADDED)],
-                                strides=[idx(1)],
-                            )
-                            layout.ChannelPut(
-                                "appendK",
-                                a_k,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(layout.DK_TOT_A)],
-                                strides=[idx(1)],
-                            )
-                            layout.ChannelPut(
-                                "appendV",
-                                a_v,
-                                indices=[idx(0)],
-                                offsets=[idx(0)],
-                                sizes=[idx(layout.DK_TOT_A)],
-                                strides=[idx(1)],
-                            )
-                            layout.DeallocOp(a_qkv)
-                            layout.DeallocOp(a_lut)
-                            layout.DeallocOp(a_q)
-                            layout.DeallocOp(a_k)
-                            layout.DeallocOp(a_v)
+                            for ch, b, n in (
+                                ("ropeQ", a_q, layout.DQ_PADDED),
+                                ("appendK", a_k, layout.DK_TOT_A),
+                                ("appendV", a_v, layout.DK_TOT_A),
+                            ):
+                                layout.ChannelPut(
+                                    ch,
+                                    b.value,
+                                    indices=[idx(0)],
+                                    offsets=[idx(0)],
+                                    sizes=[idx(n)],
+                                    strides=[idx(1)],
+                                )
 
                         def _dec():
                             for _t in layout.for_(idx(0), idx(layout.BATCH), idx(1)):
@@ -1183,14 +1108,8 @@ def build_module(layout):
                             case_body_builder=lambda op, i, cv: _voc(),
                             default_body_builder=lambda op: _dec(),
                         )
-
-                    rope_h.attributes["link_with"] = layout.StringAttr.get("rope.o")
-                    rope_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), layout.RMS_PCOL
-                    )
-                    rope_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), 5
-                    )
+                        for b in (a_qkv, a_lut, a_q, a_k, a_v):
+                            air_api.dealloc(b)
 
                     def _qmtb_wave():
                         qmtb = layout.AllocOp(qmt_l2, [], [])
@@ -1292,15 +1211,34 @@ def build_module(layout):
                         _omtb_dec()
                     _arm_glu = _seg_arm
 
-                    @layout.herd(name="glu", sizes=[1, 1], operands=[_arm_glu])
-                    def glu_h(tx, ty, _sx, _sy, _arm):
+                    glu_h = air_api.herd(
+                        range(1),
+                        name="glu",
+                        at=(layout.GLU_PCOL, 5 if layout.BATCH == 16 else 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm_glu)],
+                    )
+
+                    @glu_h.body
+                    def _(tx):
+                        _arm = glu_h.params[0].value
+                        scope = glu_h.private()
+
+                        def _buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
                         _voc_arm = layout.BATCH > 1 and layout.GLU_DEST >= 0
+                        # A slice arrives as an up wave and a gate wave,
+                        # [wave][token][GLU_HID].
+                        _wave = layout.BATCH * layout.GLU_HID
 
                         def _get_slice(gx):
                             assert layout.GLU_SLICE % layout.PAYLOAD == 0
                             layout.ChannelGet(
                                 "outY",
-                                gx,
+                                gx.value,
                                 indices=[idx(0), idx(layout.GLU_DEST)],
                                 offsets=[0],
                                 sizes=[layout.BATCH * layout.GLU_SLICE],
@@ -1310,21 +1248,10 @@ def build_module(layout):
                         def _glu_slice(gx, mk_gh):
                             _get_slice(gx)
                             gh = mk_gh()
-                            for _t in range(layout.BATCH):
-                                layout.CallOp(
-                                    glu_row_aie,
-                                    [
-                                        gh,
-                                        gx,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _t), None
-                                        ).result,
-                                        _arm,
-                                    ],
-                                )
+                            glu_core.lut_glu(act_lut.SILU, gh, 0, gx, 0, _wave, _wave)
                             layout.ChannelPut(
                                 "gluOut",
-                                gh,
+                                gh.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(layout.BATCH * layout.GLU_HID)],
                                 strides=[idx(1)],
@@ -1332,30 +1259,28 @@ def build_module(layout):
                             return gh
 
                         def _voc_slice(gx, mk_gh):
+                            # Each half restores half the tokens to
+                            # [token][GLU_SLICE].
                             _get_slice(gx)
                             gh = mk_gh()
-                            _half = layout.BATCH * layout.GLU_HID
+                            _hid, _rows = layout.GLU_HID, layout.BATCH // 2
                             for _h in range(2):
-                                layout.CallOp(
-                                    glu_copy_aie,
-                                    [
-                                        gh,
-                                        gx,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _h * _half),
-                                            None,
-                                        ).result,
-                                        layout.arith.ConstantOp(
-                                            layout.IntegerAttr.get(i32, _half), None
-                                        ).result,
-                                        _arm,
-                                    ],
-                                )
+                                for _r in air_api.sequential(0, _rows):
+                                    _t = _h * _rows + _r
+                                    for _w in range(2):
+                                        owner_ops.owner_copy(
+                                            gh,
+                                            _r * layout.GLU_SLICE + _w * _hid,
+                                            gx,
+                                            _w * _wave + _t * _hid,
+                                            _hid,
+                                            64,
+                                        )
                                 layout.ChannelPut(
                                     "vocOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
-                                    sizes=[idx(_half)],
+                                    sizes=[idx(_wave)],
                                     strides=[idx(1)],
                                 )
                             return gh
@@ -1367,12 +1292,12 @@ def build_module(layout):
                         def _dec():
 
                             def _slice():
-                                gx = layout.AllocOp(glu_x_l1, [], [])
+                                gx = _buf(layout.BATCH * layout.GLU_SLICE)
                                 gh = _glu_slice(
-                                    gx, lambda: layout.AllocOp(glu_hid_l1, [], [])
+                                    gx, lambda: _buf(layout.BATCH * layout.GLU_HID)
                                 )
-                                layout.DeallocOp(gx)
-                                layout.DeallocOp(gh)
+                                air_api.dealloc(gx)
+                                air_api.dealloc(gh)
 
                             for _s in layout.for_(
                                 idx(0), idx(layout.NGLU // 2), idx(1)
@@ -1400,10 +1325,12 @@ def build_module(layout):
                             # B8 retains its two-slot pipeline.
                             slots = 1 if layout.BATCH == 16 else 2
                             _gx = [
-                                layout.AllocOp(glu_x_l1, [], []) for _ in range(slots)
+                                _buf(layout.BATCH * layout.GLU_SLICE)
+                                for _ in range(slots)
                             ]
                             _gh = [
-                                layout.AllocOp(glu_hid_l1, [], []) for _ in range(slots)
+                                _buf(layout.BATCH * layout.GLU_HID)
+                                for _ in range(slots)
                             ]
 
                             def _glu_dec_body():
@@ -1452,15 +1379,8 @@ def build_module(layout):
                                 if _outer is not None:
                                     layout.yield_([])
                             for _b in _gx + _gh:
-                                layout.DeallocOp(_b)
+                                air_api.dealloc(_b)
 
-                    glu_h.attributes["link_with"] = layout.StringAttr.get("glu.o")
-                    glu_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), layout.GLU_PCOL
-                    )
-                    glu_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                        layout.T.i64(), 5 if layout.BATCH == 16 else 3
-                    )
                     db = layout.AllocOp(down_l2, [], [])
                     db.operation.attributes["air.memtile_col"] = layout.IntegerAttr.get(
                         layout.T.i32(), layout.DOWN_PCOL
@@ -1493,91 +1413,79 @@ def build_module(layout):
                             default_body_builder=lambda op: layout.yield_([vals[-1]]),
                         )
 
-                    def _wscr_alloc():
-                        scratch = layout.AllocOp(wscr_mm_l1, [], [])
-                        scratch.operation.attributes["air.disable_alloc_sink"] = (
-                            layout.UnitAttr.get()
-                        )
-                        return scratch
+                    def _core_blk(base_cx, blk_h):
 
-                    def _core_blk_np(base_cx):
-
-                        def body(tx, ty, _sx, _sy, _arm):
-                            gcx = layout.arith.addi(idx(base_cx), tx)
-                            gcy = ty
+                        def body(tx, ty):
+                            _arm = blk_h.params[0].value
+                            scope = blk_h.private()
+                            gcx = layout.arith.addi(idx(base_cx), tx.materialize())
+                            gcy = ty.materialize()
                             i2c = [idx(v) for v in layout.I2P]
                             j2c = [idx(v) for v in layout.J2P]
                             pktc = [idx(d) for d in layout.DEST]
                             c2 = idx(2)
-                            c0i = layout.arith.ConstantOp(
-                                layout.IntegerAttr.get(i32, 0), None
-                            ).result
-                            _ws = _wscr_alloc()
-
-                            def _wscr():
-                                return _ws
+                            _ws = proj_ops.Scratch(scope)
+                            for _b in _ws.buffers():
+                                _b.value.owner.attributes["air.disable_alloc_sink"] = (
+                                    layout.UnitAttr.get()
+                                )
 
                             def _mm(J2v):
                                 J2x2 = layout.arith.muli(J2v, c2)
-                                a_acc = layout.AllocOp(yacc_mm_l1, [], [])
-                                a_ws = _wscr()
-                                layout.CallOp(mm_zero, [a_acc, _arm])
-                                a_x_resident = None
-                                a_x_resident = layout.AllocOp(xblk_mm_l1, [], [])
-                                a_x_resident.operation.attributes[
-                                    "air.disable_alloc_sink"
-                                ] = layout.UnitAttr.get()
+                                a_acc = air_api.alloc(
+                                    [layout.BATCH * layout.ROW_BLOCK],
+                                    api_types.f32,
+                                    scope=scope,
+                                    vector=16,
+                                )
+                                a_acc[:] = 0.0
+                                a_x = air_api.alloc(
+                                    [layout.BATCH * layout.COL_BLOCK],
+                                    api_types.bf16,
+                                    scope=scope,
+                                    vector=16,
+                                )
+                                a_x.value.owner.attributes["air.disable_alloc_sink"] = (
+                                    layout.UnitAttr.get()
+                                )
                                 for _j in layout.for_(idx(0), J2x2, idx(1)):
-                                    a_x = (
-                                        a_x_resident
-                                        if a_x_resident is not None
-                                        else layout.AllocOp(xblk_mm_l1, [], [])
-                                    )
-                                    layout.ChannelGet("inX", a_x, indices=[gcx, gcy])
-                                    a_w = layout.AllocOp(wblk_l1, [], [])
                                     layout.ChannelGet(
-                                        "wL2ToL1", a_w, indices=[gcx, gcy]
+                                        "inX", a_x.value, indices=[gcx, gcy]
                                     )
-                                    layout.CallOp(mm_acc, [a_x, a_w, a_acc, a_ws])
-                                    if a_x_resident is None:
-                                        layout.DeallocOp(a_x)
-                                    layout.DeallocOp(a_w)
+                                    a_w = air_api.alloc(
+                                        [layout.BLOCK_BF16],
+                                        api_types.bf16,
+                                        scope=scope,
+                                        vector=16,
+                                    )
+                                    layout.ChannelGet(
+                                        "wL2ToL1", a_w.value, indices=[gcx, gcy]
+                                    )
+                                    proj_ops.mm_acc(a_x, a_w, a_acc, _ws, layout.BATCH)
+                                    air_api.dealloc(a_w)
                                     layout.yield_([])
-                                if a_x_resident is not None:
-                                    layout.DeallocOp(a_x_resident)
+                                air_api.dealloc(a_x)
                                 return a_acc
 
                             _proj = _mm
-                            _tokstr = layout.arith.ConstantOp(
-                                layout.IntegerAttr.get(i32, layout.PAIR_ROWS), None
-                            ).result
 
                             def _emit(a_acc, destv):
-                                for token in layout.for_(
-                                    idx(0), idx(layout.BATCH), idx(1)
-                                ):
-                                    yb = layout.AllocOp(ypair_mm_l1, [], [])
-                                    layout.CallOp(
-                                        mm_flush,
-                                        [
-                                            a_acc,
-                                            yb,
-                                            layout.arith.index_cast(i32, token),
-                                            _tokstr,
-                                        ],
+                                for token in air_api.sequential(0, layout.BATCH):
+                                    yb = proj_ops.packet(
+                                        scope, _YPAIR + -_YPAIR % layout.L1_VEC_BF16
                                     )
+                                    proj_ops.flush_token(a_acc, yb, token, layout.BATCH)
                                     layout.ChannelPut(
                                         "outA",
-                                        yb,
-                                        indices=[gcx, ty],
+                                        yb.value,
+                                        indices=[gcx, gcy],
                                         offsets=[idx(14)],
                                         sizes=[idx(layout.HDR + layout.PAIR_PAY)],
                                         strides=[idx(1)],
                                         dest=destv,
                                     )
-                                    layout.DeallocOp(yb)
-                                    layout.yield_([])
-                                layout.DeallocOp(a_acc)
+                                    air_api.dealloc(yb)
+                                air_api.dealloc(a_acc)
                                 return
 
                             _arm_i = layout.arith.index_cast(idx_t, _arm)
@@ -1623,44 +1531,20 @@ def build_module(layout):
 
                         return body
 
-                    def _core_blk(base_cx):
-                        return _core_blk_np(base_cx)
-
-                    _arm_proj = _seg_arm
                     for blk in range(layout.NCX // 2):
                         base_cx = blk * 2
-                        _ops = [_arm_proj]
-                        blk_h = layout.herd(
-                            name=f"proj_blk{blk}", sizes=[2, 4], operands=_ops
-                        )(_core_blk(base_cx))
-                        blk_h.attributes["link_with"] = layout.StringAttr.get(
-                            "proj_qmm.o"
+                        blk_h = air_api.herd(
+                            [range(2), range(4)],
+                            name=f"proj_blk{blk}",
+                            at=(int(layout.PCOL[base_cx]), 2),
+                            rounding_mode="to_nearest_even",
+                            params=[air_api.rtp(_seg_arm)],
                         )
-                        blk_h.attributes["x_loc"] = layout.IntegerAttr.get(
-                            layout.T.i64(), layout.PCOL[base_cx]
-                        )
-                        blk_h.attributes["y_loc"] = layout.IntegerAttr.get(
-                            layout.T.i64(), 2
-                        )
+                        blk_h.body(_core_blk(base_cx, blk_h))
                     _arm_rms = _seg_arm
                     # Two owners retain four residual rows apiece; paired
                     # cache cores replay normalized rows without recomputation.
-                    owners = layout.ShardedOwners(
-                        layout,
-                        rms_scale_row_aie,
-                        rms_chunk_aie,
-                        residual_acc_row_aie,
-                        cache_copy,
-                        **(
-                            {
-                                "load": owner_load,
-                                "store": owner_store,
-                                "copy_peer": owner_copy_peer,
-                            }
-                            if layout.NORM_DDR_CACHE
-                            else {}
-                        ),
-                    )
+                    owners = layout.ShardedOwners(layout)
                     owners.emit(_arm_rms)
 
             launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)

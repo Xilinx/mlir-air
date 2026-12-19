@@ -232,12 +232,12 @@ python -c "import re;s=open('utils/clone-llvm.sh').read();g=lambda p:re.search(p
 REM prints the version, e.g. 24.0.0.DATETIME+HASH8
 ```
 
-Then download and unpack it:
+Then download and unpack it. It comes from `mlir-distro-no-assert`, not `mlir-distro`: the `mlir_aie` wheel is built on MLIR without assertions, and linking it against the assertions build fails on `llvm::DisableABIBreakingChecks`.
 
 ```bat
 mkdir my_install
 cd my_install
-pip download mlir==<version printed above> -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro
+pip download mlir==<version printed above> -f https://github.com/Xilinx/mlir-aie/releases/expanded_assets/mlir-distro-no-assert
 python -c "import zipfile,glob;zipfile.ZipFile(glob.glob('mlir-*.whl')[0]).extractall('.')"
 cd ..
 python utils\fixup-llvm-diaguids.py my_install\mlir
@@ -251,7 +251,7 @@ idempotent, so re-running it after a re-extract is harmless.
 
 (If you do have Git Bash handy, `bash utils\clone-llvm.sh --get-wheel-version` prints the same string.)
 
-If you already staged this wheel for a MLIR-AIE source build, check whether the version matches (`utils\clone-llvm.sh --get-wheel-version` in each repo) and reuse that tree rather than downloading 1 GB again.
+If you already staged this wheel for a MLIR-AIE source build, reuse that tree rather than downloading 1 GB again, but only if it is the same version (`utils\clone-llvm.sh --get-wheel-version` in each repo) and also came from `mlir-distro-no-assert`. A MLIR-AIE source build normally takes the assertions wheel from `mlir-distro`, which does not link here.
 
 ### Configure and Build
 

@@ -868,11 +868,22 @@ class XRTBackend(AirBackend):
                 and self.trace_size == 0,
             )
             if cached is None or not cached.restore():
-                result = subprocess.run(
-                    [str(aircc_exe)] + aircc_options,
-                    capture_output=True,
-                    text=True,
+                # Every Peano build shares compiled cores and linker commands
+                # through aiecc's device cache, including those the cache cannot
+                # keep whole. Left out of the key: it changes how fast a build
+                # is, not what it produces.
+                devices = compile_cache.devices_dir()
+                device_cache = (
+                    [f"--device-cache={devices}"]
+                    if devices and peano_package_dir != ""
+                    else []
                 )
+                with compile_cache.devices_lock():
+                    result = subprocess.run(
+                        [str(aircc_exe)] + aircc_options + device_cache,
+                        capture_output=True,
+                        text=True,
+                    )
                 if result.returncode != 0:
                     error_msg = result.stderr if result.stderr else result.stdout
                     raise AirBackendError(f"aircc compilation failed:\n{error_msg}")

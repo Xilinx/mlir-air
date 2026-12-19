@@ -6,8 +6,8 @@ adds per-position attention visibility and RoPE, and changes on-chip storage and
 data supply to support the larger working set.
 
 The implementation has two parts: [batch_graph.py](../batch_graph.py) describes
-the complete AIR dataflow, and [kernels/](../../common/kernels) contains the operations
-executed on each compute tile. [fused_attention_graph.py](../../common/fused_attention_graph.py)
+the complete AIR dataflow, and the air.api modules in the [code map](code-map.md)
+contain the operations executed on each compute tile. [fused_attention_graph.py](../../common/fused_attention_graph.py)
 defines the attention subgraph. Use the [code map](code-map.md) to follow the
 build and runtime entry points.
 
@@ -78,28 +78,28 @@ The active call chain is:
 
 ```text
 batch_graph: _mm()
-  -> proj_qmm_mm_zero()
-  -> proj_qmm_mm_acc() for each reduction block
-       -> q4k_unpack_block()
-       -> q4k_mmul_small<..., 8>()
-  -> proj_qmm_mm_flush_token() for each output token
+  -> zero the accumulator
+  -> proj_ops.mm_acc() for each reduction block
+       -> proj_ops.dequant()
+       -> ops.dot(..., inline=True)
+  -> proj_ops.flush_token() for each output token
 ```
 
-The C++ functions are in [proj_batch.cc](../../common/kernels/proj_batch.cc) and
-[q4k_batch.h](../../common/kernels/q4k_batch.h). The matrix primitive is
-`aie::mmul<8,8,8>`: each invocation covers eight token rows, eight reduction
-elements and eight output channels. Four accumulators cover 32 output channels
-while reusing a loaded activation operand. The build enables the standard
-BF16-to-BFP16 matrix path and retains FP32 accumulators.
+These are air.api ops in [proj_ops.py](../../common/proj_ops.py). The matrix
+primitive is an 8x8x8 `vector.contract`, lowered to the BFP16 matrix
+instruction: each covers eight token rows, eight reduction elements and eight
+output channels, with FP32 accumulators. Each loop over the reduction keeps
+four accumulator blocks live: B8 covers all four 8-row tiles of the block in
+one loop, B16 two tiles for both token groups in each of two loops.
 
-This also requires new layouts. The microkernel receives activations as
-`[K/8, token, 8]` and unpacked weights as `[output/8, K/8, 8, 8]`; its accumulator
-is `[output/8, token, 8]`. `target_config.load_layout()` and the AIR channel
+This also requires new layouts. The contraction receives activations as
+`[K/8, token, 8]` and dequantized weights as `[row tile, K/8, 8, 8]`; its
+accumulator is `[output/8, token, 8]`. `target_config.load_layout()` and the AIR channel
 offsets/strides connect these layouts to the rest of the graph. The selected
 output path drains one token per short packet while the GEMM accumulator stays
 resident. It avoids multiplying every packet buffer by eight.
 
-Weight ping-pong overlaps transfer and computation. `_wscr_alloc()` keeps
+Weight ping-pong overlaps transfer and computation. `proj_ops.Scratch` keeps
 dequantization scratch outside the inner reduction loop using
 `air.disable_alloc_sink`; the accompanying compiler fix preserves this lifetime
 so the scratch allocation does not obstruct the weight-buffer transformation.
@@ -150,13 +150,12 @@ flowchart LR
 Source anchors in [batch_graph.py](../batch_graph.py):
 
 - `_rms_batched_norm()` computes each row factor and produces chunks through
-  `rms_chunk_aie()` in [rms_batch.cc](../../common/kernels/rms_batch.cc). Its selected callers
+  `owner_norm_chunk()` in [owner_ops.py](../../common/owner_ops.py). Its selected callers
   request one production pass per normalization stage.
 - The `rms` herd keeps the residual and applies O/down updates row by row.
 - The `norm_cache` herd receives `xnorm_fill`, then replays the slab according
-  to `REFEED` or `VOCAB_RNDS`. Its
-  [normalized_cache_chunk()](../../common/kernels/norm_cache.cc) helper copies 4096 BF16
-  values per chunk; five chunks cover the eight rows of width 2560.
+  to `REFEED` or `VOCAB_RNDS`. It copies 4096 BF16 values per chunk with
+  [owner_copy()](../../common/owner_ops.py); five chunks cover the eight rows of width 2560.
 
 Thus normalization arithmetic stays with residual ownership, while storage and
 repeated supply of its result move to the cache tile. This removes repeated
@@ -211,20 +210,20 @@ within the available tile DMA and routing resources. V uses its own channels.
 
 Two further changes reduce work inside this mapping:
 
-- **Native K layout and early release.** `dflash_qk_pair_raw()` in
-  [attn_pair_qk.h](../../common/kernels/attn_pair_qk.h) consumes K using BFP operands and
+- **Native K layout and early release.** `qk_tile()` in
+  [attn_ops.py](../../common/attn_ops.py) consumes K using BFP operands and
   the matrix transpose modifier. The selected path avoids materializing the
   BF16 8-by-8 transpose. In the graph, the K last-use region ends before the
   shard acquires V, allowing the K input buffer to be reused earlier.
 - **P/V operand reuse.** For a fully visible key block,
-  [dflash_pv_reuse_v()](../../common/kernels/attn_reuse_pv.h) prepares probabilities for
+  `pv_tile()` in [attn_ops.py](../../common/attn_ops.py) prepares probabilities for
   two query pairs outside the head-dimension loop and shares each loaded V
   operand between the pairs. It preserves the separate FP32 rescale and add.
 
 At a partial causal boundary, different queries need different valid V values.
 BFP shares exponents across groups of eight reduction elements, so a masked
-future V could otherwise affect conversion of a visible value. The wrapper in
-[attn_kv_batch.cc](../../common/kernels/attn_kv_batch.cc) clears invalid V elements before
+future V could otherwise affect conversion of a visible value. `pv_tile()`
+clears invalid V elements before
 conversion and processes queries from the least to the most restrictive mask.
 Fully visible blocks take the shared-operand path; boundary blocks retain this
 per-query handling. The visibility tests exercise this distinction.
@@ -257,11 +256,11 @@ on top of the multi-token decoder.
 
 | Constraint | Selected design | Where to inspect |
 |---|---|---|
-| 64 KiB L1 per compute tile | Separate residual and normalized-slab ownership; bounded chunks for replay and output. | `rms`, `norm_cache`, `rmsb_l1`, `rstg_l1` in `batch_graph.py`. |
+| 64 KiB L1 per compute tile | Separate residual and normalized-slab ownership; bounded chunks for replay and output. | `rms` and `norm_cache` in `batch_graph.py`. |
 | Weight/activation buffers and scratch need overlapping lifetimes | Preserve scratch/activation allocations outside reduction loops and pipeline weight transfer. | `_wscr_alloc()`, `_core_blk()`, `air.disable_alloc_sink`. |
 | MemTile capacity, six DMA channels per direction and packet/circuit routing compatibility | Explicit B8 placement: activation staging in column 4, main projection gather in column 2; distribute attention rings separately. | `target_config.load_layout()` and `air.memtile_col` annotations. |
 | DMA-owned storage must remain valid until consumption ends | Shared channel locks protect producer reuse; early K release exposes its actual last use; MemTile forwarding preserves its L2 owner. | Channel declarations, `ParallelAttentionGraph.emit()`, and the [compiler fixes](compatibility.md). |
-| Shard outputs must join without borrowing live input storage | Reuse the dead score slab for the cascade output join. | `dflash_join_send()` / `dflash_join_receive()` in `attn_fused_batch.cc`. |
+| Shard outputs must join without borrowing live input storage | Reuse the dead score slab for the cascade output join. | `join_send()` / `join_receive()` in `attn_ops.py`. |
 
 The AIR compiler allocates buffers and locks and routes the declared channels.
 Build directories retain `compile_L*/input.mlir`, lowered intermediates and

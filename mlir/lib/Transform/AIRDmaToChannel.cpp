@@ -2810,6 +2810,26 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       hoistChannelPatterns
           .add<AIRHoistExternalAIRChannelPattern<air::HerdOp>,
                AIRHoistExternalAIRChannelPattern<air::SegmentOp>>(context);
+      // The patterns only touch the herd and segment around `getput`; a
+      // driver over the whole module would sweep every other op once per
+      // channel op.
+      SmallVector<Operation *> hiers;
+      for (Operation *p = getput->getParentOp(); p; p = p->getParentOp())
+        if (isa<air::HerdOp, air::SegmentOp>(p))
+          hiers.push_back(p);
+      (void)applyOpPatternsGreedily(
+          hiers, std::move(hoistChannelPatterns),
+          GreedyRewriteConfig()
+              .setScope(&module.getRegion())
+              .setStrictness(GreedyRewriteStrictness::AnyOp));
+    }
+    if (!externalChannelOps.empty()) {
+      // One sweep of the whole module, folding what the hoists left foldable
+      // in the bodies they moved ops out of.
+      RewritePatternSet hoistChannelPatterns(context);
+      hoistChannelPatterns
+          .add<AIRHoistExternalAIRChannelPattern<air::HerdOp>,
+               AIRHoistExternalAIRChannelPattern<air::SegmentOp>>(context);
       (void)applyPatternsGreedily(module, std::move(hoistChannelPatterns));
     }
     if (switchCloneRejected) {

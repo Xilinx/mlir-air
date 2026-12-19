@@ -266,9 +266,18 @@ std::optional<Value> hoistOneStaticallyBoundAllocation(
   // and forward its properties to the main hoisting routine.
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPoint(allocLikeOp);
-  return hoistOneStaticallyBoundAllocation<AllocLikeOpType>(
-      funcOp, builder, allocLikeOp.getLoc(), allocLikeOp.getType(),
-      allocLikeOp.getDynamicSizes(), allocLikeOp.getAlignment(), vscaleRange);
+  std::optional<Value> hoisted =
+      hoistOneStaticallyBoundAllocation<AllocLikeOpType>(
+          funcOp, builder, allocLikeOp.getLoc(), allocLikeOp.getType(),
+          allocLikeOp.getDynamicSizes(), allocLikeOp.getAlignment(),
+          vscaleRange);
+  // The hoisted allocation keeps the original's discardable attributes, such
+  // as marks a transform schedule uses to find it later.
+  if (hoisted)
+    if (auto alloc = hoisted->getDefiningOp<AllocLikeOpType>())
+      for (NamedAttribute attr : allocLikeOp->getDiscardableAttrs())
+        alloc->setDiscardableAttr(attr.getName(), attr.getValue());
+  return hoisted;
 }
 
 template <typename AllocLikeOpType>

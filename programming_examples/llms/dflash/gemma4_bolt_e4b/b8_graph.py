@@ -28,46 +28,91 @@ input from X slot iv and writes slot iv + 1, so the host can read the draft
 model's features from any layer boundary.
 """
 
+import b8_config
+
+
+def rope_b8(L, q, k, v, qkv, lut, scope):
+    """One token's q, k, v from qkv and its table row [cos | sin | q norm |
+    k norm | v width]: a sliding layer's compact heads are spread first, and
+    the last word is the width the V norm averages over."""
+    from air.dialects.memref import load
+    from rope_core import rope_compute, spread_swa_heads
+
+    air_api, T = L.air_api, L.api_types
+    DH, SWA_DH = b8_config.DH, b8_config.SWA_DH
+    kv_heads, q_per_group = b8_config.KV_HEADS, b8_config.Q_HEADS // b8_config.KV_HEADS
+    v_norm = air_api.alloc([1], T.f32, scope=scope)
+    width = air_api.alloc([1], T.i32, scope=scope)
+    width[:] = air_api.ops.cast(lut[3 * DH : 3 * DH + 1], T.i32)
+    v_norm[:] = 1.0 / DH
+    index = L.arith.index_cast(
+        L.IndexType.get(), load(width.value, [L.arith.ConstantOp.create_index(0)])
+    )
+    with air_api.ops.switch(index, cases=[SWA_DH]) as sw:
+        pass
+    with sw.case(SWA_DH):
+        spread_swa_heads(
+            qkv, dh=DH, swa_dh=SWA_DH, kv_heads=kv_heads, q_per_group=q_per_group
+        )
+        v_norm[:] = 1.0 / SWA_DH
+    rope_compute(
+        q,
+        k,
+        v,
+        qkv,
+        lut,
+        scope,
+        dh=DH,
+        rope_dim=DH,
+        kv_heads=kv_heads,
+        q_per_group=q_per_group,
+        q_pad=0,
+        qk_norm="head_batched",
+        v_norm=v_norm,
+    )
+    air_api.dealloc(width)
+    air_api.dealloc(v_norm)
+
 
 def build_module(layout, attention):
-    L = layout
+    from common import owner_ops, proj_ops
+    import act_lut
+    import glu_core
 
-    @L.module_builder
-    def build():
+    L = layout
+    air_api, api_types = L.air_api, L.api_types
+    el = L.ABI["elements"]
+    # one length per request: a request's tokens sit at positions
+    # [length - 1, length - 1 + its tokens)
+    _NREQ = L.REQUESTS
+    # Several requests also take each one's append row and a mask of
+    # the requests that have a token this step. An idle request attends
+    # one key and appends to a row the host keeps out of its context, and
+    # the projections skip its row.
+    _NSCAL = _NREQ if _NREQ == 1 else 2 * _NREQ + 1
+    tensors = [
+        air_api.tensor([el[name]], api_types.bf16)
+        for name in ("x", "w", "rms", "y", "kv", "pli")
+    ] + [air_api.tensor([], api_types.i32) for _ in range(_NSCAL)]
+    lch = air_api.launch(
+        name="gemma4_b8_decode",
+        repeat=range(L.UNI_WAVE_LO, L.UNI_WAVE_HI),
+        attrs=("air.preserve_shim_dma_order",),
+    )
+
+    @lch.body
+    def build(wave):
         bf16 = L.BF16Type.get()
-        f32 = L.F32Type.get()
         i32 = L.IntegerType.get_signless(32)
         idx_t = L.IndexType.get()
         l1 = L.IntegerAttr.get(L.T.i32(), L.MemorySpace.L1)
         l2 = L.IntegerAttr.get(L.T.i32(), L.MemorySpace.L2)
         B, K = L.BATCH, L.K
-        el = L.ABI["elements"]
-        x_l3 = L.MemRefType.get([el["x"]], bf16)
-        w_l3 = L.MemRefType.get([el["w"]], bf16)
-        rms_l3 = L.MemRefType.get([el["rms"]], bf16)
-        y_l3 = L.MemRefType.get([el["y"]], bf16)
-        kv_l3 = L.MemRefType.get([el["kv"]], bf16)
-        pli_l3 = L.MemRefType.get([el["pli"]], bf16)
 
         def mem(n, dt=None, space=None):
             return L.MemRefType.get([n], dt or bf16, memory_space=space or l1)
 
-        wblk_l1 = mem(L.BLOCK_BF16)
-        xblk_mm_l1 = mem(B * L.COL_BLOCK)
-        yacc_mm_l1 = mem(B * L.ROW_BLOCK, f32)
-        wscr_mm_l1 = mem(L.ROW_BLOCK * L.COL_BLOCK)
         _YPAIR = 16 + L.ROW_BLOCK
-        ypair_mm_l1 = mem(_YPAIR + -_YPAIR % L.L1_VEC_BF16)
-        rms_l1 = mem(K)
-        rmsb_l1 = mem(B * K)
-        rstg_l1 = mem(B * L.STG_W)
-        rscl_l1 = mem(B, f32)
-        glu_x_l1 = mem(B * L.GLU_SLICE)
-        glu_hid_l1 = mem(B * L.GLU_HID)
-        qkv_l1 = mem(L.M)
-        ropeq_l1 = mem(L.DQ_PADDED)
-        ropekv_l1 = mem(L.DK)
-        ropelut_l1 = mem(L.ROPE_W_LEN)
         omt_l2 = mem(B * L.DQ, space=l2)
         qkvmt_l2 = mem(B * L.M, space=l2)
         xmt_l2 = mem(B * L.XCHUNK, space=l2)
@@ -76,56 +121,8 @@ def build_module(layout, attention):
         main_l2 = mem(L.MAIN_ROWS_B, space=l2)
         down_l2 = mem(B * L.GLU_OUT, space=l2)
 
-        def fn(name, args, obj):
-            f = L.FuncOp(name, (args, []), visibility="private")
-            f.attributes["link_with"] = L.StringAttr.get(obj)
-            return f
+        fn = L.extern
 
-        mm_zero = fn("proj_qmm_mm_zero", [yacc_mm_l1, i32], "proj_qmm.o")
-        mm_acc = fn(
-            "proj_qmm_mm_acc",
-            [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1],
-            "proj_qmm.o",
-        )
-        # several requests: the mask of rows that have a token
-        mm_acc_m = None
-        if L.REQUESTS > 1:
-            mm_acc_m = fn(
-                "proj_qmm_mm_acc_m",
-                [xblk_mm_l1, wblk_l1, yacc_mm_l1, wscr_mm_l1, i32],
-                "proj_qmm.o",
-            )
-        mm_flush = fn(
-            "proj_qmm_mm_flush_token", [yacc_mm_l1, ypair_mm_l1, i32, i32], "proj_qmm.o"
-        )
-        r_scale = fn("rms_scale_row_aie", [rscl_l1, rmsb_l1, i32, i32], "rms_b8.o")
-        r_chunk = fn(
-            "rms_chunk_aie",
-            [rstg_l1, rmsb_l1, rms_l1, rscl_l1, i32, i32, i32],
-            "rms_b8.o",
-        )
-        r_acc = fn(
-            "residual_acc_row_aie", [rmsb_l1, rstg_l1, i32, i32, i32], "rms_b8.o"
-        )
-        r_acc_w = fn(
-            "residual_acc_w_row_aie",
-            [rmsb_l1, rstg_l1, rms_l1, i32, i32, i32],
-            "rms_b8.o",
-        )
-        r_raw = fn("raw_chunk_aie", [rstg_l1, rmsb_l1, i32, i32, i32], "rms_b8.o")
-        c_copy = fn("normalized_cache_chunk", [rstg_l1, rmsb_l1, i32], "cache_b8.o")
-        c_scale = fn("cache_scale_rows_aie", [rscl_l1, rmsb_l1, i32], "cache_b8.o")
-        c_chunk = fn(
-            "cache_chunk_aie", [rstg_l1, rmsb_l1, rscl_l1, i32, i32], "cache_b8.o"
-        )
-        glu_row = fn("glu_row_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        glu_copy = fn("glu_copy_aie", [glu_hid_l1, glu_x_l1, i32, i32, i32], "glu.o")
-        ple_act = fn("ple_act_aie", [glu_hid_l1, glu_x_l1, glu_hid_l1, i32], "glu.o")
-        rope_fn = fn(
-            "rope_b8",
-            [ropeq_l1, ropekv_l1, ropekv_l1, qkv_l1, ropelut_l1, i32],
-            "rope_b8.o",
-        )
         att = attention(L)
 
         # ---- channels ----
@@ -222,20 +219,8 @@ def build_module(layout, attention):
                 (g * _cpg + lc, pp) for lc in range(_cpg) for pp in range(L.PAIRS_PC)
             ]
 
-        # one length per request: a request's tokens sit at positions
-        # [length - 1, length - 1 + its tokens)
-        _NREQ = L.REQUESTS
         _KVREQ = L.ABI["geometry"]["kv_request"]
 
-        # Several requests also take each one's append row and a mask of
-        # the requests that have a token this step. An idle request attends
-        # one key and appends to a row the host keeps out of its context, and
-        # the projections skip its row.
-        _NSCAL = _NREQ if _NREQ == 1 else 2 * _NREQ + 1
-
-        @L.FuncOp.from_py_func(
-            x_l3, w_l3, rms_l3, y_l3, kv_l3, pli_l3, *([i32] * _NSCAL)
-        )
         def gemma4_b8_decode(*_fa):
             def launch_body(*_la):
                 X, W, RMS, Y, KVC, PLI = _la[4:10]
@@ -501,8 +486,15 @@ def build_module(layout, attention):
                     default_body_builder=lambda op: _uni_dec(),
                 )
 
-                @L.segment(name="seg", operands=[iv] + L_rts + M_rt)
-                def seg(_seg_iv, *_seg_ops):
+                _seg = air_api.segment(name="seg")
+
+                @_seg.body
+                def seg():
+                    # Read in the order they become the segment's operands.
+                    _seg_iv = list(wave.leaves())[0].value
+                    _seg_ops = [t.value for t in tensors[6 : 6 + _NREQ]]
+                    if _NREQ > 1:
+                        _seg_ops.append(tensors[6 + 2 * _NREQ].value)
                     _seg_Ls = _seg_ops[:_NREQ]
                     _seg_M = list(_seg_ops[_NREQ:])
                     _cmp = L.arith.cmpi(
@@ -686,28 +678,40 @@ def build_module(layout, attention):
 
                     _switch(lambda: None, _qkv_transpose)
 
-                    @L.herd(name="rope", sizes=[1, 1], operands=[_arm])
-                    def rope_h(tx, ty, _sx, _sy, arm):
+                    rope_h = air_api.herd(
+                        range(1),
+                        name="rope",
+                        at=(5, 2),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm)],
+                    )
+
+                    @rope_h.body
+                    def _(tx):
+                        arm = rope_h.params[0].value
+                        scope = rope_h.private()
+
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        a_qkv, a_lut = buf(L.M), buf(L.ROPE_W_LEN)
+                        a_q, a_k, a_v = buf(L.DQ_PADDED), buf(L.DK), buf(L.DK)
+
                         def _one():
-                            a_qkv = L.AllocOp(qkv_l1, [], [])
                             L.ChannelGet(
                                 "toRope",
-                                a_qkv,
+                                a_qkv.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(L.M)],
                                 strides=[idx(1)],
                             )
-                            a_lut = L.AllocOp(ropelut_l1, [], [])
-                            L.ChannelGet("ropeLUT", a_lut, indices=[idx(0)])
-                            a_q = L.AllocOp(ropeq_l1, [], [])
-                            a_k = L.AllocOp(ropekv_l1, [], [])
-                            a_v = L.AllocOp(ropekv_l1, [], [])
-                            L.CallOp(rope_fn, [a_q, a_k, a_v, a_qkv, a_lut, arm])
-                            L.ChannelPut("ropeQ", a_q, indices=[idx(0)])
-                            L.ChannelPut("appendK", a_k, indices=[idx(0)])
-                            L.ChannelPut("appendV", a_v, indices=[idx(0)])
-                            for b in (a_qkv, a_lut, a_q, a_k, a_v):
-                                L.DeallocOp(b)
+                            L.ChannelGet("ropeLUT", a_lut.value, indices=[idx(0)])
+                            rope_b8(L, a_q, a_k, a_v, a_qkv, a_lut, scope)
+                            L.ChannelPut("ropeQ", a_q.value, indices=[idx(0)])
+                            L.ChannelPut("appendK", a_k.value, indices=[idx(0)])
+                            L.ChannelPut("appendV", a_v.value, indices=[idx(0)])
 
                         def _dec():
                             for _t in L.for_(idx(0), idx(B), idx(1)):
@@ -722,10 +726,8 @@ def build_module(layout, attention):
                             case_body_builder=lambda op, i, cv: L.yield_([]),
                             default_body_builder=lambda op: _dec(),
                         )
-
-                    rope_h.attributes["link_with"] = L.StringAttr.get("rope_b8.o")
-                    rope_h.attributes["x_loc"] = L.IntegerAttr.get(L.T.i64(), 5)
-                    rope_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 2)
+                        for b in (a_v, a_k, a_q, a_lut, a_qkv):
+                            air_api.dealloc(b)
 
                     # sliding layers see the last SLIDING_WINDOW keys
                     _full = L.arith.cmpi(
@@ -754,13 +756,33 @@ def build_module(layout, attention):
 
                     # ---- GLU core: the MLP's GLU, the per-layer embedding's
                     # gate, and the LM head's drain ----
-                    @L.herd(name="glu", sizes=[1, 1], operands=[_arm])
-                    def glu_h(tx, ty, _sx, _sy, arm):
+                    glu_h = air_api.herd(
+                        range(1),
+                        name="glu",
+                        at=(L.GLU_PCOL, 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm)],
+                    )
+
+                    @glu_h.body
+                    def _(tx):
+                        arm = glu_h.params[0].value
+                        scope = glu_h.private()
+
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        # A slice arrives as an up wave and a gate wave,
+                        # [wave][token][GLU_HID].
+                        _wave = B * L.GLU_HID
+
                         def _get_slice(gx):
                             # in arrival order, [round][token][PAYLOAD]
                             L.ChannelGet(
                                 "outY",
-                                gx,
+                                gx.value,
                                 indices=[idx(0), idx(L.GLU_DEST)],
                                 offsets=[idx(0)],
                                 sizes=[idx(B * L.GLU_SLICE)],
@@ -768,28 +790,37 @@ def build_module(layout, attention):
                             )
 
                         def _rows(gh, gx):
-                            for _t in range(B):
-                                L.CallOp(glu_row, [gh, gx, c32(_t), arm])
+                            glu_core.lut_glu(act_lut.GELU, gh, 0, gx, 0, _wave, _wave)
                             L.ChannelPut(
                                 "gluOut",
-                                gh,
+                                gh.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(B * L.GLU_HID)],
                                 strides=[idx(1)],
                             )
 
                         def _voc_slice(gx, gh):
+                            # Each half restores half the tokens to
+                            # [token][GLU_SLICE].
                             _get_slice(gx)
-                            _half = B * L.GLU_HID
+                            _hid, _rows_h = L.GLU_HID, B // 2
                             for _h in range(2):
-                                L.CallOp(
-                                    glu_copy, [gh, gx, c32(_h * _half), c32(_half), arm]
-                                )
+                                for _r in air_api.sequential(0, _rows_h):
+                                    _t = _h * _rows_h + _r
+                                    for _w in range(2):
+                                        owner_ops.owner_copy(
+                                            gh,
+                                            _r * L.GLU_SLICE + _w * _hid,
+                                            gx,
+                                            _w * _wave + _t * _hid,
+                                            _hid,
+                                            64,
+                                        )
                                 L.ChannelPut(
                                     "vocOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
-                                    sizes=[idx(_half)],
+                                    sizes=[idx(_wave)],
                                     strides=[idx(1)],
                                 )
 
@@ -797,14 +828,14 @@ def build_module(layout, attention):
                         # embedding's gate and the LM head's drain then use the
                         # same transfer, so each channel is one circular BD
                         # in decode and LM-head waves alike.
-                        gx = L.AllocOp(glu_x_l1, [], [])
-                        gh = L.AllocOp(glu_hid_l1, [], [])
+                        gx = buf(B * L.GLU_SLICE)
+                        gh = buf(B * L.GLU_HID)
                         # the LM head's drain has its own: two output channels
                         # on one buffer would both wait on its lock, and the
                         # wrong one can take it
-                        gv = L.AllocOp(glu_hid_l1, [], [])
+                        gv = buf(B * L.GLU_HID)
                         # the per-layer input: a buffer that only DMA writes
-                        gp = L.AllocOp(glu_hid_l1, [], [])
+                        gp = buf(B * L.GLU_HID)
 
                         def _dec_body():
                             for _s in L.for_(idx(0), idx(L.NGLU), idx(1)):
@@ -813,14 +844,19 @@ def build_module(layout, attention):
                                 L.yield_([])
                             # per-layer embedding: the gate arrives as a slice
                             # whose first round holds it; GELU(gate) * pli
-                            L.ChannelGet("pliIn", gp)
+                            L.ChannelGet("pliIn", gp.value)
                             _get_slice(gx)
-                            L.CallOp(ple_act, [gh, gx, gp, c32(B * L.PLE_PAD)])
+                            _n = B * L.PLE_PAD
+                            for i in air_api.sequential(0, _n, 16):
+                                g = air_api.ops.linear_approx(
+                                    gx[i : i + 16], act_lut.GELU
+                                )
+                                gh[i : i + 16] = g * gp[i : i + 16]
                             # once per term of the projection's input, [g | g]
                             for _ in range(L.PLE_TERMS_G):
                                 L.ChannelPut(
                                     "gluOut",
-                                    gh,
+                                    gh.value,
                                     offsets=[idx(0)],
                                     sizes=[idx(B * L.GLU_HID)],
                                     strides=[idx(1)],
@@ -842,14 +878,8 @@ def build_module(layout, attention):
                         with L.InsertionPoint(_ifa.elseRegion.blocks[0]):
                             _voc_body()
                             L.yield_([])
-                        L.DeallocOp(gx)
-                        L.DeallocOp(gh)
-                        L.DeallocOp(gv)
-                        L.DeallocOp(gp)
-
-                    glu_h.attributes["link_with"] = L.StringAttr.get("glu.o")
-                    glu_h.attributes["x_loc"] = L.IntegerAttr.get(L.T.i64(), L.GLU_PCOL)
-                    glu_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 3)
+                        for b in (gx, gh, gv, gp):
+                            air_api.dealloc(b)
 
                     # ---- GLU outputs to the down and per-layer projections ----
                     db = L.AllocOp(down_l2, [], [])
@@ -900,17 +930,28 @@ def build_module(layout, attention):
                             default_body_builder=lambda op: L.yield_([vals[-1]]),
                         )
 
-                    def _core_blk(base_cx):
-                        def body(tx, ty, _sx, _sy, arm, *mask):
-                            gcx = L.arith.addi(idx(base_cx), tx)
-                            gcy = ty
+                    def _core_blk(base_cx, blk_h):
+                        def body(tx, ty):
+                            arm = blk_h.params[0].value
+                            # several requests: the mask of rows that have a token
+                            mask = blk_h.params[1] if len(blk_h.params) > 1 else None
+                            scope = blk_h.private()
+                            gcx = L.arith.addi(idx(base_cx), tx.materialize())
+                            gcy = ty.materialize()
                             i2c = [idx(v) for v in L.I2P]
                             j2c = [idx(v) for v in L.J2P]
                             pktc = [idx(d) for d in L.DEST]
-                            scratch = L.AllocOp(wscr_mm_l1, [], [])
-                            scratch.operation.attributes["air.disable_alloc_sink"] = (
-                                L.UnitAttr.get()
-                            )
+                            if B == 2:
+                                scratch = proj_ops.ScratchB2(scope)
+                            else:
+                                scratch = proj_ops.Scratch(scope)
+                            for _b in scratch.buffers():
+                                _b.value.owner.attributes["air.disable_alloc_sink"] = (
+                                    L.UnitAttr.get()
+                                )
+
+                            def _alloc(n, dt):
+                                return air_api.alloc([n], dt, scope=scope, vector=16)
 
                             def _mm(J2v, nw):
                                 """One round: 2 J2v x blocks, of which the
@@ -918,8 +959,8 @@ def build_module(layout, attention):
                                 nw is 0. Blocks go by pairs, each weight get in
                                 a 0/1-trip loop of the pair's bound, so the x
                                 and weight buffers keep alternating."""
-                                a_acc = L.AllocOp(yacc_mm_l1, [], [])
-                                L.CallOp(mm_zero, [a_acc, arm])
+                                a_acc = _alloc(B * L.ROW_BLOCK, api_types.f32)
+                                a_acc[:] = 0.0
                                 # x for the round only if it has weights
                                 _span = L.arith.select(
                                     L.arith.cmpi(L.arith.CmpIPredicate.ne, nw, idx(0)),
@@ -935,52 +976,48 @@ def build_module(layout, attention):
                                         idx(0),
                                     )
                                     for _o in range(2):
-                                        a_x = L.AllocOp(xblk_mm_l1, [], [])
-                                        L.ChannelGet("inX", a_x, indices=[gcx, gcy])
+                                        a_x = _alloc(B * L.COL_BLOCK, api_types.bf16)
+                                        L.ChannelGet(
+                                            "inX", a_x.value, indices=[gcx, gcy]
+                                        )
                                         for _w in L.for_(idx(0), _hw, idx(1)):
-                                            a_w = L.AllocOp(wblk_l1, [], [])
+                                            a_w = _alloc(L.BLOCK_BF16, api_types.bf16)
                                             L.ChannelGet(
-                                                "wL2ToL1", a_w, indices=[gcx, gcy]
+                                                "wL2ToL1",
+                                                a_w.value,
+                                                indices=[gcx, gcy],
                                             )
-                                            if mask:
-                                                L.CallOp(
-                                                    mm_acc_m,
-                                                    [a_x, a_w, a_acc, scratch, mask[0]],
+                                            if B == 2:
+                                                proj_ops.mm_acc_b2(
+                                                    a_x, a_w, a_acc, scratch, mask
                                                 )
                                             else:
-                                                L.CallOp(
-                                                    mm_acc, [a_x, a_w, a_acc, scratch]
+                                                proj_ops.mm_acc(
+                                                    a_x, a_w, a_acc, scratch, B
                                                 )
-                                            L.DeallocOp(a_w)
+                                            air_api.dealloc(a_w)
                                             L.yield_([])
-                                        L.DeallocOp(a_x)
+                                        air_api.dealloc(a_x)
                                     L.yield_([])
                                 return a_acc
 
                             def _emit(a_acc, destv):
-                                for token in L.for_(idx(0), idx(B), idx(1)):
-                                    yb = L.AllocOp(ypair_mm_l1, [], [])
-                                    L.CallOp(
-                                        mm_flush,
-                                        [
-                                            a_acc,
-                                            yb,
-                                            L.arith.index_cast(i32, token),
-                                            c32(1),
-                                        ],
+                                for token in air_api.sequential(0, B):
+                                    yb = proj_ops.packet(
+                                        scope, _YPAIR + -_YPAIR % L.L1_VEC_BF16
                                     )
+                                    proj_ops.flush_token(a_acc, yb, token, B)
                                     L.ChannelPut(
                                         "outA",
-                                        yb,
-                                        indices=[gcx, ty],
+                                        yb.value,
+                                        indices=[gcx, gcy],
                                         offsets=[idx(14)],
                                         sizes=[idx(L.HDR + L.PAIR_PAY)],
                                         strides=[idx(1)],
                                         dest=destv,
                                     )
-                                    L.DeallocOp(yb)
-                                    L.yield_([])
-                                L.DeallocOp(a_acc)
+                                    air_api.dealloc(yb)
+                                air_api.dealloc(a_acc)
 
                             _ai = L.arith.index_cast(idx_t, arm)
 
@@ -1048,65 +1085,69 @@ def build_module(layout, attention):
 
                     for blk_i in range(L.NCX // 2):
                         base_cx = blk_i * 2
-                        blk_h = L.herd(
+                        blk_h = air_api.herd(
+                            [range(2), range(4)],
                             name=f"proj_blk{blk_i}",
-                            sizes=[2, 4],
-                            operands=[_arm] + _seg_M,
-                        )(_core_blk(base_cx))
-                        blk_h.attributes["link_with"] = L.StringAttr.get("proj_qmm.o")
-                        blk_h.attributes["x_loc"] = L.IntegerAttr.get(
-                            L.T.i64(), L.PCOL[base_cx]
+                            at=(int(L.PCOL[base_cx]), 2),
+                            rounding_mode="to_nearest_even",
+                            params=[air_api.rtp(v) for v in [_arm] + _seg_M],
                         )
-                        blk_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 2)
+                        blk_h.body(_core_blk(base_cx, blk_h))
 
                     _nchunk = K // L.XCHUNK
 
                     # ---- residual core ----
-                    @L.herd(name="rms", sizes=[1, 1], operands=[_arm])
-                    def rms_h(tx, ty, _sx, _sy, arm):
-                        xb = L.AllocOp(rmsb_l1, [], [])
-                        stg = L.AllocOp(rstg_l1, [], [])
-                        scl = L.AllocOp(rscl_l1, [], [])
-                        w = L.AllocOp(rms_l1, [], [])
-                        w2 = L.AllocOp(rms_l1, [], [])
-                        L.ChannelGet("rmsW", xb, indices=[idx(0)])
+                    rms_h = air_api.herd(
+                        range(1),
+                        name="rms",
+                        at=(L.RMS_PCOL, 2),
+                        rounding_mode="to_nearest_even",
+                        stack_size=2048,
+                        params=[air_api.rtp(_arm)],
+                    )
+
+                    @rms_h.body
+                    def _(tx):
+                        arm = rms_h.params[0].value
+                        scope = rms_h.private()
+
+                        def buf(n):
+                            return air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+
+                        xb, stg = buf(B * K), buf(B * L.STG_W)
+                        w, w2 = buf(K), buf(K)
+                        tmp = owner_ops.OwnerScratch(scope)
+                        L.ChannelGet("rmsW", xb.value, indices=[idx(0)])
 
                         def _fill(chunk_fn):
-                            for _c in L.for_(idx(0), idx(_nchunk), idx(1)):
-                                chunk_fn(L.arith.index_cast(i32, _c))
+                            for _c in air_api.sequential(0, _nchunk):
+                                chunk_fn(_c)
                                 L.ChannelPut(
                                     "xnorm_fill",
-                                    stg,
+                                    stg.value,
                                     offsets=[idx(0)],
                                     sizes=[idx(B * L.XCHUNK)],
                                     strides=[idx(1)],
                                 )
-                                L.yield_([])
 
                         def _norm(wbuf):
-                            for t in range(B):
-                                L.CallOp(r_scale, [scl, xb, c32(t), arm])
+                            owner_ops.owner_factors(tmp, xb, B, K, L.RMS_EPS)
                             _fill(
-                                lambda c: L.CallOp(
-                                    r_chunk,
-                                    [stg, xb, wbuf, scl, c32(B), c, c32(L.XCHUNK)],
+                                lambda c: owner_ops.owner_norm_chunk(
+                                    tmp, stg, xb, wbuf, B, K, c, L.XCHUNK
                                 )
                             )
 
                         def _add_sub(wpost):
                             """A sublayer's normalized output, chunk by chunk from
                             the cache core, times its post-norm weight."""
-                            for _c in L.for_(idx(0), idx(_nchunk), idx(1)):
-                                L.ChannelGet("subn", stg, indices=[idx(0)])
-                                off = L.arith.muli(
-                                    L.arith.index_cast(i32, _c), c32(L.XCHUNK)
+                            for _c in air_api.sequential(0, _nchunk):
+                                L.ChannelGet("subn", stg.value, indices=[idx(0)])
+                                owner_ops.owner_accumulate_weighted(
+                                    xb, stg, wpost, B, K, _c, L.XCHUNK
                                 )
-                                for t in range(B):
-                                    L.CallOp(
-                                        r_acc_w,
-                                        [xb, stg, wpost, c32(t), off, c32(L.XCHUNK)],
-                                    )
-                                L.yield_([])
 
                         def _dec(body):
                             _i = L.IfOp(
@@ -1124,73 +1165,84 @@ def build_module(layout, attention):
                         # waves send the final norm and four dummies). Each
                         # weight lands once the one before it in its buffer
                         # has been used.
-                        L.ChannelGet("rmsW", w, indices=[idx(0)])
-                        L.ChannelGet("rmsW", w2, indices=[idx(0)])
+                        L.ChannelGet("rmsW", w.value, indices=[idx(0)])
+                        L.ChannelGet("rmsW", w2.value, indices=[idx(0)])
                         _norm(w)
-                        L.ChannelGet("rmsW", w, indices=[idx(0)])  # post-attention
+                        L.ChannelGet("rmsW", w.value, indices=[idx(0)])
 
                         def _attn_mlp():
                             _add_sub(w)
                             _norm(w2)
 
                         _dec(_attn_mlp)
-                        L.ChannelGet("rmsW", w2, indices=[idx(0)])  # post-MLP
+                        L.ChannelGet("rmsW", w2.value, indices=[idx(0)])
 
                         def _mlp_ple():
                             _add_sub(w2)
                             _fill(
-                                lambda c: L.CallOp(
-                                    r_raw, [stg, xb, c32(B), c, c32(L.XCHUNK)]
+                                lambda c: owner_ops.owner_raw_chunk(
+                                    stg, xb, B, K, c, L.XCHUNK
                                 )
                             )
 
                         _dec(_mlp_ple)
-                        L.ChannelGet("rmsW", w, indices=[idx(0)])  # post-embedding
+                        L.ChannelGet("rmsW", w.value, indices=[idx(0)])
 
                         def _out():
                             _add_sub(w)
                             L.ChannelPut(
                                 "layerOut",
-                                xb,
+                                xb.value,
                                 offsets=[idx(0)],
                                 sizes=[idx(B * K)],
                                 strides=[idx(1)],
                             )
 
                         _dec(_out)
-                        for b in (w2, w, scl, stg, xb):
-                            L.DeallocOp(b)
-
-                    rms_h.attributes["link_with"] = L.StringAttr.get("rms_b8.o")
-                    rms_h.attributes["x_loc"] = L.IntegerAttr.get(L.T.i64(), L.RMS_PCOL)
-                    rms_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 2)
+                        tmp.free()
+                        for b in (w2, w, stg, xb):
+                            air_api.dealloc(b)
 
                     # ---- cache core ----
-                    @L.herd(name="norm_cache", sizes=[1, 1], operands=[_arm])
-                    def cache_h(tx, ty, sx, sy, arm):
-                        slab = L.AllocOp(rmsb_l1, [], [])
-                        out = L.AllocOp(rstg_l1, [], [])
-                        scl = L.AllocOp(rscl_l1, [], [])
-                        for buf in (slab, out):
-                            buf.operation.attributes["air.disable_alloc_sink"] = (
+                    cache_h = air_api.herd(
+                        range(1),
+                        name="norm_cache",
+                        # above the residual core: the two exchange every chunk
+                        at=(2, 3),
+                        rounding_mode="to_nearest_even",
+                        params=[air_api.rtp(_arm)],
+                    )
+
+                    @cache_h.body
+                    def _(tx):
+                        arm = cache_h.params[0].value
+                        scope = cache_h.private()
+
+                        def buf(n):
+                            b = air_api.alloc(
+                                [n], api_types.bf16, scope=scope, vector=16
+                            )
+                            b.value.owner.attributes["air.disable_alloc_sink"] = (
                                 L.UnitAttr.get()
                             )
+                            return b
+
+                        slab, out = buf(B * K), buf(B * L.STG_W)
+                        tmp = owner_ops.OwnerScratch(scope)
+                        rows = B * L.XCHUNK
 
                         def _replay(count):
-                            L.ChannelGet("xnorm_fill", slab)
+                            L.ChannelGet("xnorm_fill", slab.value)
                             for _r in L.for_(idx(0), count, idx(1)):
-                                for c in L.for_(idx(0), idx(_nchunk), idx(1)):
-                                    L.CallOp(
-                                        c_copy, [out, slab, L.arith.index_cast(i32, c)]
-                                    )
+                                for c in air_api.sequential(0, _nchunk):
+                                    owner_ops.owner_copy(out, 0, slab, c * rows, rows)
                                     L.ChannelPut(
                                         "xnorm",
-                                        out,
+                                        out.value,
                                         offsets=[idx(0)],
-                                        sizes=[idx(B * L.XCHUNK)],
+                                        sizes=[idx(rows)],
                                         strides=[idx(1)],
                                     )
-                                    L.yield_([])
                                 L.yield_([])
 
                         def _post_norm():
@@ -1199,26 +1251,18 @@ def build_module(layout, attention):
                             assert L.PAYLOAD == L.XCHUNK
                             L.ChannelGet(
                                 "outY",
-                                slab,
+                                slab.value,
                                 indices=[idx(0), idx(L.RMS_DEST)],
                                 offsets=[idx(0)],
                                 sizes=[idx(B * K)],
                                 strides=[idx(1)],
                             )
-                            L.CallOp(c_scale, [scl, slab, c32(B)])
-                            for c in L.for_(idx(0), idx(_nchunk), idx(1)):
-                                L.CallOp(
-                                    c_chunk,
-                                    [
-                                        out,
-                                        slab,
-                                        scl,
-                                        c32(B),
-                                        L.arith.index_cast(i32, c),
-                                    ],
+                            owner_ops.slab_factors(tmp, slab, B, K, L.XCHUNK, L.RMS_EPS)
+                            for c in air_api.sequential(0, _nchunk):
+                                owner_ops.slab_norm_chunk(
+                                    tmp, out, slab, B, c, L.XCHUNK
                                 )
-                                L.ChannelPut("subn", out, indices=[idx(0)])
-                                L.yield_([])
+                                L.ChannelPut("subn", out.value, indices=[idx(0)])
 
                         is_dec = L.arith.cmpi(L.arith.CmpIPredicate.ne, arm, c32(0))
                         # a qkv round past the class's has no weights, and
@@ -1241,20 +1285,12 @@ def build_module(layout, attention):
                             _replay(idx(L.PLE_X_REPLAYS))
                             _post_norm()  # per-layer embedding
                             L.yield_([])
-                        for b in (scl, out, slab):
-                            L.DeallocOp(b)
+                        tmp.free()
+                        for b in (out, slab):
+                            air_api.dealloc(b)
 
-                    cache_h.attributes["link_with"] = L.StringAttr.get("cache_b8.o")
-                    # above the residual core: the two exchange every chunk
-                    cache_h.attributes["x_loc"] = L.IntegerAttr.get(L.T.i64(), 2)
-                    cache_h.attributes["y_loc"] = L.IntegerAttr.get(L.T.i64(), 3)
+            launch_body(None, None, None, None, *_fa, list(wave.leaves())[0].value)
 
-            for _iv in L.for_(idx(L.UNI_WAVE_LO), idx(L.UNI_WAVE_HI), idx(1)):
-                L.launch(
-                    sizes=[1, 1],
-                    operands=list(_fa) + [_iv],
-                    attributes={"air.preserve_shim_dma_order": L.UnitAttr.get()},
-                )(launch_body)
-                L.yield_([])
+        gemma4_b8_decode(*[t.value for t in tensors])
 
-    return build()
+    return lch.build()

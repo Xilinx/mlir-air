@@ -17,8 +17,8 @@ AIR builds its real asynchronous dependency graph from program order in the
 ``dependency=`` can be type-checked instead of silently ignored.
 
 Elementwise compute ops (``maximum``, ``minimum``, ``relu``, ``tanh``, ``exp``,
-``rsqrt``, and the ``sigmoid``/``silu``/``gelu`` compositions built on them)
-build lazy expression nodes instead, and return a
+``exp2``, ``rsqrt``, and the ``sigmoid``/``silu``/``gelu`` compositions built
+on them) build lazy expression nodes instead, and return a
 :class:`~air.api._value.BufferExpr`.
 
 ``reduce_add`` and ``reduce_max`` build such a node too, but it is the one whose
@@ -72,7 +72,10 @@ __all__ = [
     "tanh",
     "erf",
     "exp",
+    "exp2",
     "rsqrt",
+    "Lut",
+    "linear_approx",
     "sigmoid",
     "silu",
     "gelu",
@@ -471,7 +474,7 @@ def copy(src_slice, dst_slice, pad_before=None, pad_after=None, dependency=None)
 
 def _elementwise(name, key, a, b):
     for operand, pos in ((a, "first"), (b, "second")):
-        if not isinstance(operand, (Buffer, BufferExpr, int, float)):
+        if not isinstance(operand, (Buffer, BufferSlice, BufferExpr, int, float)):
             raise TypeError(
                 f"air.api.ops.{name} expects a buffer slice or a numeric scalar "
                 f"as its {pos} argument, got {type(operand).__name__}"
@@ -983,7 +986,7 @@ def fma(a, b, c):
     operand order; there is no operator spelling because Python has none.
     """
     for operand, pos in ((a, "first"), (b, "second"), (c, "third")):
-        if not isinstance(operand, (Buffer, BufferExpr, int, float)):
+        if not isinstance(operand, (Buffer, BufferSlice, BufferExpr, int, float)):
             raise TypeError(
                 f"air.api.ops.fma expects a buffer slice or a numeric scalar "
                 f"as its {pos} argument, got {type(operand).__name__}"
@@ -1440,12 +1443,112 @@ def exp(x):
     return _unary("exp", x)
 
 
+def exp2(x):
+    """Elementwise 2**x. Lowers to math.exp2. Float only; native on npu2."""
+    return _unary("exp2", x)
+
+
 def rsqrt(x):
     """Elementwise 1/sqrt(x). Lowers to math.rsqrt. Float only.
 
     On npu1 this needs air.herd(link_with="extern_func.o"); see above.
     """
     return _unary("rsqrt", x)
+
+
+class Lut:
+    """A piecewise-linear table for :func:`linear_approx`.
+
+    ``words`` are the table ``aie::lut<4, float, bfloat16>`` takes, four f32
+    words per segment in its parallel-lookup layout; ``step_bits`` is the
+    segment width's exponent and ``bias`` the segment of ``x = 0``. Each core
+    that reads the table holds two copies of it, so that the lookup can read
+    both at once.
+    """
+
+    def __init__(self, words, step_bits, bias, name="lut"):
+        words = tuple(float(w) for w in words)
+        if not words or len(words) % 4:
+            raise ValueError(
+                f"air.api.ops.Lut needs four words per segment, got {len(words)}"
+            )
+        if not 0 <= bias < len(words) // 4:
+            raise ValueError(
+                f"air.api.ops.Lut bias {bias} is not a segment of the "
+                f"{len(words) // 4}-segment table"
+            )
+        self.words, self.step_bits, self.bias = words, int(step_bits), int(bias)
+        self.name = name
+        self._module, self._symbols = None, None
+
+    def _globals(self):
+        """The symbols of the two copies, declared in the traced module once."""
+        import numpy as np
+        from air.ir import (
+            DenseElementsAttr,
+            F32Type,
+            IntegerAttr,
+            IntegerType,
+            MemRefType,
+            RankedTensorType,
+        )
+        from air.dialects import memref
+
+        from ._extern import _after_declarations
+        from ._trace import active_trace
+
+        module = active_trace().module
+        if self._module is module:
+            return self._symbols
+        f32 = F32Type.get()
+        n = len(self.words)
+        ty = MemRefType.get(
+            [n], f32, memory_space=IntegerAttr.get(IntegerType.get_signless(32), 2)
+        )
+        value = DenseElementsAttr.get(
+            np.array(self.words, dtype=np.float32), type=RankedTensorType.get([n], f32)
+        )
+        taken = {
+            op.attributes["sym_name"].value
+            for op in module.body.operations
+            if "sym_name" in op.attributes
+        }
+        symbols = []
+        with _after_declarations(module):
+            for copy in ("ab", "cd"):
+                name, i = f"{self.name}_{copy}", 0
+                while name in taken:
+                    i += 1
+                    name = f"{self.name}_{copy}_{i}"
+                taken.add(name)
+                # Aligned to a vector register, as the lookup reads it.
+                memref.GlobalOp(
+                    sym_name=name,
+                    type_=ty,
+                    sym_visibility="private",
+                    initial_value=value,
+                    constant=True,
+                    alignment=64,
+                )
+                symbols.append((name, ty))
+        self._module, self._symbols = module, symbols
+        return symbols
+
+
+def linear_approx(x, table):
+    """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16.
+
+    Computes ``aie::to_vector<bfloat16>(aie::linear_approx(table).compute(x))``
+    with ``aievec.linear_approx``: 16 lanes at a time, npu2 only.
+    """
+    if not isinstance(table, Lut):
+        raise TypeError(
+            f"air.api.ops.linear_approx needs an air.api.ops.Lut, got "
+            f"{type(table).__name__}"
+        )
+    expr = _unary("linear_approx", BufferExpr.coerce(x))
+    expr.scalar = table
+    return expr
 
 
 # The three activations below are compositions, not new primitives. Each is
@@ -1620,7 +1723,17 @@ def _check_blocked_operands(a, b, acc):
         )
 
 
-def dot(a, b, acc=None, alpha=1.0, transpose_b=False, dependency=None, *, kernel=None):
+def dot(
+    a,
+    b,
+    acc=None,
+    alpha=1.0,
+    transpose_b=False,
+    dependency=None,
+    *,
+    kernel=None,
+    inline=False,
+):
     """``acc += a @ b`` over L1 tiles. Returns a :class:`Token`.
 
     This is a *statement*, not an expression, and the accumulator is a buffer
@@ -1686,10 +1799,35 @@ def dot(a, b, acc=None, alpha=1.0, transpose_b=False, dependency=None, *, kernel
     coexist in one core. Naming the kernel makes both of those link errors::
 
         ops.dot(a, b, acc=acc, kernel="matmul_bf16_bf16_m32k16n32")
+
+    ``inline=True`` contracts blocked operands on the core directly, as one
+    ``vector.contract`` per (m, k) x (k, n) block, instead of leaving a linalg
+    op for a transform script or an external kernel. The operands may then be
+    views -- ``reshape``, ``transpose``, ``broadcast_to`` -- and have the same
+    rank: the last four axes are the blocked ones above, and every leading axis
+    is a batch axis on which all three agree in extent. An operand that does
+    not vary along a batch axis says so with ``broadcast_to``. Each batch index
+    gets its own K loop, so only that index's accumulator blocks are live::
+
+        b = w.reshape(2, 32, 8, 2, 8).transpose(0, 3, 1, 2, 4)  # [R, N/n, K/k, k, n]
+        a = x.reshape(32, 1, 8, 8).broadcast_to(2, 32, 1, 8, 8)
+        ops.dot(a, b, acc=c.reshape(2, 2, 1, 8, 8), inline=True)
+
+    Every block must be contiguous, except that b's blocks along N/n may
+    instead interleave into one contiguous run, as above: that run is read
+    once and split with ``vector.shuffle``.
     """
     from air.dialects import linalg
 
     _check_dependency(dependency)
+    if inline:
+        if alpha != 1.0 or transpose_b or kernel is not None:
+            raise ValueError(
+                "air.api.ops.dot(inline=True) takes no alpha, transpose_b or "
+                "kernel: lay b out as [.., N/n, K/k, k, n] with a view instead"
+            )
+        _dot_inline(a, b, acc)
+        return Token()
     for name, buf in (("a", a), ("b", b), ("acc", acc)):
         if buf is None:
             raise TypeError(f"air.api.ops.dot requires {name}=")
@@ -1785,6 +1923,321 @@ def dot(a, b, acc=None, alpha=1.0, transpose_b=False, dependency=None, *, kernel
         op = getattr(linalg, op_name)(a.value, b.value, outs=[acc.value])
     _set_library_call(kernel)
     return Token(op)
+
+
+def _dot_operand(name, x):
+    """(buffer, base, sizes, strides) of an L1 buffer or a view of one, all in
+    elements of the buffer."""
+    buf = x.buffer if isinstance(x, BufferSlice) else x
+    if not isinstance(buf, Buffer) or buf.space != "L1":
+        raise TypeError(
+            f"air.api.ops.dot(inline=True) expects {name} to be an L1 buffer "
+            f"or a view of one, got {type(x).__name__}"
+        )
+    if buf.value is None:
+        raise RuntimeError(f"air.api.ops.dot: {name} used before allocation")
+    require_computable(buf.dtype, f"air.api.ops.dot's {name} operand")
+    if isinstance(x, Buffer):
+        return buf, 0, list(buf.shape), list(buf.strides)
+    if not all(isinstance(n, int) for n in x.sizes):
+        raise ValueError(f"air.api.ops.dot: {name} needs static sizes")
+    from ._index import coerce_index
+
+    base = coerce_index(0)
+    for off, stride in zip(x.offsets, x.strides):
+        base = base + coerce_index(off) * stride
+    return buf, base, list(x.sizes), list(x.strides)
+
+
+def _flat_memref(buf):
+    """The buffer as a 1-D memref, so that a view's strides address it."""
+    from air.dialects import memref
+    from air.ir import AffineMap, MemRefType
+
+    t = MemRefType(buf.value.type)
+    if len(t.shape) == 1:
+        return buf.value
+    if t.layout.value != AffineMap.get_identity(len(t.shape)):
+        raise NotImplementedError(
+            "air.api.ops.dot(inline=True) needs a buffer with the default layout"
+        )
+    size = 1
+    for e in t.shape:
+        size *= e
+    flat = MemRefType.get([size], t.element_type, memory_space=t.memory_space)
+    return memref.collapse_shape(flat, buf.value, [list(range(len(t.shape)))])
+
+
+def _dot_inline(a, b, acc):
+    """``acc += a @ b`` over blocked operands with leading batch axes, as
+    ``vector.contract``s in one ``scf.for`` over K/k per batch index."""
+    import contextlib
+
+    from air.dialects import arith, vector
+    from air.dialects.scf import ForOp, yield_
+    from air.ir import (
+        AffineExpr,
+        AffineMap,
+        AffineMapAttr,
+        ArrayAttr,
+        Attribute,
+        FloatAttr,
+        IndexType,
+        InsertionPoint,
+        IntegerAttr,
+        MemRefType,
+        VectorType,
+    )
+
+    ops_ = {}
+    for name, x in (("a", a), ("b", b), ("acc", acc)):
+        if x is None:
+            raise TypeError(f"air.api.ops.dot requires {name}=")
+        ops_[name] = _dot_operand(name, x)
+    if getattr(acc, "readonly", False):
+        raise TypeError("air.api.ops.dot: acc is a broadcast view, which is read-only")
+    ranks = {len(o[2]) for o in ops_.values()}
+    if len(ranks) != 1 or min(ranks) < 4:
+        raise ValueError(
+            "air.api.ops.dot(inline=True) takes operands of one rank, at least 4: "
+            f"a is {tuple(ops_['a'][2])}, b {tuple(ops_['b'][2])}, acc "
+            f"{tuple(ops_['acc'][2])}"
+        )
+    batch = ops_["a"][2][:-4]
+    for name in ("b", "acc"):
+        if ops_[name][2][:-4] != batch:
+            raise ValueError(
+                f"air.api.ops.dot batch axes differ: a's are {tuple(batch)}, "
+                f"{name}'s are {tuple(ops_[name][2][:-4])}; broadcast_to the "
+                "operand that does not vary"
+            )
+    _check_blocked_operands(*(_Shaped(o[2]) for o in ops_.values()))
+    kt, mt, m, k = ops_["a"][2][-4:]
+    nt, n = ops_["b"][2][-4], ops_["b"][2][-1]
+
+    def block(name, outer, inner):
+        """Element offsets of one block, relative to its first element."""
+        s = ops_[name][3]
+        return [i * s[-2] + j * s[-1] for i in range(outer) for j in range(inner)]
+
+    if block("acc", m, n) != list(range(m * n)):
+        raise NotImplementedError(
+            "air.api.ops.dot(inline=True): acc's blocks are not contiguous "
+            f"(strides {tuple(ops_['acc'][3])})"
+        )
+    # An a block that is a contiguous run in another order -- a transposed
+    # block -- is read once and put in order with vector.shuffle.
+    a_mask = block("a", m, k)
+    if a_mask == list(range(m * k)):
+        a_mask = None
+    elif sorted(a_mask) != list(range(m * k)):
+        raise NotImplementedError(
+            "air.api.ops.dot(inline=True): a's blocks are not contiguous "
+            f"(strides {tuple(ops_['a'][3])})"
+        )
+    sb = ops_["b"][3]
+    b_tile = block("b", k, n)
+    # A run of nt interleaved b blocks: read once, split per block.
+    b_masks = None
+    if b_tile != list(range(k * n)):
+        b_masks = [[t * sb[-4] + o for o in b_tile] for t in range(nt)]
+        if sorted(sum(b_masks, [])) != list(range(nt * k * n)):
+            raise NotImplementedError(
+                "air.api.ops.dot(inline=True): b's blocks are neither contiguous "
+                f"nor interleaved into one contiguous run (strides {tuple(sb)})"
+            )
+
+    idx = IndexType.get()
+    mem = {name: _flat_memref(o[0]) for name, o in ops_.items()}
+    etype = {name: MemRefType(v.type).element_type for name, v in mem.items()}
+
+    def const(v):
+        return arith.ConstantOp(idx, v).result
+
+    def zero(name):
+        t = etype[name]
+        attr = (
+            FloatAttr.get(t, 0.0)
+            if ops_[name][0].dtype.is_float
+            else IntegerAttr.get(t, 0)
+        )
+        return arith.ConstantOp(t, attr).result
+
+    pad = {name: zero(name) for name in ops_}
+
+    def address(base, terms, extra):
+        """base + sum(iv * stride) + extra, as an index value."""
+        v = base.materialize() if hasattr(base, "materialize") else base
+        v = const(v + extra) if isinstance(v, int) else arith.addi(v, const(extra))
+        for iv, stride in terms:
+            if stride:
+                v = arith.addi(v, arith.muli(iv, const(stride)))
+        return v
+
+    flat1 = AffineMap.get_minor_identity(1, 1)
+
+    def read(name, at, count, shape):
+        vec = vector.transfer_read(
+            VectorType.get([count], etype[name]),
+            mem[name],
+            [at],
+            flat1,
+            pad[name],
+            [True],
+        )
+        return (
+            vector.shape_cast(VectorType.get(shape, etype[name]), vec) if shape else vec
+        )
+
+    # The accumulator blocks move at the acc buffer's vector width where that
+    # fills an accumulator register, so that code reading the buffer next at
+    # that width takes the values from the registers the block product left
+    # them in, not back from memory. Narrower moves cost more than they save.
+    acc_w = ops_["acc"][0].vector_width
+    acc_reg = 1024 // etype["acc"].width
+    parts = (m * n) // acc_w if acc_reg <= acc_w < m * n else 1
+    # (joined pairwise, so a power of two of them)
+    chunk = (
+        acc_w
+        if parts > 1 and parts * acc_w == m * n and not parts & (parts - 1)
+        else m * n
+    )
+
+    def at_plus(at, j):
+        return arith.addi(at, const(j)) if j else at
+
+    def read_acc(at):
+        parts = [
+            read("acc", at_plus(at, j), chunk, None) for j in range(0, m * n, chunk)
+        ]
+        while len(parts) > 1:
+            parts = [
+                vector.shuffle(a, b, list(range(2 * VectorType(a.type).shape[0])))
+                for a, b in zip(parts[0::2], parts[1::2])
+            ]
+        return vector.shape_cast(VectorType.get([m, n], etype["acc"]), parts[0])
+
+    def write_acc(at, res):
+        flat = vector.shape_cast(VectorType.get([m * n], etype["acc"]), res)
+        for j in range(0, m * n, chunk):
+            part = (
+                flat
+                if chunk == m * n
+                else vector.shuffle(flat, flat, list(range(j, j + chunk)))
+            )
+            vector.transfer_write(
+                None, part, mem["acc"], [at_plus(at, j)], flat1, [True]
+            )
+
+    d = [AffineExpr.get_dim(i) for i in range(3)]
+    maps = ArrayAttr.get(
+        [
+            AffineMapAttr.get(AffineMap.get(3, 0, e))
+            for e in ([d[0], d[2]], [d[2], d[1]], [d[0], d[1]])
+        ]
+    )
+    par = Attribute.parse("#vector.iterator_type<parallel>")
+    red = Attribute.parse("#vector.iterator_type<reduction>")
+    kinds = ArrayAttr.get([par, par, red])
+    acc_type = VectorType.get([m, n], etype["acc"])
+
+    sa = ops_["a"][3]
+    # One scf.for per batch axis around each K loop: every batch index has
+    # only its own accumulator blocks live, and the K loop is emitted once.
+    nest = contextlib.ExitStack()
+    with nest:
+        ivs = []
+        for extent in batch:
+            outer = ForOp(const(0), const(extent), const(1))
+            nest.enter_context(InsertionPoint(outer.body))
+            nest.callback(yield_, [])
+            ivs.append(outer.induction_variable)
+
+        def batch_terms(name):
+            return list(zip(ivs, ops_[name][3]))
+
+        def offset(name, index):
+            s = ops_[name][3][len(batch) :]
+            return sum(i * st for i, st in zip(index, s))
+
+        cs = [
+            address(ops_["acc"][1], batch_terms("acc"), offset("acc", (t, i)))
+            for t in range(nt)
+            for i in range(mt)
+        ]
+        accs = [read_acc(at) for at in cs]
+
+        def step(kb, accs):
+            av = []
+            for i in range(mt):
+                at = address(
+                    ops_["a"][1], batch_terms("a") + [(kb, sa[-4])], offset("a", (0, i))
+                )
+                if a_mask is None:
+                    av.append(read("a", at, m * k, [m, k]))
+                else:
+                    run = read("a", at, m * k, None)
+                    av.append(
+                        vector.shape_cast(
+                            VectorType.get([m, k], etype["a"]),
+                            vector.shuffle(run, run, a_mask),
+                        )
+                    )
+            b_at = batch_terms("b") + [(kb, sb[-3])]
+            if b_masks is None:
+                bv = [
+                    read(
+                        "b",
+                        address(ops_["b"][1], b_at, offset("b", (t,))),
+                        k * n,
+                        [k, n],
+                    )
+                    for t in range(nt)
+                ]
+            else:
+                run = read("b", address(ops_["b"][1], b_at, 0), nt * k * n, None)
+                bv = [
+                    vector.shape_cast(
+                        VectorType.get([k, n], etype["b"]),
+                        vector.shuffle(run, run, mask),
+                    )
+                    for mask in b_masks
+                ]
+            new = [
+                vector.contract(
+                    acc_type,
+                    av[i],
+                    bv[t],
+                    accs[t * mt + i],
+                    maps,
+                    kinds,
+                )
+                for t in range(nt)
+                for i in range(mt)
+            ]
+            return new
+
+        # A K loop of two trips is unrolled: it has no steady state to
+        # pipeline, and as a loop it keeps the loop around it from being the
+        # innermost one.
+        if kt <= 2:
+            results = accs
+            for kk in range(kt):
+                results = step(const(kk), results)
+        else:
+            loop = ForOp(const(0), const(kt), const(1), iter_args=accs)
+            with InsertionPoint(loop.body):
+                yield_(step(loop.induction_variable, loop.inner_iter_args))
+            results = loop.results
+        for at, res in zip(cs, results):
+            write_acc(at, res)
+
+
+class _Shaped:
+    """A bare shape, for _check_blocked_operands."""
+
+    def __init__(self, shape):
+        self.shape = tuple(shape)
 
 
 def _transpose_b_maps():

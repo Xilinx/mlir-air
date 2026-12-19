@@ -17,7 +17,6 @@ import shutil
 import subprocess
 from types import ModuleType
 
-from air.backend.compile_cache import run_compiler
 from common.build_identity import build_identity, check_existing
 
 COMMON = Path(__file__).resolve().parent
@@ -34,15 +33,12 @@ def write_json(path, value):
 def main(
     target_config: ModuleType,
     selected_config,
-    kernel_defines,
     identity_dirs=None,
 ):
     """Build with a model's `target_config` module and selected configurations.
 
-    `kernel_defines(cfg)` gives the model's kernel macros for a configuration:
-    the model the fused-decode headers select, and any layout or arithmetic
-    settings beyond the kernels' defaults. `identity_dirs` lists the model
-    directories whose sources the build uses, if more than `target_config`'s.
+    `identity_dirs` lists the model directories whose sources the build uses,
+    if more than `target_config`'s.
     """
     HERE, EXAMPLES, FUSED, REPO = (
         target_config.HERE,
@@ -59,11 +55,6 @@ def main(
     ap.add_argument(
         "--layers", type=int, help="Reduced layer count for focused validation"
     )
-    ap.add_argument(
-        "--reuse-objects",
-        type=Path,
-        help="Reuse matching target objects for the drafter",
-    )
     args = ap.parse_args()
     cfg = selected_config(args.role, args.block_size)
     cfg = replace(cfg, capacity=args.capacity, layers=args.layers or cfg.layers)
@@ -77,15 +68,14 @@ def main(
         return
     dest.mkdir(parents=True, exist_ok=False)
     fd = target_config.load_geometry(cfg)
-    inputs = (
-        [p for d in dict.fromkeys(identity_dirs + [HERE]) for p in d.glob("*.py")]
-        + list(COMMON.glob("*.py"))
-        + list((COMMON / "kernels").glob("*"))
-    )
+    inputs = [
+        p for d in dict.fromkeys(identity_dirs + [HERE]) for p in d.glob("*.py")
+    ] + list(COMMON.glob("*.py"))
     inputs += (
         list(FUSED.glob("*.py"))
         + list((FUSED / "kernels").glob("*"))
         + list((FUSED / "models").glob("*"))
+        + [EXAMPLES / "rope_halfsplit/rope_halfsplit.py"]
     )
     manifest = {
         "build_identity": identity,
@@ -106,7 +96,6 @@ def main(
             )
         },
         "status": "building",
-        "commands": [],
         "artifacts": {},
     }
     air_opt = Path(shutil.which("air-opt")).resolve()
@@ -136,106 +125,12 @@ def main(
             if p.is_file():
                 archive.add(p, arcname=str(p.relative_to(EXAMPLES)))
     write_json(dest / "manifest.json", manifest)
-    clang = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin/clang++"
-    flags = [
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-Wno-parentheses",
-        "-Wno-attributes",
-        "-Wno-macro-redefined",
-        "-Wno-empty-body",
-        "-Wno-deprecated-declarations",
-        "-DNDEBUG",
-        *kernel_defines(cfg),
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        "-DGLU_SLICE_EXPECTED=" + str(fd.GLU_SLICE),
-        "-I" + str(Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"),
-        "-I" + str(FUSED / "kernels"),
-        "-I" + str(FUSED / "models"),
-        "-I" + str(EXAMPLES),
-        "-I" + str(COMMON / "kernels"),
-    ]
-    flags += [
-        "-DATTN_NORM_VECTOR",
-        "-DQK_NORM_BATCHED",
-        f"-DPROJ_MM_BATCH={cfg.batch}",
-        "-DDECODE_ROUND_NEAREST",
-        "-DATTN_QUERY_TILE=4",
-        "-DATTN_NATIVE_KEY=" + str(int(cfg.attention_native_key)),
-        "-DATTN_PV_REUSE=" + str(int(cfg.attention_pv_reuse)),
-    ]
-    objdir = dest / "objects"
-    objdir.mkdir()
-    reuse = None
-    if args.reuse_objects:
-        reuse = json.loads((args.reuse_objects / "manifest.json").read_text())
-        if reuse["air_build_manifest_sha256"] != manifest["air_build_manifest_sha256"]:
-            raise ValueError("Object reuse toolchain mismatch")
-        for name, digest in manifest["source_hashes"].items():
-            if (
-                Path(name).suffix in (".cc", ".h", ".hpp")
-                and reuse["source_hashes"].get(name) != digest
-            ):
-                raise ValueError("Object reuse source mismatch: " + name)
-        manifest["object_reuse_manifest"] = {
-            "path": str(args.reuse_objects / "manifest.json"),
-            "sha256": sha(args.reuse_objects / "manifest.json"),
-        }
-    mapping = {
-        "proj_qmm": "proj",
-        "rms_residual": "rms",
-        "glu": "glu",
-    }
     try:
-        # The ABI of Peano's lifetime intrinsics requires llvm-link <23.
-        subprocess.run(["make", "-C", str(FUSED), "preflight-llvm-link"], check=True)
-        for name in (
-            "proj_qmm",
-            "rms_residual",
-            "glu",
-            "rope",
-            "attn_fused",
-            "norm_cache",
-        ):
-            src = (
-                COMMON / "kernels" / (mapping.get(name, name) + "_batch.cc")
-                if name != "rope"
-                else FUSED / "kernels" / (name + ".cc")
-            )
-            if name == "norm_cache":
-                src = COMMON / "kernels/norm_cache.cc"
-            if name == "rms_residual" and cfg.batch == 16:
-                src = COMMON / "kernels/rms_b16.cc"
-            attn = name.startswith("attn_")
-            out = objdir / (name + (".ll" if attn else ".o"))
-            cmd = [str(clang), *flags, "-O1" if attn else "-O2"]
-            cmd += ["-DDECODE_INLINE_ATTN", "-S", "-emit-llvm"] if attn else ["-c"]
-            cmd += [str(src), "-o", str(out)]
-            manifest["commands"].append(cmd)
-            print("compiling", name, flush=True)
-            old = (
-                [c for c in reuse["commands"] if Path(c[-1]).name == out.name]
-                if reuse
-                else []
-            )
-            if len(old) == 1 and old[0][:-1] == cmd[:-1]:
-                source = args.reuse_objects / "objects" / out.name
-                shutil.copy2(source, out)
-                manifest.setdefault("reused_object_hashes", {})[out.name] = sha(out)
-            else:
-                # Without a reusable object, e.g. when the roles select
-                # different models in the kernel headers, compile it here.
-                if reuse:
-                    manifest.setdefault("recompiled_objects", []).append(out.name)
-                run_compiler(cmd, check=True)
         from air.backend.xrt import XRTBackend
 
         length = cfg.build_length
         work = dest / f"compile_L{length}"
         work.mkdir()
-        for p in objdir.iterdir():
-            shutil.copy2(p, work / p.name)
         module, interface = target_config.build_module(cfg, length)
         assert module.operation.verify()
         (work / "input.mlir").write_text(str(module))

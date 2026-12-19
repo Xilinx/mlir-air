@@ -44,6 +44,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -648,12 +649,13 @@ static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   call->erase();
 }
 
-// A private constant in `device` with the type, value and alignment of
-// `global`, which `user` in a cloned function refers to: one already there, or
-// a new copy. Each core gets its own copy, so `global` must be a constant with
-// an initial value. The copy is in the default memory space, as the cloned
-// function's memrefs are, and is named apart from every symbol of the device
-// and the module, so that the two can be lowered into one symbol table.
+// The device's copy of `global`, which `user` in a cloned function refers to:
+// one already there, or a new private constant with its type, value and
+// alignment. Each core gets its own copy, so `global` must be a constant with
+// an initial value. Copies of two globals stay apart even when equal, as each
+// global has its own address. The copy is in the default memory space, as the
+// cloned function's memrefs are, and is named apart from every symbol of the
+// device and the module, so that the two can be lowered into one symbol table.
 static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
                                                       memref::GlobalOp global,
                                                       Operation *user) {
@@ -666,14 +668,15 @@ static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
   MemRefType t = global.getType();
   auto type =
       MemRefType::get(t.getShape(), t.getElementType(), t.getLayout(), nullptr);
+  constexpr StringLiteral copyOf = "air.copy_of";
+  auto source = FlatSymbolRefAttr::get(global.getSymNameAttr());
   for (auto g : device.getOps<memref::GlobalOp>())
-    if (g.getConstant() && g.getType() == type &&
-        g.getInitialValueAttr() == global.getInitialValueAttr() &&
-        g.getAlignmentAttr() == global.getAlignmentAttr())
+    if (g->getAttr(copyOf) == source)
       return g;
   auto copy = cast<memref::GlobalOp>(global->clone());
   copy.setType(type);
   copy.setSymVisibility("private");
+  copy->setAttr(copyOf, source);
   auto taken = [](Operation *table, const std::string &name) {
     return table && createSymbolName(table, name) != name;
   };
@@ -980,6 +983,10 @@ cloneDefinedCallee(AIE::DeviceOp device, AIE::CoreOp core, func::FuncOp orig) {
   return *top;
 }
 
+void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm,
+                       bool canonicalizeChannels);
+void lowerScfAirTokensIn(Region &region);
+
 LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
                               air::HerdOp h,
                               AIRToAIEConversionOptions &options) {
@@ -1013,6 +1020,35 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   else
     h->setAttr(row_name,
                IntegerAttr::get(IntegerType::get(ctx, 32), row_offset));
+
+  // What lowerAirExecute and lowerScfAirTokens do to a core body does not
+  // depend on where the core is, so do it once, to a copy of the herd, and
+  // clone that into every core. The copy sits in the device until then, so
+  // that the channels its ops name resolve as they do from the cores.
+  // A herd given an L1 buffer from outside keeps its body as it is: whether
+  // that buffer is shared between cores is decided from the cores' accesses
+  // to it before these lowerings run, and they can drop an access.
+  air::HerdOp tmpl = h;
+  bool takesL1Buffer = llvm::any_of(h.getKernelOperands(), [](Value v) {
+    auto ty = dyn_cast<MemRefType>(v.getType());
+    return ty && air::isL1(ty);
+  });
+  if (!takesL1Buffer) {
+    OpBuilder templateBuilder(aie_device.getBody()->getTerminator());
+    tmpl = cast<air::HerdOp>(templateBuilder.clone(*h));
+    // Unnamed, so that it holds no name in the device's symbol table while
+    // names for the cores' globals are picked.
+    tmpl->removeAttr(SymbolTable::getSymbolAttrName());
+    // The channels' wrap-and-stride lists are left to the cores, where the
+    // tile indices are constants.
+    lowerAirExecuteIn(tmpl.getRegion(), aie_device.getTargetModel(),
+                      /*canonicalizeChannels=*/false);
+    lowerScfAirTokensIn(tmpl.getRegion());
+  }
+  llvm::scope_exit eraseTmpl([&] {
+    if (tmpl != h)
+      tmpl->erase();
+  });
 
   for (auto y = 0; y < herd_size_y; y++) {
     for (auto x = 0; x < herd_size_x; x++) {
@@ -1147,9 +1183,6 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
             air::allocateLockOp(aie_device, tile, /*init=*/0, /*id=*/0, name);
       }
 
-      assert((h.getBody().getBlocks().size() == 1) &&
-             "Launch body can only contain one Block");
-
       // set insertion point for anything below created on behalf of the core
       builder.setInsertionPoint(core);
 
@@ -1187,14 +1220,14 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       }
 
       // map the tile ids and herd size to constants
-      remap.map(h.getIds()[0],
+      remap.map(tmpl.getIds()[0],
                 arith::ConstantIndexOp::create(core_builder, hloc, x));
-      remap.map(h.getIds()[1],
+      remap.map(tmpl.getIds()[1],
                 arith::ConstantIndexOp::create(core_builder, hloc, y));
-      remap.map(h.getSize()[0], arith::ConstantIndexOp::create(
-                                    core_builder, hloc, herd_size_x));
-      remap.map(h.getSize()[1], arith::ConstantIndexOp::create(
-                                    core_builder, hloc, herd_size_y));
+      remap.map(tmpl.getSize()[0], arith::ConstantIndexOp::create(
+                                       core_builder, hloc, herd_size_x));
+      remap.map(tmpl.getSize()[1], arith::ConstantIndexOp::create(
+                                       core_builder, hloc, herd_size_y));
 
       // Map segment unroll IDs to constants if the herd is in an unrolled
       // segment. Handle dimension-by-dimension to support 1-D segments.
@@ -1236,7 +1269,7 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
 
       unsigned rtp_slot = 0;
       for (unsigned ki = 0, ke = h.getNumKernelOperands(); ki < ke; ki++) {
-        BlockArgument karg = h.getKernelArgument(ki);
+        BlockArgument karg = tmpl.getKernelArgument(ki);
 
         // If the kernel operand is already mapped (e.g., segment unroll ID),
         // use the mapped constant value instead of RTP load. This ensures that
@@ -1336,7 +1369,7 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         remap.map(karg, m);
       }
 
-      Region &r = h.getRegion();
+      Region &r = tmpl.getRegion();
       r.cloneInto(&core.getBody(), remap);
 
       Block *launch_bb = remap.lookup(&r.front());
@@ -1361,6 +1394,37 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         cf::BranchOp::create(core_builder, hloc, entry_bb_br.getDest());
       } else
         AIE::EndOp::create(core_builder, hloc);
+
+      // A constant global the herd reads becomes the core's own copy, read
+      // in the herd's memory space as the herd's buffers are. Only the
+      // herd's own blocks are walked: the operand reads above name device
+      // globals.
+      SmallVector<memref::GetGlobalOp> reads;
+      for (Block &b : r)
+        remap.lookup(&b)->walk(
+            [&](memref::GetGlobalOp read) { reads.push_back(read); });
+      ModuleOp parentModule = aie_device->getParentOfType<ModuleOp>();
+      for (memref::GetGlobalOp read : reads) {
+        auto global = parentModule
+                          ? parentModule.lookupSymbol<memref::GlobalOp>(
+                                read.getNameAttr())
+                          : memref::GlobalOp();
+        if (!global)
+          return read.emitOpError("refers to ")
+                 << read.getNameAttr() << ", which is not a module global";
+        FailureOr<memref::GlobalOp> copy =
+            copyConstantGlobal(aie_device, global, read);
+        if (failed(copy))
+          return failure();
+        OpBuilder b(read);
+        Value value = memref::GetGlobalOp::create(
+            b, read.getLoc(), copy->getType(), copy->getSymName());
+        if (value.getType() != read.getType())
+          value = memref::MemorySpaceCastOp::create(b, read.getLoc(),
+                                                    read.getType(), value);
+        read.replaceAllUsesWith(value);
+        read.erase();
+      }
 
       bool calleeFailed = false;
       core.walk([&](func::CallOp call) {
@@ -3239,21 +3303,27 @@ struct LowerAIRExecutePattern : public OpRewritePattern<air::ExecuteOp> {
   }
 };
 
-void lowerAirExecute(AIE::DeviceOp d) {
-  auto ctx = d->getContext();
+void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm,
+                       bool canonicalizeChannels) {
+  auto ctx = region.getContext();
   RewritePatternSet patterns(ctx);
-  air::DmaBdLimits limits =
-      air::getDmaBdLimits(AIE::getTargetModel(d), air::MemorySpace::L3);
+  air::DmaBdLimits limits = air::getDmaBdLimits(tm, air::MemorySpace::L3);
   patterns.insert<LowerAIRExecutePattern>(ctx);
   bool enableRepeatAtHighestDim = false;
-  air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
-      patterns, limits, enableRepeatAtHighestDim);
+  if (canonicalizeChannels)
+    air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
+        patterns, limits, enableRepeatAtHighestDim);
   // Region simplification walks the whole device after every iteration; the
   // canonicalizations later in the pipeline clean up what it would.
   (void)applyPatternsGreedily(
-      d, std::move(patterns),
+      region, std::move(patterns),
       GreedyRewriteConfig().setRegionSimplificationLevel(
           GreedySimplifyRegionLevel::Disabled));
+}
+
+void lowerAirExecute(AIE::DeviceOp d) {
+  lowerAirExecuteIn(d.getRegion(), d.getTargetModel(),
+                    /*canonicalizeChannels=*/true);
 }
 
 struct LowerScfTokenPattern : public OpRewritePattern<scf::ForOp> {
@@ -3447,14 +3517,16 @@ struct AttachMustProgressPattern : public OpRewritePattern<scf::ForOp> {
   }
 };
 
-void lowerScfAirTokens(AIE::DeviceOp m) {
-  auto ctx = m->getContext();
+void lowerScfAirTokensIn(Region &region) {
+  auto ctx = region.getContext();
   RewritePatternSet patterns(ctx);
   patterns.insert<LowerScfTokenPattern, LowerScfBranchTokenPattern<scf::IfOp>,
                   LowerScfBranchTokenPattern<scf::IndexSwitchOp>>(ctx);
   patterns.insert<AttachMustProgressPattern>(ctx);
-  (void)applyPatternsGreedily(m, std::move(patterns));
+  (void)applyPatternsGreedily(region, std::move(patterns));
 }
+
+void lowerScfAirTokens(AIE::DeviceOp m) { lowerScfAirTokensIn(m.getRegion()); }
 
 struct AllocL1BuffersPattern : public OpRewritePattern<memref::AllocOp> {
   using OpRewritePattern<memref::AllocOp>::OpRewritePattern;
@@ -3685,34 +3757,29 @@ void L2MemrefToMemTileMap(
     }
     return false;
   };
-  // Nothing below moves a channel op or a core, so each answer holds.
-  llvm::DenseMap<std::pair<StringRef, int>, int> otherSideCols;
+  // The column of the cores that put into (true) or get from (false) each
+  // channel: -2 if they are in several columns. Nothing below moves a channel
+  // op or a core, so one walk serves every query.
+  std::optional<llvm::DenseMap<std::pair<StringRef, int>, int>> coreCols;
   auto otherSideCoreCol = [&](StringRef channelName, bool weAreThePut) -> int {
-    auto [it, fresh] = otherSideCols.try_emplace({channelName, weAreThePut});
-    if (!fresh)
-      return it->second;
-    int col = -1;
-    m.walk([&](air::ChannelInterface chIf) {
-      if (chIf.getChanName() != channelName)
-        return WalkResult::advance();
-      bool isOurSide = (weAreThePut == isa<air::ChannelPutOp>(*chIf));
-      if (isOurSide)
-        return WalkResult::advance();
-      auto core = chIf->getParentOfType<AIE::CoreOp>();
-      if (!core)
-        return WalkResult::advance();
-      auto tile =
-          dyn_cast_if_present<AIE::TileOp>(core.getTile().getDefiningOp());
-      if (!tile)
-        return WalkResult::advance();
-      int c = tile.getCol();
-      if (col == -1)
-        col = c;
-      else if (col != c)
-        col = -2;
-      return WalkResult::advance();
-    });
-    return it->second = col < 0 ? -1 : col;
+    if (!coreCols) {
+      coreCols.emplace();
+      m.walk([&](AIE::CoreOp core) {
+        auto tile =
+            dyn_cast_if_present<AIE::TileOp>(core.getTile().getDefiningOp());
+        if (!tile)
+          return;
+        int c = tile.getCol();
+        core.walk([&](air::ChannelInterface chIf) {
+          auto [it, fresh] = coreCols->try_emplace(
+              {chIf.getChanName(), int(isa<air::ChannelPutOp>(*chIf))}, c);
+          if (!fresh && it->second != c)
+            it->second = -2;
+        });
+      });
+    }
+    auto it = coreCols->find({channelName, int(!weAreThePut)});
+    return it == coreCols->end() || it->second < 0 ? -1 : it->second;
   };
   // The column of the cores on the far side of `alloc`'s channels, if they
   // agree on one; -1 otherwise.
@@ -4010,7 +4077,20 @@ void allocL2Buffers(AIE::DeviceOp m,
     L2MemrefToMemTileMap(m, memrefToTileMap);
     patterns.insert<AllocL2BuffersPattern>(ctx, memrefToTileMap,
                                            bufferToMemtileMap, BufferId);
-    (void)applyPatternsGreedily(m, std::move(patterns));
+    // L2 allocs sit outside the cores, whose bodies make up most of the
+    // device; leave those out of the worklist.
+    SmallVector<Operation *> ops;
+    m.getBody()->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<AIE::CoreOp>(op))
+        return WalkResult::skip();
+      ops.push_back(op);
+      return WalkResult::advance();
+    });
+    (void)applyOpPatternsGreedily(
+        ops, std::move(patterns),
+        GreedyRewriteConfig()
+            .setScope(&m.getRegion())
+            .setStrictness(GreedyRewriteStrictness::AnyOp));
   }
 
   // Remove L2 temporary buffer allocs now that
@@ -4271,8 +4351,10 @@ private:
       }
       return success();
     } else {
-      op->dump();
-      op.getMemref().dump();
+      op->print(llvm::errs(), OpPrintingFlags().useLocalScope());
+      llvm::errs() << "\n";
+      op.getMemref().print(llvm::errs(), OpPrintingFlags().useLocalScope());
+      llvm::errs() << "\n";
       return op.emitOpError("unsupported memory space");
     }
   }
@@ -6623,8 +6705,9 @@ public:
           dyn_cast_if_present<air::AsyncOpInterface>(templateOp);
       auto templateChanIf =
           dyn_cast_if_present<air::ChannelInterface>(templateOp);
-      assert(templateAsyncIf && templateChanIf &&
-             "Expected valid async/channel op");
+      if (!templateAsyncIf || !templateChanIf)
+        llvm::reportFatalInternalError(
+            "dummy channel op template is not an async channel op");
 
       for (unsigned i = 0; i < numOpsToClone; ++i) {
         if (isa<air::ChannelPutOp>(templateOp)) {
@@ -9572,9 +9655,17 @@ public:
           newBD.value()->setAttr(
               "task_id",
               IntegerAttr::get(IntegerType::get(b.getContext(), 32), taskId));
-          if (iterating && iterating->strides[i] > 0)
+          if (iterating && iterating->strides[i] > 0) {
             newBD.value().setIterationAttr(AIE::BDIterationAttr::get(
                 b.getContext(), iterating->size, iterating->strides[i], 0));
+            // Each BD advances an address of its own: two of a unit sending
+            // the same block (a core taking it into several buffers) must
+            // stay two BDs, which canonicalization would otherwise fold as
+            // identical blocks into one, advancing on each of their runs.
+            newBD.value()->setAttr(
+                "iteration_slot",
+                IntegerAttr::get(IntegerType::get(b.getContext(), 32), i));
+          }
           for (auto [pair, count] : llvm::zip(heldPairs, heldCounts)) {
             appendBd();
             emitLockOnlyBd(pair, count, /*acquire=*/false);
@@ -10766,14 +10857,19 @@ public:
         return failure();
       }
     }
-    for (auto &alloc : memTileDmaAlloc.mm2s_allocs) {
-      auto tile = alloc.getDmaTile();
-      if (tile.isMemTile())
-        push_back_if_unique<AIE::TileLike>(memTileTiles, tile);
-      else {
-        tile->emitOpError(
-            "tile is logged for memtile DMA allocation, but is not memtile.");
-        return failure();
+    // A memtile may only receive: the buffer of an output block that lies
+    // past the problem bounds is filled by the cores and never sent on.
+    for (auto *allocs :
+         {&memTileDmaAlloc.mm2s_allocs, &memTileDmaAlloc.s2mm_allocs}) {
+      for (auto &alloc : *allocs) {
+        auto tile = alloc.getDmaTile();
+        if (tile.isMemTile())
+          push_back_if_unique<AIE::TileLike>(memTileTiles, tile);
+        else {
+          tile->emitOpError(
+              "tile is logged for memtile DMA allocation, but is not memtile.");
+          return failure();
+        }
       }
     }
 

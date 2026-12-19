@@ -282,7 +282,7 @@ def qwen3_8b_config(n_layers=NUM_LAYERS):
 
 def generate_rope_lut(position, theta=ROPE_THETA):
     """Half-split (NEOX) RoPE cos/sin LUT for a single decode position, matching
-    fused_decode/kernels/rope.cc apply_rope: rope_w[:DH] = [cos(DH/2) ++ sin(DH/2)]."""
+    fused_decode/rope_core.py: rope_w[:DH] = [cos(DH/2) ++ sin(DH/2)]."""
     half = DH // 2
     inv_freq = 1.0 / (theta ** (np.arange(0, half, dtype=np.float64) / half))
     ang = position * inv_freq
@@ -293,7 +293,7 @@ def generate_rope_lut(position, theta=ROPE_THETA):
 
 def rope_w_layer(position, layer_idx, qn, kn):
     """The 3*DH rope weight buffer for a position: cos/sin LUT followed by the
-    per-head q_norm and k_norm. Matches rope.cc rope_w = [cos/sin, q_norm, k_norm].
+    per-head q_norm and k_norm. Matches rope_core's rope_w = [cos/sin, q_norm, k_norm].
     `layer_idx` is unused (single-theta) but kept for driver call-site parity."""
     del layer_idx
     return np.concatenate([generate_rope_lut(position), qn, kn]).astype(bfloat16)
@@ -306,8 +306,8 @@ def rope_w_layer(position, layer_idx, qn, kn):
 # for the AIR decode KV seed and (b) the per-position logits for the HF-cross-check
 # golden. Intermediates are bf16-rounded at each GEMM output to approximate the
 # device datapath (the seeded KV must be close to what the device would compute).
-# Math is matched to the kernels: rms_residual.cc (norm*w, eps 1e-6, plain w),
-# rope.cc (qk_norm RMSNorm(DH) before half-split NEOX apply_rope), glu.cc (SiLU),
+# Math is matched to the kernels: rms_core (norm*w, eps 1e-6, plain w),
+# rope_core (qk_norm RMSNorm(DH) before half-split NEOX apply_rope), glu.cc (SiLU),
 # attn scale 1/sqrt(128).
 ATTN_SCALE = 0.08838834764831843  # 1/sqrt(128)
 _DH_2 = DH // 2
@@ -321,7 +321,7 @@ def _rmsnorm(x, w, eps=RMS_EPS):
 
 
 def _apply_rope_halfsplit(x, cos, sin):
-    """Half-split NEOX rope on a [..., DH] vector, matching rope.cc apply_rope:
+    """Half-split NEOX rope on a [..., DH] vector, matching rope_core's rotation:
     y[:DH/2] = x1*cos - x2*sin ; y[DH/2:] = x1*sin + x2*cos (cos/sin length DH/2)."""
     x1 = x[..., :_DH_2]
     x2 = x[..., _DH_2:]

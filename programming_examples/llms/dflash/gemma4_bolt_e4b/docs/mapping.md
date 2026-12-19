@@ -23,7 +23,7 @@ graph. A sliding layer's 256-wide heads sit in 512-wide slots, q and k as
 Each layer class streams only its real weights (`b8_config.class_geometry`):
 
 - a sliding layer's q/k/v rows arrive compact; the rope core spreads them
-  (`kernels/rope_b8.cc`);
+  (`b8_graph.rope_b8`);
 - the attention gather writes its output half-major, `[half][head][256]`, so a
   sliding layer's o projection takes weights for the first half of its x
   blocks only; a full layer's o weights are packed in the same column order;
@@ -42,9 +42,9 @@ margin, so the output's rescale is rare.
 `Config(requests=2, tokens_per_request=1)` keeps the graph and gives each of
 the dispatch's two tokens its own request:
 
-- the projection cores take two rows with a bf16 GEMV that dequantizes each
-  weight block once (`common/kernels/proj_batch.cc`, `PROJ_MM_BATCH=2`), in
-  place of the eight-row mmul;
+- the projection cores take two rows with a GEMV in place of the eight-row
+  mmul (`proj_ops.mm_acc_b2` in `common/proj_ops.py`), computing only the rows
+  whose request has a token;
 - each request has its own KV cache (`kv_request` elements apart), its own K
   and V streams and its own attention shard per KV head; a shard's frame
   carries its token's four query heads;

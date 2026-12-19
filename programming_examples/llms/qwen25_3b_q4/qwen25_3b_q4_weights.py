@@ -22,7 +22,7 @@
 # Qwen2.5 topology deltas vs llama, as in the 7B sibling:
 #   - q/k/v projection BIAS (bf16, unquantized), packed after the cos/sin LUT
 #     into rope_w = [cos/sin(DH), q_bias(DQ), k_bias(DK), v_bias(DV)]; the kernel
-#     adds it in place before RoPE (fused_decode/kernels/rope.cc add_q_k_v_bias).
+#     adds it in place before RoPE (fused_decode/rope_core.py qkv_bias).
 #   - no qk-norm (that is the Qwen3 convention).
 #
 # The config ties the LM head to the embedding, but the bundle's bf16 embedding
@@ -413,7 +413,7 @@ load_q4_weights = load_q4nx_weights
 
 def generate_rope_lut(position, theta=ROPE_THETA):
     """Half-split (NEOX) RoPE cos/sin LUT for a single decode position, matching
-    fused_decode/kernels/rope.cc apply_rope: rope_w[:DH] = [cos(DH/2) ++ sin(DH/2)]."""
+    fused_decode/rope_core.py: rope_w[:DH] = [cos(DH/2) ++ sin(DH/2)]."""
     half = DH // 2
     inv_freq = 1.0 / (theta ** (np.arange(0, half, dtype=np.float64) / half))
     ang = position * inv_freq
@@ -424,7 +424,7 @@ def generate_rope_lut(position, theta=ROPE_THETA):
 
 def rope_w_layer(position, layer_idx, bq, bk, bv):
     """The DH+DQ+DK+DV rope weight buffer for a position: the cos/sin LUT followed
-    by the q/k/v bias slab. Matches rope.cc, which reads the bias at rope_w+DH and
+    by the q/k/v bias slab. Matches rope_core, which reads the bias at rope_w+DH and
     adds it to the concatenated qkv before applying RoPE.
     `layer_idx` is unused (single-theta) but kept for driver call-site parity."""
     del layer_idx
@@ -437,8 +437,8 @@ def rope_w_layer(position, layer_idx, bq, bk, bv):
 # Runs the prompt through the 36 layers to produce (a) per-layer roped-K / raw-V
 # for the AIR decode KV seed and (b) the per-position logits for the HF-cross-check
 # golden. Intermediates are bf16-rounded at each GEMM output to approximate the
-# device datapath. Math is matched to the kernels: rms_residual.cc (norm*w, eps
-# 1e-6, plain w), rope.cc (q/k/v bias add, then half-split NEOX apply_rope, no
+# device datapath. Math is matched to the kernels: rms_core (norm*w, eps
+# 1e-6, plain w), rope_core (q/k/v bias add, then half-split NEOX apply_rope, no
 # qk-norm), glu.cc (SiLU), attn scale 1/sqrt(128).
 ATTN_SCALE = 0.08838834764831843  # 1/sqrt(128)
 _DH_2 = DH // 2
@@ -452,7 +452,7 @@ def _rmsnorm(x, w, eps=RMS_EPS):
 
 
 def _apply_rope_halfsplit(x, cos, sin):
-    """Half-split NEOX rope on a [..., DH] vector, matching rope.cc apply_rope:
+    """Half-split NEOX rope on a [..., DH] vector, matching rope_core's rotation:
     y[:DH/2] = x1*cos - x2*sin ; y[DH/2:] = x1*sin + x2*cos (cos/sin length DH/2)."""
     x1 = x[..., :_DH_2]
     x2 = x[..., _DH_2:]
@@ -495,7 +495,7 @@ def forward_prompt(model, prompt_ids):
         # ---- attention sublayer (pre-norm in, residual) ----
         residual = x
         h = _rmsnorm(x, n_in)  # input_layernorm
-        # Bias is added to the raw projection output, before RoPE (rope.cc order).
+        # Bias is added to the raw projection output, before RoPE (rope_core's order).
         q = _bf(_bf(h @ w["q"]) + bq).reshape(P, N_Q_HEADS, DH).astype(np.float32)
         k = _bf(_bf(h @ w["k"]) + bk).reshape(P, N_KV_HEADS, DH).astype(np.float32)
         v = _bf(_bf(h @ w["v"]) + bv).reshape(P, N_KV_HEADS, DH).astype(np.float32)

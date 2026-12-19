@@ -3,7 +3,7 @@
 //
 ///@file gpt-oss-20b.h
 ///@brief Define the model parameters for the gpt-oss-20b model. Only the
-/// dense kernels (proj_qmm, rope, rms_residual) are built from these.
+/// dense kernel (proj_qmm) is built from these.
 #ifndef __GPT_OSS_20B_H__
 #define __GPT_OSS_20B_H__
 

@@ -615,3 +615,124 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// With `arguments`, the same load reads the argument in place.
+
+// CHECK-LABEL: func.func @from_argument_in_place
+// CHECK-NOT: memref.alloc
+// CHECK-NOT: memref.copy
+// CHECK: %[[T:.*]] = bufferization.to_tensor %{{.*}} restrict : memref<64xf32> to tensor<64xf32>
+// CHECK: linalg.generic {{.*}} ins(%[[T]] :
+func.func @from_argument_in_place(%src: memref<64xf32>) -> tensor<64xf32> {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  %e = tensor.empty() : tensor<64xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<64xf32>) outs(%e : tensor<64xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<64xf32>
+  return %d : tensor<64xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place arguments : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// The result is computed in a writable tensor of another argument, which
+// tensor ops write without a memref effect. Without `llvm.noalias` the two
+// arguments may alias, so the input keeps its copy.
+
+// CHECK-LABEL: func.func @argument_may_alias_written
+// CHECK: memref.copy %{{.*}}, %[[B:.*]] : memref<64xf32> to memref<64xf32>
+// CHECK: bufferization.to_tensor %[[B]] restrict writable
+func.func @argument_may_alias_written(%src: memref<64xf32>, %dst: memref<64xf32>) {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  %o = bufferization.to_tensor %dst restrict writable : memref<64xf32> to tensor<64xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<64xf32>) outs(%o : tensor<64xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<64xf32>
+  bufferization.materialize_in_destination %d in restrict writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place arguments : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// The same with the output marked `llvm.noalias`: the input is read in
+// place.
+
+// CHECK-LABEL: func.func @argument_noalias_written
+// CHECK-NOT: memref.copy
+// CHECK: bufferization.to_tensor %{{.*}} restrict : memref<64xf32> to tensor<64xf32>
+func.func @argument_noalias_written(%src: memref<64xf32>, %dst: memref<64xf32> {llvm.noalias}) {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  %o = bufferization.to_tensor %dst restrict writable : memref<64xf32> to tensor<64xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<64xf32>) outs(%o : tensor<64xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %v = arith.negf %in : f32
+    linalg.yield %v : f32
+  } -> tensor<64xf32>
+  bufferization.materialize_in_destination %d in restrict writable %dst : (tensor<64xf32>, memref<64xf32>) -> ()
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place arguments : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
+// The argument is written between the copy and the last read of the tensor,
+// so the copy stays, even with `arguments`.
+
+// CHECK-LABEL: func.func @argument_written_between
+// CHECK: memref.copy %{{.*}}, %[[B:.*]] : memref<64xf32> to memref<64xf32>
+// CHECK: bufferization.to_tensor %[[B]] restrict writable
+func.func @argument_written_between(%src: memref<64xf32>, %v: f32, %i: index) -> tensor<64xf32> {
+  %buf = memref.alloc() : memref<64xf32>
+  memref.copy %src, %buf : memref<64xf32> to memref<64xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<64xf32> to tensor<64xf32>
+  memref.store %v, %src[%i] : memref<64xf32>
+  %e = tensor.empty() : tensor<64xf32>
+  %d = linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%t : tensor<64xf32>) outs(%e : tensor<64xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    %n = arith.negf %in : f32
+    linalg.yield %n : f32
+  } -> tensor<64xf32>
+  return %d : tensor<64xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place arguments : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}

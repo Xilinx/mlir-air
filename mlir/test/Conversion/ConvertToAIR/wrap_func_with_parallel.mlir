@@ -6,6 +6,11 @@
 //===----------------------------------------------------------------------===//
 
 // RUN: air-opt -air-wrap-func-with-parallel='loop-bounds=4,4,1' %s | FileCheck %s
+// RUN: air-opt -air-wrap-func-with-parallel='loop-bounds=4,4,1 actual-sizes=100,128,1 tile-sizes=32,32' -air-par-to-launch %s | FileCheck %s --check-prefix=PAD
+
+// The padding attributes go on the loop and from it to the launch.
+// PAD-LABEL: @func0
+// PAD: air.launch {{.*}} attributes {{{.*}}air.actual_sizes = array<i64: 100, 128, 1>, air.tile_sizes = array<i64: 32, 32>
 // CHECK-LABEL: @func0
 // CHECK: scf.parallel (%[[ARG0:.*]], %[[ARG1:.*]], %[[ARG2:.*]]) = (%c0{{.*}}, %c0{{.*}}, %c0{{.*}}) to (%c4{{.*}}, %c4{{.*}}, %c1{{.*}}) step (%c1{{.*}}, %c1{{.*}}, %c1{{.*}})
 // CHECK: arith.index_cast %[[ARG0]] : index to i32
