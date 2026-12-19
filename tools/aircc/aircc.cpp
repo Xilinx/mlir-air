@@ -1246,8 +1246,6 @@ static LogicalResult runAieCompilation() {
     }
   }
 
-  ModuleOp moduleOp = inputModule.get();
-
   // Note: initial IR is saved by runPassPipeline() on first invocation
   // in debug mode.
 
@@ -1296,8 +1294,9 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  // Clone module for placed version
-  OwningOpRef<ModuleOp> placedModule = moduleOp.clone();
+  // Each stage transforms the module in place after the previous stage has
+  // written its output; nothing reads an earlier stage's module afterwards.
+  OwningOpRef<ModuleOp> placedModule = std::move(inputModule);
 
   SmallString<256> placedFile(tmpDir);
   sys::path::append(placedFile, "placed." + airMlirFilename);
@@ -1386,7 +1385,7 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  OwningOpRef<ModuleOp> aieModule = placedModule.get().clone();
+  OwningOpRef<ModuleOp> aieModule = std::move(placedModule);
 
   SmallString<256> aieFile(tmpDir);
   sys::path::append(aieFile, "aie." + airMlirFilename);
@@ -1457,7 +1456,7 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  OwningOpRef<ModuleOp> npuModule = aieModule.get().clone();
+  OwningOpRef<ModuleOp> npuModule = std::move(aieModule);
 
   SmallString<256> npuFile(tmpDir);
   sys::path::append(npuFile, "npu." + airMlirFilename);
