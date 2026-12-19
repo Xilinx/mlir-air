@@ -1225,7 +1225,6 @@ static LogicalResult runAieCompilation() {
 
   MLIRContext context;
   context.appendDialectRegistry(registry);
-  context.loadAllAvailableDialects();
 
   // Parse input file
   OwningOpRef<ModuleOp> inputModule;
