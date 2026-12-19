@@ -19,6 +19,8 @@ namespace air {
 
 std::unique_ptr<mlir::Pass> createAIRSpecializeDmaBroadcast();
 std::unique_ptr<mlir::Pass> createAIRRenumberDmaIdPass();
+
+std::unique_ptr<mlir::Pass> createAIREraseUnusedChannelsPass();
 std::unique_ptr<mlir::Pass> createAIRLowerHerdParallelPass();
 std::unique_ptr<mlir::Pass> createAIRFuseNestedHerdPass();
 std::unique_ptr<mlir::Pass>

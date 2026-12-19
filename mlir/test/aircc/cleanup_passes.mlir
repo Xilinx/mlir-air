@@ -15,8 +15,8 @@
 // RUN: FileCheck %s --input-file=%t/stdout.log
 
 // CHECK: Running pipeline:
-// CHECK-SAME: air-split-l2-memref{{[^,]*}},canonicalize{{[^,]*}},cse,air-isolate-async-dma-loop-nests{scope=launch},canonicalize{{[^,]*}},func.func(air-fuse-alloc-dealloc)
-// CHECK-SAME: air-opt-memtile-dma-bds{device=npu2},canonicalize{{[^,]*}},air-place-herds{{[^,]*}},air-enforce-channel-fifo-order
+// CHECK-SAME: air-split-l2-memref{{[^,]*}},canonicalize{{[^,]*}},air-erase-unused-channels,cse,air-isolate-async-dma-loop-nests{scope=launch},canonicalize{{[^,]*}},air-erase-unused-channels,func.func(air-fuse-alloc-dealloc)
+// CHECK-SAME: air-opt-memtile-dma-bds{device=npu2},canonicalize{{[^,]*}},air-erase-unused-channels,air-place-herds{{[^,]*}},air-enforce-channel-fifo-order
 
 module {
   func.func @copy(%arg0: memref<4096xui8>, %arg1: memref<4096xui8>) {
