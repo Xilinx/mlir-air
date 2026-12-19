@@ -439,7 +439,7 @@ def rope_w_layer(position, layer_idx, bq, bk, bv):
 # golden. Intermediates are bf16-rounded at each GEMM output to approximate the
 # device datapath. Math is matched to the kernels: rms_core (norm*w, eps
 # 1e-6, plain w), rope_core (q/k/v bias add, then half-split NEOX apply_rope, no
-# qk-norm), glu.cc (SiLU), attn scale 1/sqrt(128).
+# qk-norm), glu_core.py (SiLU), attn scale 1/sqrt(128).
 ATTN_SCALE = 0.08838834764831843  # 1/sqrt(128)
 _DH_2 = DH // 2
 

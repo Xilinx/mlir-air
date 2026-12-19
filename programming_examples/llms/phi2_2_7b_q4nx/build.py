@@ -69,7 +69,6 @@ def build_decode_kernels(out, capacity=1024):
         "-include",
         Path(__file__).resolve().parent / "kernels/phi2.h",
         "-D__AIE_API_AIE_ADF_HPP__",
-        "-DGLU_SLICE_EXPECTED=512",
         "-I",
         Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include",
         "-I",
@@ -88,6 +87,8 @@ def build_decode_kernels(out, capacity=1024):
             [Path(__file__).resolve().parent / "kernels", src / "kernels"],
             run,
             env,
+            # phi-2's own GLU kernel
+            objects=("proj_qmm", "glu"),
         )
     )
     return settings, env, records

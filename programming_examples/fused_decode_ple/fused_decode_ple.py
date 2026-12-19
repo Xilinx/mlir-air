@@ -227,6 +227,7 @@ _MODELS = {
     #   NBI_PH = [M, D, 2*INTER, D]/ROW_BLOCK = [128,80,640,80] -> /16 = [8,5,40,5]
     #   J2P = NBJ/2, NBJ = [K,DQ,K,INTER]/COL_BLOCK = [10,8,10,40] -> [5,4,5,20]
     "gemma3-4b": dict(
+        ACTIVATION="gelu",
         K=2560,
         M=4096,  # DQ+DK+DV = 2048+1024+1024
         DH_A=256,
@@ -297,6 +298,7 @@ _MODELS = {
     # k/v fan; the alternative is fixing the one-CU path, which nothing else
     # needs. FLM likewise runs two attention tile-pairs in its column.
     "gemma4-e2b": dict(
+        ACTIVATION="gelu",
         K=1536,
         M=6144,  # DQ+DK+DV at the FULL layer = 4096 + 2*512 + 2*512
         DH_A=512,  # full-attention head dim; sliding layers use DH_SWA
@@ -356,6 +358,7 @@ _MODELS = {
     # K-padded vocab (8240 rowblocks = 16*5*103) admits only VOCAB_I2=5 then,
     # so the vocab is padded to whole chunks instead (VOCAB_PAD_TO_CHUNK).
     "gemma4-e4b": dict(
+        ACTIVATION="gelu",
         K=2560,
         M=6144,  # DQ+DK+DV at the FULL layer = 4096 + 2*512 + 2*512
         DH_A=512,
@@ -1525,7 +1528,7 @@ GATEUP_REFEED = REFEED[GATEUP_PHASE]  # ph2 X re-feeds (32)
 # GLU (gate-up id8) -- FAITHFUL: the strip demux delivers gate-up DIRECTLY to the
 # GLU compute tile (reproducer packet_flow(8) keep=false: mem_1_1 DMA5 -> tile_5_2
 # DMA0; NO relay). The GLU x buffer is 1024 = TWO stripped demux packets (512 each)
-# = [up 512 | gate 512]; glu_aie -> silu(gate)*up -> 512. 16 slices -> 8192.
+# = [up 512 | gate 512]; the GLU -> act(gate)*up -> 512. 16 slices -> 8192.
 # The gate-up phase (ph2 of the 4-phase proj) is what feeds the GLU herd; its id is
 # whatever DEST assigns to that phase. Derive it rather than hardcoding a value --
 # the ids are routing labels, not semantics, and mlir-aie #3429 (exact subcube cover)
@@ -1793,6 +1796,8 @@ KV_SLABS, KV_SLOT_WR, KV_SLOT_RD = kv_slots(KV_SRC, UNI_DEC)
 from kv_bos import BO_REACH_ELEMS, kv_groups
 from rms_core import LANES, residual_add, rms_norm
 from rope_core import rope_compute, spread_swa_heads
+import act_lut
+import glu_core
 
 BO_REACH_BYTES = 2 * BO_REACH_ELEMS
 
@@ -2081,9 +2086,6 @@ def build_module():
         flush_row = _kernel(
             "proj_qmm_flush_row", [yacc_l1, ypair_l1, i32], "proj_qmm.o"
         )
-        # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
-        # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
-        glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
         if PLE:
             # kernels/ple.cc. Block-streamed bf16 mvm (zero/mac/flush, the
             # proj_qmm split) plus one tail per stage.
@@ -4843,7 +4845,7 @@ def build_module():
 
                 # ===== GLU compute tile (reproducer tile_5_2): silu(gate)*up =====
                 # gate-up (id8) demux dest -> relay memtile (strip demux already
-                # delivered pure 512) -> toGlu -> GLU herd: glu_aie512 on each 512
+                # delivered pure 512) -> toGlu -> GLU herd: the GLU on each 512
                 # round [up 256 | gate 256] -> 256. 32 slices. -> down memtile.
                 if GLU_DEST >= 0:
 
@@ -4856,7 +4858,7 @@ def build_module():
                         range(1),
                         name="glu",
                         at=(GLU_PCOL, 3),
-                        link_with="glu.o",
+                        rounding_mode=MODEL.get("ROUNDING", "downward"),
                         params=[air_api.rtp(_arm_glu)],
                     )
 
@@ -4865,23 +4867,34 @@ def build_module():
                         _arm = _glu_h.params[0].value
 
                         def _dec():
-                            # FAITHFUL 2-slot ring (reproducer core_5_2: TWO glu_aie
+                            # FAITHFUL 2-slot ring (reproducer core_5_2: TWO GLU
                             # calls per loop iter, ping x_0/hid_0 + pong x_1/hid_1).
                             # Two distinct allocs per iter give air-to-aie a 2-deep
                             # S2MM/MM2S ring (lock init 2), matching tile_5_2 -- a
                             # rolled 1-call loop collapses to 1-slot (no overlap).
                             def _slice():
                                 gx = air_api.alloc(
-                                    [GLU_SLICE], api_types.bf16, scope=_glu_h.private()
+                                    [GLU_SLICE],
+                                    api_types.bf16,
+                                    scope=_glu_h.private(),
+                                    vector=glu_core.LANES,
                                 )
                                 # get 1024 = TWO stripped demux packets DIRECTLY from
                                 # the id-demux dest (reproducer mem_1_1 DMA5 ->
                                 # tile_5_2 DMA0); no relay.
                                 _CH["outY"].get(gx[0:GLU_SLICE], indices=[0, GLU_DEST])
                                 gh = air_api.alloc(
-                                    [GLU_HID], api_types.bf16, scope=_glu_h.private()
+                                    [GLU_HID],
+                                    api_types.bf16,
+                                    scope=_glu_h.private(),
+                                    vector=glu_core.LANES,
                                 )
-                                glu_aie(gh, gx, _arm)
+                                if MODEL.get("ACTIVATION", "silu") == "gelu":
+                                    glu_core.lut_glu(
+                                        act_lut.GELU, gh, 0, gx, 0, GLU_HID, GLU_HID
+                                    )
+                                else:
+                                    glu_core.silu_glu(gh, 0, gx, 0, GLU_HID, GLU_HID)
                                 _CH["gluOut"].put(gh[0:GLU_HID])
                                 air_api.dealloc(gx)
                                 air_api.dealloc(gh)
@@ -6462,10 +6475,9 @@ def build_module():
 
 
 def run():
-    # Print a module-level constant and stop, so a Makefile can hand the kernel
-    # compile the builder's own value (see glu.cc's GLU_SLICE_EXPECTED). Inert
-    # unless set, and deliberately before the import below: this must stay
-    # runnable without XRT.
+    # Print a module-level constant and stop, so a Makefile can hand a build
+    # step the builder's own value. Inert unless set, and deliberately before
+    # the import below: this must stay runnable without XRT.
     _const = _os.environ.get("FUSED_DECODE_PRINT_CONST")
     if _const:
         print(globals()[_const])

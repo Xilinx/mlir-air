@@ -16,8 +16,10 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/RegionUtils.h"
 
 #include "llvm/ADT/MapVector.h"
 
@@ -139,14 +141,25 @@ static int64_t inferTileSize(LaunchOp launchOp, unsigned dimIdx) {
   return *llvm::min_element(candidates);
 }
 
-// Returns true if this input operand index should be skipped for padding.
-// argIdx==0 -> A (M-padded); argIdx==1 -> B (N-padded).
-static bool skipInput(unsigned argIdx, bool padM, bool padN) {
-  if (argIdx == 0)
-    return !padM;
-  if (argIdx == 1)
-    return !padN;
-  return true;
+// Whether `v`, computed inside `scope`, depends on `id`.
+static bool dependsOn(Value v, Value id, Operation *scope) {
+  SmallVector<Value> worklist{v};
+  DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value x = worklist.pop_back_val();
+    if (x == id)
+      return true;
+    if (!visited.insert(x).second)
+      continue;
+    Operation *def = x.getDefiningOp();
+    if (!def || !scope->isAncestor(def))
+      continue;
+    llvm::append_range(worklist, def->getOperands());
+    SetVector<Value> captured;
+    getUsedValuesDefinedAbove(def->getRegions(), captured);
+    llvm::append_range(worklist, captured);
+  }
+  return false;
 }
 
 } // anonymous namespace
@@ -211,123 +224,127 @@ public:
     int64_t actualForShim;
   };
 
-  // Find the dimension index in L3->L2 channel.put sizes that corresponds to
-  // the padded dimension (M for A, N for B). Traces which offset depends on
-  // the launch block index BEFORE the launch is cloned/specialized.
-  //
-  // Must be called on the ORIGINAL launch (before cloneAndSpecializeLaunch
-  // replaces block indices with constants). Returns {A_padDimIdx, B_padDimIdx}.
-  std::pair<int64_t, int64_t>
-  inferL3PadDimIndices(air::LaunchOp launchOp,
-                       DenseMap<StringRef, unsigned> &chanToArgIdx) {
-    int64_t aPadDim = 0;
-    int64_t bPadDim = -1; // Will use last dim as fallback
+  // How an input of the launch is padded at a boundary: along M (the
+  // launch's dimension 0) or N (its dimension 1), and which dimension of its
+  // L3 access pattern that is, or -1 if not known.
+  struct InputRole {
+    bool alongM;
+    int64_t l3PadDim;
+  };
+  // By function argument index. Inferred on the original launch, before the
+  // boundary partitions replace its block indices with constants.
+  DenseMap<unsigned, InputRole> inputRoles;
 
-    auto launchIds = launchOp.getIds();
-    if (launchIds.size() < 2)
-      return {aPadDim, bPadDim};
-
-    // Find launch offset values for M (dim 0) and N (dim 1).
-    Value mOffset = nullptr, nOffset = nullptr;
-    for (auto &use : launchIds[0].getUses()) {
-      if (auto mulOp = dyn_cast<arith::MulIOp>(use.getOwner())) {
-        mOffset = mulOp.getResult();
-        break;
-      }
-    }
-    for (auto &use : launchIds[1].getUses()) {
-      if (auto mulOp = dyn_cast<arith::MulIOp>(use.getOwner())) {
-        nOffset = mulOp.getResult();
-        break;
-      }
-    }
-
-    // Scan L3->L2 channel.puts to find which offset dim uses the launch offset.
-    launchOp.walk([&](air::ChannelPutOp putOp) {
-      if (putOp->getParentOfType<air::SegmentOp>())
-        return;
-      if (!chanToArgIdx.count(putOp.getChanName()))
-        return;
-      unsigned argIdx = chanToArgIdx.lookup(putOp.getChanName());
-      auto offsets = putOp.getMixedOffsets();
-      auto sizes = putOp.getMixedSizes();
-      if (offsets.empty() || sizes.empty())
-        return;
-
-      for (unsigned i = 0; i < offsets.size() && i < sizes.size(); ++i) {
-        if (argIdx == 0 && mOffset && offsets[i] == mOffset) {
-          aPadDim = i;
-        } else if (argIdx == 1 && nOffset && offsets[i] == nOffset) {
-          bPadDim = i;
+  // An input follows the launch dimension its L3 offsets depend on: a matmul's
+  // A follows M and its B follows N, both inputs of an elementwise op follow
+  // the same dimension. Where the offsets tell nothing (or both), argument 0
+  // goes along M and argument 1 along N, as for a matmul, and the other
+  // arguments are not padded.
+  void inferInputRoles(air::LaunchOp launchOp) {
+    inputRoles.clear();
+    auto ids = launchOp.getIds();
+    if (ids.size() >= 2) {
+      // The offset a matmul's tile starts at (the first arith.muli of each
+      // block index) marks its padded dimension even where another offset
+      // also depends on the index.
+      auto firstMul = [](Value id) -> Value {
+        for (auto &use : id.getUses())
+          if (auto mulOp = dyn_cast<arith::MulIOp>(use.getOwner()))
+            return mulOp.getResult();
+        return nullptr;
+      };
+      Value tileOffset[2] = {firstMul(ids[0]), firstMul(ids[1])};
+      DenseMap<unsigned, std::optional<InputRole>> found;
+      auto record = [&](Value memref, ArrayRef<OpFoldResult> offsets) {
+        unsigned argIdx = traceFuncArgIdx(memref);
+        if (argIdx == UINT_MAX)
+          return;
+        // Which launch dimension the offsets follow decides the role; the
+        // padded dimension of the pattern is only known where an offset is
+        // the tile's own (an offset can fold the tile's into a linear one).
+        bool follows[2] = {false, false};
+        int64_t dim[2] = {-1, -1};
+        for (unsigned d = 0; d < 2; ++d) {
+          for (unsigned i = 0; i < offsets.size(); ++i) {
+            auto v = dyn_cast<Value>(offsets[i]);
+            if (v && dependsOn(v, ids[d], launchOp))
+              follows[d] = true;
+            if (tileOffset[d] && offsets[i] == tileOffset[d])
+              dim[d] = i;
+          }
         }
-      }
-    });
-
-    return {aPadDim, bPadDim};
+        if (follows[0] == follows[1])
+          return;
+        InputRole role{follows[0], follows[0] ? dim[0] : dim[1]};
+        // Transfers of one input agree on its role; the padded dimension
+        // is taken from whichever of them shows it.
+        auto [it, inserted] = found.try_emplace(argIdx, role);
+        if (inserted || !it->second)
+          return;
+        if (it->second->alongM != role.alongM)
+          it->second = std::nullopt;
+        else if (it->second->l3PadDim < 0)
+          it->second->l3PadDim = role.l3PadDim;
+      };
+      launchOp.walk([&](Operation *op) {
+        if (op->getParentOfType<air::SegmentOp>())
+          return;
+        auto inL3 = [](Value memref) {
+          auto ty = dyn_cast<BaseMemRefType>(memref.getType());
+          return ty && getMemorySpace(ty) == air::MemorySpace::L3;
+        };
+        if (auto put = dyn_cast<air::ChannelPutOp>(op)) {
+          if (inL3(put.getMemref()))
+            record(put.getMemref(), put.getMixedOffsets());
+        } else if (auto dma = dyn_cast<air::DmaMemcpyNdOp>(op)) {
+          if (inL3(dma.getSrcMemref()))
+            record(dma.getSrcMemref(), dma.getMixedSrcOffsets());
+        }
+      });
+      for (auto &[argIdx, role] : found)
+        if (role)
+          inputRoles[argIdx] = *role;
+    }
+    inputRoles.try_emplace(0, InputRole{true, -1});
+    inputRoles.try_emplace(1, InputRole{false, -1});
   }
 
-  // DMA counterpart to inferL3PadDimIndices. Traces launch offset Values
-  // through DmaMemcpyNdOp src_offsets to find which dimension is padded.
-  std::pair<int64_t, int64_t>
-  inferL3PadDimIndicesForDma(air::LaunchOp launchOp) {
-    int64_t aPadDim = 0;
-    int64_t bPadDim = -1;
-
-    auto launchIds = launchOp.getIds();
-    if (launchIds.size() < 2)
-      return {aPadDim, bPadDim};
-
-    // Find launch offset values for M/N (first arith.muli of each ID).
-    Value mOffset = nullptr, nOffset = nullptr;
-    for (auto &use : launchIds[0].getUses()) {
-      if (auto mulOp = dyn_cast<arith::MulIOp>(use.getOwner())) {
-        mOffset = mulOp.getResult();
-        break;
-      }
-    }
-    for (auto &use : launchIds[1].getUses()) {
-      if (auto mulOp = dyn_cast<arith::MulIOp>(use.getOwner())) {
-        nOffset = mulOp.getResult();
-        break;
-      }
-    }
-
-    // Scan launch-level DMA ops (not inside segment).
-    launchOp.walk([&](air::DmaMemcpyNdOp dmaOp) {
-      if (dmaOp->getParentOfType<air::SegmentOp>())
-        return;
-      unsigned argIdx = traceFuncArgIdx(dmaOp.getSrcMemref());
-      if (argIdx > 1)
-        return;
-      auto offsets = dmaOp.getMixedSrcOffsets();
-      auto sizes = dmaOp.getMixedSrcSizes();
-      if (offsets.empty() || sizes.empty())
-        return;
-      for (unsigned i = 0; i < offsets.size() && i < sizes.size(); ++i) {
-        if (argIdx == 0 && mOffset && offsets[i] == mOffset)
-          aPadDim = i;
-        else if (argIdx == 1 && nOffset && offsets[i] == nOffset)
-          bPadDim = i;
-      }
-    });
-
-    return {aPadDim, bPadDim};
+  std::optional<InputRole> roleOf(unsigned argIdx) const {
+    auto it = inputRoles.find(argIdx);
+    if (it == inputRoles.end())
+      return std::nullopt;
+    return it->second;
   }
 
-  // Compute per-shim padding info for an L3 channel op.
-  // padDimIdxA/B are pre-computed from the original launch (before cloning).
-  std::optional<ShimPadInfo> computeShimPadInfo(air::ChannelInterface chOp,
-                                                bool isA, int64_t mActualLast,
-                                                int64_t nActualLast,
-                                                int64_t padDimIdxA,
-                                                int64_t padDimIdxB) {
+  // Whether input `argIdx` is left alone in a partition padded along M
+  // (`padM`) and/or N (`padN`).
+  bool skipInput(unsigned argIdx, bool padM, bool padN) const {
+    auto role = roleOf(argIdx);
+    return !role || !(role->alongM ? padM : padN);
+  }
+
+  // The dimension of input `argIdx`'s L3 access pattern (of `rank`
+  // dimensions) that is padded. Without one inferred: the first for an input
+  // along M, the last for one along N.
+  int64_t l3PadDimOf(unsigned argIdx, int64_t rank) const {
+    auto role = roleOf(argIdx);
+    if (role && role->l3PadDim >= 0)
+      return role->l3PadDim;
+    return role && !role->alongM ? rank - 1 : 0;
+  }
+
+  // Compute per-shim padding info for an L3 channel op reading input
+  // `argIdx`.
+  std::optional<ShimPadInfo>
+  computeShimPadInfo(air::ChannelInterface chOp, unsigned argIdx,
+                     int64_t mActualLast, int64_t nActualLast,
+                     std::optional<int64_t> shim = std::nullopt) {
     auto sizes = chOp.getMixedSizes();
     if (sizes.empty())
       return std::nullopt;
 
-    int64_t padDimIdx =
-        isA ? padDimIdxA
-            : (padDimIdxB >= 0 ? padDimIdxB : ((int64_t)sizes.size() - 1));
+    bool isA = roleOf(argIdx)->alongM;
+    int64_t padDimIdx = l3PadDimOf(argIdx, sizes.size());
     if (padDimIdx < 0 || padDimIdx >= (int64_t)sizes.size())
       return std::nullopt;
     auto chunkSizeOpt = getConstantIntValue(sizes[padDimIdx]);
@@ -342,6 +359,8 @@ public:
       if (shimIdxOpt)
         shimIdx = *shimIdxOpt;
     }
+    if (shim)
+      shimIdx = *shim;
 
     int64_t dimActualLast = isA ? mActualLast : nActualLast;
     int64_t shimOffset = shimIdx * chunkSize;
@@ -355,17 +374,16 @@ public:
 
   // DMA counterpart to computeShimPadInfo. No channel indices, so
   // shimIdx is always 0 (no multiplexing).
-  std::optional<ShimPadInfo>
-  computeShimPadInfoForDma(air::DmaMemcpyNdOp dmaOp, bool isA,
-                           int64_t mActualLast, int64_t nActualLast,
-                           int64_t padDimIdxA, int64_t padDimIdxB) {
+  std::optional<ShimPadInfo> computeShimPadInfoForDma(air::DmaMemcpyNdOp dmaOp,
+                                                      unsigned argIdx,
+                                                      int64_t mActualLast,
+                                                      int64_t nActualLast) {
     auto sizes = dmaOp.getMixedSrcSizes();
     if (sizes.empty())
       return std::nullopt;
 
-    int64_t padDimIdx =
-        isA ? padDimIdxA
-            : (padDimIdxB >= 0 ? padDimIdxB : ((int64_t)sizes.size() - 1));
+    bool isA = roleOf(argIdx)->alongM;
+    int64_t padDimIdx = l3PadDimOf(argIdx, sizes.size());
     if (padDimIdx < 0 || padDimIdx >= (int64_t)sizes.size())
       return std::nullopt;
     auto chunkSizeOpt = getConstantIntValue(sizes[padDimIdx]);
@@ -570,11 +588,27 @@ public:
     if (auto c = getConstantIntValue(offset))
       return {Value(), *c};
     Value v = cast<Value>(offset);
+    // The base is split in turn, so that a constant base folds into the
+    // constant: 0 and 0 + 16 then have the same (null) base.
+    auto plus = [](OpFoldResult base, int64_t c) {
+      auto [b, k] = splitOffset(base);
+      return std::make_pair(b, k + c);
+    };
     if (auto add = v.getDefiningOp<arith::AddIOp>()) {
       if (auto c = getConstantIntValue(add.getRhs()))
-        return {add.getLhs(), *c};
+        return plus(add.getLhs(), *c);
       if (auto c = getConstantIntValue(add.getLhs()))
-        return {add.getRhs(), *c};
+        return plus(add.getRhs(), *c);
+    }
+    // affine.apply of x + c, as air-split-l2-memref offsets its parts.
+    if (auto apply = v.getDefiningOp<affine::AffineApplyOp>()) {
+      auto bin =
+          dyn_cast<AffineBinaryOpExpr>(apply.getAffineMap().getResult(0));
+      if (apply->getNumOperands() == 1 && bin &&
+          bin.getKind() == AffineExprKind::Add &&
+          isa<AffineDimExpr, AffineSymbolExpr>(bin.getLHS()))
+        if (auto c = dyn_cast<AffineConstantExpr>(bin.getRHS()))
+          return plus(apply->getOperand(0), c.getValue());
     }
     return {v, 0};
   }
@@ -611,13 +645,13 @@ public:
   // the end of the buffer. A shim whose part of the tile lies entirely
   // outside the output transfers nothing and is removed.
   //
-  // The output is what the launch's L3 channel.gets write, C[M][N] in
-  // row-major order. Each get moves a 2-D block: the whole tile, or one of
-  // `parts` equal slices of it along M or N. A slice's place in the tile is
-  // read from its L3 offset along the sliced dimension: the gets' offsets
-  // there must be one base plus 0, size, 2 * size, and so on. M and N are
-  // told apart by the block's sizes; a square block needs exactly one
-  // dimension of unit stride in L3, which is N.
+  // The output is what the launch's L3 channel.gets write, C[M][N] in row-major
+  // order, or C[M] when the N tile is 1. Each get moves a block of it: the
+  // whole tile, or one of `parts` equal slices of it along M or N. A slice's
+  // place in the tile is read from its L3 offset along the sliced dimension:
+  // the gets' offsets there must be one base plus 0, size, 2 * size, and so on.
+  // M and N are told apart by the block's sizes; a square block needs exactly
+  // one dimension of unit stride in L3, which is N.
   void clipOutputForChannels(air::LaunchOp launch, bool padM, bool padN,
                              int64_t mActualLast, int64_t nActualLast,
                              int64_t tileM, int64_t tileN) {
@@ -632,13 +666,20 @@ public:
 
     for (auto &[chanName, gets] : outGets) {
       int64_t parts = gets.size();
+      // Erased after the loop: each get's place in the tile is read from the
+      // offsets of all of them.
+      SmallVector<Operation *> outside;
       for (air::ChannelGetOp getOp : gets) {
         auto sizes = getOp.getMixedSizes();
         auto strides = getOp.getMixedStrides();
         std::optional<int64_t> s0, s1;
+        bool flat = sizes.size() == 1 && tileN == 1;
         if (sizes.size() == 2) {
           s0 = getConstantIntValue(sizes[0]);
           s1 = getConstantIntValue(sizes[1]);
+        } else if (flat) {
+          s0 = getConstantIntValue(sizes[0]);
+          s1 = 1;
         }
         if (!s0 || !s1) {
           getOp.emitWarning("air-split-launch-for-padding: output transfer "
@@ -651,7 +692,9 @@ public:
         bool mFirst = fits(*s0, tileM) && fits(*s1, tileN);
         bool mSecond = fits(*s1, tileM) && fits(*s0, tileN);
         int64_t dimM;
-        if (mFirst && mSecond) {
+        if (flat && mFirst) {
+          dimM = 0;
+        } else if (mFirst && mSecond) {
           auto unit = [&](unsigned d) {
             auto stride = getConstantIntValue(strides[d]);
             return stride && *stride == 1;
@@ -688,7 +731,7 @@ public:
             bool sameBase = true;
             for (air::ChannelGetOp other : gets) {
               auto offsets = other.getMixedOffsets();
-              if (offsets.size() != 2) {
+              if (offsets.size() != sizes.size()) {
                 sameBase = false;
                 break;
               }
@@ -725,13 +768,14 @@ public:
                             : MemRefType();
         auto putSizes =
             putOp ? putOp.getMixedSizes() : SmallVector<OpFoldResult>();
-        bool wholeBuffer =
-            putSizes.empty() && l2Type && l2Type.getLayout().isIdentity() &&
-            l2Type.getRank() == 2 && l2Type.getDimSize(0) == *s0 &&
-            l2Type.getDimSize(1) == *s1;
-        bool sameBlock = putSizes.size() == 2 &&
+        bool wholeBuffer = putSizes.empty() && l2Type &&
+                           l2Type.getLayout().isIdentity() &&
+                           l2Type.getRank() == (int64_t)sizes.size() &&
+                           l2Type.getDimSize(0) == *s0 &&
+                           (flat || l2Type.getDimSize(1) == *s1);
+        bool sameBlock = putSizes.size() == sizes.size() &&
                          getConstantIntValue(putSizes[0]) == s0 &&
-                         getConstantIntValue(putSizes[1]) == s1;
+                         (flat || getConstantIntValue(putSizes[1]) == s1);
         if (!wholeBuffer && !sameBlock) {
           getOp.emitWarning("air-split-launch-for-padding: no L2 put that "
                             "sends this output block whole; not clipped");
@@ -739,8 +783,8 @@ public:
         }
 
         if (rows == 0 || cols == 0) {
-          eraseAsyncOp(getOp);
-          eraseAsyncOp(putOp);
+          outside.push_back(getOp);
+          outside.push_back(putOp);
           continue;
         }
 
@@ -748,15 +792,23 @@ public:
         SmallVector<OpFoldResult> clipped(2);
         clipped[dimM] = builder.getIndexAttr(rows);
         clipped[dimN] = builder.getIndexAttr(cols);
+        if (flat)
+          clipped.resize(1);
         getOp.setMixedSizes(clipped);
         if (wholeBuffer) {
-          putOp.setMixedOffsets(
-              {builder.getIndexAttr(0), builder.getIndexAttr(0)});
-          putOp.setMixedStrides(
-              {builder.getIndexAttr(*s1), builder.getIndexAttr(1)});
+          SmallVector<OpFoldResult> zeros(clipped.size(),
+                                          builder.getIndexAttr(0));
+          SmallVector<OpFoldResult> unit = {builder.getIndexAttr(*s1),
+                                            builder.getIndexAttr(1)};
+          if (flat)
+            unit.erase(unit.begin());
+          putOp.setMixedOffsets(zeros);
+          putOp.setMixedStrides(unit);
         }
         putOp.setMixedSizes(clipped);
       }
+      for (Operation *op : outside)
+        eraseAsyncOp(op);
     }
   }
 
@@ -915,28 +967,7 @@ public:
       auto padLoc = getEffectivePadLocation();
       auto opKind = detectOpKind(launchOp);
 
-      int64_t padDimIdxA = 0, padDimIdxB = -1;
-      if (padLoc == PadLocation::Memtile) {
-        if (opKind == OpKind::Channel) {
-          DenseMap<StringRef, unsigned> chanToArgIdxOrig;
-          launchOp.walk([&](air::ChannelPutOp putOp) {
-            if (putOp->getParentOfType<air::SegmentOp>())
-              return;
-            auto memrefType =
-                dyn_cast<BaseMemRefType>(putOp.getMemref().getType());
-            if (memrefType &&
-                getMemorySpace(memrefType) == air::MemorySpace::L3) {
-              unsigned argIdx = traceFuncArgIdx(putOp.getMemref());
-              chanToArgIdxOrig[putOp.getChanName()] = argIdx;
-            }
-          });
-          std::tie(padDimIdxA, padDimIdxB) =
-              inferL3PadDimIndices(launchOp, chanToArgIdxOrig);
-        } else {
-          std::tie(padDimIdxA, padDimIdxB) =
-              inferL3PadDimIndicesForDma(launchOp);
-        }
-      }
+      inferInputRoles(launchOp);
 
       auto applyPadding = [&](air::LaunchOp boundary, bool padM, bool padN) {
         if (opKind == OpKind::Channel)
@@ -952,10 +983,10 @@ public:
         } else {
           if (opKind == OpKind::Channel)
             addMemtilePaddingForChannels(boundary, padM, padN, mActualLast,
-                                         nActualLast, padDimIdxA, padDimIdxB);
+                                         nActualLast);
           else
             addMemtilePaddingForDma(boundary, padM, padN, mActualLast,
-                                    nActualLast, padDimIdxA, padDimIdxB);
+                                    nActualLast);
         }
       };
 
@@ -1073,12 +1104,8 @@ public:
 
       auto *terminator = origBody.getTerminator();
 
-      // Pre-compute pad dimension indices from the original launch using
-      // offset-based tracing. This must be done before cloning replaces
-      // block indices with constants.
-      auto padDims = inferL3PadDimIndicesForDma(launchOp);
-      int64_t aPadDim = padDims.first;
-      int64_t bPadDim = padDims.second;
+      // Before cloning replaces the block indices with constants.
+      inferInputRoles(launchOp);
 
       // Partition body ops into branch-invariant (hoistable) and
       // branch-varying (cloneable). An op is branch-varying if any of its
@@ -1150,12 +1177,10 @@ public:
           currentBlock->walk([&](DmaMemcpyNdOp dma) { dmas.push_back(dma); });
           for (auto dmaOp : dmas) {
             unsigned argIdx = traceFuncArgIdx(dmaOp.getSrcMemref());
-            if (argIdx > 1)
-              continue;
             if (skipInput(argIdx, padM, padN))
               continue;
 
-            bool isA = (argIdx == 0);
+            bool isA = roleOf(argIdx)->alongM;
             int64_t tileSize = isA ? tileM : tileN;
             int64_t actualLast = isA ? mActualLast : nActualLast;
 
@@ -1163,11 +1188,8 @@ public:
             if (srcSizes.empty())
               continue;
 
-            // Use pre-computed pad dimension from offset-based tracing.
-            int64_t padDimIdx = isA ? aPadDim : bPadDim;
-            // Fallback: if offset tracing didn't find a match, use dim 0.
-            if (padDimIdx < 0)
-              padDimIdx = 0;
+            // The pad dimension traced from the offsets, else dim 0.
+            int64_t padDimIdx = std::max<int64_t>(roleOf(argIdx)->l3PadDim, 0);
             if (padDimIdx >= (int64_t)srcSizes.size())
               continue;
 
@@ -1280,12 +1302,10 @@ public:
                               int64_t tileM, int64_t tileN) {
     launch.walk([&](air::DmaMemcpyNdOp dmaOp) {
       unsigned argIdx = traceFuncArgIdx(dmaOp.getSrcMemref());
-      if (argIdx > 1)
-        return;
       if (skipInput(argIdx, padM, padN))
         return;
 
-      bool isA = (argIdx == 0);
+      bool isA = roleOf(argIdx)->alongM;
       int64_t tileSize = isA ? tileM : tileN;
       int64_t actualLast = isA ? mActualLast : nActualLast;
 
@@ -1329,12 +1349,10 @@ public:
                                    int64_t tileM, int64_t tileN) {
     launch.walk([&](air::ChannelPutOp putOp) {
       unsigned argIdx = traceFuncArgIdx(putOp.getMemref());
-      if (argIdx > 1)
-        return;
       if (skipInput(argIdx, padM, padN))
         return;
 
-      bool isA = (argIdx == 0);
+      bool isA = roleOf(argIdx)->alongM;
       int64_t tileSize = isA ? tileM : tileN;
       int64_t actualLast = isA ? mActualLast : nActualLast;
 
@@ -1533,6 +1551,21 @@ public:
     getOp.erase();
   }
 
+  // Give `op`, which moves the whole of a rank-1 buffer without an access
+  // pattern, the pattern that says so (offset 0, the buffer's length, stride
+  // 1), for the padding to shrink. A rank-2 buffer has its own path (Step 5).
+  template <typename ChannelOp>
+  static void spellOutWholeBuffer(ChannelOp op) {
+    auto type = dyn_cast<MemRefType>(op.getMemref().getType());
+    if (!op.getMixedSizes().empty() || !type || type.getRank() != 1 ||
+        !type.hasStaticShape())
+      return;
+    OpBuilder builder(op);
+    op.setMixedOffsets({builder.getIndexAttr(0)});
+    op.setMixedSizes({builder.getIndexAttr(type.getDimSize(0))});
+    op.setMixedStrides({builder.getIndexAttr(1)});
+  }
+
   // Pads `putOp`, an L2->L1 put from an L2 buffer with known padding `pad`.
   // The pattern dimension that walks pad.dim is cut to the rows inside the
   // matrix, counted from where the put starts, and the rest is zero padded.
@@ -1570,9 +1603,8 @@ public:
   }
 
   void addMemtilePaddingForChannels(air::LaunchOp launch, bool padM, bool padN,
-                                    int64_t mActualLast, int64_t nActualLast,
-                                    int64_t padDimIdxA, int64_t padDimIdxB) {
-    // Step 1: Build mapping from L3 channel names to input type (A=0, B=1).
+                                    int64_t mActualLast, int64_t nActualLast) {
+    // Step 1: Build mapping from L3 channel names to the inputs they read.
     DenseMap<StringRef, unsigned> chanToArgIdx;
     launch.walk([&](air::ChannelPutOp putOp) {
       if (putOp->getParentOfType<air::SegmentOp>())
@@ -1600,6 +1632,91 @@ public:
       }
       l3Puts[{putOp.getChanName(), shimIdx}].push_back(putOp);
     });
+
+    // Where each L3->L2 put starts along its padded dimension, relative to
+    // the first of its channel: from the constant parts of their offsets
+    // there, when they share the rest. A channel can split its tile along
+    // another dimension (K), and then its shims all start at 0.
+    DenseMap<Operation *, int64_t> startInTile;
+    DenseMap<Operation *, OpFoldResult> firstOffset;
+    {
+      llvm::MapVector<StringRef,
+                      SmallVector<std::tuple<Operation *, Value, int64_t>>>
+          byChannel;
+      launch.walk([&](air::ChannelPutOp putOp) {
+        if (putOp->getParentOfType<air::SegmentOp>() ||
+            !chanToArgIdx.count(putOp.getChanName()))
+          return;
+        unsigned argIdx = chanToArgIdx.lookup(putOp.getChanName());
+        if (!roleOf(argIdx))
+          return;
+        auto offsets = putOp.getMixedOffsets();
+        auto strides = putOp.getMixedStrides();
+        int64_t d = l3PadDimOf(argIdx, offsets.size());
+        if (d < 0 || d >= (int64_t)offsets.size() ||
+            d >= (int64_t)strides.size())
+          return;
+        // A put that repeats along the dimension (stride 0) does not move
+        // along it.
+        auto stride = getConstantIntValue(strides[d]);
+        if (!stride || *stride == 0)
+          return;
+        auto [base, c] = splitOffset(offsets[d]);
+        byChannel[putOp.getChanName()].push_back({putOp, base, c});
+      });
+      for (auto &[name, puts] : byChannel) {
+        Value base = std::get<1>(puts.front());
+        if (llvm::any_of(puts, [&](auto &p) { return std::get<1>(p) != base; }))
+          continue;
+        auto &firstPut = *llvm::min_element(puts, [](auto &a, auto &b) {
+          return std::get<2>(a) < std::get<2>(b);
+        });
+        int64_t first = std::get<2>(firstPut);
+        auto firstOp = cast<air::ChannelPutOp>(std::get<0>(firstPut));
+        unsigned argIdx = chanToArgIdx.lookup(name);
+        int64_t d = l3PadDimOf(argIdx, firstOp.getMixedOffsets().size());
+        for (auto &[op, b, c] : puts) {
+          startInTile[op] = c - first;
+          firstOffset[op] = firstOp.getMixedOffsets()[d];
+        }
+      }
+    }
+
+    // A shim whose part of the tile lies entirely outside the matrix reads
+    // the tile's first part instead, as the first shim does (cut as that one
+    // is): it moves data inside the matrix, and its DMAs and locks stay as
+    // they are. Its cores compute outputs that are not stored.
+    DenseSet<std::pair<StringRef, int64_t>> outsideShims;
+    DominanceInfo dominance(launch);
+    for (auto &[key, puts] : l3Puts) {
+      unsigned argIdx = chanToArgIdx.lookup(key.first);
+      if (skipInput(argIdx, padM, padN))
+        continue;
+      int64_t actualLast = roleOf(argIdx)->alongM ? mActualLast : nActualLast;
+      auto outside = [&](air::ChannelPutOp put) {
+        auto start = startInTile.find(put);
+        if (start == startInTile.end() || start->second < actualLast)
+          return false;
+        // The first part's offset must be in scope at the put.
+        auto v = dyn_cast<Value>(firstOffset.lookup(put));
+        return !v || dominance.properlyDominates(v, put);
+      };
+      if (puts.empty() || !llvm::all_of(puts, outside))
+        continue;
+      for (air::ChannelPutOp put : puts) {
+        SmallVector<OpFoldResult> offsets = put.getMixedOffsets();
+        offsets[l3PadDimOf(argIdx, offsets.size())] = firstOffset.lookup(put);
+        put.setMixedOffsets(offsets);
+      }
+      outsideShims.insert(key);
+    }
+    auto effectiveShim = [&](air::ChannelInterface op) -> int64_t {
+      int64_t shim = 0;
+      if (!op.getIndices().empty())
+        if (auto idx = getConstantIntValue(op.getIndices()[0]))
+          shim = *idx;
+      return outsideShims.contains({op.getChanName(), shim}) ? 0 : shim;
+    };
 
     // Step 2: Map L2 buffers to their source input via segment-level gets,
     // and, where an L3->L2 put shows it, to their padding.
@@ -1630,10 +1747,11 @@ public:
       if (!indices.empty()) {
         auto shimIdxOpt = getConstantIntValue(indices[0]);
         if (shimIdxOpt)
-          l2BufToShimIdx[getOp.getMemref()] = *shimIdxOpt;
+          l2BufToShimIdx[getOp.getMemref()] =
+              effectiveShim(cast<air::ChannelInterface>(getOp.getOperation()));
       }
       int64_t shimIdx = l2BufToShimIdx.lookup(getOp.getMemref());
-      if (argIdx > 1)
+      if (!roleOf(argIdx))
         return;
       // Padding a buffer filled out of order would need the padded dimension
       // traced through the get's pattern, which is not done: such a buffer
@@ -1652,16 +1770,17 @@ public:
           reject(it->second);
         return;
       }
-      bool isA = argIdx == 0;
+      bool isA = roleOf(argIdx)->alongM;
       // A channel can carry several transfers into the buffer (the steps of
       // a K loop, then its partial last step). The first one that covers the
       // whole padded dimension is used.
+      int64_t ownShim = 0;
+      if (!indices.empty())
+        if (auto idx = getConstantIntValue(indices[0]))
+          ownShim = *idx;
       for (air::ChannelPutOp put :
-           l3Puts.lookup({getOp.getChanName(), shimIdx})) {
-        int64_t padDimIdx =
-            isA ? padDimIdxA
-                : (padDimIdxB >= 0 ? padDimIdxB
-                                   : (int64_t)put.getMixedSizes().size() - 1);
+           l3Puts.lookup({getOp.getChanName(), ownShim})) {
+        int64_t padDimIdx = l3PadDimOf(argIdx, put.getMixedSizes().size());
         if (auto info = l2PadInfo(
                 put, dyn_cast<MemRefType>(getOp.getMemref().getType()),
                 padDimIdx, shimIdx, isA ? mActualLast : nActualLast)) {
@@ -1686,13 +1805,15 @@ public:
       unsigned argIdx = it->second;
       if (skipInput(argIdx, padM, padN))
         return;
-      bool isA = (argIdx == 0);
+      bool isA = roleOf(argIdx)->alongM;
 
       auto shimIt = l2BufToShimIdx.find(srcBuf);
       if (shimIt == l2BufToShimIdx.end())
         return;
       int64_t shimIdx = shimIt->second;
 
+      if (l2BufToPad.count(srcBuf))
+        spellOutWholeBuffer(putOp);
       auto sizes = putOp.getMixedSizes();
       auto strides = putOp.getMixedStrides();
       if (sizes.empty() || strides.empty())
@@ -1771,11 +1892,11 @@ public:
       unsigned argIdx = chanToArgIdx.lookup(putOp.getChanName());
       if (skipInput(argIdx, padM, padN))
         return;
-      bool isA = (argIdx == 0);
 
       auto info = computeShimPadInfo(
-          cast<air::ChannelInterface>(putOp.getOperation()), isA, mActualLast,
-          nActualLast, padDimIdxA, padDimIdxB);
+          cast<air::ChannelInterface>(putOp.getOperation()), argIdx,
+          mActualLast, nActualLast,
+          effectiveShim(cast<air::ChannelInterface>(putOp.getOperation())));
       if (!info || info->actualForShim >= info->chunkSize ||
           info->actualForShim <= 0)
         return;
@@ -1795,6 +1916,8 @@ public:
       unsigned argIdx = chanToArgIdx.lookup(getOp.getChanName());
       if (skipInput(argIdx, padM, padN))
         return;
+      if (l2BufToPad.count(getOp.getMemref()))
+        spellOutWholeBuffer(getOp);
       if (!getOp.getMixedSizes().empty()) {
         // A get that fills part of the buffer (the partial last step of a K
         // loop). Its rows past the matrix, which the put no longer sends,
@@ -1804,7 +1927,7 @@ public:
           getsToCut.push_back({getOp, padIt->second});
         return;
       }
-      bool isA = (argIdx == 0);
+      bool isA = roleOf(argIdx)->alongM;
       auto memrefType = dyn_cast<MemRefType>(getOp.getMemref().getType());
       if (!memrefType || memrefType.getRank() < 2)
         return;
@@ -1880,8 +2003,7 @@ public:
   }
 
   void addMemtilePaddingForDma(air::LaunchOp launch, bool padM, bool padN,
-                               int64_t mActualLast, int64_t nActualLast,
-                               int64_t padDimIdxA, int64_t padDimIdxB) {
+                               int64_t mActualLast, int64_t nActualLast) {
     // Step 1: Map L3->L2 DMAs to arg indices.
     DenseMap<Value, unsigned> l2BufToArgIdx;
     launch.walk([&](air::DmaMemcpyNdOp dmaOp) {
@@ -1928,7 +2050,7 @@ public:
       unsigned argIdx = argIt->second;
       if (skipInput(argIdx, padM, padN))
         return;
-      bool isA = (argIdx == 0);
+      bool isA = roleOf(argIdx)->alongM;
 
       int64_t dimActualLast = isA ? mActualLast : nActualLast;
 
@@ -1937,9 +2059,7 @@ public:
       if (sizes.empty() || strides.empty())
         return;
 
-      int64_t l2l1PadDimIdx =
-          isA ? padDimIdxA
-              : (padDimIdxB >= 0 ? padDimIdxB : ((int64_t)sizes.size() - 1));
+      int64_t l2l1PadDimIdx = l3PadDimOf(argIdx, sizes.size());
       if (l2l1PadDimIdx < 0 || l2l1PadDimIdx >= (int64_t)sizes.size())
         return;
 
@@ -1987,10 +2107,9 @@ public:
       unsigned argIdx = traceFuncArgIdx(dmaOp.getSrcMemref());
       if (skipInput(argIdx, padM, padN))
         return;
-      bool isA = (argIdx == 0);
 
-      auto info = computeShimPadInfoForDma(dmaOp, isA, mActualLast, nActualLast,
-                                           padDimIdxA, padDimIdxB);
+      auto info =
+          computeShimPadInfoForDma(dmaOp, argIdx, mActualLast, nActualLast);
       if (!info || info->actualForShim >= info->chunkSize ||
           info->actualForShim <= 0)
         return;
@@ -2032,7 +2151,7 @@ public:
       unsigned argIdx = argIt->second;
       if (skipInput(argIdx, padM, padN))
         return;
-      bool isA = (argIdx == 0);
+      bool isA = roleOf(argIdx)->alongM;
 
       auto memrefType = dyn_cast<MemRefType>(dmaOp.getDstMemref().getType());
       if (!memrefType || memrefType.getRank() < 2)

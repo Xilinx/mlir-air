@@ -23,6 +23,7 @@ module {
   air.channel @channel_A_l2l1_3 [1, 1] {broadcast_shape = [1, 4]}
   air.channel @channel_B_l3 [1, 1]
   air.channel @channel_C [1, 1]
+  air.channel @a_l3 [2, 1]
 
   func.func @matmul_split_l2(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>, %arg2: memref<*xf32>) {
     %c1 = arith.constant 1 : index
@@ -90,15 +91,43 @@ module {
     }
     return
   }
+
+  func.func @m_in_dim1(%a: memref<*xbf16>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    air.launch (%i, %j, %k) in (%si=%c2, %sj=%c1, %sk=%c1) args(%aa=%a) : memref<*xbf16> attributes {air.actual_sizes = array<i64: 100, 0, 1>, air.tile_sizes = array<i64: 64, 1>} {
+      %c0 = arith.constant 0 : index
+      %c1_0 = arith.constant 1 : index
+      %c16 = arith.constant 16 : index
+      %c32 = arith.constant 32 : index
+      %c64 = arith.constant 64 : index
+      %c128 = arith.constant 128 : index
+      %off = arith.muli %i, %c64 : index
+      %off1 = arith.addi %off, %c32 : index
+      %p1 = air.channel.put async @a_l3[%c1_0, %c0] (%aa[%c0, %off1] [%c16, %c32] [%c128, %c1_0]) : (memref<*xbf16>)
+      %p0 = air.channel.put async @a_l3[%c0, %c0] (%aa[%c0, %off] [%c16, %c32] [%c128, %c1_0]) : (memref<*xbf16>)
+      air.segment @seg {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %b0 = memref.alloc() : memref<16x32xbf16, 1 : i32>
+        %b1 = memref.alloc() : memref<16x32xbf16, 1 : i32>
+        %g0 = air.channel.get async @a_l3[%c0_s, %c0_s] (%b0[] [] []) : (memref<16x32xbf16, 1 : i32>)
+        %g1 = air.channel.get async @a_l3[%c1_s, %c0_s] (%b1[] [] []) : (memref<16x32xbf16, 1 : i32>)
+      }
+    }
+    return
+  }
 }
 
 // CHECK-LABEL: func.func @matmul_split_l2
-// M-boundary L3->L2: shims 0, 1 and 3 keep 16 rows, shim 2 reads 12.
-// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c64
+// M-boundary L3->L2: shims 0 and 1 keep 16 rows, shim 2 reads 12. Shim 3,
+// past the matrix, reads the tile's first 16 rows, as shim 0 does, instead
+// of 16 rows past the end of A.
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[FIRST:[0-9]+]], {{.*}}] [%c16{{[_0-9]*}}, %c64
 // CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c64
 // CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c2{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [12, %c64
-// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c3{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c64
-// Its L2 buffer takes the 12 rows; the others are written whole.
+// CHECK: channel.put {{.*}} @channel_A_l3_m_boundary[%c3{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%[[FIRST]], {{.*}}] [%c16{{[_0-9]*}}, %c64
+// Shim 2's L2 buffer takes the 12 rows; the others are written whole.
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[] [] [])
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[] [] [])
 // CHECK: channel.get {{.*}} @channel_A_l3_m_boundary[%c2{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c12{{[_0-9]*}}, %c64{{[_0-9]*}}] [%c64{{[_0-9]*}}, %c1
@@ -110,3 +139,12 @@ module {
 // CHECK: @channel_A_l2l1_1_m_boundary[] {{.*}} [%c8{{[_0-9]*}}, %c16{{[_0-9]*}}, %c8{{[_0-9]*}}] {{.*}} {id = 13 : i32}
 // CHECK: @channel_A_l2l1_2_m_boundary[] {{.*}} [%c8{{[_0-9]*}}, 12, %c8{{[_0-9]*}}] {{.*}} pad_after = array<i32: 0, 4, 0>
 // CHECK: @channel_A_l2l1_3_m_boundary[] {{.*}} {id = 15 : i32}
+
+// A's M runs along its pattern's dimension 1, and its part 1 (offset
+// tile + 32) is put before part 0 (the tile's offset itself): the padded
+// dimension is the one part 0 shows. Of the last tile's 36 columns, part 1
+// gets 4.
+// CHECK-LABEL: func.func @m_in_dim1
+// CHECK: channel.put {{.*}} @a_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, 4]
+// CHECK: channel.put {{.*}} @a_l3_m_boundary[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] {{.*}} [%c16{{[_0-9]*}}, %c32
+// CHECK: channel.get {{.*}} @a_l3_m_boundary[%c1{{[_0-9]*}}, %c0{{[_0-9]*}}] (%{{.*}}[%c0{{[_0-9]*}}, %c0{{[_0-9]*}}] [%c16{{[_0-9]*}}, %c4

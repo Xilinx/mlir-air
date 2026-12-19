@@ -21,9 +21,9 @@ PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 DECODE_DRIVER  := $(srcdir)/fused_decode.py
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 # Per-kernel -O is LOAD-BEARING (do not use one -O for all):
-#   proj_qmm/glu MUST be -O2; attn_qk/attn_kv MUST be -O1.
+#   proj_qmm MUST be -O2; attn_qk/attn_kv MUST be -O1.
 #   attn_qk/attn_kv at -O2 hit a do-while deadlock, so they must stay -O1.
-NONATTN_KERNELS := proj_qmm glu   # object .o, -O2
+NONATTN_KERNELS := proj_qmm   # object .o, -O2
 ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 PEANO_KBASE    := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
@@ -53,14 +53,6 @@ PROJ_RC_CACHE  ?= 1
 DECODE_ENV     := LM_HEAD=0 NLAYERS=1 DECODE_GOLDEN=1 \
                   PROJ_RC_CACHE=$(PROJ_RC_CACHE) \
                   $(if $(UNI_LM),UNI_LM=$(UNI_LM),)
-
-# GLU_SLICE is derived from this model's own egress-round parity, not looked up,
-# so a header copied from another model can disagree with the IR -- silently, at
-# runtime. Hand the builder's value to the kernel compile; glu.cc asserts on it.
-# Empty (and the assert inert) if the query fails, so this cannot break a build
-# that works today.
-GLU_SLICE_EXPECTED := $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=GLU_SLICE python3 $(DECODE_DRIVER) 2>/dev/null)
-PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPECTED))
 
 KERNEL_DIR      := $(srcdir)
 KERNEL_SRC_DIRS := $(srcdir)/kernels

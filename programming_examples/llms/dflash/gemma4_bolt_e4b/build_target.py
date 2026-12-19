@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Build the Gemma4-E4B eight-token decoder: kernels, then the graph
-(b8_graph.py, attention_graph.py) through aircc. With --check-existing an
+"""Build the Gemma4-E4B eight-token decoder: the graph (b8_graph.py,
+attention_graph.py) through aircc. With --check-existing an
 existing build of the same sources and tools is kept.
 
   python3 build_target.py --output DIR [--layers N] [--check-existing]
@@ -12,7 +12,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -22,54 +21,24 @@ from common.build_identity import build_identity, check_existing, digest
 
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parents[2]
-FUSED = EXAMPLES / "fused_decode"
-KERNELS = {
-    "attn_b8.o": HERE / "kernels/attn_b8.cc",
-}
 ARTIFACTS = ("decode.xclbin", "decode.txn.h")
 
 
 def identity():
     """The shared decoder identity (fused_decode, common kernels, tools) and
-    this example's graph and kernel sources."""
+    this example's graph sources."""
     ident = build_identity("decoder", HERE)
-    own = ["b8_config.py", "b8_graph.py", "attention_graph.py", "build_target.py"]
-    own += [str(p.relative_to(HERE)) for p in sorted((HERE / "kernels").glob("*"))]
+    own = [
+        "b8_config.py",
+        "b8_graph.py",
+        "attention_graph.py",
+        "attention_ops.py",
+        "build_target.py",
+    ]
     ident["sources"].update(
         {str((HERE / n).relative_to(EXAMPLES)): digest(HERE / n) for n in own}
     )
     return ident
-
-
-def compile_kernels(out, fd):
-    clang = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin/clang++"
-    flags = [
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-Wno-parentheses",
-        "-Wno-attributes",
-        "-Wno-macro-redefined",
-        "-Wno-empty-body",
-        "-Wno-deprecated-declarations",
-        "-DNDEBUG",
-        "-DMODEL_TYPE=GEMMA4_E4B",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        f"-DGLU_SLICE_EXPECTED={fd.GLU_SLICE}",
-        "-DDECODE_ROUND_NEAREST",
-        "-I" + str(Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"),
-        "-I" + str(FUSED / "kernels"),
-        "-I" + str(FUSED / "models"),
-        "-I" + str(EXAMPLES),
-        "-O2",
-    ]
-    cmds = []
-    for obj, src in KERNELS.items():
-        cmd = [str(clang), *flags, "-c", str(src), "-o", str(out / obj)]
-        print("compiling", obj, flush=True)
-        subprocess.run(cmd, check=True)
-        cmds.append(cmd)
-    return cmds
 
 
 def main():
@@ -106,7 +75,6 @@ def main():
     work = out / f"compile_L{cfg.build_length}"
     work.mkdir(parents=True, exist_ok=False)
     layout = b8_config.load_layout(cfg)
-    cmds = compile_kernels(work, layout)
 
     import b8_graph
     from attention_graph import GemmaAttention
@@ -143,7 +111,6 @@ def main():
                 artifacts={n: digest(out / n) for n in ARTIFACTS},
                 config=layout.ABI["config"],
                 abi=layout.ABI,
-                commands=cmds,
             ),
             indent=2,
         )

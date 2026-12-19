@@ -206,6 +206,8 @@ _MODEL_DEFAULTS = dict(
     DECODE_STACK=10240,
     # Decode layers per weight BO; 0 = one buffer for all of them.
     DECODE_WGROUP=0,
+    # The GLU's gate activation: "silu", or "gelu" by its lookup table.
+    ACTIVATION="silu",
 )
 
 _MODELS = {
@@ -241,6 +243,7 @@ _MODELS = {
     #   NBI_PH = [M, D, 2*INTER, D]/ROW_BLOCK = [128,80,640,80] -> /16 = [8,5,40,5]
     #   J2P = NBJ/2, NBJ = [K,DQ,K,INTER]/COL_BLOCK = [10,8,10,40] -> [5,4,5,20]
     "gemma3-4b": dict(
+        ACTIVATION="gelu",
         K=2560,
         M=4096,  # DQ+DK+DV = 2048+1024+1024
         DH_A=256,
@@ -621,6 +624,9 @@ _MODELS["llama-3.1-8b-dflash-drafter"] = dict(
 # Model-specific arithmetic is selected by the corresponding kernel header.
 _MODELS["granite-3.3-2b"] = dict(
     _MODELS["llama-3.2-1b"],
+    # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
+    # GLU kernel rounded downward
+    GLU_ROUNDING="downward",
     RMS_EPS=1e-5,
     RESIDUAL_MULTIPLIER=0.22,
     VOCAB_SIZE=49159,
@@ -674,6 +680,9 @@ _MODELS["olmo2-1b"] = dict(
 )
 _MODELS["openelm-1b"] = dict(
     _MODELS["llama-3.2-1b"],
+    # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
+    # GLU kernel rounded downward
+    GLU_ROUNDING="downward",
     HAS_QK_NORM=True,
     RMS_WEIGHT_LAST=True,
     VOCAB_SIZE=32000,
@@ -706,6 +715,9 @@ _MODELS["phi2-local"] = dict(
 )
 _MODELS["mistral7b-v03"] = dict(
     _MODELS["llama-3.1-8b"],
+    # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
+    # GLU kernel rounded downward
+    GLU_ROUNDING="downward",
     RMS_EPS=1e-5,
     VOCAB_SIZE=32768,
     UNI_DEC=32,
@@ -724,6 +736,7 @@ _MODELS["mistral7b-v03"] = dict(
 #   J2P = [2560, 4096, 2560, 10240]/(2*256)   = [5, 8, 5, 20]
 _MODELS["gemma4-e4b-b8"] = dict(
     _MODELS["qwen3-4b"],
+    ACTIVATION="gelu",
     I2P=[12, 5, 40, 5],
     J2P=[5, 8, 5, 20],
     VOCAB_SIZE=266240,
@@ -739,6 +752,7 @@ _MODELS["gemma4-e4b-b8"] = dict(
 #   I2P[2] = 2*5120/(32*16) = 20, J2P[3] = 5120/(2*256) = 10
 _MODELS["gemma4-e4b-dflash-draft"] = dict(
     _MODELS["gemma4-e4b-b8"],
+    ACTIVATION="silu",
     I2P=[12, 5, 20, 5],
     J2P=[5, 8, 5, 10],
     UNI_DEC=5,
@@ -1574,7 +1588,7 @@ GATEUP_REFEED = REFEED[GATEUP_PHASE]  # ph2 X re-feeds (32)
 # GLU (gate-up id8) -- FAITHFUL: the strip demux delivers gate-up DIRECTLY to the
 # GLU compute tile (reproducer packet_flow(8) keep=false: mem_1_1 DMA5 -> tile_5_2
 # DMA0; NO relay). The GLU x buffer is 1024 = TWO stripped demux packets (512 each)
-# = [up 512 | gate 512]; glu_aie -> silu(gate)*up -> 512. 16 slices -> 8192.
+# = [up 512 | gate 512]; the GLU -> act(gate)*up -> 512. 16 slices -> 8192.
 # The gate-up phase (ph2 of the 4-phase proj) is what feeds the GLU herd; its id is
 # whatever DEST assigns to that phase. Derive it rather than hardcoding a value --
 # the ids are routing labels, not semantics, and mlir-aie #3429 (exact subcube cover)
@@ -1646,6 +1660,8 @@ CONV_ST_LAYER = 2 * CONV_DIM if CONV_MIXER else 0
 from kv_bos import BO_REACH_ELEMS, kv_groups
 from rms_core import layer_norm, residual_add, rms_norm
 from rope_core import phi_rope, rope_compute, zero_qkv
+import act_lut
+import glu_core
 from shortconv import shortconv_compute, shortconv_stage
 
 
@@ -1939,12 +1955,9 @@ def build_module():
         flush_row = _kernel(
             "proj_qmm_flush_row", [yacc_l1, ypair_l1, i32], "proj_qmm.o"
         )
-        # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
-        # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
+        # phi-2's GLU: glu_aie(hid, x, arm, slice), its own kernel
         if MODEL.get("PARALLEL_RESIDUAL"):
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        else:
-            glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
 
         # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
         # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
@@ -4362,7 +4375,7 @@ def build_module():
 
                 # ===== GLU compute tile (reproducer tile_5_2): silu(gate)*up =====
                 # gate-up (id8) demux dest -> relay memtile (strip demux already
-                # delivered pure 512) -> toGlu -> GLU herd: glu_aie512 on each 512
+                # delivered pure 512) -> toGlu -> GLU herd: the GLU on each 512
                 # round [up 256 | gate 256] -> 256. 32 slices. -> down memtile.
                 if GLU_DEST >= 0:
 
@@ -4371,12 +4384,22 @@ def build_module():
                     # stalling on gate-up (id8) never produced in vocab mode.
                     _arm_glu = _seg_arm
 
+                    # phi-2's GLU is its own kernel; the others' are inline
+                    _glu_kind = (
+                        dict(link_with="glu.o")
+                        if MODEL.get("PARALLEL_RESIDUAL")
+                        else dict(
+                            rounding_mode=MODEL.get(
+                                "GLU_ROUNDING", MODEL.get("ROUNDING", "downward")
+                            )
+                        )
+                    )
                     _glu_h = air_api.herd(
                         range(1),
                         name="glu",
                         at=(GLU_PCOL, 3),
-                        link_with="glu.o",
                         params=[air_api.rtp(_arm_glu)],
+                        **_glu_kind,
                     )
 
                     @_glu_h.body
@@ -4384,7 +4407,7 @@ def build_module():
                         _arm = _glu_h.params[0].value
 
                         def _dec():
-                            # FAITHFUL 2-slot ring (reproducer core_5_2: TWO glu_aie
+                            # FAITHFUL 2-slot ring (reproducer core_5_2: TWO GLU
                             # calls per loop iter, ping x_0/hid_0 + pong x_1/hid_1).
                             # Two distinct allocs per iter give air-to-aie a 2-deep
                             # S2MM/MM2S ring (lock init 2), matching tile_5_2 -- a
@@ -4394,13 +4417,17 @@ def build_module():
                                     [GLU_SLICE],
                                     api_types.bf16,
                                     scope=_glu_h.private(),
+                                    vector=glu_core.LANES,
                                 )
                                 # get 1024 = TWO stripped demux packets DIRECTLY from
                                 # the id-demux dest (reproducer mem_1_1 DMA5 ->
                                 # tile_5_2 DMA0); no relay.
                                 _CH["outY"].get(gx[0:GLU_SLICE], indices=[0, GLU_DEST])
                                 gh = air_api.alloc(
-                                    [GLU_HID], api_types.bf16, scope=_glu_h.private()
+                                    [GLU_HID],
+                                    api_types.bf16,
+                                    scope=_glu_h.private(),
+                                    vector=glu_core.LANES,
                                 )
                                 if MODEL.get("PARALLEL_RESIDUAL"):
                                     glu_aie(
@@ -4411,8 +4438,12 @@ def build_module():
                                             i32, materialize_index(slice_id)
                                         ),
                                     )
+                                elif MODEL["ACTIVATION"] == "gelu":
+                                    glu_core.lut_glu(
+                                        act_lut.GELU, gh, 0, gx, 0, GLU_HID, GLU_HID
+                                    )
                                 else:
-                                    glu_aie(gh, gx, _arm)
+                                    glu_core.silu_glu(gh, 0, gx, 0, GLU_HID, GLU_HID)
                                 _CH["gluOut"].put(gh[0:GLU_HID])
                                 air_api.dealloc(gx)
                                 air_api.dealloc(gh)
@@ -5255,10 +5286,9 @@ def build_module():
 
 
 def run():
-    # Print a module-level constant and stop, so a Makefile can hand the kernel
-    # compile the builder's own value (see glu.cc's GLU_SLICE_EXPECTED). Inert
-    # unless set, and deliberately before the import below: this must stay
-    # runnable without XRT.
+    # Print a module-level constant and stop, so a Makefile can hand a build
+    # step the builder's own value. Inert unless set, and deliberately before
+    # the import below: this must stay runnable without XRT.
     _const = _os.environ.get("FUSED_DECODE_PRINT_CONST")
     if _const:
         print(globals()[_const])

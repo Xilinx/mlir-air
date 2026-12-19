@@ -52,7 +52,7 @@ AIEOPT_DIR    := $(shell realpath $(dir $(shell which aie-opt))/..)
 # Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/
 # glu -O2; attn_qk/attn_kv inline .ll -O1. Phi-4-mini differs only by
 # -DMODEL_TYPE=PHI4_4B (the header sets the dims, DH=128, ATTN_IMPL, vocab).
-NONATTN_KERNELS := proj_qmm glu
+NONATTN_KERNELS := proj_qmm
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
@@ -70,14 +70,6 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # 1B default (14) is not even a divisor and would deadlock the Phi-4-mini vocab wave.
 DECODE_ENV := DECODE_MODEL=phi4-mini UNIFIED=1 LM_HEAD=0 \
               NLAYERS=1 DECODE_GOLDEN=1
-
-# GLU_SLICE is derived from this model's own egress-round parity, not looked up,
-# so a header copied from another model can disagree with the IR -- silently, at
-# runtime. Hand the builder's value to the kernel compile; glu.cc asserts on it.
-# Empty (and the assert inert) if the query fails, so this cannot break a build
-# that works today.
-GLU_SLICE_EXPECTED := $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=GLU_SLICE python3 $(DECODE_DRIVER) 2>/dev/null)
-PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPECTED))
 
 KERNEL_DIR      := $(DEC)
 KERNEL_SRC_DIRS := $(DEC)/kernels

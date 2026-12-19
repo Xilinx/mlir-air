@@ -63,11 +63,6 @@ def main():
     save()
     try:
         run(["make", "-C", str(FUSED), "preflight-llvm-link"])
-        glu = subprocess.check_output(
-            [os.sys.executable, str(FUSED / "fused_decode.py")],
-            env=dict(env, FUSED_DECODE_PRINT_CONST="GLU_SLICE"),
-            text=True,
-        ).strip()
         flags = [
             os.environ["PEANO_INSTALL_DIR"] + "/bin/clang++",
             "-std=c++20",
@@ -78,14 +73,13 @@ def main():
             "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
             # As the upstream decode's Makefile builds them.
             "-DDECODE_ROUND_NEAREST",
-            "-DGLU_SLICE_EXPECTED=" + glu,
             "-I" + os.environ["MLIR_AIE_INSTALL_DIR"] + "/include",
             "-I" + str(FUSED / "kernels"),
             "-I" + str(FUSED / "models"),
         ]
         objects = out / "objects"
         objects.mkdir()
-        for name in ("proj_qmm", "glu", "attn_qk", "attn_kv"):
+        for name in ("proj_qmm", "attn_qk", "attn_kv"):
             attn = name.startswith("attn_")
             dest = objects / (name + (".ll" if attn else ".o"))
             run(

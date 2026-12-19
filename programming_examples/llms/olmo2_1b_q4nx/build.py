@@ -68,7 +68,6 @@ def build_decode_kernels(out, capacity=1024):
         "-DNDEBUG",
         "-DMODEL_TYPE=OLMO2_1B",
         "-D__AIE_API_AIE_ADF_HPP__",
-        "-DGLU_SLICE_EXPECTED=1024",
         "-I",
         Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include",
         "-I",
