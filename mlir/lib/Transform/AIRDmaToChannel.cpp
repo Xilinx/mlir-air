@@ -368,6 +368,26 @@ static SmallVector<Value> visibleTokens(ArrayRef<Operation *> ops, Block *blk) {
   return tokens;
 }
 
+// Whether `op` reads a non-token value defined in its air hierarchy that
+// `remap` has no clone of, as an operand or in its regions.
+static bool readsUnclonedValue(Operation *op, IRMapping &remap) {
+  auto hier = op->getParentOfType<air::HierarchyInterface>();
+  if (!hier)
+    return false;
+  auto uncloned = [&](Value v) {
+    if (isa<air::AsyncTokenType>(v.getType()) || remap.contains(v))
+      return false;
+    Operation *owner = v.getParentRegion()->getParentOp();
+    return owner == hier.getOperation() || hier->isProperAncestor(owner);
+  };
+  if (llvm::any_of(op->getOperands(), uncloned))
+    return true;
+  bool found = false;
+  visitUsedValuesDefinedAbove(
+      op->getRegions(), [&](OpOperand *use) { found |= uncloned(use->get()); });
+  return found;
+}
+
 // Clone ops in a block.
 SmallVector<Operation *> air::cloneOpsInBlock(Block *blk, OpBuilder &builder,
                                               IRMapping &remap) {
@@ -437,10 +457,14 @@ SmallVector<Operation *> air::cloneOpsInBlock(Block *blk, OpBuilder &builder,
       // condition checks for zero).
       o.emitOpError("cannot be hoisted out of the condition that guards it: "
                     "it is not speculatable");
-    } else if (!air::isEffectFree(&o) && !isa<air::WaitAllOp>(o)) {
+    } else if ((!air::isEffectFree(&o) && !isa<air::WaitAllOp>(o)) ||
+               (isa<air::ExecuteOp>(o) && readsUnclonedValue(&o, remap))) {
       // Ops with memory effects are not repeated in the hoisted code.
       // Effect-free ops are cloned even when they are not speculatable (e.g.
-      // arith.divsi), since the hoisted ops may use their results.
+      // arith.divsi), since the hoisted ops may use their results. A pure
+      // air.execute that reads a value the hoisted code has no clone of (a
+      // memref.view of a buffer the hierarchy allocates) keeps only its
+      // dependencies.
       if (air::isAsyncOp(&o)) {
         auto wa_op = air::replaceAsyncOpWithWaitAll(builder, remap, &o, false);
         wa_op->setAttr("hoist", StringAttr::get(o.getContext(), "dep"));

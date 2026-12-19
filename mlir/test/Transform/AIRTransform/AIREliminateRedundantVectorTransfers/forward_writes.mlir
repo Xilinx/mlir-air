@@ -123,6 +123,55 @@ func.func @unread(%m: memref<4xf32>, %w: vector<4xf32>) {
   return
 }
 
+// A write before a loop or branch reaches a read in its body when nothing in
+// the loop or branch may write the allocation: a value kept in a buffer
+// across a loop stays in registers, and the allocation goes.
+// CHECK-LABEL: @into_loop
+// CHECK-SAME: (%[[W:.*]]: vector<4xf32>, %[[M:.*]]: memref<4xf32>, %{{.*}}: i1)
+// CHECK-NOT: vector.transfer_write
+// CHECK: scf.for
+// CHECK: scf.if
+// CHECK-NOT: vector.transfer_read
+// CHECK: vector.transfer_write %[[W]], %[[M]]
+// CHECK-NOT: vector.transfer
+func.func @into_loop(%w: vector<4xf32>, %m: memref<4xf32>, %c: i1) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %p = arith.constant 0.0 : f32
+  %a = memref.alloc() : memref<4xf32>
+  vector.transfer_write %w, %a[%c0] {in_bounds = [true]} : vector<4xf32>, memref<4xf32>
+  scf.for %i = %c0 to %c4 step %c1 {
+    scf.if %c {
+      %r = vector.transfer_read %a[%c0], %p {in_bounds = [true]} : memref<4xf32>, vector<4xf32>
+      vector.transfer_write %r, %m[%c0] {in_bounds = [true]} : vector<4xf32>, memref<4xf32>
+    }
+  }
+  return
+}
+
+// A loop that writes the allocation anywhere, even after the read, keeps the
+// read: a later iteration reads what an earlier one wrote.
+// CHECK-LABEL: @loop_writes
+// CHECK: scf.for
+// CHECK: vector.transfer_read
+// CHECK: vector.transfer_write
+func.func @loop_writes(%w: vector<4xf32>, %m: memref<4xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %p = arith.constant 0.0 : f32
+  %a = memref.alloc() : memref<4xf32>
+  vector.transfer_write %w, %a[%c0] {in_bounds = [true]} : vector<4xf32>, memref<4xf32>
+  scf.for %i = %c0 to %c4 step %c1 {
+    %r = vector.transfer_read %a[%c0], %p {in_bounds = [true]} : memref<4xf32>, vector<4xf32>
+    %s = arith.addf %r, %r : vector<4xf32>
+    vector.transfer_write %s, %m[%c0] {in_bounds = [true]} : vector<4xf32>, memref<4xf32>
+    vector.transfer_write %s, %a[%c0] {in_bounds = [true]} : vector<4xf32>, memref<4xf32>
+  }
+  return
+}
+
 module attributes {transform.with_named_sequence} {
   transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
     %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op

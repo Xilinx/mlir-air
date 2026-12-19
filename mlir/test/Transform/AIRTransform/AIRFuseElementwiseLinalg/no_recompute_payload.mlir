@@ -131,3 +131,70 @@ func.func @transposed(%a: tensor<8x4xf32>, %b: tensor<4x8xf32>) -> tensor<4x8xf3
   } -> tensor<4x8xf32>
   return %r : tensor<4x8xf32>
 }
+
+// A producer without inputs (the lane number times 4) fuses through a
+// broadcast even with no_recompute: one generic is left, the index computed
+// in it.
+// CHECK-LABEL: @index_broadcast
+// CHECK: linalg.generic
+// CHECK: linalg.index
+// CHECK-NOT: -> tensor<8xi32>
+// CHECK: arith.shrsi
+// CHECK-NOT: linalg.generic
+// PLAIN-LABEL: @index_broadcast
+// PLAIN: linalg.generic
+// PLAIN-NOT: linalg.generic
+func.func @index_broadcast(%w: tensor<16x8xi32>) -> tensor<16x8xi32> {
+  %e8 = tensor.empty() : tensor<8xi32>
+  %sh = linalg.generic {indexing_maps = [#id1], iterator_types = ["parallel"]}
+      outs(%e8 : tensor<8xi32>) {
+  ^bb0(%o: i32):
+    %i = linalg.index 0 : index
+    %ii = arith.index_cast %i : index to i32
+    %c4 = arith.constant 4 : i32
+    %m = arith.muli %ii, %c4 : i32
+    linalg.yield %m : i32
+  } -> tensor<8xi32>
+  %e = tensor.empty() : tensor<16x8xi32>
+  %r = linalg.generic {indexing_maps = [#id2, affine_map<(d0, d1) -> (d1)>, #id2],
+                       iterator_types = ["parallel", "parallel"]}
+      ins(%w, %sh : tensor<16x8xi32>, tensor<8xi32>) outs(%e : tensor<16x8xi32>) {
+  ^bb0(%a: i32, %s: i32, %o: i32):
+    %v = arith.shrsi %a, %s : i32
+    linalg.yield %v : i32
+  } -> tensor<16x8xi32>
+  return %r : tensor<16x8xi32>
+}
+
+// A producer without inputs whose elements are a constant (a matrix of ones,
+// a row sum done as a matmul) is not fused with no_recompute: the consumer
+// stays a contraction, multiplying by the ones.
+// CHECK-LABEL: @constant_ones
+// CHECK: linalg.generic
+// CHECK: linalg.yield
+// CHECK: linalg.generic
+// CHECK: arith.mulf
+// CHECK: arith.addf
+// PLAIN-LABEL: @constant_ones
+func.func @constant_ones(%p: tensor<8x8xbf16>, %acc: tensor<8x8xf32>) -> tensor<8x8xf32> {
+  %e = tensor.empty() : tensor<8x8xbf16>
+  %one = arith.constant 1.000000e+00 : bf16
+  %ones = linalg.generic {indexing_maps = [#id2], iterator_types = ["parallel", "parallel"]}
+      outs(%e : tensor<8x8xbf16>) {
+  ^bb0(%o: bf16):
+    linalg.yield %one : bf16
+  } -> tensor<8x8xbf16>
+  %r = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>,
+                                        affine_map<(d0, d1, d2) -> (d2, d1)>,
+                                        affine_map<(d0, d1, d2) -> (d0, d1)>],
+                       iterator_types = ["parallel", "parallel", "reduction"]}
+      ins(%p, %ones : tensor<8x8xbf16>, tensor<8x8xbf16>) outs(%acc : tensor<8x8xf32>) {
+  ^bb0(%a: bf16, %b: bf16, %c: f32):
+    %x = arith.extf %a : bf16 to f32
+    %y = arith.extf %b : bf16 to f32
+    %m = arith.mulf %x, %y : f32
+    %s = arith.addf %c, %m : f32
+    linalg.yield %s : f32
+  } -> tensor<8x8xf32>
+  return %r : tensor<8x8xf32>
+}
