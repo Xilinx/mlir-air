@@ -5309,7 +5309,8 @@ void lowerMemRefCopyToLoops(AIE::DeviceOp d) {
   patterns.insert<LinalgCopyToLoopsPattern>(ctx);
   // Over the whole device even without copies: this run also folds and
   // erases what the specializations before it, which only visit the ops they
-  // rewrite, leave behind, and the DMA lowering after it depends on that.
+  // rewrite, leave behind, and the shim allocation and device-issued put
+  // lowering that follow depend on that.
   (void)applyPatternsGreedily(d, std::move(patterns));
 }
 
