@@ -1035,6 +1035,8 @@ def VectorTypeCastOp : Op<Transform_Dialect, "air.vector_type_cast",
     This transform takes a handle to vector dialect operations and casts input operands
     and/or results of vector type to a user-provided datatype. By default, if none of 
     input_indices or output_indices are specified, all vector operands and results are cast.
+    A scalar operand or result of the vectors' element type (a reduction's accumulator
+    and result) is cast with them.
 
     The transformation works by:
 

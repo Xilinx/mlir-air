@@ -5880,6 +5880,16 @@ static FailureOr<Operation *> applyVectorTypeCastToOp(
   auto loc = op->getLoc();
   rewriter.setInsertionPoint(op);
 
+  // A scalar operand of the vectors' element type (a reduction's
+  // accumulator) is cast with them, as the scalar results are below: the op
+  // requires the two to agree.
+  Type vectorElementType;
+  for (Value operand : op->getOperands())
+    if (auto vectorType = dyn_cast<VectorType>(operand.getType())) {
+      vectorElementType = vectorType.getElementType();
+      break;
+    }
+
   // Cast input operands to target type (selectively)
   SmallVector<Value> newOperands;
   SmallVector<Type> originalOperandTypes;
@@ -5887,7 +5897,14 @@ static FailureOr<Operation *> applyVectorTypeCastToOp(
   for (auto [idx, operand] : llvm::enumerate(op->getOperands())) {
     originalOperandTypes.push_back(operand.getType());
 
-    if (auto vectorType = dyn_cast_if_present<VectorType>(operand.getType())) {
+    if (operand.getType() == vectorElementType &&
+        vectorElementType != targetElementType &&
+        (castAllInsAndOuts || inputIndicesToCastSet.contains((int64_t)idx))) {
+      bool isExt = isExtensionCast(vectorElementType, targetElementType);
+      newOperands.push_back(
+          createTypeCast(rewriter, loc, operand, targetElementType, isExt));
+    } else if (auto vectorType =
+                   dyn_cast_if_present<VectorType>(operand.getType())) {
       Type currentElementType = vectorType.getElementType();
       bool shouldCast =
           castAllInsAndOuts || inputIndicesToCastSet.contains((int64_t)idx);

@@ -136,3 +136,23 @@ func.func @multi_reduction_single_output(%input: vector<1x16xf32>, %acc: vector<
   
   return %result : vector<1xf32>
 }
+
+// Test case 11: reductions into a scalar accumulator. The accumulator is
+// cast with the vector, as the result is: the ops require the three to share
+// an element type.
+// CHECK-LABEL: @reduction_scalar_acc
+func.func @reduction_scalar_acc(%input: vector<16xf32>, %acc: f32) -> (f32, f32) {
+  %max = vector.multi_reduction <maxnumf>, %input, %acc [0] : vector<16xf32> to f32
+  %sum = vector.reduction <add>, %input, %acc : vector<16xf32> into f32
+
+  // CHECK: %[[IN:.*]] = arith.truncf %{{.*}} : vector<16xf32> to vector<16xbf16>
+  // CHECK: %[[ACC:.*]] = arith.truncf %{{.*}} : f32 to bf16
+  // CHECK: %[[MAX:.*]] = vector.multi_reduction <maxnumf>, %[[IN]], %[[ACC]] [0] : vector<16xbf16> to bf16
+  // CHECK: arith.extf %[[MAX]] : bf16 to f32
+  // CHECK: %[[IN2:.*]] = arith.truncf %{{.*}} : vector<16xf32> to vector<16xbf16>
+  // CHECK: %[[ACC2:.*]] = arith.truncf %{{.*}} : f32 to bf16
+  // CHECK: %[[SUM:.*]] = vector.reduction <add>, %[[IN2]], %[[ACC2]] : vector<16xbf16> into bf16
+  // CHECK: arith.extf %[[SUM]] : bf16 to f32
+
+  return %max, %sum : f32, f32
+}
