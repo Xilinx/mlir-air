@@ -1,6 +1,6 @@
 # Code map
 
-The B8 megakernel is implemented by an AIR graph and the C++ functions called
+The B8 megakernel is implemented by an AIR graph and the air.api vector code
 on its compute tiles. Start with [batch_graph.py](../batch_graph.py) for the
 whole decoder and [fused_attention_graph.py](../../common/fused_attention_graph.py) for
 its attention subsystem. [B1 to B8](b8-megakernel.md) explains their design.
@@ -19,7 +19,7 @@ flowchart TB
   B --> C["target_config.py: build_module"]
   C --> G["batch_graph.py: decoder AIR graph"]
   G --> A["fused_attention_graph.py: attention subgraph"]
-  B --> K["kernels/: Peano tile functions"]
+  B --> K["common/*_ops.py: air.api tile arithmetic"]
   G --> X["XRTBackend.compile: xclbin and transaction header"]
   A --> X
   K --> X
@@ -63,30 +63,20 @@ verification. [ARCHITECTURE.md](../ARCHITECTURE.md) describes that state flow.
 | [target_config.py](../target_config.py) | `TargetConfig`, `load_geometry()`, `load_layout()` and `abi()`. Imports shared B1 geometry, declares B8 buffer/layout choices, and calls the B8 graph builder. |
 | [batch_graph.py](../batch_graph.py) | `build_module()` constructs the complete AIR graph: weight streams, activation and output layouts, KV append/readback, projection herds, RoPE, MLP, residual/RMS and normalized-activation cache. Search for `_core_blk`, `_rms_batched_norm`, `norm_cache` and `parallel_attention`. |
 | [fused_attention_graph.py](../../common/fused_attention_graph.py) | `ParallelAttentionGraph.query()`, `emit()` and `gather()` connect Q/K relays, K/V distribution, eight four-query/head shards and their output join. |
-| [build_target.py](../build_target.py) | Compiles tile functions with Peano, builds the AIR module, calls `XRTBackend.compile()`, and saves the xclbin, transaction header, source snapshot and manifest. Supports checked reuse of target objects for drafter compilation. |
+| [build_target.py](../build_target.py) | Builds the AIR module, calls `XRTBackend.compile()`, and saves the xclbin, transaction header, source snapshot and manifest. |
 | [build_identity.py](../../common/build_identity.py) | Fingerprints build inputs and rejects an existing artifact directory when compiler, dependency or relevant source identities differ. |
 
-## C++ compute-tile functions
+## Compute-tile code
 
-These files are linked into the AIR graph. Their invocations, buffer lifetimes
-and placement are controlled by the Python builders above.
+These files emit the compute tiles' code into the AIR graph. Their invocations,
+buffer lifetimes and placement are controlled by the Python builders above.
 
 | File | Responsibility in the selected B8 path |
 |---|---|
 | [proj_ops.py](../../common/proj_ops.py) | The projection core as air.api ops: Q4 dequantization, the blocked `ops.dot` contraction, and per-token packet output. |
 | [owner_ops.py](../../common/owner_ops.py) | `owner_factors()`, `owner_norm_chunk()` and `owner_accumulate()` implement independent row factors, normalized chunks and residual updates as air.api vector ops. `owner_copy()` replays cached normalized chunks bit-for-bit for projection refeed; the AIR `norm_cache` herd owns the full cached slab. |
 | [glu_core.py](../../../../fused_decode/glu_core.py) | The GLU core's gate activation and gate/up product as air.api ops. |
-| [kernels/attn_fused_batch.cc](../../common/kernels/attn_fused_batch.cc) | Translation unit combining QK/PV wrappers, Q/K relay copies and output-join helpers. Provides `dflash_fused_qk()` and `dflash_fused_pv()`; compiled to LLVM IR for merging into shard cores. |
-| [kernels/attn_qk_batch.cc](../../common/kernels/attn_qk_batch.cc) | Batched QK entry points; dispatches the selected tile operation to the paired-query implementation. |
-| [kernels/attn_pair_qk.h](../../common/kernels/attn_pair_qk.h) | Pairs two queries for matrix arithmetic, consumes native-layout K, and updates each query/head's masked online-softmax state. |
-| [kernels/attn_kv_batch.cc](../../common/kernels/attn_kv_batch.cc) | PV entry points and final normalization; handles partially visible key blocks with per-query V masking before BFP conversion. |
-| [kernels/attn_pair_pv.h](../../common/kernels/attn_pair_pv.h) | Checks the query/head geometry and calls `dflash_pv_reuse_v()` for a fully visible key block. |
-| [kernels/attn_reuse_pv.h](../../common/kernels/attn_reuse_pv.h) | Prepares probabilities for two query pairs and lets both pairs consume each V operand, preserving separate FP32 rescaling and addition. |
-
-RoPE reuses [fused_decode/kernels/rope.cc](../../../../fused_decode/kernels/rope.cc).
-Several wrappers also include shared projection, RMS, GLU and attention code
-from that directory. The `link_with` attributes in the AIR graph identify the
-compiled object/LLVM IR used by each herd or function.
+| [attn_ops.py](../../common/attn_ops.py) | The attention shard as air.api ops: `qk_tile()` (scores, masked online-softmax state), `pv_tile()` (P/V with shared V operands on a fully visible key block, per-query V masking before BFP conversion at a partial one), `fin_tile()`, and the relay, query copy and output-join helpers. |
 
 ## NPU context preparation and arithmetic references
 

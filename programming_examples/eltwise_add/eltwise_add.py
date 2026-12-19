@@ -13,7 +13,7 @@ and the vectorised compute loop; what it hands to the backend is an ordinary AIR
 module. Measured at parity with the raw-bindings implementation it replaces.
 
 Concepts:
-  - a herd built from a range (1-D) or a product of ranges (2-D); a logical tile
+  - a herd built from a range (1-D) or a list of ranges (2-D); a logical tile
     grid larger than the physical array is strip-mined onto it automatically
   - air.symbol() as a compile-time tile size, reported in launch.search_space
   - whole-tile elementwise assignment (c[:] = a[:] + b[:]), which lowers to a
@@ -21,7 +21,6 @@ Concepts:
 """
 
 import argparse
-from itertools import product
 
 import numpy as np
 from ml_dtypes import bfloat16
@@ -94,7 +93,7 @@ def build_eltwise_add(shape, dtype=bf16, tile=None, herd_shape=None, vector=None
         @launch.body
         def _():
             axes = [range(0, extent, t) for extent, t in zip(shape, tiles)]
-            grid = axes[0] if rank == 1 else product(*axes)
+            grid = axes[0] if rank == 1 else axes
 
             with air.herd(grid, shape=herd_shape) as h:
                 if rank == 1:

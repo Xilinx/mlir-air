@@ -474,7 +474,7 @@ def copy(src_slice, dst_slice, pad_before=None, pad_after=None, dependency=None)
 
 def _elementwise(name, key, a, b):
     for operand, pos in ((a, "first"), (b, "second")):
-        if not isinstance(operand, (Buffer, BufferExpr, int, float)):
+        if not isinstance(operand, (Buffer, BufferSlice, BufferExpr, int, float)):
             raise TypeError(
                 f"air.api.ops.{name} expects a buffer slice or a numeric scalar "
                 f"as its {pos} argument, got {type(operand).__name__}"
@@ -2020,12 +2020,21 @@ def _dot_inline(a, b, acc):
         s = ops_[name][3]
         return [i * s[-2] + j * s[-1] for i in range(outer) for j in range(inner)]
 
-    for name, (outer, inner) in (("a", (m, k)), ("acc", (m, n))):
-        if block(name, outer, inner) != list(range(outer * inner)):
-            raise NotImplementedError(
-                f"air.api.ops.dot(inline=True): {name}'s blocks are not contiguous "
-                f"(strides {tuple(ops_[name][3])})"
-            )
+    if block("acc", m, n) != list(range(m * n)):
+        raise NotImplementedError(
+            "air.api.ops.dot(inline=True): acc's blocks are not contiguous "
+            f"(strides {tuple(ops_['acc'][3])})"
+        )
+    # An a block that is a contiguous run in another order -- a transposed
+    # block -- is read once and put in order with vector.shuffle.
+    a_mask = block("a", m, k)
+    if a_mask == list(range(m * k)):
+        a_mask = None
+    elif sorted(a_mask) != list(range(m * k)):
+        raise NotImplementedError(
+            "air.api.ops.dot(inline=True): a's blocks are not contiguous "
+            f"(strides {tuple(ops_['a'][3])})"
+        )
     sb = ops_["b"][3]
     b_tile = block("b", k, n)
     # A run of nt interleaved b blocks: read once, split per block.
@@ -2080,6 +2089,46 @@ def _dot_inline(a, b, acc):
             vector.shape_cast(VectorType.get(shape, etype[name]), vec) if shape else vec
         )
 
+    # The accumulator blocks move at the acc buffer's vector width where that
+    # fills an accumulator register, so that code reading the buffer next at
+    # that width takes the values from the registers the block product left
+    # them in, not back from memory. Narrower moves cost more than they save.
+    acc_w = ops_["acc"][0].vector_width
+    acc_reg = 1024 // etype["acc"].width
+    parts = (m * n) // acc_w if acc_reg <= acc_w < m * n else 1
+    # (joined pairwise, so a power of two of them)
+    chunk = (
+        acc_w
+        if parts > 1 and parts * acc_w == m * n and not parts & (parts - 1)
+        else m * n
+    )
+
+    def at_plus(at, j):
+        return arith.addi(at, const(j)) if j else at
+
+    def read_acc(at):
+        parts = [
+            read("acc", at_plus(at, j), chunk, None) for j in range(0, m * n, chunk)
+        ]
+        while len(parts) > 1:
+            parts = [
+                vector.shuffle(a, b, list(range(2 * VectorType(a.type).shape[0])))
+                for a, b in zip(parts[0::2], parts[1::2])
+            ]
+        return vector.shape_cast(VectorType.get([m, n], etype["acc"]), parts[0])
+
+    def write_acc(at, res):
+        flat = vector.shape_cast(VectorType.get([m * n], etype["acc"]), res)
+        for j in range(0, m * n, chunk):
+            part = (
+                flat
+                if chunk == m * n
+                else vector.shuffle(flat, flat, list(range(j, j + chunk)))
+            )
+            vector.transfer_write(
+                None, part, mem["acc"], [at_plus(at, j)], flat1, [True]
+            )
+
     d = [AffineExpr.get_dim(i) for i in range(3)]
     maps = ArrayAttr.get(
         [
@@ -2116,23 +2165,24 @@ def _dot_inline(a, b, acc):
             for t in range(nt)
             for i in range(mt)
         ]
-        accs = [read("acc", at, m * n, [m, n]) for at in cs]
-        loop = ForOp(const(0), const(kt), const(1), iter_args=accs)
-        with InsertionPoint(loop.body):
-            kb = loop.induction_variable
-            av = [
-                read(
-                    "a",
-                    address(
-                        ops_["a"][1],
-                        batch_terms("a") + [(kb, sa[-4])],
-                        offset("a", (0, i)),
-                    ),
-                    m * k,
-                    [m, k],
+        accs = [read_acc(at) for at in cs]
+
+        def step(kb, accs):
+            av = []
+            for i in range(mt):
+                at = address(
+                    ops_["a"][1], batch_terms("a") + [(kb, sa[-4])], offset("a", (0, i))
                 )
-                for i in range(mt)
-            ]
+                if a_mask is None:
+                    av.append(read("a", at, m * k, [m, k]))
+                else:
+                    run = read("a", at, m * k, None)
+                    av.append(
+                        vector.shape_cast(
+                            VectorType.get([m, k], etype["a"]),
+                            vector.shuffle(run, run, a_mask),
+                        )
+                    )
             b_at = batch_terms("b") + [(kb, sb[-3])]
             if b_masks is None:
                 bv = [
@@ -2158,23 +2208,29 @@ def _dot_inline(a, b, acc):
                     acc_type,
                     av[i],
                     bv[t],
-                    loop.inner_iter_args[t * mt + i],
+                    accs[t * mt + i],
                     maps,
                     kinds,
                 )
                 for t in range(nt)
                 for i in range(mt)
             ]
-            yield_(new)
-        for at, res in zip(cs, loop.results):
-            vector.transfer_write(
-                None,
-                vector.shape_cast(VectorType.get([m * n], etype["acc"]), res),
-                mem["acc"],
-                [at],
-                flat1,
-                [True],
-            )
+            return new
+
+        # A K loop of two trips is unrolled: it has no steady state to
+        # pipeline, and as a loop it keeps the loop around it from being the
+        # innermost one.
+        if kt <= 2:
+            results = accs
+            for kk in range(kt):
+                results = step(const(kk), results)
+        else:
+            loop = ForOp(const(0), const(kt), const(1), iter_args=accs)
+            with InsertionPoint(loop.body):
+                yield_(step(loop.induction_variable, loop.inner_iter_args))
+            results = loop.results
+        for at, res in zip(cs, results):
+            write_acc(at, res)
 
 
 class _Shaped:

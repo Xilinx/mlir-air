@@ -23,7 +23,6 @@ from common.build_identity import build_identity, check_existing, digest
 HERE = Path(__file__).resolve().parent
 EXAMPLES = HERE.parents[2]
 FUSED = EXAMPLES / "fused_decode"
-COMMON = HERE.parent / "common"
 KERNELS = {
     "attn_b8.o": HERE / "kernels/attn_b8.cc",
 }
@@ -62,7 +61,6 @@ def compile_kernels(out, fd):
         "-I" + str(FUSED / "kernels"),
         "-I" + str(FUSED / "models"),
         "-I" + str(EXAMPLES),
-        "-I" + str(COMMON / "kernels"),
         "-O2",
     ]
     cmds = []

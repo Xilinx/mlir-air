@@ -7,10 +7,5 @@ import target_config
 from selected_config import selected_config
 from common.build_target import main
 
-
-def kernel_defines(cfg):
-    return ["-DMODEL_TYPE=QWEN3_4B"]
-
-
 if __name__ == "__main__":
-    main(target_config, selected_config, kernel_defines=kernel_defines)
+    main(target_config, selected_config)
