@@ -31,6 +31,7 @@ void xilinx::air::registerTransformPasses() {
   registerAIRDependencyCanonicalize();
   registerAIRDependencyParseGraph();
   registerDmaToChannel();
+  registerAIREraseUnusedChannels();
   registerAIRFuseNestedHerdPass();
   registerAIRHerdPlacementPass();
   registerAIRLinalgCodegen();
