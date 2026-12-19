@@ -3259,6 +3259,55 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b,
   return true;
 }
 
+// Whether a `writable` tensor of the buffer `root` (or of a view of it)
+// other than `except` may be written by tensor ops, which show no memref
+// effect, between `from` and `to`, ops of one block: one made before `to`
+// whose tensors are used after `from`, or one not seen in that block.
+static bool writableTensorBetween(Value root, Operation *from, Operation *to,
+                                  Operation *except) {
+  Block *block = from->getBlock();
+  bufferization::BufferizationOptions options;
+  bufferization::AnalysisState state(options);
+  // whether a tensor made from `t` is used after `from`
+  auto usedAfter = [&](Value t) {
+    SmallVector<Value> work{t};
+    DenseSet<Value> seen;
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (OpOperand &use : v.getUses()) {
+        Operation *at = block->findAncestorOpInBlock(*use.getOwner());
+        if (!at || !at->isBeforeInBlock(from))
+          return true;
+        if (auto op = dyn_cast<bufferization::BufferizableOpInterface>(
+                use.getOwner()))
+          for (bufferization::AliasingValue a :
+               op.getAliasingValues(use, state))
+            work.push_back(a.value);
+      }
+    }
+    return false;
+  };
+  SmallVector<Value> views{root};
+  while (!views.empty()) {
+    Value v = views.pop_back_val();
+    for (Operation *user : v.getUsers()) {
+      if (auto t = dyn_cast<bufferization::ToTensorOp>(user)) {
+        if (!t.getWritable() || user == except)
+          continue;
+        Operation *at = block->findAncestorOpInBlock(*user);
+        if (!at || (!to->isBeforeInBlock(at) && usedAfter(t.getResult())))
+          return true;
+      }
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
+        if (view.getViewSource() == v)
+          views.push_back(view->getResult(0));
+    }
+  }
+  return false;
+}
+
 // Whether the tensors made from `read`, a tensor of `source`'s data, through
 // the ops that may write its buffer in place, end in one
 // `bufferization.materialize_in_destination` back into `source`, which may be
@@ -3313,7 +3362,8 @@ static bool storedBackInPlace(bufferization::ToTensorOp read, Value source,
   if (!store || store->getBlock() != block || !from->isBeforeInBlock(store))
     return false;
   return !mayAccessBetween(from->getNextNode(), store, root, nullptr,
-                           /*reads=*/true);
+                           /*reads=*/true) &&
+         !writableTensorBetween(root, from, store, read);
 }
 
 // Rewrites `memref.copy %src, %buf` and `%t = bufferization.to_tensor %buf

@@ -2239,6 +2239,23 @@ static void callOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
   }
   llvm::SmallDenseSet<Value> aliases;
   air::collectBufferAliases(callee.getArgument(idx), aliases);
+  // A use that passes the buffer on where the aliases do not follow it (a
+  // loop's or branch's yield, a return, a select): what is done with it
+  // there is not known, so it may be read and written.
+  auto passesOn = [](Operation *user) {
+    if (isa<ViewLikeOpInterface, CallOpInterface, air::ExecuteTerminatorOp>(
+            user))
+      return false;
+    return user->hasTrait<OpTrait::ReturnLike>() ||
+           isa<RegionBranchTerminatorOpInterface, RegionBranchOpInterface>(
+               user) ||
+           llvm::any_of(user->getResultTypes(), llvm::IsaPred<BaseMemRefType>);
+  };
+  for (Value alias : aliases)
+    if (llvm::any_of(alias.getUsers(), passesOn)) {
+      reads = writes = true;
+      return;
+    }
   callee.walk([&](Operation *op) {
     for (Value alias : aliases) {
       if (mlir::hasEffect<MemoryEffects::Write>(op, alias))

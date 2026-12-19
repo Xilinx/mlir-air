@@ -1784,15 +1784,39 @@ static SmallVector<Operation *> bodyOps(Operation *core) {
   return ops;
 }
 
-/// Whether two cores' ops (`bodyOps`) are the same code: the same ops, in the
-/// same nesting, so that they pair one to one.
+/// Whether two cores' ops (`bodyOps`) are the same code: the same ops, each
+/// in the same region and block of the same parent, and loops of the same
+/// static trip counts, so that they pair one to one and their accesses come
+/// at the same rates.
 static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
   if (xs.size() != ys.size())
     return false;
-  for (auto [x, y] : llvm::zip_equal(xs, ys))
+  // an op's index in its core's list, the core itself -1
+  auto indices = [](ArrayRef<Operation *> ops) {
+    DenseMap<Operation *, int> index;
+    for (auto [i, op] : llvm::enumerate(ops))
+      index[op] = i;
+    return index;
+  };
+  DenseMap<Operation *, int> xi = indices(xs), yi = indices(ys);
+  auto place = [](Operation *op, DenseMap<Operation *, int> &index) {
+    Region *r = op->getParentRegion();
+    return std::make_tuple(
+        index.lookup_or(op->getParentOp(), -1), r->getRegionNumber(),
+        std::distance(r->begin(), op->getBlock()->getIterator()));
+  };
+  for (auto [x, y] : llvm::zip_equal(xs, ys)) {
     if (x->getName() != y->getName() ||
-        x->getNumRegions() != y->getNumRegions())
+        x->getNumRegions() != y->getNumRegions() ||
+        place(x, xi) != place(y, yi))
       return false;
+    auto trips = [](Operation *op) -> std::optional<uint64_t> {
+      std::optional<APInt> n = cast<scf::ForOp>(op).getStaticTripCount();
+      return n ? std::optional<uint64_t>(n->getZExtValue()) : std::nullopt;
+    };
+    if (isa<scf::ForOp>(x) && trips(x) != trips(y))
+      return false;
+  }
   return true;
 }
 
@@ -1811,8 +1835,11 @@ static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
   if (auto call = dyn_cast<func::CallOp>(op))
     for (auto [i, v] : llvm::enumerate(call.getOperands()))
       if (aliases.contains(v)) {
-        accesses = true;
-        air::getCallOperandAccess(call, i, reads, writes);
+        bool r = false, w = false;
+        air::getCallOperandAccess(call, i, r, w);
+        accesses |= r || w;
+        reads |= r;
+        writes |= w;
       }
   return accesses;
 }
@@ -1897,15 +1924,6 @@ static LogicalResult allocateSharedL1BufferLocks(
     if (coreIsProducer && coreIsConsumer)
       numReadWriteCores++;
   }
-  // The buffer's only writer may read it as it pleases: no other core
-  // writes it, and its next write waits on the producer lock until the
-  // readers have taken the last one. Its reads take no locks; the locks order
-  // its writes against the other cores' reads.
-  bool ownerReads = numProducerCores == 1 && numReadWriteCores == 1;
-  if (ownerReads)
-    numReadWriteCores = 0;
-  else
-    writerCore = nullptr;
 
   // ========================================================================
   // 3-WAY DETECTION: collect the DMA accessors of the shared buffer. An
@@ -1936,6 +1954,17 @@ static LogicalResult allocateSharedL1BufferLocks(
         }
     });
   }
+
+  // The buffer's only writer may read it as it pleases: no other core or DMA
+  // writes it, and its next write waits on the producer lock until the
+  // readers have taken the last one. Its reads take no locks; the locks order
+  // its writes against the other cores' reads.
+  bool ownerReads =
+      numProducerCores == 1 && numReadWriteCores == 1 && !hasDmaWriter;
+  if (ownerReads)
+    numReadWriteCores = 0;
+  else
+    writerCore = nullptr;
 
   // 3-way share: the cores access the buffer ONE-SIDED (write-only or
   // read-only) AND a DMA participant supplies the missing side. This is the
@@ -2112,9 +2141,12 @@ static LogicalResult allocateSharedL1BufferLocks(
       bool isConsumer = false;
       bool accessesBuffer = opAccess(op, bufferAliases, isConsumer, isProducer);
 
-      // the only writer's reads are its own business (see ownerReads)
-      if (coreOp == writerCore && !isProducer)
-        accessesBuffer = false;
+      // the only writer's reads are its own business (see ownerReads): an
+      // access of its that also writes is a write only
+      if (coreOp == writerCore) {
+        isConsumer = false;
+        accessesBuffer = isProducer;
+      }
       if (accessesBuffer) {
         info.accessingOps.push_back(op);
         if (isProducer)

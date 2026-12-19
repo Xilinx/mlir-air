@@ -736,3 +736,34 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 }
+
+// -----
+
+// Another writable tensor of the block is made before the copy, and tensor
+// ops (with no memref effect) write it after the copy, before the store back:
+// updated in place, the block would take those writes. The copy stays.
+
+// CHECK-LABEL: func.func @writable_tensor_between
+// CHECK: memref.copy
+// CHECK: bufferization.to_tensor %{{.*}} restrict writable : memref<8x8xf32> to
+func.func @writable_tensor_between(%a: tensor<8x8xf32>, %b: tensor<8x8xf32>) -> tensor<8x8xf32> {
+  %acc = memref.alloc() : memref<64xf32>
+  %v = memref.reinterpret_cast %acc to offset: [0], sizes: [8, 8], strides: [8, 1] : memref<64xf32> to memref<8x8xf32, strided<[8, 1]>>
+  %o = bufferization.to_tensor %v restrict writable : memref<8x8xf32, strided<[8, 1]>> to tensor<8x8xf32>
+  %buf = memref.alloc() : memref<8x8xf32>
+  memref.copy %v, %buf : memref<8x8xf32, strided<[8, 1]>> to memref<8x8xf32>
+  %t = bufferization.to_tensor %buf restrict writable : memref<8x8xf32> to tensor<8x8xf32>
+  %r = linalg.matmul ins(%a, %b : tensor<8x8xf32>, tensor<8x8xf32>) outs(%t : tensor<8x8xf32>) -> tensor<8x8xf32>
+  %z = arith.constant 0.0 : f32
+  %o2 = linalg.fill ins(%z : f32) outs(%o : tensor<8x8xf32>) -> tensor<8x8xf32>
+  bufferization.materialize_in_destination %r in writable %v : (tensor<8x8xf32>, memref<8x8xf32, strided<[8, 1]>>) -> ()
+  return %o2 : tensor<8x8xf32>
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.forward_copy_into_destination %f read_in_place : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
