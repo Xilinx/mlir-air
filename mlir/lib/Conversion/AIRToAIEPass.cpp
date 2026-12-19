@@ -1477,9 +1477,9 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         for (Operation *c : positionConsts)
           for (Operation *user : c->getUsers())
             reached.push_back(user);
-        (void)applyOpPatternsGreedily(
-            reached, coreCleanupPatterns(ctx),
-            GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
+        (void)applyOpPatternsGreedily(reached, coreCleanupPatterns(ctx),
+                                      GreedyRewriteConfig().setStrictness(
+                                          GreedyRewriteStrictness::AnyOp));
       }
     }
   }
