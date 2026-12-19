@@ -985,6 +985,21 @@ static FrozenRewritePatternSet coreCleanupPatterns(MLIRContext *ctx) {
   return FrozenRewritePatternSet(std::move(patterns));
 }
 
+// The canonicalizations among coreCleanupPatterns.
+static FrozenRewritePatternSet coreCanonicalizationPatterns(MLIRContext *ctx) {
+  RewritePatternSet patterns(ctx);
+  air::WaitAllOp::getCanonicalizationPatterns(patterns, ctx);
+  air::ExecuteOp::getCanonicalizationPatterns(patterns, ctx);
+  affine::AffineApplyOp::getCanonicalizationPatterns(patterns, ctx);
+  return FrozenRewritePatternSet(std::move(patterns));
+}
+
+// Drops the mark outlineAIECores leaves for lowerAirExecuteAndScfTokens, for
+// pipelines that stop before that clears it.
+static void clearCoreBodyLoweredMarks(Operation *root) {
+  root->walk([](AIE::CoreOp core) { core->removeAttr(kCoreBodyLowered); });
+}
+
 LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
                               air::HerdOp h,
                               AIRToAIEConversionOptions &options) {
@@ -1042,11 +1057,11 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
     lowerAirExecuteIn(tmpl.getRegion(), aie_device.getTargetModel(),
                       /*canonicalizeChannels=*/false);
     lowerScfAirTokensIn(tmpl.getRegion());
-    // The clean-up cloneL2AndL3MemcpysToDeviceOp applies to the device, done
-    // here once for every core; each core then folds only what its tile ids
-    // reach.
+    // The canonicalization cloneL2AndL3MemcpysToDeviceOp applies to the
+    // device, done here once for every core. Unrolling scf.parallel waits for
+    // the cores: its bounds may come from the herd's arguments.
     (void)applyPatternsGreedily(
-        tmpl.getRegion(), coreCleanupPatterns(ctx),
+        tmpl.getRegion(), coreCanonicalizationPatterns(ctx),
         GreedyRewriteConfig().setRegionSimplificationLevel(
             GreedySimplifyRegionLevel::Disabled));
   }
@@ -1470,13 +1485,18 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       // erase air.herd_termintor ops
       launch_bb->walk([&](air::HerdTerminatorOp op) { op->erase(); });
 
-      // The template was cleaned up already; fold what this core's position
-      // reaches.
+      // The template was canonicalized already; fold what this core's
+      // position reaches, and unroll the scf.parallel loops around channel
+      // ops.
       if (tmpl != h) {
         SmallVector<Operation *> reached(positionConsts);
         for (Operation *c : positionConsts)
           for (Operation *user : c->getUsers())
             reached.push_back(user);
+        core.walk([&](air::ChannelInterface chan) {
+          if (chan->getParentOfType<scf::ParallelOp>())
+            reached.push_back(chan);
+        });
         (void)applyOpPatternsGreedily(reached, coreCleanupPatterns(ctx),
                                       GreedyRewriteConfig().setStrictness(
                                           GreedyRewriteStrictness::AnyOp));
@@ -11313,10 +11333,12 @@ public:
           signalPassFailure();
           return;
         }
+        clearCoreBodyLoweredMarks(d);
 
         // Print the module after reaching the breakpoint for debugging
         if (stopStage == PipelineStage::AfterCreateAIEModules) {
           // Legacy "to-aie-mlir" behavior: print parent module after outline
+          clearCoreBodyLoweredMarks(parentModule);
           parentModule.print(llvm::outs());
           llvm::outs() << "\n";
         }
