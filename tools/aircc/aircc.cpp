@@ -1259,8 +1259,6 @@ static LogicalResult runAieCompilation() {
     }
   }
 
-  ModuleOp moduleOp = inputModule.get();
-
   // Note: initial IR is saved by runPassPipeline() on first invocation
   // in debug mode.
 
@@ -1308,8 +1306,9 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  // Clone module for placed version
-  OwningOpRef<ModuleOp> placedModule = moduleOp.clone();
+  // Each stage transforms the module in place after the previous stage has
+  // written its output; nothing reads an earlier stage's module afterwards.
+  OwningOpRef<ModuleOp> placedModule = std::move(inputModule);
 
   SmallString<256> placedFile(tmpDir);
   sys::path::append(placedFile, "placed." + airMlirFilename);
@@ -1357,8 +1356,9 @@ static LogicalResult runAieCompilation() {
   // intentionally do NOT resolve those LTOs here — the aieModule we save
   // (and pass to aiecc) is left with LTOs so aiecc's own placement
   // pipeline runs aie-place-tiles with the full objfifo/flow connectivity
-  // visible. The npuModule clone below picks up its own copy of place-
-  // tiles before airrt-to-npu (which needs physical shim cols).
+  // visible. aie.* is written before the NPU stage takes over the same
+  // module and runs its own place-tiles ahead of airrt-to-npu (which needs
+  // physical shim cols).
   std::string airToAiePipeline;
   {
     raw_string_ostream os(airToAiePipeline);
@@ -1398,7 +1398,7 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  OwningOpRef<ModuleOp> aieModule = placedModule.get().clone();
+  OwningOpRef<ModuleOp> aieModule = std::move(placedModule);
 
   SmallString<256> aieFile(tmpDir);
   sys::path::append(aieFile, "aie." + airMlirFilename);
@@ -1469,7 +1469,7 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  OwningOpRef<ModuleOp> npuModule = aieModule.get().clone();
+  OwningOpRef<ModuleOp> npuModule = std::move(aieModule);
 
   SmallString<256> npuFile(tmpDir);
   sys::path::append(npuFile, "npu." + airMlirFilename);
