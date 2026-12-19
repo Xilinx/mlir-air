@@ -495,6 +495,8 @@ _MODELS = {
     #   I2P = [M, D, 2*INTER, D]/(ROW_BLOCK*NCX*NCY*PAIR_ROWS) = [9,7,74,7]
     #   J2P = [K, DQ, K, INTER]/(2*COL_BLOCK)                  = [7,7,7,37]
     "qwen2.5-7b": dict(
+        # q k in bf16 products rather than bfp16 ones
+        ATTN_QK_BF16=True,
         K=3584,
         M=4608,  # DQ+DK+DV = 3584+512+512
         DH_A=128,
@@ -1818,6 +1820,7 @@ ATTN_OPS = dict(
     seeded=MODEL["KV_PER_CU"] == 1,
     scalar_l=MODEL["KV_PER_CU"] == 1 and _GSEG == 4,
     split=HAS_QKV_BIAS and _GSEG == 8,
+    native=MODEL.get("ATTN_QK_BF16", False),
 )
 # o's rows, [DH / 8][rows][8], of which the first Q_HEADS_PER_CU are read
 ATTN_O_ROWS = decode_attn_ops.o_rows(
