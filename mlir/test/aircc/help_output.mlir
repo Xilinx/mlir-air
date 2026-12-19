@@ -14,6 +14,7 @@
 // CHECK-DAG: --device
 // CHECK-DAG: --output-format
 // CHECK-DAG: --debug-ir
+// CHECK-DAG: --verify-each
 // CHECK-DAG: --omit-ping-pong-transform
 // CHECK-DAG: --omit-while-true-loop
 // CHECK-DAG: --trace-size

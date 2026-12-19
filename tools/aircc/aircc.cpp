@@ -35,6 +35,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/InitAllDialects.h"
 #include "mlir/InitAllExtensions.h"
 #include "mlir/InitAllPasses.h"
@@ -373,6 +374,12 @@ static cl::opt<bool>
     debugIr("debug-ir",
             cl::desc("Emit IR after each pass to <tmpdir>/debug_ir/"),
             cl::init(false), cl::cat(airCompilerOptions));
+
+static cl::opt<bool> verifyEach(
+    "verify-each",
+    cl::desc("Verify the IR after every pass rather than once after each "
+             "pass pipeline"),
+    cl::init(false), cl::cat(airCompilerOptions));
 
 static cl::opt<bool>
     bf16Emulation("bf16-emulation",
@@ -762,7 +769,7 @@ static LogicalResult runPassPipeline(StringRef pipeline, ModuleOp moduleOp) {
   }
 
   PassManager pm(ctx);
-  pm.enableVerifier(true);
+  pm.enableVerifier(verifyEach);
   static_cast<OpPassManager &>(pm) = std::move(*parsedPm);
 
   if (verbose) {
@@ -774,6 +781,13 @@ static LogicalResult runPassPipeline(StringRef pipeline, ModuleOp moduleOp) {
 
   if (failed(pm.run(moduleOp))) {
     llvm::errs() << "Error: pass pipeline failed: " << pipeline << "\n";
+    return failure();
+  }
+  // Without --verify-each, check the result once per pipeline; rerun with
+  // --verify-each to find the pass that broke it.
+  if (!verifyEach && failed(verify(moduleOp))) {
+    llvm::errs() << "Error: invalid IR after pass pipeline: " << pipeline
+                 << "\n";
     return failure();
   }
 
