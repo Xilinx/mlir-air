@@ -5682,7 +5682,9 @@ costs nothing when the flag has the other value.</p>
 </code></pre></div>
 <p>This transform takes a handle to vector dialect operations and casts input operands
 and/or results of vector type to a user-provided datatype. By default, if none of 
-input_indices or output_indices are specified, all vector operands and results are cast.</p>
+input_indices or output_indices are specified, all vector operands and results are cast.
+A reduction's scalar accumulator and result are cast with its vector; other scalar
+operands (a select's condition) keep their type.</p>
 <p>The transformation works by:</p>
 <ol>
 <li>Finding vector dialect operations within the target</li>
