@@ -779,20 +779,24 @@ static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
 
 // A core calls a func through bare pointers, which carry no layout, offset or
 // dynamic size; a memref crossing the call must be fully described by its type.
-static bool passesAsBarePointer(Type t) {
+// A vector of rank above 1 crosses as an LLVM array, which the backend packs
+// and unpacks lane by lane; it stays in the core, where it is flattened.
+static bool crossesCall(Type t) {
+  if (auto v = dyn_cast<VectorType>(t))
+    return v.getRank() <= 1;
   auto m = dyn_cast<MemRefType>(t);
   return !m || (m.getLayout().isIdentity() && m.hasStaticShape());
 }
 
 // Builds `cand.func`, a private func computing `cand.op` from `cand.args`;
-// returns false, building nothing, if a memref cannot cross the call.
+// returns false, building nothing, if a value cannot cross the call.
 static bool outlineShareCandidate(ShareCandidate &cand, OpBuilder &builder,
                                   unsigned id) {
   Operation *op = cand.op;
   SmallVector<Operation *> constants;
   collectCaptures(op, cand.args, &constants);
-  if (!llvm::all_of(ValueRange(cand.args).getTypes(), passesAsBarePointer) ||
-      !llvm::all_of(op->getResultTypes(), passesAsBarePointer))
+  if (!llvm::all_of(ValueRange(cand.args).getTypes(), crossesCall) ||
+      !llvm::all_of(op->getResultTypes(), crossesCall))
     return false;
 
   auto type = builder.getFunctionType(ValueRange(cand.args).getTypes(),
