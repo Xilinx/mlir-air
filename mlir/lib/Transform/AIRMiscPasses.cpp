@@ -834,6 +834,53 @@ public:
 private:
 };
 
+class AIREraseUnusedChannels
+    : public air::impl::AIREraseUnusedChannelsBase<AIREraseUnusedChannels> {
+
+public:
+  AIREraseUnusedChannels() = default;
+  AIREraseUnusedChannels(const AIREraseUnusedChannels &pass){};
+
+  void runOnOperation() override {
+    // Channel names that some put or get under each symbol table uses, filled
+    // by one walk of the table the first time it is asked about.
+    llvm::DenseMap<Operation *, llvm::DenseSet<StringRef>> usedIn;
+    auto isUsedIn = [&](Operation *symbolTable, StringRef name) {
+      auto [it, fresh] = usedIn.try_emplace(symbolTable);
+      if (fresh) {
+        llvm::DenseSet<StringRef> &names = it->second;
+        symbolTable->walk([&](Operation *o) {
+          if (auto put = dyn_cast<air::ChannelPutOp>(o))
+            names.insert(put.getChanName());
+          else if (auto get = dyn_cast<air::ChannelGetOp>(o))
+            names.insert(get.getChanName());
+        });
+      }
+      return it->second.contains(name);
+    };
+    SmallVector<air::ChannelOp> unused;
+    getOperation().walk([&](air::ChannelOp channel) {
+      StringRef name = channel.getSymName();
+      for (Operation *parent = channel->getParentOp(); parent;
+           parent = parent->getParentOp()) {
+        if (!parent->hasTrait<OpTrait::SymbolTable>())
+          continue;
+        // A channel resolves in its own symbol table, so only outer tables
+        // need the lookup.
+        if (parent != channel->getParentOp() &&
+            !SymbolTable::lookupSymbolIn(parent, name))
+          continue;
+        if (!isUsedIn(parent, name)) {
+          unused.push_back(channel);
+          return;
+        }
+      }
+    });
+    for (air::ChannelOp channel : unused)
+      channel->erase();
+  }
+};
+
 class AIRRenumberDmaIdPass
     : public air::impl::AIRRenumberDmaIdPassBase<AIRRenumberDmaIdPass> {
 
@@ -3143,6 +3190,10 @@ std::unique_ptr<Pass> createAIRSpecializeDmaBroadcast() {
 
 std::unique_ptr<Pass> createAIRRenumberDmaIdPass() {
   return std::make_unique<AIRRenumberDmaIdPass>();
+}
+
+std::unique_ptr<Pass> createAIREraseUnusedChannelsPass() {
+  return std::make_unique<AIREraseUnusedChannels>();
 }
 
 std::unique_ptr<Pass> createAIRLowerHerdParallelPass() {

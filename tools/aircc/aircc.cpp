@@ -1011,6 +1011,12 @@ static LogicalResult runGpuCompilation() {
 //===----------------------------------------------------------------------===//
 
 /// Build the AIR optimization pass pipeline string.
+// canonicalize with unused channel declarations erased by one walk per symbol
+// table (air-erase-unused-channels) instead of one walk per channel (the
+// FoldUnusedChannel pattern). Both erase the same declarations.
+#define AIR_CANONICALIZE                                                       \
+  "canonicalize{disable-patterns=FoldUnusedChannel},air-erase-unused-channels"
+
 static std::string buildOptimizationPipeline(int resolvedNumCols) {
   std::string pipeline;
   raw_string_ostream os(pipeline);
@@ -1030,9 +1036,10 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
     os << ",air-broadcast-detection,air-specialize-dma-broadcast";
   }
 
-  os << ",air-dma-to-channel,canonicalize,cse";
-  os << ",air-dependency-canonicalize,canonicalize,cse";
-  os << ",air-isolate-async-dma-loop-nests{scope=launch},canonicalize,cse";
+  os << ",air-dma-to-channel," AIR_CANONICALIZE ",cse";
+  os << ",air-dependency-canonicalize," AIR_CANONICALIZE ",cse";
+  os << ",air-isolate-async-dma-loop-nests{scope=launch}," AIR_CANONICALIZE
+        ",cse";
 
   // Channel multiplexing
   if (!channelMultiplexing.empty()) {
@@ -1047,7 +1054,7 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
     os << ",air-fuse-channels";
   }
 
-  os << ",canonicalize,cse";
+  os << "," AIR_CANONICALIZE ",cse";
 
   // L2 splitting (skip for npu_1col)
   if (deviceName.getValue().find("npu_1col") == std::string::npos) {
@@ -1060,10 +1067,11 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
     os << ",air-split-l2-memref{"
        << "max-launch-channels-mm2s=" << cap << " "
        << "max-launch-channels-s2mm=" << cap << "}"
-       << ",canonicalize,cse";
-    os << ",air-isolate-async-dma-loop-nests{scope=launch},canonicalize";
+       << "," AIR_CANONICALIZE ",cse";
+    os << ",air-isolate-async-dma-loop-nests{scope=launch}," AIR_CANONICALIZE;
     if (fuseSequentialLoops)
-      os << ",air-fuse-channels{sequential-loops=true},canonicalize,cse";
+      os << ",air-fuse-channels{sequential-loops=true}," AIR_CANONICALIZE
+            ",cse";
   }
 
   // Loop fusion or alloc/dealloc optimization
@@ -1087,7 +1095,7 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
     }
     std::string labelPass = "air-label-scf-for-to-ping-pong{" + labelOpts + "}";
     std::string ppPass = "air-ping-pong-transform" + ppOpts;
-    os << "," << labelPass << "," << ppPass << ",canonicalize,cse";
+    os << "," << labelPass << "," << ppPass << "," AIR_CANONICALIZE ",cse";
   }
 
   // Linalg lowering
@@ -1101,7 +1109,7 @@ static std::string buildOptimizationPipeline(int resolvedNumCols) {
   }
 
   os << ",air-opt-memtile-dma-bds{device=" << deviceName.getValue()
-     << "},canonicalize";
+     << "}," AIR_CANONICALIZE;
 
   return pipeline;
 }
@@ -1456,16 +1464,16 @@ static LogicalResult runAieCompilation() {
     // produces NPU instructions targeting different shim cols than the
     // cores aiecc actually places. Place once, in aiecc only.
     os << shimBdPass;
-    os << ",canonicalize,cse";
+    os << "," AIR_CANONICALIZE ",cse";
     os << ",air-to-std";
     os << ",symbol-dce";
     os << ",affine-expand-index-ops";
-    os << ",canonicalize,cse";
+    os << "," AIR_CANONICALIZE ",cse";
     // airrt-to-npu re-arms an AIE4 device's finite tile DMA tasks by BD id.
     if (isAIE4)
       os << ",aie.device(aie-assign-bd-ids)";
     os << "," << airrtToNpuPass;
-    os << ",canonicalize,cse";
+    os << "," AIR_CANONICALIZE ",cse";
     os << ")";
   }
 

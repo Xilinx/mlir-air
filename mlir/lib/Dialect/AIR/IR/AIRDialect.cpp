@@ -4528,9 +4528,24 @@ static LogicalResult FoldChannel(air::ChannelOp op, PatternRewriter &rewriter) {
   return failure();
 }
 
+namespace {
+// Named so that a pipeline which erases unused channels in bulk
+// (air-erase-unused-channels) can turn the per-channel version off.
+struct FoldUnusedChannel : public OpRewritePattern<air::ChannelOp> {
+  FoldUnusedChannel(MLIRContext *context)
+      : OpRewritePattern<air::ChannelOp>(context) {
+    setDebugName("FoldUnusedChannel");
+  }
+  LogicalResult matchAndRewrite(air::ChannelOp op,
+                                PatternRewriter &rewriter) const override {
+    return FoldChannel(op, rewriter);
+  }
+};
+} // namespace
+
 void air::ChannelOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                                  MLIRContext *context) {
-  patterns.add(FoldChannel);
+  patterns.add<FoldUnusedChannel>(context);
 }
 
 //
