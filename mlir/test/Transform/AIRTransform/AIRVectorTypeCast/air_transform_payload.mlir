@@ -156,3 +156,17 @@ func.func @reduction_scalar_acc(%input: vector<16xf32>, %acc: f32) -> (f32, f32)
 
   return %max, %sum : f32, f32
 }
+
+// Test case 12: a select with a scalar i1 condition over i1 vectors, cast to
+// i8. The condition is not the vectors' data: it stays i1.
+// CHECK-LABEL: @select_scalar_condition
+func.func @select_scalar_condition(%c: i1, %a: vector<8xi1>, %b: vector<8xi1>) -> vector<8xi1> {
+  %r = arith.select %c, %a, %b : vector<8xi1>
+
+  // CHECK-SAME: (%[[C:.*]]: i1,
+  // CHECK: %[[A:.*]] = arith.extsi %{{.*}} : vector<8xi1> to vector<8xi8>
+  // CHECK: %[[B:.*]] = arith.extsi %{{.*}} : vector<8xi1> to vector<8xi8>
+  // CHECK: arith.select %[[C]], %[[A]], %[[B]] : vector<8xi8>
+
+  return %r : vector<8xi1>
+}

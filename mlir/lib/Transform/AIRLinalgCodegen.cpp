@@ -5880,15 +5880,16 @@ static FailureOr<Operation *> applyVectorTypeCastToOp(
   auto loc = op->getLoc();
   rewriter.setInsertionPoint(op);
 
-  // A scalar operand of the vectors' element type (a reduction's
-  // accumulator) is cast with them, as the scalar results are below: the op
-  // requires the two to agree.
+  // A reduction's scalar accumulator is cast with its vector, as its scalar
+  // result is below: the op requires the three to agree. (Other scalars, as
+  // a select's condition, keep their type.)
   Type vectorElementType;
-  for (Value operand : op->getOperands())
-    if (auto vectorType = dyn_cast<VectorType>(operand.getType())) {
-      vectorElementType = vectorType.getElementType();
-      break;
-    }
+  if (isa<vector::MultiDimReductionOp, vector::ReductionOp>(op))
+    for (Value operand : op->getOperands())
+      if (auto vectorType = dyn_cast<VectorType>(operand.getType())) {
+        vectorElementType = vectorType.getElementType();
+        break;
+      }
 
   // Cast input operands to target type (selectively)
   SmallVector<Value> newOperands;
