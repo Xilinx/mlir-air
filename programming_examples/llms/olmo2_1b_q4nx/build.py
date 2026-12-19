@@ -86,6 +86,8 @@ def build_decode_kernels(out, capacity=1024):
             [Path(__file__).resolve().parent / "kernels", src / "kernels"],
             run,
             env,
+            # olmo2's own attention kernels
+            ll_kernels=("attn_qk", "attn_kv"),
         )
     )
     return settings, env, records

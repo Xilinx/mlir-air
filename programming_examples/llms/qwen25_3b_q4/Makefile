@@ -55,7 +55,6 @@ LBUILD      ?= 2048
 LREF        := $(shell echo $$(($(LBUILD) - 1)))
 ATTN_L      ?= $(LBUILD)
 NONATTN_KERNELS := proj_qmm   # object .o, -O2
-ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 
 # Extra kernel defines, as in fused_decode/Makefile -- read that file's header
 # for what these are for. The other three Q4NX examples delegate their kernel
@@ -64,7 +63,6 @@ ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merg
 #     make compile-decode NONATTN_EXTRA=-DQ4_SFIX_MODE=0
 # rebuilds against the pre-xor-bias int4 sign fix, which is how the 2.4x in
 # README.md's decode table was measured on one box in one session.
-ATTN_EXTRA      ?=
 NONATTN_EXTRA   ?=
 PEANO_KBASE     := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
@@ -88,9 +86,7 @@ KERNEL_DIR      := $(DEC)
 KERNEL_SRC_DIRS := $(DEC)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
 O2_KERNELS      := $(NONATTN_KERNELS)
-LL_KERNELS      := $(ATTN_LL_KERNELS)
 O2_EXTRA         = $(NONATTN_EXTRA)
-LL_EXTRA         = $(ATTN_EXTRA)
 include $(DEC)/decode_kernels.mk
 
 # Build-flag stamp for the idempotent skip. Every variable below changes either the
@@ -109,7 +105,7 @@ DECODE_STAMP := $(srcdir)/.decode_build_flags
 # four. Stamped below so editing the table invalidates the warm templates.
 MODEL_CFG = $(or $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=MODEL_CONFIG_STAMP $(PYTHON) $(DECODE_DRIVER)),$(error cannot query MODEL_CONFIG_STAMP from $(DECODE_DRIVER); the stamp would be empty and a stale template silently reused -- run that command by hand to see why))
 DECODE_FLAGS = MODEL_TYPE=QWEN2_5_3B N_LAYERS=$(N_LAYERS) LBUILD=$(LBUILD) $(MODEL_CFG) \
-                ATTN_EXTRA=$(ATTN_EXTRA) NONATTN_EXTRA=$(NONATTN_EXTRA)
+                NONATTN_EXTRA=$(NONATTN_EXTRA)
 
 # End-to-end generation demo. The only bound now is the cache cap: the prompt
 # plus the generated tokens must fit in LBUILD positions. There is no minimum --
@@ -283,8 +279,7 @@ clean:
 	rm -f $(srcdir)/decode_scratchpad.elf $(srcdir)/decode_scratchpad.params.txt $(srcdir)/decode_scratchpad.args \
 	      $(srcdir)/decode_scratchpad.maxl $(DECODE_ELF_STAMP) 2>/dev/null || true
 	rm -f $(DEC)/decode.xclbin $(DEC)/decode.insts.bin 2>/dev/null || true
-	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) \
-	      $(addprefix $(DEC)/,$(addsuffix .ll,$(ATTN_LL_KERNELS))) 2>/dev/null || true
+	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) 2>/dev/null || true
 	@echo "Qwen caches, decode artifacts and shared-dir kernels removed."
 
 ## Full-ELF decode: one artifact for every context length up to LBUILD. The host

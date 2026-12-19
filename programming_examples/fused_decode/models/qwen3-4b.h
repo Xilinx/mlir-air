@@ -8,7 +8,7 @@
 /// two numbers changed: MODEL_DIM 4096 -> 2560 and INTERMEDIATE_SIZE
 /// 12288 -> 9728. Head counts, head dim, vocab and the attention implementation
 /// are identical, which is why the attention kernels cost the same on both --
-/// attn_qk_blk depends on DH and the head counts and never on MODEL_DIM.
+/// the attention depends on DH and the head counts and never on MODEL_DIM.
 ///
 /// Taken from llms/qwen3_4b/qwen3_4b_weights.py's LlamaConfig, the repo's
 /// existing bf16 Qwen3-4B, rather than from a datasheet. The Python side of

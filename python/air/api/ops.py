@@ -2046,6 +2046,19 @@ def _dot_inline(a, b, acc):
                 "air.api.ops.dot(inline=True): b's blocks are neither contiguous "
                 f"nor interleaved into one contiguous run (strides {tuple(sb)})"
             )
+    # Blocks that are each a contiguous run, only reordered: (start, order).
+    b_runs = None
+    if b_masks is not None and all(
+        sorted(mk) == list(range(min(mk), min(mk) + k * n)) for mk in b_masks
+    ):
+        b_runs = [(min(mk), [o - min(mk) for o in mk]) for mk in b_masks]
+    # A block stored transposed is passed as stored, with the contraction's
+    # map saying so: the matrix multiply then moves data only where its
+    # instruction reads the operand the other way.
+    a_t = a_mask == [c * m + r for r in range(m) for c in range(k)]
+    b_t = b_runs is not None and all(
+        order == [c * k + r for r in range(k) for c in range(n)] for _, order in b_runs
+    )
 
     idx = IndexType.get()
     mem = {name: _flat_memref(o[0]) for name, o in ops_.items()}
@@ -2133,7 +2146,11 @@ def _dot_inline(a, b, acc):
     maps = ArrayAttr.get(
         [
             AffineMapAttr.get(AffineMap.get(3, 0, e))
-            for e in ([d[0], d[2]], [d[2], d[1]], [d[0], d[1]])
+            for e in (
+                [d[2], d[0]] if a_t else [d[0], d[2]],
+                [d[1], d[2]] if b_t else [d[2], d[1]],
+                [d[0], d[1]],
+            )
         ]
     )
     par = Attribute.parse("#vector.iterator_type<parallel>")
@@ -2175,6 +2192,8 @@ def _dot_inline(a, b, acc):
                 )
                 if a_mask is None:
                     av.append(read("a", at, m * k, [m, k]))
+                elif a_t:
+                    av.append(read("a", at, m * k, [k, m]))
                 else:
                     run = read("a", at, m * k, None)
                     av.append(
@@ -2194,6 +2213,23 @@ def _dot_inline(a, b, acc):
                     )
                     for t in range(nt)
                 ]
+            elif b_runs:
+                # each block a contiguous run in another order: read alone,
+                # it is one shuffle of its own width
+                bv = []
+                for lo, mask in b_runs:
+                    if b_t:
+                        bv.append(
+                            read("b", address(ops_["b"][1], b_at, lo), k * n, [n, k])
+                        )
+                        continue
+                    blk = read("b", address(ops_["b"][1], b_at, lo), k * n, None)
+                    bv.append(
+                        vector.shape_cast(
+                            VectorType.get([k, n], etype["b"]),
+                            vector.shuffle(blk, blk, mask),
+                        )
+                    )
             else:
                 run = read("b", address(ops_["b"][1], b_at, 0), nt * k * n, None)
                 bv = [
