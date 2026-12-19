@@ -5997,16 +5997,16 @@ public:
                         uint32_t sourceChannel, mlir::Value dest,
                         xilinx::AIE::WireBundle destBundle,
                         uint32_t destChannel) {
+    // aie.flow only sits directly in the device, so the core bodies need not
+    // be searched.
     AIE::FlowOp flowOp = nullptr;
-    aie_device.walk([&](Operation *op) {
-      if (auto fop = dyn_cast_if_present<AIE::FlowOp>(op))
-        if (source == fop.getSource() && dest == fop.getDest() &&
-            sourceBundle == fop.getSourceBundle() &&
-            destBundle == fop.getDestBundle() &&
-            static_cast<int64_t>(sourceChannel) == fop.getSourceChannel() &&
-            static_cast<int64_t>(destChannel) == fop.getDestChannel())
-          flowOp = fop;
-    });
+    for (auto fop : aie_device.getOps<AIE::FlowOp>())
+      if (source == fop.getSource() && dest == fop.getDest() &&
+          sourceBundle == fop.getSourceBundle() &&
+          destBundle == fop.getDestBundle() &&
+          static_cast<int64_t>(sourceChannel) == fop.getSourceChannel() &&
+          static_cast<int64_t>(destChannel) == fop.getDestChannel())
+        flowOp = fop;
     if (flowOp)
       return flowOp;
 
@@ -6373,20 +6373,20 @@ public:
                                     uint32_t destChannel, int flowID,
                                     bool keepPktHeader = false) {
     AIE::PacketFlowOp packetFlowOp = nullptr;
-    aie_device.walk([&](AIE::PacketFlowOp pktFlowOp) {
+    for (auto pktFlowOp : aie_device.getOps<AIE::PacketFlowOp>()) {
       auto pktSrcOp = getPacketSourceOpInPacketFlowOp(pktFlowOp, source);
       if (!pktSrcOp)
-        return;
+        continue;
       auto pktSrcBundle = pktSrcOp.getBundle();
       if (pktSrcBundle != sourceBundle)
-        return;
+        continue;
       auto pktSrcChannel = pktSrcOp.getChannel();
       if (pktSrcChannel != (int)sourceChannel)
-        return;
+        continue;
       if (pktFlowOp.getID() != flowID)
-        return;
+        continue;
       packetFlowOp = pktFlowOp;
-    });
+    }
 
     OpBuilder builder(aie_device);
     if (packetFlowOp) {
@@ -6472,25 +6472,26 @@ private:
         source.getParentRegion()->getParentOfType<AIE::DeviceOp>();
     AIE::PacketFlowOp packetFlowOp = nullptr;
 
-    aieDeviceOp.walk([&](AIE::PacketFlowOp pktFlowOp) {
+    // aie.packet_flow only sits directly in the device.
+    for (auto pktFlowOp : aieDeviceOp.getOps<AIE::PacketFlowOp>()) {
       auto pktSrcOp = getPacketSourceOpInPacketFlowOp(pktFlowOp, source);
       if (!pktSrcOp)
-        return;
+        continue;
 
       auto pktSrcBundle = pktSrcOp.getBundle();
       if (pktSrcBundle != sourceBundle)
-        return;
+        continue;
 
       auto pktSrcChannel = pktSrcOp.getChannel();
       if (pktSrcChannel != (int)sourceChannel)
-        return;
+        continue;
 
       // Only check flowID if requested (device context requires it)
       if (checkFlowID && pktFlowOp.getID() != flowID)
-        return;
+        continue;
 
       packetFlowOp = pktFlowOp;
-    });
+    }
 
     return packetFlowOp;
   }
