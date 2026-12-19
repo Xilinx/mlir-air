@@ -3530,6 +3530,10 @@ void lowerAirExecuteAndScfTokens(AIE::DeviceOp d) {
   for (auto core : lowered) {
     bodies.push_back(std::make_unique<Region>(core));
     bodies.back()->takeBody(core.getBody());
+    // A placeholder keeps the core valid while its body is out; putting the
+    // body back discards it.
+    OpBuilder b = OpBuilder::atBlockEnd(&core.getBody().emplaceBlock());
+    AIE::EndOp::create(b, core.getLoc());
   }
   lowerAirExecute(d);
   lowerScfAirTokens(d);
