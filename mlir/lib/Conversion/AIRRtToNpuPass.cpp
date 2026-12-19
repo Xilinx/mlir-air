@@ -1979,10 +1979,9 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
   HerdLoadToNpuPattern(MLIRContext *context, PatternBenefit benefit = 1)
       : OpConversionPattern<airrt::HerdLoadOp>(context, benefit) {}
 
-  // A device's cores by tile and its buffers by name, the first of each in
-  // walk order as getCoreAt and lookupBySymName find them. Built once per
-  // device: every herd load asks about every core of its herd, and this
-  // conversion adds no cores or buffers.
+  // A device's cores by tile and its buffers by name, keeping the first of
+  // each in walk order. Built once per device: every herd load asks about
+  // every core of its herd, and this conversion adds no cores or buffers.
   struct DeviceIndex {
     llvm::DenseMap<std::pair<int, int>, AIE::CoreOp> cores;
     llvm::StringMap<AIE::BufferOp> buffers;
@@ -2123,9 +2122,8 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
         }
 
         xilinx::AIE::CoreOp coreOp =
-            owningDevice
-                ? indexOf(owningDevice).cores.lookup({phys_x, phys_y})
-                : xilinx::AIE::CoreOp();
+            owningDevice ? indexOf(owningDevice).cores.lookup({phys_x, phys_y})
+                         : xilinx::AIE::CoreOp();
         if (rtpBufferExists) {
           unsigned rtp_slot = 0;
           for (int i = 0, e = op.getNumOperands(); i < e; i++) {
