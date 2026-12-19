@@ -269,12 +269,15 @@ def _softmax(y, m, l, npv, kind, sc):
 
 def _pass(v, y, t, npv, kind, sc):
     """y += P V for the rows of token t, or of both tokens (t == 2); in a
-    partial block with V's keys token t does not see zeroed first."""
+    partial block with V's keys token t does not see set to zero first (so a
+    non-finite value there is gone too)."""
     with ops.branch(kind != 1):
         sc.kd16[:] = sc.key16[:] - t
         sc.vkeep[:] = _ones(sc.kd16, sc)
         for d in air.sequential(0, npv):
-            v[d * 64 : d * 64 + 64] = v[d * 64 : d * 64 + 64] * sc.vkeep[:]
+            v[d * 64 : d * 64 + 64] = ops.select(
+                ops.not_equal(sc.vkeep[:], 0.0), v[d * 64 : d * 64 + 64], 0.0
+            )
     sc.te[:] = sc.e[:] * sc.rows[t * 64 : t * 64 + 64]
     for d in air.sequential(0, npv):
         ops.dot(

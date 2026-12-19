@@ -85,6 +85,9 @@ class Config:
             raise ValueError("layer count exceeds the model")
         if self.capacity < 16 or self.capacity % 16:
             raise ValueError("KV capacity must be a positive multiple of 16")
+        # attention counts a block's visible keys in i16 lanes
+        if self.capacity > 32752:
+            raise ValueError("KV capacity must be at most 32752")
 
     @property
     def batch(self):

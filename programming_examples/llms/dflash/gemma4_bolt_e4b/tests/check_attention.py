@@ -206,6 +206,22 @@ def run(out, cap, prefixes, window):
         return o.transpose(0, 2, 1, 3).reshape(TOK, -1, DH), ms
 
     rows = []
+
+    def check(label, q, ks, vs, ps):
+        if REQ == 1:
+            exp = reference(q, ks[0], vs[0], ps[0], window)
+        else:
+            exp = np.concatenate([
+                reference(q[r : r + 1], ks[r], vs[r], ps[r], window, tokens=1)
+                for r in range(REQ)
+            ])  # fmt: skip
+        got, ms = call(q, ks, vs, ps)
+        err = np.abs(got - exp)
+        bad = int(np.count_nonzero(~(err <= ATOL + RTOL * np.abs(exp))))
+        rows.append(dict(prefix=label, max_abs_error=float(err.max()), out_of_tol=bad))
+        at = "/".join(f"{x:4d}" for x in ps)
+        print(f"p={at} {ms:.2f} ms max|err| {err.max():.4f} out-of-tol {bad}")
+
     for p in prefixes:
         rng = np.random.default_rng(p)
         q = rng.normal(0, 0.7, (TOK, KV * Q_PER_KV, DH)).astype(np.float32)
@@ -220,19 +236,21 @@ def run(out, cap, prefixes, window):
                 a[..., DH // 2 :] = 0
         # a second request at another length: shorter, or past the first
         ps = [p] + [(p + 211 * r) % (cap - 1) for r in range(1, REQ)]
-        if REQ == 1:
-            exp = reference(q, ks[0], vs[0], p, window)
-        else:
-            exp = np.concatenate([
-                reference(q[r : r + 1], ks[r], vs[r], ps[r], window, tokens=1)
-                for r in range(REQ)
-            ])  # fmt: skip
-        got, ms = call(q, ks, vs, ps)
-        err = np.abs(got - exp)
-        bad = int(np.count_nonzero(~(err <= ATOL + RTOL * np.abs(exp))))
-        rows.append(dict(prefix=p, max_abs_error=float(err.max()), out_of_tol=bad))
-        at = "/".join(f"{x:4d}" for x in ps)
-        print(f"p={at} {ms:.2f} ms max|err| {err.max():.4f} out-of-tol {bad}")
+        check(p, q, ks, vs, ps)
+    if REQ == 1:
+        # Scores 0, 7, 9 and 3 in the first four blocks: the third moves every
+        # row's running max after two blocks have reached its sums.
+        rng = np.random.default_rng(1)
+        q = np.zeros((TOK, KV * Q_PER_KV, DH), np.float32)
+        q[..., 0] = 1
+        k = np.zeros((cap, KV, DH), np.float32)
+        for b, score in enumerate((0.0, 7.0, 9.0, 3.0)):
+            k[8 * b : 8 * b + 8, :, 0] = score
+        v = rng.normal(0, 0.7, (cap, KV, DH)).astype(np.float32)
+        if window:
+            v[..., DH // 2 :] = 0
+        q, k, v = (a.astype(bfloat16) for a in (q, k, v))
+        check("rescale", q, [k], [v], [23])
     return rows
 
 
