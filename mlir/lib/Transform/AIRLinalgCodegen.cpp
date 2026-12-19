@@ -2333,35 +2333,38 @@ struct ContiguousAccess {
 };
 } // namespace
 
-static std::optional<ContiguousAccess>
-getContiguousAccess(VectorTransferOpInterface xfer) {
+/// Whether `xfer` accesses one contiguous run of scalars of its memref,
+/// wherever the memref starts: static strides, row-major over the dims the
+/// vector covers.
+static bool contiguousRun(VectorTransferOpInterface xfer) {
   if (xfer.hasOutOfBoundsDim() || xfer.getMask() ||
       !xfer.getPermutationMap().isMinorIdentity())
-    return std::nullopt;
-  // (a memref of vectors, or a scalable vector, does not map elements this
-  // way)
+    return false;
   auto mt = dyn_cast<MemRefType>(xfer.getShapedType());
   VectorType vt = xfer.getVectorType();
   if (!mt || !mt.hasStaticShape() || vt.isScalable() ||
-      mt.getElementType() != vt.getElementType())
-    return std::nullopt;
+      mt.getElementType() != vt.getElementType() || vt.getRank() > mt.getRank())
+    return false;
   SmallVector<int64_t> strides;
   int64_t offset;
   if (failed(mt.getStridesAndOffset(strides, offset)) ||
-      ShapedType::isDynamic(offset) ||
       llvm::any_of(strides, ShapedType::isDynamic))
+    return false;
+  // (the vector's leading unit dims select one place, as indices do)
+  return vector::isContiguousSlice(mt, vt);
+}
+
+static std::optional<ContiguousAccess>
+getContiguousAccess(VectorTransferOpInterface xfer) {
+  if (!contiguousRun(xfer))
     return std::nullopt;
-  int64_t rank = mt.getRank(), vrank = vt.getRank();
-  // The vector covers the trailing dims, all but its outermost whole, and
-  // those dims are row-major contiguous.
-  for (int64_t i = 0; i < vrank; ++i) {
-    int64_t d = rank - vrank + i;
-    if (i > 0 && vt.getDimSize(i) != mt.getDimSize(d))
-      return std::nullopt;
-    int64_t want = i == vrank - 1 ? 1 : strides[d + 1] * mt.getDimSize(d + 1);
-    if (strides[d] != want)
-      return std::nullopt;
-  }
+  auto mt = cast<MemRefType>(xfer.getShapedType());
+  VectorType vt = xfer.getVectorType();
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(mt.getStridesAndOffset(strides, offset)) ||
+      ShapedType::isDynamic(offset))
+    return std::nullopt;
   int64_t off = offset;
   for (auto [i, idx] : llvm::enumerate(xfer.getIndices())) {
     std::optional<int64_t> c = getConstantIntValue(idx);
@@ -2381,6 +2384,20 @@ getContiguousAccess(VectorTransferOpInterface xfer) {
     base = def->getOperand(0);
   }
   return std::nullopt;
+}
+
+/// Whether `ok` holds for every use in `loop` of the allocation `root`,
+/// through its views (the views themselves aside).
+static bool loopUsesSatisfy(scf::ForOp loop, Value root,
+                            llvm::function_ref<bool(Operation *)> ok) {
+  llvm::SmallDenseSet<Value> aliases;
+  xilinx::air::collectBufferAliases(root, aliases);
+  for (Value v : aliases)
+    for (Operation *user : v.getUsers())
+      if (!isa<ViewLikeOpInterface>(user) && loop->isAncestor(user) &&
+          !ok(user))
+        return false;
+  return true;
 }
 
 /// The read/write pair `write` forms through views: a read before it in the
@@ -2405,49 +2422,17 @@ findHoistablePairThroughViews(scf::ForOp loop, vector::TransferWriteOp write) {
       read = r;
   if (!read)
     return std::nullopt;
-  // Every use of the allocation in the loop, through its views.
-  SmallVector<Value> work{wa->base};
-  while (!work.empty()) {
-    Value v = work.pop_back_val();
-    for (Operation *user : v.getUsers()) {
-      if (user == read || user == write)
-        continue;
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user);
-          view && view.getViewSource() == v) {
-        work.push_back(user->getResult(0));
-        continue;
-      }
-      if (!loop->isAncestor(user))
-        continue;
-      auto other = dyn_cast<VectorTransferOpInterface>(user);
-      auto oa = other ? getContiguousAccess(other) : std::nullopt;
-      if (!oa || (oa->offset < wa->offset + wa->length &&
-                  wa->offset < oa->offset + oa->length))
-        return std::nullopt;
-    }
-  }
+  bool disjoint = loopUsesSatisfy(loop, wa->base, [&](Operation *user) {
+    if (user == read || user == write)
+      return true;
+    auto other = dyn_cast<VectorTransferOpInterface>(user);
+    auto oa = other ? getContiguousAccess(other) : std::nullopt;
+    return oa && (oa->offset >= wa->offset + wa->length ||
+                  wa->offset >= oa->offset + oa->length);
+  });
+  if (!disjoint)
+    return std::nullopt;
   return std::make_pair(read, write);
-}
-
-/// Whether `xfer` accesses one contiguous run of scalars of its memref,
-/// wherever the memref starts: static strides, row-major over the dims the
-/// vector covers.
-static bool contiguousRun(VectorTransferOpInterface xfer) {
-  if (xfer.hasOutOfBoundsDim() || xfer.getMask() ||
-      !xfer.getPermutationMap().isMinorIdentity())
-    return false;
-  auto mt = dyn_cast<MemRefType>(xfer.getShapedType());
-  VectorType vt = xfer.getVectorType();
-  if (!mt || !mt.hasStaticShape() || vt.isScalable() ||
-      mt.getElementType() != vt.getElementType() || vt.getRank() > mt.getRank())
-    return false;
-  SmallVector<int64_t> strides;
-  int64_t offset;
-  if (failed(mt.getStridesAndOffset(strides, offset)) ||
-      llvm::any_of(strides, ShapedType::isDynamic))
-    return false;
-  // (the vector's leading unit dims select one place, as indices do)
-  return vector::isContiguousSlice(mt, vt);
 }
 
 /// Whether the loop reaches the allocation that `base` views (defined
@@ -2459,17 +2444,10 @@ static bool accessedOnlyThrough(scf::ForOp loop, Value base) {
   Value root = memref::skipViewLikeOps(cast<MemrefValue>(base));
   if (!root.getDefiningOp<memref::AllocOp>())
     return false;
-  llvm::SmallDenseSet<Value> aliases;
-  xilinx::air::collectBufferAliases(root, aliases);
-  for (Value v : aliases)
-    for (Operation *user : v.getUsers()) {
-      if (isa<ViewLikeOpInterface>(user) || !loop->isAncestor(user))
-        continue;
-      auto x = dyn_cast<VectorTransferOpInterface>(user);
-      if (!x || x.getBase() != base)
-        return false;
-    }
-  return true;
+  return loopUsesSatisfy(loop, root, [&](Operation *user) {
+    auto x = dyn_cast<VectorTransferOpInterface>(user);
+    return x && x.getBase() == base;
+  });
 }
 
 /// Find a read/write pair in the loop body that can become an iter_arg: same
@@ -3043,12 +3021,17 @@ static std::optional<std::pair<int64_t, int64_t>> staticExtent(Value v) {
   return std::make_pair(offset, last + 1);
 }
 
+// Whether `op` is a view whose type keeps the offset from its source's start.
+static bool isLayoutView(Operation *op) {
+  return isa<memref::SubViewOp, memref::ReinterpretCastOp, memref::CastOp,
+             memref::ExpandShapeOp, memref::CollapseShapeOp>(op);
+}
+
 // The buffer `v` is a view of, through views whose type keeps the offset
 // from that buffer's start.
 static Value viewedBuffer(Value v) {
   while (Operation *op = v.getDefiningOp()) {
-    if (!isa<memref::SubViewOp, memref::ReinterpretCastOp, memref::CastOp,
-             memref::ExpandShapeOp, memref::CollapseShapeOp>(op))
+    if (!isLayoutView(op))
       break;
     v = op->getOperand(0);
   }
@@ -3180,6 +3163,53 @@ static Value memrefRoot(Value v);
 static bool mayAlias(Value a, Value b);
 } // namespace
 
+// Each use of the tensor `t`, and of the tensors made from it through the
+// ops that may alias it, with its ancestor in `block`: `fn(use, ancestor)`.
+// False where a use is outside `block`, in an asynchronous op or a
+// terminator, or makes a tensor or memref the walk cannot follow, or where
+// `fn` returns false.
+static bool
+forEachTensorUse(Value t, Block *block,
+                 llvm::function_ref<bool(OpOperand &, Operation *)> fn) {
+  bufferization::BufferizationOptions options;
+  bufferization::AnalysisState state(options);
+  SmallVector<Value> work{t};
+  DenseSet<Value> seen;
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (user->hasTrait<OpTrait::IsTerminator>())
+        return false;
+      Operation *at = block->findAncestorOpInBlock(*user);
+      if (!at || isa<xilinx::air::AsyncOpInterface>(at) || !fn(use, at))
+        return false;
+      if (auto op = dyn_cast<bufferization::BufferizableOpInterface>(user)) {
+        for (bufferization::AliasingValue a : op.getAliasingValues(use, state))
+          work.push_back(a.value);
+      } else if (llvm::any_of(user->getResultTypes(),
+                              llvm::IsaPred<TensorType, BaseMemRefType>)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The `bufferization.to_tensor` ops of the buffer `root` or of a view of it.
+static SmallVector<bufferization::ToTensorOp> tensorsOf(Value root) {
+  llvm::SmallDenseSet<Value> aliases;
+  xilinx::air::collectBufferAliases(root, aliases);
+  SmallVector<bufferization::ToTensorOp> tensors;
+  for (Value v : aliases)
+    for (Operation *user : v.getUsers())
+      if (auto t = dyn_cast<bufferization::ToTensorOp>(user))
+        tensors.push_back(t);
+  return tensors;
+}
+
 // Rewrites `memref.copy %src, %buf` and `bufferization.to_tensor %buf
 // restrict` as `bufferization.to_tensor %src restrict`, where `%src` is a
 // view of a buffer allocated in the function or of a `llvm.noalias` argument
@@ -3198,18 +3228,9 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b,
   // A writable tensor of the source buffer, or of a view of it, may be
   // written by tensor ops, which show no memref effect: then the buffer may
   // change after the copy.
-  SmallVector<Value> views{root};
-  while (!views.empty()) {
-    Value v = views.pop_back_val();
-    for (Operation *user : v.getUsers()) {
-      if (auto t = dyn_cast<bufferization::ToTensorOp>(user))
-        if (t.getWritable())
-          return false;
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
-        if (view.getViewSource() == v)
-          views.push_back(view->getResult(0));
-    }
-  }
+  if (llvm::any_of(tensorsOf(root),
+                   [](bufferization::ToTensorOp t) { return t.getWritable(); }))
+    return false;
   // The same holds for a writable tensor of another argument that may alias
   // the source. Two arguments are assumed to alias unless one of them is
   // marked `llvm.noalias`.
@@ -3225,31 +3246,14 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b,
   }
   // The readers, through the values that alias the tensor, and the last of
   // them. A reader inside an asynchronous op may still read after the op.
-  bufferization::BufferizationOptions options;
-  bufferization::AnalysisState state(options);
-  Block *block = b.fill->getBlock();
   Operation *last = b.read;
-  SmallVector<Value> work{b.read.getResult()};
-  while (!work.empty()) {
-    Value v = work.pop_back_val();
-    for (OpOperand &use : v.getUses()) {
-      Operation *user = use.getOwner();
-      if (user->hasTrait<OpTrait::IsTerminator>())
-        return false;
-      Operation *at = block->findAncestorOpInBlock(*user);
-      if (!at || isa<xilinx::air::AsyncOpInterface>(at))
-        return false;
-      if (last->isBeforeInBlock(at))
-        last = at;
-      if (auto op = dyn_cast<bufferization::BufferizableOpInterface>(user)) {
-        for (bufferization::AliasingValue a : op.getAliasingValues(use, state))
-          work.push_back(a.value);
-      } else if (llvm::any_of(user->getResultTypes(),
-                              llvm::IsaPred<TensorType, BaseMemRefType>)) {
-        return false;
-      }
-    }
-  }
+  if (!forEachTensorUse(b.read.getResult(), b.fill->getBlock(),
+                        [&](OpOperand &, Operation *at) {
+                          if (last->isBeforeInBlock(at))
+                            last = at;
+                          return true;
+                        }))
+    return false;
   if (mayWriteBetween(b.fill->getNextNode(), last->getNextNode(), root))
     return false;
   rewriter.setInsertionPoint(b.read);
@@ -3268,47 +3272,22 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b,
 static bool writableTensorBetween(Value root, Value source, Operation *from,
                                   Operation *to, Operation *except) {
   Block *block = from->getBlock();
-  bufferization::BufferizationOptions options;
-  bufferization::AnalysisState state(options);
-  // whether a tensor made from `t` is used after `from`
-  auto usedAfter = [&](Value t) {
-    SmallVector<Value> work{t};
-    DenseSet<Value> seen;
-    while (!work.empty()) {
-      Value v = work.pop_back_val();
-      if (!seen.insert(v).second)
-        continue;
-      for (OpOperand &use : v.getUses()) {
-        Operation *at = block->findAncestorOpInBlock(*use.getOwner());
-        if (!at || !at->isBeforeInBlock(from))
-          return true;
-        if (auto op = dyn_cast<bufferization::BufferizableOpInterface>(
-                use.getOwner()))
-          for (bufferization::AliasingValue a :
-               op.getAliasingValues(use, state))
-            work.push_back(a.value);
-      }
-    }
-    return false;
-  };
-  SmallVector<Value> views{root};
-  while (!views.empty()) {
-    Value v = views.pop_back_val();
-    for (Operation *user : v.getUsers()) {
-      if (auto t = dyn_cast<bufferization::ToTensorOp>(user)) {
-        // (a `restrict` one promises no other tensor aliases its buffer; one
-        // of elements `source` does not have cannot interfere either)
-        if (!t.getWritable() || t.getRestrict() || user == except ||
-            provablyDisjoint(t.getBuffer(), source))
-          continue;
-        Operation *at = block->findAncestorOpInBlock(*user);
-        if (!at || (!to->isBeforeInBlock(at) && usedAfter(t.getResult())))
-          return true;
-      }
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user))
-        if (view.getViewSource() == v)
-          views.push_back(view->getResult(0));
-    }
+  for (bufferization::ToTensorOp t : tensorsOf(root)) {
+    // (a `restrict` one promises no other tensor aliases its buffer; one of
+    // elements `source` does not have cannot interfere either)
+    if (!t.getWritable() || t.getRestrict() || t == except ||
+        provablyDisjoint(t.getBuffer(), source))
+      continue;
+    Operation *at = block->findAncestorOpInBlock(*t);
+    if (!at)
+      return true;
+    // made before `to`, and in use after `from` (or where it cannot be told)
+    bool usedAfter =
+        !forEachTensorUse(t.getResult(), block, [&](OpOperand &, Operation *u) {
+          return u->isBeforeInBlock(from);
+        });
+    if (!to->isBeforeInBlock(at) && usedAfter)
+      return true;
   }
   return false;
 }
@@ -3325,46 +3304,24 @@ static bool storedBackInPlace(bufferization::ToTensorOp read, Value source,
   Value root = memref::skipViewLikeOps(cast<MemrefValue>(source));
   if (!isIdentifiedBufferRoot(root))
     return false;
-  bufferization::BufferizationOptions options;
-  bufferization::AnalysisState state(options);
   Block *block = from->getBlock();
   bufferization::MaterializeInDestinationOp store;
-  SmallVector<Value> work{read.getResult()};
-  DenseSet<Value> seen;
-  while (!work.empty()) {
-    Value v = work.pop_back_val();
-    if (!seen.insert(v).second)
-      continue;
-    for (OpOperand &use : v.getUses()) {
-      Operation *user = use.getOwner();
-      if (user->hasTrait<OpTrait::IsTerminator>())
-        return false;
-      Operation *at = block->findAncestorOpInBlock(*user);
-      if (!at || isa<xilinx::air::AsyncOpInterface>(at))
-        return false;
-      if (auto m = dyn_cast<bufferization::MaterializeInDestinationOp>(user)) {
+  bool ok = forEachTensorUse(
+      read.getResult(), block, [&](OpOperand &use, Operation *) {
+        auto m =
+            dyn_cast<bufferization::MaterializeInDestinationOp>(use.getOwner());
+        if (!m)
+          return true;
         // (the same memref, maybe through a memref.cast)
-        auto uncast = [](Value x) {
-          while (auto c = x.getDefiningOp<memref::CastOp>())
-            x = c.getSource();
-          return x;
-        };
-        if (uncast(m.getDest()) != uncast(source) || m.getSource() != v ||
-            store)
+        if (store || &use != &m.getSourceMutable() ||
+            !memref::isSameViewOrTrivialAlias(cast<MemrefValue>(m.getDest()),
+                                              cast<MemrefValue>(source)))
           return false;
         store = m;
-        continue;
-      }
-      if (auto op = dyn_cast<bufferization::BufferizableOpInterface>(user)) {
-        for (bufferization::AliasingValue a : op.getAliasingValues(use, state))
-          work.push_back(a.value);
-      } else if (llvm::any_of(user->getResultTypes(),
-                              llvm::IsaPred<TensorType, BaseMemRefType>)) {
-        return false;
-      }
-    }
-  }
-  if (!store || store->getBlock() != block || !from->isBeforeInBlock(store))
+        return true;
+      });
+  if (!ok || !store || store->getBlock() != block ||
+      !from->isBeforeInBlock(store))
     return false;
   return !mayAccessBetween(from->getNextNode(), store, root, nullptr,
                            /*reads=*/true) &&
@@ -6389,6 +6346,11 @@ static bool mayWriteBetween(Operation *from, Operation *to, Value root,
 // that may write the allocation: in the read's block, or before an scf.for
 // or scf.if around it that writes the allocation nowhere. Then erases the
 // writes to allocations nothing reads any more.
+//
+// (Upstream's store-to-load forwarding, vector::transferOpflowOpt, follows
+// the same view only, and sees the writes through that value only: on
+// function arguments, which may alias, it would forward past a write through
+// another argument. This keeps to the function's own allocations.)
 static void forwardThroughViews(RewriterBase &rewriter, Operation *root) {
   SmallVector<vector::TransferReadOp> reads;
   root->walk([&](vector::TransferReadOp r) { reads.push_back(r); });
@@ -8513,10 +8475,7 @@ transform::SinkViewsIntoOp::apply(transform::TransformRewriter &rewriter,
              << "expected an op with one region of one block";
     xilinx::air::sinkIntoRegion(
         rewriter, target->getRegion(0), [](Operation *def) {
-          return isa<memref::ReinterpretCastOp, memref::SubViewOp,
-                     memref::CastOp, memref::ExpandShapeOp,
-                     memref::CollapseShapeOp>(def) &&
-                 isMemoryEffectFree(def);
+          return isLayoutView(def) && isMemoryEffectFree(def);
         });
   }
   return DiagnosedSilenceableFailure::success();

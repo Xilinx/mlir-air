@@ -525,18 +525,9 @@ static void toDefaultMemorySpace(func::FuncOp f) {
 // kernel; it stays where every call proves it.
 static void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
   auto writes = [&](unsigned i) {
-    llvm::SmallDenseSet<Value> aliases;
-    air::collectBufferAliases(fn.getArgument(i), aliases);
-    for (Value m : aliases)
-      for (Operation *u : m.getUsers()) {
-        if (auto view = dyn_cast<ViewLikeOpInterface>(u);
-            view && view.getViewSource() == m)
-          continue;
-        auto eff = dyn_cast<MemoryEffectOpInterface>(u);
-        if (!eff || eff.getEffectOnValue<MemoryEffects::Write>(m))
-          return true;
-      }
-    return false;
+    bool r = false, w = false;
+    air::getFuncArgAccess(fn, i, r, w);
+    return w;
   };
   // Distinct roots are distinct buffers only when both are allocations;
   // block arguments, globals and other definitions may still alias.
@@ -1810,38 +1801,12 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
         x->getNumRegions() != y->getNumRegions() ||
         place(x, xi) != place(y, yi))
       return false;
-    auto trips = [](Operation *op) -> std::optional<uint64_t> {
-      std::optional<APInt> n = cast<scf::ForOp>(op).getStaticTripCount();
-      return n ? std::optional<uint64_t>(n->getZExtValue()) : std::nullopt;
-    };
-    if (isa<scf::ForOp>(x) && trips(x) != trips(y))
-      return false;
+    if (auto fx = dyn_cast<scf::ForOp>(x))
+      if (air::getStaticScfForTripCountAsInt(fx) !=
+          air::getStaticScfForTripCountAsInt(cast<scf::ForOp>(y)))
+        return false;
   }
   return true;
-}
-
-/// Whether `op` accesses one of `aliases`, adding to `reads` and `writes` how:
-/// by its memory effects, or as a call that takes one (air::
-/// getCallOperandAccess: what its callee does with it).
-static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
-                     bool &reads, bool &writes) {
-  bool accesses = false;
-  for (Value alias : aliases) {
-    if (hasEffect<MemoryEffects::Write>(op, alias))
-      accesses = writes = true;
-    if (hasEffect<MemoryEffects::Read>(op, alias))
-      accesses = reads = true;
-  }
-  if (auto call = dyn_cast<func::CallOp>(op))
-    for (auto [i, v] : llvm::enumerate(call.getOperands()))
-      if (aliases.contains(v)) {
-        bool r = false, w = false;
-        air::getCallOperandAccess(call, i, r, w);
-        accesses |= r || w;
-        reads |= r;
-        writes |= w;
-      }
-  return accesses;
 }
 
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
@@ -1902,7 +1867,7 @@ static LogicalResult allocateSharedL1BufferLocks(
       // Ignore accesses in dead per-core branches (not yet folded).
       if (!isCoreAccess(op))
         return;
-      opAccess(op, bufferAliases, hasAnyConsumer, hasAnyProducer);
+      air::getOpAccess(op, bufferAliases, hasAnyConsumer, hasAnyProducer);
     });
   }
 
@@ -1915,7 +1880,7 @@ static LogicalResult allocateSharedL1BufferLocks(
     coreOp.walk([&](Operation *op) {
       if (!isCoreAccess(op))
         return;
-      opAccess(op, bufferAliases, coreIsConsumer, coreIsProducer);
+      air::getOpAccess(op, bufferAliases, coreIsConsumer, coreIsProducer);
     });
     if (coreIsProducer) {
       numProducerCores++;
@@ -2139,7 +2104,8 @@ static LogicalResult allocateSharedL1BufferLocks(
         return;
       bool isProducer = false;
       bool isConsumer = false;
-      bool accessesBuffer = opAccess(op, bufferAliases, isConsumer, isProducer);
+      bool accessesBuffer =
+          air::getOpAccess(op, bufferAliases, isConsumer, isProducer);
 
       // the only writer's reads are its own business (see ownerReads): an
       // access of its that also writes is a write only
@@ -2255,13 +2221,9 @@ static LogicalResult allocateSharedL1BufferLocks(
         // (an access itself is no scope; the loops around it are)
         if (llvm::is_contained(u->accessingOps, at))
           at = at->getParentOp();
-        u->lockScope = nullptr;
-        for (Operation *p = at; p && p != u->coreOp.getOperation();
-             p = p->getParentOp())
-          if (isa<scf::ForOp>(p)) {
-            u->lockScope = p;
-            break;
-          }
+        // (the innermost loop around it; the core has none around it)
+        u->lockScope =
+            isa<scf::ForOp>(at) ? at : at->getParentOfType<scf::ForOp>();
       }
     }
   }
@@ -3031,7 +2993,7 @@ LogicalResult createAIEModulesAndOutlineCores(
                       if (!accessReachableInCore(op))
                         return WalkResult::advance();
                       bool reads = false, writes = false;
-                      opAccess(op, ownerBufferAliases, reads, writes);
+                      air::getOpAccess(op, ownerBufferAliases, reads, writes);
                       return writes ? WalkResult::interrupt()
                                     : WalkResult::advance();
                     })

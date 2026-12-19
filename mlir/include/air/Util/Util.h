@@ -248,6 +248,16 @@ Value resolveBufferRoot(Value v);
 void getCallOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
                           bool &writes);
 
+// What the body of `fn` does with its argument `idx`, added to `reads` and
+// `writes`: through its views, where a loop or branch passes it on, and the
+// calls it passes it to; read and written where it escapes otherwise.
+void getFuncArgAccess(func::FuncOp fn, unsigned idx, bool &reads, bool &writes);
+
+// Whether `op` accesses one of `aliases`, adding how to `reads` and `writes`:
+// by its memory effects, or as a call that takes one (getCallOperandAccess).
+bool getOpAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                 bool &reads, bool &writes);
+
 // Moves into `region`'s entry block, until none is left, each op that defines
 // a value the region uses from above and that `sink` accepts: the op itself
 // where all its users are in the region, otherwise a clone of it for the

@@ -2224,6 +2224,14 @@ Value air::resolveBufferRoot(Value v) {
   return v;
 }
 
+static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                     bool &reads, bool &writes, int depth);
+
+static void funcArgAccess(func::FuncOp callee, unsigned idx, bool &reads,
+                          bool &writes, int depth);
+
+// What `call` does with its operand `idx` (getCallOperandAccess), `depth`
+// calls deep.
 static void callOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
                               bool &writes, int depth) {
   auto callee = dyn_cast_if_present<func::FuncOp>(call.resolveCallable());
@@ -2237,6 +2245,13 @@ static void callOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
     (static_cast<int>(idx) == last ? writes : reads) = true;
     return;
   }
+  funcArgAccess(callee, idx, reads, writes, depth);
+}
+
+// What the body of `callee` does with its argument `idx`
+// (getFuncArgAccess), `depth` calls deep.
+static void funcArgAccess(func::FuncOp callee, unsigned idx, bool &reads,
+                          bool &writes, int depth) {
   // The buffer's aliases in the callee: its views, and where a loop or a
   // branch passes it on (an scf.for's iter_arg and result, an scf.if's
   // result, a select). Passed on anywhere else (a return, another region
@@ -2292,23 +2307,46 @@ static void callOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
     reads = writes = true;
     return;
   }
-  callee.walk([&](Operation *op) {
-    for (Value alias : aliases) {
-      if (mlir::hasEffect<MemoryEffects::Write>(op, alias))
-        writes = true;
-      if (mlir::hasEffect<MemoryEffects::Read>(op, alias))
-        reads = true;
-    }
-    if (auto inner = dyn_cast<CallOpInterface>(op))
-      for (auto [i, v] : llvm::enumerate(inner->getOperands()))
-        if (aliases.contains(v))
-          callOperandAccess(inner, i, reads, writes, depth + 1);
-  });
+  callee.walk(
+      [&](Operation *op) { opAccess(op, aliases, reads, writes, depth + 1); });
+}
+
+// Whether `op` accesses one of `aliases`, adding how to `reads` and `writes`
+// (getOpAccess), the calls it makes `depth` calls deep.
+static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                     bool &reads, bool &writes, int depth) {
+  bool accesses = false;
+  for (Value alias : aliases) {
+    if (mlir::hasEffect<MemoryEffects::Write>(op, alias))
+      accesses = writes = true;
+    if (mlir::hasEffect<MemoryEffects::Read>(op, alias))
+      accesses = reads = true;
+  }
+  if (auto call = dyn_cast<CallOpInterface>(op))
+    for (auto [i, v] : llvm::enumerate(call->getOperands()))
+      if (aliases.contains(v)) {
+        bool r = false, w = false;
+        callOperandAccess(call, i, r, w, depth);
+        accesses |= r || w;
+        reads |= r;
+        writes |= w;
+      }
+  return accesses;
 }
 
 void air::getCallOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
                                bool &writes) {
   callOperandAccess(call, idx, reads, writes, 0);
+}
+
+void air::getFuncArgAccess(func::FuncOp fn, unsigned idx, bool &reads,
+                           bool &writes) {
+  funcArgAccess(fn, idx, reads, writes, 0);
+}
+
+bool air::getOpAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                      bool &reads, bool &writes) {
+  return opAccess(op, aliases, reads, writes, 0);
 }
 
 bool air::sinkIntoRegion(RewriterBase &rewriter, Region &region,

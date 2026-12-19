@@ -1313,7 +1313,10 @@ def EliminateRedundantVectorTransfersOp : Op<Transform_Dialect, "air.eliminate_r
     `scf.if` around the read that writes the allocation nowhere (a value
     written before a loop and read in it). The writes to an allocation
     nothing reads any more are erased. A value passed from one op to the next
-    through a buffer of its own then stays in registers.
+    through a buffer of its own then stays in registers. Only the function's
+    own allocations are forwarded: unlike upstream's store-to-load
+    forwarding, no write through a function argument, which may alias
+    another, is taken past.
     
     Example:
     ```mlir
