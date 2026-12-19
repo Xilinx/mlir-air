@@ -80,7 +80,7 @@ RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 # from; the builder takes it as CONV_WAVES.
 SC_WAVES ?= 2
 export CONV_WAVES := $(SC_WAVES)
-NONATTN_KERNELS := proj_qmm glu
+NONATTN_KERNELS := proj_qmm
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
@@ -102,14 +102,6 @@ ATTN_EXTRA    ?=
 # VOCAB_CHUNK_I2 must satisfy UNI_LM*VOCAB_CHUNK_I2 = VOCAB_FULL_ROWBLKS/32 = 64
 # against UNI_LM=4 in the lfm2-1.2b _MODELS entry; fused_decode.py asserts it.
 DECODE_ENV := DECODE_MODEL=lfm2-1.2b UNIFIED=1 LM_HEAD=0 NLAYERS=1 DECODE_GOLDEN=1
-
-# GLU_SLICE is derived from this model's own egress-round parity, not looked up,
-# so a header copied from another model can disagree with the IR -- silently, at
-# runtime. Hand the builder's value to the kernel compile; glu.cc asserts on it.
-# Empty (and the assert inert) if the query fails, so this cannot break a build
-# that works today.
-GLU_SLICE_EXPECTED := $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=GLU_SLICE python3 $(DECODE_DRIVER) 2>/dev/null)
-PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPECTED))
 
 KERNEL_DIR      := $(srcdir)
 KERNEL_SRC_DIRS := $(DEC)/kernels
