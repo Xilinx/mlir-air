@@ -978,6 +978,12 @@ void lowerScfAirTokensIn(Region &region);
 // herd templates that outlineAIECores lowered already.
 static constexpr llvm::StringLiteral kCoreBodyLowered = "air.core_body_lowered";
 
+// Drops the mark outlineAIECores leaves for lowerAirExecuteAndScfTokens, for
+// pipelines that stop before that clears it.
+static void clearCoreBodyLoweredMarks(Operation *root) {
+  root->walk([](AIE::CoreOp core) { core->removeAttr(kCoreBodyLowered); });
+}
+
 LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
                               air::HerdOp h,
                               AIRToAIEConversionOptions &options) {
@@ -11269,10 +11275,12 @@ public:
           signalPassFailure();
           return;
         }
+        clearCoreBodyLoweredMarks(d);
 
         // Print the module after reaching the breakpoint for debugging
         if (stopStage == PipelineStage::AfterCreateAIEModules) {
           // Legacy "to-aie-mlir" behavior: print parent module after outline
+          clearCoreBodyLoweredMarks(parentModule);
           parentModule.print(llvm::outs());
           llvm::outs() << "\n";
         }
