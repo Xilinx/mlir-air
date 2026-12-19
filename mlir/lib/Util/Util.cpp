@@ -2237,25 +2237,61 @@ static void callOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
     (static_cast<int>(idx) == last ? writes : reads) = true;
     return;
   }
+  // The buffer's aliases in the callee: its views, and where a loop or a
+  // branch passes it on (an scf.for's iter_arg and result, an scf.if's
+  // result, a select). Passed on anywhere else (a return, another region
+  // op), what is done with it is not known: it may be read and written.
   llvm::SmallDenseSet<Value> aliases;
-  air::collectBufferAliases(callee.getArgument(idx), aliases);
-  // A use that passes the buffer on where the aliases do not follow it (a
-  // loop's or branch's yield, a return, a select): what is done with it
-  // there is not known, so it may be read and written.
-  auto passesOn = [](Operation *user) {
-    if (isa<ViewLikeOpInterface, CallOpInterface, air::ExecuteTerminatorOp>(
-            user))
-      return false;
-    return user->hasTrait<OpTrait::ReturnLike>() ||
-           isa<RegionBranchTerminatorOpInterface, RegionBranchOpInterface>(
-               user) ||
-           llvm::any_of(user->getResultTypes(), llvm::IsaPred<BaseMemRefType>);
-  };
-  for (Value alias : aliases)
-    if (llvm::any_of(alias.getUsers(), passesOn)) {
-      reads = writes = true;
-      return;
+  SmallVector<Value> seeds{callee.getArgument(idx)};
+  bool unknown = false;
+  while (!seeds.empty() && !unknown) {
+    Value seed = seeds.pop_back_val();
+    if (aliases.contains(seed))
+      continue;
+    llvm::SmallDenseSet<Value> views;
+    air::collectBufferAliases(seed, views);
+    for (Value v : views) {
+      aliases.insert(v);
+      for (OpOperand &use : v.getUses()) {
+        Operation *user = use.getOwner();
+        unsigned n = use.getOperandNumber();
+        if (isa<ViewLikeOpInterface, CallOpInterface, air::ExecuteTerminatorOp>(
+                user))
+          continue;
+        if (auto loop = dyn_cast<scf::ForOp>(user)) {
+          if (n < loop.getNumControlOperands()) {
+            unknown = true;
+            continue;
+          }
+          unsigned i = n - loop.getNumControlOperands();
+          seeds.push_back(loop.getRegionIterArgs()[i]);
+          seeds.push_back(loop.getResult(i));
+        } else if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+          Operation *parent = yield->getParentOp();
+          if (auto loop = dyn_cast<scf::ForOp>(parent)) {
+            seeds.push_back(loop.getRegionIterArgs()[n]);
+            seeds.push_back(loop.getResult(n));
+          } else if (isa<scf::IfOp>(parent)) {
+            seeds.push_back(parent->getResult(n));
+          } else {
+            unknown = true;
+          }
+        } else if (isa<arith::SelectOp>(user)) {
+          seeds.push_back(user->getResult(0));
+        } else if (user->hasTrait<OpTrait::ReturnLike>() ||
+                   isa<RegionBranchTerminatorOpInterface,
+                       RegionBranchOpInterface>(user) ||
+                   llvm::any_of(user->getResultTypes(),
+                                llvm::IsaPred<BaseMemRefType>)) {
+          unknown = true;
+        }
+      }
     }
+  }
+  if (unknown) {
+    reads = writes = true;
+    return;
+  }
   callee.walk([&](Operation *op) {
     for (Value alias : aliases) {
       if (mlir::hasEffect<MemoryEffects::Write>(op, alias))

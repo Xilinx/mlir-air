@@ -3260,11 +3260,13 @@ static bool readInPlace(RewriterBase &rewriter, CopiedBuffer &b,
 }
 
 // Whether a `writable` tensor of the buffer `root` (or of a view of it)
-// other than `except` may be written by tensor ops, which show no memref
-// effect, between `from` and `to`, ops of one block: one made before `to`
-// whose tensors are used after `from`, or one not seen in that block.
-static bool writableTensorBetween(Value root, Operation *from, Operation *to,
-                                  Operation *except) {
+// other than `except`, not `restrict` and not provably disjoint from `source`,
+// may be
+// written by tensor ops, which show no memref effect, between `from` and
+// `to`, ops of one block: one made before `to` whose tensors are used after
+// `from`, or one not seen in that block.
+static bool writableTensorBetween(Value root, Value source, Operation *from,
+                                  Operation *to, Operation *except) {
   Block *block = from->getBlock();
   bufferization::BufferizationOptions options;
   bufferization::AnalysisState state(options);
@@ -3294,7 +3296,10 @@ static bool writableTensorBetween(Value root, Operation *from, Operation *to,
     Value v = views.pop_back_val();
     for (Operation *user : v.getUsers()) {
       if (auto t = dyn_cast<bufferization::ToTensorOp>(user)) {
-        if (!t.getWritable() || user == except)
+        // (a `restrict` one promises no other tensor aliases its buffer; one
+        // of elements `source` does not have cannot interfere either)
+        if (!t.getWritable() || t.getRestrict() || user == except ||
+            provablyDisjoint(t.getBuffer(), source))
           continue;
         Operation *at = block->findAncestorOpInBlock(*user);
         if (!at || (!to->isBeforeInBlock(at) && usedAfter(t.getResult())))
@@ -3363,7 +3368,7 @@ static bool storedBackInPlace(bufferization::ToTensorOp read, Value source,
     return false;
   return !mayAccessBetween(from->getNextNode(), store, root, nullptr,
                            /*reads=*/true) &&
-         !writableTensorBetween(root, from, store, read);
+         !writableTensorBetween(root, source, from, store, read);
 }
 
 // Rewrites `memref.copy %src, %buf` and `%t = bufferization.to_tensor %buf
