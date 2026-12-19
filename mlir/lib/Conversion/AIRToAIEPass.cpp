@@ -7189,6 +7189,11 @@ public:
     // Step 1: Pair up memcpy ops into flow ops. Each entry in memcpy_flows is a
     // bundle of memcpy ops which share the same aie.flow.
     std::vector<air::MemcpyBundleAsFlow> memcpy_flows;
+    // The bundle of each channel, by name. Pairing changes no IR, so the
+    // channel declarations each op looks up can be memoized.
+    llvm::StringMap<size_t> flowOfChannel;
+    std::optional<air::ChannelLookupCacheScope> pairingLookups;
+    pairingLookups.emplace();
     for (auto o : dma_memcpy_ops) {
       if (auto dma = dyn_cast_if_present<air::DmaMemcpyNdOp>(o)) {
         // DMA memcpy always creates a new flow bundle.
@@ -7203,21 +7208,12 @@ public:
           putget->emitOpError("failed to get air.channel declaration.");
           return failure();
         }
-        std::string chan_name = putget.getChanName().str();
-        // Check if new pair
-        bool found_in_flows = false;
-        for (auto &f : memcpy_flows) {
-          auto air_flow_op_chan =
-              dyn_cast_if_present<air::ChannelOp>(f.air_flow_op);
-          if (!air_flow_op_chan)
-            continue;
-          if (chan_name != air_flow_op_chan.getSymName().str())
-            continue;
-          if (failed(f.pushBackMemcpyOpToBundle(putget)))
+        auto [it, isNew] = flowOfChannel.try_emplace(putget.getChanName(),
+                                                     memcpy_flows.size());
+        if (!isNew) {
+          if (failed(memcpy_flows[it->second].pushBackMemcpyOpToBundle(putget)))
             return failure();
-          found_in_flows = true;
-        }
-        if (!found_in_flows) {
+        } else {
           // Create new entry in memcpy_flows
           air::MemcpyBundleAsFlow flow = air::MemcpyBundleAsFlow(chan);
           if (failed(flow.pushBackMemcpyOpToBundle(putget)))
@@ -7229,6 +7225,7 @@ public:
             "unknown memcpy op type. Expected air::MemcpyInterface.");
       }
     }
+    pairingLookups.reset();
 
     // Align shared-MM2S packet pkt_ids and launch-side L3 put IR order with
     // the receiver mem chain (herd-source order). See helper docs.
@@ -7247,6 +7244,11 @@ public:
     }
     if (failed(r))
       return r;
+
+    // Steps 3 to 3f only reorder and move allocations, so the channel lookups
+    // they make can be memoized.
+    std::optional<air::ChannelLookupCacheScope> allocationLookups;
+    allocationLookups.emplace();
 
     // Step 3: Sort all ops being allocated to each DMA channel, to avoid
     // ping-pong deadlock.
@@ -7293,6 +7295,7 @@ public:
     // wrapped onto one already in use, whatever that one carries.
     if (failed(air::verifyDmaPortSharing(memcpy_flows)))
       return failure();
+    allocationLookups.reset();
 
     // Step 4: Connect flows.
     //
