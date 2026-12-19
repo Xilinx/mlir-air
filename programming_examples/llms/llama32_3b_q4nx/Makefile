@@ -53,7 +53,7 @@ AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),
 # Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm/
 # glu -O2; attn_qk/attn_kv inline .ll -O1. 3B differs only by
 # -DMODEL_TYPE=LLAMA_3_2_3B (the header sets the dims, DH=128, ATTN_IMPL, vocab).
-NONATTN_KERNELS := proj_qmm glu
+NONATTN_KERNELS := proj_qmm
 ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
@@ -70,14 +70,6 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # default (14) deadlocks the 3B vocab wave.
 DECODE_ENV := DECODE_MODEL=llama-3.2-3b UNIFIED=1 LM_HEAD=0 \
               NLAYERS=1 DECODE_GOLDEN=1
-
-# GLU_SLICE is derived from this model's own egress-round parity, not looked up,
-# so a header copied from another model can disagree with the IR -- silently, at
-# runtime. Hand the builder's value to the kernel compile; glu.cc asserts on it.
-# Empty (and the assert inert) if the query fails, so this cannot break a build
-# that works today.
-GLU_SLICE_EXPECTED := $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=GLU_SLICE python3 $(DECODE_DRIVER) 2>/dev/null)
-PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPECTED))
 
 KERNEL_DIR      := $(DEC)
 KERNEL_SRC_DIRS := $(DEC)/kernels

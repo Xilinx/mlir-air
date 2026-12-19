@@ -54,7 +54,7 @@ AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),
 LBUILD      ?= 2048
 LREF        := $(shell echo $$(($(LBUILD) - 1)))
 ATTN_L      ?= $(LBUILD)
-NONATTN_KERNELS := proj_qmm glu   # object .o, -O2
+NONATTN_KERNELS := proj_qmm   # object .o, -O2
 ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 
 # Extra kernel defines, as in fused_decode/Makefile -- read that file's header
@@ -83,14 +83,6 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # the model entry's UNI_DEC, not through here.
 DECODE_ENV      := DECODE_MODEL=qwen2.5-3b UNIFIED=1 LM_HEAD=0 \
                    NLAYERS=1 DECODE_GOLDEN=1
-
-# GLU_SLICE is derived from this model's own egress-round parity, not looked up,
-# so a header copied from another model can disagree with the IR -- silently, at
-# runtime. Hand the builder's value to the kernel compile; glu.cc asserts on it.
-# Empty (and the assert inert) if the query fails, so this cannot break a build
-# that works today.
-GLU_SLICE_EXPECTED := $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=GLU_SLICE python3 $(DECODE_DRIVER) 2>/dev/null)
-PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPECTED))
 
 KERNEL_DIR      := $(DEC)
 KERNEL_SRC_DIRS := $(DEC)/kernels

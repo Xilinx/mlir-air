@@ -71,7 +71,6 @@ def build_decode_kernels(out, capacity=1024):
         "-include",
         Path(__file__).resolve().parent / "kernels/mistral.h",
         "-D__AIE_API_AIE_ADF_HPP__",
-        "-DGLU_SLICE_EXPECTED=1024",
         "-I",
         Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include",
         "-I",
