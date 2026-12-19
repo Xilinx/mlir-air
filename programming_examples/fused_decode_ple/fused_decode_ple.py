@@ -298,6 +298,8 @@ _MODELS = {
     # k/v fan; the alternative is fixing the one-CU path, which nothing else
     # needs. FLM likewise runs two attention tile-pairs in its column.
     "gemma4-e2b": dict(
+        # query_pre_attn_scalar folded into the q norm: no score scale
+        ATTN_SCALE=1.0,
         ACTIVATION="gelu",
         K=1536,
         M=6144,  # DQ+DK+DV at the FULL layer = 4096 + 2*512 + 2*512
@@ -358,6 +360,8 @@ _MODELS = {
     # K-padded vocab (8240 rowblocks = 16*5*103) admits only VOCAB_I2=5 then,
     # so the vocab is padded to whole chunks instead (VOCAB_PAD_TO_CHUNK).
     "gemma4-e4b": dict(
+        # query_pre_attn_scalar folded into the q norm: no score scale
+        ATTN_SCALE=1.0,
         ACTIVATION="gelu",
         K=2560,
         M=6144,  # DQ+DK+DV at the FULL layer = 4096 + 2*512 + 2*512
@@ -1797,7 +1801,36 @@ from kv_bos import BO_REACH_ELEMS, kv_groups
 from rms_core import LANES, residual_add, rms_norm
 from rope_core import rope_compute, spread_swa_heads
 import act_lut
+import decode_attn_ops
 import glu_core
+
+# How the GLU and attention herds round: as the model's kernels were built.
+KERNEL_ROUNDING = MODEL.get("ROUNDING", "downward")
+# The attention herd's arithmetic (decode_attn_ops), as the model's kernel
+# header lays it out: with one kv head per CU each block's product
+# accumulates onto y, and in groups of four the denominators are scalar.
+ATTN_OPS = dict(
+    dh=DH,
+    kv=MODEL["KV_PER_CU"],
+    hg=Q_HEADS_PER_GROUP_PADDED,
+    heads=Q_HEADS_PER_GROUP,
+    scale=float(bfloat16(MODEL.get("ATTN_SCALE", DH**-0.5))),
+    seeded=MODEL["KV_PER_CU"] == 1,
+    scalar_l=MODEL["KV_PER_CU"] == 1 and _GSEG == 4,
+    split=HAS_QKV_BIAS and _GSEG == 8,
+)
+# o's rows, [DH / 8][rows][8], of which the first Q_HEADS_PER_CU are read
+ATTN_O_ROWS = decode_attn_ops.o_rows(
+    MODEL["KV_PER_CU"], Q_HEADS_PER_GROUP_PADDED, Q_HEADS_PER_GROUP
+)
+# The attention herds' inline code can spill more than the kernels' deepest
+# frame, and their cores' L1 has room for it.
+ATTN_STACK_SIZE = max(STACK_SIZE, 8192)
+_attn_kind = dict(rounding_mode=KERNEL_ROUNDING, stack_size=ATTN_STACK_SIZE)
+# A CU's partial result: y / l, then l and the running max as f32 behind it,
+# written in whole 32-lane runs.
+PART_N = DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU
+PART_ALLOC = DQ_PADDED_PER_CU + max(4 * Q_HEADS_PADDED_PER_CU, 32)
 
 BO_REACH_BYTES = 2 * BO_REACH_ELEMS
 
@@ -2133,41 +2166,8 @@ def build_module():
                 if PLE_FUSED_GATE:
                     ple_pf_out = _ple_fn("ple_pf_out", [plev_l1, plefw_l1, plepf_l1])
                     ple_pf_in = _ple_fn("ple_pf_in", [plepf_l1, plepk_l1])
-        # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
-        # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
-        # L=16..128); online-softmax state lives in L1 and persists across the
-        # in-core block loop (reset on blk==0 inside the kernels).
-        #   qk: m_state(16 bf16 running max) + c_state(8 f32)
-        #   kv: y_state(512 f32 accumulator) + l_state(16 f32 denominator)
-        m_l1 = MemRefType.get([16], bf16, memory_space=l1)
-        c_l1 = MemRefType.get([8], f32, memory_space=l1)
-        y_l1 = MemRefType.get([DQ_PADDED_PER_CU], f32, memory_space=l1)
-        lden_l1 = MemRefType.get([16], f32, memory_space=l1)
-        attn_qk_blk = _attn_kernel(
-            "attn_qk_blk", [aq_l1, ak_l1, m_l1, c_l1, as_l1, i32, i32], "attn_qk"
-        )
-        attn_kv_blk = _attn_kernel(
-            "attn_kv_blk", [as_l1, av_l1, y_l1, lden_l1, i32, i32], "attn_kv"
-        )
-        attn_kv_fin = _attn_kernel("attn_kv_fin", [y_l1, lden_l1, ao_l1], "attn_kv")
-        if KV_PARTS > 1:
-            # a CU's partial result: y / l, then l and the running max as floats
-            aop_l1 = MemRefType.get(
-                [DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU], bf16, memory_space=l1
-            )
-            attn_qk_reset = _attn_kernel("attn_qk_reset", [m_l1], "attn_qk")
-            attn_kv_reset = _attn_kernel(
-                "attn_kv_reset", [y_l1, lden_l1, m_l1], "attn_kv"
-            )
-            attn_kv_blk_m = _attn_kernel(
-                "attn_kv_blk_m",
-                [as_l1, av_l1, y_l1, lden_l1, m_l1, i32, i32],
-                "attn_kv",
-            )
-            attn_kv_fin_part = _attn_kernel(
-                "attn_kv_fin_part", [y_l1, lden_l1, m_l1, aop_l1], "attn_kv"
-            )
-            attn_merge = _attn_kernel("attn_merge", [aop_l1, aop_l1, ao_l1], "attn_kv")
+        # The attention is inline (decode_attn_ops). Online-softmax state lives
+        # in L1 and persists across the in-core block loop.
 
         # ---- channels ----
         # Declared eagerly; air-to-aie hands out shim DMA channels in symbol order.
@@ -4153,6 +4153,7 @@ def build_module():
                         name="attn_blk_p1",
                         at=(_q0, _r0),
                         params=_p1_params,
+                        **_attn_kind,
                     )
 
                     @_p1_h.body
@@ -4174,24 +4175,28 @@ def build_module():
                         name="attn_merge",
                         at=(_mc, _mr0),
                         params=_mops,
+                        **_attn_kind,
                     )
 
                     def _merge(g):
                         _mp = _mg_h.private()
                         p0 = air_api.alloc(
-                            [DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU],
-                            api_types.bf16,
-                            scope=_mp,
+                            [PART_ALLOC], api_types.bf16, scope=_mp, vector=32
                         )
-                        _CH["attnP"].get(p0, indices=[g])
+                        _CH["attnP"].get(p0[0:PART_N], indices=[g])
                         p1 = air_api.alloc(
-                            [DQ_PADDED_PER_CU + 4 * Q_HEADS_PADDED_PER_CU],
-                            api_types.bf16,
-                            scope=_mp,
+                            [PART_ALLOC], api_types.bf16, scope=_mp, vector=32
                         )
-                        _CH["attnP"].get(p1, indices=[g + N_ATTN_CU])
-                        o = air_api.alloc([DQ_PADDED_PER_CU], api_types.bf16, scope=_mp)
-                        attn_merge(p0, p1, o)
+                        _CH["attnP"].get(p1[0:PART_N], indices=[g + N_ATTN_CU])
+                        o = air_api.alloc(
+                            [DQ_PADDED_PER_CU], api_types.bf16, scope=_mp, vector=32
+                        )
+                        decode_attn_ops.merge(
+                            p0,
+                            p1,
+                            o,
+                            decode_attn_ops.Scratch(_mp, **ATTN_OPS, role="merge"),
+                        )
                         # o un-interleave, as the CU's own put does
                         _CH["attnO"].put(
                             o[0 : Q_HEADS_PER_CU * DH]
@@ -4227,7 +4232,9 @@ def build_module():
                     )
                     # Shared across this CU's qk and kv cores: air-to-aie
                     # infers the pair from the cross-core RAW.
-                    a_sh = air_api.alloc([SSZ_BLK], api_types.bf16, scope=_seg.shared())
+                    a_sh = air_api.alloc(
+                        [SSZ_BLK], api_types.bf16, scope=_seg.shared(), vector=32
+                    )
 
                     if MULTIBLK:
                         # ===== reproducer model A: online-softmax block loop
@@ -4459,8 +4466,18 @@ def build_module():
                                     else [_c]
                                 ),
                             )
-                            a_m = air_api.alloc([16], api_types.bf16, scope=_ac)
-                            a_cc = air_api.alloc([8], api_types.f32, scope=_ac)
+                            # the running max
+                            a_m = air_api.alloc(
+                                [32], api_types.bf16, scope=_ac, vector=16
+                            )
+                            sc = decode_attn_ops.Scratch(
+                                _ac,
+                                **ATTN_OPS,
+                                window=_seg_win is not None,
+                                parts=KV_PARTS,
+                                role="qk",
+                            )
+                            rtp = _cidx(arith.index_cast(idx_t, Lh))
                             # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
                             # block-arg (opaque region arg -> not const-folded -> stays a
                             # runtime scf.for bound; the AIE core loops per the RTP-L the
@@ -4470,7 +4487,7 @@ def build_module():
                             _nblk_qk = _core_rounds(Lh)
                             _step = 2 if KV_PAIRS else 1
                             if KV_PARTS > 1:
-                                attn_qk_reset(a_m)
+                                decode_attn_ops.qk_reset(a_m, sc)
                             for _blk in for_(
                                 *_part_range(Lh, _c, _nblk_qk),
                                 idx(_step),
@@ -4490,86 +4507,63 @@ def build_module():
                                             else [_c]
                                         ),
                                     )
-                                    _b = arith.addi(_blk, idx(_o)) if _o else _blk
-                                    blk_c = arith.index_cast(i32, _b)
+                                    _b = _cidx(
+                                        arith.addi(_blk, idx(_o)) if _o else _blk
+                                    )
                                     if KV_PAIRS:
                                         a_s = air_api.alloc(
-                                            [SSZ_BLK], api_types.bf16, scope=_ac
+                                            [SSZ_BLK],
+                                            api_types.bf16,
+                                            scope=_ac,
+                                            vector=32,
                                         )
-                                        attn_qk_blk(a_q, a_k, a_m, a_cc, a_s, blk_c, Lh)
+                                        decode_attn_ops.qk_blk(
+                                            a_q, a_k, a_m, a_s, _b, rtp, sc
+                                        )
                                         _CH["toS"].put(a_s, indices=[_c])
                                         air_api.dealloc(a_s)
                                     else:
-                                        attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
+                                        decode_attn_ops.qk_blk(
+                                            a_q, a_k, a_m, sh, _b, rtp, sc
+                                        )
                                     air_api.dealloc(a_k)
                                 yield_([])
                             air_api.dealloc(a_q)
                             air_api.dealloc(a_m)
-                            air_api.dealloc(a_cc)
 
                         def _kv_body(sh, Lh, _c, _arm=None):
                             _ac = _attn_cur[0].private()
                             a_y = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac
+                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac, vector=32
                             )
-                            a_l = air_api.alloc([16], api_types.f32, scope=_ac)
+                            # the denominator, [rows][8]
+                            a_l = air_api.alloc(
+                                [8 * Q_HEADS_PADDED_PER_CU],
+                                api_types.f32,
+                                scope=_ac,
+                                vector=32,
+                            )
                             a_o = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
-                            )
-                            # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
-                            # block-arg (opaque region arg -> not const-folded -> stays a
-                            # runtime scf.for bound; the AIE core loops per the RTP-L the
-                            # shim writes, exactly like the reference's in-core rounds=(L+15)/16).
-                            # unrollSCFFors only unrolls all-constant loops, so this
-                            # survives to core codegen as a real runtime loop.
-                            _nblk_qk = _core_rounds(Lh)
-                            _step = 2 if KV_PAIRS else 1
-                            for _blk in for_(_core_first(Lh), _nblk_qk, idx(_step)):
-                                # Not left to the ping-pong pass: its remainder trip on a
-                                # runtime count reads the wrong buffer. KV_PAIRS unrolls by
-                                # hand over an even count instead.
-                                for _o in range(_step):
-                                    a_k = air_api.alloc(
-                                        [16 * KVPC_DH], api_types.bf16, scope=_ac
-                                    )
-                                    _CH["toK"].get(
-                                        a_k,
-                                        indices=([0, _c] if KV_REPLICATED else [_c]),
-                                    )
-                                    _b = arith.addi(_blk, idx(_o)) if _o else _blk
-                                    blk_c = arith.index_cast(i32, _b)
-                                    if KV_PAIRS:
-                                        a_s = air_api.alloc(
-                                            [SSZ_BLK], api_types.bf16, scope=_ac
-                                        )
-                                        attn_qk_blk(a_q, a_k, a_m, a_cc, a_s, blk_c, Lh)
-                                        _CH["toS"].put(a_s, indices=[_c])
-                                        air_api.dealloc(a_s)
-                                    else:
-                                        attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
-                                    air_api.dealloc(a_k)
-                                yield_([])
-                            air_api.dealloc(a_q)
-                            air_api.dealloc(a_m)
-                            air_api.dealloc(a_cc)
-
-                        def _kv_body(sh, Lh, _c, _arm=None):
-                            _ac = _attn_cur[0].private()
-                            a_y = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac
-                            )
-                            a_l = air_api.alloc([16], api_types.f32, scope=_ac)
-                            a_o = air_api.alloc(
-                                [
-                                    DQ_PADDED_PER_CU
-                                    + (4 * Q_HEADS_PADDED_PER_CU if KV_PARTS > 1 else 0)
-                                ],
+                                [PART_ALLOC if KV_PARTS > 1 else DQ_PADDED_PER_CU],
                                 api_types.bf16,
                                 scope=_ac,
+                                vector=32,
                             )
+                            sc = decode_attn_ops.Scratch(
+                                _ac,
+                                **ATTN_OPS,
+                                window=_seg_win is not None,
+                                parts=KV_PARTS,
+                                role="kv",
+                            )
+                            rtp = _cidx(arith.index_cast(idx_t, Lh))
+                            a_mm = None
                             if KV_PARTS > 1:
-                                a_mm = air_api.alloc([16], api_types.bf16, scope=_ac)
-                                attn_kv_reset(a_y, a_l, a_mm)
+                                # the running max of the last block that counted
+                                a_mm = air_api.alloc(
+                                    [16], api_types.bf16, scope=_ac, vector=16
+                                )
+                                decode_attn_ops.kv_reset(a_y, a_l, a_mm, sc)
                             # RUNTIME-L block count = ceil(Lh/16) (see _qk_body). Core
                             # loops per RTP-L; matched by the shim readback push count.
                             _nblk_kv = _core_rounds(Lh)
@@ -4591,35 +4585,40 @@ def build_module():
                                             else [_c]
                                         ),
                                     )
-                                    _b = arith.addi(_blk, idx(_o)) if _o else _blk
-                                    blk_c = arith.index_cast(i32, _b)
+                                    _b = _cidx(
+                                        arith.addi(_blk, idx(_o)) if _o else _blk
+                                    )
                                     if KV_PAIRS:
                                         a_s = air_api.alloc(
-                                            [SSZ_BLK], api_types.bf16, scope=_ac
+                                            [SSZ_BLK],
+                                            api_types.bf16,
+                                            scope=_ac,
+                                            vector=32,
                                         )
                                         _CH["toS"].get(a_s, indices=[_c])
-                                        if KV_PARTS > 1:
-                                            attn_kv_blk_m(
-                                                a_s, a_v, a_y, a_l, a_mm, blk_c, Lh
-                                            )
-                                        else:
-                                            attn_kv_blk(a_s, a_v, a_y, a_l, blk_c, Lh)
+                                        decode_attn_ops.kv_blk(
+                                            a_s, a_v, a_y, a_l, _b, rtp, sc, m_last=a_mm
+                                        )
                                         air_api.dealloc(a_s)
                                     else:
-                                        attn_kv_blk(sh, a_v, a_y, a_l, blk_c, Lh)
+                                        decode_attn_ops.kv_blk(
+                                            sh, a_v, a_y, a_l, _b, rtp, sc, m_last=a_mm
+                                        )
                                     air_api.dealloc(a_v)
                                 yield_([])
                             if KV_PARTS > 1:
-                                attn_kv_fin_part(a_y, a_l, a_mm, a_o)
+                                decode_attn_ops.kv_fin_part(a_y, a_l, a_mm, a_o, sc)
                             else:
-                                attn_kv_fin(a_y, a_l, a_o)
+                                decode_attn_ops.kv_fin(a_y, a_l, a_o, sc)
 
                             def _put_o():
-                                # o un-interleave: kernel [q_head, dc, de] ->
-                                # natural (q_head, dh).
+                                # o un-interleave: [dc, q_head, de] -> natural
+                                # (q_head, dh), a padding row skipped.
                                 _CH["attnO"].put(
-                                    a_o[0 : Q_HEADS_PER_CU * DH]
-                                    .reshape(DH // 8, Q_HEADS_PER_CU, 8)
+                                    a_o[0 : ATTN_O_ROWS * DH]
+                                    .reshape(DH // 8, ATTN_O_ROWS, 8)[
+                                        :, 0:Q_HEADS_PER_CU, :
+                                    ]
                                     .transpose(1, 0, 2),
                                     indices=[_c],
                                 )
@@ -4627,7 +4626,7 @@ def build_module():
                             if KV_PARTS > 1:
                                 # the whole partial, to this head group's
                                 # merge core
-                                _CH["attnP"].put(a_o, indices=[_c])
+                                _CH["attnP"].put(a_o[0:PART_N], indices=[_c])
                                 air_api.dealloc(a_mm)
                             else:
                                 _put_o()
@@ -4716,6 +4715,7 @@ def build_module():
                         name="attn_blk",
                         at=(ATTN_CU_LOC[0][0], 2),
                         params=[air_api.rtp(_Lc), air_api.rtp(_core_arm)] + _win_params,
+                        **_attn_kind,
                     )
 
                     @_attn_h.body
@@ -4750,6 +4750,7 @@ def build_module():
                         name="attn_blk",
                         at=(ATTN_CU_LOC[0][0], 2),
                         params=[air_api.rtp(_Lc)] + _win_params,
+                        **_attn_kind,
                     )
 
                     @_attn_h.body
