@@ -1348,6 +1348,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#-air-erase-unused-channels" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        -air-erase-unused-channels
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#-air-fuse-alloc-dealloc" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1889,6 +1900,17 @@
     <span class="md-ellipsis">
       
         -air-enforce-channel-fifo-order
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#-air-erase-unused-channels" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        -air-erase-unused-channels
       
     </span>
   </a>
@@ -2678,6 +2700,15 @@ loops are left unordered.</p>
 On the arm that does not run, a conditional's token result carries whatever
 the other arm yields, so an edge through it would order nothing -- and would
 keep that other arm's token live for no reason.</p>
+<h3 id="-air-erase-unused-channels"><code>-air-erase-unused-channels</code><a class="headerlink" href="#-air-erase-unused-channels" title="Permanent link">&para;</a></h3>
+<p><em>Erase air.channel declarations that no put or get uses</em></p>
+<p>Erases every air.channel declaration that the air.channel canonicalization
+pattern (FoldUnusedChannel) would erase, by the same rule: in the nearest
+enclosing symbol table that resolves the channel's name, no
+air.channel.put or air.channel.get names it. The pattern scans the whole
+symbol table once per channel; this pass scans it once in total. Run it in
+place of that pattern with
+<code>canonicalize{disable-patterns=FoldUnusedChannel}</code>.</p>
 <h3 id="-air-fuse-alloc-dealloc"><code>-air-fuse-alloc-dealloc</code><a class="headerlink" href="#-air-fuse-alloc-dealloc" title="Permanent link">&para;</a></h3>
 <p><em>Fuse pairs of memref.alloc/dealloc ops into the inner-most region containing all uses of the memref.</em></p>
 <p>Fuse pairs of memref.alloc/dealloc into the inner-most region, which contains all uses of the memref.</p>
