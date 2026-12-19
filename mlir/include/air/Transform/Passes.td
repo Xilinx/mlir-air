@@ -1053,6 +1053,20 @@ def AIRSpecializeDmaBroadcast : Pass<"air-specialize-dma-broadcast", "ModuleOp">
   ];
 }
 
+def AIREraseUnusedChannels : Pass<"air-erase-unused-channels", "ModuleOp"> {
+  let summary = "Erase air.channel declarations that no put or get uses";
+  let description = [{
+    Erases every air.channel declaration that the air.channel canonicalization
+    pattern (FoldUnusedChannel) would erase, by the same rule: in the nearest
+    enclosing symbol table that resolves the channel's name, no
+    air.channel.put or air.channel.get names it. The pattern scans the whole
+    symbol table once per channel; this pass scans it once in total. Run it in
+    place of that pattern with
+    `canonicalize{disable-patterns=FoldUnusedChannel}`.
+  }];
+  let constructor = "xilinx::air::createAIREraseUnusedChannelsPass()";
+}
+
 def AIRRenumberDmaIdPass : Pass<"air-renumber-dma", "func::FuncOp"> {
   let summary = "Renumber air dma op ids";
   let constructor = "xilinx::air::createAIRRenumberDmaIdPass()";
