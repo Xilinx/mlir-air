@@ -624,6 +624,9 @@ _MODELS["llama-3.1-8b-dflash-drafter"] = dict(
 # Model-specific arithmetic is selected by the corresponding kernel header.
 _MODELS["granite-3.3-2b"] = dict(
     _MODELS["llama-3.2-1b"],
+    # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
+    # GLU kernel rounded downward
+    GLU_ROUNDING="downward",
     RMS_EPS=1e-5,
     RESIDUAL_MULTIPLIER=0.22,
     VOCAB_SIZE=49159,
@@ -677,6 +680,9 @@ _MODELS["olmo2-1b"] = dict(
 )
 _MODELS["openelm-1b"] = dict(
     _MODELS["llama-3.2-1b"],
+    # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
+    # GLU kernel rounded downward
+    GLU_ROUNDING="downward",
     HAS_QK_NORM=True,
     RMS_WEIGHT_LAST=True,
     VOCAB_SIZE=32000,
@@ -709,6 +715,9 @@ _MODELS["phi2-local"] = dict(
 )
 _MODELS["mistral7b-v03"] = dict(
     _MODELS["llama-3.1-8b"],
+    # its build.py compiles the kernels without -DDECODE_ROUND_NEAREST: the
+    # GLU kernel rounded downward
+    GLU_ROUNDING="downward",
     RMS_EPS=1e-5,
     VOCAB_SIZE=32768,
     UNI_DEC=32,
@@ -4379,7 +4388,11 @@ def build_module():
                     _glu_kind = (
                         dict(link_with="glu.o")
                         if MODEL.get("PARALLEL_RESIDUAL")
-                        else dict(rounding_mode=MODEL.get("ROUNDING", "downward"))
+                        else dict(
+                            rounding_mode=MODEL.get(
+                                "GLU_ROUNDING", MODEL.get("ROUNDING", "downward")
+                            )
+                        )
                     )
                     _glu_h = air_api.herd(
                         range(1),
