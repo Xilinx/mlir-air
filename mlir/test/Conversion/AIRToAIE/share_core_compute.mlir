@@ -482,3 +482,56 @@ module {
     return
   }
 }
+
+// -----
+
+// The cores widen a bf16 scalar before the loop that multiplies with it: the
+// shared func takes the bf16 and widens it itself, so that the multiply still
+// reads as one of bf16 values (a bf16 MAC, not an emulated f32 multiply).
+
+// CHECK-LABEL: aie.device(npu2) @widened
+// CHECK:     aie.core
+// CHECK:       %[[L:.*]] = memref.load
+// CHECK:       func.call @__air_core_compute_shared_0(%{{.*}}, %[[L]]) : (memref<64xf32>, bf16) -> ()
+// CHECK:     func.func private @__air_core_compute_shared_0(%{{.*}}: memref<64xf32>, %[[S:[a-z0-9]+]]: bf16)
+// CHECK:       %[[W:.*]] = arith.extf %[[S]] : bf16 to f32
+// CHECK:       scf.for
+// CHECK:         vector.broadcast %[[W]]
+aie.device(npu2) @widened {
+  %t02 = aie.tile(0, 2)
+  %t03 = aie.tile(0, 3)
+  %s0 = aie.buffer(%t02) {sym_name = "s0"} : memref<16xbf16, 2 : i32>
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<64xf32, 2 : i32>
+  %s1 = aie.buffer(%t03) {sym_name = "s1"} : memref<16xbf16, 2 : i32>
+  %a1 = aie.buffer(%t03) {sym_name = "a1"} : memref<64xf32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %z = arith.constant 0 : index
+    %hi = arith.constant 64 : index
+    %st = arith.constant 16 : index
+    %pad = arith.constant 0.0 : f32
+    %s = memref.load %s0[%z] : memref<16xbf16, 2 : i32>
+    %w = arith.extf %s : bf16 to f32
+    scf.for %i = %z to %hi step %st {
+      %v = vector.transfer_read %a0[%i], %pad {in_bounds = [true]} : memref<64xf32, 2 : i32>, vector<16xf32>
+      %b = vector.broadcast %w : f32 to vector<16xf32>
+      %p = arith.mulf %v, %b : vector<16xf32>
+      vector.transfer_write %p, %a0[%i] {in_bounds = [true]} : vector<16xf32>, memref<64xf32, 2 : i32>
+    }
+    aie.end
+  }
+  %c1 = aie.core(%t03) {
+    %z = arith.constant 0 : index
+    %hi = arith.constant 64 : index
+    %st = arith.constant 16 : index
+    %pad = arith.constant 0.0 : f32
+    %s = memref.load %s1[%z] : memref<16xbf16, 2 : i32>
+    %w = arith.extf %s : bf16 to f32
+    scf.for %i = %z to %hi step %st {
+      %v = vector.transfer_read %a1[%i], %pad {in_bounds = [true]} : memref<64xf32, 2 : i32>, vector<16xf32>
+      %b = vector.broadcast %w : f32 to vector<16xf32>
+      %p = arith.mulf %v, %b : vector<16xf32>
+      vector.transfer_write %p, %a1[%i] {in_bounds = [true]} : vector<16xf32>, memref<64xf32, 2 : i32>
+    }
+    aie.end
+  }
+}

@@ -394,11 +394,12 @@ def ForwardCopyIntoDestinationOp : Op<Transform_Dialect, "air.forward_copy_into_
 
     With `read_in_place`, a read that is not so forwarded is also looked at:
     when it is `restrict` and the copy's source is a view of another
-    `memref.alloc` of the function, the read becomes a
-    `bufferization.to_tensor` (`restrict`, not `writable`) of the source, and
-    the copy and the buffer go: the tensor's readers read the source where it
-    is. A Triton kernel that loads from a buffer it allocates, such as a
-    core's L1 buffer a channel fills, then reads that buffer rather than a
+    `memref.alloc` of the function, or of an argument of the function marked
+    `llvm.noalias`, the read becomes a `bufferization.to_tensor` (`restrict`,
+    not `writable`) of the source, and the copy and the buffer go: the
+    tensor's readers read the source where it is. A Triton kernel that loads
+    from a buffer it allocates, such as a core's L1 buffer a channel fills,
+    or from an L1 buffer it is passed, then reads that buffer rather than a
     copy of it. That is the same value when nothing writes the source from
     the copy to the last reader: the readers, found through the values that
     alias the read's result, must be in the copy's block (or nested in an op
@@ -406,6 +407,20 @@ def ForwardCopyIntoDestinationOp : Op<Transform_Dialect, "air.forward_copy_into_
     copy to the last reader may write the source's buffer, nor may any
     `writable` tensor of it exist, as tensor ops write it with no memref
     effect.
+
+    Also with `read_in_place`, a read that is `restrict` and `writable` and
+    is not read in place so is updated in place when the tensors made from
+    it, through ops that may write its buffer in place, end in one
+    `bufferization.materialize_in_destination` back into the copy's source:
+    the read becomes a `bufferization.to_tensor` (`restrict`, `writable`) of
+    the source, and the copy and the buffer go. A Triton kernel that loads a
+    block of a buffer, computes on it and stores it back, such as an
+    accumulator a core keeps in L1, then updates the block in place. A read
+    already in place (`restrict`, not `writable`) whose tensors are so stored
+    back becomes `writable`. Nothing
+    else may read or write the source's buffer between the copy and the
+    store, and the same conditions on the source and the readers as above
+    hold.
 
     With `arguments` as well, the source may also be a view of a function
     argument, i.e. memory outside the function such as DDR. A schedule that
@@ -1179,7 +1194,10 @@ def FuseElementwiseLinalgOp : Op<Transform_Dialect, "air.fuse_elementwise_linalg
     is still computed once: into its only user, which reads it through a
     permutation map. Like the pass, it leaves a producer with other users
     alone; it also does not fuse through a broadcast, which would compute a
-    producer's element again for every element it is broadcast to.
+    producer's element again for every element it is broadcast to. A
+    producer without inputs (a function of the index alone, such as a lane
+    number scaled) is fused anyway: computed again it costs nothing once
+    vectorized, while kept it becomes a buffer.
 
     Returns a handle to the modified function.
   }];
@@ -1287,13 +1305,15 @@ def EliminateRedundantVectorTransfersOp : Op<Transform_Dialect, "air.eliminate_r
     that may duplicate read operations unnecessarily, reducing memory traffic and register
     pressure.
 
-    Then, within each block, a read of a contiguous run of an allocation's
-    elements (through subviews and reshapes of static layout) that a
-    `vector.transfer_write` before it wrote whole, with nothing between that
-    may write the allocation, takes the written vector, reshaped to the read's
-    type. The writes to an allocation nothing reads any more are erased. A
-    value passed from one op to the next through a buffer of its own then
-    stays in registers.
+    Then a read of a contiguous run of an allocation's elements (through
+    subviews and reshapes of static layout) that a `vector.transfer_write`
+    before it wrote whole, with nothing between that may write the
+    allocation, takes the written vector, reshaped to the read's type. The
+    write is looked for in the read's block, and before each `scf.for` or
+    `scf.if` around the read that writes the allocation nowhere (a value
+    written before a loop and read in it). The writes to an allocation
+    nothing reads any more are erased. A value passed from one op to the next
+    through a buffer of its own then stays in registers.
     
     Example:
     ```mlir
@@ -1903,6 +1923,33 @@ def SinkOperandProducersOp : Op<Transform_Dialect, "air.sink_operand_producers",
   let arguments = (ins TransformHandleTypeInterface:$target,
                    DenseI64ArrayAttr:$operand_indices);
   let assemblyFormat = "$target `operand_indices` `=` $operand_indices attr-dict `:` type($target)";
+}
+
+def SinkViewsIntoOp : Op<Transform_Dialect, "air.sink_views_into",
+    [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+     DeclareOpInterfaceMethods<TransformOpInterface>]> {
+  let summary = "Make the memref views an op's regions use inside them";
+  let description = [{
+    For each `target`, an op with one region of one block (such as an
+    `scf.for`), each memref view that the region uses, made outside it by a
+    `memref.reinterpret_cast`, `memref.subview`, `memref.cast`,
+    `memref.expand_shape` or `memref.collapse_shape` outside the region
+    moves to the start of the
+    region, or, if something outside the region uses it too, a copy of it
+    does; so do the views they are made of.
+
+    The region then uses the buffers the views are of and the values that
+    give their offsets and sizes, rather than the views. (A memory-space
+    cast stays: it is the buffer, in another memory space.) Outlined
+    (`transform.loop.outline`), it is a function that takes a core's buffer
+    and an offset, not a view at a run-time offset, which a core calls
+    through a bare pointer that carries no offset.
+
+    Returns no handle.
+  }];
+
+  let arguments = (ins TransformHandleTypeInterface:$target);
+  let assemblyFormat = "$target attr-dict `:` type($target)";
 }
 
 def FoldIterArgsIntoInductionVarOp : Op<Transform_Dialect, "air.fold_iter_args_into_induction_var",
