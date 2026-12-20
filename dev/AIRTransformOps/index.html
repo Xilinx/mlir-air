@@ -1772,6 +1772,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#transformairsink_views_into-transformsinkviewsintoop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        transform.air.sink_views_into (transform::SinkViewsIntoOp)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#transformairswap_transpose_with_collapse-transformswaptransposewithcollapseop" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2395,6 +2406,17 @@
     <span class="md-ellipsis">
       
         transform.air.sink_operand_producers (transform::SinkOperandProducersOp)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#transformairsink_views_into-transformsinkviewsintoop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        transform.air.sink_views_into (transform::SinkViewsIntoOp)
       
     </span>
   </a>
@@ -3047,13 +3069,18 @@ second read with the result of the first read, then erases the redundant operati
 <p>This optimization is particularly useful after loop unrolling or other transformations
 that may duplicate read operations unnecessarily, reducing memory traffic and register
 pressure.</p>
-<p>Then, within each block, a read of a contiguous run of an allocation's
-elements (through subviews and reshapes of static layout) that a
-<code>vector.transfer_write</code> before it wrote whole, with nothing between that
-may write the allocation, takes the written vector, reshaped to the read's
-type. The writes to an allocation nothing reads any more are erased. A
-value passed from one op to the next through a buffer of its own then
-stays in registers.</p>
+<p>Then a read of a contiguous run of an allocation's elements (through
+subviews and reshapes of static layout) that a <code>vector.transfer_write</code>
+before it wrote whole, with nothing between that may write the
+allocation, takes the written vector, reshaped to the read's type. The
+write is looked for in the read's block, and before each <code>scf.for</code> or
+<code>scf.if</code> around the read that writes the allocation nowhere (a value
+written before a loop and read in it). The writes to an allocation
+nothing reads any more are erased. A value passed from one op to the next
+through a buffer of its own then stays in registers. Only the function's
+own allocations are forwarded: unlike upstream's store-to-load
+forwarding, no write through a function argument, which may alias
+another, is taken past.</p>
 <p>Example:
 <div class="highlight"><pre><span></span><code><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a>// Before:
 <a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a>%0 = vector.transfer_read %memref[%i, %j], %pad : memref&lt;8x8xi32&gt;, vector&lt;4xi32&gt;
@@ -3401,11 +3428,12 @@ order, with nothing between the copy and the materialization that may
 write memory, so that the source still holds the copied data.</p>
 <p>With <code>read_in_place</code>, a read that is not so forwarded is also looked at:
 when it is <code>restrict</code> and the copy's source is a view of another
-<code>memref.alloc</code> of the function, the read becomes a
-<code>bufferization.to_tensor</code> (<code>restrict</code>, not <code>writable</code>) of the source, and
-the copy and the buffer go: the tensor's readers read the source where it
-is. A Triton kernel that loads from a buffer it allocates, such as a
-core's L1 buffer a channel fills, then reads that buffer rather than a
+<code>memref.alloc</code> of the function, or of an argument of the function marked
+<code>llvm.noalias</code>, the read becomes a <code>bufferization.to_tensor</code> (<code>restrict</code>,
+not <code>writable</code>) of the source, and the copy and the buffer go: the
+tensor's readers read the source where it is. A Triton kernel that loads
+from a buffer it allocates, such as a core's L1 buffer a channel fills,
+or from an L1 buffer it is passed, then reads that buffer rather than a
 copy of it. That is the same value when nothing writes the source from
 the copy to the last reader: the readers, found through the values that
 alias the read's result, must be in the copy's block (or nested in an op
@@ -3413,6 +3441,19 @@ there), none a terminator or inside an asynchronous op; no op from the
 copy to the last reader may write the source's buffer, nor may any
 <code>writable</code> tensor of it exist, as tensor ops write it with no memref
 effect.</p>
+<p>Also with <code>read_in_place</code>, a read that is <code>restrict</code> and <code>writable</code> and
+is not read in place so is updated in place when the tensors made from
+it, through ops that may write its buffer in place, end in one
+<code>bufferization.materialize_in_destination</code> back into the copy's source:
+the read becomes a <code>bufferization.to_tensor</code> (<code>restrict</code>, <code>writable</code>) of
+the source, and the copy and the buffer go. A Triton kernel that loads a
+block of a buffer, computes on it and stores it back, such as an
+accumulator a core keeps in L1, then updates the block in place. A read
+already in place (<code>restrict</code>, not <code>writable</code>) whose tensors are so stored
+back becomes <code>writable</code>. Nothing
+else may read or write the source's buffer between the copy and the
+store, and the same conditions on the source and the readers as above
+hold.</p>
 <p>With <code>arguments</code> as well, the source may also be a view of a function
 argument, i.e. memory outside the function such as DDR. A schedule that
 tiles the tensor then copies each tile from that memory, instead of
@@ -3522,7 +3563,10 @@ left alone.</p>
 is still computed once: into its only user, which reads it through a
 permutation map. Like the pass, it leaves a producer with other users
 alone; it also does not fuse through a broadcast, which would compute a
-producer's element again for every element it is broadcast to.</p>
+producer's element again for every element it is broadcast to. A
+producer without inputs (a function of the index alone, such as a lane
+number scaled) is fused anyway: computed again it costs nothing once
+vectorized, while kept it becomes a buffer.</p>
 <p>Returns a handle to the modified function.</p>
 <p>Traits: <code>FunctionalStyleTransformOpTrait</code></p>
 <p>Interfaces: <code>MemoryEffectsOpInterface</code>, <code>TransformOpInterface</code></p>
@@ -5529,10 +5573,45 @@ silenceable error, reported before anything moves.</p>
 </tr>
 </tbody>
 </table>
+<h3 id="transformairsink_views_into-transformsinkviewsintoop"><code>transform.air.sink_views_into</code> (transform::SinkViewsIntoOp)<a class="headerlink" href="#transformairsink_views_into-transformsinkviewsintoop" title="Permanent link">&para;</a></h3>
+<p><em>Make the memref views an op's regions use inside them</em></p>
+<p>Syntax:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-86-1" name="__codelineno-86-1" href="#__codelineno-86-1"></a>operation ::= `transform.air.sink_views_into` $target attr-dict `:` type($target)
+</code></pre></div>
+<p>For each <code>target</code>, an op with one region of one block (such as an
+<code>scf.for</code>), each memref view that the region uses, made outside it by a
+<code>memref.reinterpret_cast</code>, <code>memref.subview</code>, <code>memref.cast</code>,
+<code>memref.expand_shape</code> or <code>memref.collapse_shape</code> outside the region
+moves to the start of the
+region, or, if something outside the region uses it too, a copy of it
+does; so do the views they are made of.</p>
+<p>The region then uses the buffers the views are of and the values that
+give their offsets and sizes, rather than the views. (A memory-space
+cast stays: it is the buffer, in another memory space.) Outlined
+(<code>transform.loop.outline</code>), it is a function that takes a core's buffer
+and an offset, not a view at a run-time offset, which a core calls
+through a bare pointer that carries no offset.</p>
+<p>Returns no handle.</p>
+<p>Interfaces: <code>MemoryEffectOpInterface</code>, <code>TransformOpInterface</code></p>
+<p><strong>Operands:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Operand</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>target</code></td>
+<td>TransformHandleTypeInterface instance</td>
+</tr>
+</tbody>
+</table>
 <h3 id="transformairswap_transpose_with_collapse-transformswaptransposewithcollapseop"><code>transform.air.swap_transpose_with_collapse</code> (transform::SwapTransposeWithCollapseOp)<a class="headerlink" href="#transformairswap_transpose_with_collapse-transformswaptransposewithcollapseop" title="Permanent link">&para;</a></h3>
 <p><em>Move transposes above the collapse_shape ops they read</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-86-1" name="__codelineno-86-1" href="#__codelineno-86-1"></a>operation ::= `transform.air.swap_transpose_with_collapse` $target attr-dict `:` functional-type(operands, results)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-87-1" name="__codelineno-87-1" href="#__codelineno-87-1"></a>operation ::= `transform.air.swap_transpose_with_collapse` $target attr-dict `:` functional-type(operands, results)
 </code></pre></div>
 <p>Applies, within the target, a pattern that rewrites a <code>linalg.transpose</code>
 of a <code>tensor.collapse_shape</code> as a <code>tensor.collapse_shape</code> of a transpose
@@ -5576,7 +5655,7 @@ directly, and the two can compose.</p>
 <h3 id="transformairtranspose_reduce-transformtransposereduceop"><code>transform.air.transpose_reduce</code> (transform::TransposeReduceOp)<a class="headerlink" href="#transformairtranspose_reduce-transformtransposereduceop" title="Permanent link">&para;</a></h3>
 <p><em>Transpose inputs of linalg.reduce ops to make reduction dimensions innermost</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-87-1" name="__codelineno-87-1" href="#__codelineno-87-1"></a>operation ::= `transform.air.transpose_reduce` $target attr-dict `:` functional-type(operands, results)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-88-1" name="__codelineno-88-1" href="#__codelineno-88-1"></a>operation ::= `transform.air.transpose_reduce` $target attr-dict `:` functional-type(operands, results)
 </code></pre></div>
 <p>This transform takes a handle to linalg.reduce operations and checks if the 
 reduction dimensions are at the innermost (last/lowest) dimensions. If any 
@@ -5631,7 +5710,7 @@ efficient reductions when the reduction dimensions are contiguous and innermost.
 <h3 id="transformairunswitch_loop-transformunswitchloopop"><code>transform.air.unswitch_loop</code> (transform::UnswitchLoopOp)<a class="headerlink" href="#transformairunswitch_loop-transformunswitchloopop" title="Permanent link">&para;</a></h3>
 <p><em>Hoist a loop-invariant select condition out of a loop</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-88-1" name="__codelineno-88-1" href="#__codelineno-88-1"></a>operation ::= `transform.air.unswitch_loop` $target attr-dict `:` functional-type(operands, results)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-89-1" name="__codelineno-89-1" href="#__codelineno-89-1"></a>operation ::= `transform.air.unswitch_loop` $target attr-dict `:` functional-type(operands, results)
 </code></pre></div>
 <p>Each target is an <code>scf.for</code>. When an <code>arith.select</code> in the loop is decided
 by an <code>i1</code> defined outside it (directly, or through a <code>vector.broadcast</code>
@@ -5678,7 +5757,7 @@ costs nothing when the flag has the other value.</p>
 <h3 id="transformairvector_type_cast-transformvectortypecastop"><code>transform.air.vector_type_cast</code> (transform::VectorTypeCastOp)<a class="headerlink" href="#transformairvector_type_cast-transformvectortypecastop" title="Permanent link">&para;</a></h3>
 <p><em>Cast vector operands and results of vector operations to a user-provided datatype</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-89-1" name="__codelineno-89-1" href="#__codelineno-89-1"></a>operation ::= `transform.air.vector_type_cast` $target prop-dict attr-dict `:` functional-type(operands, results)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-90-1" name="__codelineno-90-1" href="#__codelineno-90-1"></a>operation ::= `transform.air.vector_type_cast` $target prop-dict attr-dict `:` functional-type(operands, results)
 </code></pre></div>
 <p>This transform takes a handle to vector dialect operations and casts input operands
 and/or results of vector type to a user-provided datatype. By default, if none of 
@@ -5704,32 +5783,32 @@ operations with mixed vector sizes (e.g., vector.multi_reduction with a multi-el
 input and single-element accumulator) are still transformed, as they contain at least 
 one multi-element vector.</p>
 <p>Example 1 - Cast all inputs and outputs (default behavior):
-<div class="highlight"><pre><span></span><code><a id="__codelineno-90-1" name="__codelineno-90-1" href="#__codelineno-90-1"></a>// Before:
-<a id="__codelineno-90-2" name="__codelineno-90-2" href="#__codelineno-90-2"></a>%result = vector.fma %a, %b, %c : vector&lt;8xf32&gt;
-<a id="__codelineno-90-3" name="__codelineno-90-3" href="#__codelineno-90-3"></a>
-<a id="__codelineno-90-4" name="__codelineno-90-4" href="#__codelineno-90-4"></a>// After (with target_element_type = f16):
-<a id="__codelineno-90-5" name="__codelineno-90-5" href="#__codelineno-90-5"></a>%a_cast = arith.truncf %a : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
-<a id="__codelineno-90-6" name="__codelineno-90-6" href="#__codelineno-90-6"></a>%b_cast = arith.truncf %b : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
-<a id="__codelineno-90-7" name="__codelineno-90-7" href="#__codelineno-90-7"></a>%c_cast = arith.truncf %c : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
-<a id="__codelineno-90-8" name="__codelineno-90-8" href="#__codelineno-90-8"></a>%result_f16 = vector.fma %a_cast, %b_cast, %c_cast : vector&lt;8xf16&gt;
-<a id="__codelineno-90-9" name="__codelineno-90-9" href="#__codelineno-90-9"></a>%result = arith.extf %result_f16 : vector&lt;8xf16&gt; to vector&lt;8xf32&gt;
-</code></pre></div></p>
-<p>Example 2 - Cast only specific inputs:
 <div class="highlight"><pre><span></span><code><a id="__codelineno-91-1" name="__codelineno-91-1" href="#__codelineno-91-1"></a>// Before:
 <a id="__codelineno-91-2" name="__codelineno-91-2" href="#__codelineno-91-2"></a>%result = vector.fma %a, %b, %c : vector&lt;8xf32&gt;
 <a id="__codelineno-91-3" name="__codelineno-91-3" href="#__codelineno-91-3"></a>
-<a id="__codelineno-91-4" name="__codelineno-91-4" href="#__codelineno-91-4"></a>// After (with target_element_type = f16, input_indices = [0, 1]):
+<a id="__codelineno-91-4" name="__codelineno-91-4" href="#__codelineno-91-4"></a>// After (with target_element_type = f16):
 <a id="__codelineno-91-5" name="__codelineno-91-5" href="#__codelineno-91-5"></a>%a_cast = arith.truncf %a : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
 <a id="__codelineno-91-6" name="__codelineno-91-6" href="#__codelineno-91-6"></a>%b_cast = arith.truncf %b : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
-<a id="__codelineno-91-7" name="__codelineno-91-7" href="#__codelineno-91-7"></a>%result_f16 = vector.fma %a_cast, %b_cast, %c : vector&lt;8xf16, f32, f32&gt;
-<a id="__codelineno-91-8" name="__codelineno-91-8" href="#__codelineno-91-8"></a>%result = arith.extf %result_f16 : vector&lt;8xf16&gt; to vector&lt;8xf32&gt;
+<a id="__codelineno-91-7" name="__codelineno-91-7" href="#__codelineno-91-7"></a>%c_cast = arith.truncf %c : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
+<a id="__codelineno-91-8" name="__codelineno-91-8" href="#__codelineno-91-8"></a>%result_f16 = vector.fma %a_cast, %b_cast, %c_cast : vector&lt;8xf16&gt;
+<a id="__codelineno-91-9" name="__codelineno-91-9" href="#__codelineno-91-9"></a>%result = arith.extf %result_f16 : vector&lt;8xf16&gt; to vector&lt;8xf32&gt;
+</code></pre></div></p>
+<p>Example 2 - Cast only specific inputs:
+<div class="highlight"><pre><span></span><code><a id="__codelineno-92-1" name="__codelineno-92-1" href="#__codelineno-92-1"></a>// Before:
+<a id="__codelineno-92-2" name="__codelineno-92-2" href="#__codelineno-92-2"></a>%result = vector.fma %a, %b, %c : vector&lt;8xf32&gt;
+<a id="__codelineno-92-3" name="__codelineno-92-3" href="#__codelineno-92-3"></a>
+<a id="__codelineno-92-4" name="__codelineno-92-4" href="#__codelineno-92-4"></a>// After (with target_element_type = f16, input_indices = [0, 1]):
+<a id="__codelineno-92-5" name="__codelineno-92-5" href="#__codelineno-92-5"></a>%a_cast = arith.truncf %a : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
+<a id="__codelineno-92-6" name="__codelineno-92-6" href="#__codelineno-92-6"></a>%b_cast = arith.truncf %b : vector&lt;8xf32&gt; to vector&lt;8xf16&gt;
+<a id="__codelineno-92-7" name="__codelineno-92-7" href="#__codelineno-92-7"></a>%result_f16 = vector.fma %a_cast, %b_cast, %c : vector&lt;8xf16, f32, f32&gt;
+<a id="__codelineno-92-8" name="__codelineno-92-8" href="#__codelineno-92-8"></a>%result = arith.extf %result_f16 : vector&lt;8xf16&gt; to vector&lt;8xf32&gt;
 </code></pre></div></p>
 <p>Example 3 - Cast only outputs:
-<div class="highlight"><pre><span></span><code><a id="__codelineno-92-1" name="__codelineno-92-1" href="#__codelineno-92-1"></a>// Transform only the output
-<a id="__codelineno-92-2" name="__codelineno-92-2" href="#__codelineno-92-2"></a>transform.air.vector_type_cast %op {
-<a id="__codelineno-92-3" name="__codelineno-92-3" href="#__codelineno-92-3"></a>  target_element_type = f16,
-<a id="__codelineno-92-4" name="__codelineno-92-4" href="#__codelineno-92-4"></a>  output_indices = [0]
-<a id="__codelineno-92-5" name="__codelineno-92-5" href="#__codelineno-92-5"></a>}
+<div class="highlight"><pre><span></span><code><a id="__codelineno-93-1" name="__codelineno-93-1" href="#__codelineno-93-1"></a>// Transform only the output
+<a id="__codelineno-93-2" name="__codelineno-93-2" href="#__codelineno-93-2"></a>transform.air.vector_type_cast %op {
+<a id="__codelineno-93-3" name="__codelineno-93-3" href="#__codelineno-93-3"></a>  target_element_type = f16,
+<a id="__codelineno-93-4" name="__codelineno-93-4" href="#__codelineno-93-4"></a>  output_indices = [0]
+<a id="__codelineno-93-5" name="__codelineno-93-5" href="#__codelineno-93-5"></a>}
 </code></pre></div></p>
 <p>Attributes:</p>
 <ul>
