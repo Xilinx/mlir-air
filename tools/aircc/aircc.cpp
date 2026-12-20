@@ -28,6 +28,7 @@
 #if AIR_ENABLE_AIE
 #include "aie/Dialect/AIE/IR/AIEDialect.h"
 #include "aie/Dialect/AIE/Transforms/AIEPasses.h"
+#include "aie/Dialect/AIEVec/IR/AIEVecDialect.h"
 #include "aie/Dialect/AIEX/IR/AIEXDialect.h"
 #endif
 
@@ -1242,6 +1243,8 @@ static LogicalResult runAieCompilation() {
 #if AIR_ENABLE_AIE
   registry.insert<xilinx::AIE::AIEDialect>();
   registry.insert<xilinx::AIEX::AIEXDialect>();
+  // Front ends emit aievec ops into herds; air-opt registers the dialect too.
+  registry.insert<xilinx::aievec::AIEVecDialect>();
 #endif
   registerAllExtensions(registry);
 
