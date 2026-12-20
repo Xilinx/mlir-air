@@ -1268,7 +1268,7 @@ STACK_SIZE = MODEL["DECODE_STACK"]
 RMS_STACK_SIZE = min(4096, STACK_SIZE)
 # The attention herd's inline code can spill more than the kernels' deepest
 # frame (qwen2.5's split scores most), and its cores' L1 has room for it.
-ATTN_STACK_SIZE = max(STACK_SIZE, 8192)
+ATTN_STACK_SIZE = max(STACK_SIZE, 10240)
 # The attention K and V memtile rings are decoupled (the reference mem_3_1:
 # separate k_mem_buffer / v_mem_buffer, filled by SEPARATE S2MM = inKV_K /
 # inKV_V), so the qk core's K supply is not lock-chained to the kv core's V
