@@ -982,6 +982,16 @@ void lowerAirExecuteIn(Region &region, const AIE::AIETargetModel &tm,
                        bool canonicalizeChannels);
 void lowerScfAirTokensIn(Region &region);
 
+// Marks, until lowerAirExecuteAndScfTokens, a core whose body came only from
+// herd templates that outlineAIECores lowered already.
+static constexpr llvm::StringLiteral kCoreBodyLowered = "air.core_body_lowered";
+
+// Drops the mark outlineAIECores leaves for lowerAirExecuteAndScfTokens, for
+// pipelines that stop before that clears it.
+static void clearCoreBodyLoweredMarks(Operation *root) {
+  root->walk([](AIE::CoreOp core) { core->removeAttr(kCoreBodyLowered); });
+}
+
 LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
                               air::HerdOp h,
                               AIRToAIEConversionOptions &options) {
@@ -1076,6 +1086,11 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       auto core = tile.getCoreOp();
       if (!core) {
         core = AIE::CoreOp::create(builder, hloc, tile);
+        // A core built only from lowered templates needs no device-wide
+        // lowering of air.execute and scf tokens; see
+        // lowerAirExecuteAndScfTokens.
+        if (tmpl != h)
+          core->setAttr(kCoreBodyLowered, builder.getUnitAttr());
         // Persist herd metadata as aie.core attributes so downstream code
         // doesn't need a tileToHerdMap to recover (RFC #1567 Stage C #3).
         // air.herd_local_id stores the per-cell (x, y) within the herd;
@@ -1091,6 +1106,8 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           core->setAttr("air.herd_name", sym);
         if (auto a = h->getAttrOfType<StringAttr>("link_with"))
           core->setAttr("link_with", a);
+      } else if (tmpl == h) {
+        core->removeAttr(kCoreBodyLowered);
       }
 
       // Size every core this pass touches, not just the ones it creates: the
@@ -3526,6 +3543,47 @@ void lowerScfAirTokensIn(Region &region) {
 
 void lowerScfAirTokens(AIE::DeviceOp m) { lowerScfAirTokensIn(m.getRegion()); }
 
+// lowerAirExecute and lowerScfAirTokens over the device, leaving out the
+// bodies of the cores outlineAIECores built from lowered templates: there is
+// no air.execute or scf token left in them, and a greedy run over every core
+// costs as much as the rest of the device. Their channel ops still get the
+// wrap-and-stride canonicalization lowerAirExecute applies, since the tile
+// indices are constants there.
+void lowerAirExecuteAndScfTokens(AIE::DeviceOp d) {
+  SmallVector<AIE::CoreOp> lowered;
+  for (auto core : d.getOps<AIE::CoreOp>())
+    if (core->hasAttr(kCoreBodyLowered))
+      lowered.push_back(core);
+  SmallVector<std::unique_ptr<Region>> bodies;
+  for (auto core : lowered) {
+    bodies.push_back(std::make_unique<Region>(core));
+    bodies.back()->takeBody(core.getBody());
+    // A placeholder keeps the core valid while its body is out; putting the
+    // body back discards it.
+    OpBuilder b = OpBuilder::atBlockEnd(&core.getBody().emplaceBlock());
+    AIE::EndOp::create(b, core.getLoc());
+  }
+  lowerAirExecute(d);
+  lowerScfAirTokens(d);
+  SmallVector<Operation *> channelOps;
+  for (auto [core, body] : llvm::zip(lowered, bodies)) {
+    core.getBody().takeBody(*body);
+    core->removeAttr(kCoreBodyLowered);
+    core.walk([&](air::ChannelInterface op) {
+      channelOps.push_back(op.getOperation());
+    });
+  }
+  if (channelOps.empty())
+    return;
+  RewritePatternSet patterns(d.getContext());
+  air::DmaBdLimits limits =
+      air::getDmaBdLimits(d.getTargetModel(), air::MemorySpace::L3);
+  bool enableRepeatAtHighestDim = false;
+  air::populateAIRCanonicalizeChannelWrapAndStridePatterns(
+      patterns, limits, enableRepeatAtHighestDim);
+  (void)applyOpPatternsGreedily(channelOps, std::move(patterns));
+}
+
 struct AllocL1BuffersPattern : public OpRewritePattern<memref::AllocOp> {
   using OpRewritePattern<memref::AllocOp>::OpRewritePattern;
 
@@ -5911,8 +5969,7 @@ public:
 
     // Stage: Lower execute and tokens
     specializeHerdAffineIf(device);
-    lowerAirExecute(device);
-    lowerScfAirTokens(device);
+    lowerAirExecuteAndScfTokens(device);
     if (stopAfter == PipelineStage::AfterLowerExecute)
       return success();
 
@@ -11244,10 +11301,12 @@ public:
           signalPassFailure();
           return;
         }
+        clearCoreBodyLoweredMarks(d);
 
         // Print the module after reaching the breakpoint for debugging
         if (stopStage == PipelineStage::AfterCreateAIEModules) {
           // Legacy "to-aie-mlir" behavior: print parent module after outline
+          clearCoreBodyLoweredMarks(parentModule);
           parentModule.print(llvm::outs());
           llvm::outs() << "\n";
         }
@@ -11411,8 +11470,7 @@ public:
             /*use_lock_race_cond_fix*/
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
-        lowerAirExecute(device);
-        lowerScfAirTokens(device);
+        lowerAirExecuteAndScfTokens(device);
         specializeChannelBundle(device, chan_to_chan_map);
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
@@ -11433,8 +11491,7 @@ public:
             /*use_lock_race_cond_fix*/
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
-        lowerAirExecute(device);
-        lowerScfAirTokens(device);
+        lowerAirExecuteAndScfTokens(device);
         specializeChannelBundle(device, chan_to_chan_map);
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
