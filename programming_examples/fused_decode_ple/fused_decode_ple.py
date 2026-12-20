@@ -1828,7 +1828,7 @@ ATTN_O_ROWS = decode_attn_ops.o_rows(
 )
 # The attention herds' inline code can spill more than the kernels' deepest
 # frame, and their cores' L1 has room for it.
-ATTN_STACK_SIZE = max(STACK_SIZE, 8192)
+ATTN_STACK_SIZE = max(STACK_SIZE, 10240)
 _attn_kind = dict(rounding_mode=KERNEL_ROUNDING, stack_size=ATTN_STACK_SIZE)
 # A CU's partial result: y / l, then l and the running max as f32 behind it,
 # written in whole 32-lane runs.
