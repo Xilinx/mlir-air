@@ -8,6 +8,7 @@
 // aircc parses input that already holds aievec ops, as a front end may emit
 // them into a herd.
 
+// REQUIRES: aie
 // RUN: rm -rf %t && mkdir -p %t && cd %t && aircc -v %s --device=npu2 --tmpdir=%t --output-format=none 2>&1 | FileCheck %s
 // CHECK-NOT: not found for custom op
 // CHECK: Running pipeline:
