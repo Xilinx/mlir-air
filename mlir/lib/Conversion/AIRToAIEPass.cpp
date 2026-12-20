@@ -986,6 +986,22 @@ void lowerScfAirTokensIn(Region &region);
 // herd templates that outlineAIECores lowered already.
 static constexpr llvm::StringLiteral kCoreBodyLowered = "air.core_body_lowered";
 
+// What cloneL2AndL3MemcpysToDeviceOp folds over the device.
+static FrozenRewritePatternSet coreCleanupPatterns(MLIRContext *ctx) {
+  RewritePatternSet patterns(ctx);
+  air::populateAIRunrollAIRChannelPutGetInScfParallelPatterns(patterns);
+  return FrozenRewritePatternSet(std::move(patterns));
+}
+
+// The canonicalizations among coreCleanupPatterns.
+static FrozenRewritePatternSet coreCanonicalizationPatterns(MLIRContext *ctx) {
+  RewritePatternSet patterns(ctx);
+  air::WaitAllOp::getCanonicalizationPatterns(patterns, ctx);
+  air::ExecuteOp::getCanonicalizationPatterns(patterns, ctx);
+  affine::AffineApplyOp::getCanonicalizationPatterns(patterns, ctx);
+  return FrozenRewritePatternSet(std::move(patterns));
+}
+
 // Drops the mark outlineAIECores leaves for lowerAirExecuteAndScfTokens, for
 // pipelines that stop before that clears it.
 static void clearCoreBodyLoweredMarks(Operation *root) {
@@ -1049,6 +1065,13 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
     lowerAirExecuteIn(tmpl.getRegion(), aie_device.getTargetModel(),
                       /*canonicalizeChannels=*/false);
     lowerScfAirTokensIn(tmpl.getRegion());
+    // The canonicalization cloneL2AndL3MemcpysToDeviceOp applies to the
+    // device, done here once for every core. Unrolling scf.parallel waits for
+    // the cores: its bounds may come from the herd's arguments.
+    (void)applyPatternsGreedily(
+        tmpl.getRegion(), coreCanonicalizationPatterns(ctx),
+        GreedyRewriteConfig().setRegionSimplificationLevel(
+            GreedySimplifyRegionLevel::Disabled));
   }
   llvm::scope_exit eraseTmpl([&] {
     if (tmpl != h)
@@ -1232,14 +1255,16 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
       }
 
       // map the tile ids and herd size to constants
-      remap.map(tmpl.getIds()[0],
-                arith::ConstantIndexOp::create(core_builder, hloc, x));
-      remap.map(tmpl.getIds()[1],
-                arith::ConstantIndexOp::create(core_builder, hloc, y));
-      remap.map(tmpl.getSize()[0], arith::ConstantIndexOp::create(
-                                       core_builder, hloc, herd_size_x));
-      remap.map(tmpl.getSize()[1], arith::ConstantIndexOp::create(
-                                       core_builder, hloc, herd_size_y));
+      SmallVector<Operation *> positionConsts;
+      auto positionConst = [&](int64_t v) {
+        auto c = arith::ConstantIndexOp::create(core_builder, hloc, v);
+        positionConsts.push_back(c);
+        return c;
+      };
+      remap.map(tmpl.getIds()[0], positionConst(x));
+      remap.map(tmpl.getIds()[1], positionConst(y));
+      remap.map(tmpl.getSize()[0], positionConst(herd_size_x));
+      remap.map(tmpl.getSize()[1], positionConst(herd_size_y));
 
       // Map segment unroll IDs to constants if the herd is in an unrolled
       // segment. Handle dimension-by-dimension to support 1-D segments.
@@ -1255,14 +1280,10 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           unrollY = attr.getInt();
 
         // Map segment unroll IDs to constants, dimension by dimension
-        if (segIds.size() >= 1) {
-          remap.map(segIds[0], arith::ConstantIndexOp::create(core_builder,
-                                                              hloc, unrollX));
-        }
-        if (segIds.size() >= 2) {
-          remap.map(segIds[1], arith::ConstantIndexOp::create(core_builder,
-                                                              hloc, unrollY));
-        }
+        if (segIds.size() >= 1)
+          remap.map(segIds[0], positionConst(unrollX));
+        if (segIds.size() >= 2)
+          remap.map(segIds[1], positionConst(unrollY));
       }
 
       if (options.emit_herd_lock) {
@@ -1471,6 +1492,23 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
 
       // erase air.herd_termintor ops
       launch_bb->walk([&](air::HerdTerminatorOp op) { op->erase(); });
+
+      // The template was canonicalized already; fold what this core's
+      // position reaches, and unroll the scf.parallel loops around channel
+      // ops.
+      if (tmpl != h) {
+        SmallVector<Operation *> reached(positionConsts);
+        for (Operation *c : positionConsts)
+          for (Operation *user : c->getUsers())
+            reached.push_back(user);
+        core.walk([&](air::ChannelInterface chan) {
+          if (chan->getParentOfType<scf::ParallelOp>())
+            reached.push_back(chan);
+        });
+        (void)applyOpPatternsGreedily(reached, coreCleanupPatterns(ctx),
+                                      GreedyRewriteConfig().setStrictness(
+                                          GreedyRewriteStrictness::AnyOp));
+      }
     }
   }
   return success();
@@ -3568,6 +3606,33 @@ void lowerScfAirTokensIn(Region &region) {
 
 void lowerScfAirTokens(AIE::DeviceOp m) { lowerScfAirTokensIn(m.getRegion()); }
 
+// Moves the bodies of the cores outlineAIECores built from templates out of
+// the device for the lifetime of this object, so a device-wide rewrite skips
+// them. A placeholder keeps each core valid meanwhile.
+class ParkedCoreBodies {
+public:
+  explicit ParkedCoreBodies(AIE::DeviceOp d) {
+    for (auto core : d.getOps<AIE::CoreOp>()) {
+      if (!core->hasAttr(kCoreBodyLowered))
+        continue;
+      cores.push_back(core);
+      bodies.push_back(std::make_unique<Region>(core));
+      bodies.back()->takeBody(core.getBody());
+      OpBuilder b = OpBuilder::atBlockEnd(&core.getBody().emplaceBlock());
+      AIE::EndOp::create(b, core.getLoc());
+    }
+  }
+  ~ParkedCoreBodies() {
+    for (auto [core, body] : llvm::zip(cores, bodies))
+      core.getBody().takeBody(*body);
+  }
+  ArrayRef<AIE::CoreOp> getCores() const { return cores; }
+
+private:
+  SmallVector<AIE::CoreOp> cores;
+  SmallVector<std::unique_ptr<Region>> bodies;
+};
+
 // lowerAirExecute and lowerScfAirTokens over the device, leaving out the
 // bodies of the cores outlineAIECores built from lowered templates: there is
 // no air.execute or scf token left in them, and a greedy run over every core
@@ -3576,23 +3641,14 @@ void lowerScfAirTokens(AIE::DeviceOp m) { lowerScfAirTokensIn(m.getRegion()); }
 // indices are constants there.
 void lowerAirExecuteAndScfTokens(AIE::DeviceOp d) {
   SmallVector<AIE::CoreOp> lowered;
-  for (auto core : d.getOps<AIE::CoreOp>())
-    if (core->hasAttr(kCoreBodyLowered))
-      lowered.push_back(core);
-  SmallVector<std::unique_ptr<Region>> bodies;
-  for (auto core : lowered) {
-    bodies.push_back(std::make_unique<Region>(core));
-    bodies.back()->takeBody(core.getBody());
-    // A placeholder keeps the core valid while its body is out; putting the
-    // body back discards it.
-    OpBuilder b = OpBuilder::atBlockEnd(&core.getBody().emplaceBlock());
-    AIE::EndOp::create(b, core.getLoc());
+  {
+    ParkedCoreBodies parked(d);
+    lowered.assign(parked.getCores().begin(), parked.getCores().end());
+    lowerAirExecute(d);
+    lowerScfAirTokens(d);
   }
-  lowerAirExecute(d);
-  lowerScfAirTokens(d);
   SmallVector<Operation *> channelOps;
-  for (auto [core, body] : llvm::zip(lowered, bodies)) {
-    core.getBody().takeBody(*body);
+  for (auto core : lowered) {
     core->removeAttr(kCoreBodyLowered);
     core.walk([&](air::ChannelInterface op) {
       channelOps.push_back(op.getOperation());
@@ -7036,14 +7092,16 @@ public:
       hierOp->erase();
     });
 
-    // Unroll scf.parallel
-    RewritePatternSet patterns(ctx);
-    air::populateAIRunrollAIRChannelPutGetInScfParallelPatterns(patterns);
-    // As in lowerAirExecute: no region simplification over the device.
-    (void)applyPatternsGreedily(
-        aie_device, std::move(patterns),
-        GreedyRewriteConfig().setRegionSimplificationLevel(
-            GreedySimplifyRegionLevel::Disabled));
+    // Unroll scf.parallel. The cores outlineAIECores built from a template
+    // had this applied there. As in lowerAirExecute: no region simplification
+    // over the device.
+    {
+      ParkedCoreBodies parked(aie_device);
+      (void)applyPatternsGreedily(
+          aie_device, coreCleanupPatterns(ctx),
+          GreedyRewriteConfig().setRegionSimplificationLevel(
+              GreedySimplifyRegionLevel::Disabled));
+    }
 
     // Substituting index operands, such as strides and offsets, to constant
     // zero for convenience. TODO: generalize this
