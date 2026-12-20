@@ -3284,7 +3284,32 @@ void specializeHerdAffineIf(AIE::DeviceOp m) {
   patterns.insert<SpecializeAffineIfPattern>(ctx);
   addScfBranchSpecialization(patterns, scf::IfOp::getOperationName());
   addScfBranchSpecialization(patterns, scf::IndexSwitchOp::getOperationName());
-  (void)applyPatternsGreedily(m, std::move(patterns));
+  // Start from the branches and what their conditions are computed from, and
+  // let the rewrites spread to whatever they touch: a run over every op of
+  // every core costs far more than the branches themselves.
+  SmallVector<Operation *> roots;
+  llvm::SmallPtrSet<Operation *, 32> seen;
+  std::function<void(Value)> addDefs = [&](Value v) {
+    Operation *def = v.getDefiningOp();
+    if (!def || !m->isProperAncestor(def) || !seen.insert(def).second)
+      return;
+    for (Value o : def->getOperands())
+      addDefs(o);
+    roots.push_back(def);
+  };
+  m.walk([&](Operation *op) {
+    if (!isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op))
+      return;
+    for (Value o : op->getOperands())
+      addDefs(o);
+    if (seen.insert(op).second)
+      roots.push_back(op);
+  });
+  if (roots.empty())
+    return;
+  (void)applyOpPatternsGreedily(
+      roots, std::move(patterns),
+      GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
 }
 
 struct LowerAIRExecutePattern : public OpRewritePattern<air::ExecuteOp> {
@@ -3729,8 +3754,17 @@ void allocL1Buffers(AIE::DeviceOp m, uint64_t &BufferId) {
   auto ctx = m->getContext();
   RewritePatternSet patterns(ctx);
   patterns.insert<AllocL1BuffersPattern>(ctx, BufferId);
-  // AllocL1TensorsPattern
-  (void)applyPatternsGreedily(m, std::move(patterns));
+  // Only the core allocations need visiting.
+  SmallVector<Operation *> allocs;
+  m.walk([&](memref::AllocOp alloc) {
+    if (alloc->getParentOfType<AIE::CoreOp>())
+      allocs.push_back(alloc);
+  });
+  if (allocs.empty())
+    return;
+  (void)applyOpPatternsGreedily(
+      allocs, std::move(patterns),
+      GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
 }
 
 bool areReferencedByTheSameAIRChannel(Value memref_a, Value memref_b) {
@@ -4883,7 +4917,15 @@ void specializeChannelBundle(
       air::getDmaBdLimits(AIE::getTargetModel(d), air::MemorySpace::L3);
   patterns.insert<SpecializeChannelBundlePattern>(ctx, chan_to_chan_map,
                                                   limits);
-  (void)applyPatternsGreedily(d, std::move(patterns));
+  // The pattern rewrites from each channel declaration.
+  SmallVector<Operation *> channels;
+  for (auto chan : d.getOps<air::ChannelOp>())
+    channels.push_back(chan);
+  if (channels.empty())
+    return;
+  (void)applyOpPatternsGreedily(
+      channels, std::move(patterns),
+      GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
 }
 
 // Maps used by the index_switch arm-buffer helpers below: channel name ->
@@ -5345,6 +5387,10 @@ void lowerMemRefCopyToLoops(AIE::DeviceOp d) {
   RewritePatternSet patterns(ctx);
   patterns.insert<MemRefCopyToLinalgCopyPattern>(ctx);
   patterns.insert<LinalgCopyToLoopsPattern>(ctx);
+  // Over the whole device even without copies: this run also folds and
+  // erases what the specializations before it, which only visit the ops they
+  // rewrite, leave behind, and the shim allocation and device-issued put
+  // lowering that follow depend on that.
   (void)applyPatternsGreedily(d, std::move(patterns));
 }
 
