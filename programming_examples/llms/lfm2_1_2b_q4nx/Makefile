@@ -68,9 +68,7 @@ DECODE_GATE := $(srcdir)/lfm2_1_2b_q4nx_decode_gate.py
 VERIFY_RUNNER  = $(srcdir)/../verify/verify_runner.py
 RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 
-# Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm /
-# glu at -O2; attn_qk / attn_kv as inline .ll
-# at -O1 (-O2 deadlocks attn).
+# proj_qmm is -O2 (see fused_decode/Makefile).
 #
 # Kernels build into THIS directory, never into $(DEC) -- the shared .o/.ll
 # there belong to the llama build and would otherwise be silently clobbered
@@ -81,7 +79,6 @@ RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 SC_WAVES ?= 2
 export CONV_WAVES := $(SC_WAVES)
 NONATTN_KERNELS := proj_qmm
-ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
   -DNDEBUG -DMODEL_TYPE=LFM2_1_2B -D__AIE_API_AIE_ADF_HPP__ \
@@ -97,7 +94,6 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # dominated this decode's residual-stream error once the rounding mode was
 # fixed. Opt-in per model because it costs 6 KB of core data memory.
 NONATTN_EXTRA ?= -DSILU_LUT_FINE
-ATTN_EXTRA    ?=
 
 # VOCAB_CHUNK_I2 must satisfy UNI_LM*VOCAB_CHUNK_I2 = VOCAB_FULL_ROWBLKS/32 = 64
 # against UNI_LM=4 in the lfm2-1.2b _MODELS entry; fused_decode.py asserts it.
@@ -107,9 +103,7 @@ KERNEL_DIR      := $(srcdir)
 KERNEL_SRC_DIRS := $(DEC)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
 O2_KERNELS      := $(NONATTN_KERNELS)
-LL_KERNELS      := $(ATTN_LL_KERNELS)
 O2_EXTRA         = $(NONATTN_EXTRA)
-LL_EXTRA         = $(ATTN_EXTRA)
 include $(DEC)/decode_kernels.mk
 
 # Build only the first N model layers. The weight, rms and state slabs are all

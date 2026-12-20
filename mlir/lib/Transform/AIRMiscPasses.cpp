@@ -834,6 +834,53 @@ public:
 private:
 };
 
+class AIREraseUnusedChannels
+    : public air::impl::AIREraseUnusedChannelsBase<AIREraseUnusedChannels> {
+
+public:
+  AIREraseUnusedChannels() = default;
+  AIREraseUnusedChannels(const AIREraseUnusedChannels &pass){};
+
+  void runOnOperation() override {
+    // Channel names that some put or get under each symbol table uses, filled
+    // by one walk of the table the first time it is asked about.
+    llvm::DenseMap<Operation *, llvm::DenseSet<StringRef>> usedIn;
+    auto isUsedIn = [&](Operation *symbolTable, StringRef name) {
+      auto [it, fresh] = usedIn.try_emplace(symbolTable);
+      if (fresh) {
+        llvm::DenseSet<StringRef> &names = it->second;
+        symbolTable->walk([&](Operation *o) {
+          if (auto put = dyn_cast<air::ChannelPutOp>(o))
+            names.insert(put.getChanName());
+          else if (auto get = dyn_cast<air::ChannelGetOp>(o))
+            names.insert(get.getChanName());
+        });
+      }
+      return it->second.contains(name);
+    };
+    SmallVector<air::ChannelOp> unused;
+    getOperation().walk([&](air::ChannelOp channel) {
+      StringRef name = channel.getSymName();
+      for (Operation *parent = channel->getParentOp(); parent;
+           parent = parent->getParentOp()) {
+        if (!parent->hasTrait<OpTrait::SymbolTable>())
+          continue;
+        // A channel resolves in its own symbol table, so only outer tables
+        // need the lookup.
+        if (parent != channel->getParentOp() &&
+            !SymbolTable::lookupSymbolIn(parent, name))
+          continue;
+        if (!isUsedIn(parent, name)) {
+          unused.push_back(channel);
+          return;
+        }
+      }
+    });
+    for (air::ChannelOp channel : unused)
+      channel->erase();
+  }
+};
+
 class AIRRenumberDmaIdPass
     : public air::impl::AIRRenumberDmaIdPassBase<AIRRenumberDmaIdPass> {
 
@@ -2885,11 +2932,14 @@ struct OverrideMemorySpacePattern : public OpRewritePattern<memref::AllocOp> {
       return failure();
     // Skip allocs that already have a recognized non-default memory space
     // (e.g., L1=2 when target is L2=1). Only override allocs with default
-    // memory space (L3=0) or unrecognized raw integer memory spaces -- and,
-    // in a herd, L2 ones, which a herd cannot hold.
+    // memory space (L3=0) or unrecognized raw integer memory spaces -- and
+    // L2 ones moved to L1 in a herd, which cannot hold them, or in a function
+    // made L1 (a core's code, called from its herd).
     auto currentMS = air::getMemorySpace(memrefTy);
-    if (currentMS && *currentMS != air::MemorySpace::L3 &&
-        !(clScope == "herd" && *currentMS == air::MemorySpace::L2))
+    bool l2ToL1 = (clScope == "herd" ||
+                   (clScope == "func" && *targetMS == air::MemorySpace::L1)) &&
+                  currentMS && *currentMS == air::MemorySpace::L2;
+    if (currentMS && *currentMS != air::MemorySpace::L3 && !l2ToL1)
       return failure();
 
     auto newMemrefType = MemRefType::get(
@@ -2950,6 +3000,24 @@ struct correctViewLikeOpIOMemorySpacesInScope : public OpRewritePattern<OpTy> {
     return success();
   }
 };
+
+// A cast to an unranked memref keeps its type (it is what an op it feeds,
+// such as a call, takes): when its source moved to another memory space, the
+// source's space is cast to the unranked type's first.
+static void castToUnrankedSpaces(Operation *root) {
+  root->walk([](memref::CastOp cast) {
+    auto src = dyn_cast<MemRefType>(cast.getSource().getType());
+    auto dst = dyn_cast<UnrankedMemRefType>(cast.getType());
+    if (!src || !dst || src.getMemorySpace() == dst.getMemorySpace())
+      return;
+    OpBuilder b(cast);
+    MemRefType::Builder space(src);
+    space.setMemorySpace(dst.getMemorySpace());
+    auto moved = memref::MemorySpaceCastOp::create(
+        b, cast.getLoc(), MemRefType(space), cast.getSource());
+    cast.getSourceMutable().assign(moved.getResult());
+  });
+}
 
 // An experimental pass forcing all memrefs allocated within a specified air
 // code region to have the specified memory space.
@@ -3015,6 +3083,7 @@ void AIROverrideMemRefMemorySpacePass::runOnOperation() {
         .add<correctViewLikeOpIOMemorySpacesInScope<func::FuncOp>>(context);
   }
   (void)applyPatternsGreedily(moduleOp, std::move(fixResTypePatterns));
+  castToUnrankedSpaces(moduleOp);
 }
 
 } // namespace xilinx
@@ -3126,6 +3195,7 @@ DiagnosedSilenceableFailure transform::OverrideMemRefMemorySpaceOp::apply(
         }
       });
     });
+    xilinx::castToUnrankedSpaces(target);
 
     transformedOps.push_back(target);
   }
@@ -3143,6 +3213,10 @@ std::unique_ptr<Pass> createAIRSpecializeDmaBroadcast() {
 
 std::unique_ptr<Pass> createAIRRenumberDmaIdPass() {
   return std::make_unique<AIRRenumberDmaIdPass>();
+}
+
+std::unique_ptr<Pass> createAIREraseUnusedChannelsPass() {
+  return std::make_unique<AIREraseUnusedChannels>();
 }
 
 std::unique_ptr<Pass> createAIRLowerHerdParallelPass() {

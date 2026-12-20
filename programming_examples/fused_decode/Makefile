@@ -20,11 +20,8 @@ PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 
 DECODE_DRIVER  := $(srcdir)/fused_decode.py
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
-# Per-kernel -O is LOAD-BEARING (do not use one -O for all):
-#   proj_qmm MUST be -O2; attn_qk/attn_kv MUST be -O1.
-#   attn_qk/attn_kv at -O2 hit a do-while deadlock, so they must stay -O1.
+# proj_qmm MUST be -O2.
 NONATTN_KERNELS := proj_qmm   # object .o, -O2
-ATTN_LL_KERNELS := attn_qk attn_kv                  # inline .ll only, -O1 (merge-linked)
 PEANO_KBASE    := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
   -DNDEBUG -DMODEL_TYPE=LLAMA_3_2_1B -D__AIE_API_AIE_ADF_HPP__ \
@@ -58,7 +55,6 @@ KERNEL_DIR      := $(srcdir)
 KERNEL_SRC_DIRS := $(srcdir)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
 O2_KERNELS      := $(NONATTN_KERNELS)
-LL_KERNELS      := $(ATTN_LL_KERNELS)
 include $(srcdir)/decode_kernels.mk
 
 .PHONY: help compile-decode _compile_decode_build compile-decode-elf _compile_decode_elf_build preflight-peano preflight-llvm-link clean

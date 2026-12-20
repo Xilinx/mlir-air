@@ -42,11 +42,9 @@ CTX ?= 2048
 export Q4NX_SEQ_LEN   := $(CTX)
 export Q4NX_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/q4nx_kernel_cache_$(CTX)
 
-# Per-kernel -O is LOAD-BEARING (see fused_decode/Makefile): proj_qmm
-# -O2; attn_qk/attn_kv inline .ll -O1. Qwen2.5-7B differs only by -DMODEL_TYPE=QWEN2_5_7B (the
+# proj_qmm is -O2 (see fused_decode/Makefile). Qwen2.5-7B differs only by -DMODEL_TYPE=QWEN2_5_7B (the
 # header auto-sets A_FUNC=A_SILU, HAS_QKV_BIAS, ATTN_IMPL, dims/vocab).
 NONATTN_KERNELS := proj_qmm
-ATTN_LL_KERNELS := attn_qk attn_kv
 PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
   -DNDEBUG -DMODEL_TYPE=QWEN2_5_7B -D__AIE_API_AIE_ADF_HPP__ \
@@ -63,7 +61,6 @@ KERNEL_DIR      := $(DEC)
 KERNEL_SRC_DIRS := $(DEC)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
 O2_KERNELS      := $(NONATTN_KERNELS)
-LL_KERNELS      := $(ATTN_LL_KERNELS)
 include $(DEC)/decode_kernels.mk
 
 # ATTN_MAXL to build for. 16 = the Paris gate (P + a few tokens <= 16); 2048 = production.
@@ -267,8 +264,7 @@ clean:
 	rm -f $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin 2>/dev/null || true
 	rm -f $(srcdir)/decode_scratchpad.elf $(srcdir)/decode_scratchpad.params.txt $(srcdir)/decode_scratchpad.args $(srcdir)/decode_scratchpad.maxl $(DECODE_ELF_STAMP) 2>/dev/null || true
 	rm -f $(DECODE_FLAGS_STAMP) 2>/dev/null || true
-	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) \
-	      $(addprefix $(DEC)/,$(addsuffix .ll,$(ATTN_LL_KERNELS))) 2>/dev/null || true
+	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) 2>/dev/null || true
 	rm -rf $(srcdir)/build_peano $(srcdir)/build_chess $(srcdir)/__pycache__ \
 	       $(srcdir)/_q4nx_* 2>/dev/null || true
 	@echo "Qwen2.5-7B decode templates, build dirs and shared-dir kernels removed."

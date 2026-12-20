@@ -165,10 +165,13 @@ def short_k_unrolled():
     )
 
 
-# A transposed a block is one contiguous read put in order by a shuffle.
+# A transposed a block is one contiguous read, passed as stored: the
+# contraction's lhs map reads it [k, m].
+# CHECK: affine_map<(d0, d1, d2) -> (d2, d0)>
 # CHECK: scf.for {{.*}} to %c4
 # CHECK: vector.transfer_read {{.*}} vector<64xbf16>
-# CHECK-NEXT: vector.shuffle {{.*}} [0, 8, 16, 24, 32, 40, 48, 56, 1, 9,
+# CHECK-NEXT: vector.shape_cast {{.*}} to vector<8x8xbf16>
+# CHECK-NOT: vector.shuffle
 # CHECK: vector.contract
 @run
 def transposed_a_block():
@@ -230,5 +233,30 @@ def acc_not_halved():
             w_shape=(384,),
             acc_shape=(96,),
             acc_vector=32,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: transposed_b_blocks
+# b blocks each stored [n, k] in a run of their own: each is one read, passed
+# as stored with the rhs map reading it [n, k].
+# CHECK: affine_map<(d0, d1, d2) -> (d1, d2)>
+# CHECK: scf.for
+# CHECK-COUNT-2: vector.transfer_read {{.*}} vector<64xbf16>
+# CHECK-NOT: vector.shuffle
+# CHECK: vector.contract
+@run
+def transposed_b_blocks():
+    print(
+        build(
+            lambda x, w, acc: ops.dot(
+                x.reshape(4, 1, 8, 8),
+                w.reshape(4, 2, 8, 8).transpose(1, 0, 3, 2),
+                acc=acc.reshape(2, 1, 8, 8),
+                inline=True,
+            ),
+            x_shape=(256,),
+            w_shape=(512,),
+            acc_shape=(128,),
         )
     )

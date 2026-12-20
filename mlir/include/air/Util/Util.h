@@ -17,6 +17,8 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -211,9 +213,12 @@ getStaticAffineForTripCountAsInt(affine::AffineForOp for_op);
 
 // Multiplies static trip counts of every scf.for / affine.for strictly between
 // `inner` and `outer` in the parent-op chain. Returns nullopt if any such loop
-// has a non-static trip count; returns 1 if no loops sit between.
+// has a non-static trip count; returns 1 if no loops sit between. With
+// `strict`, any other op between them but an air.execute (which runs its body
+// once) or an scf.if (counted as if taken) makes the count unknown too.
 std::optional<int64_t> getStaticTripCountInRange(Operation *inner,
-                                                 Operation *outer);
+                                                 Operation *outer,
+                                                 bool strict = false);
 
 // ===----------------------------------------------------------------------===//
 // Buffer aliasing
@@ -235,6 +240,31 @@ void collectBufferAliases(Value buffer, llvm::SmallDenseSet<Value> &aliases);
 // canonicalizer, not an alias oracle), so use it to link, never to prove
 // disjointness.
 Value resolveBufferRoot(Value v);
+
+// How `call` accesses its operand `idx`, added to `reads` and `writes`: for a
+// callee with a body, what the body does with that argument (through its
+// views, and the calls it passes them to); for an external function, the
+// convention that it writes its last memref operand and reads the others.
+void getCallOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
+                          bool &writes);
+
+// What the body of `fn` does with its argument `idx`, added to `reads` and
+// `writes`: through its views, where a loop or branch passes it on, and the
+// calls it passes it to; read and written where it escapes otherwise.
+void getFuncArgAccess(func::FuncOp fn, unsigned idx, bool &reads, bool &writes);
+
+// Whether `op` accesses one of `aliases`, adding how to `reads` and `writes`:
+// by its memory effects, or as a call that takes one (getCallOperandAccess).
+bool getOpAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                 bool &reads, bool &writes);
+
+// Moves into `region`'s entry block, until none is left, each op that defines
+// a value the region uses from above and that `sink` accepts: the op itself
+// where all its users are in the region, otherwise a clone of it for the
+// region's uses. A chain of such ops (a view of a view) sinks whole, each
+// before its users. Returns whether any op sank.
+bool sinkIntoRegion(RewriterBase &rewriter, Region &region,
+                    llvm::function_ref<bool(Operation *)> sink);
 
 // Get operation's "id" attribute
 int getIdAttr(Operation *op);
