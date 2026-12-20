@@ -1192,17 +1192,15 @@ private:
                            dma.getMixedDstSizes().empty();
       return a;
     }
-    // An external kernel, by the lock allocator's convention: the last memref
-    // operand is written and the others read. Which elements is not known, so
-    // the whole operand is a bound.
-    if (isa<CallOpInterface>(user) && !isa<MemoryEffectOpInterface>(user)) {
-      Value last;
-      for (Value o : llvm::reverse(user->getOperands()))
-        if (isa<MemRefType>(o.getType())) {
-          last = o;
-          break;
-        }
-      (last == leaf ? a.wr : a.rd) = true;
+    // A call, as the lock allocator takes it (getCallOperandAccess): its
+    // callee's body, or for an external kernel the convention that the last
+    // memref operand is written and the others read. Which elements is not
+    // known, so the whole operand is a bound.
+    if (auto call = dyn_cast<CallOpInterface>(user);
+        call && !isa<MemoryEffectOpInterface>(user)) {
+      for (OpOperand &o : user->getOpOperands())
+        if (o.get() == leaf)
+          air::getCallOperandAccess(call, o.getOperandNumber(), a.rd, a.wr);
       a.whole = true;
       a.linear = patternLinear(leaf, {}, {}, {});
       a.gen = patternTuples(a.linear, leaf);
@@ -2043,7 +2041,8 @@ air::getStaticAffineForTripCountAsInt(affine::AffineForOp for_op) {
 }
 
 std::optional<int64_t> air::getStaticTripCountInRange(Operation *inner,
-                                                      Operation *outer) {
+                                                      Operation *outer,
+                                                      bool strict) {
   int64_t trip = 1;
   // Use llvm::MulOverflow instead of __builtin_mul_overflow so the code
   // builds on MSVC (the Windows CI does not provide the GCC/Clang builtin).
@@ -2064,6 +2063,8 @@ std::optional<int64_t> air::getStaticTripCountInRange(Operation *inner,
       auto tc = getStaticAffineForTripCountAsInt(afo);
       if (!tc || !checkedMul(*tc))
         return std::nullopt;
+    } else if (strict && !isa<air::ExecuteOp, scf::IfOp>(p)) {
+      return std::nullopt;
     }
   }
   return trip;
@@ -2162,7 +2163,17 @@ void air::collectBufferAliases(Value buffer,
   SmallVector<Value> worklist{buffer};
   while (!worklist.empty()) {
     Value current = worklist.pop_back_val();
-    for (Operation *user : current.getUsers()) {
+    for (OpOperand &use : current.getUses()) {
+      Operation *user = use.getOwner();
+      // A view made in an air.execute and yielded by it: the execute's
+      // result is the view (result 0 is the token).
+      if (auto term = dyn_cast<air::ExecuteTerminatorOp>(user)) {
+        Value result =
+            term->getParentOp()->getResult(use.getOperandNumber() + 1);
+        if (aliases.insert(result).second)
+          worklist.push_back(result);
+        continue;
+      }
       auto viewOp = dyn_cast_if_present<ViewLikeOpInterface>(user);
       if (!viewOp)
         continue;
@@ -2211,6 +2222,168 @@ Value air::resolveBufferRoot(Value v) {
     return v;
   }
   return v;
+}
+
+static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                     bool &reads, bool &writes, int depth);
+
+static void funcArgAccess(func::FuncOp callee, unsigned idx, bool &reads,
+                          bool &writes, int depth);
+
+// What `call` does with its operand `idx` (getCallOperandAccess), `depth`
+// calls deep.
+static void callOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
+                              bool &writes, int depth) {
+  auto callee = dyn_cast_if_present<func::FuncOp>(call.resolveCallable());
+  if (!callee || callee.isExternal() || depth > 8) {
+    int last = -1;
+    for (int i = call->getNumOperands() - 1; i >= 0; --i)
+      if (isa<MemRefType>(call->getOperand(i).getType())) {
+        last = i;
+        break;
+      }
+    (static_cast<int>(idx) == last ? writes : reads) = true;
+    return;
+  }
+  funcArgAccess(callee, idx, reads, writes, depth);
+}
+
+// What the body of `callee` does with its argument `idx`
+// (getFuncArgAccess), `depth` calls deep.
+static void funcArgAccess(func::FuncOp callee, unsigned idx, bool &reads,
+                          bool &writes, int depth) {
+  // The buffer's aliases in the callee: its views, and where a loop or a
+  // branch passes it on (an scf.for's iter_arg and result, an scf.if's
+  // result, a select). Passed on anywhere else (a return, another region
+  // op), what is done with it is not known: it may be read and written.
+  llvm::SmallDenseSet<Value> aliases;
+  SmallVector<Value> seeds{callee.getArgument(idx)};
+  bool unknown = false;
+  while (!seeds.empty() && !unknown) {
+    Value seed = seeds.pop_back_val();
+    if (aliases.contains(seed))
+      continue;
+    llvm::SmallDenseSet<Value> views;
+    air::collectBufferAliases(seed, views);
+    for (Value v : views) {
+      aliases.insert(v);
+      for (OpOperand &use : v.getUses()) {
+        Operation *user = use.getOwner();
+        unsigned n = use.getOperandNumber();
+        if (isa<ViewLikeOpInterface, CallOpInterface, air::ExecuteTerminatorOp>(
+                user))
+          continue;
+        if (auto loop = dyn_cast<scf::ForOp>(user)) {
+          if (n < loop.getNumControlOperands()) {
+            unknown = true;
+            continue;
+          }
+          unsigned i = n - loop.getNumControlOperands();
+          seeds.push_back(loop.getRegionIterArgs()[i]);
+          seeds.push_back(loop.getResult(i));
+        } else if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+          Operation *parent = yield->getParentOp();
+          if (auto loop = dyn_cast<scf::ForOp>(parent)) {
+            seeds.push_back(loop.getRegionIterArgs()[n]);
+            seeds.push_back(loop.getResult(n));
+          } else if (isa<scf::IfOp>(parent)) {
+            seeds.push_back(parent->getResult(n));
+          } else {
+            unknown = true;
+          }
+        } else if (isa<arith::SelectOp>(user)) {
+          seeds.push_back(user->getResult(0));
+        } else if (user->hasTrait<OpTrait::ReturnLike>() ||
+                   isa<RegionBranchTerminatorOpInterface,
+                       RegionBranchOpInterface>(user) ||
+                   llvm::any_of(user->getResultTypes(),
+                                llvm::IsaPred<BaseMemRefType>)) {
+          unknown = true;
+        }
+      }
+    }
+  }
+  if (unknown) {
+    reads = writes = true;
+    return;
+  }
+  callee.walk(
+      [&](Operation *op) { opAccess(op, aliases, reads, writes, depth + 1); });
+}
+
+// Whether `op` accesses one of `aliases`, adding how to `reads` and `writes`
+// (getOpAccess), the calls it makes `depth` calls deep.
+static bool opAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                     bool &reads, bool &writes, int depth) {
+  bool accesses = false;
+  for (Value alias : aliases) {
+    if (mlir::hasEffect<MemoryEffects::Write>(op, alias))
+      accesses = writes = true;
+    if (mlir::hasEffect<MemoryEffects::Read>(op, alias))
+      accesses = reads = true;
+  }
+  if (auto call = dyn_cast<CallOpInterface>(op))
+    for (auto [i, v] : llvm::enumerate(call->getOperands()))
+      if (aliases.contains(v)) {
+        bool r = false, w = false;
+        callOperandAccess(call, i, r, w, depth);
+        accesses |= r || w;
+        reads |= r;
+        writes |= w;
+      }
+  return accesses;
+}
+
+void air::getCallOperandAccess(CallOpInterface call, unsigned idx, bool &reads,
+                               bool &writes) {
+  callOperandAccess(call, idx, reads, writes, 0);
+}
+
+void air::getFuncArgAccess(func::FuncOp fn, unsigned idx, bool &reads,
+                           bool &writes) {
+  funcArgAccess(fn, idx, reads, writes, 0);
+}
+
+bool air::getOpAccess(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+                      bool &reads, bool &writes) {
+  return opAccess(op, aliases, reads, writes, 0);
+}
+
+bool air::sinkIntoRegion(RewriterBase &rewriter, Region &region,
+                         llvm::function_ref<bool(Operation *)> sink) {
+  Operation *parent = region.getParentOp();
+  Block *body = &region.front();
+  auto inside = [&](OpOperand &u) {
+    return parent->isProperAncestor(u.getOwner());
+  };
+  bool any = false;
+  for (bool again = true; again;) {
+    again = false;
+    llvm::SetVector<Value> used;
+    getUsedValuesDefinedAbove(region, used);
+    for (Value v : used) {
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getNumResults() != 1 || !sink(def))
+        continue;
+      // (each sunk op goes first, so the ops it uses, sunk after it, go
+      // before it)
+      if (llvm::all_of(def->getUses(), inside)) {
+        rewriter.moveOpBefore(def, body, body->begin());
+      } else {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(body);
+        Value copy = rewriter.clone(*def)->getResult(0);
+        // (each use in place: a dialect conversion's rewriter replaces only
+        // all of a value's uses)
+        for (OpOperand &u : llvm::make_early_inc_range(v.getUses()))
+          if (inside(u))
+            rewriter.modifyOpInPlace(u.getOwner(), [&] { u.set(copy); });
+      }
+      any = again = true;
+      break;
+    }
+  }
+  return any;
 }
 
 // Get channel declaration through channel symbol

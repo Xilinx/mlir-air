@@ -250,3 +250,51 @@ module attributes {transform.with_named_sequence} {
   }
 }
 
+
+// -----
+
+// An accumulator group's 8x8 blocks through one view at a run-time offset
+// (the group), at indices the outer loop sets: the loop reaches the allocation
+// only through that view, so its blocks are compared there; both pairs are
+// hoisted.
+
+// CHECK-LABEL: @group_blocks
+// CHECK: scf.for
+// CHECK-COUNT-2: vector.transfer_read
+// CHECK: scf.for {{.*}} iter_args({{.*}}) -> (vector<1x1x8x8xf32>, vector<1x1x8x8xf32>)
+// CHECK-NOT: vector.transfer
+// CHECK: scf.yield
+// CHECK-COUNT-2: vector.transfer_write
+func.func @group_blocks(%x: vector<1x1x8x8xf32>, %g: index) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c4 = arith.constant 4 : index
+  %c8 = arith.constant 8 : index
+  %c256 = arith.constant 256 : index
+  %p = arith.constant 0.0 : f32
+  %a = memref.alloc() : memref<1024xf32>
+  %off = arith.muli %g, %c256 : index
+  %v = memref.reinterpret_cast %a to offset: [%off], sizes: [4, 2, 8, 8], strides: [128, 64, 8, 1] : memref<1024xf32> to memref<4x2x8x8xf32, strided<[128, 64, 8, 1], offset: ?>>
+  scf.for %j = %c0 to %c4 step %c2 {
+    %j1 = arith.addi %j, %c1 : index
+    scf.for %i = %c0 to %c8 step %c1 {
+      %r0 = vector.transfer_read %v[%j, %c0, %c0, %c0], %p {in_bounds = [true, true, true, true]} : memref<4x2x8x8xf32, strided<[128, 64, 8, 1], offset: ?>>, vector<1x1x8x8xf32>
+      %s0 = arith.addf %r0, %x : vector<1x1x8x8xf32>
+      vector.transfer_write %s0, %v[%j, %c0, %c0, %c0] {in_bounds = [true, true, true, true]} : vector<1x1x8x8xf32>, memref<4x2x8x8xf32, strided<[128, 64, 8, 1], offset: ?>>
+      %r1 = vector.transfer_read %v[%j1, %c0, %c0, %c0], %p {in_bounds = [true, true, true, true]} : memref<4x2x8x8xf32, strided<[128, 64, 8, 1], offset: ?>>, vector<1x1x8x8xf32>
+      %s1 = arith.addf %r1, %x : vector<1x1x8x8xf32>
+      vector.transfer_write %s1, %v[%j1, %c0, %c0, %c0] {in_bounds = [true, true, true, true]} : vector<1x1x8x8xf32>, memref<4x2x8x8xf32, strided<[128, 64, 8, 1], offset: ?>>
+    } {inner}
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg1: !transform.any_op {transform.readonly}) {
+    %f = transform.structured.match ops{["func.func"]} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %l = transform.structured.match ops{["scf.for"]} attributes{inner} in %arg1 : (!transform.any_op) -> !transform.any_op
+    %n = transform.air.hoist_loop_invariant_transfers %f, %l : (!transform.any_op, !transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}

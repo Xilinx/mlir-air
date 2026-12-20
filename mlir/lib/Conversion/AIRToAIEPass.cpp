@@ -35,6 +35,7 @@
 #include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/AffineExpr.h"
+#include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/Iterators.h"
@@ -500,27 +501,22 @@ void setAIEDeviceDataLayout(OpBuilder &builder, AIE::DeviceOp aie_dev) {
 // space. aie-normalize-address-spaces leaves a core's buffers there; it retypes
 // a function's signature but not the uses of its arguments.
 static void toDefaultMemorySpace(func::FuncOp f) {
-  auto plain = [](Type t) -> Type {
-    auto m = dyn_cast<MemRefType>(t);
-    if (!m || !m.getMemorySpace())
-      return t;
+  AttrTypeReplacer replacer;
+  replacer.addReplacement([](UnrankedMemRefType u) -> std::optional<Type> {
+    if (!u.getMemorySpace())
+      return std::nullopt;
+    return UnrankedMemRefType::get(u.getElementType(), Attribute());
+  });
+  replacer.addReplacement([](MemRefType m) -> std::optional<Type> {
+    if (!m.getMemorySpace())
+      return std::nullopt;
     return MemRefType::get(m.getShape(), m.getElementType(), m.getLayout(),
                            nullptr);
-  };
-  f.walk([&](Operation *o) {
-    for (Value r : o->getResults())
-      r.setType(plain(r.getType()));
-    for (Region &reg : o->getRegions())
-      for (Block &b : reg)
-        for (BlockArgument a : b.getArguments())
-          a.setType(plain(a.getType()));
   });
-  SmallVector<Type> ins, outs;
-  for (Type t : f.getFunctionType().getInputs())
-    ins.push_back(plain(t));
-  for (Type t : f.getFunctionType().getResults())
-    outs.push_back(plain(t));
-  f.setFunctionType(FunctionType::get(f.getContext(), ins, outs));
+  // (the signature is the function_type attribute: attributes too)
+  replacer.recursivelyReplaceElementsIn(f, /*replaceAttrs=*/true,
+                                        /*replaceLocs=*/false,
+                                        /*replaceTypes=*/true);
 }
 
 // Removes llvm.noalias from each memref argument of a cloned callee that
@@ -529,18 +525,9 @@ static void toDefaultMemorySpace(func::FuncOp f) {
 // kernel; it stays where every call proves it.
 static void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
   auto writes = [&](unsigned i) {
-    llvm::SmallDenseSet<Value> aliases;
-    air::collectBufferAliases(fn.getArgument(i), aliases);
-    for (Value m : aliases)
-      for (Operation *u : m.getUsers()) {
-        if (auto view = dyn_cast<ViewLikeOpInterface>(u);
-            view && view.getViewSource() == m)
-          continue;
-        auto eff = dyn_cast<MemoryEffectOpInterface>(u);
-        if (!eff || eff.getEffectOnValue<MemoryEffects::Write>(m))
-          return true;
-      }
-    return false;
+    bool r = false, w = false;
+    air::getFuncArgAccess(fn, i, r, w);
+    return w;
   };
   // Distinct roots are distinct buffers only when both are allocations;
   // block arguments, globals and other definitions may still alias.
@@ -618,8 +605,8 @@ static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
       newOperands.push_back(operand);
       continue;
     }
-    auto om = dyn_cast<MemRefType>(operand.getType());
-    auto im = dyn_cast<MemRefType>(inputType);
+    auto om = dyn_cast<BaseMemRefType>(operand.getType());
+    auto im = dyn_cast<BaseMemRefType>(inputType);
     if (om && im && om.getMemorySpace() != im.getMemorySpace() &&
         memref::MemorySpaceCastOp::areCastCompatible(om, im)) {
       newOperands.push_back(memref::MemorySpaceCastOp::create(
@@ -755,7 +742,10 @@ struct ShareCandidate {
 };
 
 // The values `op` reads from outside itself, in first-use order. Constants go
-// to `constants`, to be cloned into a func; the rest go to `args`.
+// to `constants`, to be cloned into a func; the rest go to `args`. A widening
+// cast (extf, extsi, extui) goes to `constants` too, its source in its place:
+// lowerings look through it to the narrow type (a product of bf16 values in
+// f32 is a bf16 multiply), and a func argument of the wide type would hide it.
 static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
                             SmallVectorImpl<Operation *> *constants = nullptr) {
   llvm::SetVector<Value> captured;
@@ -766,15 +756,29 @@ static void collectCaptures(Operation *op, SmallVectorImpl<Value> &args,
     getUsedValuesDefinedAbove(region, region, above);
     captured.insert(above.begin(), above.end());
   }
+  // (each value and each op once: a constant may be used both directly and
+  // through a cast)
+  llvm::SetVector<Value> argSet;
+  llvm::SetVector<Operation *> cloned;
+  auto capture = [&](Value v) {
+    Operation *def = v.getDefiningOp();
+    if (def && def->hasTrait<OpTrait::ConstantLike>())
+      cloned.insert(def);
+    else
+      argSet.insert(v);
+  };
   for (Value v : captured) {
     Operation *def = v.getDefiningOp();
-    if (def && def->hasTrait<OpTrait::ConstantLike>()) {
-      if (constants)
-        constants->push_back(def);
-    } else {
-      args.push_back(v);
+    if (isa_and_present<arith::ExtFOp, arith::ExtSIOp, arith::ExtUIOp>(def)) {
+      capture(def->getOperand(0));
+      cloned.insert(def);
+      continue;
     }
+    capture(v);
   }
+  args.append(argSet.begin(), argSet.end());
+  if (constants)
+    constants->append(cloned.begin(), cloned.end());
 }
 
 // A core calls a func through bare pointers, which carry no layout, offset or
@@ -1764,6 +1768,51 @@ static bool dependsOnIv(ValueRange values, Value iv) {
   return false;
 }
 
+/// A core's ops in walk order, the locks of other shared buffers and
+/// constants (which may already be placed differently) aside.
+static SmallVector<Operation *> bodyOps(Operation *core) {
+  SmallVector<Operation *> ops;
+  core->walk([&](Operation *o) {
+    if (o != core && !isa<AIE::UseLockOp, arith::ConstantOp>(o))
+      ops.push_back(o);
+  });
+  return ops;
+}
+
+/// Whether two cores' ops (`bodyOps`) are the same code: the same ops, each
+/// in the same region and block of the same parent, and loops of the same
+/// static trip counts, so that they pair one to one and their accesses come
+/// at the same rates.
+static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
+  if (xs.size() != ys.size())
+    return false;
+  // an op's index in its core's list, the core itself -1
+  auto indices = [](ArrayRef<Operation *> ops) {
+    DenseMap<Operation *, int> index;
+    for (auto [i, op] : llvm::enumerate(ops))
+      index[op] = i;
+    return index;
+  };
+  DenseMap<Operation *, int> xi = indices(xs), yi = indices(ys);
+  auto place = [](Operation *op, DenseMap<Operation *, int> &index) {
+    Region *r = op->getParentRegion();
+    return std::make_tuple(
+        index.lookup_or(op->getParentOp(), -1), r->getRegionNumber(),
+        std::distance(r->begin(), op->getBlock()->getIterator()));
+  };
+  for (auto [x, y] : llvm::zip_equal(xs, ys)) {
+    if (x->getName() != y->getName() ||
+        x->getNumRegions() != y->getNumRegions() ||
+        place(x, xi) != place(y, yi))
+      return false;
+    if (auto fx = dyn_cast<scf::ForOp>(x))
+      if (air::getStaticScfForTripCountAsInt(fx) !=
+          air::getStaticScfForTripCountAsInt(cast<scf::ForOp>(y)))
+        return false;
+  }
+  return true;
+}
+
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
 /// This enables safe inter-core communication via shared L1 memory.
 ///
@@ -1805,18 +1854,6 @@ static LogicalResult allocateSharedL1BufferLocks(
     return !isa<air::ChannelInterface>(op) && accessReachableInCore(op);
   };
 
-  // Helper lambda to find the last memref operand index in a func.call
-  auto findLastMemrefOperandIndex = [](func::CallOp callOp) -> int {
-    int lastMemrefIdx = -1;
-    for (int i = callOp.getNumOperands() - 1; i >= 0; --i) {
-      if (isa<MemRefType>(callOp.getOperand(i).getType())) {
-        lastMemrefIdx = i;
-        break;
-      }
-    }
-    return lastMemrefIdx;
-  };
-
   // ========================================================================
   // PRE-ANALYSIS: Determine buffer access patterns across ALL participating
   // cores to detect write-only or read-only scenarios that would deadlock
@@ -1834,58 +1871,25 @@ static LogicalResult allocateSharedL1BufferLocks(
       // Ignore accesses in dead per-core branches (not yet folded).
       if (!isCoreAccess(op))
         return;
-      // Check memory effects
-      for (Value alias : bufferAliases) {
-        if (hasEffect<MemoryEffects::Write>(op, alias))
-          hasAnyProducer = true;
-        if (hasEffect<MemoryEffects::Read>(op, alias))
-          hasAnyConsumer = true;
-      }
-
-      // Special handling for func.call
-      if (auto callOp = dyn_cast_if_present<func::CallOp>(op)) {
-        int lastMemrefIdx = findLastMemrefOperandIndex(callOp);
-        for (int i = 0; i < (int)callOp.getNumOperands(); ++i) {
-          Value operand = callOp.getOperand(i);
-          if (bufferAliases.contains(operand)) {
-            if (i == lastMemrefIdx)
-              hasAnyProducer = true;
-            else
-              hasAnyConsumer = true;
-          }
-        }
-      }
+      air::getOpAccess(op, bufferAliases, hasAnyConsumer, hasAnyProducer);
     });
   }
 
   // Count how many cores are producers (write to the shared buffer), and how
   // many of them also read it.
   int numProducerCores = 0, numReadWriteCores = 0;
+  AIE::CoreOp writerCore = nullptr;
   for (auto coreOp : coreOps) {
     bool coreIsProducer = false, coreIsConsumer = false;
     coreOp.walk([&](Operation *op) {
       if (!isCoreAccess(op))
         return;
-      for (Value alias : bufferAliases) {
-        if (hasEffect<MemoryEffects::Write>(op, alias))
-          coreIsProducer = true;
-        if (hasEffect<MemoryEffects::Read>(op, alias))
-          coreIsConsumer = true;
-      }
-      if (auto callOp = dyn_cast_if_present<func::CallOp>(op)) {
-        int lastMemrefIdx = findLastMemrefOperandIndex(callOp);
-        for (int i = 0; i < (int)callOp.getNumOperands(); ++i) {
-          if (bufferAliases.contains(callOp.getOperand(i))) {
-            if (i == lastMemrefIdx)
-              coreIsProducer = true;
-            else
-              coreIsConsumer = true;
-          }
-        }
-      }
+      air::getOpAccess(op, bufferAliases, coreIsConsumer, coreIsProducer);
     });
-    if (coreIsProducer)
+    if (coreIsProducer) {
       numProducerCores++;
+      writerCore = coreOp;
+    }
     if (coreIsProducer && coreIsConsumer)
       numReadWriteCores++;
   }
@@ -1919,6 +1923,17 @@ static LogicalResult allocateSharedL1BufferLocks(
         }
     });
   }
+
+  // The buffer's only writer may read it as it pleases: no other core or DMA
+  // writes it, and its next write waits on the producer lock until the
+  // readers have taken the last one. Its reads take no locks; the locks order
+  // its writes against the other cores' reads.
+  bool ownerReads =
+      numProducerCores == 1 && numReadWriteCores == 1 && !hasDmaWriter;
+  if (ownerReads)
+    numReadWriteCores = 0;
+  else
+    writerCore = nullptr;
 
   // 3-way share: the cores access the buffer ONE-SIDED (write-only or
   // read-only) AND a DMA participant supplies the missing side. This is the
@@ -2091,35 +2106,17 @@ static LogicalResult allocateSharedL1BufferLocks(
     coreOp.walk([&](Operation *op) {
       if (!isCoreAccess(op))
         return;
-      bool accessesBuffer = false;
       bool isProducer = false;
       bool isConsumer = false;
+      bool accessesBuffer =
+          air::getOpAccess(op, bufferAliases, isConsumer, isProducer);
 
-      for (Value alias : bufferAliases) {
-        if (hasEffect<MemoryEffects::Write>(op, alias)) {
-          accessesBuffer = true;
-          isProducer = true;
-        }
-        if (hasEffect<MemoryEffects::Read>(op, alias)) {
-          accessesBuffer = true;
-          isConsumer = true;
-        }
+      // the only writer's reads are its own business (see ownerReads): an
+      // access of its that also writes is a write only
+      if (coreOp == writerCore) {
+        isConsumer = false;
+        accessesBuffer = isProducer;
       }
-
-      if (auto callOp = dyn_cast_if_present<func::CallOp>(op)) {
-        int lastMemrefIdx = findLastMemrefOperandIndex(callOp);
-        for (int i = 0; i < (int)callOp.getNumOperands(); ++i) {
-          Value operand = callOp.getOperand(i);
-          if (bufferAliases.contains(operand)) {
-            accessesBuffer = true;
-            if (i == lastMemrefIdx)
-              isProducer = true;
-            else
-              isConsumer = true;
-          }
-        }
-      }
-
       if (accessesBuffer) {
         info.accessingOps.push_back(op);
         if (isProducer)
@@ -2183,6 +2180,56 @@ static LogicalResult allocateSharedL1BufferLocks(
           info.lockScope = p;
     }
     coreInfos.push_back(info);
+  }
+
+  // Cores that run one kernel (bodies alike, op by op), as a herd's cores or
+  // the herds of one kernel do, take the buffer in the same loop: the
+  // innermost loop around every core's accesses, all of them placed in each
+  // core's body by position. A core's own accesses may lie deeper (filling
+  // the buffer under a loop the run-time may skip, reading it per row group)
+  // than where its peer's are; by its own accesses alone, the cores would
+  // hand the buffer over at different rates.
+  {
+    SmallVector<PerCoreLockInfo *> users;
+    for (auto &info : coreInfos)
+      if (!info.accessingOps.empty())
+        users.push_back(&info);
+    SmallVector<SmallVector<Operation *>> ops;
+    for (auto *u : users)
+      ops.push_back(bodyOps(u->coreOp));
+    bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
+                   return alikeBodies(ops.front(), o);
+                 });
+    // the innermost op around every access, as the first core's op
+    Operation *common = nullptr;
+    for (auto [u, o] : llvm::zip_equal(users, ops)) {
+      for (Operation *a : u->accessingOps) {
+        auto *it = llvm::find(o, a);
+        if (!alike || it == o.end()) {
+          alike = false;
+          break;
+        }
+        Operation *a0 = ops.front()[it - o.begin()];
+        if (!common)
+          common = a0;
+        while (!common->isAncestor(a0))
+          common = common->getParentOp();
+      }
+    }
+    if (alike) {
+      Operation *core0 = users.front()->coreOp;
+      auto *pos = llvm::find(ops.front(), common);
+      for (auto [u, o] : llvm::zip_equal(users, ops)) {
+        Operation *at = common == core0 ? u->coreOp.getOperation()
+                                        : o[pos - ops.front().begin()];
+        // (an access itself is no scope; the loops around it are)
+        if (llvm::is_contained(u->accessingOps, at))
+          at = at->getParentOp();
+        // (the innermost loop around it; the core has none around it)
+        u->lockScope =
+            isa<scf::ForOp>(at) ? at : at->getParentOfType<scf::ForOp>();
+      }
+    }
   }
 
   // Detect cross-core scope asymmetry that needs hoisting to core-body level.
@@ -2258,26 +2305,13 @@ static LogicalResult allocateSharedL1BufferLocks(
     return runs;
   };
 
-  // How many times `op` runs per iteration of `scope`: the product of the
-  // static trip counts of the loops between them, none if a run-time loop or
-  // another region (but an air.execute) lies between.
-  auto timesPerIteration = [](Operation *op,
-                              Operation *scope) -> std::optional<int64_t> {
-    int64_t n = 1;
-    for (Operation *p = op->getParentOp(); p && p != scope;
-         p = p->getParentOp()) {
-      // an air.execute runs its body once
-      if (isa<air::ExecuteOp>(p))
-        continue;
-      auto forOp = dyn_cast<scf::ForOp>(p);
-      if (!forOp)
-        return std::nullopt;
-      auto trips = air::getStaticScfForTripCountAsInt(forOp);
-      if (!trips)
-        return std::nullopt;
-      n *= *trips;
-    }
-    return n;
+  // How many times `op` runs per iteration of `scope`, none if a run-time
+  // loop or another region lies between. A branch's run is counted as if
+  // taken: cores that hand a buffer over under branches (a polling
+  // handshake) decide them alike, and bracketing the whole branch would hold
+  // the buffer while its other accesses wait on the peer.
+  auto timesPerIteration = [](Operation *op, Operation *scope) {
+    return air::getStaticTripCountInRange(op, scope, /*strict=*/true);
   };
   // Every core's accesses one run: then each run is bracketed on its own,
   // unless two runs are known to run a different number of times per
@@ -2293,8 +2327,10 @@ static LogicalResult allocateSharedL1BufferLocks(
       perRun = false;
       continue;
     }
+    // (a run under a loop of unknown trip count may run any number of times
+    // per iteration, or not at all)
     auto n = timesPerIteration(runs.front().first, info.lockScope);
-    if (n && runTimes && *n != *runTimes)
+    if (!n || (runTimes && *n != *runTimes))
       perRun = false;
     if (n)
       runTimes = n;
@@ -2310,6 +2346,40 @@ static LogicalResult allocateSharedL1BufferLocks(
     if (accessingOps.empty())
       continue;
 
+    // The lock ops around [first, last] of one block, by the strategy and
+    // the core's role: the acquires before `first`, the releases after
+    // `last`.
+    auto emitBracket = [&](Operation *first, Operation *last, Location loc) {
+      OpBuilder builder(first);
+      if (strategy == LockStrategy::Mutex) {
+        AIE::UseLockOp::create(builder, loc, mutexLock, acqAction, 1);
+        builder.setInsertionPointAfter(last);
+        AIE::UseLockOp::create(builder, loc, mutexLock,
+                               AIE::LockAction::Release, 1);
+      } else if (coreIsProducer && !coreIsConsumer) {
+        AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
+        builder.setInsertionPointAfter(last);
+        AIE::UseLockOp::create(builder, loc, consLock, AIE::LockAction::Release,
+                               1);
+      } else if (coreIsConsumer && !coreIsProducer) {
+        AIE::UseLockOp::create(builder, loc, consLock, acqAction,
+                               numProducerCores);
+        builder.setInsertionPointAfter(last);
+        AIE::UseLockOp::create(builder, loc, prodLock, AIE::LockAction::Release,
+                               numProducerCores);
+      } else {
+        // Both producer and consumer
+        AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
+        AIE::UseLockOp::create(builder, loc, consLock, acqAction,
+                               numProducerCores);
+        builder.setInsertionPointAfter(last);
+        AIE::UseLockOp::create(builder, loc, consLock, AIE::LockAction::Release,
+                               1);
+        AIE::UseLockOp::create(builder, loc, prodLock, AIE::LockAction::Release,
+                               numProducerCores);
+      }
+    };
+
     // 3-way shared L1: wrap each accessing op INDIVIDUALLY (per-buffer
     // bracketing) rather than hoisting acquire/release to the loop-body
     // boundaries. Required when multiple shared buffers are ping-ponged in
@@ -2321,31 +2391,8 @@ static LogicalResult allocateSharedL1BufferLocks(
     // (all writers access at the same nesting), so no cadence-mismatch risk.
     if (isThreeWay) {
       // Per RUN of back-to-back accesses (see adjacentRuns), not per access.
-      for (auto [first, last] : adjacentRuns(accessingOps)) {
-        OpBuilder builder(first);
-        auto loc = first->getLoc();
-        if (coreIsProducer && !coreIsConsumer) {
-          AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, consLock,
-                                 AIE::LockAction::Release, 1);
-        } else if (coreIsConsumer && !coreIsProducer) {
-          AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                                 numProducerCores);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, prodLock,
-                                 AIE::LockAction::Release, numProducerCores);
-        } else {
-          AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-          AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                                 numProducerCores);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, consLock,
-                                 AIE::LockAction::Release, 1);
-          AIE::UseLockOp::create(builder, loc, prodLock,
-                                 AIE::LockAction::Release, numProducerCores);
-        }
-      }
+      for (auto [first, last] : adjacentRuns(accessingOps))
+        emitBracket(first, last, first->getLoc());
       continue;
     }
 
@@ -2354,39 +2401,19 @@ static LogicalResult allocateSharedL1BufferLocks(
     // also hold up the transfers its peer needs from this core before it can
     // fill the buffer.
     if (lockScope && !perRun) {
-      // Place at start/end of the outermost enclosing scf.for body
       auto forOp = cast<scf::ForOp>(lockScope);
-      OpBuilder builder(forOp);
-      builder.setInsertionPointToStart(forOp.getBody());
-      auto loc = forOp.getLoc();
-
-      if (strategy == LockStrategy::Mutex) {
-        AIE::UseLockOp::create(builder, loc, mutexLock, acqAction, 1);
-        builder.setInsertionPoint(forOp.getBody()->getTerminator());
-        AIE::UseLockOp::create(builder, loc, mutexLock,
-                               AIE::LockAction::Release, 1);
-      } else if (coreIsProducer && !coreIsConsumer) {
-        AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-        builder.setInsertionPoint(forOp.getBody()->getTerminator());
-        AIE::UseLockOp::create(builder, loc, consLock, AIE::LockAction::Release,
-                               1);
-      } else if (coreIsConsumer && !coreIsProducer) {
-        AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                               numProducerCores);
-        builder.setInsertionPoint(forOp.getBody()->getTerminator());
-        AIE::UseLockOp::create(builder, loc, prodLock, AIE::LockAction::Release,
-                               numProducerCores);
-      } else {
-        // Both producer and consumer
-        AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-        AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                               numProducerCores);
-        builder.setInsertionPoint(forOp.getBody()->getTerminator());
-        AIE::UseLockOp::create(builder, loc, consLock, AIE::LockAction::Release,
-                               1);
-        AIE::UseLockOp::create(builder, loc, prodLock, AIE::LockAction::Release,
-                               numProducerCores);
+      // From the first access in the loop body to the last: held across the
+      // whole body, a consumer's acquire would wait on its peer before this
+      // core has made what the peer needs from it.
+      Operation *first = nullptr, *last = nullptr;
+      for (Operation *a : accessingOps) {
+        Operation *anc = forOp.getBody()->findAncestorOpInBlock(*a);
+        if (!first || anc->isBeforeInBlock(first))
+          first = anc;
+        if (!last || last->isBeforeInBlock(anc))
+          last = anc;
       }
+      emitBracket(first, last, forOp.getLoc());
     } else {
       // Fallback: no single enclosing scf.for contains all accesses.
       //
@@ -2415,38 +2442,8 @@ static LogicalResult allocateSharedL1BufferLocks(
       }
 
       // Per RUN of back-to-back accesses (see adjacentRuns), not per access.
-      for (auto [first, last] : adjacentRuns(wrappingOps.getArrayRef())) {
-        OpBuilder builder(first);
-        auto loc = first->getLoc();
-
-        if (strategy == LockStrategy::Mutex) {
-          AIE::UseLockOp::create(builder, loc, mutexLock, acqAction, 1);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, mutexLock,
-                                 AIE::LockAction::Release, 1);
-        } else if (coreIsProducer && !coreIsConsumer) {
-          AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, consLock,
-                                 AIE::LockAction::Release, 1);
-        } else if (coreIsConsumer && !coreIsProducer) {
-          AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                                 numProducerCores);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, prodLock,
-                                 AIE::LockAction::Release, numProducerCores);
-        } else {
-          // Both producer and consumer
-          AIE::UseLockOp::create(builder, loc, prodLock, acqAction, 1);
-          AIE::UseLockOp::create(builder, loc, consLock, acqAction,
-                                 numProducerCores);
-          builder.setInsertionPointAfter(last);
-          AIE::UseLockOp::create(builder, loc, consLock,
-                                 AIE::LockAction::Release, 1);
-          AIE::UseLockOp::create(builder, loc, prodLock,
-                                 AIE::LockAction::Release, numProducerCores);
-        }
-      }
+      for (auto [first, last] : adjacentRuns(wrappingOps.getArrayRef()))
+        emitBracket(first, last, first->getLoc());
     }
   }
   return success();
@@ -2989,6 +2986,27 @@ LogicalResult createAIEModulesAndOutlineCores(
         if (viaDma)
           dmaTiles.insert(coreOp.getTileOp());
       }
+      // Within each group, the cores that only read the buffer first: it
+      // goes in a reader's memory, as a buffer one core writes and its
+      // neighbour reads does, also when the writer reads it too (so the
+      // buffers neighbouring cores each fill, a row-split GEMM's halves,
+      // split between their tiles).
+      auto onlyReads = [&](AIE::CoreOp coreOp) {
+        return !coreOp
+                    .walk([&](Operation *op) {
+                      if (!accessReachableInCore(op))
+                        return WalkResult::advance();
+                      bool reads = false, writes = false;
+                      air::getOpAccess(op, ownerBufferAliases, reads, writes);
+                      return writes ? WalkResult::interrupt()
+                                    : WalkResult::advance();
+                    })
+                    .wasInterrupted();
+      };
+      std::stable_partition(orderedCandidates.begin(), orderedCandidates.end(),
+                            onlyReads);
+      std::stable_partition(nonDmaCandidates.begin(), nonDmaCandidates.end(),
+                            onlyReads);
       orderedCandidates.append(nonDmaCandidates.begin(),
                                nonDmaCandidates.end());
 

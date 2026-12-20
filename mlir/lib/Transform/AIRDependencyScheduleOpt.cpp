@@ -1971,17 +1971,10 @@ static bool overwritesArgument(func::FuncOp fn, unsigned i) {
   auto type = dyn_cast<MemRefType>(arg.getType());
   if (!type || !type.hasStaticShape() || !fn.getBody().hasOneBlock())
     return false;
-  llvm::SmallDenseSet<Value> aliases;
-  air::collectBufferAliases(arg, aliases);
-  for (Value alias : aliases)
-    for (Operation *user : alias.getUsers()) {
-      if (auto view = dyn_cast<ViewLikeOpInterface>(user);
-          view && view.getViewSource() == alias)
-        continue;
-      auto eff = dyn_cast<MemoryEffectOpInterface>(user);
-      if (!eff || eff.getEffectOnValue<MemoryEffects::Read>(alias))
-        return false;
-    }
+  bool reads = false, writes = false;
+  air::getFuncArgAccess(fn, i, reads, writes);
+  if (reads)
+    return false;
 
   SmallVector<MemRefBox> boxes;
   std::function<void(Value, SmallVector<int64_t>)> collect =
