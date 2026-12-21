@@ -523,8 +523,10 @@ struct Pattern {
 
 // The pattern of `access` on its root buffer `root`: its own pattern when it
 // accesses `root` itself (all of a static `root` when it has none), or the
-// static layout of the view it accesses, when `root` starts at the base of an
-// allocation with the identity layout.
+// static layout of the view it accesses, when that view is a chain of
+// memref.subview ops of `root` and `root` has the identity layout. Other views
+// (memref.view, which shifts by bytes, a reshape) do not carry their position
+// in `root` in their layout.
 static std::optional<Pattern> getPatternOnRoot(const Access &access, Value root,
                                                Builder &b) {
   if (access.value == root) {
@@ -539,6 +541,12 @@ static std::optional<Pattern> getPatternOnRoot(const Access &access, Value root,
   }
   if (!access.offsets.empty())
     return std::nullopt;
+  for (Value v = access.value; v != root;) {
+    auto subview = v.getDefiningOp<memref::SubViewOp>();
+    if (!subview)
+      return std::nullopt;
+    v = subview.getSource();
+  }
   auto rootType = dyn_cast<MemRefType>(root.getType());
   auto type = dyn_cast<MemRefType>(access.value.getType());
   if (!rootType || !rootType.getLayout().isIdentity() || !type ||
@@ -1460,6 +1468,17 @@ private:
     }
   }
 
+  // An air.execute's results have one location for all the iterations of the
+  // loops around it: it waits for the earlier iterations, which may still read
+  // them.
+  void addResultLifetimeDeps(Operation *op, SetVector<Value> &deps) {
+    if (!isa<air::ExecuteOp>(op) || op->getNumResults() < 2 ||
+        isAllocExecute(op))
+      return;
+    for (const Carried &c : carriedLoops)
+      deps.insert(c.token);
+  }
+
   // The tokens of the air.execute ops whose results `op` uses, directly or
   // through ops that are not async (index arithmetic, views).
   void collectDataDeps(Operation *op, SetVector<Value> &deps) {
@@ -1505,7 +1524,10 @@ private:
       for (Value dep : async.getAsyncDependencies())
         if ((waits = waitsFor(dep, target, memo, budget)))
           break;
-    } else if (auto forOp = dyn_cast_if_present<scf::ForOp>(def)) {
+    } else if (auto forOp = dyn_cast_if_present<scf::ForOp>(def);
+               forOp && created.contains(forOp)) {
+      // A loop this pass rebuilt yields a token that waits for its carried
+      // token, so for its initial one. A loop from the input may not.
       unsigned k = cast<OpResult>(from).getResultNumber();
       waits = waitsFor(forOp.getInitArgs()[k], target, memo, budget);
     } else if (auto par = dyn_cast_if_present<scf::ParallelOp>(def)) {
@@ -1662,13 +1684,7 @@ private:
         SetVector<Value> deps;
         collectConflictDeps(earlier, accesses, deps);
         collectDataDeps(op, deps);
-        // An air.execute's results have one location for all the iterations
-        // of the loops around it: it waits for the earlier iterations, which
-        // may still read them.
-        if (isa<air::ExecuteOp>(op) && op->getNumResults() > 1 &&
-            !isAllocExecute(op))
-          for (const Carried &c : carriedLoops)
-            deps.insert(c.token);
+        addResultLifetimeDeps(op, deps);
         addDeps(op, deps);
         local.push_back(Node{air::getAsyncTokenFromOp(op), accesses});
         continue;
@@ -1726,6 +1742,7 @@ private:
       SetVector<Value> deps;
       collectConflictDeps(earlier, accesses, deps);
       collectDataDeps(op, deps);
+      addResultLifetimeDeps(op, deps);
       addDeps(op, deps);
       local.push_back(Node{token, accesses});
       return success();

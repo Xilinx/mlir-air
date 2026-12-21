@@ -55,6 +55,22 @@
 // CHECK: %[[Y:.*]] = air.wait_all async [%[[P]]]
 // CHECK: scf.yield %[[Y]]
 
+// A loop from the input whose token iter_arg is unused: its result does not
+// wait for its initial token, so the call after it waits for both.
+
+// CHECK-LABEL: func.func @input_loop_init
+// CHECK: %[[W:.*]] = air.channel.get async  @in[]
+// CHECK: %[[L:.*]] = scf.for
+// CHECK: air.execute [%[[W]], %[[L]]] {
+// CHECK-NEXT: func.call @use
+
+// An air.execute from the input with a result, in a loop: it waits for the
+// earlier iterations, which may still read the result.
+
+// CHECK-LABEL: func.func @input_execute_in_loop
+// CHECK: scf.for {{.*}} iter_args(%[[T:.*]] = %{{.*}})
+// CHECK: air.execute [%[[T]]] -> (i32)
+
 module {
   air.channel @in [1]
   air.channel @out [1]
@@ -118,6 +134,36 @@ module {
         air.channel.put @out[] (%buf[] [] []) : (memref<16xi32, 2>)
         memref.dealloc %buf : memref<16xi32, 2>
       }
+    }
+    return
+  }
+
+  func.func private @use(memref<16xi32>, memref<16xi32>)
+
+  func.func @input_loop_init(%a: memref<16xi32>, %b: memref<16xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %w = air.channel.get async @in[] (%a[] [] []) : (memref<16xi32>)
+    %l = scf.for %i = %c0 to %c2 step %c1 iter_args(%t = %w) -> (!air.async.token) {
+      %g = air.channel.get async @in[] (%b[] [] []) : (memref<16xi32>)
+      scf.yield %g : !air.async.token
+    }
+    func.call @use(%a, %b) : (memref<16xi32>, memref<16xi32>) -> ()
+    return
+  }
+
+  func.func @input_execute_in_loop(%a: memref<4xi32>, %b: memref<4xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    scf.for %i = %c0 to %c4 step %c1 {
+      %t, %v = air.execute -> (i32) {
+        %x = memref.load %a[%i] : memref<4xi32>
+        air.execute_terminator %x : i32
+      }
+      air.wait_all [%t]
+      memref.store %v, %b[%i] : memref<4xi32>
     }
     return
   }

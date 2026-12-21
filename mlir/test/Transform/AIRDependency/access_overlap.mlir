@@ -33,6 +33,16 @@
 // CHECK: %[[P:.*]] = air.channel.put async [%[[G]]]  @a[]
 // CHECK: air.channel.get async [%[[P]]]  @in[]
 
+// A copy into a memref.view 64 bytes into the buffer, and a put reading those
+// bytes: the put waits for the copy. The view's layout does not say where it
+// starts in the buffer.
+
+// CHECK-LABEL: func.func @byte_view
+// CHECK: %[[T:.*]] = air.execute [%{{.*}}] {
+// CHECK-NEXT: memref.view
+// CHECK-NEXT: memref.copy
+// CHECK: air.channel.put async [%[[T]]]  @a[]
+
 #map8 = affine_map<()[s0] -> (s0 + 8)>
 #map16 = affine_map<()[s0] -> (s0 + 16)>
 module {
@@ -76,6 +86,23 @@ module {
       air.channel.put @a[] (%buf[] [] []) : (memref<64xi32, 1>)
       air.channel.get @in[] (%buf[] [] []) : (memref<64xi32, 1>)
       memref.dealloc %buf : memref<64xi32, 1>
+    }
+    return
+  }
+
+  func.func @byte_view(%src: memref<16xi8>) {
+    %c1 = arith.constant 1 : index
+    air.segment @s3 args(%s=%src) : memref<16xi8> {
+      %c1_s = arith.constant 1 : index
+      %c16 = arith.constant 16 : index
+      %c64 = arith.constant 64 : index
+      %root = memref.alloc() : memref<128xi8, 1>
+      %t = air.execute {
+        %v = memref.view %root[%c64][] : memref<128xi8, 1> to memref<16xi8, 1>
+        memref.copy %s, %v : memref<16xi8> to memref<16xi8, 1>
+      }
+      air.channel.put @a[] (%root[%c64] [%c16] [%c1_s]) : (memref<128xi8, 1>)
+      memref.dealloc %root : memref<128xi8, 1>
     }
     return
   }
