@@ -107,11 +107,11 @@ LogicalResult eraseOpWithCheck(RewriterBase &rewriter, Operation *op,
 // once both are async: the get waits for the put to finish, and the put for
 // the get to take its data. Whether they need one is decided by the stream
 // steps at which the buffer's elements are read and written: an element read
-// at step i and written at step j is read before it is written iff i <= j
-// (D36(a)), so the transfer orders the two itself when that is the program's
-// order. If a put must read an element before a get overwrites it but the
-// stream writes it first, no async version is correct: the slot's gets stay
-// synchronous, which buffers its transfers (D30).
+// at step i and written at step j is read before it is written iff i <= j, so
+// the transfer orders the two itself when that is the program's order. If a
+// put must read an element before a get overwrites it but the stream writes it
+// first, the transfer cannot run without a copy of the put's source, and the
+// program is rejected.
 //
 // This holds for a put and get on one slot whether or not they move data to
 // each other: through the slot's FIFO order, an edge between any two of them
@@ -119,12 +119,13 @@ LogicalResult eraseOpWithCheck(RewriterBase &rewriter, Operation *op,
 //
 // The steps are known only when every endpoint of the slot sits in one block,
 // runs once, in program order, with constant patterns on whole buffers. Other
-// slots are left to the memory tracing as before.
+// slots are ordered by the memory conflicts of their endpoints.
 struct ChannelTransfers {
   // Put and get pairs that need no memory edge.
   llvm::DenseSet<std::pair<Operation *, Operation *>> unordered;
-  // Gets of slots whose transfers need a buffer.
-  llvm::SmallPtrSet<Operation *, 4> keepSync;
+  // A put and a get, one pair per slot, where the get overwrites an element
+  // before the put reads it.
+  SmallVector<std::pair<Operation *, Operation *>> needCopy;
   // Endpoints of the slots whose stream steps are known.
   llvm::SmallPtrSet<Operation *, 16> analysed;
 };
@@ -303,10 +304,10 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
       // the put comes first and i <= j, or the get comes first and j < i.
       // A put first with i > j reads, in the program, what is there before a
       // write the stream has already made.
-      bool needsBuffer = false;
+      bool needsCopy = false;
       SmallVector<std::pair<Operation *, Operation *>> ordered;
       for (Side &g : gets) {
-        if (needsBuffer)
+        if (needsCopy)
           break;
         llvm::DenseMap<int64_t, int64_t> writeStep;
         for (auto [k, e] : llvm::enumerate(g.elems))
@@ -324,24 +325,20 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
             conflict = true;
             int64_t i = pt.first + k, j = it->second;
             if (putFirst && i > j)
-              needsBuffer = true;
+              needsCopy = true;
             if (putFirst ? i > j : j >= i)
               consistent = false;
           }
-          if (needsBuffer)
+          if (needsCopy) {
+            result.needCopy.push_back({pt.op, g.op});
             break;
+          }
           if (conflict && consistent)
             ordered.push_back({pt.op, g.op});
         }
       }
-      // A buffered get still waits for the puts before it that read its
-      // buffer, and the puts it waits for are buffered only if every get on
-      // the slot is synchronous.
-      if (needsBuffer) {
-        for (Side &g : gets)
-          result.keepSync.insert(g.op);
+      if (needsCopy)
         continue;
-      }
       for (auto pair : ordered)
         result.unordered.insert(pair);
     }
@@ -349,9 +346,53 @@ static ChannelTransfers analyzeChannelTransfers(ModuleOp module) {
   return result;
 }
 
+// Whether `value` takes the same value in every iteration of `loop`: it is
+// defined outside the loop, or computed inside it by pure ops from such
+// values.
+static bool isLoopInvariant(Value value, Operation *loop, unsigned depth = 0) {
+  Operation *def = value.getDefiningOp();
+  Operation *owner = def ? def : value.getParentBlock()->getParentOp();
+  if (!loop->isAncestor(owner))
+    return true;
+  if (!def || depth > 8 || !mlir::isPure(def) || def->getNumRegions() != 0)
+    return false;
+  return llvm::all_of(def->getOperands(), [&](Value operand) {
+    return isLoopInvariant(operand, loop, depth + 1);
+  });
+}
+
+// Whether `a` and `b` are proven to differ. With `loop`, the two may be taken
+// in different iterations of it, so only values that do not change from one
+// iteration to the next are compared.
+static bool provenDifferent(Value a, Value b, Operation *loop = nullptr) {
+  std::optional<int64_t> ca = getConstantIntValue(a);
+  std::optional<int64_t> cb = getConstantIntValue(b);
+  if (ca && cb)
+    return *ca != *cb;
+  if (loop && (!isLoopInvariant(a, loop) || !isLoopInvariant(b, loop)))
+    return false;
+  if (!a.getType().isIndex() || !b.getType().isIndex())
+    return false;
+  FailureOr<bool> equal = ValueBoundsConstraintSet::areEqual(a, b);
+  return succeeded(equal) && !*equal;
+}
+
+// Whether the endpoints `a` and `b` are proven to be on different
+// sub-channels, as for provenDifferent.
+static bool provenDifferentSubChannels(air::ChannelInterface a,
+                                       air::ChannelInterface b,
+                                       Operation *loop = nullptr) {
+  auto ia = a.getIndices(), ib = b.getIndices();
+  if (ia.size() != ib.size())
+    return false;
+  return llvm::any_of(llvm::zip(ia, ib), [&](auto p) {
+    return provenDifferent(std::get<0>(p), std::get<1>(p), loop);
+  });
+}
+
 // Whether `put` and `get`, endpoints of one channel, provably belong to
-// different transfers: their indices differ by a known nonzero amount, on a
-// channel without broadcast whose put is not routed to another slot.
+// different transfers: they are on different sub-channels, of a channel
+// without broadcast, and the put is not routed to another sub-channel.
 static bool differentSlots(air::ChannelInterface put,
                            air::ChannelInterface get) {
   auto decl = air::getChannelDeclarationThroughSymbol(put);
@@ -360,15 +401,7 @@ static bool differentSlots(air::ChannelInterface put,
   if (auto p = dyn_cast<air::ChannelPutOp>(put.getOperation());
       p && p.getDest())
     return false;
-  auto pi = put.getIndices(), gi = get.getIndices();
-  if (pi.size() != gi.size())
-    return false;
-  return llvm::any_of(llvm::zip(pi, gi), [](auto p) {
-    auto [x, y] = p;
-    FailureOr<int64_t> delta =
-        ValueBoundsConstraintSet::computeConstantDelta(x, y);
-    return succeeded(delta) && *delta != 0;
-  });
+  return provenDifferentSubChannels(put, get);
 }
 
 // Reports each put and get of one channel that access one buffer (through
@@ -409,6 +442,15 @@ static bool checkUnplacedTransfers(ModuleOp module,
         ok = false;
       }
     }
+  }
+  for (auto [put, get] : transfers.needCopy) {
+    auto diag = put->emitOpError()
+                << "reads an element that a later channel get on the same "
+                   "channel overwrites, but their transfer writes that element "
+                   "before the put reads it. Copy the put's source into a "
+                   "separate buffer before the put";
+    diag.attachNote(get->getLoc()) << "the get";
+    ok = false;
   }
   return ok;
 }
@@ -570,21 +612,6 @@ static std::optional<Pattern> getPatternOnRoot(const Access &access, Value root,
   return p;
 }
 
-// Whether `value` takes the same value in every iteration of `loop`: it is
-// defined outside the loop, or computed inside it by pure ops from such
-// values.
-static bool isLoopInvariant(Value value, Operation *loop, unsigned depth = 0) {
-  Operation *def = value.getDefiningOp();
-  Operation *owner = def ? def : value.getParentBlock()->getParentOp();
-  if (!loop->isAncestor(owner))
-    return true;
-  if (!def || depth > 8 || !mlir::isPure(def) || def->getNumRegions() != 0)
-    return false;
-  return llvm::all_of(def->getOperands(), [&](Value operand) {
-    return isLoopInvariant(operand, loop, depth + 1);
-  });
-}
-
 // Whether `op` is a branch the pass makes async: the token goes after its
 // results.
 static bool isBranch(Operation *op) {
@@ -677,10 +704,9 @@ public:
 
         if (isa<air::DmaMemcpyNdOp>(op))
           createAsyncDMA(rewriter, op);
-        else if (isa<air::ChannelInterface>(op)) {
-          if (!transfers.keepSync.contains(op))
-            createAsyncChannel(rewriter, op);
-        } else if (isa<linalg::LinalgOp, func::CallOp>(op)) {
+        else if (isa<air::ChannelInterface>(op))
+          createAsyncChannel(rewriter, op);
+        else if (isa<linalg::LinalgOp, func::CallOp>(op)) {
           if (op->getNumResults())
             createAsyncExecute(rewriter, op,
                                op->getResults().front().getType());
@@ -785,46 +811,9 @@ public:
     // block, per execute.
     for (auto f : module.getOps<func::FuncOp>())
       waitForExecuteResultsInBareOps(f);
-
-    // A get kept synchronous runs when the host reaches it, after the ops
-    // before it in its block that touch its buffer, and the gets before it on
-    // its channel, have finished.
-    for (Operation *get : transfers.keepSync)
-      waitBeforeSyncGet(cast<air::ChannelGetOp>(get));
   }
 
 private:
-  void waitBeforeSyncGet(air::ChannelGetOp get) {
-    llvm::SmallDenseSet<Value> aliases;
-    air::collectBufferAliases(get.getMemref(), aliases);
-    SmallVector<Value> tokens;
-    // The air.execute allocating the buffer is not one of its users.
-    if (auto exec = get.getMemref().getDefiningOp<air::ExecuteOp>())
-      if (exec->getBlock() == get->getBlock())
-        tokens.push_back(exec.getAsyncToken());
-    for (Operation &o : *get->getBlock()) {
-      if (&o == get.getOperation())
-        break;
-      Value token = air::getAsyncTokenFromOp(&o);
-      if (!token)
-        continue;
-      bool touches = llvm::any_of(aliases, [&](Value a) {
-        return llvm::any_of(a.getUsers(),
-                            [&](Operation *u) { return o.isAncestor(u); });
-      });
-      auto other = dyn_cast<air::ChannelGetOp>(o);
-      if ((touches || (other && other.getChanName() == get.getChanName())) &&
-          !llvm::is_contained(tokens, token))
-        tokens.push_back(token);
-    }
-    if (tokens.empty())
-      return;
-    IRRewriter rewriter(get.getContext());
-    rewriter.setInsertionPoint(get);
-    air::WaitAllOp::create(rewriter, get.getLoc(), /*asyncToken=*/Type(),
-                           tokens);
-  }
-
   void waitForExecuteResultsInBareOps(func::FuncOp f) {
     llvm::DenseMap<Block *, llvm::SmallPtrSet<Operation *, 4>> waited;
     SmallVector<std::pair<Operation *, air::ExecuteOp>> toWait;
@@ -1220,8 +1209,6 @@ private:
 
   // Collects the accesses of `op` and of the ops nested in it.
   void collectAccesses(Operation *op, SmallVectorImpl<Access> &out) {
-    if (transfers.keepSync.contains(op))
-      return;
     if (auto chan = dyn_cast<air::ChannelInterface>(op)) {
       bool isGet = isa<air::ChannelGetOp>(op);
       appendPatternAccess(chan.getMemref(), /*writes=*/isGet,
@@ -1279,33 +1266,6 @@ private:
     SmallVector<Access> out;
     collectAccesses(op, out);
     return out;
-  }
-
-  // Whether `a` and `b` are proven to differ. Across iterations, only values
-  // that do not change from one iteration of `carriedLoop` to the next are
-  // compared.
-  bool provenDifferent(Value a, Value b, bool sameIteration) {
-    std::optional<int64_t> ca = getConstantIntValue(a);
-    std::optional<int64_t> cb = getConstantIntValue(b);
-    if (ca && cb)
-      return *ca != *cb;
-    if (!sameIteration && carriedLoop &&
-        (!isLoopInvariant(a, carriedLoop) || !isLoopInvariant(b, carriedLoop)))
-      return false;
-    if (!a.getType().isIndex() || !b.getType().isIndex())
-      return false;
-    FailureOr<bool> equal = ValueBoundsConstraintSet::areEqual(a, b);
-    return succeeded(equal) && !*equal;
-  }
-
-  bool provenDifferentSubChannels(air::ChannelInterface a,
-                                  air::ChannelInterface b, bool sameIteration) {
-    auto ia = a.getIndices(), ib = b.getIndices();
-    if (ia.size() != ib.size())
-      return false;
-    return llvm::any_of(llvm::zip(ia, ib), [&](auto p) {
-      return provenDifferent(std::get<0>(p), std::get<1>(p), sameIteration);
-    });
   }
 
   // `y - x`, if it is a known constant. Across iterations, only for values
@@ -1425,7 +1385,8 @@ private:
           isa<air::ChannelPutOp>(a.endpoint) !=
               isa<air::ChannelPutOp>(b.endpoint))
         return false;
-      return !provenDifferentSubChannels(ca, cb, sameIteration);
+      return !provenDifferentSubChannels(ca, cb,
+                                         sameIteration ? nullptr : carriedLoop);
     }
     if (!a.writes && !b.writes)
       return false;
@@ -1647,8 +1608,6 @@ private:
       SmallVector<Node> earlier(visible);
       llvm::append_range(earlier, local);
 
-      if (transfers.keepSync.contains(op))
-        continue;
       if (auto hier = dyn_cast<air::HierarchyInterface>(op)) {
         if (failed(processHierarchy(hier, earlier, local)))
           return failure();

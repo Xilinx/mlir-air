@@ -232,10 +232,10 @@ def AIRDependency : Pass<"air-dependency", "ModuleOp"> {
       may be on the same sub-channel.
 
     A put and a get that are the two ends of one transfer are not ordered by
-    a memory conflict between them. When the transfers of a channel slot
-    would have to be buffered to keep the program's order, the gets of that
-    slot stay synchronous. A put and a get on one buffer whose transfer the
-    pass cannot place are rejected.
+    a memory conflict between them. A put and a get on one buffer are
+    rejected when the pass cannot place their transfer, or when the transfer
+    writes an element before the put reads it: that needs a copy of the put's
+    source.
 
     Loops and branches (`scf.for`, `scf.parallel`, `scf.if`, `affine.if`,
     `scf.index_switch`) are processed op by op, so a dependency is placed on
