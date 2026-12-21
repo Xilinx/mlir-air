@@ -2391,10 +2391,10 @@ each other op that accesses memory (<code>memref.alloc</code>, a linalg op, a
   may be on the same sub-channel.</li>
 </ul>
 <p>A put and a get that are the two ends of one transfer are not ordered by
-a memory conflict between them. When the transfers of a channel slot
-would have to be buffered to keep the program's order, the gets of that
-slot stay synchronous. A put and a get on one buffer whose transfer the
-pass cannot place are rejected.</p>
+a memory conflict between them. A put and a get on one buffer are
+rejected when the pass cannot place their transfer, or when the transfer
+writes an element before the put reads it: that needs a copy of the put's
+source.</p>
 <p>Loops and branches (<code>scf.for</code>, <code>scf.parallel</code>, <code>scf.if</code>, <code>affine.if</code>,
 <code>scf.index_switch</code>) are processed op by op, so a dependency is placed on
 the conflicting op inside them. An <code>scf.for</code> carries a token across its
