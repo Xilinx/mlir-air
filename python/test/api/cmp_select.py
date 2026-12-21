@@ -303,3 +303,62 @@ def a_partial_region_compares_reflected():
 @run
 def a_partial_region_is_bitwise():
     print(build(i32, lambda a, b: a[0:1024] & b[0:1024]).mlir())
+
+
+# CHECK-LABEL: TEST: a_comparison_is_of_its_own_operands_type
+# The predicate need not share the select's type: here f32 values choose
+# between i32 lanes, so the comparison is a cmpf on f32 under an i32 select.
+# CHECK: vector.bitcast {{.*}} : vector<16xi32> to vector<16xf32>
+# CHECK: arith.cmpf olt, {{.*}} : vector<16xf32>
+# CHECK: arith.select {{.*}} vector<16xi1>, vector<16xi32>
+@run
+def a_comparison_is_of_its_own_operands_type():
+    def body(a, b):
+        return air.ops.select(air.ops.bitcast(a[:], f32) < 0.0, a[:], b[:])
+
+    print(build(i32, body).mlir(target="npu2"))
+
+
+# CHECK-LABEL: TEST: a_comparison_after_a_cast_is_of_the_cast_type
+# A cast inside the comparison starts a region of its own: the f32 sum is
+# rounded to bf16 and compared as bf16, still under an i32 select.
+# CHECK: arith.addf {{.*}} : vector<16xf32>
+# CHECK: arith.truncf {{.*}} : vector<16xf32> to vector<16xbf16>
+# CHECK: arith.cmpf olt, {{.*}} : vector<16xbf16>
+# CHECK: arith.select {{.*}} vector<16xi1>, vector<16xi32>
+@run
+def a_comparison_after_a_cast_is_of_the_cast_type():
+    def body(a, b):
+        x = air.ops.cast(air.ops.bitcast(a[:], f32) + 126.0, bf16)
+        return air.ops.select(x < 0.0, b[:], a[:])
+
+    print(build(i32, body).mlir(target="npu2"))
+
+
+# CHECK-LABEL: TEST: a_comparison_scalar_takes_the_comparison_type
+# The literal is an f32 constant broadcast to the comparison, not an i32 one.
+# CHECK: arith.constant 2.500000e-01 : f32
+# CHECK: vector.broadcast {{.*}} : f32 to vector<16xf32>
+# CHECK: arith.cmpf oge
+@run
+def a_comparison_scalar_takes_the_comparison_type():
+    def body(a, b):
+        return air.ops.select(air.ops.bitcast(a[:], f32) >= 0.25, a[:], b[:])
+
+    print(build(i32, body).mlir(target="npu2"))
+
+
+# CHECK-LABEL: TEST: a_comparison_of_two_types_is_refused
+# An f32 view compared with an i32 buffer has no type to compare in.
+# CHECK: ValueError: dtype mismatch in elementwise assignment: the comparison is of air.api.f32 but operand is air.api.i32
+@run
+def a_comparison_of_two_types_is_refused():
+    try:
+        build(
+            i32,
+            lambda a, b: air.ops.select(air.ops.bitcast(a[:], f32) < b[:], a[:], b[:]),
+        ).mlir(target="npu2")
+    except ValueError as e:
+        print(f"ValueError: {e}")
+    else:
+        print("ERROR: no exception raised")
