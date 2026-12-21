@@ -8665,7 +8665,6 @@ public:
       return std::nullopt;
     air::ChannelGetOp get;
     air::ChannelPutOp put;
-    SmallVector<Operation *> others;
     for (Operation *user : buf.getUsers()) {
       if (isa<memref::DeallocOp>(user))
         continue;
@@ -8681,35 +8680,51 @@ public:
       }
       if (isa<air::MemcpyInterface>(user))
         return std::nullopt;
-      others.push_back(user);
     }
     if (!get || !put || get->getBlock() != put->getBlock() ||
         !get->isBeforeInBlock(put))
       return std::nullopt;
     // The core's own accesses, and anything made from the buffer, stay within
-    // the hold the relay's locks give it: from the get to the put.
+    // the hold the relay's locks give it: from the get to the put. The views
+    // of the buffer and the pointers into it are followed; one that leaves
+    // them (stored, made an integer, put in an aggregate, forwarded through
+    // a region) cannot be, and the buffer is then not a relay.
     Block *block = get->getBlock();
-    SmallVector<Operation *> work(others);
-    llvm::SmallPtrSet<Operation *, 16> seen;
-    while (!work.empty()) {
-      Operation *user = work.pop_back_val();
-      if (!seen.insert(user).second)
-        continue;
-      if (isa<memref::DeallocOp>(user))
-        continue;
-      if (isa<air::MemcpyInterface>(user))
-        return std::nullopt;
+    SetVector<Value> views;
+    views.insert(buf);
+    for (unsigned i = 0; i < views.size(); i++)
+      for (OpOperand &use : views[i].getUses()) {
+        Operation *user = use.getOwner();
+        if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+            view && view.getViewSource() == views[i]) {
+          views.insert(view->getResult(0));
+          continue;
+        }
+        if (isa<scf::YieldOp, scf::ConditionOp>(user) ||
+            isa<scf::ForOp, scf::WhileOp>(user) ||
+            (isa<memref::ExtractAlignedPointerAsIndexOp>(user)))
+          return std::nullopt;
+      }
+    BufferPointers pointers = collectBufferPointers(views.getArrayRef());
+    if (pointers.escapes)
+      return std::nullopt;
+    auto inWindow = [&](Operation *user) {
+      if (user == get.getOperation() || user == put.getOperation() ||
+          isa<memref::DeallocOp>(user))
+        return true;
       Operation *at = block->findAncestorOpInBlock(*user);
-      if (!at || !get->isBeforeInBlock(at) || !at->isBeforeInBlock(put))
-        return std::nullopt;
-      bool address =
-          isa<memref::ExtractAlignedPointerAsIndexOp, LLVM::PtrToIntOp>(user);
-      for (Value result : user->getResults())
-        if (address ||
-            isa<BaseMemRefType, LLVM::LLVMPointerType>(result.getType()))
-          for (Operation *next : result.getUsers())
-            work.push_back(next);
-    }
+      return at && get->isBeforeInBlock(at) && at->isBeforeInBlock(put);
+    };
+    SmallVector<Value> followed(views.begin(), views.end());
+    llvm::append_range(followed, pointers.pointers);
+    for (Value v : followed)
+      for (Operation *user : v.getUsers()) {
+        if (isa<air::MemcpyInterface>(user) && user != get.getOperation() &&
+            user != put.getOperation())
+          return std::nullopt;
+        if (!inWindow(user))
+          return std::nullopt;
+      }
     if (air::getRefeedCount(cast<air::ChannelInterface>(*put)) > 1)
       return std::nullopt;
     auto onTileDma = [&](Operation *o) {
