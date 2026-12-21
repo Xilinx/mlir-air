@@ -820,8 +820,10 @@ air::getLockValuePair(const AIE::AIETargetModel &targetModel,
   // TODO: What if a buffer memref is read or written by multiple channels?
   if (!llvm::isa<BaseMemRefType>(buffer_memref.getType()))
     return std::make_pair(-1, -1);
-  // The readers and writers on one control path: those in other arms of a
-  // branch on, say, the class of a wave are not there when these run.
+  // The DMA transfers that read and write the buffer, on one control path:
+  // those in other arms of a branch on, say, the class of a wave are not there
+  // when these run. A core's own accesses do not count: the core takes and
+  // gives one token around them, whatever it does with the buffer.
   SmallVector<Operation *> readers, writers;
   for (auto user : buffer_memref.getUsers()) {
     if (auto memcpyOp = dyn_cast_if_present<air::MemcpyInterface>(user)) {
@@ -829,19 +831,6 @@ air::getLockValuePair(const AIE::AIETargetModel &targetModel,
         readers.push_back(user);
       else if (buffer_memref == memcpyOp.getDstMemref())
         writers.push_back(user);
-    } else if (isa<affine::AffineLoadOp>(user))
-      readers.push_back(user);
-    else if (isa<affine::AffineStoreOp>(user))
-      writers.push_back(user);
-    else if (auto linalgop = dyn_cast_if_present<linalg::LinalgOp>(user)) {
-      for (auto opoperand : linalgop.getDpsInputOperands())
-        if (opoperand->is(buffer_memref))
-          readers.push_back(user);
-      for (auto &opoperand : linalgop.getDpsInitsMutable())
-        if (opoperand.is(buffer_memref)) {
-          readers.push_back(user);
-          writers.push_back(user);
-        }
     }
   }
   int read_counter = countOnOnePath(readers, nullptr);
