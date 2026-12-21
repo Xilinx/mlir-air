@@ -14,7 +14,6 @@
 
 // CHECK-LABEL: func.func @scf_if_no_else_with_call
 // CHECK: air.herd
-// CHECK: %[[WA:.*]] = air.wait_all async
 // CHECK: %[[IF_RESULT:.*]] = scf.if
 // CHECK:   air.execute
 // CHECK:     func.call @my_kernel

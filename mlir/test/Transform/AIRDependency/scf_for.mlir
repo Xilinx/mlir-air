@@ -25,7 +25,7 @@ module {
   // CHECK-NEXT: memref.alloc
   // CHECK-NEXT: air.execute_terminator
   // CHECK: %[[DMA0:.*]] = air.dma_memcpy_nd async [%[[ITERARG1]], %[[EXECTOK8]]]
-  // CHECK: air.dma_memcpy_nd async [%[[ITERARG1]], %[[DMA0]]]
+  // CHECK: air.dma_memcpy_nd async [%[[DMA0]]]
   // CHECK: scf.yield
   // CHECK: scf.yield
 
@@ -78,7 +78,7 @@ module {
   // CHECK-NEXT: memref.alloc
   // CHECK-NEXT: air.execute_terminator
   // CHECK: %[[DMA0:.*]] = air.dma_memcpy_nd async [%[[ITERARG1]], %[[EXECTOK8]]]
-  // CHECK: air.dma_memcpy_nd async [%[[ITERARG1]], %[[DMA0]]]
+  // CHECK: air.dma_memcpy_nd async [%[[DMA0]]]
   // CHECK: scf.yield
   // CHECK: scf.yield
 

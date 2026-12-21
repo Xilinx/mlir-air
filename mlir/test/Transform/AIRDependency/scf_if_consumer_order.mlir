@@ -17,14 +17,14 @@ func.func private @kernel(memref<48xi32, 2>)
 
 // CHECK-LABEL: func.func @consumer_after_if
 // CHECK: %[[A:.*]], %[[BUF:.*]] = air.execute -> (memref<48xi32, 2>)
-// CHECK: %[[IN:.*]] = air.wait_all async [%[[A]]]
 // CHECK: %[[IF:.*]] = scf.if
 // CHECK:   func.call @kernel
 // CHECK: } else {
-// The empty region still yields what the branch op waits for.
-// CHECK:   %[[E:.*]] = air.wait_all async [%[[IN]]]
+// The empty region yields a token that has fired, so the dealloc also waits
+// for the allocation.
+// CHECK:   %[[E:.*]] = air.wait_all async {id
 // CHECK:   scf.yield %[[E]]
-// CHECK: air.execute [%[[IF]]]
+// CHECK: air.execute [%[[IF]], %[[A]]]
 // CHECK-NEXT: memref.dealloc %[[BUF]]
 func.func @consumer_after_if(%c: i1) {
   %c1 = arith.constant 1 : index
@@ -46,7 +46,7 @@ func.func @consumer_after_if(%c: i1) {
 // CHECK:     func.call @kernel
 // CHECK:   %[[Y:.*]] = air.wait_all async [{{.*}}%[[INNER]]{{.*}}]
 // CHECK:   scf.yield %[[Y]]
-// CHECK: air.execute [%[[OUTER]]]
+// CHECK: air.execute [%[[OUTER]], %{{.*}}]
 // CHECK-NEXT: memref.dealloc
 func.func @nested_if(%c: i1, %d: i1) {
   %c1 = arith.constant 1 : index
@@ -68,9 +68,9 @@ func.func @nested_if(%c: i1, %d: i1) {
 // CHECK: %[[IF:.*]] = scf.if
 // CHECK:   air.execute [{{.*}}] {
 // CHECK-NEXT: memref.copy
-// CHECK: air.execute [%[[IF]]]
+// CHECK: air.execute [%[[IF]], %{{.*}}]
 // CHECK-NEXT: memref.dealloc
-// CHECK: air.execute [%[[IF]]]
+// CHECK: air.execute [%[[IF]], %{{.*}}]
 // CHECK-NEXT: memref.dealloc
 func.func @copy_in_if(%c: i1) {
   %c1 = arith.constant 1 : index
@@ -86,19 +86,19 @@ func.func @copy_in_if(%c: i1) {
   return
 }
 
-// Two branch ops in a row accessing one buffer: the second one's token
-// follows the first one's whichever region runs, so the dealloc after both
-// waits for the first call even when the second condition is false.
+// Two branch ops in a row accessing one buffer: the dealloc after both waits
+// for each of them, so for the first call even when the second condition is
+// false.
 // CHECK-LABEL: func.func @consecutive_ifs
 // CHECK: %[[IF1:.*]] = scf.if
 // CHECK:   func.call @kernel
 // CHECK: %[[IF2:.*]] = scf.if
-// CHECK:   air.execute [%[[IF1]]]
+// CHECK:   air.execute [%[[IF1]], %{{.*}}]
 // CHECK-NEXT: func.call @kernel
 // CHECK: } else {
-// CHECK:   %[[E:.*]] = air.wait_all async [%[[IF1]]]
+// CHECK:   %[[E:.*]] = air.wait_all async {id
 // CHECK:   scf.yield %[[E]]
-// CHECK: air.execute [%[[IF2]]]
+// CHECK: air.execute [%[[IF1]], %[[IF2]], %{{.*}}]
 // CHECK-NEXT: memref.dealloc
 func.func @consecutive_ifs(%c: i1, %d: i1) {
   %c1 = arith.constant 1 : index

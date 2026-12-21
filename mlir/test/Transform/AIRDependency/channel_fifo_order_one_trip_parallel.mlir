@@ -9,13 +9,15 @@
 
 // Puts on one channel, each in a parallel loop of one iteration (as hoisting a
 // core's transfers out of its herd leaves them): such a loop runs its body
-// once, so the second put waits for the first loop, as it would for the put.
+// once, so the second put waits for the first loop, as it would for the put:
+// through the second loop's initial token.
 
 // CHECK-LABEL: func.func @one_trip_nests
 // CHECK: %[[P0:.*]] = scf.parallel
 // CHECK: air.channel.put async {{.*}}@c
-// CHECK: scf.parallel
-// CHECK: air.channel.put async [{{.*}}%[[P0]]{{.*}}] @c
+// CHECK: %[[W:.*]] = air.wait_all async [%[[P0]]]
+// CHECK: scf.parallel {{.*}} init (%[[W]])
+// CHECK: air.channel.put async [%[[W]]] @c
 module {
   air.channel @c [1]
   func.func @one_trip_nests(%arg0: memref<8x256xi32>) {

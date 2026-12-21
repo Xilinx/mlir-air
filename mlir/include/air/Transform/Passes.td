@@ -218,233 +218,104 @@ def AIRDependency : Pass<"air-dependency", "ModuleOp"> {
   let summary = "AIR dependency analysis";
   let constructor = "xilinx::air::createAIRDependencyPass()";
   let description = [{
-    This pass analyzes dependencies among `air.execute` regions and asynchronous
-    AIR ops, and constructs
-    the dependency relationship between asynchronous events for scheduling. 
-    The pass also generates a dot file which visualizes the dependency graph.
+    Makes line-by-line AIR code async. Each transfer (`air.dma_memcpy_nd`,
+    `air.channel.put`, `air.channel.get`) and hierarchy op becomes async, and
+    each other op that accesses memory (`memref.alloc`, a linalg op, a
+    `func.call`, ...) is wrapped in an `air.execute`. Each of them depends on:
 
-    Example 1: Simple data depdendency tracing
+    - the earlier ops it conflicts with: two accesses conflict if they may
+      touch a common element and one of them writes it. Accesses come from
+      the ops' memory effects; whether two accesses overlap is decided with
+      alias analysis and the bounds of their access patterns;
+    - the `air.execute` ops whose results it uses;
+    - for a channel endpoint, the earlier endpoints in the same direction that
+      may be on the same sub-channel.
 
-    `-air-dependency`
+    A put and a get that are the two ends of one transfer are not ordered by
+    a memory conflict between them. When the transfers of a channel slot
+    would have to be buffered to keep the program's order, the gets of that
+    slot stay synchronous. A put and a get on one buffer whose transfer the
+    pass cannot place are rejected.
+
+    Loops and branches (`scf.for`, `scf.parallel`, `scf.if`, `affine.if`,
+    `scf.index_switch`) are processed op by op, so a dependency is placed on
+    the conflicting op inside them. An `scf.for` carries a token across its
+    iterations; an op in it that conflicts with an access of an earlier
+    iteration depends on that token. The dependencies of a loop body on ops
+    before the loop go through the loop's initial token. The body of a
+    hierarchy op is ordered on its own.
+
+    An op already async in the input keeps its dependencies and is ordered
+    like the others. An op that is not async and uses an `air.execute`'s
+    result waits for that execute with a blocking `air.wait_all`.
+
+    The pass assumes that the memref arguments of a function do not alias,
+    that a `func.call` accesses only its memref operands, and that an op
+    without known memory effects accesses only its memref operands and
+    results.
+
+    Example:
 
     Input:
 
     ```mlir
-    module  {
-      func.func @foo(%arg0: memref<1024xi32>, %arg1: memref<1024xi32>) {
-        %c1 = arith.constant 1 : index
-        %0 = memref.alloc() : memref<1024xi32, 1>
-        air.launch_herd tile (%arg2, %arg3) in (%arg4=%c1, %arg5=%c1) args(%arg6=%0, %arg7=%arg1) : memref<1024xi32, 1>,memref<1024xi32> {
-          %c0 = arith.constant 0 : index
-          %c16 = arith.constant 16 : index
-          %1 = memref.alloc() : memref<16xi32, 2>
-          air.dma_memcpy (%1, %arg6, [%c0], [%c16], %c16) {id = 1 : i32} : (memref<16xi32, 2>, memref<1024xi32, 1>, [index], [index], index) -> ()
-          air.dma_memcpy (%arg6, %1, [%c16], [%c0], %c16) {id = 2 : i32} : (memref<1024xi32, 1>, memref<16xi32, 2>, [index], [index], index) -> ()
-          air.herd_terminator
+    air.channel @in [1, 1]
+    func.func private @add(memref<64xi32, 2>, memref<64xi32, 2>)
+    func.func @f() {
+      %c1 = arith.constant 1 : index
+      air.herd @h tile (%tx, %ty) in (%sx=%c1, %sy=%c1) {
+        %c0 = arith.constant 0 : index
+        %c4 = arith.constant 4 : index
+        %c1_0 = arith.constant 1 : index
+        %acc = memref.alloc() : memref<64xi32, 2>
+        scf.for %i = %c0 to %c4 step %c1_0 {
+          %buf = memref.alloc() : memref<64xi32, 2>
+          air.channel.get @in[%tx, %ty] (%buf[] [] []) : (memref<64xi32, 2>)
+          func.call @add(%buf, %acc) : (memref<64xi32, 2>, memref<64xi32, 2>) -> ()
+          memref.dealloc %buf : memref<64xi32, 2>
         }
-        memref.dealloc %0 : memref<1024xi32, 1>
-        return
+        memref.dealloc %acc : memref<64xi32, 2>
       }
+      return
     }
     ```
 
     Output:
 
     ```mlir
-    module {
-      func.func @foo(%arg0: memref<1024xi32>, %arg1: memref<1024xi32>) {
-        %c1 = arith.constant 1 : index
-        %asyncToken, %valOut = air.execute async  {
-          %1 = memref.alloc() : memref<1024xi32, 1>
-          air.execute_terminator %1 : memref<1024xi32, 1>
-        } {id = 1 : i32} : (memref<1024xi32, 1>)
-        %0 = air.launch_herd async  tile (%arg2, %arg3) in (%arg4=%c1, %arg5=%c1) args(%arg6=%valOut, %arg7=%arg1) : memref<1024xi32, 1>, memref<1024xi32> attributes {id = 1 : i32} {
-          %c0 = arith.constant 0 : index
-          %c16 = arith.constant 16 : index
-          %asyncToken_1, %valOut_2 = air.execute async  {
-            %3 = memref.alloc() : memref<16xi32, 2>
-            air.execute_terminator %3 : memref<16xi32, 2>
-          } {id = 2 : i32} : (memref<16xi32, 2>)
-          %1 = air.dma_memcpy async [%asyncToken_1] (%valOut_2, %arg6, [%c0], [%c16], %c16) {id = 1 : i32} : (memref<16xi32, 2>, memref<1024xi32, 1>, [index], [index], index) -> ()
-          %2 = air.dma_memcpy async [%1] (%arg6, %valOut_2, [%c16], [%c0], %c16) {id = 2 : i32} : (memref<1024xi32, 1>, memref<16xi32, 2>, [index], [index], index) -> ()
-          air.herd_terminator
-        }
-        %asyncToken_0 = air.execute async [%0, %asyncToken]  : (!air.async.token, !air.async.token) {
-          memref.dealloc %valOut : memref<1024xi32, 1>
-          air.execute_terminator
-        } {id = 3 : i32}
-        return
-      }
-    }
-    ```
-
-    Example 2: Loop-carried depdendency tracing
-
-    `-air-dependency`
-
-    Input:
-
-    ```mlir
-    #map = affine_map<()[s0] -> (s0 * 32)>
-    module attributes {torch.debug_module_name = "mmult"} {
-      func.func @forward(%arg0: memref<1024x1024xf32>, %arg1: memref<1024x1024xf32>, %arg2: memref<1024x1024xf32>) {
-        %c1024 = arith.constant 1024 : index
-        %cst = arith.constant 0.000000e+00 : f32
-        %c32 = arith.constant 32 : index
-        %c128 = arith.constant 128 : index
+    func.func @f() {
+      %c1 = arith.constant 1 : index
+      %0 = air.herd @h async tile (%arg0, %arg1) in (%arg2=%c1, %arg3=%c1) attributes {id = 1 : i32} {
         %c0 = arith.constant 0 : index
         %c4 = arith.constant 4 : index
-        %0 = memref.alloc() {alignment = 128 : i64} : memref<1024x1024xf32>
-        %1 = memref.alloc() {alignment = 128 : i64} : memref<1024x1024xf32>
-        linalg.fill ins(%cst : f32) outs(%0 : memref<1024x1024xf32>)
-        memref.copy %0, %1 : memref<1024x1024xf32> to memref<1024x1024xf32>
-        scf.for %arg3 = %c0 to %c1024 step %c128 {
-          scf.for %arg4 = %c0 to %c1024 step %c128 {
-            scf.for %arg5 = %c0 to %c1024 step %c32 {
-              air.launch_herd  tile (%arg6, %arg7) in (%arg8=%c4, %arg9=%c4) args(%arg10=%arg3, %arg11=%arg5, %arg12=%arg0, %arg13=%arg4, %arg14=%arg1, %arg15=%1) : index, index, memref<1024x1024xf32>, index, memref<1024x1024xf32>, memref<1024x1024xf32> attributes {sym_name = "herd_0"} {
-                %c1 = arith.constant 1 : index
-                %c1024_0 = arith.constant 1024 : index
-                %c32_1 = arith.constant 32 : index
-                %2 = affine.apply #map()[%arg6]
-                %3 = affine.apply #map()[%arg7]
-                %4 = arith.addi %arg10, %2 : index
-                %5 = arith.addi %arg13, %3 : index
-                %6 = memref.alloc() : memref<32x32xf32, 2>
-                %7 = memref.alloc() : memref<32x32xf32, 2>
-                %8 = memref.alloc() : memref<32x32xf32, 2>
-                air.dma_memcpy_nd (%6[] [] [], %arg12[%4, %arg11] [%c32_1, %c32_1] [%c1024_0, %c1]) {id = 1 : i32} : (memref<32x32xf32, 2>, memref<1024x1024xf32>)
-                air.dma_memcpy_nd (%7[] [] [], %arg14[%arg11, %5] [%c32_1, %c32_1] [%c1024_0, %c1]) {id = 2 : i32} : (memref<32x32xf32, 2>, memref<1024x1024xf32>)
-                air.dma_memcpy_nd (%8[] [] [], %arg15[%4, %5] [%c32_1, %c32_1] [%c1024_0, %c1]) {id = 3 : i32} : (memref<32x32xf32, 2>, memref<1024x1024xf32>)
-                linalg.matmul ins(%6, %7 : memref<32x32xf32, 2>, memref<32x32xf32, 2>) outs(%8 : memref<32x32xf32, 2>)
-                air.dma_memcpy_nd (%arg15[%4, %5] [%c32_1, %c32_1] [%c1024_0, %c1], %8[] [] []) {id = 4 : i32} : (memref<1024x1024xf32>, memref<32x32xf32, 2>)
-                memref.dealloc %6 : memref<32x32xf32, 2>
-                memref.dealloc %7 : memref<32x32xf32, 2>
-                memref.dealloc %8 : memref<32x32xf32, 2>
-                air.herd_terminator
-              }
-            }
-            scf.yield
-          }
-        }
-        memref.copy %1, %arg2 : memref<1024x1024xf32> to memref<1024x1024xf32>
-        return
-      }
-    }
-    ```
-
-    Output:
-
-    ```mlir
-    #map = affine_map<()[s0] -> (s0 * 32)>
-    module attributes {torch.debug_module_name = "mmult"} {
-      func.func @forward(%arg0: memref<1024x1024xf32>, %arg1: memref<1024x1024xf32>, %arg2: memref<1024x1024xf32>) {
-        %c1024 = arith.constant 1024 : index
-        %cst = arith.constant 0.000000e+00 : f32
-        %c32 = arith.constant 32 : index
-        %c128 = arith.constant 128 : index
-        %c0 = arith.constant 0 : index
-        %c4 = arith.constant 4 : index
-        %asyncToken, %valOut = air.execute async  {
-          %2 = memref.alloc() {alignment = 128 : i64} : memref<1024x1024xf32>
-          air.execute_terminator %2 : memref<1024x1024xf32>
-        } {id = 1 : i32} : (memref<1024x1024xf32>)
-        %asyncToken_0, %valOut_1 = air.execute async  {
-          %2 = memref.alloc() {alignment = 128 : i64} : memref<1024x1024xf32>
-          air.execute_terminator %2 : memref<1024x1024xf32>
-        } {id = 2 : i32} : (memref<1024x1024xf32>)
-        %asyncToken_2 = air.execute async [%asyncToken]  : (!air.async.token) {
-          linalg.fill ins(%cst : f32) outs(%valOut : memref<1024x1024xf32>)
-          air.execute_terminator
-        } {id = 3 : i32}
-        %asyncToken_3 = air.execute async [%asyncToken_0, %asyncToken_2]  : (!air.async.token, !air.async.token) {
-          memref.copy %valOut, %valOut_1 : memref<1024x1024xf32> to memref<1024x1024xf32>
-          air.execute_terminator
-        } {id = 4 : i32}
-        %0 = air.wait_all async [%asyncToken_3]  {id = 6 : i32}
-        %1 = scf.for %arg3 = %c0 to %c1024 step %c128 iter_args(%arg4 = %0) -> (!air.async.token) {
-          %c0_5 = arith.constant 0 : index
-          %c1024_6 = arith.constant 1024 : index
-          %c128_7 = arith.constant 128 : index
-          %2 = air.wait_all async [%arg4]  {id = 4 : i32}
-          %3 = scf.for %arg5 = %c0_5 to %c1024_6 step %c128_7 iter_args(%arg6 = %2) -> (!air.async.token) {
-            %c0_8 = arith.constant 0 : index
-            %c1024_9 = arith.constant 1024 : index
-            %c32_10 = arith.constant 32 : index
-            %5 = air.wait_all async [%arg6]  {id = 2 : i32}
-            %6 = scf.for %arg7 = %c0_8 to %c1024_9 step %c32_10 iter_args(%arg8 = %5) -> (!air.async.token) {
-              %c4_11 = arith.constant 4 : index
-              %8 = air.launch_herd async [%arg8]  tile (%arg9, %arg10) in (%arg11=%c4_11, %arg12=%c4_11) args(%arg13=%arg3, %arg14=%arg7, %arg15=%arg0, %arg16=%arg5, %arg17=%arg1, %arg18=%valOut_1) : index, index, memref<1024x1024xf32>, index, memref<1024x1024xf32>, memref<1024x1024xf32> attributes {id = 1 : i32, sym_name = "herd_0"} {
-                %c1 = arith.constant 1 : index
-                %c1024_12 = arith.constant 1024 : index
-                %c32_13 = arith.constant 32 : index
-                %asyncToken_14, %valOut_15 = air.execute async  {
-                  %14 = affine.apply #map()[%arg9]
-                  air.execute_terminator %14 : index
-                } {id = 5 : i32} : (index)
-                %asyncToken_16, %valOut_17 = air.execute async  {
-                  %14 = affine.apply #map()[%arg10]
-                  air.execute_terminator %14 : index
-                } {id = 6 : i32} : (index)
-                %asyncToken_18, %valOut_19 = air.execute async [%asyncToken_14]  : (!air.async.token) {
-                  %14 = arith.addi %arg13, %valOut_15 : index
-                  air.execute_terminator %14 : index
-                } {id = 7 : i32} : (index)
-                %asyncToken_20, %valOut_21 = air.execute async [%asyncToken_16]  : (!air.async.token) {
-                  %14 = arith.addi %arg16, %valOut_17 : index
-                  air.execute_terminator %14 : index
-                } {id = 8 : i32} : (index)
-                %asyncToken_22, %valOut_23 = air.execute async  {
-                  %14 = memref.alloc() : memref<32x32xf32, 2>
-                  air.execute_terminator %14 : memref<32x32xf32, 2>
-                } {id = 9 : i32} : (memref<32x32xf32, 2>)
-                %asyncToken_24, %valOut_25 = air.execute async  {
-                  %14 = memref.alloc() : memref<32x32xf32, 2>
-                  air.execute_terminator %14 : memref<32x32xf32, 2>
-                } {id = 10 : i32} : (memref<32x32xf32, 2>)
-                %asyncToken_26, %valOut_27 = air.execute async  {
-                  %14 = memref.alloc() : memref<32x32xf32, 2>
-                  air.execute_terminator %14 : memref<32x32xf32, 2>
-                } {id = 11 : i32} : (memref<32x32xf32, 2>)
-                %10 = air.dma_memcpy_nd async [%asyncToken_22, %asyncToken_18] (%valOut_23[] [] [], %arg15[%valOut_19, %arg14] [%c32_13, %c32_13] [%c1024_12, %c1]) {id = 1 : i32} : (memref<32x32xf32, 2>, memref<1024x1024xf32>)
-                %11 = air.dma_memcpy_nd async [%asyncToken_24, %asyncToken_20] (%valOut_25[] [] [], %arg17[%arg14, %valOut_21] [%c32_13, %c32_13] [%c1024_12, %c1]) {id = 2 : i32} : (memref<32x32xf32, 2>, memref<1024x1024xf32>)
-                %12 = air.dma_memcpy_nd async [%asyncToken_26, %asyncToken_20, %asyncToken_18] (%valOut_27[] [] [], %arg18[%valOut_19, %valOut_21] [%c32_13, %c32_13] [%c1024_12, %c1]) {id = 3 : i32} : (memref<32x32xf32, 2>, memref<1024x1024xf32>)
-                %asyncToken_28 = air.execute async [%11, %12, %10]  : (!air.async.token, !air.async.token, !air.async.token) {
-                  linalg.matmul ins(%valOut_23, %valOut_25 : memref<32x32xf32, 2>, memref<32x32xf32, 2>) outs(%valOut_27 : memref<32x32xf32, 2>)
-                  air.execute_terminator
-                } {id = 12 : i32}
-                %13 = air.dma_memcpy_nd async [%asyncToken_28] (%arg18[%valOut_19, %valOut_21] [%c32_13, %c32_13] [%c1024_12, %c1], %valOut_27[] [] []) {id = 4 : i32} : (memref<1024x1024xf32>, memref<32x32xf32, 2>)
-                %asyncToken_29 = air.execute async [%asyncToken_28]  : (!air.async.token) {
-                  memref.dealloc %valOut_23 : memref<32x32xf32, 2>
-                  air.execute_terminator
-                } {id = 13 : i32}
-                %asyncToken_30 = air.execute async [%asyncToken_28]  : (!air.async.token) {
-                  memref.dealloc %valOut_25 : memref<32x32xf32, 2>
-                  air.execute_terminator
-                } {id = 14 : i32}
-                %asyncToken_31 = air.execute async [%13]  : (!air.async.token) {
-                  memref.dealloc %valOut_27 : memref<32x32xf32, 2>
-                  air.execute_terminator
-                } {id = 15 : i32}
-                air.herd_terminator
-              }
-              %9 = air.wait_all async [%8]  {id = 1 : i32}
-              scf.yield %9 : !air.async.token
-            }
-            %7 = air.wait_all async [%6]  {id = 3 : i32}
-            scf.yield %7 : !air.async.token
-          }
-          %4 = air.wait_all async [%3]  {id = 5 : i32}
+        %c1_0 = arith.constant 1 : index
+        %async_token, %results = air.execute -> (memref<64xi32, 2>) {
+          %alloc = memref.alloc() : memref<64xi32, 2>
+          air.execute_terminator %alloc : memref<64xi32, 2>
+        } {id = 1 : i32}
+        %1 = air.wait_all async [%async_token] {id = 1 : i32}
+        %2 = scf.for %arg4 = %c0 to %c4 step %c1_0 iter_args(%arg5 = %1) -> (!air.async.token) {
+          %async_token_2, %results_3 = air.execute -> (memref<64xi32, 2>) {
+            %alloc = memref.alloc() : memref<64xi32, 2>
+            air.execute_terminator %alloc : memref<64xi32, 2>
+          } {id = 2 : i32}
+          %3 = air.channel.get async [%arg5, %async_token_2] @in[%arg0, %arg1] (%results_3[] [] []) {id = 1 : i32} : (memref<64xi32, 2>)
+          %async_token_4 = air.execute [%3] {
+            func.call @add(%results_3, %results) : (memref<64xi32, 2>, memref<64xi32, 2>) -> ()
+          } {id = 3 : i32}
+          %async_token_5 = air.execute [%async_token_4] {
+            memref.dealloc %results_3 : memref<64xi32, 2>
+          } {id = 4 : i32}
+          %4 = air.wait_all async [%async_token_4] {id = 2 : i32}
           scf.yield %4 : !air.async.token
         }
-        %asyncToken_4 = air.execute async [%1]  : (!air.async.token) {
-          memref.copy %valOut_1, %arg2 : memref<1024x1024xf32> to memref<1024x1024xf32>
-          air.execute_terminator
-        } {id = 16 : i32}
-        return
+        %async_token_1 = air.execute [%2] {
+          memref.dealloc %results : memref<64xi32, 2>
+        } {id = 5 : i32}
       }
+      return
     }
     ```
-
   }];
 }
 

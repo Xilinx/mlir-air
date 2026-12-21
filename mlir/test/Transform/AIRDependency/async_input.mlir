@@ -20,7 +20,7 @@
 // CHECK-NEXT: air.execute_terminator
 // CHECK: %[[L:.*]] = scf.for {{.*}} iter_args(%{{.*}} = %[[T0]]) -> (!air.async.token) {
 // CHECK: scf.if {{.*}} -> (!air.async.token) {
-// CHECK: air.channel.get async [%[[L]]] @chan
+// CHECK: air.channel.get async [%{{.*}}, %[[L]]] @chan
 
 // TWICE-LABEL: func.func @async_input
 // TWICE: air.execute -> (memref<8xi32, 1 : i32>) {
@@ -65,7 +65,7 @@ module {
 
 // CHECK-LABEL: func.func @direct_yield
 // CHECK: %[[L:.*]] = scf.for {{.*}} -> (!air.async.token) {
-// CHECK: air.channel.get async [%[[L]]] @chan
+// CHECK: air.channel.get async [%{{.*}}, %[[L]]] @chan
 // TWICE-LABEL: func.func @direct_yield
 module {
   air.channel @chan [1]
