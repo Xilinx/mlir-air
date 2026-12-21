@@ -180,6 +180,7 @@ _sys.path.insert(
     0, _osp.join(_osp.dirname(_osp.abspath(__file__)), "..", "fused_decode")
 )
 
+import act_n
 from proj_qmm_pack import (
     ROW_BLOCK,  # 32
     COL_BLOCK,  # 256
@@ -1987,12 +1988,9 @@ def build_module():
         flush_row = _kernel(
             "proj_qmm_flush_row", [yacc_l1, ypair_l1, i32], "proj_qmm.o"
         )
-        # GLU: glu_aie(hid, x) = pseduo_glu<1024>: x = [hid 512 | gate 512],
-        # hid(512) = silu(gate)*hid. One 1024 slice per call. Prebuilt glu.o.
+        # phi-2's GLU: glu_aie(hid, x, arm, slice), its own glu.o
         if MODEL.get("PARALLEL_RESIDUAL"):
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        else:
-            glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32], "glu.o")
         if GDN:
             # Qwen3.5's mixer tiles (kernels/gdn_mix.cc) and GDN herd
             # (kernels/gdn_step.cc). OPERAND ORDER: the last memref of a call is
@@ -4728,12 +4726,19 @@ def build_module():
                     # stalling on gate-up (id8) never produced in vocab mode.
                     _arm_glu = _seg_arm
 
+                    # phi-2's GLU is its own kernel; the others' are inline,
+                    # rounding to nearest even as the kernel did
+                    _glu_kind = (
+                        dict(link_with="glu.o")
+                        if MODEL.get("PARALLEL_RESIDUAL")
+                        else dict(rounding_mode="to_nearest_even")
+                    )
                     _glu_h = air_api.herd(
                         range(1),
                         name="glu",
                         at=(GLU_PCOL, 3),
-                        link_with="glu.o",
                         params=[air_api.rtp(_arm_glu)],
+                        **_glu_kind,
                     )
 
                     @_glu_h.body
@@ -4746,18 +4751,24 @@ def build_module():
                             # Two distinct allocs per iter give air-to-aie a 2-deep
                             # S2MM/MM2S ring (lock init 2), matching tile_5_2 -- a
                             # rolled 1-call loop collapses to 1-slot (no overlap).
+                            scs = act_n.glu_scratch(_glu_h.private())
+
                             def _slice(slice_id=None):
                                 gx = air_api.alloc(
                                     [GLU_SLICE],
                                     api_types.bf16,
                                     scope=_glu_h.private(),
+                                    vector=act_n.LANES,
                                 )
                                 # get 1024 = TWO stripped demux packets DIRECTLY from
                                 # the id-demux dest (reproducer mem_1_1 DMA5 ->
                                 # tile_5_2 DMA0); no relay.
                                 _CH["outY"].get(gx[0:GLU_SLICE], indices=[0, GLU_DEST])
                                 gh = air_api.alloc(
-                                    [GLU_HID], api_types.bf16, scope=_glu_h.private()
+                                    [GLU_HID],
+                                    api_types.bf16,
+                                    scope=_glu_h.private(),
+                                    vector=act_n.LANES,
                                 )
                                 if MODEL.get("PARALLEL_RESIDUAL"):
                                     glu_aie(
@@ -4769,7 +4780,7 @@ def build_module():
                                         ),
                                     )
                                 else:
-                                    glu_aie(gh, gx, _arm)
+                                    act_n.silu_glu(gh, gx, GLU_HID, scs)
                                 _CH["gluOut"].put(gh[0:GLU_HID])
                                 air_api.dealloc(gx)
                                 air_api.dealloc(gh)
@@ -5611,10 +5622,9 @@ def build_module():
 
 
 def run():
-    # Print a module-level constant and stop, so a Makefile can hand the kernel
-    # compile the builder's own value (see glu.cc's GLU_SLICE_EXPECTED). Inert
-    # unless set, and deliberately before the import below: this must stay
-    # runnable without XRT.
+    # Print a module-level constant and stop, so a Makefile can hand a build
+    # step the builder's own value. Inert unless set, and deliberately before
+    # the import below: this must stay runnable without XRT.
     _const = _os.environ.get("FUSED_DECODE_PRINT_CONST")
     if _const:
         print(globals()[_const])

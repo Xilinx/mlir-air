@@ -94,7 +94,8 @@ The compile gate is `llms/qwen35_0_8b_q4nx/run_npu2_compile.lit`.
 | `kernels/gdn_step.cc` | Gated DeltaNet herd (chunk interpreter) |
 | `kernels/gdn_mix.cc` | Stage, conv and mixer-output tiles |
 | `kernels/q4_k.h`, `kernels/proj_qmm.cc` | Projection blocks: Q4K and affine, column-pair layout |
-| `kernels/attn_kv.cc`, `kernels/glu.cc`, `kernels/model_spec.h` | Changed copies of `fused_decode`'s |
+| `act_n.py` | GLU: FP32-accurate SiLU on bf16 MACs (`kernels/act_n.h`), as air.api ops |
+| `kernels/attn_kv.cc`, `kernels/model_spec.h` | Changed copies of `fused_decode`'s |
 | remaining `kernels/*` | Unchanged copies of `fused_decode`'s |
 
 Why copies rather than including the parent's kernels:
