@@ -41,7 +41,8 @@ module {
             // CHECK-NEXT: air.execute_terminator %[[ALLOC1]]
             %reshape = memref.reshape %alloc_3(%arg11) : (memref<16x4x64xbf16, 2>, memref<2xindex>) -> memref<64x64xbf16, 2>
             linalg.matmul {cast = #linalg.type_fn<cast_signed>} ins(%alloc_2, %reshape : memref<64x64xbf16, 2>, memref<64x64xbf16, 2>) outs(%alloc_1 : memref<64x64xf32, 2>)
-            // CHECK: %[[ASYNC_TOKEN_2:.*]] = air.execute [%[[ASYNC_TOKEN_1]], %[[ASYNC_TOKEN_0]]
+            // The carried token (the accumulation), then the two allocations.
+            // CHECK: %[[ASYNC_TOKEN_2:.*]] = air.execute [%{{.*}}, %[[ASYNC_TOKEN_0]], %[[ASYNC_TOKEN_1]]]
             // CHECK-NEXT: memref.reshape
             // CHECK-NEXT: linalg.matmul
              memref.dealloc %alloc_2 : memref<64x64xbf16, 2>

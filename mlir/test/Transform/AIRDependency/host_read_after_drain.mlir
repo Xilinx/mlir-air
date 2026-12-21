@@ -17,13 +17,14 @@
 // CHECK: %[[P2:.*]] = air.channel.put async [%[[D]]]  @feed[] {{.*}} {id = 2 : i32}
 // Same rows, another column: only FIFO order on @feed, not the drain.
 // CHECK: %[[P3:.*]] = air.channel.put async [%[[P2]]]  @feed[] {{.*}} {id = 3 : i32}
-// A loop over rows 2-4 starts after the drain.
-// CHECK: %[[W:.*]] = air.wait_all async [%[[D]]]
+// A loop over rows 2-4 starts after the drain: its initial token waits for
+// put 3, which follows the drain.
+// CHECK: %[[W:.*]] = air.wait_all async [%[[P3]]]
 // CHECK: %[[L:.*]] = scf.for {{.*}} iter_args(%{{.*}} = %[[W]])
 // CHECK: air.channel.put async [%{{.*}}]  @feed[] {{.*}} {id = 4 : i32}
 // Row 6, which the drain does not write: FIFO order on @feed, after the loop's
-// and after put 3.
-// CHECK: air.channel.put async [%[[P3]], %[[L]]]  @feed[] {{.*}} {id = 5 : i32}
+// token, which covers put 3.
+// CHECK: air.channel.put async [%[[L]]]  @feed[] {{.*}} {id = 5 : i32}
 
 #map = affine_map<()[s0] -> (s0 + 2)>
 module {
@@ -88,10 +89,11 @@ module {
 // CHECK: %[[W:.*]] = air.wait_all async [%[[D]]]
 // CHECK: scf.for {{.*}} iter_args(%{{.*}} = %[[W]])
 
-// A row known only at runtime: no bound, so no edge.
+// A row known only at runtime: it may be a drained row, so the read waits for
+// the drain.
 // CHECK-LABEL: func.func @runtime
-// CHECK: air.channel.get async  @drain[]
-// CHECK: air.channel.put async  @feed[]
+// CHECK: %[[D:.*]] = air.channel.get async  @drain[]
+// CHECK: air.channel.put async [%[[D]]]  @feed[]
 
 // An L2 buffer too: a read of row 3 depends on a write of rows 2-4 (a gather
 // of fills at other offsets, read whole, is the case an equal-start test

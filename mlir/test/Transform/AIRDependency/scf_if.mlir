@@ -7,8 +7,8 @@
 
 // RUN: air-opt %s -air-dependency | FileCheck %s
 
-// CHECK: %[[EVENT0:.*]] = air.wait_all async
-// CHECK-NEXT: %[[EVENT1:.*]] = scf.if
+// Each region of the branch yields a token waiting for its loop.
+// CHECK: %[[EVENT1:.*]] = scf.if
 // CHECK: %[[EVENT2:.*]] = scf.for
 // CHECK: %[[EVENT3:.*]] = air.wait_all async
 // CHECK-NEXT: scf.yield %[[EVENT3]]

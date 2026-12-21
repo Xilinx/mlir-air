@@ -7,20 +7,21 @@
 
 // RUN: air-opt %s -air-dependency | FileCheck %s
 
-// CHECK: %[[EVENT0:.*]] = air.wait_all async
-// CHECK-NEXT: %[[EVENT1:.*]] = affine.if
+// The ops in the regions depend directly on the allocation before the
+// branches.
+// CHECK: %[[EVENT0:.*]], %{{.*}} = air.execute
+// CHECK: %[[EVENT1:.*]] = affine.if
 // CHECK-NEXT: %[[EVENT2:.*]] = air.channel.put async [%[[EVENT0]]]
 // CHECK-NEXT: %[[EVENT3:.*]] = air.wait_all async [%[[EVENT2]]]
 // CHECK-NEXT: affine.yield %[[EVENT3]]
 // CHECK-NEXT: } else {
-// CHECK-NEXT: %[[EVENT4:.*]] = air.wait_all async [{{.*}}%[[EVENT0]]
 // CHECK-NEXT: %[[EVENT5:.*]] = affine.if
-// CHECK: %[[EVENT6:.*]] = air.channel.get async [%[[EVENT4]]]
+// CHECK: %[[EVENT6:.*]] = air.channel.get async [%[[EVENT0]]]
 // CHECK-NEXT: %[[EVENT7:.*]] = air.channel.put async [%[[EVENT6]]]
 // CHECK-NEXT: %[[EVENT8:.*]] = air.wait_all async [%[[EVENT7]]]
 // CHECK-NEXT: affine.yield %[[EVENT8]]
 // CHECK-NEXT: } else {
-// CHECK: %[[EVENT9:.*]] = air.channel.get async [%[[EVENT4]]]
+// CHECK: %[[EVENT9:.*]] = air.channel.get async [%[[EVENT0]]]
 // CHECK-NEXT: %[[EVENT10:.*]] = air.wait_all async [%[[EVENT9]]]
 // CHECK-NEXT: affine.yield %[[EVENT10]]
 

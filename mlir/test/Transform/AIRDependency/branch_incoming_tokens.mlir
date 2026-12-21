@@ -7,18 +7,34 @@
 
 // RUN: air-opt %s -air-dependency --mlir-print-op-generic | FileCheck %s
 
-// The wait_all before a branch op lists each incoming token once, however
-// many regions use it.
+// The ops in a branch op's regions keep the tokens from before the branch
+// op that they wait for, each listed once however many regions use it, and
+// each region yields a token that waits for its op.
 
 // CHECK-LABEL: sym_name = "scf_if"
-// CHECK: "air.wait_all"(%{{[0-9]+}}, %{{[0-9]+}}) {id
+// CHECK: %[[T1:.*]] = "air.execute"() ({
+// CHECK: %[[T2:.*]] = "air.execute"(%[[T1]]) ({
 // CHECK: "scf.if"
+// CHECK: %[[A:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
+// CHECK: "air.wait_all"(%[[A]]) {id
+// CHECK: %[[B:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
+// CHECK: "air.wait_all"(%[[B]]) {id
 // CHECK-LABEL: sym_name = "affine_if"
-// CHECK: "air.wait_all"(%{{[0-9]+}}, %{{[0-9]+}}) {id
+// CHECK: %[[T1:.*]] = "air.execute"() ({
+// CHECK: %[[T2:.*]] = "air.execute"(%[[T1]]) ({
 // CHECK: "affine.if"
+// CHECK: %[[A:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
+// CHECK: "air.wait_all"(%[[A]]) {id
+// CHECK: %[[B:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
+// CHECK: "air.wait_all"(%[[B]]) {id
 // CHECK-LABEL: sym_name = "index_switch"
-// CHECK: "air.wait_all"(%{{[0-9]+}}, %{{[0-9]+}}) {id
+// CHECK: %[[T1:.*]] = "air.execute"() ({
+// CHECK: %[[T2:.*]] = "air.execute"(%[[T1]]) ({
 // CHECK: "scf.index_switch"
+// CHECK: %[[A:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
+// CHECK: "air.wait_all"(%[[A]]) {id
+// CHECK: %[[B:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
+// CHECK: "air.wait_all"(%[[B]]) {id
 
 #set = affine_set<(d0) : (d0 >= 0)>
 func.func @scf_if(%a: memref<16xi32>, %b: memref<16xi32>, %c: i1) {

@@ -8,14 +8,16 @@
 // RUN: air-opt %s -air-dependency -split-input-file | FileCheck %s
 
 // Puts of unrelated buffers on one channel before, inside and after a loop: the
-// put after the loop is ordered after the loop's, through its token result, and
-// after the put before the loop, which the loop's token does not wait on.
+// put in the loop waits for the put before it through the loop's initial
+// token, and the put after the loop waits for the loop's token result, which
+// covers both.
 
 // CHECK-LABEL: func.func @after_loop
 // CHECK: %[[P:.*]] = air.channel.put async{{.*}}@c[] {{.*}} {id = 1 : i32}
-// CHECK: %[[L:.*]] = scf.for
+// CHECK: %[[W:.*]] = air.wait_all async [%[[P]]]
+// CHECK: %[[L:.*]] = scf.for {{.*}} iter_args(%{{.*}} = %[[W]])
 // CHECK: air.channel.put async{{.*}}@c[] {{.*}} {id = 2 : i32}
-// CHECK: air.channel.put async [%[[P]], %[[L]]]  @c[] {{.*}} {id = 3 : i32}
+// CHECK: air.channel.put async [%[[L]]]  @c[] {{.*}} {id = 3 : i32}
 
 module {
   air.channel @c [1]
@@ -42,10 +44,11 @@ module {
 
 // CHECK-LABEL: func.func @after_loop_nest
 // CHECK: %[[P:.*]] = air.channel.put async{{.*}}@c[] {{.*}} {id = 1 : i32}
-// CHECK: %[[L:.*]] = scf.for
+// CHECK: %[[W:.*]] = air.wait_all async [%[[P]]]
+// CHECK: %[[L:.*]] = scf.for {{.*}} iter_args(%{{.*}} = %[[W]])
 // CHECK: scf.for
 // CHECK: air.channel.put async{{.*}}@c[] {{.*}} {id = 2 : i32}
-// CHECK: air.channel.put async [%[[P]], %[[L]]]  @c[] {{.*}} {id = 3 : i32}
+// CHECK: air.channel.put async [%[[L]]]  @c[] {{.*}} {id = 3 : i32}
 
 module {
   air.channel @c [1]

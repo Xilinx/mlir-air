@@ -5,12 +5,39 @@
 //
 //===----------------------------------------------------------------------===//
 
+// Makes line-by-line MLIR-AIR code async. Each transfer, hierarchy op and
+// computation (wrapped in an air.execute) gets a token, and depends on:
+// - the earlier ops it conflicts with: two accesses conflict if they may touch
+//   a common element and one of them writes it. Accesses come from the ops'
+//   memory effects; whether two of them overlap is decided with alias analysis
+//   and the bounds of their access patterns;
+// - the air.execute ops whose results it uses;
+// - for an endpoint, the earlier endpoints in the same direction that may be on
+//   the same sub-channel.
+// A put and a get that are the two ends of one transfer are not ordered by a
+// memory conflict between them (see ChannelTransfers).
+//
+// Loops and branches are processed op by op, so a dependency is placed on the
+// conflicting op inside them, not on the loop or branch. An scf.for carries a
+// token across its iterations; an op in it that conflicts with an access of an
+// earlier iteration depends on that token. The body of a hierarchy op is
+// ordered on its own.
+//
+// An op already async in the input keeps its dependencies and is ordered like
+// the others. An op that is not async and uses an air.execute's result waits
+// for that execute with a blocking air.wait_all.
+//
+// Assumptions: the memref arguments of a function do not alias, a func.call
+// accesses only its memref operands, and an op without known memory effects
+// accesses only its memref operands and results.
+//
+//===----------------------------------------------------------------------===//
 #include "air/Transform/AIRDependency.h"
 #include "air/Dialect/AIR/AIRDialect.h"
 #include "air/Util/Dependency.h"
-#include "air/Util/DirectedAdjacencyMap.h"
 #include "air/Util/Util.h"
 
+#include "mlir/Analysis/AliasAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -26,6 +53,7 @@
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
@@ -73,22 +101,6 @@ LogicalResult eraseOpWithCheck(RewriterBase &rewriter, Operation *op,
   rewriter.eraseOp(op);
   return success();
 }
-
-// Construction of a dependency graph
-
-struct executeNode {
-  std::string asyncEventName;
-  std::string asyncEventType;
-  std::string color;
-  std::string shape;
-  std::string style;
-  unsigned operationId;
-};
-
-using ExecuteGraph = air::TypedDirectedAdjacencyMap<air::executeNode>;
-
-typedef std::map<ExecuteGraph::VertexId, ExecuteGraph::VertexId> vertex_map;
-typedef std::map<unsigned, ExecuteGraph::VertexId> operation_id_to_vertex_map;
 
 // A channel put and get that move data to each other share a transfer. When
 // one reads a buffer the other writes, a token edge between them deadlocks
@@ -401,6 +413,190 @@ static bool checkUnplacedTransfers(ModuleOp module,
   return ok;
 }
 
+//===----------------------------------------------------------------------===//
+// Accesses
+//===----------------------------------------------------------------------===//
+
+namespace {
+// One memory access of an op. A null `value` stands for unknown memory.
+// `offsets`, `sizes` and `strides` are the access pattern on `value`, empty
+// for the whole memref. A channel endpoint records itself in `endpoint`; its
+// access to its sub-channel has `onChannel` set and no value.
+struct Access {
+  Value value;
+  bool writes = false; // Writes or frees.
+  SmallVector<OpFoldResult> offsets, sizes, strides;
+  Operation *endpoint = nullptr;
+  bool onChannel = false;
+};
+
+// An async op, loop or branch after the rewrite, with the accesses that later
+// ops are ordered against.
+struct Node {
+  Value token;
+  SmallVector<Access> accesses;
+};
+
+// An scf.for around the block being processed, with the token carried across
+// its iterations and the accesses of its body.
+struct Carried {
+  Operation *loop;
+  Value token;
+  SmallVector<Access> accesses;
+};
+} // namespace
+
+static void appendMemrefValues(ValueRange values, bool writes,
+                               SmallVectorImpl<Access> &out) {
+  for (Value v : values)
+    if (isa<BaseMemRefType>(v.getType()))
+      out.push_back(Access{v, writes});
+}
+
+// The accesses of an op that is not an AIR async op, through its memory
+// effects. Two exceptions are MLIR-AIR's assumptions: a func.call accesses
+// only its memref operands, and an op with unknown effects accesses only its
+// memref operands and results.
+static void appendOpAccesses(Operation *op, SmallVectorImpl<Access> &out) {
+  if (isa<func::CallOp>(op)) {
+    appendMemrefValues(op->getOperands(), /*writes=*/true, out);
+    return;
+  }
+  bool recursive = op->hasTrait<OpTrait::HasRecursiveMemoryEffects>();
+  if (auto iface = dyn_cast<MemoryEffectOpInterface>(op)) {
+    SmallVector<MemoryEffects::EffectInstance> effects;
+    iface.getEffects(effects);
+    for (const MemoryEffects::EffectInstance &effect : effects) {
+      // The users of an allocation are ordered after it by their use of its
+      // result.
+      if (isa<MemoryEffects::Allocate>(effect.getEffect()))
+        continue;
+      Value v = effect.getValue();
+      if (v && !isa<BaseMemRefType>(v.getType()))
+        continue;
+      bool writes =
+          isa<MemoryEffects::Write, MemoryEffects::Free>(effect.getEffect());
+      out.push_back(Access{v, writes});
+    }
+  } else if (!recursive) {
+    appendMemrefValues(op->getOperands(), /*writes=*/true, out);
+    appendMemrefValues(op->getResults(), /*writes=*/true, out);
+    return;
+  }
+  if (recursive)
+    for (Region &region : op->getRegions())
+      for (Block &block : region)
+        for (Operation &inner : block)
+          appendOpAccesses(&inner, out);
+}
+
+static void appendPatternAccess(Value memref, bool writes,
+                                ArrayRef<OpFoldResult> offsets,
+                                ArrayRef<OpFoldResult> sizes,
+                                ArrayRef<OpFoldResult> strides,
+                                Operation *endpoint,
+                                SmallVectorImpl<Access> &out) {
+  Access access{memref, writes};
+  access.offsets.assign(offsets.begin(), offsets.end());
+  access.sizes.assign(sizes.begin(), sizes.end());
+  access.strides.assign(strides.begin(), strides.end());
+  access.endpoint = endpoint;
+  out.push_back(access);
+}
+
+// Returns the value that `value` is a view of, through view-like ops.
+static Value getRoot(Value value) {
+  while (auto view = value.getDefiningOp<ViewLikeOpInterface>()) {
+    if (view.getViewDest() != value)
+      break;
+    value = view.getViewSource();
+  }
+  return value;
+}
+
+namespace {
+// An access pattern: one offset, size and stride per dimension.
+struct Pattern {
+  SmallVector<OpFoldResult> offsets, sizes, strides;
+};
+} // namespace
+
+// The pattern of `access` on its root buffer `root`: its own pattern when it
+// accesses `root` itself (all of a static `root` when it has none), or the
+// static layout of the view it accesses, when `root` starts at the base of an
+// allocation with the identity layout.
+static std::optional<Pattern> getPatternOnRoot(const Access &access, Value root,
+                                               Builder &b) {
+  if (access.value == root) {
+    if (!access.offsets.empty())
+      return Pattern{access.offsets, access.sizes, access.strides};
+    auto type = dyn_cast<MemRefType>(root.getType());
+    if (!type || !type.hasStaticShape() || !type.getLayout().isIdentity())
+      return std::nullopt;
+    return Pattern{{b.getIndexAttr(0)},
+                   {b.getIndexAttr(type.getNumElements())},
+                   {b.getIndexAttr(1)}};
+  }
+  if (!access.offsets.empty())
+    return std::nullopt;
+  auto rootType = dyn_cast<MemRefType>(root.getType());
+  auto type = dyn_cast<MemRefType>(access.value.getType());
+  if (!rootType || !rootType.getLayout().isIdentity() || !type ||
+      !type.hasStaticShape())
+    return std::nullopt;
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(type.getStridesAndOffset(strides, offset)) ||
+      ShapedType::isDynamic(offset) ||
+      llvm::any_of(strides, ShapedType::isDynamic))
+    return std::nullopt;
+  Pattern p;
+  p.offsets.push_back(b.getIndexAttr(offset));
+  p.sizes.push_back(b.getIndexAttr(1));
+  p.strides.push_back(b.getIndexAttr(1));
+  for (auto [size, stride] : llvm::zip(type.getShape(), strides)) {
+    p.offsets.push_back(b.getIndexAttr(0));
+    p.sizes.push_back(b.getIndexAttr(size));
+    p.strides.push_back(b.getIndexAttr(stride));
+  }
+  return p;
+}
+
+// Whether `value` takes the same value in every iteration of `loop`: it is
+// defined outside the loop, or computed inside it by pure ops from such
+// values.
+static bool isLoopInvariant(Value value, Operation *loop, unsigned depth = 0) {
+  Operation *def = value.getDefiningOp();
+  Operation *owner = def ? def : value.getParentBlock()->getParentOp();
+  if (!loop->isAncestor(owner))
+    return true;
+  if (!def || depth > 8 || !mlir::isPure(def) || def->getNumRegions() != 0)
+    return false;
+  return llvm::all_of(def->getOperands(), [&](Value operand) {
+    return isLoopInvariant(operand, loop, depth + 1);
+  });
+}
+
+// Whether `op` is a branch the pass makes async: the token goes after its
+// results.
+static bool isBranch(Operation *op) {
+  return isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op);
+}
+
+// Whether `op` is an air.execute holding a memref.alloc.
+static bool isAllocExecute(Operation *op) {
+  auto exec = dyn_cast_if_present<air::ExecuteOp>(op);
+  return exec && !exec.getRegion().front().empty() &&
+         isa<memref::AllocOp>(exec.getRegion().front().front());
+}
+// The memref.dealloc that the air.execute `op` holds, if any.
+static memref::DeallocOp getDeallocInExecute(Operation *op) {
+  auto exec = dyn_cast_if_present<air::ExecuteOp>(op);
+  if (!exec || exec.getRegion().front().empty())
+    return {};
+  return dyn_cast<memref::DeallocOp>(exec.getRegion().front().front());
+}
+
 class AIRDependency : public air::impl::AIRDependencyBase<AIRDependency> {
 
 public:
@@ -420,8 +616,6 @@ public:
       air::renumberMemcpyIfOps(&f.getRegion());
     }
 
-    // 1st traversal: create async ops with empty dep list.
-
     IRRewriter rewriter(module.getContext());
     rewriter.setInsertionPoint(module);
 
@@ -430,8 +624,9 @@ public:
     WaitAllOpID = 0;
     ChannelOpID = 0;
     DmaOpID = 0;
+    created.clear();
 
-    // Tracing would make an air.execute nested in another one wait for the
+    // An air.execute nested in another one would have to wait for the
     // execute that holds it.
     bool nested = false;
     module.walk([&](air::ExecuteOp exec) {
@@ -451,11 +646,13 @@ public:
       return;
     }
 
+    // 1st traversal: put the ops in their async form, with no dependencies.
+    // The ops made async here are in `created`; an op already async in the
+    // input is not.
     for (auto f : module.getOps<func::FuncOp>()) {
       f.walk([&](Operation *op) {
         if (air::isAsyncOp(op) || isa<air::WaitAllOp>(op)) {
           assignOpId(op);
-          updateAsyncExecuteGraphWithNewNode(op, asyncExecuteGraph);
           return; // Skip if is already async.
         }
         if (op->getParentOfType<linalg::LinalgOp>())
@@ -545,291 +742,35 @@ public:
       transfers.analysed = std::move(again.analysed);
     }
 
-    // 2nd traversal: trace deps among async execute regions; build a dep graph
-
-    llvm::DenseMap<std::pair<StringRef, int>, Operation *> opIdToOpMap;
+    // 2nd traversal: dependencies, in program order.
+    AliasAnalysis &aliasAnalysis = getAnalysis<AliasAnalysis>();
+    this->aliasAnalysis = &aliasAnalysis;
+    bool failedAny = false;
     for (auto f : module.getOps<func::FuncOp>()) {
-      f.walk([&](Operation *op) {
-        // A get kept synchronous is a blocking event, waited for below.
-        if (transfers.keepSync.contains(op))
-          return;
-        Operation *sink_op = nullptr;
-        if (auto async_execute_op = dyn_cast_if_present<air::ExecuteOp>(op)) {
-          for (auto &child_op : async_execute_op.getChildOps())
-            if (!dyn_cast_if_present<air::ExecuteTerminatorOp>(child_op))
-              sink_op = &child_op;
-        } else if (isa<air::AsyncOpInterface>(op))
-          sink_op = op;
-        else
-          return;
-
-        SmallVector<partialMemref, 1> sink_op_memref_reads;
-        SmallVector<partialMemref, 1> sink_op_memref_writes;
-        SmallVector<Value, 1> sink_op_scalar_ins;
-        SmallVector<Value, 1> sink_op_scalar_outs;
-
-        dependencyTracer DTObject;
-        // An execute accesses what every op in its body does; one this pass
-        // made holds a single op, one in the input may hold several.
-        SmallVector<Operation *> accessors{sink_op};
-        if (auto async_execute_op = dyn_cast_if_present<air::ExecuteOp>(op)) {
-          accessors.clear();
-          for (auto &child_op : async_execute_op.getChildOps())
-            if (!isa<air::ExecuteTerminatorOp>(child_op))
-              accessors.push_back(&child_op);
-        }
-        for (Operation *accessor : accessors)
-          DTObject.getPartialMemrefFromOp(
-              accessor, sink_op_memref_reads, sink_op_memref_writes,
-              sink_op_scalar_ins, sink_op_scalar_outs);
-
-        // A hierarchy op accesses its memref args as its body does.
-        if (auto hier = dyn_cast<air::HierarchyInterface>(op)) {
-          sink_op_memref_reads.clear();
-          sink_op_memref_writes.clear();
-          for (unsigned i = 0; i < hier.getNumKernelOperands(); i++) {
-            Value operand = hier.getKernelOperand(i);
-            if (!isa<BaseMemRefType>(operand.getType()))
-              continue;
-            // The arg's value exists once its defining op is done.
-            pushDefiningOpAsDep<air::HierarchyInterface>(operand, hier);
-            air::HierarchyArgAccess access =
-                air::getHierarchyArgAccess(hier.getKernelArgument(i));
-            if (access == air::HierarchyArgAccess::None)
-              continue;
-            sink_op_memref_reads.push_back(partialMemref(operand));
-            if (access == air::HierarchyArgAccess::Write)
-              sink_op_memref_writes.push_back(partialMemref(operand));
-          }
-        }
-
-        // Detect dependencies
-        if (auto async_execute_op = dyn_cast_if_present<air::ExecuteOp>(op)) {
-          // Detect RAW deps
-          traceDeps<air::ExecuteOp>(sink_op_memref_reads, async_execute_op,
-                                    "RAW");
-          // Detect WAW and WAR deps
-          traceDeps<air::ExecuteOp>(sink_op_memref_writes, async_execute_op,
-                                    "WAW/WAR");
-          // Detect tile index deps
-          traceTileIndices(async_execute_op);
-          // Keep track of processed async execute region ops. Deps should point
-          // to the past, not future.
-          opIdToOpMap[std::make_pair("execute", async_execute_op.getId())] =
-              async_execute_op;
-        } else if (auto dma_op =
-                       mlir::dyn_cast_if_present<air::DmaMemcpyNdOp>(op)) {
-          traceDeps<air::DmaMemcpyNdOp>(sink_op_memref_reads, dma_op, "RAW");
-          traceDeps<air::DmaMemcpyNdOp>(sink_op_memref_writes, dma_op,
-                                        "WAW/WAR");
-          traceTileIndices(dma_op);
-          opIdToOpMap[std::make_pair("dma", dma_op.getId())] = dma_op;
-        } else if (auto channel_op =
-                       mlir::dyn_cast_if_present<air::ChannelInterface>(op)) {
-          traceDeps<air::ChannelInterface>(sink_op_memref_reads, channel_op,
-                                           "RAW");
-          traceDeps<air::ChannelInterface>(sink_op_memref_writes, channel_op,
-                                           "WAW/WAR");
-          traceTileIndices(channel_op);
-          opIdToOpMap[std::make_pair("channel", channel_op.getId())] =
-              channel_op;
-        } else if (auto hier_op =
-                       dyn_cast_if_present<air::HierarchyInterface>(op)) {
-          traceDeps<air::HierarchyInterface>(sink_op_memref_reads, hier_op,
-                                             "RAW");
-          traceDeps<air::HierarchyInterface>(sink_op_memref_writes, hier_op,
-                                             "WAW/WAR");
-          opIdToOpMap[std::make_pair("hierarchy", hier_op.getId())] = hier_op;
-        }
-      });
+      if (f.isExternal())
+        continue;
+      if (!f.getBody().hasOneBlock()) {
+        f.emitOpError("expects a single block");
+        failedAny = true;
+        continue;
+      }
+      rebuiltLoops.clear();
+      placeholders.clear();
+      SmallVector<Node> nodes;
+      if (failed(prepareLoopsAndBranches(f)) ||
+          failed(processBlock(f.getBody().front(), {}, nodes))) {
+        failedAny = true;
+        continue;
+      }
+      hoistLoopDependencies();
+      pruneDependencies(f);
+    }
+    if (failedAny) {
+      signalPassFailure();
+      return;
     }
 
-    // 3rd traversal: perform transitive reduction on dependency graph.
-
-    std::vector<size_t> id_map(asyncExecuteGraph.numVertices());
-    std::iota(id_map.begin(), id_map.end(), 0u);
-
-    asyncExecuteGraph.applyTransitiveReduction();
-
-    for (auto f : module.getOps<func::FuncOp>()) {
-      f.walk([&](Operation *op) {
-        // Fill dep list of air execute ops
-        if (auto async_execute_op = dyn_cast_if_present<air::ExecuteOp>(op)) {
-          fillAIRDepListUsingGraphTR<air::ExecuteOp>(async_execute_op,
-                                                     opIdToOpMap);
-        }
-        // Fill dep list of air dmamemcpy2d ops
-        else if (auto dma_op = dyn_cast_if_present<air::DmaMemcpyNdOp>(op)) {
-          fillAIRDepListUsingGraphTR<air::DmaMemcpyNdOp>(dma_op, opIdToOpMap);
-        }
-        // Fill dep list of air channel ops
-        else if (auto channel_op =
-                     dyn_cast_if_present<air::ChannelInterface>(op)) {
-          // A get kept synchronous has no vertex; blocking waits order it.
-          if (!transfers.keepSync.contains(op))
-            fillAIRDepListUsingGraphTR<air::ChannelInterface>(channel_op,
-                                                              opIdToOpMap);
-        }
-        // Fill dep list of air hierarchy ops
-        else if (auto hier_op =
-                     dyn_cast_if_present<air::HierarchyInterface>(op)) {
-          fillAIRDepListUsingGraphTR<air::HierarchyInterface>(hier_op,
-                                                              opIdToOpMap);
-        }
-      });
-    }
-
-    // 4th traversal: loop-carried deps.
-    // Add wait_all events to collect sinks in loop bodies. Add iter_args to scp
-    // for loops representing loop-carried deps.
-
-    auto getYieldedTokens = [&](Region &region) {
-      SmallVector<Value, 1> yielded_tokens;
-      if (region.empty())
-        return yielded_tokens;
-      for (auto async_op : region.getOps<air::AsyncOpInterface>()) {
-        auto token = async_op.getAsyncToken();
-        if (!token)
-          continue;
-        if (!isNotLoopCarriedOp(async_op) &&
-            isOnlyUsedByNoLoopCarryOpsInBlock(token, &region.front())) {
-          yielded_tokens.push_back(token);
-        }
-      }
-      for (auto child_for_op : region.front().getOps<scf::ForOp>()) {
-        if (child_for_op.getNumResults() == 0)
-          continue;
-        // Get the async token from the loop using the generic helper
-        auto token = air::getAsyncTokenFromOp(child_for_op);
-        if (!token)
-          continue; // Loop is not async, skip it
-        if (isOnlyUsedByNoLoopCarryOpsInBlock(token, &region.front()))
-          yielded_tokens.push_back(token);
-      }
-      for (auto child_parallel_op : region.front().getOps<scf::ParallelOp>()) {
-        if (child_parallel_op.getNumResults() == 0)
-          continue;
-        // Get the async token from the loop using the generic helper
-        auto token = air::getAsyncTokenFromOp(child_parallel_op);
-        if (!token)
-          continue; // Loop is not async, skip it
-        if (isOnlyUsedByNoLoopCarryOpsInBlock(token, &region.front()))
-          yielded_tokens.push_back(token);
-      }
-      // Nested branch ops, made async before this region's op (post-order
-      // walk): their tokens must reach this op's.
-      for (auto &child : region.front()) {
-        if (!isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(child))
-          continue;
-        auto token = air::getAsyncTokenFromOp(&child);
-        if (token && isOnlyUsedByNoLoopCarryOpsInBlock(token, &region.front()))
-          yielded_tokens.push_back(token);
-      }
-      return yielded_tokens;
-    };
-
-    for (auto f : module.getOps<func::FuncOp>()) {
-      f.walk([&](Operation *op) {
-        if (LoopLikeOpInterface loop_op =
-                dyn_cast_if_present<LoopLikeOpInterface>(op)) {
-          Region &region = *loop_op.getLoopRegions().front();
-          if (air::getAsyncTokenFromOp(op)) {
-            if (failed(adoptAsyncOp(op, "already carries an async token")))
-              signalPassFailure();
-            return;
-          }
-          SmallVector<Value, 1> yielded_tokens_in_for_op =
-              getYieldedTokens(region);
-          if (yielded_tokens_in_for_op.empty())
-            return; // No async op in loop successors, continue.
-          auto new_loop_op = createAsyncLoopLikeOp(rewriter, loop_op);
-          if (failed(new_loop_op)) {
-            signalPassFailure();
-            return;
-          }
-          Region &new_region = *new_loop_op->getLoopRegions().front();
-          insertLoopCarriedDepsInRegion(rewriter, new_region,
-                                        yielded_tokens_in_for_op);
-        } else if (RegionBranchOpInterface branch_op =
-                       dyn_cast_if_present<RegionBranchOpInterface>(op)) {
-          // air hierarchy ops also implement RegionBranchOpInterface (so
-          // upstream alias/dataflow analyses can walk their kernel-arg
-          // mapping), but they have their own async-token machinery and
-          // must not be processed by the generic region-branch handling
-          // below.
-          if (isa<air::HierarchyInterface>(op))
-            return;
-          if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(op) &&
-              air::getAsyncTokenFromOp(op)) {
-            if (failed(adoptAsyncOp(op, "already yields an async token")))
-              signalPassFailure();
-            return;
-          }
-          auto regions = op->getRegions();
-          SmallVector<SmallVector<Value, 1>> yielded_tokens_per_region(
-              regions.size());
-          for (unsigned i = 0; i < regions.size(); i++) {
-            yielded_tokens_per_region[i] = getYieldedTokens(regions[i]);
-          }
-          if (llvm::all_of(
-                  yielded_tokens_per_region,
-                  [](SmallVector<Value, 1> toks) { return toks.empty(); }))
-            return; // No async op in branch successors, continue.
-          // The branch's token goes after its results, where dependency
-          // users would not look for it past one already there.
-          if (llvm::any_of(op->getResultTypes(),
-                           llvm::IsaPred<air::AsyncTokenType>)) {
-            op->emitOpError("already yields an async token");
-            signalPassFailure();
-            return;
-          }
-          auto new_branch_op = createAsyncRegionBranchOp(rewriter, branch_op);
-          if (failed(new_branch_op)) {
-            signalPassFailure();
-            return;
-          }
-          // Every region also yields the token collecting the branch op's
-          // incoming deps: the transitive reduction may have dropped an
-          // edge to an op after the branch because a path went through one
-          // region, which other regions do not have.
-          Value incoming;
-          if (auto wa = dyn_cast_if_present<air::WaitAllOp>(
-                  (*new_branch_op)->getPrevNode()))
-            incoming = wa.getAsyncToken();
-          auto new_regions = (*new_branch_op)->getRegions();
-          for (unsigned i = 0; i < new_regions.size(); i++) {
-            if (new_regions[i].empty())
-              continue;
-            SmallVector<Value> incomingDeps;
-            if (incoming)
-              llvm::append_range(incomingDeps,
-                                 incoming.getDefiningOp<air::WaitAllOp>()
-                                     .getAsyncDependencies());
-            if (incoming &&
-                !tokensFollowAll(yielded_tokens_per_region[i], incomingDeps))
-              yielded_tokens_per_region[i].push_back(incoming);
-            insertLoopCarriedDepsInRegion(rewriter, new_regions[i],
-                                          yielded_tokens_per_region[i]);
-          }
-        }
-      });
-    }
-
-    // Dependencies on ops inside branch ops, now that branch ops have
-    // tokens.
-    addBranchDeps();
-
-    // 5th traversal: channel endpoint ordering.
-    //
-    // Endpoints on one channel slot share a FIFO and must be ordered even when
-    // they write unrelated buffers, which the memref tracing above cannot see.
-    //
-    // Runs after the transitive reduction, which has no notion of the shared
-    // channel and would drop these edges, and after loop-carried deps, which
-    // supply the iter_args that in-loop scopes hang off.
-    air::enforceChannelFifoOrder(module);
-
-    // 6th traversal: an op other than an air async op (index arithmetic, a
+    // 3rd traversal: an op other than an air async op (index arithmetic, a
     // view, a loop's bound, a branch's condition, a yield) reading an
     // air.execute's result runs when the host reaches it, so it has to wait
     // for the execute: a blocking wait_all before the first such op in each
@@ -936,8 +877,7 @@ private:
   // Creating async events
   //===----------------------------------------------------------------------===//
 
-  // Create air execute op with async interface (no ssa result returned); update
-  // graph
+  // Create air execute op with async interface (no ssa result returned)
   air::ExecuteOp createAsyncExecute(RewriterBase &rewriter, Operation *op) {
     rewriter.setInsertionPoint(op);
     auto loc = op->getLoc();
@@ -971,8 +911,7 @@ private:
     rewriter.clone(*op);
     air::ExecuteTerminatorOp::create(rewriter, rewriter.getUnknownLoc());
 
-    // Update op-to-graph map
-    updateAsyncExecuteGraphWithNewNode(async_region, asyncExecuteGraph);
+    created.insert(async_region.getOperation());
 
     // Erase op
     if (eraseOpWithCheck(rewriter, op, "createAsyncExecute (no SSA return)")
@@ -983,8 +922,7 @@ private:
     return async_region;
   }
 
-  // Create air execute op with async interface (with one ssa result returned);
-  // update graph
+  // Create air execute op with async interface (with one ssa result returned)
   air::ExecuteOp createAsyncExecute(RewriterBase &rewriter, Operation *op,
                                     mlir::Type valueType) {
     rewriter.setInsertionPoint(op);
@@ -1008,8 +946,7 @@ private:
     }
     op->replaceAllUsesWith(returnVals);
 
-    // Update op-to-graph map
-    updateAsyncExecuteGraphWithNewNode(async_region, asyncExecuteGraph);
+    created.insert(async_region.getOperation());
 
     // Erase op
     if (eraseOpWithCheck(rewriter, op, "createAsyncExecute (one SSA return)")
@@ -1019,7 +956,7 @@ private:
     return async_region;
   }
 
-  // Re-instantiate the dmamemcpy2d op with async interface; update graph
+  // Re-instantiate the dmamemcpy2d op with async interface
   void createAsyncDMA(RewriterBase &rewriter, Operation *op) {
     rewriter.setInsertionPoint(op);
     auto loc = op->getLoc();
@@ -1034,8 +971,7 @@ private:
         dma_op.getPadBeforeAttr(), dma_op.getPadAfterAttr());
     assignOpId(new_dmaNd_op);
 
-    // Update op-to-graph map
-    updateAsyncExecuteGraphWithNewNode(new_dmaNd_op, asyncExecuteGraph);
+    created.insert(new_dmaNd_op.getOperation());
 
     // Erase op
     if (eraseOpWithCheck(rewriter, op, "createAsyncDMA").failed()) {
@@ -1043,7 +979,7 @@ private:
     }
   }
 
-  // Re-instantiate the channel op with async interface; update graph
+  // Re-instantiate the channel op with async interface
   void createAsyncChannel(RewriterBase &rewriter, Operation *op) {
     rewriter.setInsertionPoint(op);
     auto loc = op->getLoc();
@@ -1065,8 +1001,7 @@ private:
         new_channel_put_op.getDestMutable().assign(dest);
       assignOpId(new_channel_put_op);
       event_name = "Put";
-      // Update op-to-graph map
-      updateAsyncExecuteGraphWithNewNode(new_channel_put_op, asyncExecuteGraph);
+      created.insert(new_channel_put_op.getOperation());
     } else if (auto channel_get_op =
                    dyn_cast_if_present<air::ChannelGetOp>(op)) {
       air::ChannelGetOp new_channel_get_op = air::ChannelGetOp::create(
@@ -1079,8 +1014,7 @@ private:
       air::copyPaddingAttributes(channel_get_op, new_channel_get_op);
       assignOpId(new_channel_get_op);
       event_name = "Get";
-      // Update op-to-graph map
-      updateAsyncExecuteGraphWithNewNode(new_channel_get_op, asyncExecuteGraph);
+      created.insert(new_channel_get_op.getOperation());
     } else
       op->emitOpError("unknown air channel op");
 
@@ -1090,7 +1024,7 @@ private:
     }
   }
 
-  // Re-instantiate the hierarchy op with async interface; update graph
+  // Re-instantiate the hierarchy op with async interface
   air::HierarchyInterface
   createAsyncHierarchyImpls(RewriterBase &rewriter,
                             air::HierarchyInterface op) {
@@ -1111,28 +1045,25 @@ private:
       auto new_rank =
           createAsyncHierarchyRank(rewriter, rank, deps, args, constants);
       new_op = new_rank.getOperation();
-      updateAsyncExecuteGraphWithNewNode(new_rank, asyncExecuteGraph);
+      created.insert(new_rank.getOperation());
     } else if (auto launch =
                    dyn_cast_if_present<air::LaunchOp>(op.getOperation())) {
       auto new_launch = createAsyncHierarchy<air::LaunchOp>(
           rewriter, launch, deps, args, constants);
       new_op = new_launch.getOperation();
-      // Update op-to-graph map
-      updateAsyncExecuteGraphWithNewNode(new_launch, asyncExecuteGraph);
+      created.insert(new_launch.getOperation());
     } else if (auto segment =
                    dyn_cast_if_present<air::SegmentOp>(op.getOperation())) {
       auto new_segment = createAsyncHierarchy<air::SegmentOp>(
           rewriter, segment, deps, args, constants);
       new_op = new_segment.getOperation();
-      // Update op-to-graph map
-      updateAsyncExecuteGraphWithNewNode(new_segment, asyncExecuteGraph);
+      created.insert(new_segment.getOperation());
     } else if (auto herd =
                    dyn_cast_if_present<air::HerdOp>(op.getOperation())) {
       auto new_herd = createAsyncHierarchy<air::HerdOp>(rewriter, herd, deps,
                                                         args, constants);
       new_op = new_herd.getOperation();
-      // Update op-to-graph map
-      updateAsyncExecuteGraphWithNewNode(new_herd, asyncExecuteGraph);
+      created.insert(new_herd.getOperation());
     } else {
       op->emitOpError("unknown hierarchy operation");
     }
@@ -1225,43 +1156,6 @@ private:
     return new_op;
   }
 
-  void updateAsyncExecuteGraphWithNewNode(Operation *op, ExecuteGraph &graph) {
-    auto v = graph.addVertex();
-    auto &node = graph[v];
-    // Create a vertex out of the current async execute region
-    node.asyncEventName = air::to_string(op);
-    auto setNodeAttrsBasedOnOp = [&node, &v, this](Operation *op) {
-      if (auto execOp = dyn_cast_if_present<air::ExecuteOp>(op)) {
-        node.asyncEventType = "execute";
-        node.color = "chartreuse";
-        node.shape = "oval";
-        node.operationId = execOp.getId();
-        region_to_g[node.operationId] = v;
-      } else if (auto dmaOp = dyn_cast_if_present<air::DmaMemcpyNdOp>(op)) {
-        node.asyncEventType = "dma";
-        node.color = "cyan";
-        node.shape = "oval";
-        node.operationId = dmaOp.getId();
-        dma_to_g[node.operationId] = v;
-      } else if (auto ciOp = dyn_cast_if_present<air::ChannelInterface>(op)) {
-        node.asyncEventName = air::to_string(op);
-        node.asyncEventType = "channel";
-        node.color = "cyan";
-        node.shape = "oval";
-        node.operationId = ciOp.getId();
-        channel_to_g[node.operationId] = v;
-      } else if (auto hiOp = dyn_cast_if_present<air::HierarchyInterface>(op)) {
-        node.asyncEventName = air::to_string(op);
-        node.asyncEventType = "hierarchy";
-        node.color = "yellow";
-        node.shape = "box";
-        node.operationId = hiOp.getId();
-        hier_to_g[node.operationId] = v;
-      }
-    };
-    setNodeAttrsBasedOnOp(op);
-  }
-
   void assignOpId(Operation *op) {
     if (isa<air::ExecuteOp>(op))
       op->setAttr("id", mlir::IntegerAttr::get(
@@ -1285,232 +1179,295 @@ private:
                       mlir::IntegerType::get(op->getContext(), 32), ++DmaOpID));
   }
 
-  //===----------------------------------------------------------------------===//
-  // Data dependency tracing
-  //===----------------------------------------------------------------------===//
+  //===--------------------------------------------------------------------===//
+  // Dependencies
+  //===--------------------------------------------------------------------===//
 
-  // Check if operand is returned from ExecuteOp (memref.alloc)
-  template <typename T>
-  void pushDefiningOpAsDep(Value operand, T op) {
-    // Check memref deps
-    if (auto defop = operand.getDefiningOp<air::ExecuteOp>()) {
-      DominanceInfo domInfo(defop);
-      if (domInfo.properlyDominates(defop, op)) {
-        // if (foundAsyncOpUsesAboveCurrentLine(&defop)) {
-        addAsyncDepToGraphIfNew<T>(defop.getResult(0), op);
-      }
-    }
+  AliasAnalysis *aliasAnalysis = nullptr;
+  // The ops this pass created, including the ones it rebuilt in their async
+  // form.
+  llvm::SmallPtrSet<Operation *, 32> created;
+  // The loops rebuilt with a token, in the order they were rebuilt.
+  SmallVector<Operation *> rebuiltLoops;
+  // The scf.for loops around the block being processed, innermost last, up
+  // to the hierarchy op or function holding it.
+  SmallVector<Carried> carriedLoops;
+  // The scf.for whose earlier iterations are compared, while comparing
+  // across iterations.
+  Operation *carriedLoop = nullptr;
+
+  // An op that is async in the input.
+  bool isInputAsync(Operation *op) {
+    return air::isAsyncOp(op) && !created.contains(op);
   }
 
-  // Trace tile index deps
-  template <typename T>
-  void pushTileIndexAsDep(mlir::Value tile_index, T op) {
-    if (tile_index != nullptr) {
-      // If tile_index is not a nullptr
-      // If created by async_region
-      if (auto defop = tile_index.getDefiningOp<air::ExecuteOp>()) {
-        DominanceInfo domInfo(defop);
-        if (domInfo.properlyDominates(defop, op)) {
-          // if (foundAsyncOpUsesAboveCurrentLine(&defop)) {
-          addAsyncDepToGraphIfNew<T>(defop.getResult(0), op);
-        }
-      }
-    }
+  air::WaitAllOp createWaitAll(OpBuilder &builder, Location loc,
+                               ValueRange deps) {
+    auto wa = air::WaitAllOp::create(
+        builder, loc, air::AsyncTokenType::get(builder.getContext()), deps);
+    wa->setAttr("id", builder.getI32IntegerAttr(++WaitAllOpID));
+    created.insert(wa);
+    return wa;
   }
 
-  // Trace operand's uses at current scope
-  template <typename T>
-  void pushDepsAtCurrentScope(mlir::Value operand, T op, char rw = 'n',
-                              partialMemref *tile = nullptr,
-                              bool viaView = false) {
-    if (!llvm::isa<BaseMemRefType>(operand.getType())) {
-      operand.getDefiningOp()->emitOpError(
-          "operand being traced is not a memref");
+  // Collects the accesses of `op` and of the ops nested in it.
+  void collectAccesses(Operation *op, SmallVectorImpl<Access> &out) {
+    if (transfers.keepSync.contains(op))
+      return;
+    if (auto chan = dyn_cast<air::ChannelInterface>(op)) {
+      bool isGet = isa<air::ChannelGetOp>(op);
+      appendPatternAccess(chan.getMemref(), /*writes=*/isGet,
+                          chan.getMixedOffsets(), chan.getMixedSizes(),
+                          chan.getMixedStrides(), op, out);
+      Access subChannel;
+      subChannel.writes = true;
+      subChannel.endpoint = op;
+      subChannel.onChannel = true;
+      out.push_back(subChannel);
+      return;
     }
-    for (auto &u : operand.getUses()) {
-      if (!air::opOrAncestorIsDominantOver(u.getOwner(), op))
-        continue;
-      // An access through a view of the buffer (a subview, a reshape, a cast)
-      // is an access of the buffer. Its indices are the view's, not the
-      // buffer's, so every access through the view counts.
-      if (auto view = dyn_cast<ViewLikeOpInterface>(u.getOwner())) {
-        if (view.getViewSource() == operand) {
-          for (Value result : u.getOwner()->getResults())
-            if (isa<BaseMemRefType>(result.getType()))
-              pushDepsAtCurrentScope(result, op, rw, nullptr,
-                                     /*viaView=*/true);
+    if (auto memcpy = dyn_cast<air::MemcpyInterface>(op)) {
+      if (memcpy.getSrcMemref())
+        appendPatternAccess(memcpy.getSrcMemref(), /*writes=*/false,
+                            memcpy.getMixedSrcOffsets(),
+                            memcpy.getMixedSrcSizes(),
+                            memcpy.getMixedSrcStrides(), nullptr, out);
+      if (memcpy.getDstMemref())
+        appendPatternAccess(memcpy.getDstMemref(), /*writes=*/true,
+                            memcpy.getMixedDstOffsets(),
+                            memcpy.getMixedDstSizes(),
+                            memcpy.getMixedDstStrides(), nullptr, out);
+      return;
+    }
+    // A hierarchy op accesses its memref operands as its body does; its
+    // body is ordered on its own.
+    if (auto hier = dyn_cast<air::HierarchyInterface>(op)) {
+      for (unsigned i = 0; i < hier.getNumKernelOperands(); i++) {
+        Value operand = hier.getKernelOperand(i);
+        if (!isa<BaseMemRefType>(operand.getType()))
           continue;
-        }
+        air::HierarchyArgAccess access =
+            air::getHierarchyArgAccess(hier.getKernelArgument(i));
+        if (access == air::HierarchyArgAccess::None)
+          continue;
+        out.push_back(
+            Access{operand, access == air::HierarchyArgAccess::Write});
       }
-      // A view made in an air.execute reaches its accesses through the
-      // execute's result.
-      if (viaView && isa<air::ExecuteTerminatorOp>(u.getOwner())) {
-        auto exec = cast<air::ExecuteOp>(u.getOwner()->getParentOp());
-        pushDepsAtCurrentScope(exec->getResult(u.getOperandNumber() + 1), op,
-                               rw, nullptr, /*viaView=*/true);
-        continue;
-      }
-      // A get kept synchronous is ordered by the host; a put and get sharing
-      // a transfer are ordered by it (ChannelTransfers).
-      if (transfers.keepSync.contains(u.getOwner()) ||
-          transfers.unordered.contains({u.getOwner(), op.getOperation()}) ||
-          transfers.unordered.contains({op.getOperation(), u.getOwner()}))
-        continue;
-      // If used in MemcpyInterface Op
-      if (auto memcpy =
-              dyn_cast_if_present<air::MemcpyInterface>(u.getOwner())) {
-        partialMemref memcpy_src, memcpy_dst;
-        if (memcpy.getSrcMemref()) {
-          memcpy_src = partialMemref(
-              memcpy.getSrcMemref(), memcpy.getMixedSrcOffsets(),
-              memcpy.getMixedSrcSizes(), memcpy.getMixedSrcStrides());
-        }
-        if (memcpy.getDstMemref()) {
-          memcpy_dst = partialMemref(
-              memcpy.getDstMemref(), memcpy.getMixedDstOffsets(),
-              memcpy.getMixedDstSizes(), memcpy.getMixedDstStrides());
-        }
+      return;
+    }
+    if (auto exec = dyn_cast<air::ExecuteOp>(op)) {
+      for (Operation &inner : exec.getRegion().front().without_terminator())
+        appendOpAccesses(&inner, out);
+      return;
+    }
+    if (isa<air::WaitAllOp>(op))
+      return;
+    for (Region &region : op->getRegions())
+      for (Block &block : region)
+        for (Operation &inner : block)
+          collectAccesses(&inner, out);
+  }
+  SmallVector<Access> getAccesses(Operation *op) {
+    SmallVector<Access> out;
+    collectAccesses(op, out);
+    return out;
+  }
 
-        if (rw == 'r') {
-          if (u.is(memcpy.getSrcMemref())) {
-            if (tile == nullptr) {
-              addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0),
-                                         op);
-            } else if (areEqualIndexPartialMemrefs(tile, &memcpy_src))
-              addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0),
-                                         op);
-          }
-        } else if (rw == 'w') {
-          if (u.is(memcpy.getDstMemref())) {
-            if (tile == nullptr) {
-              addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0),
-                                         op);
-            } else if (areEqualIndexPartialMemrefs(tile, &memcpy_dst) ||
-                       footprintsIntersectInHostMemory(tile, &memcpy_dst))
-              addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0),
-                                         op);
-          }
-        } else {
-          // A write after a write or a read: as for a read after a write,
-          // footprints that start apart may still share elements.
-          if (tile == nullptr) {
-            addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0), op);
-          } else if (u.is(memcpy.getDstMemref())) {
-            if (areEqualIndexPartialMemrefs(tile, &memcpy_dst) ||
-                footprintsIntersectInHostMemory(tile, &memcpy_dst))
-              addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0),
-                                         op);
-          } else if (u.is(memcpy.getSrcMemref())) {
-            if (areEqualIndexPartialMemrefs(tile, &memcpy_src) ||
-                footprintsIntersectInHostMemory(tile, &memcpy_src))
-              addAsyncDepToGraphIfNew<T>(memcpy.getOperation()->getResult(0),
-                                         op);
-          }
-        }
-      }
+  // Whether `a` and `b` are proven to differ. Across iterations, only values
+  // that do not change from one iteration of `carriedLoop` to the next are
+  // compared.
+  bool provenDifferent(Value a, Value b, bool sameIteration) {
+    std::optional<int64_t> ca = getConstantIntValue(a);
+    std::optional<int64_t> cb = getConstantIntValue(b);
+    if (ca && cb)
+      return *ca != *cb;
+    if (!sameIteration && carriedLoop &&
+        (!isLoopInvariant(a, carriedLoop) || !isLoopInvariant(b, carriedLoop)))
+      return false;
+    if (!a.getType().isIndex() || !b.getType().isIndex())
+      return false;
+    FailureOr<bool> equal = ValueBoundsConstraintSet::areEqual(a, b);
+    return succeeded(equal) && !*equal;
+  }
 
-      // If used in a linalg op
-      else if (auto linalgop =
-                   mlir::dyn_cast_if_present<linalg::LinalgOp>(u.getOwner())) {
-        if (auto ar =
-                dyn_cast_if_present<air::ExecuteOp>(linalgop->getParentOp())) {
-          if (rw == 'r') {
-            if (u.getOperandNumber() <
-                linalgop.getNumDpsInputs() + linalgop.getNumDpsInits())
-              addAsyncDepToGraphIfNew<T>(ar.getResult(0), op);
-          } else if (rw == 'w') {
-            if (u.getOperandNumber() >= linalgop.getNumDpsInputs() &&
-                u.getOperandNumber() - linalgop.getNumDpsInputs() <
-                    linalgop.getNumDpsInits())
-              addAsyncDepToGraphIfNew<T>(ar.getResult(0), op);
-          } else {
-            addAsyncDepToGraphIfNew<T>(ar.getResult(0), op);
-          }
-        }
-      }
+  bool provenDifferentSubChannels(air::ChannelInterface a,
+                                  air::ChannelInterface b, bool sameIteration) {
+    auto ia = a.getIndices(), ib = b.getIndices();
+    if (ia.size() != ib.size())
+      return false;
+    return llvm::any_of(llvm::zip(ia, ib), [&](auto p) {
+      return provenDifferent(std::get<0>(p), std::get<1>(p), sameIteration);
+    });
+  }
 
-      // If used in hierarchy op
-      else if (auto hier =
-                   dyn_cast_if_present<air::HierarchyInterface>(u.getOwner())) {
-        // check if the use inside hierarchy op matches with the tracing mode (r
-        // or w)
-        for (unsigned hier_argument_id = 0;
-             hier_argument_id < hier.getNumKernelOperands();
-             hier_argument_id++) {
-          if (u.is(hier.getKernelOperand(hier_argument_id))) {
-            air::HierarchyArgAccess access = air::getHierarchyArgAccess(
-                hier.getKernelArgument(hier_argument_id));
-            if (access == air::HierarchyArgAccess::Write ||
-                (access == air::HierarchyArgAccess::Read && rw == 'n')) {
-              addAsyncDepToGraphIfNew<T>(hier->getResult(0), op);
-            }
-          }
-        }
-      }
+  // `y - x`, if it is a known constant. Across iterations, only for values
+  // that do not change from one iteration of `carriedLoop` to the next.
+  std::optional<int64_t> constantDelta(OpFoldResult x, OpFoldResult y,
+                                       bool sameIteration) {
+    std::optional<int64_t> cx = getConstantIntValue(x);
+    std::optional<int64_t> cy = getConstantIntValue(y);
+    if (cx && cy)
+      return *cy - *cx;
+    auto vx = dyn_cast<Value>(x), vy = dyn_cast<Value>(y);
+    if (!vx || !vy || !vx.getType().isIndex() || !vy.getType().isIndex())
+      return std::nullopt;
+    if (!sameIteration && carriedLoop &&
+        (!isLoopInvariant(vx, carriedLoop) ||
+         !isLoopInvariant(vy, carriedLoop)))
+      return std::nullopt;
+    FailureOr<int64_t> delta =
+        ValueBoundsConstraintSet::computeConstantDelta(vy, vx);
+    if (failed(delta))
+      return std::nullopt;
+    return *delta;
+  }
 
-      // If used in an unknown op
-      else {
-        if (auto ar = dyn_cast_if_present<air::ExecuteOp>(
-                u.getOwner()->getParentOp()))
-          addAsyncDepToGraphIfNew<T>(ar.getResult(0), op);
+  // Whether two access patterns on one buffer may touch a common element.
+  bool patternsMayOverlap(const Pattern &a, const Pattern &b,
+                          bool sameIteration) {
+    if (a.offsets.empty() || b.offsets.empty())
+      return true;
+    // Patterns with the same constant strides and constant sizes, whose
+    // offsets differ by constants: compare one with the other moved by the
+    // differences.
+    unsigned rank = a.offsets.size();
+    if (b.offsets.size() == rank && a.sizes.size() == rank &&
+        b.sizes.size() == rank && a.strides.size() == rank &&
+        b.strides.size() == rank) {
+      Builder b0(&getContext());
+      SmallVector<OpFoldResult> zeros, deltas;
+      bool translated = true;
+      for (unsigned d = 0; d < rank && translated; ++d) {
+        std::optional<int64_t> sa = getConstantIntValue(a.strides[d]);
+        std::optional<int64_t> sb = getConstantIntValue(b.strides[d]);
+        std::optional<int64_t> delta =
+            constantDelta(a.offsets[d], b.offsets[d], sameIteration);
+        if (!sa || !sb || *sa != *sb || !getConstantIntValue(a.sizes[d]) ||
+            !getConstantIntValue(b.sizes[d]) || !delta) {
+          translated = false;
+          break;
+        }
+        zeros.push_back(b0.getIndexAttr(0));
+        deltas.push_back(b0.getIndexAttr(*delta));
       }
+      if (translated)
+        return air::accessesIntersect(zeros, a.sizes, a.strides, deltas,
+                                      b.sizes, b.strides)
+            .value_or(true);
+    }
+    // Ranges over all the values the offsets take.
+    return air::accessesIntersect(a.offsets, a.sizes, a.strides, b.offsets,
+                                  b.sizes, b.strides)
+        .value_or(true);
+  }
+
+  // Whether `a` and `b` are proven not to alias: by alias analysis, or as two
+  // different arguments of a function (MLIR-AIR's assumption).
+  bool provenNoAlias(Value a, Value b) {
+    if (aliasAnalysis->alias(a, b).isNo())
+      return true;
+    Value ra = air::resolveBufferRoot(a), rb = air::resolveBufferRoot(b);
+    auto isFuncArg = [](Value v) {
+      auto arg = dyn_cast<BlockArgument>(v);
+      return arg && isa<func::FuncOp>(arg.getOwner()->getParentOp());
+    };
+    return ra != rb && isFuncArg(ra) && isFuncArg(rb);
+  }
+
+  bool mayOverlap(const Access &a, const Access &b, bool sameIteration) {
+    if (a.value == b.value)
+      return patternsMayOverlap(Pattern{a.offsets, a.sizes, a.strides},
+                                Pattern{b.offsets, b.sizes, b.strides},
+                                sameIteration);
+    if (provenNoAlias(a.value, b.value))
+      return false;
+    Value root = getRoot(a.value);
+    if (root != getRoot(b.value))
+      return true;
+    Builder builder(&getContext());
+    std::optional<Pattern> pa = getPatternOnRoot(a, root, builder);
+    std::optional<Pattern> pb = getPatternOnRoot(b, root, builder);
+    if (pa && pb)
+      return patternsMayOverlap(*pa, *pb, sameIteration);
+    // Two subviews of the same source in the same iteration: compare their
+    // slices symbolically.
+    auto subviewA = a.value.getDefiningOp<memref::SubViewOp>();
+    auto subviewB = b.value.getDefiningOp<memref::SubViewOp>();
+    if (sameIteration && a.offsets.empty() && b.offsets.empty() && subviewA &&
+        subviewB && subviewA.getSource() == subviewB.getSource()) {
+      FailureOr<bool> overlapping =
+          ValueBoundsConstraintSet::areOverlappingSlices(
+              &getContext(), HyperrectangularSlice(subviewA),
+              HyperrectangularSlice(subviewB));
+      if (succeeded(overlapping) && !*overlapping)
+        return false;
+    }
+    return true;
+  }
+
+  bool conflict(const Access &a, const Access &b, bool sameIteration) {
+    // Two endpoints in the same direction that may be on the same
+    // sub-channel. The sub-channel access conflicts with nothing else.
+    if (a.onChannel || b.onChannel) {
+      if (!a.onChannel || !b.onChannel)
+        return false;
+      auto ca = cast<air::ChannelInterface>(a.endpoint);
+      auto cb = cast<air::ChannelInterface>(b.endpoint);
+      if (ca.getChanName() != cb.getChanName() ||
+          isa<air::ChannelPutOp>(a.endpoint) !=
+              isa<air::ChannelPutOp>(b.endpoint))
+        return false;
+      return !provenDifferentSubChannels(ca, cb, sameIteration);
+    }
+    if (!a.writes && !b.writes)
+      return false;
+    if (!a.value || !b.value)
+      return true;
+    if (!mayOverlap(a, b, sameIteration))
+      return false;
+    // A put and a get that are the two ends of one transfer: the transfer
+    // orders their accesses element by element (ChannelTransfers).
+    if (a.endpoint && b.endpoint &&
+        (transfers.unordered.contains({a.endpoint, b.endpoint}) ||
+         transfers.unordered.contains({b.endpoint, a.endpoint})))
+      return false;
+    return true;
+  }
+
+  bool conflict(ArrayRef<Access> a, ArrayRef<Access> b, bool sameIteration) {
+    for (const Access &x : a)
+      for (const Access &y : b)
+        if (conflict(x, y, sameIteration))
+          return true;
+    return false;
+  }
+
+  // The tokens of the nodes in `earlier`, and of the earlier iterations of the
+  // enclosing loops, that `accesses` conflict with.
+  void collectConflictDeps(ArrayRef<Node> earlier, ArrayRef<Access> accesses,
+                           SetVector<Value> &deps) {
+    if (accesses.empty())
+      return;
+    for (const Node &node : earlier)
+      if (node.token && !node.accesses.empty() &&
+          conflict(node.accesses, accesses, /*sameIteration=*/true))
+        deps.insert(node.token);
+    for (const Carried &c : carriedLoops) {
+      carriedLoop = c.loop;
+      if (conflict(accesses, c.accesses, /*sameIteration=*/false))
+        deps.insert(c.token);
+      carriedLoop = nullptr;
     }
   }
 
-  template <typename T>
-  void traceDeps(SmallVector<partialMemref, 1> operands, T sink_air_op,
-                 std::string dep_type) {
-
-    char dep_tracing_mode = 'n';
-    if (dep_type == "RAW")
-      dep_tracing_mode = 'w';
-    else if (dep_type == "WAW/WAR")
-      dep_tracing_mode = 'n';
-    else
-      sink_air_op->emitOpError("unknown dependency type");
-
-    // Detect deps
-    for (auto operand : operands) {
-      // Trace the defining op of sink op, RAW
-      pushDefiningOpAsDep<T>(operand.memrefValue, sink_air_op);
-
-      // If sink op and operand's use are under the same scope
-      pushDepsAtCurrentScope<T>(operand.memrefValue, sink_air_op,
-                                dep_tracing_mode, &operand);
-
-      // If the operand is a view, the accesses of its source buffer count
-      // too: a subview's tile of the source, or all of it for other views
-      // (reshapes, casts).
-      if (auto subview =
-              operand.memrefValue.getDefiningOp<memref::SubViewOp>()) {
-        partialMemref subview_tile(
-            subview.getSource(), subview.getMixedOffsets(),
-            subview.getMixedSizes(), subview.getMixedStrides());
-        SmallVector<partialMemref, 1> subview_operands = {subview_tile};
-        traceDeps<T>(subview_operands, sink_air_op, dep_type);
-      } else if (auto view =
-                     operand.memrefValue.getDefiningOp<ViewLikeOpInterface>()) {
-        if (isa<BaseMemRefType>(view.getViewSource().getType())) {
-          SmallVector<partialMemref, 1> source_operands = {
-              partialMemref(view.getViewSource())};
-          traceDeps<T>(source_operands, sink_air_op, dep_type);
-        }
-      }
-    }
-  }
-
-  template <typename T>
-  void traceTileIndices(T sink_air_op) {
-    // The op's offsets, sizes, strides and scalar operands are among the
-    // values this walk starts from.
-    // A value bare ops compute from an air.execute's results (index
-    // arithmetic, views, metadata) is ready only once that execute is done:
-    // the op using it waits for the execute, through the bare ops.
+  // The tokens of the air.execute ops whose results `op` uses, directly or
+  // through ops that are not async (index arithmetic, views).
+  void collectDataDeps(Operation *op, SetVector<Value> &deps) {
     llvm::SetVector<Value> used;
-    if (auto exec = dyn_cast<air::ExecuteOp>(sink_air_op.getOperation()))
+    if (auto exec = dyn_cast<air::ExecuteOp>(op))
       getUsedValuesDefinedAbove(exec.getRegion(), used);
     else
-      used.insert(sink_air_op->operand_begin(), sink_air_op->operand_end());
+      used.insert(op->operand_begin(), op->operand_end());
     llvm::SmallPtrSet<Value, 8> seen;
     SmallVector<Value> work(used.begin(), used.end());
     while (!work.empty()) {
@@ -1520,8 +1477,8 @@ private:
       Operation *def = v.getDefiningOp();
       if (!def)
         continue;
-      if (isa<air::ExecuteOp>(def)) {
-        pushTileIndexAsDep<T>(v, sink_air_op);
+      if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
+        deps.insert(exec.getAsyncToken());
         continue;
       }
       if (air::isAsyncOp(def) || def->getNumRegions())
@@ -1530,62 +1487,326 @@ private:
     }
   }
 
-  //===----------------------------------------------------------------------===//
-  // SCF for loop-carried dependency
-  //===----------------------------------------------------------------------===//
-
-  air::WaitAllOp insertWaitAllOpBeforeLoopYield(
-      OpBuilder &builder, Region &region,
-      SmallVector<Value, 1> yielded_tokens_in_loop_op) {
-    // Create one wait_all event at the end of current loop body, BEFORE the
-    // terminator Output token of wait_all shall be yielded
-    if (region.front().mightHaveTerminator()) {
-      builder.setInsertionPoint(region.front().getTerminator());
-    } else {
-      builder.setInsertionPointToEnd(&region.front());
+  // Whether token `from` waits for token `target`, through the dependencies
+  // of the ops producing it. Gives up (false) after `budget` steps.
+  bool waitsFor(Value from, Value target, llvm::DenseMap<Value, bool> &memo,
+                unsigned &budget) {
+    if (from == target)
+      return true;
+    if (budget == 0)
+      return false;
+    --budget;
+    auto [it, fresh] = memo.try_emplace(from, false);
+    if (!fresh)
+      return it->second;
+    Operation *def = from.getDefiningOp();
+    bool waits = false;
+    if (auto async = dyn_cast_if_present<air::AsyncOpInterface>(def)) {
+      for (Value dep : async.getAsyncDependencies())
+        if ((waits = waitsFor(dep, target, memo, budget)))
+          break;
+    } else if (auto forOp = dyn_cast_if_present<scf::ForOp>(def)) {
+      unsigned k = cast<OpResult>(from).getResultNumber();
+      waits = waitsFor(forOp.getInitArgs()[k], target, memo, budget);
+    } else if (auto par = dyn_cast_if_present<scf::ParallelOp>(def)) {
+      unsigned k = cast<OpResult>(from).getResultNumber();
+      waits = waitsFor(par.getInitVals()[k], target, memo, budget);
+    } else if (def && isBranch(def)) {
+      unsigned k = cast<OpResult>(from).getResultNumber();
+      waits = llvm::all_of(def->getRegions(), [&](Region &r) {
+        return !r.empty() && waitsFor(r.front().getTerminator()->getOperand(k),
+                                      target, memo, budget);
+      });
     }
-    air::WaitAllOp wait_all_op_yielded =
-        air::WaitAllOp::create(builder, builder.getUnknownLoc(),
-                               air::AsyncTokenType::get(builder.getContext()),
-                               yielded_tokens_in_loop_op);
-    wait_all_op_yielded->setAttr(
-        "id",
-        mlir::IntegerAttr::get(mlir::IntegerType::get(builder.getContext(), 32),
-                               ++WaitAllOpID));
-    return wait_all_op_yielded;
+    memo[from] = waits;
+    return waits;
   }
 
-  template <typename T>
-  air::WaitAllOp
-  insertWaitAllOpAtLoopBegin(OpBuilder &builder, T loop_op,
-                             SmallVector<Value, 4> incoming_tokens,
-                             SmallVector<Value, 4> constants) {
-    // Create a new wait_all event before the for op which collects the incoming
-    // deps. Output token of wait_all shall be the iter_arg of for op.
-    builder.setInsertionPoint(loop_op);
-    air::WaitAllOp wait_all_op_before_loop = air::WaitAllOp::create(
-        builder, builder.getUnknownLoc(),
-        air::AsyncTokenType::get(loop_op->getContext()), incoming_tokens);
-    wait_all_op_before_loop->setAttr(
-        "id",
-        mlir::IntegerAttr::get(
-            mlir::IntegerType::get(loop_op->getContext(), 32), ++WaitAllOpID));
-
-    return wait_all_op_before_loop;
+  // Drops the tokens another one of `tokens` waits for.
+  SmallVector<Value> pruneTokens(ArrayRef<Value> tokens) {
+    SmallVector<Value> kept;
+    for (Value t : tokens) {
+      if (llvm::is_contained(kept, t))
+        continue;
+      bool implied = llvm::any_of(tokens, [&](Value other) {
+        if (other == t)
+          return false;
+        llvm::DenseMap<Value, bool> memo;
+        unsigned budget = 4096;
+        return waitsFor(other, t, memo, budget);
+      });
+      if (!implied)
+        kept.push_back(t);
+    }
+    return kept;
   }
 
-  scf::ForOp convertScfForToAsync(RewriterBase &rewriter, scf::ForOp loop_op,
-                                  air::WaitAllOp wait_all_op_before_loop,
-                                  SmallVector<Value, 4> incoming_tokens,
-                                  SmallVector<Value, 4> constants) {
-    // Preserve existing iter_args and add async token as additional iter_arg
-    SmallVector<Value> all_init_args;
-    all_init_args.append(loop_op.getInitArgs().begin(),
-                         loop_op.getInitArgs().end());
-    all_init_args.push_back(wait_all_op_before_loop.getResult(0));
+  void addDeps(Operation *op, const SetVector<Value> &deps) {
+    auto async = cast<air::AsyncOpInterface>(op);
+    SmallVector<Value> all(async.getAsyncDependencies());
+    llvm::append_range(all, deps);
+    // The new dependencies go first, the carried tokens before the others,
+    // each group in the order found.
+    SmallVector<Value> added;
+    for (Value dep : pruneTokens(all))
+      if (!llvm::is_contained(async.getAsyncDependencies(), dep))
+        added.push_back(dep);
+    std::stable_partition(added.begin(), added.end(),
+                          [](Value v) { return isa<BlockArgument>(v); });
+    for (Value dep : llvm::reverse(added))
+      async.addAsyncDependency(dep);
+  }
 
+  // An air.wait_all that fires once all `tokens` have, for a loop or branch to
+  // yield. Later passes expect a loop to yield an air.wait_all, even of one
+  // token.
+  Value join(OpBuilder &builder, Location loc, ArrayRef<Value> tokens) {
+    return createWaitAll(builder, loc, pruneTokens(tokens)).getAsyncToken();
+  }
+
+  // The tokens of `nodes` that the token of the loop or branch holding them
+  // covers: not the allocations, and in an scf.for not the frees of buffers
+  // allocated in its body (no later iteration and nothing after the loop
+  // accesses them), which are replaced by what they wait for.
+  SmallVector<Value> getCoveredTokens(ArrayRef<Node> nodes,
+                                      scf::ForOp loop = nullptr) {
+    SmallVector<Value> tokens;
+    for (const Node &node : nodes) {
+      if (!node.token)
+        continue;
+      Operation *def = node.token.getDefiningOp();
+      if (isAllocExecute(def))
+        continue;
+      if (auto dealloc = getDeallocInExecute(def); dealloc && loop) {
+        Operation *buffer = dealloc.getMemref().getDefiningOp();
+        if (buffer && loop->isProperAncestor(buffer)) {
+          llvm::append_range(tokens,
+                             cast<air::ExecuteOp>(def).getAsyncDependencies());
+          continue;
+        }
+      }
+      tokens.push_back(node.token);
+    }
+    return tokens;
+  }
+
+  // Whether `op` holds an op that this pass made async.
+  bool holdsCreated(Operation *op) {
+    return op
+        ->walk([&](Operation *inner) {
+          return inner != op && created.contains(inner)
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        })
+        .wasInterrupted();
+  }
+  // Whether `op` holds an async op that the token of a loop or branch around
+  // it has to cover: not only allocations.
+  bool holdsCoveredOp(Operation *op) {
+    return op
+        ->walk([&](Operation *inner) {
+          return inner != op && air::isAsyncOp(inner) && !isAllocExecute(inner)
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        })
+        .wasInterrupted();
+  }
+
+  // Processes the ops of `block` in program order. `visible` holds the nodes
+  // before the block whose tokens can be used in it; the nodes of the block
+  // are appended to `local`.
+  LogicalResult processBlock(Block &block, ArrayRef<Node> visible,
+                             SmallVectorImpl<Node> &local) {
+    SmallVector<Operation *> ops;
+    for (Operation &op : block.without_terminator())
+      ops.push_back(&op);
+
+    for (Operation *op : ops) {
+      SmallVector<Node> earlier(visible);
+      llvm::append_range(earlier, local);
+
+      if (transfers.keepSync.contains(op))
+        continue;
+      if (auto hier = dyn_cast<air::HierarchyInterface>(op)) {
+        if (failed(processHierarchy(hier, earlier, local)))
+          return failure();
+        continue;
+      }
+      if (isInputAsync(op)) {
+        if (failed(processInputAsync(op, earlier, local)))
+          return failure();
+        continue;
+      }
+      if (placeholders.contains(op))
+        continue;
+      if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+        if (failed(created.contains(op) ? processFor(forOp, earlier, local)
+                                        : processUncovered(op, earlier)))
+          return failure();
+        continue;
+      }
+      if (auto par = dyn_cast<scf::ParallelOp>(op)) {
+        if (failed(created.contains(op) ? processParallel(par, earlier, local)
+                                        : processUncovered(op, earlier)))
+          return failure();
+        continue;
+      }
+      if (isBranch(op)) {
+        if (failed(created.contains(op) ? processBranch(op, earlier, local)
+                                        : processUncovered(op, earlier)))
+          return failure();
+        continue;
+      }
+      if (created.contains(op)) {
+        SmallVector<Access> accesses = getAccesses(op);
+        SetVector<Value> deps;
+        collectConflictDeps(earlier, accesses, deps);
+        collectDataDeps(op, deps);
+        // An air.execute's results have one location for all the iterations
+        // of the loops around it: it waits for the earlier iterations, which
+        // may still read them.
+        if (isa<air::ExecuteOp>(op) && op->getNumResults() > 1 &&
+            !isAllocExecute(op))
+          for (const Carried &c : carriedLoops)
+            deps.insert(c.token);
+        addDeps(op, deps);
+        local.push_back(Node{air::getAsyncTokenFromOp(op), accesses});
+        continue;
+      }
+      if (op->getNumRegions() && holdsCreated(op))
+        return emitUnsupported(op);
+    }
+    return success();
+  }
+
+  LogicalResult emitUnsupported(Operation *op) {
+    if (isa<RegionBranchOpInterface>(op))
+      return op->emitOpError("unknown RegionBranchOpInterface op type. "
+                             "Currently supports scf.if / affine.if / "
+                             "scf.index_switch.");
+    return op->emitOpError(
+        "holds async operations, and is not supported by air-dependency");
+  }
+
+  // A loop or branch whose body holds only allocations: it stays synchronous,
+  // and its body is ordered against the ops before it.
+  LogicalResult processUncovered(Operation *op, ArrayRef<Node> earlier) {
+    for (Region &region : op->getRegions())
+      for (Block &block : region) {
+        SmallVector<Node> nodes;
+        if (failed(processBlock(block, earlier, nodes)))
+          return failure();
+      }
+    return success();
+  }
+
+  // An op async in the input keeps its dependencies, and is ordered like the
+  // others: it depends on the earlier ops it conflicts with, and the later ops
+  // that conflict with it depend on it. A loop or branch async in the input
+  // must cover the work inside it.
+  LogicalResult processInputAsync(Operation *op, ArrayRef<Node> earlier,
+                                  SmallVectorImpl<Node> &local) {
+    Value token = air::getAsyncTokenFromOp(op);
+    if (isa<scf::ForOp, scf::ParallelOp>(op) || isBranch(op)) {
+      if (failed(adoptAsyncOp(op, isBranch(op)
+                                      ? "already yields an async token"
+                                      : "already carries an async token")))
+        return failure();
+      for (Region &region : op->getRegions())
+        for (Block &block : region) {
+          SmallVector<Node> nodes;
+          if (failed(processBlock(block, earlier, nodes)))
+            return failure();
+        }
+      local.push_back(Node{token, getAccesses(op)});
+      return success();
+    }
+    if (isa<air::AsyncOpInterface>(op)) {
+      SmallVector<Access> accesses = getAccesses(op);
+      SetVector<Value> deps;
+      collectConflictDeps(earlier, accesses, deps);
+      collectDataDeps(op, deps);
+      addDeps(op, deps);
+      local.push_back(Node{token, accesses});
+      return success();
+    }
+    if (op->getNumRegions() && holdsCreated(op))
+      return emitUnsupported(op);
+    return success();
+  }
+
+  LogicalResult processHierarchy(air::HierarchyInterface hier,
+                                 ArrayRef<Node> earlier,
+                                 SmallVectorImpl<Node> &local) {
+    Operation *op = hier.getOperation();
+    SmallVector<Access> accesses = getAccesses(op);
+    if (air::getAsyncTokenFromOp(op)) {
+      SetVector<Value> deps;
+      collectConflictDeps(earlier, accesses, deps);
+      collectDataDeps(op, deps);
+      addDeps(op, deps);
+    }
+    // The body is isolated from above: it is ordered on its own.
+    SmallVector<Carried> outer = std::move(carriedLoops);
+    carriedLoops.clear();
+    SmallVector<Node> nodes;
+    LogicalResult result = processBlock(hier.getBody().front(), {}, nodes);
+    carriedLoops = std::move(outer);
+    if (failed(result))
+      return failure();
+    if (Value token = air::getAsyncTokenFromOp(op))
+      local.push_back(Node{token, accesses});
+    return success();
+  }
+
+  //===--------------------------------------------------------------------===//
+  // Loops and branches in the async form
+  //===--------------------------------------------------------------------===//
+
+  // The air.wait_all ops processBlock does not order: the initial tokens of
+  // the loops put in the async form, and the tokens standing in a branch
+  // region's terminator until the region is processed (one that is left is a
+  // token that has fired).
+  llvm::SmallPtrSet<Operation *, 8> placeholders;
+
+  // Puts the loops and branches of `f` that hold async ops into their async
+  // form, innermost first, with tokens processBlock fills in: an scf.for
+  // carries a token through a new iter_arg (yielded as it is), an
+  // scf.parallel reduces one (its initial token), a branch yields one (a
+  // placeholder). Done before any access is collected, so the accesses name
+  // the values of the final loops.
+  LogicalResult prepareLoopsAndBranches(func::FuncOp f) {
+    SmallVector<Operation *> ops;
+    f.walk([&](Operation *op) {
+      if ((isa<scf::ForOp, scf::ParallelOp>(op) || isBranch(op)) &&
+          !op->getParentOfType<air::ExecuteOp>())
+        ops.push_back(op);
+    });
+    for (Operation *op : ops) {
+      if (isInputAsync(op) || !holdsCoveredOp(op))
+        continue;
+      if (auto forOp = dyn_cast<scf::ForOp>(op))
+        prepareFor(forOp);
+      else if (auto par = dyn_cast<scf::ParallelOp>(op)) {
+        if (par.getNumReductions() != 0)
+          return par->emitOpError("currently only supporting input "
+                                  "scf::ParallelOp with no reductions");
+        prepareParallel(par);
+      } else
+        prepareBranch(op);
+    }
+    return success();
+  }
+
+  void prepareFor(scf::ForOp loop_op) {
+    OpBuilder builder(loop_op);
+    air::WaitAllOp initOp = createWaitAll(builder, loop_op.getLoc(), {});
+    placeholders.insert(initOp);
+    Value init = initOp.getAsyncToken();
+    SmallVector<Value> all_init_args(loop_op.getInitArgs());
+    all_init_args.push_back(init);
     scf::ForOp new_loop_op = scf::ForOp::create(
-        rewriter, loop_op.getLoc(), loop_op.getLowerBound(),
+        builder, loop_op.getLoc(), loop_op.getLowerBound(),
         loop_op.getUpperBound(), loop_op.getStep(), all_init_args,
         /*bodyBuilder=*/nullptr, loop_op.getUnsignedCmp());
     new_loop_op->setDiscardableAttrs(loop_op->getDiscardableAttrDictionary());
@@ -1595,996 +1816,229 @@ private:
     auto &body = loop_op.getBody()->getOperations();
     bb.splice(bb.begin(), body, body.begin(), body.end());
 
-    // Replace old induction variable and existing iter_args
-    auto iv = loop_op.getInductionVar();
-    iv.replaceAllUsesWith(new_loop_op.getInductionVar());
-
-    for (unsigned i = 0; i < loop_op.getRegionIterArgs().size(); i++) {
+    loop_op.getInductionVar().replaceAllUsesWith(new_loop_op.getInductionVar());
+    for (unsigned i = 0; i < loop_op.getRegionIterArgs().size(); i++)
       loop_op.getRegionIterArgs()[i].replaceAllUsesWith(
           new_loop_op.getRegionIterArgs()[i]);
-    }
-
-    rewriter.setInsertionPointToStart(new_loop_op.getBody());
-    for (auto c : constants) {
-      replaceAllUsesInRegionWith(
-          c, rewriter.clone(*c.getDefiningOp())->getResult(0),
-          new_loop_op.getRegion());
-    }
-
-    // Get the async token iter_arg (now the last one since we appended it)
-    Value asyncTokenIterArg =
-        air::getLoopCarriedTokenFromScfOp(new_loop_op, "argument");
-
-    for (Value v : incoming_tokens) {
-      replaceAllUsesInRegionWith(v, asyncTokenIterArg, new_loop_op.getRegion());
-    }
-
-    // Connect sources in loop body with iter_args
-    for (auto async_op : new_loop_op.getOps<air::AsyncOpInterface>()) {
-      if (!isNotLoopCarriedOp(async_op)) {
-        addAsyncDependencyIfNew(async_op, asyncTokenIterArg);
-      }
-    }
-    // Ops in the regions of a branch op in the body run in the body's
-    // iterations too.
-    std::function<void(Operation *)> connectBranch = [&](Operation *branch) {
-      for (Region &r : branch->getRegions()) {
-        if (r.empty())
-          continue;
-        for (Operation &child : r.front()) {
-          if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(child))
-            connectBranch(&child);
-          else if (auto async_op = dyn_cast<air::AsyncOpInterface>(child))
-            if (!isNotLoopCarriedOp(async_op))
-              addAsyncDependencyIfNew(async_op, asyncTokenIterArg);
-        }
-      }
-    };
-    for (Operation &child : *new_loop_op.getBody())
-      if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(child))
-        connectBranch(&child);
-
-    return new_loop_op;
-  }
-
-  scf::ParallelOp convertScfParToAsync(RewriterBase &rewriter,
-                                       scf::ParallelOp loop_op,
-                                       air::WaitAllOp wait_all_op_before_loop,
-                                       SmallVector<Value, 4> incoming_tokens,
-                                       SmallVector<Value, 4> constants) {
-    if (loop_op.getNumReductions() != 0)
-      loop_op->emitOpError(
-          "currently only supporting input scf::ParallelOp with no reductions");
-
-    // Create new parallel op with init_val.
-    SmallVector<Value, 4> merged_incoming_token;
-    merged_incoming_token.push_back(wait_all_op_before_loop.getResult(0));
-    scf::ParallelOp new_loop_op = scf::ParallelOp::create(
-        rewriter, loop_op.getLoc(), loop_op.getLowerBound(),
-        loop_op.getUpperBound(), loop_op.getStep(), merged_incoming_token);
-
-    if (auto attr = loop_op->getAttrOfType<StringAttr>(
-            SymbolTable::getSymbolAttrName()))
-      new_loop_op->setAttr(SymbolTable::getSymbolAttrName(), attr);
-    if (auto attr = loop_op->getAttr("loop_annotation"))
-      new_loop_op->setAttr("loop_annotation", attr);
-    if (auto attr = loop_op->getAttr("air.disable_ping_pong"))
-      new_loop_op->setAttr("air.disable_ping_pong", attr);
-
-    // Splice the operations inside loop op
-    auto &bb = new_loop_op.getBody()->getOperations();
-    auto &body = loop_op.getBody()->getOperations();
-    bb.splice(bb.begin(), body, body.begin(), --body.end());
-
-    for (unsigned i = 0; i < loop_op.getInductionVars().size(); i++) {
-      auto iv_old = loop_op.getInductionVars()[i];
-      auto iv_new = new_loop_op.getInductionVars()[i];
-      iv_old.replaceAllUsesWith(iv_new);
-    }
-
-    rewriter.setInsertionPointToStart(new_loop_op.getBody());
-    for (auto c : constants) {
-      replaceAllUsesInRegionWith(
-          c, rewriter.clone(*c.getDefiningOp())->getResult(0),
-          new_loop_op.getRegion());
-    }
-
-    for (Value v : incoming_tokens) {
-      replaceAllUsesInRegionWith(v, new_loop_op.getInitVals()[0],
-                                 new_loop_op.getRegion());
-    }
-
-    // Connect sources in loop body with init_val
-    for (auto async_execute_op : new_loop_op.getOps<air::ExecuteOp>()) {
-      if (async_execute_op.getAsyncDependencies().size() == 0) {
-        async_execute_op.addAsyncDependency(new_loop_op.getInitVals()[0]);
-      }
-    }
-    for (auto dma_op : new_loop_op.getOps<air::DmaMemcpyNdOp>()) {
-      auto async_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-          dma_op.getOperation());
-      if (async_op.getAsyncDependencies().size() == 0) {
-        async_op.addAsyncDependency(new_loop_op.getInitVals()[0]);
-      }
-    }
-    for (auto channel_op : new_loop_op.getOps<air::ChannelInterface>()) {
-      auto async_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-          channel_op.getOperation());
-      if (async_op.getAsyncDependencies().size() == 0) {
-        async_op.addAsyncDependency(new_loop_op.getInitVals()[0]);
-      }
-    }
-    for (auto hier_op : new_loop_op.getOps<air::HierarchyInterface>()) {
-      auto async_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-          hier_op.getOperation());
-      if (async_op.getAsyncDependencies().size() == 0) {
-        async_op.addAsyncDependency(new_loop_op.getInitVals()[0]);
-      }
-    }
-
-    return new_loop_op;
-  }
-
-  scf::IfOp convertScfIfToAsync(RewriterBase &rewriter, scf::IfOp branch_op) {
-    // Create new if op with its results and a yielded async token.
-    SmallVector<Type> yielded_tys(branch_op.getResultTypes());
-    yielded_tys.push_back(air::AsyncTokenType::get(rewriter.getContext()));
-    scf::IfOp new_branch_op = scf::IfOp::create(
-        rewriter, branch_op.getLoc(), yielded_tys, branch_op.getCondition(),
-        /*withElseRegion*/ true);
-
-    if (auto attr = branch_op->getAttrOfType<StringAttr>(
-            SymbolTable::getSymbolAttrName()))
-      new_branch_op->setAttr(SymbolTable::getSymbolAttrName(), attr);
-
-    spliceBranchRegions<scf::YieldOp>(rewriter, branch_op, new_branch_op);
-    return new_branch_op;
-  }
-
-  // Splice old_op's regions (without their terminators) into new_op's, yield
-  // what each yielded, and replace old_op's results with new_op's leading ones;
-  // insertLoopCarriedDepsInRegion appends the async token to the yields.
-  template <typename YieldT>
-  void spliceBranchRegions(RewriterBase &rewriter, Operation *old_op,
-                           Operation *new_op) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    for (auto [o_r, n_r] :
-         llvm::zip_equal(old_op->getRegions(), new_op->getRegions())) {
-      if (o_r.empty() || n_r.empty())
-        continue;
-      auto &bb = n_r.front().getOperations();
-      auto &body = o_r.front().getOperations();
-      bb.splice(bb.begin(), body, body.begin(), --body.end());
-      if (old_op->getNumResults()) {
-        rewriter.setInsertionPointToEnd(&n_r.front());
-        YieldT::create(rewriter, old_op->getLoc(),
-                       o_r.front().getTerminator()->getOperands());
-      }
-    }
-    for (auto [o, n] : llvm::zip(old_op->getResults(), new_op->getResults()))
-      rewriter.replaceAllUsesWith(o, n);
-  }
-
-  affine::AffineIfOp convertAffineIfToAsync(RewriterBase &rewriter,
-                                            affine::AffineIfOp branch_op) {
-    // Create new if op with its results and a yielded async token.
-    SmallVector<Type> yielded_tys(branch_op.getResultTypes());
-    yielded_tys.push_back(air::AsyncTokenType::get(rewriter.getContext()));
-    affine::AffineIfOp new_branch_op = affine::AffineIfOp::create(
-        rewriter, branch_op.getLoc(), yielded_tys, branch_op.getIntegerSet(),
-        branch_op.getOperands(),
-        /*withElseRegion*/ true);
-
-    if (auto attr = branch_op->getAttrOfType<StringAttr>(
-            SymbolTable::getSymbolAttrName()))
-      new_branch_op->setAttr(SymbolTable::getSymbolAttrName(), attr);
-
-    spliceBranchRegions<affine::AffineYieldOp>(rewriter, branch_op,
-                                               new_branch_op);
-    return new_branch_op;
-  }
-
-  scf::IndexSwitchOp
-  convertScfIndexSwitchToAsync(RewriterBase &rewriter,
-                               scf::IndexSwitchOp branch_op) {
-    // Append the async token result, splice regions (excluding terminators) and
-    // RAUW; insertLoopCarriedDepsInRegion appends the async yields afterwards
-    // and the caller erases branch_op. The rebuild leaves each region's old
-    // yield behind: keep what it yielded.
-    SmallVector<SmallVector<Value>> old_yields;
-    for (Region &r : branch_op->getRegions())
-      old_yields.emplace_back(
-          r.empty()
-              ? SmallVector<Value>{}
-              : SmallVector<Value>(r.front().getTerminator()->getOperands()));
-    auto new_branch_op =
-        air::rebuildIndexSwitchWithTrailingAsyncToken(rewriter, branch_op);
-    OpBuilder::InsertionGuard guard(rewriter);
-    for (auto [n_r, vals] :
-         llvm::zip_equal(new_branch_op->getRegions(), old_yields)) {
-      if (n_r.empty() || vals.empty())
-        continue;
-      rewriter.setInsertionPointToEnd(&n_r.front());
-      scf::YieldOp::create(rewriter, branch_op.getLoc(), vals);
-    }
-    return new_branch_op;
-  }
-
-  // Elevating tokens from inside loop body to the yielded token, to maintain
-  // legal domination T: loop type (scf::ForOp or scf::ParallelOp) U: source op
-  // type
-  template <typename U>
-  void elevateAsyncTokens(Region &region) {
-    for (auto source : region.getOps<U>()) {
-      SmallPtrSet<Operation *, 1> keep;
-      if (source->getNumResults() == 0)
-        continue;
-
-      // Get the async token from the source operation
-      Value tokenResult = air::getAsyncTokenFromOp(source.getOperation());
-      if (!tokenResult)
-        continue; // No token result, skip elevation
-
-      if (tokenResult) {
-        for (auto sink : tokenResult.getUsers()) {
-          // Keep token if source already dominates sink
-          if (source->getParentOp()->isAncestor(sink))
-            keep.insert(sink);
-        }
-        // Only replace the token result, not other results
-        tokenResult.replaceAllUsesExcept(
-            region.getParentOp()->getResults().back(), keep);
-      }
-    }
-  }
-
-  FailureOr<LoopLikeOpInterface>
-  createAsyncLoopLikeOp(RewriterBase &rewriter, LoopLikeOpInterface loop_op) {
-    if (auto scfForOp =
-            dyn_cast_if_present<scf::ForOp>(loop_op.getOperation())) {
-      return createAsyncLoopLikeOp(rewriter, scfForOp);
-    } else if (auto scfParOp = dyn_cast_if_present<scf::ParallelOp>(
-                   loop_op.getOperation())) {
-      return createAsyncLoopLikeOp(rewriter, scfParOp);
-    } else {
-      loop_op->emitOpError("unknown LoopLikeOpInterface op type. Currently "
-                           "supports scf.for and scf.parallel");
-      return failure();
-    }
-  }
-  FailureOr<LoopLikeOpInterface> createAsyncLoopLikeOp(RewriterBase &rewriter,
-                                                       scf::ForOp &loop_op) {
-
-    // (2) Create a new wait_all event before the for op which collects the
-    // incoming deps.
-    SmallVector<Value, 4> incoming_tokens;
-    SmallVector<Value, 4> constants;
-    llvm::SetVector<Value> region_args;
-    getUsedValuesDefinedAbove(loop_op.getRegion(), region_args);
-    for (Value v : region_args) {
-      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-        constants.push_back(v);
-      else if (v.getDefiningOp()) {
-        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                v.getDefiningOp())) {
-          if (v_op.getAsyncToken() == v)
-            incoming_tokens.push_back(v);
-        } else if (isa_and_present<LoopLikeOpInterface,
-                                   RegionBranchOpInterface>(
-                       v.getDefiningOp())) {
-          auto v_op = v.getDefiningOp();
-          // Check if v is an async token from this op
-          auto token = air::getAsyncTokenFromOp(v_op);
-          if (token && token == v)
-            incoming_tokens.push_back(v);
-        }
-      }
-    }
-    air::WaitAllOp wait_all_op_before_loop =
-        insertWaitAllOpAtLoopBegin<scf::ForOp>(rewriter, loop_op,
-                                               incoming_tokens, constants);
-
-    // (3) Create new for op with iter_args.
-    scf::ForOp new_loop_op = convertScfForToAsync(
-        rewriter, loop_op, wait_all_op_before_loop, incoming_tokens, constants);
-
-    // Replace old loop's results with new loop's corresponding results
-    // The new loop has: [existing results..., async token result]
-    for (unsigned i = 0; i < loop_op.getNumResults(); i++) {
+    for (unsigned i = 0; i < loop_op.getNumResults(); i++)
       loop_op.getResult(i).replaceAllUsesWith(new_loop_op.getResult(i));
-    }
+    loop_op.erase();
 
-    if (eraseOpWithCheck(rewriter, loop_op, "insertLoopCarriedDeps").failed()) {
-      signalPassFailure();
-    }
-    return dyn_cast_if_present<LoopLikeOpInterface>(new_loop_op.getOperation());
+    Operation *yield = new_loop_op.getBody()->getTerminator();
+    yield->insertOperands(yield->getNumOperands(),
+                          new_loop_op.getRegionIterArgs().back());
+    created.insert(new_loop_op);
   }
 
-  FailureOr<LoopLikeOpInterface>
-  createAsyncLoopLikeOp(RewriterBase &rewriter, scf::ParallelOp &loop_op) {
+  void prepareParallel(scf::ParallelOp par) {
+    Location loc = par.getLoc();
+    OpBuilder builder(par);
+    air::WaitAllOp initOp = createWaitAll(builder, loc, {});
+    placeholders.insert(initOp);
+    Value init = initOp.getAsyncToken();
+    scf::ParallelOp newPar =
+        scf::ParallelOp::create(builder, loc, par.getLowerBound(),
+                                par.getUpperBound(), par.getStep(), init);
+    for (StringRef name :
+         {SymbolTable::getSymbolAttrName(), StringRef("loop_annotation"),
+          StringRef("air.disable_ping_pong")})
+      if (Attribute attr = par->getAttr(name))
+        newPar->setAttr(name, attr);
+    Block *body = newPar.getBody();
+    while (!body->empty())
+      body->back().erase();
+    body->getOperations().splice(body->end(), par.getBody()->getOperations());
+    for (auto [from, to] :
+         llvm::zip(par.getInductionVars(), newPar.getInductionVars()))
+      from.replaceAllUsesWith(to);
+    par.erase();
+    body->getTerminator()->erase();
+    builder.setInsertionPointToEnd(body);
+    air::createSCFReduceForAsyncSCFParallel(builder, loc, init,
+                                            builder.getContext());
+    created.insert(newPar);
+  }
 
-    // (2) Create a new wait_all event before the parallel op which collects
-    // the incoming deps.
-    SmallVector<Value, 4> incoming_tokens;
-    SmallVector<Value, 4> constants;
-    llvm::SetVector<Value> region_args;
-    getUsedValuesDefinedAbove(loop_op.getRegion(), region_args);
-    for (Value v : region_args) {
-      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-        constants.push_back(v);
-      else if (v.getDefiningOp()) {
-        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                v.getDefiningOp())) {
-          if (v_op.getAsyncToken() == v)
-            incoming_tokens.push_back(v);
-        } else if (isa_and_present<LoopLikeOpInterface,
-                                   RegionBranchOpInterface>(
-                       v.getDefiningOp())) {
-          auto v_op = v.getDefiningOp();
-          // Check if v is an async token from this op
-          auto token = air::getAsyncTokenFromOp(v_op);
-          if (token && token == v)
-            incoming_tokens.push_back(v);
-        }
+  void prepareBranch(Operation *op) {
+    Location loc = op->getLoc();
+    Operation *someTerminator = nullptr;
+    for (Region &region : op->getRegions())
+      if (!region.empty())
+        someTerminator = region.front().getTerminator();
+
+    // Rebuild the op with an additional token result; an empty region gets a
+    // block of its own.
+    OpBuilder builder(op);
+    SmallVector<Type> types(op->getResultTypes());
+    types.push_back(air::AsyncTokenType::get(op->getContext()));
+    OperationState state(loc, op->getName());
+    state.addOperands(op->getOperands());
+    state.addTypes(types);
+    state.addAttributes(op->getDiscardableAttrDictionary().getValue());
+    state.propertiesAttr = op->getPropertiesAsAttribute();
+    for (unsigned i = 0, e = op->getNumRegions(); i < e; ++i)
+      state.addRegion();
+    Operation *newOp = builder.create(state);
+    for (auto [from, to] : llvm::zip(op->getRegions(), newOp->getRegions())) {
+      to.takeBody(from);
+      if (to.empty()) {
+        Block *block = new Block();
+        to.push_back(block);
+        OpBuilder b = OpBuilder::atBlockEnd(block);
+        OperationState yield(loc, someTerminator->getName());
+        b.create(yield);
       }
+      Operation *terminator = to.front().getTerminator();
+      builder.setInsertionPoint(terminator);
+      air::WaitAllOp placeholder = createWaitAll(builder, loc, {});
+      placeholders.insert(placeholder);
+      terminator->insertOperands(terminator->getNumOperands(),
+                                 placeholder.getAsyncToken());
     }
-    air::WaitAllOp wait_all_op_before_loop =
-        insertWaitAllOpAtLoopBegin<scf::ParallelOp>(rewriter, loop_op,
-                                                    incoming_tokens, constants);
-
-    // (3) Create new parallel op with init_val.
-    scf::ParallelOp new_loop_op = convertScfParToAsync(
-        rewriter, loop_op, wait_all_op_before_loop, incoming_tokens, constants);
-
-    if (eraseOpWithCheck(rewriter, loop_op, "insertLoopCarriedDeps 2").failed())
-      signalPassFailure();
-    return dyn_cast_if_present<LoopLikeOpInterface>(new_loop_op.getOperation());
+    for (auto [from, to] : llvm::zip(op->getResults(), newOp->getResults()))
+      from.replaceAllUsesWith(to);
+    op->erase();
+    created.insert(newOp);
   }
 
-  FailureOr<RegionBranchOpInterface>
-  createAsyncRegionBranchOp(RewriterBase &rewriter,
-                            RegionBranchOpInterface branch_op) {
-    if (auto scfIfOp =
-            dyn_cast_if_present<scf::IfOp>(branch_op.getOperation())) {
-      return createAsyncRegionBranchOp(rewriter, scfIfOp);
-    } else if (auto affineIfOp = dyn_cast_if_present<affine::AffineIfOp>(
-                   branch_op.getOperation())) {
-      return createAsyncRegionBranchOp(rewriter, affineIfOp);
-    } else if (auto indexSwitchOp = dyn_cast_if_present<scf::IndexSwitchOp>(
-                   branch_op.getOperation())) {
-      return createAsyncRegionBranchOp(rewriter, indexSwitchOp);
-    } else {
-      branch_op->emitOpError("unknown RegionBranchOpInterface op type. "
-                             "Currently supports scf.if / affine.if / "
-                             "scf.index_switch.");
+  LogicalResult processFor(scf::ForOp newFor, ArrayRef<Node> earlier,
+                           SmallVectorImpl<Node> &local) {
+    Location loc = newFor.getLoc();
+    SmallVector<Access> bodyAccesses = getAccesses(newFor);
+    rebuiltLoops.push_back(newFor);
+    Value carried = newFor.getRegionIterArgs().back();
+
+    // The iter_arg carries a token that covers the earlier iterations.
+    SmallVector<Node> bodyNodes;
+    carriedLoops.push_back(Carried{newFor, carried, bodyAccesses});
+    LogicalResult result = processBlock(*newFor.getBody(), earlier, bodyNodes);
+    carriedLoops.pop_back();
+    if (failed(result))
       return failure();
-    }
-  }
-  FailureOr<RegionBranchOpInterface>
-  createAsyncRegionBranchOp(RewriterBase &rewriter, scf::IfOp &branch_op) {
 
-    // Create a new wait_all event before the branch op which collects the
-    // incoming deps.
-    SmallVector<Value, 4> incoming_tokens;
-    SmallVector<Value, 4> constants;
-    llvm::SetVector<Value> region_args;
-    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
-    for (Value v : region_args) {
-      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-        constants.push_back(v);
-      else if (v.getDefiningOp()) {
-        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                v.getDefiningOp())) {
-          if (v_op.getAsyncToken() == v)
-            incoming_tokens.push_back(v);
-        } else if (isa_and_present<LoopLikeOpInterface,
-                                   RegionBranchOpInterface>(
-                       v.getDefiningOp())) {
-          auto v_op = v.getDefiningOp();
-          // Check if v is an async token from this op
-          auto token = air::getAsyncTokenFromOp(v_op);
-          if (token && token == v)
-            incoming_tokens.push_back(v);
-        }
+    // Yield a token covering this and the earlier iterations.
+    SmallVector<Value> tokens = {carried};
+    llvm::append_range(tokens, getCoveredTokens(bodyNodes, newFor));
+    Operation *yield = newFor.getBody()->getTerminator();
+    OpBuilder builder(yield);
+    yield->setOperand(yield->getNumOperands() - 1, join(builder, loc, tokens));
+
+    local.push_back(Node{newFor.getResults().back(), bodyAccesses});
+    return success();
+  }
+
+  LogicalResult processParallel(scf::ParallelOp newPar, ArrayRef<Node> earlier,
+                                SmallVectorImpl<Node> &local) {
+    Location loc = newPar.getLoc();
+    SmallVector<Access> bodyAccesses = getAccesses(newPar);
+    rebuiltLoops.push_back(newPar);
+
+    // Iterations are not ordered with each other: no loop-carried
+    // dependencies.
+    SmallVector<Node> bodyNodes;
+    if (failed(processBlock(*newPar.getBody(), earlier, bodyNodes)))
+      return failure();
+
+    Operation *reduce = newPar.getBody()->getTerminator();
+    OpBuilder builder(reduce);
+    SmallVector<Value> tokens = getCoveredTokens(bodyNodes);
+    reduce->setOperand(0, join(builder, loc, tokens));
+
+    local.push_back(Node{newPar.getResult(0), bodyAccesses});
+    return success();
+  }
+
+  LogicalResult processBranch(Operation *newOp, ArrayRef<Node> earlier,
+                              SmallVectorImpl<Node> &local) {
+    Location loc = newOp->getLoc();
+    SmallVector<Access> accesses = getAccesses(newOp);
+
+    // Each region: its ops depend directly on the ops before the branch they
+    // conflict with, and it yields a token covering them.
+    for (Region &region : newOp->getRegions()) {
+      Block &block = region.front();
+      SmallVector<Node> nodes;
+      if (failed(processBlock(block, earlier, nodes)))
+        return failure();
+      Operation *terminator = block.getTerminator();
+      SmallVector<Value> tokens = getCoveredTokens(nodes);
+      if (tokens.empty())
+        continue; // The placeholder stays: a token that has fired.
+      OpOperand &yielded =
+          terminator->getOpOperand(terminator->getNumOperands() - 1);
+      Operation *placeholder = yielded.get().getDefiningOp();
+      OpBuilder builder(terminator);
+      yielded.set(join(builder, loc, tokens));
+      placeholders.erase(placeholder);
+      placeholder->erase();
+    }
+    local.push_back(Node{newOp->getResults().back(), accesses});
+    return success();
+  }
+
+  // In each loop rebuilt with a token, the dependencies of its body on
+  // tokens from outside the loop go through the loop's initial token
+  // instead: the ops depend on the carried token (scf.for) or the initial
+  // token (scf.parallel), which waits for them. Later loop transformations
+  // expect this form. Innermost loops first.
+  void hoistLoopDependencies() {
+    for (Operation *loop : llvm::reverse(rebuiltLoops)) {
+      Value carried, init;
+      if (auto forOp = dyn_cast<scf::ForOp>(loop)) {
+        carried = forOp.getRegionIterArgs().back();
+        init = forOp.getInitArgs().back();
+      } else {
+        auto par = cast<scf::ParallelOp>(loop);
+        carried = init = par.getInitVals().front();
       }
-    }
-    insertWaitAllOpAtLoopBegin<scf::IfOp>(rewriter, branch_op, incoming_tokens,
-                                          constants);
-    // Create new for op with iter_args.
-    scf::IfOp new_branch_op = convertScfIfToAsync(rewriter, branch_op);
-
-    if (eraseOpWithCheck(rewriter, branch_op, "insertLoopCarriedDeps 3")
-            .failed()) {
-      signalPassFailure();
-    }
-    return dyn_cast_if_present<RegionBranchOpInterface>(
-        new_branch_op.getOperation());
-  }
-
-  FailureOr<RegionBranchOpInterface>
-  createAsyncRegionBranchOp(RewriterBase &rewriter,
-                            affine::AffineIfOp &branch_op) {
-
-    // Create a new wait_all event before the branch op which collects the
-    // incoming deps.
-    SmallVector<Value, 4> incoming_tokens;
-    SmallVector<Value, 4> constants;
-    llvm::SetVector<Value> region_args;
-    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
-    for (Value v : region_args) {
-      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-        constants.push_back(v);
-      else if (v.getDefiningOp()) {
-        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                v.getDefiningOp())) {
-          if (v_op.getAsyncToken() == v)
-            incoming_tokens.push_back(v);
-        } else if (isa_and_present<LoopLikeOpInterface,
-                                   RegionBranchOpInterface>(
-                       v.getDefiningOp())) {
-          auto v_op = v.getDefiningOp();
-          // Check if v is an async token from this op
-          auto token = air::getAsyncTokenFromOp(v_op);
-          if (token && token == v)
-            incoming_tokens.push_back(v);
-        }
-      }
-    }
-    air::WaitAllOp waAtLoopBegin =
-        insertWaitAllOpAtLoopBegin<affine::AffineIfOp>(
-            rewriter, branch_op, incoming_tokens, constants);
-    // Create new for op with iter_args.
-    affine::AffineIfOp new_branch_op =
-        convertAffineIfToAsync(rewriter, branch_op);
-
-    if (eraseOpWithCheck(rewriter, branch_op, "insertLoopCarriedDeps 4")
-            .failed()) {
-      signalPassFailure();
-    }
-
-    // Connect branch op regions to the overall dependency graph.
-    for (Region &branchReg : new_branch_op->getRegions()) {
-      for (Value tok : incoming_tokens) {
-        replaceAllUsesInRegionWith(tok, waAtLoopBegin.getAsyncToken(),
-                                   branchReg);
-      }
-    }
-
-    return dyn_cast_if_present<RegionBranchOpInterface>(
-        new_branch_op.getOperation());
-  }
-
-  FailureOr<RegionBranchOpInterface>
-  createAsyncRegionBranchOp(RewriterBase &rewriter,
-                            scf::IndexSwitchOp &branch_op) {
-    // Collect incoming async deps used across all (default + case) regions.
-    SmallVector<Value, 4> incoming_tokens;
-    SmallVector<Value, 4> constants;
-    llvm::SetVector<Value> region_args;
-    getUsedValuesDefinedAbove(branch_op->getRegions(), region_args);
-    for (Value v : region_args) {
-      if (isa_and_present<arith::ConstantOp, ub::PoisonOp>(v.getDefiningOp()))
-        constants.push_back(v);
-      else if (v.getDefiningOp()) {
-        if (auto v_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-                v.getDefiningOp())) {
-          if (v_op.getAsyncToken() == v)
-            incoming_tokens.push_back(v);
-        } else if (isa_and_present<LoopLikeOpInterface,
-                                   RegionBranchOpInterface>(
-                       v.getDefiningOp())) {
-          auto v_op = v.getDefiningOp();
-          auto token = air::getAsyncTokenFromOp(v_op);
-          if (token && token == v)
-            incoming_tokens.push_back(v);
-        }
-      }
-    }
-    air::WaitAllOp waAtLoopBegin =
-        insertWaitAllOpAtLoopBegin<scf::IndexSwitchOp>(
-            rewriter, branch_op, incoming_tokens, constants);
-    scf::IndexSwitchOp new_branch_op =
-        convertScfIndexSwitchToAsync(rewriter, branch_op);
-
-    if (eraseOpWithCheck(rewriter, branch_op, "insertLoopCarriedDeps 5")
-            .failed()) {
-      signalPassFailure();
-    }
-
-    // Connect branch op regions to the overall dependency graph.
-    for (Region &branchReg : new_branch_op->getRegions()) {
-      for (Value tok : incoming_tokens) {
-        replaceAllUsesInRegionWith(tok, waAtLoopBegin.getAsyncToken(),
-                                   branchReg);
-      }
-    }
-
-    return dyn_cast_if_present<RegionBranchOpInterface>(
-        new_branch_op.getOperation());
-  }
-
-  void insertLoopCarriedDepsInRegion(
-      RewriterBase &rewriter, Region &region,
-      SmallVector<Value, 1> yielded_tokens_in_loop_op) {
-
-    // Create one wait_all event at the end of current for loop body.
-    air::WaitAllOp wait_all_op_yielded = insertWaitAllOpBeforeLoopYield(
-        rewriter, region, yielded_tokens_in_loop_op);
-
-    if (isa<scf::ForOp, scf::IfOp, scf::IndexSwitchOp>(region.getParentOp())) {
-      // For scf::ForOp / scf::IfOp / scf::IndexSwitchOp, preserve existing
-      // yield values and append the async token (all use an scf.yield
-      // terminator).
-      SmallVector<Value, 4> yield_values;
-
-      // Get existing yield if it exists and extract its operands
-      if (region.front().mightHaveTerminator()) {
-        if (auto old_yield = dyn_cast_if_present<scf::YieldOp>(
-                region.front().getTerminator())) {
-          yield_values.append(old_yield.getOperands().begin(),
-                              old_yield.getOperands().end());
-          rewriter.eraseOp(old_yield);
-        }
-      }
-
-      // Append the async token
-      yield_values.push_back(wait_all_op_yielded.getResult(0));
-      rewriter.setInsertionPointToEnd(&region.front());
-      scf::YieldOp::create(rewriter, rewriter.getUnknownLoc(), yield_values);
-    }
-
-    else if (isa<scf::ParallelOp>(region.getParentOp())) {
-      // Remove the old scf::YieldOp
-      SmallVector<scf::YieldOp, 2> y_ops(region.getOps<scf::YieldOp>());
-      for (auto y_op : y_ops)
-        if (eraseOpWithCheck(rewriter, y_op, "insertLoopCarriedDeps").failed())
-          signalPassFailure();
-
-      // Create scf::ReduceOp
-      rewriter.setInsertionPointToEnd(&region.front());
-      air::createSCFReduceForAsyncSCFParallel(
-          rewriter, rewriter.getUnknownLoc(),
-          wait_all_op_yielded.getAsyncToken(), rewriter.getContext());
-    }
-
-    else if (isa<affine::AffineIfOp>(region.getParentOp())) {
-      // Preserve existing yield values and append the async token.
-      SmallVector<Value, 4> yield_values;
-      if (region.front().mightHaveTerminator()) {
-        if (auto old_yield = dyn_cast_if_present<affine::AffineYieldOp>(
-                region.front().getTerminator())) {
-          yield_values.append(old_yield.getOperands().begin(),
-                              old_yield.getOperands().end());
-          rewriter.eraseOp(old_yield);
-        }
-      }
-      yield_values.push_back(wait_all_op_yielded.getResult(0));
-      rewriter.setInsertionPointToEnd(&region.front());
-      affine::AffineYieldOp::create(rewriter, rewriter.getUnknownLoc(),
-                                    yield_values);
-    }
-
-    // Elevating tokens from inside forOp body to the yielded token, to maintain
-    // dominance
-    elevateAsyncTokens<air::AsyncOpInterface>(region);
-    elevateAsyncTokens<scf::ForOp>(region);
-    elevateAsyncTokens<scf::ParallelOp>(region);
-    elevateAsyncTokens<affine::AffineIfOp>(region);
-  }
-
-  // Dependency graph
-  ExecuteGraph asyncExecuteGraph;
-
-  operation_id_to_vertex_map
-      region_to_g; // Map between air executes and vertices in graph
-  operation_id_to_vertex_map
-      dma_to_g; // Map between air dmamemcpy2d and vertices in graph
-  operation_id_to_vertex_map
-      channel_to_g; // Map between air channel put/get and vertices in graph
-  operation_id_to_vertex_map
-      hier_to_g; // Map between air hierarchy and vertices in graph
-
-  // (sink, source) dependencies whose source is inside a branch op not
-  // containing the sink; resolved by addBranchDeps.
-  SmallVector<std::pair<Operation *, Operation *>> branchDeps;
-
-  // g vertex to air op mapping
-  air::ExecuteOp getExecuteOpFromVertex(
-      ExecuteGraph::VertexId v, ExecuteGraph g,
-      llvm::DenseMap<std::pair<StringRef, int>, Operation *> &opIdToOpMap) {
-    auto op = opIdToOpMap[std::make_pair("execute", g[v].operationId)];
-    if (g[v].asyncEventType != "execute") {
-      op->emitOpError("vertex is not an ExecuteOp.");
-      return air::ExecuteOp();
-    }
-    return dyn_cast_if_present<air::ExecuteOp>(op);
-  }
-  air::DmaMemcpyNdOp getDmaOpFromVertex(
-      ExecuteGraph::VertexId v, ExecuteGraph g,
-      llvm::DenseMap<std::pair<StringRef, int>, Operation *> &opIdToOpMap) {
-    auto op = opIdToOpMap[std::make_pair("dma", g[v].operationId)];
-    if (g[v].asyncEventType != "dma") {
-      op->emitOpError("vertex is not a DmaMemcpy op.");
-      return air::DmaMemcpyNdOp();
-    }
-    return dyn_cast_if_present<air::DmaMemcpyNdOp>(op);
-  }
-  air::ChannelInterface getChannelOpFromVertex(
-      ExecuteGraph::VertexId v, ExecuteGraph g,
-      llvm::DenseMap<std::pair<StringRef, int>, Operation *> &opIdToOpMap) {
-    auto op = opIdToOpMap[std::make_pair("channel", g[v].operationId)];
-    if (g[v].asyncEventType != "channel") {
-      op->emitOpError("vertex is not a Channel op.");
-      return air::ChannelInterface();
-    }
-    return dyn_cast_if_present<air::ChannelInterface>(op);
-  }
-  air::HierarchyInterface getHierOpFromVertex(
-      ExecuteGraph::VertexId v, ExecuteGraph g,
-      llvm::DenseMap<std::pair<StringRef, int>, Operation *> &opIdToOpMap) {
-    auto op = opIdToOpMap[std::make_pair("hierarchy", g[v].operationId)];
-    if (g[v].asyncEventType != "hierarchy") {
-      op->emitOpError("vertex is not a Hierarchy op.");
-      return air::HierarchyInterface();
-    }
-    return dyn_cast_if_present<air::HierarchyInterface>(op);
-  }
-
-  // air execute op to g vertex mapping
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(air::ExecuteOp op) {
-    return region_to_g[op.getId()];
-  }
-
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(air::DmaMemcpyNdOp op) {
-    return dma_to_g[op.getId()];
-  }
-
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(air::ChannelInterface op) {
-    return channel_to_g[op.getId()];
-  }
-
-  ExecuteGraph::VertexId getGraphGVertexFromAIROp(air::HierarchyInterface op) {
-    return hier_to_g[op.getId()];
-  }
-
-  // Fill in dep list of air async ops using graph tr's connectivity
-  template <typename T>
-  void fillAIRDepListUsingGraphTR(
-      T op,
-      llvm::DenseMap<std::pair<StringRef, int>, Operation *> &opIdToOpMap) {
-    if (auto async_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-            op.getOperation())) {
-      uint64_t dstTRVertex = getGraphGVertexFromAIROp(op);
-      for (auto TRVertex :
-           asyncExecuteGraph.inverseAdjacentVertices(dstTRVertex)) {
-        Operation *srcOp = nullptr;
-        Value depToken;
-        if (asyncExecuteGraph[TRVertex].asyncEventType == "execute") {
-          auto execOp =
-              getExecuteOpFromVertex(TRVertex, asyncExecuteGraph, opIdToOpMap);
-          srcOp = execOp.getOperation();
-          depToken = execOp.getResult(0);
-        } else if (asyncExecuteGraph[TRVertex].asyncEventType == "dma") {
-          srcOp = getDmaOpFromVertex(TRVertex, asyncExecuteGraph, opIdToOpMap)
-                      .getOperation();
-          depToken = srcOp->getResult(0);
-        } else if (asyncExecuteGraph[TRVertex].asyncEventType == "channel") {
-          srcOp =
-              getChannelOpFromVertex(TRVertex, asyncExecuteGraph, opIdToOpMap)
-                  .getOperation();
-          depToken = srcOp->getResult(0);
-        } else if (asyncExecuteGraph[TRVertex].asyncEventType == "hierarchy") {
-          srcOp = getHierOpFromVertex(TRVertex, asyncExecuteGraph, opIdToOpMap)
-                      .getOperation();
-          depToken = srcOp->getResult(0);
-        } else {
-          op->emitOpError("unknown async event type");
-          continue;
-        }
-        // A source op inside a branch op (scf.if, affine.if,
-        // scf.index_switch) that does not contain the sink: its token cannot
-        // dominate the sink. The branch op only gets a token in the 4th
-        // traversal, so record the dependency and make the sink wait for the
-        // branch op's token then (addBranchDeps).
-        if (srcOp && getEnclosingBranchNotContaining(srcOp, op)) {
-          branchDeps.push_back({op.getOperation(), srcOp});
-          continue;
-        }
-        async_op.addAsyncDependency(depToken);
-      }
-    } else
-      op->emitOpError("operation has no async interface");
-  }
-
-  // Whether every token of `targets` is reached from `tokens` through async
-  // dependencies (and scf.for/scf.parallel init tokens). Conservative: false
-  // when unsure.
-  bool tokensFollowAll(ArrayRef<Value> tokens, ArrayRef<Value> targets) {
-    llvm::SmallPtrSet<void *, 16> seen;
-    llvm::SmallVector<Value> work(tokens.begin(), tokens.end());
-    llvm::SmallPtrSet<void *, 16> reached;
-    while (!work.empty()) {
-      Value v = work.pop_back_val();
-      if (!seen.insert(v.getAsOpaquePointer()).second)
-        continue;
-      reached.insert(v.getAsOpaquePointer());
-      Operation *d = v.getDefiningOp();
-      if (!d)
-        continue;
-      if (auto a = dyn_cast<air::AsyncOpInterface>(d))
-        for (Value dep : a.getAsyncDependencies())
-          work.push_back(dep);
-      else if (auto f = dyn_cast<scf::ForOp>(d))
-        for (Value init : f.getInitArgs())
-          work.push_back(init);
-      else if (auto par = dyn_cast<scf::ParallelOp>(d))
-        for (Value init : par.getInitVals())
-          work.push_back(init);
-      else if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(d)) {
-        // A branch op's token follows what every region yields.
-        for (Region &r : d->getRegions()) {
-          if (r.empty() || !r.front().mightHaveTerminator())
-            return false;
-          for (Value y : r.front().getTerminator()->getOperands())
-            if (isa<air::AsyncTokenType>(y.getType()))
-              work.push_back(y);
-        }
-      }
-    }
-    return llvm::all_of(targets, [&](Value t) {
-      return reached.contains(t.getAsOpaquePointer());
-    });
-  }
-
-  // The outermost branch op (scf.if, affine.if, scf.index_switch) enclosing
-  // `src` but not `sink`, if any.
-  Operation *getEnclosingBranchNotContaining(Operation *src, Operation *sink) {
-    Operation *found = nullptr;
-    for (Operation *a = src->getParentOp(); a; a = a->getParentOp()) {
-      if (a->isAncestor(sink))
-        break;
-      if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(a))
-        found = a;
-    }
-    return found;
-  }
-
-  // After the 4th traversal: each sink recorded in `branchDeps` waits for the
-  // token of the op that encloses its source op in the block holding the sink
-  // (or one of its ancestors): the branch op, now async, or a loop around it.
-  void addBranchDeps() {
-    for (auto [sink, src] : branchDeps) {
-      auto async_sink = dyn_cast<air::AsyncOpInterface>(sink);
-      if (!async_sink)
-        continue;
-      Operation *a = src;
-      Operation *sinkAncestor = nullptr;
-      for (; a; a = a->getParentOp()) {
-        if (!a->getBlock())
-          continue;
-        if ((sinkAncestor = a->getBlock()->findAncestorOpInBlock(*sink)))
-          break;
-      }
-      if (!a || !sinkAncestor || a == sinkAncestor ||
-          !a->isBeforeInBlock(sinkAncestor))
-        continue;
-      // A token cannot cross into an op isolated from above (a hierarchy
-      // op); the hierarchy op's own dependencies order it instead.
-      bool isolated = false;
-      for (Operation *p = sink->getParentOp();
-           p && p != sinkAncestor->getParentOp(); p = p->getParentOp())
-        if (p->hasTrait<OpTrait::IsIsolatedFromAbove>())
-          isolated = true;
-      if (isolated)
-        continue;
-      Value token = air::getAsyncTokenFromOp(a);
-      if (!token ||
-          llvm::is_contained(async_sink.getAsyncDependencies(), token))
-        continue;
-      async_sink.addAsyncDependency(token);
-      // The branch ops between the sink and the token's block now follow the
-      // token too, whichever region runs: an op after one of them may rely
-      // on that order through the sink (the transitive reduction dropped its
-      // direct edge), and a region without the sink would not provide it.
-      for (Operation *p = sink->getParentOp();
-           p && p != sinkAncestor->getParentOp(); p = p->getParentOp())
-        if (isa<scf::IfOp, affine::AffineIfOp, scf::IndexSwitchOp>(p))
-          orderBranchAfter(p, token);
-    }
-    branchDeps.clear();
-  }
-
-  // Make every region of branch op `branch` yield a token that follows
-  // `token`, so the branch op's token does.
-  void orderBranchAfter(Operation *branch, Value token) {
-    for (Region &r : branch->getRegions()) {
-      if (r.empty() || !r.front().mightHaveTerminator())
-        continue;
-      Operation *term = r.front().getTerminator();
-      for (OpOperand &y : term->getOpOperands()) {
-        if (!isa<air::AsyncTokenType>(y.get().getType()) ||
-            tokensFollowAll({y.get()}, {token}))
-          continue;
-        if (auto wa = y.get().getDefiningOp<air::WaitAllOp>();
-            wa && wa->getBlock() == &r.front()) {
-          wa.addAsyncDependency(token);
-          continue;
-        }
-        OpBuilder builder(term);
-        auto wa =
-            air::WaitAllOp::create(builder, term->getLoc(),
-                                   air::AsyncTokenType::get(term->getContext()),
-                                   SmallVector<Value>{y.get(), token});
-        wa->setAttr("id", builder.getI32IntegerAttr(++WaitAllOpID));
-        y.set(wa.getAsyncToken());
-      }
-    }
-  }
-
-  template <typename T>
-  void addAsyncDepToGraphIfNew(Value dep, T op) {
-    if (auto async_op = mlir::dyn_cast_if_present<air::AsyncOpInterface>(
-            op.getOperation())) {
-      for (auto old_dep : async_op.getAsyncDependencies())
-        if (old_dep == dep)
+      auto initOp = init.getDefiningOp<air::WaitAllOp>();
+      SetVector<Value> outside;
+      loop->walk([&](Operation *op) {
+        if (op == loop)
           return;
-
-      // Add edge to graph, iff dep is async execute region (i.e. not a
-      // loop iterator)
-      if (auto srcOp = dep.getDefiningOp()) {
-        uint64_t srcNode = 0;
-        if (auto execute_op = dyn_cast_if_present<air::ExecuteOp>(srcOp)) {
-          srcNode = getGraphGVertexFromAIROp(execute_op);
-        } else if (auto dma_op =
-                       dyn_cast_if_present<air::DmaMemcpyNdOp>(srcOp)) {
-          srcNode = getGraphGVertexFromAIROp(dma_op);
-        } else if (auto channel_op =
-                       dyn_cast_if_present<air::ChannelInterface>(srcOp)) {
-          srcNode = getGraphGVertexFromAIROp(channel_op);
-        } else if (auto hier_op =
-                       dyn_cast_if_present<air::HierarchyInterface>(srcOp)) {
-          srcNode = getGraphGVertexFromAIROp(hier_op);
-        } else
-          srcOp->emitOpError(
-              "dependency token should be generated by an async op");
-        uint64_t dstNode = getGraphGVertexFromAIROp(op);
-        asyncExecuteGraph.addEdge(srcNode, dstNode);
-      }
-    } else
-      op->emitOpError("operation has no async interface");
-  }
-
-  //===----------------------------------------------------------------------===//
-  // Other utilities
-  //===----------------------------------------------------------------------===//
-
-  // Whether a read of `tile_0` reads what a write of `tile_1` wrote, for a
-  // host buffer. A launch can read back from host memory what its own drains
-  // wrote, at an offset inside the drained region or from a loop over it, and
-  // the equal-start test below misses both. An access whose footprint is not
-  // known keeps the equal-start test alone.
-  //
-  // Not only host buffers: an L2 buffer that several transfers fill at
-  // different offsets and one transfer then reads whole (a gather, as a
-  // memtile assembling the blocks of several cores) has the same shape, and
-  // without these edges the read waited for the first fill only.
-  bool footprintsIntersectInHostMemory(partialMemref *tile_0,
-                                       partialMemref *tile_1) {
-    auto ty = dyn_cast<BaseMemRefType>(tile_0->memrefValue.getType());
-    if (!ty || !(air::isL3(ty) || air::isL2(ty)))
-      return false;
-    return air::accessesIntersect(tile_0->offsets, tile_0->sizes,
-                                  tile_0->strides, tile_1->offsets,
-                                  tile_1->sizes, tile_1->strides)
-        .value_or(false);
-  }
-
-  // Check if two partial memref tiles have potentially conflicting access
-  // patterns. Returns true if the accesses overlap or cannot be proven
-  // disjoint. A full-buffer access (empty offsets) is treated as conflicting
-  // with any other access.
-  bool areEqualIndexPartialMemrefs(partialMemref *tile_0,
-                                   partialMemref *tile_1) {
-    // A full-buffer access (empty offsets) overlaps with any other access.
-    if (tile_0->offsets.empty() || tile_1->offsets.empty())
-      return true;
-
-    // Check if all static offsets of each partialMemref lead to equal overall
-    // offset.
-    auto getOffsetFromOffsetsAndStrides = [&](partialMemref *tile) {
-      unsigned offset = 0;
-      for (unsigned i = 0; i < tile->offsets.size(); i++) {
-        auto constOffset = getConstantIntValue(tile->offsets[i]);
-        auto constStride = getConstantIntValue(tile->strides[i]);
-        if (!constOffset || !constStride)
-          continue;
-        offset += (*constOffset) * (*constStride);
-      }
-      return offset;
-    };
-    if (getOffsetFromOffsetsAndStrides(tile_0) !=
-        getOffsetFromOffsetsAndStrides(tile_1))
-      return false;
-
-    // Check if all static offsets, hash mapped by strides, are equal across the
-    // two partialMemrefs.
-    auto buildStrideToVarOffsetsMap =
-        [](partialMemref *tile,
-           DenseMap<unsigned, llvm::SetVector<Value>> &map) {
-          for (unsigned i = 0; i < tile->offsets.size(); i++) {
-            auto constOffset = getConstantIntValue(tile->offsets[i]);
-            auto constStride = getConstantIntValue(tile->strides[i]);
-            if (!constStride)
-              continue;
-            if (constOffset)
-              continue;
-            if (auto v = dyn_cast_if_present<Value>(tile->offsets[i]))
-              map[*constStride].insert(v);
-          }
-        };
-    DenseMap<unsigned, llvm::SetVector<Value>> strideToVarOffsetsMap;
-    buildStrideToVarOffsetsMap(tile_0, strideToVarOffsetsMap);
-    buildStrideToVarOffsetsMap(tile_1, strideToVarOffsetsMap);
-    // More than 1 unique variadic offsets per stride across the two
-    // partialMemrefs.
-    for (auto &[_, set] : strideToVarOffsetsMap)
-      if (set.size() > 1)
-        return false;
-
-    return true;
-  }
-
-  // Check if op is not considered for loop-carried dependency
-  bool isNotLoopCarriedOp(Operation *op) {
-    if (dyn_cast_if_present<memref::DeallocOp>(op)) {
-      return true;
-    } else if (dyn_cast_if_present<memref::AllocOp>(op)) {
-      return true;
-    } else
-      return false;
-  }
-  bool isNotLoopCarriedOp(air::AsyncOpInterface op) {
-    if (auto exec_op = dyn_cast_if_present<air::ExecuteOp>(op.getOperation())) {
-      auto &bb = exec_op.getRegion().front();
-      Operation &child_op = bb.getOperations().front();
-      return isNotLoopCarriedOp(&child_op);
-    } else
-      return false;
-  }
-
-  // An op that was already async: uses outside it of tokens defined inside it
-  // (dependencies the 3rd traversal found) wait for its own token instead,
-  // which its yields cover. elevateAsyncTokens does this for the ops this pass
-  // makes async.
-  void elevateTokensToOp(Operation *op) {
-    Value opToken = air::getAsyncTokenFromOp(op);
-    if (!opToken)
-      return;
-    llvm::SetVector<Operation *> users;
-    op->walk([&](Operation *inner) {
-      if (inner == op)
-        return;
-      for (Value r : inner->getResults())
-        if (isa<air::AsyncTokenType>(r.getType()))
-          r.replaceUsesWithIf(opToken, [&](OpOperand &use) {
-            if (op->isAncestor(use.getOwner()))
-              return false;
-            users.insert(use.getOwner());
-            return true;
-          });
-    });
-    // Two elevated tokens leave the same dependency twice.
-    for (Operation *user : users) {
-      auto async = dyn_cast<air::AsyncOpInterface>(user);
-      if (!async)
+        auto async = dyn_cast<air::AsyncOpInterface>(op);
+        unsigned numDeps = async ? async.getAsyncDependencies().size() : 0;
+        for (OpOperand &use : op->getOpOperands()) {
+          Value v = use.get();
+          if (!isa<air::AsyncTokenType>(v.getType()) || v == carried)
+            continue;
+          if (loop->getRegion(0).isAncestor(v.getParentRegion()))
+            continue;
+          bool isDep = async && use.getOperandNumber() < numDeps;
+          bool isInit = (isa<scf::ForOp>(op) && use.getOperandNumber() >= 3) ||
+                        isa<scf::ParallelOp>(op);
+          if (!isDep && !isInit)
+            continue;
+          outside.insert(v);
+          use.set(carried);
+        }
+      });
+      if (outside.empty() || !initOp)
         continue;
-      llvm::SmallPtrSet<Value, 4> seen;
-      for (int i = async.getAsyncDependencies().size() - 1; i >= 0; --i)
-        if (!seen.insert(async.getAsyncDependencies()[i]).second)
-          async.eraseAsyncDependency(i);
+      for (Value v : outside)
+        if (!llvm::is_contained(initOp.getAsyncDependencies(), v))
+          initOp.addAsyncDependency(v);
     }
   }
 
+  // Drops from the dependencies of the ops this pass made async those that
+  // another of their dependencies waits for, now that the loops' initial
+  // tokens are final.
+  void pruneDependencies(func::FuncOp f) {
+    f.walk([&](air::AsyncOpInterface async) {
+      if (!created.contains(async))
+        return;
+      SmallVector<Value> deps(async.getAsyncDependencies());
+      SmallVector<Value> kept = pruneTokens(deps);
+      for (int i = deps.size() - 1; i >= 0; --i) {
+        auto it = llvm::find(kept, deps[i]);
+        if (it == kept.end())
+          async.eraseAsyncDependency(i);
+        else
+          kept.erase(it);
+      }
+    });
+  }
   // The tokens certain to have completed once `v` has: `v`, what it depends
   // on, and for a token a loop or branch returns, what every way through it
   // yields in that position (a loop may also run zero times).
@@ -2657,31 +2111,7 @@ private:
           if (isa<air::AsyncTokenType>(res.getType()) && !done.contains(res))
             return op->emitOpError(error);
     }
-    elevateTokensToOp(op);
     return success();
-  }
-
-  // Check if a value is not used inside a given block, or is only used by ops
-  // not considered for loop-carried dependency
-  bool isOnlyUsedByNoLoopCarryOpsInBlock(Value token, Block *block) {
-    if (token.use_empty())
-      return true;
-    bool isOnlyUsedByNoCarryOps = true;
-    for (auto user : token.getUsers()) {
-      if (user->getBlock() == block) {
-        if (auto async_user = dyn_cast_if_present<air::ExecuteOp>(user)) {
-          auto &bb = async_user.getRegion().front();
-          Operation &child_op = bb.getOperations().front();
-          if (!isNotLoopCarriedOp(&child_op))
-            isOnlyUsedByNoCarryOps = false;
-        } else
-          isOnlyUsedByNoCarryOps = false;
-      }
-    }
-    if (isOnlyUsedByNoCarryOps)
-      return true;
-    else
-      return false;
   }
 };
 

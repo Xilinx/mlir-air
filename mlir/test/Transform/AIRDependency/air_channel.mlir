@@ -108,7 +108,7 @@ module {
               air.channel.get @channel_5[%arg17, %arg18] (%10[] [] []) : (memref<32x32xbf16, 2>)
 // CHECK: %[[EVENT28:.*]] = air.channel.get async [%[[EVENT24]], %[[EVENT26]]]{{.*}}@channel_6[
               air.channel.get @channel_6[%arg17, %arg18] (%11[] [] []) : (memref<32x32xbf16, 2>)
-// CHECK: %[[EVENT29:.*]] = air.execute [%[[EVENT28]], %[[EVENT27]]
+// CHECK: %[[EVENT29:.*]] = air.execute [%[[EVENT27]], %[[EVENT28]]
               linalg.matmul ins(%10, %11 : memref<32x32xbf16, 2>, memref<32x32xbf16, 2>) outs(%12 : memref<32x32xbf16, 2>)
               memref.dealloc %10 : memref<32x32xbf16, 2>
               memref.dealloc %11 : memref<32x32xbf16, 2>

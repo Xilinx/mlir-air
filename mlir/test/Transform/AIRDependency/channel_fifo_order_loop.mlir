@@ -9,13 +9,15 @@
 
 // Puts on one channel before a loop and in it, reading one buffer: no memory
 // dependence orders them, so the channel's FIFO order has to. The put in the
-// loop waits for the put before it on its first iteration, and for its own
-// previous iteration through the iteration argument.
+// loop waits, through the iteration argument, for the put before it (the
+// loop's initial token) on its first iteration, and for its own previous
+// iteration after.
 
 // CHECK-LABEL: func.func @put_before_loop
 // CHECK: %[[P0:.*]] = air.channel.put async {{.*}}@channel_2
-// CHECK: scf.for {{.*}} iter_args(%[[A:.*]] = %{{[a-z_0-9]+}})
-// CHECK: air.channel.put async [%[[P0]], %[[A]]] @channel_2
+// CHECK: %[[W:.*]] = air.wait_all async [%[[P0]]]
+// CHECK: scf.for {{.*}} iter_args(%[[A:.*]] = %[[W]])
+// CHECK: air.channel.put async [%[[A]]] @channel_2
 module {
   air.channel @channel_2 [1, 1]
   func.func @put_before_loop(%arg0 : memref<1024xi32>) -> () {
