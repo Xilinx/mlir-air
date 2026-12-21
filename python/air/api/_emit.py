@@ -501,6 +501,16 @@ def _check_region(node, dst, dtype, expected=None):
             )
         return
 
+    if node.kind == "compare":
+        # A predicate: its operands are a region of their own type, which
+        # either side can name.
+        source = node.element_dtype() or dtype
+        if source is not dtype:
+            require_computable(source, "a comparison")
+            require_signless(source, "a comparison")
+        for arg in node.args:
+            _check_region(arg, dst, source, expected=f"the comparison is of {source}")
+        return
     if node.kind in ("cast", "bitcast"):
         source = node.args[0].element_dtype()
         what = "cast" if node.kind == "cast" else "bitcast"
@@ -618,6 +628,9 @@ def _has_refused_op(node, dtype, target):
     if node.kind == "cast" or (node.kind == "bitcast" and not _is_repack(node)):
         source = node.args[0].element_dtype()
         return _has_refused_op(node.args[0], source or dtype, target)
+    if node.kind == "compare":
+        source = node.element_dtype() or dtype
+        return any(_has_refused_op(arg, source, target) for arg in node.args)
     if node.kind == "bitcast":
         return False
     if (target, node.op, getattr(dtype, "name", None)) in _NO_VECTOR_FORM:
@@ -692,6 +705,11 @@ def _regions_in(node, dtype, out):
     if node.kind == "cast" or (node.kind == "bitcast" and not _is_repack(node)):
         _regions_in(node.args[0], node.args[0].element_dtype(), out)
         return out
+    if node.kind == "compare":
+        source = node.element_dtype() or dtype
+        for arg in node.args:
+            _regions_in(arg, source, out)
+        return out
     if node.kind == "bitcast":
         # A repack reads its operand at its own lane count -- 32 bytes where the
         # destination steps 64 half-bytes -- so its region cannot come from this
@@ -718,6 +736,11 @@ def _resolve_switches(node, dtype):
         return
     if node.kind == "cast":
         _resolve_switches(node.args[0], node.args[0].element_dtype() or dtype)
+        return
+    if node.kind == "compare":
+        source = node.element_dtype() or dtype
+        for arg in node.args:
+            _resolve_switches(arg, source)
         return
     for arg in node.args:
         _resolve_switches(arg, dtype)
@@ -2080,17 +2103,21 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
     if node.kind == "compare":
         # Yields i1 (vector<Wxi1> when vectorised), not the element type. Only
         # a "select" node consumes this, which ops.select enforces at trace
-        # time -- nothing else in _eval can receive one. Its *operands* are
-        # ordinary values in this region, so they recur normally.
-        table = _CMP_I if ops is _INT_OPS else _CMP_F
+        # time -- nothing else in _eval can receive one. Its operands are
+        # values of their own type, which need not be the select's.
+        source = node.element_dtype()
+        into = region if source is None else regions[source]
+        table = _CMP_I if into.ops is _INT_OPS else _CMP_F
         predicate = table.get(node.op)
         if predicate is None:
             raise NotImplementedError(
                 f"comparison '{node.op}' is not supported for dtype "
-                f"{'integer' if ops is _INT_OPS else 'float'}"
+                f"{'integer' if into.ops is _INT_OPS else 'float'}"
             )
-        build = arith.cmpi if ops is _INT_OPS else arith.cmpf
-        return _result(build(predicate, recur(node.args[0]), recur(node.args[1])))
+        build = arith.cmpi if into.ops is _INT_OPS else arith.cmpf
+        return _result(
+            build(predicate, recur(node.args[0], into), recur(node.args[1], into))
+        )
 
     if node.kind == "select":
         cond, a, b = node.args

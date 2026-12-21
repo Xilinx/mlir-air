@@ -28,7 +28,7 @@ AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),
 
 # Per-kernel -O as in ../fused_decode (load-bearing there: attention at -O2
 # deadlocks). The fork's own kernels (gdn_mix, gdn_step) follow the -O2 group.
-NONATTN_KERNELS := proj_qmm glu gdn_mix gdn_step
+NONATTN_KERNELS := proj_qmm gdn_mix gdn_step
 ATTN_LL_KERNELS := attn_qk attn_kv
 ATTN_OPT ?= O1
 
@@ -43,9 +43,6 @@ PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
   -DNDEBUG -DMODEL_TYPE=QWEN3_5_08B -D__AIE_API_AIE_ADF_HPP__ \
   -I $(AIEOPT_DIR)/include -I $(srcdir)/kernels -I $(srcdir)/models \
   -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 -DDECODE_ROUND_NEAREST
-
-GLU_SLICE_EXPECTED := $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=GLU_SLICE $(PYTHON) $(DECODE_DRIVER) 2>/dev/null | tail -1)
-PEANO_KBASE += $(if $(GLU_SLICE_EXPECTED),-DGLU_SLICE_EXPECTED=$(GLU_SLICE_EXPECTED))
 
 KERNEL_DIR      := $(BUILD)
 KERNEL_SRC_DIRS := $(srcdir)/kernels
