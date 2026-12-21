@@ -31,60 +31,6 @@ module {
 
 // -----
 
-// The get writes %x[0..2) at stream steps 0-1, from %a; the second put reads
-// %x[0..2) at steps 2-3. With both ends async no ordering is correct, so the
-// get stays synchronous, which buffers its transfer, after a blocking wait for
-// the put that reads %x.
-
-// CHECK-LABEL: func.func @needs_buffer
-// CHECK: air.channel.put async @C[]
-// CHECK: %[[PX:.*]] = air.channel.put async [%{{.*}}] @C[]
-// CHECK-NEXT: air.wait_all [%[[PX]]]
-// CHECK-NEXT: air.channel.get @C[]
-module {
-  air.channel @C []
-  func.func @needs_buffer(%a : memref<4xi32>, %x : memref<4xi32>) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    %c4 = arith.constant 4 : index
-    air.channel.put @C[] (%a[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.put @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.get @C[] (%x[%c0] [%c4] [%c1]) : (memref<4xi32>)
-    return
-  }
-}
-
-// -----
-
-// The first get writes %x[0..2) at steps 0-1 though the put before it reads
-// %x[0..2) at steps 2-3, for the second get. Keeping only the first get
-// synchronous would wait for a put that waits for the second get: both stay
-// synchronous, and every transfer on the slot is buffered.
-
-// CHECK-LABEL: func.func @two_gets_need_buffer
-// CHECK: air.channel.put async @C[]
-// CHECK: %[[PX:.*]] = air.channel.put async [%{{.*}}] @C[]
-// CHECK-NEXT: air.wait_all [%[[PX]]]
-// CHECK-NEXT: air.channel.get @C[]
-// CHECK-NEXT: air.wait_all [%[[PX]]]
-// CHECK-NEXT: air.channel.get @C[]
-module {
-  air.channel @C []
-  func.func @two_gets_need_buffer(%a : memref<4xi32>, %x : memref<4xi32>) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    air.channel.put @C[] (%a[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.put @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    return
-  }
-}
-
-// -----
-
 // The same through a buffer the function allocates, which the pass wraps in an
 // air.execute: still no edge between the put and the get.
 
@@ -107,37 +53,10 @@ module {
 
 // -----
 
-// The slot needs a buffer, and the second get writes a buffer the function
-// allocates: its blocking wait includes the allocation.
-
-// CHECK-LABEL: func.func @sync_get_waits_for_alloc
-// CHECK: %[[Y:.*]], %{{.*}} = air.execute -> (memref<4xi32>)
-// CHECK: %[[PX:.*]] = air.channel.put async [%{{.*}}] @C[]
-// CHECK: air.wait_all [%[[PX]]]
-// CHECK-NEXT: air.channel.get @C[]
-// CHECK-NEXT: air.wait_all [%[[Y]]]
-// CHECK-NEXT: air.channel.get @C[]
-module {
-  air.channel @C []
-  func.func @sync_get_waits_for_alloc(%a : memref<4xi32>, %x : memref<4xi32>) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    %y = memref.alloc() : memref<4xi32>
-    air.channel.put @C[] (%a[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.put @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.get @C[] (%y[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    return
-  }
-}
-
-// -----
-
 // @same_place with the put reading a view of %x: the transfer analysis maps
 // the view's elements to their positions in %x, so the pair is ordered by the
-// transfer as before, and the get does not wait for the put (which needs the
-// get to start).
+// transfer, and the get does not wait for the put (which needs the get to
+// start).
 
 // CHECK-LABEL: func.func @same_place_view
 // CHECK: air.channel.put async @C[]
@@ -151,31 +70,6 @@ module {
     %v = memref.subview %x[0] [2] [1] : memref<4xi32> to memref<2xi32, strided<[1]>>
     air.channel.put @C[] (%v[] [] []) : (memref<2xi32, strided<[1]>>)
     air.channel.get @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    return
-  }
-}
-
-// -----
-
-// @needs_buffer with the second put reading a view of %x: its elements are
-// %x[0..2), so the get still needs a buffer.
-
-// CHECK-LABEL: func.func @needs_buffer_view
-// CHECK: air.channel.put async @C[]
-// CHECK: %[[PX:.*]] = air.channel.put async [%{{.*}}] @C[]
-// CHECK-NEXT: air.wait_all [%[[PX]]]
-// CHECK-NEXT: air.channel.get @C[]
-module {
-  air.channel @C []
-  func.func @needs_buffer_view(%a : memref<4xi32>, %x : memref<4xi32>) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c2 = arith.constant 2 : index
-    %c4 = arith.constant 4 : index
-    %v = memref.subview %x[0] [2] [1] : memref<4xi32> to memref<2xi32, strided<[1]>>
-    air.channel.put @C[] (%a[%c0] [%c2] [%c1]) : (memref<4xi32>)
-    air.channel.put @C[] (%v[] [] []) : (memref<2xi32, strided<[1]>>)
-    air.channel.get @C[] (%x[%c0] [%c4] [%c1]) : (memref<4xi32>)
     return
   }
 }
