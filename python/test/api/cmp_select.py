@@ -27,7 +27,7 @@ either operand is NaN.
 """
 
 from air import api as air
-from air.api.types import bf16, f32, i32
+from air.api.types import bf16, f16, f32, i16, i32, ui32
 
 
 def build(dtype, body, N=65536, tile=1024, vector=16, herd_shape=(2,)):
@@ -360,5 +360,88 @@ def a_comparison_of_two_types_is_refused():
         ).mlir(target="npu2")
     except ValueError as e:
         print(f"ValueError: {e}")
+    else:
+        print("ERROR: no exception raised")
+
+
+# CHECK-LABEL: TEST: scalar_first_equal_and_not_equal
+# A scalar on the left takes its type from the buffer on the right.
+# CHECK-DAG: arith.cmpi eq, {{.*}} : vector<16xi32>
+# CHECK-DAG: arith.cmpi ne, {{.*}} : vector<16xi32>
+@run
+def scalar_first_equal_and_not_equal():
+    def body(a, b):
+        keep = air.ops.select(air.ops.equal(0, a[:]), a[:], b[:])
+        return air.ops.select(air.ops.not_equal(1, b[:]), keep, a[:])
+
+    print(build(i32, body).mlir(target="npu2"))
+
+
+# CHECK-LABEL: TEST: scalar_first_comparison_of_another_type
+# The same when the comparison's type is not the select's: an f32 compare.
+# CHECK: arith.cmpf oeq, {{.*}} : vector<16xf32>
+# CHECK: arith.select {{.*}} vector<16xi1>, vector<16xi32>
+@run
+def scalar_first_comparison_of_another_type():
+    def body(a, b):
+        return air.ops.select(
+            air.ops.equal(0.5, air.ops.bitcast(a[:], f32)), a[:], b[:]
+        )
+
+    print(build(i32, body).mlir(target="npu2"))
+
+
+# CHECK-LABEL: TEST: a_comparison_in_f16_is_refused
+# CHECK: NotImplementedError: a comparison is not supported for air.api.f16
+@run
+def a_comparison_in_f16_is_refused():
+    try:
+        build(
+            i16,
+            lambda a, b: air.ops.select(air.ops.bitcast(a[:], f16) < 0.0, a[:], b[:]),
+        ).mlir(target="npu2")
+    except NotImplementedError as e:
+        print(f"NotImplementedError: {e}")
+    else:
+        print("ERROR: no exception raised")
+
+
+def build_compared(dtype, cmp_dtype, body, N=4096, tile=1024):
+    """build, with a third input of cmp_dtype for the comparison."""
+    a, b, c = air.tensor([N], dtype), air.tensor([N], dtype), air.tensor([N], cmp_dtype)
+    out = air.tensor([N], dtype)
+
+    with air.launch(name="selc") as launch:
+
+        @launch.body
+        def _():
+            with air.herd([range(0, N, tile)], shape=(2,)) as h:
+
+                @h.body
+                def _(tx):
+                    col = tx * tile
+                    p = h.private()
+                    bufs = [
+                        air.alloc([tile], t, scope=p, vector=16)
+                        for t in (dtype, dtype, cmp_dtype, dtype)
+                    ]
+                    for buf, src in zip(bufs, (a, b, c)):
+                        air.ops.load(buf, src[col : col + tile])
+                    bufs[3][:] = body(*bufs[:3])
+                    air.ops.store(bufs[3], out[col : col + tile])
+
+    return launch
+
+
+# CHECK-LABEL: TEST: an_unsigned_comparison_is_refused
+# CHECK: NotImplementedError: a comparison is not supported for air.api.ui32
+@run
+def an_unsigned_comparison_is_refused():
+    try:
+        build_compared(
+            i32, ui32, lambda a, b, c: air.ops.select(c[:] > 1, a[:], b[:])
+        ).mlir(target="npu2")
+    except NotImplementedError as e:
+        print(f"NotImplementedError: {e}")
     else:
         print("ERROR: no exception raised")

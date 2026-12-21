@@ -502,8 +502,12 @@ def _check_region(node, dst, dtype, expected=None):
         return
 
     if node.kind == "compare":
-        # A predicate: its operands are a region of their own type.
-        source = node.args[0].element_dtype()
+        # A predicate: its operands are a region of their own type, which
+        # either side can name.
+        source = node.element_dtype() or dtype
+        if source is not dtype:
+            require_computable(source, "a comparison")
+            require_signless(source, "a comparison")
         for arg in node.args:
             _check_region(arg, dst, source, expected=f"the comparison is of {source}")
         return
@@ -625,7 +629,7 @@ def _has_refused_op(node, dtype, target):
         source = node.args[0].element_dtype()
         return _has_refused_op(node.args[0], source or dtype, target)
     if node.kind == "compare":
-        source = node.args[0].element_dtype() or dtype
+        source = node.element_dtype() or dtype
         return any(_has_refused_op(arg, source, target) for arg in node.args)
     if node.kind == "bitcast":
         return False
@@ -702,7 +706,7 @@ def _regions_in(node, dtype, out):
         _regions_in(node.args[0], node.args[0].element_dtype(), out)
         return out
     if node.kind == "compare":
-        source = node.args[0].element_dtype() or dtype
+        source = node.element_dtype() or dtype
         for arg in node.args:
             _regions_in(arg, source, out)
         return out
@@ -734,7 +738,7 @@ def _resolve_switches(node, dtype):
         _resolve_switches(node.args[0], node.args[0].element_dtype() or dtype)
         return
     if node.kind == "compare":
-        source = node.args[0].element_dtype() or dtype
+        source = node.element_dtype() or dtype
         for arg in node.args:
             _resolve_switches(arg, source)
         return
@@ -2101,7 +2105,7 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
         # a "select" node consumes this, which ops.select enforces at trace
         # time -- nothing else in _eval can receive one. Its operands are
         # values of their own type, which need not be the select's.
-        source = node.args[0].element_dtype()
+        source = node.element_dtype()
         into = region if source is None else regions[source]
         table = _CMP_I if into.ops is _INT_OPS else _CMP_F
         predicate = table.get(node.op)
