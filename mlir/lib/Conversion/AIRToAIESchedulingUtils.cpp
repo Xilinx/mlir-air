@@ -561,6 +561,44 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
+    // A buffer moved only outside the shared loop stays as it is through the
+    // loop when the loop reads it (a core's weights before its loop, of the
+    // same shape as the loop's buffers) or, sent from it, when nothing fills
+    // it in the loop (a memtile's copy of them): it is not in the rotation,
+    // and a circular chain through it would wait for that buffer again after
+    // each turn. (A peeled first fill outside the loop that the loop does not
+    // read is.)
+    llvm::SmallVector<Operation *> sharedLoops;
+    llvm::DenseSet<Value> rotated;
+    for (auto *op : ops)
+      if (auto loop = op->getParentOfType<LoopLikeOpInterface>())
+        if (loopSiteCount[loop.getOperation()] >= 2) {
+          rotated.insert(cast<air::ChannelInterface>(op).getMemref());
+          if (!llvm::is_contained(sharedLoops, loop.getOperation()))
+            sharedLoops.push_back(loop.getOperation());
+        }
+    auto readInSharedLoop = [&](Value b) {
+      for (Operation *user : b.getUsers())
+        if (!isa<air::ChannelInterface>(user) &&
+            llvm::any_of(sharedLoops,
+                         [&](Operation *l) { return l->isAncestor(user); }))
+          return true;
+      return false;
+    };
+    auto filledInSharedLoop = [&](Value b) {
+      for (Operation *user : b.getUsers())
+        if (isa<air::ChannelGetOp>(user) &&
+            llvm::any_of(sharedLoops,
+                         [&](Operation *l) { return l->isAncestor(user); }))
+          return true;
+      return false;
+    };
+    bool sends = isa<air::ChannelPutOp>(firstOp);
+    if (llvm::any_of(uniqueBuffers, [&](Value b) {
+          return !rotated.contains(b) &&
+                 (readInSharedLoop(b) || (sends && !filledInSharedLoop(b)));
+        }))
+      return false;
     // Loops that run one after the other (isSequential): buffers rotated in
     // two of them (each loop's ping-pong pair) are two rotations taken in turn,
     // not one rotation over all four -- unless each loop takes every buffer
