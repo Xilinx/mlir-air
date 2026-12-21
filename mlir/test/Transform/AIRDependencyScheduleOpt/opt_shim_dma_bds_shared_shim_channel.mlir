@@ -220,3 +220,70 @@ module {
     return
   }
 }
+
+// -----
+
+// A launch of two iterations feeding @a and @b, packet flows queued on the
+// same shim DMA channel. The launch loop is not split by channel: each
+// iteration's @a and @b transfers go out in turn, as the receiving BD chain
+// takes them.
+
+// CHECK-LABEL: func.func @launch_shared_shim_channel
+// CHECK: air.channel.put {{.*}}@a[] (%{{.*}}[%c0{{.*}}] [%c512{{.*}}]
+// CHECK: air.channel.put {{.*}}@b[] (%{{.*}}[%c0{{.*}}] [%c512{{.*}}]
+// CHECK: air.channel.put {{.*}}@a[] (%{{.*}}[%c512{{.*}}] [%c512{{.*}}]
+// CHECK: air.channel.put {{.*}}@b[] (%{{.*}}[%c512{{.*}}] [%c512{{.*}}]
+
+module {
+  aie.device(npu2) {
+    %shim = aie.tile(5, 0)
+    aie.shim_dma_allocation @air_a(%shim, MM2S, 0)
+    aie.shim_dma_allocation @air_b(%shim, MM2S, 0)
+  }
+  air.channel @a [1, 1] {channel_type = "npu_dma_packet"}
+  air.channel @b [1, 1] {channel_type = "npu_dma_packet"}
+  func.func @launch_shared_shim_channel(%x: memref<*xbf16>, %y: memref<*xbf16>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %0 = air.launch async (%i, %j) in (%n=%c2, %m=%c1) args(%ax=%x, %ay=%y) : memref<*xbf16>, memref<*xbf16> {
+      %c1_0 = arith.constant 1 : index
+      %c512 = arith.constant 512 : index
+      %off = arith.muli %i, %c512 : index
+      %p = air.channel.put async @a[] (%ax[%off] [%c512] [%c1_0]) {metadataArray = [{base = "air_a", index = 0 : i32}]} : (memref<*xbf16>)
+      %q = air.channel.put async @b[] (%ay[%off] [%c512] [%c1_0]) {metadataArray = [{base = "air_b", index = 0 : i32}]} : (memref<*xbf16>)
+    }
+    return
+  }
+}
+
+// -----
+
+// The same, with @b on a shim channel of its own: each channel's transfers
+// fold across the launch.
+
+// CHECK-LABEL: func.func @launch_own_shim_channel
+// CHECK: air.channel.put {{.*}}@a[] (%{{.*}}[%c0{{.*}}] [%c1024] [%c1])
+// CHECK: air.channel.put {{.*}}@b[] (%{{.*}}[%c0{{.*}}] [%c1024] [%c1])
+// CHECK-NOT: air.channel.put
+
+module {
+  aie.device(npu2) {
+    %shim = aie.tile(5, 0)
+    aie.shim_dma_allocation @air_a(%shim, MM2S, 0)
+    aie.shim_dma_allocation @air_b(%shim, MM2S, 1)
+  }
+  air.channel @a [1, 1]
+  air.channel @b [1, 1]
+  func.func @launch_own_shim_channel(%x: memref<*xbf16>, %y: memref<*xbf16>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %0 = air.launch async (%i, %j) in (%n=%c2, %m=%c1) args(%ax=%x, %ay=%y) : memref<*xbf16>, memref<*xbf16> {
+      %c1_0 = arith.constant 1 : index
+      %c512 = arith.constant 512 : index
+      %off = arith.muli %i, %c512 : index
+      %p = air.channel.put async @a[] (%ax[%off] [%c512] [%c1_0]) {metadataArray = [{base = "air_a", index = 0 : i32}]} : (memref<*xbf16>)
+      %q = air.channel.put async @b[] (%ay[%off] [%c512] [%c1_0]) {metadataArray = [{base = "air_b", index = 0 : i32}]} : (memref<*xbf16>)
+    }
+    return
+  }
+}
