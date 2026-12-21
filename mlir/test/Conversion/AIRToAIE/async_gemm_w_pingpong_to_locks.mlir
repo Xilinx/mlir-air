@@ -12,18 +12,17 @@
 // CHECK-DAG:   %[[VAL_3:.*]] = aie.tile(1, 2)
 // CHECK-DAG:   %[[VAL_4:.*]] = aie.tile(0, 3)
 // CHECK-DAG:   %[[VAL_5:.*]] = aie.tile(1, 3)
-// CHECK-COUNT-8:    aie.lock(%[[VAL_2]], {{.*}}) {init = {{[0-2]}} : i32}
-// CHECK-COUNT-8:    aie.lock(%[[VAL_3]], {{.*}}) {init = {{[0-2]}} : i32}
-// CHECK-COUNT-8:    aie.lock(%[[VAL_4]], {{.*}}) {init = {{[0-2]}} : i32}
-// CHECK-COUNT-8:    aie.lock(%[[VAL_5]], {{.*}}) {init = {{[0-2]}} : i32}
+// CHECK-COUNT-7:    aie.lock(%[[VAL_2]], {{.*}}) {init = {{[0-2]}} : i32{{.*}}}
+// CHECK-COUNT-7:    aie.lock(%[[VAL_3]], {{.*}}) {init = {{[0-2]}} : i32{{.*}}}
+// CHECK-COUNT-7:    aie.lock(%[[VAL_4]], {{.*}}) {init = {{[0-2]}} : i32{{.*}}}
+// CHECK-COUNT-7:    aie.lock(%[[VAL_5]], {{.*}}) {init = {{[0-2]}} : i32{{.*}}}
 // CHECK-COUNT-5:    aie.buffer(%[[VAL_5]]) {{{.*}}} : memref<32x32xi32, 2>
 // CHECK-COUNT-5:    aie.buffer(%[[VAL_4]]) {{{.*}}} : memref<32x32xi32, 2>
 // CHECK-COUNT-5:    aie.buffer(%[[VAL_3]]) {{{.*}}} : memref<32x32xi32, 2>
 // CHECK-COUNT-5:    aie.buffer(%[[VAL_2]]) {{{.*}}} : memref<32x32xi32, 2>
 // CHECK:   aie.mem(%[[VAL_5]])
 // CHECK:   aie.core(%[[VAL_5]]) {
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual, %{{.*}})
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
@@ -36,13 +35,11 @@
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_send_lock, Release, %{{.*}})
 // CHECK:   }
 // CHECK:   aie.mem(%[[VAL_4]])
 // CHECK:   aie.core(%[[VAL_4]])
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual, %{{.*}})
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
@@ -55,13 +52,11 @@
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_send_lock, Release, %{{.*}})
 // CHECK:   }
 // CHECK:   aie.mem(%[[VAL_3]])
 // CHECK:   aie.core(%[[VAL_3]])
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual, %{{.*}})
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
@@ -74,13 +69,11 @@
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_send_lock, Release, %{{.*}})
 // CHECK:   }
 // CHECK:   aie.mem(%[[VAL_2]])
 // CHECK:   aie.core(%[[VAL_2]])
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
-// CHECK:     aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual, %{{.*}})
 // CHECK:     scf.for
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, AcquireGreaterEqual, %{{.*}})
@@ -93,8 +86,7 @@
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:       aie.use_lock({{.*}}, Release, %{{.*}})
 // CHECK:     }
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
-// CHECK-DAG: aie.use_lock({{.*}}, Release, %{{.*}})
+// CHECK:     aie.use_lock(%{{.*}}_send_lock, Release, %{{.*}})
 // CHECK:   }
 // The lock-free compute the cores repeat is shared.
 // CHECK:   func.func private @__air_core_compute_shared_

@@ -8647,12 +8647,14 @@ public:
     return false;
   }
 
-  /// If `op` is the get or the put of an L1 buffer the core only relays, the
-  /// two ops: the buffer is a whole allocation whose only uses, besides its
-  /// dealloc, are one channel get filling it and one channel put later in the
-  /// same block sending it once, both through this tile's DMA. Every other
-  /// buffer the core moves on either channel must be such a relay too, as a
-  /// channel's buffers may share one counting lock pair.
+  /// If `op` is the get or the put of an L1 buffer the core relays, the two
+  /// ops: the buffer is a whole allocation filled by one channel get and sent
+  /// once by one channel put later in the same block, both through this tile's
+  /// DMA. Between the two the core may read and write it: every other use,
+  /// besides its dealloc, lies between them in that block, as do the uses of
+  /// the views and pointers made from it. Every other buffer the core moves on
+  /// either channel must be such a relay too, as a channel's buffers may share
+  /// one counting lock pair.
   std::optional<std::pair<Operation *, Operation *>>
   findL1Relay(Operation *op, air::TileDMAAllocator &tileDmaAlloc,
               AIE::TileOp tile, bool wholeChannels = true) {
@@ -8663,6 +8665,7 @@ public:
       return std::nullopt;
     air::ChannelGetOp get;
     air::ChannelPutOp put;
+    SmallVector<Operation *> others;
     for (Operation *user : buf.getUsers()) {
       if (isa<memref::DeallocOp>(user))
         continue;
@@ -8676,11 +8679,37 @@ public:
         put = p;
         continue;
       }
-      return std::nullopt;
+      if (isa<air::MemcpyInterface>(user))
+        return std::nullopt;
+      others.push_back(user);
     }
     if (!get || !put || get->getBlock() != put->getBlock() ||
         !get->isBeforeInBlock(put))
       return std::nullopt;
+    // The core's own accesses, and anything made from the buffer, stay within
+    // the hold the relay's locks give it: from the get to the put.
+    Block *block = get->getBlock();
+    SmallVector<Operation *> work(others);
+    llvm::SmallPtrSet<Operation *, 16> seen;
+    while (!work.empty()) {
+      Operation *user = work.pop_back_val();
+      if (!seen.insert(user).second)
+        continue;
+      if (isa<memref::DeallocOp>(user))
+        continue;
+      if (isa<air::MemcpyInterface>(user))
+        return std::nullopt;
+      Operation *at = block->findAncestorOpInBlock(*user);
+      if (!at || !get->isBeforeInBlock(at) || !at->isBeforeInBlock(put))
+        return std::nullopt;
+      bool address =
+          isa<memref::ExtractAlignedPointerAsIndexOp, LLVM::PtrToIntOp>(user);
+      for (Value result : user->getResults())
+        if (address ||
+            isa<BaseMemRefType, LLVM::LLVMPointerType>(result.getType()))
+          for (Operation *next : result.getUsers())
+            work.push_back(next);
+    }
     if (air::getRefeedCount(cast<air::ChannelInterface>(*put)) > 1)
       return std::nullopt;
     auto onTileDma = [&](Operation *o) {

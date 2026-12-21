@@ -140,11 +140,18 @@ module {
 
 // -----
 
-// The channels also move a buffer the core writes: the channel's buffers
-// share one counting lock pair, so the relay buffer keeps it too.
+// The core also writes one of the buffers between its get and its put. It
+// holds that buffer from the get to the put as it holds the other, so both are
+// relays: the S2MM refills neither before the MM2S has sent it.
 // CHECK-LABEL: aie.device(npu2) @seg_mixed {
-// CHECK-NOT: _send_lock
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 0 : i32, sym_name = "[[A:buf[0-9]+]]_send_lock"}
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 0 : i32, sym_name = "[[B:buf[0-9]+]]_send_lock"}
 // CHECK: aie.core(
+// CHECK: aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual
+// CHECK: aie.use_lock(%{{.*}}_send_lock, Release
+// CHECK: aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual
+// CHECK: memref.store
+// CHECK: aie.use_lock(%{{.*}}_send_lock, Release
 
 module {
   air.channel @In [1, 1]
