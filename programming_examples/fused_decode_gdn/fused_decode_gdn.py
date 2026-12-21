@@ -181,6 +181,7 @@ _sys.path.insert(
 )
 
 import act_n
+import gdn_mix
 from proj_qmm_pack import (
     ROW_BLOCK,  # 32
     COL_BLOCK,  # 256
@@ -1992,20 +1993,8 @@ def build_module():
         if MODEL.get("PARALLEL_RESIDUAL"):
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
         if GDN:
-            # Qwen3.5's mixer tiles (kernels/gdn_mix.cc) and GDN herd
-            # (kernels/gdn_step.cc). OPERAND ORDER: the last memref of a call is
-            # the one AIR treats as written.
-            gdn_stage3 = _kernel(
-                "gdn_stage3",
-                [convland_l1, convland_l1, convland_l1, ropelut_l1, convmix_l1, i32],
-                "gdn_mix.o",
-            )
-            gdn_take = _kernel(
-                "gdn_take", [convmix_l1, gdnx_l1, convo_l1, i32], "gdn_mix.o"
-            )
-            gdn_out = _kernel(
-                "gdn_out", [convo_l1, convo_l1, convo_l1, i32], "gdn_mix.o"
-            )
+            # Qwen3.5's GDN herd (kernels/gdn_step.cc). OPERAND ORDER: the last
+            # memref of a call is the one AIR treats as written.
             gdn_step = _kernel(
                 "gdn_step",
                 [gchunk_l1, gdnx4_l1, gdno_l1, gctx_l1, gfs_l1, gst_l1, gchunk_l1, i32],
@@ -3768,29 +3757,30 @@ def build_module():
                             # releases its cross-tile lock once, after both
                             # copies.
                             if GDN:
-                                gdn_stage3(
-                                    _lands[0],
-                                    _lands[1],
-                                    _lands[2],
-                                    _lut_keep[0],
-                                    mix,
-                                    _arm,
-                                )
+                                gdn_mix.stage(_lands, _lut_keep[0], mix)
                                 air_api.dealloc(_lut_keep[0])
                             else:
                                 shortconv_stage(_lands, mix, CONV_LAND)
 
                         def _mix_gdn():
-                            # One call takes the shared mix (see gdn_mix.cc);
+                            # The take reads the shared mix in one run (see gdn_mix.py);
                             # the 16 heads' rows go to the GDN herd, the
                             # attention gate to the mixer-output tile. Only
                             # puts: AIR releases a body's output buffers at its
                             # end, so a get here of what the puts cause would
                             # wait for itself. Unarmed, as LFM2's.
                             _mc = _conv_h.private()
-                            a_xo = air_api.alloc([GDN_IN], api_types.bf16, scope=_mc)
+                            a_xo = air_api.alloc(
+                                [gdn_mix.MIX], api_types.bf16, scope=_mc
+                            )
                             a_g = air_api.alloc([CONV_DIM], api_types.bf16, scope=_mc)
-                            gdn_take(mix, a_xo, a_g, _arm)
+                            gdn_mix.take(
+                                mix,
+                                a_xo,
+                                a_g,
+                                _cidx(arith.index_cast(idx_t, _arm)),
+                                gdn_mix.TakeScratch(_mc),
+                            )
                             _CH["gdnX"].put(a_xo[0:GDN_IN], indices=[0])
                             _CH["gdnG"].put(a_g[0:CONV_DIM], indices=[0])
                             air_api.dealloc(a_xo)
@@ -3956,7 +3946,6 @@ def build_module():
                         range(1),
                         name="gdno",
                         at=(5, 2),
-                        link_with="gdn_mix.o",
                         params=[air_api.rtp(_core_arm)],
                     )
 
@@ -3971,7 +3960,9 @@ def build_module():
                             a_y = air_api.alloc([CONV_DIM], api_types.bf16, scope=_op)
                             _CH["gdnO2"].get(a_o[0:CONV_DIM], indices=[0])
                             _CH["gdnG"].get(a_gg[0:CONV_DIM], indices=[0])
-                            gdn_out(a_gg, a_o, a_y, _arm)
+                            gdn_mix.out(
+                                a_gg, a_o, a_y, _cidx(arith.index_cast(idx_t, _arm))
+                            )
                             _CH["mixToCU"].put(a_y[0:CONV_DIM], indices=[0, 0])
                             for _b in (a_o, a_gg, a_y):
                                 air_api.dealloc(_b)

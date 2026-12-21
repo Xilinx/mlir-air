@@ -27,8 +27,8 @@ DEC := $(srcdir)/../fused_decode
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 
 # Per-kernel -O as in ../fused_decode (load-bearing there: attention at -O2
-# deadlocks). The fork's own kernels (gdn_mix, gdn_step) follow the -O2 group.
-NONATTN_KERNELS := proj_qmm gdn_mix gdn_step
+# deadlocks). The fork's own kernel (gdn_step) follows the -O2 group.
+NONATTN_KERNELS := proj_qmm gdn_step
 ATTN_LL_KERNELS := attn_qk attn_kv
 ATTN_OPT ?= O1
 

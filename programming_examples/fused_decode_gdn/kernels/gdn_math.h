@@ -1,11 +1,12 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 //
-// Elementary functions for the Gated DeltaNet kernels (gdn_step.cc,
-// gdn_mix.cc). aie::exp2<bfloat16> on AIE2P is a coarse approximation (a few
-// % off), so they do not use it. gm::*_v: FP32 on 16-lane float vectors, ~1e-7
-// relative (exp: range reduction + degree-7 polynomial + exponent bits; 1 / d:
-// bit-trick seed + three Newton steps); FP32 multiplies are emulated on AIE2P.
+// Elementary functions for the Gated DeltaNet kernel (gdn_step.cc; the mixer
+// tile's are in gdn_math.py). aie::exp2<bfloat16> on AIE2P is a coarse
+// approximation (a few % off), so they do not use it. gm::*_v: FP32 on 16-lane
+// float vectors, ~1e-7 relative (exp: range reduction + degree-7 polynomial +
+// exponent bits; 1 / d: bit-trick seed + three Newton steps); FP32 multiplies
+// are emulated on AIE2P.
 // gm::bf: the faster bf16-MAC sigmoid / SiLU, ~1e-3 relative.
 
 #pragma once
