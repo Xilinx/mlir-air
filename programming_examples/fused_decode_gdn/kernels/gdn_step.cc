@@ -25,7 +25,7 @@
 //
 // Math: causal conv (FP32 accumulation, bf16 out) + SiLU (act_n.h); beta =
 // bf16(sigmoid(b)) and decay = exp(-exp(A_log) softplus(a + dt_bias)), both
-// from the mixer tile (gdn_mix.cc); l2-normalised q (times DK^-0.5) and k as
+// from the mixer tile (gdn_mix.py); l2-normalised q (times DK^-0.5) and k as
 // bf16; the delta rule's dot products on the hi halves only. The gated
 // RMSNorm: bf16(bf16(w bf16(o / rms(o))) * silu(z)).
 
