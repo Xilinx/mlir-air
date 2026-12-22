@@ -332,6 +332,21 @@ def AIRToAIE : Pass<"air-to-aie", "ModuleOp"> {
   }];
 }
 
+def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
+  let summary = "Lower a placed AIR module straight to an aie.device with its runtime sequence";
+  let constructor = "xilinx::air::createAIRToAIEDirectPass()";
+  let description = [{
+    Builds a model of the program and emits the aie.device and runtime
+    sequence the air-to-aie and NPU stages would give. A module with a
+    construct the pass does not lower is left unchanged and tagged with
+    `air.direct_unsupported`, naming the construct.
+  }];
+  let options = [
+    Option<"clDevice", "device", "std::string", /*default=*/"\"npu2\"",
+           "AIE device to target.">,
+  ];
+}
+
 def AIRRtToNpu : Pass<"airrt-to-npu", "ModuleOp"> {
   let summary = "Lower AIRRt dialect to AIEX.npu dialect";
   let constructor = "xilinx::airrt::createAIRRtToNpuPass()";

@@ -11,6 +11,7 @@
 
 #include "air/Conversion/AIRLoweringPass.h"
 #include "air/Conversion/AIRRtToNpuPass.h"
+#include "air/Conversion/AIRToAIEDirect.h"
 #include "air/Conversion/AIRToAIEPass.h"
 #include "air/Conversion/AIRToAsyncPass.h"
 #include "air/Conversion/ConvertToAIRPass.h"
