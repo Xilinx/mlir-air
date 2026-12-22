@@ -27,3 +27,36 @@ func.func @herd1(%arg0: i32, %arg1: i32) {
   return
 }
 
+
+// A segment in a loop of its launch: each iteration loads the herd once. The
+// launch and the segment both become scf.parallel and then affine.for, and the
+// segment's has to be gone before the launch's body is cloned, or the herd is
+// loaded again from the copy.
+// CHECK-LABEL: func.func @herd_in_launch_loop
+// CHECK: scf.for
+// CHECK: airrt.herd_load "herd"
+// CHECK-NOT: airrt.herd_load
+// CHECK-NOT: scf.parallel
+// CHECK: return
+func.func @herd_in_launch_loop(%arg0: memref<4xi32>) {
+  air.launch () in () args(%m=%arg0) : memref<4xi32> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    scf.for %i = %c0 to %c4 step %c1 {
+      %v = arith.index_cast %i : index to i32
+      air.segment @seg args(%sv=%v) : i32 {
+        %c1_0 = arith.constant 1 : index
+        air.herd @herd tile(%tx, %ty) in (%sx = %c1_0, %sy = %c1_0) args(%a = %sv) : i32 {
+          %zero = arith.constant 0 : index
+          %dst = memref.alloc() : memref<1xi32, 2>
+          memref.store %a, %dst[%zero] : memref<1xi32, 2>
+          air.herd_terminator
+        }
+        air.segment_terminator
+      }
+    }
+    air.launch_terminator
+  }
+  return
+}

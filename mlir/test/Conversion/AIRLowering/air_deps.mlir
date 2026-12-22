@@ -89,13 +89,17 @@ func.func @scf_if(%0 : i1) {
   return
 }
 
+// The scf.parallel in the loop becomes one affine nest (and no copy of the
+// parallel is left behind); what the loop carries on is a wait on its init.
 // CHECK-LABEL: func.func @scf_for_par
 // CHECK: %[[V0:.*]] = scf.for {{.*}} iter_args(%[[V1:.*]] = %{{.*}}) -> (!airrt.event) {
-// CHECK:   %[[V2:.*]] = scf.parallel {{.*}} init (%[[V1]]) -> !airrt.event {
-// CHECK:     %[[V3:.*]] = airrt.wait_all : !airrt.event
-// CHECK:     %[[V4:.*]] = airrt.wait_all %[[V1]], %[[V3]] : !airrt.event
-// CHECK:     scf.reduce(%[[V4]] : !airrt.event) {
+// CHECK:   affine.for
+// CHECK:     affine.for
+// CHECK:       %[[V3:.*]] = airrt.wait_all : !airrt.event
+// CHECK:       airrt.wait_all %[[V1]], %[[V3]] : !airrt.event
+// CHECK:   %[[V2:.*]] = airrt.wait_all %[[V1]] : !airrt.event
 // CHECK:   scf.yield %[[V2]] : !airrt.event
+// CHECK-NOT: scf.parallel
 #map5 = affine_map<(d0)[] -> (d0 * 32)>
 func.func @scf_for_par(%arg0: memref<1024x512xi8>, %arg1: memref<512x1024xi8>, %arg2: memref<1024x1024xi32>, %arg3: memref<1024x1024xi32>) {
   %c16 = arith.constant 16 : index

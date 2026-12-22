@@ -1258,6 +1258,27 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
             air::allocateLockOp(aie_device, tile, /*init=*/0, /*id=*/0, name);
       }
 
+      // A core that reruns its herd reads a new arm (RTP words and a herd lock
+      // credit) every run. The runtime sequence writes them without knowing
+      // whether the core has read the previous ones, so a later run's arm can
+      // overwrite an earlier one before any core reads it: a wrong operand, and
+      // a lost credit -- set_lock sets the value, it does not add to it. The
+      // core releases this lock once it has read its operands, and the
+      // sequence waits for it before writing the next arm (see airrt-to-npu).
+      // It starts released: nothing is unread before the first arm.
+      Value herd_free_lock = nullptr;
+      if (herd_lock && core->hasAttr("air.reruns") &&
+          aie_device.getTargetModel().hasProperty(
+              AIE::AIETargetModel::UsesSemaphoreLocks)) {
+        std::string name = "__air_herd_free_" + std::to_string(phys_x) + "_" +
+                           std::to_string(phys_y);
+        auto lock = air::lookupBySymName<AIE::LockOp>(aie_device, name);
+        if (!lock)
+          lock = air::allocateLockOp(aie_device, tile, /*init=*/1, /*id=*/-1,
+                                     builder.getStringAttr(name));
+        herd_free_lock = lock;
+      }
+
       // set insertion point for anything below created on behalf of the core
       builder.setInsertionPoint(core);
 
@@ -1441,6 +1462,11 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
             core_builder, hloc, SmallVector<Type, 1>{karg.getType()}, sym_name);
         remap.map(karg, m);
       }
+
+      // The operands are read: the next arm may overwrite them.
+      if (herd_free_lock)
+        AIE::UseLockOp::create(core_builder, hloc, herd_free_lock,
+                               AIE::LockAction::Release, 1);
 
       Region &r = tmpl.getRegion();
       r.cloneInto(&core.getBody(), remap);

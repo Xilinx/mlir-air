@@ -173,6 +173,11 @@ static bool deviceHasSingleTripCascade(xilinx::AIE::DeviceOp device) {
 static constexpr llvm::StringLiteral kNeedsLockResetAttr =
     "air.needs_lock_reset";
 
+// Marks the wait on a core's free lock and the set_lock that takes it back,
+// which lead the herd's arm wherever the arm is moved. Stripped at the end of
+// the pass.
+static constexpr llvm::StringLiteral kHerdFreeAttr = "air.herd_free";
+
 // A device needs the per-launch lock/DMA-state reset (load_pdi + initLocks) if
 // it has repeat_count DMAs OR is a single-trip cascade launch. The decision is
 // cached on the device because the launch_end markers it depends on are erased
@@ -2004,6 +2009,47 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
   }
   mutable llvm::DenseMap<Operation *, DeviceIndex> indexes;
 
+  // Before a herd's arm: wait until the core at (x, y) has read the previous
+  // one, then mark this one unread. Only cores that rerun have a free lock,
+  // and only a herd load that sets the herd lock arms one.
+  static LogicalResult waitForHerdFree(ConversionPatternRewriter &rewriter,
+                                       airrt::HerdLoadOp op,
+                                       AIE::DeviceOp device, int x, int y,
+                                       Attribute waveAttr) {
+    if (!device || !op.getNumOperands())
+      return success();
+    auto lock = air::lookupBySymName<AIE::LockOp>(
+        device,
+        "__air_herd_free_" + std::to_string(x) + "_" + std::to_string(y));
+    if (!lock)
+      return success();
+    const AIE::AIETargetModel &tm = device.getTargetModel();
+    std::optional<uint32_t> addr;
+    if (lock.getLockID())
+      addr = tm.getLocalLockAddress(lock.getLockIDValue(), lock.getTileID());
+    if (!addr)
+      return op.emitOpError("cannot wait on the free lock of the core at (")
+             << x << ", " << y << "): it has no lock address";
+    Location loc = op.getLoc();
+    auto i32 = [&](int64_t v) {
+      return arith::ConstantIntOp::create(rewriter, loc, rewriter.getI32Type(),
+                                          v);
+    };
+    uint32_t mask = llvm::NextPowerOf2(tm.getMaxLockValue()) - 1;
+    auto poll = AIEX::NpuMaskPollOp::create(
+        rewriter, loc, i32(*addr), i32(1), i32(mask), nullptr,
+        rewriter.getI32IntegerAttr(lock.colIndex()),
+        rewriter.getI32IntegerAttr(lock.rowIndex()));
+    auto take =
+        AIEX::SetLockOp::create(rewriter, loc, lock.getResult(), i32(0));
+    for (Operation *o : {poll.getOperation(), take.getOperation()}) {
+      o->setAttr(kHerdFreeAttr, rewriter.getUnitAttr());
+      if (waveAttr)
+        o->setAttr(air::attrs::LaunchWave, waveAttr);
+    }
+    return success();
+  }
+
   LogicalResult
   matchAndRewrite(airrt::HerdLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -2124,6 +2170,14 @@ struct HerdLoadToNpuPattern : public OpConversionPattern<airrt::HerdLoadOp> {
         xilinx::AIE::CoreOp coreOp =
             owningDevice ? indexOf(owningDevice).cores.lookup({phys_x, phys_y})
                          : xilinx::AIE::CoreOp();
+
+        // A core that reruns its herd tells when it has read its arm through
+        // its free lock (see air-to-aie). Wait for that before writing the
+        // next arm, and take the lock back for this one.
+        if (failed(waitForHerdFree(rewriter, op, device, phys_x, phys_y,
+                                   waveAttr)))
+          return failure();
+
         if (rtpBufferExists) {
           unsigned rtp_slot = 0;
           for (int i = 0, e = op.getNumOperands(); i < e; i++) {
@@ -4145,6 +4199,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           // scalar in place, and the set_locks below it are what let the cores
           // read that scalar.
           SmallVector<Operation *> syncs;
+          // The waits for the cores to have read their previous arm; they lead
+          // the RTP writes they protect.
+          SmallVector<Operation *> frees;
           // The counts that arm the transfers cores start; the cores armed
           // inside a branch of the group instead, and those with a transfer
           // configured in the group.
@@ -4169,7 +4226,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             curWave = w;
           }
           ArmGroup &g = groups.back();
-          if (isa<AIEX::NpuWriteRTPOp>(o))
+          if (o->hasAttr(kHerdFreeAttr))
+            g.frees.push_back(o);
+          else if (isa<AIEX::NpuWriteRTPOp>(o))
             g.rtps.push_back(o);
           else if (isa<AIEX::SyncScratchpadParametersFromHostOp>(o))
             g.syncs.push_back(o);
@@ -4191,8 +4250,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           }
         }
         // Each move inserts immediately before the anchor, so the order these
-        // run in is the order they end up in: sync, then RTP writes, then the
-        // releases that let the cores read both.
+        // run in is the order they end up in: sync, then the waits for the
+        // previous arms to be read, then RTP writes, then the releases that let
+        // the cores read both.
         Operation *anySync = nullptr;
         for (auto &g : groups)
           if (!g.syncs.empty() && !anySync)
@@ -4210,6 +4270,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (syncsAllowed)
             for (auto *sy : g.syncs)
               sy->moveBefore(g.anchor);
+          for (auto *f : g.frees)
+            moveRtpBefore(f, g.anchor);
           for (auto *rtp : g.rtps)
             moveRtpBefore(rtp, g.anchor);
           for (auto *lk : g.locks) {
@@ -4392,6 +4454,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     module.walk([](Operation *o) {
       if (o->hasAttr(air::attrs::LaunchWave))
         o->removeAttr(air::attrs::LaunchWave);
+      o->removeAttr(kHerdFreeAttr);
     });
     // Strip the internal multi-iteration launch markers -- all their consumers
     // (the launch_end drain, per-iteration paced-MM2S segmentation) have run --
