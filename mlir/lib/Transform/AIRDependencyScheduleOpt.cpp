@@ -5372,7 +5372,9 @@ public:
         for (auto pb : getChannelPutOpThroughSymbol(b)) {
           if (!isHostPacketPut(pb))
             continue;
-          // the ancestors of the two puts in their innermost common block
+          // the ancestors of the two puts in their innermost common block,
+          // themselves included: a put beside `a`'s or `b`'s in its loop is
+          // crossed too
           Operation *x = pa, *y = pb;
           while (x && !x->getBlock()->findAncestorOpInBlock(*y))
             x = x->getParentOp();
@@ -5381,8 +5383,7 @@ public:
           y = x->getBlock()->findAncestorOpInBlock(*y);
           if (y->isBeforeInBlock(x))
             std::swap(x, y);
-          for (Operation *op = x->getNextNode(); op && op != y;
-               op = op->getNextNode()) {
+          for (Operation *op = x;; op = op->getNextNode()) {
             bool crosses = false;
             op->walk([&](air::ChannelPutOp put) {
               if (isHostPacketPut(put) && !mergesIntoA(put))
@@ -5390,6 +5391,8 @@ public:
             });
             if (crosses)
               return true;
+            if (op == y)
+              break;
           }
         }
       }

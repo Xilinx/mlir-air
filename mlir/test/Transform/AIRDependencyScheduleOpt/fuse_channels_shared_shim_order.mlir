@@ -299,3 +299,71 @@ module {
     return
   }
 }
+
+// -----
+
+// The put crossed may also sit in the loop of the moved channel: here the
+// second loop puts channel_1's element ahead of each channel_2 chunk, and
+// fusing channel_2 into channel_0's loop would send its chunks ahead of them.
+// channel_2 is renamed in place instead.
+
+// CHECK-LABEL: func.func @nested
+// CHECK: air.launch
+// CHECK-NOT: scf.for {{.*}} to %c2
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put {{.*}} @channel_0[
+// CHECK: scf.for
+// CHECK-NEXT: air.channel.put {{.*}} @channel_1[
+// CHECK-NEXT: air.channel.put {{.*}} @channel_0[
+// CHECK: air.herd
+module {
+  air.channel @channel_0 [1, 1] {channel_type = "npu_dma_packet"}
+  air.channel @channel_1 [1, 1] {channel_type = "npu_dma_packet"}
+  air.channel @channel_2 [1, 1] {channel_type = "npu_dma_packet"}
+  func.func @nested(%arg0: memref<*xf32>) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg2, %arg3, %arg4) in (%arg5=%c1, %arg6=%c1, %arg7=%c1) args(%arg8=%arg0) : memref<*xf32> attributes {id = 1 : i32} {
+      %c4992 = arith.constant 4992 : index
+      %c832 = arith.constant 832 : index
+      %c0 = arith.constant 0 : index
+      %1 = air.wait_all async
+      %2 = scf.for %arg10 = %c0 to %c4992 step %c832 iter_args(%arg11 = %1) -> (!air.async.token) {
+        %12 = air.channel.put async [%arg11]  @channel_0[%c0, %c0] (%arg8[%arg10] [832] [1]) {id = 1 : i32} : (memref<*xf32>)
+        scf.yield %12 : !air.async.token
+      }
+      %4 = air.wait_all async
+      %5 = scf.for %arg10 = %c0 to %c4992 step %c832 iter_args(%arg11 = %4) -> (!air.async.token) {
+        %11 = air.channel.put async [%arg11]  @channel_1[%c0, %c0] (%arg8[4992] [9] [1]) {id = 2 : i32} : (memref<*xf32>)
+        %12 = air.channel.put async [%11]  @channel_2[%c0, %c0] (%arg8[%arg10] [832] [1]) {id = 3 : i32} : (memref<*xf32>)
+        scf.yield %12 : !air.async.token
+      }
+      %11 = air.segment @s async  attributes {id = 2 : i32} {
+        %c1_0 = arith.constant 1 : index
+        %12 = air.herd @h async  tile (%arg10, %arg11) in (%arg12=%c1_0, %arg13=%c1_0) attributes {id = 3 : i32} {
+          %c0_1 = arith.constant 0 : index
+          %c832_2 = arith.constant 832 : index
+          %c4992_3 = arith.constant 4992 : index
+          %async_token_4, %results_5 = air.execute -> (memref<832xf32, 2>) {
+            %alloc = memref.alloc() : memref<832xf32, 2>
+            air.execute_terminator %alloc : memref<832xf32, 2>
+          }
+          %async_token_6, %results_7 = air.execute -> (memref<16xf32, 2>) {
+            %alloc = memref.alloc() : memref<16xf32, 2>
+            air.execute_terminator %alloc : memref<16xf32, 2>
+          }
+          %14 = air.wait_all async [%async_token_4, %async_token_6]
+          %15 = scf.for %arg14 = %c0_1 to %c4992_3 step %c832_2 iter_args(%arg15 = %14) -> (!air.async.token) {
+            %22 = air.channel.get async [%arg15]  @channel_0[%arg10, %arg11] (%results_5[] [] []) {id = 4 : i32} : (memref<832xf32, 2>)
+            scf.yield %22 : !air.async.token
+          }
+          %17 = scf.for %arg14 = %c0_1 to %c4992_3 step %c832_2 iter_args(%arg15 = %15) -> (!air.async.token) {
+            %21 = air.channel.get async [%arg15]  @channel_1[%arg10, %arg11] (%results_7[0] [9] [1]) {id = 5 : i32} : (memref<16xf32, 2>)
+            %22 = air.channel.get async [%21]  @channel_2[%arg10, %arg11] (%results_5[] [] []) {id = 6 : i32} : (memref<832xf32, 2>)
+            scf.yield %22 : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+}
