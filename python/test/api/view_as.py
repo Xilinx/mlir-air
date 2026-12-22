@@ -210,6 +210,44 @@ def negative_lanes():
     refused(lambda s: air.alloc([4096], i8, scope=s).view_as(f32, [16], vector=-1))
 
 
+def segment_view(scope_of):
+    # An L1 buffer allocated at segment scope, viewed inside the herd.
+    out = air.tensor([64], i8)
+    with air.launch(name="views", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    raw = air.alloc([4096], i8, scope=scope_of(seg))
+                    with air.herd([range(1)], name="h") as h:
+
+                        @h.body
+                        def _(tx):
+                            raw.view_as(f32, [16])[:] = 0.0
+                            done = air.alloc([64], i8, scope=h.private())
+                            ops.fill(done, 0)
+                            ops.store(done, out)
+
+    launch.mlir(target="npu2")
+
+
+# CHECK-LABEL: TEST: segment_shared_view
+# CHECK: TypeError: view_as: a f32 view is made in the herd body that allocates its buffer from <herd>.private(); got a buffer of SegmentContext.shared()
+@run
+def segment_shared_view():
+    segment_view(lambda seg: seg.shared())
+
+
+# CHECK-LABEL: TEST: per_core_view
+# CHECK: TypeError: view_as: a f32 view is made in the herd body that allocates its buffer from <herd>.private(); got a buffer of SegmentContext.per_core()
+@run
+def per_core_view():
+    segment_view(lambda seg: seg.per_core())
+
+
 # CHECK-LABEL: TEST: dealloc_view
 # CHECK: TypeError: air.dealloc: this is a view_as view, which ends with the buffer it views; release that buffer instead
 @run

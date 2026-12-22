@@ -965,6 +965,22 @@ def view_as(base, dtype, shape, at=0, vector=None):
             f"view_as: vector width must be >= 0, got {vector} (0 selects the "
             "scalar path)"
         )
+    # A memref.view needs its source's identity layout and SSA value in the
+    # herd that computes on it: a segment buffer is rebound at the herd's
+    # boundary and a per-core one is a strided slab, so neither qualifies.
+    scope = getattr(base, "scope", None)
+    herd = current_herd(required=False)
+    if not (
+        herd is not None
+        and isinstance(scope, Scope)
+        and scope.kind == "private"
+        and scope.owner is herd
+    ):
+        raise TypeError(
+            f"view_as: a {dtype.name} view is made in the herd body that "
+            "allocates its buffer from <herd>.private(); got a buffer of "
+            f"{scope!r}"
+        )
     from air.dialects import arith
     from air.dialects.memref import ViewOp
     from air.ir import IndexType, IntegerAttr, MemRefType
