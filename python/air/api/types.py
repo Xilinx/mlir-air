@@ -27,6 +27,8 @@ __all__ = [
     "ui8",
     "ui16",
     "ui32",
+    "BlockDType",
+    "bfp16ebs8",
     "dtype_of",
 ]
 # `require_signless` and `require_computable` are deliberately absent from
@@ -245,6 +247,34 @@ _BY_NP = {d.np_dtype: d for d in (bf16, f16, f32, i8, i16, i32, ui8, ui16, ui32)
 # same mlir() and the first match wins -- the signed one, which is the only one
 # a scalar constant can be built as anyway.
 SCALAR_TYPES = (bf16, f16, f32, i8, i16, i32)
+
+
+class BlockDType(DType):
+    """An element type whose element is a whole block of values sharing a
+    scale: the block, not the value, is the unit a buffer is indexed in.
+
+    A buffer of one is ``storage`` bytes underneath -- ``block_bytes`` per
+    element, on a trailing axis the buffer does not show -- so that a DMA moves
+    it, and the L1 budget counts it, as the bytes it is. Nothing computes on it
+    elementwise; operations read and write whole blocks.
+    """
+
+    def __init__(self, name, storage, block_bytes, block_shape):
+        super().__init__(
+            name, storage.np_dtype, storage.vector_widths, False, computes=False
+        )
+        self.storage = storage
+        self.block_bytes = block_bytes
+        self.block_shape = tuple(block_shape)
+
+    def mlir(self):
+        return self.storage.mlir()
+
+
+# AIE2P's bfp16ebs8: an 8x8 tile as 8 rows of 8 mantissa bytes and one shared
+# exponent byte each, 72 bytes; a row's exponent depends only on its own 8
+# values.
+bfp16ebs8 = BlockDType("bfp16ebs8", i8, 72, (8, 8))
 
 
 def dtype_of(np_dtype):
