@@ -817,7 +817,7 @@ def _last_use_anchor(value, ignore=None):
     ops_in_home = [o.operation for o in home.operations]
     anchor = value.owner.operation
     best = _block_position(home, anchor)
-    for use in value.uses:
+    for use in (u for v in _views(value) for u in v.uses):
         op = use.owner.operation
         if ignore is not None and op == ignore:
             continue
@@ -916,6 +916,93 @@ def prune_unused_operands(op):
     return new
 
 
+def view_as(base, dtype, shape, at=0):
+    """See :meth:`Buffer.view_as`."""
+    from .types import BlockDType, i8
+
+    shape = [shape] if isinstance(shape, int) else [int(n) for n in shape]
+    if (
+        not isinstance(base, Buffer)
+        or base.dtype is not i8
+        or base.space != "L1"
+        or len(base.shape) != 1
+        or getattr(base, "view_of", None) is not None
+    ):
+        raise TypeError(
+            "view_as reads the bytes of a 1-D i8 L1 buffer from air.alloc, got "
+            + (
+                f"{base.space} {base.dtype.name} {list(base.shape)}"
+                if isinstance(base, Buffer)
+                else type(base).__name__
+            )
+        )
+    if not isinstance(at, int) or at < 0 or at % 64:
+        raise ValueError(f"view_as: at is a byte offset, a multiple of 64; got {at}")
+    count = 1
+    for n in shape:
+        count *= n
+    nbytes = count * (
+        dtype.block_bytes if isinstance(dtype, BlockDType) else dtype.itemsize
+    )
+    if at + nbytes > base.shape[0]:
+        raise ValueError(
+            f"view_as: {count} {dtype.name} from byte {at} need bytes up to "
+            f"{at + nbytes}, past the buffer's {base.shape[0]}"
+        )
+    if isinstance(dtype, BlockDType):
+        from ._value import Blocks
+
+        region = base._region((slice(at, at + nbytes),), "buffer")
+        return Blocks(region.reshape(*shape, dtype.block_bytes), dtype)
+
+    from air.dialects import arith
+    from air.dialects.memref import ViewOp
+    from air.ir import IndexType, IntegerAttr, MemRefType
+
+    space = MemRefType(base.value.type).memory_space
+    view = ViewOp(
+        MemRefType.get(shape, dtype.mlir(), memory_space=space),
+        base.value,
+        arith.ConstantOp(IndexType.get(), IntegerAttr.get(IndexType.get(), at)).result,
+        [],
+    ).result
+    out = Buffer(
+        shape,
+        dtype,
+        scope=base.scope,
+        vector_width=dtype.vector_width(current_target()),
+        target=current_target(),
+        value=view,
+        space=base.space,
+    )
+    out.view_of = base
+    return out
+
+
+def _views(value):
+    """``value`` and every memref derived from it through view-like ops."""
+    out, stack = [], [value]
+    while stack:
+        v = stack.pop()
+        out.append(v)
+        for use in v.uses:
+            op = use.owner.operation
+            if op.name in _VIEW_OPS and op.operands[0] == v:
+                stack.extend(op.results)
+    return out
+
+
+# Ops whose result is another name for their first operand's memory.
+_VIEW_OPS = (
+    "memref.view",
+    "memref.subview",
+    "memref.collapse_shape",
+    "memref.expand_shape",
+    "memref.cast",
+    "memref.reinterpret_cast",
+)
+
+
 def free_buffers(buffers):
     """End the life of every buffer that ``air.dealloc`` did not already end.
 
@@ -995,6 +1082,11 @@ def dealloc(buffer):
     from ._value import storage_of
 
     buffer = storage_of(buffer)
+    if getattr(buffer, "view_of", None) is not None:
+        raise TypeError(
+            "air.dealloc: this is a view_as view, which ends with the buffer it "
+            "views; release that buffer instead"
+        )
     if not isinstance(buffer, Buffer):
         raise TypeError(
             f"air.dealloc takes a buffer from air.alloc, got "

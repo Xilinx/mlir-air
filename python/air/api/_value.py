@@ -691,6 +691,21 @@ class Buffer(_Reshapable):
         # last use it observes.
         self.released = None
 
+    def view_as(self, dtype, shape, at=0):
+        """Bytes ``at`` onward of this 1-D i8 L1 buffer, read as a buffer of
+        ``dtype`` and ``shape``: one piece of memory serving several types at
+        different times, such as an accumulator that is dead once its result
+        is formed.
+
+        A ``bfp16ebs8`` view is a region of these bytes and moves like one. A
+        view of any other type is for computing on: it has no transfers of its
+        own, and it lives as long as this buffer, which stays live until the
+        view's last use. ``at`` is a multiple of 64 bytes.
+        """
+        from ._trace import view_as
+
+        return view_as(self, dtype, shape, at)
+
     # -- reading: whole tile is a lazy expression, a region is a DMA slice ---
 
     def __getitem__(self, key):
@@ -1223,6 +1238,17 @@ class Blocks:
 
     def __repr__(self):
         return f"Blocks({self.dtype.name}, shape={self.shape})"
+
+
+def require_movable(x, what):
+    """Refuse a view_as view of a scalar type as a transfer endpoint: it is
+    another name for part of a buffer, and a transfer has to name the buffer."""
+    buf = x.buffer if isinstance(x, BufferSlice) else x
+    if getattr(buf, "view_of", None) is not None:
+        raise TypeError(
+            f"{what}: this is a view_as view, which is for computing on; move "
+            "the bytes of the buffer it views instead"
+        )
 
 
 def storage_of(x):
