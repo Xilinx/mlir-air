@@ -348,6 +348,13 @@ std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
   return p;
 }
 
+/// A tile BD dim of stride 0 repeats data; air-to-aie drops such a dim, so
+/// these patterns stay on that path until their meaning is settled.
+bool hasZeroStride(const Pattern &p) {
+  return llvm::any_of(p.dims,
+                      [](Dim d) { return d.size > 1 && d.stride == 0; });
+}
+
 /// A subchannel: a channel and an index into its bundle.
 struct Sub {
   StringRef ch;
@@ -868,6 +875,8 @@ std::optional<std::string> Lowering::analyzeL2() {
     auto p = bdPattern(in.op, in.env);
     if (!p)
       return std::string("memtile access pattern not constant");
+    if (hasZeroStride(*p))
+      return std::string("memtile BD with a stride-0 dim");
     auto s = subOf(in.op, in.env);
     if (!s)
       return std::string("memtile subchannel index not constant");
@@ -1019,6 +1028,8 @@ std::optional<std::string> Lowering::analyzeCores() {
             auto p = bdPattern(op, c.env);
             if (!p)
               return "@" + k.str() + " core put pattern not constant";
+            if (hasZeroStride(*p))
+              return "@" + k.str() + " core BD with a stride-0 dim";
             r.pats.push_back(*p);
           }
           r.ops.push_back(op);
