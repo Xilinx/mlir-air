@@ -94,21 +94,23 @@ class ParallelAttentionGraph:
         for group in range(2):
 
             def memory(group=group):
-                # L2 lowers to persistent lock-driven DMA rings. Express two
-                # slots without a runtime L2 loop bound; only the shim producers
-                # and core consumers count live blocks. Audit that every emitted
-                # L2 BD loops indefinitely before executing this template.
-                for _ in f.for_(ix(0), ix(2), ix(1)):
-                    kb = f.AllocOp(self.mem(8192, self.l2), [], [])
-                    vb = f.AllocOp(self.mem(8192, self.l2), [], [])
-                    # Distribute the K/V relay buffers across memory tiles
-                    # to fit the six MM2S channels per memory tile.
-                    kb.operation.attributes["air.memtile_col"] = f.IntegerAttr.get(
-                        self.i32, (2) if group == 0 else 4
+                # L2 lowers to persistent lock-driven DMA rings; only the shim
+                # producers and core consumers count live blocks. Each ring
+                # has two slots, allocated separately and used in turn, so a
+                # hop fills one slot while it drains the other. (Two slots
+                # allocated inside a two-trip loop lower to one buffer.)
+                def l2(col):
+                    buf = f.AllocOp(self.mem(8192, self.l2), [], [])
+                    buf.operation.attributes["air.memtile_col"] = f.IntegerAttr.get(
+                        self.i32, col
                     )
-                    vb.operation.attributes["air.memtile_col"] = f.IntegerAttr.get(
-                        self.i32, 3 + group
-                    )
+                    return buf
+
+                # Distribute the K/V relay buffers across memory tiles to fit
+                # the six MM2S channels per memory tile.
+                keys = [l2(2 if group == 0 else 4) for _ in range(2)]
+                values = [l2(3 + group) for _ in range(2)]
+                for kb, vb in zip(keys, values):
                     for kind, buf in (("K", kb), ("V", vb)):
                         f.ChannelGet(
                             (
@@ -127,7 +129,7 @@ class ParallelAttentionGraph:
                         strides=[256, 8, 512, 1],
                     )
                     for local in range(2):
-                        pv = f.ChannelPut(
+                        f.ChannelPut(
                             f"pv{2*group+local}",
                             vb,
                             indices=[ix(0), ix(0)],
@@ -135,17 +137,14 @@ class ParallelAttentionGraph:
                             sizes=[2, 32, 8, 8],
                             strides=[4096, 8, 512, 1],
                         )
-                    f.DeallocOp(kb)
-                    f.DeallocOp(vb)
-                    f.yield_([])
-                for _ in f.for_(ix(0), ix(2), ix(1)):
-                    stage = f.AllocOp(self.mem(8192, self.l2), [], [])
-                    stage.operation.attributes["air.memtile_col"] = f.IntegerAttr.get(
-                        self.i32, 3 + group
-                    )
+                # A layout whose memory tile 3 is otherwise full keeps one
+                # Q/K stage slot (ATTN_STAGE_SLOTS).
+                slots = getattr(f, "ATTN_STAGE_SLOTS", 2)
+                stages = [l2(3 + group) for _ in range(slots)]
+                for stage in stages:
                     f.ChannelGet(f"pqkout{group}", stage)
                     for local in range(2):
-                        put = f.ChannelPut(
+                        f.ChannelPut(
                             f"pk{2*group+local}",
                             stage,
                             indices=[ix(0), ix(0)],
@@ -153,8 +152,8 @@ class ParallelAttentionGraph:
                             sizes=[4096],
                             strides=[1],
                         )
-                    f.DeallocOp(stage)
-                    f.yield_([])
+                for buf in keys + values + stages:
+                    f.DeallocOp(buf)
 
             self.gate(arm, memory)
 
