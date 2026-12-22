@@ -154,8 +154,9 @@ def views_with_one_base():
 
 
 # CHECK-LABEL: TEST: broadcast_element
-# A one-element operand is read once and splat.
-# CHECK: memref.load
+# A one-element operand is read once, as a lane of its row, and splat.
+# CHECK: vector.transfer_read {{.*}} vector<32xbf16>
+# CHECK: vector.extract %{{.*}}[0] : bf16 from vector<32xbf16>
 # CHECK: vector.broadcast {{.*}} : bf16 to vector<16xbf16>
 @run
 def broadcast_element():

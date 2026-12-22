@@ -1117,7 +1117,11 @@ def _emit_scatter(view, expr, flat, _flat_memref):
             return _result(vector_shuffle(whole, whole, list(range(step, step + per))))
         index = _leaf_index(buf, flat.shape, ivs, zero)
         if not (buf.shape and buf.shape[-1] == n):
-            # A broadcast operand: one element, splat.
+            # A broadcast operand: one element, splat -- from a lane of its
+            # aligned row, as _emit_vector reads it, where the column is known.
+            lane = _lane_read(buf, index, region)
+            if lane is not None:
+                return lane
             return _result(
                 broadcast(region.vec_ty, _result(memref_load(buf.value, index)))
             )

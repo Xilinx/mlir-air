@@ -105,3 +105,28 @@ def unaligned_rows():
         d[:] = s[1, 0:1] * 2.0
 
     print(build(body, src_shape=(2, 24)))
+
+
+# CHECK-LABEL: TEST: view_known_column
+# An assignment into a view reads it the same way.
+# CHECK: %[[ROW:.*]] = vector.transfer_read {{.*}} : memref<64xbf16, 2 : i32>, vector<32xbf16>
+# CHECK: %[[E:.*]] = vector.extract %[[ROW]][5] : bf16 from vector<32xbf16>
+# CHECK: vector.broadcast %[[E]] : bf16 to vector<32xbf16>
+# CHECK-NOT: memref.load
+@run
+def view_known_column():
+    def body(d, s, tx):
+        d.reshape(2, 32).transpose(1, 0)[...] = s[37:38] * 2.0
+
+    print(build(body))
+
+
+# CHECK-LABEL: TEST: view_column_at_run_time
+# CHECK: memref.load
+# CHECK-NOT: vector.extract
+@run
+def view_column_at_run_time():
+    def body(d, s, tx):
+        d.reshape(2, 32).transpose(1, 0)[...] = s[tx : tx + 1] * 2.0
+
+    print(build(body))
