@@ -1438,6 +1438,7 @@ static LogicalResult runAieCompilation() {
     std::string pipeline =
         "builtin.module(air-to-aie-direct{device=" + deviceName.getValue() +
         " output-elf=" + (outputFormat == OF_elf ? "true" : "false") +
+        " emit-while-loop=" + (omitWhileTrueLoop ? "false" : "true") +
         (stackSize.getNumOccurrences() > 0
              ? " stack-size=" + std::to_string(stackSize.getValue())
              : std::string()) +

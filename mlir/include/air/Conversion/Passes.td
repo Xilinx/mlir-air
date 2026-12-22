@@ -350,6 +350,8 @@ def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
     Option<"clStackSize", "stack-size", "unsigned", /*default=*/"2048",
            "Stack size of each core, unless its herd asks for one "
            "(stack_size).">,
+    Option<"clEmitWhileLoop", "emit-while-loop", "bool", /*default=*/"true",
+           "Run each core's herd body in an endless loop; otherwise once.">,
   ];
 }
 
