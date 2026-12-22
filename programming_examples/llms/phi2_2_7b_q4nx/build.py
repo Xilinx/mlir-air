@@ -88,7 +88,7 @@ def build_decode_kernels(out, capacity=1024):
             run,
             env,
             # phi-2's own GLU and attention kernels
-            objects=("proj_qmm", "glu"),
+            objects=("glu",),
             ll_kernels=("attn_qk", "attn_kv"),
         )
     )

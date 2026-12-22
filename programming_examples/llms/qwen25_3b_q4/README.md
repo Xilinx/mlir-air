@@ -84,7 +84,7 @@ QKV bias, no QK-norm.
 
 ```bash
 make compile          # build the fused prefill (no weights, no NPU; per-op: compile-prefill)
-make compile-decode   # build the fused decode kernels + decode_L<N> templates (no weights)
+make compile-decode   # build the decode_L<N> templates (no weights)
 make run              # first-token gate -> " Paris"
 make gen              # end-to-end: NPU prefill -> NPU fused decode
 make bench BENCH_L=2048   # warm TTFT + per-ELF profile
@@ -179,27 +179,6 @@ This replaced a fixed 32-slot sliding window that could not run a prompt shorter
 than 32 tokens and silently dropped the head of a longer one. `make compile-decode
 LBUILD=<N>` sets the cap; it costs two builds, one L apart, to calibrate the
 slope. The default is **2048**, matching the three Llama/Gemma Q4NX decodes.
-
-Measured on the **retired Qwen-only builder** (device-only, LM head on the
-host), 16-token `make gen`, same box and power mode, output byte-identical in
-all four cells. Kept for the `Q4_SFIX_MODE` ratio, which is a property of the
-kernel and still holds; the absolute numbers are not comparable to the
-logits-out rate in Status above and have not been re-measured:
-
-| `LBUILD` | device | `NONATTN_EXTRA=-DQ4_SFIX_MODE=0` |
-|---|---|---|
-| 256 | **33.0 ms/token** (30.3 tok/s) | 81.8 ms/token (12.2 tok/s) |
-| 2048 | **35.5 ms/token** (28.2 tok/s) | 84.2 ms/token (11.9 tok/s) |
-
-The 2.5 ms between the caps is the padded readback: the KV nd-DMA streams
-`ATTN_MAXL` positions whatever the real context is. `make
-compile-decode-dynseq` takes the block count off the runtime scalar instead and
-removes it.
-
-The right-hand column is the same design built against the pre-xor-bias int4
-sign fix (see [`kernels/q4_k.h`](../../fused_decode/kernels/q4_k.h)), measured in
-the same session on the same box so the 2.4x is not a cross-box comparison. It
-is also what this table used to report.
 
 ## Files
 

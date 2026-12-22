@@ -9,7 +9,7 @@
 # stream is patched on the host (decode_insts_gen.py) -- recompile-free per-token decode.
 #
 # Quick start:
-#   make compile-decode   Build the decode kernels + two templates (decode_L2048 + L2047)
+#   make compile-decode   Build the two decode templates (decode_L2048 + L2047)
 #
 # This example provides the decode path consumed by the llama32_1b_q4nx LLM end-to-end
 # (programming_examples/llms/llama32_1b_q4nx). It needs Q4NX weights for the GEMM shapes.
@@ -19,17 +19,6 @@ srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 
 DECODE_DRIVER  := $(srcdir)/fused_decode.py
-AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
-# proj_qmm MUST be -O2.
-NONATTN_KERNELS := proj_qmm   # object .o, -O2
-PEANO_KBASE    := -std=c++20 --target=aie2p-none-unknown-elf \
-  -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
-  -DNDEBUG -DMODEL_TYPE=LLAMA_3_2_1B -D__AIE_API_AIE_ADF_HPP__ \
-  -I $(AIEOPT_DIR)/include -I $(srcdir)/kernels -I $(srcdir)/models \
-  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
-# Round accum->bf16 to nearest instead of the power-up floor
-# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
-PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # DECODE_GOLDEN=1 enables the post-attention-RMS decode path (a boolean flag; no
 # weight files are read at build time -- the compile is weight-free).
 # UNI_LM: overridable so the lm-head wave count can be varied at CONSTANT work
@@ -39,9 +28,9 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # PROJ_RC_CACHE=1 (default) computes the proj +min-term reduction of the
 # activation ONCE per col-block per projection and reuses it across that
 # projection's row-blocks, instead of recomputing it on every (row, col) block.
-# It is the reference proj_main's `if (i == 0)` guard -- see
-# kernels/proj_qmm.cc::proj_qmm_acc256_c. Numerically EXACT (same values, fewer
-# times): measured bit-identical 64-token greedy output at ctx 263 and 1933.
+# It is the reference proj_main's `if (i == 0)` guard. Numerically EXACT (same
+# values, fewer times): measured bit-identical 64-token greedy output at ctx 263
+# and 1933.
 # Worth -0.58 ms/token, all of it on the context-INDEPENDENT part (intercept
 # 15.87 -> 15.30 ms; slope unchanged at 1.14 ms/1k). Only engages on the
 # PAIR_ROWS=2 proj path (llama); the PAIR_ROWS=1 gemma path is untouched.
@@ -51,12 +40,6 @@ DECODE_ENV     := LM_HEAD=0 NLAYERS=1 DECODE_GOLDEN=1 \
                   PROJ_RC_CACHE=$(PROJ_RC_CACHE) \
                   $(if $(UNI_LM),UNI_LM=$(UNI_LM),)
 
-KERNEL_DIR      := $(srcdir)
-KERNEL_SRC_DIRS := $(srcdir)/kernels
-KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS)
-include $(srcdir)/decode_kernels.mk
-
 .PHONY: help compile-decode _compile_decode_build compile-decode-elf _compile_decode_elf_build preflight-peano preflight-llvm-link clean
 
 help:
@@ -64,18 +47,18 @@ help:
 	@echo " Fused superkernel decode (Llama-3.2-1B) on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
-	@echo "  make compile-decode   Build decode kernels + templates (decode_L2048 + L2047, ~15 min)"
+	@echo "  make compile-decode   Build decode templates (decode_L2048 + L2047, ~15 min)"
 	@echo "  make compile-decode-elf  ONE full-ELF artifact for every L (runtime L via scratchpad)"
 	@echo "  make bench-decode     C++ per-token latency in FLM-comparable scope; LATENCY ONLY,"
 	@echo "                        never a correctness gate.  L=1933 ITERS=64 WARMUP=8"
-	@echo "  make clean            Remove kernels + templates"
+	@echo "  make clean            Remove templates"
 	@echo ""
 	@echo "Consumed by the llama32_1b_q4nx LLM e2e (make chat / make gen there)."
 	@echo "Weight-free build; needs an llvm-link on PATH from LLVM <23"
 	@echo "-- see README.md Reproducibility."
 
-## Build the fused decode: Peano kernels + two templates (decode_L2048 + decode_L2047
-## slope ref). ~15 min. Weight-free (runtime BOs), like the prefill compile.
+## Build the fused decode: two templates (decode_L2048 + decode_L2047 slope ref).
+## ~15 min. Weight-free (runtime BOs), like the prefill compile.
 ##
 ## Idempotent: if both templates are already present AND were built with the
 ## current build flags, skip (the ~15 min build only runs once). `make clean`
@@ -204,8 +187,6 @@ compile-decode-elf:
 	fi
 
 _compile_decode_elf_build: preflight-llvm-link
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> full-ELF decode (ATTN_MAXL=$(LBUILD), runtime L and KV block count via scratchpad)"
 	@cd $(srcdir) && rm -f decode.elf params.txt decode.args; $(DECODE_ENV) DECODE_OUTPUT_FORMAT=elf DECODE_GOLDEN_L=$(LBUILD) \
 	  DECODE_DYNSEQ=1 DECODE_RT_ROUNDS=1 \
@@ -220,8 +201,6 @@ _compile_decode_elf_build: preflight-llvm-link
 
 
 _compile_decode_build: preflight-llvm-link
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> template decode_L2048 (+ L2047 slope ref) [region-major KV + fire-and-free readback + inline attn]"
 	@# The two same-ATTN_MAXL builds (L2048 + L2047) calibrate the L-slope so DecodeInstsGen can
 	@# patch any context length in [1, 2048] into one template at runtime (recompile-free decode).
@@ -295,9 +274,8 @@ bench-decode: $(BENCH_EXE)
 	  echo "Need both templates; run 'make compile-decode' first."; exit 1; fi
 	$(BENCH_EXE) --dir $(srcdir) --l $(L) --iters $(ITERS) --warmup $(WARMUP)
 
-## Remove compiled kernels + decode templates.
+## Remove decode templates.
 clean:
-	rm -f $(DECODE_KERNEL_CLEAN) 2>/dev/null || true
 	rm -f $(srcdir)/*.o $(srcdir)/*.ll $(srcdir)/decode.xclbin $(srcdir)/decode.insts.bin \
 	      $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin $(srcdir)/decode_L*.rt_rounds \
 	      $(BENCH_EXE) $(DECODE_FLAGS_STAMP) \

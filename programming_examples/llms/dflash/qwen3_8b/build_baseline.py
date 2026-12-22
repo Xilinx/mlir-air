@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from air.backend.compile_cache import run_compiler
 from paths import HERE, COMMON, MODEL_DIRS
 from common.build_identity import build_identity, check_existing, digest
 from target_config import FUSED
@@ -62,43 +61,11 @@ def main():
 
     save()
     try:
-        run(["make", "-C", str(FUSED), "preflight-llvm-link"])
-        flags = [
-            os.environ["PEANO_INSTALL_DIR"] + "/bin/clang++",
-            "-std=c++20",
-            "--target=aie2p-none-unknown-elf",
-            "-DNDEBUG",
-            "-DMODEL_TYPE=QWEN3_8B",
-            "-D__AIE_API_AIE_ADF_HPP__",
-            "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-            # As the upstream decode's Makefile builds them.
-            "-DDECODE_ROUND_NEAREST",
-            "-I" + os.environ["MLIR_AIE_INSTALL_DIR"] + "/include",
-            "-I" + str(FUSED / "kernels"),
-            "-I" + str(FUSED / "models"),
-        ]
-        objects = out / "objects"
-        objects.mkdir()
-        for name in ("proj_qmm", "attn_qk", "attn_kv"):
-            attn = name.startswith("attn_")
-            dest = objects / (name + (".ll" if attn else ".o"))
-            run(
-                flags
-                + (
-                    ["-O1", "-DDECODE_INLINE_ATTN", "-S", "-emit-llvm"]
-                    if attn
-                    else ["-O2", "-c"]
-                )
-                + [str(FUSED / "kernels" / (name + ".cc")), "-o", str(dest)],
-                runner=run_compiler,
-            )
         # Use upstream's retained xclbin path, as in the 4B DFlash comparator.
         # It works with XRT releases without the ELF scratchpad Python binding.
         for length in (4096, 4095):
             work = out / f"compile_L{length}"
             work.mkdir()
-            for file in objects.iterdir():
-                shutil.copy2(file, work / file.name)
             env["DECODE_GOLDEN_L"] = str(length)
             run([os.sys.executable, str(FUSED / "fused_decode.py")], cwd=work)
             for suffix in ("xclbin", "insts.bin"):

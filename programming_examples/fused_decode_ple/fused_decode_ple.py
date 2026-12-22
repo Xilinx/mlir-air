@@ -68,11 +68,11 @@
 # header-driven packet id-demux output:
 #
 #   16 proj cores (cols 0,1,6,7 x rows 2..5) form 8 CASCADE PAIRS (lead row 2/4 +
-#   partner row 3/5 per col). Each pair shares two L1 y-buffers (memref<80> =
-#   16 hdr region + 2*32 payload) on the LEAD tile. The lead writes its row
-#   (proj_qmm_flush_row i=0 -> @16) and emits a 2-row packet (offset 14, size
-#   66); the partner writes its row (i=1 -> @48) cross-tile into the SAME lead
-#   buffer. Neither writes the routing header at @14 -- the compiler stores it
+#   partner row 3/5 per col). Each pair shares two L1 y-buffers (memref<96> =
+#   32 hdr region + 2*32 payload) on the LEAD tile. The lead writes its row
+#   (row 0 -> @32) and emits a 2-row packet (offset 30, size
+#   66); the partner writes its row (i=1 -> @64) cross-tile into the SAME lead
+#   buffer. Neither writes the routing header at @30 -- the compiler stores it
 #   from the `dest` the lead's put names. Output flows are PACKET channels
 #   carrying that header; the group memtile does the asymmetric one-header
 #   gather (258 = hdr + 4*64), the main memtile a 2-slot daisy chain (514), and
@@ -81,7 +81,7 @@
 #   The proj core is the reproducer's persistent phase loop: for ph in 0..NPH with
 #   scf.index_switch selecting I2 (row-pair iters) / J2 (col-block pairs) / pkt id
 #   per phase -- NO repeat_count (count-free next_bd rings); Python-unrolled phases
-#   are forbidden. X is the 256-element ping-pong ring (proj_qmm_acc256), 2*J2 gets
+#   are forbidden. X is the 256-element ping-pong ring (one block each), 2*J2 gets
 #   per row-block; the X memtile re-feeds the resident X via a count-free ring.
 #
 # This file is built up incrementally but stays a SINGLE clean path. The prior
@@ -552,6 +552,8 @@ _MODELS = {
         VOCAB_SIZE=151936,
         UNI_DEC=36,  # 36 decoder layers
         UNI_LM=25,  # VOCAB_CHUNK_I2=12
+        # Signed nibbles and no min term in the weight blocks (the header's Q4_0).
+        Q4_0=True,
     ),
     # Qwen3-4B: the DFlash target (see docs/DFlashFeasibility.md). Qwen3 QK-norm
     # like qwen3-8b, but with the DECOUPLED q dim the bf16 llms/qwen3_4b example
@@ -1295,8 +1297,11 @@ DOWN_PHASE = NPH - 1
 NBJ_PH = [2 * J2P[p] for p in range(NPH)]  # per-phase col-blocks: [8,8,8,32]
 KPH = [NBJ_PH[p] * COL_BLOCK for p in range(NPH)]  # per-phase K: [2048,2048,2048,8192]
 
-# Output wire layout (reproducer y_0_2_0 memref<80>, group 258, main 514).
-HDR = 2  # wire header words (the compiler stores the routing id at elem 14)
+# Output wire layout (group 258, main 514).
+HDR = 2  # wire header words (the compiler stores the routing id there)
+# The payload's offset in a proj core's y buffer, the header just before it:
+# 64-byte aligned, so a row is one store.
+PAY_AT = 32
 PAIR_ROWS = MODEL["PAIR_ROWS"]  # 2 = lead/partner shared-L1 pairing (FLM llama)
 PAIR_PAY = PAIR_ROWS * ROW_BLOCK  # 64
 GRP_ROWS = HDR + LEADS_PER_GRP * PAIR_PAY  # 258
@@ -1308,7 +1313,7 @@ PAYLOAD = N_PAIRS * PAIR_PAY  # 512 payload elems per round (16 rows)
 # the SAME xclbin (mirrors the reference llama: lm_head = layer_app_manager->create_app(),
 # gen_lm_head_seq). IS_ATTN[0] RTP (our _arm herd operand): ==1 -> the 4-phase
 # decode layer; ==0 -> a single vocab projection phase. The vocab GEMV is
-# structurally the QKV phase (same proj_qmm_acc256, K=MODEL_DIM) with I2 scaled to
+# structurally the QKV phase (same block GEMV, K=MODEL_DIM) with I2 scaled to
 # cover VOCAB_SIZE_PADDED rows, emitting on the RMS_DEST id (=id4, pkt_id_to_rms_norm)
 # -- the exact route the reference proj kernel uses -- so NO new proj-side flow. The
 # rms core (mode 0) does final rmsnorm(x)->feed proj X, then forwards the vocab
@@ -1365,11 +1370,11 @@ if MODEL.get("VOCAB_PAD_TO_CHUNK"):
 assert VOCAB_FULL_ROWBLKS % VOCAB_ROWBLKS == 0, "chunk must divide the full vocab"
 N_VOCAB_CHUNKS = VOCAB_FULL_ROWBLKS // VOCAB_ROWBLKS  # host dispatches (9)
 VOCAB_J2 = J2P[0]  # 4 (K=MODEL_DIM=2048 -> NBJ=8 col-blocks)
-# ---- proj b_col_reduce_add cache (see kernels/proj_qmm.cc proj_qmm_acc256_c) ----
-# The +min-term reduction of the activation depends only on the col-block j, not
-# on the row-block i, so it is computed on the first row-block of a projection
-# and reused. PROJ_RC_CACHE=0 restores the recompute-every-block path
-# (proj_qmm_acc256) byte-identically, for A/B.
+# ---- proj group-sum cache ----
+# The +min-term group sums of the activation depend only on the col-block j, not
+# on the row-block i, so they are computed on the first row-block of a
+# projection and reused. PROJ_RC_CACHE=0 restores the recompute-every-block
+# path, for A/B.
 PROJ_RC_CACHE = int(_os.environ.get("PROJ_RC_CACHE", "1"))
 # Debug bisect: keep the cache plumbing (buffer, slot index, extra args) but fill
 # EVERY row-block, i.e. compute exactly what the uncached path computes. Correct
@@ -1805,8 +1810,10 @@ from rope_core import rope_compute, spread_swa_heads
 import act_lut
 import decode_attn_ops
 import glu_core
+import proj_core
 
-# How the GLU and attention herds round: as the model's kernels were built.
+# How the GLU, attention and projection herds round: as the model's kernels
+# were built.
 KERNEL_ROUNDING = MODEL.get("ROUNDING", "downward")
 # The attention herd's arithmetic (decode_attn_ops), as the model's kernel
 # header lays it out: with one kv head per CU each block's product
@@ -1990,15 +1997,6 @@ def build_module():
         l2 = IntegerAttr.get(T.i32(), MemorySpace.L2)
 
         # ---- L1 buffers ----
-        xblk_l1 = MemRefType.get([COL_BLOCK], bf16, memory_space=l1)  # 256 X chunk
-        wblk_l1 = MemRefType.get([BLOCK_BF16], bf16, memory_space=l1)  # 2560 weight
-        yacc_l1 = MemRefType.get([ROW_BLOCK], f32, memory_space=l1)  # accumulator
-        # b_col_reduce_add cache, one slot (COL_BLOCK/32 bf16) per col-block of
-        # the WIDEST projection -- see RCACHE_LEN. 512 B/core for llama-1B.
-        rcache_l1 = MemRefType.get([RCACHE_LEN], bf16, memory_space=l1)
-        ypair_l1 = MemRefType.get(
-            [16 + PAIR_ROWS * ROW_BLOCK], bf16, memory_space=l1  # 80 shared
-        )
         if PLE:
             # PLE L1. The bf16 weight block is streamed one at a time (8192 bf16
             # = 16 KB); two of these plus the accumulators is what bounds these
@@ -2110,18 +2108,26 @@ def build_module():
             """An attention kernel, merge-linked from LLVM IR into the core."""
             return _kernel(name, sig, base + _ATTN_EXT, merge=_ATTN_MERGE)
 
-        zero = _kernel("proj_qmm_zero", [yacc_l1, i32], "proj_qmm.o")
-        acc256 = _kernel("proj_qmm_acc256", [xblk_l1, wblk_l1, yacc_l1], "proj_qmm.o")
-        # Cached-reduction acc + the arm that pins the cache at projection scope.
-        acc256_c = _kernel(
-            "proj_qmm_acc256_c",
-            [xblk_l1, wblk_l1, yacc_l1, rcache_l1, i32, i32],
-            "proj_qmm.o",
-        )
-        rc_arm = _kernel("proj_qmm_rc_arm", [rcache_l1, i32], "proj_qmm.o")
-        flush_row = _kernel(
-            "proj_qmm_flush_row", [yacc_l1, ypair_l1, i32], "proj_qmm.o"
-        )
+        # The projection cores' block GEMV, on the model's nibbles.
+        _q4_0 = MODEL.get("Q4_0", False)
+
+        def _sums(a_x, sums, at):
+            if not _q4_0:
+                proj_core.group_sums(a_x, sums, at)
+
+        def _acc_block(a_x, a_w, a_acc, scope, sums=None, at=0):
+            """a_acc += the block a_w times a_x, with the x group sums cached
+            at sums[at:], or computed here."""
+            if sums is None:
+                sums = proj_core.sums_buffer(scope)
+                _sums(a_x, sums, 0)
+            proj_core.accumulate(a_x, a_w, a_acc, sums, at, _q4_0, scope)
+
+        def _flush_row(a_acc, yb, row):
+            """Payload row `row` of yb = a_acc as bf16."""
+            at = PAY_AT + row * ROW_BLOCK
+            yb[at : at + ROW_BLOCK] = air_api.ops.cast(a_acc[:], api_types.bf16)
+
         if PLE:
             # kernels/ple.cc. Block-streamed bf16 mvm (zero/mac/flush, the
             # proj_qmm split) plus one tail per stage.
@@ -5650,18 +5656,14 @@ def build_module():
                         # agree.
                         pktc = [idx(d) for d in DEST]
                         c2 = idx(2)
-                        # Row 0 of the packet payload; the pair's partner
-                        # writes row 1. See proj_qmm_flush_row.
-                        c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
-
                         _np_core = _blk_h.private()
 
                         def _gemv(J2v, nw=None, xm=None):
                             J2x2 = arith.muli(J2v, c2)
                             a_acc = air_api.alloc(
-                                [ROW_BLOCK], api_types.f32, scope=_np_core
+                                [ROW_BLOCK], api_types.f32, scope=_np_core, vector=32
                             )
-                            zero(a_acc, _arm)
+                            a_acc[:] = 0.0
                             if nw is None:
                                 for _j in air_api.sequential(J2x2):
                                     a_x = air_api.alloc(
@@ -5672,7 +5674,7 @@ def build_module():
                                         [BLOCK_BF16], api_types.bf16, scope=_np_core
                                     )
                                     _CH["wL2ToL1"].get(a_w, indices=[gcx, gcy])
-                                    acc256(a_x, a_w, a_acc)
+                                    _acc_block(a_x, a_w, a_acc, _np_core)
                                     air_api.dealloc(a_w)
                                     air_api.dealloc(a_x)
                                 return a_acc
@@ -5707,24 +5709,25 @@ def build_module():
                                             scope=_np_core,
                                         )
                                         _CH["wL2ToL1"].get(a_w, indices=[gcx, gcy])
-                                        acc256(a_x, a_w, a_acc)
+                                        _acc_block(a_x, a_w, a_acc, _np_core)
                                         air_api.dealloc(a_w)
                                     air_api.dealloc(a_x)
                             return a_acc
 
                         def _emit(a_acc, destv):
                             yb = air_api.alloc(
-                                [16 + PAIR_ROWS * ROW_BLOCK],
+                                [PAY_AT + PAIR_ROWS * ROW_BLOCK],
                                 api_types.bf16,
                                 scope=_np_core,
+                                vector=32,
                             )
-                            flush_row(a_acc, yb, c0i)
+                            _flush_row(a_acc, yb, 0)
                             # dest = which egress consumer this round feeds.
                             # The compiler allocates that destination's packet
                             # id and emits the header store at offsets[0]; the
                             # kernel no longer touches routing.
                             _CH["outA"].put(
-                                yb[14 : 14 + HDR + PAIR_PAY],
+                                yb[PAY_AT - HDR : PAY_AT + PAIR_PAY],
                                 indices=[gcx, ty],
                                 dest=destv,
                             )
@@ -5855,11 +5858,6 @@ def build_module():
                         # place instead of being written here and on the
                         # channel and hoped to agree.
                         pktc = [idx(d) for d in DEST]
-                        c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
-                        c1i = arith.ConstantOp(IntegerAttr.get(i32, 1), None).result
-                        # fill=0 for every row-block after the phase's first
-                        _c0i = arith.ConstantOp(IntegerAttr.get(i32, 0), None).result
-
                         c2 = idx(2)
 
                         # ONE GEMV pass: 2*J2 j-steps, single inX/wL2ToL1 get site
@@ -5868,10 +5866,12 @@ def build_module():
                         # would explode the core-mem BD count (>16).
                         _pc = _blk_h.private()
 
-                        def _gemv(J2v, a_rc=None, fill=None):
+                        def _gemv(J2v, a_rc=None, fill=False):
                             J2x2 = arith.muli(J2v, c2)
-                            a_acc = air_api.alloc([ROW_BLOCK], api_types.f32, scope=_pc)
-                            zero(a_acc, _arm)
+                            a_acc = air_api.alloc(
+                                [ROW_BLOCK], api_types.f32, scope=_pc, vector=32
+                            )
+                            a_acc[:] = 0.0
                             for _j in air_api.sequential(J2x2):
                                 a_x = air_api.alloc(
                                     [COL_BLOCK], api_types.bf16, scope=_pc
@@ -5882,12 +5882,21 @@ def build_module():
                                 )
                                 _CH["wL2ToL1"].get(a_w, indices=[gcx, gcy])
                                 if a_rc is None:
-                                    acc256(a_x, a_w, a_acc)
+                                    _acc_block(a_x, a_w, a_acc, _pc)
                                 else:
-                                    # slot = this col-block; fill only on the
-                                    # projection's first row-block.
-                                    _ji = arith.index_cast(i32, _j.materialize())
-                                    acc256_c(a_x, a_w, a_acc, a_rc, _ji, fill)
+                                    # slot = this col-block, filled on the
+                                    # projection's first row-block only.
+                                    _slot = _j * (COL_BLOCK // 32)
+                                    if fill is True:
+                                        _sums(a_x, a_rc, _slot)
+                                    elif fill is not False:
+                                        with air_api.ops.switch(
+                                            fill, cases=[0]
+                                        ) as _first:
+                                            pass
+                                        with _first.case(0):
+                                            _sums(a_x, a_rc, _slot)
+                                    _acc_block(a_x, a_w, a_acc, _pc, a_rc, _slot)
                                 air_api.dealloc(a_x)
                                 air_api.dealloc(a_w)
                             return a_acc
@@ -5907,15 +5916,15 @@ def build_module():
                                 )
                                 _if = IfOp(_is_lead, [], has_else=True)
                                 with InsertionPoint(_if.thenRegion.blocks[0]):
-                                    flush_row(a_acc, bufs[yb], c0i)
+                                    _flush_row(a_acc, bufs[yb], 0)
                                     _CH["outA"].put(
-                                        bufs[yb][14 : 14 + HDR + PAIR_PAY],
+                                        bufs[yb][PAY_AT - HDR : PAY_AT + PAIR_PAY],
                                         indices=[gcx, pp_c],
                                         dest=pktv,
                                     )
                                     yield_([])
                                 with InsertionPoint(_if.elseRegion.blocks[0]):
-                                    flush_row(a_acc, bufs[yb], c1i)
+                                    _flush_row(a_acc, bufs[yb], 1)
                                     yield_([])
 
                             def _pairs(pA, pB):
@@ -5970,47 +5979,26 @@ def build_module():
                                 idx_t,
                             )
                             pktv = _sel(_id4, lambda: _psw(_ephv, pktc, idx_t), idx_t)
-                            # b_col_reduce_add cache: one per core, scoped to
-                            # the PROJECTION (x changes per phase, so it is
-                            # refilled on each phase's first row-block). The
-                            # rc_arm call is what holds the alloc at this
-                            # scope -- without a use outside the v1/j loops
-                            # AIR would sink it into the col-block loop and
-                            # the cache would reset every row-block.
+                            # group-sum cache: one per core, scoped to the
+                            # PROJECTION (x changes per phase, so it is
+                            # refilled on each phase's first row-block).
                             a_rc = None
                             if PROJ_RC_CACHE:
                                 a_rc = air_api.alloc(
-                                    [RCACHE_LEN], api_types.bf16, scope=_pc
+                                    [RCACHE_LEN], api_types.bf16, scope=_pc, vector=16
                                 )
-                                rc_arm(a_rc, _arm)
                             for _v1 in for_(idx(0), I2v, idx(1)):
                                 # PAIR_ROWS GEMV emits per v1 into the PAIR_ROWS y
                                 # buffers: paired (llama) -> y_0 then y_1 (2 blocks/
                                 # round, lead+partner); non-paired (gemma) -> y_0 only
                                 # (1 block/round per tile, handles odd blocks/tile).
-                                _fill0 = None
-                                if PROJ_RC_CACHE:
+                                for _e in range(PAIR_ROWS):
                                     # row-block index = _v1*PAIR_ROWS + _e, so
                                     # only (_v1==0, _e==0) is the phase's first.
-                                    _fill0 = (
-                                        c1i
-                                        if PROJ_RC_FILL_ALL
-                                        else arith.extui(
-                                            i32,
-                                            arith.cmpi(
-                                                arith.CmpIPredicate.eq, _v1, idx(0)
-                                            ),
-                                        )
-                                    )
-                                for _e in range(PAIR_ROWS):
                                     _f = (
-                                        None
-                                        if not PROJ_RC_CACHE
-                                        else (
-                                            c1i
-                                            if PROJ_RC_FILL_ALL
-                                            else (_fill0 if _e == 0 else _c0i)
-                                        )
+                                        True
+                                        if PROJ_RC_FILL_ALL
+                                        else (_cidx(_v1) if _e == 0 else False)
                                     )
                                     _emit(_gemv(J2v, a_rc, _f), _e, pktv)
                                 yield_([])  # v1
@@ -6038,9 +6026,10 @@ def build_module():
                         if PAIR_ROWS == 1
                         else [
                             air_api.alloc(
-                                [16 + PAIR_ROWS * ROW_BLOCK],
+                                [PAY_AT + PAIR_ROWS * ROW_BLOCK],
                                 api_types.bf16,
                                 scope=_seg.shared(),
+                                vector=32,
                             )
                             for _ in range(8)
                         ]
@@ -6050,7 +6039,7 @@ def build_module():
                         [range(2), range(4)],
                         name=f"proj_blk{blk}",
                         at=(PCOL[base_cx], 2),
-                        link_with="proj_qmm.o",
+                        rounding_mode=KERNEL_ROUNDING,
                         params=[_blk_arm],
                     )
                     _blk_h.body(_core_blk(base_cx))
