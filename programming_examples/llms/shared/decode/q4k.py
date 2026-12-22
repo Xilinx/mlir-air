@@ -10,6 +10,9 @@ s_g t and the min path m_g X_g, X_g the group's sum of x as two bf16 limbs;
 each f32 that meets a bf16 factor does so as two limbs, the low one first.
 The two paths wait in acc[0:32] and acc[32:64] between blocks.
 
+step2 and flush2 take two tokens against each block, decoding its nibbles
+once; acc then holds [row group][token][scale path | min path].
+
 The block arrives as i16 words."""
 
 from air import api as air
@@ -50,37 +53,44 @@ class Scratch:
     """A core's working buffers for its blocks, allocated once; each its
     own buffer, so the backend sees they do not overlap."""
 
-    def __init__(self, scope):
+    def __init__(self, scope, tokens=1):
         def buf(n, dtype, lanes):
             return air.alloc([n], dtype, scope=scope, vector=lanes)
 
-        # x's block and a group's columns of it
-        self.xs, self.xg = buf(COLS, bf16, 32), buf(32, bf16, 32)
-        # the limbs of x's group sums
+        n = self.tokens = tokens
+        # each token's x block and a group's columns of it
+        self.xs, self.xg = buf(n * COLS, bf16, 32), buf(n * 32, bf16, 32)
+        # the limbs of x's group sums, token-major
         self.hi, self.lo = buf(16, bf16, 16), buf(16, bf16, 16)
         # the group-sum tree's steps
-        self.f, self.a = buf(128, f32, 16), buf(64, f32, 16)
-        self.b, self.c, self.tot = buf(32, f32, 16), buf(32, f32, 16), buf(16, f32, 16)
-        # a group's nibbles as bf16 and its column sums
-        self.qs, self.tt = buf(32 * ROWS, bf16, 64), buf(ROWS, f32, 32)
-        # the groups' column sums, and the scale and min paths
-        self.ts, self.sm = buf(GROUPS * ROWS, f32, 32), buf(2 * ROWS, f32, 32)
+        self.f, self.a = buf(n * 128, f32, 16), buf(n * 64, f32, 16)
+        self.b, self.c = buf(n * 32, f32, 16), buf(32, f32, 16)
+        self.tot = buf(16, f32, 16)
+        # a group's nibbles as bf16 and each token's column sums
+        self.qs, self.tt = buf(32 * ROWS, bf16, 64), buf(n * ROWS, f32, 32)
+        # the groups' column sums, and the scale and min paths, token-major
+        self.ts, self.sm = buf(n * GROUPS * ROWS, f32, 32), buf(n * 2 * ROWS, f32, 32)
+        if n > 1:
+            # the row group's paths while its block is worked on
+            self.acc = buf(n * 2 * ROWS, f32, 32)
 
 
 def _group_sums(sc):
     """sc.hi[g], sc.lo[g] = the bf16 limbs of x's group g sum, added as a
     32-lane reduce_add adds: the halves, then 8, 4, 2 and 1 lanes apart; all
-    eight groups at once."""
-    x = sc.xs.reshape(GROUPS, 2, 16)
-    sc.f.reshape(GROUPS, 16)[...] = _f(x[:, 0, :]) + _f(x[:, 1, :])
-    f = sc.f.reshape(GROUPS, 2, 8)
-    sc.a.reshape(GROUPS, 8)[...] = f[:, 0, :] + f[:, 1, :]
-    a = sc.a.reshape(GROUPS, 2, 4)
-    sc.b.reshape(GROUPS, 4)[...] = a[:, 0, :] + a[:, 1, :]
-    b = sc.b.reshape(GROUPS, 2, 2)
-    # (eight more groups of zeros keep the last step a whole vector)
-    sc.c[16:32] = 0.0
-    sc.c[0:16].reshape(GROUPS, 2)[...] = b[:, 0, :] + b[:, 1, :]
+    groups of all tokens at once."""
+    ng = GROUPS * sc.tokens
+    x = sc.xs.reshape(ng, 2, 16)
+    sc.f.reshape(ng, 16)[...] = _f(x[:, 0, :]) + _f(x[:, 1, :])
+    f = sc.f.reshape(ng, 2, 8)
+    sc.a.reshape(ng, 8)[...] = f[:, 0, :] + f[:, 1, :]
+    a = sc.a.reshape(ng, 2, 4)
+    sc.b.reshape(ng, 4)[...] = a[:, 0, :] + a[:, 1, :]
+    b = sc.b.reshape(ng, 2, 2)
+    if ng < 16:
+        # (eight more groups of zeros keep the last step a whole vector)
+        sc.c[16:32] = 0.0
+    sc.c[0 : 2 * ng].reshape(ng, 2)[...] = b[:, 0, :] + b[:, 1, :]
     c = sc.c.reshape(16, 2)
     sc.tot[:] = c[:, 0] + c[:, 1]
     sc.hi[:] = _bf(sc.tot[:])
@@ -88,10 +98,13 @@ def _group_sums(sc):
 
 
 def _col_sums(g, w, sc):
-    """sc.ts[32 g : 32 g + 32] = group g's f32 sums of q x over its columns."""
+    """sc.ts[t][32 g : 32 g + 32] = group g's f32 sums of q x over its
+    columns, for each token t."""
+    n = sc.tokens
     q = sc.qs.reshape(32, ROWS)
     # the group's columns of x, at offsets known when emitting
-    sc.xg[:] = sc.xs[32 * g : 32 * g + 32]
+    for t in range(n):
+        sc.xg[32 * t : 32 * t + 32] = sc.xs[COLS * t + 32 * g : COLS * t + 32 * g + 32]
     # 0x4300 | q is bf16(128 + q): two columns a statement, none of them a
     # loop, so a group is one block the backend can pipeline
     for j in range(16):
@@ -99,56 +112,51 @@ def _col_sums(g, w, sc):
         nib = ops.cast(ops.bitcast(w[at : at + 16], i4), i16, signed=False)
         sc.qs[64 * j : 64 * j + 64] = _bf(_f(ops.bitcast(nib | 0x4300, bf16)) - 128.0)
     for c in range(32):
-        sc.tt[:] = ops.fma(
-            _f(q[c, :]), _f(sc.xg[c : c + 1]), 0.0 if c == 0 else sc.tt[:]
-        )
-    sc.ts[ROWS * g : ROWS * g + ROWS] = sc.tt[:]
+        for t in range(n):
+            tt = sc.tt[ROWS * t : ROWS * t + ROWS]
+            tt[...] = ops.fma(
+                _f(q[c, :]),
+                _f(sc.xg[32 * t + c : 32 * t + c + 1]),
+                0.0 if c == 0 else tt,
+            )
+    for t in range(n):
+        at = ROWS * (GROUPS * t + g)
+        sc.ts[at : at + ROWS] = sc.tt[ROWS * t : ROWS * t + ROWS]
 
 
 def _scale(w, acc, sc):
-    """The scale and min paths over the groups, then into acc."""
-    s_path, m_path = sc.sm[0:ROWS], sc.sm[ROWS : 2 * ROWS]
+    """The scale and min paths over the groups, then into acc; a token at a
+    time, so only its two paths are live across the groups."""
     sc.sm[:] = 0.0
-    for g in air.sequential(0, GROUPS):
-        s_path[...] = _limbs_mac(
-            s_path, sc.ts[ROWS * g : ROWS * g + ROWS], _bytes(w[16 * g : 16 * g + 16])
+    S = ops.bitcast(w[S_AT : S_AT + 32], bf16)
+    M = ops.bitcast(w[M_AT : M_AT + 32], bf16)
+    for t in range(sc.tokens):
+        at = 2 * ROWS * t
+        s_path, m_path = sc.sm[at : at + ROWS], sc.sm[at + ROWS : at + 2 * ROWS]
+        for g in air.sequential(0, GROUPS):
+            ts = sc.ts[ROWS * (GROUPS * t + g) : ROWS * (GROUPS * t + g + 1)]
+            s_path[...] = _limbs_mac(s_path, ts, _bytes(w[16 * g : 16 * g + 16]))
+            mv = _f(_bytes(w[128 + 16 * g : 128 + 16 * g + 16]))
+            hl = GROUPS * t + g
+            m_path[...] = ops.fma(
+                mv,
+                _f(sc.hi[hl : hl + 1]),
+                ops.fma(mv, _f(sc.lo[hl : hl + 1]), m_path),
+            )
+        acc[at : at + ROWS] = _limbs_mac(acc[at : at + ROWS], s_path, S)
+        acc[at + ROWS : at + 2 * ROWS] = _limbs_mac(
+            acc[at + ROWS : at + 2 * ROWS], m_path, M
         )
-        mv = _f(_bytes(w[128 + 16 * g : 128 + 16 * g + 16]))
-        m_path[...] = ops.fma(
-            mv, _f(sc.hi[g : g + 1]), ops.fma(mv, _f(sc.lo[g : g + 1]), m_path)
-        )
-    acc[0:ROWS] = _limbs_mac(
-        acc[0:ROWS], s_path, ops.bitcast(w[S_AT : S_AT + 32], bf16)
-    )
-    acc[ROWS : 2 * ROWS] = _limbs_mac(
-        acc[ROWS : 2 * ROWS], m_path, ops.bitcast(w[M_AT : M_AT + 32], bf16)
-    )
 
 
-def step(x, w, acc, cb, x_at=0, scratch=None):
-    """acc += the block w against x[256 (cb + x_at) :]; cb == 0 starts the
-    row. ``scratch``: the core's Scratch, else one allocated here.
+def _value(v):
+    """v as a value, not an expression: the caller is left with nothing to
+    fold."""
+    return v if isinstance(v, int) else coerce_index(materialize_index(v))
 
-    The block's work is one loop that reads neither x nor cb, so a core that
-    calls it from several places shares one body; x's block is copied in, and
-    acc cleared, ahead of it."""
-    sc = scratch or Scratch(current_herd().private())
-    # values, not expressions: the copy computes the offset itself, so the
-    # caller is left with nothing to fold
-    if not isinstance(cb, int):
-        cb = coerce_index(materialize_index(cb))
-    if not isinstance(x_at, int):
-        x_at = coerce_index(materialize_index(x_at))
-    for i in air.sequential(0, COLS // 32):
-        at = COLS * (cb + x_at) + 32 * i
-        sc.xs[32 * i : 32 * i + 32] = x[at : at + 32]
-    if isinstance(cb, int):
-        if cb == 0:
-            acc[:] = 0.0
-    else:
-        with ops.branch(cb == 0):
-            acc[:] = 0.0
-    # one loop over the three stages, each a clean nest of its own
+
+def _stages(w, acc, sc):
+    """One loop over the three stages, each a clean nest of its own."""
     for stage in air.sequential(0, 3):
         with ops.switch(stage, cases=[0, 1]) as arm:
             _scale(w, acc, sc)
@@ -159,8 +167,66 @@ def step(x, w, acc, cb, x_at=0, scratch=None):
                 _col_sums(g, w, sc)
 
 
+def step(x, w, acc, cb, x_at=0, scratch=None):
+    """acc += the block w against x[256 (cb + x_at) :]; cb == 0 starts the
+    row. ``scratch``: the core's Scratch, else one allocated here.
+
+    The block's work is one loop that reads neither x nor cb, so a core that
+    calls it from several places shares one body; x's block is copied in, and
+    acc cleared, ahead of it."""
+    sc = scratch or Scratch(current_herd().private())
+    cb, x_at = _value(cb), _value(x_at)
+    for i in air.sequential(0, COLS // 32):
+        at = COLS * (cb + x_at) + 32 * i
+        sc.xs[32 * i : 32 * i + 32] = x[at : at + 32]
+    if isinstance(cb, int):
+        if cb == 0:
+            acc[:] = 0.0
+    else:
+        with ops.branch(cb == 0):
+            acc[:] = 0.0
+    _stages(w, acc, sc)
+
+
+def step2(x, w, acc, cb, K, cb0, rg, scratch=None):
+    """step for two tokens: x holds them K apart from column block cb0 on,
+    and the block adds to row group rg's slot of acc. ``scratch``: the
+    core's Scratch(scope, 2).
+
+    The slot is copied into scratch and back, so the block's loop reads
+    neither acc's offset nor x's."""
+    sc = scratch or Scratch(current_herd().private(), 2)
+    cb, at, rg = _value(cb), _value(cb - cb0), _value(rg)
+    for i in air.sequential(0, COLS // 32):
+        for t in range(2):
+            o = COLS * at + K * t + 32 * i
+            sc.xs[COLS * t + 32 * i : COLS * t + 32 * i + 32] = x[o : o + 32]
+    slot = 4 * ROWS * rg
+    if isinstance(cb, int):
+        sc.acc[:] = 0.0 if cb == 0 else acc[slot : slot + 4 * ROWS]
+    else:
+        with ops.branch(cb == 0) as first:
+            sc.acc[:] = 0.0
+        with first.otherwise():
+            sc.acc[:] = acc[slot : slot + 4 * ROWS]
+    _stages(w, sc.acc, sc)
+    acc[slot : slot + 4 * ROWS] = sc.acc[:]
+
+
 def flush(acc, y):
     """y[16:48] = the row block, scale path plus min path, as bf16: a vector
     at a time, inline where the caller writes it."""
     for h in range(0, ROWS, 16):
         y[16 + h : 32 + h] = _bf(acc[h : h + 16] + acc[ROWS + h : ROWS + h + 16])
+
+
+def flush2(acc, y, rg):
+    """flush for two tokens: y[16 + 32 t :] = token t's rows of row group
+    rg."""
+    rg = _value(rg)
+    for t in range(2):
+        for h in range(0, ROWS, 16):
+            at = 4 * ROWS * rg + 2 * ROWS * t + h
+            y[16 + ROWS * t + h : 32 + ROWS * t + h] = _bf(
+                acc[at : at + 16] + acc[at + ROWS : at + ROWS + 16]
+            )

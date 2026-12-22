@@ -158,8 +158,8 @@ prediction head drafting one token ahead (k = 1), as FastFlowLM's
 
 1. **Verify** (`qwen38_27b_q4nx_verify.py`). The pending token and the draft
    go through the 64 layers in one two-token pass, each weight block read
-   once for both (`kernels/q4k_mvm2.cc`, `mlp_block2.py`). The LM head then
-   runs on both rows (`lm_head.py`, rows=2, 25 ms, as one row's).
+   once for both (`mlp_block2.py`). The LM head then runs on both rows
+   (`lm_head.py`, rows=2, 25 ms, as one row's).
 2. **Keep or reject.**
    - If the model's token after the pending one is the draft, both are kept
      and the token after the draft comes free.
