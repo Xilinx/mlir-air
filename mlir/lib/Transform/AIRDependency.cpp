@@ -484,6 +484,20 @@ struct Node {
   SmallVector<Access> accesses;
 };
 
+// The nodes before an op, in program order: those before the block holding
+// it (`outer`), then those of the block before it.
+struct EarlierNodes {
+  const EarlierNodes *outer = nullptr;
+  ArrayRef<Node> nodes;
+
+  void forEach(function_ref<void(const Node &)> fn) const {
+    if (outer)
+      outer->forEach(fn);
+    for (const Node &node : nodes)
+      fn(node);
+  }
+};
+
 // An scf.for around the block being processed, with the token carried across
 // its iterations and the accesses of its body.
 struct Carried {
@@ -797,9 +811,10 @@ public:
       tokenIds.clear();
       ancestors.clear();
       placeholders.clear();
+      noAlias.clear();
       SmallVector<Node> nodes;
       if (failed(prepareLoopsAndBranches(f)) ||
-          failed(processBlock(f.getBody().front(), {}, nodes))) {
+          failed(processBlock(f.getBody().front(), EarlierNodes(), nodes))) {
         failedAny = true;
         continue;
       }
@@ -1191,6 +1206,9 @@ private:
   //===--------------------------------------------------------------------===//
 
   AliasAnalysis *aliasAnalysis = nullptr;
+  // provenNoAlias for the pairs of values asked about in the function being
+  // processed. Adding dependencies does not change which memrefs may alias.
+  llvm::DenseMap<std::pair<Value, Value>, bool> noAlias;
   // The ops this pass created, including the ones it rebuilt in their async
   // form.
   llvm::SmallPtrSet<Operation *, 32> created;
@@ -1350,14 +1368,23 @@ private:
   // Whether `a` and `b` are proven not to alias: by alias analysis, or as two
   // different arguments of a function (MLIR-AIR's assumption).
   bool provenNoAlias(Value a, Value b) {
-    if (aliasAnalysis->alias(a, b).isNo())
-      return true;
-    Value ra = air::resolveBufferRoot(a), rb = air::resolveBufferRoot(b);
-    auto isFuncArg = [](Value v) {
-      auto arg = dyn_cast<BlockArgument>(v);
-      return arg && isa<func::FuncOp>(arg.getOwner()->getParentOp());
-    };
-    return ra != rb && isFuncArg(ra) && isFuncArg(rb);
+    if (auto it = noAlias.find({a, b}); it != noAlias.end())
+      return it->second;
+    bool result = [&] {
+      if (aliasAnalysis->alias(a, b).isNo())
+        return true;
+      Value ra = air::resolveBufferRoot(a), rb = air::resolveBufferRoot(b);
+      auto isFuncArg = [](Value v) {
+        auto arg = dyn_cast<BlockArgument>(v);
+        return arg && isa<func::FuncOp>(arg.getOwner()->getParentOp());
+      };
+      return ra != rb && isFuncArg(ra) && isFuncArg(rb);
+    }();
+    // Bounded: with many buffers, most pairs are asked about once.
+    if (noAlias.size() >= (1u << 16))
+      noAlias.clear();
+    noAlias[{a, b}] = result;
+    return result;
   }
 
   bool mayOverlap(const Access &a, const Access &b, bool sameIteration) {
@@ -1433,8 +1460,9 @@ private:
   // enclosing loops, that `accesses` conflict with. For an op async in the
   // input (`async`), the accesses of other ops async in the input do not
   // count: two async ops are ordered only by the tokens the input gives them.
-  void collectConflictDeps(ArrayRef<Node> earlier, ArrayRef<Access> accesses,
-                           SetVector<Value> &deps, bool async) {
+  void collectConflictDeps(const EarlierNodes &earlier,
+                           ArrayRef<Access> accesses, SetVector<Value> &deps,
+                           bool async) {
     if (accesses.empty())
       return;
     auto conflicts = [&](ArrayRef<Access> others, bool sameIteration) {
@@ -1446,9 +1474,10 @@ private:
         });
       });
     };
-    for (const Node &node : earlier)
+    earlier.forEach([&](const Node &node) {
       if (node.token && conflicts(node.accesses, /*sameIteration=*/true))
         deps.insert(node.token);
+    });
     for (const Carried &c : carriedLoops) {
       carriedLoop = c.loop;
       if (conflicts(c.accesses, /*sameIteration=*/false))
@@ -1684,15 +1713,14 @@ private:
   // Processes the ops of `block` in program order. `visible` holds the nodes
   // before the block whose tokens can be used in it; the nodes of the block
   // are appended to `local`.
-  LogicalResult processBlock(Block &block, ArrayRef<Node> visible,
+  LogicalResult processBlock(Block &block, const EarlierNodes &visible,
                              SmallVectorImpl<Node> &local) {
     SmallVector<Operation *> ops;
     for (Operation &op : block.without_terminator())
       ops.push_back(&op);
 
     for (Operation *op : ops) {
-      SmallVector<Node> earlier(visible);
-      llvm::append_range(earlier, local);
+      EarlierNodes earlier{&visible, local};
 
       if (auto hier = dyn_cast<air::HierarchyInterface>(op)) {
         if (failed(processHierarchy(hier, earlier, local)))
@@ -1751,7 +1779,7 @@ private:
 
   // A loop or branch whose body holds only allocations: it stays synchronous,
   // and its body is ordered against the ops before it.
-  LogicalResult processUncovered(Operation *op, ArrayRef<Node> earlier) {
+  LogicalResult processUncovered(Operation *op, const EarlierNodes &earlier) {
     for (Region &region : op->getRegions())
       for (Block &block : region) {
         SmallVector<Node> nodes;
@@ -1765,7 +1793,7 @@ private:
   // the ops the pass makes async: it depends on the earlier ones it conflicts
   // with, and the later ones that conflict with it depend on it. A loop or
   // branch async in the input must cover the work inside it.
-  LogicalResult processInputAsync(Operation *op, ArrayRef<Node> earlier,
+  LogicalResult processInputAsync(Operation *op, const EarlierNodes &earlier,
                                   SmallVectorImpl<Node> &local) {
     Value token = air::getAsyncTokenFromOp(op);
     if (isa<scf::ForOp, scf::ParallelOp>(op) || isBranch(op)) {
@@ -1798,7 +1826,7 @@ private:
   }
 
   LogicalResult processHierarchy(air::HierarchyInterface hier,
-                                 ArrayRef<Node> earlier,
+                                 const EarlierNodes &earlier,
                                  SmallVectorImpl<Node> &local) {
     Operation *op = hier.getOperation();
     SmallVector<Access> accesses = getAccesses(op);
@@ -1812,7 +1840,8 @@ private:
     SmallVector<Carried> outer = std::move(carriedLoops);
     carriedLoops.clear();
     SmallVector<Node> nodes;
-    LogicalResult result = processBlock(hier.getBody().front(), {}, nodes);
+    LogicalResult result =
+        processBlock(hier.getBody().front(), EarlierNodes(), nodes);
     carriedLoops = std::move(outer);
     if (failed(result))
       return failure();
@@ -1963,7 +1992,7 @@ private:
     created.insert(newOp);
   }
 
-  LogicalResult processFor(scf::ForOp newFor, ArrayRef<Node> earlier,
+  LogicalResult processFor(scf::ForOp newFor, const EarlierNodes &earlier,
                            SmallVectorImpl<Node> &local) {
     Location loc = newFor.getLoc();
     SmallVector<Access> bodyAccesses = getAccesses(newFor);
@@ -1989,7 +2018,8 @@ private:
     return success();
   }
 
-  LogicalResult processParallel(scf::ParallelOp newPar, ArrayRef<Node> earlier,
+  LogicalResult processParallel(scf::ParallelOp newPar,
+                                const EarlierNodes &earlier,
                                 SmallVectorImpl<Node> &local) {
     Location loc = newPar.getLoc();
     SmallVector<Access> bodyAccesses = getAccesses(newPar);
@@ -2010,7 +2040,7 @@ private:
     return success();
   }
 
-  LogicalResult processBranch(Operation *newOp, ArrayRef<Node> earlier,
+  LogicalResult processBranch(Operation *newOp, const EarlierNodes &earlier,
                               SmallVectorImpl<Node> &local) {
     Location loc = newOp->getLoc();
     SmallVector<Access> accesses = getAccesses(newOp);
@@ -2092,13 +2122,20 @@ private:
         return;
       SmallVector<Value> deps(async.getAsyncDependencies());
       SmallVector<Value> kept = pruneTokens(deps);
-      for (int i = deps.size() - 1; i >= 0; --i) {
-        auto it = llvm::find(kept, deps[i]);
+      if (kept.size() == deps.size())
+        return;
+      // Of a token listed twice, the last one stays.
+      SmallVector<Value> result;
+      for (Value dep : llvm::reverse(deps)) {
+        auto it = llvm::find(kept, dep);
         if (it == kept.end())
-          async.eraseAsyncDependency(i);
-        else
-          kept.erase(it);
+          continue;
+        kept.erase(it);
+        result.push_back(dep);
       }
+      air::eraseAsyncDependencies(async, 0, deps.size());
+      // Each token goes first: `result` is in reverse order.
+      air::addAsyncDependencies(async, result);
     });
   }
   // The tokens certain to have completed once `v` has: `v`, what it depends
