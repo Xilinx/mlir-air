@@ -58,6 +58,7 @@ from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import moe_rms_norm  # noqa: E402
@@ -102,8 +103,7 @@ def build_module(waves, maxl, cap=None):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    step = k_("q4k_mvm", "q4k_step", [i32])
-    flush = k_("q4k_mvm", "q4k_flush")
+    step, flush = q4k.step, q4k.flush
     glu_s = k_("q38_ffn", "glu_shared_round", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
@@ -139,6 +139,9 @@ def build_module(waves, maxl, cap=None):
         assemble_col=G.ASM,
         acc_words=2 * RB,
         columns=G.COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="downward",
     )
 
     # [wave][layer] outputs; a wave takes x from its predecessor's last layer
@@ -804,7 +807,7 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    for k in ("q4k_mvm", "q38_ffn", "gate", "router", "gdn_prep", "gdn_decode"):
+    for k in ("q38_ffn", "gate", "router", "gdn_prep", "gdn_decode"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

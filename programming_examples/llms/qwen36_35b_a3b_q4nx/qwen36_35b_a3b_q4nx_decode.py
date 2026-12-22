@@ -59,6 +59,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from rope import rope_weights  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -89,8 +90,7 @@ def build_module(waves, maxl):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    step = k_("q4k_mvm", "q4k_step", [i32])
-    flush = k_("q4k_mvm", "q4k_flush")
+    step, flush = q4k.step, q4k.flush
     sg_dot = k_("moe_glu", "shared_gate_dot", [i32])
     sg_apply = k_("moe_glu", "shared_gate_apply", [i32])
     glu_s = k_("moe_glu", "glu_shared_round", [i32])
@@ -146,6 +146,9 @@ def build_module(waves, maxl):
         assemble_col=G.ASM,
         acc_words=2 * RB,
         columns=G.COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="downward",
     )
 
     # every layer's experts, gate/up then down: expert e of layer l is E l + e
@@ -675,7 +678,6 @@ def compile_all(waves, maxl):
     import lm_head as LM
 
     for k in (
-        "q4k_mvm",
         "moe_glu",
         "gate",
         "router",
