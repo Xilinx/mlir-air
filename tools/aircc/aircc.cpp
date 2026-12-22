@@ -1420,6 +1420,17 @@ static LogicalResult runAieCompilation() {
   SmallString<256> npuFile(tmpDir);
   sys::path::append(npuFile, "npu." + airMlirFilename);
   bool directDone = false;
+  // AIR_DIRECT_REPORT=<file>: append whether this call took the direct path,
+  // or why not.
+  auto reportDirect = [&](StringRef what) {
+    const char *f = std::getenv("AIR_DIRECT_REPORT");
+    if (!f)
+      return;
+    std::error_code ec;
+    raw_fd_ostream os(f, ec, sys::fs::OF_Append | sys::fs::OF_Text);
+    if (!ec)
+      os << what << "\n";
+  };
   bool direct = directLowering;
   if (const char *e = std::getenv("AIR_DIRECT_LOWERING"))
     direct = direct || StringRef(e) == "1";
@@ -1434,6 +1445,7 @@ static LogicalResult runAieCompilation() {
       if (verbose)
         llvm::outs() << "Direct lowering not applicable: " << why.getValue()
                      << "\n";
+      reportDirect(why.getValue());
       placedModule.get()->removeAttr("air.direct_unsupported");
     } else {
       SmallString<256> aieFile(tmpDir);
@@ -1445,6 +1457,7 @@ static LogicalResult runAieCompilation() {
       if (failed(writeHostSidecars(placedModule.get())))
         return failure();
       directDone = true;
+      reportDirect("direct");
     }
   }
 
