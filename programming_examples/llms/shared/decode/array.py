@@ -215,28 +215,29 @@ class MvmArray:
                 ]
                 yacc = air.alloc([self.acc_words], f32, scope=p)
                 y = air.alloc([16 + rb], bf16, scope=p)
-                kw = {}
+                # the step's keywords for this herd's cores
+                self._step_kw = {}
                 if self.block_scratch:
-                    kw["scratch"] = self.block_scratch(p)
-                args = (xs, wab, yacc, y, flush, tx, ty, kw)
+                    self._step_kw["scratch"] = self.block_scratch(p)
 
                 if layers:
                     for j in air.sequential(0, layers):
-                        self._phases(phases(j), *args)
+                        self._phases(phases(j), xs, wab, yacc, y, flush, tx, ty)
                 else:
-                    self._phases(phases(), *args)
+                    self._phases(phases(), xs, wab, yacc, y, flush, tx, ty)
 
-    def _phases(self, phases, *args):
+    def _phases(self, phases, xs, wab, yacc, y, flush, tx, ty):
         for ph in phases:
             if ph.when is not None:
-                ph.when(lambda ph=ph: self._phase(ph, *args))
+                ph.when(lambda ph=ph: self._phase(ph, xs, wab, yacc, y, flush, tx, ty))
             elif ph.xrep:
                 for _r in air.sequential(0, ph.xrep):
-                    self._phase(ph, *args)
+                    self._phase(ph, xs, wab, yacc, y, flush, tx, ty)
             else:
-                self._phase(ph, *args)
+                self._phase(ph, xs, wab, yacc, y, flush, tx, ty)
 
-    def _phase(self, ph, xs, wab, yacc, y, flush, tx, ty, kw):
+    def _phase(self, ph, xs, wab, yacc, y, flush, tx, ty):
+        kw = self._step_kw
         rb = self.row_block
         # blocks two at a time; every phase has an even count, so each starts
         # on buffer 0

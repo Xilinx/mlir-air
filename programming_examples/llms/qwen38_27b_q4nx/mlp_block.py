@@ -221,8 +221,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in "q38_ffn":
-        common.compile_kernel(k)
+    common.compile_kernel("q38_ffn")
     w = W.Qwen38Q4nx()
     x = w.embed([a.token])[0]
     x = (x / np.sqrt((x * x).mean() + W.EPS) * w.norms(a.layer)[1]).astype(bfloat16)
