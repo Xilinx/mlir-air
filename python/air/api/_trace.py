@@ -992,7 +992,9 @@ def dealloc(buffer):
     it can know whether a later use exists.
     """
     from air.dialects.memref import DeallocOp
+    from ._value import storage_of
 
+    buffer = storage_of(buffer)
     if not isinstance(buffer, Buffer):
         raise TypeError(
             f"air.dealloc takes a buffer from air.alloc, got "
@@ -2006,6 +2008,15 @@ def tensor(shape, dtype, name=None, inout=False):
     requirement that a kernel write *some* output.
     """
     _require_allocatable(dtype, "air.tensor")
+    from .types import BlockDType
+
+    if isinstance(dtype, BlockDType):
+        from ._value import Blocks
+
+        shape = [shape] if isinstance(shape, int) else list(shape)
+        return Blocks(
+            tensor(shape + [dtype.block_bytes], dtype.storage, name, inout), dtype
+        )
     t = Tensor(shape, dtype, name=name or infer_name(f"t{len(PENDING_TENSORS)}"))
     t.inout = inout
     PENDING_TENSORS.append(t)
@@ -2054,6 +2065,24 @@ def alloc(
     otherwise partition each into per-tile slices and overflow the shim.
     """
     _require_allocatable(dtype, "air.alloc")
+    from .types import BlockDType
+
+    if isinstance(dtype, BlockDType):
+        from ._value import Blocks
+
+        shape = [shape] if isinstance(shape, int) else list(shape)
+        return Blocks(
+            alloc(
+                shape + [dtype.block_bytes],
+                dtype.storage,
+                scope=scope,
+                vector=vector,
+                column=column,
+                split=split,
+                _hoisted=_hoisted,
+            ),
+            dtype,
+        )
     from ._cond import current_arm_path
 
     arm_path = current_arm_path()

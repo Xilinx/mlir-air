@@ -46,7 +46,7 @@ The check below turns that into an error naming the fix.
 An L1 endpoint inside a herd body is the consumer side and is always fine.
 """
 
-from ._value import Buffer, Tensor, TensorSlice, Token
+from ._value import Buffer, Tensor, TensorSlice, Token, storage_of
 
 __all__ = ["Channel", "channel"]
 
@@ -597,6 +597,7 @@ class Channel:
         only at run time (``X[:, a : a + n]``) needs no extent.
         """
         _reject_unsupported(unsupported)
+        obj = storage_of(obj)
         return self._emit(obj, indices, dependency, "put", dest=dest, extent=extent)
 
     def get(self, obj, indices=None, dependency=None, extent=None, **unsupported):
@@ -605,6 +606,7 @@ class Channel:
         ``extent`` is as for :meth:`put`.
         """
         _reject_unsupported(unsupported)
+        obj = storage_of(obj)
         return self._emit(obj, indices, dependency, "get", extent=extent)
 
 

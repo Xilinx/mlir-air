@@ -172,6 +172,9 @@ class ExternKernel:
         herd = current_herd()
         trace = active_trace()
 
+        from ._value import storage_of
+
+        args = tuple(storage_of(a) for a in args)
         n_scalars = sum(1 for a in args if not _is_memref_arg(a))
         if n_scalars != len(self.scalars):
             raise TypeError(
