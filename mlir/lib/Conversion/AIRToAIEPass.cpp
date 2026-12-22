@@ -826,6 +826,41 @@ static bool sameComputation(func::FuncOp a, func::FuncOp b) {
              &a.getBody(), &b.getBody(), OperationEquivalence::IgnoreLocations);
 }
 
+// Whether call operand `i` is a buffer no other operand of the call reaches.
+static bool distinctBuffer(func::CallOp call, unsigned i) {
+  Value root = air::resolveBufferRoot(call.getOperand(i));
+  if (!root.getDefiningOp<AIE::BufferOp>())
+    return false;
+  for (auto [j, operand] : llvm::enumerate(call.getOperands()))
+    if (j != i && isa<MemRefType>(operand.getType()) &&
+        air::resolveBufferRoot(operand) == root)
+      return false;
+  return true;
+}
+
+// A shared func is inlined back into each core, which then compiles as one
+// function -- unless a core calls it more than once, where one body serves
+// every call, as a kernel object's would. Out of line the body no longer sees
+// which buffers its arguments are, so an argument that is a buffer of its own
+// at every call is noalias.
+static void setInlining(func::FuncOp rep, ArrayRef<func::CallOp> calls) {
+  MLIRContext *ctx = rep.getContext();
+  llvm::SmallDenseMap<Operation *, int> perCore;
+  bool repeated = false;
+  for (func::CallOp call : calls)
+    repeated |= ++perCore[call->getParentOfType<AIE::CoreOp>()] > 1;
+  if (!repeated) {
+    rep->setAttr("llvm.always_inline", UnitAttr::get(ctx));
+    return;
+  }
+  rep->setAttr("llvm.no_inline", UnitAttr::get(ctx));
+  for (unsigned i = 0; i < rep.getNumArguments(); ++i)
+    if (isa<MemRefType>(rep.getArgument(i).getType()) &&
+        llvm::all_of(
+            calls, [&](func::CallOp call) { return distinctBuffer(call, i); }))
+      rep.setArgAttr(i, "llvm.noalias", UnitAttr::get(ctx));
+}
+
 static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
   SmallVector<ShareCandidate> cands;
   device.walk([&](AIE::CoreOp core) {
@@ -867,9 +902,6 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
     rep.setSymName(("__air_core_compute_shared_" + Twine(shared++)).str());
     symbols.insert(rep);
     toDefaultMemorySpace(rep);
-    // Shared only while lowering: LLVM inlines it back into each core and
-    // drops it, so each core compiles as one function.
-    rep->setAttr("llvm.always_inline", UnitAttr::get(rep.getContext()));
     rep->setAttr("llvm.linkage",
                  LLVM::LinkageAttr::get(rep.getContext(),
                                         LLVM::linkage::Linkage::Internal));
@@ -879,6 +911,7 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
       if (auto callee = symbols.lookup<func::FuncOp>(nested.getCallee()))
         matchCallToCallee(nested, callee);
     });
+    SmallVector<func::CallOp> calls;
     for (ShareCandidate *cand : group) {
       // Read from the IR again: an earlier call may have replaced a value the
       // region uses. The call keeps the region's result types until
@@ -893,7 +926,9 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
       if (cand->func != rep)
         cand->func.erase();
       matchCallToCallee(call, rep);
+      calls.push_back(call);
     }
+    setInlining(rep, calls);
   }
 }
 

@@ -581,3 +581,72 @@ aie.device(npu2) @widened {
     aie.end
   }
 }
+
+// -----
+
+// A core runs the loop twice, over buffers of its own: the func is kept out of
+// line, one body for both calls, and each argument is noalias.
+
+// CHECK-LABEL: aie.device(npu2) @twice
+// CHECK:     aie.core
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0(%{{.*}}: memref<16xi32> {llvm.noalias}, %{{.*}}: memref<16xi32> {llvm.noalias})
+// CHECK-SAME:  attributes {llvm.linkage = #llvm.linkage<internal>, llvm.no_inline}
+aie.device(npu2) @twice {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %b0 = aie.buffer(%t02) {sym_name = "b0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t02) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %b1 = aie.buffer(%t02) {sym_name = "b1"} : memref<16xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b0[%i] : memref<16xi32, 2 : i32>
+    }
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a1[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b1[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// The second call reads and writes one buffer, through a view: its arguments
+// alias, so neither is noalias.
+
+// CHECK-LABEL: aie.device(npu2) @twice_in_place
+// CHECK:     func.func private @__air_core_compute_shared_0(%{{.*}}: memref<16xi32>, %{{.*}}: memref<16xi32>)
+// CHECK-SAME:  attributes {llvm.linkage = #llvm.linkage<internal>, llvm.no_inline}
+aie.device(npu2) @twice_in_place {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %b0 = aie.buffer(%t02) {sym_name = "b0"} : memref<16xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b0[%i] : memref<16xi32, 2 : i32>
+    }
+    %r = memref.reinterpret_cast %b0 to offset: [0], sizes: [16], strides: [1] : memref<16xi32, 2 : i32> to memref<16xi32, strided<[1]>, 2 : i32>
+    %b0v = memref.cast %r : memref<16xi32, strided<[1]>, 2 : i32> to memref<16xi32, 2 : i32>
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %b0v[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b0[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
