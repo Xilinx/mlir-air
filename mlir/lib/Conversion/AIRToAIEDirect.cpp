@@ -2781,10 +2781,14 @@ std::string Lowering::emit() {
           AIEX::NpuWriteRTPOp::create(b, loc, rtpName[ci], i, v);
         }
       }
-      Value one = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1));
-      for (unsigned ci = 0; ci < m.cores.size(); ++ci)
-        if (rtpBuf[ci])
-          AIEX::SetLockOp::create(b, loc, rtpLock[ci], one);
+      Value one;
+      for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
+        if (!rtpBuf[ci])
+          continue;
+        if (!one)
+          one = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1));
+        AIEX::SetLockOp::create(b, loc, rtpLock[ci], one);
+      }
     }
     // The shim task queue depth: tasks in flight per channel.
     constexpr unsigned queueDepth = 4;
