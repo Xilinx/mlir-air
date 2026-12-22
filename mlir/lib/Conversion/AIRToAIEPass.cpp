@@ -8647,12 +8647,14 @@ public:
     return false;
   }
 
-  /// If `op` is the get or the put of an L1 buffer the core only relays, the
-  /// two ops: the buffer is a whole allocation whose only uses, besides its
-  /// dealloc, are one channel get filling it and one channel put later in the
-  /// same block sending it once, both through this tile's DMA. Every other
-  /// buffer the core moves on either channel must be such a relay too, as a
-  /// channel's buffers may share one counting lock pair.
+  /// If `op` is the get or the put of an L1 buffer the core relays, the two
+  /// ops: the buffer is a whole allocation filled by one channel get and sent
+  /// once by one channel put later in the same block, both through this tile's
+  /// DMA. Between the two the core may read and write it: every other use,
+  /// besides its dealloc, lies between them in that block, as do the uses of
+  /// the views and pointers made from it. Every other buffer the core moves on
+  /// either channel must be such a relay too, as a channel's buffers may share
+  /// one counting lock pair.
   std::optional<std::pair<Operation *, Operation *>>
   findL1Relay(Operation *op, air::TileDMAAllocator &tileDmaAlloc,
               AIE::TileOp tile, bool wholeChannels = true) {
@@ -8676,11 +8678,53 @@ public:
         put = p;
         continue;
       }
-      return std::nullopt;
+      if (isa<air::MemcpyInterface>(user))
+        return std::nullopt;
     }
     if (!get || !put || get->getBlock() != put->getBlock() ||
         !get->isBeforeInBlock(put))
       return std::nullopt;
+    // The core's own accesses, and anything made from the buffer, stay within
+    // the hold the relay's locks give it: from the get to the put. The views
+    // of the buffer and the pointers into it are followed; one that leaves
+    // them (stored, made an integer, put in an aggregate, forwarded through
+    // a region) cannot be, and the buffer is then not a relay.
+    Block *block = get->getBlock();
+    SetVector<Value> views;
+    views.insert(buf);
+    for (unsigned i = 0; i < views.size(); i++)
+      for (OpOperand &use : views[i].getUses()) {
+        Operation *user = use.getOwner();
+        if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+            view && view.getViewSource() == views[i]) {
+          views.insert(view->getResult(0));
+          continue;
+        }
+        if (isa<scf::YieldOp, scf::ConditionOp>(user) ||
+            isa<scf::ForOp, scf::WhileOp>(user) ||
+            (isa<memref::ExtractAlignedPointerAsIndexOp>(user)))
+          return std::nullopt;
+      }
+    BufferPointers pointers = collectBufferPointers(views.getArrayRef());
+    if (pointers.escapes)
+      return std::nullopt;
+    auto inWindow = [&](Operation *user) {
+      if (user == get.getOperation() || user == put.getOperation() ||
+          isa<memref::DeallocOp>(user))
+        return true;
+      Operation *at = block->findAncestorOpInBlock(*user);
+      return at && get->isBeforeInBlock(at) && at->isBeforeInBlock(put);
+    };
+    SmallVector<Value> followed(views.begin(), views.end());
+    llvm::append_range(followed, pointers.pointers);
+    for (Value v : followed)
+      for (Operation *user : v.getUsers()) {
+        if (isa<air::MemcpyInterface>(user) && user != get.getOperation() &&
+            user != put.getOperation())
+          return std::nullopt;
+        if (!inWindow(user))
+          return std::nullopt;
+      }
     if (air::getRefeedCount(cast<air::ChannelInterface>(*put)) > 1)
       return std::nullopt;
     auto onTileDma = [&](Operation *o) {

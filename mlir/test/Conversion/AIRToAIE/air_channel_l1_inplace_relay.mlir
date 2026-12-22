@@ -140,11 +140,18 @@ module {
 
 // -----
 
-// The channels also move a buffer the core writes: the channel's buffers
-// share one counting lock pair, so the relay buffer keeps it too.
+// The core also writes one of the buffers between its get and its put. It
+// holds that buffer from the get to the put as it holds the other, so both are
+// relays: the S2MM refills neither before the MM2S has sent it.
 // CHECK-LABEL: aie.device(npu2) @seg_mixed {
-// CHECK-NOT: _send_lock
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 0 : i32, sym_name = "[[A:buf[0-9]+]]_send_lock"}
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 0 : i32, sym_name = "[[B:buf[0-9]+]]_send_lock"}
 // CHECK: aie.core(
+// CHECK: aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual
+// CHECK: aie.use_lock(%{{.*}}_send_lock, Release
+// CHECK: aie.use_lock(%{{.*}}_cons_lock, AcquireGreaterEqual
+// CHECK: memref.store
+// CHECK: aie.use_lock(%{{.*}}_send_lock, Release
 
 module {
   air.channel @In [1, 1]
@@ -219,3 +226,88 @@ module {
   }
 }
 
+
+// -----
+
+// A view of the buffer leaves the window through an scf.if and is written
+// after the put: the core's hold would not cover that write, so the buffer
+// keeps a lock pair per direction.
+// CHECK-LABEL: aie.device(npu2) @seg_yield {
+// CHECK-NOT: _send_lock
+// CHECK: aie.core(
+
+module {
+  air.channel @In [1, 1]
+  air.channel @Out [1, 1]
+  func.func @yielded(%arg0: memref<64xi32>, %arg1: memref<64xi32>, %flag: i1) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%ls=%c1) args(%in=%arg0, %out=%arg1, %f=%flag) : memref<64xi32>, memref<64xi32>, i1 {
+      air.channel.put @In[] (%in[] [] []) : (memref<64xi32>)
+      air.segment @seg_yield args(%sf=%f) : i1 {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) args(%hf=%sf) : i1 {
+          %c0 = arith.constant 0 : index
+          %c4 = arith.constant 4 : index
+          %c1_1 = arith.constant 1 : index
+          %v = arith.constant 7 : i32
+          scf.for %j = %c0 to %c4 step %c1_1 {
+            %b = memref.alloc() : memref<16xi32, 2>
+            air.channel.get @In[%x, %y] (%b[] [] []) : (memref<16xi32, 2>)
+            %w = scf.if %hf -> (memref<16xi32, 2>) {
+              scf.yield %b : memref<16xi32, 2>
+            } else {
+              scf.yield %b : memref<16xi32, 2>
+            }
+            air.channel.put @Out[%x, %y] (%b[] [] []) : (memref<16xi32, 2>)
+            memref.store %v, %w[%c0] : memref<16xi32, 2>
+            memref.dealloc %b : memref<16xi32, 2>
+          }
+        }
+      }
+      air.channel.get @Out[] (%out[] [] []) : (memref<64xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
+// The buffer's address is taken as an integer between the get and the put:
+// where that integer goes cannot be followed, so the buffer is not a relay.
+// CHECK-LABEL: aie.device(npu2) @seg_addr {
+// CHECK-NOT: _send_lock
+// CHECK: aie.core(
+
+module {
+  air.channel @In [1, 1]
+  air.channel @Out [1, 1]
+  func.func @address(%arg0: memref<64xi32>, %arg1: memref<64xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%ls=%c1) args(%in=%arg0, %out=%arg1) : memref<64xi32>, memref<64xi32> {
+      air.channel.put @In[] (%in[] [] []) : (memref<64xi32>)
+      air.segment @seg_addr {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) {
+          %c0 = arith.constant 0 : index
+          %c4 = arith.constant 4 : index
+          %c1_1 = arith.constant 1 : index
+          scf.for %j = %c0 to %c4 step %c1_1 {
+            %b = memref.alloc() : memref<16xi32, 2>
+            %keep = memref.alloc() : memref<1xi32, 2>
+            air.channel.get @In[%x, %y] (%b[] [] []) : (memref<16xi32, 2>)
+            %a = memref.extract_aligned_pointer_as_index %b : memref<16xi32, 2> -> index
+            %ai = arith.index_cast %a : index to i64
+            air.channel.put @Out[%x, %y] (%b[] [] []) : (memref<16xi32, 2>)
+            %p = llvm.inttoptr %ai : i64 to !llvm.ptr
+            %ld = llvm.load %p : !llvm.ptr -> i32
+            memref.store %ld, %keep[%c0] : memref<1xi32, 2>
+            memref.dealloc %b : memref<16xi32, 2>
+            memref.dealloc %keep : memref<1xi32, 2>
+          }
+        }
+      }
+      air.channel.get @Out[] (%out[] [] []) : (memref<64xi32>)
+    }
+    return
+  }
+}

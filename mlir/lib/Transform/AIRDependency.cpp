@@ -63,6 +63,7 @@
 #include "mlir/Transforms/InliningUtils.h"
 #include "mlir/Transforms/RegionUtils.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 
@@ -793,6 +794,8 @@ public:
         continue;
       }
       rebuiltLoops.clear();
+      tokenIds.clear();
+      ancestors.clear();
       placeholders.clear();
       SmallVector<Node> nodes;
       if (failed(prepareLoopsAndBranches(f)) ||
@@ -801,6 +804,9 @@ public:
         continue;
       }
       hoistLoopDependencies();
+      // Hoisting changed dependency lists.
+      tokenIds.clear();
+      ancestors.clear();
       pruneDependencies(f);
     }
     if (failedAny) {
@@ -1491,42 +1497,104 @@ private:
     }
   }
 
-  // Whether token `from` waits for token `target`, through the dependencies
-  // of the ops producing it. Gives up (false) after `budget` steps.
-  bool waitsFor(Value from, Value target, llvm::DenseMap<Value, bool> &memo,
-                unsigned &budget) {
-    if (from == target)
-      return true;
-    if (budget == 0)
-      return false;
-    --budget;
-    auto [it, fresh] = memo.try_emplace(from, false);
-    if (!fresh)
-      return it->second;
-    Operation *def = from.getDefiningOp();
-    bool waits = false;
+  // For each token looked up, the tokens it waits for through the dependencies
+  // of the ops producing it, as bits indexed by `tokenIds`. An entry stays
+  // valid as long as no dependency list it was computed from changes: the
+  // dependencies of an op are set before its token is first looked up, and
+  // the maps are cleared after the loop dependencies are moved.
+  llvm::DenseMap<Value, unsigned> tokenIds;
+  llvm::DenseMap<Value, llvm::BitVector> ancestors;
+
+  unsigned getTokenId(Value v) {
+    return tokenIds.try_emplace(v, tokenIds.size()).first->second;
+  }
+
+  // The tokens `v` waits for directly. For a token of an async op or a loop,
+  // `v` waits for each of them (`intersect` false); for a branch result, one
+  // per region, and `v` waits only for what all of them wait for.
+  void getWaitedOperands(Value v, SmallVectorImpl<Value> &operands,
+                         bool &intersect) {
+    intersect = false;
+    Operation *def = v.getDefiningOp();
     if (auto async = dyn_cast_if_present<air::AsyncOpInterface>(def)) {
-      for (Value dep : async.getAsyncDependencies())
-        if ((waits = waitsFor(dep, target, memo, budget)))
-          break;
+      llvm::append_range(operands, async.getAsyncDependencies());
     } else if (auto forOp = dyn_cast_if_present<scf::ForOp>(def);
                forOp && created.contains(forOp)) {
       // A loop this pass rebuilt yields a token that waits for its carried
       // token, so for its initial one. A loop from the input may not.
-      unsigned k = cast<OpResult>(from).getResultNumber();
-      waits = waitsFor(forOp.getInitArgs()[k], target, memo, budget);
+      operands.push_back(
+          forOp.getInitArgs()[cast<OpResult>(v).getResultNumber()]);
     } else if (auto par = dyn_cast_if_present<scf::ParallelOp>(def)) {
-      unsigned k = cast<OpResult>(from).getResultNumber();
-      waits = waitsFor(par.getInitVals()[k], target, memo, budget);
+      operands.push_back(
+          par.getInitVals()[cast<OpResult>(v).getResultNumber()]);
     } else if (def && isBranch(def)) {
-      unsigned k = cast<OpResult>(from).getResultNumber();
-      waits = llvm::all_of(def->getRegions(), [&](Region &r) {
-        return !r.empty() && waitsFor(r.front().getTerminator()->getOperand(k),
-                                      target, memo, budget);
-      });
+      intersect = true;
+      unsigned k = cast<OpResult>(v).getResultNumber();
+      for (Region &r : def->getRegions()) {
+        if (r.empty()) {
+          operands.clear();
+          return;
+        }
+        operands.push_back(r.front().getTerminator()->getOperand(k));
+      }
     }
-    memo[from] = waits;
-    return waits;
+  }
+
+  // The tokens `v` waits for, not including itself.
+  const llvm::BitVector &getAncestors(Value v) {
+    if (auto it = ancestors.find(v); it != ancestors.end())
+      return it->second;
+    // Post-order over the operands, without recursion: chains of dependencies
+    // can be long.
+    SmallVector<Value> stack = {v};
+    while (!stack.empty()) {
+      Value top = stack.back();
+      if (ancestors.contains(top)) {
+        stack.pop_back();
+        continue;
+      }
+      SmallVector<Value> operands;
+      bool intersect;
+      getWaitedOperands(top, operands, intersect);
+      bool ready = true;
+      for (Value operand : operands)
+        if (!ancestors.contains(operand)) {
+          stack.push_back(operand);
+          ready = false;
+        }
+      if (!ready)
+        continue;
+      stack.pop_back();
+      llvm::BitVector result;
+      for (auto [i, operand] : llvm::enumerate(operands)) {
+        llvm::BitVector closure = ancestors.find(operand)->second;
+        unsigned id = getTokenId(operand);
+        if (closure.size() <= id)
+          closure.resize(id + 1);
+        closure.set(id);
+        if (i == 0 || !intersect) {
+          result |= closure;
+        } else {
+          if (result.size() < closure.size())
+            result.resize(closure.size());
+          else if (closure.size() < result.size())
+            closure.resize(result.size());
+          result &= closure;
+        }
+      }
+      ancestors[top] = std::move(result);
+    }
+    return ancestors.find(v)->second;
+  }
+
+  // Whether token `from` waits for token `target`.
+  bool waitsFor(Value from, Value target) {
+    if (from == target)
+      return true;
+    const llvm::BitVector &bits = getAncestors(from);
+    auto it = tokenIds.find(target);
+    return it != tokenIds.end() && it->second < bits.size() &&
+           bits.test(it->second);
   }
 
   // Drops the tokens another one of `tokens` waits for.
@@ -1536,11 +1604,7 @@ private:
       if (llvm::is_contained(kept, t))
         continue;
       bool implied = llvm::any_of(tokens, [&](Value other) {
-        if (other == t)
-          return false;
-        llvm::DenseMap<Value, bool> memo;
-        unsigned budget = 4096;
-        return waitsFor(other, t, memo, budget);
+        return other != t && waitsFor(other, t);
       });
       if (!implied)
         kept.push_back(t);
