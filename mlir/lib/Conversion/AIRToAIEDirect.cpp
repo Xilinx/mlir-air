@@ -187,8 +187,14 @@ std::optional<bool> takesThen(affine::AffineIfOp op, const Env &env) {
 }
 
 /// `v` as an affine function of the given induction variables.
-std::optional<Lin> linearize(Value v, const llvm::SmallPtrSetImpl<Value> &ivs) {
+std::optional<Lin> linearize(Value v, const llvm::SmallPtrSetImpl<Value> &ivs,
+                             const Env *env = nullptr) {
   Lin r;
+  if (env)
+    if (auto it = env->find(v); it != env->end()) {
+      r.base = it->second;
+      return r;
+    }
   if (auto c = constIndex(v)) {
     r.base = *c;
     return r;
@@ -203,7 +209,7 @@ std::optional<Lin> linearize(Value v, const llvm::SmallPtrSetImpl<Value> &ivs) {
   AffineMap map = apply.getAffineMap();
   SmallVector<Lin> ins;
   for (Value o : apply.getMapOperands()) {
-    auto l = linearize(o, ivs);
+    auto l = linearize(o, ivs, env);
     if (!l)
       return std::nullopt;
     ins.push_back(*l);
@@ -432,6 +438,10 @@ struct Ring {
   SmallVector<air::ChannelInterface> ops;
   SmallVector<memref::AllocOp> bufs;
   SmallVector<Pattern> pats; // drains: the put's pattern
+  /// Per op, where the core's other lock operation goes: for a fill, the op
+  /// after which the slot is released; for a drain, the op before which it
+  /// is acquired. Ops of the flattened block the ring runs in.
+  SmallVector<Operation *> anchors;
   int ch = -1;
 };
 
@@ -604,7 +614,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
     }
     if (isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
             arith::ConstantOp, affine::AffineApplyOp, scf::ForOp,
-            air::LaunchTerminatorOp>(op))
+            scf::ParallelOp, air::LaunchTerminatorOp>(op))
       continue;
     return "launch body op " + op.getName().getStringRef().str();
   }
@@ -615,17 +625,27 @@ std::optional<std::string> Lowering::analyzeStructure() {
     return std::string("segment with operands");
   if (!m.segment.getSizeOperands().empty())
     return std::string("unrolled segment");
-  WalkResult w = m.launch.getBody().walk([&](scf::ForOp f) {
-    if (f->getParentOfType<air::SegmentOp>())
+  WalkResult w = m.launch.getBody().walk([&](LoopLikeOpInterface l) {
+    if (l->getParentOfType<air::SegmentOp>() || isa<air::SegmentOp>(l))
       return WalkResult::skip();
-    if (!constIndex(f.getLowerBound()) || !constIndex(f.getUpperBound()) ||
-        !constIndex(f.getStep()))
-      return WalkResult::interrupt();
-    for (Operation &op : f.getBody()->getOperations())
-      if (!isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
-               arith::ConstantOp, affine::AffineApplyOp, scf::ForOp,
-               scf::YieldOp>(op))
+    if (auto f = dyn_cast<scf::ForOp>(l.getOperation())) {
+      if (!constIndex(f.getLowerBound()) || !constIndex(f.getUpperBound()) ||
+          !constIndex(f.getStep()))
         return WalkResult::interrupt();
+    } else if (auto p = dyn_cast<scf::ParallelOp>(l.getOperation())) {
+      for (Value v : llvm::concat<Value>(p.getLowerBound(), p.getUpperBound(),
+                                         p.getStep()))
+        if (!constIndex(v))
+          return WalkResult::interrupt();
+    } else {
+      return WalkResult::interrupt();
+    }
+    for (Region &r : l->getRegions())
+      for (Operation &op : r.front())
+        if (!isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
+                 arith::ConstantOp, affine::AffineApplyOp, scf::ForOp,
+                 scf::ParallelOp, scf::YieldOp, scf::ReduceOp>(op))
+          return WalkResult::interrupt();
     return WalkResult::advance();
   });
   if (w.wasInterrupted())
@@ -764,8 +784,9 @@ std::optional<std::string> Lowering::analyzeCores() {
       unsigned coreIdx = m.cores.size();
       // The block each channel op runs in, once affine.ifs are resolved.
       llvm::DenseMap<Operation *, Block *> blockOf;
+      llvm::DenseMap<Block *, SmallVector<Operation *>> flats;
       std::function<LogicalResult(Block &)> visit = [&](Block &b) {
-        SmallVector<Operation *> flat;
+        SmallVector<Operation *> &flat = flats[&b];
         if (failed(flatten(b, c.env, flat)))
           return failure();
         for (Operation *op : flat) {
@@ -823,15 +844,75 @@ std::optional<std::string> Lowering::analyzeCores() {
           if (!p)
             return "@" + k.str() + " core put pattern not constant";
           r.pats.push_back(*p);
-          if (r.ops.size() == 1)
-            return "@" + k.str() + " several core puts";
-          Operation *allocExec = a->getParentOp();
-          if (blockOf.lookup(o) != allocExec->getBlock() ||
-              !allocExec->isBeforeInBlock(o))
-            return "@" + k.str() + " drained buffer allocated elsewhere";
         }
         r.ops.push_back(op);
         r.bufs.push_back(a);
+      }
+      // Lock points. A slot is used only in its ring's block: after its get
+      // and before its release, or after its acquire and up to its put; the
+      // lock operations of a ring come in slot order.
+      for (auto &[k, ri] : c.ringIdx) {
+        Ring &r = m.rings[ri];
+        Block *blk = blockOf[r.ops.front()];
+        SmallVector<Operation *> &flat = flats[blk];
+        llvm::DenseMap<Operation *, unsigned> pos;
+        for (auto [i, o] : llvm::enumerate(flat))
+          pos[o] = i;
+        int prev = -1;
+        for (auto [op, a] : llvm::zip(r.ops, r.bufs)) {
+          SmallVector<Value> vs{a.getResult()};
+          if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
+            for (Value res : e.getResults())
+              vs.push_back(res);
+          for (unsigned i = 0; i < vs.size(); ++i)
+            for (Operation *u : vs[i].getUsers())
+              if (isa<ViewLikeOpInterface>(u))
+                for (Value v : u->getResults())
+                  vs.push_back(v);
+          llvm::SmallPtrSet<Value, 8> vset(vs.begin(), vs.end());
+          // The top-level op of the block holding each use.
+          SmallVector<unsigned> usePos;
+          bool outside = false;
+          for (Value v : vs)
+            for (Operation *u : v.getUsers()) {
+              if (isa<memref::DeallocOp, ViewLikeOpInterface,
+                      air::ExecuteTerminatorOp>(u))
+                continue;
+              Operation *t = u;
+              while (t && !pos.count(t))
+                t = t->getParentOp();
+              if (!t) {
+                outside = true;
+                continue;
+              }
+              usePos.push_back(pos[t]);
+            }
+          if (outside)
+            return "@" + k.str() + " slot used outside its ring's block";
+          unsigned at = pos[op];
+          Operation *anchor;
+          if (r.fill) {
+            unsigned last = at;
+            for (unsigned u : usePos)
+              last = std::max(last, u);
+            anchor = flat[last];
+            if ((int)last < prev)
+              return "@" + k.str() + " slots released out of order";
+            prev = last;
+          } else {
+            unsigned first = at;
+            for (unsigned u : usePos) {
+              if (u > at)
+                return "@" + k.str() + " slot used after its put";
+              first = std::min(first, u);
+            }
+            anchor = flat[first];
+            if ((int)first < prev)
+              return "@" + k.str() + " slots acquired out of order";
+            prev = first;
+          }
+          r.anchors.push_back(anchor);
+        }
       }
       // A buffer belongs to one ring at most.
       llvm::SmallPtrSet<Operation *, 8> seen;
@@ -850,197 +931,230 @@ std::optional<std::string> Lowering::analyzeShim() {
   for (Value iv : m.launch.getIds())
     ivs.insert(iv);
   std::optional<std::string> err;
+  // One host transfer, with the enclosing scf.parallel ids fixed by `env`.
+  std::function<void(air::ChannelInterface, const Env &)> one =
+      [&](air::ChannelInterface op, const Env &env) {
+        auto fail = [&](const char *why) { err = std::string(why); };
+        auto s = subOf(op, env);
+        if (!s)
+          return fail("host subchannel index not constant");
+        StringRef k = internSub(*s);
+        ShimTask t;
+        t.sub = k.str();
+        t.isPut = isa<air::ChannelPutOp>(op.getOperation());
+        auto &lv = t.isPut ? m.sendLevel : m.recvLevel;
+        if (auto l = lv.find(k); l != lv.end() && l->second != Level::L3)
+          return fail("one end at two levels");
+        lv[k] = Level::L3;
+        auto arg = dyn_cast<BlockArgument>(op.getMemref());
+        if (!arg || arg.getOwner() != &m.launch.getBody().front())
+          return fail("host buffer not a launch argument");
+        // Launch block arguments: ids, sizes, then kernel operands.
+        unsigned nIds = m.launch.getIds().size();
+        Value outerOperand =
+            m.launch.getKernelOperands()[arg.getArgNumber() - 2 * nIds];
+        auto farg = dyn_cast<BlockArgument>(outerOperand);
+        if (!farg || farg.getOwner() != &m.func.getBody().front())
+          return fail("host buffer not a function argument");
+        t.argIndex = farg.getArgNumber();
+        auto mt = cast<MemRefType>(op.getMemref().getType());
+        // Dimensions, outermost first: launch ids, enclosing loops, the
+        // pattern.
+        SmallVector<scf::ForOp> loops;
+        for (Operation *p = op->getParentOp(); p != m.launch;
+             p = p->getParentOp())
+          if (auto f = dyn_cast<scf::ForOp>(p))
+            loops.insert(loops.begin(), f);
+        llvm::SmallPtrSet<Value, 8> allIvs = ivs;
+        for (auto f : loops)
+          allIvs.insert(f.getInductionVar());
+        SmallVector<int64_t> sizes, strides;
+        SmallVector<OpFoldResult> offs = op.getMixedOffsets();
+        if (offs.empty()) {
+          auto rs = rowMajorStrides(mt);
+          if (!rs)
+            return fail("host buffer of dynamic shape");
+          sizes.assign(mt.getShape().begin(), mt.getShape().end());
+          strides = *rs;
+        } else {
+          for (OpFoldResult v : op.getMixedSizes()) {
+            auto c = getConstantIntValue(v);
+            if (!c)
+              return fail("host transfer size not constant");
+            sizes.push_back(*c);
+          }
+          for (OpFoldResult v : op.getMixedStrides()) {
+            auto c = getConstantIntValue(v);
+            if (!c)
+              return fail("host transfer stride not constant");
+            strides.push_back(*c);
+          }
+        }
+        Lin total;
+        for (unsigned d = 0; d < offs.size(); ++d) {
+          std::optional<Lin> l;
+          if (auto c = getConstantIntValue(offs[d])) {
+            l = Lin();
+            l->base = *c;
+          } else {
+            l = linearize(cast<Value>(offs[d]), allIvs, &env);
+          }
+          if (!l)
+            return fail("host transfer offset not affine");
+          total.base += l->base * strides[d];
+          for (auto &[iv, c] : l->coef)
+            total.coef[iv] += c * strides[d];
+        }
+        // Loop and pattern dims, merged where contiguous; then launch dims,
+        // kept whole so that tasks order by launch iteration.
+        SmallVector<Dim> inner;
+        for (auto f : loops) {
+          int64_t lb = *constIndex(f.getLowerBound());
+          int64_t ub = *constIndex(f.getUpperBound());
+          int64_t st = *constIndex(f.getStep());
+          int64_t c = total.coef.lookup(f.getInductionVar());
+          total.base += c * lb;
+          inner.push_back({ub > lb ? (ub - lb + st - 1) / st : 0, c * st});
+        }
+        for (unsigned d = 0; d < sizes.size(); ++d)
+          inner.push_back({sizes[d], strides[d]});
+        t.offset = total.base;
+        inner = simplify(inner);
+        // Hardware limits of a shim BD, the innermost size in 32-bit words.
+        int shimCol = 0;
+        while (shimCol < tm.columns() && !tm.isShimNOCTile(shimCol, 0))
+          ++shimCol;
+        int64_t wrapMax = (int64_t(1) << tm.getDmaBdWrapBits(shimCol, 0)) - 1;
+        int64_t stepMax = int64_t(1) << tm.getDmaBdStepBits(shimCol, 0);
+        int64_t iterMax = int64_t(1) << tm.getDmaBdIterBits(shimCol, 0);
+        unsigned maxDims = tm.getBDMaxDims(AIE::AIETileType::ShimNOCTile);
+        int64_t elemBytes = mt.getElementTypeBitWidth() / 8;
+        if (elemBytes == 0)
+          return fail("host element narrower than a byte");
+        auto limitOf = [&](unsigned i, const SmallVector<Dim> &v) {
+          bool innermost = i + 1 == v.size() && v[i].stride == 1;
+          return innermost ? wrapMax * 4 / std::max<int64_t>(elemBytes, 1)
+                           : wrapMax;
+        };
+        for (int i = (int)inner.size() - 1; i >= 0; --i) {
+          int64_t lim = limitOf(i, inner);
+          if (inner[i].size <= lim)
+            continue;
+          int64_t f = lim;
+          while (f > 1 && inner[i].size % f)
+            --f;
+          if (f <= 1)
+            return fail("host transfer dim too large to factor");
+          Dim o{inner[i].size / f, inner[i].stride * f};
+          inner[i].size = f;
+          inner.insert(inner.begin() + i, o);
+          ++i; // recheck the new outer part
+        }
+        if (inner.empty())
+          inner.push_back({1, 1});
+        if (inner.back().stride != 1 && elemBytes < 4)
+          return fail("host transfer not contiguous innermost");
+        if (inner.back().size * elemBytes % 4)
+          return fail("host transfer innermost not whole words");
+        SmallVector<Dim> full;
+        SmallVector<int> fullLaunch;
+        for (auto [i, iv] : llvm::enumerate(m.launch.getIds())) {
+          if (m.launchSizes[i] == 1)
+            continue;
+          full.push_back({m.launchSizes[i], total.coef.lookup(iv)});
+          fullLaunch.push_back(i);
+        }
+        for (Dim d : inner) {
+          full.push_back(d);
+          fullLaunch.push_back(-1);
+        }
+        // The BD: innermost dims with nonzero strides, within the limits.
+        unsigned outerEnd = full.size();
+        SmallVector<Dim> bd;
+        while (outerEnd > 0 && bd.size() < maxDims) {
+          Dim d = full[outerEnd - 1];
+          if (d.stride == 0 || d.size > wrapMax * (bd.empty() ? 4 : 1) ||
+              d.stride * elemBytes / 4 > stepMax)
+            break;
+          if (bd.empty() && d.size * elemBytes / 4 > wrapMax)
+            break;
+          bd.insert(bd.begin(), d);
+          --outerEnd;
+        }
+        if (bd.empty())
+          return fail("host transfer has no BD dims");
+        SmallVector<Dim> outer(full.begin(), full.begin() + outerEnd);
+        SmallVector<int> outerLaunch(fullLaunch.begin(),
+                                     fullLaunch.begin() + outerEnd);
+        // Runs of one task: an iterated dim innermost, repeats outside it.
+        unsigned split = outer.size();
+        std::optional<Dim> iter;
+        int64_t runs = 1;
+        if (split > 0 && outer[split - 1].stride != 0 &&
+            outer[split - 1].size <= iterMax &&
+            outer[split - 1].stride * elemBytes / 4 <= stepMax) {
+          iter = outer[split - 1];
+          runs *= iter->size;
+          --split;
+        }
+        while (split > 0 && outer[split - 1].stride == 0 &&
+               runs * outer[split - 1].size <= 256) {
+          runs *= outer[split - 1].size;
+          --split;
+        }
+        SmallVector<int64_t> launchStride(m.launchSizes.size(), 1);
+        for (int i = (int)m.launchSizes.size() - 2; i >= 0; --i)
+          launchStride[i] = launchStride[i + 1] * m.launchSizes[i + 1];
+        SmallVector<int64_t> idx(split, 0);
+        while (true) {
+          ShimTask u = t;
+          u.bdDims = bd;
+          u.iteration = iter;
+          u.repeat = runs - 1;
+          for (unsigned d = 0; d < split; ++d) {
+            u.offset += idx[d] * outer[d].stride;
+            if (outerLaunch[d] >= 0)
+              u.firstIteration += idx[d] * launchStride[outerLaunch[d]];
+          }
+          m.tasks.push_back(u);
+          int d = (int)split - 1;
+          while (d >= 0 && ++idx[d] == outer[d].size)
+            idx[d--] = 0;
+          if (d < 0)
+            break;
+        }
+      };
   m.launch.getBody().walk([&](air::ChannelInterface op) {
     if (err || levelOf(op) != Level::L3)
       return;
-    auto fail = [&](const char *why) { err = std::string(why); };
-    Env none;
-    auto s = subOf(op, none);
-    if (!s)
-      return fail("host subchannel index not constant");
-    StringRef k = internSub(*s);
-    ShimTask t;
-    t.sub = k.str();
-    t.isPut = isa<air::ChannelPutOp>(op.getOperation());
-    auto &lv = t.isPut ? m.sendLevel : m.recvLevel;
-    if (auto l = lv.find(k); l != lv.end() && l->second != Level::L3)
-      return fail("one end at two levels");
-    lv[k] = Level::L3;
-    auto arg = dyn_cast<BlockArgument>(op.getMemref());
-    if (!arg || arg.getOwner() != &m.launch.getBody().front())
-      return fail("host buffer not a launch argument");
-    // Launch block arguments: ids, sizes, then kernel operands.
-    unsigned nIds = m.launch.getIds().size();
-    Value outerOperand =
-        m.launch.getKernelOperands()[arg.getArgNumber() - 2 * nIds];
-    auto farg = dyn_cast<BlockArgument>(outerOperand);
-    if (!farg || farg.getOwner() != &m.func.getBody().front())
-      return fail("host buffer not a function argument");
-    t.argIndex = farg.getArgNumber();
-    auto mt = cast<MemRefType>(op.getMemref().getType());
-    // Dimensions, outermost first: launch ids, enclosing loops, the pattern.
-    SmallVector<scf::ForOp> loops;
+    // Every combination of the enclosing scf.parallel ids.
+    SmallVector<scf::ParallelOp> pars;
     for (Operation *p = op->getParentOp(); p != m.launch; p = p->getParentOp())
-      if (auto f = dyn_cast<scf::ForOp>(p))
-        loops.insert(loops.begin(), f);
-    llvm::SmallPtrSet<Value, 8> allIvs = ivs;
-    for (auto f : loops)
-      allIvs.insert(f.getInductionVar());
-    SmallVector<int64_t> sizes, strides;
-    SmallVector<OpFoldResult> offs = op.getMixedOffsets();
-    if (offs.empty()) {
-      auto rs = rowMajorStrides(mt);
-      if (!rs)
-        return fail("host buffer of dynamic shape");
-      sizes.assign(mt.getShape().begin(), mt.getShape().end());
-      strides = *rs;
-    } else {
-      for (OpFoldResult v : op.getMixedSizes()) {
-        auto c = getConstantIntValue(v);
-        if (!c)
-          return fail("host transfer size not constant");
-        sizes.push_back(*c);
+      if (auto par = dyn_cast<scf::ParallelOp>(p))
+        pars.insert(pars.begin(), par);
+    SmallVector<std::pair<Value, SmallVector<int64_t>>> axes;
+    for (auto par : pars)
+      for (auto [iv, lb, ub, st] :
+           llvm::zip(par.getInductionVars(), par.getLowerBound(),
+                     par.getUpperBound(), par.getStep())) {
+        SmallVector<int64_t> vals;
+        for (int64_t x = *constIndex(lb); x < *constIndex(ub);
+             x += *constIndex(st))
+          vals.push_back(x);
+        axes.push_back({iv, vals});
       }
-      for (OpFoldResult v : op.getMixedStrides()) {
-        auto c = getConstantIntValue(v);
-        if (!c)
-          return fail("host transfer stride not constant");
-        strides.push_back(*c);
+    Env env;
+    std::function<void(unsigned)> rec = [&](unsigned a) {
+      if (err)
+        return;
+      if (a == axes.size())
+        return one(op, env);
+      for (int64_t x : axes[a].second) {
+        env[axes[a].first] = x;
+        rec(a + 1);
       }
-    }
-    Lin total;
-    for (unsigned d = 0; d < offs.size(); ++d) {
-      std::optional<Lin> l;
-      if (auto c = getConstantIntValue(offs[d])) {
-        l = Lin();
-        l->base = *c;
-      } else {
-        l = linearize(cast<Value>(offs[d]), allIvs);
-      }
-      if (!l)
-        return fail("host transfer offset not affine");
-      total.base += l->base * strides[d];
-      for (auto &[iv, c] : l->coef)
-        total.coef[iv] += c * strides[d];
-    }
-    // Loop and pattern dims, merged where contiguous; then launch dims, kept
-    // whole so that tasks order by launch iteration.
-    SmallVector<Dim> inner;
-    for (auto f : loops) {
-      int64_t lb = *constIndex(f.getLowerBound());
-      int64_t ub = *constIndex(f.getUpperBound());
-      int64_t st = *constIndex(f.getStep());
-      int64_t c = total.coef.lookup(f.getInductionVar());
-      total.base += c * lb;
-      inner.push_back({ub > lb ? (ub - lb + st - 1) / st : 0, c * st});
-    }
-    for (unsigned d = 0; d < sizes.size(); ++d)
-      inner.push_back({sizes[d], strides[d]});
-    t.offset = total.base;
-    inner = simplify(inner);
-    // Hardware limits of a shim BD, the innermost size in 32-bit words.
-    int shimCol = 0;
-    while (shimCol < tm.columns() && !tm.isShimNOCTile(shimCol, 0))
-      ++shimCol;
-    int64_t wrapMax = (int64_t(1) << tm.getDmaBdWrapBits(shimCol, 0)) - 1;
-    int64_t stepMax = int64_t(1) << tm.getDmaBdStepBits(shimCol, 0);
-    int64_t iterMax = int64_t(1) << tm.getDmaBdIterBits(shimCol, 0);
-    unsigned maxDims = tm.getBDMaxDims(AIE::AIETileType::ShimNOCTile);
-    int64_t elemBytes = mt.getElementTypeBitWidth() / 8;
-    if (elemBytes == 0)
-      return fail("host element narrower than a byte");
-    auto limitOf = [&](unsigned i, const SmallVector<Dim> &v) {
-      bool innermost = i + 1 == v.size() && v[i].stride == 1;
-      return innermost ? wrapMax * 4 / std::max<int64_t>(elemBytes, 1)
-                       : wrapMax;
     };
-    for (int i = (int)inner.size() - 1; i >= 0; --i) {
-      int64_t lim = limitOf(i, inner);
-      if (inner[i].size <= lim)
-        continue;
-      int64_t f = lim;
-      while (f > 1 && inner[i].size % f)
-        --f;
-      if (f <= 1)
-        return fail("host transfer dim too large to factor");
-      Dim o{inner[i].size / f, inner[i].stride * f};
-      inner[i].size = f;
-      inner.insert(inner.begin() + i, o);
-      ++i; // recheck the new outer part
-    }
-    if (inner.empty())
-      inner.push_back({1, 1});
-    if (inner.back().stride != 1 && elemBytes < 4)
-      return fail("host transfer not contiguous innermost");
-    if (inner.back().size * elemBytes % 4)
-      return fail("host transfer innermost not whole words");
-    SmallVector<Dim> full;
-    SmallVector<int> fullLaunch;
-    for (auto [i, iv] : llvm::enumerate(m.launch.getIds())) {
-      if (m.launchSizes[i] == 1)
-        continue;
-      full.push_back({m.launchSizes[i], total.coef.lookup(iv)});
-      fullLaunch.push_back(i);
-    }
-    for (Dim d : inner) {
-      full.push_back(d);
-      fullLaunch.push_back(-1);
-    }
-    // The BD: innermost dims with nonzero strides, within the limits.
-    unsigned outerEnd = full.size();
-    SmallVector<Dim> bd;
-    while (outerEnd > 0 && bd.size() < maxDims) {
-      Dim d = full[outerEnd - 1];
-      if (d.stride == 0 || d.size > wrapMax * (bd.empty() ? 4 : 1) ||
-          d.stride * elemBytes / 4 > stepMax)
-        break;
-      if (bd.empty() && d.size * elemBytes / 4 > wrapMax)
-        break;
-      bd.insert(bd.begin(), d);
-      --outerEnd;
-    }
-    if (bd.empty())
-      return fail("host transfer has no BD dims");
-    SmallVector<Dim> outer(full.begin(), full.begin() + outerEnd);
-    SmallVector<int> outerLaunch(fullLaunch.begin(),
-                                 fullLaunch.begin() + outerEnd);
-    // Runs of one task: an iterated dim innermost, repeats outside it.
-    unsigned split = outer.size();
-    std::optional<Dim> iter;
-    int64_t runs = 1;
-    if (split > 0 && outer[split - 1].stride != 0 &&
-        outer[split - 1].size <= iterMax &&
-        outer[split - 1].stride * elemBytes / 4 <= stepMax) {
-      iter = outer[split - 1];
-      runs *= iter->size;
-      --split;
-    }
-    while (split > 0 && outer[split - 1].stride == 0 &&
-           runs * outer[split - 1].size <= 256) {
-      runs *= outer[split - 1].size;
-      --split;
-    }
-    SmallVector<int64_t> launchStride(m.launchSizes.size(), 1);
-    for (int i = (int)m.launchSizes.size() - 2; i >= 0; --i)
-      launchStride[i] = launchStride[i + 1] * m.launchSizes[i + 1];
-    SmallVector<int64_t> idx(split, 0);
-    while (true) {
-      ShimTask u = t;
-      u.bdDims = bd;
-      u.iteration = iter;
-      u.repeat = runs - 1;
-      for (unsigned d = 0; d < split; ++d) {
-        u.offset += idx[d] * outer[d].stride;
-        if (outerLaunch[d] >= 0)
-          u.firstIteration += idx[d] * launchStride[outerLaunch[d]];
-      }
-      m.tasks.push_back(u);
-      int d = (int)split - 1;
-      while (d >= 0 && ++idx[d] == outer[d].size)
-        idx[d--] = 0;
-      if (d < 0)
-        break;
-    }
+    rec(0);
   });
   if (err)
     return err;
@@ -1093,12 +1207,9 @@ std::optional<std::string> Lowering::analyzeStreams() {
       Level rl = m.recvLevel.lookup(r);
       if (sl == rl)
         return "@" + s.str() + " within one level";
-      if ((sl == Level::L3 && rl == Level::L1) ||
-          (sl == Level::L1 && rl == Level::L3))
-        return "@" + s.str() + " between host and core directly";
     }
-    if (rs.size() > 1 && sl != Level::L2)
-      return "@" + s.str() + " broadcast not from a memtile";
+    if (rs.size() > 1 && sl == Level::L1)
+      return "@" + s.str() + " broadcast from a core";
   }
   return std::nullopt;
 }
@@ -1538,23 +1649,16 @@ void Lowering::emit() {
     map.map(szs[0], arith::ConstantIndexOp::create(b, loc, m.herdCols));
     map.map(szs[1], arith::ConstantIndexOp::create(b, loc, m.herdRows));
     llvm::DenseMap<Operation *, unsigned> ringOf; // channel op -> ring
-    llvm::DenseMap<Operation *, unsigned> putOfAlloc;
+    // The core's slot acquires (drains) and releases (fills), by anchor.
+    llvm::DenseMap<Operation *, SmallVector<Value>> acquireBefore, releaseAfter;
     for (auto &[_, ri] : c.ringIdx) {
       Ring &r = m.rings[ri];
       for (auto op : r.ops)
         ringOf[op] = ri;
-      if (!r.fill)
-        putOfAlloc[r.bufs.front()] = ri;
+      for (Operation *a : r.anchors)
+        (r.fill ? releaseAfter : acquireBefore)[a].push_back(
+            ringLocks[ri].prod);
     }
-    auto viewsOf = [&](Value root) {
-      SmallVector<Value> vs{root};
-      for (unsigned i = 0; i < vs.size(); ++i)
-        for (Operation *u : vs[i].getUsers())
-          if (isa<ViewLikeOpInterface>(u))
-            for (Value r : u->getResults())
-              vs.push_back(r);
-      return vs;
-    };
     // Constants defined above the herd and used in it.
     m.herd.getBody().walk([&](Operation *op) {
       for (Value v : op->getOperands())
@@ -1567,38 +1671,14 @@ void Lowering::emit() {
     cloneBlock = [&](Block &src, Block *dst) {
       SmallVector<Operation *> flat;
       (void)flatten(src, c.env, flat);
-      // Releases due after each op: a filled slot is released after the last
-      // op of the block that uses it.
-      llvm::DenseMap<Operation *, SmallVector<Value>> releasesAfter;
-      for (unsigned i = 0; i < flat.size(); ++i) {
-        auto get = dyn_cast<air::ChannelGetOp>(flat[i]);
-        if (!get || !ringOf.count(get))
-          continue;
-        SmallVector<Value> vs = viewsOf(get.getMemref());
-        llvm::SmallPtrSet<Value, 8> vset(vs.begin(), vs.end());
-        Operation *last = get;
-        for (unsigned j = i + 1; j < flat.size(); ++j) {
-          Operation *o = flat[j];
-          if (isa<affine::AffineIfOp>(o))
-            continue;
-          bool uses = false, onlyDealloc = true;
-          o->walk([&](Operation *in) {
-            for (Value v : in->getOperands())
-              if (vset.contains(v)) {
-                uses = true;
-                if (!isa<memref::DeallocOp>(in))
-                  onlyDealloc = false;
-              }
-          });
-          if (uses && !onlyDealloc)
-            last = o;
-        }
-        releasesAfter[last].push_back(ringLocks[ringOf[get]].prod);
-      }
       OpBuilder::InsertionGuard g2(b);
       b.setInsertionPointToEnd(dst);
       for (Operation *opp : flat) {
         Operation &op = *opp;
+        if (auto it = acquireBefore.find(&op); it != acquireBefore.end())
+          for (Value l : it->second)
+            AIE::UseLockOp::create(b, loc, l,
+                                   AIE::LockAction::AcquireGreaterEqual, 1);
         if (auto i = dyn_cast<affine::AffineIfOp>(op)) {
           // The taken branch's ops are already cloned; tokens only.
         } else if (auto e = dyn_cast<air::ExecuteOp>(op)) {
@@ -1606,9 +1686,6 @@ void Lowering::emit() {
           for (Operation &in : eb.without_terminator()) {
             if (auto a = dyn_cast<memref::AllocOp>(in)) {
               map.map(a.getResult(), l1Buf[ci][a]);
-              if (auto it = putOfAlloc.find(a); it != putOfAlloc.end())
-                AIE::UseLockOp::create(b, loc, ringLocks[it->second].prod,
-                                       AIE::LockAction::AcquireGreaterEqual, 1);
               continue;
             }
             if (isa<memref::DeallocOp>(in))
@@ -1657,7 +1734,7 @@ void Lowering::emit() {
         } else {
           b.clone(op, map);
         }
-        if (auto it = releasesAfter.find(&op); it != releasesAfter.end())
+        if (auto it = releaseAfter.find(&op); it != releaseAfter.end())
           for (Value l : it->second)
             AIE::UseLockOp::create(b, loc, l, AIE::LockAction::Release, 1);
       }
