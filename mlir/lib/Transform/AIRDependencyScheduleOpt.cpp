@@ -9243,52 +9243,61 @@ static llvm::SetVector<Value> tokensWaitedOn(Operation *op) {
   return tokens;
 }
 
-// The shim DMA channel (column, direction, index) air-to-aie gave a host
-// transfer: none if it has no allocation, failure if it has one whose channel
-// cannot be told yet (an unplaced shim tile with no column hint).
+// The shim DMA channels (column, direction, index) air-to-aie gave a host
+// transfer and that it may be queued on: none if it has no allocation (not
+// lowered yet); all of its bundle's when its bundle indices are not
+// constants, and every device's when devices name its symbol differently.
+// Failure if one of them cannot be told yet (an unplaced shim tile with no
+// column hint).
 using ShimChannel = std::tuple<int64_t, int64_t, int64_t>;
-static FailureOr<std::optional<ShimChannel>>
-shimChannelOf(air::ChannelInterface op) {
-  auto meta = op->getAttrOfType<ArrayAttr>("metadataArray");
-  if (!meta || meta.empty())
-    return std::optional<ShimChannel>();
-  // the entry lowering picks for the endpoint's bundle indices
-  if (!getConstantIntValues(getAsOpFoldResult(op.getIndices())) ||
-      !air::getChannelDeclarationThroughSymbol(op))
-    return failure();
-  auto i = air::getIndexToMetadataArrayFromChannelIndices(op);
-  if (!i || *i < 0 || (size_t)*i >= meta.size())
-    return failure();
-  auto entry = dyn_cast<DictionaryAttr>(meta[*i]);
-  auto base = entry ? entry.getAs<StringAttr>("base") : StringAttr();
-  auto module = op->getParentOfType<ModuleOp>();
-  if (!base || !module)
-    return failure();
-  // the symbol is the device's: devices that name it differently cannot
-  // tell which one the endpoint is in
-  std::optional<ShimChannel> found;
-  for (auto device : module.getOps<AIE::DeviceOp>()) {
-    auto alloc =
-        AIE::ShimDMAAllocationOp::getForSymbol(device, base.getValue());
-    if (!alloc)
-      continue;
-    Operation *tile = alloc.getTile().getDefiningOp();
-    std::optional<int> col;
-    if (auto t = dyn_cast_if_present<AIE::TileOp>(tile))
-      col = t.getCol();
-    else if (auto lt = dyn_cast_if_present<AIE::LogicalTileOp>(tile))
-      col = lt.tryGetCol();
-    if (!col)
-      return failure();
-    ShimChannel ch(*col, int64_t(alloc.getChannelDir()),
-                   int64_t(alloc.getChannelIndex()));
-    if (found && *found != ch)
-      return failure();
-    found = ch;
+static FailureOr<SmallVector<ShimChannel>>
+shimChannelsOf(air::ChannelInterface op) {
+  SmallVector<StringRef> symbols;
+  // lowering takes `metadata` when it is there, else the entry of
+  // `metadataArray` the bundle indices pick
+  if (auto md = op->getAttrOfType<FlatSymbolRefAttr>("metadata")) {
+    symbols.push_back(md.getValue());
+  } else if (auto meta = op->getAttrOfType<ArrayAttr>("metadataArray")) {
+    SmallVector<Attribute> entries(meta.begin(), meta.end());
+    if (getConstantIntValues(getAsOpFoldResult(op.getIndices())) &&
+        air::getChannelDeclarationThroughSymbol(op)) {
+      auto i = air::getIndexToMetadataArrayFromChannelIndices(op);
+      if (!i || *i < 0 || (size_t)*i >= meta.size())
+        return failure();
+      entries = {meta[*i]};
+    }
+    for (Attribute a : entries) {
+      auto entry = dyn_cast<DictionaryAttr>(a);
+      auto base = entry ? entry.getAs<StringAttr>("base") : StringAttr();
+      if (!base)
+        return failure();
+      symbols.push_back(base.getValue());
+    }
   }
-  if (!found)
+  SmallVector<ShimChannel> channels;
+  auto module = op->getParentOfType<ModuleOp>();
+  if (!symbols.empty() && !module)
     return failure();
-  return found;
+  for (StringRef sym : symbols) {
+    for (auto device : module.getOps<AIE::DeviceOp>()) {
+      auto alloc = AIE::ShimDMAAllocationOp::getForSymbol(device, sym);
+      if (!alloc)
+        continue;
+      Operation *tile = alloc.getTile().getDefiningOp();
+      std::optional<int> col;
+      if (auto t = dyn_cast_if_present<AIE::TileOp>(tile))
+        col = t.getCol();
+      else if (auto lt = dyn_cast_if_present<AIE::LogicalTileOp>(tile))
+        col = lt.tryGetCol();
+      if (!col)
+        return failure();
+      ShimChannel ch(*col, int64_t(alloc.getChannelDir()),
+                     int64_t(alloc.getChannelIndex()));
+      if (!llvm::is_contained(channels, ch))
+        channels.push_back(ch);
+    }
+  }
+  return channels;
 }
 
 struct IsolateAsyncDmaLoopNestInSCFForPattern
@@ -9491,19 +9500,26 @@ private:
         op->walk([&](air::ChannelInterface chan) { collect(chan); });
       candidateChanKeys[op] = std::move(keys);
     }
-    // The shim DMA channels each candidate's host transfers are queued on.
-    // Packet flows that share a shim channel go out in the order their tasks
-    // are queued, and the receiving BD chain takes them in program order, so
-    // splitting them into separate loops would reorder the data.
-    llvm::DenseMap<Operation *, llvm::SmallDenseSet<ShimChannel, 2>>
-        candidateShimChannels;
+    // The shim DMA channels each candidate's host transfers may be queued
+    // on. Packet flows that share a shim channel go out in the order their
+    // tasks are queued, and the receiving BD chain takes them in program
+    // order, so splitting them into separate loops would reorder the data. A
+    // host transfer whose channels are not known may share any.
+    struct HostChannels {
+      llvm::SmallDenseSet<ShimChannel, 2> channels;
+      bool unknown = false;
+    };
+    llvm::DenseMap<Operation *, HostChannels> candidateShimChannels;
     for (auto op : candidate_ops) {
       auto collect = [&](air::ChannelInterface chan) {
         if (!air::isL3(cast<BaseMemRefType>(chan.getMemref().getType())))
           return;
-        auto ch = shimChannelOf(chan);
-        if (succeeded(ch) && *ch)
-          candidateShimChannels[op].insert(**ch);
+        auto chs = shimChannelsOf(chan);
+        auto &host = candidateShimChannels[op];
+        if (failed(chs))
+          host.unknown = true;
+        else
+          host.channels.insert(chs->begin(), chs->end());
       };
       if (auto chan = dyn_cast<air::ChannelInterface>(op))
         collect(chan);
@@ -9516,11 +9532,12 @@ private:
       if (it == candidateShimChannels.end() ||
           jt == candidateShimChannels.end())
         return false;
-      return llvm::any_of(it->second, [&](const ShimChannel &ch) {
-        return jt->second.contains(ch);
+      if (it->second.unknown || jt->second.unknown)
+        return true;
+      return llvm::any_of(it->second.channels, [&](const ShimChannel &ch) {
+        return jt->second.channels.contains(ch);
       });
     };
-
     // Check if two candidate ops have a same-direction channel-resource
     // dependency using the precomputed keys.  This prevents the isolation
     // pattern from splitting same-channel, same-direction ops at
@@ -12563,10 +12580,12 @@ static bool mayCross(Operation *op, air::ChannelPutOp first) {
     if (!a || !b || *a == *b)
       return false;
   }
-  auto a = shimChannelOf(first), b = shimChannelOf(put);
+  auto a = shimChannelsOf(first), b = shimChannelsOf(put);
   if (failed(a) || failed(b))
     return false;
-  return !*a || !*b || **a != **b;
+  return llvm::none_of(*a, [&](const ShimChannel &ch) {
+    return llvm::is_contained(*b, ch);
+  });
 }
 
 // Returns the put that follows `put` in the chain started by `first`, or
