@@ -370,14 +370,20 @@ struct Pattern {
 std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
   auto mt = cast<MemRefType>(op.getMemref().getType());
   Pattern p;
-  if (op.getMixedOffsets().empty()) {
+  if (op.getMixedSizes().empty()) {
     p.len = mt.getNumElements();
     return p;
   }
   p.len = 1;
   SmallVector<Dim> dims;
-  for (auto [o, s, st] : llvm::zip(op.getMixedOffsets(), op.getMixedSizes(),
-                                   op.getMixedStrides())) {
+  // Offsets align with the innermost dims (missing outer ones are 0).
+  SmallVector<OpFoldResult> offs = op.getMixedOffsets();
+  auto sizes = op.getMixedSizes();
+  if (offs.size() > sizes.size() || sizes.size() != op.getMixedStrides().size())
+    return std::nullopt;
+  offs.insert(offs.begin(), sizes.size() - offs.size(),
+              OpFoldResult(Builder(op.getContext()).getIndexAttr(0)));
+  for (auto [o, s, st] : llvm::zip(offs, sizes, op.getMixedStrides())) {
     auto cs = getConstantIntValue(s), cst = getConstantIntValue(st);
     if (!cs || !cst)
       return std::nullopt;
@@ -1183,7 +1189,7 @@ std::optional<std::string> Lowering::analyzeCores() {
           if (llvm::is_contained(r.bufs, a))
             return "@" + k.str() + " one buffer twice in a ring";
           if (r.fill) {
-            if (!op.getMixedOffsets().empty())
+            if (!op.getMixedSizes().empty())
               return "@" + k.str() + " core fill with an access pattern";
           } else {
             auto p = bdPattern(op, c.env);
@@ -1331,7 +1337,7 @@ std::optional<std::string> Lowering::analyzeShim() {
           allIvs.insert(f.getInductionVar());
         SmallVector<int64_t> sizes, strides;
         SmallVector<OpFoldResult> offs = op.getMixedOffsets();
-        if (offs.empty()) {
+        if (op.getMixedSizes().empty()) {
           auto mt = dyn_cast<MemRefType>(bt);
           auto rs = mt ? rowMajorStrides(mt) : std::nullopt;
           if (!rs)
@@ -1353,6 +1359,10 @@ std::optional<std::string> Lowering::analyzeShim() {
           }
         }
         Lin total;
+        // Offsets align with the innermost dims (missing outer ones are 0).
+        if (offs.size() > strides.size())
+          return fail("host transfer with more offsets than dims");
+        size_t skip = strides.size() - offs.size();
         for (unsigned d = 0; d < offs.size(); ++d) {
           std::optional<Lin> l;
           if (auto c = getConstantIntValue(offs[d])) {
@@ -1363,9 +1373,9 @@ std::optional<std::string> Lowering::analyzeShim() {
           }
           if (!l)
             return fail("host transfer offset not affine");
-          total.base += l->base * strides[d];
+          total.base += l->base * strides[skip + d];
           for (auto &[iv, c] : l->coef)
-            total.coef[iv] += c * strides[d];
+            total.coef[iv] += c * strides[skip + d];
         }
         // Loop and pattern dims, merged where contiguous; then launch dims,
         // kept whole so that tasks order by launch iteration.
@@ -2290,7 +2300,6 @@ std::string Lowering::emit() {
         AIEX::DMAFreeTaskOp::create(b, loc, task.getResult());
       }
     }
-    AIE::EndOp::create(b, loc);
   }
   b.setInsertionPointToEnd(&dev.getRegion().front());
   AIE::EndOp::create(b, loc);
