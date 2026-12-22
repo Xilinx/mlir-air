@@ -77,19 +77,14 @@ def main():
         ]
         objects = out / "objects"
         objects.mkdir()
-        for name in ("proj_qmm", "attn_qk", "attn_kv"):
-            attn = name.startswith("attn_")
-            dest = objects / (name + (".ll" if attn else ".o"))
-            run(
-                flags
-                + (
-                    ["-O1", "-DDECODE_INLINE_ATTN", "-S", "-emit-llvm"]
-                    if attn
-                    else ["-O2", "-c"]
-                )
-                + [str(FUSED / "kernels" / (name + ".cc")), "-o", str(dest)],
-                runner=run_compiler,
-            )
+        # proj_qmm at -O2, as fused_decode's Makefile builds it; the decode
+        # generates its attention (decode_attn_ops.py).
+        run(
+            flags
+            + ["-O2", "-c", str(FUSED / "kernels" / "proj_qmm.cc")]
+            + ["-o", str(objects / "proj_qmm.o")],
+            runner=run_compiler,
+        )
         for length in (4096, 4095):
             work = out / f"compile_L{length}"
             work.mkdir()
