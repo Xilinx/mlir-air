@@ -1567,46 +1567,43 @@ private:
       stack.pop_back();
       llvm::BitVector result;
       for (auto [i, operand] : llvm::enumerate(operands)) {
-        llvm::BitVector closure = ancestors.find(operand)->second;
         unsigned id = getTokenId(operand);
+        if (i == 0 || !intersect) {
+          result |= ancestors.find(operand)->second;
+          if (result.size() <= id)
+            result.resize(id + 1);
+          result.set(id);
+          continue;
+        }
+        llvm::BitVector closure = ancestors.find(operand)->second;
         if (closure.size() <= id)
           closure.resize(id + 1);
         closure.set(id);
-        if (i == 0 || !intersect) {
-          result |= closure;
-        } else {
-          if (result.size() < closure.size())
-            result.resize(closure.size());
-          else if (closure.size() < result.size())
-            closure.resize(result.size());
-          result &= closure;
-        }
+        if (result.size() < closure.size())
+          result.resize(closure.size());
+        else if (closure.size() < result.size())
+          closure.resize(result.size());
+        result &= closure;
       }
       ancestors[top] = std::move(result);
     }
     return ancestors.find(v)->second;
   }
 
-  // Whether token `from` waits for token `target`.
-  bool waitsFor(Value from, Value target) {
-    if (from == target)
-      return true;
-    const llvm::BitVector &bits = getAncestors(from);
-    auto it = tokenIds.find(target);
-    return it != tokenIds.end() && it->second < bits.size() &&
-           bits.test(it->second);
-  }
-
-  // Drops the tokens another one of `tokens` waits for.
+  // Drops the tokens another one of `tokens` waits for. No token waits for
+  // itself, so these are the tokens any of `tokens` waits for.
   SmallVector<Value> pruneTokens(ArrayRef<Value> tokens) {
+    SetVector<Value> unique(tokens.begin(), tokens.end());
+    if (unique.size() < 2)
+      return SmallVector<Value>(unique.getArrayRef());
+    llvm::BitVector waited;
+    for (Value t : unique)
+      waited |= getAncestors(t);
     SmallVector<Value> kept;
-    for (Value t : tokens) {
-      if (llvm::is_contained(kept, t))
-        continue;
-      bool implied = llvm::any_of(tokens, [&](Value other) {
-        return other != t && waitsFor(other, t);
-      });
-      if (!implied)
+    for (Value t : unique) {
+      auto it = tokenIds.find(t);
+      if (it == tokenIds.end() || it->second >= waited.size() ||
+          !waited.test(it->second))
         kept.push_back(t);
     }
     return kept;
@@ -1624,8 +1621,9 @@ private:
         added.push_back(dep);
     std::stable_partition(added.begin(), added.end(),
                           [](Value v) { return isa<BlockArgument>(v); });
-    for (Value dep : llvm::reverse(added))
-      async.addAsyncDependency(dep);
+    // Each token goes first, so the last one is added first.
+    std::reverse(added.begin(), added.end());
+    air::addAsyncDependencies(op, added);
   }
 
   // An air.wait_all that fires once all `tokens` have, for a loop or branch to
