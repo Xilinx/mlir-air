@@ -2402,8 +2402,9 @@ iterations; an op in it that conflicts with an access of an earlier
 iteration depends on that token. The dependencies of a loop body on ops
 before the loop go through the loop's initial token. The body of a
 hierarchy op is ordered on its own.</p>
-<p>An op already async in the input keeps its dependencies and is ordered
-like the others. An op that is not async and uses an <code>air.execute</code>'s
+<p>An op already async in the input keeps its dependencies. It is ordered
+against the ops the pass makes async, but not against other ops async in
+the input: those are ordered only by the tokens the input gives them. An op that is not async and uses an <code>air.execute</code>'s
 result waits for that execute with a blocking <code>air.wait_all</code>.</p>
 <p>The pass assumes that the memref arguments of a function do not alias,
 that a <code>func.call</code> accesses only its memref operands, and that an op
