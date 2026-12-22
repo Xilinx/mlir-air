@@ -593,8 +593,9 @@ static func::FuncOp declareExternalCallee(AIE::DeviceOp device,
 }
 
 // Casts the operands of `call`, and its results back, where their types
-// differ from `fn`'s in layout or memory space.
-static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
+// differ from `fn`'s in layout or memory space. Returns the call, which is a
+// new one if a result type changed.
+static func::CallOp matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   FunctionType fnType = fn.getFunctionType();
   OpBuilder b(call);
   SmallVector<Value> newOperands;
@@ -627,7 +628,7 @@ static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   if (needsUpdate)
     call->setOperands(newOperands);
   if (call.getResultTypes() == fnType.getResults())
-    return;
+    return call;
   auto newCall = func::CallOp::create(b, call.getLoc(), fn, call.getOperands());
   for (auto [oldRes, newRes] :
        llvm::zip(call.getResults(), newCall.getResults())) {
@@ -638,6 +639,7 @@ static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
     oldRes.replaceAllUsesWith(v);
   }
   call->erase();
+  return newCall;
 }
 
 // The device's copy of `global`, which `user` in a cloned function refers to:
@@ -827,14 +829,18 @@ static bool sameComputation(func::FuncOp a, func::FuncOp b) {
 }
 
 // Whether call operand `i` is a buffer no other operand of the call reaches.
+// A root that is not a buffer (an scf.if result, a loop iter_arg) may be any.
 static bool distinctBuffer(func::CallOp call, unsigned i) {
   Value root = air::resolveBufferRoot(call.getOperand(i));
   if (!root.getDefiningOp<AIE::BufferOp>())
     return false;
-  for (auto [j, operand] : llvm::enumerate(call.getOperands()))
-    if (j != i && isa<MemRefType>(operand.getType()) &&
-        air::resolveBufferRoot(operand) == root)
+  for (auto [j, operand] : llvm::enumerate(call.getOperands())) {
+    if (j == i || !isa<MemRefType>(operand.getType()))
+      continue;
+    Value other = air::resolveBufferRoot(operand);
+    if (other == root || !other.getDefiningOp<AIE::BufferOp>())
       return false;
+  }
   return true;
 }
 
@@ -925,8 +931,7 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
       cand->op->erase();
       if (cand->func != rep)
         cand->func.erase();
-      matchCallToCallee(call, rep);
-      calls.push_back(call);
+      calls.push_back(matchCallToCallee(call, rep));
     }
     setInlining(rep, calls);
   }

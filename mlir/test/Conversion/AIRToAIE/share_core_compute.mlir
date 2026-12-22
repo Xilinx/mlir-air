@@ -650,3 +650,40 @@ aie.device(npu2) @twice_in_place {
     aie.end
   }
 }
+
+// -----
+
+// The second call's second argument is a0 or b0, chosen by an scf.if: it may
+// be the first, so neither is noalias.
+
+// CHECK-LABEL: aie.device(npu2) @twice_through_if
+// CHECK:     func.func private @__air_core_compute_shared_0(%{{.*}}: memref<16xi32>, %{{.*}}: memref<16xi32>)
+// CHECK-SAME:  attributes {llvm.linkage = #llvm.linkage<internal>, llvm.no_inline}
+aie.device(npu2) @twice_through_if {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %b0 = aie.buffer(%t02) {sym_name = "b0"} : memref<16xi32, 2 : i32>
+  %c0 = aie.core(%t02) {
+    %lo = arith.constant 0 : index
+    %hi = arith.constant 16 : index
+    %one = arith.constant 1 : index
+    %two = arith.constant 2 : i32
+    %p = arith.constant true
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %b0[%i] : memref<16xi32, 2 : i32>
+    }
+    %r = scf.if %p -> (memref<16xi32, 2 : i32>) {
+      scf.yield %a0 : memref<16xi32, 2 : i32>
+    } else {
+      scf.yield %b0 : memref<16xi32, 2 : i32>
+    }
+    scf.for %i = %lo to %hi step %one {
+      %v = memref.load %a0[%i] : memref<16xi32, 2 : i32>
+      %w = arith.muli %v, %two : i32
+      memref.store %w, %r[%i] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
