@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # A Q4_K projection (or the Q8 LM head) from the bundle through the shared
-# air.api block GEMV (q8_step / q8_flush) on one column of four cores: each
-# core takes one 32-row block of a group of four, its blocks as stored, and x
-# whole.
+# air.api block GEMV (q4k or q8) on one column of four cores: each core takes
+# one 32-row block of a group of four, its blocks as stored, and x whole.
 import argparse
 import sys
 import types
@@ -16,27 +15,23 @@ from ml_dtypes import bfloat16
 import common
 import qwen36_35b_a3b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32, ui8
+from air.api import bf16, f32, ui8
 from air.backend.xrt_runner import XRTRunner
 
 # llms/ is imported as the air_examples package, not through sys.path
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(Path(__file__).resolve().parents[3])
 ]
-from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.decode import q4k, q8  # noqa: E402
 
 R, RB, CB = 4, 32, 256
 
 
 def build_module(nrg, ncb, kernel="q4k", BLOCK=4736):
-    if kernel == "q4k":
-        step, flush, herd = q4k.step, q4k.flush, dict(rounding_mode="downward")
-        w_l1_type = dict(shape=[BLOCK // 2], dtype=q4k.BLOCK_DTYPE, vector=32)
-    else:
-        obj = f"{kernel}_mvm.o"
-        step = air.extern(f"{kernel}_step", link_with=obj, scalars=[i32])
-        flush = air.extern(f"{kernel}_flush", link_with=obj)
-        herd, w_l1_type = {}, dict(shape=[BLOCK], dtype=ui8)
+    blk = {"q4k": q4k, "q8": q8}[kernel]
+    step, flush, herd = blk.step, blk.flush, dict(rounding_mode="downward")
+    words = BLOCK * 8 // blk.BLOCK_DTYPE.bits
+    w_l1_type = dict(shape=[words], dtype=blk.BLOCK_DTYPE, vector=32)
     Wt = air.tensor([nrg, ncb, R, BLOCK], ui8)
     X = air.tensor([ncb * CB], bf16)
     Y = air.tensor([nrg, R, RB], bf16)
@@ -113,8 +108,6 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    if kernel != "q4k":
-        common.compile_kernel(f"{kernel}_mvm")
     raw = np.asarray(w.raw(name)).reshape(-1, ncb, BLOCK)[: nrg * R]
     blocks = raw.reshape(nrg, R, ncb, BLOCK).transpose(0, 2, 1, 3).copy()
     K = ncb * CB
