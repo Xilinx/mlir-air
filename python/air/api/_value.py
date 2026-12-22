@@ -1214,7 +1214,12 @@ class Blocks:
         key = key if isinstance(key, tuple) else (key,)
         if any(k is Ellipsis for k in key):
             raise IndexError("a region of blocks takes no Ellipsis subscript")
-        return self._blocks(self.storage[key + (slice(None),)])
+        key = key + (slice(None),)
+        s = self.storage
+        # A whole-buffer subscript of a Buffer reads its elements; here it
+        # names the region, as for any other subscript of blocks.
+        region = s._region(key, "buffer") if isinstance(s, Buffer) else s[key]
+        return self._blocks(region)
 
     def __repr__(self):
         return f"Blocks({self.dtype.name}, shape={self.shape})"

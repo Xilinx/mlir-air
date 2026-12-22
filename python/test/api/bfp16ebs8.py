@@ -51,6 +51,7 @@ def in_herd(body):
 # CHECK: transpose (6, 4) storage [6, 4, 72] strides [72, 432, 1]
 # CHECK: subscript (2, 6) storage [2, 6, 72] offsets ['1', '0', '0']
 # CHECK: broadcast_to (3, 4, 6) storage [3, 4, 6, 72] strides [0, 432, 72, 1] readonly True
+# CHECK: whole (4, 6) storage [4, 6, 72]
 @run
 def views():
     def body(scope):
@@ -89,6 +90,8 @@ def views():
             "readonly",
             c.readonly,
         )
+        w = b[:, :]
+        print("whole", w.shape, "storage", list(w.storage.sizes))
 
     in_herd(body)
 
@@ -155,3 +158,26 @@ def moved_as_bytes():
 def not_a_block_dtype():
     # Only a BlockDType allocates blocks: i8 stays a plain buffer.
     in_herd(lambda scope: print(type(air.alloc([72], i8, scope=scope)).__name__))
+
+
+# CHECK-LABEL: TEST: load_store
+# CHECK: func.func @moved_by_dma(%{{.*}}: memref<8x3x72xi8>, %{{.*}}: memref<8x3x72xi8>)
+# CHECK: air.dma_memcpy_nd {{.*}} : (memref<8x3x72xi8, 2 : i32>, memref<8x3x72xi8>)
+# CHECK: air.dma_memcpy_nd {{.*}} : (memref<8x3x72xi8>, memref<8x3x72xi8, 2 : i32>)
+@run
+def load_store():
+    X = air.tensor([8, 3], bfp16ebs8)
+    Y = air.tensor([8, 3], bfp16ebs8)
+    with air.launch(name="moved_by_dma", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.herd([range(1)], name="h") as h:
+
+                @h.body
+                def _(tx):
+                    xq = air.alloc([8, 3], bfp16ebs8, scope=h.private())
+                    ops.load(xq, X)
+                    ops.store(xq, Y)
+
+    print(launch.mlir(target="npu2"))

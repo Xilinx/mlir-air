@@ -272,3 +272,78 @@ def three_groups(rows, xq, w, acc):
 @run
 def three_groups_dot():
     print(build(three_groups))
+
+
+# CHECK-LABEL: TEST: staging_is_src
+# CHECK: ValueError: air.api.ops.encode_bfp16: staging is src's own buffer; the gather would overwrite rows it has yet to read
+@run
+def staging_is_src():
+    build(
+        lambda rows, xq, w, acc: ops.encode_bfp16(
+            rows.reshape(2, 8, 32, 8).transpose(2, 0, 1, 3),
+            xq.reshape(32, 2),
+            staging=rows,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: staging_l2
+# CHECK: TypeError: air.api.ops.encode_bfp16: staging is a whole L1 buffer, got an L2 buffer
+@run
+def staging_l2():
+    out = air.tensor([64], f32)
+    with air.launch(name="l2staging", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    l2 = air.alloc([4096], bf16, scope=seg.private())
+                    with air.herd([range(1)], name="h", shape=(1,)) as h:
+
+                        @h.body
+                        def _(tx):
+                            p = h.private()
+                            rows = air.alloc([2, 8, 256], bf16, scope=p)
+                            xq = air.alloc([32, 2], bfp16ebs8, scope=p)
+                            ops.encode_bfp16(
+                                rows.reshape(2, 8, 32, 8).transpose(2, 0, 1, 3),
+                                xq,
+                                staging=l2,
+                            )
+
+    launch.mlir(target="npu2")
+
+
+# CHECK-LABEL: TEST: dot_b_type
+# CHECK: TypeError: air.api.ops.dot: with a bfp16ebs8 a, b is bf16 or f32 and acc f32; got b i8, acc f32
+@run
+def dot_b_type():
+    def body(rows, xq, w, acc):
+        b = air.alloc([2 * 32 * 64], i8, scope=scope)
+        ops.dot(
+            xq.reshape(32, 2).broadcast_to(2, 32, 2),
+            b.reshape(2, 1, 32, 8, 8),
+            acc=acc[0:1, :, :, :].reshape(2, 1, 2, 8, 8),
+            inline=True,
+        )
+
+    build(body)
+
+
+# CHECK-LABEL: TEST: dot_acc_type
+# CHECK: TypeError: air.api.ops.dot: with a bfp16ebs8 a, b is bf16 or f32 and acc f32; got b bf16, acc bf16
+@run
+def dot_acc_type():
+    def body(rows, xq, w, acc):
+        acc16 = air.alloc([2, 1, 2, 8, 8], bf16, scope=scope)
+        ops.dot(
+            xq.reshape(32, 2).broadcast_to(2, 32, 2),
+            w[0:4096].reshape(2, 1, 32, 8, 8),
+            acc=acc16,
+            inline=True,
+        )
+
+    build(body)

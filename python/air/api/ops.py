@@ -370,6 +370,7 @@ def load(dst, src, pad_before=None, pad_after=None, dependency=None):
     fills an ``[m, kp]`` tile from ``k`` real columns. The source must be in L2,
     because only the memtile DMA pads.
     """
+    src, dst = storage_of(src), storage_of(dst)
     _check_dependency(dependency)
 
     if not isinstance(dst, (Buffer, BufferSlice)):
@@ -393,6 +394,7 @@ def store(src, dst, pad_before=None, pad_after=None, dependency=None):
 
     Padding is as for ``load``: it applies to the source, which must be in L2.
     """
+    src, dst = storage_of(src), storage_of(dst)
     _check_dependency(dependency)
 
     if not isinstance(src, (Buffer, BufferSlice)):
@@ -2019,6 +2021,15 @@ def _dot_inline(a, b, acc):
         ops_[name] = _dot_operand(name, storage_of(x))
     bfp = _is_bfp(a)
     if bfp:
+        from .types import bf16, f32
+
+        if ops_["b"][0].dtype not in (bf16, f32) or ops_["acc"][0].dtype is not f32:
+            raise TypeError(
+                "air.api.ops.dot: with a bfp16ebs8 a, b is bf16 or f32 and acc "
+                f"f32; got b {ops_['b'][0].dtype.name}, acc "
+                f"{ops_['acc'][0].dtype.name}"
+            )
+    if bfp:
         # Each element of a is one block, read whole from its first byte. Stand
         # it in for an 8x8 block of one byte per value, so that the shape
         # checks below treat a like any other a.
@@ -2483,10 +2494,19 @@ def encode_bfp16(src, dst, staging=None):
                 "air.api.ops.encode_bfp16: src's tiles are not 64 consecutive "
                 "values each; pass staging= to gather them"
             )
-        if not isinstance(staging, Buffer):
+        if not isinstance(staging, Buffer) or staging.space != "L1":
             raise TypeError(
                 "air.api.ops.encode_bfp16: staging is a whole L1 buffer, got "
-                f"{type(staging).__name__}"
+                + (
+                    f"an {staging.space} buffer"
+                    if isinstance(staging, Buffer)
+                    else type(staging).__name__
+                )
+            )
+        if staging is sbuf:
+            raise ValueError(
+                "air.api.ops.encode_bfp16: staging is src's own buffer; the "
+                "gather would overwrite rows it has yet to read"
             )
         if staging.dtype is not sbuf.dtype:
             raise TypeError(
