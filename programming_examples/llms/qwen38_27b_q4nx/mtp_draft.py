@@ -48,6 +48,7 @@ from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from rms_core import moe_rms_norm, residual_add  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -79,8 +80,7 @@ def build_module(maxl):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    step = k_("q4k_mvm", "q4k_step", [i32])
-    flush = k_("q4k_mvm", "q4k_flush")
+    step, flush = q4k.step, q4k.flush
     glu_s = k_("q38_ffn", "glu_shared_round", [i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
@@ -95,6 +95,9 @@ def build_module(maxl):
         assemble_col=A.ASM,
         acc_words=2 * G.RB,
         columns=G.COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="downward",
     )
 
     XF = air.tensor([2 * D], bf16)  # fc's input
@@ -430,7 +433,7 @@ def fc_input(w, h, tok, norms):
 
 def compile_mtp(maxl):
     """Kernels and the head's ELF, built in cwd; (artifact, params.txt)."""
-    for k in ("q4k_mvm", "q38_ffn", "gate"):
+    for k in ("q38_ffn", "gate"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

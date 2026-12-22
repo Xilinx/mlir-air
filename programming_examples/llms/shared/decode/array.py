@@ -66,10 +66,18 @@ class MvmArray:
         acc_words=None,
         columns=None,
         shared_x=False,
+        block_dtype=ui8,
+        rounding_mode=None,
+        block_scratch=None,
     ):
         """``shared_x``: every input goes to all the columns in one broadcast
         (per-column inputs side by side, read with Phase.col_x), rather than
-        to each column apart; the assemble memtile then puts each once."""
+        to each column apart; the assemble memtile then puts each once.
+        ``block_dtype``: the element type a core reads a weight block as;
+        ``rounding_mode``: the cores' (air.herd's), for block kernels written
+        as air.api ops; ``block_scratch(scope)``: such a kernel's working
+        buffers, allocated once per core and passed to each step as
+        ``scratch``."""
         assert rows % 2 == 0, "a column's two shim channels split its rows"
         self.row_block, self.block_bytes = row_block, block_bytes
         self.cols, self.rows = cols, rows
@@ -83,6 +91,8 @@ class MvmArray:
         # the block kernel carries more (Q4_K: its scale and min paths)
         self.acc_words = acc_words or row_block
         self.shared_x = shared_x
+        self.block_dtype, self.rounding_mode = block_dtype, rounding_mode
+        self.block_scratch = block_scratch
 
     def channels(self, n_dests):
         """The array's channels; ``n_dests`` consumers share its egress."""
@@ -184,6 +194,7 @@ class MvmArray:
             shape=(n, self.rows),
             at=(col, self.row0),
             params=list(params),
+            rounding_mode=self.rounding_mode,
         ) as he:
 
             @he.body
@@ -192,13 +203,22 @@ class MvmArray:
                 p = he.private()
                 # two weight buffers, filled alternately: the DMA brings one
                 # block in while the kernel reads the other
-                wab = [air.alloc([self.block_bytes], ui8, scope=p) for _ in range(2)]
+                words = self.block_bytes * 8 // self.block_dtype.bits
+                lanes = {} if self.block_dtype is ui8 else dict(vector=32)
+                wab = [
+                    air.alloc([words], self.block_dtype, scope=p, **lanes)
+                    for _ in range(2)
+                ]
                 xs = [
                     air.alloc([w], bf16, scope=p)
                     for w in (xw if isinstance(xw, (list, tuple)) else [xw])
                 ]
                 yacc = air.alloc([self.acc_words], f32, scope=p)
                 y = air.alloc([16 + rb], bf16, scope=p)
+                # the step's keywords for this herd's cores
+                self._step_kw = {}
+                if self.block_scratch:
+                    self._step_kw["scratch"] = self.block_scratch(p)
 
                 if layers:
                     for j in air.sequential(0, layers):
@@ -217,6 +237,7 @@ class MvmArray:
                 self._phase(ph, xs, wab, yacc, y, flush, tx, ty)
 
     def _phase(self, ph, xs, wab, yacc, y, flush, tx, ty):
+        kw = self._step_kw
         rb = self.row_block
         # blocks two at a time; every phase has an even count, so each starts
         # on buffer 0
@@ -228,9 +249,9 @@ class MvmArray:
                 cb = (k * 2 + half) % ph.ncb
                 self.w_l1.get(wb, indices=[tx, ty])
                 if ph.col_x is None:
-                    ph.step(x, wb, yacc, cb)
+                    ph.step(x, wb, yacc, cb, **kw)
                 else:
-                    ph.step(x, wb, yacc, cb, tx * ph.col_x)
+                    ph.step(x, wb, yacc, cb, tx * ph.col_x, **kw)
                 with air.ops.branch(cb == ph.ncb - 1):
                     flush(yacc, y)
                     self.out_a.put(
