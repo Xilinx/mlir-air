@@ -27,8 +27,10 @@ mlir::func::FuncOp declareExternalCallee(AIE::DeviceOp device, AIE::CoreOp core,
                                          mlir::FunctionType callType);
 
 /// Casts the operands of `call`, and its results back, where their types
-/// differ from `fn`'s in layout or memory space.
-void matchCallToCallee(mlir::func::CallOp call, mlir::func::FuncOp fn);
+/// differ from `fn`'s in layout or memory space. Returns the call, which is a
+/// new one if a result type changed.
+mlir::func::CallOp matchCallToCallee(mlir::func::CallOp call,
+                                     mlir::func::FuncOp fn);
 
 } // namespace air
 } // namespace xilinx

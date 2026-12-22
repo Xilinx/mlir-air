@@ -53,6 +53,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -92,8 +93,7 @@ def build_module(waves, maxl, cap=None):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    step = k_("q4k_mvm", "q4k_step", [i32])
-    flush = k_("q4k_mvm", "q4k_flush")
+    step, flush = q4k.step, q4k.flush
     glu_s = k_("moe_glu", "glu_shared_round", [i32])
     glu_e = k_("moe_glu", "glu_expert_round", [i32])
     acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
@@ -126,6 +126,9 @@ def build_module(waves, maxl, cap=None):
         assemble_col=MB.ASM,
         acc_words=2 * RB,
         columns=MB.COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="to_nearest_even",
     )
 
     WE = air.tensor([nl * E, G_EXP, R, BB], ui8)

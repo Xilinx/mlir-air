@@ -97,6 +97,80 @@ def a_same_width_bitcast_is_a_relabelling():
     print(launch.mlir())
 
 
+def one_word(body):
+    W = air.tensor([16], i32)
+    O = air.tensor([128], bf16)
+
+    with air.launch(name="word") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,)) as h:
+
+                @h.body
+                def _(tx):
+                    w = air.alloc([16], i32, scope=h.private(), vector=16)
+                    o = air.alloc([128], bf16, scope=h.private(), vector=32)
+                    ops.load(w, W)
+                    body(o, w)
+                    ops.store(o, O)
+
+    print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: one_element_is_broadcast_then_reinterpreted
+# A 32-bit word over 32 bf16 lanes is the pair it holds, repeated: the word is
+# broadcast at its own width, then reinterpreted. Its column is known, so it
+# is a lane of the vector around it.
+# CHECK: %[[ROW:.*]] = vector.transfer_read {{.*}} : memref<16xi32, 2 : i32>, vector<16xi32>
+# CHECK-NEXT: %[[W:.*]] = vector.extract %[[ROW]][3] : i32 from vector<16xi32>
+# CHECK-NEXT: %[[B:.*]] = vector.broadcast %[[W]] : i32 to vector<16xi32>
+# CHECK-NEXT: vector.bitcast %[[B]] : vector<16xi32> to vector<32xbf16>
+@run
+def one_element_is_broadcast_then_reinterpreted():
+    def body(o, w):
+        o[0:32] = ops.bitcast(w[3:4], bf16)
+
+    one_word(body)
+
+
+# CHECK-LABEL: TEST: one_element_at_a_column_known_at_run_time
+# CHECK: %[[W:.*]] = memref.load {{.*}} : memref<16xi32, 2 : i32>
+# CHECK-NEXT: %[[B:.*]] = vector.broadcast %[[W]] : i32 to vector<16xi32>
+# CHECK-NEXT: vector.bitcast %[[B]] : vector<16xi32> to vector<32xbf16>
+@run
+def one_element_at_a_column_known_at_run_time():
+    def body(o, w):
+        for i in air.sequential(0, 4):
+            o[32 * i : 32 * i + 32] = ops.bitcast(w[i : i + 1], bf16)
+
+    one_word(body)
+
+
+# CHECK-LABEL: TEST: one_element_over_several_vectors
+# The same word on every trip.
+# CHECK: scf.for %[[I:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
+# CHECK: %[[B:.*]] = vector.bitcast %{{.*}} : vector<16xi32> to vector<32xbf16>
+# CHECK-NEXT: vector.transfer_write %[[B]], %{{.*}}[%[[I]]]
+@run
+def one_element_over_several_vectors():
+    def body(o, w):
+        o[0:64] = ops.bitcast(w[3:4], bf16)
+
+    one_word(body)
+
+
+# CHECK-LABEL: TEST: one_element_of_rank_zero
+# CHECK: vector.broadcast %{{.*}} : i32 to vector<16xi32>
+# CHECK-NEXT: vector.bitcast %{{.*}} : vector<16xi32> to vector<32xbf16>
+@run
+def one_element_of_rank_zero():
+    def body(o, w):
+        o[0:32] = ops.bitcast(w[3], bf16)
+
+    one_word(body)
+
+
 # CHECK-LABEL: TEST: signed_is_the_default_and_unsigned_is_asked_for
 # The same widening, twice. Signedness belongs to the operation and not to the
 # type -- MLIR's arith ops take signless integers, so a byte is eight bits until

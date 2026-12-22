@@ -28,10 +28,7 @@ DECODE_DRIVER := $(srcdir)/fused_decode_ple.py
 DEC           := $(srcdir)/../fused_decode
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 
-# Per-kernel -O is inherited verbatim from ../fused_decode: proj_qmm MUST be
-# -O2. ple.cc is this fork's own kernel and follows it.
-NONATTN_KERNELS := proj_qmm   # object .o, -O2, from ../fused_decode
-PLE_KERNELS     := ple                              # object .o, -O2, this dir's kernels/
+PLE_KERNELS := ple   # object .o, -O2, this dir's kernels/
 
 # Gemma4-E2B is the only model this fork exists for; the others build here only
 # because the fork stays faithful to its parent. Set BEFORE PEANO_KBASE, which is
@@ -69,9 +66,9 @@ DECODE_ENV := DECODE_MODEL=$(DECODE_MODEL) VOCAB_CHUNK_I2=$(VOCAB_CHUNK_I2) \
 BUILD_ENV =
 
 KERNEL_DIR      := $(srcdir)
-KERNEL_SRC_DIRS := $(srcdir)/kernels $(DEC)/kernels
+KERNEL_SRC_DIRS := $(srcdir)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS) $(PLE_KERNELS)
+O2_KERNELS      := $(PLE_KERNELS)
 include $(DEC)/decode_kernels.mk
 
 .PHONY: help compile-decode compile-decode-elf kernels preflight-peano clean
@@ -113,8 +110,7 @@ preflight-peano:
 	    exit 1; \
 	  fi
 
-## Peano kernels. proj_qmm comes from ../fused_decode (shared with every other
-## model); ple.cc is this fork's own.
+## Peano kernels: this fork's own ple.cc.
 kernels: preflight-peano
 	@echo ">>> decode kernels"
 	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels

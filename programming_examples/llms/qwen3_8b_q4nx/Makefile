@@ -27,7 +27,6 @@ srcdir     := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 DEC        := $(srcdir)/../../fused_decode
 DECODE_DRIVER := $(DEC)/fused_decode.py
 PREFILL_DRIVER := $(srcdir)/qwen3_8b_q4nx_prefill.py
-AIEOPT_DIR := $(shell realpath $(dir $(shell which aie-opt))/..)
 
 ifdef PEANO_INSTALL_DIR
   BUILD_DIR := build_peano
@@ -41,26 +40,8 @@ CTX ?= 2048
 export Q4NX_SEQ_LEN   := $(CTX)
 export Q4NX_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/q4nx_kernel_cache_$(CTX)
 
-# proj_qmm is -O2 (see fused_decode/Makefile). Qwen3-8B differs only by -DMODEL_TYPE=QWEN3_8B (the
-# header auto-sets A_FUNC=A_SILU, HAS_QK_NORM, ATTN_IMPL, dims/vocab).
-NONATTN_KERNELS := proj_qmm
-PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
-  -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
-  -DNDEBUG -DMODEL_TYPE=QWEN3_8B -D__AIE_API_AIE_ADF_HPP__ \
-  -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
-  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
-# Round accum->bf16 to nearest instead of the power-up floor
-# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
-PEANO_KBASE += -DDECODE_ROUND_NEAREST
-
 # Qwen3-8B decode env (module-level constants read these): 36 layers, vocab-151936 chunking.
 DECODE_ENV := DECODE_MODEL=qwen3-8b UNIFIED=1 LM_HEAD=0 NLAYERS=1 DECODE_GOLDEN=1
-
-KERNEL_DIR      := $(DEC)
-KERNEL_SRC_DIRS := $(DEC)/kernels
-KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS)
-include $(DEC)/decode_kernels.mk
 
 # ATTN_MAXL to build for. 16 = the Paris gate (P + a few tokens <= 16); 2048 = production.
 LBUILD ?= 2048
@@ -110,7 +91,7 @@ help:
 	@echo "  make diagnosis           Single-prompt lens through the shared runner (informational)"
 	@echo "  make profile             TTFT + decode throughput over N_TOKENS tokens"
 	@echo "  make profile-prefill     Warm prefill TTFT at CTX"
-	@echo "  make clean               Remove build artifacts, caches, Qwen3-8B kernels"
+	@echo "  make clean               Remove build artifacts, caches, decode templates"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  LBUILD=2048              ATTN_MAXL to build the templates for"
@@ -119,7 +100,7 @@ help:
 	@echo "  CTX=2048                 Prefill context length (padded)"
 	@echo "  MODEL_SOURCE=<repo|dir>  model.q4nx source (default FastFlowLM/Qwen3-8B-NPU2)"
 
-## Build the Qwen3-8B decode: kernels (QWEN3_8B) + two same-ATTN_MAXL templates
+## Build the Qwen3-8B decode: two same-ATTN_MAXL templates
 ## (decode_L$(LBUILD) + decode_L$(LREF)) into this dir. Weight-free build.
 ##
 ## Skips when both templates are already present, matching fused_decode's
@@ -157,8 +138,6 @@ _compile_decode_build:
 	@# lit tests (fused_decode/Makefile: preflight-llvm-link).
 	@$(MAKE) --no-print-directory -C $(DEC) preflight-llvm-link \
 	  PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> qwen3-8b template decode_L$(LBUILD) (+ L$(LREF) slope ref)"
 	@cd $(DEC) && $(DECODE_ENV) DECODE_GOLDEN_L=$(LBUILD) python3 $(DECODE_DRIVER) >/tmp/q8b_decode_L$(LBUILD).log 2>&1; \
 	  if [ -f decode.xclbin ]; then mv -f decode.xclbin $(srcdir)/decode_L$(LBUILD).xclbin; mv -f decode.insts.bin $(srcdir)/decode_L$(LBUILD).insts.bin; \
@@ -249,19 +228,14 @@ profile:
 ## Back-compat alias for the Paris gate.
 gen: run
 
-## Remove build artifacts, kernel/weight caches, and the decode templates. Also
-## removes the QWEN3_8B-compiled kernels this Makefile writes into the shared
-## fused_decode/ dir -- leaving them there makes another model's build silently
-## link Qwen3-8B objects.
+## Remove build artifacts, kernel/weight caches, and the decode templates.
 clean:
-	rm -f $(DECODE_KERNEL_CLEAN) 2>/dev/null || true
 	rm -f $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin 2>/dev/null || true
 	rm -f $(srcdir)/decode_scratchpad.elf $(srcdir)/decode_scratchpad.params.txt $(srcdir)/decode_scratchpad.args $(srcdir)/decode_scratchpad.maxl $(DECODE_ELF_STAMP) 2>/dev/null || true
 	rm -f $(DECODE_FLAGS_STAMP) 2>/dev/null || true
-	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) 2>/dev/null || true
 	rm -rf $(srcdir)/build_peano $(srcdir)/build_chess $(srcdir)/__pycache__ \
 	       $(srcdir)/_q4nx_* 2>/dev/null || true
-	@echo "Qwen3-8B decode templates, build dirs and shared-dir kernels removed."
+	@echo "Qwen3-8B decode templates and build dirs removed."
 
 ## Full-ELF decode: one artifact for every context length up to LBUILD. The host
 ## passes L each token through the mlir-aie scratchpad instead of patching an
@@ -286,8 +260,6 @@ compile-decode-elf:
 _compile_decode_elf_build:
 	@$(MAKE) --no-print-directory -C $(DEC) preflight-llvm-link \
 	  PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> full-ELF decode (ATTN_MAXL=$(LBUILD), runtime L via scratchpad)"
 	@cd $(DEC) && rm -f decode.elf params.txt decode.args; $(DECODE_ENV) DECODE_OUTPUT_FORMAT=elf DECODE_GOLDEN_L=$(LBUILD) \
 	  DECODE_DYNSEQ=1 DECODE_RT_ROUNDS=1 \

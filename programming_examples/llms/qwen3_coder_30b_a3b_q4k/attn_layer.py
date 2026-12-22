@@ -50,6 +50,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.06
@@ -90,9 +91,7 @@ def build_module(L):
     """Decode at position L - 1: L keys, this token's the last."""
     nb = (L + 15) // 16
     slot = L - 1
-    q4k = dict(link_with="q4k_mvm.o")
-    step = air.extern("q4k_step", scalars=[i32], **q4k)
-    flush = air.extern("q4k_flush", **q4k)
+    step, flush = q4k.step, q4k.flush
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
@@ -113,6 +112,9 @@ def build_module(L):
         assemble_col=ASM,
         acc_words=2 * RB,
         columns=COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="downward",
     )
 
     WGU = air.tensor([E, RG_GU, NCB_X, R, BB], ui8)
@@ -478,7 +480,7 @@ def rope_weights(pos, qn, kn):
 
 
 def compile_kernels():
-    for k in ("q4k_mvm", "moe_glu", "router"):
+    for k in ("moe_glu", "router"):
         common.compile_kernel(k)
     common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max

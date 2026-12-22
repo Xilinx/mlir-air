@@ -52,6 +52,7 @@ from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.1
@@ -68,9 +69,7 @@ LOGITS, ROUTER, GLU_AT, RMS_AT = (MOE_COL, 3), (MOE_COL, 4), (MOE_COL, 5), (2, 2
 
 
 def build_module():
-    q4k = dict(link_with="q4k_mvm.o")
-    step = air.extern("q4k_step", scalars=[i32], **q4k)
-    flush = air.extern("q4k_flush", **q4k)
+    step, flush = q4k.step, q4k.flush
     r_ = lambda n, s=(): air.extern(  # noqa: E731
         n, link_with="router.o", scalars=list(s)
     )
@@ -96,6 +95,9 @@ def build_module():
         assemble_col=ASM,
         acc_words=2 * RB,
         columns=COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="downward",
     )
 
     WGU = air.tensor([E, RG_GU, NCB_X, R, BB], ui8)
@@ -382,7 +384,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("q4k_mvm", "router", "moe_glu"):
+    for k in ("router", "moe_glu"):
         common.compile_kernel(k)
     w = W.Qwen36Q4nx()
     x = w.embed([a.token])[0]

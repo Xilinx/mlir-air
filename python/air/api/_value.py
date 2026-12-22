@@ -691,6 +691,22 @@ class Buffer(_Reshapable):
         # last use it observes.
         self.released = None
 
+    def view_as(self, dtype, shape, at=0, vector=None):
+        """Bytes ``at`` onward of this 1-D i8 L1 buffer, read as a buffer of
+        ``dtype`` and ``shape``: one piece of memory serving several types at
+        different times, such as an accumulator that is dead once its result
+        is formed.
+
+        A ``bfp16ebs8`` view is a region of these bytes and moves like one. A
+        view of any other type is for computing on: it has no transfers of its
+        own, and it lives as long as this buffer, which stays live until the
+        view's last use. ``at`` is a multiple of 64 bytes. ``vector`` is the
+        view's lane count, as for :func:`air.alloc`.
+        """
+        from ._trace import view_as
+
+        return view_as(self, dtype, shape, at, vector)
+
     # -- reading: whole tile is a lazy expression, a region is a DMA slice ---
 
     def __getitem__(self, key):
@@ -1154,6 +1170,92 @@ def _check_shift_amount(amount, value, op):
             f"{'0 or -1' if op == 'shr' else 'a wider integer'} but MLIR makes "
             f"it poison, which is silent. Shift by less than the width"
         )
+
+
+class Blocks:
+    """A buffer, tensor or region of a block element type (a
+    :class:`~air.api.types.BlockDType`, such as ``bfp16ebs8``), indexed in
+    blocks.
+
+    ``storage`` is the same region of the bytes underneath, with each block's
+    bytes on a trailing axis. ``shape``, subscripts, ``reshape``,
+    ``transpose`` and ``broadcast_to`` work on the block axes and carry the
+    byte axis along, so a view of blocks stays one. Whatever moves the region
+    or hands it to a kernel is given ``storage``.
+    """
+
+    __slots__ = ("storage", "dtype")
+
+    def __init__(self, storage, dtype):
+        self.storage = storage
+        self.dtype = dtype
+
+    @property
+    def shape(self):
+        s = self.storage
+        return tuple((s.sizes if isinstance(s, _StridedView) else s.shape)[:-1])
+
+    @property
+    def readonly(self):
+        return getattr(self.storage, "readonly", False)
+
+    @property
+    def value(self):
+        return self.storage.value
+
+    def _blocks(self, view):
+        return Blocks(view, self.dtype)
+
+    @staticmethod
+    def _args(args):
+        return (
+            tuple(args[0]) if len(args) == 1 and not isinstance(args[0], int) else args
+        )
+
+    def reshape(self, *shape):
+        return self._blocks(
+            self.storage.reshape(*self._args(shape), self.dtype.block_bytes)
+        )
+
+    def transpose(self, *axes):
+        axes = [int(a) for a in self._args(axes)]
+        return self._blocks(self.storage.transpose(*axes, len(axes)))
+
+    def broadcast_to(self, *shape):
+        return self._blocks(
+            self.storage.broadcast_to(*self._args(shape), self.dtype.block_bytes)
+        )
+
+    def __getitem__(self, key):
+        key = key if isinstance(key, tuple) else (key,)
+        if any(k is Ellipsis for k in key):
+            raise IndexError("a region of blocks takes no Ellipsis subscript")
+        key = key + (slice(None),)
+        s = self.storage
+        # A whole-buffer subscript of a Buffer reads its elements; here it
+        # names the region, as for any other subscript of blocks.
+        region = s._region(key, "buffer") if isinstance(s, Buffer) else s[key]
+        return self._blocks(region)
+
+    def __repr__(self):
+        return f"Blocks({self.dtype.name}, shape={self.shape})"
+
+
+def require_movable(x, what):
+    """Refuse a view_as view of a scalar type as a transfer endpoint: it is
+    another name for part of a buffer, and a transfer has to name the buffer."""
+    buf = x.buffer if isinstance(x, BufferSlice) else x
+    if getattr(buf, "view_of", None) is not None:
+        raise TypeError(
+            f"{what}: this is a view_as view, which is for computing on; move "
+            "the bytes of the buffer it views instead"
+        )
+
+
+def storage_of(x):
+    """What a transfer or a kernel call is given for ``x``: the bytes of a
+    region of blocks, anything else as it is."""
+    return x.storage if isinstance(x, Blocks) else x
 
 
 class BufferExpr:

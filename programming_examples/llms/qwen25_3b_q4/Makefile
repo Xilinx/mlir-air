@@ -10,7 +10,7 @@
 #
 #   make compile         — build the fused prefill (no weights, no NPU dispatch)
 #   make compile-prefill — build/cache the per-op prefill ELFs instead
-#   make compile-decode  — build the fused decode kernels + the decode_L<N> template pair
+#   make compile-decode  — build the fused decode's decode_L<N> template pair
 #   make run             — prefill "The capital of France is" -> expect " Paris"
 #   make gen             — end-to-end: NPU prefill -> NPU fused decode
 #   make bench           — warm TTFT at BENCH_L (default 2048)
@@ -40,7 +40,6 @@ INFERENCE := $(srcdir)/qwen25_3b_q4_inference.py
 # llvm-link preflight are shared too.
 DEC            := $(srcdir)/../../fused_decode
 DECODE_DRIVER  := $(DEC)/fused_decode.py
-AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 # Decode context CAP. The attention herd takes L as a runtime operand (an RTP the
 # instruction stream writes), so the device attends over the real context and
 # appends at the real position; LBUILD only sizes the KV cache. Two templates one
@@ -54,24 +53,7 @@ AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),
 LBUILD      ?= 2048
 LREF        := $(shell echo $$(($(LBUILD) - 1)))
 ATTN_L      ?= $(LBUILD)
-NONATTN_KERNELS := proj_qmm   # object .o, -O2
 
-# Extra kernel defines, as in fused_decode/Makefile -- read that file's header
-# for what these are for. The other three Q4NX examples delegate their kernel
-# builds to it and so inherit the hook; this Makefile compiles its own kernels
-# and had dropped it. Empty by default, so the shipped path is byte-identical. Example:
-#     make compile-decode NONATTN_EXTRA=-DQ4_SFIX_MODE=0
-# rebuilds against the pre-xor-bias int4 sign fix, which is how the 2.4x in
-# README.md's decode table was measured on one box in one session.
-NONATTN_EXTRA   ?=
-PEANO_KBASE     := -std=c++20 --target=aie2p-none-unknown-elf \
-  -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
-  -DNDEBUG -DMODEL_TYPE=QWEN2_5_3B -D__AIE_API_AIE_ADF_HPP__ \
-  -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
-  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
-# Round accum->bf16 to nearest instead of the power-up floor
-# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
-PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # Shared-engine decode env, as for the other nine models. VOCAB_CHUNK_I2 is NOT
 # free: it must pair with the model entry's UNI_LM=25 (product covers the padded
 # vocab). 20/15 also satisfies every divisibility rule and still deadlocks the
@@ -82,21 +64,9 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 DECODE_ENV      := DECODE_MODEL=qwen2.5-3b UNIFIED=1 LM_HEAD=0 \
                    NLAYERS=1 DECODE_GOLDEN=1
 
-KERNEL_DIR      := $(DEC)
-KERNEL_SRC_DIRS := $(DEC)/kernels
-KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS)
-O2_EXTRA         = $(NONATTN_EXTRA)
-include $(DEC)/decode_kernels.mk
-
 # Build-flag stamp for the idempotent skip. Every variable below changes either the
 # xclbin's dataflow, its DDR weight layout or its core ELFs, so a warm build made
 # with different settings must NOT be silently reused.
-#
-# The kernel defines are in the stamp for the same reason the rest are: without
-# them `make compile-decode NONATTN_EXTRA=...` would find the templates present,
-# skip the build and hand back the PREVIOUS kernels -- an A/B that silently
-# measures the same binary twice.
 DECODE_STAMP := $(srcdir)/.decode_build_flags
 # W_DUAL_CHAN / VOCAB_CHUNK_I2 / DECODE_STACK / DECODE_WGROUP are NOT set here.
 # They are properties of the model, so they live in fused_decode.py's _MODELS
@@ -104,8 +74,7 @@ DECODE_STAMP := $(srcdir)/.decode_build_flags
 # is a value it could pass wrong, and the build and the host MUST agree on all
 # four. Stamped below so editing the table invalidates the warm templates.
 MODEL_CFG = $(or $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=MODEL_CONFIG_STAMP $(PYTHON) $(DECODE_DRIVER)),$(error cannot query MODEL_CONFIG_STAMP from $(DECODE_DRIVER); the stamp would be empty and a stale template silently reused -- run that command by hand to see why))
-DECODE_FLAGS = MODEL_TYPE=QWEN2_5_3B N_LAYERS=$(N_LAYERS) LBUILD=$(LBUILD) $(MODEL_CFG) \
-                NONATTN_EXTRA=$(NONATTN_EXTRA)
+DECODE_FLAGS = MODEL_TYPE=QWEN2_5_3B N_LAYERS=$(N_LAYERS) LBUILD=$(LBUILD) $(MODEL_CFG)
 
 # End-to-end generation demo. The only bound now is the cache cap: the prompt
 # plus the generated tokens must fit in LBUILD positions. There is no minimum --
@@ -130,7 +99,7 @@ help:
 	@echo ""
 	@echo "  make compile         Build the fused prefill (CI-runnable, no weights)"
 	@echo "  make compile-prefill Build/cache the per-op prefill ELFs instead"
-	@echo "  make compile-decode  Build the fused decode (kernels + decode_L<N> templates, no weights)"
+	@echo "  make compile-decode  Build the fused decode (decode_L<N> templates, no weights)"
 	@echo "  make run             Prefill gate: 'The capital of France is' -> ' Paris'"
 	@echo "  make gen             End-to-end NPU prefill -> NPU fused decode"
 	@echo "  make bench           Warm prefill TTFT at BENCH_L=$(BENCH_L) (alias: profile-prefill)"
@@ -158,8 +127,8 @@ compile-prefill:
 	cd $(srcdir) && $(PYTHON) $(PREFILL) --compile-only \
 		--seq-len $(SEQ_LEN) --n-layers $(N_LAYERS)
 
-## Build the fused Qwen decode: the Peano kernels (QWEN2_5_3B) + two templates
-## one L apart, which is what calibrates the per-token L patch.
+## Build the fused Qwen decode: two templates one L apart, which is what
+## calibrates the per-token L patch.
 ## Weight-free (everything is a runtime BO), like `make compile`.
 ##
 ## Idempotent: skipped when the xclbin, its instruction stream and a matching
@@ -182,8 +151,6 @@ _compile_decode_build:
 	@# lit tests (fused_decode/Makefile: preflight-llvm-link).
 	@$(MAKE) --no-print-directory -C $(DEC) preflight-llvm-link \
 	  PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@# Two templates one L apart, into THIS example's dir. They must not land in
 	@# $(DEC): DecodeInstsGen discovers templates by scanning for decode_L*, so a
 	@# Qwen pair sitting next to the Llama decode_L2048 pair would be picked up as
@@ -267,11 +234,9 @@ diagnosis:
 ## per-op prefill alone.
 profile: gen
 
-## Remove this example's caches AND the QWEN2_5_3B-compiled kernels + decode
-## artifacts it writes into the shared fused_decode/ dir -- leaving those there
-## makes a later Llama or Gemma build silently link Qwen objects.
+## Remove this example's caches AND the decode artifacts it writes into the
+## shared fused_decode/ dir.
 clean:
-	rm -f $(DECODE_KERNEL_CLEAN) 2>/dev/null || true
 	rm -rf $(srcdir)/_q4_cache_seq* $(srcdir)/__pycache__ 2>/dev/null || true
 	rm -f $(DECODE_STAMP) $(KV_NPZ) 2>/dev/null || true
 	rm -f $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin \
@@ -279,8 +244,7 @@ clean:
 	rm -f $(srcdir)/decode_scratchpad.elf $(srcdir)/decode_scratchpad.params.txt $(srcdir)/decode_scratchpad.args \
 	      $(srcdir)/decode_scratchpad.maxl $(DECODE_ELF_STAMP) 2>/dev/null || true
 	rm -f $(DEC)/decode.xclbin $(DEC)/decode.insts.bin 2>/dev/null || true
-	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) 2>/dev/null || true
-	@echo "Qwen caches, decode artifacts and shared-dir kernels removed."
+	@echo "Qwen caches and decode artifacts removed."
 
 ## Full-ELF decode: one artifact for every context length up to LBUILD. The host
 ## passes L each token through the mlir-aie scratchpad instead of patching an
@@ -305,8 +269,6 @@ compile-decode-elf:
 _compile_decode_elf_build:
 	@$(MAKE) --no-print-directory -C $(DEC) preflight-llvm-link \
 	  PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> full-ELF decode (ATTN_MAXL=$(LBUILD), runtime L via scratchpad)"
 	@cd $(DEC) && rm -f decode.elf params.txt decode.args; $(DECODE_ENV) DECODE_OUTPUT_FORMAT=elf DECODE_GOLDEN_L=$(LBUILD) \
 	  DECODE_DYNSEQ=1 DECODE_RT_ROUNDS=1 \

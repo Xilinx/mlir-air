@@ -35,15 +35,15 @@ module {
         %alloc = memref.alloc() : memref<2x16xbf16, 1>
 
         // Write: channel.get fills entire L2 buffer (no offsets = full buffer)
-        %get = air.channel.get async @src[] (%alloc[] [] []) :
+        air.channel.get @src[] (%alloc[] [] []) :
             (memref<2x16xbf16, 1>)
 
         // Read 1: channel.put reads row 0 — offset [0,0]
-        %put0 = air.channel.put async @dst_0[] (%alloc[%c0, %c0] [%c1, %c16] [%c16, %c1]) :
+        air.channel.put @dst_0[] (%alloc[%c0, %c0] [%c1, %c16] [%c16, %c1]) :
             (memref<2x16xbf16, 1>)
 
         // Read 2: channel.put reads row 1 — offset [1,0]
-        %put1 = air.channel.put async @dst_1[] (%alloc[%c1, %c0] [%c1, %c16] [%c16, %c1]) :
+        air.channel.put @dst_1[] (%alloc[%c1, %c0] [%c1, %c16] [%c16, %c1]) :
             (memref<2x16xbf16, 1>)
 
         memref.dealloc %alloc : memref<2x16xbf16, 1>

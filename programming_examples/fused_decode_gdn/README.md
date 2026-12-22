@@ -29,7 +29,7 @@ The fork keeps `fused_decode`'s one-dispatch property; FLM's own Qwen3.5 decode 
 
 | Tiles | Role | Origin |
 |---|---|---|
-| cols 0,1,6,7 x rows 2-5 | projection engine (every projection and the LM head), dual-MM2S weight feed | `fused_decode`, unchanged dataflow; kernel extended (below) |
+| cols 0,1,6,7 x rows 2-5 | projection engine (every projection and the LM head), dual-MM2S weight feed | `fused_decode`, unchanged dataflow; block GEMV in `proj_pairs.py` (below) |
 | (2,2) | rms / residual / final norm / logit relay | `fused_decode` |
 | (5,3) | SiLU(gate) * up | `fused_decode`; SiLU on bf16 MACs |
 | (4,2)-(4,5) | 2 attention CUs (1 KV head and 4 query heads each, head dim 256); the kv core applies the sigmoid output gate, or takes the GDN output | `fused_decode`, `conv_o_pass` extended |
@@ -65,7 +65,7 @@ On an attention wave the herd's chunks pass through untouched.
 - **Q4K projections:** the bundle's 4736-byte blocks run exactly in the engine's 5120-byte slot.
   - The slot holds a tagged header (uint8 sc, m; bf16 d, dmin), then the nibbles in the
     column-pair layout.
-  - The kernel computes `d * sum(sc * S) + dmin * sum(m * X)` with the products and group sums split
+  - The cores compute `d * sum(sc * S) + dmin * sum(m * X)` with the group products split
     bf16 hi + lo.
 - **Q8 tensors** (the LM head, beta / alpha) are carried as two affine-Q4 rows per row,
   `s q = 16 s hi - 128 s + s lo`, which is exact. Their logits are row pairs, which the host adds
@@ -93,7 +93,7 @@ The compile gate is `llms/qwen35_0_8b_q4nx/run_npu2_compile.lit`.
 | `models/qwen3.5-0.8b.h` | Model constants for the kernels |
 | `kernels/gdn_step.cc` | Gated DeltaNet herd (chunk interpreter) |
 | `gdn_mix.py`, `gdn_math.py` | Stage, conv and mixer-output tiles, as air.api ops |
-| `kernels/q4_k.h`, `kernels/proj_qmm.cc` | Projection blocks: Q4K and affine, column-pair layout |
+| `proj_pairs.py` | Projection blocks: Q4K and affine, column-pair layout, as air.api ops |
 | `act_n.py` | GLU: FP32-accurate SiLU on bf16 MACs (`kernels/act_n.h`), as air.api ops |
 | `kernels/attn_kv.cc`, `kernels/model_spec.h` | Changed copies of `fused_decode`'s |
 | remaining `kernels/*` | Unchanged copies of `fused_decode`'s |

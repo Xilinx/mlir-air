@@ -280,6 +280,9 @@ def load_layout(config, length=None):
         "PARALLEL_ATTENTION": config.attention_layout == "fused-shards",
         "EARLY_KEY_RELEASE": config.attention_early_key_release,
         "PV_REUSE": config.attention_pv_reuse,
+        # B16's GLU output slab (448 KiB) shares memory tile 3 with the
+        # attention V ring and Q/K stage: one stage slot fits, two do not.
+        "ATTN_STAGE_SLOTS": 1 if b == 16 else 2,
         "KV_QUERY_GROUPS": (
             b // 8
             if config.attention_layout == "fused-shards"

@@ -2866,14 +2866,16 @@ std::string Lowering::emit() {
   AIE::EndOp::create(b, loc);
 
   // Kernel calls: declared in the device as external kernels take them.
-  dev.walk([&](func::CallOp call) {
+  SmallVector<func::CallOp> calls;
+  dev.walk([&](func::CallOp call) { calls.push_back(call); });
+  for (func::CallOp call : calls) {
     auto core = call->getParentOfType<AIE::CoreOp>();
     auto fn = dev.lookupSymbol<func::FuncOp>(call.getCallee());
     if (!fn)
       fn = air::declareExternalCallee(dev, core, call.getCallee(),
                                       call.getCalleeType());
     air::matchCallToCallee(call, fn);
-  });
+  }
 
   for (auto &[at, t] : tiles)
     res.locks[at] = nextLock[t];

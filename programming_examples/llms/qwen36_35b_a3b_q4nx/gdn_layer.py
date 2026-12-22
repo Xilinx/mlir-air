@@ -57,6 +57,7 @@ from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 import moe_block  # noqa: E402
 
@@ -107,9 +108,7 @@ MISC_LEN = _at
 
 
 def build_module():
-    q4k = dict(link_with="q4k_mvm.o")
-    step = air.extern("q4k_step", scalars=[i32], **q4k)
-    flush = air.extern("q4k_flush", **q4k)
+    step, flush = q4k.step, q4k.flush
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
@@ -140,6 +139,9 @@ def build_module():
         assemble_col=ASM,
         acc_words=2 * RB,
         columns=COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=q4k.Scratch,
+        rounding_mode="downward",
     )
 
     WGU = air.tensor([E, RG_GU, NCB_X, R, BB], ui8)
@@ -576,7 +578,6 @@ def main():
         print(module)
         return 0
     for k in (
-        "q4k_mvm",
         "moe_glu",
         "gdn_prep",
         "gdn_decode",

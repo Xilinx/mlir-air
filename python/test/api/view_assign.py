@@ -154,8 +154,9 @@ def views_with_one_base():
 
 
 # CHECK-LABEL: TEST: broadcast_element
-# A one-element operand is read once and splat.
-# CHECK: memref.load
+# A one-element operand is read once, as a lane of its row, and splat.
+# CHECK: vector.transfer_read {{.*}} vector<32xbf16>
+# CHECK: vector.extract %{{.*}}[0] : bf16 from vector<32xbf16>
 # CHECK: vector.broadcast {{.*}} : bf16 to vector<16xbf16>
 @run
 def broadcast_element():
@@ -163,6 +164,24 @@ def broadcast_element():
         d.reshape(16, 16)[0:2, 0:8].transpose(1, 0)[...] = s[0:1]
 
     print(build(body, widths=(16, 16)))
+
+
+# CHECK-LABEL: TEST: every_other_lane
+# Each half of the pairs is one read of the two vectors it lies in and one
+# shuffle, not a lane at a time.
+# CHECK: vector.transfer_read {{.*}} : memref<256xf32, 2 : i32>, vector<64xf32>
+# CHECK-NEXT: vector.shuffle {{.*}} [0, 2, 4, {{.*}}, 60, 62] : vector<64xf32>, vector<64xf32>
+# CHECK: vector.transfer_read {{.*}} : memref<256xf32, 2 : i32>, vector<64xf32>
+# CHECK: vector.shuffle {{.*}} [1, 3, 5, {{.*}}, 61, 63] : vector<64xf32>, vector<64xf32>
+# CHECK-NEXT: arith.addf {{.*}} : vector<32xf32>
+# CHECK-NOT: vector.extract
+@run
+def every_other_lane():
+    def body(d, s):
+        pairs = s.reshape(128, 2)
+        d[0:32] = pairs[0:32, 0] + pairs[0:32, 1]
+
+    print(build(body, dtypes=(f32, f32)))
 
 
 # CHECK-LABEL: TEST: f16_view_copy

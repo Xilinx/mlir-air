@@ -8,7 +8,7 @@ path consumed by the [`llama32_1b_q4nx`](../llms/llama32_1b_q4nx) LLM end-to-end
 ## Design
 
 The whole transformer decode step for one token is built as a single AIR module
-(`build_module()` in `fused_decode.py`): 16 layers of Q4NX projections (`proj_qmm`),
+(`build_module()` in `fused_decode.py`): 16 layers of Q4NX projections (`proj_core.py`),
 RMSNorm + residual, RoPE, SwiGLU, and GQA attention (`decode_attn_ops.py`),
 followed by the LM-head vocab projection — all in one xclbin dispatch.
 
@@ -39,8 +39,9 @@ device, and both are built by `make compile-decode`:
 | `fused_decode.py` | Builds the fused decode AIR module (16 layers + LM head) and emits the xclbin + insts |
 | `decode_insts_gen.py` | Host per-token instruction patcher (`DecodeInstsGen`); serves any L from one template |
 | `proj_qmm_pack.py` | numpy Q4NX block packer + dequant reference |
+| `proj_core.py` | The projection cores' Q4 block GEMV, inline on their cores |
 | `decode_attn_ops.py` | The decode attention, inline on its cores |
-| `kernels/` | Peano decode kernel sources (`proj_qmm`, headers) |
+| `kernels/` | model spec and kernel headers; `proj_qmm.cc` for the GPT-OSS MVM cores |
 | `models/` | model spec headers |
 | `q4_0_codec.py` | HF safetensors reader, Q4_0 quantizer and vectorized cascade packer, shared by the Q4_0 models |
 
@@ -55,41 +56,13 @@ Qwen2.5-3B and LFM2-1.2B are Q4_0.
 |---|---|---|
 | device format | unsigned int4 **+ per-group min** | signed int4, **scale only** |
 | dequant | `w = scale*q + min` | `w = q*scale` |
-| kernel build | (default) | `-DQ4_0` |
+| `_MODELS` entry | (default) | `Q4_0=True` |
 
-Both come from `kernels/q4_k.h`, which carries the two forms under `#ifndef
-Q4_0`; in-tree the switch is set per model, e.g.
-[`models/qwen2.5-3b.h`](models/qwen2.5-3b.h). This follows the shipped bundles:
-FastFlowLM's Qwen2.5-3B `model.q4nx` has an all-zero `mins` field in every
-tensor and signed nibbles, and its own design sets `#define Q4_0` to match,
-while its Llama and Gemma designs leave it undefined.
-
-### The Q4_0 branch splits again, on the toolchain
-
-Only the Q4_0 side has a *signed* nibble to decode, and only chess can do it
-directly: `aie::to_float(vector<int4>)` on peano folds to zero and the whole
-matmul is dead-code-eliminated. So under `#if defined(__chess__)` the two
-backends compile **different source** from this one file -- worth knowing before
-concluding that a peano and a chess build of "the same kernel" should cost the
-same.
-
-The peano side loads the nibbles as `uint4` and sign-corrects them itself, under
-`Q4_SFIX_MODE`:
-
-| | how | inner-loop body |
-|---|---|---|
-| `1` (default) | xor bias: `(u ^ 8) - 8 == q`, the xor done on the packed bytes since `0x88` flips both nibbles | 140 bundles |
-| `0` | compare/select: `select(f, f - 16, f >= 8)` | 355 bundles |
-| `2` | no sign fix at all -- **numerically wrong**, for attributing static cost only | 121 bundles |
-| | (chess, for reference) | 142 bundles |
-
-Mode 0 is only 64 bundles of compare and select; the rest of its cost is spill
-traffic, because keeping four `vector<float,128>` and two broadcast constants
-live at once is well past the register file. That body runs 8x2 per 32x256
-weight block, and an AIE2P core issues about one bundle per cycle, so the
-difference is most of the projection: it moved the qwen2.5-3B decode intercept
-from 81.1 to 32.6 ms/token. `aie::bit_xor` on a `vector<uint4>` segfaults
-peano's frontend, which is why the xor is applied a byte at a time.
+Both are `proj_core.accumulate`; a Q4_0 model's header sets `#define Q4_0` to
+match, e.g. [`models/qwen2.5-3b.h`](models/qwen2.5-3b.h). This follows the
+shipped bundles: FastFlowLM's Qwen2.5-3B `model.q4nx` has an all-zero `mins`
+field in every tensor and signed nibbles, and its own design sets `#define Q4_0`
+to match, while its Llama and Gemma designs leave it undefined.
 
 The weight *bundles* are uniform: every FastFlowLM `model.q4nx` is the same
 per-block affine encoding regardless of model. That is why `llms/qwen25_3b_q4`
@@ -253,7 +226,7 @@ make chat        # interactive chatbot (prefill fills KV, this decode generates)
 make gen         # prefill+decode Paris gate -> *** PARIS ***
 ```
 
-`proj_qmm` is built at `-O2` (encoded in the Makefile). The rolled 128-block decode loop is single-buffered:
+The rolled 128-block decode loop is single-buffered:
 `air-label-scf-for-to-ping-pong` declines it, because the running max and accumulator are
 live across blocks and the score buffer is shared with the kv tile.
 Enable turbo for ~50 tok/s:

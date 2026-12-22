@@ -1,10 +1,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# A Q4_K projection (or the Q8 LM head) from the bundle through
-# q4k_step / q4k_flush (q8_*) on one column of four cores: each core takes one
-# 32-row block of a group of four, its blocks as stored, and x whole.
+# A Q4_K projection (or the Q8 LM head) from the bundle through the shared
+# air.api block GEMV (q8_step / q8_flush) on one column of four cores: each
+# core takes one 32-row block of a group of four, its blocks as stored, and x
+# whole.
 import argparse
+import sys
+import types
+from pathlib import Path
 
 import numpy as np
 from ml_dtypes import bfloat16
@@ -15,13 +19,24 @@ from air import api as air
 from air.api import bf16, f32, i32, ui8
 from air.backend.xrt_runner import XRTRunner
 
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.decode import q4k  # noqa: E402
+
 R, RB, CB = 4, 32, 256
 
 
 def build_module(nrg, ncb, kernel="q4k", BLOCK=4736):
-    obj = f"{kernel}_mvm.o"
-    step = air.extern(f"{kernel}_step", link_with=obj, scalars=[i32])
-    flush = air.extern(f"{kernel}_flush", link_with=obj)
+    if kernel == "q4k":
+        step, flush, herd = q4k.step, q4k.flush, dict(rounding_mode="downward")
+        w_l1_type = dict(shape=[BLOCK // 2], dtype=q4k.BLOCK_DTYPE, vector=32)
+    else:
+        obj = f"{kernel}_mvm.o"
+        step = air.extern(f"{kernel}_step", link_with=obj, scalars=[i32])
+        flush = air.extern(f"{kernel}_flush", link_with=obj)
+        herd, w_l1_type = {}, dict(shape=[BLOCK], dtype=ui8)
     Wt = air.tensor([nrg, ncb, R, BLOCK], ui8)
     X = air.tensor([ncb * CB], bf16)
     Y = air.tensor([nrg, R, RB], bf16)
@@ -49,12 +64,14 @@ def build_module(nrg, ncb, kernel="q4k", BLOCK=4736):
                     for r in range(R):
                         y_out.get(Y[:, r, :], indices=[0, r])
 
-                    with air.herd([range(1), range(R)], name="mvm", shape=(1, R)) as h:
+                    with air.herd(
+                        [range(1), range(R)], name="mvm", shape=(1, R), **herd
+                    ) as h:
 
                         @h.body
                         def _(tx, ty):
                             p = h.private()
-                            w = air.alloc([BLOCK], ui8, scope=p)
+                            w = air.alloc(**w_l1_type, scope=p)
                             x = air.alloc([ncb * CB], bf16, scope=p)
                             acc = air.alloc([2 * RB], f32, scope=p)
                             y = air.alloc([16 + RB], bf16, scope=p)
@@ -97,7 +114,8 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel(f"{kernel}_mvm")
+    if kernel != "q4k":
+        common.compile_kernel(f"{kernel}_mvm")
     raw = np.asarray(w.raw(name)).reshape(-1, ncb, BLOCK)[: nrg * R]
     blocks = raw.reshape(nrg, R, ncb, BLOCK).transpose(0, 2, 1, 3).copy()
     K = ncb * CB

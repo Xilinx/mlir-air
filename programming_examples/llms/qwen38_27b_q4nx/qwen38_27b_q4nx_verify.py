@@ -3,7 +3,7 @@
 #
 # Qwen3.8-27B two-token verify pass, the speculative decode's: the decode
 # (qwen38_27b_q4nx_decode.py) on two tokens at positions L - 2 and L - 1 in
-# one dispatch, each weight block read once for both (kernels/q4k_mvm2.cc).
+# one dispatch, each weight block read once for both.
 # The same tile map; what changes per core:
 #
 #   GEMV array: x [2][K]; a packet carries both tokens' rows of its row
@@ -61,6 +61,7 @@ from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from rms_core import rms_apply, rms_inv  # noqa: E402
 from rope import rope_weights  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
@@ -103,8 +104,6 @@ def build_module(waves, maxl):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    step2 = k_("q4k_mvm2", "q4k_step2", [i32] * 4)
-    flush2 = k_("q4k_mvm2", "q4k_flush2", [i32])
     glu2 = k_("q38_ffn", "glu2_round", [i32, i32])
     conv2 = k_("gdn_prep2", "gdn_conv_cache2", [i32])
     l2n_t = k_("gdn_prep2", "gdn_l2norm_t", [i32, i32, i32])
@@ -125,13 +124,16 @@ def build_module(waves, maxl):
     o_nat = k_("attn_kv_q36", "o_natural")
 
     arr = M2.TwoTokenArray(
-        step2,
-        flush2,
+        q4k.step2,
+        q4k.flush2,
         row_block=2 * RB,
         block_bytes=BB,
         assemble_col=G.ASM,
         acc_words=4 * RB * G.RG_DN,
         columns=G.COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=lambda p: q4k.Scratch(p, 2),
+        rounding_mode="downward",
     )
     rnd = arr.round  # a two-token round: [column][core][token][32]
 
@@ -742,7 +744,7 @@ def layer_weights2(w, l):
 
 def compile_all(maxl):
     """Kernels and the verify ELF (one wave), here."""
-    for k in ("q4k_mvm2", "q38_ffn", "gdn_prep2", "gdn_decode2", "gate2", "router"):
+    for k in ("q38_ffn", "gdn_prep2", "gdn_decode2", "gate2", "router"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

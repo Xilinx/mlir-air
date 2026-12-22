@@ -593,8 +593,9 @@ func::FuncOp declareExternalCallee(AIE::DeviceOp device, AIE::CoreOp core,
 }
 
 // Casts the operands of `call`, and its results back, where their types
-// differ from `fn`'s in layout or memory space.
-void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
+// differ from `fn`'s in layout or memory space. Returns the call, which is a
+// new one if a result type changed.
+func::CallOp matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   FunctionType fnType = fn.getFunctionType();
   OpBuilder b(call);
   SmallVector<Value> newOperands;
@@ -627,7 +628,7 @@ void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   if (needsUpdate)
     call->setOperands(newOperands);
   if (call.getResultTypes() == fnType.getResults())
-    return;
+    return call;
   auto newCall = func::CallOp::create(b, call.getLoc(), fn, call.getOperands());
   for (auto [oldRes, newRes] :
        llvm::zip(call.getResults(), newCall.getResults())) {
@@ -638,6 +639,7 @@ void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
     oldRes.replaceAllUsesWith(v);
   }
   call->erase();
+  return newCall;
 }
 
 // The device's copy of `global`, which `user` in a cloned function refers to:
@@ -826,6 +828,45 @@ static bool sameComputation(func::FuncOp a, func::FuncOp b) {
              &a.getBody(), &b.getBody(), OperationEquivalence::IgnoreLocations);
 }
 
+// Whether call operand `i` is a buffer no other operand of the call reaches.
+// A root that is not a buffer (an scf.if result, a loop iter_arg) may be any.
+static bool distinctBuffer(func::CallOp call, unsigned i) {
+  Value root = air::resolveBufferRoot(call.getOperand(i));
+  if (!root.getDefiningOp<AIE::BufferOp>())
+    return false;
+  for (auto [j, operand] : llvm::enumerate(call.getOperands())) {
+    if (j == i || !isa<MemRefType>(operand.getType()))
+      continue;
+    Value other = air::resolveBufferRoot(operand);
+    if (other == root || !other.getDefiningOp<AIE::BufferOp>())
+      return false;
+  }
+  return true;
+}
+
+// A shared func is inlined back into each core, which then compiles as one
+// function -- unless a core calls it more than once, where one body serves
+// every call, as a kernel object's would. Out of line the body no longer sees
+// which buffers its arguments are, so an argument that is a buffer of its own
+// at every call is noalias.
+static void setInlining(func::FuncOp rep, ArrayRef<func::CallOp> calls) {
+  MLIRContext *ctx = rep.getContext();
+  llvm::SmallDenseMap<Operation *, int> perCore;
+  bool repeated = false;
+  for (func::CallOp call : calls)
+    repeated |= ++perCore[call->getParentOfType<AIE::CoreOp>()] > 1;
+  if (!repeated) {
+    rep->setAttr("llvm.always_inline", UnitAttr::get(ctx));
+    return;
+  }
+  rep->setAttr("llvm.no_inline", UnitAttr::get(ctx));
+  for (unsigned i = 0; i < rep.getNumArguments(); ++i)
+    if (isa<MemRefType>(rep.getArgument(i).getType()) &&
+        llvm::all_of(
+            calls, [&](func::CallOp call) { return distinctBuffer(call, i); }))
+      rep.setArgAttr(i, "llvm.noalias", UnitAttr::get(ctx));
+}
+
 static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
   SmallVector<ShareCandidate> cands;
   device.walk([&](AIE::CoreOp core) {
@@ -867,9 +908,6 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
     rep.setSymName(("__air_core_compute_shared_" + Twine(shared++)).str());
     symbols.insert(rep);
     toDefaultMemorySpace(rep);
-    // Shared only while lowering: LLVM inlines it back into each core and
-    // drops it, so each core compiles as one function.
-    rep->setAttr("llvm.always_inline", UnitAttr::get(rep.getContext()));
     rep->setAttr("llvm.linkage",
                  LLVM::LinkageAttr::get(rep.getContext(),
                                         LLVM::linkage::Linkage::Internal));
@@ -879,6 +917,7 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
       if (auto callee = symbols.lookup<func::FuncOp>(nested.getCallee()))
         matchCallToCallee(nested, callee);
     });
+    SmallVector<func::CallOp> calls;
     for (ShareCandidate *cand : group) {
       // Read from the IR again: an earlier call may have replaced a value the
       // region uses. The call keeps the region's result types until
@@ -892,8 +931,9 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
       cand->op->erase();
       if (cand->func != rep)
         cand->func.erase();
-      matchCallToCallee(call, rep);
+      calls.push_back(matchCallToCallee(call, rep));
     }
+    setInlining(rep, calls);
   }
 }
 
@@ -1218,6 +1258,27 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
             air::allocateLockOp(aie_device, tile, /*init=*/0, /*id=*/0, name);
       }
 
+      // A core that reruns its herd reads a new arm (RTP words and a herd lock
+      // credit) every run. The runtime sequence writes them without knowing
+      // whether the core has read the previous ones, so a later run's arm can
+      // overwrite an earlier one before any core reads it: a wrong operand, and
+      // a lost credit -- set_lock sets the value, it does not add to it. The
+      // core releases this lock once it has read its operands, and the
+      // sequence waits for it before writing the next arm (see airrt-to-npu).
+      // It starts released: nothing is unread before the first arm.
+      Value herd_free_lock = nullptr;
+      if (herd_lock && core->hasAttr("air.reruns") &&
+          aie_device.getTargetModel().hasProperty(
+              AIE::AIETargetModel::UsesSemaphoreLocks)) {
+        std::string name = "__air_herd_free_" + std::to_string(phys_x) + "_" +
+                           std::to_string(phys_y);
+        auto lock = air::lookupBySymName<AIE::LockOp>(aie_device, name);
+        if (!lock)
+          lock = air::allocateLockOp(aie_device, tile, /*init=*/1, /*id=*/-1,
+                                     builder.getStringAttr(name));
+        herd_free_lock = lock;
+      }
+
       // set insertion point for anything below created on behalf of the core
       builder.setInsertionPoint(core);
 
@@ -1401,6 +1462,11 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
             core_builder, hloc, SmallVector<Type, 1>{karg.getType()}, sym_name);
         remap.map(karg, m);
       }
+
+      // The operands are read: the next arm may overwrite them.
+      if (herd_free_lock)
+        AIE::UseLockOp::create(core_builder, hloc, herd_free_lock,
+                               AIE::LockAction::Release, 1);
 
       Region &r = tmpl.getRegion();
       r.cloneInto(&core.getBody(), remap);
