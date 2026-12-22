@@ -3630,7 +3630,9 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   auto pinTaken = [&](AIE::LogicalTileOp lt) {
     return shimPin >= 0 && channelsUsedOn(lt).count(shimPin);
   };
-  auto spreadShimLTO = [&](int fromCol, bool forPacket) -> AIE::LogicalTileOp {
+  // fewestFirst ranks by (channels used, distance) instead.
+  auto spreadShimLTO = [&](int fromCol, bool forPacket,
+                           bool fewestFirst = false) -> AIE::LogicalTileOp {
     AIE::LogicalTileOp best = nullptr;
     std::pair<int, int> bestKey = {std::numeric_limits<int>::max(),
                                    std::numeric_limits<int>::max()};
@@ -3651,7 +3653,8 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
       int ltCol = ltoBucketCol(lt);
       int dist = (ltCol < 0 || fromCol < 0) ? shimDmaChannels
                                             : std::abs(ltCol - fromCol);
-      std::pair<int, int> key = {dist, used};
+      std::pair<int, int> key =
+          fewestFirst ? std::make_pair(used, dist) : std::make_pair(dist, used);
       if (key < bestKey) {
         best = lt;
         bestKey = key;
@@ -3663,6 +3666,15 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   AIE::LogicalTileOp tileLT = nullptr;
   if (isPacketFlowOp && isHostReadback && shimPin < 0)
     tileLT = spreadShimLTO(col, /*forPacket=*/true);
+  // A broadcast out of DDR has no column of its own either: its bucket column
+  // is only its first destination's. Taking that bucket stacks every such
+  // broadcast on one shim tile next to the column's own flows, and they then
+  // share its bandwidth while the other shim tiles idle. Take the existing
+  // shim LTO with the fewest channels in use instead, the nearest on a tie.
+  if (!tileLT && isBroadcastL3Put && isMM2S.value() && !isPacketFlowOp &&
+      shimPin < 0)
+    tileLT = spreadShimLTO(bucketCol, /*forPacket=*/false,
+                           /*fewestFirst=*/true);
   if (!tileLT)
     walkBucketLTOs([&](AIE::LogicalTileOp lt) {
       auto used = channelsUsedOn(lt);
