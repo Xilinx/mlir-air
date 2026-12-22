@@ -1206,9 +1206,14 @@ private:
   //===--------------------------------------------------------------------===//
 
   AliasAnalysis *aliasAnalysis = nullptr;
-  // provenNoAlias for the pairs of values asked about in the function being
-  // processed. Adding dependencies does not change which memrefs may alias.
-  llvm::DenseMap<std::pair<Value, Value>, bool> noAlias;
+  // provenNoAlias for pairs of values asked about in the function being
+  // processed, one pair per slot, chosen by hash: a pair replaces the one in
+  // its slot. Adding dependencies does not change which memrefs may alias.
+  struct NoAliasSlot {
+    Value a, b;
+    bool result = false;
+  };
+  SmallVector<NoAliasSlot> noAlias;
   // The ops this pass created, including the ones it rebuilt in their async
   // form.
   llvm::SmallPtrSet<Operation *, 32> created;
@@ -1368,8 +1373,13 @@ private:
   // Whether `a` and `b` are proven not to alias: by alias analysis, or as two
   // different arguments of a function (MLIR-AIR's assumption).
   bool provenNoAlias(Value a, Value b) {
-    if (auto it = noAlias.find({a, b}); it != noAlias.end())
-      return it->second;
+    if (noAlias.empty())
+      noAlias.resize(1u << 16);
+    NoAliasSlot &slot = noAlias[llvm::hash_combine(a.getAsOpaquePointer(),
+                                                   b.getAsOpaquePointer()) &
+                                (noAlias.size() - 1)];
+    if (slot.a == a && slot.b == b)
+      return slot.result;
     bool result = [&] {
       if (aliasAnalysis->alias(a, b).isNo())
         return true;
@@ -1380,10 +1390,7 @@ private:
       };
       return ra != rb && isFuncArg(ra) && isFuncArg(rb);
     }();
-    // Bounded: with many buffers, most pairs are asked about once.
-    if (noAlias.size() >= (1u << 16))
-      noAlias.clear();
-    noAlias[{a, b}] = result;
+    slot = NoAliasSlot{a, b, result};
     return result;
   }
 
@@ -2125,14 +2132,11 @@ private:
       if (kept.size() == deps.size())
         return;
       // Of a token listed twice, the last one stays.
+      llvm::DenseSet<Value> toKeep(kept.begin(), kept.end());
       SmallVector<Value> result;
-      for (Value dep : llvm::reverse(deps)) {
-        auto it = llvm::find(kept, dep);
-        if (it == kept.end())
-          continue;
-        kept.erase(it);
-        result.push_back(dep);
-      }
+      for (Value dep : llvm::reverse(deps))
+        if (toKeep.erase(dep))
+          result.push_back(dep);
       air::eraseAsyncDependencies(async, 0, deps.size());
       // Each token goes first: `result` is in reverse order.
       air::addAsyncDependencies(async, result);
