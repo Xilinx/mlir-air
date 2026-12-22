@@ -481,7 +481,11 @@ def _check_region(node, dst, dtype, expected=None):
         leaf = node.args[0].buffer
         ratio = node.args[0].element_dtype().bits // node.dtype.bits
         presented = tuple(leaf.shape[:-1]) + (leaf.shape[-1] * ratio,)
-        if _broadcast_offset(presented, dst.shape) is None:
+        # (one element is broadcast, then reinterpreted)
+        if (
+            math.prod(leaf.shape) != 1
+            and _broadcast_offset(presented, dst.shape) is None
+        ):
             raise ValueError(
                 f"shape mismatch in elementwise assignment: destination has "
                 f"shape {dst.shape} but the bitcast operand {leaf.shape} of "
@@ -963,6 +967,19 @@ def _require_aligned(start, at, lanes, bits, what):
         raise _misaligned_error(lanes, start.const, align * bits // 8, what)
 
 
+def _aligned(start, at, lanes, bits):
+    """Whether a vector access at `start + at` elements is aligned for every
+    value of the offsets in `start`."""
+    from ._index import coerce_index
+
+    start = coerce_index(start) + at
+    nbytes = lanes * bits // 8
+    align = _vector_alignment(lanes, bits) * 8 // bits
+    return not nbytes & (nbytes - 1) and all(
+        int(c) % align == 0 for c in list(start.terms.values()) + [start.const]
+    )
+
+
 def _require_vector_aligned(leaf, dst_shape, lanes, what, walks=True):
     """Raise if some trip of a nest over `dst_shape` reads or writes `leaf` with
     a misaligned `lanes`-wide access: when its first element is misaligned for
@@ -1016,7 +1033,7 @@ def _require_reads_aligned(node, dst_shape, width):
     if _is_repack(node):
         ratio = node.args[0].element_dtype().bits // node.dtype.bits
         leaf = node.args[0].buffer
-        if not isinstance(leaf, _FlatLeaf):
+        if not isinstance(leaf, _FlatLeaf) and math.prod(leaf.shape) != 1:
             _require_vector_aligned(
                 leaf, dst_shape, width // ratio, "read", walks=False
             )
@@ -1166,6 +1183,43 @@ def _emit_scatter(view, expr, flat, _flat_memref):
 
         def splat(run):
             return len(run) > 1 and at[run[1]] == at[run[0]]
+
+        # Strided lanes that lie within two vectors: the vectors around them
+        # read once, the lanes picked by one shuffle, rather than lane by
+        # lane. The read starts at the vector boundary below the first lane,
+        # which an offset that moves in whole vectors keeps where it is.
+        start = _view_start(v)
+        moves_in_vectors = all(int(c) % width == 0 for c in start.terms.values())
+        first = (start.const + min(at)) // width * width
+        span = -(-(start.const + max(at) + 1 - first) // width) * width
+        if (
+            len(runs) > 1
+            and all(len(run) == 1 for run in runs)
+            and moves_in_vectors
+            and span <= 2 * width
+            and math.prod(v.buffer.shape) % width == 0
+            and _aligned(start - start.const, first, span, region.ety.width)
+        ):
+            rel = first - start.const
+            key = ("span", rel, span)
+            if key not in reads:
+                addr = (
+                    vbase
+                    if not rel
+                    else _result(arith.AddIOp(vbase, _index_constant(rel)))
+                )
+                reads[key] = _result(
+                    transfer_read(
+                        VectorType.get([span], region.ety),
+                        vmem,
+                        [addr],
+                        _minor(1),
+                        region.pad,
+                        [True],
+                    )
+                )
+            whole = reads[key]
+            return _result(vector_shuffle(whole, whole, [a - rel for a in at]))
 
         for run in runs:
             key = (at[run[0]], len(run), splat(run))
@@ -2023,6 +2077,10 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
             )
         leaf = node.args[0].buffer
         src_region = _Region(source, lanes // ratio, True)
+        if math.prod(leaf.shape) == 1:
+            # One element: broadcast as any other one-element operand is, then
+            # reinterpreted.
+            return _result(vector_bitcast(vec_ty, load(leaf, ivs, src_region)))
         # Through `load`, not a transfer_read here: the destination shape and
         # the shared zero constant live in that closure, and so does the check
         # that the reinterpreted run lines up with a single trip of the nest.

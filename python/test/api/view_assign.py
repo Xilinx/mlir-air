@@ -166,6 +166,24 @@ def broadcast_element():
     print(build(body, widths=(16, 16)))
 
 
+# CHECK-LABEL: TEST: every_other_lane
+# Each half of the pairs is one read of the two vectors it lies in and one
+# shuffle, not a lane at a time.
+# CHECK: vector.transfer_read {{.*}} : memref<256xf32, 2 : i32>, vector<64xf32>
+# CHECK-NEXT: vector.shuffle {{.*}} [0, 2, 4, {{.*}}, 60, 62] : vector<64xf32>, vector<64xf32>
+# CHECK: vector.transfer_read {{.*}} : memref<256xf32, 2 : i32>, vector<64xf32>
+# CHECK: vector.shuffle {{.*}} [1, 3, 5, {{.*}}, 61, 63] : vector<64xf32>, vector<64xf32>
+# CHECK-NEXT: arith.addf {{.*}} : vector<32xf32>
+# CHECK-NOT: vector.extract
+@run
+def every_other_lane():
+    def body(d, s):
+        pairs = s.reshape(128, 2)
+        d[0:32] = pairs[0:32, 0] + pairs[0:32, 1]
+
+    print(build(body, dtypes=(f32, f32)))
+
+
 # CHECK-LABEL: TEST: f16_view_copy
 # CHECK-COUNT-2: vector.transfer_write {{.*}} vector<8xf16>
 @run
