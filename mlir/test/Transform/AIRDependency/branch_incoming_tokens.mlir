@@ -9,11 +9,13 @@
 
 // The ops in a branch op's regions keep the tokens from before the branch
 // op that they wait for, each listed once however many regions use it, and
-// each region yields a token that waits for its op.
+// each region yields a token that waits for its op. All the ops are async in
+// the input, so the pass orders none of them against another: the second
+// copy does not wait for the first.
 
 // CHECK-LABEL: sym_name = "scf_if"
 // CHECK: %[[T1:.*]] = "air.execute"() ({
-// CHECK: %[[T2:.*]] = "air.execute"(%[[T1]]) ({
+// CHECK: %[[T2:.*]] = "air.execute"() ({
 // CHECK: "scf.if"
 // CHECK: %[[A:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
 // CHECK: "air.wait_all"(%[[A]]) {id
@@ -21,7 +23,7 @@
 // CHECK: "air.wait_all"(%[[B]]) {id
 // CHECK-LABEL: sym_name = "affine_if"
 // CHECK: %[[T1:.*]] = "air.execute"() ({
-// CHECK: %[[T2:.*]] = "air.execute"(%[[T1]]) ({
+// CHECK: %[[T2:.*]] = "air.execute"() ({
 // CHECK: "affine.if"
 // CHECK: %[[A:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
 // CHECK: "air.wait_all"(%[[A]]) {id
@@ -29,7 +31,7 @@
 // CHECK: "air.wait_all"(%[[B]]) {id
 // CHECK-LABEL: sym_name = "index_switch"
 // CHECK: %[[T1:.*]] = "air.execute"() ({
-// CHECK: %[[T2:.*]] = "air.execute"(%[[T1]]) ({
+// CHECK: %[[T2:.*]] = "air.execute"() ({
 // CHECK: "scf.index_switch"
 // CHECK: %[[A:.*]] = "air.execute"(%[[T1]], %[[T2]]) ({
 // CHECK: "air.wait_all"(%[[A]]) {id

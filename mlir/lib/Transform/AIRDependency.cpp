@@ -23,9 +23,11 @@
 // earlier iteration depends on that token. The body of a hierarchy op is
 // ordered on its own.
 //
-// An op already async in the input keeps its dependencies and is ordered like
-// the others. An op that is not async and uses an air.execute's result waits
-// for that execute with a blocking air.wait_all.
+// An op already async in the input keeps its dependencies. It is ordered
+// against the ops the pass makes async as they are against each other, but not
+// against other ops async in the input: those are ordered only by the tokens
+// the input gives them. An op that is not async and uses an air.execute's
+// result waits for that execute with a blocking air.wait_all.
 //
 // Assumptions: the memref arguments of a function do not alias, a func.call
 // accesses only its memref operands, and an op without known memory effects
@@ -471,6 +473,8 @@ struct Access {
   SmallVector<OpFoldResult> offsets, sizes, strides;
   Operation *endpoint = nullptr;
   bool onChannel = false;
+  // Made by an op that is async in the input.
+  bool fromAsyncOp = false;
 };
 
 // An async op, loop or branch after the rewrite, with the accesses that later
@@ -1215,6 +1219,14 @@ private:
 
   // Collects the accesses of `op` and of the ops nested in it.
   void collectAccesses(Operation *op, SmallVectorImpl<Access> &out) {
+    size_t first = out.size();
+    collectOwnAndNestedAccesses(op, out);
+    if (isInputAsync(op))
+      for (Access &access : llvm::drop_begin(out, first))
+        access.fromAsyncOp = true;
+  }
+  void collectOwnAndNestedAccesses(Operation *op,
+                                   SmallVectorImpl<Access> &out) {
     if (auto chan = dyn_cast<air::ChannelInterface>(op)) {
       bool isGet = isa<air::ChannelGetOp>(op);
       appendPatternAccess(chan.getMemref(), /*writes=*/isGet,
@@ -1418,18 +1430,28 @@ private:
   }
 
   // The tokens of the nodes in `earlier`, and of the earlier iterations of the
-  // enclosing loops, that `accesses` conflict with.
+  // enclosing loops, that `accesses` conflict with. For an op async in the
+  // input (`async`), the accesses of other ops async in the input do not
+  // count: two async ops are ordered only by the tokens the input gives them.
   void collectConflictDeps(ArrayRef<Node> earlier, ArrayRef<Access> accesses,
-                           SetVector<Value> &deps) {
+                           SetVector<Value> &deps, bool async) {
     if (accesses.empty())
       return;
+    auto conflicts = [&](ArrayRef<Access> others, bool sameIteration) {
+      return llvm::any_of(others, [&](const Access &other) {
+        if (async && other.fromAsyncOp)
+          return false;
+        return llvm::any_of(accesses, [&](const Access &access) {
+          return conflict(other, access, sameIteration);
+        });
+      });
+    };
     for (const Node &node : earlier)
-      if (node.token && !node.accesses.empty() &&
-          conflict(node.accesses, accesses, /*sameIteration=*/true))
+      if (node.token && conflicts(node.accesses, /*sameIteration=*/true))
         deps.insert(node.token);
     for (const Carried &c : carriedLoops) {
       carriedLoop = c.loop;
-      if (conflict(accesses, c.accesses, /*sameIteration=*/false))
+      if (conflicts(c.accesses, /*sameIteration=*/false))
         deps.insert(c.token);
       carriedLoop = nullptr;
     }
@@ -1447,8 +1469,9 @@ private:
   }
 
   // The tokens of the air.execute ops whose results `op` uses, directly or
-  // through ops that are not async (index arithmetic, views).
-  void collectDataDeps(Operation *op, SetVector<Value> &deps) {
+  // through ops that are not async (index arithmetic, views). For an op async
+  // in the input (`async`), not those of air.execute ops async in the input.
+  void collectDataDeps(Operation *op, SetVector<Value> &deps, bool async) {
     llvm::SetVector<Value> used;
     if (auto exec = dyn_cast<air::ExecuteOp>(op))
       getUsedValuesDefinedAbove(exec.getRegion(), used);
@@ -1464,7 +1487,8 @@ private:
       if (!def)
         continue;
       if (auto exec = dyn_cast<air::ExecuteOp>(def)) {
-        deps.insert(exec.getAsyncToken());
+        if (!async || !isInputAsync(exec))
+          deps.insert(exec.getAsyncToken());
         continue;
       }
       if (air::isAsyncOp(def) || def->getNumRegions())
@@ -1705,8 +1729,8 @@ private:
       if (created.contains(op)) {
         SmallVector<Access> accesses = getAccesses(op);
         SetVector<Value> deps;
-        collectConflictDeps(earlier, accesses, deps);
-        collectDataDeps(op, deps);
+        collectConflictDeps(earlier, accesses, deps, /*async=*/false);
+        collectDataDeps(op, deps, /*async=*/false);
         addResultLifetimeDeps(op, deps);
         addDeps(op, deps);
         local.push_back(Node{air::getAsyncTokenFromOp(op), accesses});
@@ -1739,10 +1763,10 @@ private:
     return success();
   }
 
-  // An op async in the input keeps its dependencies, and is ordered like the
-  // others: it depends on the earlier ops it conflicts with, and the later ops
-  // that conflict with it depend on it. A loop or branch async in the input
-  // must cover the work inside it.
+  // An op async in the input keeps its dependencies, and is ordered against
+  // the ops the pass makes async: it depends on the earlier ones it conflicts
+  // with, and the later ones that conflict with it depend on it. A loop or
+  // branch async in the input must cover the work inside it.
   LogicalResult processInputAsync(Operation *op, ArrayRef<Node> earlier,
                                   SmallVectorImpl<Node> &local) {
     Value token = air::getAsyncTokenFromOp(op);
@@ -1763,8 +1787,8 @@ private:
     if (isa<air::AsyncOpInterface>(op)) {
       SmallVector<Access> accesses = getAccesses(op);
       SetVector<Value> deps;
-      collectConflictDeps(earlier, accesses, deps);
-      collectDataDeps(op, deps);
+      collectConflictDeps(earlier, accesses, deps, /*async=*/true);
+      collectDataDeps(op, deps, /*async=*/true);
       addResultLifetimeDeps(op, deps);
       addDeps(op, deps);
       local.push_back(Node{token, accesses});
@@ -1782,8 +1806,8 @@ private:
     SmallVector<Access> accesses = getAccesses(op);
     if (air::getAsyncTokenFromOp(op)) {
       SetVector<Value> deps;
-      collectConflictDeps(earlier, accesses, deps);
-      collectDataDeps(op, deps);
+      collectConflictDeps(earlier, accesses, deps, isInputAsync(op));
+      collectDataDeps(op, deps, isInputAsync(op));
       addDeps(op, deps);
     }
     // The body is isolated from above: it is ordered on its own.

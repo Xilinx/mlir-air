@@ -245,8 +245,9 @@ def AIRDependency : Pass<"air-dependency", "ModuleOp"> {
     before the loop go through the loop's initial token. The body of a
     hierarchy op is ordered on its own.
 
-    An op already async in the input keeps its dependencies and is ordered
-    like the others. An op that is not async and uses an `air.execute`'s
+    An op already async in the input keeps its dependencies. It is ordered
+    against the ops the pass makes async, but not against other ops async in
+    the input: those are ordered only by the tokens the input gives them. An op that is not async and uses an `air.execute`'s
     result waits for that execute with a blocking `air.wait_all`.
 
     The pass assumes that the memref arguments of a function do not alias,
