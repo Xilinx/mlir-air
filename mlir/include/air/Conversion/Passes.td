@@ -344,6 +344,12 @@ def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
   let options = [
     Option<"clDevice", "device", "std::string", /*default=*/"\"npu2\"",
            "AIE device to target.">,
+    Option<"clOutputElf", "output-elf", "bool", /*default=*/"false",
+           "Target a full ELF: the runtime sequence is renamed "
+           "<device>_sequence and a device named main runs it.">,
+    Option<"clStackSize", "stack-size", "unsigned", /*default=*/"2048",
+           "Stack size of each core, unless its herd asks for one "
+           "(stack_size).">,
   ];
 }
 

@@ -1437,6 +1437,10 @@ static LogicalResult runAieCompilation() {
   if (direct && !isAIE4 && traceSize == 0) {
     std::string pipeline =
         "builtin.module(air-to-aie-direct{device=" + deviceName.getValue() +
+        " output-elf=" + (outputFormat == OF_elf ? "true" : "false") +
+        (stackSize.getNumOccurrences() > 0
+             ? " stack-size=" + std::to_string(stackSize.getValue())
+             : std::string()) +
         "})";
     if (failed(runPassPipeline(pipeline, placedModule.get())))
       return failure();

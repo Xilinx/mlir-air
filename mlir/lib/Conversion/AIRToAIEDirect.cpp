@@ -36,6 +36,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "air/Conversion/AIRToAIEDirect.h"
+#include "air/Conversion/AIRToAIECalls.h"
 #include "air/Dialect/AIR/AIRDialect.h"
 
 #include "aie/Dialect/AIE/IR/AIEDialect.h"
@@ -45,6 +46,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -411,15 +413,28 @@ struct ShimTask {
 /// A memtile buffer and the ops on it, in program order.
 struct L2Buf {
   memref::AllocOp alloc;
-  SmallVector<air::ChannelInterface> fills, drains;
+  /// Per round of use: fills, then drains.
+  int fills = 0, drains = 0;
+  /// Several fills (drains) on more than one channel: each gets its own lock
+  /// pair, as a counting lock would let one channel take another's turn.
+  bool fillPairs = false, drainPairs = false;
   int mem = -1; // memtile column
 };
 
 /// The memtile end of a stream: its ops in program order.
+/// One BD of a memtile end: its buffer, access pattern, and which fill (or
+/// drain) of the buffer's round it is.
+struct L2Op {
+  unsigned first;
+  Pattern second;
+  int k = 0;
+};
+
 struct L2End {
   std::string sub;
   bool fill;
-  SmallVector<std::pair<unsigned, air::ChannelInterface>> ops; // (buffer, op)
+  /// One period of its BDs.
+  SmallVector<L2Op> ops;
   int mem = -1, ch = -1;
 };
 
@@ -519,8 +534,10 @@ LogicalResult flatten(Block &blk, const Env &env,
 
 class Lowering {
 public:
-  Lowering(ModuleOp module, AIE::AIEDevice device)
-      : module(module), device(device), tm(AIE::getTargetModel(device)) {}
+  Lowering(ModuleOp module, AIE::AIEDevice device, bool outputElf,
+           unsigned stackSize)
+      : module(module), device(device), tm(AIE::getTargetModel(device)),
+        outputElf(outputElf), stackSize(stackSize) {}
 
   /// Build the model; on failure, the reason.
   std::optional<std::string> analyze();
@@ -557,6 +574,8 @@ private:
   ModuleOp module;
   AIE::AIEDevice device;
   const AIE::AIETargetModel &tm;
+  bool outputElf;
+  unsigned stackSize;
   Model m;
   llvm::StringMap<air::ChannelOp> chanDecl;
   llvm::StringMap<Sub> subs;
@@ -664,7 +683,8 @@ std::optional<std::string> Lowering::analyzeStructure() {
       continue;
     }
     if (isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
-            arith::ConstantOp, air::SegmentTerminatorOp>(op))
+            arith::ConstantOp, air::SegmentTerminatorOp, scf::ForOp,
+            affine::AffineApplyOp>(op))
       continue;
     return "segment body op " + op.getName().getStringRef().str();
   }
@@ -688,6 +708,11 @@ std::optional<std::string> Lowering::analyzeStructure() {
   WalkResult hw = m.herd.getBody().walk([&](Operation *op) {
     if (isa<scf::IfOp, scf::ParallelOp, scf::IndexSwitchOp, scf::WhileOp,
             air::HerdOp, air::SegmentOp>(op))
+      return WalkResult::interrupt();
+    // AIR ops the core lowering knows; any other one stays unlowered.
+    if (op->getDialect() && op->getDialect()->getNamespace() == "air" &&
+        !isa<air::ExecuteOp, air::ExecuteTerminatorOp, air::WaitAllOp,
+             air::ChannelGetOp, air::ChannelPutOp, air::HerdTerminatorOp>(op))
       return WalkResult::interrupt();
     if (auto call = dyn_cast<func::CallOp>(op)) {
       auto callee =
@@ -718,50 +743,147 @@ std::optional<std::string> Lowering::analyzeStructure() {
 }
 
 std::optional<std::string> Lowering::analyzeL2() {
+  // The segment's channel ops as one execution runs them: loops with
+  // constant bounds unrolled, each op with its loop ids.
+  struct Inst {
+    air::ChannelInterface op;
+    Env env;
+  };
+  SmallVector<Inst> insts;
+  constexpr size_t maxInsts = 1 << 14;
+  std::optional<std::string> err;
+  Env env;
+  std::function<void(Block &)> run = [&](Block &blk) {
+    for (Operation &op : blk) {
+      if (err)
+        return;
+      if (auto ci = dyn_cast<air::ChannelInterface>(op)) {
+        insts.push_back({ci, env});
+        if (insts.size() > maxInsts)
+          err = "segment program too long to unroll";
+        continue;
+      }
+      if (auto f = dyn_cast<scf::ForOp>(op)) {
+        auto lb = evalIndex(f.getLowerBound(), env);
+        auto ub = evalIndex(f.getUpperBound(), env);
+        auto st = evalIndex(f.getStep(), env);
+        if (!lb || !ub || !st || *st <= 0) {
+          err = "segment loop bounds not constant";
+          return;
+        }
+        for (int64_t i = *lb; i < *ub; i += *st) {
+          env[f.getInductionVar()] = i;
+          run(*f.getBody());
+        }
+        env.erase(f.getInductionVar());
+        continue;
+      }
+      if (isa<air::HerdOp, air::ExecuteOp, air::WaitAllOp, arith::ConstantOp,
+              affine::AffineApplyOp, scf::YieldOp, air::SegmentTerminatorOp>(
+              op))
+        continue;
+      err = "segment body op " + op.getName().getStringRef().str();
+      return;
+    }
+  };
+  run(m.segment.getBody().front());
+  if (err)
+    return err;
+  // Per buffer, the sequence of fills and drains; per subchannel, its BDs.
   llvm::DenseMap<Operation *, unsigned> bufIdx;
-  Env none;
-  for (Operation &op : m.segment.getBody().front()) {
-    auto ci = dyn_cast<air::ChannelInterface>(op);
-    if (!ci)
-      continue;
-    auto a = allocOf(ci.getMemref());
+  SmallVector<std::string> useSeq;           // per buffer: 'f'/'d'
+  SmallVector<std::pair<int, int>> roundPos; // per buffer: fills, drains seen
+  SmallVector<std::pair<llvm::StringSet<>, llvm::StringSet<>>> subsOf;
+  llvm::MapVector<StringRef, SmallVector<L2Op>> seqs;
+  for (Inst &in : insts) {
+    auto a = allocOf(in.op.getMemref());
     if (!a)
       return std::string("memtile channel op not on an allocated buffer");
     auto [it, fresh] = bufIdx.try_emplace(a, m.l2bufs.size());
     if (fresh) {
       if (!cast<MemRefType>(a.getType()).hasStaticShape())
         return std::string("memtile buffer of dynamic shape");
-      m.l2bufs.push_back({a, {}, {}});
+      m.l2bufs.push_back({a});
+      useSeq.push_back("");
+      roundPos.push_back({0, 0});
+      subsOf.emplace_back();
     }
-    L2Buf &b = m.l2bufs[it->second];
-    bool fill = isa<air::ChannelGetOp>(op);
-    if (fill && !b.drains.empty())
-      return std::string("memtile buffer filled after a drain");
-    (fill ? b.fills : b.drains).push_back(ci);
-    if (!bdPattern(ci, none))
+    bool fill = isa<air::ChannelGetOp>(in.op.getOperation());
+    useSeq[it->second] += fill ? 'f' : 'd';
+    // Position within the buffer's round: a fill after a drain starts one.
+    auto &rp = roundPos[it->second];
+    if (fill && rp.second > 0)
+      rp = {0, 0};
+    int kk = fill ? rp.first++ : rp.second++;
+    auto p = bdPattern(in.op, in.env);
+    if (!p)
       return std::string("memtile access pattern not constant");
-    auto s = subOf(ci, none);
+    auto s = subOf(in.op, in.env);
     if (!s)
       return std::string("memtile subchannel index not constant");
     StringRef k = internSub(*s);
     L2End &e = m.l2ends[k];
-    if (e.ops.empty()) {
+    if (e.sub.empty()) {
       e.sub = k.str();
       e.fill = fill;
     } else if (e.fill != fill) {
       return "@" + k.str() + " both sent and received at a memtile";
     }
-    e.ops.push_back({it->second, ci});
+    seqs[k].push_back({it->second, *p, kk});
+    (fill ? subsOf[it->second].first : subsOf[it->second].second).insert(k);
     auto &lv = fill ? m.recvLevel : m.sendLevel;
     if (auto l = lv.find(k); l != lv.end() && l->second != Level::L2)
       return "@" + k.str() + " one end at two levels";
     lv[k] = Level::L2;
   }
-  for (L2Buf &b : m.l2bufs) {
-    if (b.fills.empty() || b.drains.empty())
+  // A buffer is used in rounds: f fills, then d drains, repeated.
+  for (auto [b, seq] : llvm::enumerate(useSeq)) {
+    size_t f = seq.find('d');
+    if (f == std::string::npos || f == 0)
       return std::string("memtile buffer without both a fill and a drain");
-    if (b.fills.size() > 1 && b.drains.size() > 1)
+    size_t round = seq.find('f', f);
+    if (round == std::string::npos)
+      round = seq.size();
+    if (seq.size() % round)
+      return std::string("memtile buffer used in uneven rounds");
+    for (size_t i = 0; i < seq.size(); ++i)
+      if (seq[i] != seq[i % round])
+        return std::string("memtile buffer used in uneven rounds");
+    L2Buf &lb = m.l2bufs[b];
+    lb.fills = f;
+    lb.drains = round - f;
+    if (lb.fills > 1 && lb.drains > 1)
       return std::string("memtile buffer filled and drained several times");
+    lb.fillPairs = lb.fills > 1 && (subsOf[b].first.size() > 1 ||
+                                    lb.fills > (int)tm.getMaxLockValue());
+    lb.drainPairs = lb.drains > 1 && (subsOf[b].second.size() > 1 ||
+                                      lb.drains > (int)tm.getMaxLockValue());
+  }
+  // Each end's BDs: the shortest period of its sequence.
+  auto same = [](const L2Op &x, const L2Op &y) {
+    if (x.first != y.first || x.k != y.k ||
+        x.second.offset != y.second.offset || x.second.len != y.second.len ||
+        x.second.dims.size() != y.second.dims.size())
+      return false;
+    for (auto [a, b] : llvm::zip(x.second.dims, y.second.dims))
+      if (a.size != b.size || a.stride != b.stride)
+        return false;
+    return true;
+  };
+  for (auto &[k, seq] : seqs) {
+    size_t n = seq.size(), period = n;
+    for (size_t p = 1; p < n; ++p) {
+      if (n % p)
+        continue;
+      bool ok = true;
+      for (size_t i = p; i < n && ok; ++i)
+        ok = same(seq[i], seq[i % p]);
+      if (ok) {
+        period = p;
+        break;
+      }
+    }
+    m.l2ends[k].ops.assign(seq.begin(), seq.begin() + period);
   }
   return std::nullopt;
 }
@@ -1040,9 +1162,19 @@ std::optional<std::string> Lowering::analyzeShim() {
           int64_t lim = limitOf(i, inner);
           if (inner[i].size <= lim)
             continue;
+          // The largest factor within the wrap limit whose outer step also fits
+          // the step field; failing that, the largest within the wrap limit.
+          auto stepOk = [&](int64_t f) {
+            return inner[i].stride * f * elemBytes / 4 <= stepMax;
+          };
           int64_t f = lim;
-          while (f > 1 && inner[i].size % f)
+          while (f > 1 && (inner[i].size % f || !stepOk(f)))
             --f;
+          if (f <= 1) {
+            f = lim;
+            while (f > 1 && inner[i].size % f)
+              --f;
+          }
           if (f <= 1)
             return fail("host transfer dim too large to factor");
           Dim o{inner[i].size / f, inner[i].stride * f};
@@ -1216,6 +1348,21 @@ std::optional<std::string> Lowering::analyzeStreams() {
 
 std::optional<std::string> Lowering::place() {
   int cols = tm.columns();
+  // BDs an end needs: a BD that waits for (or frees) several lock pairs
+  // comes with a sync BD for each other pair before and after it.
+  auto bdCount = [&](L2End &e) {
+    unsigned n = 0;
+    for (L2Op &o : e.ops) {
+      L2Buf &lb = m.l2bufs[o.first];
+      if (e.fill && lb.drainPairs)
+        n += 2 * lb.drains - 1;
+      else if (!e.fill && lb.fillPairs)
+        n += 2 * lb.fills - 1;
+      else
+        n += 1;
+    }
+    return n;
+  };
   // The other ends of a stream end.
   llvm::StringMap<SmallVector<StringRef>> partners;
   for (auto &[s, rs] : m.streams)
@@ -1257,8 +1404,8 @@ std::optional<std::string> Lowering::place() {
     return parent[x] == x ? x : parent[x] = find(parent[x]);
   };
   for (auto &[_, e] : m.l2ends)
-    for (auto &[b, op] : e.ops)
-      parent[find(b)] = find(e.ops.front().first);
+    for (L2Op &o : e.ops)
+      parent[find(o.first)] = find(e.ops.front().first);
   int memRow = -1;
   for (int r = 0; r < tm.rows() && memRow < 0; ++r)
     if (tm.isMemTile(0, r))
@@ -1310,7 +1457,12 @@ std::optional<std::string> Lowering::place() {
       if (u.bytes + bytes > (int64_t)tm.getMemTileSize())
         continue;
       u.bytes += bytes;
-      u.locks += 2 * bufs.size();
+      for (unsigned b : bufs) {
+        L2Buf &lb = m.l2bufs[b];
+        u.locks +=
+            2 * ((lb.fillPairs || lb.drainPairs) ? std::max(lb.fills, lb.drains)
+                                                 : 1);
+      }
       if (u.locks > tm.getNumLocks(c, memRow))
         continue;
       bool ok = true;
@@ -1326,7 +1478,7 @@ std::optional<std::string> Lowering::place() {
         uint32_t pool = tm.getBdPoolId(c, memRow, ch,
                                        e.fill ? AIE::DMAChannelDir::S2MM
                                               : AIE::DMAChannelDir::MM2S);
-        u.bds[pool] += e.ops.size();
+        u.bds[pool] += bdCount(e);
         if (u.bds[pool] > tm.getNumBDsInPool(c, memRow, pool)) {
           ok = false;
           break;
@@ -1352,7 +1504,7 @@ std::optional<std::string> Lowering::place() {
       unsigned nbd = 0;
       for (StringRef k : groupEnds[g]) {
         (m.l2ends[k].fill ? s2mm : mm2s)++;
-        nbd += m.l2ends[k].ops.size();
+        nbd += bdCount(m.l2ends[k]);
       }
       return "memtile buffers do not fit (" + std::to_string(bufs.size()) +
              " buffers, " + std::to_string(bytes) + " bytes, " +
@@ -1405,6 +1557,8 @@ struct DmaChain {
     Value rel;
     int relVal;
     Pattern pat;
+    /// T14: the acquire is present but disabled.
+    bool acqDisabled = false;
   };
   SmallVector<Bd> bds;
 };
@@ -1430,8 +1584,10 @@ void emitChains(OpBuilder &b, Location loc, Region &region,
     for (unsigned i = 0; i < ch.bds.size(); ++i) {
       const DmaChain::Bd &bd = ch.bds[i];
       b.setInsertionPointToEnd(bdBlocks[i]);
-      AIE::UseLockOp::create(b, loc, bd.acq,
-                             AIE::LockAction::AcquireGreaterEqual, bd.acqVal);
+      auto acq = AIE::UseLockOp::create(
+          b, loc, bd.acq, AIE::LockAction::AcquireGreaterEqual, bd.acqVal);
+      if (bd.acqDisabled)
+        acq->setAttr("acq_en", b.getBoolAttr(false));
       if (bd.pat.dims.empty()) {
         AIE::DMABDOp::create(b, loc, bd.buf, bd.pat.offset, bd.pat.len);
       } else {
@@ -1462,16 +1618,19 @@ void Lowering::emit() {
   auto dev = AIE::DeviceOp::create(b, loc, AIE::AIEDeviceAttr::get(ctx, device),
                                    segName, nullptr);
   dev.getRegion().emplaceBlock();
+  // Cores compute with 32-bit indices.
+  dev->setAttr(DLTIDialect::kDataLayoutAttrName,
+               DataLayoutSpecAttr::get(
+                   ctx, {DataLayoutEntryAttr::get(b.getIndexType(),
+                                                  b.getI64IntegerAttr(32))}));
   b.setInsertionPointToStart(&dev.getRegion().front());
   Type idx = b.getIndexType();
 
-  // Kernel declarations the cores call.
   llvm::SmallPtrSet<Operation *, 4> callees;
   m.herd.walk([&](func::CallOp call) {
     if (auto f =
             module.lookupSymbol<func::FuncOp>(call.getCalleeAttr().getAttr()))
-      if (callees.insert(f).second)
-        b.clone(*f);
+      callees.insert(f);
   });
 
   llvm::DenseMap<std::pair<int, int>, AIE::TileOp> tiles;
@@ -1512,44 +1671,61 @@ void Lowering::emit() {
   };
 
   // Memtile buffers and their lock pairs.
-  struct BufLocks {
-    Value buf, prod, cons;
-    int fillAcq, fillRel, drainAcq, drainRel;
-  };
   int memRow = m.dst.empty() ? 1 : 1;
   for (int r = 0; r < tm.rows(); ++r)
     if (tm.isMemTile(0, r)) {
       memRow = r;
       break;
     }
-  SmallVector<BufLocks> l2;
+  // Per buffer: a counting pair, or a pair per fill (drain) of a round.
+  struct BufPairs {
+    Value buf;
+    SmallVector<Value> prod, cons;
+  };
+  SmallVector<BufPairs> l2;
   for (L2Buf &lb : m.l2bufs) {
     AIE::TileOp t = tile(lb.mem, memRow);
-    int F = lb.fills.size(), D = lb.drains.size();
-    BufLocks bl;
-    bl.buf = buffer(t, cast<MemRefType>(lb.alloc.getType()));
-    bl.prod = lock(t, F * D);
-    bl.cons = lock(t, 0);
-    bl.fillAcq = D;
-    bl.fillRel = D;
-    bl.drainAcq = F;
-    bl.drainRel = F;
-    l2.push_back(bl);
+    BufPairs bp;
+    bp.buf = buffer(t, cast<MemRefType>(lb.alloc.getType()));
+    int n = (lb.fillPairs || lb.drainPairs) ? std::max(lb.fills, lb.drains) : 1;
+    int init = n > 1 ? 1 : lb.fills * lb.drains;
+    for (int i = 0; i < n; ++i) {
+      bp.prod.push_back(lock(t, init));
+      bp.cons.push_back(lock(t, 0));
+    }
+    l2.push_back(bp);
   }
   // Memtile chains, per memtile.
   std::map<int, SmallVector<DmaChain>> memChains;
-  Env none;
   for (auto &[k, e] : m.l2ends) {
     DmaChain c{
         e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, e.ch, {}};
-    for (auto &[bi, op] : e.ops) {
-      BufLocks &bl = l2[bi];
-      Pattern p = *bdPattern(op, none);
-      if (e.fill)
-        c.bds.push_back({bl.prod, bl.fillAcq, bl.buf, bl.cons, bl.fillRel, p});
-      else
-        c.bds.push_back(
-            {bl.cons, bl.drainAcq, bl.buf, bl.prod, bl.drainRel, p});
+    for (L2Op &o : e.ops) {
+      L2Buf &lb = m.l2bufs[o.first];
+      BufPairs &bp = l2[o.first];
+      Pattern empty;
+      // This side's own pair, and whether it must wait for (and free) the
+      // other side's several pairs.
+      bool otherPairs = e.fill ? lb.drainPairs : lb.fillPairs;
+      bool ownPairs = e.fill ? lb.fillPairs : lb.drainPairs;
+      SmallVector<Value> &mine = e.fill ? bp.prod : bp.cons;
+      SmallVector<Value> &theirs = e.fill ? bp.cons : bp.prod;
+      if (otherPairs) {
+        int n = mine.size();
+        for (int i = 1; i < n; ++i)
+          c.bds.push_back({mine[i], 1, bp.buf, theirs[i], 0, empty});
+        c.bds.push_back({mine[0], 1, bp.buf, theirs[0], 1, o.second});
+        for (int i = 1; i < n; ++i) {
+          DmaChain::Bd sync{mine[i], 1, bp.buf, theirs[i], 1, empty};
+          sync.acqDisabled = true;
+          c.bds.push_back(sync);
+        }
+      } else if (ownPairs) {
+        c.bds.push_back({mine[o.k], 1, bp.buf, theirs[o.k], 1, o.second});
+      } else {
+        int acqV = e.fill ? lb.drains : lb.fills;
+        c.bds.push_back({mine[0], acqV, bp.buf, theirs[0], acqV, o.second});
+      }
     }
     memChains[e.mem].push_back(std::move(c));
   }
@@ -1635,6 +1811,10 @@ void Lowering::emit() {
     auto core = AIE::CoreOp::create(b, loc, tile(c.col, c.row));
     if (linkWith)
       core->setAttr("link_with", linkWith);
+    if (auto st = m.herd->getAttrOfType<IntegerAttr>("stack_size"))
+      core.setStackSize(st.getInt());
+    else
+      core.setStackSize(stackSize);
     OpBuilder::InsertionGuard g(b);
     Block *entry = b.createBlock(&core.getBody());
     Block *body = b.createBlock(&core.getBody());
@@ -1746,9 +1926,11 @@ void Lowering::emit() {
 
   // Runtime sequence.
   {
+    // A full ELF runs the device's sequence from a device named main.
+    std::string seqName = outputElf ? (segName.getValue() + "_sequence").str()
+                                    : m.func.getSymName().str();
     auto seq = AIE::RuntimeSequenceOp::create(
-        b, loc, b.getStringAttr(m.func.getSymName()), nullptr, nullptr, nullptr,
-        nullptr);
+        b, loc, b.getStringAttr(seqName), nullptr, nullptr, nullptr, nullptr);
     OpBuilder::InsertionGuard g(b);
     Block *sb = b.createBlock(&seq.getBody());
     for (Type t : m.func.getArgumentTypes())
@@ -1807,6 +1989,40 @@ void Lowering::emit() {
   b.setInsertionPointToEnd(&dev.getRegion().front());
   AIE::EndOp::create(b, loc);
 
+  // Kernel calls: declared in the device as external kernels take them.
+  dev.walk([&](func::CallOp call) {
+    auto core = call->getParentOfType<AIE::CoreOp>();
+    auto fn = dev.lookupSymbol<func::FuncOp>(call.getCallee());
+    if (!fn)
+      fn = air::declareExternalCallee(dev, core, call.getCallee(),
+                                      call.getCalleeType());
+    air::matchCallToCallee(call, fn);
+  });
+
+  if (outputElf) {
+    b.setInsertionPointToEnd(module.getBody());
+    auto mainDev =
+        AIE::DeviceOp::create(b, loc, device, "main", FlatSymbolRefAttr());
+    Block *mb = b.createBlock(&mainDev.getRegion());
+    b.setInsertionPointToStart(mb);
+    auto mainSeq = AIE::RuntimeSequenceOp::create(
+        b, loc, b.getStringAttr(m.func.getSymName()), nullptr, nullptr, nullptr,
+        nullptr);
+    Block *msb = b.createBlock(&mainSeq.getBody());
+    for (Type t : m.func.getArgumentTypes())
+      msb->addArgument(t, loc);
+    b.setInsertionPointToStart(msb);
+    auto cfg = AIEX::ConfigureOp::create(
+        b, loc, FlatSymbolRefAttr::get(ctx, segName), AIEX::ExpandModeAttr());
+    b.createBlock(&cfg.getBody());
+    AIEX::RunOp::create(
+        b, loc,
+        FlatSymbolRefAttr::get(ctx, (segName.getValue() + "_sequence").str()),
+        SmallVector<Value>(msb->getArguments()));
+    b.setInsertionPointToEnd(mb);
+    AIE::EndOp::create(b, loc);
+  }
+
   // The AIR program is replaced by the device.
   m.func.erase();
   for (auto ch : llvm::make_early_inc_range(module.getOps<air::ChannelOp>()))
@@ -1821,7 +2037,7 @@ struct AIRToAIEDirectPass
   using AIRToAIEDirectBase::AIRToAIEDirectBase;
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AIE::AIEDialect, AIEX::AIEXDialect, cf::ControlFlowDialect,
-                    scf::SCFDialect, arith::ArithDialect>();
+                    scf::SCFDialect, arith::ArithDialect, DLTIDialect>();
   }
   void runOnOperation() override {
     ModuleOp module = getOperation();
@@ -1830,7 +2046,7 @@ struct AIRToAIEDirectPass
       module.emitError("unknown device ") << clDevice;
       return signalPassFailure();
     }
-    Lowering l(module, *dev);
+    Lowering l(module, *dev, clOutputElf, clStackSize);
     if (auto reason = l.analyze()) {
       module->setAttr(kUnsupported,
                       StringAttr::get(module.getContext(),

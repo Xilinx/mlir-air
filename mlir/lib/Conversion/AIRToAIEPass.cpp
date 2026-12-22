@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "air/Conversion/AIRToAIECalls.h"
 #include "air/Conversion/AIRToAIESchedulingUtils.h"
 #include "air/Dialect/AIR/AIRDialect.h"
 #include "air/Dialect/AIRRt/AIRRtDialect.h"
@@ -558,9 +559,8 @@ static void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
 // A declaration in `device` of the external function `name`, called with
 // `callType`. Memref layouts are dropped: external kernels take bare pointers.
 // LLVM intrinsics (`llvm.*`) are declared as they are.
-static func::FuncOp declareExternalCallee(AIE::DeviceOp device,
-                                          AIE::CoreOp core, StringRef name,
-                                          FunctionType callType) {
+func::FuncOp declareExternalCallee(AIE::DeviceOp device, AIE::CoreOp core,
+                                   StringRef name, FunctionType callType) {
   SmallVector<Type> inputs;
   for (Type t : callType.getInputs()) {
     auto m = dyn_cast<MemRefType>(t);
@@ -594,7 +594,7 @@ static func::FuncOp declareExternalCallee(AIE::DeviceOp device,
 
 // Casts the operands of `call`, and its results back, where their types
 // differ from `fn`'s in layout or memory space.
-static void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
+void matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   FunctionType fnType = fn.getFunctionType();
   OpBuilder b(call);
   SmallVector<Value> newOperands;
