@@ -73,6 +73,10 @@ class Scratch:
         if n > 1:
             # the row group's paths while its block is worked on
             self.acc = buf(n * 2 * ROWS, f32, 32)
+        # the column sums' limbs, and the scales and mins as bf16
+        self.th = buf(n * GROUPS * ROWS, bf16, 32)
+        self.tl = buf(n * GROUPS * ROWS, bf16, 32)
+        self.sv, self.mv = buf(GROUPS * ROWS, bf16, 32), buf(GROUPS * ROWS, bf16, 32)
 
 
 def _group_sums(sc):
@@ -122,26 +126,49 @@ def _col_sums(g, w, sc):
     for t in range(n):
         at = ROWS * (GROUPS * t + g)
         sc.ts[at : at + ROWS] = sc.tt[ROWS * t : ROWS * t + ROWS]
+    if n == 1:
+        # the scale paths' operands, here where the loop has room for them
+        sc.th[ROWS * g : ROWS * g + ROWS] = _bf(sc.tt[:])
+        sc.tl[ROWS * g : ROWS * g + ROWS] = _lo(sc.tt[:])
+        _bytes_of(g, w, sc)
+
+
+def _bytes_of(g, w, sc):
+    """Group g's scales and mins as bf16."""
+    sc.sv[ROWS * g : ROWS * g + ROWS] = _bytes(w[16 * g : 16 * g + 16])
+    sc.mv[ROWS * g : ROWS * g + ROWS] = _bytes(w[128 + 16 * g : 144 + 16 * g])
 
 
 def _scale(w, acc, sc):
     """The scale and min paths over the groups, then into acc; a token at a
-    time, so only its two paths are live across the groups."""
+    time, so only its two paths are live across the groups. Their operands
+    are ready first, so the paths are four multiply-adds a group."""
+    n = sc.tokens
+    if n > 1:
+        for g in air.sequential(0, GROUPS):
+            for t in range(n):
+                at = ROWS * (GROUPS * t + g)
+                sc.th[at : at + ROWS] = _bf(sc.ts[at : at + ROWS])
+                sc.tl[at : at + ROWS] = _lo(sc.ts[at : at + ROWS])
+            _bytes_of(g, w, sc)
     sc.sm[:] = 0.0
     S = ops.bitcast(w[S_AT : S_AT + 32], bf16)
     M = ops.bitcast(w[M_AT : M_AT + 32], bf16)
-    for t in range(sc.tokens):
+    for t in range(n):
         at = 2 * ROWS * t
         s_path, m_path = sc.sm[at : at + ROWS], sc.sm[at + ROWS : at + 2 * ROWS]
-        for g in air.sequential(0, GROUPS):
-            ts = sc.ts[ROWS * (GROUPS * t + g) : ROWS * (GROUPS * t + g + 1)]
-            s_path[...] = _limbs_mac(s_path, ts, _bytes(w[16 * g : 16 * g + 16]))
-            mv = _f(_bytes(w[128 + 16 * g : 128 + 16 * g + 16]))
+        for g in range(GROUPS):
+            r = ROWS * (GROUPS * t + g)
+            sv = _f(sc.sv[ROWS * g : ROWS * g + ROWS])
+            s_path[...] = ops.fma(
+                sv,
+                _f(sc.th[r : r + ROWS]),
+                ops.fma(sv, _f(sc.tl[r : r + ROWS]), s_path),
+            )
+            mv = _f(sc.mv[ROWS * g : ROWS * g + ROWS])
             hl = GROUPS * t + g
             m_path[...] = ops.fma(
-                mv,
-                _f(sc.hi[hl : hl + 1]),
-                ops.fma(mv, _f(sc.lo[hl : hl + 1]), m_path),
+                mv, _f(sc.hi[hl : hl + 1]), ops.fma(mv, _f(sc.lo[hl : hl + 1]), m_path)
             )
         acc[at : at + ROWS] = _limbs_mac(acc[at : at + ROWS], s_path, S)
         acc[at + ROWS : at + 2 * ROWS] = _limbs_mac(
