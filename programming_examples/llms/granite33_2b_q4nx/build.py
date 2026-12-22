@@ -3,7 +3,6 @@
 """Reproducible isolated build, with raw subprocess logs and artifact hashes."""
 
 import os
-from pathlib import Path
 
 from .common import ROOT
 from ..shared.decode_build import run, build_templates
@@ -55,27 +54,4 @@ def build_decode_kernels(out, capacity=1024):
             env,
         )
     ]
-    base = [
-        Path(os.environ["PEANO_INSTALL_DIR"]) / "bin/clang++",
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-Wno-parentheses",
-        "-Wno-attributes",
-        "-Wno-macro-redefined",
-        "-Wno-empty-body",
-        "-Wno-deprecated-declarations",
-        "-DNDEBUG",
-        "-DMODEL_TYPE=GRANITE_3_3_2B",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-I",
-        Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include",
-        "-I",
-        src / "kernels",
-        "-I",
-        src / "models",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-    ]
-    from ..shared.decode_build import compile_kernels
-
-    records.append(compile_kernels(out, src, base[1:], [src / "kernels"], run, env))
     return settings, env, records

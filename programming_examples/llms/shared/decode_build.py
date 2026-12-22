@@ -7,7 +7,7 @@ import shlex
 
 
 def compile_kernels(
-    out, source, flags, source_dirs, run, env, objects=("proj_qmm",), ll_kernels=()
+    out, source, flags, source_dirs, run, env, objects=(), ll_kernels=()
 ):
     """O2 objects, and O1 LLVM IR merged into the core: the attention of a
     model with its own kernels for it."""

@@ -47,19 +47,6 @@ DRIVER := $(srcdir)/phi4_mini_q4nx_inference.py
 # 3B build from silently satisfying a Phi-4-mini run.
 DEC           := $(srcdir)/../../fused_decode
 DECODE_DRIVER := $(DEC)/fused_decode.py
-AIEOPT_DIR    := $(shell realpath $(dir $(shell which aie-opt))/..)
-
-# proj_qmm is -O2 (see fused_decode/Makefile). Phi-4-mini differs only by
-# -DMODEL_TYPE=PHI4_4B (the header sets the dims, DH=128, ATTN_IMPL, vocab).
-NONATTN_KERNELS := proj_qmm
-PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
-  -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
-  -DNDEBUG -DMODEL_TYPE=PHI4_4B -D__AIE_API_AIE_ADF_HPP__ \
-  -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
-  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
-# Round accum->bf16 to nearest instead of the power-up floor
-# (aie_round_nearest_even in kernels/aie_kernel_utils.h).
-PEANO_KBASE += -DDECODE_ROUND_NEAREST
 
 # Phi-4-mini decode env: 32 layers, vocab chunked per its _MODELS entry. That value is NOT
 # free -- the vocab relay drains whole-K blocks, so (K/PAYLOAD)=6 must divide
@@ -68,12 +55,6 @@ PEANO_KBASE += -DDECODE_ROUND_NEAREST
 # 1B default (14) is not even a divisor and would deadlock the Phi-4-mini vocab wave.
 DECODE_ENV := DECODE_MODEL=phi4-mini UNIFIED=1 LM_HEAD=0 \
               NLAYERS=1 DECODE_GOLDEN=1
-
-KERNEL_DIR      := $(DEC)
-KERNEL_SRC_DIRS := $(DEC)/kernels
-KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS)
-include $(DEC)/decode_kernels.mk
 
 # ATTN_MAXL to build for. 2048 = production; a small value builds fast for a gate.
 LBUILD ?= 2048
@@ -134,8 +115,8 @@ compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && python3 $(DRIVER) --compile-only
 
-## Build the fused decode at the 3B geometry: Peano kernels (LLAMA_3_2_3B) + two
-## same-ATTN_MAXL templates (decode_L$(LBUILD) + decode_L$(LREF)) into THIS dir.
+## Build the fused decode at the 3B geometry: two same-ATTN_MAXL
+## templates (decode_L$(LBUILD) + decode_L$(LREF)) into THIS dir.
 ## ~15 min, skipped when both are already present. Weight-free; needs an llvm-link
 ## from LLVM <23 (the fused_decode preflight enforces it). The driver loads
 ## the templates from here at run time.
@@ -169,8 +150,6 @@ _compile_decode_build:
 	@# a >=23 llvm-link rewrites llvm.lifetime.* and Peano opt rejects the merge.
 	@$(MAKE) --no-print-directory -C $(DEC) preflight-llvm-link \
 	  PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> Phi-4-mini template decode_L$(LBUILD) (+ L$(LREF) slope ref)"
 	@cd $(DEC) && $(DECODE_ENV) DECODE_GOLDEN_L=$(LBUILD) python3 $(DECODE_DRIVER) >/tmp/phi4_decode_L$(LBUILD).log 2>&1; \
 	  if [ -f decode.xclbin ]; then mv -f decode.xclbin $(srcdir)/decode_L$(LBUILD).xclbin; mv -f decode.insts.bin $(srcdir)/decode_L$(LBUILD).insts.bin; \
@@ -203,8 +182,6 @@ compile-decode-elf:
 _compile_decode_elf_build:
 	@$(MAKE) --no-print-directory -C $(DEC) preflight-llvm-link \
 	  PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> full-ELF decode (ATTN_MAXL=$(LBUILD), runtime L via scratchpad)"
 	@cd $(DEC) && rm -f decode.elf params.txt decode.args; $(DECODE_ENV) DECODE_OUTPUT_FORMAT=elf DECODE_GOLDEN_L=$(LBUILD) \
 	  DECODE_DYNSEQ=1 DECODE_RT_ROUNDS=1 \
@@ -291,14 +268,12 @@ gen:
 ## ~2 GB q4k-cascade requant of the Q4NX weights and takes ~15 min to rebuild, while
 ## the lit tests run `clean` before every gate. Delete it by hand to force a re-pack.
 clean:
-	rm -f $(DECODE_KERNEL_CLEAN) 2>/dev/null || true
 	rm -f $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin 2>/dev/null || true
 	rm -f $(srcdir)/decode_scratchpad.elf $(srcdir)/decode_scratchpad.params.txt $(srcdir)/decode_scratchpad.args $(srcdir)/decode_scratchpad.maxl $(DECODE_ELF_STAMP) 2>/dev/null || true
 	rm -f $(DECODE_FLAGS_STAMP) 2>/dev/null || true
-	rm -f $(addprefix $(DEC)/,$(addsuffix .o,$(NONATTN_KERNELS))) 2>/dev/null || true
 	rm -rf $(BUILD_DIR) $(srcdir)/__pycache__ $(srcdir)/_q4nx_cache_seq* 2>/dev/null || true
 	rm -rf $(srcdir)/../verify/reports 2>/dev/null || true
-	@echo "Decode templates, build dirs, shared-dir kernels and verify/reports/ removed."
+	@echo "Decode templates, build dirs and verify/reports/ removed."
 	@echo "Kept .decode_wcache (requant cache); remove it by hand to force a re-pack."
 
 ## Fast weight-integrity smoke: prefill "The capital of France is"; PASS iff the

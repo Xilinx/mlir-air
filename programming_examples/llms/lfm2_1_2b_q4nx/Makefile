@@ -55,7 +55,6 @@ export LFM2_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/kernel_cache_$(CTX)
 
 DEC           := $(srcdir)/../../fused_decode
 DECODE_DRIVER := $(DEC)/fused_decode.py
-AIEOPT_DIR    := $(shell realpath $(dir $(shell which aie-opt))/..)
 
 # Unified prefill+decode inference driver (run/profile/chat/gen/ask/compile).
 DRIVER  := $(srcdir)/lfm2_1_2b_q4nx_inference.py
@@ -68,43 +67,14 @@ DECODE_GATE := $(srcdir)/lfm2_1_2b_q4nx_decode_gate.py
 VERIFY_RUNNER  = $(srcdir)/../verify/verify_runner.py
 RUNNER_ADAPTER = lfm2_1_2b_q4nx.verify_adapter
 
-# proj_qmm is -O2 (see fused_decode/Makefile).
-#
-# Kernels build into THIS directory, never into $(DEC) -- the shared .o/.ll
-# there belong to the llama build and would otherwise be silently clobbered
-# with LFM2-typed objects.
-#
 # SC_WAVES is the number of ph0 landings the ShortConv's [B|C|X] is assembled
 # from; the builder takes it as CONV_WAVES.
 SC_WAVES ?= 2
 export CONV_WAVES := $(SC_WAVES)
-NONATTN_KERNELS := proj_qmm
-PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
-  -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
-  -DNDEBUG -DMODEL_TYPE=LFM2_1_2B -D__AIE_API_AIE_ADF_HPP__ \
-  -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
-  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
-# Round accum->bf16 to nearest instead of the power-up floor: this decode's
-# residual stream compounds the floor bias (cosine 0.876 -> 0.962).
-PEANO_KBASE += -DDECODE_ROUND_NEAREST
-# 4x-finer SiLU LUT (same [-8,8) range, 256 segments instead of 64). LFM2's
-# SwiGLU gate is p99 = 1.2 / max 4.1 across all 16 layers, so the shipped
-# 0.25-wide segments put almost the whole distribution in ~10 of 64 entries;
-# the coarse fit was worth 4.9% rms relative error on the activation and
-# dominated this decode's residual-stream error once the rounding mode was
-# fixed. Opt-in per model because it costs 6 KB of core data memory.
-NONATTN_EXTRA ?= -DSILU_LUT_FINE
 
 # VOCAB_CHUNK_I2 must satisfy UNI_LM*VOCAB_CHUNK_I2 = VOCAB_FULL_ROWBLKS/32 = 64
 # against UNI_LM=4 in the lfm2-1.2b _MODELS entry; fused_decode.py asserts it.
 DECODE_ENV := DECODE_MODEL=lfm2-1.2b UNIFIED=1 LM_HEAD=0 NLAYERS=1 DECODE_GOLDEN=1
-
-KERNEL_DIR      := $(srcdir)
-KERNEL_SRC_DIRS := $(DEC)/kernels
-KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS)
-O2_EXTRA         = $(NONATTN_EXTRA)
-include $(DEC)/decode_kernels.mk
 
 # Build only the first N model layers. The weight, rms and state slabs are all
 # per-layer prefixes, so a short build is a prefix of the full one and needs no
@@ -207,8 +177,6 @@ compile-decode:
 # Entry point bench/sweep_decode.py invokes BY NAME to rebuild at each swept
 # context. Renaming it silently breaks the nightly decode sweep.
 _compile_decode_build:
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> template decode_L$(LBUILD) (+ L$(LREF) slope ref)"
 	@cd $(srcdir) && $(DECODE_ENV) DECODE_GOLDEN_L=$(LBUILD) $(PYTHON) $(DECODE_DRIVER) >/tmp/lfm2_decode_L$(LBUILD).log 2>&1; \
 	  if [ -f decode.xclbin ]; then mv -f decode.xclbin decode_L$(LBUILD).xclbin; mv -f decode.insts.bin decode_L$(LBUILD).insts.bin; \
@@ -293,7 +261,6 @@ gen:
 ## decode templates live in THIS directory (not in fused_decode/), so unlike the
 ## llama example this clean does not have to reach into that one.
 clean:
-	rm -f $(DECODE_KERNEL_CLEAN) 2>/dev/null || true
 	rm -rf $(srcdir)/$(BUILD_DIR) $(srcdir)/air_project $(srcdir)/__pycache__ \
 	       $(srcdir)/*.o $(srcdir)/*.ll $(srcdir)/air.mlir \
 	       $(srcdir)/decode_L*.xclbin $(srcdir)/decode_L*.insts.bin \
@@ -306,8 +273,6 @@ clean:
 ## Full-ELF decode: one artifact for every context length up to LBUILD. The host
 ## passes L each token through the mlir-aie scratchpad instead of patching an
 ## instruction stream, so there are no templates to calibrate.
-##
-## Like _compile_decode_build, this builds the kernels into $(srcdir).
 DECODE_ELF_STAMP := $(srcdir)/.decode_elf_flags
 DECODE_ELF_FLAGS = $(DECODE_FLAGS) ELF_LBUILD=$(LBUILD) ELF_RT_READBACK=1 ELF_ARGS=1
 
@@ -335,8 +300,6 @@ _compile_decode_elf_build:
 	  echo "overwrite decode_scratchpad.elf with a $(LAYERS)-layer artifact that"; \
 	  echo "the ELF path cannot detect. Bisect with the xclbin templates instead."; \
 	  exit 1; fi
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
 	@echo ">>> full-ELF decode (ATTN_MAXL=$(LBUILD), runtime L via scratchpad)"
 	@cd $(srcdir) && rm -f decode.elf params.txt decode.args; $(DECODE_ENV) DECODE_OUTPUT_FORMAT=elf DECODE_GOLDEN_L=$(LBUILD) \
 	  DECODE_DYNSEQ=1 DECODE_RT_ROUNDS=1 \
