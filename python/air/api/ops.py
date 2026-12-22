@@ -52,6 +52,7 @@ from ._value import (
     Tensor,
     TensorSlice,
     Token,
+    require_movable,
     storage_of,
 )
 from .types import require_computable, require_signless
@@ -199,6 +200,7 @@ class _Endpoint:
 
 def _endpoint(obj, direction, role):
     obj = storage_of(obj)
+    require_movable(obj, direction)
     sizes = getattr(obj, "sizes", None)
     if (
         sizes is not None
