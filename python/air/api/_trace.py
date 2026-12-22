@@ -916,7 +916,7 @@ def prune_unused_operands(op):
     return new
 
 
-def view_as(base, dtype, shape, at=0):
+def view_as(base, dtype, shape, at=0, vector=None):
     """See :meth:`Buffer.view_as`."""
     from .types import BlockDType, i8
 
@@ -950,11 +950,21 @@ def view_as(base, dtype, shape, at=0):
             f"{at + nbytes}, past the buffer's {base.shape[0]}"
         )
     if isinstance(dtype, BlockDType):
+        if vector is not None:
+            raise ValueError(
+                f"view_as: a {dtype.name} view is moved, not computed on; it "
+                "takes no vector="
+            )
         from ._value import Blocks
 
         region = base._region((slice(at, at + nbytes),), "buffer")
         return Blocks(region.reshape(*shape, dtype.block_bytes), dtype)
 
+    if vector is not None and int(vector) < 0:
+        raise ValueError(
+            f"view_as: vector width must be >= 0, got {vector} (0 selects the "
+            "scalar path)"
+        )
     from air.dialects import arith
     from air.dialects.memref import ViewOp
     from air.ir import IndexType, IntegerAttr, MemRefType
@@ -970,7 +980,10 @@ def view_as(base, dtype, shape, at=0):
         shape,
         dtype,
         scope=base.scope,
-        vector_width=dtype.vector_width(current_target()),
+        vector_width=(
+            dtype.vector_width(current_target()) if vector is None else int(vector)
+        ),
+        vector_width_explicit=vector is not None,
         target=current_target(),
         value=view,
         space=base.space,

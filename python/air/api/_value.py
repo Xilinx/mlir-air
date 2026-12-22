@@ -691,7 +691,7 @@ class Buffer(_Reshapable):
         # last use it observes.
         self.released = None
 
-    def view_as(self, dtype, shape, at=0):
+    def view_as(self, dtype, shape, at=0, vector=None):
         """Bytes ``at`` onward of this 1-D i8 L1 buffer, read as a buffer of
         ``dtype`` and ``shape``: one piece of memory serving several types at
         different times, such as an accumulator that is dead once its result
@@ -700,11 +700,12 @@ class Buffer(_Reshapable):
         A ``bfp16ebs8`` view is a region of these bytes and moves like one. A
         view of any other type is for computing on: it has no transfers of its
         own, and it lives as long as this buffer, which stays live until the
-        view's last use. ``at`` is a multiple of 64 bytes.
+        view's last use. ``at`` is a multiple of 64 bytes. ``vector`` is the
+        view's lane count, as for :func:`air.alloc`.
         """
         from ._trace import view_as
 
-        return view_as(self, dtype, shape, at)
+        return view_as(self, dtype, shape, at, vector)
 
     # -- reading: whole tile is a lazy expression, a region is a DMA slice ---
 

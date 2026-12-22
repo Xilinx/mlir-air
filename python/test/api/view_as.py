@@ -86,6 +86,35 @@ def block_view():
     in_herd(body)
 
 
+def product_into_view(vector):
+    # An f32 product written to a bf16 view: its lane count follows the view.
+    def body(scope):
+        raw = air.alloc([2048], i8, scope=scope)
+        x = air.alloc([1024], bf16, scope=scope)
+        ops.fill(x, 1.0)
+        kw = {} if vector is None else {"vector": vector}
+        y = raw.view_as(bf16, [1024], **kw)
+        y[:] = ops.cast(ops.cast(x[:], f32) * ops.cast(x[:], f32), bf16)
+
+    print(in_herd(body))
+
+
+# A derived width is capped by the f32 in the expression.
+# CHECK-LABEL: TEST: derived_lanes
+# CHECK: arith.mulf {{.*}} : vector<16xf32>
+@run
+def derived_lanes():
+    product_into_view(None)
+
+
+# A named width is kept, as for air.alloc(vector=).
+# CHECK-LABEL: TEST: named_lanes
+# CHECK: arith.mulf {{.*}} : vector<32xf32>
+@run
+def named_lanes():
+    product_into_view(32)
+
+
 # CHECK-LABEL: TEST: lifetime
 # CHECK: %[[RAW:.*]] = memref.alloc() : memref<4096xi8, 2 : i32>
 # CHECK: %[[V:.*]] = memref.view %[[RAW]]
@@ -163,6 +192,22 @@ def misaligned():
 @run
 def too_far():
     refused(lambda s: air.alloc([4096], i8, scope=s).view_as(f32, [1024], at=128))
+
+
+# CHECK-LABEL: TEST: block_lanes
+# CHECK: ValueError: view_as: a bfp16ebs8 view is moved, not computed on; it takes no vector=
+@run
+def block_lanes():
+    refused(
+        lambda s: air.alloc([4608], i8, scope=s).view_as(bfp16ebs8, [64], vector=32)
+    )
+
+
+# CHECK-LABEL: TEST: negative_lanes
+# CHECK: ValueError: view_as: vector width must be >= 0, got -1 (0 selects the scalar path)
+@run
+def negative_lanes():
+    refused(lambda s: air.alloc([4096], i8, scope=s).view_as(f32, [16], vector=-1))
 
 
 # CHECK-LABEL: TEST: dealloc_view
