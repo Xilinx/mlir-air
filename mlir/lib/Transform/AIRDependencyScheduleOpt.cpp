@@ -12583,9 +12583,8 @@ static bool mayCross(Operation *op, air::ChannelPutOp first) {
   auto a = shimChannelsOf(first), b = shimChannelsOf(put);
   if (failed(a) || failed(b))
     return false;
-  return llvm::none_of(*a, [&](const ShimChannel &ch) {
-    return llvm::is_contained(*b, ch);
-  });
+  return llvm::none_of(
+      *a, [&](const ShimChannel &ch) { return llvm::is_contained(*b, ch); });
 }
 
 // Returns the put that follows `put` in the chain started by `first`, or
