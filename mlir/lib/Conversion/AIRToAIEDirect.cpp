@@ -49,11 +49,13 @@
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -365,6 +367,12 @@ struct Pattern {
   int64_t offset = 0;
   int64_t len = 0;
   SmallVector<Dim> dims;
+  bool operator==(const Pattern &o) const {
+    return offset == o.offset && len == o.len &&
+           llvm::equal(dims, o.dims, [](const Dim &x, const Dim &y) {
+             return x.size == y.size && x.stride == y.stride;
+           });
+  }
 };
 
 std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
@@ -398,8 +406,25 @@ std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
   }
   p.dims = simplify(dims);
   // A single contiguous run needs no dims.
-  if (p.dims.size() == 1 && p.dims[0].stride == 1)
+  if (p.dims.size() == 1 && p.dims[0].stride == 1) {
     p.dims.clear();
+    return p;
+  }
+  // A dim's size fits the BD's wrap field: a larger one splits into two.
+  constexpr int64_t lim = 1023;
+  for (int i = (int)p.dims.size() - 1; i >= 0; --i) {
+    if (p.dims[i].size <= lim)
+      continue;
+    int64_t f = lim;
+    while (f > 1 && p.dims[i].size % f)
+      --f;
+    if (f <= 1)
+      return std::nullopt;
+    Dim o{p.dims[i].size / f, p.dims[i].stride * f};
+    p.dims[i].size = f;
+    p.dims.insert(p.dims.begin() + i, o);
+    ++i;
+  }
   return p;
 }
 
@@ -414,10 +439,14 @@ bool hasZeroStride(const Pattern &p) {
 struct Sub {
   StringRef ch;
   SmallVector<int64_t, 2> idx;
+  /// The segment instance, for a channel private to each instance.
+  int inst = -1;
   std::string key() const {
     std::string k = ch.str();
     for (int64_t i : idx)
       k += "_" + std::to_string(i);
+    if (inst >= 0)
+      k += "#" + std::to_string(inst);
     return k;
   }
 };
@@ -496,6 +525,20 @@ struct ShimTask {
   std::optional<Dim> iteration; // T17
   int64_t repeat = 0;           // runs - 1
   int64_t firstIteration = 0;   // launch iteration it starts at
+  Operation *op = nullptr;      // the host channel op
+  /// Drains (by task index) to wait for before this task starts: they write
+  /// host memory it reads.
+  SmallVector<unsigned> after;
+  /// The lowest and highest element offsets the task touches.
+  std::pair<int64_t, int64_t> extent() const {
+    int64_t lo = offset, hi = offset;
+    SmallVector<Dim> ds(bdDims);
+    if (iteration)
+      ds.push_back(*iteration);
+    for (Dim d : ds)
+      (d.stride < 0 ? lo : hi) += (d.size - 1) * d.stride;
+    return {lo, hi};
+  }
 };
 
 /// A memtile buffer and the ops on it, in program order.
@@ -540,7 +583,10 @@ struct Ring {
   std::string sub;
   bool fill;
   SmallVector<air::ChannelInterface> ops;
+  /// Per op, its buffer. The buffers repeat with period `slots`: op i uses
+  /// slot i % slots.
   SmallVector<memref::AllocOp> bufs;
+  unsigned slots = 0;
   SmallVector<Pattern> pats; // drains: the put's pattern
   /// Per op, where the core's other lock operation goes: for a fill, the op
   /// after which the slot is released; for a drain, the op before which it
@@ -559,9 +605,16 @@ struct Model {
   func::FuncOp func;
   air::LaunchOp launch;
   air::SegmentOp segment;
+  /// Per instance of an unrolled segment, its ids and sizes. Instance i
+  /// runs in its own window of columns, starting at column i * instCols.
+  SmallVector<Env> segEnvs;
+  int64_t instCols = 0;
   struct Herd {
     air::HerdOp op;
+    unsigned inst = 0;
     int64_t cols = 1, rows = 1, col = 0, row = 0;
+    /// Index-typed herd arguments, with their values.
+    SmallVector<std::pair<Value, int64_t>> args;
   };
   SmallVector<Herd> herds;
   SmallVector<int64_t> launchSizes;
@@ -751,7 +804,8 @@ private:
     subs.try_emplace(k, s);
     return k;
   }
-  std::optional<Sub> subOf(air::ChannelInterface op, const Env &env) {
+  std::optional<Sub> subOf(air::ChannelInterface op, const Env &env,
+                           int inst = -1) {
     Sub s{op.getChanName(), {}};
     for (Value i : op.getIndices()) {
       auto x = evalIndex(i, env);
@@ -759,6 +813,11 @@ private:
         return std::nullopt;
       s.idx.push_back(*x);
     }
+    // Instances of an unrolled segment each have their own copy of a channel
+    // the host does not use.
+    if (inst >= 0 && m.segEnvs.size() > 1 &&
+        !hostChans.contains(op.getChanName()))
+      s.inst = inst;
     return s;
   }
 
@@ -771,6 +830,7 @@ private:
   Model m;
   llvm::StringMap<air::ChannelOp> chanDecl;
   llvm::StringMap<Sub> subs;
+  llvm::StringSet<> hostChans; // channels with an op outside the segment
 };
 
 std::optional<std::string> Lowering::analyze() {
@@ -820,10 +880,38 @@ std::optional<std::string> Lowering::analyzeStructure() {
   if (segs.size() != 1)
     return std::string("not exactly one segment");
   m.segment = segs.front();
+  m.launch.getBody().walk([&](air::ChannelInterface op) {
+    if (!m.segment->isAncestor(op))
+      hostChans.insert(op.getChanName());
+  });
   if (!m.segment.getKernelOperands().empty())
     return std::string("segment with operands");
-  if (!m.segment.getSizeOperands().empty())
-    return std::string("unrolled segment");
+  // An unrolled segment: one instance per point of its iteration space,
+  // side by side in columns (the first id varies fastest).
+  SmallVector<int64_t> segSizes;
+  int64_t nInst = 1;
+  for (Value v : m.segment.getSizeOperands()) {
+    auto c = constIndex(v);
+    if (!c || *c < 1)
+      return std::string("segment unroll size not constant");
+    segSizes.push_back(*c);
+    nInst *= *c;
+  }
+  for (unsigned d = 1; d < segSizes.size(); ++d)
+    if (segSizes[d] != 1)
+      return std::string("segment unrolled in rows");
+  m.instCols = tm.columns() / nInst;
+  if (m.instCols < 1)
+    return std::string("segment unrolled beyond the columns");
+  for (int64_t i = 0; i < nInst; ++i) {
+    Env e;
+    for (auto [d, id, sz] :
+         llvm::enumerate(m.segment.getIds(), m.segment.getSize())) {
+      e[id] = d == 0 ? i : 0;
+      e[sz] = segSizes[d];
+    }
+    m.segEnvs.push_back(e);
+  }
   WalkResult w = m.launch.getBody().walk([&](LoopLikeOpInterface l) {
     if (l->getParentOfType<air::SegmentOp>() || isa<air::SegmentOp>(l))
       return WalkResult::skip();
@@ -865,13 +953,20 @@ std::optional<std::string> Lowering::analyzeStructure() {
       continue;
     }
     if (isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
-            arith::ConstantOp, air::SegmentTerminatorOp, scf::ForOp,
-            affine::AffineApplyOp>(op))
+            air::SegmentTerminatorOp, scf::ForOp, scf::IfOp,
+            affine::AffineApplyOp>(op) ||
+        isa<arith::ArithDialect>(op.getDialect()))
       continue;
     return "segment body op " + op.getName().getStringRef().str();
   }
   if (herds.empty())
     return std::string("segment without a herd");
+  WalkResult nested = m.segment.walk([&](air::HerdOp h) {
+    return h->getParentOp() == m.segment ? WalkResult::advance()
+                                         : WalkResult::interrupt();
+  });
+  if (nested.wasInterrupted())
+    return std::string("herd under control flow in the segment");
   std::set<std::pair<int64_t, int64_t>> taken;
   for (air::HerdOp h : herds) {
     Model::Herd mh;
@@ -886,15 +981,28 @@ std::optional<std::string> Lowering::analyzeStructure() {
     auto y = h->getAttrOfType<IntegerAttr>("y_loc");
     if (!x || !y)
       return std::string("herd not placed");
-    mh.col = x.getInt();
-    mh.row = y.getInt();
-    for (int64_t i = 0; i < mh.cols; ++i)
-      for (int64_t j = 0; j < mh.rows; ++j)
-        if (!taken.insert({mh.col + i, mh.row + j}).second)
-          return std::string("herds share a tile");
-    if (!h.getKernelOperands().empty())
-      return std::string("herd with operands");
-    m.herds.push_back(mh);
+    if (m.segEnvs.size() > 1 && x.getInt() + mh.cols > m.instCols)
+      return std::string("herd outside its segment instance's columns");
+    for (auto [inst, env] : llvm::enumerate(m.segEnvs)) {
+      Model::Herd hi = mh;
+      hi.inst = inst;
+      hi.col = x.getInt() + inst * m.instCols;
+      hi.row = y.getInt();
+      for (int64_t i = 0; i < hi.cols; ++i)
+        for (int64_t j = 0; j < hi.rows; ++j)
+          if (!taken.insert({hi.col + i, hi.row + j}).second)
+            return std::string("herds share a tile");
+      for (auto [arg, opnd] :
+           llvm::zip(h.getKernelArguments(), h.getKernelOperands())) {
+        if (!arg.getType().isIntOrIndex())
+          return std::string("herd with operands");
+        auto v = evalIndex(opnd, env);
+        if (!v)
+          return std::string("herd operand not constant");
+        hi.args.push_back({arg, *v});
+      }
+      m.herds.push_back(hi);
+    }
   }
   WalkResult hw = WalkResult::advance();
   for (air::HerdOp h : herds) {
@@ -939,11 +1047,13 @@ std::optional<std::string> Lowering::analyzeL2() {
   struct Inst {
     air::ChannelInterface op;
     Env env;
+    unsigned seg; // segment instance
   };
   SmallVector<Inst> insts;
   constexpr size_t maxInsts = 1 << 14;
   std::optional<std::string> err;
   Env env;
+  unsigned seg = 0;
   std::function<void(Block &)> run = [&](Block &blk) {
     for (Operation &op : blk) {
       if (err)
@@ -953,7 +1063,7 @@ std::optional<std::string> Lowering::analyzeL2() {
           err = "cascade channel at a memtile";
           return;
         }
-        insts.push_back({ci, env});
+        insts.push_back({ci, env, seg});
         if (insts.size() > maxInsts)
           err = "segment program too long to unroll";
         continue;
@@ -973,19 +1083,35 @@ std::optional<std::string> Lowering::analyzeL2() {
         env.erase(f.getInductionVar());
         continue;
       }
-      if (isa<air::HerdOp, air::ExecuteOp, air::WaitAllOp, arith::ConstantOp,
-              affine::AffineApplyOp, scf::YieldOp, air::SegmentTerminatorOp>(
-              op))
+      if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op)) {
+        auto tb = takenBlock(&op, env);
+        if (!tb) {
+          err = "segment branch not constant";
+          return;
+        }
+        if (*tb)
+          run(**tb);
+        continue;
+      }
+      if (isa<air::HerdOp, air::ExecuteOp, air::WaitAllOp,
+              affine::AffineApplyOp, scf::YieldOp, affine::AffineYieldOp,
+              air::SegmentTerminatorOp>(op) ||
+          isa<arith::ArithDialect>(op.getDialect()))
         continue;
       err = "segment body op " + op.getName().getStringRef().str();
       return;
     }
   };
-  run(m.segment.getBody().front());
+  for (seg = 0; seg < m.segEnvs.size() && !err; ++seg) {
+    env = m.segEnvs[seg];
+    run(m.segment.getBody().front());
+  }
   if (err)
     return err;
   // Per buffer, the sequence of fills and drains; per subchannel, its BDs.
-  llvm::DenseMap<Operation *, unsigned> bufIdx;
+  // Each segment instance has its own buffers and subchannels.
+  llvm::DenseMap<std::pair<Operation *, unsigned>, unsigned> bufIdx;
+  llvm::StringMap<unsigned> segOf;
   SmallVector<std::string> useSeq;           // per buffer: 'f'/'d'
   SmallVector<std::pair<int, int>> roundPos; // per buffer: fills, drains seen
   SmallVector<std::pair<llvm::StringSet<>, llvm::StringSet<>>> subsOf;
@@ -994,7 +1120,8 @@ std::optional<std::string> Lowering::analyzeL2() {
     auto a = allocOf(in.op.getMemref());
     if (!a)
       return std::string("memtile channel op not on an allocated buffer");
-    auto [it, fresh] = bufIdx.try_emplace(a, m.l2bufs.size());
+    auto [it, fresh] =
+        bufIdx.try_emplace({a.getOperation(), in.seg}, m.l2bufs.size());
     if (fresh) {
       if (!cast<MemRefType>(a.getType()).hasStaticShape())
         return std::string("memtile buffer of dynamic shape");
@@ -1015,10 +1142,12 @@ std::optional<std::string> Lowering::analyzeL2() {
       return std::string("memtile access pattern not constant");
     if (hasZeroStride(*p))
       return std::string("memtile BD with a stride-0 dim");
-    auto s = subOf(in.op, in.env);
+    auto s = subOf(in.op, in.env, in.seg);
     if (!s)
       return std::string("memtile subchannel index not constant");
     StringRef k = internSub(*s);
+    if (segOf.try_emplace(k, in.seg).first->second != in.seg)
+      return "@" + k.str() + " shared by segment instances";
     L2End &e = m.l2ends[k];
     if (e.sub.empty()) {
       e.sub = k.str();
@@ -1104,6 +1233,8 @@ std::optional<std::string> Lowering::analyzeCores() {
         c.env[ids[1]] = ty;
         c.env[szs[0]] = H.cols;
         c.env[szs[1]] = H.rows;
+        for (auto [arg, v] : H.args)
+          c.env[arg] = v;
         unsigned coreIdx = m.cores.size();
         // The block each channel op runs in, once affine.ifs are resolved.
         llvm::DenseMap<Operation *, Block *> blockOf;
@@ -1142,13 +1273,19 @@ std::optional<std::string> Lowering::analyzeCores() {
         });
         for (Operation *o : chOps) {
           auto op = cast<air::ChannelInterface>(o);
-          auto s = subOf(op, c.env);
+          auto s = subOf(op, c.env, H.inst);
           if (!s)
             return std::string("core subchannel index not constant");
           StringRef k = internSub(*s);
           if (isCascade(op)) {
-            auto a = allocOf(op.getMemref());
-            if (!a || !herd->isAncestor(a))
+            // A herd buffer, or a contiguous view of one.
+            Value root = op.getMemref();
+            while (auto v = root.getDefiningOp<ViewLikeOpInterface>())
+              root = v.getViewSource();
+            auto a = allocOf(root);
+            if (!a || !herd->isAncestor(a) ||
+                !memref::isStaticShapeAndContiguousRowMajor(
+                    cast<MemRefType>(op.getMemref().getType())))
               return "@" + k.str() + " cascade buffer not in the herd";
             auto p = bdPattern(op, c.env);
             if (!p || !p->dims.empty())
@@ -1181,13 +1318,9 @@ std::optional<std::string> Lowering::analyzeCores() {
           Ring &r = m.rings[it->second];
           if (r.fill != isa<air::ChannelGetOp>(o))
             return "@" + k.str() + " both put and get in a core";
-          if (!r.ops.empty() && blockOf[r.ops.front()] != blockOf[o])
-            return "@" + k.str() + " core ops in different blocks";
           auto a = allocOf(op.getMemref());
           if (!a || !herd->isAncestor(a))
             return "@" + k.str() + " core buffer not allocated in the herd";
-          if (llvm::is_contained(r.bufs, a))
-            return "@" + k.str() + " one buffer twice in a ring";
           if (r.fill) {
             if (!op.getMixedSizes().empty())
               return "@" + k.str() + " core fill with an access pattern";
@@ -1202,18 +1335,40 @@ std::optional<std::string> Lowering::analyzeCores() {
           r.ops.push_back(op);
           r.bufs.push_back(a);
         }
-        // Lock points. A slot is used only in its ring's block: after its get
-        // and before its release, or after its acquire and up to its put; the
-        // lock operations of a ring come in slot order.
+        // Lock points. Each op of a ring is one visit of its slot. A fill's
+        // visit serves the uses after its get, up to the slot's next get in
+        // the same block; a drain's visit serves the uses after the slot's
+        // previous put in the same block, up to its own put. Every use must be
+        // served by a visit. Within one block, lock operations come in slot
+        // order; a ring over several blocks has one slot and one pattern.
         for (auto &[k, ri] : c.ringIdx) {
           Ring &r = m.rings[ri];
-          Block *blk = blockOf[r.ops.front()];
-          SmallVector<Operation *> &flat = flats[blk];
-          llvm::DenseMap<Operation *, unsigned> pos;
-          for (auto [i, o] : llvm::enumerate(flat))
-            pos[o] = i;
-          int prev = -1;
-          for (auto [op, a] : llvm::zip(r.ops, r.bufs)) {
+          r.slots =
+              llvm::SmallPtrSet<Operation *, 4>(r.bufs.begin(), r.bufs.end())
+                  .size();
+          if (r.bufs.size() % r.slots)
+            return "@" + k.str() + " buffers of a ring not periodic";
+          for (unsigned i = r.slots; i < r.bufs.size(); ++i)
+            if (r.bufs[i] != r.bufs[i - r.slots])
+              return "@" + k.str() + " buffers of a ring not periodic";
+          llvm::SetVector<Block *> blocks;
+          for (auto op : r.ops)
+            blocks.insert(blockOf[op]);
+          if (blocks.size() > 1) {
+            if (r.slots != 1)
+              return "@" + k.str() + " core ops in different blocks";
+            for (const Pattern &p : r.pats)
+              if (!(p == r.pats.front()))
+                return "@" + k.str() + " core ops in different blocks";
+          }
+          llvm::DenseMap<Operation *, std::pair<Block *, unsigned>> pos;
+          for (Block *blk : blocks)
+            for (auto [i, o] : llvm::enumerate(flats[blk]))
+              pos[o] = {blk, i};
+          // The uses of each slot, as (block, position) of their top-level op.
+          llvm::DenseMap<Operation *, SmallVector<std::pair<Block *, unsigned>>>
+              usesOf;
+          for (auto a : ArrayRef(r.bufs).take_front(r.slots)) {
             SmallVector<Value> vs{a.getResult()};
             if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
               for (Value res : e.getResults())
@@ -1223,10 +1378,7 @@ std::optional<std::string> Lowering::analyzeCores() {
                 if (isa<ViewLikeOpInterface>(u))
                   for (Value v : u->getResults())
                     vs.push_back(v);
-            llvm::SmallPtrSet<Value, 8> vset(vs.begin(), vs.end());
-            // The top-level op of the block holding each use.
-            SmallVector<unsigned> usePos;
-            bool outside = false;
+            auto &uses = usesOf[a];
             for (Value v : vs)
               for (Operation *u : v.getUsers()) {
                 if (isa<memref::DeallocOp, ViewLikeOpInterface,
@@ -1247,43 +1399,66 @@ std::optional<std::string> Lowering::analyzeCores() {
                 Operation *t = u;
                 while (t && !pos.count(t))
                   t = t->getParentOp();
-                if (!t) {
-                  outside = true;
-                  continue;
-                }
-                usePos.push_back(pos[t]);
+                if (!t)
+                  return "@" + k.str() + " slot used outside its ring's block";
+                uses.push_back(pos[t]);
               }
-            if (outside)
-              return "@" + k.str() + " slot used outside its ring's block";
-            unsigned at = pos[op];
-            Operation *anchor;
-            if (r.fill) {
-              unsigned last = at;
-              for (unsigned u : usePos)
-                last = std::max(last, u);
-              anchor = flat[last];
-              if ((int)last < prev)
-                return "@" + k.str() + " slots released out of order";
-              prev = last;
-            } else {
-              unsigned first = at;
-              for (unsigned u : usePos) {
-                if (u > at)
-                  return "@" + k.str() + " slot used after its put";
-                first = std::min(first, u);
-              }
-              anchor = flat[first];
-              if ((int)first < prev)
-                return "@" + k.str() + " slots acquired out of order";
-              prev = first;
-            }
-            r.anchors.push_back(anchor);
           }
+          // Per op, the next (fill) or previous (drain) visit of its slot in
+          // its block.
+          SmallVector<int> bound(r.ops.size());
+          for (unsigned vi = 0; vi < r.ops.size(); ++vi) {
+            auto [blk, at] = pos[r.ops[vi]];
+            bound[vi] = r.fill ? flats[blk].size() : -1;
+            for (unsigned vj = 0; vj < r.ops.size(); ++vj) {
+              if (vj == vi || r.bufs[vj] != r.bufs[vi])
+                continue;
+              // The visit, or the op of this block that holds it.
+              Operation *o = r.ops[vj];
+              while (o && !(pos.count(o) && pos[o].first == blk))
+                o = o->getParentOp();
+              if (!o)
+                continue;
+              unsigned aj = pos[o].second;
+              if (r.fill && aj > at)
+                bound[vi] = std::min<int>(bound[vi], aj);
+              if (!r.fill && aj < at)
+                bound[vi] = std::max<int>(bound[vi], aj);
+            }
+          }
+          llvm::DenseSet<std::pair<Block *, unsigned>> served;
+          llvm::DenseMap<Block *, int> prev;
+          for (unsigned vi = 0; vi < r.ops.size(); ++vi) {
+            auto [blk, at] = pos[r.ops[vi]];
+            int edge = at;
+            for (auto [ub, up] : usesOf[r.bufs[vi]]) {
+              if (ub != blk)
+                continue;
+              bool in = r.fill ? (up >= at && (int)up < bound[vi])
+                               : ((int)up > bound[vi] && up <= at);
+              if (!in)
+                continue;
+              served.insert({ub, up});
+              edge = r.fill ? std::max<int>(edge, up) : std::min<int>(edge, up);
+            }
+            auto [pit, _] = prev.try_emplace(blk, -1);
+            if (edge < pit->second)
+              return "@" + k.str() + " slot lock operations out of order";
+            pit->second = edge;
+            r.anchors.push_back(flats[blk][edge]);
+          }
+          for (auto a : ArrayRef(r.bufs).take_front(r.slots))
+            for (auto u : usesOf[a])
+              if (!served.count(u))
+                return "@" + k.str() +
+                       (r.fill ? " slot used before its get"
+                               : " slot used after its put");
         }
         // A buffer belongs to one ring at most.
         llvm::SmallPtrSet<Operation *, 8> seen;
         for (auto &[_, ri] : c.ringIdx)
-          for (auto a : m.rings[ri].bufs)
+          for (auto a :
+               ArrayRef(m.rings[ri].bufs).take_front(m.rings[ri].slots))
             if (!seen.insert(a).second)
               return std::string("core buffer in two rings");
         m.cores.push_back(std::move(c));
@@ -1298,6 +1473,9 @@ std::optional<std::string> Lowering::analyzeShim() {
   for (Value iv : m.launch.getIds())
     ivs.insert(iv);
   std::optional<std::string> err;
+  // Subchannels fed by several host ops in one launch iteration: their tasks
+  // keep the launch dims outside, so that each iteration's ops run in order.
+  llvm::StringSet<> multiSite;
   // One host transfer, with the enclosing scf.parallel ids fixed by `env`.
   std::function<void(air::ChannelInterface, const Env &)> one =
       [&](air::ChannelInterface op, const Env &env) {
@@ -1307,6 +1485,7 @@ std::optional<std::string> Lowering::analyzeShim() {
           return fail("host subchannel index not constant");
         StringRef k = internSub(*s);
         ShimTask t;
+        t.op = op;
         t.sub = k.str();
         t.isPut = isa<air::ChannelPutOp>(op.getOperation());
         auto &lv = t.isPut ? m.sendLevel : m.recvLevel;
@@ -1332,7 +1511,11 @@ std::optional<std::string> Lowering::analyzeShim() {
              p = p->getParentOp())
           if (auto f = dyn_cast<scf::ForOp>(p))
             loops.insert(loops.begin(), f);
-        llvm::SmallPtrSet<Value, 8> allIvs = ivs;
+        // Launch ids `env` fixes are constants here.
+        llvm::SmallPtrSet<Value, 8> allIvs;
+        for (Value iv : ivs)
+          if (!env.count(iv))
+            allIvs.insert(iv);
         for (auto f : loops)
           allIvs.insert(f.getInductionVar());
         SmallVector<int64_t> sizes, strides;
@@ -1369,7 +1552,12 @@ std::optional<std::string> Lowering::analyzeShim() {
             l = Lin();
             l->base = *c;
           } else {
-            l = linearize(cast<Value>(offs[d]), allIvs, &env);
+            if (auto c = evalIndex(cast<Value>(offs[d]), env)) {
+              l = Lin();
+              l->base = *c;
+            } else {
+              l = linearize(cast<Value>(offs[d]), allIvs, &env);
+            }
           }
           if (!l)
             return fail("host transfer offset not affine");
@@ -1441,11 +1629,12 @@ std::optional<std::string> Lowering::analyzeShim() {
         SmallVector<Dim> full;
         SmallVector<int> fullLaunch;
         for (auto [i, iv] : llvm::enumerate(m.launch.getIds())) {
-          if (m.launchSizes[i] == 1)
+          if (m.launchSizes[i] == 1 || env.count(iv))
             continue;
           full.push_back({m.launchSizes[i], total.coef.lookup(iv)});
           fullLaunch.push_back(i);
         }
+        unsigned keepOut = multiSite.contains(k) ? full.size() : 0;
         for (Dim d : inner) {
           full.push_back(d);
           fullLaunch.push_back(-1);
@@ -1453,7 +1642,7 @@ std::optional<std::string> Lowering::analyzeShim() {
         // The BD: innermost dims with nonzero strides, within the limits.
         unsigned outerEnd = full.size();
         SmallVector<Dim> bd;
-        while (outerEnd > 0 && bd.size() < maxDims) {
+        while (outerEnd > keepOut && bd.size() < maxDims) {
           Dim d = full[outerEnd - 1];
           if (d.stride == 0 || d.size > wrapMax * (bd.empty() ? 4 : 1) ||
               d.stride * elemBytes / 4 > stepMax)
@@ -1472,14 +1661,14 @@ std::optional<std::string> Lowering::analyzeShim() {
         unsigned split = outer.size();
         std::optional<Dim> iter;
         int64_t runs = 1;
-        if (split > 0 && outer[split - 1].stride != 0 &&
+        if (split > keepOut && outer[split - 1].stride != 0 &&
             outer[split - 1].size <= iterMax &&
             outer[split - 1].stride * elemBytes / 4 <= stepMax) {
           iter = outer[split - 1];
           runs *= iter->size;
           --split;
         }
-        while (split > 0 && outer[split - 1].stride == 0 &&
+        while (split > keepOut && outer[split - 1].stride == 0 &&
                runs * outer[split - 1].size <= 256) {
           runs *= outer[split - 1].size;
           --split;
@@ -1487,6 +1676,9 @@ std::optional<std::string> Lowering::analyzeShim() {
         SmallVector<int64_t> launchStride(m.launchSizes.size(), 1);
         for (int i = (int)m.launchSizes.size() - 2; i >= 0; --i)
           launchStride[i] = launchStride[i + 1] * m.launchSizes[i + 1];
+        for (auto [i, iv] : llvm::enumerate(m.launch.getIds()))
+          if (auto it = env.find(iv); it != env.end())
+            t.firstIteration += it->second * launchStride[i];
         SmallVector<int64_t> idx(split, 0);
         while (true) {
           ShimTask u = t;
@@ -1506,6 +1698,7 @@ std::optional<std::string> Lowering::analyzeShim() {
             break;
         }
       };
+  SmallVector<std::pair<air::ChannelInterface, Env>> sites;
   m.launch.getBody().walk([&](air::ChannelInterface op) {
     if (err || levelOf(op) != Level::L3)
       return;
@@ -1533,8 +1726,10 @@ std::optional<std::string> Lowering::analyzeShim() {
     std::function<void(unsigned)> rec = [&](unsigned a) {
       if (err)
         return;
-      if (a == axes.size())
-        return one(op, env);
+      if (a == axes.size()) {
+        sites.push_back({op, env});
+        return;
+      }
       for (int64_t x : axes[a].second) {
         env[axes[a].first] = x;
         rec(a + 1);
@@ -1544,6 +1739,47 @@ std::optional<std::string> Lowering::analyzeShim() {
   });
   if (err)
     return err;
+  // Several ops on one subchannel run in program order per launch iteration;
+  // within a loop they would interleave, which one task per op cannot.
+  llvm::StringMap<SmallVector<Operation *>> opsOf;
+  for (auto &[op, env] : sites)
+    if (auto sb = subOf(op, env))
+      opsOf[internSub(*sb)].push_back(op);
+  for (auto &[k, ops] : opsOf) {
+    if (ops.size() < 2)
+      continue;
+    multiSite.insert(k);
+    for (Operation *a : ops)
+      for (Operation *b : ops)
+        if (a != b)
+          for (auto f = a->getParentOfType<scf::ForOp>();
+               f && m.launch->isProperAncestor(f);
+               f = f->getParentOfType<scf::ForOp>())
+            if (f->isProperAncestor(b))
+              return "@" + k.str() + " host ops on one subchannel in a loop";
+  }
+  for (auto &[op, env] : sites) {
+    one(op, env);
+    // An offset not affine in the launch ids: one set of tasks per launch
+    // iteration, its ids fixed.
+    if (err && *err == "host transfer offset not affine") {
+      err.reset();
+      SmallVector<int64_t> at(m.launchSizes.size(), 0);
+      Env e = env;
+      while (!err) {
+        for (auto [i, iv] : llvm::enumerate(m.launch.getIds()))
+          e[iv] = at[i];
+        one(op, e);
+        int d = (int)at.size() - 1;
+        while (d >= 0 && ++at[d] == m.launchSizes[d])
+          at[d--] = 0;
+        if (d < 0)
+          break;
+      }
+    }
+    if (err)
+      return err;
+  }
   for (ShimTask &t : m.tasks) {
     if (t.bdDims.size() > 3 || t.repeat > 255 ||
         (t.iteration && t.iteration->size > 64))
@@ -1556,15 +1792,62 @@ std::optional<std::string> Lowering::analyzeShim() {
                    [](const ShimTask &a, const ShimTask &b) {
                      return a.firstIteration < b.firstIteration;
                    });
+  // A send that depends on a drain of the same host buffer, and reads what the
+  // drain writes, starts after the drain is done.
+  llvm::DenseMap<Operation *, SmallVector<unsigned>> tasksOf;
+  for (auto [i, t] : llvm::enumerate(m.tasks))
+    tasksOf[t.op].push_back(i);
+  int64_t launchIters = 1;
+  for (int64_t n : m.launchSizes)
+    launchIters *= n;
+  for (auto [pi, p] : llvm::enumerate(m.tasks)) {
+    if (!p.isPut)
+      continue;
+    // The host drains this send depends on, through its tokens.
+    llvm::SetVector<Operation *> seen;
+    SmallVector<Value> work(
+        cast<air::AsyncOpInterface>(p.op).getAsyncDependencies().begin(),
+        cast<air::AsyncOpInterface>(p.op).getAsyncDependencies().end());
+    while (!work.empty()) {
+      Operation *d = work.pop_back_val().getDefiningOp();
+      if (!d || !seen.insert(d))
+        continue;
+      for (Value v : d->getOperands())
+        if (isa<air::AsyncTokenType>(v.getType()))
+          work.push_back(v);
+    }
+    auto [plo, phi] = p.extent();
+    for (Operation *d : seen) {
+      if (!isa<air::ChannelGetOp>(d) || !tasksOf.count(d))
+        continue;
+      for (unsigned gi : tasksOf[d]) {
+        ShimTask &g = m.tasks[gi];
+        auto [glo, ghi] = g.extent();
+        if (g.argIndex != p.argIndex || ghi < plo || phi < glo)
+          continue;
+        if (launchIters > 1)
+          return std::string("host reads back a drain in a launch loop");
+        if (gi > pi)
+          return std::string("host reads back a later drain");
+        p.after.push_back(gi);
+      }
+    }
+  }
   return std::nullopt;
 }
 
 std::optional<std::string> Lowering::analyzeStreams() {
+  llvm::DenseMap<int, int> cascadeOut, cascadeIn;
   for (auto &[k, cs] : m.cascades) {
     if (cs.src < 0 || cs.dst < 0)
       return "@" + k.str() + " cascade without both ends";
     if (cs.src == cs.dst)
       return "@" + k.str() + " cascade within one core";
+    // A core has one cascade output and one input.
+    auto [o, newOut] = cascadeOut.try_emplace(cs.src, cs.dst);
+    auto [i, newIn] = cascadeIn.try_emplace(cs.dst, cs.src);
+    if (o->second != cs.dst || i->second != cs.src)
+      return "@" + k.str() + " cascade links a core to two others";
   }
   for (auto &[k, _] : m.sendLevel)
     m.streams[k];
@@ -1572,7 +1855,7 @@ std::optional<std::string> Lowering::analyzeStreams() {
     const Sub &r = subs[k];
     air::ChannelOp decl = chanDecl[r.ch];
     // Receiver index to sender index: a bundle dim of size 1 broadcasts.
-    Sub sender{r.ch, {}};
+    Sub sender{r.ch, {}, r.inst};
     auto size = decl.getSize();
     if (!r.idx.empty() && r.idx.size() != size.size())
       return "@" + k.str() + " index rank";
@@ -1584,8 +1867,9 @@ std::optional<std::string> Lowering::analyzeStreams() {
     // A sender written without indices on a one-element bundle.
     if (!m.sendLevel.count(sk)) {
       bool allZero = llvm::all_of(sender.idx, [](int64_t i) { return i == 0; });
-      if (allZero && m.sendLevel.count(r.ch))
-        sk = r.ch.str();
+      std::string bare = Sub{r.ch, {}, r.inst}.key();
+      if (allZero && m.sendLevel.count(bare))
+        sk = bare;
       else
         return "@" + k.str() + " has no sender";
     }
@@ -1674,7 +1958,7 @@ std::optional<std::string> Lowering::place() {
     return std::string("device without memtiles");
   struct MemUse {
     int64_t bytes = 0;
-    int s2mm = 0, mm2s = 0;
+    unsigned s2mm = 0, mm2s = 0; // channels in use, as bit masks
     unsigned locks = 0;
     llvm::DenseMap<uint32_t, unsigned> bds; // pool -> BDs
   };
@@ -1725,25 +2009,39 @@ std::optional<std::string> Lowering::place() {
       }
       if (u.locks > tm.getNumLocks(c, memRow))
         continue;
+      // Ends with the most BDs first, each on the free channel whose BD
+      // pool has the most room.
       bool ok = true;
       SmallVector<std::pair<StringRef, int>> chans;
-      for (StringRef k : groupEnds[g]) {
+      SmallVector<StringRef> ends(groupEnds[g]);
+      llvm::stable_sort(ends, [&](StringRef a, StringRef b) {
+        return bdCount(m.l2ends[a]) > bdCount(m.l2ends[b]);
+      });
+      for (StringRef k : ends) {
         L2End &e = m.l2ends[k];
-        int &cnt = e.fill ? u.s2mm : u.mm2s;
-        int ch = cnt++;
-        if (cnt > 6) {
+        unsigned &busy = e.fill ? u.s2mm : u.mm2s;
+        auto dir = e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S;
+        unsigned need = bdCount(e);
+        int best = -1;
+        int64_t bestRoom = -1;
+        for (int ch = 0; ch < 6; ++ch) {
+          if (busy & (1u << ch))
+            continue;
+          uint32_t pool = tm.getBdPoolId(c, memRow, ch, dir);
+          int64_t room =
+              (int64_t)tm.getNumBDsInPool(c, memRow, pool) - u.bds[pool] - need;
+          if (room >= 0 && room > bestRoom) {
+            best = ch;
+            bestRoom = room;
+          }
+        }
+        if (best < 0) {
           ok = false;
           break;
         }
-        uint32_t pool = tm.getBdPoolId(c, memRow, ch,
-                                       e.fill ? AIE::DMAChannelDir::S2MM
-                                              : AIE::DMAChannelDir::MM2S);
-        u.bds[pool] += bdCount(e);
-        if (u.bds[pool] > tm.getNumBDsInPool(c, memRow, pool)) {
-          ok = false;
-          break;
-        }
-        chans.push_back({k, ch});
+        busy |= 1u << best;
+        u.bds[tm.getBdPoolId(c, memRow, best, dir)] += need;
+        chans.push_back({k, best});
       }
       if (!ok)
         continue;
@@ -1769,7 +2067,7 @@ std::optional<std::string> Lowering::place() {
       return "memtile buffers do not fit (" + std::to_string(bufs.size()) +
              " buffers, " + std::to_string(bytes) + " bytes, " +
              std::to_string(s2mm) + "+" + std::to_string(mm2s) + " channels, " +
-             std::to_string(nbd) + " BDs)";
+             std::to_string(nbd) + " BDs, @" + groupEnds[g].front().str() + ")";
     }
   }
 
@@ -2001,19 +2299,38 @@ std::string Lowering::emit() {
   for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
     Core &c = m.cores[ci];
     AIE::TileOp t = tile(c.col, c.row);
-    m.herds[c.herd].op.getBody().walk([&](memref::AllocOp a) {
-      if (!l1Buf[ci].count(a))
-        l1Buf[ci][a] = buffer(t, cast<MemRefType>(a.getType()));
-    });
+    // The buffers of the branches this tile takes.
+    std::function<void(Block &)> visit = [&](Block &blk) {
+      for (Operation &op : blk) {
+        if (auto a = dyn_cast<memref::AllocOp>(op))
+          if (!l1Buf[ci].count(a))
+            l1Buf[ci][a] = buffer(t, cast<MemRefType>(a.getType()));
+        if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op))
+          if (auto tb = takenBlock(&op, c.env)) {
+            if (*tb)
+              visit(**tb);
+            continue;
+          }
+        for (Region &r : op.getRegions())
+          for (Block &nb : r)
+            visit(nb);
+      }
+    };
+    visit(m.herds[c.herd].op.getBody().front());
   }
   for (Ring &r : m.rings) {
     AIE::TileOp t = tile(m.cores[r.core].col, m.cores[r.core].row);
-    int n = r.bufs.size();
-    RingLocks lk{lock(t, n), lock(t, 0)};
+    RingLocks lk{lock(t, r.slots), lock(t, 0)};
     ringLocks.push_back(lk);
     DmaChain c{
         r.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, r.ch, {}};
-    for (unsigned i = 0; i < r.bufs.size(); ++i) {
+    // One BD per slot when the patterns repeat with the slots (fills write
+    // whole buffers).
+    unsigned nbd = r.slots;
+    for (unsigned i = r.slots; !r.fill && i < r.pats.size(); ++i)
+      if (!(r.pats[i] == r.pats[i - r.slots]))
+        nbd = r.bufs.size();
+    for (unsigned i = 0; i < nbd; ++i) {
       Value buf = l1Buf[r.core][r.bufs[i]];
       if (r.fill) {
         Pattern p;
@@ -2050,7 +2367,10 @@ std::string Lowering::emit() {
     }
   }
 
+  std::set<std::pair<int, int>> cascadeLinks;
   for (auto &[k, cs] : m.cascades) {
+    if (!cascadeLinks.insert({cs.src, cs.dst}).second)
+      continue;
     Core &a = m.cores[cs.src], &d = m.cores[cs.dst];
     AIE::CascadeFlowOp::create(b, loc, tile(a.col, a.row), tile(d.col, d.row));
   }
@@ -2097,6 +2417,10 @@ std::string Lowering::emit() {
             arith::ConstantIndexOp::create(b, loc, m.herds[c.herd].cols));
     map.map(szs[1],
             arith::ConstantIndexOp::create(b, loc, m.herds[c.herd].rows));
+    for (auto [arg, v] : m.herds[c.herd].args)
+      map.map(arg, arith::ConstantOp::create(b, loc,
+                                             b.getIntegerAttr(arg.getType(), v))
+                       .getResult());
     llvm::DenseMap<Operation *, unsigned> ringOf; // channel op -> ring
     // The core's slot acquires (drains) and releases (fills), by anchor.
     llvm::DenseMap<Operation *, SmallVector<Value>> acquireBefore, releaseAfter;
@@ -2255,7 +2579,19 @@ std::string Lowering::emit() {
     // The shim task queue depth: tasks in flight per channel.
     constexpr unsigned queueDepth = 4;
     llvm::StringMap<std::deque<AIEX::DMAConfigureTaskForOp>> inFlight;
+    SmallVector<AIEX::DMAConfigureTaskForOp> taskOps;
     for (ShimTask &t : m.tasks) {
+      // Drains whose output this task reads.
+      for (unsigned gi : t.after) {
+        auto &gq = inFlight[m.tasks[gi].sub];
+        auto it = llvm::find(gq, taskOps[gi]);
+        if (it == gq.end())
+          continue; // already awaited
+        gq.erase(it);
+        taskOps[gi].setIssueToken(true);
+        AIEX::DMAAwaitTaskOp::create(b, loc, taskOps[gi].getResult());
+        AIEX::DMAFreeTaskOp::create(b, loc, taskOps[gi].getResult());
+      }
       auto &q = inFlight[t.sub];
       if (q.size() == queueDepth) {
         auto oldest = q.front();
@@ -2286,6 +2622,7 @@ std::string Lowering::emit() {
       }
       AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
       q.push_back(task);
+      taskOps.push_back(task);
     }
     // Drains finish before the sequence ends; every task is freed.
     for (ShimTask &t : m.tasks) {
@@ -2383,6 +2720,33 @@ struct AIRToAIEDirectPass
       return signalPassFailure();
     }
     MLIRContext *ctx = module.getContext();
+    // A device the verifier rejects is a gap in the analysis: drop the
+    // devices and leave the program to the other lowering.
+    {
+      std::string first;
+      ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
+        if (first.empty() && d.getSeverity() == DiagnosticSeverity::Error) {
+          first = d.str();
+          // The op, abbreviated.
+          for (Diagnostic &n : d.getNotes())
+            if (StringRef(n.str()).starts_with("see current operation")) {
+              std::string t = n.str();
+              first += " (" + t.substr(0, 240) + ")";
+            }
+        }
+        return success();
+      });
+      SmallVector<AIE::DeviceOp> devs;
+      for (auto d : module.getOps<AIE::DeviceOp>())
+        devs.push_back(d);
+      bool bad = llvm::any_of(
+          devs, [](AIE::DeviceOp d) { return failed(mlir::verify(d)); });
+      if (bad) {
+        for (auto d : devs)
+          d.erase();
+        return unsupported("device fails verification: " + first);
+      }
+    }
     Location loc = fn.getLoc();
     if (clOutputElf) {
       OpBuilder b(ctx);
