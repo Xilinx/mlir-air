@@ -51,6 +51,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/Pass/Pass.h"
@@ -142,8 +143,55 @@ std::optional<int64_t> evalIndex(Value v, const Env &env) {
     return evalExpr(m.getResult(0), ArrayRef(ops).take_front(m.getNumDims()),
                     ArrayRef(ops).drop_front(m.getNumDims()));
   }
-  if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(d))
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp,
+          arith::ExtSIOp, arith::TruncIOp>(d))
     return evalIndex(d->getOperand(0), env);
+  if (auto c = dyn_cast<arith::CmpIOp>(d)) {
+    auto a = evalIndex(c.getLhs(), env), b = evalIndex(c.getRhs(), env);
+    if (!a || !b)
+      return std::nullopt;
+    uint64_t ua = *a, ub = *b;
+    switch (c.getPredicate()) {
+    case arith::CmpIPredicate::eq:
+      return *a == *b;
+    case arith::CmpIPredicate::ne:
+      return *a != *b;
+    case arith::CmpIPredicate::slt:
+      return *a < *b;
+    case arith::CmpIPredicate::sle:
+      return *a <= *b;
+    case arith::CmpIPredicate::sgt:
+      return *a > *b;
+    case arith::CmpIPredicate::sge:
+      return *a >= *b;
+    case arith::CmpIPredicate::ult:
+      return ua < ub;
+    case arith::CmpIPredicate::ule:
+      return ua <= ub;
+    case arith::CmpIPredicate::ugt:
+      return ua > ub;
+    case arith::CmpIPredicate::uge:
+      return ua >= ub;
+    }
+    return std::nullopt;
+  }
+  if (auto sel = dyn_cast<arith::SelectOp>(d)) {
+    auto c = evalIndex(sel.getCondition(), env);
+    if (!c)
+      return std::nullopt;
+    return evalIndex(*c ? sel.getTrueValue() : sel.getFalseValue(), env);
+  }
+  if (isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp>(d)) {
+    auto a = evalIndex(d->getOperand(0), env);
+    auto b = evalIndex(d->getOperand(1), env);
+    if (!a || !b)
+      return std::nullopt;
+    if (isa<arith::AndIOp>(d))
+      return *a & *b;
+    if (isa<arith::OrIOp>(d))
+      return *a | *b;
+    return *a ^ *b;
+  }
   if (d->getNumOperands() == 2 &&
       isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
           arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(d)) {
@@ -520,6 +568,13 @@ struct Model {
   llvm::MapVector<StringRef, SmallVector<StringRef>> streams;
   llvm::StringMap<Port> src, dst; // the DMA port of each end
   llvm::StringMap<std::string> shimAlloc;
+  /// Cascade streams, core to core: sender and receiver core per subchannel,
+  /// and each cascade op's run over its buffer (per core).
+  struct Cascade {
+    int src = -1, dst = -1;
+  };
+  llvm::MapVector<StringRef, Cascade> cascades;
+  llvm::DenseMap<std::pair<unsigned, Operation *>, Pattern> cascadeRun;
   /// The level of each subchannel's sending and receiving ends.
   llvm::MapVector<StringRef, Level> sendLevel, recvLevel;
 };
@@ -548,19 +603,56 @@ memref::AllocOp allocOf(Value v) {
 /// The ops of `blk` as tile `env` runs them: an affine.if is replaced by the
 /// ops of the branch it takes, followed by the affine.if itself (which then
 /// stands for binding its results). Terminators are dropped.
+/// The block a branch op runs for tile `env`, when the tile decides it: an
+/// affine.if or scf.if on tile ids, or an scf.index_switch. Null when the
+/// branch takes a region-less path (an if without else, not taken).
+std::optional<Block *> takenBlock(Operation *op, const Env &env) {
+  if (auto i = dyn_cast<affine::AffineIfOp>(op)) {
+    auto t = takesThen(i, env);
+    if (!t)
+      return std::nullopt;
+    return *t ? i.getThenBlock() : (i.hasElse() ? i.getElseBlock() : nullptr);
+  }
+  if (auto i = dyn_cast<scf::IfOp>(op)) {
+    auto c = evalIndex(i.getCondition(), env);
+    if (!c)
+      return std::nullopt;
+    if (*c)
+      return &i.getThenRegion().front();
+    return i.getElseRegion().empty() ? nullptr : &i.getElseRegion().front();
+  }
+  if (auto sw = dyn_cast<scf::IndexSwitchOp>(op)) {
+    auto v = evalIndex(sw.getArg(), env);
+    if (!v)
+      return std::nullopt;
+    for (auto [c, r] : llvm::zip(sw.getCases(), sw.getCaseRegions()))
+      if (c == *v)
+        return &r.front();
+    return &sw.getDefaultRegion().front();
+  }
+  return std::nullopt;
+}
+
+/// The ops of `blk` as tile `env` runs them: a branch the tile decides is
+/// replaced by the ops of the block it takes, followed by the branch op itself
+/// (which then stands for binding its results). A branch the tile does not
+/// decide stays (scf.if only). Terminators are dropped.
 LogicalResult flatten(Block &blk, const Env &env,
                       SmallVectorImpl<Operation *> &out) {
   for (Operation &op : blk) {
     if (op.hasTrait<OpTrait::IsTerminator>())
       continue;
-    if (auto i = dyn_cast<affine::AffineIfOp>(op)) {
-      auto t = takesThen(i, env);
-      if (!t)
+    if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op)) {
+      auto t = takenBlock(&op, env);
+      if (!t) {
+        if (isa<scf::IfOp>(op)) {
+          out.push_back(&op);
+          continue;
+        }
         return failure();
-      if (*t || i.hasElse())
-        if (failed(
-                flatten(*t ? *i.getThenBlock() : *i.getElseBlock(), env, out)))
-          return failure();
+      }
+      if (*t && failed(flatten(**t, env, out)))
+        return failure();
       out.push_back(&op);
       continue;
     }
@@ -592,6 +684,56 @@ private:
   StringRef intern(const std::string &s) {
     m.keys.push_back(s);
     return m.keys.back();
+  }
+  /// A cascade put (get): the run of the buffer sent (received) in chunks of
+  /// the cascade's width, read from (written to) the buffer as vectors.
+  void emitCascade(OpBuilder &b, Location loc, air::ChannelInterface op,
+                   const Pattern &run, IRMapping &map) {
+    Value buf = map.lookupOrDefault(op.getMemref());
+    auto mt = cast<MemRefType>(buf.getType());
+    Type et = mt.getElementType();
+    int64_t chunk = llvm::divideCeil(tm.getAccumulatorCascadeSize(),
+                                     mt.getElementTypeBitWidth());
+    int64_t n = run.len <= chunk ? run.len : chunk;
+    int64_t count = run.len <= chunk ? 1 : run.len / chunk;
+    Value flat = buf;
+    if (mt.getRank() != 1) {
+      ReassociationIndices all;
+      for (int64_t i = 0; i < mt.getRank(); ++i)
+        all.push_back(i);
+      flat = memref::CollapseShapeOp::create(
+          b, loc, buf, SmallVector<ReassociationIndices>{all});
+    }
+    auto vt = VectorType::get({n}, et);
+    auto body = [&](OpBuilder &bb, Value at) {
+      if (isa<air::ChannelGetOp>(op.getOperation())) {
+        Value v = AIE::GetCascadeOp::create(bb, loc, vt);
+        vector::TransferWriteOp::create(bb, loc, v, flat, ValueRange{at},
+                                        SmallVector<bool>{true});
+      } else {
+        Value pad = arith::ConstantOp::create(bb, loc, bb.getZeroAttr(et));
+        Value v = vector::TransferReadOp::create(
+            bb, loc, vt, flat, ValueRange{at}, pad, SmallVector<bool>{true});
+        AIE::PutCascadeOp::create(bb, loc, v);
+      }
+    };
+    Value start = arith::ConstantIndexOp::create(b, loc, run.offset);
+    if (count == 1) {
+      body(b, start);
+      return;
+    }
+    Value c0 = arith::ConstantIndexOp::create(b, loc, 0);
+    Value cn = arith::ConstantIndexOp::create(b, loc, count * n);
+    Value step = arith::ConstantIndexOp::create(b, loc, n);
+    auto f = scf::ForOp::create(b, loc, c0, cn, step);
+    OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(f.getBody());
+    Value at = arith::AddIOp::create(b, loc, start, f.getInductionVar());
+    body(b, at);
+  }
+  bool isCascade(air::ChannelInterface op) {
+    auto d = chanDecl.lookup(op.getChanName());
+    return d && d.getChannelType() == "npu_cascade";
   }
   StringRef internSub(const Sub &s) {
     StringRef k = intern(s.key());
@@ -649,7 +791,8 @@ std::optional<std::string> Lowering::analyzeStructure() {
       return "module-level op " + op.getName().getStringRef().str();
   for (auto ch : module.getOps<air::ChannelOp>()) {
     if (ch.getChannelType() != "npu_dma_stream" &&
-        ch.getChannelType() != "dma_stream")
+        ch.getChannelType() != "dma_stream" &&
+        ch.getChannelType() != "npu_cascade")
       return "channel type " + ch.getChannelType().str();
     chanDecl[ch.getSymName()] = ch;
   }
@@ -760,8 +903,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
   WalkResult hw = WalkResult::advance();
   for (air::HerdOp h : herds) {
     hw = h.getBody().walk([&](Operation *op) {
-      if (isa<scf::IfOp, scf::ParallelOp, scf::IndexSwitchOp, scf::WhileOp,
-              air::HerdOp, air::SegmentOp>(op))
+      if (isa<scf::ParallelOp, scf::WhileOp, air::HerdOp, air::SegmentOp>(op))
         return WalkResult::interrupt();
       // AIR ops the core lowering knows; any other one stays unlowered.
       if (op->getDialect() && op->getDialect()->getNamespace() == "air" &&
@@ -774,10 +916,6 @@ std::optional<std::string> Lowering::analyzeStructure() {
         if (!callee || !callee.isExternal())
           return WalkResult::interrupt();
       }
-      if (auto i = dyn_cast<affine::AffineIfOp>(op))
-        for (Type t : i.getResultTypes())
-          if (!isa<air::AsyncTokenType>(t))
-            return WalkResult::interrupt();
       return WalkResult::advance();
     });
     if (hw.wasInterrupted())
@@ -815,6 +953,10 @@ std::optional<std::string> Lowering::analyzeL2() {
       if (err)
         return;
       if (auto ci = dyn_cast<air::ChannelInterface>(op)) {
+        if (isCascade(ci)) {
+          err = "cascade channel at a memtile";
+          return;
+        }
         insts.push_back({ci, env});
         if (insts.size() > maxInsts)
           err = "segment program too long to unroll";
@@ -977,8 +1119,16 @@ std::optional<std::string> Lowering::analyzeCores() {
           for (Operation *op : flat) {
             if (isa<air::ChannelInterface>(op))
               blockOf[op] = &b;
+            bool decided = isa<affine::AffineIfOp, scf::IndexSwitchOp>(op) ||
+                           (isa<scf::IfOp>(op) && takenBlock(op, c.env));
+            if (isa<scf::IfOp>(op) && !decided) {
+              bool chan = false;
+              op->walk([&](air::ChannelInterface) { chan = true; });
+              if (chan)
+                return failure();
+            }
             for (Region &r : op->getRegions())
-              if (!isa<affine::AffineIfOp, air::ExecuteOp>(op))
+              if (!decided && !isa<air::ExecuteOp>(op))
                 for (Block &nb : r)
                   if (failed(visit(nb)))
                     return failure();
@@ -986,7 +1136,8 @@ std::optional<std::string> Lowering::analyzeCores() {
           return success();
         };
         if (failed(visit(hb)))
-          return std::string("herd affine.if not decidable per tile");
+          return std::string("herd branch not decidable per tile, or channel "
+                             "op under a data-dependent branch");
         // Rings in program order of their first op.
         SmallVector<Operation *> chOps;
         herd.getBody().walk([&](air::ChannelInterface op) {
@@ -999,6 +1150,26 @@ std::optional<std::string> Lowering::analyzeCores() {
           if (!s)
             return std::string("core subchannel index not constant");
           StringRef k = internSub(*s);
+          if (isCascade(op)) {
+            auto a = allocOf(op.getMemref());
+            if (!a || !herd->isAncestor(a))
+              return "@" + k.str() + " cascade buffer not in the herd";
+            auto p = bdPattern(op, c.env);
+            if (!p || !p->dims.empty())
+              return "@" + k.str() + " cascade run not contiguous";
+            auto et = cast<MemRefType>(op.getMemref().getType());
+            int64_t chunk = llvm::divideCeil(tm.getAccumulatorCascadeSize(),
+                                             et.getElementTypeBitWidth());
+            if (p->len > chunk && p->len % chunk)
+              return "@" + k.str() + " cascade run not whole chunks";
+            Model::Cascade &cs = m.cascades[k];
+            int &end = isa<air::ChannelPutOp>(o) ? cs.src : cs.dst;
+            if (end >= 0 && end != (int)coreIdx)
+              return "@" + k.str() + " cascade end on two cores";
+            end = coreIdx;
+            m.cascadeRun[{coreIdx, o}] = *p;
+            continue;
+          }
           auto [it, fresh] = c.ringIdx.try_emplace(k, m.rings.size());
           if (fresh) {
             Ring r;
@@ -1064,6 +1235,18 @@ std::optional<std::string> Lowering::analyzeCores() {
               for (Operation *u : v.getUsers()) {
                 if (isa<memref::DeallocOp, ViewLikeOpInterface,
                         air::ExecuteTerminatorOp>(u))
+                  continue;
+                // A use in a branch this tile does not take is not one.
+                bool notRun = false;
+                for (Operation *q = u; q && !notRun; q = q->getParentOp()) {
+                  Operation *br = q->getParentOp();
+                  if (br &&
+                      isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(
+                          br))
+                    if (auto tb = takenBlock(br, c.env))
+                      notRun = *tb != q->getBlock();
+                }
+                if (notRun)
                   continue;
                 Operation *t = u;
                 while (t && !pos.count(t))
@@ -1326,6 +1509,10 @@ std::optional<std::string> Lowering::analyzeShim() {
   m.launch.getBody().walk([&](air::ChannelInterface op) {
     if (err || levelOf(op) != Level::L3)
       return;
+    if (isCascade(op)) {
+      err = "cascade channel at the host";
+      return;
+    }
     // Every combination of the enclosing scf.parallel ids.
     SmallVector<scf::ParallelOp> pars;
     for (Operation *p = op->getParentOp(); p != m.launch; p = p->getParentOp())
@@ -1373,6 +1560,12 @@ std::optional<std::string> Lowering::analyzeShim() {
 }
 
 std::optional<std::string> Lowering::analyzeStreams() {
+  for (auto &[k, cs] : m.cascades) {
+    if (cs.src < 0 || cs.dst < 0)
+      return "@" + k.str() + " cascade without both ends";
+    if (cs.src == cs.dst)
+      return "@" + k.str() + " cascade within one core";
+  }
   for (auto &[k, _] : m.sendLevel)
     m.streams[k];
   for (auto &[k, rl] : m.recvLevel) {
@@ -1857,6 +2050,11 @@ void Lowering::emit() {
     }
   }
 
+  for (auto &[k, cs] : m.cascades) {
+    Core &a = m.cores[cs.src], &d = m.cores[cs.dst];
+    AIE::CascadeFlowOp::create(b, loc, tile(a.col, a.row), tile(d.col, d.row));
+  }
+
   // DMA programs.
   for (auto &[col, chains] : memChains) {
     auto memDma = AIE::MemTileDMAOp::create(b, loc, idx, tile(col, memRow));
@@ -1930,8 +2128,46 @@ void Lowering::emit() {
           for (Value l : it->second)
             AIE::UseLockOp::create(b, loc, l,
                                    AIE::LockAction::AcquireGreaterEqual, 1);
-        if (auto i = dyn_cast<affine::AffineIfOp>(op)) {
-          // The taken branch's ops are already cloned; tokens only.
+        if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op) &&
+            takenBlock(&op, c.env)) {
+          // The taken block's ops are cloned; bind the results to what it
+          // yields.
+          if (Block *tb = *takenBlock(&op, c.env))
+            for (auto [r, v] :
+                 llvm::zip(op.getResults(), tb->getTerminator()->getOperands()))
+              if (!isa<air::AsyncTokenType>(r.getType()))
+                map.map(r, map.lookupOrDefault(v));
+        } else if (auto i = dyn_cast<scf::IfOp>(op)) {
+          // A branch on data: kept, tokens dropped.
+          SmallVector<Type> types;
+          SmallVector<unsigned> kept;
+          for (auto [j, r] : llvm::enumerate(i.getResults()))
+            if (!isa<air::AsyncTokenType>(r.getType())) {
+              types.push_back(r.getType());
+              kept.push_back(j);
+            }
+          auto ni = scf::IfOp::create(b, i.getLoc(), types,
+                                      map.lookupOrDefault(i.getCondition()),
+                                      !i.getElseRegion().empty());
+          for (auto [rs, rd] :
+               {std::make_pair(&i.getThenRegion(), &ni.getThenRegion()),
+                std::make_pair(&i.getElseRegion(), &ni.getElseRegion())}) {
+            if (rs->empty())
+              continue;
+            Block *nb = &rd->front();
+            if (!nb->empty() && nb->back().hasTrait<OpTrait::IsTerminator>())
+              nb->back().erase();
+            cloneBlock(rs->front(), nb);
+            SmallVector<Value> ys;
+            for (Value v : rs->front().getTerminator()->getOperands())
+              if (!isa<air::AsyncTokenType>(v.getType()))
+                ys.push_back(map.lookupOrDefault(v));
+            OpBuilder::InsertionGuard g4(b);
+            b.setInsertionPointToEnd(nb);
+            scf::YieldOp::create(b, i.getLoc(), ys);
+          }
+          for (auto [j, k] : llvm::enumerate(kept))
+            map.map(i.getResult(k), ni.getResult(j));
         } else if (auto e = dyn_cast<air::ExecuteOp>(op)) {
           Block &eb = e.getBody();
           for (Operation &in : eb.without_terminator()) {
@@ -1947,6 +2183,10 @@ void Lowering::emit() {
           for (auto [r, v] : llvm::zip(e.getResults(), term.getOperands()))
             map.map(r, map.lookupOrDefault(v));
         } else if (isa<air::WaitAllOp>(op)) {
+        } else if (isa<air::ChannelInterface>(op) &&
+                   isCascade(cast<air::ChannelInterface>(op))) {
+          emitCascade(b, loc, cast<air::ChannelInterface>(op),
+                      m.cascadeRun.lookup({ci, &op}), map);
         } else if (auto get = dyn_cast<air::ChannelGetOp>(op)) {
           AIE::UseLockOp::create(b, loc, ringLocks[ringOf[get]].cons,
                                  AIE::LockAction::AcquireGreaterEqual, 1);
@@ -2113,7 +2353,8 @@ struct AIRToAIEDirectPass
   using AIRToAIEDirectBase::AIRToAIEDirectBase;
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AIE::AIEDialect, AIEX::AIEXDialect, cf::ControlFlowDialect,
-                    scf::SCFDialect, arith::ArithDialect, DLTIDialect>();
+                    scf::SCFDialect, arith::ArithDialect, DLTIDialect,
+                    vector::VectorDialect, memref::MemRefDialect>();
   }
   void runOnOperation() override {
     ModuleOp module = getOperation();
