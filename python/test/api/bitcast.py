@@ -147,6 +147,30 @@ def one_element_at_a_column_known_at_run_time():
     one_word(body)
 
 
+# CHECK-LABEL: TEST: one_element_over_several_vectors
+# The same word on every trip.
+# CHECK: scf.for %[[I:.*]] = %{{.*}} to %{{.*}} step %{{.*}} {
+# CHECK: %[[B:.*]] = vector.bitcast %{{.*}} : vector<16xi32> to vector<32xbf16>
+# CHECK-NEXT: vector.transfer_write %[[B]], %{{.*}}[%[[I]]]
+@run
+def one_element_over_several_vectors():
+    def body(o, w):
+        o[0:64] = ops.bitcast(w[3:4], bf16)
+
+    one_word(body)
+
+
+# CHECK-LABEL: TEST: one_element_of_rank_zero
+# CHECK: vector.broadcast %{{.*}} : i32 to vector<16xi32>
+# CHECK-NEXT: vector.bitcast %{{.*}} : vector<16xi32> to vector<32xbf16>
+@run
+def one_element_of_rank_zero():
+    def body(o, w):
+        o[0:32] = ops.bitcast(w[3], bf16)
+
+    one_word(body)
+
+
 # CHECK-LABEL: TEST: signed_is_the_default_and_unsigned_is_asked_for
 # The same widening, twice. Signedness belongs to the operation and not to the
 # type -- MLIR's arith ops take signless integers, so a byte is eight bits until

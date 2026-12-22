@@ -480,18 +480,16 @@ def _check_region(node, dst, dtype, expected=None):
         # buffer's own shape would reject every correct use.
         leaf = node.args[0].buffer
         ratio = node.args[0].element_dtype().bits // node.dtype.bits
-        presented = tuple(leaf.shape[:-1]) + (leaf.shape[-1] * ratio,)
         # (one element is broadcast, then reinterpreted)
-        if (
-            math.prod(leaf.shape) != 1
-            and _broadcast_offset(presented, dst.shape) is None
-        ):
-            raise ValueError(
-                f"shape mismatch in elementwise assignment: destination has "
-                f"shape {dst.shape} but the bitcast operand {leaf.shape} of "
-                f"{node.args[0].element_dtype()} reinterprets as {presented} of "
-                f"{node.dtype}, which does not broadcast to it"
-            )
+        if math.prod(leaf.shape) != 1:
+            presented = tuple(leaf.shape[:-1]) + (leaf.shape[-1] * ratio,)
+            if _broadcast_offset(presented, dst.shape) is None:
+                raise ValueError(
+                    f"shape mismatch in elementwise assignment: destination has "
+                    f"shape {dst.shape} but the bitcast operand {leaf.shape} of "
+                    f"{node.args[0].element_dtype()} reinterprets as {presented} "
+                    f"of {node.dtype}, which does not broadcast to it"
+                )
         if leaf.dtype is not node.args[0].element_dtype():
             raise ValueError(
                 f"dtype mismatch in elementwise assignment: the bitcast "
@@ -1350,6 +1348,14 @@ def _has_repack(node):
     return _is_repack(node) or any(_has_repack(a) for a in node.args)
 
 
+def _has_run_repack(node):
+    """Is there a repack of more than one element in this expression? One
+    element is broadcast, the same on every trip."""
+    if _is_repack(node) and math.prod(node.args[0].buffer.shape) != 1:
+        return True
+    return any(_has_run_repack(a) for a in node.args)
+
+
 def _check_repack(expr, dst, shape, width):
     """A repacking bitcast constrains the whole assignment, so say so up front.
 
@@ -1376,7 +1382,7 @@ def _check_repack(expr, dst, shape, width):
     for extent in shape[:-1]:
         trips *= extent
     trips *= shape[-1] // width
-    if trips != 1:
+    if trips != 1 and _has_run_repack(expr):
         raise NotImplementedError(
             f"air.api.ops.bitcast reinterprets a run of memory, so the "
             f"assignment it appears in has to cover exactly one vector. This "
