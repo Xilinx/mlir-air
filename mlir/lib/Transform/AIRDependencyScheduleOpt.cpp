@@ -5337,6 +5337,65 @@ public:
       return false;
     };
 
+    // Channels merged by renaming alone: their ops stay where they are.
+    llvm::DenseSet<Operation *> renamedInPlace;
+    // True when fusing `a` and `b` into one loop would move a host put of one
+    // across a host put of another packet channel. air-to-aie may queue packet
+    // flows from the host on one shim DMA channel, which sends them in the
+    // order their tasks are queued, while the receiving BD chain takes them in
+    // program order: the fused loop would send `b`'s data ahead of the put in
+    // between. Which flows share a shim channel is not known yet, so any host
+    // packet put counts, except those of channels that move with `a`.
+    auto isHostPacketPut = [](air::ChannelPutOp put) {
+      auto chan = air::getChannelDeclarationThroughSymbol(put);
+      return chan && chan.getChannelType() == "npu_dma_packet" &&
+             air::isL3(cast<BaseMemRefType>(put.getMemref().getType()));
+    };
+    auto crossesHostPacketPut = [&](air::ChannelOp a, air::ChannelOp b) {
+      auto mergesIntoA = [&](air::ChannelPutOp put) {
+        auto chan = air::getChannelDeclarationThroughSymbol(put);
+        for (size_t n = 0; chan && n <= chan_merge_map.size(); n++) {
+          if (renamedInPlace.contains(chan))
+            return false;
+          if (chan == a || chan == b)
+            return true;
+          auto it = chan_merge_map.find(chan);
+          if (it == chan_merge_map.end() || it->second == chan)
+            return false;
+          chan = it->second;
+        }
+        return false;
+      };
+      for (auto pa : getChannelPutOpThroughSymbol(a)) {
+        if (!isHostPacketPut(pa))
+          continue;
+        for (auto pb : getChannelPutOpThroughSymbol(b)) {
+          if (!isHostPacketPut(pb))
+            continue;
+          // the ancestors of the two puts in their innermost common block
+          Operation *x = pa, *y = pb;
+          while (x && !x->getBlock()->findAncestorOpInBlock(*y))
+            x = x->getParentOp();
+          if (!x)
+            return true;
+          y = x->getBlock()->findAncestorOpInBlock(*y);
+          if (y->isBeforeInBlock(x))
+            std::swap(x, y);
+          for (Operation *op = x->getNextNode(); op && op != y;
+               op = op->getNextNode()) {
+            bool crosses = false;
+            op->walk([&](air::ChannelPutOp put) {
+              if (isHostPacketPut(put) && !mergesIntoA(put))
+                crosses = true;
+            });
+            if (crosses)
+              return true;
+          }
+        }
+      }
+      return false;
+    };
+
     // Identify mergeable channel pairs and classify fusion type.
     for (unsigned i = 0; i < channelOps.size() - 1; i++) {
       for (unsigned j = i + 1; j < channelOps.size(); j++) {
@@ -5371,6 +5430,30 @@ public:
             continue;
           if (inComplementaryArmsOfOneIf(chanA, chanB))
             continue;
+          if (crossesHostPacketPut(chanA, chanB)) {
+            // Rename instead, keeping every op in place, if the two run one
+            // after the other. Not into a channel others move into.
+            SmallVector<air::ChannelOp> group{chanA};
+            bool othersMove = false;
+            for (auto &[from, to] : chan_merge_map)
+              if (to == chanA) {
+                group.push_back(from);
+                othersMove |= !renamedInPlace.contains(from);
+              }
+            if (othersMove)
+              continue;
+            std::vector<air::ChannelGetOp> gets;
+            std::vector<air::ChannelPutOp> puts;
+            for (air::ChannelOp c : group) {
+              llvm::append_range(gets, getChannelGetOpThroughSymbol(c));
+              llvm::append_range(puts, getChannelPutOpThroughSymbol(c));
+            }
+            if (!canMergeInSequence(group, gets, puts, chanB))
+              continue;
+            chan_merge_map[chanB] = chanA;
+            renamedInPlace.insert(chanB);
+            continue;
+          }
           chan_merge_map[chanB] = chanA;
           nfl_merge_pairs.push_back(std::make_pair(chanA, chanB));
         }
@@ -7157,43 +7240,54 @@ private:
       SmallVector<air::ChannelOp> group{a};
       for (unsigned j = i + 1; j < channelOps.size(); j++) {
         air::ChannelOp b = channelOps[j];
-        if (merged.count(b) || a.getSize() != b.getSize() ||
-            a->getAttr("broadcast_shape") != b->getAttr("broadcast_shape") ||
-            !haveSameChannelType(a, b))
+        if (merged.count(b) || !canMergeInSequence(group, aGets, aPuts, b))
           continue;
-        auto bGets = getChannelGetOpThroughSymbol(b);
-        auto bPuts = getChannelPutOpThroughSymbol(b);
-        if (!inSequentialLoops(aGets, bGets, aPuts, bPuts))
-          continue;
-        if (pinnedMemtilesDiffer(aPuts, aGets, bPuts, bGets))
-          continue;
-        // The two arms of an if choose between channels; those stay apart.
-        if (llvm::any_of(aPuts, [&](air::ChannelPutOp p) {
-              return llvm::any_of(bPuts, [&](air::ChannelPutOp q) {
-                return inOppositeArms(p, q);
-              });
-            }))
-          continue;
-        // A core running its herd's body several times in a dispatch: the
-        // merged channel's period at most theirs together (as for L1
-        // multiplexing).
-        SmallVector<air::ChannelOp> both(group);
-        both.push_back(b);
-        if (auto seq = runSequence(both, false);
-            seq && herdReruns(seq->first)) {
-          auto one = runSequence(group, false);
-          auto other = runSequence({b}, false);
-          if (one && other &&
-              chainPeriod(seq->second) >
-                  chainPeriod(one->second) + chainPeriod(other->second))
-            continue;
-        }
         merged[b] = a;
         group.push_back(b);
-        llvm::append_range(aGets, bGets);
-        llvm::append_range(aPuts, bPuts);
+        llvm::append_range(aGets, getChannelGetOpThroughSymbol(b));
+        llvm::append_range(aPuts, getChannelPutOpThroughSymbol(b));
       }
     }
+  }
+
+  // Whether channel b can join `group` (whose gets and puts are aGets and
+  // aPuts) by renaming alone, every op staying where it is: see
+  // inSequentialLoops.
+  bool canMergeInSequence(ArrayRef<air::ChannelOp> group,
+                          const std::vector<air::ChannelGetOp> &aGets,
+                          const std::vector<air::ChannelPutOp> &aPuts,
+                          air::ChannelOp b) {
+    air::ChannelOp a = group.front();
+    if (a.getSize() != b.getSize() ||
+        a->getAttr("broadcast_shape") != b->getAttr("broadcast_shape") ||
+        !haveSameChannelType(a, b))
+      return false;
+    auto bGets = getChannelGetOpThroughSymbol(b);
+    auto bPuts = getChannelPutOpThroughSymbol(b);
+    if (!inSequentialLoops(aGets, bGets, aPuts, bPuts))
+      return false;
+    if (pinnedMemtilesDiffer(aPuts, aGets, bPuts, bGets))
+      return false;
+    // The two arms of an if choose between channels; those stay apart.
+    if (llvm::any_of(aPuts, [&](air::ChannelPutOp p) {
+          return llvm::any_of(
+              bPuts, [&](air::ChannelPutOp q) { return inOppositeArms(p, q); });
+        }))
+      return false;
+    // A core running its herd's body several times in a dispatch: the
+    // merged channel's period at most theirs together (as for L1
+    // multiplexing).
+    SmallVector<air::ChannelOp> both(group.begin(), group.end());
+    both.push_back(b);
+    if (auto seq = runSequence(both, false); seq && herdReruns(seq->first)) {
+      auto one = runSequence(group, false);
+      auto other = runSequence({b}, false);
+      if (one && other &&
+          chainPeriod(seq->second) >
+              chainPeriod(one->second) + chainPeriod(other->second))
+        return false;
+    }
+    return true;
   }
 
   // Whether channels a and b are driven by two loops that run one after the
