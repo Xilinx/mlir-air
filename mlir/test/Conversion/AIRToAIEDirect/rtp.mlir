@@ -1,8 +1,12 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2' | FileCheck %s
+// RUN: air-opt %s -air-to-aie-direct='device=npu2 output-elf=true' | FileCheck %s --check-prefix=ELF
 
 // A herd operand known only at run time: the core reads it from a buffer
 // after a lock the runtime sequence sets, once per run; the sequence writes
 // it before any transfer.
+
+// A full ELF has no run-time values to write: the other lowering takes it.
+// ELF: air.direct_unsupported = "run-time herd operands in ELF output
 
 // CHECK-LABEL: aie.device(npu2) @seg
 // CHECK-DAG: %[[RTP:.*]] = aie.buffer(%{{.*}}) {sym_name = "__air_herd_rtp_0_2"} : memref<1xi32>
