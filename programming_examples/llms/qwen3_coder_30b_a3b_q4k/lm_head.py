@@ -36,7 +36,7 @@ ROUNDS = rounds(VOCAB)
 
 
 def build_module(rows=1, vocab=VOCAB):
-    return LH.build_module(D, vocab, rows)
+    return LH.build_module(D, vocab, rows, W.EPS)
 
 
 def pack_weights(w, vocab=VOCAB):
@@ -48,7 +48,7 @@ def unpack_logits(y, rows=1, vocab=VOCAB):
 
 
 def compile_lm_head(rows=1, vocab=VOCAB):
-    return LH.compile_lm_head(common.compile_kernel, D, vocab, rows)
+    return LH.compile_lm_head(D, vocab, rows, W.EPS)
 
 
 def main():
