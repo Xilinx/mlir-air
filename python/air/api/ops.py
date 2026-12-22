@@ -44,7 +44,16 @@ from ._cond import (
     branch,
     switch_region,
 )  # noqa: F401,E501
-from ._value import Buffer, BufferExpr, BufferSlice, Tensor, TensorSlice, Token
+from ._value import (
+    Blocks,
+    Buffer,
+    BufferExpr,
+    BufferSlice,
+    Tensor,
+    TensorSlice,
+    Token,
+    storage_of,
+)
 from .types import require_computable, require_signless
 
 __all__ = [
@@ -80,6 +89,7 @@ __all__ = [
     "silu",
     "gelu",
     "dot",
+    "encode_bfp16",
 ]
 
 
@@ -188,6 +198,7 @@ class _Endpoint:
 
 
 def _endpoint(obj, direction, role):
+    obj = storage_of(obj)
     sizes = getattr(obj, "sizes", None)
     if (
         sizes is not None
@@ -1816,6 +1827,13 @@ def dot(
     Every block must be contiguous, except that b's blocks along N/n may
     instead interleave into one contiguous run, as above: that run is read
     once and split with ``vector.shuffle``.
+
+    On npu2, ``a`` may also be a ``bfp16ebs8`` buffer or view (from
+    ``air.alloc(.., bfp16ebs8)``, filled by :func:`encode_bfp16`): its elements
+    are the 8x8 blocks, laid out like a bf16 ``a``'s ``[.., K/k, M/m]``. Each is
+    loaded as it is instead of being read as bf16 and converted, and each b
+    block is converted once per K step; the products are the ones the bf16
+    contraction computes, which converts both operands the same way.
     """
     from air.dialects import linalg
 
@@ -1925,18 +1943,18 @@ def dot(
     return Token(op)
 
 
-def _dot_operand(name, x):
+def _dot_operand(name, x, op="air.api.ops.dot(inline=True)"):
     """(buffer, base, sizes, strides) of an L1 buffer or a view of one, all in
     elements of the buffer."""
     buf = x.buffer if isinstance(x, BufferSlice) else x
     if not isinstance(buf, Buffer) or buf.space != "L1":
         raise TypeError(
-            f"air.api.ops.dot(inline=True) expects {name} to be an L1 buffer "
-            f"or a view of one, got {type(x).__name__}"
+            f"{op} expects {name} to be an L1 buffer or a view of one, got "
+            f"{type(x).__name__}"
         )
     if buf.value is None:
-        raise RuntimeError(f"air.api.ops.dot: {name} used before allocation")
-    require_computable(buf.dtype, f"air.api.ops.dot's {name} operand")
+        raise RuntimeError(f"{op}: {name} used before allocation")
+    require_computable(buf.dtype, f"{op}'s {name} operand")
     if isinstance(x, Buffer):
         return buf, 0, list(buf.shape), list(buf.strides)
     if not all(isinstance(n, int) for n in x.sizes):
@@ -1993,7 +2011,24 @@ def _dot_inline(a, b, acc):
     for name, x in (("a", a), ("b", b), ("acc", acc)):
         if x is None:
             raise TypeError(f"air.api.ops.dot requires {name}=")
-        ops_[name] = _dot_operand(name, x)
+        if isinstance(x, Blocks) and (name != "a" or not _is_bfp(x)):
+            raise TypeError(
+                f"air.api.ops.dot: {name} is {x.dtype.name} blocks; only a may "
+                "be bfp16ebs8"
+            )
+        ops_[name] = _dot_operand(name, storage_of(x))
+    bfp = _is_bfp(a)
+    if bfp:
+        # Each element of a is one block, read whole from its first byte. Stand
+        # it in for an 8x8 block of one byte per value, so that the shape
+        # checks below treat a like any other a.
+        abuf, abase, asz, ast = ops_["a"]
+        ops_["a"] = (
+            abuf,
+            abase,
+            asz[:-1] + list(a.dtype.block_shape),
+            ast[:-1] + [8, 1],
+        )
     if getattr(acc, "readonly", False):
         raise TypeError("air.api.ops.dot: acc is a broadcast view, which is read-only")
     ranks = {len(o[2]) for o in ops_.values()}
@@ -2020,6 +2055,10 @@ def _dot_inline(a, b, acc):
         s = ops_[name][3]
         return [i * s[-2] + j * s[-1] for i in range(outer) for j in range(inner)]
 
+    if bfp and (m, k, n) != (8, 8, 8):
+        raise NotImplementedError(
+            f"air.api.ops.dot: bfp16 blocks contract 8x8x8, got m, k, n = {m, k, n}"
+        )
     if block("acc", m, n) != list(range(m * n)):
         raise NotImplementedError(
             "air.api.ops.dot(inline=True): acc's blocks are not contiguous "
@@ -2034,6 +2073,10 @@ def _dot_inline(a, b, acc):
         raise NotImplementedError(
             "air.api.ops.dot(inline=True): a's blocks are not contiguous "
             f"(strides {tuple(ops_['a'][3])})"
+        )
+    if bfp and a_mask is not None:
+        raise NotImplementedError(
+            "air.api.ops.dot: bfp16 a blocks are whole 72-byte blocks, read in order"
         )
     sb = ops_["b"][3]
     b_tile = block("b", k, n)
@@ -2190,7 +2233,9 @@ def _dot_inline(a, b, acc):
                 at = address(
                     ops_["a"][1], batch_terms("a") + [(kb, sa[-4])], offset("a", (0, i))
                 )
-                if a_mask is None:
+                if bfp:
+                    av.append(_load_bfp16(mem["a"], at))
+                elif a_mask is None:
                     av.append(read("a", at, m * k, [m, k]))
                 elif a_t:
                     av.append(read("a", at, m * k, [k, m]))
@@ -2239,6 +2284,16 @@ def _dot_inline(a, b, acc):
                     )
                     for mask in b_masks
                 ]
+            if bfp:
+                # A bfp16 row shares one exponent, so b's rows must run along
+                # k: an [k, n] block is converted transposed, a block read as
+                # [n, k] as it is.
+                bq = [_to_bfp16(v, transpose=not b_t) for v in bv]
+                return [
+                    _matmul_bfp16(av[i], bq[t], accs[t * mt + i])
+                    for t in range(nt)
+                    for i in range(mt)
+                ]
             new = [
                 vector.contract(
                     acc_type,
@@ -2267,6 +2322,241 @@ def _dot_inline(a, b, acc):
             results = loop.results
         for at, res in zip(cs, results):
             write_acc(at, res)
+
+
+def _is_bfp(x):
+    from .types import bfp16ebs8
+
+    return isinstance(x, Blocks) and x.dtype is bfp16ebs8
+
+
+def _require_npu2(what):
+    from ._trace import current_target
+
+    if current_target() != "npu2":
+        raise NotImplementedError(f"{what} is an npu2 (AIE2P) operation")
+
+
+def _bfp16_types():
+    from air.ir import IntegerType, VectorType
+
+    i8 = IntegerType.get_signless(8)
+    return VectorType.get([64], i8), VectorType.get([8], i8)
+
+
+def _to_bfp16(tile, transpose=False):
+    """aievec.to_bfp16 of an 8x8 bf16 or f32 tile: (mantissas, exponents)."""
+    from air.ir import Operation, UnitAttr
+
+    _require_npu2("bfp16ebs8 conversion")
+    mant, exp = _bfp16_types()
+    op = Operation.create(
+        "aievec.to_bfp16",
+        results=[mant, exp],
+        operands=[tile],
+        attributes={"transpose": UnitAttr.get()} if transpose else {},
+    )
+    return op.results[0], op.results[1]
+
+
+def _load_bfp16(mem, at):
+    """aievec.load_bfp16 of the block at byte ``at`` of the i8 memref ``mem``."""
+    from air.ir import Operation
+
+    _require_npu2("bfp16ebs8 blocks")
+    mant, exp = _bfp16_types()
+    op = Operation.create("aievec.load_bfp16", results=[mant, exp], operands=[mem, at])
+    return op.results[0], op.results[1]
+
+
+def _matmul_bfp16(lhs, rhs, acc):
+    """aievec.matmul_aie2p_bfp16: acc + lhs [m, k] * transpose(rhs [n, k])."""
+    from air.ir import Operation
+
+    return Operation.create(
+        "aievec.matmul_aie2p_bfp16",
+        results=[acc.type],
+        operands=[lhs[0], lhs[1], rhs[0], rhs[1], acc],
+    ).result
+
+
+def encode_bfp16(src, dst, staging=None):
+    """``dst`` = ``src``'s 8x8 tiles as bfp16ebs8 blocks, converted as
+    :func:`dot`'s bf16 contraction converts its ``a`` blocks. npu2 only.
+
+    ``dst`` is a contiguous ``bfp16ebs8`` L1 buffer or region: one block per
+    tile, in row-major order of its axes (the tile grid). ``src`` is a
+    bf16 or f32 L1 region of shape ``grid + rows + (8,)``: the axes between
+    the grid and the last pick a tile's 8 rows, in row-major order, and the
+    last axis is a row's 8 values, contiguous. A block row depends only on its
+    own 8 values, so a tile's rows may come from anywhere in ``src``.
+
+    The conversion is ``aievec.encode_bfp16_blocks``, which reads tiles of 64
+    consecutive values. When ``src``'s tiles are not that, give ``staging``,
+    an L1 buffer of ``src``'s type and at least 64 values per tile: the rows
+    are gathered into it first. Returns a :class:`Token`.
+    """
+    from air.dialects import arith, vector
+    from air.dialects.scf import ForOp, yield_
+    from air.ir import (
+        AffineMap,
+        IndexType,
+        InsertionPoint,
+        IntegerAttr,
+        IntegerType,
+        MemRefType,
+        Operation,
+        VectorType,
+    )
+
+    _require_npu2("air.api.ops.encode_bfp16")
+    what = "air.api.ops.encode_bfp16"
+    sbuf, sbase, ssz, sst = _dot_operand("src", src, what)
+    from .types import bf16, bfp16ebs8, f32
+
+    if not (isinstance(dst, Blocks) and dst.dtype is bfp16ebs8):
+        raise TypeError(
+            "air.api.ops.encode_bfp16 writes a bfp16ebs8 buffer or region, got "
+            f"{getattr(getattr(dst, 'dtype', None), 'name', type(dst).__name__)}"
+        )
+    dbuf, dbase, dsz, dst_ = _dot_operand("dst", dst.storage, what)
+
+    if sbuf.dtype not in (bf16, f32):
+        raise TypeError(
+            f"air.api.ops.encode_bfp16 converts bf16 or f32, got {sbuf.dtype.name}"
+        )
+    grid = dsz[:-1]
+    rows = ssz[len(grid) : -1]
+    nrows = 1
+    for n in rows:
+        nrows *= n
+    if ssz[: len(grid)] != grid or nrows != 8 or ssz[-1] != 8 or sst[-1] != 1:
+        raise ValueError(
+            f"air.api.ops.encode_bfp16: src is the grid {tuple(grid)}, then axes of "
+            f"8 rows, then 8 contiguous values; got sizes {tuple(ssz)} strides "
+            f"{tuple(sst)}"
+        )
+    ntiles = 1
+    for n in grid:
+        ntiles *= n
+
+    def row_major(shape, inner):
+        out, run = [], inner
+        for e in reversed(shape):
+            out.insert(0, run)
+            run *= e
+        return out
+
+    def same(strides, expect, shape):
+        return [st for st, e in zip(strides, shape) if e > 1] == [
+            st for st, e in zip(expect, shape) if e > 1
+        ]
+
+    if (
+        not same(dst_[:-1], row_major(grid, bfp16ebs8.block_bytes), grid)
+        or dst_[-1] != 1
+    ):
+        raise NotImplementedError(
+            "air.api.ops.encode_bfp16: dst's blocks must be contiguous, in tile "
+            f"order (strides {tuple(dst_)})"
+        )
+
+    idx = IndexType.get()
+
+    def const(v):
+        return arith.ConstantOp(idx, v).result
+
+    def address(base, terms):
+        v = base.materialize() if hasattr(base, "materialize") else base
+        v = const(v) if isinstance(v, int) else v
+        for iv, stride in terms:
+            if stride:
+                v = arith.addi(v, arith.muli(iv, const(stride)))
+        return v
+
+    contiguous = same(sst[:-1], row_major(grid + rows, 8), grid + rows)
+    if contiguous:
+        tmem, tbase = _flat_memref(sbuf), sbase
+    else:
+        if staging is None:
+            raise ValueError(
+                "air.api.ops.encode_bfp16: src's tiles are not 64 consecutive "
+                "values each; pass staging= to gather them"
+            )
+        if not isinstance(staging, Buffer):
+            raise TypeError(
+                "air.api.ops.encode_bfp16: staging is a whole L1 buffer, got "
+                f"{type(staging).__name__}"
+            )
+        if staging.dtype is not sbuf.dtype:
+            raise TypeError(
+                f"air.api.ops.encode_bfp16: staging is {sbuf.dtype.name} like src, "
+                f"got {staging.dtype.name}"
+            )
+        room = 1
+        for n in staging.shape:
+            room *= n
+        if room < 64 * ntiles:
+            raise ValueError(
+                f"air.api.ops.encode_bfp16: staging holds {room} values, the "
+                f"{ntiles} tiles need {64 * ntiles}"
+            )
+        tmem, tbase = _flat_memref(staging), 0
+        ety = MemRefType(tmem.type).element_type
+        smem = _flat_memref(sbuf)
+        pad = arith.ConstantOp(ety, 0.0).result
+        flat1 = AffineMap.get_minor_identity(1, 1)
+        row_ty = VectorType.get([8], ety)
+        tile_ty = VectorType.get([8, 8], ety)
+        tile_strides = row_major(grid, 64)
+        row_index = [
+            [(r // row_major(rows, 1)[d]) % rows[d] for d in range(len(rows))]
+            for r in range(8)
+        ]
+
+        def gather(level, terms, at):
+            if level < len(grid):
+                loop = ForOp(const(0), const(grid[level]), const(1))
+                with InsertionPoint(loop.body):
+                    iv = loop.induction_variable
+                    gather(
+                        level + 1,
+                        terms + [(iv, sst[level])],
+                        at + [(iv, tile_strides[level])],
+                    )
+                    yield_([])
+                return
+            tile = vector.broadcast(tile_ty, pad)
+            for r, ri in enumerate(row_index):
+                off = sum(i * st for i, st in zip(ri, sst[len(grid) : -1]))
+                rv = vector.transfer_read(
+                    row_ty,
+                    smem,
+                    [address(sbase, terms + [(const(1), off)])],
+                    flat1,
+                    pad,
+                    [True],
+                )
+                tile = vector.insert(rv, tile, [], [r])
+            vector.transfer_write(
+                None,
+                vector.shape_cast(VectorType.get([64], ety), tile),
+                tmem,
+                [address(0, at)],
+                flat1,
+                [True],
+            )
+
+        gather(0, [], [])
+
+    i64 = IntegerType.get_signless(64)
+    Operation.create(
+        "aievec.encode_bfp16_blocks",
+        results=[],
+        operands=[tmem, address(tbase, []), _flat_memref(dbuf), address(dbase, [])],
+        attributes={"blocks": IntegerAttr.get(i64, ntiles)},
+    )
+    return Token()
 
 
 class _Shaped:

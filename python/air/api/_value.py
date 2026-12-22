@@ -1156,6 +1156,76 @@ def _check_shift_amount(amount, value, op):
         )
 
 
+class Blocks:
+    """A buffer, tensor or region of a block element type (a
+    :class:`~air.api.types.BlockDType`, such as ``bfp16ebs8``), indexed in
+    blocks.
+
+    ``storage`` is the same region of the bytes underneath, with each block's
+    bytes on a trailing axis. ``shape``, subscripts, ``reshape``,
+    ``transpose`` and ``broadcast_to`` work on the block axes and carry the
+    byte axis along, so a view of blocks stays one. Whatever moves the region
+    or hands it to a kernel is given ``storage``.
+    """
+
+    __slots__ = ("storage", "dtype")
+
+    def __init__(self, storage, dtype):
+        self.storage = storage
+        self.dtype = dtype
+
+    @property
+    def shape(self):
+        s = self.storage
+        return tuple((s.sizes if isinstance(s, _StridedView) else s.shape)[:-1])
+
+    @property
+    def readonly(self):
+        return getattr(self.storage, "readonly", False)
+
+    @property
+    def value(self):
+        return self.storage.value
+
+    def _blocks(self, view):
+        return Blocks(view, self.dtype)
+
+    @staticmethod
+    def _args(args):
+        return (
+            tuple(args[0]) if len(args) == 1 and not isinstance(args[0], int) else args
+        )
+
+    def reshape(self, *shape):
+        return self._blocks(
+            self.storage.reshape(*self._args(shape), self.dtype.block_bytes)
+        )
+
+    def transpose(self, *axes):
+        axes = [int(a) for a in self._args(axes)]
+        return self._blocks(self.storage.transpose(*axes, len(axes)))
+
+    def broadcast_to(self, *shape):
+        return self._blocks(
+            self.storage.broadcast_to(*self._args(shape), self.dtype.block_bytes)
+        )
+
+    def __getitem__(self, key):
+        key = key if isinstance(key, tuple) else (key,)
+        if any(k is Ellipsis for k in key):
+            raise IndexError("a region of blocks takes no Ellipsis subscript")
+        return self._blocks(self.storage[key + (slice(None),)])
+
+    def __repr__(self):
+        return f"Blocks({self.dtype.name}, shape={self.shape})"
+
+
+def storage_of(x):
+    """What a transfer or a kernel call is given for ``x``: the bytes of a
+    region of blocks, anything else as it is."""
+    return x.storage if isinstance(x, Blocks) else x
+
+
 class BufferExpr:
     """A lazy elementwise expression over buffers and scalars.
 
