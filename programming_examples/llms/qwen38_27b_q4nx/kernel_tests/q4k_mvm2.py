@@ -1,14 +1,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Two tokens' Q4_K projection from the bundle through q4k_step2 / q4k_flush2
-# (kernels/q4k_mvm2.cc) on one column of four cores, as q4k_mvm.py runs one
-# token's; each token against its float64 product. --bench also times the
-# one-token kernel on the same blocks.
+# Two tokens' Q4_K projection from the bundle through the shared air.api
+# block GEMV's two-token step on one column of four cores, as q4k_mvm.py runs
+# one token's; each token against its float64 product. --bench also times the
+# one-token step on the same blocks.
 import argparse
 import os
+import sys
 import tempfile
 import time
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -17,8 +20,14 @@ from ml_dtypes import bfloat16
 import common
 import qwen38_27b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32, ui8
+from air.api import bf16, f32, ui8
 from air.backend.xrt import XRTBackend
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 
 R, RB, CB, BLOCK = 4, 32, 256, 4736
 # the element-wise atol, over max |want|, as q4k_mvm.py's
@@ -27,12 +36,6 @@ ATOL = 2e-2
 
 def build_module(nrg, ncb, two=True):
     nt = 2 if two else 1
-    obj = "q4k_mvm2.o"
-    sfx = "2" if two else ""
-    step = air.extern(
-        f"q4k_step{sfx}", link_with=obj, scalars=[i32] * (4 if two else 1)
-    )
-    flush = air.extern(f"q4k_flush{sfx}", link_with=obj, scalars=[i32] if two else [])
     K = ncb * CB
     Wt = air.tensor([nrg, ncb, R, BLOCK], ui8)
     X = air.tensor([nt * K], bf16)
@@ -62,12 +65,19 @@ def build_module(nrg, ncb, two=True):
                     for r in range(R):
                         y_out.get(Y[:, r, :], indices=[0, r])
 
-                    with air.herd([range(1), range(R)], name="mvm", shape=(1, R)) as h:
+                    with air.herd(
+                        [range(1), range(R)],
+                        name="mvm",
+                        shape=(1, R),
+                        rounding_mode="downward",
+                    ) as h:
 
                         @h.body
                         def _(tx, ty):
                             p = h.private()
-                            w = air.alloc([BLOCK], ui8, scope=p)
+                            w = air.alloc(
+                                [BLOCK // 2], q4k.BLOCK_DTYPE, scope=p, vector=32
+                            )
                             x = air.alloc([nt * K], bf16, scope=p)
                             acc = air.alloc([nt * 2 * RB], f32, scope=p)
                             y = air.alloc([YW], bf16, scope=p)
@@ -76,13 +86,13 @@ def build_module(nrg, ncb, two=True):
                                 for cb in air.sequential(0, ncb):
                                     w_l1.get(w, indices=[tx, ty])
                                     if two:
-                                        step(x, w, acc, cb, K, 0, 0)
+                                        q4k.step2(x, w, acc, cb, K, 0, 0)
                                     else:
-                                        step(x, w, acc, cb)
+                                        q4k.step(x, w, acc, cb)
                                 if two:
-                                    flush(acc, y, 0)
+                                    q4k.flush2(acc, y, 0)
                                 else:
-                                    flush(acc, y)
+                                    q4k.flush(acc, y)
                                 y_out.put(y, indices=[tx, ty])
 
     return launch.build(target="npu2")
@@ -117,7 +127,6 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--bench", type=int, default=0)
     a = ap.parse_args()
-    common.compile_kernel("q4k_mvm2", extra=os.environ.get("MVM2_FLAGS", "").split())
     w = W.Qwen38Q4nx()
     name = w.name(a.layer, a.tensor)
     _, ncb, _ = w.shape(name)

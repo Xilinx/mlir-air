@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Qwen3.8 dense MLP for two tokens at once, the speculative decode's verify
-# pass: mlp_block.py's tile map, each weight block read once for both tokens
-# (kernels/q4k_mvm2.cc).
+# pass: mlp_block.py's tile map, each weight block read once for both tokens.
 #
 #   columns 0, 1, 6, 7  the Q4_K GEMV array: gate/up, then down
 #   column 2      the assemble memtile: x [2][D], then each K half of the GLU
@@ -42,6 +41,7 @@ from air import api as air  # noqa: E402
 from air.api import bf16, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import HDR, MvmArray  # noqa: E402
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 
 R, RB, CB, BB = M1.R, M1.RB, M1.CB, M1.BB
 D, I = W.D, W.I
@@ -122,7 +122,16 @@ class TwoTokenArray(MvmArray):
                         cbl = i % ncbh
                         slot = i // ncbh if ph.halves > 1 else 0
                         self.w_l1.get(wb, indices=[tx, ty])
-                        self.step2(x, wb, yacc, cbl + h * ncbh, ph.xw, h * ncbh, slot)
+                        self.step2(
+                            x,
+                            wb,
+                            yacc,
+                            cbl + h * ncbh,
+                            ph.xw,
+                            h * ncbh,
+                            slot,
+                            **self._step_kw,
+                        )
                         # every half the same loop shape, the flush branch in
                         # each (never taken but in the last half): a half
                         # without it fails the lock pass's last-use check
@@ -137,19 +146,19 @@ class TwoTokenArray(MvmArray):
 
 
 def build_module():
-    obj = dict(link_with="q4k_mvm2.o")
-    step = air.extern("q4k_step2", scalars=[i32] * 4, **obj)
-    flush = air.extern("q4k_flush2", scalars=[i32], **obj)
     glu2 = air.extern("glu2_round", link_with="q38_ffn.o", scalars=[i32, i32])
 
     arr = TwoTokenArray(
-        step,
-        flush,
+        q4k.step2,
+        q4k.flush2,
         row_block=2 * RB,
         block_bytes=BB,
         assemble_col=ASM,
         acc_words=4 * RB * (RG_DN // NCOL),
         columns=COLUMNS,
+        block_dtype=q4k.BLOCK_DTYPE,
+        block_scratch=lambda p: q4k.Scratch(p, 2),
+        rounding_mode="downward",
     )
 
     # each shim channel's share one run: [column][channel][...][2 row blocks]
@@ -253,8 +262,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("q4k_mvm2", "q38_ffn"):
-        common.compile_kernel(k)
+    common.compile_kernel("q38_ffn")
     w = W.Qwen38Q4nx()
     toks = [int(v) for v in a.tokens.split(",")]
     e = w.embed(toks)
