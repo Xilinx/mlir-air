@@ -1114,7 +1114,9 @@ LogicalResult ScfParToAffineForConversion(Operation *op) {
   if (!f)
     return failure();
 
-  llvm::SetVector<Operation *> erased;
+  // Post-order, so a nested scf.parallel is converted (and erased) before the
+  // one around it clones its body: erased only at the end, it would be cloned
+  // along with its conversion and lowered twice.
   SmallVector<scf::ParallelOp> scf_pars;
   f.walk([&](scf::ParallelOp scf_par) { scf_pars.push_back(scf_par); });
   for (auto scf_par : scf_pars) {
@@ -1147,6 +1149,12 @@ LogicalResult ScfParToAffineForConversion(Operation *op) {
               .value());
 
     OpBuilder builder(scf_par);
+    // The loop nest runs in place, in order, so the event the parallel
+    // returned becomes a wait on its init events.
+    SmallVector<Value> inits;
+    for (Value v : scf_par.getInitVals())
+      if (isa<airrt::EventType>(v.getType()))
+        inits.push_back(v);
     affine::buildAffineLoopNest(
         builder, scf_par.getLoc(), SmallVector<int64_t>(par_sizes.size(), 0),
         SmallVector<int64_t>(par_sizes.begin(), par_sizes.end()),
@@ -1158,16 +1166,21 @@ LogicalResult ScfParToAffineForConversion(Operation *op) {
             if (!isa<scf::ReduceOp, scf::YieldOp, scf::ParallelOp>(o))
               b.clone(o, remap);
         });
-    erased.insert(scf_par);
-  }
-  for (auto a : erased) {
-    if (a->getNumResults())
-      for (auto token : a->getResults())
-        for (auto user : token.getUsers())
-          for (unsigned i = 0; i < user->getNumOperands(); i++)
-            if (user->getOperand(i) == token)
-              user->eraseOperand(i);
-    a->erase();
+    builder.setInsertionPoint(scf_par);
+    for (auto token : scf_par->getResults()) {
+      if (isa<airrt::EventType>(token.getType())) {
+        auto done = airrt::WaitAllOp::create(builder, scf_par.getLoc(),
+                                             token.getType(), inits);
+        token.replaceAllUsesWith(done.getResult(0));
+        continue;
+      }
+      llvm::SetVector<Operation *> users(token.user_begin(), token.user_end());
+      for (auto *user : users)
+        for (unsigned i = user->getNumOperands(); i-- > 0;)
+          if (user->getOperand(i) == token)
+            user->eraseOperand(i);
+    }
+    scf_par->erase();
   }
   return success();
 }
