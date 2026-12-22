@@ -59,6 +59,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 
@@ -663,15 +664,19 @@ LogicalResult flatten(Block &blk, const Env &env,
 
 class Lowering {
 public:
-  Lowering(ModuleOp module, AIE::AIEDevice device, bool outputElf,
-           unsigned stackSize, bool emitWhileLoop)
+  Lowering(ModuleOp module, air::LaunchOp launch, AIE::AIEDevice device,
+           bool outputElf, unsigned stackSize, bool emitWhileLoop)
       : module(module), device(device), tm(AIE::getTargetModel(device)),
         outputElf(outputElf), stackSize(stackSize),
-        emitWhileLoop(emitWhileLoop) {}
+        emitWhileLoop(emitWhileLoop) {
+    m.launch = launch;
+    m.func = launch->getParentOfType<func::FuncOp>();
+  }
 
   /// Build the model; on failure, the reason.
   std::optional<std::string> analyze();
-  void emit();
+  /// Emit the launch's device; returns its name.
+  std::string emit();
 
 private:
   std::optional<std::string> analyzeStructure();
@@ -779,16 +784,6 @@ std::optional<std::string> Lowering::analyze() {
 }
 
 std::optional<std::string> Lowering::analyzeStructure() {
-  SmallVector<func::FuncOp> funcs;
-  for (auto f : module.getOps<func::FuncOp>())
-    if (!f.isExternal())
-      funcs.push_back(f);
-  if (funcs.size() != 1)
-    return std::string("not exactly one function with a body");
-  m.func = funcs.front();
-  for (Operation &op : module.getBody()->getOperations())
-    if (!isa<func::FuncOp, air::ChannelOp>(op))
-      return "module-level op " + op.getName().getStringRef().str();
   for (auto ch : module.getOps<air::ChannelOp>()) {
     if (ch.getChannelType() != "npu_dma_stream" &&
         ch.getChannelType() != "dma_stream" &&
@@ -796,11 +791,6 @@ std::optional<std::string> Lowering::analyzeStructure() {
       return "channel type " + ch.getChannelType().str();
     chanDecl[ch.getSymName()] = ch;
   }
-  SmallVector<air::LaunchOp> launches;
-  m.func.walk([&](air::LaunchOp l) { launches.push_back(l); });
-  if (launches.size() != 1)
-    return std::string("not exactly one air.launch");
-  m.launch = launches.front();
   for (Value s : m.launch.getSizeOperands()) {
     auto c = constIndex(s);
     if (!c)
@@ -1867,7 +1857,7 @@ void emitChains(OpBuilder &b, Location loc, Region &region,
   }
 }
 
-void Lowering::emit() {
+std::string Lowering::emit() {
   MLIRContext *ctx = module.getContext();
   Location loc = m.segment.getLoc();
   OpBuilder b(ctx);
@@ -2315,37 +2305,7 @@ void Lowering::emit() {
     air::matchCallToCallee(call, fn);
   });
 
-  if (outputElf) {
-    b.setInsertionPointToEnd(module.getBody());
-    auto mainDev =
-        AIE::DeviceOp::create(b, loc, device, "main", FlatSymbolRefAttr());
-    Block *mb = b.createBlock(&mainDev.getRegion());
-    b.setInsertionPointToStart(mb);
-    auto mainSeq = AIE::RuntimeSequenceOp::create(
-        b, loc, b.getStringAttr(m.func.getSymName()), nullptr, nullptr, nullptr,
-        nullptr);
-    Block *msb = b.createBlock(&mainSeq.getBody());
-    for (Type t : m.func.getArgumentTypes())
-      msb->addArgument(t, loc);
-    b.setInsertionPointToStart(msb);
-    auto cfg = AIEX::ConfigureOp::create(
-        b, loc, FlatSymbolRefAttr::get(ctx, segName), AIEX::ExpandModeAttr());
-    b.createBlock(&cfg.getBody());
-    AIEX::RunOp::create(
-        b, loc,
-        FlatSymbolRefAttr::get(ctx, (segName.getValue() + "_sequence").str()),
-        SmallVector<Value>(msb->getArguments()));
-    b.setInsertionPointToEnd(mb);
-    AIE::EndOp::create(b, loc);
-  }
-
-  // The AIR program is replaced by the device.
-  m.func.erase();
-  for (auto ch : llvm::make_early_inc_range(module.getOps<air::ChannelOp>()))
-    ch.erase();
-  for (auto f : llvm::make_early_inc_range(module.getOps<func::FuncOp>()))
-    if (callees.count(f))
-      f.erase();
+  return segName.str();
 }
 
 struct AIRToAIEDirectPass
@@ -2363,14 +2323,90 @@ struct AIRToAIEDirectPass
       module.emitError("unknown device ") << clDevice;
       return signalPassFailure();
     }
-    Lowering l(module, *dev, clOutputElf, clStackSize, clEmitWhileLoop);
-    if (auto reason = l.analyze()) {
+    auto unsupported = [&](const std::string &why) {
       module->setAttr(kUnsupported,
                       StringAttr::get(module.getContext(),
-                                      *reason + " [" + census(module) + "]"));
-      return;
+                                      why + " [" + census(module) + "]"));
+    };
+    // One function holding the launches, in order; nothing else to lower.
+    SmallVector<func::FuncOp> funcs;
+    for (auto f : module.getOps<func::FuncOp>())
+      if (!f.isExternal())
+        funcs.push_back(f);
+    if (funcs.size() != 1)
+      return unsupported("not exactly one function with a body");
+    func::FuncOp fn = funcs.front();
+    for (Operation &op : module.getBody()->getOperations())
+      if (!isa<func::FuncOp, air::ChannelOp>(op))
+        return unsupported("module-level op " +
+                           op.getName().getStringRef().str());
+    SmallVector<air::LaunchOp> launches;
+    for (Operation &op : fn.getBody().front()) {
+      if (auto l = dyn_cast<air::LaunchOp>(op)) {
+        launches.push_back(l);
+        continue;
+      }
+      if (!isa<air::WaitAllOp, arith::ConstantOp, func::ReturnOp>(op))
+        return unsupported("function body op " +
+                           op.getName().getStringRef().str());
     }
-    l.emit();
+    if (launches.empty())
+      return unsupported("no air.launch");
+    // Several launches run one after another, each its own device; only a
+    // full ELF has a device that runs them in turn.
+    if (launches.size() > 1 && !clOutputElf)
+      return unsupported("several launches outside ELF output");
+    SmallVector<std::unique_ptr<Lowering>> ls;
+    for (auto [i, l] : llvm::enumerate(launches)) {
+      ls.push_back(std::make_unique<Lowering>(module, l, *dev, clOutputElf,
+                                              clStackSize, clEmitWhileLoop));
+      if (auto reason = ls.back()->analyze())
+        return unsupported(launches.size() > 1
+                               ? "launch " + std::to_string(i) + ": " + *reason
+                               : *reason);
+    }
+    SmallVector<std::string> names;
+    for (auto &l : ls)
+      names.push_back(l->emit());
+    if (llvm::SmallSet<std::string, 8>(names.begin(), names.end()).size() !=
+        names.size()) {
+      module.emitError("launches lower to devices of one name");
+      return signalPassFailure();
+    }
+    MLIRContext *ctx = module.getContext();
+    Location loc = fn.getLoc();
+    if (clOutputElf) {
+      OpBuilder b(ctx);
+      b.setInsertionPointToEnd(module.getBody());
+      auto mainDev =
+          AIE::DeviceOp::create(b, loc, *dev, "main", FlatSymbolRefAttr());
+      Block *mb = b.createBlock(&mainDev.getRegion());
+      b.setInsertionPointToStart(mb);
+      auto mainSeq = AIE::RuntimeSequenceOp::create(
+          b, loc, b.getStringAttr(fn.getSymName()), nullptr, nullptr, nullptr,
+          nullptr);
+      Block *msb = b.createBlock(&mainSeq.getBody());
+      for (Type t : fn.getArgumentTypes())
+        msb->addArgument(t, loc);
+      b.setInsertionPointToStart(msb);
+      for (const std::string &n : names) {
+        auto cfg = AIEX::ConfigureOp::create(
+            b, loc, FlatSymbolRefAttr::get(ctx, n), AIEX::ExpandModeAttr());
+        b.createBlock(&cfg.getBody());
+        AIEX::RunOp::create(b, loc,
+                            FlatSymbolRefAttr::get(ctx, n + "_sequence"),
+                            SmallVector<Value>(msb->getArguments()));
+        b.setInsertionPointAfter(cfg);
+      }
+      b.setInsertionPointToEnd(mb);
+      AIE::EndOp::create(b, loc);
+    }
+    // The AIR program is replaced by the devices.
+    fn.erase();
+    for (auto ch : llvm::make_early_inc_range(module.getOps<air::ChannelOp>()))
+      ch.erase();
+    for (auto f : llvm::make_early_inc_range(module.getOps<func::FuncOp>()))
+      f.erase();
   }
 };
 
