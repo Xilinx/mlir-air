@@ -1,0 +1,67 @@
+// Decision D82: tokens are the only order between events, for memory; a channel orders nothing
+// beyond its two ends.
+module {
+  air.channel @g [1, 1] {broadcast_shape = [1, 2]}
+  air.channel @C []
+
+  // A broadcast put reads an L2 buffer; the herd gets it; the buffer is deallocated after the herd.
+  // Only the channel says the put has read the buffer when the herd is done: a race (D82).
+  func.func @dealloc_after_herd(%buf: memref<64xi32, 1 : i32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %p = air.channel.put async @g[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+    %h = air.herd @h async tile (%x, %y) in (%sx=%c1, %sy=%c2) {
+      %l1 = memref.alloc() : memref<64xi32, 2 : i32>
+      %g = air.channel.get async @g[%x, %y] (%l1[] [] []) : (memref<64xi32, 2 : i32>)
+    }
+    %d = air.execute [%h] {
+      memref.dealloc %buf : memref<64xi32, 1 : i32>
+    }
+    return
+  }
+
+  // The same, with the dealloc holding the put's token: race-free.
+  func.func @dealloc_after_herd_and_put(%buf: memref<64xi32, 1 : i32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %p = air.channel.put async @g[] (%buf[] [] []) : (memref<64xi32, 1 : i32>)
+    %h = air.herd @h async tile (%x, %y) in (%sx=%c1, %sy=%c2) {
+      %l1 = memref.alloc() : memref<64xi32, 2 : i32>
+      %g = air.channel.get async @g[%x, %y] (%l1[] [] []) : (memref<64xi32, 2 : i32>)
+    }
+    %d = air.execute [%h, %p] {
+      memref.dealloc %buf : memref<64xi32, 1 : i32>
+    }
+    return
+  }
+
+  // The two ends of one transfer are ordered by the channel itself (D36a): the put reads x[1..3),
+  // its get writes x[0..2), no token between them. Race-free.
+  func.func @shift_down(%x: memref<4xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %p = air.channel.put async @C[] (%x[%c1] [%c2] [%c1]) : (memref<4xi32>)
+    %g = air.channel.get async @C[] (%x[%c0] [%c2] [%c1]) : (memref<4xi32>)
+    return
+  }
+
+  // An op after the get overwrites what the put read: the get completing does not order it after
+  // the put (D82). A race; a token from the put orders it.
+  func.func @overwrite_after_get(%a: memref<4xi32>, %b: memref<4xi32>, %z: memref<4xi32>) {
+    %p = air.channel.put async @C[] (%a[] [] []) : (memref<4xi32>)
+    %g = air.channel.get async @C[] (%b[] [] []) : (memref<4xi32>)
+    %w = air.execute [%g] {
+      memref.copy %z, %a : memref<4xi32> to memref<4xi32>
+    }
+    return
+  }
+  func.func @overwrite_after_put(%a: memref<4xi32>, %b: memref<4xi32>, %z: memref<4xi32>) {
+    %p = air.channel.put async @C[] (%a[] [] []) : (memref<4xi32>)
+    %g = air.channel.get async @C[] (%b[] [] []) : (memref<4xi32>)
+    %w = air.execute [%g, %p] {
+      memref.copy %z, %a : memref<4xi32> to memref<4xi32>
+    }
+    return
+  }
+}

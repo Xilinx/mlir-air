@@ -1,0 +1,53 @@
+name: Formal (Lean)
+
+# Builds formal/ (AIR's semantics and proofs on VeIR), runs its tests, and audits the proofs:
+# every declaration depends on Lean's standard axioms only. Runs when formal/ or its build changes.
+
+on:
+  pull_request:
+    paths:
+      - "formal/**"
+      - "utils/build-air-veir.sh"
+      - ".github/workflows/formal.yml"
+  push:
+    branches: [main]
+    paths:
+      - "formal/**"
+      - "utils/build-air-veir.sh"
+      - ".github/workflows/formal.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: formal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  formal:
+    name: Build, test and audit formal/
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lit and filecheck
+        run: pip install lit filecheck
+
+      - name: Install elan
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lake build (VeIR and formal/)
+        uses: actions/cache@v4
+        with:
+          path: formal/.lake
+          key: formal-lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-${{ github.sha }}
+          restore-keys: |
+            formal-lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-
+
+      - name: Build, test and audit
+        run: utils/build-air-veir.sh --test --check

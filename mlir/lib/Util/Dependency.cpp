@@ -2992,7 +2992,7 @@ namespace {
 
 // The tokens each token of one isolated scope (a function body or a hierarchy
 // op's body) waits for in every execution, as bits indexed by token. This is
-// `ana` of VeIR's Veir/Air/TokPrune.lean (D86), whose theorem `prune_ana` is
+// `ana` of formal/AirFormal/TokPrune.lean (D86), whose theorem `prune_ana` is
 // that dropping a dependency another dependency of the same op waits for keeps
 // the order of every execution, whichever regions and iteration counts it
 // takes:
@@ -3037,8 +3037,8 @@ private:
   llvm::DenseMap<Value, llvm::BitVector> claims;
   // Whether each scf.for's yield waits for its iteration argument. It does
   // not depend on what tokens before the loop wait for
-  // (`loop_decision_agree`), so a second analysis of an enclosing body keeps
-  // it.
+  // (`TokPrune.loop_decision_agree`), so a second analysis of an enclosing body
+  // keeps it.
   llvm::DenseMap<Operation *, bool> carries;
 
   unsigned getId(Value v) {

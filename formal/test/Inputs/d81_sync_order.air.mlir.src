@@ -1,0 +1,72 @@
+// Decision D81: ops written without `async` run line by line; a synchronous put completes when its
+// data is handed to the channel, a synchronous get when it has all its elements.
+module {
+  air.channel @C []
+  air.channel @L [1, 1]
+
+  // The put hands its data to the channel and completes; the get then takes it.
+  func.func @put_then_get(%a: memref<4xi32>, %b: memref<4xi32>) {
+    air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
+    air.channel.get @C[] (%b[] [] []) : (memref<4xi32>)
+    return
+  }
+
+  // Written the other way round: the get waits for data the put after it would send. A deadlock.
+  func.func @get_then_put(%a: memref<4xi32>, %b: memref<4xi32>) {
+    air.channel.get @C[] (%b[] [] []) : (memref<4xi32>)
+    air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
+    return
+  }
+
+  // Transfers of one direction on one subchannel keep the order they are written in (D33).
+  func.func @fifo_order(%a: memref<4xi32>, %b: memref<4xi32>, %c: memref<4xi32>, %d: memref<4xi32>) {
+    air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
+    air.channel.put @C[] (%b[] [] []) : (memref<4xi32>)
+    air.channel.get @C[] (%c[] [] []) : (memref<4xi32>)
+    air.channel.get @C[] (%d[] [] []) : (memref<4xi32>)
+    return
+  }
+
+  // The put hands over %a's values before the copy overwrites %a; the get writes them back.
+  func.func @ends_ordered_through_copy(%a: memref<4xi32>, %b: memref<4xi32>) {
+    air.channel.put @C[] (%a[] [] []) : (memref<4xi32>)
+    memref.copy %b, %a : memref<4xi32> to memref<4xi32>
+    air.channel.get @C[] (%a[] [] []) : (memref<4xi32>)
+    return
+  }
+
+  // The front end's shape: a put in the launch body, the get in a herd after it, a copy of what the
+  // herd got after the herd.
+  func.func @launch_to_herd(%a: memref<4xi32>, %o: memref<4xi32>, %r: memref<4xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx, %ly) in (%lsx=%c1, %lsy=%c1) args(%la=%a, %lo=%o, %lr=%r) : memref<4xi32>, memref<4xi32>, memref<4xi32> {
+      air.channel.put @L[] (%la[] [] []) : (memref<4xi32>)
+      air.segment @seg args(%so=%lo) : memref<4xi32> {
+        %c1_s = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_s, %sy=%c1_s) args(%ho=%so) : memref<4xi32> {
+          air.channel.get @L[%x, %y] (%ho[] [] []) : (memref<4xi32>)
+        }
+      }
+      memref.copy %lo, %lr : memref<4xi32> to memref<4xi32>
+    }
+    return
+  }
+
+  // Two tiles of one herd are not in program order: writing one buffer is still a race.
+  func.func @tiles_race(%a: memref<4xi32>, %b: memref<4xi32>) {
+    %c2 = arith.constant 2 : index
+    %c1 = arith.constant 1 : index
+    air.herd tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%ha=%a, %hb=%b) : memref<4xi32>, memref<4xi32> {
+      memref.copy %ha, %hb : memref<4xi32> to memref<4xi32>
+    }
+    return
+  }
+
+  // An async DMA written before a copy that overwrites what it reads, with no token between them:
+  // the copy does not wait for it (D82). A race.
+  func.func @async_then_sync(%a: memref<4xi32>, %b: memref<4xi32>, %c: memref<4xi32>) {
+    %t = air.dma_memcpy_nd async (%b[] [] [], %a[] [] []) : (memref<4xi32>, memref<4xi32>)
+    memref.copy %c, %a : memref<4xi32> to memref<4xi32>
+    return
+  }
+}

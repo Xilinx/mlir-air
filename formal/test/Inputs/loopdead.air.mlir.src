@@ -1,0 +1,301 @@
+module {
+  air.channel @ca [1, 1]
+  air.channel @cb [1, 1]
+  // Phase 2b. Iteration i of the segment's loop puts what iteration i of the herd's loop gets:
+  // the loops are aligned (one bound, passed down as args), and every trip count completes.
+  func.func @aligned(%n: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%lx) in (%lsx=%c1) args(%ln=%n) : index {
+      %1 = air.segment @seg async args(%sn=%ln) : index {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ta, %l2 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %p = scf.for %i = %c0_s to %sn step %c1_s iter_args(%t = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%t] @ca[] (%l2[] [] []) : (memref<32xi32, 1>)
+          scf.yield %q : !air.async.token
+        }
+        %h = air.herd @herd async tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s) args(%hn=%sn) : index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %tb, %l1 = air.execute -> (memref<32xi32, 2>) {
+            %x = memref.alloc() : memref<32xi32, 2>
+            air.execute_terminator %x : memref<32xi32, 2>
+          }
+          %g = scf.for %i = %c0_h to %hn step %c1_h iter_args(%t = %tb) -> (!air.async.token) {
+            %r = air.channel.get async [%t] @ca[] (%l1[] [] []) : (memref<32xi32, 2>)
+            scf.yield %r : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+  func.func @multiple(%n: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%lx) in (%lsx=%c1) args(%ln=%n) : index {
+      %1 = air.segment @seg async args(%sn=%ln) : index {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ta, %l2 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %p = scf.for %i = %c0_s to %sn step %c1_s iter_args(%t = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%t] @ca[] (%l2[] [] []) : (memref<32xi32, 1>)
+          scf.yield %q : !air.async.token
+        }
+        %h = air.herd @herd async tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s) args(%hn=%sn) : index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %tb, %l1 = air.execute -> (memref<32xi32, 2>) {
+            %x = memref.alloc() : memref<32xi32, 2>
+            air.execute_terminator %x : memref<32xi32, 2>
+          }
+          %c4_h = arith.constant 4 : index
+          %c8_h = arith.constant 8 : index
+          %m = arith.muli %hn, %c4_h : index
+          %g = scf.for %i = %c0_h to %m step %c1_h iter_args(%t = %tb) -> (!air.async.token) {
+            %r = air.channel.get async [%t] @ca[] (%l1[%c0_h] [%c8_h] [%c1_h]) : (memref<32xi32, 2>)
+            scf.yield %r : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+  func.func @gets_after_puts(%n: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%lx) in (%lsx=%c1) args(%ln=%n) : index {
+      %1 = air.segment @seg async args(%sn=%ln) : index {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ta, %l2 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %p = scf.for %i = %c0_s to %sn step %c1_s iter_args(%t = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%t] @ca[] (%l2[] [] []) : (memref<32xi32, 1>)
+          scf.yield %q : !air.async.token
+        }
+        %h = air.herd @herd async [%p] tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s) args(%hn=%sn) : index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %tb, %l1 = air.execute -> (memref<32xi32, 2>) {
+            %x = memref.alloc() : memref<32xi32, 2>
+            air.execute_terminator %x : memref<32xi32, 2>
+          }
+          %g = scf.for %i = %c0_h to %hn step %c1_h iter_args(%t = %tb) -> (!air.async.token) {
+            %r = air.channel.get async [%t] @ca[] (%l1[] [] []) : (memref<32xi32, 2>)
+            scf.yield %r : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+  func.func @other_bound(%n: index, %k: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%lx) in (%lsx=%c1) args(%ln=%n, %lk=%k) : index, index {
+      %1 = air.segment @seg async args(%sn=%ln, %sk=%lk) : index, index {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ta, %l2 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %p = scf.for %i = %c0_s to %sn step %c1_s iter_args(%t = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%t] @ca[] (%l2[] [] []) : (memref<32xi32, 1>)
+          scf.yield %q : !air.async.token
+        }
+        %h = air.herd @herd async tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s) args(%hn=%sk) : index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %tb, %l1 = air.execute -> (memref<32xi32, 2>) {
+            %x = memref.alloc() : memref<32xi32, 2>
+            air.execute_terminator %x : memref<32xi32, 2>
+          }
+          %g = scf.for %i = %c0_h to %hn step %c1_h iter_args(%t = %tb) -> (!air.async.token) {
+            %r = air.channel.get async [%t] @ca[] (%l1[] [] []) : (memref<32xi32, 2>)
+            scf.yield %r : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+  func.func @unbalanced(%n: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%lx) in (%lsx=%c1) args(%ln=%n) : index {
+      %1 = air.segment @seg async args(%sn=%ln) : index {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ta, %l2 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %p = scf.for %i = %c0_s to %sn step %c1_s iter_args(%t = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%t] @ca[] (%l2[] [] []) : (memref<32xi32, 1>)
+          scf.yield %q : !air.async.token
+        }
+        %h = air.herd @herd async tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s) args(%hn=%sn) : index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %tb, %l1 = air.execute -> (memref<32xi32, 2>) {
+            %x = memref.alloc() : memref<32xi32, 2>
+            air.execute_terminator %x : memref<32xi32, 2>
+          }
+          %g = scf.for %i = %c0_h to %hn step %c1_h iter_args(%t = %tb) -> (!air.async.token) {
+            %c16_h = arith.constant 16 : index
+            %r = air.channel.get async [%t] @ca[] (%l1[%c0_h] [%c16_h] [%c1_h]) : (memref<32xi32, 2>)
+            scf.yield %r : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+  // A DMA in two nested symbolic loops: its elements live in one instance (instance-local). Each
+  // outer iteration copies its own region, the inner iterations one after another.
+  func.func @dma_nest(%a: memref<4096xi32>, %b: memref<4096xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    scf.for %i = %c0 to %n step %c1 {
+      %o = arith.muli %i, %c8 : index
+      %t0 = air.wait_all async
+      %r2 = scf.for %j = %c0 to %n step %c1 iter_args(%u = %t0) -> (!air.async.token) {
+        %d = air.dma_memcpy_nd async [%u] (%b[%o] [%c8] [%c1], %a[%o] [%c8] [%c1]) : (memref<4096xi32>, memref<4096xi32>)
+        scf.yield %d : !air.async.token
+      }
+    }
+    return
+  }
+  // In each iteration, the put waits for the get of the same elements: they never meet.
+  func.func @put_after_get(%n: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%lx) in (%lsx=%c1) args(%ln=%n) : index {
+      %1 = air.segment @seg async args(%sn=%ln) : index {
+        %c0_s = arith.constant 0 : index
+        %c1_s = arith.constant 1 : index
+        %ta, %l2 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %tb, %l3 = air.execute -> (memref<32xi32, 1>) {
+          %x = memref.alloc() : memref<32xi32, 1>
+          air.execute_terminator %x : memref<32xi32, 1>
+        }
+        %w = air.wait_all async [%ta, %tb]
+        %p = scf.for %i = %c0_s to %sn step %c1_s iter_args(%t = %w) -> (!air.async.token) {
+          %g = air.channel.get async [%t] @ca[] (%l3[] [] []) : (memref<32xi32, 1>)
+          %q = air.channel.put async [%g] @ca[] (%l2[] [] []) : (memref<32xi32, 1>)
+          scf.yield %q : !air.async.token
+        }
+      }
+    }
+    return
+  }
+  // Blocking puts (buffered, D51), all before the herd starts and gets them: the puts' loop and
+  // the gets' run apart in time (their classes not tied).
+  func.func @blocking_then_herd(%n: index, %m: index) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%lsx=%c1) args(%ln=%n, %lm=%m) : index, index {
+      air.segment @seg args(%sn=%ln, %sm=%lm) : index, index {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %t, %l2 = air.execute -> (memref<8xi32, 1>) {
+          %x = memref.alloc() : memref<8xi32, 1>
+          air.execute_terminator %x : memref<8xi32, 1>
+        }
+        scf.for %i = %c0 to %sn step %c1_0 {
+          air.channel.put @cb[] (%l2[] [] []) : (memref<8xi32, 1>)
+        }
+        air.herd @h tile (%tx, %ty) in (%hx=%c1_0, %hy=%c1_0) args(%hn=%sn, %hm=%sm) : index, index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %t1, %l1 = air.execute -> (memref<8xi32, 2>) {
+            %x = memref.alloc() : memref<8xi32, 2>
+            air.execute_terminator %x : memref<8xi32, 2>
+          }
+          scf.for %i = %c0_h to %hn step %c1_h {
+            air.channel.get @cb[] (%l1[] [] []) : (memref<8xi32, 2>)
+          }
+        }
+      }
+    }
+    return
+  }
+  // Two loops put on one channel in turn, two loops get in the same turn: a stream in two phases.
+  func.func @phases_blocking(%n: index, %m: index) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%lsx=%c1) args(%ln=%n, %lm=%m) : index, index {
+      air.segment @seg args(%sn=%ln, %sm=%lm) : index, index {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %t, %l2 = air.execute -> (memref<8xi32, 1>) {
+          %x = memref.alloc() : memref<8xi32, 1>
+          air.execute_terminator %x : memref<8xi32, 1>
+        }
+        scf.for %i = %c0 to %sn step %c1_0 {
+          air.channel.put @cb[] (%l2[] [] []) : (memref<8xi32, 1>)
+        }
+        scf.for %i = %c0 to %sm step %c1_0 {
+          air.channel.put @cb[] (%l2[] [] []) : (memref<8xi32, 1>)
+        }
+        air.herd @h tile (%tx, %ty) in (%hx=%c1_0, %hy=%c1_0) args(%hn=%sn, %hm=%sm) : index, index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %t1, %l1 = air.execute -> (memref<8xi32, 2>) {
+            %x = memref.alloc() : memref<8xi32, 2>
+            air.execute_terminator %x : memref<8xi32, 2>
+          }
+          scf.for %i = %c0_h to %hn step %c1_h {
+            air.channel.get @cb[] (%l1[] [] []) : (memref<8xi32, 2>)
+          }
+          scf.for %i = %c0_h to %hm step %c1_h {
+            air.channel.get @cb[] (%l1[] [] []) : (memref<8xi32, 2>)
+          }
+        }
+      }
+    }
+    return
+  }
+  // The same, but the second get loop runs %n times against %m puts: not every trip count.
+  func.func @phases_other_bound(%n: index, %m: index) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%lsx=%c1) args(%ln=%n, %lm=%m) : index, index {
+      air.segment @seg args(%sn=%ln, %sm=%lm) : index, index {
+        %c0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %t, %l2 = air.execute -> (memref<8xi32, 1>) {
+          %x = memref.alloc() : memref<8xi32, 1>
+          air.execute_terminator %x : memref<8xi32, 1>
+        }
+        scf.for %i = %c0 to %sn step %c1_0 {
+          air.channel.put @cb[] (%l2[] [] []) : (memref<8xi32, 1>)
+        }
+        scf.for %i = %c0 to %sm step %c1_0 {
+          air.channel.put @cb[] (%l2[] [] []) : (memref<8xi32, 1>)
+        }
+        air.herd @h tile (%tx, %ty) in (%hx=%c1_0, %hy=%c1_0) args(%hn=%sn, %hm=%sm) : index, index {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %t1, %l1 = air.execute -> (memref<8xi32, 2>) {
+            %x = memref.alloc() : memref<8xi32, 2>
+            air.execute_terminator %x : memref<8xi32, 2>
+          }
+          scf.for %i = %c0_h to %hn step %c1_h {
+            air.channel.get @cb[] (%l1[] [] []) : (memref<8xi32, 2>)
+          }
+          scf.for %i = %c0_h to %hn step %c1_h {
+            air.channel.get @cb[] (%l1[] [] []) : (memref<8xi32, 2>)
+          }
+        }
+      }
+    }
+    return
+  }
+}
