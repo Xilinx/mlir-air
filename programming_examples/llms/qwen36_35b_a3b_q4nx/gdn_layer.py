@@ -58,6 +58,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 import moe_block  # noqa: E402
 
@@ -121,14 +122,6 @@ def build_module():
         "ab_router", "router_mvm", [i32, i32]
     )
     r_topk = k_("router", "router_topk", [i32])
-    glu_s, glu_e = k_("moe_glu", "glu_shared_round", [i32]), k_(
-        "moe_glu", "glu_expert_round", [i32]
-    )
-    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    acc_zero = k_("moe_glu", "acc_zero", [i32])
-    sg_dot = k_("moe_glu", "shared_gate_dot", [i32])
-    sg_apply = k_("moe_glu", "shared_gate_apply", [i32])
-    out_k = k_("moe_glu", "moe_out", [i32])
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     dn = k_("gate", "dn_norm_rhv")
     z_rd, gsilu = k_("gate", "z_round", [i32]), k_("gate", "gate_silu", [i32])
@@ -284,7 +277,8 @@ def build_module():
                                 for _ in range(10)
                             )
                             u = air.alloc([arr.round], bf16, scope=p, vector=16)
-                            gsc = air.alloc([16], bf16, scope=p)
+                            gsc = air.alloc([16], bf16, scope=p, vector=16)
+                            part = air.alloc([16], f32, scope=p, vector=16)
                             for b in (x, w1, w2, wsg):
                                 to_rms.get(b)
                             moe_rms_norm(xn, x, w1, D, W.EPS, p)
@@ -297,14 +291,14 @@ def build_module():
                             moe_rms_norm(xn2, x, w2, D, W.EPS, p)
                             # done with xn2 before it goes: the core gives a
                             # buffer up to its DMA until the transfer is over
-                            sg_dot(xn2, wsg, gsc, D)
+                            MG.shared_gate_dot(xn2, wsg, gsc, part)
                             xn_ch.put(xn2)
                             xs_ch.put(xn2)
                             # the shared expert's down rows, gated
                             for j in air.sequential(0, RG_SDN):
                                 arr.out_y.get(u, indices=[0, RMS])
                                 DL.copy_round(sdn, u, j)
-                            sg_apply(gsc, sdn, D)
+                            MG.shared_gate_apply(gsc, sdn)
                             xs_ch.put(sdn)
                             to_rms.get(moe)
                             moe_residual_add(y, x, moe, D)
@@ -442,24 +436,24 @@ def build_module():
                                         ]
                                     )
 
-                    with DL.herd("glu", GLU_AT) as h:
+                    with DL.herd("glu", GLU_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
                             u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             g = air.alloc([arr.round], bf16, scope=p, vector=16)
-                            hsl = air.alloc([I], bf16, scope=p)
-                            hh = air.alloc([NCOL * I], bf16, scope=p)
-                            sdn = air.alloc([D], bf16, scope=p)
-                            acc = air.alloc([D], f32, scope=p)
-                            y = air.alloc([D], bf16, scope=p)
-                            sc = air.alloc([16], f32, scope=p)
+                            hsl = air.alloc([I], bf16, scope=p, vector=16)
+                            hh = air.alloc([NCOL * I], bf16, scope=p, vector=16)
+                            sdn = air.alloc([D], bf16, scope=p, vector=16)
+                            acc = air.alloc([D], f32, scope=p, vector=16)
+                            y = air.alloc([D], bf16, scope=p, vector=16)
+                            sc = air.alloc([16], f32, scope=p, vector=16)
                             for j in air.sequential(0, RG_SGU):
                                 arr.out_y.get(u, indices=[0, GLU])
-                                glu_s(hsl, u, j)
+                                MG.glu_shared_round(hsl, u, j)
                             to_asm.put(hsl)
-                            acc_zero(acc, D)
+                            MG.acc_zero(acc)
                             sc[:] = scores[:]
                             for t in range(TURNS):
                                 for s_ in air.sequential(0, RG_GU // 2):
@@ -468,15 +462,15 @@ def build_module():
                                     arr.out_y.get(u, indices=[0, GLU])
                                     g[:] = u[:]
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    glu_e(hh, g, u, s_)
+                                    MG.glu_expert_round(hh, g, u, s_)
                                 to_asm.put(hh)
                                 if t + 1 < TURNS:
                                     turn_go[:] = sc[:]
                                 for rg in air.sequential(0, RG_DN):
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    acc_r(acc, u, sc, t, rg)
+                                    MG.moe_acc_round(acc, u, sc, t, rg)
                             to_glu.get(sdn)
-                            out_k(y, sdn, acc, D)
+                            MG.moe_out(y, sdn, acc)
                             glu_y.put(y)
 
                     arr.herd([DV, DV], flush, phases)
@@ -578,7 +572,6 @@ def main():
         print(module)
         return 0
     for k in (
-        "moe_glu",
         "gdn_prep",
         "gdn_decode",
         "gate",

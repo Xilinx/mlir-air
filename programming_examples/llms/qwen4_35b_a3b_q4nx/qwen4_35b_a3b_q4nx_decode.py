@@ -21,8 +21,7 @@
 #   The MoE output comes to the HC core as the array's down projections'
 #   rounds: the GLU core applies each expert's routing weight, and the shared
 #   expert's gate sigmoid(x2 . wsg), to its GLU output before the down
-#   projection (kernels/glu4.cc), and the HC core sums the rounds into the
-#   streams. The HC core takes x2 . wsg (wsg a record) and sends it on.
+#   projection, and the HC core sums the rounds into the streams. The HC core takes x2 . wsg (wsg a record) and sends it on.
 #   Each core DMA channel carries one buffer, and no memtile channel loops
 #   over one buffer among others (the lowering does not keep either one's DMA
 #   tasks in step across layers): the HC core sends xn, the SiLU, x and
@@ -76,6 +75,8 @@ from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.decode import sigmoid as SIG  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
 # ---- sizes and the tile map (Qwen3.6's, gdn_layer.py / attn_layer.py)
@@ -195,9 +196,6 @@ def build_module(waves):
     hc_comb = k_("hcore", "hc_combine", [i32, i32])
     hc_comb_exp = k_("hcore", "hc_combine_experts", [i32])
     ple_step = k_("hcore", "ple_step", [i32])
-    sg_apply = k_("glu4", "shared_gate_apply", [i32])
-    glu_s = k_("glu4", "glu_shared_round", [i32])
-    glu_e = k_("glu4", "glu_expert_round_sc", [i32, i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
@@ -569,25 +567,26 @@ def build_module(waves):
                     # the routed experts', each by its routing weight; the down
                     # projections' rounds go to the HC core
                     _, scores, turn_go = l1
-                    with herd("glu", GLU_AT) as hg:
+                    with herd("glu", GLU_AT, rounding_mode="to_nearest_even") as hg:
 
                         @hg.body
                         def _(tx):
                             p = hg.private()
                             u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             g = air.alloc([arr.round], bf16, scope=p, vector=16)
-                            hs = air.alloc([I], bf16, scope=p)
-                            hx = air.alloc([NCOL * I], bf16, scope=p)
+                            hs = air.alloc([I], bf16, scope=p, vector=16)
+                            hx = air.alloc([NCOL * I], bf16, scope=p, vector=16)
                             # the shared-gate logit at gsc[0]
-                            gsc = air.alloc([16], bf16, scope=p)
-                            sc = air.alloc([16], f32, scope=p)
+                            gsc = air.alloc([16], bf16, scope=p, vector=16)
+                            sc = air.alloc([16], f32, scope=p, vector=16)
+                            ss = SIG.Scratch(p)
                             for _j in wave_loop(pw):
                                 for jj in air.sequential(0, RG_SGU):
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    glu_s(hs, u, jj)
+                                    MG.glu_shared_round(hs, u, jj, ss)
                                 to_glu.get(gsc)  # the first mixer's, unused
                                 to_glu.get(gsc)
-                                sg_apply(gsc, hs, I)
+                                MG.shared_gate_apply(gsc, hs, ss)
                                 to_asm.put(hs)
                                 sc[:] = scores[:]
                                 for t in range(TURNS):
@@ -595,7 +594,7 @@ def build_module(waves):
                                         arr.out_y.get(u, indices=[0, GLU])
                                         g[:] = u[:]
                                         arr.out_y.get(u, indices=[0, GLU])
-                                        glu_e(hx, g, u, s_, sc, t)
+                                        MG.glu_expert_round_sc(hx, g, u, s_, sc, t, ss)
                                     to_asm.put(hx)
                                     if t + 1 < TURNS:
                                         turn_go[:] = sc[:]
@@ -1251,9 +1250,8 @@ def compile_kernels():
     # (f32_math.h), the precision of Qwen4's reference. The router core's
     # top-k keeps the bf16 exp2.
     act = lambda k: (
-        ["-DDECODE_F32_ACT"] if k in ("glu4", "gate", "gdn_prep", "ab_router") else []
+        ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep", "ab_router") else []
     )  # noqa: E731
-    common.compile_kernel("glu4", ["-DDECODE_ROUND_NEAREST", *act("glu4")])
     # the HC core's object for size: its program memory holds both mixers
     common.compile_kernel("hcore", ["-Os"])
     for k in ("gate", "gdn_prep", "gdn_decode", "ab_router"):
