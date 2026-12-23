@@ -318,19 +318,14 @@ module {
 
 // -----
 
-// Each wave feeds nine blocks. The inner loop is unrolled, but the wave loop
-// is not: unrolled, a wave's feeds would keep their descriptors through the
-// next wave, eighteen at once on a shim tile that has sixteen. It stays a
-// loop, and each feed is awaited before its free.
+// Each wave feeds nine blocks. Both loops unrolled, a wave's feeds would keep
+// their descriptors through the next wave, eighteen at once on a shim tile
+// that has sixteen. The innermost loop the feeds come from stays a loop, each
+// feed awaited before its free; the wave loop is unrolled.
 
 // CHECK-LABEL: aie.runtime_sequence @many_feeds
-// CHECK: scf.for
-// CHECK: %[[T:.*]] = aiex.dma_configure_task_for @feedIn
-// CHECK: aiex.dma_start_task(%[[T]])
-// CHECK-NEXT: aiex.dma_await_task(%[[T]])
-// CHECK-NEXT: aiex.dma_free_task(%[[T]])
-// CHECK-COUNT-8: aiex.dma_await_task
-// CHECK-NOT: aiex.dma_configure_task_for
+// CHECK-COUNT-3: scf.for %{{.*}} = %c0 to %c9 step %c1 {
+// CHECK-NOT: scf.for
 
 module {
   aie.device(npu2) @seg {
@@ -427,15 +422,18 @@ module {
 
 // A loop before keeps its last trip's feed to the end. With it, the second
 // loop's two trips of eight feeds would hold seventeen descriptors: the
-// second loop stays a loop, the first is unrolled.
+// second loop's inner loop stays a loop in each of its trips, each feed
+// awaited before its free; the first loop is unrolled.
 
 // CHECK-LABEL: aie.runtime_sequence @after_a_kept_feed
 // CHECK-NOT: scf.for
 // CHECK: aiex.dma_start_task
 // CHECK: aiex.dma_start_task
-// CHECK: scf.for
+// CHECK: scf.for %{{.*}} = %c0 to %c8 step %c1 {
 // CHECK: aiex.dma_start_task(%[[T:.*]])
 // CHECK-NEXT: aiex.dma_await_task(%[[T]])
+// CHECK: scf.for %{{.*}} = %c0 to %c8 step %c1 {
+// CHECK-NOT: scf.for
 
 module {
   aie.device(npu2) @seg {
@@ -493,14 +491,17 @@ module {
 
 // The inner loop's count selects on the wave (nine, then eight), a constant
 // only once the wave loop is unrolled. Unrolled, the first wave's nine feeds
-// would be held through the second's eight, seventeen descriptors: the wave
-// loop stays a loop, and the inner loop with it.
+// would be held through the second's eight, seventeen descriptors: the inner
+// loop stays a loop, of each wave's count, and the wave loop is unrolled. (Kept
+// rolled, the wave loop would leave the inner loop a run-time count, which a
+// static instruction stream cannot hold.)
 
 // CHECK-LABEL: aie.runtime_sequence @count_by_wave
-// CHECK: scf.for
-// CHECK: scf.for
+// CHECK: scf.for %{{.*}} = %c0 to %c9 step %c1 {
 // CHECK: aiex.dma_start_task(%[[T:.*]])
 // CHECK-NEXT: aiex.dma_await_task(%[[T]])
+// CHECK: scf.for %{{.*}} = %c0 to %c8 step %c1 {
+// CHECK-NOT: scf.for
 
 module {
   aie.device(npu2) @seg {

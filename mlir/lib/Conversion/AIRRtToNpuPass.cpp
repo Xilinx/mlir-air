@@ -5745,8 +5745,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
   // Unrolled loops whose trips hold more descriptors at once than a shim tile
   // has are left rolled: the sequence is protected on a copy, and if a task
-  // takes a tile past its descriptors there, the outermost loop it was
-  // unrolled from stays a loop in the next attempt.
+  // takes a tile past its descriptors there, the innermost loop it was
+  // unrolled from stays a loop in the next attempt (then the next one out,
+  // if that is not enough).
   void protectLoopFeedDescriptors(ModuleOp module) {
     SmallVector<AIE::RuntimeSequenceOp> seqs;
     module.walk([&](AIE::RuntimeSequenceOp seq) { seqs.push_back(seq); });
@@ -5778,14 +5779,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   }
 
   // protectLoopFeedDescriptors on one sequence, leaving the loops named in
-  // `rolled` as loops. Returns the name of the outermost loop unrolled into
-  // the first task that takes a shim tile past its descriptors, if any.
+  // `rolled` as loops. Returns the name of the innermost loop not yet kept
+  // rolled that was unrolled into the first task that takes a shim tile past
+  // its descriptors, if any.
   std::optional<int64_t>
   protectSequence(AIE::RuntimeSequenceOp seq,
                   const llvm::DenseSet<int64_t> &rolled) {
     constexpr int64_t maxUnrolledTrips = 256;
-    // The loop name of each unrolled loop's trip tag.
-    llvm::DenseMap<int64_t, int64_t> nameOf;
     // Mark the frees in loops: their clones keep the mark.
     seq.walk([&](AIEX::DMAFreeTaskOp free) {
       if (free->getParentOfType<LoopLikeOpInterface>())
@@ -5808,10 +5808,21 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // after an outer one (its trip count a select on the outer index,
         // folded only then) is inside a trip already: its ops keep it.
         int64_t loopId = nextLoopId++;
-        if (name)
-          nameOf[loopId] = name.getInt();
         bool inTrip = f->hasAttr("air.unrolled_trip");
         auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
+          // The names of the loops each op was unrolled from, innermost
+          // first: a loop unrolled after an outer one is inside it.
+          if (name)
+            op->walk([&](Operation *o) {
+              SmallVector<Attribute> loops;
+              if (auto a = o->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
+                loops.assign(a.begin(), a.end());
+              if (inTrip)
+                loops.insert(loops.begin(), name);
+              else
+                loops.push_back(name);
+              o->setAttr("air.unrolled_loops", b.getArrayAttr(loops));
+            });
           if (inTrip)
             return;
           op->walk([&](Operation *o) {
@@ -5905,12 +5916,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       OpBuilder b(free);
       AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
     });
+    // The innermost loop the task was unrolled from that is not kept rolled
+    // already: an outer loop left rolled would leave the loops inside it,
+    // whose counts may depend on its index (a causal attention's key blocks
+    // before the diagonal, per program), with run-time counts, which a
+    // static instruction stream cannot hold.
     std::optional<int64_t> keep;
     if (auto past = firstTaskPastShimBDs(seq))
-      if (auto tr = past->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
-        if (auto it = nameOf.find(tr.getInt() >> 20); it != nameOf.end())
-          keep = it->second;
-    seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
+      if (auto loops = past->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
+        for (Attribute a : loops)
+          if (!rolled.contains(cast<IntegerAttr>(a).getInt())) {
+            keep = cast<IntegerAttr>(a).getInt();
+            break;
+          }
+    seq.walk([](Operation *o) {
+      o->removeAttr("air.unrolled_trip");
+      o->removeAttr("air.unrolled_loops");
+    });
     return keep;
   }
 
