@@ -914,8 +914,11 @@ struct Model {
   llvm::StringMap<std::string> shimAlloc;
   /// Cascade streams, core to core: sender and receiver core per subchannel,
   /// and each cascade op's run over its buffer (per core).
+  /// A cascade subchannel: the cores that put on it and get from it, and the
+  /// links paired from them (each sender to the receiver next to it).
   struct Cascade {
-    int src = -1, dst = -1;
+    SmallVector<int> srcs, dsts;
+    SmallVector<std::pair<int, int>> links;
   };
   llvm::MapVector<StringRef, Cascade> cascades;
   llvm::DenseMap<std::pair<unsigned, Operation *>, Pattern> cascadeRun;
@@ -2316,10 +2319,10 @@ std::optional<std::string> Lowering::analyzeCores() {
             if (p->len > chunk && p->len % chunk)
               return "@" + k.str() + " cascade run not whole chunks";
             Model::Cascade &cs = m.cascades[k];
-            int &end = isa<air::ChannelPutOp>(o) ? cs.src : cs.dst;
-            if (end >= 0 && end != (int)coreIdx)
-              return "@" + k.str() + " cascade end on two cores";
-            end = coreIdx;
+            SmallVector<int> &ends =
+                isa<air::ChannelPutOp>(o) ? cs.srcs : cs.dsts;
+            if (!llvm::is_contained(ends, (int)coreIdx))
+              ends.push_back(coreIdx);
             m.cascadeRun[{coreIdx, o}] = *p;
             continue;
           }
@@ -3476,15 +3479,40 @@ std::optional<std::string> Lowering::analyzeShim() {
 std::optional<std::string> Lowering::analyzeStreams() {
   llvm::DenseMap<int, int> cascadeOut, cascadeIn;
   for (auto &[k, cs] : m.cascades) {
-    if (cs.src < 0 || cs.dst < 0)
+    if (cs.srcs.empty() || cs.dsts.empty())
       return "@" + k.str() + " cascade without both ends";
-    if (cs.src == cs.dst)
-      return "@" + k.str() + " cascade within one core";
-    // A core has one cascade output and one input.
-    auto [o, newOut] = cascadeOut.try_emplace(cs.src, cs.dst);
-    auto [i, newIn] = cascadeIn.try_emplace(cs.dst, cs.src);
-    if (o->second != cs.dst || i->second != cs.src)
-      return "@" + k.str() + " cascade links a core to two others";
+    // One sender and one receiver; or several, each sender linked to the
+    // one receiver next to it (a cascade only reaches a neighbour).
+    if (cs.srcs.size() == 1 && cs.dsts.size() == 1) {
+      cs.links.push_back({cs.srcs[0], cs.dsts[0]});
+    } else {
+      if (cs.srcs.size() != cs.dsts.size())
+        return "@" + k.str() + " cascade ends not in pairs";
+      llvm::DenseSet<int> taken;
+      for (int sc : cs.srcs) {
+        int match = -1;
+        for (int dc : cs.dsts) {
+          Core &a = m.cores[sc], &d = m.cores[dc];
+          if (std::abs(a.col - d.col) + std::abs(a.row - d.row) != 1)
+            continue;
+          if (match >= 0)
+            return "@" + k.str() + " cascade end next to two others";
+          match = dc;
+        }
+        if (match < 0 || !taken.insert(match).second)
+          return "@" + k.str() + " cascade ends not in pairs";
+        cs.links.push_back({sc, match});
+      }
+    }
+    for (auto [src, dst] : cs.links) {
+      if (src == dst)
+        return "@" + k.str() + " cascade within one core";
+      // A core has one cascade output and one input.
+      auto [o, newOut] = cascadeOut.try_emplace(src, dst);
+      auto [i, newIn] = cascadeIn.try_emplace(dst, src);
+      if (o->second != dst || i->second != src)
+        return "@" + k.str() + " cascade links a core to two others";
+    }
   }
   for (auto &[k, _] : m.sendLevel)
     m.streams[k];
@@ -4499,12 +4527,14 @@ std::string Lowering::emit() {
   }
 
   std::set<std::pair<int, int>> cascadeLinks;
-  for (auto &[k, cs] : m.cascades) {
-    if (!cascadeLinks.insert({cs.src, cs.dst}).second)
-      continue;
-    Core &a = m.cores[cs.src], &d = m.cores[cs.dst];
-    AIE::CascadeFlowOp::create(b, loc, tile(a.col, a.row), tile(d.col, d.row));
-  }
+  for (auto &[k, cs] : m.cascades)
+    for (auto [src, dst] : cs.links) {
+      if (!cascadeLinks.insert({src, dst}).second)
+        continue;
+      Core &a = m.cores[src], &d = m.cores[dst];
+      AIE::CascadeFlowOp::create(b, loc, tile(a.col, a.row),
+                                 tile(d.col, d.row));
+    }
 
   // DMA programs.
   for (auto &[col, chains] : memChains) {
