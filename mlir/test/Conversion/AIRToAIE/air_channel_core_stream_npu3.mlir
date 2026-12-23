@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: air-opt %s -air-to-aie="row-offset=2 col-offset=0 device=npu3" | FileCheck %s
+// RUN: air-opt %s -split-input-file -air-to-aie="row-offset=2 col-offset=0 device=npu3" | FileCheck %s
 
 // Two npu_core_stream channels from one memtile into the cores' stream ports:
 // @w broadcast down the column on the port its core_port pins, @v one per core
@@ -60,6 +60,45 @@ module {
           memref.dealloc %l : memref<64xi32, 2>
         }
         memref.dealloc %b : memref<1024xi32, 1>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A core takes @a on any port and @b on port 0, and reaches @a's end first:
+// @a gets port 1, leaving port 0 to @b.
+
+// CHECK-LABEL: aie.device(npu3)
+// CHECK: %[[T:.*]] = aie.tile(0, 2)
+// CHECK-DAG: %[[A:.*]] = arith.constant 1 : i32
+// CHECK-DAG: %[[B:.*]] = arith.constant 0 : i32
+// CHECK: func.call @consume(%{{.*}}, %[[A]], %[[B]]) : (memref<64xi32, 2>, i32, i32) -> ()
+// CHECK-DAG: aie.flow(%{{.*}}, DMA : {{[0-9]+}}, %[[T]], Core : 0)
+// CHECK-DAG: aie.flow(%{{.*}}, DMA : {{[0-9]+}}, %[[T]], Core : 1)
+
+module {
+  air.channel @a [1, 1] {channel_type = "npu_core_stream"}
+  air.channel @b [1, 1] {channel_type = "npu_core_stream", core_port = 0}
+  func.func private @consume(memref<64xi32, 2>, !air.stream, !air.stream)
+  func.func @f(%a: memref<1024xi32>) {
+    air.launch () in () args(%arg = %a) : memref<1024xi32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c1024 = arith.constant 1024 : index
+      air.channel.put @a[%c0, %c0] (%arg[%c0] [%c1024] [%c1]) : (memref<1024xi32>)
+      air.channel.put @b[%c0, %c0] (%arg[%c0] [%c1024] [%c1]) : (memref<1024xi32>)
+      air.segment @seg {
+        %h1 = arith.constant 1 : index
+        air.herd @h tile (%tx, %ty) in (%sx = %h1, %sy = %h1) {
+          %l = memref.alloc() : memref<64xi32, 2>
+          %i = air.channel.stream_get @a[%tx, %ty] : !air.stream
+          %j = air.channel.stream_get @b[%tx, %ty] : !air.stream
+          func.call @consume(%l, %i, %j) : (memref<64xi32, 2>, !air.stream, !air.stream) -> ()
+          memref.dealloc %l : memref<64xi32, 2>
+        }
       }
     }
     return

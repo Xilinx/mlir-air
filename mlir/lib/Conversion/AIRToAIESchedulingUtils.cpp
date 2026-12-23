@@ -4481,6 +4481,19 @@ air::CoreStreamAllocator::alloc(Operation *op) {
              << port << " of tile (" << col << ", " << row
              << ") is taken by another channel";
   } else {
+    // Leave the ports other channels on this core are pinned to for them,
+    // whichever end is allocated first.
+    core.walk([&](Operation *other) {
+      if (!(isInput ? isa<air::ChannelStreamGetOp>(other)
+                    : isa<air::ChannelStreamPutOp>(other)))
+        return;
+      auto otherChan =
+          getChannelDeclarationOfEnd(cast<air::ChannelEndInterface>(other));
+      if (auto pin = otherChan
+                         ? otherChan->getAttrOfType<IntegerAttr>("core_port")
+                         : IntegerAttr())
+        used.insert(pin.getInt());
+    });
     for (int p = 0; p < numPorts && port < 0; p++)
       if (!used.contains(p))
         port = p;

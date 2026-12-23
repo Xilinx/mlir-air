@@ -10733,6 +10733,41 @@ public:
     return nullptr;
   }
 
+  // Gives the callee of `call` an i32 for each !air.stream parameter. A callee
+  // with a body also gets i32 entry block arguments, and whatever it passes
+  // them to is retyped the same way.
+  static LogicalResult retypeStreamParams(func::CallOp call) {
+    auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+        call, call.getCalleeAttr());
+    if (!callee)
+      return call.emitOpError("callee not found");
+    FunctionType type = callee.getFunctionType();
+    if (llvm::none_of(type.getInputs(), llvm::IsaPred<air::StreamType>))
+      return success();
+    auto i32 = IntegerType::get(call.getContext(), 32);
+    SmallVector<Type> args;
+    for (Type t : type.getInputs())
+      args.push_back(isa<air::StreamType>(t) ? i32 : t);
+    callee.setType(
+        FunctionType::get(call.getContext(), args, type.getResults()));
+    if (callee.isExternal())
+      return success();
+    for (BlockArgument arg : callee.getArguments()) {
+      if (!isa<air::StreamType>(arg.getType()))
+        continue;
+      arg.setType(i32);
+      for (Operation *user : arg.getUsers()) {
+        auto inner = dyn_cast<func::CallOp>(user);
+        if (!inner)
+          return user->emitOpError(
+              "takes a core stream handle; only a kernel call can");
+        if (failed(retypeStreamParams(inner)))
+          return failure();
+      }
+    }
+    return success();
+  }
+
   // Replaces the core stream ends (air.channel.stream_get/put) on `core` with
   // the stream port each was given. A kernel call that took an end's handle
   // gets the port number as an i32, and the kernel is redeclared with i32 for
@@ -10741,7 +10776,6 @@ public:
                                      air::CoreStreamAllocator &alloc) {
     auto tile = core.getTileOp();
     OpBuilder b(core->getContext());
-    auto i32 = b.getI32Type();
     for (auto *allocs : {&alloc.get_allocs, &alloc.put_allocs})
       for (auto &a : *allocs) {
         if (!a.foundAlloc(tile))
@@ -10757,15 +10791,8 @@ public:
               return use.getOwner()->emitOpError(
                   "takes a core stream handle; only a kernel call can");
             use.set(port);
-            auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
-                call, call.getCalleeAttr());
-            if (!callee)
-              return call.emitOpError("callee not found");
-            SmallVector<Type> args;
-            for (Type t : callee.getFunctionType().getInputs())
-              args.push_back(isa<air::StreamType>(t) ? i32 : t);
-            callee.setType(FunctionType::get(
-                b.getContext(), args, callee.getFunctionType().getResults()));
+            if (failed(retypeStreamParams(call)))
+              return failure();
           }
           end->erase();
         }
