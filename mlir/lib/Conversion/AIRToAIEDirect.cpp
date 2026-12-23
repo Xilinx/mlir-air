@@ -711,6 +711,8 @@ struct Core {
   /// Buffers of blocks of a branch on data that share another block's
   /// buffer (only one block runs): buffer to the one it shares.
   llvm::DenseMap<Operation *, Operation *> l1Alias;
+  /// The allocs of the herd's own L1 operands its rings use: the operand.
+  llvm::DenseMap<Operation *, Value> argOf;
 };
 
 struct Ring {
@@ -2100,7 +2102,22 @@ std::optional<std::string> Lowering::analyzeCores() {
           if (r.fill != isa<air::ChannelGetOp>(o))
             return "@" + k.str() + " both put and get in a core";
           auto a = allocOf(op.getMemref());
-          if (!a || !herd->isAncestor(a))
+          // An L1 operand of the herd that each core has its own copy of:
+          // the operand's alloc stands for it.
+          if (auto ba = dyn_cast<BlockArgument>(op.getMemref());
+              !a && ba && ba.getOwner() == &herd.getBody().front()) {
+            Value outer = herd.getTiedKernelOperand(ba);
+            unsigned users = 0;
+            for (Model::Herd &H2 : m.herds)
+              if (H2.inst == H.inst && H2.op != herd)
+                for (auto [x, y] : H2.l1)
+                  users += y == outer;
+            if (outer && users == 0 &&
+                !air::herdBufferHasCrossCoreDependence(herd, outer))
+              if ((a = allocOf(outer)))
+                c.argOf[a] = ba;
+          }
+          if (!a || (!herd->isAncestor(a) && !c.argOf.count(a)))
             return "@" + k.str() + " core buffer not allocated in the herd";
           {
             auto p = bdPattern(op, c.env);
@@ -2284,9 +2301,11 @@ std::optional<std::string> Lowering::analyzeCores() {
             }
           }
           if (blocks.size() > 1) {
+            // Buffers taking turns keep their order whatever the blocks;
+            // others must not nest.
             for (Block *blk : blocks)
               for (Block *other : blocks)
-                if (r.slots > 1 && other != blk &&
+                if (r.slots > 1 && r.perSlot && other != blk &&
                     other->getParentOp()->isAncestor(blk->getParentOp()) &&
                     other->getParentOp() != blk->getParentOp())
                   return "@" + k.str() + " core ops in nested blocks";
@@ -2323,10 +2342,16 @@ std::optional<std::string> Lowering::analyzeCores() {
             for (auto [x, y] : c.l1Alias)
               if (y == a.getOperation() || x == a.getOperation())
                 vs.push_back(x->getResult(0));
-            vs.push_back(a.getResult());
+            // (a herd's own L1 operand: the uses of the herd's argument)
+            if (Value arg = c.argOf.lookup(a))
+              vs.push_back(arg);
+            else
+              vs.push_back(a.getResult());
             for (unsigned i = 0, n = vs.size(); i < n; ++i)
-              if (auto e = dyn_cast<air::ExecuteOp>(
-                      vs[i].getDefiningOp()->getParentOp()))
+              if (auto e = vs[i].getDefiningOp()
+                               ? dyn_cast<air::ExecuteOp>(
+                                     vs[i].getDefiningOp()->getParentOp())
+                               : air::ExecuteOp())
                 for (Value res : e.getResults())
                   vs.push_back(res);
             for (unsigned i = 0; i < vs.size(); ++i)
@@ -3613,6 +3638,32 @@ std::string Lowering::emit() {
     memChains[e.mem].push_back(std::move(c));
   }
 
+  // L1 buffers from outside the herds: a buffer per core, or, used by
+  // several herds or passing data between a herd's cores, one they share,
+  // made once the cores exist; a stand-in until then.
+  llvm::MapVector<Value, Value> sharedL1; // operand -> stand-in
+  SmallVector<llvm::DenseMap<Value, Value>> l1Of(m.cores.size());
+  {
+    llvm::MapVector<Value, llvm::SmallSetVector<Operation *, 2>> herdsOf;
+    for (Model::Herd &H : m.herds)
+      for (auto [arg, opnd] : H.l1)
+        herdsOf[opnd].insert(H.op);
+    for (auto &[opnd, hs] : herdsOf)
+      if (hs.size() > 1 || air::herdBufferHasCrossCoreDependence(
+                               cast<air::HerdOp>(hs.front()), opnd)) {
+        OpBuilder::InsertionGuard g(b);
+        b.setInsertionPointToStart(&dev.getRegion().front());
+        sharedL1[opnd] =
+            memref::AllocOp::create(b, loc, cast<MemRefType>(opnd.getType()));
+      }
+    for (auto [ci, c] : llvm::enumerate(m.cores))
+      for (auto [arg, opnd] : m.herds[c.herd].l1)
+        l1Of[ci][arg] =
+            sharedL1.count(opnd)
+                ? sharedL1[opnd]
+                : buffer(tile(c.col, c.row), cast<MemRefType>(opnd.getType()));
+  }
+
   // Core buffers and rings.
   struct RingLocks {
     Value prod, cons;
@@ -3646,6 +3697,10 @@ std::string Lowering::emit() {
         own.getDefiningOp()->erase();
       l1Buf[ci][x] = l1Buf[ci][y];
     }
+    // A herd's own L1 operand: its rings name the operand's alloc.
+    for (auto [arg, opnd] : m.herds[c.herd].l1)
+      if (auto a = allocOf(opnd); a && !sharedL1.count(opnd))
+        l1Buf[ci][a] = l1Of[ci][arg];
   }
   // Per ring with a lock pair per slot: the pairs.
   std::vector<SmallVector<RingLocks>> slotLocks(m.rings.size());
@@ -3833,32 +3888,6 @@ std::string Lowering::emit() {
           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
       p->setAttr("air.source", mb.getDenseI64ArrayAttr({argNo, 1, 0}));
     }
-  }
-
-  // L1 buffers from outside the herds: a buffer per core, or, used by
-  // several herds or passing data between a herd's cores, one they share,
-  // made once the cores exist; a stand-in until then.
-  llvm::MapVector<Value, Value> sharedL1; // operand -> stand-in
-  SmallVector<llvm::DenseMap<Value, Value>> l1Of(m.cores.size());
-  {
-    llvm::MapVector<Value, llvm::SmallSetVector<Operation *, 2>> herdsOf;
-    for (Model::Herd &H : m.herds)
-      for (auto [arg, opnd] : H.l1)
-        herdsOf[opnd].insert(H.op);
-    for (auto &[opnd, hs] : herdsOf)
-      if (hs.size() > 1 || air::herdBufferHasCrossCoreDependence(
-                               cast<air::HerdOp>(hs.front()), opnd)) {
-        OpBuilder::InsertionGuard g(b);
-        b.setInsertionPointToStart(&dev.getRegion().front());
-        sharedL1[opnd] =
-            memref::AllocOp::create(b, loc, cast<MemRefType>(opnd.getType()));
-      }
-    for (auto [ci, c] : llvm::enumerate(m.cores))
-      for (auto [arg, opnd] : m.herds[c.herd].l1)
-        l1Of[ci][arg] =
-            sharedL1.count(opnd)
-                ? sharedL1[opnd]
-                : buffer(tile(c.col, c.row), cast<MemRefType>(opnd.getType()));
   }
 
   // Cores: the herd body for each tile, without tokens, run forever.
