@@ -38,10 +38,11 @@ import common  # noqa: E402
 import mlp_block as M1  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, i32, ui8  # noqa: E402
+from air.api import bf16, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import HDR, MvmArray  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 R, RB, CB, BB = M1.R, M1.RB, M1.CB, M1.BB
 D, I = W.D, W.I
@@ -146,7 +147,6 @@ class TwoTokenArray(MvmArray):
 
 
 def build_module():
-    glu2 = air.extern("glu2_round", link_with="q38_ffn.o", scalars=[i32, i32])
 
     arr = TwoTokenArray(
         q4k.step2,
@@ -197,18 +197,24 @@ def build_module():
                     arr.gather(seg, RG_GU // NCOL + RG_DN // NCOL)
                     arr.feed(seg, RG_GU // NCOL * NCB_X + RG_DN // NCOL * NCB_H)
 
-                    with air.herd([range(1)], name="glu", shape=(1,), at=GLU_AT) as hg:
+                    with air.herd(
+                        [range(1)],
+                        name="glu",
+                        shape=(1,),
+                        at=GLU_AT,
+                        rounding_mode="downward",
+                    ) as hg:
 
                         @hg.body
                         def _(tx):
                             p = hg.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            hh = air.alloc([2 * IH], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            hh = air.alloc([2 * IH], bf16, scope=p, vector=16)
                             nr = RG_GU // NCOL // HALVES
                             for _h in range(HALVES):
                                 for j in air.sequential(0, nr):
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    glu2(hh, u, j, IH)
+                                    MG.glu2_round(hh, u, j)
                                 glu_out.put(hh)
 
                     with air.herd([range(1)], name="out", shape=(1,), at=OUT_AT) as ho:
@@ -262,7 +268,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("q38_ffn")
     w = W.Qwen38Q4nx()
     toks = [int(v) for v in a.tokens.split(",")]
     e = w.embed(toks)

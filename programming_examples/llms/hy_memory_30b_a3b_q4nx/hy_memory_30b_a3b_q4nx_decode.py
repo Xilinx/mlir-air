@@ -94,11 +94,6 @@ def build_module(waves, maxl, cap=None):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    glu_s = k_("moe_glu", "glu_shared_round", [i32])
-    glu_e = k_("moe_glu", "glu_expert_round", [i32])
-    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    acc_zero = k_("moe_glu", "acc_zero", [i32])
-    out_k = k_("moe_glu", "moe_out", [i32])
     r_zero = k_("router_hy", "router_zero")
     r_mvm = k_("router_hy", "router_mvm", [i32, i32])
     r_bias = k_("router_hy", "router_bias")
@@ -108,11 +103,6 @@ def build_module(waves, maxl, cap=None):
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     K = types.SimpleNamespace(
-        glu_s=glu_s,
-        glu_e=glu_e,
-        acc_r=acc_r,
-        acc_zero=acc_zero,
-        out_k=out_k,
         r_zero=r_zero,
         r_mvm=r_mvm,
         r_bias=r_bias,
@@ -273,7 +263,6 @@ def build_module(waves, maxl, cap=None):
                         RG_O,
                         1,
                         (to_rms, xn_ch, xs_ch, RMS),
-                        K,
                         eps=W.EPS,
                         rounding_mode="to_nearest_even",
                         shared=RG_SDN,
@@ -411,8 +400,8 @@ def build_module(waves, maxl, cap=None):
                         (SLICES, RG_DN, TURNS),
                         l1,
                         (to_asm, glu_y, to_glu),
-                        K,
                         GLU,
+                        "to_nearest_even",
                         shared=RG_SGU,
                     )
 

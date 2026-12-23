@@ -4781,6 +4781,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       if (!device)
         return;
       bool multiWave = deviceHasMultiIterLaunch(device);
+      // A core that starts shim tasks itself (device-issued transfers) issues
+      // into the same channels and descriptors at times the control program
+      // does not see, so its bursts are not known never to block.
+      bool deviceIssued =
+          seq.getBody()
+              .walk([](Operation *op) {
+                for (NamedAttribute a : op->getAttrs())
+                  if (a.getName().getValue().starts_with("air.device_issue"))
+                    return WalkResult::interrupt();
+                return WalkResult::advance();
+              })
+              .wasInterrupted();
 
       // A feed whose position is already load-bearing is left alone, and fences
       // the burst it sits in: the paced/coalesced feeds are bounded by
@@ -5032,13 +5044,14 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             // after the fence either way. Issue them after the feeds, so the
             // cores' first inputs do not queue behind the configuration of
             // every output. A sequence of several waves keeps each wave's
-            // outputs ahead of its feeds (see the per-wave hoist). So do the
+            // outputs ahead of its feeds (see the per-wave hoist), and so does
+            // a sequence whose cores start shim tasks themselves. So do the
             // drains of a burst whose feeds, with those still open from
             // earlier in the block, would fill a channel's queue:
             // awaitInChannelOrder then waits ahead of a feed, which would be
             // ahead of the moved drains too.
-            if (trailing.empty() && !multiWave && !drains.empty() &&
-                feedsFitWithOpen(drains.front().cfg))
+            if (trailing.empty() && !multiWave && !deviceIssued &&
+                !drains.empty() && feedsFitWithOpen(drains.front().cfg))
               for (const Unit &u : drains) {
                 u.cfg->moveBefore(fence);
                 u.start->moveBefore(fence);

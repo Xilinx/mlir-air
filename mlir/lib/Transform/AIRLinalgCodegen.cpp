@@ -2686,6 +2686,17 @@ static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
   linalg::FillOp foundFill = nullptr;
   int writeCount = 0;
 
+  // Whether `op` writes to the allocation.
+  auto writesToAlloc = [&](Operation *op) {
+    if (!hasWriteEffectOn(op, allocResult))
+      return false;
+    if (auto fillOp = dyn_cast<linalg::FillOp>(op))
+      return traceToAlloc(fillOp.getOutputs()[0]) == allocOp;
+    return llvm::any_of(op->getOperands(), [&](Value operand) {
+      return traceToAlloc(operand) == allocOp;
+    });
+  };
+
   // Single walk through all operations to analyze write pattern
   funcOp.walk([&](Operation *op) {
     // Skip if we've already found multiple writes
@@ -2703,34 +2714,30 @@ static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
     if (!xilinx::air::opOrAncestorIsDominantOver(op, beforeOp))
       return;
 
-    // Check if this operation writes to our allocation
-    if (hasWriteEffectOn(op, allocResult)) {
-      bool isWriteToAlloc = false;
-
-      // Check if this operation writes to our allocation
-      if (auto fillOp = dyn_cast_if_present<linalg::FillOp>(op)) {
-        // Verify this fill writes to our allocation
-        if (traceToAlloc(fillOp.getOutputs()[0]) == allocOp) {
-          isWriteToAlloc = true;
-          // If this is the first write, record the fill
-          if (writeCount == 0)
-            foundFill = fillOp;
-        }
-      } else {
-        // For other ops, check if any operand/result traces to allocOp
-        for (Value operand : op->getOperands()) {
-          if (traceToAlloc(operand) == allocOp) {
-            isWriteToAlloc = true;
-            break;
-          }
-        }
-      }
-
-      if (isWriteToAlloc) {
-        writeCount++;
-      }
+    if (writesToAlloc(op)) {
+      // If this is the first write, record the fill
+      if (writeCount == 0)
+        foundFill = dyn_cast<linalg::FillOp>(op);
+      writeCount++;
     }
   });
+
+  // A write after the copy in a sequential loop around both, with the
+  // allocation outside the loop, reaches the copy in the next trip: a value
+  // carried in the buffer from one trip to the next. The iterations of a
+  // parallel loop (scf.forall, scf.parallel) do not pass values to each other
+  // through memory.
+  for (Operation *loop = beforeOp->getParentOp();
+       writeCount <= 1 && loop && !loop->isAncestor(allocOp);
+       loop = loop->getParentOp()) {
+    if (!isa<scf::ForOp, scf::WhileOp, affine::AffineForOp>(loop))
+      continue;
+    loop->walk([&](Operation *op) {
+      if (op != loop && writesToAlloc(op) &&
+          !xilinx::air::opOrAncestorIsDominantOver(op, beforeOp))
+        writeCount = 2;
+    });
+  }
 
   // Determine the pattern based on analysis
   if (writeCount == 0) {
