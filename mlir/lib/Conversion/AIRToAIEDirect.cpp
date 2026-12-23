@@ -2817,8 +2817,24 @@ std::optional<std::string> Lowering::analyzeCores() {
                 Operation *t = u;
                 while (t && !pos.count(t))
                   t = t->getParentOp();
-                if (!t)
+                if (!t) {
+                  // A read after the loop all the sends are in: it runs on
+                  // as the DMA reads the slot too, as after a block's last
+                  // put.
+                  Operation *loop = blocks.size() == 1
+                                        ? blocks.front()->getParentOp()
+                                        : nullptr;
+                  Operation *at = u;
+                  while (at && loop && at->getBlock() != loop->getBlock())
+                    at = at->getParentOp();
+                  auto eff = dyn_cast<MemoryEffectOpInterface>(u);
+                  bool reads = eff && !eff.hasEffect<MemoryEffects::Write>() &&
+                               !eff.hasEffect<MemoryEffects::Free>();
+                  if (!r.fill && loop && isa<scf::ForOp>(loop) && at &&
+                      loop->isBeforeInBlock(at) && reads)
+                    continue;
                   return "@" + k.str() + " slot used outside its ring's block";
+                }
                 uses.push_back(pos[t]);
               }
           }
@@ -3495,9 +3511,11 @@ std::optional<std::string> Lowering::analyzeShim() {
       bool host = m.hostIssues.count(id.getInt());
       if (!m.coreIssues.count(id.getInt()) && !host)
         return std::string("transfer the host issues");
-      if (!t.isPut || nTasks[t.op] != 1 || t.repeat || t.iteration ||
-          t.dynLen || !t.dynOff.empty() || t.offArg >= 0 ||
-          !seenIds.insert(id.getInt()).second)
+      // (an iterated BD runs one iteration a start, as with air-to-aie)
+      bool iterOnly = t.iteration && t.repeat + 1 == t.iteration->size;
+      if (!t.isPut || nTasks[t.op] != 1 || (t.repeat && !iterOnly) ||
+          (t.iteration && !iterOnly) || t.dynLen || !t.dynOff.empty() ||
+          t.offArg >= 0 || !seenIds.insert(id.getInt()).second)
         return std::string("core-issued transfer not one plain BD");
       if (host) {
         t.issueId = id.getInt();
@@ -5664,6 +5682,13 @@ std::string Lowering::emit() {
         b.setInsertionPointToEnd(b.createBlock(&task.getBody()));
         SmallVector<AIE::BDDimLayoutAttr> dl;
         int64_t len = 1;
+        // (its iteration the fourth dim, a step per start)
+        if (t.iteration) {
+          dl.push_back(AIE::BDDimLayoutAttr::get(ctx, t.iteration->size,
+                                                 t.iteration->stride));
+          for (size_t i = t.bdDims.size(); i < 3; ++i)
+            dl.push_back(AIE::BDDimLayoutAttr::get(ctx, 1, 0));
+        }
         for (Dim d : t.bdDims) {
           dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
           len *= d.size;
