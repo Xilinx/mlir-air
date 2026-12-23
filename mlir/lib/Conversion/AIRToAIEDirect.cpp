@@ -863,6 +863,9 @@ struct Ring {
   /// other ring's DMA; the ring that fills first starts with it free.
   int chainNext = -1;
   bool chainFirst = false;
+  /// A fill ring some of whose slots a drain ring relays (the rest the core
+  /// frees): those slots.
+  SmallVector<memref::AllocOp> relayedBufs;
   bool relayed = false; // a fill ring a drain ring relays
 };
 
@@ -2907,14 +2910,23 @@ std::optional<std::string> Lowering::analyzeCores() {
             Ring &f = r.fill ? r : o, &d = r.fill ? o : r;
             unsigned di = r.fill ? it->second : ri;
             unsigned fi = r.fill ? ri : it->second;
-            if (f.fill == d.fill || f.slots != d.slots ||
-                !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs)))
+            // (some of the fill's slots only: those it relays)
+            bool partial =
+                f.fill != d.fill && !d.perSlot && d.relayOf < 0 &&
+                (f.slots != d.slots ||
+                 !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs))) &&
+                llvm::all_of(d.slotBufs, [&](memref::AllocOp a) {
+                  return llvm::is_contained(f.slotBufs, a);
+                });
+            if (!partial &&
+                (f.fill == d.fill || f.slots != d.slots ||
+                 !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs))))
               return "core buffer in two rings (@" + f.sub + ", @" + d.sub +
                      ")";
             // The core's own uses of the slots: each between a get and the
             // put after it, in the block they run in, while the core holds
             // the slot.
-            Block *gb = blockOf.lookup(f.ops.front());
+            Block *gb = blockOf.lookup(d.ops.front());
             SmallVector<std::pair<unsigned, bool>> marks; // position, get?
             auto posIn = [&](Operation *op) -> std::optional<unsigned> {
               auto &fl = flats[gb];
@@ -2924,9 +2936,10 @@ std::optional<std::string> Lowering::analyzeCores() {
               return std::nullopt;
             };
             bool window = gb != nullptr;
-            for (auto o : f.ops)
-              if (window &= blockOf.lookup(o) == gb)
-                marks.push_back({*posIn(o), true});
+            for (auto [fi2, o] : llvm::enumerate(f.ops))
+              if (llvm::is_contained(d.slotBufs, f.bufs[fi2]))
+                if (window &= blockOf.lookup(o) == gb)
+                  marks.push_back({*posIn(o), true});
             for (auto o : d.ops)
               if (window &= blockOf.lookup(o) == gb)
                 marks.push_back({*posIn(o), false});
@@ -2945,11 +2958,17 @@ std::optional<std::string> Lowering::analyzeCores() {
                   return true;
               return false;
             };
-            for (auto b : ArrayRef(f.slotBufs)) {
-              SmallVector<Value> vs{b.getResult()};
-              if (auto e = dyn_cast<air::ExecuteOp>(b->getParentOp()))
-                for (Value res : e.getResults())
-                  vs.push_back(res);
+            for (auto b : ArrayRef(d.slotBufs)) {
+              // (a herd's own L1 operand: the uses of the herd's argument)
+              SmallVector<Value> vs;
+              if (Value arg = c.argOf.lookup(b)) {
+                vs.push_back(arg);
+              } else {
+                vs.push_back(b.getResult());
+                if (auto e = dyn_cast<air::ExecuteOp>(b->getParentOp()))
+                  for (Value res : e.getResults())
+                    vs.push_back(res);
+              }
               for (unsigned i = 0; i < vs.size(); ++i)
                 for (Operation *u : vs[i].getUsers()) {
                   if (isa<ViewLikeOpInterface>(u)) {
@@ -2964,6 +2983,15 @@ std::optional<std::string> Lowering::analyzeCores() {
                     return "core buffer in two rings (@" + f.sub + ", @" +
                            d.sub + ")";
                 }
+            }
+            if (partial) {
+              // The fill's slots each a lock pair: the drain frees the ones
+              // it relays, the core the others.
+              f.perSlot = true;
+              f.relayedBufs.assign(d.slotBufs.begin(), d.slotBufs.end());
+              d.relayOf = fi;
+              (void)di;
+              break;
             }
             if (f.perSlot || d.perSlot)
               return std::string("relay with a lock pair per slot");
@@ -4591,6 +4619,13 @@ std::string Lowering::emit() {
         lk = pairOf(ri, i);
         freed = lk.prod;
       }
+      // (a slot it relays from a fill ring of a lock pair per slot)
+      if (r.relayOf >= 0 && m.rings[r.relayOf].perSlot) {
+        Ring &rf = m.rings[r.relayOf];
+        unsigned slot =
+            llvm::find(rf.slotBufs, r.bufs[i]) - rf.slotBufs.begin();
+        freed = slotLocks[r.relayOf][slot].prod;
+      }
       if (r.fill) {
         c.bds.push_back({lk.prod, 1, buf, lk.cons, 1, r.pats[i]});
       } else {
@@ -4831,10 +4866,11 @@ std::string Lowering::emit() {
       if (r.relayed || r.relayOf >= 0)
         continue;
       for (auto [i, a] : llvm::enumerate(r.anchors))
-        (r.fill ? releaseAfter : acquireBefore)[a].push_back(
-            {r.chainNext >= 0 ? pairOf(r.chainNext, 0).prod
-                              : pairOf(ri, i).prod,
-             r.times[i]});
+        if (!llvm::is_contained(r.relayedBufs, r.bufs[i]))
+          (r.fill ? releaseAfter : acquireBefore)[a].push_back(
+              {r.chainNext >= 0 ? pairOf(r.chainNext, 0).prod
+                                : pairOf(ri, i).prod,
+               r.times[i]});
     }
     for (auto [ii, li] : llvm::enumerate(m.l1Issues)) {
       if (li.core != ci)
