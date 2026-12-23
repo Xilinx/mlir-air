@@ -5811,16 +5811,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         bool inTrip = f->hasAttr("air.unrolled_trip");
         auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
           // The names of the loops each op was unrolled from, innermost
-          // first: a loop unrolled after an outer one is inside it.
+          // first: the names are in post-order, so of the loops around an op
+          // an inner one has the smaller name, whatever order they unroll in.
           if (name)
             op->walk([&](Operation *o) {
               SmallVector<Attribute> loops;
               if (auto a = o->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
                 loops.assign(a.begin(), a.end());
-              if (inTrip)
-                loops.insert(loops.begin(), name);
-              else
-                loops.push_back(name);
+              loops.push_back(name);
+              llvm::sort(loops, [](Attribute x, Attribute y) {
+                return cast<IntegerAttr>(x).getInt() <
+                       cast<IntegerAttr>(y).getInt();
+              });
               o->setAttr("air.unrolled_loops", b.getArrayAttr(loops));
             });
           if (inTrip)
