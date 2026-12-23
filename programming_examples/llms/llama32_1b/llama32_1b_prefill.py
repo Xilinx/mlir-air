@@ -180,6 +180,27 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     ]
 
 
+def _bfp16_layer_call(cache, args, layer_idx):
+    """Dispatch layer_bfp16 for layer `layer_idx` (the first call per layer allocates its BOs and writes its weights).
+    x and out are one device buffer: a layer's output stays there as the next layer's input (the layer reads x
+    before its last launch writes out); only layer 0's embeddings come from the host, and out's placeholder is never
+    written (resident_alias), or it would clobber them."""
+    from air_examples.llms.shared.builders import layer_bfp16 as L
+
+    return cache.load_and_run(
+        "layer_bfp16",
+        _bfp16_backend("layer"),
+        *args,
+        output_indices=[L.KVB, L.OUT],
+        static_input_indices=L.STATIC,
+        intermediate_indices=L.INTER | ({0} if layer_idx > 0 else set()),
+        bo_key=f"layer_bfp16_L{layer_idx}",
+        shared_nonstatic=True,
+        shared_alias={0: "bfp16_hidden", L.OUT: "bfp16_hidden"},
+        resident_alias=True,
+    )
+
+
 def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
     """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates
     (seq-first, bf16) that the KV cache is taken from."""
@@ -189,16 +210,7 @@ def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
     S = o.S
     args = cache._prefill_args[f"bfp16_L{layer_idx}"]
     args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
-    r = cache.load_and_run(
-        "layer_bfp16",
-        _bfp16_backend("layer"),
-        *args,
-        output_indices=[L.KVB, L.OUT],
-        static_input_indices=L.STATIC,
-        intermediate_indices=L.INTER,
-        bo_key=f"layer_bfp16_L{layer_idx}",
-        shared_nonstatic=True,
-    )
+    r = _bfp16_layer_call(cache, args, layer_idx)
     blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
     seq_first = lambda p: np.ascontiguousarray(  # noqa: E731
         blocks[:, :, p].reshape(q.NKVH, S, q.HD).transpose(1, 0, 2).reshape(S, -1)
@@ -800,20 +812,9 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
     for layer_idx in range(config.n_layers):
         lw = weights.layers[layer_idx]
         if bfp16:
-            from air_examples.llms.shared.builders import layer_bfp16 as L
-
             args = _bfp16_layer_args(bfp16, lw, rope_lut_bf16, config)
             _arg_cache[f"bfp16_L{layer_idx}"] = args
-            cache.load_and_run(
-                "layer_bfp16",
-                _bfp16_backend("layer"),
-                *args,
-                output_indices=[L.KVB, L.OUT],
-                static_input_indices=L.STATIC,
-                intermediate_indices=L.INTER,
-                bo_key=f"layer_bfp16_L{layer_idx}",
-                shared_nonstatic=True,
-            )
+            _bfp16_layer_call(cache, args, layer_idx)
             continue
         if per_layer_rope:
             rope_lut_q = np.repeat(rope_lut_bf16[layer_idx], n_heads, axis=0).flatten()
