@@ -2893,7 +2893,8 @@ LogicalResult createTracePacketFlows(AIE::DeviceOp device,
 /// with locks.
 LogicalResult lowerSharedL1Buffer(Value memref,
                                   const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
-                                  uint64_t &sharedBufferId) {
+                                  uint64_t &sharedBufferId, AIE::TileOp owner,
+                                  AIE::BufferOp *created) {
   // SHARED L1 BUFFER: used by multiple cores/herds.
   // Allocate a single aie.buffer on one "owner" tile and have all cores
   // reference it. The downstream mlir-aie compiler will validate that
@@ -2977,6 +2978,10 @@ LogicalResult lowerSharedL1Buffer(Value memref,
   std::stable_partition(nonDmaCandidates.begin(), nonDmaCandidates.end(),
                         onlyReads);
   orderedCandidates.append(nonDmaCandidates.begin(), nonDmaCandidates.end());
+  // A tile the caller has chosen (its DMA moves the buffer): that one only.
+  if (owner)
+    llvm::erase_if(orderedCandidates,
+                   [&](AIE::CoreOp c) { return c.getTileOp() != owner; });
 
   AIE::TileOp ownerTile = nullptr;
   for (auto coreOp : orderedCandidates) {
@@ -3075,6 +3080,8 @@ LogicalResult lowerSharedL1Buffer(Value memref,
   AIE::BufferOp sharedBuffer =
       allocateBufferOp(sharedBufferId, memrefTy, ownerTile,
                        bufBuilder.getStringAttr("shared_l1"));
+  if (created)
+    *created = sharedBuffer;
 
   LLVM_DEBUG(llvm::dbgs() << "AIRToAIE: Created shared L1 buffer "
                           << sharedBuffer.getSymName().value_or("unnamed")

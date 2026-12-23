@@ -40,11 +40,13 @@ mlir::func::CallOp matchCallToCallee(mlir::func::CallOp call,
 /// one aie.buffer on a tile whose memory every one of them reaches; their
 /// accesses are ordered with locks on that tile. Fails, with an error on the
 /// buffer's defining op, when no tile or lock protocol fits. `id` numbers
-/// the buffers made.
+/// the buffers made. With `owner`, the buffer goes on that tile (the cores'
+/// own, whose DMA moves it) or nowhere; `created` is set to the buffer.
 mlir::LogicalResult
 lowerSharedL1Buffer(mlir::Value memref,
-                    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
-                    uint64_t &id);
+                    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, uint64_t &id,
+                    AIE::TileOp owner = nullptr,
+                    AIE::BufferOp *created = nullptr);
 
 /// Packet flows from the trace port of every core and memtile in `device`,
 /// or of the cores `traceTiles` lists (col:row), to its column's shim DMA

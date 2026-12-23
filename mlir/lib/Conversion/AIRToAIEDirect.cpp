@@ -956,6 +956,8 @@ struct Model {
     Port ctl; // the shim channel streaming its control packets
   };
   llvm::MapVector<int64_t, HostIssue> hostIssues;
+  /// L1 buffers cores share that a core's DMA moves: that core.
+  llvm::DenseMap<Value, unsigned> sharedDma;
 };
 
 // ---------------------------------------------------------------------------
@@ -2389,9 +2391,18 @@ std::optional<std::string> Lowering::analyzeCores() {
               if (H2.inst == H.inst && H2.op != herd)
                 for (auto [x, y] : H2.l1)
                   users += y == outer;
-            if (outer && users == 0 && !crossCore(herd, outer))
+            if (outer && users == 0 && !crossCore(herd, outer)) {
               if ((a = allocOf(outer)))
                 c.argOf[a] = ba;
+            } else if (outer && (a = allocOf(outer))) {
+              // One the cores share: it goes on this core's tile, whose DMA
+              // moves it, and on no other's.
+              c.argOf[a] = ba;
+              auto [it, fresh] = m.sharedDma.try_emplace(outer, coreIdx);
+              if (!fresh && it->second != coreIdx)
+                return "@" + k.str() +
+                       " shared L1 buffer moved by the DMAs of two cores";
+            }
           }
           if (!a || (!herd->isAncestor(a) && !c.argOf.count(a)))
             return "@" + k.str() + " core buffer not allocated in the herd";
@@ -4326,7 +4337,7 @@ std::string Lowering::emit() {
       }
     // A herd's own L1 operand: its rings name the operand's alloc.
     for (auto [arg, opnd] : m.herds[c.herd].l1)
-      if (auto a = allocOf(opnd); a && !sharedL1.count(opnd))
+      if (auto a = allocOf(opnd))
         l1Buf[ci][a] = l1Of[ci][arg];
   }
   // Core-started receives: a lock pair each, and the buffer at a fixed
@@ -4827,10 +4838,24 @@ std::string Lowering::emit() {
           users.insert(core);
       if (users.empty())
         continue;
-      if (failed(air::lowerSharedL1Buffer(standIn, users, id))) {
+      // (on the tile of the core whose DMA moves it, if one does)
+      AIE::TileOp owner;
+      if (auto it = m.sharedDma.find(opnd); it != m.sharedDma.end()) {
+        owner = tile(m.cores[it->second].col, m.cores[it->second].row);
+        // (its core shares it, through its DMA if not in its code)
+        dev.walk([&](AIE::CoreOp core) {
+          if (core.getTile() == owner.getResult())
+            users.insert(core);
+        });
+      }
+      AIE::BufferOp made;
+      if (failed(air::lowerSharedL1Buffer(standIn, users, id, owner, &made))) {
         emitFailure = "shared L1 buffer: " + err;
         break;
       }
+      // The DMA's BDs.
+      if (owner)
+        standIn.replaceAllUsesWith(made.getResult());
     }
     for (auto &[opnd, standIn] : sharedL1)
       if (standIn.use_empty())
