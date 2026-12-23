@@ -29,6 +29,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(HERE.parents[2])
 ]
 sys.path.insert(0, str(HERE.parent))
+import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
 import qwen4_35b_a3b_q4nx_decode as Q  # noqa: E402
 from air import api as air  # noqa: E402
@@ -47,9 +48,8 @@ def build_module():
     k_ = lambda o, n, s=(): air.extern(
         n, link_with=f"{o}.o", scalars=list(s)
     )  # noqa: E731
-    q8, flush = k_("mvm", "q8h_step", [i32]), k_("mvm", "q4k_flush")
-    q8p = k_("mvm", "q8h_step_p", [i32, i32])
-    q8sig = k_("mvm", "q8h_step_sig", [i32])
+    q8, flush = gemv.q8h_step, gemv.flush
+    q8p, q8sig = gemv.q8h_step_p, gemv.q8h_step_sig
     hc_load, hc_norm = k_("hcore", "hc_load", [i32]), k_("hcore", "hc_norm", [i32])
     hc_dacc, hc_mix = k_("hcore", "hc_down_acc", [i32]), k_("hcore", "hc_mix", [i32])
     hc_inj = k_("hcore", "hc_inject", [i32])
@@ -60,6 +60,7 @@ def build_module():
         acc_words=64,
         columns=Q.COLUMNS,
         shared_x=True,
+        **gemv.ARRAY,
     )
     REC = air.tensor([NL, N_REC, H.REC], f32)
     WQ = air.tensor([NCOL, UNITS, R, BB], ui8)
@@ -173,8 +174,7 @@ def sig(v):
 
 
 if __name__ == "__main__":
-    for k in ("mvm", "hcore"):
-        common.compile_kernel(k, ["-DDECODE_ROUND_NEAREST"])
+    common.compile_kernel("hcore", ["-DDECODE_ROUND_NEAREST"])
     w = W.Qwen4Q4nx()
     norm, down, up, inject = (t.astype(np.float64) for t in w.mixer(0, "hc_attn"))
     hd, hu = H.mixer_units(w, 0, "hc_attn")

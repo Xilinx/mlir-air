@@ -126,6 +126,7 @@ from . import ops
 from ._channel import Channel, Stream, channel
 from ._compile import CompiledKernel, LaunchContext, compile, launch
 from ._extern import ExternKernel, extern
+from ._function import Function, function
 from ._loop import parallel, sequential
 from ._trace import (
     RuntimeParam,
@@ -160,6 +161,7 @@ __all__ = [
     "dealloc",
     "symbol",
     "extern",
+    "function",
     "channel",
     # control flow
     "sequential",
@@ -190,6 +192,7 @@ __all__ = [
     "SegmentContext",
     "HerdContext",
     "ExternKernel",
+    "Function",
     "Channel",
     "Stream",
     "CompiledKernel",

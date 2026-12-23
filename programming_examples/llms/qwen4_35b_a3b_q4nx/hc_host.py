@@ -99,7 +99,7 @@ def mixer_units(w, layer, which):
     for each pair of streams 2 s, 2 s + 1 (the array's input [xn_2s |
     xn_2s+1]), each one round of four 128-row groups: group g is rows 128 (g
     // 2) .. of the columns of stream 2 s + g % 2, so column g reads that
-    stream's D inputs (mvm.cc q8h_step_p) and the HC core sums each row's two
+    stream's D inputs (gemv.q8h_step_p) and the HC core sums each row's two
     partials (hc_down_acc). [2][512 / 32, D / 256, 2, UNIT], 1 / HC in the
     scales. up [HCD / 32, 1, 2, UNIT] in up_order()."""
     p = "model.hc_head." if layer is None else w.name(layer, which + ".")

@@ -143,7 +143,7 @@ void router_topk_at(float *__restrict logits, int32_t *__restrict index,
 }
 
 // logits[k] = u[2 k] + u[2 k + 1]: the logits as a GEMV array round of bf16
-// hi / lo pairs (Qwen4's mvm.cc bf16_step16)
+// hi / lo pairs (Qwen4's gemv.bf16_step16)
 ROUTER_SIZE void router_logits_round(bfloat16 *__restrict u,
                                      float *__restrict logits) {
   for (int k = 0; k < N_EXPERTS; k++)
