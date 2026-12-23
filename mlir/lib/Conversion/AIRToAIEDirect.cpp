@@ -3452,67 +3452,87 @@ std::optional<std::string> Lowering::place() {
         }
       }
     bool placed = false;
-    for (int c : order) {
-      MemUse u = mu[c];
-      if (u.bytes + bytes > (int64_t)tm.getMemTileSize())
-        continue;
-      u.bytes += bytes;
-      for (unsigned b : bufs) {
-        L2Buf &lb = m.l2bufs[b];
-        u.locks +=
-            lb.chain
-                ? lb.fills + 1
-                : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
-      }
-      if (u.locks > tm.getNumLocks(c, memRow))
-        continue;
-      // Ends with the most BDs first, each on the free channel whose BD
-      // pool has the most room.
-      bool ok = true;
-      SmallVector<std::pair<StringRef, int>> chans;
-      SmallVector<StringRef> ends(groupEnds[g]);
-      llvm::stable_sort(ends, [&](StringRef a, StringRef b) {
-        return bdCount(m.l2ends[a]) > bdCount(m.l2ends[b]);
-      });
-      for (StringRef k : ends) {
-        L2End &e = m.l2ends[k];
-        unsigned &busy = e.fill ? u.s2mm : u.mm2s;
-        auto dir = e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S;
-        unsigned need = bdCount(e);
-        int best = -1;
-        int64_t bestRoom = -1;
-        for (int ch = 0; ch < 6; ++ch) {
-          if (busy & (1u << ch))
-            continue;
-          uint32_t pool = tm.getBdPoolId(c, memRow, ch, dir);
-          int64_t room =
-              (int64_t)tm.getNumBDsInPool(c, memRow, pool) - u.bds[pool] - need;
-          if (room >= 0 && room > bestRoom) {
-            best = ch;
-            bestRoom = room;
+    for (int attempt = 0; attempt < 2 && !placed; ++attempt) {
+      // Short of room: buffers filled from several channels and drained
+      // once pass the buffer along a chain of locks instead, the fills in
+      // turn, as air-to-aie's do; the drain needs no sync BDs.
+      if (attempt) {
+        bool any = false;
+        for (unsigned b : bufs) {
+          L2Buf &lb = m.l2bufs[b];
+          if (lb.fillPairs && !lb.drainPairs && lb.drains == 1) {
+            lb.chain = true;
+            lb.fillPairs = false;
+            lb.pairs.clear();
+            any = true;
           }
         }
-        if (best < 0) {
-          ok = false;
+        if (!any)
           break;
+      }
+      for (int c : order) {
+        MemUse u = mu[c];
+        if (u.bytes + bytes > (int64_t)tm.getMemTileSize())
+          continue;
+        u.bytes += bytes;
+        for (unsigned b : bufs) {
+          L2Buf &lb = m.l2bufs[b];
+          u.locks +=
+              lb.chain
+                  ? lb.fills + 1
+                  : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
         }
-        busy |= 1u << best;
-        u.bds[tm.getBdPoolId(c, memRow, best, dir)] += need;
-        chans.push_back({k, best});
+        if (u.locks > tm.getNumLocks(c, memRow))
+          continue;
+        // Ends with the most BDs first, each on the free channel whose BD
+        // pool has the most room.
+        bool ok = true;
+        SmallVector<std::pair<StringRef, int>> chans;
+        SmallVector<StringRef> ends(groupEnds[g]);
+        llvm::stable_sort(ends, [&](StringRef a, StringRef b) {
+          return bdCount(m.l2ends[a]) > bdCount(m.l2ends[b]);
+        });
+        for (StringRef k : ends) {
+          L2End &e = m.l2ends[k];
+          unsigned &busy = e.fill ? u.s2mm : u.mm2s;
+          auto dir =
+              e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S;
+          unsigned need = bdCount(e);
+          int best = -1;
+          int64_t bestRoom = -1;
+          for (int ch = 0; ch < 6; ++ch) {
+            if (busy & (1u << ch))
+              continue;
+            uint32_t pool = tm.getBdPoolId(c, memRow, ch, dir);
+            int64_t room = (int64_t)tm.getNumBDsInPool(c, memRow, pool) -
+                           u.bds[pool] - need;
+            if (room >= 0 && room > bestRoom) {
+              best = ch;
+              bestRoom = room;
+            }
+          }
+          if (best < 0) {
+            ok = false;
+            break;
+          }
+          busy |= 1u << best;
+          u.bds[tm.getBdPoolId(c, memRow, best, dir)] += need;
+          chans.push_back({k, best});
+        }
+        if (!ok)
+          continue;
+        mu[c] = u;
+        for (unsigned b : bufs)
+          m.l2bufs[b].mem = c;
+        for (auto &[k, ch] : chans) {
+          L2End &e = m.l2ends[k];
+          e.mem = c;
+          e.ch = ch;
+          (e.fill ? m.dst : m.src)[e.sub] = Port{c, memRow, ch};
+        }
+        placed = true;
+        break;
       }
-      if (!ok)
-        continue;
-      mu[c] = u;
-      for (unsigned b : bufs)
-        m.l2bufs[b].mem = c;
-      for (auto &[k, ch] : chans) {
-        L2End &e = m.l2ends[k];
-        e.mem = c;
-        e.ch = ch;
-        (e.fill ? m.dst : m.src)[e.sub] = Port{c, memRow, ch};
-      }
-      placed = true;
-      break;
     }
     if (!placed) {
       int s2mm = 0, mm2s = 0;
