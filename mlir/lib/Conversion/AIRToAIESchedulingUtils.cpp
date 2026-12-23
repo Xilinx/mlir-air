@@ -680,6 +680,11 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     auto chan = air::getChannelDeclarationThroughSymbol(ci);
     if (!chan)
       return false;
+    // A core reads an npu_core_stream channel at its stream port in program
+    // order, so the sends must go out loop by loop as written. The walk below
+    // cannot tell: a stream end is not a get inside the core's loops.
+    if (chan.getChannelType() == "npu_core_stream")
+      return true;
     // the outermost loops of the channel's transfers, per core (or herd: a
     // herd's body may still be there beside the cores made from it)
     llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
