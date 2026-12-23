@@ -19,7 +19,8 @@ offset starts part way into column group 0 and finishes group 0's first row grou
 last loads serve fewer passes than the others (AIR counts each load's sends separately).
 
 The microkernel (gen/g2.py) is generated from AIE2P scheduling rules and written as a standalone assembler
-function, assembled by Peano into an object; kernels.cc has the C clear and the f32 -> bf16 cast.
+function, assembled by Peano into an object. The f32 C tile is cleared and cast to bf16 (round to nearest even, in
+place) by air.api code (ops.fill, ops.cast) on two views of one L1 byte buffer.
 
 DDR layouts (the host packs them):
   A: [M / tm][K / tk][m2][k1][m1 2][m0 8][k0 8] bfp16    B: [N / tn][K / tk][n2][k1][n1 2][n0 8][k0 8] bfp16
@@ -35,7 +36,8 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from air import api as air
-from air.api.types import i8, i16, i32
+from air.api import ops
+from air.api.types import bf16, f32, i8, i16, i32
 
 # C tiles (tm x tn) the generated kernel is scheduled for, in order of preference
 TILES = [(64, 112), (80, 96), (64, 128), (64, 64)]
@@ -123,33 +125,16 @@ class Config:
         return out
 
 
-def helpers(helpers_o):
-    """The two C helpers of kernels.cc (zero_c_f32, c_f32_to_bf16) from helpers_o. No kernel here acquires a lock."""
-    return (
-        air.extern(
-            "zero_c_f32", link_with=helpers_o, scalars=[i32], no_lock_acquires=True
-        ),
-        air.extern(
-            "c_f32_to_bf16", link_with=helpers_o, scalars=[i32], no_lock_acquires=True
-        ),
-    )
-
-
-def kernels(kernel_o, name="gemm_stripe", shared=None):
-    """The microkernel `name` (gen/g2.py --obj-asm, --name) from kernel_o and the C helpers: shared = helpers(...)
-    when several GEMMs of one design (kernels of distinct names, one helpers object) call them; a declaration is
-    per module, so the helpers are made once per design. Default: the helpers in kernel_o.
-    """
-    zero_c, cast = shared or helpers(kernel_o)
-    # the microkernel streams A and B and reads / writes C together: keep them in different L1 banks
-    mm = air.extern(
+def kernels(kernel_o, name="gemm_stripe"):
+    """The microkernel `name` (gen/g2.py --obj-asm, --name) from kernel_o. It streams A and B and reads and writes C
+    together: its operands are spread over the L1 banks."""
+    return air.extern(
         name,
         link_with=kernel_o,
         scalars=[i32] * 6,
         no_lock_acquires=True,
-        disjoint_banks=True,
+        spread_operands_across_banks=True,
     )
-    return (mm, zero_c, cast)
 
 
 def tensors(c, crow=False, names=("A", "B", "C")):
@@ -171,29 +156,24 @@ def emit(
     k,
     crow=False,
     prefix="",
-    acc_len=None,
     a_row=None,
     c_pass=None,
     epi=None,
     c_out=None,
 ):
     """The GEMM as one segment of the current launch body: C = A B with the tensors of `tensors` (C row-major
-    [M][N] with crow), microkernel and helpers k = kernels(...). `prefix` names its channels, segment and herd, so
+    [M][N] with crow), microkernel k = kernels(...). `prefix` names its channels, segment and herd, so
     that several GEMMs can share one module.
 
     For a design that chains GEMMs and other kernels on one set of tensors:
-      acc_len   elements of each half of the core's C buffer (default c_tile); GEMMs of several tiles share the
-                helpers' one signature by giving all the same, the largest tile;
       a_row(r)  A's region for row tile r (all of K, a_strip bytes per K step; default A[r]); its element type is
                 A's, so A may be another kernel's i16 output;
       c_pass(g, x, r)  C's region for row group r of N tile (g, x) (default: as `tensors` lays C out);
-      epi, c_out  an epilogue kernel epi(acc, acc) in place of the bf16 cast, whose output is the first c_out
-                elements of the C buffer, already in their final order (no memtile reorder).
+      epi, c_out  an epilogue kernel epi(acc, acc) in place of the bf16 cast (acc: the f32 C tile as bytes), whose output
+                is the first c_out C elements (16-bit) of the buffer, already in their final order (no memtile reorder).
     With c.order "s" A and B both stream in K steps (no held B slice: K is not limited by the memtile).
     """
-    acc_len = acc_len or c.c_tile
-    assert acc_len >= c.c_tile
-    stripe, zero_c, cast = k
+    stripe = k
     bch = air.channel(prefix + "Bin", size=[c.hn, 1], broadcast_shape=[c.hn, c.hm])
     ach = air.channel(prefix + "Ain", size=[1, c.hm], broadcast_shape=[c.hn, c.hm])
     co = air.channel(prefix + "Cout", size=[c.hn, c.hm])
@@ -339,9 +319,12 @@ def emit(
 
                 @h.body
                 def _(tx, ty):
-                    acc = air.alloc([2, acc_len], c_dt, scope=h.private())  # f32 C
+                    # the f32 C tile; cast to bf16 in place (its first half) once per pass
+                    acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
+                    acc_f32 = acc.view_as(f32, [c.c_tile], vector=16)
+                    acc_bf16 = acc.view_as(bf16, [c.c_tile], vector=32)
                     for p in air.sequential(passes):
-                        zero_c(acc, c.c_tile)
+                        ops.fill(acc_f32, 0.0)
                         for kk in air.sequential(c.kt):
                             # one A and one B buffer per K step: AIR's ping-pong transform doubles them
                             b1 = air.alloc([c.b_tile], i8, scope=h.private())
@@ -360,12 +343,12 @@ def emit(
                                 c.k1,
                             )
                         if epi is None:
-                            cast(
-                                acc, acc, c.c_tile
-                            )  # in place: bf16 C in the first half
+                            acc_bf16[:] = ops.cast(acc_f32[:], bf16)
                         else:
                             epi(acc, acc)
-                        co.put(acc[0, 0:c_out], indices=[tx, ty])
+                        co.put(
+                            acc[0 : c_out * 2], indices=[tx, ty]
+                        )  # bytes of 16-bit C
 
 
 def build(c, kernel_o, crow=False):
@@ -428,7 +411,7 @@ def main():
     )
     p.add_argument(
         "--kernel-o",
-        help="object with gemm_stripe, zero_c_f32, c_f32_to_bf16",
+        help="object with gemm_stripe",
     )
     p.add_argument(
         "--compile-mode",

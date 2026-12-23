@@ -31,7 +31,6 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import (
     gemm as bg,
 )  # noqa: E402
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
-    ACC,
     PS,
     emit_rmsp,
     emit_rope,
@@ -88,7 +87,6 @@ def bodies(launch, sh, t, k):
             k.mm,
             crow=True,
             prefix="qkv",
-            acc_len=ACC,
             a_row=lambda r: pxv[r : r + 1, :, :],
         )
 

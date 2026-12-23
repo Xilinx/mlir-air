@@ -37,7 +37,6 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 from air_examples.llms.shared.builders.o_ffn_multi import _emit_add
 
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
-    ACC,
     PS,
     emit_pack,
     emit_rmsp,
@@ -131,7 +130,6 @@ def bodies(launch, sh, t, k):
             k.mm,
             crow=True,
             prefix="o",
-            acc_len=ACC,
             a_row=a_rows(t.pa, o),
         )
 
@@ -159,7 +157,6 @@ def bodies(launch, sh, t, k):
                 t.ps,
                 k.mm,
                 prefix=f"gu{h}",
-                acc_len=ACC,
                 a_row=a_rows(t.pn, gu),
                 c_pass=c_pass,
                 epi=k.swiglu,
@@ -183,7 +180,6 @@ def bodies(launch, sh, t, k):
             k.dn,
             crow=True,
             prefix="dn",
-            acc_len=ACC,
             a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
         )
 

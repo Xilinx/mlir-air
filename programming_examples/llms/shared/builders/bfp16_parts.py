@@ -28,7 +28,6 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 KERNELS = Path(__file__).resolve().parents[1] / "kernels_bfp16"
 GEMM_DIR = Path(bg.__file__).resolve().parent
 
-ACC = 8192  # elements per half of every GEMM's core C buffer: the largest tile (64 x 128, 128 x 64)
 STRIP = 4608  # bytes of one 64 x 64 packed bfp16 operand
 PS = (
     STRIP // 2
@@ -37,7 +36,7 @@ PS = (
 
 def kernel_objects(emb):
     """The objects the kernel links, built in the current directory: the generated microkernels for the two tiles,
-    the GEMMs' C helpers, the pack, fused RMSNorm + pack and SwiGLU epilogue kernels."""
+    the pack, fused RMSNorm + pack and SwiGLU epilogue kernels."""
     from air_examples.llms.shared.infra.external_kernels import _compile_kernel
 
     for tm, tn in ((64, 128), (128, 64)):
@@ -76,7 +75,6 @@ def kernel_objects(emb):
                 f"{name}.o",
             ]
         )
-    _compile_kernel(GEMM_DIR / "kernels.cc", "bfp16_gemm_helpers.o")
     _compile_kernel(KERNELS / "pack_a.cc", "pack_a.o")
     _compile_kernel(KERNELS / "rmsp.cc", f"rmsp_{emb}.o", [f"-DRMSP_N={emb}"])
     _compile_kernel(KERNELS / "swiglu_pack.cc", "swiglu_pack.o")
@@ -209,11 +207,9 @@ def fa_kernel_object():
 
 def externs(emb=2048):
     """Every kernel the bfp16 layer kernels call, declared once per module (a declaration belongs to the module it
-    is made in): the GEMM microkernels and their helpers, pack, RMSNorm + pack, SwiGLU epilogue, RoPE / pack, and
+    is made in): the GEMM microkernels, pack, RMSNorm + pack, SwiGLU epilogue, RoPE / pack, and
     flash attention's kernels (fa_bfp16.o)."""
     from types import SimpleNamespace
-
-    hl = bg.helpers("bfp16_gemm_helpers.o")
 
     def ext(name, obj, **kw):
         # none of these kernels acquires a lock: control-packet teardown can drain its callers' locks
@@ -221,8 +217,8 @@ def externs(emb=2048):
 
     fa = lambda n, **kw: ext(n, "fa_bfp16.o", **kw)  # noqa: E731
     return SimpleNamespace(
-        mm=bg.kernels("gemm_64x128.o", "gemm_64x128", hl),
-        dn=bg.kernels("gemm_128x64.o", "gemm_128x64", hl),
+        mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
+        dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
         pack=ext("pack_a16", "pack_a.o", scalars=[i32]),
         rmsp=ext("rmsp8", f"rmsp_{emb}.o"),
         swiglu=ext("swiglu_pack_c", "swiglu_pack.o"),
