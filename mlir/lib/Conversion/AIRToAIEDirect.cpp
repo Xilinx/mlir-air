@@ -981,6 +981,11 @@ struct Ring {
   /// block where the core frees (fill) or takes (drain) its slot.
   bool outOfOrder = false;
   SmallVector<int> edges;
+  /// A fill ring whose gets a loop picks by its index (a line buffer: each
+  /// slot refilled in turn, read over several turns): the DMA takes the
+  /// slots in turn, one fill ahead of the core at most, and the core frees
+  /// a slot's credit as it takes the next fill.
+  bool lineBuffer = false;
   /// A drain's slot written before the loop its sends are in: per such
   /// loop, the first op before it that uses the slot. The core takes the
   /// slot there and gives it back at the loop, whose sends each take it.
@@ -2761,6 +2766,68 @@ std::optional<std::string> Lowering::analyzeCores() {
               })) {
             for (unsigned i = 0; i < r.ops.size(); ++i)
               r.bdOps.push_back(i);
+          } else if (auto seq = [&]() -> std::optional<SmallVector<unsigned>> {
+                       // Gets in a loop, under branches its index decides:
+                       // the fills in the order the turns take them.
+                       if (!r.fill)
+                         return std::nullopt;
+                       llvm::DenseMap<Operation *, unsigned> at;
+                       for (auto [i, o] : llvm::enumerate(r.ops))
+                         at[o] = i;
+                       SmallVector<unsigned> out;
+                       bool inLoop = false;
+                       std::function<bool(Block &, Env &)> walk =
+                           [&](Block &blk, Env &env) {
+                             for (Operation &op : blk) {
+                               if (auto it = at.find(&op); it != at.end()) {
+                                 out.push_back(it->second);
+                                 continue;
+                               }
+                               bool has =
+                                   op.walk([&](air::ChannelInterface o) {
+                                       return at.count(o)
+                                                  ? WalkResult::interrupt()
+                                                  : WalkResult::advance();
+                                     }).wasInterrupted();
+                               if (!has)
+                                 continue;
+                               if (auto f = dyn_cast<scf::ForOp>(op)) {
+                                 auto lb = evalIndex(f.getLowerBound(), env);
+                                 auto ub = evalIndex(f.getUpperBound(), env);
+                                 auto st = evalIndex(f.getStep(), env);
+                                 if (!lb || !ub || !st || *st <= 0 || inLoop)
+                                   return false;
+                                 inLoop = true;
+                                 for (int64_t t = *lb; t < *ub; t += *st) {
+                                   env[f.getInductionVar()] = t;
+                                   if (!walk(*f.getBody(), env))
+                                     return false;
+                                 }
+                                 env.erase(f.getInductionVar());
+                                 continue;
+                               }
+                               if (isa<scf::IfOp, scf::IndexSwitchOp,
+                                       affine::AffineIfOp>(op)) {
+                                 auto tb = takenBlock(&op, env);
+                                 if (!tb)
+                                   return false;
+                                 if (*tb && !walk(**tb, env))
+                                   return false;
+                                 continue;
+                               }
+                               // (the ring's ops in another op's regions)
+                               if (!isa<air::ExecuteOp>(op))
+                                 return false;
+                             }
+                             return true;
+                           };
+                       Env env = c.env;
+                       if (!walk(herd.getBody().front(), env) || !inLoop)
+                         return std::nullopt;
+                       return out;
+                     }()) {
+            r.bdOps = *seq;
+            r.lineBuffer = true;
           } else {
             llvm::DenseMap<Operation *, unsigned> idxOf;
             for (auto [i, o] : llvm::enumerate(r.ops))
@@ -2918,6 +2985,27 @@ std::optional<std::string> Lowering::analyzeCores() {
             if (!llvm::is_contained(r.slotBufs, b))
               r.slotBufs.push_back(b);
           r.slots = r.slotBufs.size();
+          if (r.lineBuffer) {
+            // (the fills' BDs: the shortest run of slots that repeats)
+            ArrayRef<unsigned> q = r.bdOps;
+            r.period = q.size();
+            for (unsigned p = 1; p < q.size(); ++p) {
+              if (q.size() % p)
+                continue;
+              bool rep = true;
+              for (unsigned j = p; rep && j < q.size(); ++j)
+                rep = r.pats[q[j]] == r.pats[q[j - p]] &&
+                      r.bufs[q[j]] == r.bufs[q[j - p]];
+              if (rep) {
+                r.period = p;
+                break;
+              }
+            }
+            r.oneBlock = false;
+            for (auto op : r.ops)
+              r.anchors.push_back(op);
+            continue;
+          }
           // Buffers that do not take turns: a lock pair per slot.
           if (r.bufs.size() % r.slots)
             r.perSlot = true;
@@ -5206,9 +5294,10 @@ std::string Lowering::emit() {
     // count starts at 0; it frees them to the fill ring.
     // (a relay's own producer lock goes unused: the core does not take its
     // slots, and its DMA frees the fill ring's)
-    RingLocks lk{r.relayOf >= 0 ? Value()
-                                : lock(t, r.chainNext >= 0 && !r.chainFirst
-                                              ? 0
+    RingLocks lk{r.relayOf >= 0
+                     ? Value()
+                     : lock(t, r.chainNext >= 0 && !r.chainFirst ? 0
+                               : r.lineBuffer                    ? 1
                                               : r.slots * r.maxTimes),
                  lock(t, 0)};
     ringLocks.push_back(lk);
