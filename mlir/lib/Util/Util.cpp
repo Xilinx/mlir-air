@@ -2040,10 +2040,132 @@ air::getStaticAffineForTripCountAsInt(affine::AffineForOp for_op) {
   return affine::getConstantTripCount(for_op);
 }
 
+// The value of the integer or index `v` given the values `env` of some
+// induction variables: a constant, one of them, or arith / affine.apply
+// arithmetic on those. None if anything else feeds it, or on overflow.
+static std::optional<int64_t>
+evalIntInEnv(Value v, const llvm::DenseMap<Value, int64_t> &env,
+             int depth = 0) {
+  if (auto it = env.find(v); it != env.end())
+    return it->second;
+  if (auto c = getConstantIntValue(v))
+    return *c;
+  Operation *def = v.getDefiningOp();
+  if (!def || depth > 16)
+    return std::nullopt;
+  auto ev = [&](Value x) { return evalIntInEnv(x, env, depth + 1); };
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+          arith::ExtUIOp>(def))
+    return ev(def->getOperand(0));
+  if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
+          arith::MaxSIOp>(def)) {
+    auto a = ev(def->getOperand(0)), b = ev(def->getOperand(1));
+    if (!a || !b)
+      return std::nullopt;
+    int64_t r;
+    if (isa<arith::AddIOp>(def)   ? llvm::AddOverflow(*a, *b, r)
+        : isa<arith::SubIOp>(def) ? llvm::SubOverflow(*a, *b, r)
+        : isa<arith::MulIOp>(def) ? llvm::MulOverflow(*a, *b, r)
+                                  : false)
+      return std::nullopt;
+    if (isa<arith::MinSIOp>(def))
+      r = std::min(*a, *b);
+    else if (isa<arith::MaxSIOp>(def))
+      r = std::max(*a, *b);
+    return r;
+  }
+  if (auto ap = dyn_cast<affine::AffineApplyOp>(def)) {
+    SmallVector<Attribute> operands, results;
+    auto indexTy = IndexType::get(def->getContext());
+    for (Value o : ap.getMapOperands()) {
+      auto x = ev(o);
+      if (!x)
+        return std::nullopt;
+      operands.push_back(IntegerAttr::get(indexTy, *x));
+    }
+    if (failed(ap.getAffineMap().constantFold(operands, results)) ||
+        results.size() != 1)
+      return std::nullopt;
+    return cast<IntegerAttr>(results[0]).getInt();
+  }
+  return std::nullopt;
+}
+
+// The iterations of `loop` (scf.for or affine.for) given the values `env` of
+// induction variables its bounds may use: (lower bound, upper bound, step).
+static std::optional<std::tuple<int64_t, int64_t, int64_t>>
+loopRangeInEnv(Operation *loop, const llvm::DenseMap<Value, int64_t> &env) {
+  if (auto sfo = dyn_cast<scf::ForOp>(loop)) {
+    auto lb = evalIntInEnv(sfo.getLowerBound(), env);
+    auto ub = evalIntInEnv(sfo.getUpperBound(), env);
+    auto st = evalIntInEnv(sfo.getStep(), env);
+    if (!lb || !ub || !st || *st <= 0)
+      return std::nullopt;
+    return std::make_tuple(*lb, *ub, *st);
+  }
+  auto afo = cast<affine::AffineForOp>(loop);
+  // a bound map's results under its operands' values: the lower bound is
+  // their max, the upper their min
+  auto bound = [&](AffineMap map, ValueRange ops,
+                   bool lower) -> std::optional<int64_t> {
+    SmallVector<Attribute> operands, results;
+    auto indexTy = IndexType::get(loop->getContext());
+    for (Value o : ops) {
+      auto x = evalIntInEnv(o, env);
+      if (!x)
+        return std::nullopt;
+      operands.push_back(IntegerAttr::get(indexTy, *x));
+    }
+    if (failed(map.constantFold(operands, results)) || results.empty())
+      return std::nullopt;
+    int64_t b = cast<IntegerAttr>(results[0]).getInt();
+    for (Attribute r : results)
+      b = lower ? std::max(b, cast<IntegerAttr>(r).getInt())
+                : std::min(b, cast<IntegerAttr>(r).getInt());
+    return b;
+  };
+  auto lb = bound(afo.getLowerBoundMap(), afo.getLowerBoundOperands(), true);
+  auto ub = bound(afo.getUpperBoundMap(), afo.getUpperBoundOperands(), false);
+  if (!lb || !ub)
+    return std::nullopt;
+  return std::make_tuple(*lb, *ub, afo.getStepAsInt());
+}
+
+// How many times the body of loops[i] (innermost last) runs over every
+// iteration of loops[i .. end), each loop's bounds evaluated under the
+// induction variables of the loops around it (env). Visits each iteration
+// of each loop, at most `budget` in all; none past that.
+static std::optional<int64_t> countLoopRuns(ArrayRef<Operation *> loops,
+                                            size_t i,
+                                            llvm::DenseMap<Value, int64_t> &env,
+                                            int64_t &budget) {
+  if (i == loops.size())
+    return 1;
+  auto range = loopRangeInEnv(loops[i], env);
+  if (!range)
+    return std::nullopt;
+  auto [lb, ub, step] = *range;
+  Value iv = isa<scf::ForOp>(loops[i])
+                 ? cast<scf::ForOp>(loops[i]).getInductionVar()
+                 : cast<affine::AffineForOp>(loops[i]).getInductionVar();
+  int64_t total = 0;
+  for (int64_t v = lb; v < ub; v += step) {
+    if (--budget < 0)
+      return std::nullopt;
+    env[iv] = v;
+    auto n = countLoopRuns(loops, i + 1, env, budget);
+    if (!n || llvm::AddOverflow(total, *n, total))
+      return std::nullopt;
+  }
+  env.erase(iv);
+  return total;
+}
+
 std::optional<int64_t> air::getStaticTripCountInRange(Operation *inner,
                                                       Operation *outer,
                                                       bool strict) {
   int64_t trip = 1;
+  bool constantBounds = true;
   // Use llvm::MulOverflow instead of __builtin_mul_overflow so the code
   // builds on MSVC (the Windows CI does not provide the GCC/Clang builtin).
   auto checkedMul = [&](int64_t factor) -> bool {
@@ -2053,21 +2175,34 @@ std::optional<int64_t> air::getStaticTripCountInRange(Operation *inner,
     trip = product;
     return true;
   };
+  SmallVector<Operation *> loops; // innermost first
   for (Operation *p = inner ? inner->getParentOp() : nullptr; p && p != outer;
        p = p->getParentOp()) {
     if (auto sfo = dyn_cast<scf::ForOp>(p)) {
+      loops.push_back(p);
       auto tc = getStaticScfForTripCountAsInt(sfo);
       if (!tc || !checkedMul(*tc))
-        return std::nullopt;
+        constantBounds = false;
     } else if (auto afo = dyn_cast<affine::AffineForOp>(p)) {
+      loops.push_back(p);
       auto tc = getStaticAffineForTripCountAsInt(afo);
       if (!tc || !checkedMul(*tc))
-        return std::nullopt;
+        constantBounds = false;
     } else if (strict && !isa<air::ExecuteOp, scf::IfOp>(p)) {
       return std::nullopt;
     }
   }
-  return trip;
+  if (constantBounds)
+    return trip;
+  // A loop's bounds are not constants, but may follow from the induction
+  // variables of the loops around it in the range (a triangular nest, `for j
+  // in 0..i`): the count is then still static, the sum over those loops'
+  // iterations. Bounds from anything else (a run-time value, a loop outside
+  // the range) leave it unknown.
+  std::reverse(loops.begin(), loops.end());
+  llvm::DenseMap<Value, int64_t> env;
+  int64_t budget = 1 << 16;
+  return countLoopRuns(loops, 0, env, budget);
 }
 
 // Get operation's "id" attribute
