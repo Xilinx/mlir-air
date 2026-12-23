@@ -14,7 +14,7 @@ rounding mode.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32
+from air.api.types import bf16, f32, i32
 
 TABLE = ops.Lut([float(i) for i in range(16)], step_bits=-2, bias=2, name="tab")
 
@@ -76,6 +76,30 @@ def lookup():
 @run
 def held_to_16_lanes():
     print(build(lambda b: ops.linear_approx(b[:], TABLE) * b[:], vector=32))
+
+
+# CHECK-LABEL: TEST: f32_result
+# dtype=f32 keeps the lookup's own f32 result: it feeds the f32 product
+# unrounded, and only the cast back to bf16 rounds.
+# CHECK: %[[F:.*]] = aievec.linear_approx {{.*}} -> vector<16xf32>
+# CHECK-NOT: arith.truncf
+# CHECK: %[[M:.*]] = arith.mulf %[[F]], {{.*}} : vector<16xf32>
+# CHECK: arith.truncf %[[M]] to_nearest_even : vector<16xf32> to vector<16xbf16>
+@run
+def f32_result():
+    print(
+        build(
+            lambda b: ops.cast(ops.linear_approx(b[:], TABLE, f32) * 2.0, bf16),
+            vector=16,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: bf16_or_f32
+# CHECK: TypeError: air.api.ops.linear_approx gives bf16 or f32, got i32
+@run
+def bf16_or_f32():
+    ops.linear_approx(air.tensor([16], bf16)[:], TABLE, i32)
 
 
 # CHECK-LABEL: TEST: one_table_per_module

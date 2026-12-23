@@ -107,23 +107,10 @@ def build_module(waves, maxl, cap=None):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
-    l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
-    pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
-    ab_act = k_("gdn_prep", "ab_activate")
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     o_nat = k_("attn_kv_q36", "o_natural")
-    K = types.SimpleNamespace(
-        ab_zero=ab_zero,
-        ab_mvm=ab_mvm,
-        ab_act=ab_act,
-        conv_k=conv_k,
-        l2n=l2n,
-        pack=pack,
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -331,10 +318,10 @@ def build_module(waves, maxl, cap=None):
                                 xs_ch.put(x)
 
                     # ---- alpha / beta (GDN layers)
-                    GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w), K)
+                    GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w))
 
                     # ---- conv (GDN layers)
-                    GD.conv_core(arr, ngw, G, ab_sh, (cw_in, cw_out, kvq_ch), K, CONV)
+                    GD.conv_core(arr, ngw, G, ab_sh, (cw_in, cw_out, kvq_ch), CONV)
 
                     # ---- the recurrence column (GDN layers); outputs passed
                     # down the column through shared L1
@@ -802,8 +789,6 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    for k in ("gdn_prep",):
-        common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
     here = os.getcwd()

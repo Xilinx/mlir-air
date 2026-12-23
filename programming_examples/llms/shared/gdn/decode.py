@@ -6,10 +6,12 @@
 # gate core. `g` is the model's GDN layer module (its head counts, sizes and
 # core positions); the models declare the channels and kernels and pass them.
 from air import api as air
-from air.api import bf16, f32
+from air.api import bf16, f32, i8
 
 from ..decode.layer import herd, l2, wave_loop
+from ..moe import router as MR
 from . import gate as GG
+from . import prep as GP
 
 
 def state_memtile(seg, ngw, g, chans):
@@ -35,55 +37,82 @@ def state_memtile(seg, ngw, g, chans):
                 air.dealloc(ob)
 
 
-def ab_core(pw, ngw, g, ab_sh, chans, k, router=None):
+def ab_core(pw, ngw, g, ab_sh, chans, router=None, k=None):
     """Alpha / beta of every layer of the wave (an attention layer's weights
     are zero and its result unused), into the shared L1 for the conv core.
     `router(p)` allocates in the core and returns its per-layer step
-    `(j, x, blk)`, run after alpha / beta on the same x."""
+    `(j, x, blk)`, run after alpha / beta on the same x. `k`: a model's own
+    kernels (ab_zero, ab_mvm, ab_act) instead of prep.py's, which round
+    downward."""
     to_ab, ab_w = chans
-    with herd("ab", g.AB_AT) as h:
+    with herd("ab", g.AB_AT, rounding_mode=None if k else "downward") as h:
 
         @h.body
         def _(tx):
             p = h.private()
             x = air.alloc([g.D], bf16, scope=p)
-            adt = air.alloc([4 * g.NV], bf16, scope=p)
+            # [A | dt bias] f32, at the head of the first block
+            if k:
+                adt = air.alloc([4 * g.NV], bf16, scope=p)
+            else:
+                adt = air.alloc([8 * g.NV], i8, scope=p, vector=64)
             blk = air.alloc([g.CB * g.RB], bf16, scope=p)
             ab = air.alloc([2 * g.NV], f32, scope=p)
+            if not k:
+                xs = air.alloc([16], bf16, scope=p, vector=16)
             after = router(p) if router else None
             for j in wave_loop(pw):
                 to_ab.get(x)
                 ab_w.get(blk)
-                adt[:] = blk[0 : 4 * g.NV]
-                k.ab_zero(ab)
+                if k:
+                    adt[:] = blk[0 : 4 * g.NV]
+                    k.ab_zero(ab)
+                else:
+                    GP.adt_bytes(adt, blk)
+                    MR.router_zero(ab)
                 for rb in air.sequential(0, 2 * g.NV // g.RB):
                     for cb in air.sequential(0, g.NCB_X):
                         ab_w.get(blk)
-                        k.ab_mvm(blk, x, ab, rb, cb)
-                k.ab_act(ab, adt)
+                        if k:
+                            k.ab_mvm(blk, x, ab, rb, cb)
+                        else:
+                            MR.router_mvm(blk, x, ab, xs, rb, cb)
+                if k:
+                    k.ab_act(ab, adt)
+                else:
+                    GP.ab_activate(ab, adt)
                 with air.ops.branch(j < ngw):
                     ab_sh[:] = ab[:]
                 if after:
                     after(j, x, blk)
 
 
-def conv_core(arr, ngw, g, ab_sh, chans, k, dest):
+def conv_core(arr, ngw, g, ab_sh, chans, dest, k=None):
     """Per GDN layer: the qkv rounds through the causal conv (q and k then
     L2-normed), then each value head's packed q, k, v and alpha / beta to the
-    recurrence column."""
+    recurrence column. `k`: a model's own kernels (conv_k, l2n, pack) instead
+    of prep.py's, which round downward."""
     cw_in, cw_out, kvq_ch = chans
     nq = g.NK * g.HD // 512
-    with herd("conv", g.CONV_AT) as h:
+    with herd("conv", g.CONV_AT, rounding_mode=None if k else "downward") as h:
 
         @h.body
         def _(tx):
             p = h.private()
-            u = air.alloc([arr.round], bf16, scope=p)
-            hx_ = air.alloc([7 * g.HD], bf16, scope=p)
-            ho = air.alloc([3 * g.HD], bf16, scope=p)
-            cv = air.alloc([g.QKV], bf16, scope=p)
+            # prep.py's bodies are written for 16 lanes
+            vec = None if k else 16
+            u = air.alloc([arr.round], bf16, scope=p, vector=vec)
+            hx_ = air.alloc([7 * g.HD], bf16, scope=p, vector=vec)
+            ho = air.alloc([3 * g.HD], bf16, scope=p, vector=vec)
+            cv = air.alloc([g.QKV], bf16, scope=p, vector=vec)
             ab = air.alloc([2 * g.NV], f32, scope=p)
-            kvq = air.alloc([3 * g.SLOT], bf16, scope=p)
+            if k:
+                kvq = air.alloc([3 * g.SLOT], bf16, scope=p)
+            else:
+                kvq = air.alloc([6 * g.SLOT], i8, scope=p)
+                sf, a0, a1, st = (
+                    air.alloc([16], f32, scope=p, vector=16) for _ in range(4)
+                )
             for _j in wave_loop(ngw):
                 for lo, hi, norm in (
                     (0, nq, 1),
@@ -95,13 +124,23 @@ def conv_core(arr, ngw, g, ab_sh, chans, k, dest):
                         for kk in range(4):
                             c = rd * 4 + kk
                             cw_in.get(hx_)
-                            k.conv_k(hx_, u, cv, ho, c)
+                            if k:
+                                k.conv_k(hx_, u, cv, ho, c)
+                            else:
+                                GP.gdn_conv_cache(hx_, u, cv, ho, sf, c)
                             cw_out.put(ho)
-                            if norm is not None:
+                            if norm is None:
+                                continue
+                            if k:
                                 k.l2n(cv, c, norm)
+                            else:
+                                GP.gdn_l2norm(cv, a0, a1, st, c, norm)
                 ab[:] = ab_sh[:]
                 for hh in air.sequential(0, g.NV):
-                    k.pack(cv, ab, kvq, hh)
+                    if k:
+                        k.pack(cv, ab, kvq, hh)
+                    else:
+                        GP.gdn_pack(cv, ab, kvq, hh)
                     kvq_ch.put(kvq, indices=[0])
 
 

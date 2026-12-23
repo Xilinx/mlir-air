@@ -1552,19 +1552,28 @@ class Lut:
         return symbols
 
 
-def linear_approx(x, table):
-    """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16.
+def linear_approx(x, table, dtype=None):
+    """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16,
+    or with ``dtype=f32`` the lookup's f32 result itself.
 
-    Computes ``aie::to_vector<bfloat16>(aie::linear_approx(table).compute(x))``
-    with ``aievec.linear_approx``: 16 lanes at a time, npu2 only.
+    Computes ``aie::to_vector<T>(aie::linear_approx(table).compute(x))`` with
+    ``aievec.linear_approx``: 16 lanes at a time, npu2 only.
     """
+    from .types import bf16, f32
+
     if not isinstance(table, Lut):
         raise TypeError(
             f"air.api.ops.linear_approx needs an air.api.ops.Lut, got "
             f"{type(table).__name__}"
         )
+    if dtype not in (None, bf16, f32):
+        raise TypeError(
+            f"air.api.ops.linear_approx gives bf16 or f32, got {dtype.name}"
+        )
     expr = _unary("linear_approx", BufferExpr.coerce(x))
     expr.scalar = table
+    # an f32 result is an element type of its own, as a cast's is
+    expr.dtype = dtype if dtype is f32 else None
     return expr
 
 
