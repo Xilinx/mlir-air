@@ -637,6 +637,8 @@ struct Model {
   func::FuncOp func;
   air::LaunchOp launch;
   air::SegmentOp segment;
+  /// Or, with no segment, the one herd of the launch.
+  air::HerdOp loneHerd;
   /// Per instance of an unrolled segment, its ids and sizes. Instance i
   /// runs in its own window of columns, starting at column i * instCols.
   SmallVector<Env> segEnvs;
@@ -754,6 +756,83 @@ LogicalResult flatten(Block &blk, const Env &env,
     out.push_back(&op);
   }
   return success();
+}
+
+/// A host buffer as a function argument and an element offset into it: the
+/// argument itself, or a contiguous view of it (casts, static subviews,
+/// reinterpret casts and reshapes, maybe through air.execute).
+std::optional<std::pair<BlockArgument, int64_t>> hostBase(Value v,
+                                                          func::FuncOp f) {
+  int64_t off = 0;
+  bool absolute = false; // a reinterpret cast fixed the offset from the base
+  while (true) {
+    if (auto a = dyn_cast<BlockArgument>(v)) {
+      if (a.getOwner() != &f.getBody().front())
+        return std::nullopt;
+      return std::make_pair(a, off);
+    }
+    Operation *d = v.getDefiningOp();
+    if (!d)
+      return std::nullopt;
+    if (auto e = dyn_cast<air::ExecuteOp>(d)) {
+      auto r = cast<OpResult>(v);
+      if (r.getResultNumber() == 0)
+        return std::nullopt; // the token
+      v = e.getBody().getTerminator()->getOperand(r.getResultNumber() - 1);
+      continue;
+    }
+    auto contiguous = [](Type t) {
+      auto mt = dyn_cast<MemRefType>(t);
+      return mt && memref::isStaticShapeAndContiguousRowMajor(mt);
+    };
+    if (isa<memref::CastOp, memref::CollapseShapeOp, memref::ExpandShapeOp>(
+            d)) {
+      if (!contiguous(d->getOperand(0).getType()) || !contiguous(v.getType()))
+        return std::nullopt;
+      v = d->getOperand(0);
+      continue;
+    }
+    if (auto sv = dyn_cast<memref::SubViewOp>(d)) {
+      auto st = dyn_cast<MemRefType>(sv.getSource().getType());
+      if (!st || !contiguous(sv.getType()))
+        return std::nullopt;
+      auto rs = rowMajorStrides(st);
+      if (!rs || !memref::isStaticShapeAndContiguousRowMajor(st))
+        return std::nullopt;
+      for (auto [o, stride] : llvm::zip(sv.getStaticOffsets(), *rs)) {
+        if (ShapedType::isDynamic(o))
+          return std::nullopt;
+        if (!absolute)
+          off += o * stride;
+      }
+      v = sv.getSource();
+      continue;
+    }
+    if (auto rc = dyn_cast<memref::ReinterpretCastOp>(d)) {
+      if (!contiguous(rc.getType()) || rc.getStaticOffsets().size() != 1 ||
+          ShapedType::isDynamic(rc.getStaticOffsets()[0]))
+        return std::nullopt;
+      // Its offset counts from the start of the source's allocation.
+      if (!absolute)
+        off += rc.getStaticOffsets()[0];
+      absolute = true;
+      v = rc.getSource();
+      continue;
+    }
+    return std::nullopt;
+  }
+}
+
+/// An op of the function body that only makes a view of a host buffer (or
+/// an air.execute of such ops).
+bool isHostView(Operation *op) {
+  if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
+          memref::CollapseShapeOp, memref::ExpandShapeOp>(op))
+    return true;
+  if (auto e = dyn_cast<air::ExecuteOp>(op))
+    return llvm::all_of(e.getBody().without_terminator(),
+                        [](Operation &in) { return isHostView(&in); });
+  return false;
 }
 
 /// What a memtile holds.
@@ -999,9 +1078,14 @@ std::optional<std::string> Lowering::analyzeStructure() {
     m.launchSizes.push_back(*c);
   }
   SmallVector<air::SegmentOp> segs;
+  SmallVector<air::HerdOp> loneHerds; // herds with no segment around them
   for (Operation &op : m.launch.getBody().front()) {
     if (auto s = dyn_cast<air::SegmentOp>(op)) {
       segs.push_back(s);
+      continue;
+    }
+    if (auto h = dyn_cast<air::HerdOp>(op)) {
+      loneHerds.push_back(h);
       continue;
     }
     if (isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
@@ -1011,18 +1095,25 @@ std::optional<std::string> Lowering::analyzeStructure() {
       continue;
     return "launch body op " + op.getName().getStringRef().str();
   }
-  if (segs.size() != 1)
+  // A herd alone in the launch is a segment of that herd only.
+  if (segs.empty() && loneHerds.size() == 1) {
+    m.loneHerd = loneHerds.front();
+  } else if (segs.size() != 1 || !loneHerds.empty()) {
     return std::string("not exactly one segment");
-  m.segment = segs.front();
+  } else {
+    m.segment = segs.front();
+  }
+  Operation *segOp =
+      m.segment ? m.segment.getOperation() : m.loneHerd.getOperation();
   m.launch.getBody().walk([&](air::ChannelInterface op) {
-    if (!m.segment->isAncestor(op))
+    if (!segOp->isAncestor(op))
       hostChans.insert(op.getChanName());
   });
   // An unrolled segment: one instance per point of its iteration space,
   // side by side in columns (the first id varies fastest).
   SmallVector<int64_t> segSizes;
   int64_t nInst = 1;
-  for (Value v : m.segment.getSizeOperands()) {
+  for (Value v : m.segment ? m.segment.getSizeOperands() : ValueRange()) {
     auto c = constIndex(v);
     if (!c || *c < 1)
       return std::string("segment unroll size not constant");
@@ -1035,7 +1126,9 @@ std::optional<std::string> Lowering::analyzeStructure() {
   m.instCols = tm.columns() / nInst;
   if (m.instCols < 1)
     return std::string("segment unrolled beyond the columns");
-  for (int64_t i = 0; i < nInst; ++i) {
+  for (int64_t i = 0; i < nInst && !m.segment; ++i)
+    m.segEnvs.push_back(Env());
+  for (int64_t i = 0; i < nInst && m.segment; ++i) {
     Env e;
     for (auto [d, id, sz] :
          llvm::enumerate(m.segment.getIds(), m.segment.getSize())) {
@@ -1053,7 +1146,8 @@ std::optional<std::string> Lowering::analyzeStructure() {
     m.segEnvs.push_back(e);
   }
   WalkResult w = m.launch.getBody().walk([&](LoopLikeOpInterface l) {
-    if (l->getParentOfType<air::SegmentOp>() || isa<air::SegmentOp>(l))
+    if (l->getParentOfType<air::SegmentOp>() || isa<air::SegmentOp>(l) ||
+        l->getParentOfType<air::HerdOp>() || isa<air::HerdOp>(l))
       return WalkResult::skip();
     if (auto f = dyn_cast<scf::ForOp>(l.getOperation())) {
       if (!constIndex(f.getLowerBound()) || !constIndex(f.getUpperBound()) ||
@@ -1080,7 +1174,12 @@ std::optional<std::string> Lowering::analyzeStructure() {
     return std::string("launch-level loop not supported");
 
   SmallVector<air::HerdOp> herds;
-  for (Operation &op : m.segment.getBody().front()) {
+  if (m.loneHerd)
+    herds.push_back(m.loneHerd);
+  for (Operation &op : m.segment ? m.segment.getBody().front().getOperations()
+                                 : m.launch.getBody().front().getOperations()) {
+    if (!m.segment)
+      break;
     if (auto h = dyn_cast<air::HerdOp>(op)) {
       herds.push_back(h);
       continue;
@@ -1100,9 +1199,10 @@ std::optional<std::string> Lowering::analyzeStructure() {
   }
   if (herds.empty())
     return std::string("segment without a herd");
-  WalkResult nested = m.segment.walk([&](air::HerdOp h) {
-    return h->getParentOp() == m.segment ? WalkResult::advance()
-                                         : WalkResult::interrupt();
+  WalkResult nested = segOp->walk([&](air::HerdOp h) {
+    return h->getParentOp() == segOp || h == m.loneHerd
+               ? WalkResult::advance()
+               : WalkResult::interrupt();
   });
   if (nested.wasInterrupted())
     return std::string("herd under control flow in the segment");
@@ -1265,7 +1365,8 @@ std::optional<std::string> Lowering::analyzeL2() {
   };
   for (seg = 0; seg < m.segEnvs.size() && !err; ++seg) {
     env = m.segEnvs[seg];
-    run(m.segment.getBody().front());
+    if (m.segment)
+      run(m.segment.getBody().front());
   }
   if (err)
     return err;
@@ -1674,10 +1775,13 @@ std::optional<std::string> Lowering::analyzeShim() {
         unsigned nIds = m.launch.getIds().size();
         Value outerOperand =
             m.launch.getKernelOperands()[arg.getArgNumber() - 2 * nIds];
-        auto farg = dyn_cast<BlockArgument>(outerOperand);
-        if (!farg || farg.getOwner() != &m.func.getBody().front())
-          return fail("host buffer not a function argument");
-        t.argIndex = farg.getArgNumber();
+        auto base = hostBase(outerOperand, m.func);
+        if (!base)
+          return fail("host buffer not a function argument or a view of one");
+        t.argIndex = base->first.getArgNumber();
+        if (getElementTypeOrSelf(base->first.getType()) !=
+            getElementTypeOrSelf(outerOperand.getType()))
+          return fail("host view of another element type");
         auto bt = cast<BaseMemRefType>(op.getMemref().getType());
         // Dimensions, outermost first: launch ids, enclosing loops, the
         // pattern.
@@ -1764,7 +1868,7 @@ std::optional<std::string> Lowering::analyzeShim() {
         }
         for (unsigned d = 0; d < sizes.size(); ++d)
           inner.push_back({sizes[d], strides[d]});
-        t.offset = total.base;
+        t.offset = total.base + base->second;
         inner = simplify(inner);
         // Hardware limits of a shim BD, the innermost size in 32-bit words.
         int shimCol = 0;
@@ -2075,7 +2179,9 @@ std::optional<std::string> Lowering::analyzeStreams() {
     Level sl = m.sendLevel.lookup(s);
     for (StringRef r : rs) {
       Level rl = m.recvLevel.lookup(r);
-      if (sl == rl)
+      // Core to core streams run DMA to DMA; other ends of one level do not
+      // exist (host to host) or are not lowered (memtile to memtile).
+      if (sl == rl && sl != Level::L1)
         return "@" + s.str() + " within one level";
     }
     if (rs.size() > 1 && sl == Level::L1)
@@ -2357,12 +2463,17 @@ void emitChains(OpBuilder &b, Location loc, Region &region,
 
 std::string Lowering::emit() {
   MLIRContext *ctx = module.getContext();
-  Location loc = m.segment.getLoc();
+  Location loc = m.segment ? m.segment.getLoc() : m.launch.getLoc();
   OpBuilder b(ctx);
   b.setInsertionPointToEnd(module.getBody());
-  StringAttr segName = m.segment.getSymNameAttr();
+  // A lone herd's device takes the herd's name.
+  StringAttr segName =
+      m.segment ? m.segment.getSymNameAttr() : m.loneHerd.getSymNameAttr();
   if (!segName)
-    segName = b.getStringAttr(defaultSegName);
+    segName = b.getStringAttr(
+        m.loneHerd
+            ? "herd_" + defaultSegName.substr(defaultSegName.rfind('_') + 1)
+            : defaultSegName);
   auto dev = AIE::DeviceOp::create(b, loc, AIE::AIEDeviceAttr::get(ctx, device),
                                    segName, nullptr);
   dev.getRegion().emplaceBlock();
@@ -2984,7 +3095,8 @@ struct AIRToAIEDirectPass
           launch = l;
           continue;
         }
-        if (!isa<air::WaitAllOp, arith::ConstantOp, func::ReturnOp>(op))
+        if (!isa<air::WaitAllOp, arith::ConstantOp, func::ReturnOp>(op) &&
+            !isHostView(&op))
           return "function body op " + op.getName().getStringRef().str();
       }
       if (!launch)
@@ -3204,7 +3316,8 @@ struct AIRToAIEDirectPass
         launches.push_back(l);
         continue;
       }
-      if (!isa<air::WaitAllOp, arith::ConstantOp, func::ReturnOp>(op))
+      if (!isa<air::WaitAllOp, arith::ConstantOp, func::ReturnOp>(op) &&
+          !isHostView(&op))
         return unsupported("function body op " +
                            op.getName().getStringRef().str());
     }
