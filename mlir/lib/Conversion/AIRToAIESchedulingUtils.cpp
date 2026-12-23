@@ -401,7 +401,8 @@ static SmallVector<int64_t> getUnitSlots(ArrayRef<Operation *> ops,
 // header for why adjacency in program order gates the merge.
 SmallVector<std::pair<int, llvm::SetVector<Operation *>>>
 air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
-                     llvm::DenseMap<Operation *, int64_t> *timesPerTrip) {
+                     llvm::DenseMap<Operation *, int64_t> *timesPerTrip,
+                     unsigned maxTasks, bool *tooManyTasks) {
   SmallVector<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts;
   // Every transfer, before repeats are folded away below.
   const std::vector<Operation *> allOps = memcpy_ops;
@@ -758,6 +759,33 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     repeatCounts.back().second.insert(o);
   }
 
+  // The fixed loop whose body is the common region runs the transfers' tasks
+  // once a trip, in order. Each transfer's count above includes its trips; with
+  // one task that is the task's count, but several tasks of one trip are not
+  // one run of each: [A x4, B] x3 is not A x12, B x3. Take the loop out of the
+  // counts and repeat the trip's tasks.
+  Operation *owner = commonRegion->getParentOp();
+  std::optional<int64_t> trips;
+  if (auto f = dyn_cast_if_present<scf::ForOp>(owner))
+    trips = air::getStaticScfForTripCountAsInt(f);
+  else if (auto f = dyn_cast_if_present<affine::AffineForOp>(owner))
+    trips = air::getStaticAffineForTripCountAsInt(f);
+  if (repeatCounts.size() > 1 && trips && *trips > 1 &&
+      llvm::all_of(repeatCounts, [&](auto &t) {
+        return t.first >= 0 && (t.first + 1) % *trips == 0;
+      })) {
+    if (maxTasks && *trips * repeatCounts.size() > maxTasks) {
+      if (tooManyTasks)
+        *tooManyTasks = true;
+      return repeatCounts;
+    }
+    SmallVector<std::pair<int, llvm::SetVector<Operation *>>> trip;
+    for (auto &[rep, ops] : repeatCounts)
+      trip.emplace_back((rep + 1) / *trips - 1, ops);
+    repeatCounts.clear();
+    for (int64_t k = 0; k < *trips; k++)
+      repeatCounts.append(trip.begin(), trip.end());
+  }
   return repeatCounts;
 }
 

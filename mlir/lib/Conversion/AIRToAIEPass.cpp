@@ -9727,8 +9727,24 @@ public:
       // at, and the transfers it chains. A repeat count can recur -- two loops
       // with equal trip counts are two tasks, not one (see getRepeatCounts).
       llvm::DenseMap<Operation *, int64_t> timesPerTrip;
+      // A tile's or memtile's tasks are all queued when the device is
+      // configured, and a full task queue drops what is pushed to it; every
+      // task also takes a BD of the tile.
+      unsigned maxTasks = 0;
+      if constexpr (!std::is_same_v<dmaAllocatorTy, air::ShimDMAAllocator>) {
+        maxTasks = targetModel.getDmaTaskQueueDepth();
+        if (!maxTasks)
+          maxTasks = targetModel.getNumBDs(tile.getTileType());
+      }
+      bool tooManyTasks = false;
       SmallVector<std::pair<int, llvm::SetVector<Operation *>>> repeat_counts =
-          air::getRepeatCounts(memcpy_ops, &timesPerTrip);
+          air::getRepeatCounts(memcpy_ops, &timesPerTrip, maxTasks,
+                               &tooManyTasks);
+      if (tooManyTasks)
+        return memcpy_ops.front()->emitOpError(
+                   "is moved in a loop nest whose trips each run several DMA "
+                   "tasks on its channel, in order; that takes more than the ")
+               << maxTasks << " tasks the channel can hold";
 
       // Note: each entry in repeat_counts is one BD task, in program order. If
       // the whole channel collapses to a single entry -- every memcpy op on it
