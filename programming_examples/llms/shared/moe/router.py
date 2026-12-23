@@ -125,18 +125,31 @@ def _topk(logits, index, score, idx, kb, si, sk, lane, sf, base):
         score[i : i + 1] = sf[i : i + 1] * sf[TOP_K : TOP_K + 1]
 
 
-def router_topk(logits, index, score, scratch, base):
+# for a core short of program memory
+_topk_small = air.function(name="router_topk_small", minsize=True)(_topk.body)
+
+
+def router_topk(logits, index, score, scratch, base, minsize=False):
     """index[0:TOP_K] = the experts of the TOP_K largest logits, largest first,
     offset by base; score[0:TOP_K] = their softmax. FastFlowLM's selection: a
     swap can move a lower expert behind an equal logit. logits is reordered in
-    place; scratch: a TopkScratch."""
-    _topk(logits, index, score, *scratch.buffers(), base)
+    place; scratch: a TopkScratch. minsize: the body built for size."""
+    fn = _topk_small if minsize else _topk
+    fn(logits, index, score, *scratch.buffers(), base)
 
 
-def router_topk_at(logits, index, score, scratch, a, b):
+def router_topk_at(logits, index, score, scratch, a, b, minsize=False):
     """router_topk of layer b of the run: its experts' rows start at
     a + E b."""
-    router_topk(logits, index, score, scratch, a + logits.shape[0] * b)
+    router_topk(logits, index, score, scratch, a + logits.shape[0] * b, minsize)
+
+
+@air.function(minsize=True)
+def router_logits_round(u, logits):
+    """logits[k] = u[2 k] + u[2 k + 1]: the logits as a GEMV array round of
+    bf16 hi / lo pairs (Qwen4's gemv.bf16_step16)."""
+    for k in air.sequential(0, logits.shape[0]):
+        logits[k : k + 1] = _f(u[2 * k : 2 * k + 1]) + _f(u[2 * k + 1 : 2 * k + 2])
 
 
 @air.function

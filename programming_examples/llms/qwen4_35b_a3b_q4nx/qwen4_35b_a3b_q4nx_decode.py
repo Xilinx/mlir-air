@@ -76,6 +76,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from air_examples.llms.shared.decode import sigmoid as SIG  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
@@ -201,8 +202,6 @@ def build_module(waves):
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    r_topk = k_("router", "router_topk_at", [i32, i32])
-    r_round = k_("router", "router_logits_round")
     q8rt = gemv.bf16_step16  # the router logits on the array
     # a mixer's up projection, its sigmoid applied (one column block)
     q8sig = gemv.q8h_step_sig
@@ -532,7 +531,7 @@ def build_module(waves):
 
                         def fill(lg):
                             arr.out_y.get(u, indices=[0, ROUTER])
-                            r_round(u, lg)
+                            MR.router_logits_round(u, lg)
 
                         return fill
 
@@ -557,7 +556,8 @@ def build_module(waves):
                             (U_PAD1, G_DENSE, None),
                         ],
                         turn_loop=True,
-                        topk=r_topk,
+                        # its program memory also holds the DMA issue code
+                        minsize=True,
                     )
 
                     # ---- GLU: the shared expert's, scaled by its gate, and
@@ -1244,8 +1244,7 @@ class Q4Decoder(DL.Decoder):
 def compile_kernels():
     """The wave's kernel objects, here."""
     # Qwen3.6's activations (FLM's tanh sigmoid, bf16 exp2) in float32 math
-    # (f32_math.h), the precision of Qwen4's reference. The router core's
-    # top-k keeps the bf16 exp2.
+    # (f32_math.h), the precision of Qwen4's reference.
     act = lambda k: (
         ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep") else []
     )  # noqa: E731
@@ -1253,8 +1252,6 @@ def compile_kernels():
     common.compile_kernel("hcore", ["-Os"])
     for k in ("gate", "gdn_prep", "gdn_decode"):
         common.compile_kernel(k, act(k))
-    # the router core's object (its logits come from the GEMV array)
-    common.compile_kernel("router")
 
 
 def compile_all(waves, maxl):

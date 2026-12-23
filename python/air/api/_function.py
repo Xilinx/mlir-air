@@ -23,6 +23,10 @@ the calling core's slab); every other argument is an ``index``, a Python int
 included. The function is emitted once per distinct list of argument types,
 at its first call with them. Its body allocates nothing, a reduction's
 scratch vector included, so working buffers are passed in like the rest.
+
+``@air.function(minsize=True)`` builds the body for size, for a core short
+of program memory: never inlined, since inlined it would take the calling
+core's optimization.
 """
 
 from ._index import coerce_index, materialize_index
@@ -35,9 +39,10 @@ class Function:
     """A private ``func.func`` traced from a Python function, callable from a
     herd."""
 
-    def __init__(self, body, name):
+    def __init__(self, body, name, minsize=False):
         self.body = body
         self.name = name
+        self.minsize = minsize
         # per trace: the declarations made so far, by argument types, and
         # each one's call sites per herd
         self._trace = None
@@ -94,7 +99,7 @@ class Function:
 
         sites = self._sites.setdefault(key, {})
         sites[id(herd)] = sites.get(id(herd), 0) + 1
-        repeated = max(sites.values()) > 1
+        repeated = self.minsize or max(sites.values()) > 1
         for attr in ("llvm.always_inline", "llvm.no_inline"):
             if attr in decl.attributes:
                 del decl.attributes[attr]
@@ -130,6 +135,10 @@ class Function:
         # Internal, so the backend may bind an argument every call passes the
         # same buffer to that buffer, as it does a kernel object's.
         func.attributes["llvm.linkage"] = Attribute.parse("#llvm.linkage<internal>")
+        if self.minsize:
+            func.attributes["llvm.passthrough"] = Attribute.parse(
+                '["minsize", "optsize"]'
+            )
         # Each buffer argument is taken to be its own memory, as a herd's
         # allocations are; air-to-aie drops the claim for an argument a call
         # passes alongside the same buffer.
@@ -172,11 +181,11 @@ class Function:
         return func
 
 
-def function(body=None, *, name=None):
+def function(body=None, *, name=None, minsize=False):
     """Decorate a Python function as an air.api function; ``name`` is its
-    symbol, the Python name by default."""
+    symbol, the Python name by default; ``minsize`` builds it for size."""
 
     def wrap(fn):
-        return Function(fn, name or fn.__name__)
+        return Function(fn, name or fn.__name__, minsize)
 
     return wrap(body) if body is not None else wrap
