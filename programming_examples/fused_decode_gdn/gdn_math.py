@@ -1,6 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""kernels/gdn_math.h's gm::*_v, FP32 on 16-lane f32 runs, as air.api ops.
+"""Elementary functions of the Gated DeltaNet mixer and herd, as air.api ops:
+FP32 on 16-lane f32 runs, ~1e-7 relative (aie::exp2<bfloat16> on AIE2P is a
+few % off, so they do not use it); bf_*: the faster bf16-MAC sigmoid / SiLU,
+~1e-3 relative.
 
 An f32 multiply is emulated on the cores, and so are f32 min, max and
 compare: the sign of the difference rounded to bf16 picks between the 32-bit
@@ -102,3 +105,61 @@ def sigmoid_v(x, sc, out):
     exp_v(vmin(x, 0.0 - x), sc, sc.e)
     inv_v(sc.e[:] + 1.0, sc, sc.t)
     out[:] = sigmoid_tail(x, sc.e[:], sc.t[:])
+
+
+# ---- gm::bf: the bf16-MAC sigmoid / SiLU, ~1e-3 relative ----
+BF_P0 = 0.0096181291
+BF_POLY = (0.0555041087, 0.2402265070, 0.6931471806, 1.0)
+BF_L2E_HI = 1.4453125  # bf16(log2 e)
+BF_L2E_LO = -0.00262451171875  # log2 e - bf16(log2 e), as bf16
+BF_R0 = 24.0 / 17.0
+BF_R1 = 0.470703125  # bf16(8 / 17)
+
+
+class BfScratch:
+    """bf_silu's buffers: VL lanes each."""
+
+    def __init__(self, scope):
+        def buf(dtype):
+            return air.alloc([VL], dtype, scope=scope, vector=VL)
+
+        self.y, self.s, self.f, self.pn = (buf(f32) for _ in range(4))
+        self.p, self.t, self.d, self.r, self.e = (buf(bf16) for _ in range(5))
+
+
+def _bf(x):
+    return ops.cast(x, bf16)
+
+
+def _fl(x):
+    return ops.cast(x, f32)
+
+
+def bf_exp2_neg(y, sc, out):
+    """out (bf16) = gm::bf::exp2_neg(y), f32 y <= 0."""
+    sc.y[:] = vmax(y, -126.0)
+    sc.s[:] = sc.y[:] + MAGIC  # MAGIC + round(y)
+    sc.f[:] = sc.y[:] - (sc.s[:] - MAGIC)
+    # 2^round(y) from its exponent bits, in the 32-bit lanes (y >= -126)
+    sc.pn[:] = ops.bitcast((bits(sc.s[:]) - (0x4B400000 - 127)) << 23, f32)
+    sc.p[:] = BF_P0
+    for c in BF_POLY:
+        sc.p[:] = _bf(ops.fma(_fl(_bf(sc.f[:])), _fl(sc.p[:]), c))
+    out[:] = _bf(_fl(sc.p[:]) * _fl(_bf(sc.pn[:])))
+
+
+def bf_silu(x, sc):
+    """gm::bf::silu of bf16 x: bf16(x sigmoid(x)); x is read more than once,
+    so a buffer's slice."""
+    ax = _fl(abs(x))
+    bf_exp2_neg(ops.fma(-ax, BF_L2E_LO, ax * -BF_L2E_HI), sc, sc.t)
+    sc.d[:] = _bf(_fl(sc.t[:]) + 1.0)
+    d = _fl(sc.d[:])
+    sc.r[:] = _bf(ops.fma(-d, BF_R1, BF_R0))
+    for _ in range(2):
+        r = _fl(sc.r[:])
+        sc.e[:] = _bf(ops.fma(-d, r, 1.0))
+        sc.r[:] = _bf(ops.fma(r, _fl(sc.e[:]), r))
+    sc.e[:] = _bf(_fl(sc.t[:]) * _fl(sc.r[:]))
+    sc.e[:] = ops.select(x < 0.0, sc.e[:], sc.r[:])
+    return _bf(_fl(x) * _fl(sc.e[:]))

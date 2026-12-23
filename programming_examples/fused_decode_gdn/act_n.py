@@ -1,7 +1,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""FP32-accurate exp2 / sigmoid / SiLU of bf16 vectors, as air.api ops:
-kernels/act_n.h's actn::L<32>.
+"""FP32-accurate exp2 / sigmoid / SiLU of bf16 vectors, 32 lanes (the
+FP32-accumulator MAC's width), as air.api ops; the GLU and the Gated DeltaNet
+conv use it.
 
 An f32 value is carried as a bf16 pair hi + lo, so that each product is a
 bf16 multiply-accumulate into f32."""

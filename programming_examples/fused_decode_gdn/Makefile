@@ -27,8 +27,7 @@ DEC := $(srcdir)/../fused_decode
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 
 # Per-kernel -O as in ../fused_decode (load-bearing there: attention at -O2
-# deadlocks). The fork's own kernel (gdn_step) follows the -O2 group.
-NONATTN_KERNELS := gdn_step
+# deadlocks).
 ATTN_LL_KERNELS := attn_qk attn_kv
 ATTN_OPT ?= O1
 
@@ -47,7 +46,7 @@ PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
 KERNEL_DIR      := $(BUILD)
 KERNEL_SRC_DIRS := $(srcdir)/kernels
 KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(NONATTN_KERNELS)
+O2_KERNELS      :=
 LL_KERNELS      := $(ATTN_LL_KERNELS)
 LL_OPT           = $(ATTN_OPT)
 include $(DEC)/decode_kernels.mk
