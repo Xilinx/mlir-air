@@ -26,6 +26,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <cstdint>
 #include <limits>
@@ -48,25 +49,59 @@ constexpr StringLiteral spreadOperandsAcrossBanks =
 // every order of them.
 constexpr unsigned maxHot = 7;
 
-// The aie.buffer a memref operand views, or null.
-AIE::BufferOp bufferOf(Value v) {
-  while (Operation *def = v.getDefiningOp()) {
+// The aie.buffer a memref operand views, or null. `args` maps the block
+// arguments of a function the core calls to the buffers it was passed.
+AIE::BufferOp bufferOf(Value v,
+                       const llvm::DenseMap<Value, AIE::BufferOp> &args) {
+  while (true) {
+    if (AIE::BufferOp buffer = args.lookup(v))
+      return buffer;
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return nullptr;
     if (auto buffer = dyn_cast<AIE::BufferOp>(def))
       return buffer;
-    if (isa<memref::SubViewOp, memref::ReinterpretCastOp, memref::CastOp,
-            memref::CollapseShapeOp, memref::ExpandShapeOp, memref::ViewOp>(
-            def)) {
-      v = def->getOperand(0);
-      continue;
-    }
-    return nullptr;
+    if (!isa<memref::SubViewOp, memref::ReinterpretCastOp, memref::CastOp,
+             memref::CollapseShapeOp, memref::ExpandShapeOp, memref::ViewOp,
+             memref::MemorySpaceCastOp>(def))
+      return nullptr;
+    v = def->getOperand(0);
   }
-  return nullptr;
 }
 
-int64_t bytesOf(AIE::BufferOp buffer) {
-  auto type = cast<MemRefType>(buffer.getType());
-  return type.getNumElements() * ((type.getElementTypeBitWidth() + 7) / 8);
+// The buffers each call to a marked kernel passes, from `body` and the
+// functions it calls (air-to-aie outlines parts of a core into functions).
+void collectCalls(AIE::DeviceOp device, AIE::TileOp tile, Region &body,
+                  const llvm::DenseMap<Value, AIE::BufferOp> &args,
+                  llvm::SetVector<Operation *> &hot,
+                  SmallVectorImpl<SmallVector<Operation *>> &calls,
+                  unsigned depth) {
+  body.walk([&](func::CallOp call) {
+    auto callee = device.lookupSymbol<func::FuncOp>(call.getCallee());
+    if (!callee)
+      return;
+    if (!callee->hasAttr(spreadOperandsAcrossBanks)) {
+      if (callee.isExternal() || depth == 0)
+        return;
+      llvm::DenseMap<Value, AIE::BufferOp> inner;
+      for (auto [arg, operand] :
+           llvm::zip(callee.getArguments(), call.getOperands()))
+        if (AIE::BufferOp buffer = bufferOf(operand, args))
+          inner[arg] = buffer;
+      collectCalls(device, tile, callee.getBody(), inner, hot, calls,
+                   depth - 1);
+      return;
+    }
+    llvm::SetVector<Operation *> passed;
+    for (Value operand : call.getOperands())
+      if (AIE::BufferOp buffer = bufferOf(operand, args))
+        if (buffer.getTile() == tile.getResult())
+          passed.insert(buffer);
+    if (passed.size() < 2)
+      return;
+    hot.insert(passed.begin(), passed.end());
+    calls.emplace_back(passed.begin(), passed.end());
+  });
 }
 
 // One tile's layout problem: the hot buffers (passed together to a marked
@@ -77,6 +112,7 @@ struct Problem {
   // Pairs of indices into size, each counted once per call passing both.
   SmallVector<std::pair<unsigned, unsigned>> pairs;
   int64_t bank = 0;
+  int64_t align = 1; // of every buffer's address
   int64_t start = 0; // first byte after the stack, which aiecc puts at 0
   int64_t limit = 0; // bytes the hot buffers may end at
 
@@ -126,9 +162,10 @@ struct Search {
       }
       return;
     }
-    int64_t aligned = (offset + p.bank - 1) / p.bank * p.bank;
-    SmallVector<int64_t, 2> starts = {offset};
-    if (aligned != offset)
+    int64_t packed = llvm::alignTo(offset, p.align);
+    int64_t aligned = llvm::alignTo(offset, p.bank);
+    SmallVector<int64_t, 2> starts = {packed};
+    if (aligned != packed)
       starts.push_back(aligned);
     for (unsigned i = 0; i < p.size.size(); ++i) {
       if (placed[i])
@@ -161,23 +198,9 @@ bool placeTile(AIE::DeviceOp device, AIE::TileOp tile, AIE::CoreOp core) {
     buffers.push_back(buffer);
   }
 
-  // The buffers each marked call passes.
   llvm::SetVector<Operation *> hot;
   SmallVector<SmallVector<Operation *>> calls;
-  core.walk([&](func::CallOp call) {
-    auto callee = device.lookupSymbol<func::FuncOp>(call.getCallee());
-    if (!callee || !callee->hasAttr(spreadOperandsAcrossBanks))
-      return;
-    llvm::SetVector<Operation *> passed;
-    for (Value operand : call.getOperands())
-      if (AIE::BufferOp buffer = bufferOf(operand))
-        if (buffer.getTile() == tile.getResult())
-          passed.insert(buffer);
-    if (passed.size() < 2)
-      return;
-    hot.insert(passed.begin(), passed.end());
-    calls.emplace_back(passed.begin(), passed.end());
-  });
+  collectCalls(device, tile, core.getBody(), {}, hot, calls, /*depth=*/4);
   if (calls.empty() || hot.size() > maxHot)
     return false;
 
@@ -185,14 +208,15 @@ bool placeTile(AIE::DeviceOp device, AIE::TileOp tile, AIE::CoreOp core) {
   int64_t memory = tm.getLocalMemorySize();
   Problem p;
   p.bank = memory / tm.getNumBanks(tile.getCol(), tile.getRow());
-  p.start = stack.getInt();
+  p.align = tm.getComputeTileMaxVectorAlignBits() / 8;
+  p.start = llvm::alignTo(stack.getInt(), p.align);
   int64_t cold = 0;
   for (auto buffer : buffers)
     if (!hot.contains(buffer))
-      cold += bytesOf(buffer);
+      cold += llvm::alignTo(buffer.getAllocationSize(), p.align);
   p.limit = memory - cold;
   for (Operation *op : hot)
-    p.size.push_back(bytesOf(cast<AIE::BufferOp>(op)));
+    p.size.push_back(cast<AIE::BufferOp>(op).getAllocationSize());
   llvm::DenseMap<Operation *, unsigned> index;
   for (auto [i, op] : llvm::enumerate(hot))
     index[op] = i;
@@ -215,8 +239,8 @@ bool placeTile(AIE::DeviceOp device, AIE::TileOp tile, AIE::CoreOp core) {
     if (hot.contains(buffer)) {
       address = search.best[index[buffer]];
     } else {
-      address = end;
-      end += bytesOf(buffer);
+      address = end = llvm::alignTo(end, p.align);
+      end += buffer.getAllocationSize();
     }
     buffer.setAddressAttr(builder.getI32IntegerAttr(address));
   }
