@@ -21,7 +21,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, i8, i32
+from air.api.types import bf16, bfp16ebs8, f32, i8, i32
 
 from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 
@@ -35,9 +35,9 @@ PS = (
 
 
 def rmsp_fits(emb):
-    """Whether emit_rmsp's core buffers fit L1: the norm weights, 8 bf16 rows and their packed bfp16 (27 B per
-    column)."""
-    return emb * 2 + 8 * emb * 2 + emb // 64 * 8 * 72 <= bg.L1_BYTES
+    """Whether emit_rmsp's core buffers fit L1: the norm weights, 8 bf16 rows, their packed bfp16, the f32 sums of
+    squares and the encoding's staging (29 B per column and 1 KB)."""
+    return emb * 2 + emb * 2 + 8 * emb * 2 + emb // 64 * 8 * 72 + 1024 <= bg.L1_BYTES
 
 
 def kernel_objects(emb):
@@ -82,7 +82,6 @@ def kernel_objects(emb):
             ]
         )
     _compile_kernel(KERNELS / "pack_a.cc", "pack_a.o")
-    _compile_kernel(KERNELS / "rmsp.cc", f"rmsp_{emb}.o", [f"-DRMSP_N={emb}"])
     _compile_kernel(KERNELS / "swiglu_pack.cc", "swiglu_pack.o")
     _compile_kernel(KERNELS / "pack_kv.cc", "pack_kv.o")
     fa_kernel_object()
@@ -226,7 +225,6 @@ def externs(emb=2048):
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
         pack=ext("pack_a16", "pack_a.o", scalars=[i32]),
-        rmsp=ext("rmsp8", f"rmsp_{emb}.o"),
         swiglu=ext("swiglu_pack_c", "swiglu_pack.o"),
         rope_q=ext("rope_pack_q64", "pack_kv.o"),
         rope_k=ext("rope_pack_k64", "pack_kv.o"),
@@ -309,10 +307,11 @@ def emit_pack(A, P, M, K, pack, kc=256, prefix="pk"):
                             fromc.put(t_out, indices=[tx, ty])
 
 
-def emit_rmsp(X, W, P, M, K, rmsp, prefix="rp", l3_type=None):
-    """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X (rmsp8: f32 reduction, bf16 epilogue, as the
-    weighted_rms_norm example). Column x takes the 64-row tile j * 8 + x in two halves h; core y gets the 8 rows
-    y * 16 + h * 8 .. (its A rows m2 = y, m1 = h), and the memtile scatters its 72 B slots into the A layout.
+def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
+    """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X: the mean square in f32, then bf16(bf16(x * rstd) * w)
+    with rstd = bf16(1 / sqrt(ms + eps)), as the weighted_rms_norm example. Column x takes the 64-row tile j * 8 + x
+    in two halves h; core y gets the 8 rows y * 16 + h * 8 .. (its A rows m2 = y, m1 = h) and packs them in [kt][k1]
+    order, and the memtile scatters its 72 B slots into the A layout.
     """
     KT, S = K // 64, 72
     ct = {"channel_type": l3_type} if l3_type else {}
@@ -372,14 +371,41 @@ def emit_rmsp(X, W, P, M, K, rmsp, prefix="rp", l3_type=None):
 
                 @h.body
                 def _(tx, ty):
-                    w1 = air.alloc([K], bf16, scope=h.private())
+                    p = h.private()
+                    w1 = air.alloc([K], bf16, scope=p, vector=32)
                     wtoc.get(w1, indices=[tx, ty])
+                    sq = air.alloc([K // 2], f32, scope=p, vector=16)
+                    ms = air.alloc([1], f32, scope=p)
+                    rstd = air.alloc([1], bf16, scope=p)
+                    stage = air.alloc([8 * 64], bf16, scope=p)
                     for j in air.sequential(M // 512):
                         for hh in air.sequential(2):
-                            t_in = air.alloc([8, K], bf16, scope=h.private())
-                            t_out = air.alloc([KT * 8 * S], i8, scope=h.private())
+                            t_in = air.alloc([8 * K * 2], i8, scope=p)
+                            t_out = air.alloc([KT * 8 * S], i8, scope=p)
                             toc.get(t_in, indices=[tx, ty])
-                            rmsp(t_in, w1, t_out)
+                            x = t_in.view_as(bf16, [8, K], vector=32)
+                            for r in air.sequential(8):
+                                # sum of squares: the two halves of the row, then halving down to 64 partial sums
+                                lo = ops.cast(x[r, 0 : K // 2], f32)
+                                hi = ops.cast(x[r, K // 2 : K], f32)
+                                sq[:] = lo * lo + hi * hi
+                                n = K // 4
+                                while n >= 64:
+                                    sq[0:n] = sq[0:n] + sq[n : 2 * n]
+                                    n //= 2
+                                ms[:] = ops.reduce_add(sq[0:64])
+                                rstd[:] = ops.cast(
+                                    ops.rsqrt(ms[:] * (1.0 / K) + 1e-5), bf16
+                                )
+                                x[r, :] = x[r, :] * rstd[:] * w1[:]
+                            rows = t_in.view_as(bf16, [8, KT * 8, 8])
+                            blocks = t_out.view_as(bfp16ebs8, [KT * 8])
+                            for kt in air.sequential(KT):
+                                ops.encode_bfp16(
+                                    rows[:, kt * 8 : kt * 8 + 8, :].transpose(1, 0, 2),
+                                    blocks[kt * 8 : kt * 8 + 8],
+                                    staging=stage,
+                                )
                             fromc.put(t_out, indices=[tx, ty])
 
 

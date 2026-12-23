@@ -141,7 +141,7 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, k.rmsp, prefix="frp")
+        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp")
 
     def gate_up(h):
         # N tile (g, x) of half h is SwiGLU column tile h * H / 128 + g * hn + x of ps

@@ -75,7 +75,7 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rmsp(t.x, t.attn_norm, t.px, S, E, k.rmsp, prefix="arp")
+        emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp")
 
     @launch.body
     def _():
