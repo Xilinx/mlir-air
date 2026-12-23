@@ -2,3 +2,4 @@
 test/Output/
 __pycache__/
 *.pyc
+test/.lit_test_times.txt
