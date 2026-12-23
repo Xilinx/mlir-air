@@ -4903,6 +4903,60 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // it -- so the weave only changes how the channels are interleaved with
         // each other. A single-channel burst has nothing to weave and just gets
         // the cap.
+        // Whether the run's feeds, added to the feeds started earlier in the
+        // block and not yet awaited or freed (counted as awaitInChannelOrder
+        // counts them), stay within each channel's queue. `first` is the
+        // burst's first op. A nested op that starts, awaits or frees a task
+        // makes the count unknown.
+        auto feedsFitWithOpen = [&](Operation *first) {
+          using Key = std::pair<int64_t, StringRef>;
+          auto keyOf = [](AIEX::DMAConfigureTaskForOp cfg) -> Key {
+            if (auto hw = shimChannelOf(cfg))
+              return {*hw, StringRef()};
+            return {-1, cfg.getAlloc().getLeafReference().getValue()};
+          };
+          llvm::MapVector<Key, llvm::SmallPtrSet<Operation *, 4>> open;
+          for (Operation &o : *blk) {
+            if (&o == first)
+              break;
+            if (o.getNumRegions()) {
+              bool touches =
+                  o.walk([](Operation *n) {
+                     return isa<AIEX::DMAStartTaskOp, AIEX::DMAAwaitTaskOp,
+                                AIEX::DMAFreeTaskOp>(n)
+                                ? WalkResult::interrupt()
+                                : WalkResult::advance();
+                   }).wasInterrupted();
+              if (touches)
+                return false;
+              continue;
+            }
+            Value task;
+            if (auto st = dyn_cast<AIEX::DMAStartTaskOp>(&o))
+              task = st.getTask();
+            else if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(&o))
+              task = aw.getTask();
+            else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(&o))
+              task = fr.getTask();
+            auto cfg = task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                            : AIEX::DMAConfigureTaskForOp();
+            if (!cfg || channelDir(cfg) != AIE::DMAChannelDir::MM2S)
+              continue;
+            if (isa<AIEX::DMAStartTaskOp>(&o))
+              open[keyOf(cfg)].insert(cfg);
+            else
+              open[keyOf(cfg)].erase(cfg);
+          }
+          llvm::DenseMap<Key, unsigned> fresh;
+          for (const Unit &u : run)
+            fresh[keyOf(u.cfg)]++;
+          return llvm::all_of(fresh, [&](auto &kv) {
+            auto it = open.find(kv.first);
+            unsigned before = it == open.end() ? 0 : it->second.size();
+            return before + kv.second <= burstLimit;
+          });
+        };
+
         auto flush = [&](Operation *fence) {
           // Drain awaits after the run's last feed stay behind every feed.
           SmallVector<Operation *> trailing = std::move(pendingAwaits);
@@ -4978,8 +5032,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             // after the fence either way. Issue them after the feeds, so the
             // cores' first inputs do not queue behind the configuration of
             // every output. A sequence of several waves keeps each wave's
-            // outputs ahead of its feeds (see the per-wave hoist).
-            if (trailing.empty() && !multiWave)
+            // outputs ahead of its feeds (see the per-wave hoist). So do the
+            // drains of a burst whose feeds, with those still open from
+            // earlier in the block, would fill a channel's queue:
+            // awaitInChannelOrder then waits ahead of a feed, which would be
+            // ahead of the moved drains too.
+            if (trailing.empty() && !multiWave && !drains.empty() &&
+                feedsFitWithOpen(drains.front().cfg))
               for (const Unit &u : drains) {
                 u.cfg->moveBefore(fence);
                 u.start->moveBefore(fence);
