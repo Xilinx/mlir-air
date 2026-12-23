@@ -19,8 +19,9 @@ offset starts part way into column group 0 and finishes group 0's first row grou
 last loads serve fewer passes than the others (AIR counts each load's sends separately).
 
 The microkernel (gen/g2.py) is generated from AIE2P scheduling rules and written as a standalone assembler
-function, assembled by Peano into an object. The f32 C tile is cleared and cast to bf16 (round to nearest even, in
-place) by air.api code (ops.fill, ops.cast) on two views of one L1 byte buffer.
+function, assembled by Peano into an object. Its first K step of a C tile writes the f32 tile instead of
+accumulating (no clearing); air.api code (ops.cast) casts it to bf16 (round to nearest even), in place on two views
+of one L1 byte buffer.
 
 DDR layouts (the host packs them):
   A: [M / tm][K / tk][m2][k1][m1 2][m0 8][k0 8] bfp16    B: [N / tn][K / tk][n2][k1][n1 2][n0 8][k0 8] bfp16
@@ -131,7 +132,7 @@ def kernels(kernel_o, name="gemm_stripe"):
     return air.extern(
         name,
         link_with=kernel_o,
-        scalars=[i32] * 6,
+        scalars=[i32] * 3,
         no_lock_acquires=True,
         spread_operands_across_banks=True,
     )
@@ -319,12 +320,12 @@ def emit(
 
                 @h.body
                 def _(tx, ty):
-                    # the f32 C tile; cast to bf16 in place (its first half) once per pass
+                    # the f32 C tile: written by the first K step, cast to bf16 in place (its first half) once per
+                    # pass
                     acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
                     acc_f32 = acc.view_as(f32, [c.c_tile], vector=16)
                     acc_bf16 = acc.view_as(bf16, [c.c_tile], vector=32)
                     for p in air.sequential(passes):
-                        ops.fill(acc_f32, 0.0)
                         for kk in air.sequential(c.kt):
                             # one A and one B buffer per K step: AIR's ping-pong transform doubles them
                             b1 = air.alloc([c.b_tile], i8, scope=h.private())
@@ -337,10 +338,7 @@ def emit(
                                 acc,
                                 0,
                                 c.m2 * c.n2 * 128,
-                                c.c_tile // 2,
-                                c.m2,
-                                c.n2,
-                                c.k1,
+                                kk == 0,  # first K step: C = A B
                             )
                         if epi is None:
                             acc_bf16[:] = ops.cast(acc_f32[:], bf16)
