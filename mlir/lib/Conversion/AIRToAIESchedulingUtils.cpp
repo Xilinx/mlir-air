@@ -401,7 +401,8 @@ static SmallVector<int64_t> getUnitSlots(ArrayRef<Operation *> ops,
 // header for why adjacency in program order gates the merge.
 SmallVector<std::pair<int, llvm::SetVector<Operation *>>>
 air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
-                     llvm::DenseMap<Operation *, int64_t> *timesPerTrip) {
+                     llvm::DenseMap<Operation *, int64_t> *timesPerTrip,
+                     unsigned maxTasks, bool *tooManyTasks) {
   SmallVector<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts;
   // Every transfer, before repeats are folded away below.
   const std::vector<Operation *> allOps = memcpy_ops;
@@ -773,6 +774,11 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
       llvm::all_of(repeatCounts, [&](auto &t) {
         return t.first >= 0 && (t.first + 1) % *trips == 0;
       })) {
+    if (maxTasks && *trips * repeatCounts.size() > maxTasks) {
+      if (tooManyTasks)
+        *tooManyTasks = true;
+      return repeatCounts;
+    }
     SmallVector<std::pair<int, llvm::SetVector<Operation *>>> trip;
     for (auto &[rep, ops] : repeatCounts)
       trip.emplace_back((rep + 1) / *trips - 1, ops);
