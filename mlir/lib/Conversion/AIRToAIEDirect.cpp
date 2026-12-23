@@ -2824,6 +2824,28 @@ std::optional<std::string> Lowering::analyzeCores() {
                        Env env = c.env;
                        if (!walk(herd.getBody().front(), env) || !inLoop)
                          return std::nullopt;
+                       // (filled ahead before the loop, refilled in it: a
+                       // turn reads the slots filled last; else the slots
+                       // take turns as other rings' do)
+                       if (llvm::none_of(r.ops, [&](Operation *o) {
+                             return o->getBlock() == &herd.getBody().front();
+                           }))
+                         return std::nullopt;
+                       // (the slots strictly in turn: each turn of them
+                       // takes every slot once, in one order, so the slot
+                       // the DMA refills is the one filled longest ago)
+                       SmallVector<Operation *> turn;
+                       for (unsigned i : out) {
+                         Operation *b = r.bufs[i];
+                         if (llvm::is_contained(turn, b))
+                           break;
+                         turn.push_back(b);
+                       }
+                       if (turn.size() < 2 || out.size() % turn.size())
+                         return std::nullopt;
+                       for (auto [j, i] : llvm::enumerate(out))
+                         if (r.bufs[i] != turn[j % turn.size()])
+                           return std::nullopt;
                        return out;
                      }()) {
             r.bdOps = *seq;
@@ -2833,6 +2855,83 @@ std::optional<std::string> Lowering::analyzeCores() {
             for (auto [i, o] : llvm::enumerate(r.ops))
               idxOf[o] = i;
             bool differ = false;
+            // Whether a branch on data can take its blocks in turn: on the
+            // indices of loops around it alone, it does if the blocks it
+            // takes, turn by turn, are those with the ring's ops in order,
+            // round and round; on anything else (a herd operand the host
+            // sets per run, a kernel's state in memory) the program decides,
+            // as with air-to-aie.
+            auto takesTurns = [&](Operation *br, ArrayRef<Block *> blocks) {
+              SmallVector<scf::ForOp> loops;
+              for (Operation *p = br->getParentOp(); p && p != herd;
+                   p = p->getParentOp())
+                if (auto f = dyn_cast<scf::ForOp>(p))
+                  loops.insert(loops.begin(), f);
+              llvm::DenseSet<Value> ivs;
+              for (auto f : loops)
+                ivs.insert(f.getInductionVar());
+              bool onIndices = true;
+              SmallVector<Value> work(br->getOperands().take_front(1));
+              llvm::DenseSet<Value> seen;
+              while (!work.empty()) {
+                Value v = work.pop_back_val();
+                if (!seen.insert(v).second || ivs.contains(v) ||
+                    c.env.count(v) || isa<air::AsyncTokenType>(v.getType()))
+                  continue;
+                if (isa<BlockArgument>(v)) {
+                  onIndices = false;
+                  continue;
+                }
+                Operation *d = v.getDefiningOp();
+                if (auto ex = dyn_cast<air::ExecuteOp>(d)) {
+                  ex.walk([&](Operation *in) {
+                    if (isa<memref::LoadOp, vector::TransferReadOp,
+                            func::CallOp>(in))
+                      onIndices = false;
+                    for (Value x : in->getOperands())
+                      if (!ex->isAncestor(x.getParentRegion()->getParentOp()))
+                        work.push_back(x);
+                  });
+                  continue;
+                }
+                if (isa<memref::LoadOp, vector::TransferReadOp>(d))
+                  onIndices = false;
+                llvm::append_range(work, d->getOperands());
+              }
+              if (!onIndices)
+                return true;
+              Env env = c.env;
+              int64_t turns = 0;
+              unsigned next = 0;
+              std::function<bool(unsigned)> run = [&](unsigned li) {
+                if (li == loops.size()) {
+                  auto tb = takenBlock(br, env);
+                  if (!tb || ++turns > 100000)
+                    return false;
+                  auto it = llvm::find(blocks, *tb);
+                  if (it == blocks.end())
+                    return true; // (a block with none of the ring's ops)
+                  if ((unsigned)(it - blocks.begin()) != next)
+                    return false;
+                  next = (next + 1) % blocks.size();
+                  return true;
+                }
+                scf::ForOp f = loops[li];
+                auto lb = evalIndex(f.getLowerBound(), env);
+                auto ub = evalIndex(f.getUpperBound(), env);
+                auto st = evalIndex(f.getStep(), env);
+                if (!lb || !ub || !st || *st <= 0)
+                  return false;
+                for (int64_t t = *lb; t < *ub; t += *st) {
+                  env[f.getInductionVar()] = t;
+                  if (!run(li + 1))
+                    return false;
+                }
+                env.erase(f.getInductionVar());
+                return true;
+              };
+              return !loops.empty() && run(0) && next == 0;
+            };
             std::function<SmallVector<unsigned>(Block &)> seqOf =
                 [&](Block &blk) {
                   SmallVector<unsigned> out;
@@ -2844,13 +2943,16 @@ std::optional<std::string> Lowering::analyzeCores() {
                     bool data = isa<scf::IfOp, scf::IndexSwitchOp>(op) &&
                                 !takenBlock(&op, c.env);
                     SmallVector<SmallVector<unsigned>> alts;
+                    SmallVector<Block *> altBlocks;
                     for (Region &rg : op.getRegions())
                       for (Block &nb : rg) {
                         SmallVector<unsigned> sub = seqOf(nb);
                         if (!data)
                           out.append(sub);
-                        else if (!sub.empty())
+                        else if (!sub.empty()) {
                           alts.push_back(sub);
+                          altBlocks.push_back(&nb);
+                        }
                       }
                     if (alts.empty())
                       continue;
@@ -2967,6 +3069,14 @@ std::optional<std::string> Lowering::analyzeCores() {
                     // Blocks taking turns on buffers of their own (ping-pong
                     // by a branch): the DMA serves them in block order, a
                     // lock pair per buffer.
+                    // Blocks taking turns: the branch decided by the indices
+                    // of loops around it alone, the blocks it takes, turn
+                    // by turn, those with the ring's ops in order, round and
+                    // round. Else the DMA cannot know which block runs.
+                    if (!takesTurns(&op, altBlocks)) {
+                      differ = true;
+                      return out;
+                    }
                     for (auto &alt : alts)
                       out.append(alt);
                     r.perSlot = true;
