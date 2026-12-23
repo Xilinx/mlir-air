@@ -17,7 +17,9 @@
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/Iterators.h"
 #include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/RegionGraphTraits.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 
@@ -3001,16 +3003,27 @@ namespace {
 //    token and what it waits for, if the yielded token waits for the iteration
 //    argument (then every iteration's does); otherwise for nothing. The loop's
 //    token waits for what its iteration argument does;
-//  - the token of an scf.parallel with one initial token, for that token and
-//    what it waits for;
+//  - the token of an scf.parallel with one initial token whose reduction
+//    joins both its arguments, for that token and what it waits for;
 //  - any other token (a block argument, a loop carrying more than one token,
 //    an op this does not know), for nothing.
 class ScopeClaims {
 public:
+  // Blocks in reverse post-order, so that an op is analysed after the ops
+  // defining its dependencies; blocks the entry does not reach, after.
   void analyze(Region &region) {
-    for (Block &block : region)
-      for (Operation &op : block)
+    if (region.empty())
+      return;
+    llvm::SmallPtrSet<Block *, 8> seen;
+    for (Block *block : llvm::ReversePostOrderTraversal<Block *>(&region.front())) {
+      seen.insert(block);
+      for (Operation &op : *block)
         analyze(&op);
+    }
+    for (Block &block : region)
+      if (!seen.contains(&block))
+        for (Operation &op : block)
+          analyze(&op);
   }
 
   // Drops each dependency of an async op in `region` that another one waits
@@ -3021,6 +3034,11 @@ public:
 private:
   llvm::DenseMap<Value, unsigned> ids;
   llvm::DenseMap<Value, llvm::BitVector> claims;
+  // Whether each scf.for's yield waits for its iteration argument. It does
+  // not depend on what tokens before the loop wait for
+  // (`loop_decision_agree`), so a second analysis of an enclosing body keeps
+  // it.
+  llvm::DenseMap<Operation *, bool> carries;
 
   unsigned getId(Value v) {
     return ids.try_emplace(v, ids.size()).first->second;
@@ -3076,6 +3094,28 @@ static std::optional<unsigned> getSoleTokenIndex(ValueRange inits) {
   return index;
 }
 
+// Whether reduction `k` of an scf.parallel returns a token that waits for
+// both its arguments, so that the loop's token waits for its initial token
+// and every iteration's.
+static bool joinsBoth(scf::ParallelOp par, unsigned k) {
+  auto reduce = dyn_cast<scf::ReduceOp>(par.getBody()->getTerminator());
+  if (!reduce || k >= reduce.getReductions().size())
+    return false;
+  Region &region = reduce.getReductions()[k];
+  if (!region.hasOneBlock())
+    return false;
+  Block &block = region.front();
+  auto ret = dyn_cast<scf::ReduceReturnOp>(block.getTerminator());
+  if (!ret || block.getNumArguments() != 2)
+    return false;
+  auto join = ret.getResult().getDefiningOp<air::AsyncOpInterface>();
+  if (!join)
+    return false;
+  auto deps = join.getAsyncDependencies();
+  return llvm::is_contained(deps, block.getArgument(0)) &&
+         llvm::is_contained(deps, block.getArgument(1));
+}
+
 void ScopeClaims::analyze(Operation *op) {
   if (auto async = dyn_cast<air::AsyncOpInterface>(op)) {
     llvm::BitVector bits;
@@ -3101,13 +3141,30 @@ void ScopeClaims::analyze(Operation *op) {
     Value arg = forOp.getRegionIterArgs()[*k];
     Value yield = forOp.getBody()->getTerminator()->getOperand(*k);
     llvm::BitVector initial = closure(forOp.getInitArgs()[*k]);
+    auto known = carries.find(op);
+    if (known != carries.end() && !known->second) {
+      set(arg, llvm::BitVector());
+      analyze(forOp.getRegion());
+      return;
+    }
     set(arg, initial);
     analyze(forOp.getRegion());
-    if (yield == arg || waitsFor(yield, arg)) {
+    bool carried = known != carries.end() || yield == arg || waitsFor(yield, arg);
+    carries[op] = carried;
+    if (carried) {
       set(forOp.getResult(*k), std::move(initial));
       return;
     }
-    // Some iteration's argument need not wait for the initial token.
+    // Some iteration's argument need not wait for the initial token: analyse
+    // the body again from scratch, with no claim for it.
+    forOp.getRegion().walk([&](Operation *inner) {
+      for (Value v : inner->getResults())
+        claims.erase(v);
+      for (Region &r : inner->getRegions())
+        for (Block &b : r)
+          for (Value v : b.getArguments())
+            claims.erase(v);
+    });
     set(arg, llvm::BitVector());
     analyze(forOp.getRegion());
     return;
@@ -3115,7 +3172,8 @@ void ScopeClaims::analyze(Operation *op) {
 
   if (auto par = dyn_cast<scf::ParallelOp>(op)) {
     analyze(par.getRegion());
-    if (std::optional<unsigned> k = getSoleTokenIndex(par.getInitVals()))
+    std::optional<unsigned> k = getSoleTokenIndex(par.getInitVals());
+    if (k && joinsBoth(par, *k))
       set(par.getResult(*k), closure(par.getInitVals()[*k]));
     return;
   }

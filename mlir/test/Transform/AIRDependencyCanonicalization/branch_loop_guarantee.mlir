@@ -112,3 +112,58 @@ func.func @parallel_and_repeat() {
   %z = air.wait_all async [%t1, %p, %p]
   return
 }
+
+// A reduction that does not wait for its arguments: the loop's token need not
+// wait for its initial token, so %3 keeps %1.
+// CHECK-LABEL: func.func @parallel_reduce_not_joining
+// CHECK: %[[T1:.*]] = air.wait_all async [%{{.*}}]
+// CHECK: %[[PAR:.*]] = scf.parallel
+// CHECK: air.wait_all async [%[[T1]], %[[PAR]]]
+func.func @parallel_reduce_not_joining() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %t0 = air.wait_all async
+  %t1 = air.wait_all async [%t0]
+  %p = scf.parallel (%i) = (%c0) to (%c4) step (%c1) init (%t1) -> !air.async.token {
+    %x = air.wait_all async
+    scf.reduce(%x : !air.async.token) {
+    ^bb0(%l: !air.async.token, %r: !air.async.token):
+      %j = air.wait_all async
+      scf.reduce.return %j : !air.async.token
+    }
+  }
+  %z = air.wait_all async [%t1, %p]
+  return
+}
+
+// In a loop analysed twice (its yield does not wait for the iteration
+// argument), %v is computed from %w, defined in a later block. %w's claim from
+// the first analysis (through %arg1, %1) must not reach %z: %z keeps %1.
+// CHECK-LABEL: func.func @blocks_out_of_order
+// CHECK: %[[T1:.*]] = air.wait_all async [%{{.*}}]
+// CHECK: scf.execute_region
+// CHECK: %[[V:.*]] = air.wait_all async [%{{.*}}]
+// CHECK-NEXT: air.wait_all async [%[[V]], %[[T1]]]
+func.func @blocks_out_of_order() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %t0 = air.wait_all async
+  %t1 = air.wait_all async [%t0]
+  %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%a = %t1) -> (!air.async.token) {
+    %e = scf.execute_region -> !air.async.token {
+      cf.br ^bb2
+    ^bb1:
+      %v = air.wait_all async [%w]
+      %z = air.wait_all async [%v, %t1]
+      scf.yield %z : !air.async.token
+    ^bb2:
+      %w = air.wait_all async [%a]
+      cf.br ^bb1
+    }
+    %y = air.wait_all async
+    scf.yield %y : !air.async.token
+  }
+  return
+}
