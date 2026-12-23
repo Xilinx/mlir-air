@@ -9842,6 +9842,13 @@ public:
         if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
           if (infiniteBDLoopMode)
             iterating = foldIteratingChain(bd_ops);
+        // (fills with counts of their own are BDs of their own)
+        if (iterating && llvm::any_of(bd_ops, [](Operation *op) {
+              auto mc = cast<air::MemcpyInterface>(op);
+              return mc.getDstMemref() &&
+                     air::getFillLockCounts(mc.getDstMemref()).has_value();
+            }))
+          iterating.reset();
         // (only an iteration the target encodes: else the chain as it is)
         if (iterating) {
           auto tileType = tile.getTileType();
@@ -10029,9 +10036,22 @@ public:
           std::optional<int64_t> lockCount;
           if (dmaAlloc.heldLockBuffers.contains(bufOp))
             lockCount = holds ? ownCount : 1;
+          // Fills read different numbers of times each count their own reads;
+          // the write lock starts at the last fill's.
+          std::optional<std::pair<int64_t, int64_t>> fillCounts;
+          if (dir == AIE::DMAChannelDir::S2MM && !lockCount)
+            if (auto fc = air::getFillLockCounts(memcpyOp.getDstMemref())) {
+              auto it = fc->prevOwn.find(memcpyOp.getOperation());
+              if (it != fc->prevOwn.end()) {
+                fillCounts = it->second;
+                locks.value().second.setInit(
+                    static_cast<int32_t>(fc->writeLockInit));
+              }
+            }
           auto newBD = generateDmaBd<bufferOpTy>(
               loc, dir, locks.value(), tile, targetModel, bd, memcpyOp,
-              bufferOp.value(), chan, lockRaceConditionFixV2, lockCount);
+              bufferOp.value(), chan, lockRaceConditionFixV2, lockCount,
+              fillCounts);
           // Attribute task_id is necessary to ensure that BDs do not get shared
           // across tasks, otherwise MLIR may fold BDs and cause BD sharing
           // across tasks.
@@ -10139,13 +10159,14 @@ public:
   }
 
   template <typename bufferOpTy>
-  FailureOr<AIE::DMABDOp>
-  generateDmaBd(mlir::Location loc, AIE::DMAChannelDir dir,
-                std::pair<AIE::LockOp, AIE::LockOp> locks, AIE::TileLike tile,
-                const AIE::AIETargetModel &targetModel, Block *bd,
-                air::MemcpyInterface memcpyOp, bufferOpTy bufferOp, int chan,
-                bool lockRaceConditionFixV2 = false,
-                std::optional<int64_t> lockCount = std::nullopt) {
+  FailureOr<AIE::DMABDOp> generateDmaBd(
+      mlir::Location loc, AIE::DMAChannelDir dir,
+      std::pair<AIE::LockOp, AIE::LockOp> locks, AIE::TileLike tile,
+      const AIE::AIETargetModel &targetModel, Block *bd,
+      air::MemcpyInterface memcpyOp, bufferOpTy bufferOp, int chan,
+      bool lockRaceConditionFixV2 = false,
+      std::optional<int64_t> lockCount = std::nullopt,
+      std::optional<std::pair<int64_t, int64_t>> fillCounts = std::nullopt) {
     bool UsesSemaphoreLocks =
         targetModel.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks);
     bool isMM2S = (dir == AIE::DMAChannelDir::MM2S);
@@ -10211,6 +10232,13 @@ public:
         lockAqValue = refeedN;
         lockRelValue = refeedN;
       }
+    }
+    // A fill of a buffer whose fills are read different numbers of times
+    // (air::getFillLockCounts): wait for the previous fill's reads, enable its
+    // own.
+    if (fillCounts && UsesSemaphoreLocks && !isMM2S) {
+      lockAqValue = fillCounts->first;
+      lockRelValue = fillCounts->second;
     }
     auto ndcpy = cast<air::MemcpyInterface>(memcpyOp);
 

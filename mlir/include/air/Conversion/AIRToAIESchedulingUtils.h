@@ -132,6 +132,20 @@ std::vector<AIE::BDDimLayoutAttr>
 getWrapsAndStrides(ArrayRef<OpFoldResult> memcpy_sizes,
                    ArrayRef<OpFoldResult> memcpy_strides, MLIRContext *ctx);
 
+// Fills of an L2 buffer that are read different numbers of times: a buffer
+// filled by several transfers in program order, each fill read by the transfers
+// that run between it and the next fill (loop trip counts included). With equal
+// counts the buffer's counted lock pair (getLockValuePair) is right and this
+// returns nullopt. Otherwise each fill takes the previous fill's reads from the
+// write lock and gives its own to the read lock, and the write lock starts at
+// the last fill's reads (the first fill waits for nothing). `prevOwn` maps each
+// filling transfer to (reads of the fill before it, its own reads).
+struct FillLockCounts {
+  llvm::DenseMap<Operation *, std::pair<int64_t, int64_t>> prevOwn;
+  int64_t writeLockInit = 0;
+};
+std::optional<FillLockCounts> getFillLockCounts(Value buffer_memref);
+
 std::pair<int64_t, int64_t>
 getLockValuePair(const AIE::AIETargetModel &targetModel, Value buffer_memref);
 

@@ -260,7 +260,26 @@ static bool dmasMappedToEquivalentBDs(air::DmaMemcpyNdOp dmaA,
       dmaA, dmaB, OperationEquivalence::IgnoreLocations);
 }
 
+// The (previous, own) read counts of a transfer that fills a buffer whose
+// fills are read different numbers of times (getFillLockCounts), or nullopt.
+static std::optional<std::pair<int64_t, int64_t>> fillCountsOf(Operation *op) {
+  auto mc = dyn_cast_if_present<air::MemcpyInterface>(op);
+  if (!mc || !mc.getDstMemref())
+    return std::nullopt;
+  auto counts = air::getFillLockCounts(mc.getDstMemref());
+  if (!counts)
+    return std::nullopt;
+  auto it = counts->prevOwn.find(op);
+  if (it == counts->prevOwn.end())
+    return std::nullopt;
+  return it->second;
+}
+
 bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
+  // Two fills read different numbers of times take different lock counts, so
+  // they cannot share a BD.
+  if (opA != opB && fillCountsOf(opA) != fillCountsOf(opB))
+    return false;
   if (auto chanA = dyn_cast_if_present<air::ChannelInterface>(opA))
     if (auto chanB = dyn_cast_if_present<air::ChannelInterface>(opB))
       return chansMappedToEquivalentBDs(chanA, chanB);
@@ -811,6 +830,134 @@ static int countOnOnePath(ArrayRef<Operation *> ops, Operation *scope) {
     plain += alike ? most : all;
   }
   return plain;
+}
+
+// The transfers on `buf` in program order, each with the number of times it
+// runs per run of the outermost region that holds them all. A loop without a
+// fill in it contributes its reads times its trip count; a loop with one is
+// unrolled. Fails on anything else that repeats or branches around them.
+namespace {
+struct FillItem {
+  Operation *op;
+  int64_t times;
+};
+} // namespace
+static LogicalResult linearizeFills(Block &block,
+                                    const llvm::DenseSet<Operation *> &writers,
+                                    const llvm::DenseSet<Operation *> &readers,
+                                    SmallVector<FillItem> &out) {
+  for (Operation &op : block) {
+    if (writers.contains(&op) || readers.contains(&op)) {
+      out.push_back({&op, 1});
+      continue;
+    }
+    if (op.getNumRegions() == 0)
+      continue;
+    bool holds = false;
+    op.walk([&](Operation *o) {
+      holds |= writers.contains(o) || readers.contains(o);
+    });
+    if (!holds)
+      continue;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto lb = getConstantIntValue(loop.getLowerBound());
+      auto ub = getConstantIntValue(loop.getUpperBound());
+      auto st = getConstantIntValue(loop.getStep());
+      if (!lb || !ub || !st || *st <= 0)
+        return failure();
+      int64_t trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      SmallVector<FillItem> body;
+      if (failed(linearizeFills(*loop.getBody(), writers, readers, body)))
+        return failure();
+      bool fills = llvm::any_of(
+          body, [&](const FillItem &i) { return writers.contains(i.op); });
+      if (!fills) {
+        for (FillItem i : body)
+          out.push_back({i.op, i.times * trips});
+      } else {
+        if (trips * static_cast<int64_t>(body.size()) > 65536)
+          return failure();
+        for (int64_t t = 0; t < trips; t++)
+          out.append(body.begin(), body.end());
+      }
+      continue;
+    }
+    // A plain nesting (one region, one block, run once): look through it.
+    if (isa<scf::IfOp, scf::IndexSwitchOp, scf::WhileOp, scf::ParallelOp>(op) ||
+        op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
+      return failure();
+    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out)))
+      return failure();
+  }
+  return success();
+}
+
+std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
+  auto ty = dyn_cast<MemRefType>(buffer_memref.getType());
+  if (!ty || !air::isL2(ty))
+    return std::nullopt;
+  llvm::DenseSet<Operation *> writers, readers;
+  for (Operation *user : buffer_memref.getUsers()) {
+    auto mc = dyn_cast<air::MemcpyInterface>(user);
+    if (!mc)
+      continue;
+    if (mc.getDstMemref() == buffer_memref)
+      writers.insert(user);
+    else if (mc.getSrcMemref() == buffer_memref)
+      readers.insert(user);
+  }
+  if (writers.size() < 2 || readers.empty())
+    return std::nullopt;
+  // The innermost op holding every transfer on the buffer.
+  Operation *any = *writers.begin();
+  Operation *scope = any->getParentOp();
+  auto holdsAll = [&](Operation *s) {
+    for (auto *set : {&writers, &readers})
+      for (Operation *o : *set)
+        if (!s->isProperAncestor(o))
+          return false;
+    return true;
+  };
+  while (scope && !holdsAll(scope))
+    scope = scope->getParentOp();
+  if (!scope || scope->getNumRegions() != 1 ||
+      !scope->getRegion(0).hasOneBlock())
+    return std::nullopt;
+  SmallVector<FillItem> seq;
+  if (failed(
+          linearizeFills(scope->getRegion(0).front(), writers, readers, seq)))
+    return std::nullopt;
+  // Reads of each fill: the reads after it, up to the next fill; the reads
+  // before the first fill belong to the last (the chain is circular).
+  SmallVector<std::pair<Operation *, int64_t>> fills;
+  int64_t lead = 0;
+  for (FillItem i : seq) {
+    if (writers.contains(i.op))
+      fills.push_back({i.op, 0});
+    else if (fills.empty())
+      lead += i.times;
+    else
+      fills.back().second += i.times;
+  }
+  if (fills.size() < 2)
+    return std::nullopt;
+  fills.back().second += lead;
+  if (llvm::all_of(fills,
+                   [&](auto &f) { return f.second == fills.front().second; }))
+    return std::nullopt;
+  if (llvm::any_of(fills, [](auto &f) { return f.second <= 0; }))
+    return std::nullopt;
+  FillLockCounts out;
+  for (size_t k = 0; k < fills.size(); k++) {
+    int64_t prev = fills[(k + fills.size() - 1) % fills.size()].second;
+    auto counts = std::make_pair(prev, fills[k].second);
+    auto [it, inserted] = out.prevOwn.try_emplace(fills[k].first, counts);
+    // One transfer, one BD: it must fill with the same counts every time.
+    if (!inserted && it->second != counts)
+      return std::nullopt;
+  }
+  out.writeLockInit = fills.back().second;
+  return out;
 }
 
 std::pair<int64_t, int64_t>
