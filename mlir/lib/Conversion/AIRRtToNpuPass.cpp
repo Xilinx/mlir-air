@@ -4780,6 +4780,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto device = seq->getParentOfType<AIE::DeviceOp>();
       if (!device)
         return;
+      bool multiWave = deviceHasMultiIterLaunch(device);
 
       // A feed whose position is already load-bearing is left alone, and fences
       // the burst it sits in: the paced/coalesced feeds are bounded by
@@ -4970,8 +4971,21 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             deepestDrain = std::max<unsigned>(deepestDrain, kv.second.size());
           bool weaveDrains = deepestDrain > burstLimit;
           if (rounds <= burstLimit && !weaveDrains && !readsBack &&
-              midDrains.empty())
+              midDrains.empty()) {
+            // Every task of the burst fits its channel's queue and nothing in
+            // it waits, so the control program issues all of it without
+            // blocking: the leading drains are running before anything at or
+            // after the fence either way. Issue them after the feeds, so the
+            // cores' first inputs do not queue behind the configuration of
+            // every output. A sequence of several waves keeps each wave's
+            // outputs ahead of its feeds (see the per-wave hoist).
+            if (trailing.empty() && !multiWave)
+              for (const Unit &u : drains) {
+                u.cfg->moveBefore(fence);
+                u.start->moveBefore(fence);
+              }
             return;
+          }
 
           // Preserve peer feeds that the channel-index weave issued before
           // each pacing wait. An awaiting peer originally after the paced task
