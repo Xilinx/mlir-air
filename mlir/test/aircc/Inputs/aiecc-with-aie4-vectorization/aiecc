@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for an aiecc with the AIE4 Vector->AIEVec lowering: lists the
+# option in --help and accepts any compile.
+if [ "$1" = "--help" ]; then
+  echo "  --enable-aie4-vectorization - Lower an AIE4 device's vector code to AIEVec"
+fi
+exit 0

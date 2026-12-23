@@ -142,20 +142,13 @@ static cl::opt<bool> noXbridge("no-xbridge", cl::desc("Link using peano"),
 static cl::opt<bool> xchesscc("xchesscc", cl::desc("Compile using xchesscc"),
                               cl::init(false), cl::cat(airCompilerOptions));
 
-// mlir-aie builds with the AIE4 Vector->AIEVec lowering ship its headers.
-#if __has_include("aie/Dialect/AIEVec/Transforms/AIE4Staging.h")
-static constexpr bool hasAIE4Vectorization = true;
-#else
-static constexpr bool hasAIE4Vectorization = false;
-#endif
-
-// On by default for AIE4 when mlir-aie has the lowering, which most vector
-// code needs; --enable-aie4-vectorization=false turns it off.
+// On by default for AIE4 when aiecc has the lowering, which most vector code
+// needs; --enable-aie4-vectorization=false turns it off.
 static cl::opt<bool> enableAIE4Vectorization(
     "enable-aie4-vectorization",
     cl::desc("Run mlir-aie's Vector->AIEVec lowering for AIE4 targets "
-             "(default on for npu3 where mlir-aie has it)"),
-    cl::init(hasAIE4Vectorization), cl::cat(airCompilerOptions));
+             "(default on for npu3 when aiecc has it)"),
+    cl::init(true), cl::cat(airCompilerOptions));
 
 static cl::opt<bool> noXchesscc("no-xchesscc", cl::desc("Compile using peano"),
                                 cl::init(false), cl::cat(airCompilerOptions));
@@ -689,6 +682,16 @@ static LogicalResult runCommandCaptureOutput(ArrayRef<std::string> command,
     return failure();
   }
   return success();
+}
+
+/// Whether this aiecc takes --enable-aie4-vectorization. mlir-aie added the
+/// option together with the lowering it turns on, so the aiecc's own --help
+/// tells whether the lowering is there.
+static bool aieccHasAIE4Vectorization(StringRef aiecc) {
+  std::string help;
+  if (failed(runCommandCaptureOutput({aiecc.str(), "--help"}, help)))
+    return false;
+  return StringRef(help).contains("--enable-aie4-vectorization");
 }
 
 /// Run a single pass (wrapped in builtin.module) and save debug IR.
@@ -1541,15 +1544,20 @@ static LogicalResult runAieCompilation() {
   if (allowDeadlockProneRouting)
     aieccCmd.push_back("--allow-deadlock-prone-routing");
 
-  // Refused on other targets, where it would do nothing.
+  // Refused on other targets, where it would do nothing. On AIE4 without the
+  // lowering in aiecc, the default quietly stays off and an explicit request
+  // is an error.
   if (isAIE4) {
-    if (enableAIE4Vectorization && !hasAIE4Vectorization) {
-      llvm::errs() << "Error: --enable-aie4-vectorization needs an mlir-aie "
-                      "with the AIE4 Vector->AIEVec lowering.\n";
-      return failure();
+    if (enableAIE4Vectorization) {
+      if (aieccHasAIE4Vectorization(*aiecc)) {
+        aieccCmd.push_back("--enable-aie4-vectorization");
+      } else if (enableAIE4Vectorization.getNumOccurrences()) {
+        llvm::errs() << "Error: --enable-aie4-vectorization needs an aiecc "
+                        "with the AIE4 Vector->AIEVec lowering, and "
+                     << *aiecc << " does not have it.\n";
+        return failure();
+      }
     }
-    if (enableAIE4Vectorization)
-      aieccCmd.push_back("--enable-aie4-vectorization");
   } else if (enableAIE4Vectorization.getNumOccurrences() &&
              enableAIE4Vectorization) {
     llvm::errs() << "Error: --enable-aie4-vectorization applies to AIE4 "
