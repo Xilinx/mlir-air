@@ -1342,6 +1342,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#airchannelstream_get-xilinxairchannelstreamgetop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.channel.stream_get (xilinx::air::ChannelStreamGetOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#airchannelstream_put-xilinxairchannelstreamputop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.channel.stream_put (xilinx::air::ChannelStreamPutOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#aircustom-xilinxaircustomop" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1556,6 +1578,17 @@
     <span class="md-ellipsis">
       
         AsyncTokenType
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#streamtype" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        StreamType
       
     </span>
   </a>
@@ -1987,6 +2020,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#airchannelstream_get-xilinxairchannelstreamgetop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.channel.stream_get (xilinx::air::ChannelStreamGetOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#airchannelstream_put-xilinxairchannelstreamputop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.channel.stream_put (xilinx::air::ChannelStreamPutOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#aircustom-xilinxaircustomop" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2208,6 +2263,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#streamtype" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        StreamType
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#universetype" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2334,6 +2400,11 @@ the <code>gpu_</code> prefix.</p>
   Use DMA engines to send and receive data, with routing performed over a packet-switched network.</li>
 <li><strong>"npu_cascade"</strong>:
   Use processor cores to send and receive data via cascade connections between adjacent tiles.</li>
+<li><strong>"npu_core_stream"</strong>:
+  The herd-side end is a core's stream port, named by <code>air.channel.stream_get</code> or
+  <code>air.channel.stream_put</code> and read or written by the kernel itself. The other end is a
+  DMA put or get on L2 or L3. The core gets no buffer descriptor and no lock for it.
+  A <code>core_port</code> integer attribute pins the port; otherwise ports are handed out in order.</li>
 <li><strong>"npu_mmio"</strong>:
   Use host-side MMIO writes (e.g. <code>aiex.npu.blockwrite</code>) issued from the runtime
   sequence to deliver a constant payload directly into a tile-local L1 buffer.
@@ -2456,7 +2527,7 @@ asynchronous communication where data previously sent by a corresponding
 <a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>%t2 = air.channel.get async [%t1] @chan_1(%dst[%c8, %c0][%c4, %c4][%c1, %c1]) : (memref&lt;16x16xf32&gt;)
 </code></pre></div>
 <p>Traits: <code>AttrSizedOperandSegments</code></p>
-<p>Interfaces: <code>MemoryEffectOpInterface (MemoryEffectOpInterface)</code>, <code>TilingInterface</code>, <code>air_AsyncOpInterface</code>, <code>air_ChannelInterface</code>, <code>air_MemcpyInterface</code></p>
+<p>Interfaces: <code>MemoryEffectOpInterface (MemoryEffectOpInterface)</code>, <code>TilingInterface</code>, <code>air_AsyncOpInterface</code>, <code>air_ChannelEndInterface</code>, <code>air_ChannelInterface</code>, <code>air_MemcpyInterface</code></p>
 <p>Effects: <code>MemoryEffects::Effect{MemoryEffects::Read on ::mlir::SideEffects::DefaultResource, MemoryEffects::Write on ::mlir::SideEffects::DefaultResource}</code></p>
 <p><strong>Attributes:</strong></p>
 <table>
@@ -2643,7 +2714,7 @@ communication between producer and consumer operations. It is typically paired w
 <a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>    {pad_before = array&lt;i32: 2&gt;, pad_after = array&lt;i32: 1&gt;} : (memref&lt;16xi32&gt;)
 </code></pre></div>
 <p>Traits: <code>AttrSizedOperandSegments</code></p>
-<p>Interfaces: <code>MemoryEffectOpInterface (MemoryEffectOpInterface)</code>, <code>TilingInterface</code>, <code>air_AsyncOpInterface</code>, <code>air_ChannelInterface</code>, <code>air_MemcpyInterface</code></p>
+<p>Interfaces: <code>MemoryEffectOpInterface (MemoryEffectOpInterface)</code>, <code>TilingInterface</code>, <code>air_AsyncOpInterface</code>, <code>air_ChannelEndInterface</code>, <code>air_ChannelInterface</code>, <code>air_MemcpyInterface</code></p>
 <p>Effects: <code>MemoryEffects::Effect{MemoryEffects::Read on ::mlir::SideEffects::DefaultResource, MemoryEffects::Write on ::mlir::SideEffects::DefaultResource}</code></p>
 <p><strong>Attributes:</strong></p>
 <table>
@@ -2710,6 +2781,104 @@ communication between producer and consumer operations. It is typically paired w
 </tr>
 </tbody>
 </table>
+<h3 id="airchannelstream_get-xilinxairchannelstreamgetop"><code>air.channel.stream_get</code> (xilinx::air::ChannelStreamGetOp)<a class="headerlink" href="#airchannelstream_get-xilinxairchannelstreamgetop" title="Permanent link">&para;</a></h3>
+<p><em>A core's input stream port, the receiving end of a channel.</em></p>
+<p>Syntax:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>operation ::= `air.channel.stream_get` $chan_name `[` $indices `]` attr-dict `:` type($stream)
+</code></pre></div>
+<p>Inside an <code>air.herd</code>, names this core's end of an <code>npu_core_stream</code>
+channel: one of the core's input stream ports. It moves no data. The
+result is passed to a kernel, which reads the port itself; lowering
+replaces it with the port number as an <code>i32</code>.</p>
+<p>The sending end is an ordinary <code>air.channel.put</code> on an L2 or L3 memref.
+There is no lock on the core's side: the stream's backpressure is the
+only synchronization, so the kernel must read exactly what the put sends.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>%w = air.channel.stream_get @weights[%tx, %ty] : !air.stream
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>func.call @kernel(%a, %w) : (memref&lt;32x256xi8, 2&gt;, !air.stream) -&gt; ()
+</code></pre></div>
+<p>Interfaces: <code>air_ChannelEndInterface</code></p>
+<p><strong>Attributes:</strong></p>
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>chan_name</code></td><td>::mlir::FlatSymbolRefAttr</td><td>flat symbol reference attribute</td></tr>
+</table>
+
+<p><strong>Operands:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Operand</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>indices</code></td>
+<td>variadic of index</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Results:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Result</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>stream</code></td>
+<td>core stream port type</td>
+</tr>
+</tbody>
+</table>
+<h3 id="airchannelstream_put-xilinxairchannelstreamputop"><code>air.channel.stream_put</code> (xilinx::air::ChannelStreamPutOp)<a class="headerlink" href="#airchannelstream_put-xilinxairchannelstreamputop" title="Permanent link">&para;</a></h3>
+<p><em>A core's output stream port, the sending end of a channel.</em></p>
+<p>Syntax:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>operation ::= `air.channel.stream_put` $chan_name `[` $indices `]` attr-dict `:` type($stream)
+</code></pre></div>
+<p>Inside an <code>air.herd</code>, names this core's output stream port as the sending
+end of an <code>npu_core_stream</code> channel. The kernel writes the port; the
+receiving end is an ordinary <code>air.channel.get</code> on an L2 or L3 memref. See
+<code>air.channel.stream_get</code>.</p>
+<p>Interfaces: <code>air_ChannelEndInterface</code></p>
+<p><strong>Attributes:</strong></p>
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>chan_name</code></td><td>::mlir::FlatSymbolRefAttr</td><td>flat symbol reference attribute</td></tr>
+</table>
+
+<p><strong>Operands:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Operand</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>indices</code></td>
+<td>variadic of index</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Results:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Result</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>stream</code></td>
+<td>core stream port type</td>
+</tr>
+</tbody>
+</table>
 <h3 id="aircustom-xilinxaircustomop"><code>air.custom</code> (xilinx::air::CustomOp)<a class="headerlink" href="#aircustom-xilinxaircustomop" title="Permanent link">&para;</a></h3>
 <p><em>A handle to a user-customized op</em></p>
 <p>A placeholder operation for a user-customized op. With user-specified 
@@ -2760,16 +2929,16 @@ performance with this op in place.</p>
 <h3 id="airdma_memcpy_nd-xilinxairdmamemcpyndop"><code>air.dma_memcpy_nd</code> (xilinx::air::DmaMemcpyNdOp)<a class="headerlink" href="#airdma_memcpy_nd-xilinxairdmamemcpyndop" title="Permanent link">&para;</a></h3>
 <p><em>Dma operator</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>operation ::= `air.dma_memcpy_nd` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies)
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>              `(` $dst ``
-<a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>              custom&lt;DynamicIndexList&gt;($dynamic_dst_offsets, $static_dst_offsets)
-<a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>              custom&lt;DynamicIndexList&gt;($dynamic_dst_sizes, $static_dst_sizes)
-<a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>              custom&lt;DynamicIndexList&gt;($dynamic_dst_strides, $static_dst_strides) `,`
-<a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>              $src ``
-<a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a>              custom&lt;DynamicIndexList&gt;($dynamic_src_offsets, $static_src_offsets)
-<a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a>              custom&lt;DynamicIndexList&gt;($dynamic_src_sizes, $static_src_sizes)
-<a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a>              custom&lt;DynamicIndexList&gt;($dynamic_src_strides, $static_src_strides) `)`
-<a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a>              attr-dict `:` `(` type($dst) `,` type($src) `)`
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>operation ::= `air.dma_memcpy_nd` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies)
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>              `(` $dst ``
+<a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>              custom&lt;DynamicIndexList&gt;($dynamic_dst_offsets, $static_dst_offsets)
+<a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a>              custom&lt;DynamicIndexList&gt;($dynamic_dst_sizes, $static_dst_sizes)
+<a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a>              custom&lt;DynamicIndexList&gt;($dynamic_dst_strides, $static_dst_strides) `,`
+<a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>              $src ``
+<a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a>              custom&lt;DynamicIndexList&gt;($dynamic_src_offsets, $static_src_offsets)
+<a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a>              custom&lt;DynamicIndexList&gt;($dynamic_src_sizes, $static_src_sizes)
+<a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a>              custom&lt;DynamicIndexList&gt;($dynamic_src_strides, $static_src_strides) `)`
+<a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a>              attr-dict `:` `(` type($dst) `,` type($src) `)`
 </code></pre></div>
 <p>N-dimensional strided bulk copy between two memrefs.</p>
 <p>Optional <code>src_rank</code> / <code>dst_rank</code> integer attributes name a peer rank in the
@@ -2861,8 +3030,8 @@ dma-to-mgpu</code>); this PR introduces only the IR surface and verifier rules.<
 <h3 id="airexecute-xilinxairexecuteop"><code>air.execute</code> (xilinx::air::ExecuteOp)<a class="headerlink" href="#airexecute-xilinxairexecuteop" title="Permanent link">&para;</a></h3>
 <p><em>Asynchronous code region</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>operation ::= `air.execute` (` ``[` $async_dependencies^ `]`)?
-<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>              (`-&gt;` `(` type($results)^ `)`)? regions attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>operation ::= `air.execute` (` ``[` $async_dependencies^ `]`)?
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>              (`-&gt;` `(` type($results)^ `)`)? regions attr-dict
 </code></pre></div>
 <p>Defines a code region to be dispatched asynchronously at runtime. All operations in
 the region must be executed sequentially.</p>
@@ -2905,7 +3074,7 @@ the region must be executed sequentially.</p>
 <h3 id="airexecute_terminator-xilinxairexecuteterminatorop"><code>air.execute_terminator</code> (xilinx::air::ExecuteTerminatorOp)<a class="headerlink" href="#airexecute_terminator-xilinxairexecuteterminatorop" title="Permanent link">&para;</a></h3>
 <p><em>Terminator for air execute.</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>operation ::= `air.execute_terminator` attr-dict ($results^ `:` type($results))?
+<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>operation ::= `air.execute_terminator` attr-dict ($results^ `:` type($results))?
 </code></pre></div>
 <p>A terminator operation for code regions that appear in the body of
 <code>air.execute</code> operation. The operation takes variable number of
@@ -2982,7 +3151,7 @@ match the signature of the <code>air.execute</code> that contains the operation.
 <h3 id="airherd_terminator-xilinxairherdterminatorop"><code>air.herd_terminator</code> (xilinx::air::HerdTerminatorOp)<a class="headerlink" href="#airherd_terminator-xilinxairherdterminatorop" title="Permanent link">&para;</a></h3>
 <p><em>Terminator for air herd regions.</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>operation ::= `air.herd_terminator` attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>operation ::= `air.herd_terminator` attr-dict
 </code></pre></div>
 <p>A terminator operation for the body of <code>air.herd</code> operations.
 <code>air.herd</code> operations are not expected to return any value so the
@@ -3042,7 +3211,7 @@ terminator takes no operands.</p>
 <h3 id="airlaunch_terminator-xilinxairlaunchterminatorop"><code>air.launch_terminator</code> (xilinx::air::LaunchTerminatorOp)<a class="headerlink" href="#airlaunch_terminator-xilinxairlaunchterminatorop" title="Permanent link">&para;</a></h3>
 <p><em>Terminator for <code>air.launch</code>.</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>operation ::= `air.launch_terminator` attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>operation ::= `air.launch_terminator` attr-dict
 </code></pre></div>
 <p>A terminator operation for the body of <code>air.launch</code> operations.
 <code>air.launch</code> operations are not expected to return any value so the
@@ -3113,7 +3282,7 @@ physical pool from which rank instances are scheduled.</p>
 <h3 id="airrank_terminator-xilinxairrankterminatorop"><code>air.rank_terminator</code> (xilinx::air::RankTerminatorOp)<a class="headerlink" href="#airrank_terminator-xilinxairrankterminatorop" title="Permanent link">&para;</a></h3>
 <p><em>Terminator for <code>air.rank</code>.</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>operation ::= `air.rank_terminator` attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>operation ::= `air.rank_terminator` attr-dict
 </code></pre></div>
 <p>A terminator operation for the body of <code>air.rank</code> operations.
 <code>air.rank</code> operations are not expected to return any value so the
@@ -3173,7 +3342,7 @@ terminator takes no operands.</p>
 <h3 id="airsegment_terminator-xilinxairsegmentterminatorop"><code>air.segment_terminator</code> (xilinx::air::SegmentTerminatorOp)<a class="headerlink" href="#airsegment_terminator-xilinxairsegmentterminatorop" title="Permanent link">&para;</a></h3>
 <p><em>Terminator for air segment regions.</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>operation ::= `air.segment_terminator` attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>operation ::= `air.segment_terminator` attr-dict
 </code></pre></div>
 <p>A terminator operation for the body of <code>air.segment</code> operations.
 <code>air.segment</code> operations are not expected to return any value so the
@@ -3184,8 +3353,8 @@ terminator takes no operands.</p>
 <h3 id="airtranslate-xilinxairtranslateop"><code>air.translate</code> (xilinx::air::TranslateOp)<a class="headerlink" href="#airtranslate-xilinxairtranslateop" title="Permanent link">&para;</a></h3>
 <p><em>Re-express a symmetric-heap memref in another rank's address space</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>operation ::= `air.translate` $source `,` $from_rank `,` $to_rank `,` $heap_bases
-<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>              attr-dict `:` type($source) `,` type($heap_bases)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>operation ::= `air.translate` $source `,` $from_rank `,` $to_rank `,` $heap_bases
+<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>              attr-dict `:` type($source) `,` type($heap_bases)
 </code></pre></div>
 <p>Produces a memref of the same type as <code>$source</code> whose underlying
 pointer references the corresponding allocation on <code>$to_rank</code>. The
@@ -3253,7 +3422,7 @@ is undefined.</p>
 <h3 id="airuniversealloc-xilinxairuniverseallocop"><code>air.universe.alloc</code> (xilinx::air::UniverseAllocOp)<a class="headerlink" href="#airuniversealloc-xilinxairuniverseallocop" title="Permanent link">&para;</a></h3>
 <p><em>Allocate a universe of devices</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>operation ::= `air.universe.alloc` `(` $capacity `)` attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>operation ::= `air.universe.alloc` `(` $capacity `)` attr-dict
 </code></pre></div>
 <p>Creates an <code>!air.universe</code> value representing a bounded pool of
 <code>capacity</code> devices or hosts. The universe value is consumed by
@@ -3295,7 +3464,7 @@ are scheduled.</p>
 <h3 id="airwait_all-xilinxairwaitallop"><code>air.wait_all</code> (xilinx::air::WaitAllOp)<a class="headerlink" href="#airwait_all-xilinxairwaitallop" title="Permanent link">&para;</a></h3>
 <p><em>Wait for all operator</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>operation ::= `air.wait_all` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies) attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>operation ::= `air.wait_all` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies) attr-dict
 </code></pre></div>
 <p>Wait for all async tokens before preceding.</p>
 <p>Interfaces: <code>air_AsyncOpInterface</code></p>
@@ -3337,6 +3506,9 @@ are scheduled.</p>
 <h3 id="asynctokentype">AsyncTokenType<a class="headerlink" href="#asynctokentype" title="Permanent link">&para;</a></h3>
 <p><em>Token that orders asynchronous AIR operations</em></p>
 <p>Syntax: <code>!air.async.token</code></p>
+<h3 id="streamtype">StreamType<a class="headerlink" href="#streamtype" title="Permanent link">&para;</a></h3>
+<p><em>Stream port of a core, the herd-side end of a core stream channel</em></p>
+<p>Syntax: <code>!air.stream</code></p>
 <h3 id="universetype">UniverseType<a class="headerlink" href="#universetype" title="Permanent link">&para;</a></h3>
 <p><em>Bounded pool of devices or hosts that air.rank runs on</em></p>
 <p>Syntax: <code>!air.universe</code></p>
