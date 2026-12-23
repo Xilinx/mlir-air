@@ -10,7 +10,7 @@
 // CHECK-DAG: %[[P1:.*]] = aie.lock(%{{.*}}tile_0_2, 1) {init = 0 : i32}
 // CHECK-DAG: %[[Q0:.*]] = aie.lock(%{{.*}}tile_0_2, 2) {init = 1 : i32}
 // CHECK-DAG: %[[Q1:.*]] = aie.lock(%{{.*}}tile_0_2, 3) {init = 0 : i32}
-// CHECK-DAG: %[[S1:.*]] = aie.lock(%{{.*}}tile_0_2, 5) {init = 0 : i32}
+// CHECK-DAG: %[[S1:.*]] = aie.lock(%{{.*}}tile_0_2, 4) {init = 0 : i32}
 // CHECK: aie.mem(
 // CHECK: aie.dma_start(MM2S, 0,
 // CHECK: aie.use_lock(%[[S1]], AcquireGreaterEqual

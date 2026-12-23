@@ -9,7 +9,7 @@
 // CHECK-DAG: %[[T:.*]] = aie.tile(0, 2)
 // CHECK-DAG: %[[FREE:.*]] = aie.lock(%[[T]], 0) {init = 1 : i32}
 // CHECK-DAG: %[[FULL:.*]] = aie.lock(%[[T]], 1) {init = 0 : i32}
-// CHECK-DAG: %[[DONE:.*]] = aie.lock(%[[T]], 3) {init = 0 : i32}
+// CHECK-DAG: %[[DONE:.*]] = aie.lock(%[[T]], 2) {init = 0 : i32}
 // CHECK: aie.mem(%[[T]])
 // CHECK: aie.dma_start(S2MM, 0,
 // CHECK: aie.use_lock(%[[FREE]], AcquireGreaterEqual
