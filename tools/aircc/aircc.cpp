@@ -256,6 +256,15 @@ static cl::opt<bool> allowDeadlockProneRouting(
              "order rules the cycle out"),
     cl::init(false), cl::cat(airCompilerOptions));
 
+static cl::opt<bool> ctrlPktConfigure(
+    "ctrl-pkt-configure",
+    cl::desc("Configure the devices of an npu2 full ELF by control packets "
+             "(aiecc --load-pdi-to-ctrl-pkt, one control multicast across "
+             "the device's columns) instead of PDI loads; the shim inputs "
+             "become packet routes so the control packets can share their "
+             "channels"),
+    cl::init(false), cl::cat(airCompilerOptions));
+
 static cl::opt<bool> useLockRaceConditionFixAuto(
     "use-lock-race-condition-fix-auto",
     cl::desc("Pick a lock race fix per shared L2 buffer: "
@@ -1441,6 +1450,14 @@ static LogicalResult runAieCompilation() {
     os << "}";
   }
 
+  // Control-packet configuration replaces the PDI loads of an npu2 full ELF.
+  bool ctrlPkt = ctrlPktConfigure && outputFormat == OF_elf && !isAIE4;
+  if (ctrlPktConfigure && !ctrlPkt) {
+    llvm::errs() << "Error: --ctrl-pkt-configure needs --output-format=elf "
+                    "on an npu2 device.\n";
+    return failure();
+  }
+
   // Build airrt-to-npu pass
   std::string airrtToNpuPass;
   {
@@ -1480,6 +1497,10 @@ static LogicalResult runAieCompilation() {
       os << ",aie.device(aie-assign-bd-ids)";
     os << "," << airrtToNpuPass;
     os << "," AIR_CANONICALIZE ",cse";
+    os << ",air-l1-bank-placement";
+    if (ctrlPkt)
+      os << ",air-ctrl-pkt-shim-sharing{multicast-span=" << resolvedNumCols
+         << "}";
     os << ")";
   }
 
@@ -1574,8 +1595,14 @@ static LogicalResult runAieCompilation() {
   // not load per-segment PDIs.
   if (outputFormat == OF_elf) {
     aieccCmd.push_back("--get-full-elf");
-    if (!isAIE4)
+    if (ctrlPkt) {
+      aieccCmd.push_back("--load-pdi-to-ctrl-pkt");
+      aieccCmd.push_back("--ctrlpkt-optimize");
+      aieccCmd.push_back("--ctrlpkt-multicast-span=" +
+                         std::to_string(resolvedNumCols));
+    } else if (!isAIE4) {
       aieccCmd.push_back("--expand-load-pdis");
+    }
     aieccCmd.push_back("--full-elf-name=" + elfName.getValue());
     // The scratchpad-parameter lowering runs unconditionally in aiecc; this
     // only asks it to also write the layout out. Without params.txt the host

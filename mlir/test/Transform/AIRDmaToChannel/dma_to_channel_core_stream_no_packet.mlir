@@ -5,11 +5,12 @@
 //
 //===----------------------------------------------------------------------===//
 
-// RUN: air-opt %s -air-dma-to-channel="force-shim-packet-flow=true" 2>/dev/null | FileCheck %s
+// RUN: air-opt %s -air-dma-to-channel="shim-dma-channels-per-col=1" 2>/dev/null | FileCheck %s
 
 // An L3 -> core stream channel loads the shim like any input channel, but its
-// core end is a stream port, so it is never turned into a packet flow; the
-// plain DMA channel beside it is.
+// core end is a stream port, so it is never turned into a packet flow; with
+// two inputs on a column of one shim channel, the plain DMA channel beside it
+// is.
 // CHECK: air.channel @cs [1, 1] {channel_type = "npu_core_stream"}
 // CHECK: air.channel @dma [1, 1] {channel_type = "npu_dma_packet"}
 module {
