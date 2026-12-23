@@ -13,10 +13,12 @@ simulates the result cycle by cycle (`gen/sim3.py`, checked against a numpy mode
 out. For the 64 x 64 x 112 tile it schedules 999 cycles per call against the 896-cycle VMAC bound (90%).
 
 The kernel is emitted as a standalone assembler function (`--obj-asm`) and assembled by Peano, so no inline-asm
-support is needed in the compiler. It follows Peano's AIE2P calling convention (pointers in p0..p2, i32 in r0..r5);
+support is needed in the compiler. It follows Peano's AIE2P calling convention (pointers in p0..p2, i32 in r0..r2);
 the body's scalar registers are moved into argument registers it does not need, so nothing is saved or restored.
-The f32 accumulator is cleared and cast to bf16 in place (round to nearest even) by air.api code: `ops.fill` and
-`ops.cast` on an f32 and a bf16 view (`view_as`) of one L1 byte buffer.
+Its `first` argument (set on a C tile's first K step) puts the zero-accumulator bit into the configuration of each
+accumulation chain's first VMAC, so that step writes C rather than accumulating and C needs no clearing. The f32
+accumulator is cast to bf16 in place (round to nearest even) by air.api code, `ops.cast` on an f32 and a bf16 view
+(`view_as`) of one L1 byte buffer.
 
 ## Dataflow (`gemm.py`)
 

@@ -2,7 +2,8 @@
 """Generator of gemm_stripe, the per-core AIE2P microkernel of ../gemm.py, as a standalone assembler function.
 
 One call accumulates an m x n f32 tile of C with the product of an m x k strip of A and a k x n strip of B
-(--m, --k, --n), all in 8x8 blocks:
+(--m, --k, --n), all in 8x8 blocks; on a tile's first K step (its `first` argument) it writes the product instead,
+so C needs no clearing:
   A  bfp16ebs8 (72 B blocks [m0][k0]), order [m2][k1][m1]: row pairs, then k, then the two rows of a pair
   B  bfp16ebs8 (72 B blocks [n0][k0]), order [n2][k1][n1]
   C  f32, two halves --half elements apart (row m1 = 0 / 1 of each row pair), each [m2][n2][n1][m0][n0]
@@ -337,12 +338,13 @@ class Gen2:
                 eb.append(self.bex[self.brot % len(self.bex)])
                 self.brot += 1
                 self.bstream(seg, eb[-1])
+            conf = "r10" if kt == 0 else "r11"
             for c, (m1, n1) in enumerate(chains):
                 a = acc[c]
                 seg.add(
                     ("vec",),
-                    "vmac.f dm%d, dm%d, %s, %s, r11" % (a, a, ea[m1], eb[n1]),
-                    [(ea[m1], 0), (eb[n1], 0), ("r11", 0)]
+                    "vmac.f dm%d, dm%d, %s, %s, %s" % (a, a, ea[m1], eb[n1], conf),
+                    [(ea[m1], 0), (eb[n1], 0), (conf, 0)]
                     + [("q%d_%d" % (a, q), 3) for q in range(4)],
                     [("q%d_%d" % (a, q), 6) for q in range(4)],
                 )
@@ -452,6 +454,9 @@ class Gen2:
         self.single = R // RU < 2
         setup = Seg()
         setup.add(("lda", "alu", "mv"), "mova r11, #780", [], [("r11", 1)])
+        # r10: the config of a chain's first VMAC, 780 | first (bit 0 zeroes the accumulator it reads): with first
+        # (r2) set, the C tiles loaded ahead of it are ignored and the call writes C instead of accumulating into it
+        setup.add(("alu",), "or r10, r2, r11", [("r2", 0), ("r11", 0)], [("r10", 1)])
         setup.add(("mv",), "mov r12, p0", [("p0", 0)], [("r12", 1)])
         setup.add(("mv",), "mov r13, p1", [("p1", 0)], [("r13", 1)])
         setup.add(("mv",), "mov r14, p2", [("p2", 0)], [("r14", 1)])
@@ -518,6 +523,15 @@ def asm_lines(cfg, uid, cols, strat):
 
 
 def simulate(cfg, cols, strat):
+    """Simulate the call accumulating into C (first = 0) and writing it (first = 1): the second may read no
+    accumulator. Returns the first simulation (its cycle count) and the errors of both.
+    """
+    s, errs = simulate_one(cfg, cols, strat, 0)
+    errs += ["first=1: " + e for e in simulate_one(cfg, cols, strat, 1)[1]]
+    return s, errs
+
+
+def simulate_one(cfg, cols, strat, first):
     AB, BB, CB = 0x10000, 0x20000, 0x40000
     prog, labels = [], {}
     for l in asm_lines(cfg, "UID", cols, strat):
@@ -529,7 +543,7 @@ def simulate(cfg, cols, strat):
         prog.append(l)
     s = Sim(Lay2(cfg, AB, BB, CB))
     init = {"p0": AB, "p1": BB, "p2": CB}
-    errs = s.run(prog, labels, init)
+    errs = s.run(prog, labels, dict(init, r2=first))
     for r in ("p0", "p1", "p2"):
         if s.regs.get(r) != init[r]:
             errs.append("pointer %s not restored" % r)
@@ -542,15 +556,15 @@ def simulate(cfg, cols, strat):
 def obj_text(lines, name="gemm_stripe"):
     """The kernel as a standalone assembler function (no inline asm: stock Peano assembles it to an object).
     Peano's AIE2P calling convention (llvm-aie AIE2PCallingConv.td CSR_AIE2P, and clang output of a probe):
-    gemm_stripe(a, b, cbase, s, stripe, half, m2, n2, k1): pointers in p0, p1, p2, i32 in r0..r5; r8..r15, p6, p7
-    and lr are callee-saved, vector registers are caller-saved; ret lr has 5 delay slots.
-    The body expects p0 = A, p1 = B, p2 = C + s * stripe elements (the C pointer of this strip).
+    gemm_stripe(a, b, cbase, s, stripe, first): pointers in p0, p1, p2, i32 in r0..r2; r8..r15, p6, p7 and lr are
+    callee-saved, vector registers are caller-saved; ret lr has 5 delay slots.
+    The body expects p0 = A, p1 = B, p2 = C + s * stripe elements (the C pointer of this strip), r2 = first: 1 on
+    the first K step of a C tile, whose VMACs then ignore the C they load (C = A B), else 0 (C += A B).
     """
     body = "\n".join(lines).replace("${:uid}", "0")
     reg = r"(?<![\w.])(r\d+|p\d)(?!\w)"
     used = set(re.findall(reg, body))
-    # The arguments other than the three pointers, s and stripe are compile-time constants of the body, so their
-    # registers are free once the glue has run: the body's callee-saved scalars move there and need no save.
+    # r3..r7 hold no argument: the body's callee-saved scalars move to those it does not use and need no save.
     free = [r for r in ["r%d" % i for i in range(2, 8)] if r not in used]
     csr = [r for r in ["r%d" % i for i in range(8, 16)] + ["p6", "p7"] if r in used]
     ren = {r: free.pop(0) for r in csr if r.startswith("r") and free}

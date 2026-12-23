@@ -180,7 +180,7 @@ class Sim:
 
             self.at(T, rp)
             return None
-        if mn in ("add", "mov", "movx", "mova", "movxm", "movs"):
+        if mn in ("add", "or", "mov", "movx", "mova", "movxm", "movs"):
             ops = [x.strip() for x in args.split(",")]
 
             def val(x):
@@ -189,6 +189,8 @@ class Sim:
             def rp(T=T):
                 if mn == "add":
                     v = val(ops[1]) + val(ops[2])
+                elif mn == "or":
+                    v = val(ops[1]) | val(ops[2])
                 else:
                     v = val(ops[1])
                 self.write(T + 1, ops[0], v, desc)
@@ -208,7 +210,8 @@ class Sim:
     def finish_mac(self, T, d, accv, ctx, desc):
         self.vmacs += 1
         s1, s2 = ctx["s1"], ctx["s2"]
-        if ctx["cf"] != 780:
+        # 780: accumulate; 781 (bit 0): the accumulator read is zero, only a chain's first VMAC of a call may
+        if ctx["cf"] not in (780, 781):
             self.err(f'{desc}: vmac config {ctx["cf"]}')
         ok = s1 and s2 and s1[0] == "A" and s2[0] == "B" and s1[2] == s2[2]
         if not ok:
@@ -217,7 +220,9 @@ class Sim:
         else:
             tile, k = (s1[1], s2[1]), s1[2]
             exp = [("acc", tile, q, k) for q in range(4)]
-            if accv != exp:
+            if ctx["cf"] == 781 and k != 0:
+                self.err(f"{desc}: zeroing VMAC at k step {k}")
+            elif ctx["cf"] != 781 and accv != exp:
                 self.err(f"{desc}: acc {accv} expected {exp}")
             res = [("acc", tile, q, k + 1) for q in range(4)]
         for q, v in zip(qregs(d), res):
