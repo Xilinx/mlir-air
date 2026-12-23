@@ -1215,7 +1215,7 @@ def _dominates_here(expr):
     connects back to the DSL. Re-materialising there is correct and cheap: the
     arms are constants, so the second switch is pure and identical.
     """
-    from air.ir import InsertionPoint
+    from air.ir import Block, InsertionPoint
 
     leaves = [leaf for leaf in expr.leaves() if leaf.value is not None]
     if not leaves:
@@ -1223,16 +1223,20 @@ def _dominates_here(expr):
     here = InsertionPoint.current.block
     for leaf in leaves:
         owner = leaf.value.owner
-        block = owner if hasattr(owner, "operations") else owner.parent
-        if block is None:
-            continue
+        # A block argument's owner is its block; an op result's is the op,
+        # whose containing block is what dominance is decided by.
+        block = owner if isinstance(owner, Block) else owner.operation.block
         seen, cursor = False, here
-        while cursor is not None:
+        while True:
             if cursor == block:
                 seen = True
                 break
-            parent = cursor.owner  # the op the block belongs to
-            cursor = parent.parent.block if parent is not None else None
+            # Up to the block holding the op this block belongs to; a
+            # top-level op has none.
+            op = cursor.owner.operation
+            if op.parent is None:
+                break
+            cursor = op.block
         if not seen:
             return False
     return True

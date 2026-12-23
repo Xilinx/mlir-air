@@ -27,7 +27,7 @@ compile from that one builder.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16
+from air.api.types import bf16, i32
 
 W, NW, UNI_DEC = 256, 4, 2
 
@@ -275,3 +275,78 @@ def cases():
 # CHECK-NEXT: default {
 # CHECK-NEXT: air.channel.put @pick[] (%{{.*}}[512]
 print(cases())
+
+
+def reused(where):
+    """One switch used as an index twice in a launch body.
+
+    The second use finds the first's ``scf.index_switch`` memoised. ``where``
+    places the two uses: both in the launch body, the second inside a branch
+    (the switch dominates it, so it is reused), or one in each arm of a branch
+    (neither dominates the other, so each arm makes its own).
+    """
+    Wt = air.tensor([4, W], i32)
+    s = air.tensor([], i32, name="s")
+    f = air.channel("F")
+    with air.launch(repeat=2, name=f"reused_{where}") as lch:
+
+        @lch.body
+        def _(wave):
+            e = ops.switch(s, [0, 1, 2, 3])
+            if where == "arms":
+                with ops.branch(wave == 0) as arm:
+                    f.put(Wt[e, :])
+                with arm.otherwise():
+                    f.put(Wt[e, :])
+            else:
+                f.put(Wt[e, :])
+                if where == "nested":
+                    with ops.branch(wave == 0):
+                        f.put(Wt[e, :])
+                else:
+                    f.put(Wt[e, :])
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    with air.herd([range(1)], name="h", shape=(1,), at=(0, 2)) as h:
+
+                        @h.body
+                        def _(tx):
+                            a = air.alloc([W], i32, scope=h.private())
+                            f.get(a)
+                            f.get(a)
+
+    return lch.build(target="npu2")
+
+
+# Both uses in the launch body: one switch, read by both offsets.
+# CHECK-LABEL: func.func @reused_block
+# CHECK: %[[E:.*]] = scf.index_switch
+# CHECK: affine.apply {{.*}}[%[[E]]]
+# CHECK-NEXT: air.channel.put {{.*}}@F
+# CHECK-NOT: scf.index_switch
+# CHECK: affine.apply {{.*}}[%[[E]]]
+# CHECK-NEXT: air.channel.put {{.*}}@F
+# CHECK-NOT: scf.index_switch
+# CHECK: air.segment
+print(reused("block"))
+
+# The second use inside a branch: the launch body's switch dominates it.
+# CHECK-LABEL: func.func @reused_nested
+# CHECK: %[[E:.*]] = scf.index_switch
+# CHECK: scf.if
+# CHECK-NOT: scf.index_switch
+# CHECK: affine.apply {{.*}}[%[[E]]]
+# CHECK-NEXT: air.channel.put {{.*}}@F
+print(reused("nested"))
+
+# One use in each arm: neither dominates the other, so each arm has its own.
+# CHECK-LABEL: func.func @reused_arms
+# CHECK: scf.if
+# CHECK: scf.index_switch
+# CHECK: air.channel.put {{.*}}@F
+# CHECK: } else {
+# CHECK: scf.index_switch
+# CHECK: air.channel.put {{.*}}@F
+print(reused("arms"))
