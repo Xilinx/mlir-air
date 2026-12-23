@@ -86,6 +86,114 @@ namespace air {
 } // namespace air
 } // namespace xilinx
 
+// A put in a core that sends what a get received, both under a branch on
+// data (a scf.index_switch on a run-time herd operand), sends a copy from a
+// buffer of its own instead, as air-to-aie's breakIndexSwitchGetPutRelays
+// does: each channel's buffers in the blocks of the branch can then be one,
+// which the DMA needs, as it does not know which block runs.
+static void breakBranchRelays(ModuleOp module) {
+  module.walk([&](air::HerdOp herd) {
+    llvm::DenseSet<Value> operands;
+    for (BlockArgument a : herd.getKernelArguments())
+      operands.insert(a);
+    auto onData = [&](Value v) {
+      SmallVector<Value> work{v};
+      llvm::DenseSet<Value> seen;
+      while (!work.empty()) {
+        Value x = work.pop_back_val();
+        if (!seen.insert(x).second)
+          continue;
+        if (operands.contains(x))
+          return true;
+        if (Operation *d = x.getDefiningOp())
+          if (herd->isAncestor(d))
+            llvm::append_range(work, d->getOperands());
+      }
+      return false;
+    };
+    SmallVector<scf::IndexSwitchOp> sws;
+    herd.walk([&](scf::IndexSwitchOp sw) { sws.push_back(sw); });
+    for (scf::IndexSwitchOp sw : sws) {
+      if (!onData(sw.getArg()))
+        continue;
+      SmallVector<Region *> regions;
+      for (Region &r : sw.getCaseRegions())
+        regions.push_back(&r);
+      regions.push_back(&sw.getDefaultRegion());
+      for (Region *r : regions) {
+        if (r->empty())
+          continue;
+        llvm::DenseSet<Value> got;
+        r->walk([&](air::ChannelGetOp g) { got.insert(g.getMemref()); });
+        SmallVector<air::ChannelPutOp> puts;
+        r->walk([&](air::ChannelPutOp p) {
+          auto ty = dyn_cast<MemRefType>(p.getMemref().getType());
+          if (got.contains(p.getMemref()) && ty && ty.hasStaticShape() &&
+              ty.getLayout().isIdentity())
+            puts.push_back(p);
+        });
+        // (a buffer per channel and type: the block's sends on a channel
+        // take turns on it)
+        std::map<std::pair<std::string, const void *>, std::pair<Value, Value>>
+            copyOf; // buf, token
+        Block &blk = r->front();
+        for (air::ChannelPutOp p : puts) {
+          Location loc = p.getLoc();
+          MLIRContext *ctx = p.getContext();
+          Value src = p.getMemref();
+          auto ty = cast<MemRefType>(src.getType());
+          auto &[dst, ready] =
+              copyOf[{p.getChanName().str(), ty.getAsOpaquePointer()}];
+          if (!dst) {
+            OpBuilder ab = OpBuilder::atBlockBegin(&blk);
+            auto ex =
+                air::ExecuteOp::create(ab, loc, air::AsyncTokenType::get(ctx),
+                                       TypeRange{ty}, ValueRange{});
+            Block *eb = ab.createBlock(&ex.getRegion());
+            ab.setInsertionPointToStart(eb);
+            Value a = memref::AllocOp::create(ab, loc, ty);
+            air::ExecuteTerminatorOp::create(ab, loc, a);
+            dst = ex.getResult(1);
+            ready = ex.getAsyncToken();
+            OpBuilder db(blk.getTerminator());
+            auto de = air::ExecuteOp::create(
+                db, loc, air::AsyncTokenType::get(ctx), ValueRange{});
+            Block *deb = db.createBlock(&de.getRegion());
+            db.setInsertionPointToStart(deb);
+            memref::DeallocOp::create(db, loc, dst);
+            air::ExecuteTerminatorOp::create(db, loc, ValueRange{});
+          }
+          OpBuilder cb(p);
+          SmallVector<Value> deps(p.getAsyncDependencies());
+          deps.push_back(ready);
+          auto cp = air::ExecuteOp::create(cb, loc,
+                                           air::AsyncTokenType::get(ctx), deps);
+          Block *cpb = cb.createBlock(&cp.getRegion());
+          cb.setInsertionPointToStart(cpb);
+          SmallVector<Value> ivs;
+          for (int64_t n : ty.getShape()) {
+            Value lb = arith::ConstantIndexOp::create(cb, loc, 0);
+            Value ub = arith::ConstantIndexOp::create(cb, loc, n);
+            Value st = arith::ConstantIndexOp::create(cb, loc, 1);
+            auto f = scf::ForOp::create(cb, loc, lb, ub, st);
+            ivs.push_back(f.getInductionVar());
+            cb.setInsertionPointToStart(f.getBody());
+          }
+          Value v = memref::LoadOp::create(cb, loc, src, ivs);
+          memref::StoreOp::create(cb, loc, v, dst, ivs);
+          cb.setInsertionPointToEnd(cpb);
+          air::ExecuteTerminatorOp::create(cb, loc, ValueRange{});
+          p.getAsyncDependenciesMutable().assign(
+              ValueRange{cp.getAsyncToken()});
+          for (OpOperand &o : p->getOpOperands())
+            if (o.get() == src)
+              o.set(dst);
+        }
+      }
+    }
+  });
+}
+
 namespace {
 
 constexpr StringLiteral kUnsupported = "air.direct_unsupported";
@@ -6974,6 +7082,7 @@ struct AIRToAIEDirectPass
                            op.getName().getStringRef().str());
     if (funcs.empty())
       return unsupported("no function with a body");
+    breakBranchRelays(module);
     // A device verified, or the reason it is not.
     auto verifyDevices = [&]() -> std::optional<std::string> {
       std::string first;
