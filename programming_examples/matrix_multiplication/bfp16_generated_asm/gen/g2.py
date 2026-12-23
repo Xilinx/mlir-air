@@ -619,6 +619,11 @@ def main():
     )
     ap.add_argument("--sim", action="store_true", help="simulate the chosen kernel")
     ap.add_argument(
+        "--name",
+        default="gemm_stripe",
+        help="symbol of the function (kernels for several tiles linked into one design need distinct names)",
+    )
+    ap.add_argument(
         "--obj-asm",
         default=None,
         help="write gemm_stripe as a standalone assembler function",
@@ -660,7 +665,7 @@ def main():
             sys.exit(1)
     if a.obj_asm:
         with open(a.obj_asm, "w") as f:
-            f.write(obj_text(asm_lines(cfg, "${:uid}", a.cols, strat)))
+            f.write(obj_text(asm_lines(cfg, "${:uid}", a.cols, strat), a.name))
 
 
 if __name__ == "__main__":
