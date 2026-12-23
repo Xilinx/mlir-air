@@ -364,6 +364,88 @@ func.func @resident_reads() {
 
 // -----
 
+// A memtile buffer filled once and sent a half at a time from a loop: each
+// trip sends another part, so the trips split the fill rather than send it
+// again, and nothing is recorded. (Counting it made each half go out twice,
+// and the receiver's next fill never came: #2706.)
+// CHECK-LABEL: @split_sends
+// CHECK-NOT: air.refeed_count
+// CHECK: return
+#half = affine_map<()[s0] -> (s0 * 256)>
+air.channel @in [1]
+air.channel @out [1]
+func.func @split_sends() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c8 = arith.constant 8 : index
+  %c256 = arith.constant 256 : index
+  scf.for %t = %c0 to %c8 step %c1 {
+    %b = memref.alloc() : memref<512xbf16, 1>
+    air.channel.get @in[] (%b[] [] []) : (memref<512xbf16, 1>)
+    scf.for %h = %c0 to %c2 step %c1 {
+      %o = affine.apply #half()[%h]
+      air.channel.put @out[] (%b[%o] [%c256] [%c1]) : (memref<512xbf16, 1>)
+    }
+    memref.dealloc %b : memref<512xbf16, 1>
+  }
+  return
+}
+
+// -----
+
+// The same split, its offset computed by an air.execute in the loop: not
+// counted.
+// CHECK-LABEL: @split_sends_execute
+// CHECK-NOT: air.refeed_count
+// CHECK: return
+air.channel @in [1]
+air.channel @in2 [1]
+air.channel @out [1]
+func.func @split_sends_execute() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c256 = arith.constant 256 : index
+  %b = memref.alloc() : memref<512xbf16, 1>
+  %m = memref.alloc() : memref<512xbf16, 1>
+  air.channel.get @in[] (%b[] [] []) : (memref<512xbf16, 1>)
+  scf.for %h = %c0 to %c2 step %c1 {
+    air.channel.get @in2[] (%m[] [] []) : (memref<512xbf16, 1>)
+    %t, %o = air.execute -> (index) {
+      %x = arith.muli %h, %c256 : index
+      air.execute_terminator %x : index
+    }
+    air.channel.put @out[] (%b[%o] [%c256] [%c1]) : (memref<512xbf16, 1>)
+  }
+  return
+}
+
+// -----
+
+// The same split, its offset carried from trip to trip: not counted.
+// CHECK-LABEL: @split_sends_carried
+// CHECK-NOT: air.refeed_count
+// CHECK: return
+air.channel @in [1]
+air.channel @out [1]
+func.func @split_sends_carried() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c256 = arith.constant 256 : index
+  %b = memref.alloc() : memref<512xbf16, 1>
+  air.channel.get @in[] (%b[] [] []) : (memref<512xbf16, 1>)
+  %r = scf.for %h = %c0 to %c2 step %c1 iter_args(%off = %c0) -> (index) {
+    air.channel.put @out[] (%b[%off] [%c256] [%c1]) : (memref<512xbf16, 1>)
+    %n = arith.addi %off, %c256 : index
+    scf.yield %n : index
+  }
+  return
+}
+
+// -----
+
 // The fill inside the loop: one send a fill, nothing to record.
 // CHECK-LABEL: @refilled
 // CHECK-NOT: air.refeed_count

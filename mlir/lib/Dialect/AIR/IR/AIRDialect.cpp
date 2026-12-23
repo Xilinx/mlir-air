@@ -127,6 +127,9 @@ void air::copyChannelSteeringAttrs(Operation *src, Operation *dst) {
   // The pairing with the air.channel.issue that patches and starts the op.
   if (auto issue = src->getAttr("air.device_issue"))
     dst->setAttr("air.device_issue", issue);
+  // The stream port an npu_core_stream channel is pinned to.
+  if (auto port = src->getAttr("core_port"))
+    dst->setAttr("core_port", port);
 }
 
 void air::addAsyncDependency(Operation *op, Value token) {
@@ -657,41 +660,105 @@ static LogicalResult CanonicalizeAsyncOpDeps(OpT op,
     }
     return false;
   };
-  std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
-  auto otherEndsConflict = [&](Operation *o) {
+  // The ops defining the tokens the sink waits for.
+  std::optional<llvm::SmallPtrSet<Operation *, 16>> depOps;
+  auto getDepOps = [&]() -> llvm::SmallPtrSet<Operation *, 16> & {
+    if (!depOps) {
+      depOps.emplace();
+      for (Value dep : op.getAsyncDependencies())
+        if (Operation *d = dep.getDefiningOp())
+          depOps->insert(d);
+    }
+    return *depOps;
+  };
+  // The accesses of the other ends of one channel's puts or gets that may
+  // order the sink after an op holding them. An other end in the sink or in
+  // an op waiting for it is left out. Of the rest, one that no op the sink
+  // waits for orders (`reads`, `writes`) counts for every op; one that exactly
+  // one such op orders (`only`) counts for that op alone, as an op does not
+  // order its own transfers' other ends; one that two or more order counts
+  // for none. Computed once per channel and direction, not for each op holding
+  // the channel and each of its other ends (#2701).
+  struct OtherEnds {
     llvm::SetVector<Value> reads, writes;
-    o->walk([&](air::ChannelInterface ch) {
-      if (!channelOps) {
-        channelOps.emplace();
-        Operation *scope = op->template getParentOfType<FunctionOpInterface>();
-        if (!scope)
-          scope = op->template getParentOfType<ModuleOp>();
-        if (!scope)
-          return;
-        scope->walk([&](air::ChannelInterface c) {
-          (*channelOps)[c.getChanName()].push_back(c.getOperation());
-        });
+    // Whether `reads` and `writes` conflict with the sink, once asked.
+    std::optional<bool> conflicts;
+    llvm::DenseMap<Operation *,
+                   std::pair<llvm::SetVector<Value>, llvm::SetVector<Value>>>
+        only;
+  };
+  std::optional<llvm::StringMap<SmallVector<Operation *>>> channelOps;
+  llvm::StringMap<OtherEnds> otherEndsOf;
+  auto getOtherEnds = [&](air::ChannelInterface ch) -> OtherEnds * {
+    if (!channelOps) {
+      channelOps.emplace();
+      Operation *scope = op->template getParentOfType<FunctionOpInterface>();
+      if (!scope)
+        scope = op->template getParentOfType<ModuleOp>();
+      if (!scope)
+        return nullptr;
+      scope->walk([&](air::ChannelInterface c) {
+        (*channelOps)[c.getChanName()].push_back(c.getOperation());
+      });
+    }
+    bool isPut = isa<air::ChannelPutOp>(ch.getOperation());
+    std::string key = (isPut ? "put:" : "get:") + ch.getChanName().str();
+    auto [it, fresh] = otherEndsOf.try_emplace(key);
+    OtherEnds &ends = it->second;
+    if (!fresh)
+      return &ends;
+    for (Operation *other : (*channelOps)[ch.getChanName()]) {
+      if (isa<air::ChannelPutOp>(other) == isPut)
+        continue;
+      // `other` is in the sink or in an op waiting for it.
+      bool inWaiter = false;
+      for (Operation *a = other; a && !inWaiter; a = a->getParentOp())
+        inWaiter = getSinkAndWaiters().contains(a);
+      if (inWaiter)
+        continue;
+      // The ops the sink waits for that hold `other` and wait for it.
+      SmallVector<Operation *, 2> orderedBy;
+      for (Operation *a = other; a && orderedBy.size() < 2;
+           a = a->getParentOp())
+        if (getDepOps().contains(a) && tokenAwaits(a, other))
+          orderedBy.push_back(a);
+      if (orderedBy.size() > 1)
+        continue;
+      llvm::SetVector<Value> *reads = &ends.reads, *writes = &ends.writes;
+      if (!orderedBy.empty()) {
+        auto &only = ends.only[orderedBy.front()];
+        reads = &only.first;
+        writes = &only.second;
       }
-      bool isPut = isa<air::ChannelPutOp>(ch.getOperation());
-      for (Operation *other : (*channelOps)[ch.getChanName()]) {
-        if (isa<air::ChannelPutOp>(other) == isPut)
-          continue;
-        if (llvm::any_of(getSinkAndWaiters(), [&](Operation *later) {
-              return later->isAncestor(other);
-            }))
-          continue;
-        if (llvm::any_of(op.getAsyncDependencies(), [&](Value dep) {
-              Operation *before = dep.getDefiningOp();
-              return before && before != o && before->isAncestor(other) &&
-                     tokenAwaits(before, other);
-            }))
-          continue;
-        for (Value v : getAllReadAccess(other))
-          reads.insert(v);
-        for (Value v : getAllWriteAccess(other))
-          writes.insert(v);
+      reads->insert_range(getAllReadAccess(other));
+      writes->insert_range(getAllWriteAccess(other));
+    }
+    return &ends;
+  };
+  auto otherEndsConflict = [&](Operation *o) {
+    // A conflict of any part of the other ends' accesses is one of the whole:
+    // the part every op shares is asked once.
+    llvm::SetVector<Value> reads, writes;
+    llvm::SmallPtrSet<OtherEnds *, 4> seen;
+    bool shared = false;
+    o->walk([&](air::ChannelInterface ch) {
+      OtherEnds *ends = getOtherEnds(ch);
+      if (shared || !ends || !seen.insert(ends).second)
+        return;
+      if (!ends->conflicts)
+        ends->conflicts = (!ends->reads.empty() || !ends->writes.empty()) &&
+                          conflictsWithSink(ends->reads, ends->writes);
+      if (*ends->conflicts) {
+        shared = true;
+        return;
+      }
+      if (auto it = ends->only.find(o); it != ends->only.end()) {
+        reads.insert_range(it->second.first);
+        writes.insert_range(it->second.second);
       }
     });
+    if (shared)
+      return true;
     if (reads.empty() && writes.empty())
       return false;
     return conflictsWithSink(reads, writes);
@@ -856,6 +923,15 @@ CanonicalizeAsyncLoopCarriedDepsInRegion(OpT op, PatternRewriter &rewriter) {
     }
     return;
   };
+  // Whether an op of the region uses one; the scan only asks this.
+  auto usesAsyncTokenDefinedAbove = [](Region *region) {
+    for (auto &o : region->getOps())
+      for (auto oper : o.getOperands())
+        if (isa<air::AsyncTokenType>(oper.getType()) &&
+            oper.getParentRegion()->isProperAncestor(region))
+          return true;
+    return false;
+  };
   // Get all scf.for ops which might require loop-carried token
   // canonicalization. Limit walk to avoid O(N²) for large container ops.
   SetVector<scf::ForOp> candidateForOps;
@@ -864,13 +940,11 @@ CanonicalizeAsyncLoopCarriedDepsInRegion(OpT op, PatternRewriter &rewriter) {
         if (o->hasTrait<OpTrait::IsIsolatedFromAbove>())
           return WalkResult::skip();
         if (auto forOp = dyn_cast_if_present<scf::ForOp>(o)) {
-          SetVector<Value> regionTokens;
-          getUsedAsyncTokensDefinedAbove(&forOp.getRegion(), regionTokens);
-          if (regionTokens.empty())
-            return WalkResult::advance();
           if (llvm::none_of(forOp.getRegionIterArgs(), [](BlockArgument arg) {
                 return isa<air::AsyncTokenType>(arg.getType());
               }))
+            return WalkResult::advance();
+          if (!usesAsyncTokenDefinedAbove(&forOp.getRegion()))
             return WalkResult::advance();
           candidateForOps.insert(forOp);
         }
@@ -897,8 +971,15 @@ CanonicalizeAsyncLoopCarriedDepsInRegion(OpT op, PatternRewriter &rewriter) {
     Value currentInit = forOp.getInitArgs()[initArgIdx];
     if (regionTokens.size() == 1 && regionTokens[0] == currentInit)
       continue;
-    for (auto tok : regionTokens)
-      replaceAllUsesInRegionWith(tok, loopCarriedTokenArg, forOp.getRegion());
+    // Found from the loop's region: a token from above may have many more
+    // uses outside it.
+    llvm::SmallPtrSet<Value, 8> replaced(regionTokens.begin(),
+                                         regionTokens.end());
+    forOp.getRegion().walk([&](Operation *o) {
+      for (OpOperand &use : o->getOpOperands())
+        if (replaced.contains(use.get()))
+          use.set(loopCarriedTokenArg);
+    });
     rewriter.setInsertionPoint(forOp);
     for (auto arg : forOp.getInitArgs()) {
       if (isa<air::AsyncTokenType>(arg.getType()))
@@ -4371,6 +4452,62 @@ LogicalResult air::ChannelGetOp::verify() {
   return success();
 }
 
+// The herd-side end of an npu_core_stream channel: inside a herd (or what a
+// herd lowers to), on a channel of that type, with one index per dimension.
+static LogicalResult verifyCoreStreamEnd(Operation *op, StringRef chanName,
+                                         OperandRange indices) {
+  for (Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+    if (isa<air::HerdOp>(p))
+      break;
+    if (isa<air::SegmentOp, air::LaunchOp>(p))
+      return op->emitOpError("must be inside an air.herd: it names a core's "
+                             "stream port");
+  }
+  auto chan = SymbolTable::lookupNearestSymbolFrom<air::ChannelOp>(
+      op, StringAttr::get(op->getContext(), chanName));
+  if (!chan)
+    return op->emitOpError("channel @") << chanName << " not found";
+  if (chan.getChannelType() != "npu_core_stream")
+    return op->emitOpError("needs a channel of channel_type "
+                           "\"npu_core_stream\", got \"")
+           << chan.getChannelType() << "\"";
+  if (!indices.empty() && !chan.getSize().empty() &&
+      indices.size() != chan.getSize().size())
+    return op->emitOpError("expected ")
+           << chan.getSize().size() << " channel indices, got "
+           << indices.size();
+  if (indices.empty() && chan.getBundleSize() > 1)
+    return op->emitOpError("needs channel indices: @")
+           << chanName << " is a bundle of " << chan.getBundleSize();
+  // A receiving end of a broadcast names a destination of the broadcast; any
+  // other end, an element of the bundle.
+  auto extents = extractFromIntegerArrayAttr<int64_t>(chan.getSize());
+  if (isa<air::ChannelStreamGetOp>(op))
+    if (auto bcast = chan->getAttrOfType<ArrayAttr>("broadcast_shape")) {
+      extents = extractFromIntegerArrayAttr<int64_t>(bcast);
+      int64_t dests = llvm::product_of(extents);
+      if (indices.empty() && dests > 1)
+        return op->emitOpError("needs channel indices: @")
+               << chanName << " broadcasts to " << dests << " destinations";
+    }
+  for (auto [i, idx] : llvm::enumerate(indices)) {
+    auto c = getConstantIntValue(idx);
+    if (c && i < extents.size() && (*c < 0 || *c >= extents[i]))
+      return op->emitOpError("channel index ")
+             << i << " is " << *c << ", out of the range [0, " << extents[i]
+             << ")";
+  }
+  return success();
+}
+
+LogicalResult air::ChannelStreamGetOp::verify() {
+  return verifyCoreStreamEnd(*this, getChanName(), getIndices());
+}
+
+LogicalResult air::ChannelStreamPutOp::verify() {
+  return verifyCoreStreamEnd(*this, getChanName(), getIndices());
+}
+
 void air::ChannelGetOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
                                                     MLIRContext *context) {
   patterns.add(FoldConstantAccessPattern<air::ChannelGetOp>);
@@ -4390,11 +4527,19 @@ LogicalResult air::ChannelOp::verify() {
   StringRef chanType = getChannelType();
   if (chanType != "npu_dma_stream" && chanType != "npu_dma_packet" &&
       chanType != "npu_cascade" && chanType != "npu_mmio" &&
-      chanType != "gpu_symmetric_heap")
+      chanType != "npu_core_stream" && chanType != "gpu_symmetric_heap")
     return emitOpError() << "unsupported channel_type \"" << chanType
                          << "\"; expected one of \"npu_dma_stream\", "
                             "\"npu_dma_packet\", \"npu_cascade\", "
-                            "\"npu_mmio\", or \"gpu_symmetric_heap\"";
+                            "\"npu_mmio\", \"npu_core_stream\", or "
+                            "\"gpu_symmetric_heap\"";
+  if (auto port = (*this)->getAttrOfType<IntegerAttr>("core_port")) {
+    if (chanType != "npu_core_stream")
+      return emitOpError("core_port is only meaningful on an "
+                         "\"npu_core_stream\" channel");
+    if (port.getInt() < 0)
+      return emitOpError("core_port must be non-negative");
+  }
 
   if (isBroadcast()) {
     auto bundle_size = getSize();
@@ -4510,15 +4655,15 @@ static LogicalResult FoldChannel(air::ChannelOp op, PatternRewriter &rewriter) {
       auto attr =
           op->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
 
-      bool used = st->walk([&](Operation *o) {
-                      if (auto put = dyn_cast<air::ChannelPutOp>(o))
-                        if (put.getChanName() == attr)
-                          return WalkResult::interrupt();
-                      if (auto get = dyn_cast<air::ChannelGetOp>(o))
-                        if (get.getChanName() == attr)
-                          return WalkResult::interrupt();
-                      return WalkResult::advance();
-                    }).wasInterrupted();
+      // Any end keeps the channel, a core stream end included.
+      bool used = false;
+      st->walk([&](air::ChannelEndInterface end) {
+        if (end.getChanName() == attr.getValue()) {
+          used = true;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
       if (!used) {
         rewriter.eraseOp(op);
         return success();

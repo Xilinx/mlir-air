@@ -12,6 +12,7 @@
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -260,7 +261,26 @@ static bool dmasMappedToEquivalentBDs(air::DmaMemcpyNdOp dmaA,
       dmaA, dmaB, OperationEquivalence::IgnoreLocations);
 }
 
+// The (previous, own) read counts of a transfer that fills a buffer whose
+// fills are read different numbers of times (getFillLockCounts), or nullopt.
+static std::optional<std::pair<int64_t, int64_t>> fillCountsOf(Operation *op) {
+  auto mc = dyn_cast_if_present<air::MemcpyInterface>(op);
+  if (!mc || !mc.getDstMemref())
+    return std::nullopt;
+  auto counts = air::getFillLockCounts(mc.getDstMemref());
+  if (!counts)
+    return std::nullopt;
+  auto it = counts->prevOwn.find(op);
+  if (it == counts->prevOwn.end())
+    return std::nullopt;
+  return it->second;
+}
+
 bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
+  // Two fills read different numbers of times take different lock counts, so
+  // they cannot share a BD.
+  if (opA != opB && fillCountsOf(opA) != fillCountsOf(opB))
+    return false;
   if (auto chanA = dyn_cast_if_present<air::ChannelInterface>(opA))
     if (auto chanB = dyn_cast_if_present<air::ChannelInterface>(opB))
       return chansMappedToEquivalentBDs(chanA, chanB);
@@ -390,8 +410,49 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     memcpyIOps.insert(o);
   }
 
+  // Whether `o`'s loops run one after the other: on a core, or feeding (or
+  // fed by) a core that takes the channel's transfers in loops one after the
+  // other -- a channel concatenated from two (air-fuse-channels), whose ends
+  // outside the core must keep the core's order.
+  auto onCore = [](Operation *x) {
+    return x->getParentOfType<air::HerdOp>() ||
+           x->getParentOfType<AIE::CoreOp>();
+  };
+  auto isSequential = [&](Operation *x) {
+    if (onCore(x))
+      return true;
+    auto ci = dyn_cast<air::ChannelInterface>(x);
+    if (!ci)
+      return false;
+    auto chan = air::getChannelDeclarationThroughSymbol(ci);
+    if (!chan)
+      return false;
+    // A core reads an npu_core_stream channel at its stream port in program
+    // order, so the sends must go out loop by loop as written. The walk below
+    // cannot tell: a stream end is not a get inside the core's loops.
+    if (chan.getChannelType() == "npu_core_stream")
+      return true;
+    // the outermost loops of the channel's transfers, per core (or herd: a
+    // herd's body may still be there beside the cores made from it)
+    llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
+    auto visit = [&](Operation *end) {
+      if (!onCore(end))
+        return;
+      Operation *outer = nullptr, *p = end->getParentOp();
+      for (; p && !isa<AIE::CoreOp, air::HerdOp>(p); p = p->getParentOp())
+        if (isa<scf::ForOp, affine::AffineForOp>(p))
+          outer = p;
+      loops[p].insert(outer);
+    };
+    for (auto g : air::getChannelGetOpThroughSymbol(chan))
+      visit(g);
+    for (auto p : air::getChannelPutOpThroughSymbol(chan))
+      visit(p);
+    return llvm::any_of(loops, [](auto &e) { return e.second.size() > 1; });
+  };
   auto uniqueMemcpyIPattern = getUniqueBDPattern(memcpyIOps);
-  // A core runs its loops one after the other: a transfer of one loop folds
+  // A core runs its loops one after the other, and so must the other end of a
+  // channel it takes loop by loop (isSequential): a transfer of one loop folds
   // onto a BD of another only if the BD's task repeats it, so transfers in
   // fixed loops fold only onto BDs of the same outermost fixed loop (below
   // all the transfers' common region; run-time loops chain as below). (A
@@ -400,11 +461,10 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   if (uniqueMemcpyIPattern.size() > 1) {
     SmallVector<Operation *> all(allOps.begin(), allOps.end());
     Region *region = air::findCommonRegionContainingAllAncestors(all);
-    // The outermost fixed loop of `o` below `region`, or `o` itself when a
-    // run-time loop holds it (or no loop does) or it is not on a core.
+    // The outermost fixed loop of `o` below `region`, or null when a run-time
+    // loop holds it (or no loop does) or its loops need not run in order.
     auto fixedLoop = [&](Operation *o) -> Operation * {
-      if (!region || (!o->getParentOfType<air::HerdOp>() &&
-                      !o->getParentOfType<AIE::CoreOp>()))
+      if (!region || !isSequential(o))
         return nullptr;
       Operation *outer = nullptr;
       for (Operation *p = o->getParentOp();
@@ -465,7 +525,7 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   // For N-buffer rotation (e.g., 4-buffer sliding window), we need to generate
   // a single circular BD chain even if operations have different loop contexts.
   auto detectNBufferRotation =
-      [](const llvm::SetVector<Operation *> &ops) -> bool {
+      [&](const llvm::SetVector<Operation *> &ops) -> bool {
     if (ops.size() < 2)
       return false;
 
@@ -501,14 +561,12 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
-    // A core runs its loops one after the other: buffers rotated in two of
-    // them (each loop's ping-pong pair) are two rotations taken in turn, not
-    // one rotation over all four -- unless each loop takes every buffer once
-    // per trip, in the same order, which is one rotation either way.
+    // Loops that run one after the other (isSequential): buffers rotated in
+    // two of them (each loop's ping-pong pair) are two rotations taken in turn,
+    // not one rotation over all four -- unless each loop takes every buffer
+    // once per trip, in the same order, which is one rotation either way.
     unsigned numBuffers = uniqueBuffers.size();
-    if ((firstOp->getParentOfType<air::HerdOp>() ||
-         firstOp->getParentOfType<AIE::CoreOp>()) &&
-        loopSiteCount.size() > 1) {
+    if (isSequential(firstOp) && loopSiteCount.size() > 1) {
       llvm::MapVector<Operation *, SmallVector<Value>> perLoop;
       for (auto *op : ops) {
         auto loop = op->getParentOfType<LoopLikeOpInterface>();
@@ -663,41 +721,6 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
       outerFactor = n.outer;
     }
 
-  // Whether `o`'s loops run one after the other: on a core, or feeding (or
-  // fed by) a core that takes the channel's transfers in loops one after the
-  // other -- a channel concatenated from two (air-fuse-channels), whose ends
-  // outside the core must keep the core's order.
-  auto onCore = [](Operation *x) {
-    return x->getParentOfType<air::HerdOp>() ||
-           x->getParentOfType<AIE::CoreOp>();
-  };
-  auto isSequential = [&](Operation *x) {
-    if (onCore(x))
-      return true;
-    auto ci = dyn_cast<air::ChannelInterface>(x);
-    if (!ci)
-      return false;
-    auto chan = air::getChannelDeclarationThroughSymbol(ci);
-    if (!chan)
-      return false;
-    // the outermost loops of the channel's transfers, per core (or herd: a
-    // herd's body may still be there beside the cores made from it)
-    llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
-    auto visit = [&](Operation *end) {
-      if (!onCore(end))
-        return;
-      Operation *outer = nullptr, *p = end->getParentOp();
-      for (; p && !isa<AIE::CoreOp, air::HerdOp>(p); p = p->getParentOp())
-        if (isa<scf::ForOp, affine::AffineForOp>(p))
-          outer = p;
-      loops[p].insert(outer);
-    };
-    for (auto g : air::getChannelGetOpThroughSymbol(chan))
-      visit(g);
-    for (auto p : air::getChannelPutOpThroughSymbol(chan))
-      visit(p);
-    return llvm::any_of(loops, [](auto &e) { return e.second.size() > 1; });
-  };
   std::optional<SmallVector<Value>> chainBounds;
   // The fixed loops the last task's transfers repeat in.
   Operation *taskLoop = nullptr;
@@ -808,6 +831,136 @@ static int countOnOnePath(ArrayRef<Operation *> ops, Operation *scope) {
     plain += alike ? most : all;
   }
   return plain;
+}
+
+// The transfers on `buf` in program order, each with the number of times it
+// runs per run of the outermost region that holds them all. A loop without a
+// fill in it contributes its reads times its trip count; a loop with one is
+// unrolled. Fails on anything else that repeats or branches around them.
+namespace {
+struct FillItem {
+  Operation *op;
+  int64_t times;
+};
+} // namespace
+static LogicalResult linearizeFills(Block &block,
+                                    const llvm::DenseSet<Operation *> &writers,
+                                    const llvm::DenseSet<Operation *> &readers,
+                                    SmallVector<FillItem> &out) {
+  for (Operation &op : block) {
+    if (writers.contains(&op) || readers.contains(&op)) {
+      out.push_back({&op, 1});
+      continue;
+    }
+    if (op.getNumRegions() == 0)
+      continue;
+    bool holds = false;
+    op.walk([&](Operation *o) {
+      holds |= writers.contains(o) || readers.contains(o);
+    });
+    if (!holds)
+      continue;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto lb = getConstantIntValue(loop.getLowerBound());
+      auto ub = getConstantIntValue(loop.getUpperBound());
+      auto st = getConstantIntValue(loop.getStep());
+      if (!lb || !ub || !st || *st <= 0)
+        return failure();
+      int64_t trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      SmallVector<FillItem> body;
+      if (failed(linearizeFills(*loop.getBody(), writers, readers, body)))
+        return failure();
+      bool fills = llvm::any_of(
+          body, [&](const FillItem &i) { return writers.contains(i.op); });
+      if (!fills) {
+        for (FillItem i : body)
+          out.push_back({i.op, i.times * trips});
+      } else {
+        if (trips * static_cast<int64_t>(body.size()) > 65536)
+          return failure();
+        for (int64_t t = 0; t < trips; t++)
+          out.append(body.begin(), body.end());
+      }
+      continue;
+    }
+    // A plain nesting (one region, one block, run once): look through it. Any
+    // other loop (affine.for, say) repeats its body a number of times this
+    // walk does not know, so it is not one.
+    if (isa<scf::IfOp, scf::IndexSwitchOp, LoopLikeOpInterface>(op) ||
+        op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
+      return failure();
+    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out)))
+      return failure();
+  }
+  return success();
+}
+
+std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
+  auto ty = dyn_cast<MemRefType>(buffer_memref.getType());
+  if (!ty || !air::isL2(ty))
+    return std::nullopt;
+  llvm::DenseSet<Operation *> writers, readers;
+  for (Operation *user : buffer_memref.getUsers()) {
+    auto mc = dyn_cast<air::MemcpyInterface>(user);
+    if (!mc)
+      continue;
+    if (mc.getDstMemref() == buffer_memref)
+      writers.insert(user);
+    else if (mc.getSrcMemref() == buffer_memref)
+      readers.insert(user);
+  }
+  if (writers.size() < 2 || readers.empty())
+    return std::nullopt;
+  // The innermost op holding every transfer on the buffer.
+  Operation *any = *writers.begin();
+  Operation *scope = any->getParentOp();
+  auto holdsAll = [&](Operation *s) {
+    for (auto *set : {&writers, &readers})
+      for (Operation *o : *set)
+        if (!s->isProperAncestor(o))
+          return false;
+    return true;
+  };
+  while (scope && !holdsAll(scope))
+    scope = scope->getParentOp();
+  if (!scope || scope->getNumRegions() != 1 ||
+      !scope->getRegion(0).hasOneBlock())
+    return std::nullopt;
+  SmallVector<FillItem> seq;
+  if (failed(
+          linearizeFills(scope->getRegion(0).front(), writers, readers, seq)))
+    return std::nullopt;
+  // Reads of each fill: the reads after it, up to the next fill; the reads
+  // before the first fill belong to the last (the chain is circular).
+  SmallVector<std::pair<Operation *, int64_t>> fills;
+  int64_t lead = 0;
+  for (FillItem i : seq) {
+    if (writers.contains(i.op))
+      fills.push_back({i.op, 0});
+    else if (fills.empty())
+      lead += i.times;
+    else
+      fills.back().second += i.times;
+  }
+  if (fills.size() < 2)
+    return std::nullopt;
+  fills.back().second += lead;
+  if (llvm::all_of(fills,
+                   [&](auto &f) { return f.second == fills.front().second; }))
+    return std::nullopt;
+  if (llvm::any_of(fills, [](auto &f) { return f.second <= 0; }))
+    return std::nullopt;
+  FillLockCounts out;
+  for (size_t k = 0; k < fills.size(); k++) {
+    int64_t prev = fills[(k + fills.size() - 1) % fills.size()].second;
+    auto counts = std::make_pair(prev, fills[k].second);
+    auto [it, inserted] = out.prevOwn.try_emplace(fills[k].first, counts);
+    // One transfer, one BD: it must fill with the same counts every time.
+    if (!inserted && it->second != counts)
+      return std::nullopt;
+  }
+  out.writeLockInit = fills.back().second;
+  return out;
 }
 
 std::pair<int64_t, int64_t>
@@ -3116,8 +3269,8 @@ static int effectiveColForMemTileLTO(AIE::LogicalTileOp mtLTO) {
       auto chan = dyn_cast<air::ChannelInterface>(bufUser);
       if (!chan)
         continue;
-      for (air::ChannelInterface peer :
-           air::getTheOtherChannelOpThroughSymbol(chan)) {
+      for (Operation *peer : air::getTheOtherChannelEnds(
+               cast<air::ChannelEndInterface>(chan.getOperation()))) {
         auto core = peer->getParentOfType<AIE::CoreOp>();
         if (!core)
           continue;
@@ -4429,6 +4582,92 @@ air::CascadeAllocator::getBuffer(uint64_t, AIE::TileOp,
   return bufferOp;
 }
 
+// CoreStreamAllocator impl.
+
+FailureOr<air::allocation_info_t>
+air::CoreStreamAllocator::alloc(Operation *op) {
+  bool isInput = isa<air::ChannelStreamGetOp>(op);
+  auto core = op->getParentOfType<AIE::CoreOp>();
+  if (!core)
+    return op->emitOpError("core stream end not outlined in an aie.core op.");
+  AIE::TileOp tile = core.getTileOp();
+  auto chan = getChannelDeclarationOfEnd(cast<air::ChannelEndInterface>(op));
+  if (!chan)
+    return op->emitOpError("channel declaration not found.");
+  auto &allocs = isInput ? get_allocs : put_allocs;
+
+  // A channel keeps its port on a tile however many ends it has there.
+  auto ofChannel = [&](Operation *other) {
+    auto end = dyn_cast<air::ChannelEndInterface>(other);
+    return end && getChannelDeclarationOfEnd(end) == chan;
+  };
+  for (auto &t : allocs)
+    if (t.foundAlloc(tile) && llvm::any_of(t.memcpyOps, ofChannel)) {
+      t.memcpyOps.push_back(op);
+      return t;
+    }
+
+  const auto &tm = device.getTargetModel();
+  int col = tile.getCol(), row = tile.getRow();
+  int numPorts =
+      isInput
+          ? tm.getNumDestSwitchboxConnections(col, row, AIE::WireBundle::Core)
+          : tm.getNumSourceSwitchboxConnections(col, row,
+                                                AIE::WireBundle::Core);
+  llvm::SmallSet<int, 4> used;
+  for (auto &t : allocs)
+    if (t.foundAlloc(tile))
+      used.insert(t.dma_channel.channel);
+  int port = -1;
+  if (auto pin = chan->getAttrOfType<IntegerAttr>("core_port")) {
+    port = pin.getInt();
+    if (port >= numPorts)
+      return op->emitOpError("core_port ")
+             << port << " is not a core " << (isInput ? "input" : "output")
+             << " stream port of tile (" << col << ", " << row
+             << "), whose ports are 0 to " << numPorts - 1;
+    if (used.contains(port))
+      return op->emitOpError("core_port ")
+             << port << " of tile (" << col << ", " << row
+             << ") is taken by another channel";
+  } else {
+    // Leave the ports other channels on this core are pinned to for them,
+    // whichever end is allocated first.
+    core.walk([&](Operation *other) {
+      if (!(isInput ? isa<air::ChannelStreamGetOp>(other)
+                    : isa<air::ChannelStreamPutOp>(other)))
+        return;
+      auto otherChan =
+          getChannelDeclarationOfEnd(cast<air::ChannelEndInterface>(other));
+      if (auto pin = otherChan
+                         ? otherChan->getAttrOfType<IntegerAttr>("core_port")
+                         : IntegerAttr())
+        used.insert(pin.getInt());
+    });
+    for (int p = 0; p < numPorts && port < 0; p++)
+      if (!used.contains(p))
+        port = p;
+  }
+  if (port < 0 || port >= numPorts)
+    return op->emitOpError("no free core ")
+           << (isInput ? "input" : "output") << " stream port on tile (" << col
+           << ", " << row << "), which has " << numPorts;
+
+  air::allocation_info_t output = {
+      tile,
+      col,
+      row,
+      AIE::DMAChannel{
+          isInput ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, port},
+      /*tile_channel*/ port,
+      /*packet_flow_id=*/-1,
+      /*otherSideLTO=*/nullptr,
+      /*dma_id*/ std::vector<int>{},
+      {op}};
+  allocs.push_back(output);
+  return output;
+}
+
 // MemcpyBundleAsFlow impl.
 
 LogicalResult
@@ -4514,6 +4753,40 @@ air::MemcpyBundleAsFlow::pushBackMemcpyOpToBundle(air::ChannelPutOp memcpyOp) {
   // doing multiple puts (loop / ping-pong) stays ONE producer, while distinct
   // producer tiles (packet fan-in convergence) become N. See
   // simpleDMAChannelAllocation.
+  return success();
+}
+
+LogicalResult air::MemcpyBundleAsFlow::pushBackCoreStreamEnd(Operation *end) {
+  auto endIf = cast<air::ChannelEndInterface>(end);
+  auto chan = air::getChannelDeclarationOfEnd(endIf);
+  if (!chan)
+    return end->emitOpError("channel declaration not found");
+  air_flow_op = chan.getOperation();
+  memcpyResourceType = chan.getChannelType().str();
+  if (isa<air::ChannelStreamPutOp>(end)) {
+    MM2S.push_back(end);
+    return success();
+  }
+  // A receiving end takes its broadcast destination slot as a get does.
+  int alloc_id = 0;
+  if (chan->hasAttr("broadcast_shape")) {
+    auto bcast_sizes = extractFromIntegerArrayAttr<int64_t>(
+        chan->getAttrOfType<mlir::ArrayAttr>("broadcast_shape"));
+    auto bcast_sizes_stdvec =
+        std::vector<unsigned>(bcast_sizes.begin(), bcast_sizes.end());
+    for (int iter = 0; iter < numS2MMAllocs; iter++) {
+      std::vector<unsigned> position =
+          getMDVectorFromIterator(bcast_sizes_stdvec, iter);
+      auto indices_uint = convertVecOfConstIndexToVecOfUInt(endIf.getIndices());
+      for (unsigned dim = 0; dim < indices_uint.size(); dim++)
+        if (bcast_sizes_stdvec[dim] == 1)
+          indices_uint[dim] = 0;
+      if (indices_uint == position)
+        alloc_id = iter;
+    }
+  }
+  S2MM[alloc_id].push_back(end);
+  S2MM_memspace = air::MemorySpace::L1;
   return success();
 }
 
@@ -4739,6 +5012,9 @@ void air::reorderL3PacketPutsByFlowOrder(
 // keeps the per-endpoint dispatch working uniformly for any MemcpyInterface op.
 static std::optional<air::MemorySpace>
 getMemcpyEndpointMemorySpace(Operation *o, bool isSource) {
+  // A core stream end is the core's own stream port.
+  if (air::isCoreStreamEnd(o))
+    return air::MemorySpace::L1;
   auto memcpyOpIf = dyn_cast_if_present<air::MemcpyInterface>(o);
   if (!memcpyOpIf)
     return std::nullopt;
@@ -4810,8 +5086,8 @@ LogicalResult air::simpleDMAChannelAllocation(
     std::vector<air::MemcpyBundleAsFlow> &memcpy_flows,
     air::ShimDMAAllocator &shim_dma_alloc,
     air::MemTileDMAAllocator &memtile_dma_alloc,
-    TileDMAAllocator &tile_dma_alloc,
-    air::CascadeAllocator &core_cascade_alloc) {
+    TileDMAAllocator &tile_dma_alloc, air::CascadeAllocator &core_cascade_alloc,
+    air::CoreStreamAllocator &core_stream_alloc) {
   for (auto &f : memcpy_flows) {
     // MMIO channels carry data via host-side runtime-sequence blockwrites,
     // not DMA. They consume no DMA channel, BD, or routing resource and
@@ -4836,6 +5112,13 @@ LogicalResult air::simpleDMAChannelAllocation(
         auto pms = getMM2SProducerMemorySpace(o);
         if (pms != air::MemorySpace::L1 && pms != air::MemorySpace::L2)
           continue;
+        if (air::isCoreStreamEnd(o)) {
+          auto alloc_res = core_stream_alloc.alloc(o);
+          if (failed(alloc_res))
+            return failure();
+          f.MM2S_alloc[0] = alloc_res.value();
+          continue;
+        }
         auto memcpyOpIf = cast<air::MemcpyInterface>(o);
         AIE::TileOp coreTile; // valid for L1 producers
         if (pms == air::MemorySpace::L1) {
@@ -4878,7 +5161,8 @@ LogicalResult air::simpleDMAChannelAllocation(
           }
         } else { // L2 (memtile) producer
           if (f.memcpyResourceType != "npu_dma_stream" &&
-              f.memcpyResourceType != "npu_dma_packet")
+              f.memcpyResourceType != "npu_dma_packet" &&
+              f.memcpyResourceType != "npu_core_stream")
             return memcpyOpIf->emitOpError(
                 "only supports npu_dma_stream or npu_dma_packet "
                 "connections at L2 memory");
@@ -4901,6 +5185,13 @@ LogicalResult air::simpleDMAChannelAllocation(
       for (auto o : f.S2MM[i]) {
         if (getS2MMReceiverMemorySpace(o) != air::MemorySpace::L1)
           continue;
+        if (air::isCoreStreamEnd(o)) {
+          auto alloc_res = core_stream_alloc.alloc(o);
+          if (failed(alloc_res))
+            return failure();
+          f.S2MM_alloc[i] = alloc_res.value();
+          continue;
+        }
         auto memcpyOpIf = cast<air::MemcpyInterface>(o);
         auto core = memcpyOpIf->getParentOfType<AIE::CoreOp>();
         if (!core) {
@@ -4951,7 +5242,8 @@ LogicalResult air::simpleDMAChannelAllocation(
         // Report error if the data movement lowers to neither dma stream
         // (aie.flow) nor dma packet flow (aie.packet_flow).
         if (f.memcpyResourceType != "npu_dma_stream" &&
-            f.memcpyResourceType != "npu_dma_packet")
+            f.memcpyResourceType != "npu_dma_packet" &&
+            f.memcpyResourceType != "npu_core_stream")
           return memcpyOpIf->emitOpError(
               "only supports npu_dma_stream or npu_dma_packet "
               "connections at L2 memory");
@@ -5013,7 +5305,8 @@ LogicalResult air::simpleDMAChannelAllocation(
             continue;
           auto memcpyOpIf = cast<air::MemcpyInterface>(o);
           if (f.memcpyResourceType != "npu_dma_stream" &&
-              f.memcpyResourceType != "npu_dma_packet")
+              f.memcpyResourceType != "npu_dma_packet" &&
+              f.memcpyResourceType != "npu_core_stream")
             return memcpyOpIf->emitOpError(
                 "only supports npu_dma_stream or npu_dma_packet "
                 "connections at L3 memory");
@@ -5039,7 +5332,8 @@ LogicalResult air::simpleDMAChannelAllocation(
       for (auto o : f.S2MM.front()) {
         auto memcpyOpIf = cast<air::MemcpyInterface>(o);
         if (f.memcpyResourceType != "npu_dma_stream" &&
-            f.memcpyResourceType != "npu_dma_packet")
+            f.memcpyResourceType != "npu_dma_packet" &&
+            f.memcpyResourceType != "npu_core_stream")
           return memcpyOpIf->emitOpError(
               "only supports npu_dma_stream or npu_dma_packet "
               "connections at L3 memory");
@@ -5074,7 +5368,9 @@ LogicalResult air::simpleDMAChannelAllocation(
 
 LogicalResult
 air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
-  using Port = std::tuple<Operation *, AIE::DMAChannelDir, int>;
+  // (tile, direction, channel, whether the port is a core stream port rather
+  // than a DMA channel)
+  using Port = std::tuple<Operation *, AIE::DMAChannelDir, int, int>;
   struct Route {
     MemcpyBundleAsFlow *flow;
     bool packet;
@@ -5085,8 +5381,12 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
   SmallVector<Route> routes;
   for (auto &f : memcpy_flows) {
     bool packet = f.memcpyResourceType == "npu_dma_packet";
-    if (!packet && f.memcpyResourceType != "npu_dma_stream")
+    if (!packet && f.memcpyResourceType != "npu_dma_stream" &&
+        f.memcpyResourceType != "npu_core_stream")
       continue;
+    auto isCore = [](allocation_info_t &a) -> int {
+      return !a.memcpyOps.empty() && air::isCoreStreamEnd(a.memcpyOps.front());
+    };
     for (int j = 0; j < f.numMM2SAllocs; j++)
       for (int i = 0; i < f.numS2MMAllocs; i++) {
         auto &mm2s = f.MM2S_alloc[j];
@@ -5096,14 +5396,14 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
         routes.push_back(
             {&f, packet,
              Port{mm2s.getDmaTile().getOperation(), mm2s.dma_channel.direction,
-                  mm2s.dma_channel.channel},
+                  mm2s.dma_channel.channel, isCore(mm2s)},
              Port{s2mm.getDmaTile().getOperation(), s2mm.dma_channel.direction,
-                  s2mm.dma_channel.channel}});
+                  s2mm.dma_channel.channel, isCore(s2mm)}});
       }
   }
 
   auto describe = [](const Port &port) {
-    auto [op, dir, chan] = port;
+    auto [op, dir, chan, core] = port;
     std::string str;
     llvm::raw_string_ostream os(str);
     auto tile = cast<AIE::TileLike>(op);
@@ -5117,8 +5417,12 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
       os << *row;
     else
       os << "?";
-    os << ") " << (dir == AIE::DMAChannelDir::MM2S ? "MM2S" : "S2MM")
-       << " channel " << chan;
+    if (core)
+      os << ") core " << (dir == AIE::DMAChannelDir::MM2S ? "output" : "input")
+         << " stream port " << chan;
+    else
+      os << ") " << (dir == AIE::DMAChannelDir::MM2S ? "MM2S" : "S2MM")
+         << " channel " << chan;
     return str;
   };
   // air.tile_dma_channel is the explicit override, but only where the result
@@ -5157,9 +5461,9 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
   // logical tiles not yet placed may still be placed on the same tile, so only
   // placed tiles at different coordinates count.
   auto provablyDifferent = [](const Port &a, const Port &b) {
-    auto [opA, dirA, chanA] = a;
-    auto [opB, dirB, chanB] = b;
-    if (dirA != dirB || chanA != chanB)
+    auto [opA, dirA, chanA, coreA] = a;
+    auto [opB, dirB, chanB, coreB] = b;
+    if (dirA != dirB || chanA != chanB || coreA != coreB)
       return true;
     if (opA == opB)
       return false;

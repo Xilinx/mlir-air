@@ -211,9 +211,12 @@ std::optional<int64_t> getStaticScfForTripCountAsInt(scf::ForOp for_op);
 std::optional<int64_t>
 getStaticAffineForTripCountAsInt(affine::AffineForOp for_op);
 
-// Multiplies static trip counts of every scf.for / affine.for strictly between
-// `inner` and `outer` in the parent-op chain. Returns nullopt if any such loop
-// has a non-static trip count; returns 1 if no loops sit between. With
+// How many times `inner` runs per run of `outer`'s body: the product of the
+// trip counts of every scf.for / affine.for strictly between them in the
+// parent-op chain, or, where a loop's bounds follow from the induction
+// variables of loops around it in that range (a triangular nest), the sum
+// over those loops' iterations. Returns nullopt if a loop's bounds depend on
+// anything else (a run-time value); returns 1 if no loops sit between. With
 // `strict`, any other op between them but an air.execute (which runs its body
 // once) or an scf.if (counted as if taken) makes the count unknown too.
 std::optional<int64_t> getStaticTripCountInRange(Operation *inner,
@@ -291,6 +294,20 @@ ChannelOp getChannelDeclarationThroughSymbol(ChannelInterface op);
 // Names of the channels whose transfers a core starts at run time: those an
 // air.channel.issue inside a herd names.
 llvm::DenseSet<StringRef> getChannelsStartedByCores(Operation *root);
+
+// Channel ends. An end is a put or get on a memref (ChannelInterface) or the
+// core stream port of an "npu_core_stream" channel (air.channel.stream_get /
+// stream_put), which has no memref. Code that pairs a channel's ends, counts
+// them or renames their channel goes through these, so a stream end is seen
+// wherever a put or get would be.
+bool isCoreStreamEnd(Operation *op);
+ChannelOp getChannelDeclarationOfEnd(ChannelEndInterface end);
+// The puts and stream_puts (`puts`), or the gets and stream_gets, of `channel`
+// under `scope` (default: the module), in walk order.
+std::vector<Operation *> getChannelEnds(ChannelOp channel, bool puts,
+                                        Operation *scope = nullptr);
+// The ends on the other side of `end`'s channel.
+std::vector<Operation *> getTheOtherChannelEnds(ChannelEndInterface end);
 // Single-buffer count-free re-broadcast count (see AIRDialect.h
 // attrs::RefeedCount): N re-sends of one resident buffer per production. Reads
 // the count off `op` (per-emission override) falling back to its channel
@@ -332,10 +349,14 @@ public:
   ArrayRef<ChannelGetOp> getGets(ChannelOp channel) const;
   ArrayRef<ChannelPutOp> getPuts(StringRef channelName) const;
   ArrayRef<ChannelGetOp> getGets(StringRef channelName) const;
+  // Every sending (`puts`) or receiving end of the channel, core stream ends
+  // included.
+  ArrayRef<Operation *> getEnds(StringRef channelName, bool puts) const;
 
 private:
   llvm::DenseMap<StringRef, std::vector<ChannelPutOp>> puts;
   llvm::DenseMap<StringRef, std::vector<ChannelGetOp>> gets;
+  llvm::DenseMap<StringRef, std::vector<Operation *>> sendEnds, receiveEnds;
   Operation *builtScope = nullptr;
 };
 
@@ -407,7 +428,7 @@ bool chainEndpointsShareStage(Operation *a, Operation *b);
 
 // Get integer index to metadataArray, from channel bundle indices.
 std::optional<int>
-getIndexToMetadataArrayFromChannelIndices(air::ChannelInterface op);
+getIndexToMetadataArrayFromChannelIndices(air::ChannelEndInterface op);
 void getSizesFromIntegerSet(MLIRContext *ctx, IntegerSet int_set,
                             SmallVector<int, 2> &lbs_int,
                             SmallVector<int, 2> &ubs_int);

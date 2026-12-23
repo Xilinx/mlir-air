@@ -6019,6 +6019,9 @@ private:
     // Check if channels have the same channel_type
     if (!haveSameChannelType(chan_a, chan_b))
       return false;
+    // Each npu_core_stream channel is a core stream port of its own.
+    if (chan_a.getChannelType() == "npu_core_stream")
+      return false;
 
     // Check which memory space to time-multiplex channels onto.
     if (targetMemorySpaces.empty())
@@ -6390,6 +6393,11 @@ private:
   std::tuple<bool, std::string>
   checkIfTemporalMergeable(air::ChannelOp chan_a, air::ChannelOp chan_b) {
     std::tuple<bool, std::string> notMergeable = {false, ""};
+
+    // Each npu_core_stream channel is a core stream port of its own.
+    if (chan_a.getChannelType() == "npu_core_stream" ||
+        chan_b.getChannelType() == "npu_core_stream")
+      return notMergeable;
 
     // Check if channels have the same channel_type
     if (!haveSameChannelType(chan_a, chan_b))
@@ -9358,7 +9366,8 @@ shimChannelsOf(air::ChannelInterface op) {
     SmallVector<Attribute> entries(meta.begin(), meta.end());
     if (getConstantIntValues(getAsOpFoldResult(op.getIndices())) &&
         air::getChannelDeclarationThroughSymbol(op)) {
-      auto i = air::getIndexToMetadataArrayFromChannelIndices(op);
+      auto i = air::getIndexToMetadataArrayFromChannelIndices(
+          cast<air::ChannelEndInterface>(op.getOperation()));
       if (!i || *i < 0 || (size_t)*i >= meta.size())
         return failure();
       entries = {meta[*i]};

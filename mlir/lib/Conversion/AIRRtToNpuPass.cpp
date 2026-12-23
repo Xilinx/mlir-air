@@ -1034,7 +1034,8 @@ struct RearmChannel {
   Operation *firstStart = nullptr;
   SmallVector<RearmTask> tasks;
   llvm::SetVector<xilinx::AIE::LockOp> acquired;
-  llvm::SetVector<xilinx::AIE::LockOp> used; // acquired or released
+  llvm::SetVector<xilinx::AIE::LockOp> used;     // acquired or released
+  llvm::SetVector<xilinx::AIE::LockOp> released; // released
 };
 
 // Walk the BD chain from `head`; true if it ends at an aie.end block rather
@@ -1062,12 +1063,41 @@ static void collectChain(Block *head, RearmChannel &ch) {
         ch.used.insert(lock);
         if (useLock.getAction() != xilinx::AIE::LockAction::Release)
           ch.acquired.insert(lock);
+        else
+          ch.released.insert(lock);
       }
     auto next = dyn_cast<xilinx::AIE::NextBDOp>(b->getTerminator());
     if (!next)
       break;
     b = next.getDest();
   }
+}
+
+// Whether every stream into the S2MM channel (tile, index) comes from a shim
+// DMA, as a circuit: data the control code queues. Such a channel moves
+// nothing between two runs. A stream from a core, a memtile, a packet flow or
+// none found: false.
+static bool fedOnlyFromShim(xilinx::AIE::DeviceOp device,
+                            xilinx::AIE::TileOp tile, int32_t index) {
+  for (auto pkt : device.getOps<xilinx::AIE::PacketFlowOp>())
+    for (auto dest : pkt.getOps<xilinx::AIE::PacketDestOp>())
+      if (dest.getTile() == tile.getResult() &&
+          dest.getBundle() == xilinx::AIE::WireBundle::DMA &&
+          dest.getChannel() == index)
+        return false;
+  bool found = false;
+  for (auto flow : device.getOps<xilinx::AIE::FlowOp>()) {
+    if (flow.getDest() != tile.getResult() ||
+        flow.getDestBundle() != xilinx::AIE::WireBundle::DMA ||
+        flow.getDestChannel() != index)
+      continue;
+    auto src = flow.getSource().getDefiningOp<xilinx::AIE::TileOp>();
+    if (!src || !src.isShimTile() ||
+        flow.getSourceBundle() != xilinx::AIE::WireBundle::DMA)
+      return false;
+    found = true;
+  }
+  return found;
 }
 
 bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
@@ -1132,27 +1162,62 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
 
   // A channel the core queues itself is the core's to rearm.
   SmallVector<RearmChannel *> finite;
+  // Zero-init locks a finite task acquires that a circular channel also
+  // uses: not set back (see below).
+  llvm::SmallPtrSet<Operation *, 8> shared;
   for (auto &[key, ch] : channels)
     if (ch.finite && !ch.corePushes)
       finite.push_back(&ch);
   if (finite.empty())
     return false;
 
+  // A device left as it is hangs on its second dispatch on one hardware
+  // context; say why at compile time.
+  auto leave = [&](RearmChannel *ch, StringRef why) {
+    device.emitWarning("finite DMA tasks of tile (")
+        << ch->tile.getCol() << ", " << ch->tile.getRow() << ") "
+        << stringifyDMAChannelDir(ch->dir) << " " << ch->index
+        << " are not re-armed (" << why
+        << "): a second dispatch of this design on one hardware context "
+           "hangs, unless another design runs in between";
+    return false;
+  };
   for (RearmChannel *ch : finite) {
     // A core-tile MM2S task drains data its core produces, and a core that
     // is not held until the run starts may have produced and signalled it
     // already: resetting the channel and its locks would drop that output.
     if (ch->onCoreTile && ch->dir == xilinx::AIE::DMAChannelDir::MM2S)
-      return false;
+      return leave(ch, "a core-tile MM2S channel may hold its core's output");
     // Setting a lock back to its initial value is only sound when every
     // user of the lock is re-armed with it: a circular or core-queued channel
-    // may hold a credit of it at this point.
+    // may hold a credit of it at this point. A lock that starts at zero is
+    // the exception, and is left alone rather than set, when nothing can
+    // release it between two runs: a run that completed gave every credit of
+    // it back (a buffer's "full" lock once all its fills are read), and a
+    // channel that releases it moves only data the control code queues (a
+    // shim stream). A channel fed by a core could release it before the
+    // re-arm, to a finite task the reset then drops.
     for (auto &[key, other] : channels) {
       if (&other == ch || (other.finite && !other.corePushes))
         continue;
-      for (xilinx::AIE::LockOp lock : ch->acquired)
-        if (other.used.contains(lock))
-          return false;
+      StringRef user =
+          other.corePushes ? "a channel its core queues" : "a circular channel";
+      for (xilinx::AIE::LockOp lock : ch->acquired) {
+        if (!other.used.contains(lock))
+          continue;
+        if (lock.getInit().value_or(0) != 0)
+          return leave(ch, (Twine("a lock it takes starts above zero and ") +
+                            user + " uses it too")
+                               .str());
+        if (other.corePushes || other.onCoreTile ||
+            (other.released.contains(lock) &&
+             (other.dir != xilinx::AIE::DMAChannelDir::S2MM ||
+              !fedOnlyFromShim(device, other.tile, other.index))))
+          return leave(ch, (Twine("a lock it takes is released by ") + user +
+                            " that can move data between two runs")
+                               .str());
+        shared.insert(lock.getOperation());
+      }
     }
   }
 
@@ -1174,6 +1239,8 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
     for (RearmChannel *ch : finite)
       locks.insert(ch->acquired.begin(), ch->acquired.end());
     for (xilinx::AIE::LockOp lock : locks) {
+      if (shared.contains(lock.getOperation()))
+        continue;
       Value init = arith::ConstantOp::create(
           b, loc, i32, b.getI32IntegerAttr(lock.getInit().value_or(0)));
       xilinx::AIEX::SetLockOp::create(b, loc, lock.getResult(), init);
@@ -4993,6 +5060,19 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto device = seq->getParentOfType<AIE::DeviceOp>();
       if (!device)
         return;
+      bool multiWave = deviceHasMultiIterLaunch(device);
+      // A core that starts shim tasks itself (device-issued transfers) issues
+      // into the same channels and descriptors at times the control program
+      // does not see, so its bursts are not known never to block.
+      bool deviceIssued =
+          seq.getBody()
+              .walk([](Operation *op) {
+                for (NamedAttribute a : op->getAttrs())
+                  if (a.getName().getValue().starts_with("air.device_issue"))
+                    return WalkResult::interrupt();
+                return WalkResult::advance();
+              })
+              .wasInterrupted();
 
       // A feed whose position is already load-bearing is left alone, and fences
       // the burst it sits in: the paced/coalesced feeds are bounded by
@@ -5115,6 +5195,60 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // it -- so the weave only changes how the channels are interleaved with
         // each other. A single-channel burst has nothing to weave and just gets
         // the cap.
+        // Whether the run's feeds, added to the feeds started earlier in the
+        // block and not yet awaited or freed (counted as awaitInChannelOrder
+        // counts them), stay within each channel's queue. `first` is the
+        // burst's first op. A nested op that starts, awaits or frees a task
+        // makes the count unknown.
+        auto feedsFitWithOpen = [&](Operation *first) {
+          using Key = std::pair<int64_t, StringRef>;
+          auto keyOf = [](AIEX::DMAConfigureTaskForOp cfg) -> Key {
+            if (auto hw = shimChannelOf(cfg))
+              return {*hw, StringRef()};
+            return {-1, cfg.getAlloc().getLeafReference().getValue()};
+          };
+          llvm::MapVector<Key, llvm::SmallPtrSet<Operation *, 4>> open;
+          for (Operation &o : *blk) {
+            if (&o == first)
+              break;
+            if (o.getNumRegions()) {
+              bool touches =
+                  o.walk([](Operation *n) {
+                     return isa<AIEX::DMAStartTaskOp, AIEX::DMAAwaitTaskOp,
+                                AIEX::DMAFreeTaskOp>(n)
+                                ? WalkResult::interrupt()
+                                : WalkResult::advance();
+                   }).wasInterrupted();
+              if (touches)
+                return false;
+              continue;
+            }
+            Value task;
+            if (auto st = dyn_cast<AIEX::DMAStartTaskOp>(&o))
+              task = st.getTask();
+            else if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(&o))
+              task = aw.getTask();
+            else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(&o))
+              task = fr.getTask();
+            auto cfg = task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                            : AIEX::DMAConfigureTaskForOp();
+            if (!cfg || channelDir(cfg) != AIE::DMAChannelDir::MM2S)
+              continue;
+            if (isa<AIEX::DMAStartTaskOp>(&o))
+              open[keyOf(cfg)].insert(cfg);
+            else
+              open[keyOf(cfg)].erase(cfg);
+          }
+          llvm::DenseMap<Key, unsigned> fresh;
+          for (const Unit &u : run)
+            fresh[keyOf(u.cfg)]++;
+          return llvm::all_of(fresh, [&](auto &kv) {
+            auto it = open.find(kv.first);
+            unsigned before = it == open.end() ? 0 : it->second.size();
+            return before + kv.second <= burstLimit;
+          });
+        };
+
         auto flush = [&](Operation *fence) {
           // Drain awaits after the run's last feed stay behind every feed.
           SmallVector<Operation *> trailing = std::move(pendingAwaits);
@@ -5183,8 +5317,27 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             deepestDrain = std::max<unsigned>(deepestDrain, kv.second.size());
           bool weaveDrains = deepestDrain > burstLimit;
           if (rounds <= burstLimit && !weaveDrains && !readsBack &&
-              midDrains.empty())
+              midDrains.empty()) {
+            // Every task of the burst fits its channel's queue and nothing in
+            // it waits, so the control program issues all of it without
+            // blocking: the leading drains are running before anything at or
+            // after the fence either way. Issue them after the feeds, so the
+            // cores' first inputs do not queue behind the configuration of
+            // every output. A sequence of several waves keeps each wave's
+            // outputs ahead of its feeds (see the per-wave hoist), and so does
+            // a sequence whose cores start shim tasks themselves. So do the
+            // drains of a burst whose feeds, with those still open from
+            // earlier in the block, would fill a channel's queue:
+            // awaitInChannelOrder then waits ahead of a feed, which would be
+            // ahead of the moved drains too.
+            if (trailing.empty() && !multiWave && !deviceIssued &&
+                !drains.empty() && feedsFitWithOpen(drains.front().cfg))
+              for (const Unit &u : drains) {
+                u.cfg->moveBefore(fence);
+                u.start->moveBefore(fence);
+              }
             return;
+          }
 
           // Preserve peer feeds that the channel-index weave issued before
           // each pacing wait. An awaiting peer originally after the paced task
@@ -5765,6 +5918,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // code). (Awaiting it in its own trip would block the control program on a
   // transfer whose consumer may need the next trip's feeds.) In a loop that
   // stays -- a run-time trip count -- the feed is awaited before its free.
+  // So does one whose unrolled trips would hold more descriptors at once than
+  // a shim tile has (see protectLoopFeedDescriptors).
   static bool freesUnawaited(Operation *op) {
     bool found = false;
     op->walk([&](AIEX::DMAFreeTaskOp free) {
@@ -5777,133 +5932,223 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     return found;
   }
 
+  // The descriptors the tasks of `seq` hold at once on each shim tile, in
+  // program order: a task holds its BDs from its configure until it is
+  // awaited or freed. A loop that stays is followed through one trip, its
+  // feeds being awaited in the trip. Returns the first task that takes a tile
+  // past its descriptors, or null.
+  static AIEX::DMAConfigureTaskForOp
+  firstTaskPastShimBDs(AIE::RuntimeSequenceOp seq) {
+    auto device = seq->getParentOfType<AIE::DeviceOp>();
+    if (!device)
+      return {};
+    unsigned budget =
+        device.getTargetModel().getNumBDs(AIE::AIETileType::ShimNOCTile);
+    auto bdsOf = [](AIEX::DMAConfigureTaskForOp cfg) {
+      unsigned n = 0;
+      cfg.walk([&](AIE::DMABDOp) { ++n; });
+      return n;
+    };
+    llvm::DenseMap<int64_t, unsigned> held;
+    llvm::DenseSet<Operation *> released;
+    AIEX::DMAConfigureTaskForOp past;
+    seq.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(op)) {
+        if (auto hw = shimChannelOf(cfg)) {
+          // (tile, direction, channel): see shimChannelOf
+          unsigned &n = held[*hw / 128];
+          n += bdsOf(cfg);
+          if (n > budget) {
+            past = cfg;
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::skip();
+      }
+      Value task;
+      if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(op))
+        task = aw.getTask();
+      else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(op))
+        task = fr.getTask();
+      auto cfg = task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                      : AIEX::DMAConfigureTaskForOp();
+      if (cfg && released.insert(cfg).second)
+        if (auto hw = shimChannelOf(cfg))
+          held[*hw / 128] -= bdsOf(cfg);
+      return WalkResult::advance();
+    });
+    return past;
+  }
+
+  // Unrolled loops whose trips hold more descriptors at once than a shim tile
+  // has are left rolled: the sequence is protected on a copy, and if a task
+  // takes a tile past its descriptors there, the outermost loop it was
+  // unrolled from stays a loop in the next attempt.
   void protectLoopFeedDescriptors(ModuleOp module) {
-    constexpr int64_t maxUnrolledTrips = 256;
     SmallVector<AIE::RuntimeSequenceOp> seqs;
     module.walk([&](AIE::RuntimeSequenceOp seq) { seqs.push_back(seq); });
     for (auto seq : seqs) {
       if (seq.getBody().empty())
         continue;
-      // Mark the frees in loops: their clones keep the mark.
-      seq.walk([&](AIEX::DMAFreeTaskOp free) {
-        if (free->getParentOfType<LoopLikeOpInterface>())
-          free->setAttr("air.loop_free", UnitAttr::get(free->getContext()));
+      // Name the loops, so that a copy's loops are known by the original's.
+      int64_t nextName = 0;
+      seq.walk([&](scf::ForOp f) {
+        f->setAttr(
+            "air.feed_loop",
+            IntegerAttr::get(IntegerType::get(f.getContext(), 64), nextName++));
       });
-      int64_t nextLoopId = 1;
-      for (bool changed = true; changed;) {
-        changed = false;
-        SmallVector<scf::ForOp> loops;
-        seq.walk([&](scf::ForOp f) { loops.push_back(f); }); // innermost first
-        for (auto f : loops) {
-          auto trips = f.getStaticTripCount();
-          if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
-              !freesUnawaited(f))
-            continue;
-          // Each op cloned for trip t of this loop carries (loop, t); an
-          // outer loop unrolled later overwrites it, so in the end an op
-          // names the outermost unrolled trip it belongs to. A loop unrolled
-          // after an outer one (its trip count a select on the outer index,
-          // folded only then) is inside a trip already: its ops keep it.
-          int64_t loopId = nextLoopId++;
-          bool inTrip = f->hasAttr("air.unrolled_trip");
-          auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
-            if (inTrip)
-              return;
-            op->walk([&](Operation *o) {
-              o->setAttr("air.unrolled_trip",
-                         b.getI64IntegerAttr((loopId << 20) | t));
-            });
-          };
-          Operation *parent = f->getParentOp();
-          if (trips->getZExtValue() > 1
-                  ? succeeded(
-                        loopUnrollByFactor(f, trips->getZExtValue(), annotate))
-                  : succeeded(loopUnrollFull(f))) {
-            // Fold what the trips' constants decide (a phase's tile count is
-            // a select on the phase index): the loops inside then have
-            // constant trip counts of their own.
-            SmallVector<Operation *> arith;
-            parent->walk([&](Operation *op) {
-              if (isa<arith::ArithDialect>(op->getDialect()))
-                arith.push_back(op);
-            });
-            GreedyRewriteConfig fold;
-            fold.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
-            (void)applyOpPatternsGreedily(arith, FrozenRewritePatternSet(),
-                                          fold);
-            changed = true;
-            break;
-          }
+      llvm::DenseSet<int64_t> rolled;
+      while (true) {
+        OpBuilder b(seq);
+        auto copy = cast<AIE::RuntimeSequenceOp>(b.clone(*seq));
+        std::optional<int64_t> keep = protectSequence(copy, rolled);
+        if (keep && rolled.insert(*keep).second) {
+          copy->erase();
+          continue;
+        }
+        seq->erase();
+        seq = copy;
+        break;
+      }
+      seq.walk([](scf::ForOp f) { f->removeAttr("air.feed_loop"); });
+    }
+  }
+
+  // protectLoopFeedDescriptors on one sequence, leaving the loops named in
+  // `rolled` as loops. Returns the name of the outermost loop unrolled into
+  // the first task that takes a shim tile past its descriptors, if any.
+  std::optional<int64_t>
+  protectSequence(AIE::RuntimeSequenceOp seq,
+                  const llvm::DenseSet<int64_t> &rolled) {
+    constexpr int64_t maxUnrolledTrips = 256;
+    // The loop name of each unrolled loop's trip tag.
+    llvm::DenseMap<int64_t, int64_t> nameOf;
+    // Mark the frees in loops: their clones keep the mark.
+    seq.walk([&](AIEX::DMAFreeTaskOp free) {
+      if (free->getParentOfType<LoopLikeOpInterface>())
+        free->setAttr("air.loop_free", UnitAttr::get(free->getContext()));
+    });
+    int64_t nextLoopId = 1;
+    for (bool changed = true; changed;) {
+      changed = false;
+      SmallVector<scf::ForOp> loops;
+      seq.walk([&](scf::ForOp f) { loops.push_back(f); }); // innermost first
+      for (auto f : loops) {
+        auto trips = f.getStaticTripCount();
+        auto name = f->getAttrOfType<IntegerAttr>("air.feed_loop");
+        if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
+            !freesUnawaited(f) || (name && rolled.contains(name.getInt())))
+          continue;
+        // Each op cloned for trip t of this loop carries (loop, t); an
+        // outer loop unrolled later overwrites it, so in the end an op
+        // names the outermost unrolled trip it belongs to. A loop unrolled
+        // after an outer one (its trip count a select on the outer index,
+        // folded only then) is inside a trip already: its ops keep it.
+        int64_t loopId = nextLoopId++;
+        if (name)
+          nameOf[loopId] = name.getInt();
+        bool inTrip = f->hasAttr("air.unrolled_trip");
+        auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
+          if (inTrip)
+            return;
+          op->walk([&](Operation *o) {
+            o->setAttr("air.unrolled_trip",
+                       b.getI64IntegerAttr((loopId << 20) | t));
+          });
+        };
+        Operation *parent = f->getParentOp();
+        if (trips->getZExtValue() > 1 ? succeeded(loopUnrollByFactor(
+                                            f, trips->getZExtValue(), annotate))
+                                      : succeeded(loopUnrollFull(f))) {
+          // Fold what the trips' constants decide (a phase's tile count is
+          // a select on the phase index): the loops inside then have
+          // constant trip counts of their own.
+          SmallVector<Operation *> arith;
+          parent->walk([&](Operation *op) {
+            if (isa<arith::ArithDialect>(op->getDialect()))
+              arith.push_back(op);
+          });
+          GreedyRewriteConfig fold;
+          fold.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+          (void)applyOpPatternsGreedily(arith, FrozenRewritePatternSet(), fold);
+          changed = true;
+          break;
         }
       }
-      // The unrolled trips' guards are constants now.
-      SmallVector<Operation *> guards;
-      seq.walk([&](Operation *op) {
-        if (isa<arith::ArithDialect>(op->getDialect()) || isa<scf::IfOp>(op))
-          guards.push_back(op);
-      });
-      RewritePatternSet patterns(seq->getContext());
-      scf::IfOp::getCanonicalizationPatterns(patterns, seq->getContext());
-      GreedyRewriteConfig config;
-      config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
-      (void)applyOpPatternsGreedily(guards, std::move(patterns), config);
+    }
+    // The unrolled trips' guards are constants now.
+    SmallVector<Operation *> guards;
+    seq.walk([&](Operation *op) {
+      if (isa<arith::ArithDialect>(op->getDialect()) || isa<scf::IfOp>(op))
+        guards.push_back(op);
+    });
+    RewritePatternSet patterns(seq->getContext());
+    scf::IfOp::getCanonicalizationPatterns(patterns, seq->getContext());
+    GreedyRewriteConfig config;
+    config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+    (void)applyOpPatternsGreedily(guards, std::move(patterns), config);
 
-      Block &top = seq.getBody().front();
-      Operation *end = &top.back();
-      if (!end->hasTrait<OpTrait::IsTerminator>())
-        end = nullptr;
-      llvm::DenseMap<Operation *, Operation *> movedAfter;
-      seq.walk([&](AIEX::DMAFreeTaskOp free) {
-        if (!free->hasAttr("air.loop_free"))
-          return;
-        free->removeAttr("air.loop_free");
-        auto cfg = free.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
-        if (!cfg || llvm::any_of(cfg.getResult().getUsers(), [](Operation *u) {
-              return isa<AIEX::DMAAwaitTaskOp>(u);
-            }))
-          return;
-        if (free->getBlock() == &top) {
-          // The end of a trip proves nothing about its feeds, so the
-          // descriptor is held through the next trip of the outermost
-          // unrolled loop it came from (the next wave of the decode, say) and
-          // given back at that trip's end, once the feed is awaited -- which
-          // by then waits for nothing in practice, and does not hold up the
-          // next trip's feeds behind this one's consumers. A feed of the last
-          // trip keeps its descriptor to the end, as in straight-line code. A
-          // trip ends after its last tagged op; the ops between (an inner
-          // unroll's index arithmetic, say) carry no tag.
-          Operation *nextEnd = nullptr;
-          if (auto tr = free->getAttrOfType<IntegerAttr>("air.unrolled_trip")) {
-            int64_t next = tr.getInt() + 1; // (loop << 20) | trip
-            for (Operation *o = free->getNextNode(); o; o = o->getNextNode())
-              if (auto ot = o->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
-                if (ot.getInt() == next)
-                  nextEnd = o;
-          }
-          if (!nextEnd) {
-            if (end)
-              free->moveBefore(end);
-            else
-              free->moveBefore(&top, top.end());
-            return;
-          }
-          // After the ones moved there before it: in program order.
-          Operation *&after = movedAfter[nextEnd];
-          free->moveAfter(after ? after : nextEnd);
-          after = free;
-          cfg.setIssueToken(true);
-          OpBuilder b(free);
-          AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
+    Block &top = seq.getBody().front();
+    Operation *end = &top.back();
+    if (!end->hasTrait<OpTrait::IsTerminator>())
+      end = nullptr;
+    llvm::DenseMap<Operation *, Operation *> movedAfter;
+    seq.walk([&](AIEX::DMAFreeTaskOp free) {
+      if (!free->hasAttr("air.loop_free"))
+        return;
+      free->removeAttr("air.loop_free");
+      auto cfg = free.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+      if (!cfg || llvm::any_of(cfg.getResult().getUsers(), [](Operation *u) {
+            return isa<AIEX::DMAAwaitTaskOp>(u);
+          }))
+        return;
+      if (free->getBlock() == &top) {
+        // The end of a trip proves nothing about its feeds, so the
+        // descriptor is held through the next trip of the outermost
+        // unrolled loop it came from (the next wave of the decode, say) and
+        // given back at that trip's end, once the feed is awaited -- which
+        // by then waits for nothing in practice, and does not hold up the
+        // next trip's feeds behind this one's consumers. A feed of the last
+        // trip keeps its descriptor to the end, as in straight-line code. A
+        // trip ends after its last tagged op; the ops between (an inner
+        // unroll's index arithmetic, say) carry no tag.
+        Operation *nextEnd = nullptr;
+        if (auto tr = free->getAttrOfType<IntegerAttr>("air.unrolled_trip")) {
+          int64_t next = tr.getInt() + 1; // (loop << 20) | trip
+          for (Operation *o = free->getNextNode(); o; o = o->getNextNode())
+            if (auto ot = o->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
+              if (ot.getInt() == next)
+                nextEnd = o;
+        }
+        if (!nextEnd) {
+          if (end)
+            free->moveBefore(end);
+          else
+            free->moveBefore(&top, top.end());
           return;
         }
-        if (cfg->getBlock() != free->getBlock())
-          return;
+        // After the ones moved there before it: in program order.
+        Operation *&after = movedAfter[nextEnd];
+        free->moveAfter(after ? after : nextEnd);
+        after = free;
         cfg.setIssueToken(true);
         OpBuilder b(free);
         AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
-      });
-      seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
-    }
+        return;
+      }
+      if (cfg->getBlock() != free->getBlock())
+        return;
+      cfg.setIssueToken(true);
+      OpBuilder b(free);
+      AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
+    });
+    std::optional<int64_t> keep;
+    if (auto past = firstTaskPastShimBDs(seq))
+      if (auto tr = past->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
+        if (auto it = nameOf.find(tr.getInt() >> 20); it != nameOf.end())
+          keep = it->second;
+    seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
+    return keep;
   }
 
   // Repair dominance after the pass's reordering. Every hoist moves a

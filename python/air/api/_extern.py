@@ -104,7 +104,11 @@ class ExternKernel:
             # so restating them in scalars= would be a second source of truth
             # for the same fact -- and the two disagreeing is a wrong constant
             # in a kernel call, which nothing downstream can catch.
-            derived = [_scalar_dtype(t) for t in signature if not _is_memref_type(t)]
+            derived = [
+                _scalar_dtype(t)
+                for t in signature
+                if not _is_stream_type(t) and not _is_memref_type(t)
+            ]
             if scalars and [s.name for s in scalars] != [d.name for d in derived]:
                 raise TypeError(
                     f"air.extern({name!r}) was given both signature= and "
@@ -172,10 +176,13 @@ class ExternKernel:
         herd = current_herd()
         trace = active_trace()
 
+        from ._channel import Stream
         from ._value import storage_of
 
         args = tuple(storage_of(a) for a in args)
-        n_scalars = sum(1 for a in args if not _is_memref_arg(a))
+        n_scalars = sum(
+            1 for a in args if not _is_memref_arg(a) and not isinstance(a, Stream)
+        )
         if n_scalars != len(self.scalars):
             raise TypeError(
                 f"{self.name} was declared with {len(self.scalars)} scalar "
@@ -185,7 +192,11 @@ class ExternKernel:
 
         values, types, scalars = [], [], iter(self.scalars)
         for pos, arg in enumerate(args):
-            if _is_memref_arg(arg):
+            if isinstance(arg, Stream):
+                # The kernel gets the port number, filled in by air-to-aie.
+                values.append(arg.value)
+                types.append(arg.value.type)
+            elif _is_memref_arg(arg):
                 if arg.value is None:
                     raise RuntimeError(
                         f"{self.name}: buffer argument {pos} used before allocation"
@@ -647,10 +658,24 @@ def extern(
     )
 
 
-def _declared_type(t):
-    """An entry of ``signature=`` as an MLIR type."""
-    from .types import DType
+def _is_stream_type(t):
+    """Whether a ``signature=`` entry is a core stream port: ``Stream`` or the
+    MLIR type ``!air.stream``."""
+    from ._channel import Stream
 
+    return t is Stream or (not isinstance(t, type) and str(t) == "!air.stream")
+
+
+def _declared_type(t):
+    """An entry of ``signature=`` as an MLIR type; ``Stream`` is a core stream
+    port."""
+    from .types import DType
+    from ._channel import Stream
+
+    if t is Stream:
+        from air.ir import Type
+
+        return Type.parse("!air.stream")
     return t.mlir() if isinstance(t, DType) else t
 
 

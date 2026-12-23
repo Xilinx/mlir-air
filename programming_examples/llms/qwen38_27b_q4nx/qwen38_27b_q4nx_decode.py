@@ -60,6 +60,8 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import moe_rms_norm  # noqa: E402
 from rope import rope_weights  # noqa: E402
@@ -104,13 +106,11 @@ def build_module(waves, maxl, cap=None):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    glu_s = k_("q38_ffn", "glu_shared_round", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    r_slot = k_("router", "router_slot", [i32, i32, i32])
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
@@ -531,7 +531,7 @@ def build_module(waves, maxl, cap=None):
                             idx = air.alloc([16], i32, scope=p)
 
                             def issue(j):
-                                r_slot(idx, 8, lbase, j)
+                                MR.router_slot(idx, 8, lbase, j)
                                 arr.put_weights(
                                     lambda i, hh: [WD[idx[8], i, hh, :, :, :]]
                                 )
@@ -540,17 +540,17 @@ def build_module(waves, maxl, cap=None):
                                 issue(j)
 
                     # ---- GLU
-                    with herd("glu", G.GLU_AT) as h:
+                    with herd("glu", G.GLU_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            hsl = air.alloc([I], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            hsl = air.alloc([I], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 for jj in air.sequential(0, G.RG_GU):
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    glu_s(hsl, u, jj)
+                                    MG.glu_shared_round(hsl, u, jj)
                                 to_asm.put(hsl)
 
                     # ---- the GEMV array: a GDN layer's qkv goes to the conv
@@ -807,7 +807,7 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    for k in ("q38_ffn", "gate", "router", "gdn_prep", "gdn_decode"):
+    for k in ("gate", "gdn_prep", "gdn_decode"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

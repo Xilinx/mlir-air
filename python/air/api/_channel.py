@@ -48,7 +48,7 @@ An L1 endpoint inside a herd body is the consumer side and is always fine.
 
 from ._value import Buffer, Tensor, TensorSlice, Token, require_movable, storage_of
 
-__all__ = ["Channel", "channel"]
+__all__ = ["Channel", "Stream", "channel"]
 
 
 def _as_dims(value, what):
@@ -108,6 +108,7 @@ class Channel:
         broadcast_shape=None,
         channel_type=None,
         attrs=None,
+        core_port=None,
         **unsupported,
     ):
         if not isinstance(name, str) or not name:
@@ -173,6 +174,11 @@ class Channel:
                 "shape to describe. channel_type='npu_dma_packet' does take one "
                 "-- a packet broadcast is a genuine one-to-many fan-out."
             )
+        if core_port is not None and channel_type != "npu_core_stream":
+            raise ValueError(
+                "air.channel(core_port=...) names a core stream port, so it "
+                "needs channel_type='npu_core_stream'"
+            )
         self.channel_type = channel_type
         # Unit attributes on the air.channel symbol. air.shared_resident_ring is
         # the one in use: it tells air-ping-pong-transform that two sibling get
@@ -180,6 +186,8 @@ class Channel:
         # it air-to-aie fuses them into a single interleaved ring of twice the
         # depth, which covers the wrong blocks.
         self.attrs = tuple(attrs or ())
+        if core_port is not None:
+            self.attrs += (("core_port", int(core_port)),)
         self._declared_in = None
         self._seq = _NEXT_SEQ[0]
         _NEXT_SEQ[0] += 1
@@ -329,10 +337,62 @@ class Channel:
                     if d.operation.name == "air.channel"
                     and d.operation.attributes["sym_name"].value == self.name
                 )
+                from air.ir import IntegerAttr, IntegerType
+
                 for attr in self.attrs:
-                    op.operation.attributes[attr] = UnitAttr.get()
+                    if isinstance(attr, str):
+                        op.operation.attributes[attr] = UnitAttr.get()
+                        continue
+                    name, value = attr
+                    op.operation.attributes[name] = IntegerAttr.get(
+                        IntegerType.get_signless(32), value
+                    )
         _DECLARED_SEQ[self.name] = self._seq
         self._declared_in = trace.module
+
+    def stream(self, indices=None):
+        """This core's input stream port as the receiving end of the channel.
+
+        Only for ``channel_type="npu_core_stream"``, inside a herd. The result
+        is passed to a kernel, which reads the port itself and receives it as
+        an ``int`` port number. The sending
+        end is a ``put`` from L2 or L3. Nothing synchronizes the core's side
+        but the stream itself, so the kernel reads exactly what the puts send.
+        """
+        return self._stream_end(indices, "get")
+
+    def stream_out(self, indices=None):
+        """This core's output stream port as the sending end of the channel.
+
+        The kernel writes it; the receiving end is a ``get`` into L2 or L3.
+        See :meth:`stream`.
+        """
+        return self._stream_end(indices, "put")
+
+    def _stream_end(self, indices, direction):
+        from ._trace import current_herd
+
+        if self.channel_type != "npu_core_stream":
+            raise ValueError(
+                f"air.channel {self.name!r} is not a core stream channel; "
+                "stream()/stream_out() need channel_type='npu_core_stream'"
+            )
+        if current_herd() is None:
+            raise RuntimeError(
+                f"air.channel {self.name!r}: a stream end names a core's port, "
+                "so it is taken inside a herd body"
+            )
+        self._declare()
+        from air.dialects.air import ChannelStreamGetOp, ChannelStreamPutOp
+        from air.ir import FlatSymbolRefAttr, Type
+
+        op = ChannelStreamGetOp if direction == "get" else ChannelStreamPutOp
+        value = op(
+            Type.parse("!air.stream"),
+            FlatSymbolRefAttr.get(self.name),
+            self._indices(indices, direction),
+        ).result
+        return Stream(value, self.name)
 
     def _indices(self, indices, direction):
         if indices is None:
@@ -626,10 +686,11 @@ class Channel:
 _ALL_CHANNEL_TYPES = (
     "npu_dma_packet",
     "npu_cascade",
+    "npu_core_stream",
     "npu_mmio",
     "gpu_symmetric_heap",
 )
-_IMPLEMENTED_TYPES = ("npu_cascade", "npu_dma_packet")
+_IMPLEMENTED_TYPES = ("npu_cascade", "npu_core_stream", "npu_dma_packet")
 _UNIMPLEMENTED_TYPES = tuple(
     t for t in _ALL_CHANNEL_TYPES if t not in _IMPLEMENTED_TYPES
 )
@@ -669,6 +730,7 @@ def channel(
     broadcast_shape=None,
     channel_type=None,
     attrs=None,
+    core_port=None,
     **unsupported,
 ):
     """Declare a named channel; ``put`` into it and ``get`` out of it."""
@@ -678,5 +740,20 @@ def channel(
         broadcast_shape=broadcast_shape,
         channel_type=channel_type,
         attrs=attrs,
+        core_port=core_port,
         **unsupported,
     )
+
+
+class Stream:
+    """A core stream port, the herd-side end of an ``npu_core_stream``
+    channel (:meth:`Channel.stream`). Pass it to an ``air.extern`` kernel."""
+
+    __slots__ = ("value", "channel")
+
+    def __init__(self, value, channel):
+        self.value = value
+        self.channel = channel
+
+    def __repr__(self):
+        return f"air.api.Stream({self.channel!r})"

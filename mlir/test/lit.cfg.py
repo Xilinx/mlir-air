@@ -5,6 +5,7 @@
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -113,14 +114,17 @@ llvm_config.add_tool_substitutions(tools, tool_dirs)
 
 if config.air_enable_aie:
     config.available_features.add("aie")
-    # mlir-aie builds with the AIE4 Vector->AIEVec lowering ship its headers
-    # (aircc turns it on by default for npu3 only then).
-    if os.path.exists(
-        os.path.join(
-            os.path.dirname(config.aie_tools_dir),
-            "include/aie/Dialect/AIEVec/Transforms/AIE4Staging.h",
-        )
-    ):
-        config.available_features.add("aie4_vectorization")
+    # aircc turns the AIE4 Vector->AIEVec lowering on for npu3 when aiecc lists
+    # its option, so ask aiecc the same way.
+    aiecc = shutil.which("aiecc", path=config.aie_tools_dir)
+    if aiecc:
+        try:
+            aiecc_help = subprocess.run(
+                [aiecc, "--help"], capture_output=True, text=True, timeout=60
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            aiecc_help = ""
+        if "--enable-aie4-vectorization" in aiecc_help:
+            config.available_features.add("aie4_vectorization")
 if config.air_enable_gpu:
     config.available_features.add("gpu")

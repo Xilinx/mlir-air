@@ -37,11 +37,12 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 import common  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, i32, ui8  # noqa: E402
+from air.api import bf16, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.1
@@ -59,10 +60,6 @@ GLU_AT, OUT_AT = (5, 5), (2, 2)
 
 def build_module():
     step, flush = q4k.step, q4k.flush
-    g_ = lambda n, s=(): air.extern(  # noqa: E731
-        n, link_with="q38_ffn.o", scalars=list(s)
-    )
-    glu_s = g_("glu_shared_round", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -110,16 +107,16 @@ def build_module():
                     arr.gather(seg, RG_GU // NCOL + RG_DN // NCOL)
                     arr.feed(seg, RG_GU // NCOL * NCB_X + RG_DN // NCOL * NCB_H)
 
-                    with air.herd([range(1)], name="glu", shape=(1,), at=GLU_AT) as hg:
+                    with DL.herd("glu", GLU_AT, rounding_mode="downward") as hg:
 
                         @hg.body
                         def _(tx):
                             p = hg.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            hsl = air.alloc([I], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            hsl = air.alloc([I], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_GU // NCOL):
                                 arr.out_y.get(u, indices=[0, GLU])
-                                glu_s(hsl, u, j)
+                                MG.glu_shared_round(hsl, u, j)
                             glu_out.put(hsl)
 
                     with air.herd([range(1)], name="out", shape=(1,), at=OUT_AT) as ho:
@@ -221,7 +218,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("q38_ffn")
     w = W.Qwen38Q4nx()
     x = w.embed([a.token])[0]
     x = (x / np.sqrt((x * x).mean() + W.EPS) * w.norms(a.layer)[1]).astype(bfloat16)

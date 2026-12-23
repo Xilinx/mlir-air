@@ -85,27 +85,10 @@ def build_module(waves, maxl, cap=None):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    glu_e = k_("moe_glu", "glu_expert_round", [i32])
-    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    acc_zero = k_("moe_glu", "acc_zero", [i32])
-    out_k = k_("moe_glu", "moe_out_routed", [i32])
-    r_zero = k_("router", "router_zero")
-    r_mvm = k_("router", "router_mvm", [i32, i32])
-    r_topk = k_("router", "router_topk_at", [i32, i32])
-    r_slot = k_("router", "router_slot", [i32, i32, i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
-    K = types.SimpleNamespace(
-        glu_e=glu_e,
-        acc_r=acc_r,
-        acc_zero=acc_zero,
-        out_k=out_k,
-        r_zero=r_zero,
-        r_mvm=r_mvm,
-        r_topk=r_topk,
-        r_slot=r_slot,
-    )
+    K = types.SimpleNamespace()
 
     arr = MvmArray(
         row_block=RB,
@@ -248,7 +231,6 @@ def build_module(waves, maxl, cap=None):
                         RG_O,
                         TURNS,
                         (to_rms, xn_ch, xs_ch, RMS),
-                        K,
                         eps=W.EPS,
                     )
 
@@ -341,18 +323,19 @@ def build_module(waves, maxl, cap=None):
                         @h.body
                         def _(tx):
                             p = h.private()
-                            x = air.alloc([D], bf16, scope=p)
-                            blk = air.alloc([CB * RB], bf16, scope=p)
-                            lg = air.alloc([E], f32, scope=p)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            lg = air.alloc([E], f32, scope=p, vector=16)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 MD.router_gemv(
-                                    x, blk, lg, logits, to_ab, ab_w, K, A.NRB_R, NCB_X
+                                    x, blk, lg, logits, to_ab, ab_w, xs, A.NRB_R, NCB_X
                                 )
 
                     # ---- router: each layer's dense weights, then its two
                     # turns of experts
                     MD.router_core(
-                        arr, pw, MB.ROUTER, ebase, lbase, E, NCOL, TURNS, WD, WE, l1, K
+                        arr, pw, MB.ROUTER, ebase, lbase, E, NCOL, TURNS, WD, WE, l1
                     )
 
                     # ---- GLU
@@ -364,8 +347,8 @@ def build_module(waves, maxl, cap=None):
                         (SLICES, RG_DN, TURNS),
                         l1,
                         (to_asm, glu_y, None),
-                        K,
                         GLU,
+                        "downward",
                     )
 
                     # ---- the GEMV array

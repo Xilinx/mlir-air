@@ -54,6 +54,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -94,30 +95,14 @@ def build_module(waves, maxl, cap=None):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    glu_s = k_("moe_glu", "glu_shared_round", [i32])
-    glu_e = k_("moe_glu", "glu_expert_round", [i32])
-    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    acc_zero = k_("moe_glu", "acc_zero", [i32])
-    out_k = k_("moe_glu", "moe_out", [i32])
-    r_zero = k_("router_hy", "router_zero")
-    r_mvm = k_("router_hy", "router_mvm", [i32, i32])
     r_bias = k_("router_hy", "router_bias")
     r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
-    r_slot = k_("router_hy", "router_slot", [i32, i32, i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     K = types.SimpleNamespace(
-        glu_s=glu_s,
-        glu_e=glu_e,
-        acc_r=acc_r,
-        acc_zero=acc_zero,
-        out_k=out_k,
-        r_zero=r_zero,
-        r_mvm=r_mvm,
         r_bias=r_bias,
         r_topk=r_topk,
-        r_slot=r_slot,
     )
 
     arr = MvmArray(
@@ -273,7 +258,6 @@ def build_module(waves, maxl, cap=None):
                         RG_O,
                         1,
                         (to_rms, xn_ch, xs_ch, RMS),
-                        K,
                         eps=W.EPS,
                         rounding_mode="to_nearest_even",
                         shared=RG_SDN,
@@ -371,18 +355,19 @@ def build_module(waves, maxl, cap=None):
                         @h.body
                         def _(tx):
                             p = h.private()
-                            x = air.alloc([D], bf16, scope=p)
-                            blk = air.alloc([CB * RB], bf16, scope=p)
-                            lg = air.alloc([MB.N_LG], f32, scope=p)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 to_ab.get(x)
                                 ab_w.get(blk)
                                 r_bias(blk, lg)
-                                r_zero(lg)
+                                MR.router_zero(lg, E)
                                 for rb in air.sequential(0, A.NRB_R):
                                     for cb in air.sequential(0, NCB_X):
                                         ab_w.get(blk)
-                                        r_mvm(blk, x, lg, rb, cb)
+                                        MR.router_mvm(blk, x, lg, xs, rb, cb)
                                 logits[:] = lg[:]
 
                     # ---- router: each layer's dense weights, then its two
@@ -399,7 +384,7 @@ def build_module(waves, maxl, cap=None):
                         WD,
                         WE,
                         l1,
-                        K,
+                        topk=K.r_topk,
                     )
 
                     # ---- GLU
@@ -411,8 +396,8 @@ def build_module(waves, maxl, cap=None):
                         (SLICES, RG_DN, TURNS),
                         l1,
                         (to_asm, glu_y, to_glu),
-                        K,
                         GLU,
+                        "to_nearest_even",
                         shared=RG_SGU,
                     )
 

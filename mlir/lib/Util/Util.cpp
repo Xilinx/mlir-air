@@ -2040,10 +2040,153 @@ air::getStaticAffineForTripCountAsInt(affine::AffineForOp for_op) {
   return affine::getConstantTripCount(for_op);
 }
 
+// Whether `x` is a value of the integer or index type `t`, read as signed
+// (an index as 64 bits).
+static bool fitsSigned(int64_t x, Type t) {
+  unsigned w = t.isIndex() ? 64 : t.getIntOrFloatBitWidth();
+  return w >= 64 ||
+         (x >= -(int64_t(1) << (w - 1)) && x <= (int64_t(1) << (w - 1)) - 1);
+}
+
+// The value of the integer or index `v` given the values `env` of some
+// induction variables: a constant, one of them, or arith / affine.apply
+// arithmetic on those, all read as signed. None if anything else feeds it,
+// or where the IR's own finite-width semantics would give another value: a
+// result that does not fit its type (it would wrap), a narrowing cast that
+// changes the value, a zero extension of a negative value.
+static std::optional<int64_t>
+evalIntInEnv(Value v, const llvm::DenseMap<Value, int64_t> &env,
+             int depth = 0) {
+  if (auto it = env.find(v); it != env.end())
+    return it->second;
+  if (auto c = getConstantIntValue(v))
+    return *c;
+  Operation *def = v.getDefiningOp();
+  if (!def || depth > 16)
+    return std::nullopt;
+  auto ev = [&](Value x) { return evalIntInEnv(x, env, depth + 1); };
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+          arith::ExtUIOp>(def)) {
+    auto x = ev(def->getOperand(0));
+    if (!x || !fitsSigned(*x, v.getType()) ||
+        (isa<arith::IndexCastUIOp, arith::ExtUIOp>(def) && *x < 0))
+      return std::nullopt;
+    return x;
+  }
+  if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
+          arith::MaxSIOp>(def)) {
+    auto a = ev(def->getOperand(0)), b = ev(def->getOperand(1));
+    if (!a || !b)
+      return std::nullopt;
+    int64_t r;
+    if (isa<arith::AddIOp>(def)   ? llvm::AddOverflow(*a, *b, r)
+        : isa<arith::SubIOp>(def) ? llvm::SubOverflow(*a, *b, r)
+        : isa<arith::MulIOp>(def) ? llvm::MulOverflow(*a, *b, r)
+                                  : false)
+      return std::nullopt;
+    if (isa<arith::MinSIOp>(def))
+      r = std::min(*a, *b);
+    else if (isa<arith::MaxSIOp>(def))
+      r = std::max(*a, *b);
+    if (!fitsSigned(r, v.getType()))
+      return std::nullopt;
+    return r;
+  }
+  if (auto ap = dyn_cast<affine::AffineApplyOp>(def)) {
+    SmallVector<Attribute> operands, results;
+    auto indexTy = IndexType::get(def->getContext());
+    for (Value o : ap.getMapOperands()) {
+      auto x = ev(o);
+      if (!x)
+        return std::nullopt;
+      operands.push_back(IntegerAttr::get(indexTy, *x));
+    }
+    if (failed(ap.getAffineMap().constantFold(operands, results)) ||
+        results.size() != 1)
+      return std::nullopt;
+    return cast<IntegerAttr>(results[0]).getInt();
+  }
+  return std::nullopt;
+}
+
+// The iterations of `loop` (scf.for or affine.for) given the values `env` of
+// induction variables its bounds may use: (lower bound, upper bound, step).
+static std::optional<std::tuple<int64_t, int64_t, int64_t>>
+loopRangeInEnv(Operation *loop, const llvm::DenseMap<Value, int64_t> &env) {
+  if (auto sfo = dyn_cast<scf::ForOp>(loop)) {
+    // (an unsigned loop compares its bounds as unsigned: not modelled)
+    if (sfo.getUnsignedCmp())
+      return std::nullopt;
+    auto lb = evalIntInEnv(sfo.getLowerBound(), env);
+    auto ub = evalIntInEnv(sfo.getUpperBound(), env);
+    auto st = evalIntInEnv(sfo.getStep(), env);
+    if (!lb || !ub || !st || *st <= 0)
+      return std::nullopt;
+    return std::make_tuple(*lb, *ub, *st);
+  }
+  auto afo = cast<affine::AffineForOp>(loop);
+  // a bound map's results under its operands' values: the lower bound is
+  // their max, the upper their min
+  auto bound = [&](AffineMap map, ValueRange ops,
+                   bool lower) -> std::optional<int64_t> {
+    SmallVector<Attribute> operands, results;
+    auto indexTy = IndexType::get(loop->getContext());
+    for (Value o : ops) {
+      auto x = evalIntInEnv(o, env);
+      if (!x)
+        return std::nullopt;
+      operands.push_back(IntegerAttr::get(indexTy, *x));
+    }
+    if (failed(map.constantFold(operands, results)) || results.empty())
+      return std::nullopt;
+    int64_t b = cast<IntegerAttr>(results[0]).getInt();
+    for (Attribute r : results)
+      b = lower ? std::max(b, cast<IntegerAttr>(r).getInt())
+                : std::min(b, cast<IntegerAttr>(r).getInt());
+    return b;
+  };
+  auto lb = bound(afo.getLowerBoundMap(), afo.getLowerBoundOperands(), true);
+  auto ub = bound(afo.getUpperBoundMap(), afo.getUpperBoundOperands(), false);
+  if (!lb || !ub)
+    return std::nullopt;
+  return std::make_tuple(*lb, *ub, afo.getStepAsInt());
+}
+
+// How many times the body of loops[i] (innermost last) runs over every
+// iteration of loops[i .. end), each loop's bounds evaluated under the
+// induction variables of the loops around it (env). Visits each iteration
+// of each loop, at most `budget` in all; none past that.
+static std::optional<int64_t> countLoopRuns(ArrayRef<Operation *> loops,
+                                            size_t i,
+                                            llvm::DenseMap<Value, int64_t> &env,
+                                            int64_t &budget) {
+  if (i == loops.size())
+    return 1;
+  auto range = loopRangeInEnv(loops[i], env);
+  if (!range)
+    return std::nullopt;
+  auto [lb, ub, step] = *range;
+  Value iv = isa<scf::ForOp>(loops[i])
+                 ? cast<scf::ForOp>(loops[i]).getInductionVar()
+                 : cast<affine::AffineForOp>(loops[i]).getInductionVar();
+  int64_t total = 0;
+  for (int64_t v = lb; v < ub; v += step) {
+    if (--budget < 0)
+      return std::nullopt;
+    env[iv] = v;
+    auto n = countLoopRuns(loops, i + 1, env, budget);
+    if (!n || llvm::AddOverflow(total, *n, total))
+      return std::nullopt;
+  }
+  env.erase(iv);
+  return total;
+}
+
 std::optional<int64_t> air::getStaticTripCountInRange(Operation *inner,
                                                       Operation *outer,
                                                       bool strict) {
   int64_t trip = 1;
+  bool constantBounds = true;
   // Use llvm::MulOverflow instead of __builtin_mul_overflow so the code
   // builds on MSVC (the Windows CI does not provide the GCC/Clang builtin).
   auto checkedMul = [&](int64_t factor) -> bool {
@@ -2053,21 +2196,34 @@ std::optional<int64_t> air::getStaticTripCountInRange(Operation *inner,
     trip = product;
     return true;
   };
+  SmallVector<Operation *> loops; // innermost first
   for (Operation *p = inner ? inner->getParentOp() : nullptr; p && p != outer;
        p = p->getParentOp()) {
     if (auto sfo = dyn_cast<scf::ForOp>(p)) {
+      loops.push_back(p);
       auto tc = getStaticScfForTripCountAsInt(sfo);
       if (!tc || !checkedMul(*tc))
-        return std::nullopt;
+        constantBounds = false;
     } else if (auto afo = dyn_cast<affine::AffineForOp>(p)) {
+      loops.push_back(p);
       auto tc = getStaticAffineForTripCountAsInt(afo);
       if (!tc || !checkedMul(*tc))
-        return std::nullopt;
+        constantBounds = false;
     } else if (strict && !isa<air::ExecuteOp, scf::IfOp>(p)) {
       return std::nullopt;
     }
   }
-  return trip;
+  if (constantBounds)
+    return trip;
+  // A loop's bounds are not constants, but may follow from the induction
+  // variables of the loops around it in the range (a triangular nest, `for j
+  // in 0..i`): the count is then still static, the sum over those loops'
+  // iterations. Bounds from anything else (a run-time value, a loop outside
+  // the range) leave it unknown.
+  std::reverse(loops.begin(), loops.end());
+  llvm::DenseMap<Value, int64_t> env;
+  int64_t budget = 1 << 16;
+  return countLoopRuns(loops, 0, env, budget);
 }
 
 // Get operation's "id" attribute
@@ -2079,27 +2235,34 @@ int air::getIdAttr(Operation *op) {
     return -1;
 }
 
-// Re-assign operation ids for air::MemcpyInterface ops.
+// Ops renumbered with the memcpy ops: core stream ends carry an id too, which
+// links them to their far ends as it does for a put or get.
+static bool hasMemcpyId(Operation *op) {
+  return isa<air::MemcpyInterface>(op) || air::isCoreStreamEnd(op);
+}
+
+// Re-assign operation ids for air::MemcpyInterface ops and core stream ends.
 void air::renumberMemcpyIfOps(Region *region) {
   unsigned id = 0;
-  region->walk([&](air::MemcpyInterface memcpyOpIf) {
-    memcpyOpIf->setAttr(
-        "id", mlir::IntegerAttr::get(
-                  mlir::IntegerType::get(memcpyOpIf->getContext(), 32), ++id));
+  region->walk([&](Operation *op) {
+    if (!hasMemcpyId(op))
+      return;
+    op->setAttr("id", mlir::IntegerAttr::get(
+                          mlir::IntegerType::get(op->getContext(), 32), ++id));
   });
 }
-// Re-assign operation ids for air::MemcpyInterface ops, and keep a reverse_map
-// which recovers the original op ids.
+// Re-assign operation ids for air::MemcpyInterface ops and core stream ends,
+// and keep a reverse_map which recovers the original op ids.
 void air::renumberMemcpyIfOps(Region *region, std::map<int, int> &reverse_map) {
   unsigned id = 0;
-  region->walk([&](air::MemcpyInterface memcpyOpIf) {
+  region->walk([&](Operation *op) {
+    if (!hasMemcpyId(op))
+      return;
     // Update a reverse map for op ids
-    if (memcpyOpIf->hasAttr("id")) {
-      reverse_map[id + 1] = memcpyOpIf.getId();
-    }
-    memcpyOpIf->setAttr(
-        "id", mlir::IntegerAttr::get(
-                  mlir::IntegerType::get(memcpyOpIf->getContext(), 32), ++id));
+    if (auto old = op->getAttrOfType<IntegerAttr>("id"))
+      reverse_map[id + 1] = old.getInt();
+    op->setAttr("id", mlir::IntegerAttr::get(
+                          mlir::IntegerType::get(op->getContext(), 32), ++id));
   });
 }
 
@@ -2386,6 +2549,53 @@ bool air::sinkIntoRegion(RewriterBase &rewriter, Region &region,
   return any;
 }
 
+bool air::isCoreStreamEnd(Operation *op) {
+  return isa_and_present<air::ChannelStreamGetOp, air::ChannelStreamPutOp>(op);
+}
+
+air::ChannelOp air::getChannelDeclarationOfEnd(air::ChannelEndInterface end) {
+  if (!end)
+    return air::ChannelOp();
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    for (Operation *parent = end->getParentOp(); parent;
+         parent = parent->getParentOp())
+      if (parent->hasTrait<OpTrait::SymbolTable>())
+        if (auto chanOp = cache->lookupDeclaration(parent, end.getChanName()))
+          return chanOp;
+    return air::ChannelOp();
+  }
+  return SymbolTable::lookupNearestSymbolFrom<air::ChannelOp>(
+      end.getOperation(),
+      StringAttr::get(end->getContext(), end.getChanName()));
+}
+
+std::vector<Operation *> air::getChannelEnds(air::ChannelOp channel, bool puts,
+                                             Operation *scope) {
+  if (!channel)
+    return {};
+  if (!scope)
+    scope = channel->getParentOfType<ModuleOp>();
+  auto name =
+      channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto ends = cache->indexFor(scope).getEnds(name.getValue(), puts);
+    return std::vector<Operation *>(ends.begin(), ends.end());
+  }
+  std::vector<Operation *> ends;
+  scope->walk<WalkOrder::PreOrder>([&](air::ChannelEndInterface end) {
+    bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
+    if (isPut == puts && end.getChanName() == name.getValue())
+      ends.push_back(end.getOperation());
+  });
+  return ends;
+}
+
+std::vector<Operation *>
+air::getTheOtherChannelEnds(air::ChannelEndInterface end) {
+  bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
+  return getChannelEnds(getChannelDeclarationOfEnd(end), !isPut);
+}
+
 // Get channel declaration through channel symbol
 air::ChannelOp
 air::getChannelDeclarationThroughSymbol(air::ChannelInterface op) {
@@ -2478,6 +2688,10 @@ void air::ChannelIndex::rebuild(Operation *scope) {
       puts[put.getChanName()].push_back(put);
     else if (auto get = dyn_cast<air::ChannelGetOp>(op))
       gets[get.getChanName()].push_back(get);
+    if (auto end = dyn_cast<air::ChannelEndInterface>(op)) {
+      bool sends = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(op);
+      (sends ? sendEnds : receiveEnds)[end.getChanName()].push_back(op);
+    }
   });
   builtScope = scope;
 }
@@ -2485,7 +2699,18 @@ void air::ChannelIndex::rebuild(Operation *scope) {
 void air::ChannelIndex::clear() {
   puts.clear();
   gets.clear();
+  sendEnds.clear();
+  receiveEnds.clear();
   builtScope = nullptr;
+}
+
+ArrayRef<Operation *> air::ChannelIndex::getEnds(StringRef channelName,
+                                                 bool puts) const {
+  auto &ends = puts ? sendEnds : receiveEnds;
+  auto it = ends.find(channelName);
+  if (it == ends.end())
+    return {};
+  return it->second;
 }
 
 ArrayRef<air::ChannelPutOp>
@@ -2812,12 +3037,11 @@ air::getTheOtherChannelOpThroughSymbol(air::ChannelInterface op) {
 
 // Get integer index to metadataArray, from channel bundle indices.
 std::optional<int>
-air::getIndexToMetadataArrayFromChannelIndices(air::ChannelInterface op) {
+air::getIndexToMetadataArrayFromChannelIndices(air::ChannelEndInterface op) {
   std::optional<int> res = std::nullopt;
   std::vector<unsigned> indicesUint =
       air::convertVecOfConstIndexToVecOfUInt(op.getIndices());
-  auto channelBundleSize =
-      air::getChannelDeclarationThroughSymbol(op).getSize();
+  auto channelBundleSize = air::getChannelDeclarationOfEnd(op).getSize();
 
   auto arrayAttrToUIntVector =
       [](mlir::ArrayAttr attr) -> std::vector<unsigned int> {

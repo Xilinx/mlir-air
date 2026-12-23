@@ -76,8 +76,8 @@ the output gate and the GLU. The prefill keeps its own copy of the weights.
 Where Qwen3.6's design needed changing at this size:
 
 - **L1 at hidden 5120.** The RMS core holds six [5120] buffers, Qwen3.6's held
-  eleven at 2048: the projections' rows add into x as they arrive
-  (`kernels/q38_ffn.cc`). The GEMV cores hold one input buffer.
+  eleven at 2048: the projections' rows add into x as they arrive.
+  The GEMV cores hold one input buffer.
 - **Attention.** Each unit runs two KV heads in turn; q is broadcast to the qk
   cores and each unit sends its output to memtile 3 directly.
 - **Weights.** An issuer core starts each layer's dense weights, one linear

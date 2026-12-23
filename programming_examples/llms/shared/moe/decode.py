@@ -15,6 +15,8 @@ from air.api import bf16, f32, i32
 from ....fused_decode.rms_core import moe_residual_add, moe_rms_norm
 from ..decode.array import Phase
 from ..decode.layer import copy_round, herd, l2, wave_loop
+from . import glu as G
+from . import router as R
 
 
 def moe_l1(seg, n_experts):
@@ -74,7 +76,6 @@ def rms_core(
     rg_o,
     n_xn2,
     chans,
-    k,
     shared=None,
     gated=True,
     xn_side=None,
@@ -86,8 +87,8 @@ def rms_core(
     takes it from the host. `shared` = the shared expert's down rounds, which
     this core takes and sends on, times sigmoid(xn2 . wsg) if `gated` (wsg a
     host input after w2). `xn_side` (default: with a shared expert) also sends
-    the first normed x on xs_ch. `rounding_mode` is the one the model's kernels
-    on this core run in."""
+    the first normed x on xs_ch. `rounding_mode` is the one the model's
+    operations on this core run in."""
     to_rms, xn_ch, xs_ch, out_dest = chans
     gate = bool(shared) and gated
     xn_side = bool(shared) if xn_side is None else xn_side
@@ -102,7 +103,8 @@ def rms_core(
             b = {n: air.alloc([d], bf16, scope=p, vector=16) for n in names}
             u = air.alloc([arr.round], bf16, scope=p, vector=16)
             if gate:
-                gsc = air.alloc([16], bf16, scope=p)
+                gsc = air.alloc([16], bf16, scope=p, vector=16)
+                part = air.alloc([16], f32, scope=p, vector=16)
             x, xn, xn2, mix, y = b["x"], b["xn"], b["xn2"], b["mix"], b["y"]
             for j in wave_loop(pw):
                 ins = ("xin", "w1", "w2") + ("wsg",) * gate
@@ -121,7 +123,7 @@ def rms_core(
                 moe_rms_norm(xn2, x, b["w2"], d, eps, p)
                 if gate:
                     # done with xn2 before it goes
-                    k.sg_dot(xn2, b["wsg"], gsc, d)
+                    G.shared_gate_dot(xn2, b["wsg"], gsc, part)
                 for _t in range(n_xn2):
                     xn_ch.put(xn2)
                 xs_ch.put(xn2)
@@ -130,22 +132,22 @@ def rms_core(
                         arr.out_y.get(u, indices=[0, out_dest])
                         copy_round(b["sdn"], u, jj)
                     if gate:
-                        k.sg_apply(gsc, b["sdn"], d)
+                        G.shared_gate_apply(gsc, b["sdn"])
                     xs_ch.put(b["sdn"])
                 to_rms.get(b["moe"])
                 moe_residual_add(y, x, b["moe"], d)
                 xs_ch.put(y)
 
 
-def router_gemv(x, blk, lg, logits, to_ab, ab_w, k, nrb, ncb):
+def router_gemv(x, blk, lg, logits, to_ab, ab_w, xs, nrb, ncb):
     """One layer's router logits: x times the router weights, block by block,
-    into the shared logits."""
+    into the shared logits; xs: bf16 [16] (router.router_mvm's)."""
     to_ab.get(x)
-    k.r_zero(lg)
+    R.router_zero(lg)
     for rb in air.sequential(0, nrb):
         for cb in air.sequential(0, ncb):
             ab_w.get(blk)
-            k.r_mvm(blk, x, lg, rb, cb)
+            R.router_mvm(blk, x, lg, xs, rb, cb)
     logits[:] = lg[:]
 
 
@@ -161,10 +163,10 @@ def router_core(
     wd,
     we,
     l1,
-    k,
     logit_src=None,
     dense_parts=None,
     turn_loop=False,
+    topk=None,
 ):
     """Each layer's dense weights, then its turns of experts, on the array's
     shim channels. The logits come from the router GEMV core's shared L1, or
@@ -174,22 +176,33 @@ def router_core(
     the layers j of the wave that read the slice (under runtime loops), or
     None for always: a layer kind with fewer units skips the slice its phases
     do not read. `turn_loop`: the turns as one runtime loop (one copy of
-    their DMA issue code, for a core short of program memory)."""
+    their DMA issue code, for a core short of program memory). `topk(lg, idx,
+    sc, a, b)` picks the experts; by default router.router_topk_at, rounding
+    downward."""
     # the GLU core signals once between turns; the looped turns wait t times
     assert not turn_loop or turns <= 2, "turn_loop takes at most two turns"
     logits, scores, turn_go = l1
-    with herd("router", at, params=[ebase, lbase]) as h:
+    rounding = None if topk else "downward"
+    with herd("router", at, params=[ebase, lbase], rounding_mode=rounding) as h:
 
         @h.body
         def _(tx):
             p = h.private()
-            lg = air.alloc([n_experts], f32, scope=p)
-            idx = air.alloc([16], i32, scope=p)
-            sc = air.alloc([16], f32, scope=p)
+            lg = air.alloc([n_experts], f32, scope=p, vector=16)
+            idx = air.alloc([16], i32, scope=p, vector=16)
+            sc = air.alloc([16], f32, scope=p, vector=16)
             go = air.alloc([16], f32, scope=p)
+            if topk is None:
+                scratch = R.TopkScratch(p, n_experts)
+
+                def pick(lg, idx, sc, a, b):
+                    R.router_topk_at(lg, idx, sc, scratch, a, b)
+
+            else:
+                pick = topk
             fill = logit_src(p) if logit_src else None
             for j in wave_loop(pw):
-                k.r_slot(idx, 8, lbase, j)
+                R.router_slot(idx, 8, lbase, j)
                 for lo, hi, when in dense_parts or [(None, None, None)]:
 
                     def put(lo=lo, hi=hi):
@@ -205,7 +218,7 @@ def router_core(
                     fill(lg)
                 else:
                     lg[:] = logits[:]
-                k.r_topk(lg, idx, sc, ebase, j)
+                pick(lg, idx, sc, ebase, j)
                 scores[:] = sc[:]
                 if turn_loop:
                     for t in air.sequential(0, turns):
@@ -230,16 +243,18 @@ def router_core(
                         )
 
 
-def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):
+def glu_core(
+    arr, pw, at, dims, rounds, l1, chans, glu_dest, rounding_mode, shared=None
+):
     """Per layer and turn: each expert's gate/up rounds through the GLU, its
     output to the array, then the down rounds weighted into the sum. `shared` =
     its gate/up rounds adds the shared expert's GLU first and its down output
-    (from to_glu) to the sum."""
+    (from to_glu) to the sum. `rounding_mode` is the model's."""
     d, i_exp, ncol = dims
     slices, rg_dn, turns = rounds
     _, scores, turn_go = l1
     to_asm, glu_y, to_glu = chans
-    with herd("glu", at) as h:
+    with herd("glu", at, rounding_mode=rounding_mode) as h:
 
         @h.body
         def _(tx):
@@ -247,20 +262,20 @@ def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):
             u = air.alloc([arr.round], bf16, scope=p, vector=16)
             g = air.alloc([arr.round], bf16, scope=p, vector=16)
             if shared:
-                hsl = air.alloc([i_exp], bf16, scope=p)
-            hh = air.alloc([ncol * i_exp], bf16, scope=p)
+                hsl = air.alloc([i_exp], bf16, scope=p, vector=16)
+            hh = air.alloc([ncol * i_exp], bf16, scope=p, vector=16)
             if shared:
-                sdn = air.alloc([d], bf16, scope=p)
-            acc = air.alloc([d], f32, scope=p)
-            y = air.alloc([d], bf16, scope=p)
-            sc = air.alloc([16], f32, scope=p)
+                sdn = air.alloc([d], bf16, scope=p, vector=16)
+            acc = air.alloc([d], f32, scope=p, vector=16)
+            y = air.alloc([d], bf16, scope=p, vector=16)
+            sc = air.alloc([16], f32, scope=p, vector=16)
             for _j in wave_loop(pw):
                 if shared:
                     for jj in air.sequential(0, shared):
                         arr.out_y.get(u, indices=[0, glu_dest])
-                        k.glu_s(hsl, u, jj)
+                        G.glu_shared_round(hsl, u, jj)
                     to_asm.put(hsl)
-                k.acc_zero(acc, d)
+                G.acc_zero(acc)
                 sc[:] = scores[:]
                 for t in range(turns):
                     for s_ in air.sequential(0, slices):
@@ -268,18 +283,18 @@ def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):
                         arr.out_y.get(u, indices=[0, glu_dest])
                         g[:] = u[:]
                         arr.out_y.get(u, indices=[0, glu_dest])
-                        k.glu_e(hh, g, u, s_)
+                        G.glu_expert_round(hh, g, u, s_)
                     to_asm.put(hh)
                     if t + 1 < turns:
                         turn_go[:] = sc[:]
                     for rg in air.sequential(0, rg_dn):
                         arr.out_y.get(u, indices=[0, glu_dest])
-                        k.acc_r(acc, u, sc, t, rg)
+                        G.moe_acc_round(acc, u, sc, t, rg)
                 if shared:
                     to_glu.get(sdn)
-                    k.out_k(y, sdn, acc, d)
+                    G.moe_out(y, sdn, acc)
                 else:
-                    k.out_k(y, acc, d)
+                    G.moe_out_routed(y, acc)
                 glu_y.put(y)
 
 

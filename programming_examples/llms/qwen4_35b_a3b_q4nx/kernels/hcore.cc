@@ -13,7 +13,7 @@
 //   gate  = up . silu(down . xn / HC)   the GEMV array; hc_down_acc between
 //           (down two streams at a time), the 1 / HC folded into its scales
 //   x     = (1 / HC) sum_s xn_s * sigmoid(gate_s)            (hc_mix; the
-//           array applies the sigmoid, mvm.cc q8h_step_sig)
+//           array applies the sigmoid, gemv.q8h_step_sig)
 //   inj_s = 2 sigmoid(inject_s . xn / HC)                     (hc_inject)
 //   res_s += inj_s * out                                      (hc_combine)
 //
@@ -166,8 +166,8 @@ void hc_inject(float *__restrict res, float *__restrict rec,
   }
 }
 
-// Round r of the mix: g = sigmoid of the gates (the array's, mvm.cc
-// q8h_step_sig) of columns 128 r .. of each stream
+// Round r of the mix: g = sigmoid of the gates (the array's,
+// gemv.q8h_step_sig) of columns 128 r .. of each stream
 // [HC][128], rec = the norm weights of MIX_PER_REC rounds, round r's
 // [HC][128] at (r % MIX_PER_REC) HC 128: xo's columns.
 void hc_mix(bf16 *__restrict xo, bf16 *__restrict g, float *__restrict res,

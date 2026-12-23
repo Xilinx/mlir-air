@@ -13,15 +13,51 @@
 #
 # rows=2 takes two tokens' x and dequantizes each weight block once for both;
 # a core's output is its row block for token 0, then for token 1. A vocab
-# below the model's takes the first rows only.
+# below the model's takes the first rows only. The cores' work is air.api
+# ops; they round down, as FastFlowLM's kernel leaves the core.
 import numpy as np
 
 from air import api as air
-from air.api import bf16, f32, i32, ui8
+from air.api import bf16, f32, i32, ops, ui8
+from air.api._trace import current_herd
 from air.backend.xrt import XRTBackend
+
+from . import q8
 
 NCOL, NROW, RB = 8, 4, 32
 BB = 8704  # a Q8_0 block: 32 rows x 256 columns
+
+
+def rms_norm(xw, d, rows, eps):
+    """xw = [x_0 .. x_{rows-1} | w]: each x <- x / rms(x) * w in place, as
+    FastFlowLM's LM head kernel: the squares summed 16 lanes wide, the lanes
+    then added as reduce_add adds them; rms^-1 by the fast inverse square
+    root with two Newton steps in scalar f32."""
+    p = current_herd().private()
+    sq = air.alloc([16], f32, scope=p, vector=16)
+    v = air.alloc([1], f32, scope=p)
+    u = air.alloc([1], i32, scope=p)
+    r = air.alloc([1], f32, scope=p)
+    inv_d = float(np.float32(1.0) / np.float32(d))
+    w = rows * d
+    for t in range(rows):
+        x = t * d
+        sq[:] = 0.0
+        for i in air.sequential(0, d // 16):
+            xi = ops.cast(xw[x + 16 * i : x + 16 * i + 16], f32)
+            sq[:] = ops.fma(xi, xi, sq[:])
+        v[:] = ops.reduce_add(sq[:])
+        v[:] = v[:] * inv_d + eps
+        u[:] = 0x5F3759DF - (ops.bitcast(v[:], i32) >> 1)
+        r[:] = ops.bitcast(u[:], f32)
+        for _ in range(2):
+            r[:] = r[:] * (1.5 - v[:] * 0.5 * r[:] * r[:])
+        for i in air.sequential(0, d // 16):
+            xi = xw[x + 16 * i : x + 16 * i + 16]
+            wi = xw[w + 16 * i : w + 16 * i + 16]
+            xw[x + 16 * i : x + 16 * i + 16] = ops.cast(
+                ops.cast(xi, f32) * ops.cast(wi, f32) * r[0:1], bf16
+            )
 
 
 def rounds(vocab):
@@ -29,13 +65,9 @@ def rounds(vocab):
     return -(-vocab // (NCOL * NROW * RB))
 
 
-def build_module(d, vocab, rows=1):
+def build_module(d, vocab, rows=1, eps=1e-6):
+    """`eps`: the final norm's, added to the mean square."""
     assert rows in (1, 2), f"{rows} rows: the LM head takes 1 or 2"
-    obj = "lm_head.o" if rows == 1 else "lm_head2.o"
-    sfx = "" if rows == 1 else "2"
-    step = air.extern("q8_step" + sfx, link_with=obj, scalars=[i32])
-    flush = air.extern("q8_flush" + sfx, link_with=obj)
-    rms = air.extern("lm_rms_norm" + sfx, link_with=obj)
     kb = d // 256
     ob = rows * RB  # a core's output per round
     nrd = rounds(vocab)
@@ -92,25 +124,37 @@ def build_module(d, vocab, rows=1):
                         name="lm",
                         shape=(NCOL, NROW),
                         at=(0, 2),
+                        rounding_mode="downward",
                     ) as h:
 
                         @h.body
                         def _(tx, ty):
                             p = h.private()
-                            xw = air.alloc([(rows + 1) * d], bf16, scope=p)
-                            wb = [air.alloc([BB], ui8, scope=p) for _ in range(2)]
-                            acc = air.alloc([2 * RB], f32, scope=p)
-                            y = air.alloc([16 + ob], bf16, scope=p)
+                            xw = air.alloc([(rows + 1) * d], bf16, scope=p, vector=16)
+                            words = BB * 8 // q8.BLOCK_DTYPE.bits
+                            wb = [
+                                air.alloc([words], q8.BLOCK_DTYPE, scope=p, vector=32)
+                                for _ in range(2)
+                            ]
+                            acc = air.alloc([2 * RB], f32, scope=p, vector=32)
+                            y = air.alloc([16 + ob], bf16, scope=p, vector=16)
+                            sc = q8.Scratch(p, rows)
                             xb.get(xw[0 : rows * d], indices=[tx, ty])
                             xb.get(xw[rows * d : (rows + 1) * d], indices=[tx, ty])
-                            rms(xw)
+                            rms_norm(xw, d, rows, eps)
                             for _r in air.sequential(0, nrd):
                                 # two weight buffers, filled alternately
                                 for k2 in air.sequential(0, kb // 2):
                                     for half in range(2):
                                         wc.get(wb[half], indices=[tx, ty])
-                                        step(xw, wb[half], acc, 2 * k2 + half)
-                                flush(acc, y)
+                                        cb = 2 * k2 + half
+                                        if rows == 1:
+                                            q8.step(xw, wb[half], acc, cb, scratch=sc)
+                                        else:
+                                            q8.step2(
+                                                xw, wb[half], acc, cb, d, scratch=sc
+                                            )
+                                q8.flush(acc, y, rows)
                                 yc.put(y[16 : 16 + ob], indices=[tx, ty])
 
     return launch.build(target="npu2")
@@ -133,11 +177,9 @@ def unpack_logits(y, vocab, rows=1):
     return y[0] if rows == 1 else y
 
 
-def compile_lm_head(compile_kernel, d, vocab, rows=1):
-    """`compile_kernel(name)` builds the model's kernel object `name`.o."""
-    compile_kernel("lm_head" if rows == 1 else "lm_head2")
+def compile_lm_head(d, vocab, rows=1, eps=1e-6):
     # x is queued ahead of the weights on the shim channel they share
     be = XRTBackend(
         instance_name="lm_head", output_format="elf", allow_deadlock_prone_routing=True
     )
-    return be.compile(build_module(d, vocab, rows))
+    return be.compile(build_module(d, vocab, rows, eps))

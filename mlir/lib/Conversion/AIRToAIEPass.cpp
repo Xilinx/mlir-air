@@ -1056,9 +1056,9 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   int64_t herd_size_x = h.getNumCols();
   int64_t herd_size_y = h.getNumRows();
 
-  h.walk([&](air::ChannelInterface op) {
+  h.walk([&](air::ChannelEndInterface op) {
     if (!aie_device.lookupSymbol(op.getChanName())) {
-      auto ch = air::getChannelDeclarationThroughSymbol(op);
+      auto ch = air::getChannelDeclarationOfEnd(op);
       builder.clone(*ch.getOperation());
     }
   });
@@ -4865,13 +4865,40 @@ struct SpecializeChannelBundlePattern
         getChannelPutOpThroughSymbol(channel, device);
     std::vector<air::ChannelGetOp> channelGets =
         getChannelGetOpThroughSymbol(channel, device);
+    // Core stream ends are split along with the puts and gets. A stream end
+    // takes the bundle element its indices name in the bundle's dimensions
+    // and keeps its indices in the broadcast dimensions, which pick its
+    // destination within the split channel's broadcast.
+    auto bundleSize = extractFromIntegerArrayAttr<int64_t>(channel.getSize());
+    SmallVector<std::pair<Operation *, unsigned>> streamEnds;
+    for (bool puts : {true, false})
+      for (Operation *end : getChannelEnds(channel, puts, device)) {
+        if (!air::isCoreStreamEnd(end))
+          continue;
+        auto indices = air::convertVecOfConstIndexToVecOfUInt(
+            cast<air::ChannelEndInterface>(end).getIndices());
+        if (indices.size() != bundleSize.size())
+          return end->emitOpError("core stream end's channel indices are not "
+                                  "compile-time constants");
+        unsigned element = 0;
+        for (auto [idx, size] : llvm::zip(indices, bundleSize)) {
+          unsigned i = size > 1 ? idx : 0;
+          if (i >= size)
+            return end->emitOpError("core stream end's channel index ")
+                   << idx << " is out of the bundle's range " << size;
+          element = element * size + i;
+        }
+        streamEnds.push_back({end, element});
+      }
 
     // Walk through each element in a channel bundle
+    SmallVector<std::string> splitNames;
     auto bundle_size = extractFromIntegerArrayAttr<int64_t>(channel.getSize());
     auto bundle_size_stdvec = convertToStdVec(bundle_size);
     for (unsigned iter = 0; iter < (unsigned)channel.getBundleSize(); iter++) {
       rewriter.setInsertionPoint(channel);
       auto cname = air::createChannelName(device.getOperation());
+      splitNames.push_back(cname);
       // Add chan name to chan name map
       chan_to_chan_map[cname] = channel.getName().str();
       SmallVector<int64_t, 2> channel_sizes = {1, 1};
@@ -4972,6 +4999,27 @@ struct SpecializeChannelBundlePattern
           }
         }
       }
+    }
+
+    for (auto [end, element] : streamEnds) {
+      rewriter.setInsertionPoint(end);
+      OperationState st(end->getLoc(), end->getName());
+      st.addAttribute("chan_name", FlatSymbolRefAttr::get(rewriter.getContext(),
+                                                          splitNames[element]));
+      st.addAttributes(end->getDiscardableAttrDictionary().getValue());
+      // On a broadcast, the indices in the broadcast dimensions stay; the
+      // bundle's dimensions become 0.
+      if (channel->hasAttr("broadcast_shape")) {
+        SmallVector<Value> indices;
+        for (auto [idx, size] : llvm::zip(
+                 cast<air::ChannelEndInterface>(end).getIndices(), bundleSize))
+          indices.push_back(size > 1 ? arith::ConstantIndexOp::create(
+                                           rewriter, end->getLoc(), 0)
+                                     : idx);
+        st.addOperands(indices);
+      }
+      st.addTypes(end->getResultTypes());
+      rewriter.replaceOp(end, rewriter.create(st)->getResults());
     }
 
     // Erase bundled channel ops and their corresponding put/get ops
@@ -5188,8 +5236,9 @@ private:
 
 // By specializing each air.channel op in a channel bundle, this function
 // removes air.channel bundled representation in a aie.device op.
-void specializeChannelBundle(
-    AIE::DeviceOp &d, std::map<std::string, std::string> &chan_to_chan_map) {
+LogicalResult
+specializeChannelBundle(AIE::DeviceOp &d,
+                        std::map<std::string, std::string> &chan_to_chan_map) {
   auto ctx = d->getContext();
   RewritePatternSet patterns(ctx);
   air::DmaBdLimits limits =
@@ -5201,10 +5250,21 @@ void specializeChannelBundle(
   for (auto chan : d.getOps<air::ChannelOp>())
     channels.push_back(chan);
   if (channels.empty())
-    return;
+    return success();
   (void)applyOpPatternsGreedily(
       channels, std::move(patterns),
       GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
+  // A core stream end left on a bundle could not be split (the pattern said
+  // why); its port cannot be allocated.
+  WalkResult res = d.walk([](air::ChannelEndInterface end) {
+    if (!air::isCoreStreamEnd(end))
+      return WalkResult::advance();
+    auto chan = air::getChannelDeclarationOfEnd(end);
+    if (chan && chan.getBundleSize() > 1)
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return failure(res.wasInterrupted());
 }
 
 // Maps used by the index_switch arm-buffer helpers below: channel name ->
@@ -5473,16 +5533,20 @@ static void removeOrphanedChannels(AIE::DeviceOp &d) {
   SmallVector<Operation *> opsToRemove;
 
   for (auto channel : d.getOps<air::ChannelOp>()) {
-    auto puts = getChannelPutOpThroughSymbol(channel, d);
-    auto gets = getChannelGetOpThroughSymbol(channel, d);
+    // Core stream ends count as ends.
+    auto puts = air::getChannelEnds(channel, /*puts=*/true, d);
+    auto gets = air::getChannelEnds(channel, /*puts=*/false, d);
 
-    // Orphaned: has puts but no gets, or has gets but no puts
+    // Orphaned: has puts but no gets, or has gets but no puts. A core stream
+    // end is kept: its handle is a kernel's argument, and there is no token to
+    // bypass it with.
     if ((puts.empty() && !gets.empty()) || (!puts.empty() && gets.empty())) {
+      if (llvm::any_of(llvm::concat<Operation *>(puts, gets),
+                       air::isCoreStreamEnd))
+        continue;
       channelsToRemove.push_back(channel);
-      for (auto put : puts)
-        opsToRemove.push_back(put);
-      for (auto get : gets)
-        opsToRemove.push_back(get);
+      llvm::append_range(opsToRemove, puts);
+      llvm::append_range(opsToRemove, gets);
     }
   }
 
@@ -6284,7 +6348,8 @@ public:
       return success();
 
     // Stage: Specialize channel bundle
-    specializeChannelBundle(device, chan_to_chan_map);
+    if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+      return failure();
     // Remove orphaned channels that have puts but no gets (or vice versa).
     // This cleans up channels cloned from L3 that don't match any channel
     // in this device's segment unroll iteration.
@@ -7571,6 +7636,7 @@ public:
                                 air::MemTileDMAAllocator &memtile_dma_alloc,
                                 air::TileDMAAllocator &tile_dma_alloc,
                                 air::CascadeAllocator &core_cascade_alloc,
+                                air::CoreStreamAllocator &core_stream_alloc,
                                 AIRToAIEConversionOptions options) {
 
     std::vector<Operation *> dma_memcpy_ops;
@@ -7617,6 +7683,27 @@ public:
             "unknown memcpy op type. Expected air::MemcpyInterface.");
       }
     }
+    // A core stream end joins its channel's flow: the far end gets a DMA
+    // channel as usual, the core end a stream port.
+    if constexpr (std::is_same_v<T, air::ChannelInterface>) {
+      SmallVector<Operation *> streamEnds;
+      aie_device.walk([&](Operation *op) {
+        if (air::isCoreStreamEnd(op))
+          streamEnds.push_back(op);
+      });
+      for (Operation *end : streamEnds) {
+        auto endIf = cast<air::ChannelEndInterface>(end);
+        auto chan = air::getChannelDeclarationOfEnd(endIf);
+        if (!chan)
+          return end->emitOpError("failed to get air.channel declaration.");
+        auto [it, isNew] =
+            flowOfChannel.try_emplace(endIf.getChanName(), memcpy_flows.size());
+        if (isNew)
+          memcpy_flows.push_back(air::MemcpyBundleAsFlow(chan));
+        if (failed(memcpy_flows[it->second].pushBackCoreStreamEnd(end)))
+          return failure();
+      }
+    }
     pairingLookups.reset();
 
     // Align shared-MM2S packet pkt_ids and launch-side L3 put IR order with
@@ -7632,7 +7719,7 @@ public:
       air::ChannelLookupCacheScope channelLookups;
       r = simpleDMAChannelAllocation(memcpy_flows, shim_dma_alloc,
                                      memtile_dma_alloc, tile_dma_alloc,
-                                     core_cascade_alloc);
+                                     core_cascade_alloc, core_stream_alloc);
     }
     if (failed(r))
       return r;
@@ -7882,16 +7969,30 @@ public:
       }
     }
 
-    // Pass 3: stream and cascade flows.
+    // Pass 3: stream, core stream and cascade flows.
     for (auto &f : memcpy_flows) {
       if (f.memcpyResourceType != "npu_dma_stream" &&
+          f.memcpyResourceType != "npu_core_stream" &&
           f.memcpyResourceType != "npu_cascade")
         continue;
       for (int i = 0; i < f.numS2MMAllocs; i++) {
         for (int j = 0; j < f.numMM2SAllocs; j++) {
           if (isInvalidAlloc(f, j, i))
             continue;
-          if (f.memcpyResourceType == "npu_dma_stream")
+          if (f.memcpyResourceType == "npu_core_stream") {
+            // The core's end is its stream port, not its DMA.
+            auto end = [](air::allocation_info_t &a) {
+              return air::isCoreStreamEnd(a.memcpyOps.front())
+                         ? AIE::WireBundle::Core
+                         : AIE::WireBundle::DMA;
+            };
+            getFlowOp(aie_device, f.MM2S_alloc[j].getDmaTile()->getResult(0),
+                      end(f.MM2S_alloc[j]),
+                      (uint32_t)f.MM2S_alloc[j].dma_channel.channel,
+                      f.S2MM_alloc[i].getDmaTile()->getResult(0),
+                      end(f.S2MM_alloc[i]),
+                      (uint32_t)f.S2MM_alloc[i].dma_channel.channel);
+          } else if (f.memcpyResourceType == "npu_dma_stream")
             getFlowOp(aie_device, f.MM2S_alloc[j].getDmaTile()->getResult(0),
                       AIE::WireBundle::DMA,
                       (uint32_t)f.MM2S_alloc[j].dma_channel.channel,
@@ -7988,7 +8089,9 @@ public:
     auto ctx = chan_o->getContext();
     auto internalIndices = chan_o.getIndices();
     bool shim_chans_annotated = false;
-    for (auto the_other_chan_o : getTheOtherChannelOpThroughSymbol(chan_o)) {
+    for (Operation *other : getTheOtherChannelEnds(
+             cast<air::ChannelEndInterface>(chan_o.getOperation()))) {
+      auto the_other_chan_o = cast<air::ChannelEndInterface>(other);
       // Many on shim, one on air.hierarchy.
       if (!internalIndices.empty() &&
           internalIndices.size() == the_other_chan_o.getIndices().size()) {
@@ -8153,7 +8256,8 @@ public:
     if (auto ci = dyn_cast_if_present<air::ChannelInterface>(
             memcpyOpIf.getOperation())) {
       // Get index to metadataArray based on channel indices.
-      auto iter = air::getIndexToMetadataArrayFromChannelIndices(ci);
+      auto iter = air::getIndexToMetadataArrayFromChannelIndices(
+          cast<air::ChannelEndInterface>(ci.getOperation()));
       if (!iter) {
         ci->emitOpError(
             "channel indices failed to convert to metadataArray index.");
@@ -8190,9 +8294,13 @@ public:
                                   : dma.getSrcMemref().getType());
     if (auto chan =
             dyn_cast_if_present<air::ChannelInterface>(dmaOp.getOperation())) {
-      air::ChannelInterface tileSideChannelOp =
-          air::getTheOtherChannelOpThroughSymbol(chan).front();
-      return cast<MemRefType>(tileSideChannelOp.getMemref().getType());
+      // The tile side's memref, or this end's own when the tile side is a
+      // core's stream port, which has none.
+      for (Operation *other : air::getTheOtherChannelEnds(
+               cast<air::ChannelEndInterface>(chan.getOperation())))
+        if (auto tileSide = dyn_cast<air::ChannelInterface>(other))
+          return cast<MemRefType>(tileSide.getMemref().getType());
+      return dyn_cast<MemRefType>(chan.getMemref().getType());
     }
     return nullptr;
   }
@@ -8295,12 +8403,13 @@ public:
     std::map<std::string, std::vector<air::allocation_info_t>>
         shimChanSymbolToAlloc;
     // The ops at the other end of each shim-side channel op.
-    std::vector<std::vector<air::ChannelInterface>> tileSideOps;
+    std::vector<std::vector<Operation *>> tileSideOps;
     for (air::MemcpyInterface memcpyIfOp : shimSideMemcpyIfOps) {
       auto &ops = tileSideOps.emplace_back();
       if (auto ci = dyn_cast_if_present<air::ChannelInterface>(
               memcpyIfOp.getOperation()))
-        ops = air::getTheOtherChannelOpThroughSymbol(ci);
+        ops = air::getTheOtherChannelEnds(
+            cast<air::ChannelEndInterface>(ci.getOperation()));
     }
     for (air::allocation_info_t &t : allocs) {
       // Currently, air::allocation_info_t only links the shim allocations to
@@ -8310,9 +8419,10 @@ public:
       auto linked = [&](size_t i) {
         Operation *op = shimSideMemcpyIfOps[i].getOperation();
         if (isa_and_present<air::ChannelInterface>(op))
-          return llvm::any_of(tileSideOps[i], [&](auto tileSideChannelOp) {
-            return llvm::is_contained(linkedTileSideDmaIds,
-                                      tileSideChannelOp.getId());
+          return llvm::any_of(tileSideOps[i], [&](Operation *tileSide) {
+            return llvm::is_contained(
+                linkedTileSideDmaIds,
+                cast<air::ChannelEndInterface>(tileSide).getId());
           });
         if (auto dmaOp = dyn_cast_if_present<air::DmaMemcpyNdOp>(op))
           return llvm::is_contained(linkedTileSideDmaIds, dmaOp.getId());
@@ -8631,8 +8741,10 @@ public:
                   auto linkedTileSideDmaIds =
                       getOriginalTileSideDmaIds(t, chanRenumberReverseMap);
                   std::optional<int> lin;
-                  for (auto tileSideChannelOp :
-                       air::getTheOtherChannelOpThroughSymbol(ci)) {
+                  for (Operation *tileSide : air::getTheOtherChannelEnds(
+                           cast<air::ChannelEndInterface>(ci.getOperation()))) {
+                    auto tileSideChannelOp =
+                        cast<air::ChannelEndInterface>(tileSide);
                     if (!llvm::is_contained(linkedTileSideDmaIds,
                                             tileSideChannelOp.getId()))
                       continue;
@@ -9872,6 +9984,13 @@ public:
         if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
           if (infiniteBDLoopMode)
             iterating = foldIteratingChain(bd_ops);
+        // (fills with counts of their own are BDs of their own)
+        if (iterating && llvm::any_of(bd_ops, [](Operation *op) {
+              auto mc = cast<air::MemcpyInterface>(op);
+              return mc.getDstMemref() &&
+                     air::getFillLockCounts(mc.getDstMemref()).has_value();
+            }))
+          iterating.reset();
         // (only an iteration the target encodes: else the chain as it is)
         if (iterating) {
           auto tileType = tile.getTileType();
@@ -10059,9 +10178,22 @@ public:
           std::optional<int64_t> lockCount;
           if (dmaAlloc.heldLockBuffers.contains(bufOp))
             lockCount = holds ? ownCount : 1;
+          // Fills read different numbers of times each count their own reads;
+          // the write lock starts at the last fill's.
+          std::optional<std::pair<int64_t, int64_t>> fillCounts;
+          if (dir == AIE::DMAChannelDir::S2MM && !lockCount)
+            if (auto fc = air::getFillLockCounts(memcpyOp.getDstMemref())) {
+              auto it = fc->prevOwn.find(memcpyOp.getOperation());
+              if (it != fc->prevOwn.end()) {
+                fillCounts = it->second;
+                locks.value().second.setInit(
+                    static_cast<int32_t>(fc->writeLockInit));
+              }
+            }
           auto newBD = generateDmaBd<bufferOpTy>(
               loc, dir, locks.value(), tile, targetModel, bd, memcpyOp,
-              bufferOp.value(), chan, lockRaceConditionFixV2, lockCount);
+              bufferOp.value(), chan, lockRaceConditionFixV2, lockCount,
+              fillCounts);
           // Attribute task_id is necessary to ensure that BDs do not get shared
           // across tasks, otherwise MLIR may fold BDs and cause BD sharing
           // across tasks.
@@ -10169,13 +10301,14 @@ public:
   }
 
   template <typename bufferOpTy>
-  FailureOr<AIE::DMABDOp>
-  generateDmaBd(mlir::Location loc, AIE::DMAChannelDir dir,
-                std::pair<AIE::LockOp, AIE::LockOp> locks, AIE::TileLike tile,
-                const AIE::AIETargetModel &targetModel, Block *bd,
-                air::MemcpyInterface memcpyOp, bufferOpTy bufferOp, int chan,
-                bool lockRaceConditionFixV2 = false,
-                std::optional<int64_t> lockCount = std::nullopt) {
+  FailureOr<AIE::DMABDOp> generateDmaBd(
+      mlir::Location loc, AIE::DMAChannelDir dir,
+      std::pair<AIE::LockOp, AIE::LockOp> locks, AIE::TileLike tile,
+      const AIE::AIETargetModel &targetModel, Block *bd,
+      air::MemcpyInterface memcpyOp, bufferOpTy bufferOp, int chan,
+      bool lockRaceConditionFixV2 = false,
+      std::optional<int64_t> lockCount = std::nullopt,
+      std::optional<std::pair<int64_t, int64_t>> fillCounts = std::nullopt) {
     bool UsesSemaphoreLocks =
         targetModel.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks);
     bool isMM2S = (dir == AIE::DMAChannelDir::MM2S);
@@ -10241,6 +10374,13 @@ public:
         lockAqValue = refeedN;
         lockRelValue = refeedN;
       }
+    }
+    // A fill of a buffer whose fills are read different numbers of times
+    // (air::getFillLockCounts): wait for the previous fill's reads, enable its
+    // own.
+    if (fillCounts && UsesSemaphoreLocks && !isMM2S) {
+      lockAqValue = fillCounts->first;
+      lockRelValue = fillCounts->second;
     }
     auto ndcpy = cast<air::MemcpyInterface>(memcpyOp);
 
@@ -10763,6 +10903,73 @@ public:
     return nullptr;
   }
 
+  // Gives the callee of `call` an i32 for each !air.stream parameter. A callee
+  // with a body also gets i32 entry block arguments, and whatever it passes
+  // them to is retyped the same way.
+  static LogicalResult retypeStreamParams(func::CallOp call) {
+    auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+        call, call.getCalleeAttr());
+    if (!callee)
+      return call.emitOpError("callee not found");
+    FunctionType type = callee.getFunctionType();
+    if (llvm::none_of(type.getInputs(), llvm::IsaPred<air::StreamType>))
+      return success();
+    auto i32 = IntegerType::get(call.getContext(), 32);
+    SmallVector<Type> args;
+    for (Type t : type.getInputs())
+      args.push_back(isa<air::StreamType>(t) ? i32 : t);
+    callee.setType(
+        FunctionType::get(call.getContext(), args, type.getResults()));
+    if (callee.isExternal())
+      return success();
+    for (BlockArgument arg : callee.getArguments()) {
+      if (!isa<air::StreamType>(arg.getType()))
+        continue;
+      arg.setType(i32);
+      for (Operation *user : arg.getUsers()) {
+        auto inner = dyn_cast<func::CallOp>(user);
+        if (!inner)
+          return user->emitOpError(
+              "takes a core stream handle; only a kernel call can");
+        if (failed(retypeStreamParams(inner)))
+          return failure();
+      }
+    }
+    return success();
+  }
+
+  // Replaces the core stream ends (air.channel.stream_get/put) on `core` with
+  // the stream port each was given. A kernel call that took an end's handle
+  // gets the port number as an i32, and the kernel is redeclared with i32 for
+  // its !air.stream parameters.
+  LogicalResult finishCoreStreamEnds(AIE::CoreOp core,
+                                     air::CoreStreamAllocator &alloc) {
+    auto tile = core.getTileOp();
+    OpBuilder b(core->getContext());
+    for (auto *allocs : {&alloc.get_allocs, &alloc.put_allocs})
+      for (auto &a : *allocs) {
+        if (!a.foundAlloc(tile))
+          continue;
+        for (Operation *end : a.memcpyOps) {
+          b.setInsertionPoint(end);
+          Value port = arith::ConstantIntOp::create(b, end->getLoc(),
+                                                    a.dma_channel.channel, 32);
+          for (OpOperand &use :
+               llvm::make_early_inc_range(end->getResult(0).getUses())) {
+            auto call = dyn_cast<func::CallOp>(use.getOwner());
+            if (!call)
+              return use.getOwner()->emitOpError(
+                  "takes a core stream handle; only a kernel call can");
+            use.set(port);
+            if (failed(retypeStreamParams(call)))
+              return failure();
+          }
+          end->erase();
+        }
+      }
+    return success();
+  }
+
   // Lower mmio-typed channels into runtime-sequence MMIO writes.
   //
   // For each `air.channel @c [...] {channel_type = "npu_mmio"}`:
@@ -11114,11 +11321,12 @@ public:
     air::TileDMAAllocator tileDmaAlloc(device);
     air::MemTileDMAAllocator memTileDmaAlloc(device);
     air::CascadeAllocator core_cascade_alloc(device);
+    air::CoreStreamAllocator core_stream_alloc(device);
 
     // Place memcpy ops onto DMA tiles, channels and flows
-    auto r = placeDMAChannelsAndRouteFlows<T>(device, shimDmaAlloc,
-                                              memTileDmaAlloc, tileDmaAlloc,
-                                              core_cascade_alloc, options);
+    auto r = placeDMAChannelsAndRouteFlows<T>(
+        device, shimDmaAlloc, memTileDmaAlloc, tileDmaAlloc, core_cascade_alloc,
+        core_stream_alloc, options);
     if (failed(r))
       return r;
 
@@ -11252,6 +11460,9 @@ public:
           }
         }
       }
+
+      if (failed(finishCoreStreamEnds(core, core_stream_alloc)))
+        return failure();
     }
 
     // Generate L3 DMA program
@@ -11697,7 +11908,8 @@ public:
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
         lowerAirExecuteAndScfTokens(device);
-        specializeChannelBundle(device, chan_to_chan_map);
+        if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+          return failure();
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
             device->hasAttr("segment_unroll_y"))
@@ -11718,7 +11930,8 @@ public:
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
         lowerAirExecuteAndScfTokens(device);
-        specializeChannelBundle(device, chan_to_chan_map);
+        if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+          return failure();
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
             device->hasAttr("segment_unroll_y"))
@@ -11941,7 +12154,180 @@ public:
       }
     }
 
+    rebalanceMemtileBdPools(module);
     return result;
+  }
+
+  // A memtile's DMA channels draw their BDs from pools by channel index (on
+  // AIE2, even channels from one and odd from the other), and channels are
+  // allocated lowest index first, so one pool can overflow while the other has
+  // room: a buffer refilled with a BD per fill on channel 0 next to MM2S 0 and
+  // MM2S 2. Moves channels of a full pool to free indices of the same
+  // direction in a pool that takes their BDs, renaming the channel in its
+  // dma_start and in every flow on it. A memtile that already fits, or that
+  // something other than its DMA, buffers, locks and flows names, is left as
+  // it is; so is a channel fed from a shim, whose South port reaches only some
+  // channels.
+  static void rebalanceMemtileBdPools(ModuleOp module) {
+    module.walk([&](AIE::MemTileDMAOp dma) {
+      auto tile =
+          dyn_cast_if_present<AIE::TileLike>(dma.getTile().getDefiningOp());
+      if (!tile)
+        return;
+      const AIE::AIETargetModel &tm =
+          dma->getParentOfType<AIE::DeviceOp>().getTargetModel();
+      // As in findBdPoolOverflows: every memtile has the same BD layout, so a
+      // tile not placed yet uses any memtile's coordinates.
+      std::optional<int> col = tile.tryGetCol(), row = tile.tryGetRow();
+      for (int c = 0; c < tm.columns() && !(col && row); c++)
+        for (int r = 0; r < tm.rows() && !(col && row); r++)
+          if (tm.isMemTile(c, r)) {
+            col = c;
+            row = r;
+          }
+      if (!col || !row)
+        return;
+      SmallVector<AIE::FlowOp> flows;
+      SmallVector<Operation *> packetEnds;
+      for (Operation *user : dma.getTile().getUsers()) {
+        if (isa<AIE::MemTileDMAOp, AIE::BufferOp, AIE::LockOp>(user))
+          continue;
+        if (auto flow = dyn_cast<AIE::FlowOp>(user)) {
+          flows.push_back(flow);
+          continue;
+        }
+        if (isa<AIE::PacketSourceOp, AIE::PacketDestOp>(user)) {
+          packetEnds.push_back(user);
+          continue;
+        }
+        return;
+      }
+
+      auto bdCount = [](AIE::DMAStartOp start) {
+        unsigned n = 0;
+        llvm::SmallPtrSet<Block *, 8> visited;
+        for (Block *b = start.getDest(); b && visited.insert(b).second;) {
+          n += llvm::range_size(b->getOps<AIE::DMABDOp>());
+          auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
+          b = next ? next.getDest() : nullptr;
+        }
+        return n;
+      };
+      auto poolOf = [&](int channel, AIE::DMAChannelDir dir) {
+        return tm.getBdPoolId(*col, *row, channel, dir);
+      };
+      SmallVector<AIE::DMAStartOp> starts;
+      std::map<uint32_t, unsigned> used;
+      std::set<std::pair<AIE::DMAChannelDir, int>> taken;
+      // A channel started more than once moves with all its starts or not at
+      // all; it stays.
+      std::map<std::pair<AIE::DMAChannelDir, int>, int> startsOn;
+      dma.walk([&](AIE::DMAStartOp start) {
+        startsOn[{start.getChannelDir(), start.getChannelIndex()}]++;
+      });
+      dma.walk([&](AIE::DMAStartOp start) {
+        starts.push_back(start);
+        used[poolOf(start.getChannelIndex(), start.getChannelDir())] +=
+            bdCount(start);
+        taken.insert({start.getChannelDir(), start.getChannelIndex()});
+      });
+      // A flow on an index nothing starts still holds that port.
+      for (AIE::FlowOp flow : flows) {
+        if (flow.getSource() == dma.getTile() &&
+            flow.getSourceBundle() == AIE::WireBundle::DMA)
+          taken.insert({AIE::DMAChannelDir::MM2S, flow.getSourceChannel()});
+        if (flow.getDest() == dma.getTile() &&
+            flow.getDestBundle() == AIE::WireBundle::DMA)
+          taken.insert({AIE::DMAChannelDir::S2MM, flow.getDestChannel()});
+      }
+      auto capacity = [&](uint32_t pool) {
+        return tm.getNumBDsInPool(*col, *row, pool);
+      };
+      auto fedFromShim = [&](AIE::DMAStartOp start) {
+        if (start.getChannelDir() != AIE::DMAChannelDir::S2MM)
+          return false;
+        return llvm::any_of(flows, [&](AIE::FlowOp flow) {
+          auto src = dyn_cast_if_present<AIE::TileLike>(
+              flow.getSource().getDefiningOp());
+          return flow.getDest() == dma.getTile() &&
+                 flow.getDestChannel() == start.getChannelIndex() &&
+                 (!src || src.isShimTile());
+        });
+      };
+      // MM2S channels feed the switchbox (its DMA destinations), S2MM channels
+      // are fed by it.
+      int channels[2] = {
+          int(tile.getNumDestConnections(AIE::WireBundle::DMA)),
+          int(tile.getNumSourceConnections(AIE::WireBundle::DMA))};
+      for (bool moved = true; moved;) {
+        moved = false;
+        for (auto &entry : used) {
+          // Named copies: a lambda below captures them.
+          uint32_t pool = entry.first;
+          unsigned &n = entry.second;
+          if (n <= capacity(pool))
+            continue;
+          // The smallest channel that empties the pool enough, else the
+          // largest one that fits somewhere.
+          SmallVector<AIE::DMAStartOp> cands;
+          for (AIE::DMAStartOp s : starts)
+            if (poolOf(s.getChannelIndex(), s.getChannelDir()) == pool &&
+                !fedFromShim(s) && packetEnds.empty() &&
+                startsOn[{s.getChannelDir(), s.getChannelIndex()}] == 1)
+              cands.push_back(s);
+          llvm::stable_sort(cands, [&](AIE::DMAStartOp a, AIE::DMAStartOp b) {
+            return bdCount(a) < bdCount(b);
+          });
+          unsigned over = n - capacity(pool);
+          AIE::DMAStartOp pick;
+          int to = -1;
+          auto target = [&](AIE::DMAStartOp s) {
+            AIE::DMAChannelDir dir = s.getChannelDir();
+            int limit = channels[dir == AIE::DMAChannelDir::MM2S ? 0 : 1];
+            for (int c = 0; c < limit; c++) {
+              uint32_t p = poolOf(c, dir);
+              if (p != pool && !taken.count({dir, c}) &&
+                  used[p] + bdCount(s) <= capacity(p))
+                return c;
+            }
+            return -1;
+          };
+          for (AIE::DMAStartOp s : cands)
+            if (bdCount(s) >= over && (to = target(s)) >= 0) {
+              pick = s;
+              break;
+            }
+          for (auto it = cands.rbegin(); !pick && it != cands.rend(); ++it)
+            if ((to = target(*it)) >= 0)
+              pick = *it;
+          if (!pick)
+            continue;
+          AIE::DMAChannelDir dir = pick.getChannelDir();
+          int from = pick.getChannelIndex();
+          unsigned bds = bdCount(pick);
+          for (AIE::FlowOp flow : flows) {
+            if (dir == AIE::DMAChannelDir::MM2S &&
+                flow.getSource() == dma.getTile() &&
+                flow.getSourceBundle() == AIE::WireBundle::DMA &&
+                flow.getSourceChannel() == from)
+              flow.setSourceChannel(to);
+            if (dir == AIE::DMAChannelDir::S2MM &&
+                flow.getDest() == dma.getTile() &&
+                flow.getDestBundle() == AIE::WireBundle::DMA &&
+                flow.getDestChannel() == from)
+              flow.setDestChannel(to);
+          }
+          pick.setChannelAttr(
+              IntegerAttr::get(IntegerType::get(pick.getContext(), 32), to));
+          taken.erase({dir, from});
+          taken.insert({dir, to});
+          n -= bds;
+          used[poolOf(to, dir)] += bds;
+          moved = true;
+          break;
+        }
+      }
+    });
   }
 
   // A memtile BD pool that use-lock-race-condition-fix pushed past its size.

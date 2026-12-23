@@ -90,7 +90,7 @@ func.func @channel_get_temporal_for_iv(%m: memref<64xi32>) {
 // -----
 
 // Test: unsupported channel_type string is rejected by the verifier.
-// expected-error @+1 {{'air.channel' op unsupported channel_type "ddr_stream"; expected one of "npu_dma_stream", "npu_dma_packet", "npu_cascade", "npu_mmio", or "gpu_symmetric_heap"}}
+// expected-error @+1 {{'air.channel' op unsupported channel_type "ddr_stream"; expected one of "npu_dma_stream", "npu_dma_packet", "npu_cascade", "npu_mmio", "npu_core_stream", or "gpu_symmetric_heap"}}
 air.channel @bad_chan_type [] {channel_type = "ddr_stream"}
 
 // -----

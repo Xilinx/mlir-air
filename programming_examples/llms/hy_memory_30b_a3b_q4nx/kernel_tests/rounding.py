@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # The rounding mode and RMSNorm epsilon of the decode's GLU / RMS cores: the
-# GLU kernels' object (moe_glu.o, with ffn.cc), the Q4_K GEMV's output
-# (q4k_mvm.o), and the inline residual add and RMSNorm, each built twice:
+# MoE output (shared/moe/glu.py), the Q4_K GEMV's output (q4k_mvm.o), and the
+# inline residual add and RMSNorm, each built twice:
 #
 #   nearest  this example's flags (-DDECODE_ROUND_NEAREST) and the herds'
 #            to_nearest_even, with its epsilon: every bf16 output must equal
@@ -18,6 +18,7 @@
 import os
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import filelock
@@ -26,11 +27,17 @@ from ml_dtypes import bfloat16
 
 import common
 from air import api as air
-from air.api import bf16, f32, i32
+from air.api import bf16, f32
 from air.backend.xrt import XRTBackend
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "fused_decode"))
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 N = 2048  # one hidden vector
 Q = 32  # q4k_flush's rows
@@ -41,7 +48,6 @@ def build_module(rounding, eps):
     def ext(obj, name, scalars=()):
         return air.extern(name, link_with=f"{obj}.o", scalars=list(scalars))
 
-    routed = ext("moe_glu", "moe_out_routed", [i32])
     flush = ext("q4k_mvm", "q4k_flush")
     # host side, packed: [acc | qa] float32, [xb, x, xs, wn] and the three
     # vector outputs bf16, then q4k_flush's output
@@ -75,16 +81,16 @@ def build_module(rounding, eps):
                         @h.body
                         def _(tx):
                             p = h.private()
-                            acc = air.alloc([N], f32, scope=p)
+                            acc = air.alloc([N], f32, scope=p, vector=16)
                             xb = air.alloc([N], bf16, scope=p, vector=16)
                             x = air.alloc([N], bf16, scope=p, vector=16)
                             qa = air.alloc([2 * Q], f32, scope=p)
-                            y0 = air.alloc([N], bf16, scope=p)
+                            y0 = air.alloc([N], bf16, scope=p, vector=16)
                             y1 = air.alloc([N], bf16, scope=p, vector=16)
                             yq = air.alloc([3 * 16], bf16, scope=p)
                             for i, b in zip((0, 1, 2, 5), (acc, xb, x, qa)):
                                 ch[i].get(b)
-                            routed(y0, acc, N)
+                            MG.moe_out_routed(y0, acc)
                             moe_residual_add(y1, xb, x, N)
                             flush(qa, yq)
                             for i, b in zip((0, 1, 3), (y0, y1, yq)):
@@ -158,8 +164,7 @@ def run(build_dir, flags, rounding, eps, args):
     here = os.getcwd()
     os.chdir(build_dir)
     try:
-        for k in ("moe_glu", "q4k_mvm"):
-            common.q36_common.compile_kernel(k, flags)
+        common.q36_common.compile_kernel("q4k_mvm", flags)
         be = XRTBackend(instance_name="rounding")
         art = be.compile(build_module(rounding, eps))
         outs = [np.zeros((3, N), bfloat16), np.zeros(48, bfloat16)]
