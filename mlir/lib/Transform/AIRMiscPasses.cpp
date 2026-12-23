@@ -3655,6 +3655,22 @@ void AIRAnnotateRefeedPass::runOnOperation() {
 // one fill (several are warned about), every send on one channel endpoint,
 // only static scf.for / affine.for loops between a send and the fill's block,
 // and no count on the alloc already.
+// Whether `put`'s operands (not its tokens) are computed from `iv`.
+static bool sendDependsOn(air::ChannelPutOp put, Value iv) {
+  SmallVector<Value> work(put->getOperands());
+  llvm::DenseSet<Value> seen;
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (v == iv)
+      return true;
+    if (isa<air::AsyncTokenType>(v.getType()) || !seen.insert(v).second)
+      continue;
+    if (Operation *d = v.getDefiningOp())
+      work.append(d->getOperands().begin(), d->getOperands().end());
+  }
+  return false;
+}
+
 void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
   module.walk([&](memref::AllocOp alloc) {
     if (!air::isL2(alloc.getType()) || alloc->hasAttr(air::attrs::RefeedCount))
@@ -3689,11 +3705,20 @@ void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
       for (Operation *op = put->getParentOp(); op != fillParent;
            op = op->getParentOp()) {
         std::optional<int64_t> trips;
-        if (auto f = dyn_cast<scf::ForOp>(op))
+        Value iv;
+        if (auto f = dyn_cast<scf::ForOp>(op)) {
           trips = air::getStaticScfForTripCountAsInt(f);
-        else if (auto f = dyn_cast<affine::AffineForOp>(op))
+          iv = f.getInductionVar();
+        } else if (auto f = dyn_cast<affine::AffineForOp>(op)) {
           trips = air::getStaticAffineForTripCountAsInt(f);
-        else
+          iv = f.getInductionVar();
+        } else {
+          return;
+        }
+        // A send whose offsets, sizes or strides follow the loop sends a
+        // different part each trip: the trips split the fill, they do not
+        // send it again.
+        if (sendDependsOn(put, iv))
           return;
         if (!trips || *trips < 1)
           return;
