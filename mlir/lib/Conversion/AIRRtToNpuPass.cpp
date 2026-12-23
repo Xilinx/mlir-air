@@ -6185,10 +6185,12 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         llvm::DenseMap<Operation *, InArms> inArms;
         // A release of such a task after the branch may repeat, on the paths
         // through some arms, what they did: a second free of a descriptor, or
-        // an await of a token already consumed or of a freed task. Release it
-        // instead at the end of each arm where it does not, so that every
-        // path releases it once. A free after arms that only awaited is the
-        // usual pair, and stays.
+        // an await of a token already consumed or of a freed task. Keep it
+        // where it is but only on the other paths: under a copy of the branch
+        // (same condition, same cases) holding it in each arm where it does
+        // not repeat, so that every path releases the task once and nothing
+        // between the branch and the release is reordered. A free after arms
+        // that only awaited is the usual pair, and stays.
         auto releaseInArms = [&](Operation *release,
                                  AIEX::DMAConfigureTaskForOp cfg) {
           auto it = inArms.find(cfg);
@@ -6202,17 +6204,28 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           unsigned n = arms.branch->getNumRegions();
           if (llvm::none_of(llvm::seq(0u, n), repeats))
             return false;
-          for (auto [i, r] : llvm::enumerate(arms.branch->getRegions())) {
+          OpBuilder b(release);
+          Location loc = release->getLoc();
+          Operation *guard;
+          if (auto ifOp = dyn_cast<scf::IfOp>(arms.branch)) {
+            guard = scf::IfOp::create(b, loc, TypeRange{}, ifOp.getCondition(),
+                                      /*withElseRegion=*/true);
+          } else {
+            auto sw = cast<scf::IndexSwitchOp>(arms.branch);
+            guard = scf::IndexSwitchOp::create(b, loc, TypeRange{},
+                                               sw.getArg(), sw.getCases(),
+                                               sw.getCases().size());
+            for (Region &r : guard->getRegions()) {
+              OpBuilder rb(r.getContext());
+              rb.setInsertionPointToStart(&r.emplaceBlock());
+              scf::YieldOp::create(rb, loc);
+            }
+          }
+          for (auto [i, r] : llvm::enumerate(guard->getRegions())) {
             if (repeats(i))
               continue;
-            if (r.empty()) {
-              // an scf.if without an else
-              OpBuilder b(r.getContext());
-              b.setInsertionPointToStart(&r.emplaceBlock());
-              scf::YieldOp::create(b, release->getLoc());
-            }
-            OpBuilder b(r.front().getTerminator());
-            b.clone(*release);
+            OpBuilder rb(r.front().getTerminator());
+            rb.clone(*release);
             (isAwait ? arms.awaited : arms.freed).set(i);
           }
           stale.push_back(release);
@@ -6248,8 +6261,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                     inArms.try_emplace(cfg, InArms{branch ? &o : nullptr,
                                                    llvm::SmallBitVector(arms),
                                                    llvm::SmallBitVector(arms)});
-                // Released in a loop, or in two branches: leave it.
-                if (!fresh && it->second.branch != &o)
+                // Released in a loop, in two branches, or deeper in an arm
+                // than its own block (so not on every path through it):
+                // leave it.
+                if ((!fresh && it->second.branch != &o) ||
+                    n->getParentRegion() != &r)
                   it->second.branch = nullptr;
                 if (it->second.branch)
                   (isa<AIEX::DMAAwaitTaskOp>(n) ? it->second.awaited
