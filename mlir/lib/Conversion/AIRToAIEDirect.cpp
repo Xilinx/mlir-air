@@ -702,6 +702,9 @@ struct L2End {
   /// One period of its BDs.
   SmallVector<L2Op> ops;
   int mem = -1, ch = -1;
+  /// A send a core starts (air.channel.issue): its issue id. Its BD is a
+  /// descriptor the runtime sequence writes and the core patches and queues.
+  int64_t issued = -1;
 };
 
 /// A core and what its body does on each subchannel.
@@ -833,6 +836,22 @@ struct Model {
   llvm::DenseMap<Operation *, DenseElementsAttr> initOf;
   /// Transfers cores start, by issue id: the issues.
   llvm::MapVector<int64_t, SmallVector<air::ChannelIssueOp>> coreIssues;
+  /// A core's receive that the core itself starts (air.channel.issue in its
+  /// herd): a descriptor of its own on a channel of its own, which the
+  /// runtime sequence writes once and the core patches and queues.
+  struct L1Issue {
+    unsigned core;
+    std::string sub;
+    int64_t id;
+    SmallVector<air::ChannelInterface> ops;
+    memref::AllocOp buf;
+    Pattern pat;
+    /// Per op, the op after which the core frees the buffer: the last of
+    /// its block.
+    SmallVector<Operation *> anchors;
+    int ch = -1;
+  };
+  std::vector<L1Issue> l1Issues;
 };
 
 // ---------------------------------------------------------------------------
@@ -1908,6 +1927,7 @@ std::optional<std::string> Lowering::analyzeL2() {
   SmallVector<std::string> useSeq;           // per buffer: 'f'/'d'
   SmallVector<std::pair<int, int>> roundPos; // per buffer: fills, drains seen
   SmallVector<std::pair<llvm::StringSet<>, llvm::StringSet<>>> subsOf;
+  llvm::DenseMap<StringRef, std::set<int64_t>> issueIdsOf;
   llvm::MapVector<StringRef, SmallVector<L2Op>> seqs;
   for (Inst &in : insts) {
     auto a = allocOf(in.op.getMemref());
@@ -1951,6 +1971,10 @@ std::optional<std::string> Lowering::analyzeL2() {
       e.first = in.op;
     }
     seqs[ek].push_back({it->second, *p, kk});
+    {
+      auto id = in.op->getAttrOfType<IntegerAttr>("air.device_issue");
+      issueIdsOf[ek].insert(id ? id.getInt() : -1);
+    }
     (fill ? subsOf[it->second].first : subsOf[it->second].second).insert(k);
     auto &lv = fill ? m.recvLevel : m.sendLevel;
     if (auto l = lv.find(k); l != lv.end() && l->second != Level::L2)
@@ -2050,6 +2074,29 @@ std::optional<std::string> Lowering::analyzeL2() {
       }
     }
     m.l2ends[k].ops.assign(seq.begin(), seq.begin() + period);
+  }
+  // Sends a core starts: one descriptor, started as often as the core issues
+  // it.
+  for (auto &[k, ids] : issueIdsOf) {
+    if (ids.size() == 1 && *ids.begin() < 0)
+      continue;
+    int64_t id = *ids.rbegin();
+    auto isu = m.coreIssues.lookup(id);
+    if (isu.empty())
+      continue;
+    L2End &e = m.l2ends[k];
+    // (its sends in a round, the same transfer: one descriptor)
+    if (llvm::all_of(e.ops, [&](const L2Op &o) {
+          L2Op a = o, f = e.ops.front();
+          a.k = f.k = 0;
+          return same(a, f);
+        }))
+      e.ops.resize(1);
+    if (ids.size() != 1 || e.fill || e.ops.size() != 1)
+      return "@" + e.sub + " core-started memtile transfer not one BD";
+    if (!e.ops.front().second.pads.empty())
+      return "@" + e.sub + " core-started memtile transfer padded";
+    e.issued = id;
   }
   return std::nullopt;
 }
@@ -2153,6 +2200,48 @@ std::optional<std::string> Lowering::analyzeCores() {
             end = coreIdx;
             m.cascadeRun[{coreIdx, o}] = *p;
             continue;
+          }
+          // A receive the core starts itself.
+          if (auto id = o->getAttrOfType<IntegerAttr>("air.device_issue")) {
+            auto isu = m.coreIssues.lookup(id.getInt());
+            if (!isu.empty() && llvm::all_of(isu, [&](air::ChannelIssueOp i) {
+                  return herd->isAncestor(i);
+                })) {
+              if (!isa<air::ChannelGetOp>(o))
+                return "@" + k.str() + " send a core starts";
+              if (reruns)
+                return "@" + k.str() + " started by its core in a loop of runs";
+              auto a = allocOf(op.getMemref());
+              if (!a || !herd->isAncestor(a))
+                return "@" + k.str() +
+                       " core-started receive not into a herd "
+                       "buffer";
+              auto p = bdPattern(op, c.env);
+              if (!p || !p->pads.empty())
+                return "@" + k.str() + " core-started receive pattern";
+              SmallVector<Operation *> &flat = flats[blockOf[o]];
+              Operation *anchor = nullptr;
+              for (Operation *f : flat)
+                if (!f->hasTrait<OpTrait::IsTerminator>())
+                  anchor = f;
+              // Unrolled copies of one receive share its descriptor.
+              auto li = llvm::find_if(m.l1Issues, [&](Model::L1Issue &x) {
+                return x.core == coreIdx && x.id == id.getInt();
+              });
+              if (li != m.l1Issues.end()) {
+                if (li->sub != k || li->buf != a || !(li->pat == *p))
+                  return "@" + k.str() + " core-started receives differ";
+                li->ops.push_back(op);
+                li->anchors.push_back(anchor);
+                continue;
+              }
+              if (m.recvLevel.count(k))
+                return "@" + k.str() + " one end in two places";
+              m.recvLevel[k] = Level::L1;
+              m.l1Issues.push_back(
+                  {coreIdx, k.str(), id.getInt(), {op}, a, *p, {anchor}});
+              continue;
+            }
           }
           auto [it, fresh] = c.ringIdx.try_emplace(k, m.rings.size());
           if (fresh) {
@@ -3003,6 +3092,11 @@ std::optional<std::string> Lowering::analyzeShim() {
       if (auto n = t.op->getAttrOfType<IntegerAttr>("air.device_issue_count"))
         t.starts = n.getInt();
     }
+    for (Model::L1Issue &li : m.l1Issues)
+      seenIds.insert(li.id);
+    for (auto &[_, e] : m.l2ends)
+      if (e.issued >= 0)
+        seenIds.insert(e.issued);
     for (auto &[id, isu] : m.coreIssues)
       if (!seenIds.contains(id))
         return std::string("core issue without its host transfer");
@@ -3381,6 +3475,17 @@ std::optional<std::string> Lowering::place() {
     r.ch = m.rings[r.mergedInto].ch;
     Core &c = m.cores[r.core];
     (r.fill ? m.dst : m.src)[r.sub] = Port{(int)c.col, (int)c.row, r.ch};
+  }
+  // A core-started receive takes a channel of its own, and its core one MM2S
+  // channel for the control packets.
+  for (Model::L1Issue &li : m.l1Issues) {
+    int &n = coreUsed[{li.core, 0}];
+    Core &c = m.cores[li.core];
+    if (n >= 2 || coreUsed[{li.core, 1}] >= 2)
+      return "out of core DMA channels (@" + li.sub + " at " +
+             std::to_string(c.col) + "," + std::to_string(c.row) + ")";
+    li.ch = n++;
+    m.dst[li.sub] = Port{(int)c.col, (int)c.row, li.ch};
   }
   for (Core &c : m.cores)
     if (2 * c.ringIdx.size() > tm.getNumLocks(c.col, c.row))
@@ -3805,6 +3910,16 @@ std::string Lowering::emit() {
   }
   // Memtile chains, per memtile.
   std::map<int, SmallVector<DmaChain>> memChains;
+  // Sends cores start: their descriptors.
+  struct MemTemplate {
+    StringRef end;
+    int col, ch;
+    DmaChain::Bd bd;
+    uint32_t bdId;
+  };
+  SmallVector<MemTemplate> memTemplates;
+  llvm::DenseMap<int, int64_t> memTop;
+  std::map<std::pair<int, int>, int> memTopBd;
   for (auto &[k, e] : m.l2ends) {
     DmaChain c{
         e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, e.ch, {}};
@@ -3846,6 +3961,32 @@ std::string Lowering::emit() {
       }
     }
     c.pktId = m.pktId.count(e.sub) ? m.pktId.lookup(e.sub) : -1;
+    if (e.issued >= 0) {
+      // Its descriptor, at a fixed address the core can write: the buffer
+      // at the top of the memtile, the BD the highest its channel reaches.
+      auto buf = cast<AIE::BufferOp>(c.bds.front().buf.getDefiningOp());
+      if (!buf.getAddress()) {
+        int64_t &top =
+            memTop.try_emplace(e.mem, tm.getMemTileSize()).first->second;
+        int64_t addr = (top - (int64_t)buf.getAllocationSize()) & ~int64_t(63);
+        if (addr < 0) {
+          emitFailure = "@" + e.sub + " buffer does not fit at the top";
+          break;
+        }
+        buf.setAddressAttr(b.getI32IntegerAttr(addr));
+        top = addr;
+      }
+      int &next =
+          memTopBd
+              .try_emplace(
+                  {e.mem, e.ch % 2},
+                  e.ch % 2
+                      ? (int)tm.getNumBDs(AIE::AIETileType::MemTile) - 1
+                      : (int)tm.getNumBDs(AIE::AIETileType::MemTile) / 2 - 1)
+              .first->second;
+      memTemplates.push_back({k, e.mem, e.ch, c.bds.front(), (uint32_t)next--});
+      continue;
+    }
     memChains[e.mem].push_back(std::move(c));
   }
 
@@ -3919,6 +4060,26 @@ std::string Lowering::emit() {
     for (auto [arg, opnd] : m.herds[c.herd].l1)
       if (auto a = allocOf(opnd); a && !sharedL1.count(opnd))
         l1Buf[ci][a] = l1Of[ci][arg];
+  }
+  // Core-started receives: a lock pair each, and the buffer at a fixed
+  // address at the top of the tile's memory, as the core writes the
+  // descriptor's address itself.
+  SmallVector<RingLocks> issuedLocks;
+  llvm::DenseMap<unsigned, int64_t> issueTop;
+  for (Model::L1Issue &li : m.l1Issues) {
+    Core &c = m.cores[li.core];
+    AIE::TileOp t = tile(c.col, c.row);
+    issuedLocks.push_back({lock(t, 1), lock(t, 0)});
+    auto buf = cast<AIE::BufferOp>(l1Buf[li.core][li.buf].getDefiningOp());
+    int64_t &top =
+        issueTop.try_emplace(li.core, tm.getLocalMemorySize()).first->second;
+    int64_t addr = (top - (int64_t)buf.getAllocationSize()) & ~int64_t(63);
+    if (addr < 0) {
+      emitFailure = "@" + li.sub + " buffer does not fit at the top of memory";
+      break;
+    }
+    buf.setAddressAttr(b.getI32IntegerAttr(addr));
+    top = addr;
   }
   // Per ring with a lock pair per slot: the pairs.
   std::vector<SmallVector<RingLocks>> slotLocks(m.rings.size());
@@ -4202,6 +4363,14 @@ std::string Lowering::emit() {
         (r.fill ? releaseAfter : acquireBefore)[a].push_back(
             {pairOf(ri, i).prod, r.times[i]});
     }
+    for (auto [ii, li] : llvm::enumerate(m.l1Issues)) {
+      if (li.core != ci)
+        continue;
+      for (auto [j, op] : llvm::enumerate(li.ops)) {
+        consOf[op] = issuedLocks[ii].cons;
+        releaseAfter[li.anchors[j]].push_back({issuedLocks[ii].prod, 1});
+      }
+    }
     // Constants defined above the herd and used in it.
     herd.getBody().walk([&](Operation *op) {
       for (Value v : op->getOperands())
@@ -4405,6 +4574,16 @@ std::string Lowering::emit() {
   // Transfers the cores start: a core sends control packets to the shim
   // tile whose BD it patches and queues; the host writes the BD and arms
   // the core (see lowerDeviceIssue).
+  // A core-started receive's descriptor: the tile's highest BDs.
+  auto issuedBd = [&](unsigned ii) {
+    unsigned n = 0;
+    for (unsigned j = 0; j < ii; ++j)
+      n += m.l1Issues[j].core == m.l1Issues[ii].core;
+    return (uint32_t)(tm.getNumBDs(AIE::AIETileType::CoreTile) - 1 - n);
+  };
+  // The locks cores wait on until the runtime sequence has written the
+  // descriptors they start.
+  llvm::SetVector<Value> templateReady;
   llvm::DenseMap<int64_t, AIE::LockOp> issueArm; // issue id -> arm lock
   llvm::DenseMap<int64_t, int> issueCtrlId;      // issue id -> controller id
   if (!emitFailure && !m.coreIssues.empty()) {
@@ -4441,30 +4620,108 @@ std::string Lowering::emit() {
     llvm::DenseMap<Operation *, air::DeviceIssueCore> ics;
     llvm::DenseMap<int64_t, Operation *> issuer;
     llvm::DenseMap<Operation *, int> nextBd;
+    llvm::DenseSet<Operation *> onChipCore;
+    auto setUp = [&](AIE::CoreOp core, bool onChip) -> bool {
+      if (ics.count(core)) {
+        if (onChipCore.contains(core) == onChip)
+          return true;
+        emitFailure = std::string("a core starting on-chip and L3 transfers");
+        return false;
+      }
+      std::string err;
+      ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
+        if (d.getSeverity() != DiagnosticSeverity::Error)
+          return failure();
+        err = d.str();
+        return success();
+      });
+      auto ic = air::setUpDeviceIssueCore(core, onChip);
+      if (failed(ic)) {
+        emitFailure = "core-issued transfer: " + err;
+        return false;
+      }
+      ics[core] = *ic;
+      if (onChip)
+        onChipCore.insert(core);
+      return true;
+    };
     for (air::ChannelIssueOp issue : issues) {
       int64_t id = issue.getIssueId();
       auto core = issue->getParentOfType<AIE::CoreOp>();
+      auto ctile0 = cast<AIE::TileOp>(core.getTile().getDefiningOp());
+      // A receive the core starts on its own tile: it patches the
+      // descriptor's address and queues it.
+      auto li = llvm::find_if(m.l1Issues, [&](Model::L1Issue &x) {
+        Core &c = m.cores[x.core];
+        return x.id == id && c.col == ctile0.getCol() &&
+               c.row == ctile0.getRow();
+      });
+      if (li != m.l1Issues.end()) {
+        if (!setUp(core, /*onChip=*/true))
+          break;
+        air::DeviceIssueCore &ic = ics[core];
+        auto [pk, newT] = ic.targetPackets.try_emplace(ctile0.getResult());
+        if (newT) {
+          pk->second = {freePacketId(), -1};
+          packetFlow(pk->second.first, ctile0, AIE::WireBundle::DMA, ic.mm2s,
+                     ctile0, AIE::WireBundle::TileControl, 0);
+        }
+        unsigned ii = li - m.l1Issues.begin();
+        Core &c = m.cores[li->core];
+        auto buf =
+            cast<AIE::BufferOp>(l1Buf[li->core][li->buf].getDefiningOp());
+        Type elem = cast<MemRefType>(buf.getType()).getElementType();
+        int64_t bytes = elem.getIntOrFloatBitWidth() / 8;
+        const AIE::DmaBdLayout *layout = tm.getDmaBdLayout(c.col, c.row);
+        int64_t addr = *buf.getAddress() + li->pat.offset * bytes;
+        uint32_t word = layout->bufferOffset.place(addr / 4);
+        if (layout->bufferLength.word == layout->bufferOffset.word)
+          word |= layout->bufferLength.place(li->pat.len * bytes / 4);
+        templateReady.insert(ic.ready);
+        air::lowerOnChipIssue(issue, ic, c.col, c.row, AIE::DMAChannelDir::S2MM,
+                              li->ch, issuedBd(ii), pk->second.first, word,
+                              elem);
+        continue;
+      }
+      // A memtile send the core starts.
+      auto mt = llvm::find_if(memTemplates, [&](MemTemplate &x) {
+        return m.l2ends[x.end].issued == id;
+      });
+      if (mt != memTemplates.end()) {
+        if (!setUp(core, /*onChip=*/true))
+          break;
+        air::DeviceIssueCore &ic = ics[core];
+        AIE::TileOp target = tile(mt->col, memRow);
+        auto [pk, newT] = ic.targetPackets.try_emplace(target.getResult());
+        if (newT) {
+          pk->second = {freePacketId(), -1};
+          packetFlow(pk->second.first, ctile0, AIE::WireBundle::DMA, ic.mm2s,
+                     target, AIE::WireBundle::TileControl, 0);
+        }
+        auto buf = cast<AIE::BufferOp>(mt->bd.buf.getDefiningOp());
+        Type elem = cast<MemRefType>(buf.getType()).getElementType();
+        int64_t bytes = elem.getIntOrFloatBitWidth() / 8;
+        const AIE::DmaBdLayout *layout = tm.getDmaBdLayout(mt->col, memRow);
+        // A memtile addresses its own memory in its middle window.
+        int64_t addr =
+            *buf.getAddress() + mt->bd.pat.offset * bytes + tm.getMemTileSize();
+        uint32_t word = layout->bufferOffset.place(addr / 4);
+        if (layout->bufferLength.word == layout->bufferOffset.word)
+          word |= layout->bufferLength.place(mt->bd.pat.len * bytes / 4);
+        templateReady.insert(ic.ready);
+        air::lowerOnChipIssue(issue, ic, mt->col, memRow,
+                              AIE::DMAChannelDir::MM2S, mt->ch, mt->bdId,
+                              pk->second.first, word, elem);
+        continue;
+      }
       ShimTask *t = taskOf.lookup(id);
       auto [it, fresh] = issuer.try_emplace(id, core);
       if (!t || it->second != core) {
         emitFailure = std::string("a transfer several cores start");
         break;
       }
-      if (!ics.count(core)) {
-        std::string err;
-        ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
-          if (d.getSeverity() != DiagnosticSeverity::Error)
-            return failure();
-          err = d.str();
-          return success();
-        });
-        auto ic = air::setUpDeviceIssueCore(core, /*onChip=*/false);
-        if (failed(ic)) {
-          emitFailure = "core-issued transfer: " + err;
-          break;
-        }
-        ics[core] = *ic;
-      }
+      if (!setUp(core, /*onChip=*/false))
+        break;
       air::DeviceIssueCore &ic = ics[core];
       auto ctile = cast<AIE::TileOp>(core.getTile().getDefiningOp());
       Port p = m.src.lookup(t->sub);
@@ -4522,6 +4779,69 @@ std::string Lowering::emit() {
     IRMapping smap;
     for (auto [fa, sa] : llvm::zip(m.func.getArguments(), sb->getArguments()))
       smap.map(fa, sa);
+    // The descriptors of core-started receives, written once; then their
+    // cores may start them.
+    {
+      for (auto [ii, li] : llvm::enumerate(m.l1Issues)) {
+        Core &c = m.cores[li.core];
+        auto task = AIEX::DMAConfigureTaskOp::create(
+            b, loc, b.getIndexType(), tile(c.col, c.row).getResult(),
+            AIE::DMAChannelDir::S2MM, li.ch, /*issue_token=*/false,
+            /*repeat_count=*/0, /*repeat_count_val=*/Value(),
+            /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
+        OpBuilder::InsertionGuard g2(b);
+        b.setInsertionPointToStart(b.createBlock(&task.getBody()));
+        AIE::UseLockOp::create(b, loc, issuedLocks[ii].prod,
+                               AIE::LockAction::AcquireGreaterEqual, 1);
+        Value buf = l1Buf[li.core][li.buf];
+        AIE::DMABDOp bd;
+        if (li.pat.dims.empty()) {
+          bd = AIE::DMABDOp::create(b, loc, buf, li.pat.offset, li.pat.len);
+        } else {
+          SmallVector<AIE::BDDimLayoutAttr> dl;
+          for (Dim d : li.pat.dims)
+            dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
+          bd = AIE::DMABDOp::create(b, loc, buf, li.pat.offset, li.pat.len,
+                                    AIE::BDDimLayoutArrayAttr::get(ctx, dl));
+        }
+        bd.setBdIdAttr(b.getI32IntegerAttr(issuedBd(ii)));
+        AIE::UseLockOp::create(b, loc, issuedLocks[ii].cons,
+                               AIE::LockAction::Release, 1);
+        AIE::EndOp::create(b, loc);
+      }
+      for (MemTemplate &mt : memTemplates) {
+        auto task = AIEX::DMAConfigureTaskOp::create(
+            b, loc, b.getIndexType(), tile(mt.col, memRow).getResult(),
+            AIE::DMAChannelDir::MM2S, mt.ch, /*issue_token=*/false,
+            /*repeat_count=*/0, /*repeat_count_val=*/Value(),
+            /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
+        OpBuilder::InsertionGuard g2(b);
+        b.setInsertionPointToStart(b.createBlock(&task.getBody()));
+        AIE::UseLockOp::create(b, loc, mt.bd.acq,
+                               AIE::LockAction::AcquireGreaterEqual,
+                               mt.bd.acqVal);
+        AIE::DMABDOp bd;
+        if (mt.bd.pat.dims.empty()) {
+          bd = AIE::DMABDOp::create(b, loc, mt.bd.buf, mt.bd.pat.offset,
+                                    mt.bd.pat.len);
+        } else {
+          SmallVector<AIE::BDDimLayoutAttr> dl;
+          for (Dim d : mt.bd.pat.dims)
+            dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
+          bd = AIE::DMABDOp::create(b, loc, mt.bd.buf, mt.bd.pat.offset,
+                                    mt.bd.pat.len,
+                                    AIE::BDDimLayoutArrayAttr::get(ctx, dl));
+        }
+        bd.setBdIdAttr(b.getI32IntegerAttr(mt.bdId));
+        AIE::UseLockOp::create(b, loc, mt.bd.rel, AIE::LockAction::Release,
+                               mt.bd.relVal);
+        AIE::EndOp::create(b, loc);
+      }
+      for (Value r : templateReady)
+        AIEX::SetLockOp::create(
+            b, loc, r,
+            arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1)));
+    }
     // Run-time herd arguments first, then the locks that release the cores.
     {
       // A core that reruns: wait until it has read its previous arguments.
