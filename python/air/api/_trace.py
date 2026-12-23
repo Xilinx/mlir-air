@@ -1640,6 +1640,7 @@ class HerdContext:
         """
         from air.ir import InsertionPoint
 
+        _refuse_in_function("a reduction longer than one vector")
         key = (dtype, int(lanes))
         if key in self._scratch:
             return self._scratch[key]
@@ -2170,6 +2171,19 @@ def _peak_bytes(entries):
     return here
 
 
+def _refuse_in_function(what):
+    """An air.function's body is a func of its own, which cannot use a buffer
+    the herd allocates, and allocates none of its own."""
+    herd = current_herd(required=False)
+    name = getattr(herd, "_in_function", None)
+    if name is not None:
+        raise TypeError(
+            f"{what} needs a buffer allocated in the herd body, which the body "
+            f"of air.function {name!r} cannot reach: allocate it in the herd and "
+            "pass it in, or keep the reduction to one vector"
+        )
+
+
 def alloc(
     shape, dtype, scope=None, vector=None, column=None, split=True, _hoisted=False
 ):
@@ -2186,6 +2200,7 @@ def alloc(
     otherwise partition each into per-tile slices and overflow the shim.
     """
     _require_allocatable(dtype, "air.alloc")
+    _refuse_in_function("air.alloc")
     from .types import BlockDType
 
     if isinstance(dtype, BlockDType):

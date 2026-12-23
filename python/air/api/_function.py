@@ -18,10 +18,11 @@ are the same computation, and a call site's constants -- a column block known
 there, an offset -- are folded into its copy before that, so each such site
 grows a body of its own. A function's arguments are not folded into it.
 
-Buffer arguments are whole L1 buffers, passed as memrefs; every other
-argument is an ``index``, a Python int included. The function is emitted once
-per distinct list of argument types, at its first call with them; its body
-allocates nothing, so working buffers are passed in like the rest.
+Buffer arguments are whole L1 buffers, passed as memrefs (a shared buffer as
+the calling core's slab); every other argument is an ``index``, a Python int
+included. The function is emitted once per distinct list of argument types,
+at its first call with them. Its body allocates nothing, a reduction's
+scratch vector included, so working buffers are passed in like the rest.
 """
 
 from ._index import coerce_index, materialize_index
@@ -103,6 +104,8 @@ class Function:
 
     def _define(self, trace, values, buffers):
         from air.dialects.func import FuncOp, ReturnOp
+
+        from ._trace import current_herd
         from air.ir import (
             ArrayAttr,
             Attribute,
@@ -136,16 +139,18 @@ class Function:
                 for b in buffers
             ]
         )
+        herd = current_herd()
         params = []
         for arg, buffer in zip(entry.arguments, buffers):
             if buffer is None:
                 params.append(coerce_index(arg))
                 continue
+            # the call passed this core's slab, so in here it is the core's own
             params.append(
                 Buffer(
                     list(MemRefType(arg.type).shape),
                     buffer.dtype,
-                    scope=buffer.scope,
+                    scope=herd.private(),
                     vector_width=buffer.vector_width,
                     value=arg,
                     space="L1",
@@ -153,9 +158,17 @@ class Function:
                     target=buffer.target,
                 )
             )
-        with InsertionPoint(entry):
-            self.body(*params)
-            ReturnOp([])
+        outer, herd._in_function = getattr(herd, "_in_function", None), self.name
+        try:
+            with InsertionPoint(entry):
+                self.body(*params)
+                ReturnOp([])
+        except BaseException:
+            # a half-traced body is no function at all
+            func.operation.erase()
+            raise
+        finally:
+            herd._in_function = outer
         return func
 
 

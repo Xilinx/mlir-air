@@ -100,3 +100,80 @@ def a_type_of_its_own_per_signature():
                     ops.store(b, D)
 
     print(launch.mlir())
+
+
+@air.function
+def double(t):
+    t[:] = t[:] * 2.0
+
+
+@air.function
+def scale_twice(src, dst):
+    dst[:] = src[:] * 2.0
+    double(dst)
+
+
+# CHECK-LABEL: TEST: a_shared_buffer_arrives_as_the_cores_slab
+# The call passes this core's slab of the segment's [2, 32] buffer; inside, it
+# is the core's own, so the nested call passes it as it is.
+# CHECK: memref.subview
+# CHECK: func.call @scale_twice(
+# CHECK: func.func private @scale_twice(%{{.*}}: memref<32xf32{{.*}}, %[[DST:[^:]*]]: memref<1x32xf32
+# CHECK: call @double(%[[DST]])
+@run
+def a_shared_buffer_arrives_as_the_cores_slab():
+    S = air.tensor([32], f32)
+    D = air.tensor([2, 32], f32)
+    with air.launch(name="fn3") as launch:
+
+        @launch.body
+        def _():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    acc = air.alloc([2, 32], f32, scope=seg.shared(), vector=16)
+                    with air.herd([range(2)], shape=(2,)) as h:
+
+                        @h.body
+                        def _(tx):
+                            a = air.alloc([32], f32, scope=h.private(), vector=16)
+                            ops.load(a, S)
+                            scale_twice(a, acc)
+
+                    ops.store(acc, D)
+
+    module = launch.build(target="npu2")
+    module.operation.verify()
+    print(module)
+
+
+@air.function
+def total(src, dst):
+    dst[:] = ops.reduce_add(src[:])
+
+
+# CHECK-LABEL: TEST: a_reduction_that_needs_scratch_is_refused
+# A reduction longer than one vector accumulates through a scratch vector the
+# herd allocates, which the function's body cannot reach.
+# CHECK: needs a buffer allocated in the herd body, which the body of air.function 'total' cannot reach
+@run
+def a_reduction_that_needs_scratch_is_refused():
+    S = air.tensor([64], f32)
+    with air.launch(name="fn4") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,)) as h:
+
+                @h.body
+                def _(tx):
+                    a = air.alloc([64], f32, scope=h.private(), vector=16)
+                    b = air.alloc([1], f32, scope=h.private())
+                    ops.load(a, S)
+                    try:
+                        total(a, b)
+                    except TypeError as e:
+                        print(e)
+
+    launch.mlir()
