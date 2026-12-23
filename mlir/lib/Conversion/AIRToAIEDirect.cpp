@@ -851,6 +851,10 @@ struct Ring {
   /// block where the core frees (fill) or takes (drain) its slot.
   bool outOfOrder = false;
   SmallVector<int> edges;
+  /// A drain's slot written before the loop its sends are in: per such
+  /// loop, the first op before it that uses the slot. The core takes the
+  /// slot there and gives it back at the loop, whose sends each take it.
+  llvm::MapVector<Operation *, Operation *> preLoop;
   /// The ops the DMA follows all in one block, and which.
   bool oneBlock = true;
   Block *bdBlock = nullptr;
@@ -2659,29 +2663,77 @@ std::optional<std::string> Lowering::analyzeCores() {
                             return false;
                       return true;
                     };
-                    SmallVector<unsigned> pc = period(alts.front());
-                    bool samePats = true, shared = true;
+                    // In a block, a buffer allocated only after an earlier
+                    // one of its type is freed takes that one's place: the
+                    // block never holds both.
                     SmallVector<std::pair<Operation *, Operation *>> aliases;
-                    for (auto &alt : ArrayRef(alts).drop_front()) {
-                      SmallVector<unsigned> ps = period(alt);
-                      if (ps.size() != pc.size()) {
-                        samePats = false;
-                        break;
+                    auto freedBefore = [&](memref::AllocOp x,
+                                           memref::AllocOp y) {
+                      SmallVector<Value> vs{x.getResult()};
+                      if (auto e = dyn_cast<air::ExecuteOp>(x->getParentOp()))
+                        vs.append(e->result_begin(), e->result_end());
+                      Operation *d = nullptr;
+                      for (Value v : vs)
+                        for (Operation *u : v.getUsers())
+                          if (isa<memref::DeallocOp>(u))
+                            d = u;
+                      if (!d)
+                        return false;
+                      Operation *at = y;
+                      while (at && !at->getBlock()->findAncestorOpInBlock(*d))
+                        at = at->getParentOp();
+                      if (!at)
+                        return false;
+                      Operation *da = at->getBlock()->findAncestorOpInBlock(*d);
+                      return da != at && da->isBeforeInBlock(at);
+                    };
+                    bool samePats = true, shared = true;
+                    auto compare = [&]() {
+                      samePats = shared = true;
+                      aliases.clear();
+                      SmallVector<unsigned> pc = period(alts.front());
+                      for (auto &alt : ArrayRef(alts).drop_front()) {
+                        SmallVector<unsigned> ps = period(alt);
+                        if (ps.size() != pc.size()) {
+                          samePats = false;
+                          break;
+                        }
+                        for (unsigned j = 0; j < ps.size(); ++j) {
+                          memref::AllocOp x = r.bufs[ps[j]], y = r.bufs[pc[j]];
+                          samePats &= r.pats[ps[j]] == r.pats[pc[j]];
+                          if (x == y)
+                            continue;
+                          if (x.getType() == y.getType() &&
+                              op.isProperAncestor(x) &&
+                              op.isProperAncestor(y) && ringOnly(x) &&
+                              ringOnly(y) &&
+                              (!c.l1Alias.count(x) ||
+                               c.l1Alias[x] == y.getOperation()))
+                            aliases.push_back({x, y});
+                          else
+                            shared = false;
+                        }
                       }
-                      for (unsigned j = 0; j < ps.size(); ++j) {
-                        memref::AllocOp x = r.bufs[ps[j]], y = r.bufs[pc[j]];
-                        samePats &= r.pats[ps[j]] == r.pats[pc[j]];
-                        if (x == y)
-                          continue;
-                        if (x.getType() == y.getType() &&
-                            op.isProperAncestor(x) && op.isProperAncestor(y) &&
-                            ringOnly(x) && ringOnly(y) &&
-                            (!c.l1Alias.count(x) ||
-                             c.l1Alias[x] == y.getOperation()))
-                          aliases.push_back({x, y});
-                        else
-                          shared = false;
+                    };
+                    compare();
+                    if (!samePats) {
+                      for (auto &alt : alts) {
+                        SmallVector<memref::AllocOp> seen;
+                        for (unsigned j : alt) {
+                          memref::AllocOp y = r.bufs[j];
+                          for (memref::AllocOp x : seen)
+                            if (x != y && x.getType() == y.getType() &&
+                                ringOnly(x) && ringOnly(y) &&
+                                !c.l1Alias.count(y) && freedBefore(x, y)) {
+                              c.l1Alias[y] = x;
+                              r.bufs[j] = x;
+                              break;
+                            }
+                          if (!llvm::is_contained(seen, r.bufs[j]))
+                            seen.push_back(r.bufs[j]);
+                        }
                       }
+                      compare();
                     }
                     if (!samePats) {
                       differ = true;
@@ -2908,6 +2960,25 @@ std::optional<std::string> Lowering::analyzeCores() {
                                !eff.hasEffect<MemoryEffects::Free>();
                   if (!r.fill && loop && isa<scf::ForOp>(loop) && at &&
                       loop->isBeforeInBlock(at) && reads)
+                    continue;
+                  // A write before the loop a block of sends is in.
+                  bool before = false;
+                  for (Block *rb : blocks) {
+                    auto l = dyn_cast<scf::ForOp>(rb->getParentOp());
+                    if (r.fill || !l)
+                      continue;
+                    Operation *w = u;
+                    while (w && w->getBlock() != l->getBlock())
+                      w = w->getParentOp();
+                    if (!w || !w->isBeforeInBlock(l))
+                      continue;
+                    auto [it, fresh] = r.preLoop.try_emplace(l, w);
+                    if (!fresh && w->isBeforeInBlock(it->second))
+                      it->second = w;
+                    before = true;
+                    break;
+                  }
+                  if (before)
                     continue;
                   return "@" + k.str() + " slot used outside its ring's block";
                 }
@@ -5097,7 +5168,7 @@ std::string Lowering::emit() {
     llvm::DenseMap<Operation *, unsigned> ringOf; // channel op -> ring
     // The core's slot acquires (drains) and releases (fills), by anchor.
     llvm::DenseMap<Operation *, SmallVector<std::pair<Value, int>>>
-        acquireBefore, releaseAfter;
+        acquireBefore, releaseAfter, releaseBefore;
     llvm::DenseMap<Operation *, int> sends;    // a put's credits
     llvm::DenseMap<Operation *, Value> consOf; // the lock a get or put uses
     for (auto &[_, ri] : c.ringIdx) {
@@ -5116,6 +5187,19 @@ std::string Lowering::emit() {
               {r.chainNext >= 0 ? pairOf(r.chainNext, 0).prod
                                 : pairOf(ri, i).prod,
                r.times[i]});
+      // A slot written before the loop its sends are in: the core takes all
+      // its credits before the write (the last run's sends done) and gives
+      // them back at the loop, whose sends each take theirs.
+      if (!r.preLoop.empty()) {
+        if (r.slots != 1 || r.perSlot || r.chainNext >= 0 ||
+            r.relayedBufs.size())
+          emitFailure = "@" + r.sub + " written before its sends' loop";
+        int all = r.slots * r.maxTimes;
+        for (auto [loop, first] : r.preLoop) {
+          acquireBefore[first].push_back({pairOf(ri, 0).prod, all});
+          releaseBefore[loop].push_back({pairOf(ri, 0).prod, all});
+        }
+      }
     }
     for (auto [ii, li] : llvm::enumerate(m.l1Issues)) {
       if (li.core != ci)
@@ -5145,6 +5229,9 @@ std::string Lowering::emit() {
           for (auto [l, n] : it->second)
             AIE::UseLockOp::create(b, loc, l,
                                    AIE::LockAction::AcquireGreaterEqual, n);
+        if (auto it = releaseBefore.find(&op); it != releaseBefore.end())
+          for (auto [l, n] : it->second)
+            AIE::UseLockOp::create(b, loc, l, AIE::LockAction::Release, n);
         if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op) &&
             takenBlock(&op, c.env)) {
           // The taken block's ops are cloned; bind the results to what it
