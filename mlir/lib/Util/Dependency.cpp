@@ -2982,215 +2982,297 @@ void dependencyCanonicalizer::updatePointerFromHierarchyOpToGraph(
   }
 }
 
-// Perform transitive reduction to canonicalize the dependency graph.
+//===----------------------------------------------------------------------===//
+// Dropping implied dependencies
+//===----------------------------------------------------------------------===//
 
-// Recursive canonicalization.
-void dependencyCanonicalizer::canonicalizeRecursive(const dependencyGraph &src,
-                                                    dependencyGraph &dst) {
+namespace {
 
-  // Check for subgraph count.
-  if (src.subgraphs.size() != dst.subgraphs.size())
-    src.hierarchyOp->emitOpError("graph tree size mismatch");
-  transitiveReductionImpl(src.g, dst.g);
-
-  // Recurse into subgraphs.
-  for (unsigned i = 0; i < src.subgraphs.size(); i++) {
-    canonicalizeRecursive(src.subgraphs[i], dst.subgraphs[i]);
+// The tokens each token of one isolated scope (a function body or a hierarchy
+// op's body) waits for in every execution, as bits indexed by token. This is
+// `ana` of VeIR's Veir/Air/TokPrune.lean (D86), whose theorem `prune_ana` is
+// that dropping a dependency another dependency of the same op waits for keeps
+// the order of every execution, whichever regions and iteration counts it
+// takes:
+//  - an async op's token waits for its dependencies and what they wait for;
+//  - a branch op's token, for what the token of every region's yield is or
+//    waits for;
+//  - the iteration argument of an scf.for carrying one token, for the initial
+//    token and what it waits for, if the yielded token waits for the iteration
+//    argument (then every iteration's does); otherwise for nothing. The loop's
+//    token waits for what its iteration argument does;
+//  - the token of an scf.parallel with one initial token, for that token and
+//    what it waits for;
+//  - any other token (a block argument, a loop carrying more than one token,
+//    an op this does not know), for nothing.
+class ScopeClaims {
+public:
+  void analyze(Region &region) {
+    for (Block &block : region)
+      for (Operation &op : block)
+        analyze(&op);
   }
-}
 
-// Recursively copy the structure (hierarchyOp) of the dependencyGraph.
-void dependencyCanonicalizer::buildEmptyGraphStructure(
-    const dependencyGraph &src, dependencyGraph &dst) {
-  for (const auto &childSrc : src.subgraphs) {
-    dst.subgraphs.push_back(dependencyGraph(childSrc.hierarchyOp));
-    buildEmptyGraphStructure(childSrc, dst.subgraphs.back());
+  // Drops each dependency of an async op in `region` that another one waits
+  // for, and repeated ones. The bodies of hierarchy ops are scopes of their
+  // own, added to `scopes`.
+  void prune(Region &region, SmallVectorImpl<Region *> &scopes);
+
+private:
+  llvm::DenseMap<Value, unsigned> ids;
+  llvm::DenseMap<Value, llvm::BitVector> claims;
+
+  unsigned getId(Value v) {
+    return ids.try_emplace(v, ids.size()).first->second;
   }
-}
 
-// Entry point.
-void dependencyCanonicalizer::canonicalizeGraphs(
-    const dependencyGraph &global_graph, dependencyGraph &tr_graph) {
-
-  // Construct empty post-canonicalization dependency graph.
-  buildEmptyGraphStructure(global_graph, tr_graph);
-  // Perform canonicalization recursively.
-  canonicalizeRecursive(global_graph, tr_graph);
-}
-
-void dependencyCanonicalizer::transitiveReductionImpl(
-    const Graph &asyncExecuteGraph, Graph &asyncExecuteGraphTR) {
-  asyncExecuteGraphTR = asyncExecuteGraph;
-  asyncExecuteGraphTR.applyTransitiveReduction();
-}
-
-// Recursively purge dependency list from the graph and its subgraphs.
-void dependencyCanonicalizer::purgeAllDependencyLists(dependencyGraph &graph) {
-  purgeAIRDepList(graph);
-  for (auto &subgraph : graph.subgraphs) {
-    purgeAllDependencyLists(subgraph);
+  // The tokens `v` waits for.
+  llvm::BitVector claimsOf(Value v) {
+    auto it = claims.find(v);
+    return it == claims.end() ? llvm::BitVector() : it->second;
   }
-}
 
-// Recursively fill dependency list using the transitive-reduced graph.
-void dependencyCanonicalizer::fillAllDependencyListsFromTR(
-    dependencyGraph &graph) {
-  fillAIRDepListUsingGraphTR(graph);
-  for (auto &subgraph : graph.subgraphs) {
-    fillAllDependencyListsFromTR(subgraph);
+  // `v` and the tokens it waits for.
+  llvm::BitVector closure(Value v) {
+    llvm::BitVector bits = claimsOf(v);
+    unsigned id = getId(v);
+    if (bits.size() <= id)
+      bits.resize(id + 1);
+    bits.set(id);
+    return bits;
   }
+
+  bool waitsFor(Value v, Value token) {
+    auto it = claims.find(v);
+    if (it == claims.end())
+      return false;
+    unsigned id = getId(token);
+    return id < it->second.size() && it->second.test(id);
+  }
+
+  void set(Value v, llvm::BitVector bits) {
+    getId(v);
+    claims[v] = std::move(bits);
+  }
+
+  void analyze(Operation *op);
+};
+
+static bool isBranchOp(Operation *op) {
+  return isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp>(op);
 }
 
-// Update dependency list based on transformed graph.
-void dependencyCanonicalizer::updateDepList(func::FuncOp func,
-                                            dependencyGraph &global_graph) {
+// The one token an scf.for or scf.parallel carries, as an operand index into
+// its initial values, or none when it carries no token or more than one.
+static std::optional<unsigned> getSoleTokenIndex(ValueRange inits) {
+  std::optional<unsigned> index;
+  for (auto [i, v] : llvm::enumerate(inits)) {
+    if (!isa<air::AsyncTokenType>(v.getType()))
+      continue;
+    if (index)
+      return std::nullopt;
+    index = i;
+  }
+  return index;
+}
 
-  // Purge dependency list.
-  purgeAllDependencyLists(global_graph);
-
-  // Rewrite dependency list.
-  fillAllDependencyListsFromTR(global_graph);
-
-  // Cleanup op ids. Only leave dma, execute and hierarchy ids.
-  func.walk([&](Operation *op) {
-    if (isa<air::DmaMemcpyNdOp>(op)) {
-    } else if (isa<air::ChannelInterface>(op)) {
-    } else if (isa<air::HierarchyInterface>(op)) {
-    } else {
-      op->removeAttr("id");
+void ScopeClaims::analyze(Operation *op) {
+  if (auto async = dyn_cast<air::AsyncOpInterface>(op)) {
+    llvm::BitVector bits;
+    for (Value dep : async.getAsyncDependencies()) {
+      llvm::BitVector c = closure(dep);
+      if (bits.size() < c.size())
+        bits.resize(c.size());
+      bits |= c;
     }
+    if (Value token = async.getAsyncToken())
+      set(token, std::move(bits));
+    // A hierarchy op's body is a scope of its own.
+    if (isa<air::HierarchyInterface>(op))
+      return;
+  }
+
+  if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+    std::optional<unsigned> k = getSoleTokenIndex(forOp.getInitArgs());
+    if (!k) {
+      analyze(forOp.getRegion());
+      return;
+    }
+    Value arg = forOp.getRegionIterArgs()[*k];
+    Value yield = forOp.getBody()->getTerminator()->getOperand(*k);
+    llvm::BitVector initial = closure(forOp.getInitArgs()[*k]);
+    set(arg, initial);
+    analyze(forOp.getRegion());
+    if (yield == arg || waitsFor(yield, arg)) {
+      set(forOp.getResult(*k), std::move(initial));
+      return;
+    }
+    // Some iteration's argument need not wait for the initial token.
+    set(arg, llvm::BitVector());
+    analyze(forOp.getRegion());
+    return;
+  }
+
+  if (auto par = dyn_cast<scf::ParallelOp>(op)) {
+    analyze(par.getRegion());
+    if (std::optional<unsigned> k = getSoleTokenIndex(par.getInitVals()))
+      set(par.getResult(*k), closure(par.getInitVals()[*k]));
+    return;
+  }
+
+  for (Region &region : op->getRegions())
+    analyze(region);
+
+  if (!isBranchOp(op))
+    return;
+  for (OpResult result : op->getResults()) {
+    if (!isa<air::AsyncTokenType>(result.getType()))
+      continue;
+    std::optional<llvm::BitVector> meet;
+    for (Region &region : op->getRegions()) {
+      if (region.empty() || !region.front().mightHaveTerminator()) {
+        meet = llvm::BitVector();
+        break;
+      }
+      llvm::BitVector c = closure(
+          region.front().getTerminator()->getOperand(result.getResultNumber()));
+      if (!meet) {
+        meet = std::move(c);
+        continue;
+      }
+      c.resize(std::max(c.size(), meet->size()));
+      meet->resize(c.size());
+      *meet &= c;
+    }
+    set(result, meet ? std::move(*meet) : llvm::BitVector());
+  }
+}
+
+void ScopeClaims::prune(Region &region, SmallVectorImpl<Region *> &scopes) {
+  region.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    auto async = dyn_cast<air::AsyncOpInterface>(op);
+    // An scf.reduce's air.wait_all joins its two block arguments.
+    if (async && !op->getParentOfType<scf::ReduceOp>()) {
+      SmallVector<Value> deps(async.getAsyncDependencies());
+      llvm::BitVector waited;
+      for (Value dep : deps) {
+        llvm::BitVector c = claimsOf(dep);
+        if (waited.size() < c.size())
+          waited.resize(c.size());
+        waited |= c;
+      }
+      llvm::SetVector<Value> kept;
+      for (Value dep : deps) {
+        unsigned id = getId(dep);
+        if (id >= waited.size() || !waited.test(id))
+          kept.insert(dep);
+      }
+      if (kept.size() != deps.size()) {
+        clearAsyncDependenciesOfAsyncOp(op);
+        for (Value dep : kept)
+          async.addAsyncDependency(dep);
+      }
+    }
+    if (isa<air::HierarchyInterface>(op)) {
+      scopes.push_back(&op->getRegion(0));
+      return WalkResult::skip();
+    }
+    return WalkResult::advance();
   });
 }
 
-void dependencyCanonicalizer::purgeAIRDepList(dependencyGraph &graph) {
-  auto vp = graph.g.getVertices();
-  for (auto dstTRVertex : vp) {
-    auto op = graph.g[dstTRVertex].op;
-    if (!op)
-      continue;
-    auto async_op =
-        mlir::dyn_cast_if_present<xilinx::air::AsyncOpInterface>(op);
-    if (!async_op)
-      continue;
-    clearAsyncDependenciesOfAsyncOp(async_op);
+} // namespace
+
+void pruneImpliedDependencies(Operation *root) {
+  SmallVector<Region *> scopes;
+  for (Region &region : root->getRegions())
+    scopes.push_back(&region);
+  while (!scopes.empty()) {
+    Region *region = scopes.pop_back_val();
+    ScopeClaims claims;
+    claims.analyze(*region);
+    claims.prune(*region, scopes);
   }
 }
 
-// A loop's token used after a branch op (scf.if, affine.if, scf.index_switch)
-// that holds the loop: the tokens of the outermost branch op that must be
-// crossed for it to dominate `user`. A token a region yields maps to the
-// branch op's result at the same position; one it does not yield directly
-// maps to every token result. Empty if that branch op holds `user`.
-static SmallVector<Value> elevateTokenOutOfBranches(Value token,
-                                                    Operation *user) {
-  if (!token)
-    return {};
-  Operation *src = token.getDefiningOp();
-  SmallVector<Value> cur = {token};
-  while (src &&
-         isa_and_present<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(
-             src->getParentOp())) {
-    DominanceInfo domInfo(src);
-    if (llvm::all_of(
-            cur, [&](Value v) { return domInfo.properlyDominates(v, user); }))
-      break;
-    Operation *branch = src->getParentOp();
-    if (branch->isAncestor(user))
-      return {};
-    Block *block = src->getBlock();
-    Operation *term =
-        block->mightHaveTerminator() ? block->getTerminator() : nullptr;
-    llvm::SetVector<Value> next;
-    for (Value v : cur) {
-      bool yielded = false;
-      if (term)
-        for (auto [i, y] : llvm::enumerate(term->getOperands()))
-          if (y == v && i < branch->getNumResults()) {
-            next.insert(branch->getResult(i));
-            yielded = true;
-          }
-      if (!yielded)
-        for (Value r : branch->getResults())
-          if (isa<air::AsyncTokenType>(r.getType()))
-            next.insert(r);
+// Numbers the DMA, channel and hierarchy ops in the order parseCommandGraphs
+// gives them vertices, and removes every other op's id.
+void dependencyCanonicalizer::renumberIds(func::FuncOp func,
+                                          dependencyContext &dep_ctx) {
+  auto setId = [](Operation *op, uint64_t &id) {
+    op->setAttr("id",
+                IntegerAttr::get(IntegerType::get(op->getContext(), 32), ++id));
+  };
+  auto number = [&](Operation *op) {
+    if (isa<air::DmaMemcpyNdOp>(op)) {
+      setId(op, dep_ctx.DmaOpID);
+    } else if (auto put = dyn_cast<air::ChannelPutOp>(op)) {
+      if (getTheOtherChannelEnds(cast<air::ChannelEndInterface>(op)).empty())
+        put->emitOpError("found channel op not in pairs");
+      else
+        setId(op, dep_ctx.ChannelOpID);
+    } else if (auto get = dyn_cast<air::ChannelGetOp>(op)) {
+      // A segment's get from the launch may have no put: the launch-side loop
+      // ran zero times for this function's sizes and folded away. The device
+      // body is shared with functions whose launches do put to it.
+      bool fromLaunch = get->getParentOfType<air::SegmentOp>() &&
+                        !get->getParentOfType<air::HerdOp>();
+      if (getTheOtherChannelEnds(cast<air::ChannelEndInterface>(op)).empty() &&
+          !fromLaunch)
+        get->emitOpError("found channel op not in pairs");
+      else
+        setId(op, dep_ctx.ChannelOpID);
+    } else if (isa<air::ChannelInterface>(op)) {
+      op->emitOpError("unknown channel op");
+    } else if (isa<air::LaunchOp, air::SegmentOp, air::HerdOp>(op)) {
+      setId(op, dep_ctx.HierarchyOpID);
+    } else if (isa<air::HierarchyInterface>(op)) {
+      op->emitOpError("unknown hierarchy op");
     }
-    if (next.empty())
-      return {};
-    cur.assign(next.begin(), next.end());
-    src = branch;
-  }
-  return cur;
-}
-
-void dependencyCanonicalizer::fillAIRDepListUsingGraphTR(
-    dependencyGraph &graph) {
-  auto vp = graph.g.getVertices();
-  for (auto dstTRVertex : vp) {
-    auto op = graph.g[dstTRVertex].op;
-    if (!op)
-      continue;
-    auto async_op =
-        mlir::dyn_cast_if_present<xilinx::air::AsyncOpInterface>(op);
-    if (!async_op)
-      continue;
-    auto incoming_deps = graph.g.inverseAdjacentVertices(dstTRVertex);
-    for (auto TRVertex : incoming_deps) {
-      auto src_op = graph.g[TRVertex].op;
-      if (!src_op)
-        continue;
-      // A vertex for an op in an air.execute's body other than its first
-      // (e.g. the terminator, which edges leave the execute from) holds that
-      // op: the dependency is on the execute. Only such vertices: a loop
-      // inside the body has a vertex of its own, handled below.
-      if (graph.g[TRVertex].asyncEventType == "execute" &&
-          !isa<xilinx::air::AsyncOpInterface>(src_op))
-        if (auto exec = dyn_cast_if_present<xilinx::air::ExecuteOp>(
-                src_op->getParentOp()))
-          src_op = exec;
-      if (op == src_op)
-        continue; // Avoid dep to itself
-      if (graph.g[TRVertex].asyncEventType == "for_loop") {
-        auto for_op = dyn_cast_if_present<scf::ForOp>(src_op);
-        if (for_op) {
-          if (for_op->isAncestor(op)) {
-            // Destination is inside the loop: use iter_arg (block argument).
-            auto value = getLoopCarriedTokenFromScfOp(for_op, "argument");
-            if (value)
-              async_op.addAsyncDependency(value);
-          } else {
-            // Destination is outside (after) the loop: use loop result,
-            // or the token of a branch op around the loop.
-            for (auto res : for_op->getResults()) {
-              if (isa<air::AsyncTokenType>(res.getType())) {
-                for (Value value : elevateTokenOutOfBranches(res, op))
-                  async_op.addAsyncDependency(value);
-                break;
-              }
-            }
-          }
-        }
-      } else if (graph.g[TRVertex].asyncEventType == "parallel_loop") {
-        for (Value value : elevateTokenOutOfBranches(
-                 getLoopCarriedTokenFromScfOp(
-                     dyn_cast_if_present<scf::ParallelOp>(src_op)),
-                 op))
-          async_op.addAsyncDependency(value);
-      } else if (graph.g[TRVertex].asyncEventType == "terminator") {
-        auto parent_op = src_op->getParentOp();
-        for (Value value :
-             elevateTokenOutOfBranches(getAsyncTokenFromOp(parent_op), op))
-          async_op.addAsyncDependency(value);
-      } else if (auto async_src_op =
-                     dyn_cast_if_present<xilinx::air::AsyncOpInterface>(
-                         src_op)) {
-        if (src_op->isAncestor(async_op))
-          continue; // Avoid depending on its ancestor.
-        for (Value value :
-             elevateTokenOutOfBranches(async_src_op.getAsyncToken(), op))
-          async_op.addAsyncDependency(value);
-      }
-    }
-  }
+  };
+  auto inHerd = [&](air::HerdOp herd) {
+    herd.walk([&](Operation *op) {
+      if (!isa<air::HerdOp>(op))
+        number(op);
+    });
+  };
+  auto inSegment = [&](air::SegmentOp segment) {
+    segment.walk([&](Operation *op) {
+      if (op->getParentOfType<air::HerdOp>() || isa<air::SegmentOp>(op))
+        return;
+      number(op);
+      if (auto herd = dyn_cast<air::HerdOp>(op))
+        inHerd(herd);
+    });
+  };
+  auto inLaunch = [&](air::LaunchOp launch) {
+    launch.walk([&](Operation *op) {
+      if (op->getParentOfType<air::SegmentOp>() ||
+          op->getParentOfType<air::HerdOp>() || isa<air::LaunchOp>(op))
+        return;
+      number(op);
+      if (auto segment = dyn_cast<air::SegmentOp>(op))
+        inSegment(segment);
+      else if (auto herd = dyn_cast<air::HerdOp>(op))
+        inHerd(herd);
+    });
+  };
+  func.walk([&](Operation *op) {
+    if (op->getParentOfType<air::HierarchyInterface>())
+      return;
+    number(op);
+    if (auto launch = dyn_cast<air::LaunchOp>(op))
+      inLaunch(launch);
+    else if (auto segment = dyn_cast<air::SegmentOp>(op))
+      inSegment(segment);
+    else if (auto herd = dyn_cast<air::HerdOp>(op))
+      inHerd(herd);
+  });
+  func.walk([&](Operation *op) {
+    if (!isa<air::DmaMemcpyNdOp, air::ChannelInterface,
+             air::HierarchyInterface>(op))
+      op->removeAttr("id");
+  });
 }
 
 // Get number of cores in herd
