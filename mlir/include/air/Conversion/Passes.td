@@ -332,6 +332,26 @@ def AIRToAIE : Pass<"air-to-aie", "ModuleOp"> {
   }];
 }
 
+def AIRL1BankPlacement : Pass<"air-l1-bank-placement", "ModuleOp"> {
+  let summary = "Keep the buffers a kernel accesses together in different L1 banks";
+  let constructor = "xilinx::airrt::createAIRL1BankPlacementPass()";
+  let description = [{
+    A core memory is split into banks (4 x 16 KB on AIE2P); two accesses to one
+    bank in one cycle stall. A kernel declared with
+    `air.spread_operands_across_banks` reads and writes the buffers it is
+    passed together, so this pass places the L1 buffers of every core calling
+    one: the buffers passed together by each such call share as few bank bytes
+    as possible, then the layout ends as low as possible. Buffers may straddle
+    a bank boundary, which aiecc's own bank-aware allocation does not do, and
+    the other buffers of the tile are packed after them. Spreading can leave
+    gaps the default packing would not, which a kernel whose accesses do not
+    collide pays for and does not win back: it is the kernel's declaration that
+    asks for it. The pass sets `address` on every buffer of those tiles and
+    leaves tiles with fewer than two such buffers, more than seven, or a buffer
+    already placed, alone.
+  }];
+}
+
 def AIRCtrlPktShimSharing : Pass<"air-ctrl-pkt-shim-sharing", "ModuleOp"> {
   let summary = "Let control packets share the shim input channels of a design";
   let constructor = "xilinx::airrt::createAIRCtrlPktShimSharingPass()";

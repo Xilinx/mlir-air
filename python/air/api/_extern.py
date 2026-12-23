@@ -55,6 +55,7 @@ class ExternKernel:
         emit_c_interface=True,
         link_with_mode=None,
         no_lock_acquires=False,
+        spread_operands_across_banks=False,
     ):
         if not isinstance(name, str) or not name:
             raise TypeError("air.extern(name) takes the kernel's C symbol name")
@@ -97,6 +98,9 @@ class ExternKernel:
         # The kernel acquires no lock itself, which lets the device teardown of
         # control-packet configuration drain the locks of the cores calling it.
         self.no_lock_acquires = no_lock_acquires
+        # The kernel accesses its buffer arguments together: air-l1-bank-placement
+        # spreads them over the L1 banks rather than packing them.
+        self.spread_operands_across_banks = spread_operands_across_banks
         # The declaration, materialised at the first call from the call's own
         # argument types, and reused after that -- unless `signature` was given,
         # in which case it is emitted eagerly, below.
@@ -154,6 +158,8 @@ class ExternKernel:
             decl.attributes["llvm.emit_c_interface"] = UnitAttr.get()
         if self.no_lock_acquires:
             decl.attributes["aie.no_lock_acquires"] = UnitAttr.get()
+        if self.spread_operands_across_banks:
+            decl.attributes["air.spread_operands_across_banks"] = UnitAttr.get()
         return decl
 
     def __repr__(self):
@@ -645,6 +651,7 @@ def extern(
     emit_c_interface=True,
     link_with_mode=None,
     no_lock_acquires=False,
+    spread_operands_across_banks=False,
 ):
     """Declare a hand-written kernel from ``link_with``; call it in a herd.
 
@@ -656,6 +663,12 @@ def extern(
     ``no_lock_acquires=True`` states the kernel acquires no lock itself
     (``aie.no_lock_acquires``), so the teardown of control-packet configuration
     can drain the locks of the cores calling it.
+    ``spread_operands_across_banks=True`` states it accesses its buffer
+    arguments together, so the L1 buffers each call passes are spread over
+    different memory banks where they fit, even where that leaves gaps the
+    default packing would not: worth it for a kernel that streams operands at
+    a load or store per cycle (a GEMM microkernel), not for one that does
+    not.
     """
     return ExternKernel(
         name,
@@ -665,6 +678,7 @@ def extern(
         emit_c_interface=emit_c_interface,
         link_with_mode=link_with_mode,
         no_lock_acquires=no_lock_acquires,
+        spread_operands_across_banks=spread_operands_across_banks,
     )
 
 

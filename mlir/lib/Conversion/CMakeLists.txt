@@ -22,6 +22,7 @@ list(APPEND CONVERSION_SOURCES
 if(AIR_ENABLE_AIE)
   list(APPEND CONVERSION_SOURCES
     AIRCtrlPktShimSharing.cpp
+    AIRL1BankPlacement.cpp
     AIRRtToNpuPass.cpp
   )
 endif()
