@@ -373,3 +373,176 @@ module {
     return
   }
 }
+
+// -----
+
+// One wave of nine feeds: unrolled, it holds nine descriptors, which fit.
+
+// CHECK-LABEL: aie.runtime_sequence @one_wave
+// CHECK-NOT: scf.for
+// CHECK-COUNT-9: aiex.dma_start_task
+// CHECK-NOT: scf.for
+
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @one_wave(%arg0: memref<576xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c8 = arith.constant 8 : index
+    %c9 = arith.constant 9 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c576_i64 = arith.constant 576 : i64
+    %feed = arith.constant 4 : i32
+    scf.for %w = %c0 to %c1 step %c1 {
+      %p = airrt.segment_load "seg" : i64
+      scf.for %k = %c0 to %c9 step %c1 {
+        %ki = arith.index_cast %k : index to i64
+        %off = arith.muli %ki, %c64_i64 : i64
+        %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<576xi32>) : !airrt.event
+        airrt.wait_all %f
+      }
+      %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+      airrt.wait_all {"air.launch_end"}
+    }
+    return
+  }
+}
+
+// -----
+
+// A loop before keeps its last trip's feed to the end. With it, the second
+// loop's two trips of eight feeds would hold seventeen descriptors: the
+// second loop stays a loop, the first is unrolled.
+
+// CHECK-LABEL: aie.runtime_sequence @after_a_kept_feed
+// CHECK-NOT: scf.for
+// CHECK: aiex.dma_start_task
+// CHECK: aiex.dma_start_task
+// CHECK: scf.for
+// CHECK: aiex.dma_start_task(%[[T:.*]])
+// CHECK-NEXT: aiex.dma_await_task(%[[T]])
+
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @after_a_kept_feed(%arg0: memref<1152xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c8 = arith.constant 8 : index
+    %c9 = arith.constant 9 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c576_i64 = arith.constant 576 : i64
+    %feed = arith.constant 4 : i32
+    scf.for %w = %c0 to %c2 step %c1 {
+      %p = airrt.segment_load "seg" : i64
+      %wi = arith.index_cast %w : index to i64
+      %off = arith.muli %wi, %c64_i64 : i64
+      %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<1152xi32>) : !airrt.event
+        airrt.wait_all %f
+      %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+      airrt.wait_all {"air.launch_end"}
+    }
+    scf.for %w = %c0 to %c2 step %c1 {
+      %p = airrt.segment_load "seg" : i64
+      %wi = arith.index_cast %w : index to i64
+      %base = arith.muli %wi, %c576_i64 : i64
+      scf.for %k = %c0 to %c8 step %c1 {
+        %ki = arith.index_cast %k : index to i64
+        %koff = arith.muli %ki, %c64_i64 : i64
+        %off = arith.addi %base, %koff : i64
+        %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<1152xi32>) : !airrt.event
+        airrt.wait_all %f
+      }
+      %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+      airrt.wait_all {"air.launch_end"}
+    }
+    return
+  }
+}
+
+// -----
+
+// The inner loop's count selects on the wave (nine, then eight), a constant
+// only once the wave loop is unrolled. Unrolled, the first wave's nine feeds
+// would be held through the second's eight, seventeen descriptors: the wave
+// loop stays a loop, and the inner loop with it.
+
+// CHECK-LABEL: aie.runtime_sequence @count_by_wave
+// CHECK: scf.for
+// CHECK: scf.for
+// CHECK: aiex.dma_start_task(%[[T:.*]])
+// CHECK-NEXT: aiex.dma_await_task(%[[T]])
+
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @count_by_wave(%arg0: memref<1152xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c8 = arith.constant 8 : index
+    %c9 = arith.constant 9 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c576_i64 = arith.constant 576 : i64
+    %feed = arith.constant 4 : i32
+    scf.for %w = %c0 to %c2 step %c1 {
+      %p = airrt.segment_load "seg" : i64
+      %wi = arith.index_cast %w : index to i64
+      %base = arith.muli %wi, %c576_i64 : i64
+      %first = arith.cmpi eq, %w, %c0 : index
+      %n = arith.select %first, %c9, %c8 : index
+      scf.for %k = %c0 to %n step %c1 {
+        %ki = arith.index_cast %k : index to i64
+        %koff = arith.muli %ki, %c64_i64 : i64
+        %off = arith.addi %base, %koff : i64
+        %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<1152xi32>) : !airrt.event
+        airrt.wait_all %f
+      }
+      %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+      airrt.wait_all {"air.launch_end"}
+    }
+    return
+  }
+}
