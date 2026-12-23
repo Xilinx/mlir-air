@@ -2754,7 +2754,42 @@ std::optional<std::string> Lowering::analyzeCores() {
             unsigned fi = r.fill ? ri : it->second;
             if (f.fill == d.fill || f.slots != d.slots ||
                 !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs)))
-              return std::string("core buffer in two rings");
+              return "core buffer in two rings (@" + f.sub + ", @" + d.sub +
+                     ")";
+            // The core's own uses of the slots: each between a get and the
+            // put after it, in the block they run in, while the core holds
+            // the slot.
+            Block *gb = blockOf.lookup(f.ops.front());
+            SmallVector<std::pair<unsigned, bool>> marks; // position, get?
+            auto posIn = [&](Operation *op) -> std::optional<unsigned> {
+              auto &fl = flats[gb];
+              for (Operation *t = op; t; t = t->getParentOp())
+                if (auto it = llvm::find(fl, t); it != fl.end())
+                  return it - fl.begin();
+              return std::nullopt;
+            };
+            bool window = gb != nullptr;
+            for (auto o : f.ops)
+              if (window &= blockOf.lookup(o) == gb)
+                marks.push_back({*posIn(o), true});
+            for (auto o : d.ops)
+              if (window &= blockOf.lookup(o) == gb)
+                marks.push_back({*posIn(o), false});
+            llvm::sort(marks);
+            for (auto [i, mk] : llvm::enumerate(marks))
+              window &= mk.second == (i % 2 == 0);
+            window &= marks.size() % 2 == 0;
+            auto held = [&](Operation *u) {
+              if (!window)
+                return false;
+              auto p = posIn(u);
+              if (!p)
+                return false;
+              for (unsigned i = 0; i + 1 < marks.size(); i += 2)
+                if (marks[i].first < *p && *p < marks[i + 1].first)
+                  return true;
+              return false;
+            };
             for (auto b : ArrayRef(f.slotBufs)) {
               SmallVector<Value> vs{b.getResult()};
               if (auto e = dyn_cast<air::ExecuteOp>(b->getParentOp()))
@@ -2770,8 +2805,9 @@ std::optional<std::string> Lowering::analyzeCores() {
                   if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u))
                     continue;
                   if (!llvm::is_contained(f.ops, u) &&
-                      !llvm::is_contained(d.ops, u))
-                    return std::string("core buffer in two rings");
+                      !llvm::is_contained(d.ops, u) && !held(u))
+                    return "core buffer in two rings (@" + f.sub + ", @" +
+                           d.sub + ")";
                 }
             }
             if (f.perSlot || d.perSlot)
