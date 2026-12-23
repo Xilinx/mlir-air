@@ -342,11 +342,89 @@ std::optional<Lin> linearize(Value v, const llvm::SmallPtrSetImpl<Value> &ivs,
         e.getKind() == AffineExprKind::CeilDiv)
       divMod = true;
   });
-  if (divMod && llvm::any_of(ins, [](const Lin &l) { return !l.coef.empty(); }))
-    return std::nullopt;
   auto eval = [&](ArrayRef<int64_t> pt) {
     return evalExpr(map.getResult(0), pt.take_front(nd), pt.drop_front(nd));
   };
+  if (divMod &&
+      llvm::any_of(ins, [](const Lin &l) { return !l.coef.empty(); })) {
+    // Over the values the loops' ivs take, it may still be linear: checked
+    // at every point of their (small) iteration space.
+    SmallVector<Value> vars;
+    SmallVector<std::array<int64_t, 3>> dom; // lb, step, trips
+    int64_t points = 1;
+    for (const Lin &l : ins)
+      for (auto &[iv, c] : l.coef) {
+        if (llvm::is_contained(vars, iv))
+          continue;
+        auto arg = dyn_cast<BlockArgument>(iv);
+        auto f = arg ? dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp())
+                     : scf::ForOp();
+        if (!f || f.getInductionVar() != iv)
+          return std::nullopt;
+        auto lb = constIndex(f.getLowerBound()),
+             ub = constIndex(f.getUpperBound()), st = constIndex(f.getStep());
+        if (!lb || !ub || !st || *st <= 0 || *ub <= *lb)
+          return std::nullopt;
+        int64_t trips = (*ub - *lb + *st - 1) / *st;
+        points *= trips;
+        if (points > (1 << 16))
+          return std::nullopt;
+        vars.push_back(iv);
+        dom.push_back({*lb, *st, trips});
+      }
+    // The map at the ivs' values `at`.
+    auto evalAt = [&](ArrayRef<int64_t> at) -> std::optional<int64_t> {
+      SmallVector<int64_t> pt;
+      for (const Lin &l : ins) {
+        int64_t x = l.base;
+        for (auto &[iv, c] : l.coef)
+          x += c * at[llvm::find(vars, iv) - vars.begin()];
+        pt.push_back(x);
+      }
+      return eval(pt);
+    };
+    SmallVector<int64_t> at;
+    for (auto &d : dom)
+      at.push_back(d[0]);
+    auto f0 = evalAt(at);
+    if (!f0)
+      return std::nullopt;
+    SmallVector<int64_t> coef(vars.size());
+    for (unsigned i = 0; i < vars.size(); ++i) {
+      if (dom[i][2] < 2)
+        continue;
+      SmallVector<int64_t> p(at);
+      p[i] += dom[i][1];
+      auto f = evalAt(p);
+      if (!f || (*f - *f0) % dom[i][1])
+        return std::nullopt;
+      coef[i] = (*f - *f0) / dom[i][1];
+    }
+    SmallVector<int64_t> k(vars.size(), 0);
+    while (true) {
+      SmallVector<int64_t> p;
+      int64_t expect = *f0;
+      for (unsigned i = 0; i < vars.size(); ++i) {
+        p.push_back(dom[i][0] + k[i] * dom[i][1]);
+        expect += coef[i] * k[i] * dom[i][1];
+      }
+      auto f = evalAt(p);
+      if (!f || *f != expect)
+        return std::nullopt;
+      int i = (int)vars.size() - 1;
+      while (i >= 0 && ++k[i] == dom[i][2])
+        k[i--] = 0;
+      if (i < 0)
+        break;
+    }
+    r.base = *f0;
+    for (unsigned i = 0; i < vars.size(); ++i) {
+      r.base -= coef[i] * dom[i][0];
+      if (coef[i])
+        r.coef[vars[i]] = coef[i];
+    }
+    return r;
+  }
   SmallVector<int64_t> pt(n, 0);
   auto f0 = eval(pt);
   if (!f0)
