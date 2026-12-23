@@ -4,7 +4,7 @@
 # The router logits as the decode wave computes them: the GEMV array's phase
 # "rt" (gemv.bf16_step16: each core 16 of the 256 logits over all of x,
 # emitted as bf16 hi / lo pairs) to a sink core, which adds the pairs back
-# (router.cc router_logits_round); against float64 on the bundle's router.
+# (router.router_logits_round); against float64 on the bundle's router.
 # The egress needs two or more destinations: the phase runs a second time
 # into a draining sink.
 import argparse
@@ -32,11 +32,11 @@ from air import api as air  # noqa: E402
 from air.api import bf16, f32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
 
 def build_module():
     step, flush = gemv.bf16_step16, gemv.flush
-    rnd = air.extern("router_logits_round", link_with="router.o")
     arr = MvmArray(
         row_block=32,
         block_bytes=Q.BB,
@@ -79,7 +79,7 @@ def build_module():
                             u = air.alloc([arr.round], bf16, scope=p)
                             lg = air.alloc([W.N_EXPERTS], f32, scope=p)
                             arr.out_y.get(u, indices=[0, 0])
-                            rnd(u, lg)
+                            MR.router_logits_round(u, lg)
                             lg_out.put(lg)
 
                     with air.herd([range(1)], name="drain", shape=(1,), at=(5, 5)) as h:
@@ -105,7 +105,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--layer", type=int, default=0)
     a = ap.parse_args()
-    common.compile_kernel("router")
     w = W.Qwen4Q4nx()
     router = np.asarray(w.router(a.layer)[0], np.float32)
     x = np.zeros(Q.DQ, bfloat16)
