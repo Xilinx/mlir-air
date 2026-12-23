@@ -120,7 +120,7 @@ def bodies(launch, sh, t, k):
 
         @launch.body
         def _():
-            emit_pack(t.attn, t.pa, S, E, k.pack)
+            emit_pack(t.attn, t.pa, S, E)
 
     @launch.body
     def _():

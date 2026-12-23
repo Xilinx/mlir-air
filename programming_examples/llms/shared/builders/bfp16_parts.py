@@ -81,7 +81,6 @@ def kernel_objects(emb):
                 f"{name}.o",
             ]
         )
-    _compile_kernel(KERNELS / "pack_a.cc", "pack_a.o")
     _compile_kernel(KERNELS / "swiglu_pack.cc", "swiglu_pack.o")
     _compile_kernel(KERNELS / "pack_kv.cc", "pack_kv.o")
     fa_kernel_object()
@@ -224,7 +223,6 @@ def externs(emb=2048):
     return SimpleNamespace(
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
-        pack=ext("pack_a16", "pack_a.o", scalars=[i32]),
         swiglu=ext("swiglu_pack_c", "swiglu_pack.o"),
         rope_q=ext("rope_pack_q64", "pack_kv.o"),
         rope_k=ext("rope_pack_k64", "pack_kv.o"),
@@ -250,9 +248,9 @@ def externs(emb=2048):
     )
 
 
-def emit_pack(A, P, M, K, pack, kc=256, prefix="pk"):
+def emit_pack(A, P, M, K, kc=256, prefix="pk"):
     """P = packed bfp16 A of the bf16 [M][K] A (the GEMM's [M/64][K/64][4 x 1152 B] layout). Column x takes the
-    64-row tile j * 8 + x, kc columns at a time; core y packs its 16 rows (pack_a16) into 1152 B per K tile.
+    64-row tile j * 8 + x, kc columns at a time; core y packs its 16 rows into 1152 B per K tile.
     """
     assert M % 512 == 0 and K % kc == 0 and kc % 64 == 0
     KT, nkt, S = K // 64, kc // 64, 1152
@@ -298,12 +296,24 @@ def emit_pack(A, P, M, K, pack, kc=256, prefix="pk"):
 
                 @h.body
                 def _(tx, ty):
+                    p = h.private()
+                    stage = air.alloc([16 * 64], bf16, scope=p)
                     for j in air.sequential(M // 512):
                         for c in air.sequential(K // kc):
-                            t_in = air.alloc([16, kc], bf16, scope=h.private())
-                            t_out = air.alloc([nkt, S], i8, scope=h.private())
+                            t_in = air.alloc([16, kc], bf16, scope=p)
+                            t_out = air.alloc([nkt * S], i8, scope=p)
                             toc.get(t_in, indices=[tx, ty])
-                            pack(t_in, t_out, nkt)
+                            # tiles in [kt][k1][m1] order, a tile's rows m0 and columns k0 from row m1 * 8 + m0
+                            tiles = t_in.reshape(2, 8, nkt, 8, 8).transpose(
+                                2, 3, 0, 1, 4
+                            )
+                            blocks = t_out.view_as(bfp16ebs8, [nkt, 8, 2])
+                            for kt in air.sequential(nkt):
+                                ops.encode_bfp16(
+                                    tiles[kt : kt + 1, :, :, :, :],
+                                    blocks[kt : kt + 1, :, :],
+                                    staging=stage,
+                                )
                             fromc.put(t_out, indices=[tx, ty])
 
 
