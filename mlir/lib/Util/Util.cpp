@@ -2040,9 +2040,20 @@ air::getStaticAffineForTripCountAsInt(affine::AffineForOp for_op) {
   return affine::getConstantTripCount(for_op);
 }
 
+// Whether `x` is a value of the integer or index type `t`, read as signed
+// (an index as 64 bits).
+static bool fitsSigned(int64_t x, Type t) {
+  unsigned w = t.isIndex() ? 64 : t.getIntOrFloatBitWidth();
+  return w >= 64 ||
+         (x >= -(int64_t(1) << (w - 1)) && x <= (int64_t(1) << (w - 1)) - 1);
+}
+
 // The value of the integer or index `v` given the values `env` of some
 // induction variables: a constant, one of them, or arith / affine.apply
-// arithmetic on those. None if anything else feeds it, or on overflow.
+// arithmetic on those, all read as signed. None if anything else feeds it,
+// or where the IR's own finite-width semantics would give another value: a
+// result that does not fit its type (it would wrap), a narrowing cast that
+// changes the value, a zero extension of a negative value.
 static std::optional<int64_t>
 evalIntInEnv(Value v, const llvm::DenseMap<Value, int64_t> &env,
              int depth = 0) {
@@ -2055,8 +2066,13 @@ evalIntInEnv(Value v, const llvm::DenseMap<Value, int64_t> &env,
     return std::nullopt;
   auto ev = [&](Value x) { return evalIntInEnv(x, env, depth + 1); };
   if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
-          arith::ExtUIOp>(def))
-    return ev(def->getOperand(0));
+          arith::ExtUIOp>(def)) {
+    auto x = ev(def->getOperand(0));
+    if (!x || !fitsSigned(*x, v.getType()) ||
+        (isa<arith::IndexCastUIOp, arith::ExtUIOp>(def) && *x < 0))
+      return std::nullopt;
+    return x;
+  }
   if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::MinSIOp,
           arith::MaxSIOp>(def)) {
     auto a = ev(def->getOperand(0)), b = ev(def->getOperand(1));
@@ -2072,6 +2088,8 @@ evalIntInEnv(Value v, const llvm::DenseMap<Value, int64_t> &env,
       r = std::min(*a, *b);
     else if (isa<arith::MaxSIOp>(def))
       r = std::max(*a, *b);
+    if (!fitsSigned(r, v.getType()))
+      return std::nullopt;
     return r;
   }
   if (auto ap = dyn_cast<affine::AffineApplyOp>(def)) {
@@ -2096,6 +2114,9 @@ evalIntInEnv(Value v, const llvm::DenseMap<Value, int64_t> &env,
 static std::optional<std::tuple<int64_t, int64_t, int64_t>>
 loopRangeInEnv(Operation *loop, const llvm::DenseMap<Value, int64_t> &env) {
   if (auto sfo = dyn_cast<scf::ForOp>(loop)) {
+    // (an unsigned loop compares its bounds as unsigned: not modelled)
+    if (sfo.getUnsignedCmp())
+      return std::nullopt;
     auto lb = evalIntInEnv(sfo.getLowerBound(), env);
     auto ub = evalIntInEnv(sfo.getUpperBound(), env);
     auto st = evalIntInEnv(sfo.getStep(), env);
