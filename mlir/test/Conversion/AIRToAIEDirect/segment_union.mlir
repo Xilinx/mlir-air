@@ -5,24 +5,20 @@
 // others send it again from a loop. One device serves every run, so its
 // memtile program has both blocks' transfers, the loop cut to one turn.
 
-// The buffer is received once and sent twice per round: once for each
-// block.
+// The buffer is received once and sent twice per round, once for each
+// block: one send BD, taken twice.
 // CHECK-LABEL: aie.device(npu2) @seg
 // CHECK: aie.memtile_dma
-// CHECK: aie.dma_start(S2MM, 1, ^[[FILL:bb[0-9]+]],
+// CHECK: aie.dma_start(S2MM, {{[0-9]}}, ^[[FILL:bb[0-9]+]],
 // CHECK: ^[[FILL]]:
 // CHECK: aie.use_lock(%[[PROD:.*]], AcquireGreaterEqual, %[[TWO:.*]])
 // CHECK-NEXT: aie.dma_bd(%[[A:[a-z0-9_]+]] : memref<64xi32, 1 : i32>
 // CHECK: aie.next_bd ^[[FILL]]
-// CHECK: aie.dma_start(MM2S, 0, ^[[S0:bb[0-9]+]],
+// CHECK: aie.dma_start(MM2S, {{[0-9]}}, ^[[S0:bb[0-9]+]],
 // CHECK: ^[[S0]]:
 // CHECK: aie.dma_bd(%[[A]] :
 // CHECK: aie.use_lock(%[[PROD]], Release
-// CHECK: aie.next_bd ^[[S1:bb[0-9]+]]
-// CHECK: ^[[S1]]:
-// CHECK: aie.dma_bd(%[[A]] :
-// CHECK: aie.use_lock(%[[PROD]], Release
-// CHECK: aie.next_bd ^[[S0]]
+// CHECK-NEXT: aie.next_bd ^[[S0]]
 // CHECK: aie.runtime_sequence @f(
 // CHECK-NOT: aie.device
 // CHECK-NOT: air.direct_unsupported

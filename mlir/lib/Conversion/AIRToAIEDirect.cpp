@@ -2254,8 +2254,11 @@ std::optional<std::string> Lowering::analyzeL2() {
     }
   }
   // Each end's BDs: the shortest period of its sequence.
-  auto same = [](const L2Op &x, const L2Op &y) {
-    if (x.first != y.first || x.k != y.k ||
+  // (which fill or send of its round a BD is only matters to a buffer
+  // whose fills pass it along a chain of locks; a counting pair takes
+  // them alike)
+  auto same = [&](const L2Op &x, const L2Op &y) {
+    if (x.first != y.first || (x.k != y.k && m.l2bufs[x.first].chain) ||
         x.second.offset != y.second.offset || x.second.len != y.second.len ||
         x.second.dims.size() != y.second.dims.size())
       return false;
