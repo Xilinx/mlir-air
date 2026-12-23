@@ -53,12 +53,13 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 import common  # noqa: E402
 import qwen36_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 import moe_block  # noqa: E402
@@ -119,7 +120,6 @@ def build_module():
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     dn = k_("gate", "dn_norm_rhv")
     z_rd, gsilu = k_("gate", "z_round", [i32]), k_("gate", "gate_silu", [i32])
 
@@ -358,20 +358,25 @@ def build_module():
                                 kvq_ch.put(kvq)
 
                     with air.herd(
-                        [range(1), range(R)], name="step", shape=(1, R), at=STEP_AT
+                        [range(1), range(R)],
+                        name="step",
+                        shape=(1, R),
+                        at=STEP_AT,
+                        rounding_mode="downward",
                     ) as h:
 
                         @h.body
                         def _(tx, ty):
                             p = h.private()
-                            kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                            si = air.alloc([HD * 32], f32, scope=p)
-                            so = air.alloc([HD * 32], f32, scope=p)
+                            kvq = air.alloc([6 * SLOT], i8, scope=p)
+                            si = air.alloc([HD * 32], f32, scope=p, vector=32)
+                            so = air.alloc([HD * 32], f32, scope=p, vector=32)
+                            gs = GS.Scratch(p)
                             o = air.alloc([NV * 32], bf16, scope=p)
                             for hh in air.sequential(0, NV):
                                 kvq_ch.get(kvq, indices=[tx, ty])
                                 s_in.get(si, indices=[tx, ty])
-                                gstep(si, so, kvq, o, ty, hh)
+                                GS.gdn_step_h(si, so, kvq, o, ty, hh, gs)
                                 s_out.put(so, indices=[tx, ty])
                             o_ch.put(o, indices=[tx, ty])
 
@@ -567,7 +572,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("gdn_prep", "gdn_decode", "gate"):
+    for k in ("gdn_prep", "gate"):
         common.compile_kernel(k)
 
     from reference import Reference, rmsnorm, t
