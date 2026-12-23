@@ -49,6 +49,7 @@ if(AIE_ENABLE_BINDINGS_PYTHON)
       api/_cond.py
       api/_emit.py
       api/_extern.py
+      api/_function.py
       api/_index.py
       api/_loop.py
       api/_trace.py

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # The router logits as the decode wave computes them: the GEMV array's phase
-# "rt" (mvm.cc bf16_step16: each core 16 of the 256 logits over all of x,
+# "rt" (gemv.bf16_step16: each core 16 of the 256 logits over all of x,
 # emitted as bf16 hi / lo pairs) to a sink core, which adds the pairs back
 # (router.cc router_logits_round); against float64 on the bundle's router.
 # The egress needs two or more destinations: the phase runs a second time
@@ -26,16 +26,16 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(HERE.parents[2])
 ]
 sys.path.insert(0, str(HERE.parent))
+import gemv  # noqa: E402
 import qwen4_35b_a3b_q4nx_decode as Q  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
 
 def build_module():
-    step = air.extern("bf16_step16", link_with="mvm.o", scalars=[i32])
-    flush = air.extern("q4k_flush", link_with="mvm.o")
+    step, flush = gemv.bf16_step16, gemv.flush
     rnd = air.extern("router_logits_round", link_with="router.o")
     arr = MvmArray(
         row_block=32,
@@ -44,6 +44,7 @@ def build_module():
         acc_words=64,
         columns=Q.COLUMNS,
         shared_x=True,
+        **gemv.ARRAY,
     )
     WQ = air.tensor([Q.NCOL, Q.NU_RT, Q.R, Q.BB], ui8)
     X = air.tensor([Q.DQ], bf16)
@@ -104,7 +105,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--layer", type=int, default=0)
     a = ap.parse_args()
-    common.compile_kernel("mvm", ["-DDECODE_ROUND_NEAREST"])
     common.compile_kernel("router")
     w = W.Qwen4Q4nx()
     router = np.asarray(w.router(a.layer)[0], np.float32)

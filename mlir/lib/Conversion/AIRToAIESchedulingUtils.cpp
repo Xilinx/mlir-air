@@ -260,7 +260,26 @@ static bool dmasMappedToEquivalentBDs(air::DmaMemcpyNdOp dmaA,
       dmaA, dmaB, OperationEquivalence::IgnoreLocations);
 }
 
+// The (previous, own) read counts of a transfer that fills a buffer whose
+// fills are read different numbers of times (getFillLockCounts), or nullopt.
+static std::optional<std::pair<int64_t, int64_t>> fillCountsOf(Operation *op) {
+  auto mc = dyn_cast_if_present<air::MemcpyInterface>(op);
+  if (!mc || !mc.getDstMemref())
+    return std::nullopt;
+  auto counts = air::getFillLockCounts(mc.getDstMemref());
+  if (!counts)
+    return std::nullopt;
+  auto it = counts->prevOwn.find(op);
+  if (it == counts->prevOwn.end())
+    return std::nullopt;
+  return it->second;
+}
+
 bool air::memcpyIMappedToEquivalentBDs(Operation *opA, Operation *opB) {
+  // Two fills read different numbers of times take different lock counts, so
+  // they cannot share a BD.
+  if (opA != opB && fillCountsOf(opA) != fillCountsOf(opB))
+    return false;
   if (auto chanA = dyn_cast_if_present<air::ChannelInterface>(opA))
     if (auto chanB = dyn_cast_if_present<air::ChannelInterface>(opB))
       return chansMappedToEquivalentBDs(chanA, chanB);
@@ -390,8 +409,49 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     memcpyIOps.insert(o);
   }
 
+  // Whether `o`'s loops run one after the other: on a core, or feeding (or
+  // fed by) a core that takes the channel's transfers in loops one after the
+  // other -- a channel concatenated from two (air-fuse-channels), whose ends
+  // outside the core must keep the core's order.
+  auto onCore = [](Operation *x) {
+    return x->getParentOfType<air::HerdOp>() ||
+           x->getParentOfType<AIE::CoreOp>();
+  };
+  auto isSequential = [&](Operation *x) {
+    if (onCore(x))
+      return true;
+    auto ci = dyn_cast<air::ChannelInterface>(x);
+    if (!ci)
+      return false;
+    auto chan = air::getChannelDeclarationThroughSymbol(ci);
+    if (!chan)
+      return false;
+    // A core reads an npu_core_stream channel at its stream port in program
+    // order, so the sends must go out loop by loop as written. The walk below
+    // cannot tell: a stream end is not a get inside the core's loops.
+    if (chan.getChannelType() == "npu_core_stream")
+      return true;
+    // the outermost loops of the channel's transfers, per core (or herd: a
+    // herd's body may still be there beside the cores made from it)
+    llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
+    auto visit = [&](Operation *end) {
+      if (!onCore(end))
+        return;
+      Operation *outer = nullptr, *p = end->getParentOp();
+      for (; p && !isa<AIE::CoreOp, air::HerdOp>(p); p = p->getParentOp())
+        if (isa<scf::ForOp, affine::AffineForOp>(p))
+          outer = p;
+      loops[p].insert(outer);
+    };
+    for (auto g : air::getChannelGetOpThroughSymbol(chan))
+      visit(g);
+    for (auto p : air::getChannelPutOpThroughSymbol(chan))
+      visit(p);
+    return llvm::any_of(loops, [](auto &e) { return e.second.size() > 1; });
+  };
   auto uniqueMemcpyIPattern = getUniqueBDPattern(memcpyIOps);
-  // A core runs its loops one after the other: a transfer of one loop folds
+  // A core runs its loops one after the other, and so must the other end of a
+  // channel it takes loop by loop (isSequential): a transfer of one loop folds
   // onto a BD of another only if the BD's task repeats it, so transfers in
   // fixed loops fold only onto BDs of the same outermost fixed loop (below
   // all the transfers' common region; run-time loops chain as below). (A
@@ -400,11 +460,10 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   if (uniqueMemcpyIPattern.size() > 1) {
     SmallVector<Operation *> all(allOps.begin(), allOps.end());
     Region *region = air::findCommonRegionContainingAllAncestors(all);
-    // The outermost fixed loop of `o` below `region`, or `o` itself when a
-    // run-time loop holds it (or no loop does) or it is not on a core.
+    // The outermost fixed loop of `o` below `region`, or null when a run-time
+    // loop holds it (or no loop does) or its loops need not run in order.
     auto fixedLoop = [&](Operation *o) -> Operation * {
-      if (!region || (!o->getParentOfType<air::HerdOp>() &&
-                      !o->getParentOfType<AIE::CoreOp>()))
+      if (!region || !isSequential(o))
         return nullptr;
       Operation *outer = nullptr;
       for (Operation *p = o->getParentOp();
@@ -465,7 +524,7 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   // For N-buffer rotation (e.g., 4-buffer sliding window), we need to generate
   // a single circular BD chain even if operations have different loop contexts.
   auto detectNBufferRotation =
-      [](const llvm::SetVector<Operation *> &ops) -> bool {
+      [&](const llvm::SetVector<Operation *> &ops) -> bool {
     if (ops.size() < 2)
       return false;
 
@@ -501,14 +560,12 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
-    // A core runs its loops one after the other: buffers rotated in two of
-    // them (each loop's ping-pong pair) are two rotations taken in turn, not
-    // one rotation over all four -- unless each loop takes every buffer once
-    // per trip, in the same order, which is one rotation either way.
+    // Loops that run one after the other (isSequential): buffers rotated in
+    // two of them (each loop's ping-pong pair) are two rotations taken in turn,
+    // not one rotation over all four -- unless each loop takes every buffer
+    // once per trip, in the same order, which is one rotation either way.
     unsigned numBuffers = uniqueBuffers.size();
-    if ((firstOp->getParentOfType<air::HerdOp>() ||
-         firstOp->getParentOfType<AIE::CoreOp>()) &&
-        loopSiteCount.size() > 1) {
+    if (isSequential(firstOp) && loopSiteCount.size() > 1) {
       llvm::MapVector<Operation *, SmallVector<Value>> perLoop;
       for (auto *op : ops) {
         auto loop = op->getParentOfType<LoopLikeOpInterface>();
@@ -663,41 +720,6 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
       outerFactor = n.outer;
     }
 
-  // Whether `o`'s loops run one after the other: on a core, or feeding (or
-  // fed by) a core that takes the channel's transfers in loops one after the
-  // other -- a channel concatenated from two (air-fuse-channels), whose ends
-  // outside the core must keep the core's order.
-  auto onCore = [](Operation *x) {
-    return x->getParentOfType<air::HerdOp>() ||
-           x->getParentOfType<AIE::CoreOp>();
-  };
-  auto isSequential = [&](Operation *x) {
-    if (onCore(x))
-      return true;
-    auto ci = dyn_cast<air::ChannelInterface>(x);
-    if (!ci)
-      return false;
-    auto chan = air::getChannelDeclarationThroughSymbol(ci);
-    if (!chan)
-      return false;
-    // the outermost loops of the channel's transfers, per core (or herd: a
-    // herd's body may still be there beside the cores made from it)
-    llvm::DenseMap<Operation *, llvm::SmallPtrSet<Operation *, 4>> loops;
-    auto visit = [&](Operation *end) {
-      if (!onCore(end))
-        return;
-      Operation *outer = nullptr, *p = end->getParentOp();
-      for (; p && !isa<AIE::CoreOp, air::HerdOp>(p); p = p->getParentOp())
-        if (isa<scf::ForOp, affine::AffineForOp>(p))
-          outer = p;
-      loops[p].insert(outer);
-    };
-    for (auto g : air::getChannelGetOpThroughSymbol(chan))
-      visit(g);
-    for (auto p : air::getChannelPutOpThroughSymbol(chan))
-      visit(p);
-    return llvm::any_of(loops, [](auto &e) { return e.second.size() > 1; });
-  };
   std::optional<SmallVector<Value>> chainBounds;
   // The fixed loops the last task's transfers repeat in.
   Operation *taskLoop = nullptr;
@@ -808,6 +830,134 @@ static int countOnOnePath(ArrayRef<Operation *> ops, Operation *scope) {
     plain += alike ? most : all;
   }
   return plain;
+}
+
+// The transfers on `buf` in program order, each with the number of times it
+// runs per run of the outermost region that holds them all. A loop without a
+// fill in it contributes its reads times its trip count; a loop with one is
+// unrolled. Fails on anything else that repeats or branches around them.
+namespace {
+struct FillItem {
+  Operation *op;
+  int64_t times;
+};
+} // namespace
+static LogicalResult linearizeFills(Block &block,
+                                    const llvm::DenseSet<Operation *> &writers,
+                                    const llvm::DenseSet<Operation *> &readers,
+                                    SmallVector<FillItem> &out) {
+  for (Operation &op : block) {
+    if (writers.contains(&op) || readers.contains(&op)) {
+      out.push_back({&op, 1});
+      continue;
+    }
+    if (op.getNumRegions() == 0)
+      continue;
+    bool holds = false;
+    op.walk([&](Operation *o) {
+      holds |= writers.contains(o) || readers.contains(o);
+    });
+    if (!holds)
+      continue;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto lb = getConstantIntValue(loop.getLowerBound());
+      auto ub = getConstantIntValue(loop.getUpperBound());
+      auto st = getConstantIntValue(loop.getStep());
+      if (!lb || !ub || !st || *st <= 0)
+        return failure();
+      int64_t trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      SmallVector<FillItem> body;
+      if (failed(linearizeFills(*loop.getBody(), writers, readers, body)))
+        return failure();
+      bool fills = llvm::any_of(
+          body, [&](const FillItem &i) { return writers.contains(i.op); });
+      if (!fills) {
+        for (FillItem i : body)
+          out.push_back({i.op, i.times * trips});
+      } else {
+        if (trips * static_cast<int64_t>(body.size()) > 65536)
+          return failure();
+        for (int64_t t = 0; t < trips; t++)
+          out.append(body.begin(), body.end());
+      }
+      continue;
+    }
+    // A plain nesting (one region, one block, run once): look through it.
+    if (isa<scf::IfOp, scf::IndexSwitchOp, scf::WhileOp, scf::ParallelOp>(op) ||
+        op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
+      return failure();
+    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out)))
+      return failure();
+  }
+  return success();
+}
+
+std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
+  auto ty = dyn_cast<MemRefType>(buffer_memref.getType());
+  if (!ty || !air::isL2(ty))
+    return std::nullopt;
+  llvm::DenseSet<Operation *> writers, readers;
+  for (Operation *user : buffer_memref.getUsers()) {
+    auto mc = dyn_cast<air::MemcpyInterface>(user);
+    if (!mc)
+      continue;
+    if (mc.getDstMemref() == buffer_memref)
+      writers.insert(user);
+    else if (mc.getSrcMemref() == buffer_memref)
+      readers.insert(user);
+  }
+  if (writers.size() < 2 || readers.empty())
+    return std::nullopt;
+  // The innermost op holding every transfer on the buffer.
+  Operation *any = *writers.begin();
+  Operation *scope = any->getParentOp();
+  auto holdsAll = [&](Operation *s) {
+    for (auto *set : {&writers, &readers})
+      for (Operation *o : *set)
+        if (!s->isProperAncestor(o))
+          return false;
+    return true;
+  };
+  while (scope && !holdsAll(scope))
+    scope = scope->getParentOp();
+  if (!scope || scope->getNumRegions() != 1 ||
+      !scope->getRegion(0).hasOneBlock())
+    return std::nullopt;
+  SmallVector<FillItem> seq;
+  if (failed(
+          linearizeFills(scope->getRegion(0).front(), writers, readers, seq)))
+    return std::nullopt;
+  // Reads of each fill: the reads after it, up to the next fill; the reads
+  // before the first fill belong to the last (the chain is circular).
+  SmallVector<std::pair<Operation *, int64_t>> fills;
+  int64_t lead = 0;
+  for (FillItem i : seq) {
+    if (writers.contains(i.op))
+      fills.push_back({i.op, 0});
+    else if (fills.empty())
+      lead += i.times;
+    else
+      fills.back().second += i.times;
+  }
+  if (fills.size() < 2)
+    return std::nullopt;
+  fills.back().second += lead;
+  if (llvm::all_of(fills,
+                   [&](auto &f) { return f.second == fills.front().second; }))
+    return std::nullopt;
+  if (llvm::any_of(fills, [](auto &f) { return f.second <= 0; }))
+    return std::nullopt;
+  FillLockCounts out;
+  for (size_t k = 0; k < fills.size(); k++) {
+    int64_t prev = fills[(k + fills.size() - 1) % fills.size()].second;
+    auto counts = std::make_pair(prev, fills[k].second);
+    auto [it, inserted] = out.prevOwn.try_emplace(fills[k].first, counts);
+    // One transfer, one BD: it must fill with the same counts every time.
+    if (!inserted && it->second != counts)
+      return std::nullopt;
+  }
+  out.writeLockInit = fills.back().second;
+  return out;
 }
 
 std::pair<int64_t, int64_t>
@@ -4478,6 +4628,19 @@ air::CoreStreamAllocator::alloc(Operation *op) {
              << port << " of tile (" << col << ", " << row
              << ") is taken by another channel";
   } else {
+    // Leave the ports other channels on this core are pinned to for them,
+    // whichever end is allocated first.
+    core.walk([&](Operation *other) {
+      if (!(isInput ? isa<air::ChannelStreamGetOp>(other)
+                    : isa<air::ChannelStreamPutOp>(other)))
+        return;
+      auto otherChan =
+          getChannelDeclarationOfEnd(cast<air::ChannelEndInterface>(other));
+      if (auto pin = otherChan
+                         ? otherChan->getAttrOfType<IntegerAttr>("core_port")
+                         : IntegerAttr())
+        used.insert(pin.getInt());
+    });
     for (int p = 0; p < numPorts && port < 0; p++)
       if (!used.contains(p))
         port = p;

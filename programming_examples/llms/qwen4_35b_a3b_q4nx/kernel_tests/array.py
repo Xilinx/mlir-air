@@ -26,9 +26,10 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(HERE.parents[2])
 ]
 sys.path.insert(0, str(HERE.parent))
+import gemv  # noqa: E402
 import qwen4_35b_a3b_q4nx_decode as Q  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, i32, ui8  # noqa: E402
+from air.api import bf16, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
@@ -36,8 +37,7 @@ R, BB, NCOL = Q.R, Q.BB, Q.NCOL
 
 
 def build_module(rounds, nu, K, shared_x):
-    q8 = air.extern("q8h_step", link_with="mvm.o", scalars=[i32])
-    flush = air.extern("q4k_flush", link_with="mvm.o")
+    q8, flush = gemv.q8h_step, gemv.flush
     arr = MvmArray(
         row_block=32,
         block_bytes=BB,
@@ -45,6 +45,7 @@ def build_module(rounds, nu, K, shared_x):
         acc_words=64,
         columns=Q.COLUMNS,
         shared_x=shared_x,
+        **gemv.ARRAY,
     )
     WQ = air.tensor([NCOL, rounds * nu, R, BB], ui8)
     X = air.tensor([K], bf16)
@@ -103,7 +104,6 @@ if __name__ == "__main__":
     ap.add_argument("--shared-x", action="store_true")
     ap.add_argument("--rows", type=int, default=2048)
     a = ap.parse_args()
-    common.compile_kernel("mvm", ["-DDECODE_ROUND_NEAREST"])
     w = W.Qwen4Q4nx()
     name = w.name(0, "linear_attn.qkv_proj.weight")
     u = w.q8_units(name)[: a.rows // 32]

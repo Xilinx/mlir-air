@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for an aiecc without the AIE4 Vector->AIEVec lowering: its --help
+# does not list the option, and it rejects the option like any unknown one.
+for arg in "$@"; do
+  if [ "$arg" = "--enable-aie4-vectorization" ]; then
+    echo "aiecc: Unknown command line argument '$arg'." >&2
+    exit 1
+  fi
+done
+if [ "$1" = "--help" ]; then
+  echo "  --bf16-emulation - Emulate bf16"
+fi
+exit 0

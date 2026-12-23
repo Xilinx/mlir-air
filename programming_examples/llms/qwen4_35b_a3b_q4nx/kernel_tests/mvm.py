@@ -1,14 +1,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# A projection from the bundle through the decode GEMV array's kernels
-# (kernels/mvm.cc) on one column of four cores, as Qwen3.6's q4k_mvm test:
+# A projection from the bundle through the decode GEMV array's steps
+# (gemv.py) on one column of four cores, as Qwen3.6's q4k_mvm test:
 # each core takes one 32-row block of a group of four and x whole. A Q8 tensor
 # goes as two half-block units per block (q8h_step, FLM's Qwen4 unit), a Q4_K
 # tensor (the routed experts) as its blocks as stored (q4k_step), a bf16
 # tensor (n-gram block, indexer) as four quarter-block units (bf16_step); all
-# end a row block with q4k_flush.
+# end a row block with the flush.
 import argparse
+import sys
+import types
+from pathlib import Path
 
 import numpy as np
 from ml_dtypes import bfloat16
@@ -16,16 +19,21 @@ from ml_dtypes import bfloat16
 import common
 import qwen4_35b_a3b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32, ui8
+from air.api import bf16, f32, ui8
 from air.backend.xrt_runner import XRTRunner
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+import gemv  # noqa: E402
 
 R, RB, CB = 4, 32, 256
 
 
-def build_module(nrg, nst, K, step_name):
+def build_module(nrg, nst, K, kind):
     """nst steps (units) per row block of a core, x of K."""
-    step = air.extern(step_name, link_with="mvm.o", scalars=[i32])
-    flush = air.extern("q4k_flush", link_with="mvm.o")
+    step = gemv.STEPS[kind]
     Wt = air.tensor([nrg, nst, R, W.UNIT], ui8)
     X = air.tensor([K], bf16)
     Y = air.tensor([nrg, R, RB], bf16)
@@ -53,21 +61,28 @@ def build_module(nrg, nst, K, step_name):
                     for r in range(R):
                         y_out.get(Y[:, r, :], indices=[0, r])
 
-                    with air.herd([range(1), range(R)], name="mvm", shape=(1, R)) as h:
+                    with air.herd(
+                        [range(1), range(R)],
+                        name="mvm",
+                        shape=(1, R),
+                        rounding_mode=gemv.ARRAY["rounding_mode"],
+                    ) as h:
 
                         @h.body
                         def _(tx, ty):
                             p = h.private()
-                            w = air.alloc([W.UNIT], ui8, scope=p)
-                            x = air.alloc([K], bf16, scope=p)
-                            acc = air.alloc([2 * RB], f32, scope=p)
-                            y = air.alloc([16 + RB], bf16, scope=p)
+                            words = W.UNIT * 8 // gemv.BLOCK_DTYPE.bits
+                            w = air.alloc([words], gemv.BLOCK_DTYPE, scope=p, vector=32)
+                            x = air.alloc([K], bf16, scope=p, vector=32)
+                            acc = air.alloc([2 * RB], f32, scope=p, vector=32)
+                            y = air.alloc([16 + RB], bf16, scope=p, vector=16)
+                            sc = gemv.Scratch(p)
                             x_l1.get(x, indices=[tx, ty])
                             for rg in air.sequential(0, nrg):
                                 for s in air.sequential(0, nst):
                                     w_l1.get(w, indices=[tx, ty])
-                                    step(x, w, acc, s)
-                                flush(acc, y)
+                                    step(x, w, acc, s, scratch=sc)
+                                gemv.flush(acc, y)
                                 y_out.put(y[16 : 16 + RB], indices=[tx, ty])
 
     return launch.build(target="npu2")
@@ -109,11 +124,10 @@ if __name__ == "__main__":
         nbi = a.rows // RB
     nrg, K = nbi // R, ncb * CB
     nst = {"q8": 2, "q4k": 1, "bf16": 4}[kind] * ncb
-    module = build_module(nrg, nst, K, f"{'q8h' if kind == 'q8' else kind}_step")
+    module = build_module(nrg, nst, K, kind)
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("mvm", extra=["-DDECODE_ROUND_NEAREST"])
     rows = nrg * R * RB
     if kind == "q8":  # [rb, cb, h, UNIT] -> [rg, step = 2 cb + h, core, UNIT]
         u = w.q8_units(name, ds)[: nrg * R].reshape(nrg, R, nst, W.UNIT)
