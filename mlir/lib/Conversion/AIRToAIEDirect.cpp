@@ -606,6 +606,9 @@ struct ShimTask {
   /// `offScale` times argument `offArg`.
   SmallVector<std::pair<Value, int64_t>> dynOff;
   int64_t offArg = -1, offScale = 0;
+  /// `dynLen` counts blocks of this many elements; in ELF output the length
+  /// is `lenBase` plus `lenUnit` times argument `lenArg`.
+  int64_t dynUnit = 1, lenArg = -1, lenUnit = 0, lenBase = 0;
   /// Drains (by task index) to wait for before this task starts: they write
   /// host memory it reads.
   SmallVector<unsigned> after;
@@ -1284,14 +1287,20 @@ private:
         s.from = (h.getSymName() ? h.getSymName()->str() : "herd") + "_" +
                  (tx != env.end() ? std::to_string(tx->second) : "?") + "_" +
                  (ty != env.end() ? std::to_string(ty->second) : "?");
+      } else if (op->getParentOfType<air::SegmentOp>()) {
+        auto a = allocOf(op.getMemref());
+        s.from = "mem" + std::to_string(a ? memSender.lookup(a) : 0);
       } else {
-        s.from = op->getParentOfType<air::SegmentOp>() ? "mem" : "host";
+        s.from = "host";
       }
     }
     return s;
   }
-  /// Packet channels several places send on (the host, the memtiles, cores).
+  /// Packet channels several places send on (the host, memtile buffers,
+  /// cores).
   llvm::StringSet<> converging;
+  /// Memtile buffers that send on such channels, numbered.
+  llvm::DenseMap<Operation *, unsigned> memSender;
 
   ModuleOp module;
   AIE::AIEDevice device;
@@ -1364,11 +1373,15 @@ std::optional<std::string> Lowering::analyzeStructure() {
     chanDecl[ch.getSymName()] = ch;
   }
   {
+    // Places: the host, a memtile buffer, a herd.
     llvm::StringMap<llvm::SmallPtrSet<Operation *, 2>> places;
     m.launch.walk([&](air::ChannelPutOp op) {
       Operation *place = op->getParentOfType<air::HerdOp>();
-      if (!place)
-        place = op->getParentOfType<air::SegmentOp>();
+      if (!place && op->getParentOfType<air::SegmentOp>()) {
+        place = allocOf(op.getMemref());
+        if (place && !memSender.count(place))
+          memSender[place] = memSender.size();
+      }
       if (!place)
         place = m.launch;
       places[op.getChanName()].insert(place);
@@ -2072,71 +2085,85 @@ std::optional<std::string> Lowering::analyzeCores() {
                     }
                     bool data = isa<scf::IfOp, scf::IndexSwitchOp>(op) &&
                                 !takenBlock(&op, c.env);
-                    std::optional<SmallVector<unsigned>> chosen;
+                    SmallVector<SmallVector<unsigned>> alts;
                     for (Region &rg : op.getRegions())
                       for (Block &nb : rg) {
                         SmallVector<unsigned> sub = seqOf(nb);
-                        if (!data) {
+                        if (!data)
                           out.append(sub);
-                          continue;
-                        }
-                        if (sub.empty())
-                          continue;
-                        if (!chosen) {
-                          chosen = sub;
-                          continue;
-                        }
-                        // Each block's transfers up to repetition: the DMA
-                        // repeats its BDs.
-                        auto period = [&](ArrayRef<unsigned> q) {
-                          for (unsigned p = 1; p < q.size(); ++p) {
-                            if (q.size() % p)
-                              continue;
-                            bool rep = true;
-                            for (unsigned j = p; rep && j < q.size(); ++j)
-                              rep = r.pats[q[j]] == r.pats[q[j - p]] &&
-                                    r.bufs[q[j]] == r.bufs[q[j - p]];
-                            if (rep)
-                              return SmallVector<unsigned>(q.take_front(p));
-                          }
-                          return SmallVector<unsigned>(q);
-                        };
-                        SmallVector<unsigned> ps = period(sub),
-                                              pc = period(*chosen);
-                        bool same = ps.size() == pc.size();
-                        for (unsigned j = 0; same && j < ps.size(); ++j) {
-                          memref::AllocOp x = r.bufs[ps[j]], y = r.bufs[pc[j]];
-                          same = r.pats[ps[j]] == r.pats[pc[j]];
-                          if (!same || x == y)
-                            continue;
-                          // Buffers each block allocates for itself: one
-                          // buffer serves both, as only one block runs.
-                          // No other ring may use them.
-                          auto ringOnly = [&](memref::AllocOp a) {
-                            SmallVector<Value> vs{a.getResult()};
-                            if (auto e =
-                                    dyn_cast<air::ExecuteOp>(a->getParentOp()))
-                              vs.append(e->result_begin(), e->result_end());
-                            for (Value v : vs)
-                              for (Operation *u : v.getUsers())
-                                if (isa<air::ChannelInterface>(u) &&
-                                    !idxOf.count(u))
-                                  return false;
-                            return true;
-                          };
-                          same = x.getType() == y.getType() &&
-                                 op.isProperAncestor(x) &&
-                                 op.isProperAncestor(y) && ringOnly(x) &&
-                                 ringOnly(y) &&
-                                 (!c.l1Alias.count(x) ||
-                                  c.l1Alias[x] == y.getOperation());
-                          if (same)
-                            c.l1Alias[x] = y;
-                        }
-                        differ |= !same;
+                        else if (!sub.empty())
+                          alts.push_back(sub);
                       }
-                    if (chosen)
-                      out.append(*chosen);
+                    if (alts.empty())
+                      continue;
+                    // Each block's transfers up to repetition: the DMA
+                    // repeats its BDs.
+                    auto period = [&](ArrayRef<unsigned> q) {
+                      for (unsigned p = 1; p < q.size(); ++p) {
+                        if (q.size() % p)
+                          continue;
+                        bool rep = true;
+                        for (unsigned j = p; rep && j < q.size(); ++j)
+                          rep = r.pats[q[j]] == r.pats[q[j - p]] &&
+                                r.bufs[q[j]] == r.bufs[q[j - p]];
+                        if (rep)
+                          return SmallVector<unsigned>(q.take_front(p));
+                      }
+                      return SmallVector<unsigned>(q);
+                    };
+                    // Buffers each block allocates for itself, no other
+                    // ring using them: one buffer serves both, as only one
+                    // block runs.
+                    auto ringOnly = [&](memref::AllocOp a) {
+                      SmallVector<Value> vs{a.getResult()};
+                      if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
+                        vs.append(e->result_begin(), e->result_end());
+                      for (Value v : vs)
+                        for (Operation *u : v.getUsers())
+                          if (isa<air::ChannelInterface>(u) && !idxOf.count(u))
+                            return false;
+                      return true;
+                    };
+                    SmallVector<unsigned> pc = period(alts.front());
+                    bool samePats = true, shared = true;
+                    SmallVector<std::pair<Operation *, Operation *>> aliases;
+                    for (auto &alt : ArrayRef(alts).drop_front()) {
+                      SmallVector<unsigned> ps = period(alt);
+                      if (ps.size() != pc.size()) {
+                        samePats = false;
+                        break;
+                      }
+                      for (unsigned j = 0; j < ps.size(); ++j) {
+                        memref::AllocOp x = r.bufs[ps[j]], y = r.bufs[pc[j]];
+                        samePats &= r.pats[ps[j]] == r.pats[pc[j]];
+                        if (x == y)
+                          continue;
+                        if (x.getType() == y.getType() &&
+                            op.isProperAncestor(x) && op.isProperAncestor(y) &&
+                            ringOnly(x) && ringOnly(y) &&
+                            (!c.l1Alias.count(x) ||
+                             c.l1Alias[x] == y.getOperation()))
+                          aliases.push_back({x, y});
+                        else
+                          shared = false;
+                      }
+                    }
+                    if (!samePats) {
+                      differ = true;
+                      continue;
+                    }
+                    if (shared) {
+                      for (auto [x, y] : aliases)
+                        c.l1Alias[x] = y;
+                      out.append(alts.front());
+                      continue;
+                    }
+                    // Blocks taking turns on buffers of their own (ping-pong
+                    // by a branch): the DMA serves them in block order, a
+                    // lock pair per buffer.
+                    for (auto &alt : alts)
+                      out.append(alt);
+                    r.perSlot = true;
                   }
                   return out;
                 };
@@ -2191,19 +2218,30 @@ std::optional<std::string> Lowering::analyzeCores() {
             }
           }
           if (blocks.size() > 1) {
-            for (Block *blk : blocks) {
+            for (Block *blk : blocks)
               for (Block *other : blocks)
                 if (r.slots > 1 && other != blk &&
                     other->getParentOp()->isAncestor(blk->getParentOp()) &&
                     other->getParentOp() != blk->getParentOp())
                   return "@" + k.str() + " core ops in nested blocks";
-              // A block runs any number of times: whole runs of the BDs.
-              unsigned n = llvm::count_if(r.bdOps, [&](unsigned i) {
-                return blockOf[r.ops[i]] == blk;
-              });
+            // A block makes whole runs of the BDs (the blocks of a branch on
+            // data counting as the block the branch is in); else the BDs
+            // are one per op, the blocks taking turns as with air-to-aie.
+            auto outerBlock = [&](Operation *o) {
+              Block *bl = blockOf[o];
+              for (Operation *q = o->getParentOp(); q && q != herd;
+                   q = q->getParentOp())
+                if (isa<scf::IfOp, scf::IndexSwitchOp>(q) &&
+                    !takenBlock(q, c.env))
+                  bl = q->getBlock();
+              return bl;
+            };
+            llvm::MapVector<Block *, unsigned> perBlock;
+            for (unsigned i : r.bdOps)
+              ++perBlock[outerBlock(r.ops[i])];
+            for (auto &[_, n] : perBlock)
               if (n % r.period)
-                return "@" + k.str() + " core ops in different blocks";
-            }
+                r.period = r.bdOps.size();
           }
           llvm::DenseMap<Operation *, std::pair<Block *, unsigned>> pos;
           for (Block *blk : blocks)
@@ -2443,22 +2481,60 @@ std::optional<std::string> Lowering::analyzeShim() {
           strides = *rs;
         } else {
           auto ms = op.getMixedSizes();
+          auto mst = op.getMixedStrides();
+          // Dims inside a run-time count of blocks: part of the one run.
+          bool inRun = false;
           for (auto [d, v] : llvm::enumerate(ms)) {
+            if (inRun) {
+              sizes.push_back(1);
+              continue;
+            }
             auto c = getConstantIntValue(v);
             if (!c)
               c = evalIndex(cast<Value>(v), env);
-            // The innermost run may have a length known at run time; a full
-            // ELF holds one only as a scratchpad parameter, not lowered here.
-            if (!c && d + 1 == ms.size() &&
-                getConstantIntValue(op.getMixedStrides().back()) == 1) {
-              if (outputElf)
-                return fail("run-time host transfer length in ELF output");
-              IRMapping none;
-              if (failed(seqValue(cast<Value>(v), env, nullptr, none)))
-                return fail("host transfer size not computable at run time");
-              t.dynLen = cast<Value>(v);
+            // A run-time count of the contiguous block the inner dims make,
+            // the outer dims of one: one run of that many blocks.
+            bool run = !c;
+            int64_t unit = 1;
+            for (int i = (int)ms.size() - 1; run && i >= (int)d; --i) {
+              auto st = getConstantIntValue(mst[i]);
+              run = st && *st == unit;
+              if (i > (int)d) {
+                auto n = getConstantIntValue(ms[i]);
+                run &= n.has_value();
+                if (run)
+                  unit *= *n;
+              }
+            }
+            // (Outer dims of the innermost run stay dims of the task.)
+            for (unsigned i = 0; run && d + 1 < ms.size() && i < d; ++i) {
+              auto n = getConstantIntValue(ms[i]);
+              if (!n && isa<Value>(ms[i]))
+                n = evalIndex(cast<Value>(ms[i]), env);
+              run = n == 1;
+            }
+            if (run) {
+              Value len = cast<Value>(v);
+              if (outputElf) {
+                // A scratchpad parameter of a function argument: the BD moves
+                // `lenBase` elements plus `lenUnit` per unit of it.
+                int64_t sc, ad;
+                BlockArgument fa = affineInFuncArg(len, sc, ad);
+                if (!fa || sc * unit <= 0 || ad * unit < 0)
+                  return fail("run-time host transfer length in ELF output");
+                t.lenArg = fa.getArgNumber();
+                t.lenUnit = sc * unit;
+                t.lenBase = ad * unit;
+              } else {
+                IRMapping none;
+                if (failed(seqValue(len, env, nullptr, none)))
+                  return fail("host transfer size not computable at run time");
+              }
+              t.dynLen = len;
+              t.dynUnit = unit;
               t.dynEnv = env;
               c = 1;
+              inRun = true;
             }
             if (!c)
               return fail("host transfer size not constant");
@@ -4304,16 +4380,31 @@ std::string Lowering::emit() {
         if (t.isPut)
           if (auto id = m.pktId.find(t.sub); id != m.pktId.end())
             bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
-        if (t.dynLen) {
+        if (t.lenArg >= 0) {
+          // The host writes the argument per run; firmware adds that many
+          // units to the BD's length.
+          std::string name = "__air_param_arglen_" + std::to_string(t.lenArg);
+          if (!module.lookupSymbol(name)) {
+            OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
+            AIEX::ScratchpadParameterOp::create(
+                mb, loc, mb.getStringAttr(name), TypeAttr::get(mb.getI32Type()),
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+          }
+          bd.setStaticLenAttr(b.getI32IntegerAttr(t.lenBase));
+          bd.setLengthParameterAttr(FlatSymbolRefAttr::get(ctx, name));
+          bd.setLengthUnitAttr(b.getI32IntegerAttr(t.lenUnit));
+        } else if (t.dynLen) {
           // The run's length as the sequence computes it, in elements.
           OpBuilder::InsertionGuard g4(b);
           b.setInsertionPoint(task);
           IRMapping tmap = smap;
           Value n = *seqValue(t.dynLen, t.dynEnv, &b, tmap);
-          if (n.getType().isIndex())
-            n = arith::IndexCastOp::create(b, loc, b.getI32Type(), n);
-          else if (n.getType().getIntOrFloatBitWidth() != 32)
-            n = arith::TruncIOp::create(b, loc, b.getI32Type(), n);
+          if (!n.getType().isIndex())
+            n = arith::IndexCastOp::create(b, loc, b.getIndexType(), n);
+          if (t.dynUnit != 1)
+            n = arith::MulIOp::create(
+                b, loc, n, arith::ConstantIndexOp::create(b, loc, t.dynUnit));
+          n = arith::IndexCastOp::create(b, loc, b.getI32Type(), n);
           bd.getLenMutable().assign(n);
           bd.removeStaticLenAttr();
         }
