@@ -12249,7 +12249,10 @@ public:
           int(tile.getNumSourceConnections(AIE::WireBundle::DMA))};
       for (bool moved = true; moved;) {
         moved = false;
-        for (auto &[pool, n] : used) {
+        for (auto &entry : used) {
+          // Named copies: a lambda below captures them.
+          uint32_t pool = entry.first;
+          unsigned &n = entry.second;
           if (n <= capacity(pool))
             continue;
           // The smallest channel that empties the pool enough, else the
