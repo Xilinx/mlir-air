@@ -1192,18 +1192,20 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
   });
   // Whether the circular channel `c` cannot move data between two runs: an
   // S2MM fed only by streams the control code queues, or an MM2S that waits
-  // only on locks no core and no circular channel releases.
+  // on some lock and only on locks no core and no circular channel (itself
+  // included) releases.
   auto idleBetweenRuns = [&](const RearmChannel &c) {
     if (c.corePushes)
       return false;
     if (c.dir == xilinx::AIE::DMAChannelDir::S2MM)
       return !c.onCoreTile && fedOnlyFromShim(device, c.tile, c.index);
+    if (c.acquired.empty())
+      return false;
     for (xilinx::AIE::LockOp lock : c.acquired) {
       if (coreReleased.contains(lock.getOperation()))
         return false;
       for (auto &[k, r] : channels)
-        if (&r != &c && r.released.contains(lock) &&
-            !(r.finite && !r.corePushes))
+        if (r.released.contains(lock) && !(r.finite && !r.corePushes))
           return false;
     }
     return true;
