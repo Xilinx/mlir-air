@@ -137,7 +137,14 @@ def kernels(kernel_o, name="gemm_stripe", shared=None):
     per module, so the helpers are made once per design. Default: the helpers in kernel_o.
     """
     zero_c, cast = shared or helpers(kernel_o)
-    mm = air.extern(name, link_with=kernel_o, scalars=[i32] * 6, no_lock_acquires=True)
+    # the microkernel streams A and B and reads / writes C together: keep them in different L1 banks
+    mm = air.extern(
+        name,
+        link_with=kernel_o,
+        scalars=[i32] * 6,
+        no_lock_acquires=True,
+        disjoint_banks=True,
+    )
     return (mm, zero_c, cast)
 
 
