@@ -86,3 +86,41 @@ try:
     wrong_type().build(target="npu3")
 except ValueError as e:
     print(f"ValueError: {e}")
+
+
+# A kernel declared with signature=: a stream parameter is given as air.Stream
+# or as the MLIR type !air.stream, and is no scalar.
+def with_signature(stream_type):
+    A = air.tensor([256], i32)
+    a = air.channel("S", size=[1, 1], channel_type="npu_core_stream")
+    with air.launch(name="sig") as launch:
+
+        @launch.body
+        def _():
+            k = air.extern("ks", link_with="k.o", signature=[stream_type(), i32])
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
+                    a.put(A, indices=[0, 0])
+                    with air.herd([range(1), range(1)], name="h", shape=(1, 1)) as h:
+
+                        @h.body
+                        def _(tx, ty):
+                            k(a.stream([tx, ty]), 64)
+
+    return launch
+
+
+# CHECK: func.func private @ks(!air.stream, i32)
+print(with_signature(lambda: air.Stream).build(target="npu3"))
+
+
+def mlir_stream_type():
+    from air.ir import Type
+
+    return Type.parse("!air.stream")
+
+
+# CHECK: func.func private @ks(!air.stream, i32)
+print(with_signature(mlir_stream_type).build(target="npu3"))

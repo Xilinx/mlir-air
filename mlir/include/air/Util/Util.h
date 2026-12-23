@@ -346,10 +346,14 @@ public:
   ArrayRef<ChannelGetOp> getGets(ChannelOp channel) const;
   ArrayRef<ChannelPutOp> getPuts(StringRef channelName) const;
   ArrayRef<ChannelGetOp> getGets(StringRef channelName) const;
+  // Every sending (`puts`) or receiving end of the channel, core stream ends
+  // included.
+  ArrayRef<Operation *> getEnds(StringRef channelName, bool puts) const;
 
 private:
   llvm::DenseMap<StringRef, std::vector<ChannelPutOp>> puts;
   llvm::DenseMap<StringRef, std::vector<ChannelGetOp>> gets;
+  llvm::DenseMap<StringRef, std::vector<Operation *>> sendEnds, receiveEnds;
   Operation *builtScope = nullptr;
 };
 

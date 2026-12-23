@@ -4398,6 +4398,22 @@ static LogicalResult verifyCoreStreamEnd(Operation *op, StringRef chanName,
     return op->emitOpError("expected ")
            << chan.getSize().size() << " channel indices, got "
            << indices.size();
+  if (indices.empty() && chan.getBundleSize() > 1)
+    return op->emitOpError("needs channel indices: @")
+           << chanName << " is a bundle of " << chan.getBundleSize();
+  // A receiving end of a broadcast names a destination of the broadcast; any
+  // other end, an element of the bundle.
+  auto extents = extractFromIntegerArrayAttr<int64_t>(chan.getSize());
+  if (isa<air::ChannelStreamGetOp>(op))
+    if (auto bcast = chan->getAttrOfType<ArrayAttr>("broadcast_shape"))
+      extents = extractFromIntegerArrayAttr<int64_t>(bcast);
+  for (auto [i, idx] : llvm::enumerate(indices)) {
+    auto c = getConstantIntValue(idx);
+    if (c && i < extents.size() && (*c < 0 || *c >= extents[i]))
+      return op->emitOpError("channel index ")
+             << i << " is " << *c << ", out of the range [0, " << extents[i]
+             << ")";
+  }
   return success();
 }
 

@@ -4444,8 +4444,12 @@ air::CoreStreamAllocator::alloc(Operation *op) {
   auto &allocs = isInput ? get_allocs : put_allocs;
 
   // A channel keeps its port on a tile however many ends it has there.
+  auto ofChannel = [&](Operation *other) {
+    auto end = dyn_cast<air::ChannelEndInterface>(other);
+    return end && getChannelDeclarationOfEnd(end) == chan;
+  };
   for (auto &t : allocs)
-    if (t.foundAlloc(tile, chan)) {
+    if (t.foundAlloc(tile) && llvm::any_of(t.memcpyOps, ofChannel)) {
       t.memcpyOps.push_back(op);
       return t;
     }
@@ -5198,7 +5202,9 @@ LogicalResult air::simpleDMAChannelAllocation(
 
 LogicalResult
 air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
-  using Port = std::tuple<Operation *, AIE::DMAChannelDir, int>;
+  // (tile, direction, channel, whether the port is a core stream port rather
+  // than a DMA channel)
+  using Port = std::tuple<Operation *, AIE::DMAChannelDir, int, int>;
   struct Route {
     MemcpyBundleAsFlow *flow;
     bool packet;
@@ -5209,8 +5215,12 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
   SmallVector<Route> routes;
   for (auto &f : memcpy_flows) {
     bool packet = f.memcpyResourceType == "npu_dma_packet";
-    if (!packet && f.memcpyResourceType != "npu_dma_stream")
+    if (!packet && f.memcpyResourceType != "npu_dma_stream" &&
+        f.memcpyResourceType != "npu_core_stream")
       continue;
+    auto isCore = [](allocation_info_t &a) -> int {
+      return !a.memcpyOps.empty() && air::isCoreStreamEnd(a.memcpyOps.front());
+    };
     for (int j = 0; j < f.numMM2SAllocs; j++)
       for (int i = 0; i < f.numS2MMAllocs; i++) {
         auto &mm2s = f.MM2S_alloc[j];
@@ -5220,14 +5230,14 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
         routes.push_back(
             {&f, packet,
              Port{mm2s.getDmaTile().getOperation(), mm2s.dma_channel.direction,
-                  mm2s.dma_channel.channel},
+                  mm2s.dma_channel.channel, isCore(mm2s)},
              Port{s2mm.getDmaTile().getOperation(), s2mm.dma_channel.direction,
-                  s2mm.dma_channel.channel}});
+                  s2mm.dma_channel.channel, isCore(s2mm)}});
       }
   }
 
   auto describe = [](const Port &port) {
-    auto [op, dir, chan] = port;
+    auto [op, dir, chan, core] = port;
     std::string str;
     llvm::raw_string_ostream os(str);
     auto tile = cast<AIE::TileLike>(op);
@@ -5241,8 +5251,12 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
       os << *row;
     else
       os << "?";
-    os << ") " << (dir == AIE::DMAChannelDir::MM2S ? "MM2S" : "S2MM")
-       << " channel " << chan;
+    if (core)
+      os << ") core " << (dir == AIE::DMAChannelDir::MM2S ? "output" : "input")
+         << " stream port " << chan;
+    else
+      os << ") " << (dir == AIE::DMAChannelDir::MM2S ? "MM2S" : "S2MM")
+         << " channel " << chan;
     return str;
   };
   // air.tile_dma_channel is the explicit override, but only where the result
@@ -5281,9 +5295,9 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
   // logical tiles not yet placed may still be placed on the same tile, so only
   // placed tiles at different coordinates count.
   auto provablyDifferent = [](const Port &a, const Port &b) {
-    auto [opA, dirA, chanA] = a;
-    auto [opB, dirB, chanB] = b;
-    if (dirA != dirB || chanA != chanB)
+    auto [opA, dirA, chanA, coreA] = a;
+    auto [opB, dirB, chanB, coreB] = b;
+    if (dirA != dirB || chanA != chanB || coreA != coreB)
       return true;
     if (opA == opB)
       return false;

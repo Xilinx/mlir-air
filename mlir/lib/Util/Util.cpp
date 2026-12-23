@@ -2400,6 +2400,14 @@ bool air::isCoreStreamEnd(Operation *op) {
 air::ChannelOp air::getChannelDeclarationOfEnd(air::ChannelEndInterface end) {
   if (!end)
     return air::ChannelOp();
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    for (Operation *parent = end->getParentOp(); parent;
+         parent = parent->getParentOp())
+      if (parent->hasTrait<OpTrait::SymbolTable>())
+        if (auto chanOp = cache->lookupDeclaration(parent, end.getChanName()))
+          return chanOp;
+    return air::ChannelOp();
+  }
   return SymbolTable::lookupNearestSymbolFrom<air::ChannelOp>(
       end.getOperation(),
       StringAttr::get(end->getContext(), end.getChanName()));
@@ -2413,6 +2421,10 @@ std::vector<Operation *> air::getChannelEnds(air::ChannelOp channel, bool puts,
     scope = channel->getParentOfType<ModuleOp>();
   auto name =
       channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto ends = cache->indexFor(scope).getEnds(name.getValue(), puts);
+    return std::vector<Operation *>(ends.begin(), ends.end());
+  }
   std::vector<Operation *> ends;
   scope->walk<WalkOrder::PreOrder>([&](air::ChannelEndInterface end) {
     bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
@@ -2520,6 +2532,10 @@ void air::ChannelIndex::rebuild(Operation *scope) {
       puts[put.getChanName()].push_back(put);
     else if (auto get = dyn_cast<air::ChannelGetOp>(op))
       gets[get.getChanName()].push_back(get);
+    if (auto end = dyn_cast<air::ChannelEndInterface>(op)) {
+      bool sends = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(op);
+      (sends ? sendEnds : receiveEnds)[end.getChanName()].push_back(op);
+    }
   });
   builtScope = scope;
 }
@@ -2527,7 +2543,18 @@ void air::ChannelIndex::rebuild(Operation *scope) {
 void air::ChannelIndex::clear() {
   puts.clear();
   gets.clear();
+  sendEnds.clear();
+  receiveEnds.clear();
   builtScope = nullptr;
+}
+
+ArrayRef<Operation *> air::ChannelIndex::getEnds(StringRef channelName,
+                                                 bool puts) const {
+  auto &ends = puts ? sendEnds : receiveEnds;
+  auto it = ends.find(channelName);
+  if (it == ends.end())
+    return {};
+  return it->second;
 }
 
 ArrayRef<air::ChannelPutOp>

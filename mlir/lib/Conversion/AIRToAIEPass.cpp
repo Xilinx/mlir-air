@@ -4708,12 +4708,31 @@ struct SpecializeChannelBundlePattern
         getChannelPutOpThroughSymbol(channel, device);
     std::vector<air::ChannelGetOp> channelGets =
         getChannelGetOpThroughSymbol(channel, device);
-    // Core stream ends are split along with the puts and gets.
-    std::vector<Operation *> streamEnds;
+    // Core stream ends are split along with the puts and gets. A stream end
+    // takes the bundle element its indices name in the bundle's dimensions
+    // and keeps its indices in the broadcast dimensions, which pick its
+    // destination within the split channel's broadcast.
+    auto bundleSize = extractFromIntegerArrayAttr<int64_t>(channel.getSize());
+    SmallVector<std::pair<Operation *, unsigned>> streamEnds;
     for (bool puts : {true, false})
-      for (Operation *end : getChannelEnds(channel, puts, device))
-        if (air::isCoreStreamEnd(end))
-          streamEnds.push_back(end);
+      for (Operation *end : getChannelEnds(channel, puts, device)) {
+        if (!air::isCoreStreamEnd(end))
+          continue;
+        auto indices = air::convertVecOfConstIndexToVecOfUInt(
+            cast<air::ChannelEndInterface>(end).getIndices());
+        if (indices.size() != bundleSize.size())
+          return end->emitOpError("core stream end's channel indices are not "
+                                  "compile-time constants");
+        unsigned element = 0;
+        for (auto [idx, size] : llvm::zip(indices, bundleSize)) {
+          unsigned i = size > 1 ? idx : 0;
+          if (i >= size)
+            return end->emitOpError("core stream end's channel index ")
+                   << idx << " is out of the bundle's range " << size;
+          element = element * size + i;
+        }
+        streamEnds.push_back({end, element});
+      }
 
     // Walk through each element in a channel bundle
     SmallVector<std::string> splitNames;
@@ -4825,27 +4844,23 @@ struct SpecializeChannelBundlePattern
       }
     }
 
-    for (Operation *end : streamEnds) {
-      auto indices = air::convertVecOfConstIndexToVecOfUInt(
-          cast<air::ChannelEndInterface>(end).getIndices());
-      int64_t iter = -1;
-      for (unsigned i = 0; i < (unsigned)channel.getBundleSize() && iter < 0;
-           i++)
-        if (areIdenticalVectors(
-                indices,
-                air::getMDVectorFromIterator(
-                    convertToStdVec(extractFromIntegerArrayAttr<int64_t>(
-                        channel.getSize())),
-                    i)))
-          iter = i;
-      if (iter < 0)
-        return end->emitOpError(
-            "core stream end's channel indices are not compile-time constants");
+    for (auto [end, element] : streamEnds) {
       rewriter.setInsertionPoint(end);
       OperationState st(end->getLoc(), end->getName());
       st.addAttribute("chan_name", FlatSymbolRefAttr::get(rewriter.getContext(),
-                                                          splitNames[iter]));
+                                                          splitNames[element]));
       st.addAttributes(end->getDiscardableAttrDictionary().getValue());
+      // On a broadcast, the indices in the broadcast dimensions stay; the
+      // bundle's dimensions become 0.
+      if (channel->hasAttr("broadcast_shape")) {
+        SmallVector<Value> indices;
+        for (auto [idx, size] : llvm::zip(
+                 cast<air::ChannelEndInterface>(end).getIndices(), bundleSize))
+          indices.push_back(size > 1 ? arith::ConstantIndexOp::create(
+                                           rewriter, end->getLoc(), 0)
+                                     : idx);
+        st.addOperands(indices);
+      }
       st.addTypes(end->getResultTypes());
       rewriter.replaceOp(end, rewriter.create(st)->getResults());
     }
@@ -5064,8 +5079,9 @@ private:
 
 // By specializing each air.channel op in a channel bundle, this function
 // removes air.channel bundled representation in a aie.device op.
-void specializeChannelBundle(
-    AIE::DeviceOp &d, std::map<std::string, std::string> &chan_to_chan_map) {
+LogicalResult
+specializeChannelBundle(AIE::DeviceOp &d,
+                        std::map<std::string, std::string> &chan_to_chan_map) {
   auto ctx = d->getContext();
   RewritePatternSet patterns(ctx);
   air::DmaBdLimits limits =
@@ -5077,10 +5093,21 @@ void specializeChannelBundle(
   for (auto chan : d.getOps<air::ChannelOp>())
     channels.push_back(chan);
   if (channels.empty())
-    return;
+    return success();
   (void)applyOpPatternsGreedily(
       channels, std::move(patterns),
       GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
+  // A core stream end left on a bundle could not be split (the pattern said
+  // why); its port cannot be allocated.
+  WalkResult res = d.walk([](air::ChannelEndInterface end) {
+    if (!air::isCoreStreamEnd(end))
+      return WalkResult::advance();
+    auto chan = air::getChannelDeclarationOfEnd(end);
+    if (chan && chan.getBundleSize() > 1)
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return failure(res.wasInterrupted());
 }
 
 // Maps used by the index_switch arm-buffer helpers below: channel name ->
@@ -5349,16 +5376,20 @@ static void removeOrphanedChannels(AIE::DeviceOp &d) {
   SmallVector<Operation *> opsToRemove;
 
   for (auto channel : d.getOps<air::ChannelOp>()) {
-    auto puts = getChannelPutOpThroughSymbol(channel, d);
-    auto gets = getChannelGetOpThroughSymbol(channel, d);
+    // Core stream ends count as ends.
+    auto puts = air::getChannelEnds(channel, /*puts=*/true, d);
+    auto gets = air::getChannelEnds(channel, /*puts=*/false, d);
 
-    // Orphaned: has puts but no gets, or has gets but no puts
+    // Orphaned: has puts but no gets, or has gets but no puts. A core stream
+    // end is kept: its handle is a kernel's argument, and there is no token to
+    // bypass it with.
     if ((puts.empty() && !gets.empty()) || (!puts.empty() && gets.empty())) {
+      if (llvm::any_of(llvm::concat<Operation *>(puts, gets),
+                       air::isCoreStreamEnd))
+        continue;
       channelsToRemove.push_back(channel);
-      for (auto put : puts)
-        opsToRemove.push_back(put);
-      for (auto get : gets)
-        opsToRemove.push_back(get);
+      llvm::append_range(opsToRemove, puts);
+      llvm::append_range(opsToRemove, gets);
     }
   }
 
@@ -6175,7 +6206,8 @@ public:
       return success();
 
     // Stage: Specialize channel bundle
-    specializeChannelBundle(device, chan_to_chan_map);
+    if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+      return failure();
     // Remove orphaned channels that have puts but no gets (or vice versa).
     // This cleans up channels cloned from L3 that don't match any channel
     // in this device's segment unroll iteration.
@@ -11809,7 +11841,8 @@ public:
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
         lowerAirExecuteAndScfTokens(device);
-        specializeChannelBundle(device, chan_to_chan_map);
+        if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+          return failure();
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
             device->hasAttr("segment_unroll_y"))
@@ -11830,7 +11863,8 @@ public:
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
         lowerAirExecuteAndScfTokens(device);
-        specializeChannelBundle(device, chan_to_chan_map);
+        if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+          return failure();
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
             device->hasAttr("segment_unroll_y"))

@@ -104,12 +104,10 @@ class ExternKernel:
             # so restating them in scalars= would be a second source of truth
             # for the same fact -- and the two disagreeing is a wrong constant
             # in a kernel call, which nothing downstream can catch.
-            from ._channel import Stream
-
             derived = [
                 _scalar_dtype(t)
                 for t in signature
-                if t is not Stream and not _is_memref_type(t)
+                if not _is_stream_type(t) and not _is_memref_type(t)
             ]
             if scalars and [s.name for s in scalars] != [d.name for d in derived]:
                 raise TypeError(
@@ -658,6 +656,14 @@ def extern(
         emit_c_interface=emit_c_interface,
         link_with_mode=link_with_mode,
     )
+
+
+def _is_stream_type(t):
+    """Whether a ``signature=`` entry is a core stream port: ``Stream`` or the
+    MLIR type ``!air.stream``."""
+    from ._channel import Stream
+
+    return t is Stream or (not isinstance(t, type) and str(t) == "!air.stream")
 
 
 def _declared_type(t):
