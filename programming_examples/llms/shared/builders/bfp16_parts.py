@@ -136,7 +136,7 @@ def fa_kernel_object():
             name,
         )
         asm(f"{name}.s", f"{name}.o")
-    py(gen / "sm_mk.py", Path("smgen").resolve(), env={**os.environ, "SM_LAZY_T": "8"})
+    py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
     flags = [
         "-O2",

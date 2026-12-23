@@ -16,11 +16,23 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 
+import types
+
+import sys
+
+# programming_examples/ is published as the air_examples package rather than put
+# on sys.path: every directory under it would otherwise become a top-level
+# module name and shadow any installed package that shares it.
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+
+
 def _wait_for_run(run, xrt, poll_s=50e-6):
-    """Wait for an ELF run by polling its state every `poll_s`. A host blocked in
-    run.wait2() wakes late: on a ~11 ms prefill layer the call returned 0.3-0.4 ms
-    (median) after the run, a 50 us poll ~0.03 ms. A run that ends other than
-    completed raises, as a timed-out run would otherwise pass for one."""
+    """Wait for an ELF run by polling its state every `poll_s`: a host blocked in
+    run.wait2() can wake a good part of a millisecond after the run ends, a poll
+    within about one interval. A run that ends other than completed raises, as a
+    timed-out run would otherwise pass for one."""
     s = xrt.ert_cmd_state
     pending = {
         getattr(s, n)
@@ -38,18 +50,6 @@ def _wait_for_run(run, xrt, poll_s=50e-6):
         state = run.state()
     if state != s.ERT_CMD_STATE_COMPLETED:
         raise RuntimeError(f"NPU kernel run did not complete: {state}")
-
-
-import types
-
-import sys
-
-# programming_examples/ is published as the air_examples package rather than put
-# on sys.path: every directory under it would otherwise become a top-level
-# module name and shadow any installed package that shares it.
-sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
-    str(Path(__file__).resolve().parents[3])
-]
 
 
 def prepare_air_project():
