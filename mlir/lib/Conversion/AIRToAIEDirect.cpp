@@ -802,6 +802,11 @@ struct L2End {
   /// A send a core starts (air.channel.issue): its issue id. Its BD is a
   /// descriptor the runtime sequence writes and the core patches and queues.
   int64_t issued = -1;
+  /// A run of BDs with no short period, as runs of repeated units: `ops`
+  /// is the units one after another, and per unit its length and repeats.
+  /// The channel runs them as finite tasks, once per load of the device; a
+  /// full ELF reloads it after each run (see Lowering::reset).
+  SmallVector<std::pair<unsigned, int64_t>> tasks;
 };
 
 /// A core and what its body does on each subchannel.
@@ -1537,6 +1542,10 @@ public:
   bool coalesce = false;
   // Shim DMA S2MM 1 drains each column's trace.
   bool trace = false;
+  /// A memtile channel runs finite tasks: the sequence reloads the device
+  /// (a copy without code, <name>_reset) after each run, as with
+  /// airrt-to-npu.
+  bool reset = false;
   /// Set when emit() made a device that cannot be used, with the reason.
   std::optional<std::string> emitFailure;
   /// The sequence runs the launch more than once: a core reports when it
@@ -1950,12 +1959,16 @@ std::optional<std::string> Lowering::analyzeStructure() {
 }
 
 std::optional<std::string> Lowering::analyzeL2() {
+  // Ends with ops in a segment loop folded to two trips (its trips alike).
+  unsigned foldDepth = 0;
+  llvm::DenseSet<StringRef> foldedEnds;
   // The segment's channel ops as one execution runs them: loops with
   // constant bounds unrolled, each op with its loop ids.
   struct Inst {
     air::ChannelInterface op;
     Env env;
     unsigned seg; // segment instance
+    bool folded;  // in a segment loop folded to two trips
   };
   SmallVector<Inst> insts;
   constexpr size_t maxInsts = 1 << 20;
@@ -2022,7 +2035,7 @@ std::optional<std::string> Lowering::analyzeL2() {
           err = "cascade channel at a memtile";
           return;
         }
-        insts.push_back({ci, env, seg});
+        insts.push_back({ci, env, seg, foldDepth > 0});
         if (insts.size() > maxInsts)
           err = "segment program too long to unroll";
         continue;
@@ -2041,8 +2054,10 @@ std::optional<std::string> Lowering::analyzeL2() {
         for (int64_t i = *lb; i < *ub && trips < 3; i += *st)
           ++trips;
         if (trips > 2 && alone(f)) {
+          ++foldDepth;
           for (int64_t i = 0; i < 2; ++i)
             run(*f.getBody());
+          --foldDepth;
           continue;
         }
         for (int64_t i = *lb; i < *ub; i += *st) {
@@ -2129,6 +2144,8 @@ std::optional<std::string> Lowering::analyzeL2() {
       e.first = in.op;
     }
     seqs[ek].push_back({it->second, *p, kk});
+    if (in.folded)
+      foldedEnds.insert(ek);
     {
       auto id = in.op->getAttrOfType<IntegerAttr>("air.device_issue");
       issueIdsOf[ek].insert(id ? id.getInt() : -1);
@@ -2246,7 +2263,54 @@ std::optional<std::string> Lowering::analyzeL2() {
         break;
       }
     }
-    m.l2ends[k].ops.assign(seq.begin(), seq.begin() + period);
+    L2End &e = m.l2ends[k];
+    e.ops.assign(seq.begin(), seq.begin() + period);
+    // More BDs than a channel's pool holds: as runs of repeated units, if
+    // they take far fewer; in a full ELF the device's reload re-arms them.
+    unsigned poolBds = tm.getNumBDs(AIE::AIETileType::MemTile) / 2;
+    // (a launch of one iteration: the tasks run once a load)
+    int64_t launchIters = 1;
+    for (int64_t x : m.launchSizes)
+      launchIters *= x;
+    // (nor with a loop folded to two trips: a ring repeats them, a task
+    // would not)
+    if (period <= poolBds || !outputElf || reruns || shared ||
+        launchIters != 1 || foldedEnds.contains(k))
+      continue;
+    SmallVector<std::pair<unsigned, int64_t>> units;
+    SmallVector<L2Op> flat;
+    for (size_t i = 0; i < n;) {
+      size_t bestP = 1;
+      int64_t bestR = 1;
+      for (size_t p = 1; p <= 8 && i + p <= n; ++p) {
+        int64_t r = 1;
+        while (i + (r + 1) * p <= n) {
+          bool ok = true;
+          for (size_t j = 0; j < p && ok; ++j)
+            ok = same(seq[i + r * p + j], seq[i + j]);
+          if (!ok)
+            break;
+          ++r;
+        }
+        if (r > 1 && r * (int64_t)p > bestR * (int64_t)bestP) {
+          bestP = p;
+          bestR = r;
+        }
+      }
+      // (single BDs in a row: one unit run once)
+      if (bestR == 1 && !units.empty() && units.back().second == 1) {
+        units.back().first += 1;
+      } else {
+        units.push_back({(unsigned)bestP, bestR});
+      }
+      flat.append(seq.begin() + i, seq.begin() + i + bestP);
+      i += bestP * bestR;
+    }
+    if (flat.size() * 2 > period)
+      continue;
+    e.ops = std::move(flat);
+    e.tasks = std::move(units);
+    reset = true;
   }
   // Sends a core starts: one descriptor, started as often as the core issues
   // it.
@@ -4252,7 +4316,42 @@ struct DmaChain {
   };
   SmallVector<Bd> bds;
   int pktId = -1; // a sender of a packet stream: its BDs' packet id
+  /// A finite task run this many more times, its BDs once each; or, -1, a
+  /// ring of BDs.
+  int64_t repeat = -1;
 };
+
+/// A BD with its locks: the acquire, the transfer, the release.
+void emitBd(OpBuilder &b, Location loc, const DmaChain::Bd &bd, int chPkt) {
+  auto acq = AIE::UseLockOp::create(
+      b, loc, bd.acq, AIE::LockAction::AcquireGreaterEqual, bd.acqVal);
+  if (bd.acqDisabled)
+    acq->setAttr("acq_en", b.getBoolAttr(false));
+  AIE::DMABDOp bdOp;
+  if (bd.pat.dims.empty()) {
+    bdOp = AIE::DMABDOp::create(b, loc, bd.buf, bd.pat.offset, bd.pat.len);
+  } else {
+    SmallVector<AIE::BDDimLayoutAttr> dl;
+    for (Dim d : bd.pat.dims)
+      dl.push_back(AIE::BDDimLayoutAttr::get(b.getContext(), d.size, d.stride));
+    if (bd.pat.pads.empty()) {
+      bdOp = AIE::DMABDOp::create(
+          b, loc, bd.buf, bd.pat.offset, bd.pat.len,
+          AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl));
+    } else {
+      SmallVector<AIE::BDPadLayoutAttr> pl;
+      for (auto [pb, pa] : bd.pat.pads)
+        pl.push_back(AIE::BDPadLayoutAttr::get(b.getContext(), pb, pa));
+      bdOp = AIE::DMABDOp::create(
+          b, loc, bd.buf, bd.pat.offset, bd.pat.len,
+          AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl),
+          AIE::BDPadLayoutArrayAttr::get(b.getContext(), pl));
+    }
+  }
+  if (int id = bd.pktId >= 0 ? bd.pktId : chPkt; id >= 0)
+    bdOp.setPacketAttr(AIE::PacketInfoAttr::get(b.getContext(), 0, id));
+  AIE::UseLockOp::create(b, loc, bd.rel, AIE::LockAction::Release, bd.relVal);
+}
 
 void emitChains(OpBuilder &b, Location loc, Region &region,
                 ArrayRef<DmaChain> chains) {
@@ -4270,42 +4369,17 @@ void emitChains(OpBuilder &b, Location loc, Region &region,
                       ? b.createBlock(&region, Region::iterator(endBlk))
                       : endBlk;
     b.setInsertionPointToEnd(startBlk);
-    AIE::DMAStartOp::create(b, loc, ch.dir, ch.channel, 0, 0, false,
+    AIE::DMAStartOp::create(b, loc, ch.dir, ch.channel,
+                            ch.repeat > 0 ? ch.repeat : 0, 0, false,
                             bdBlocks.front(), next);
     for (unsigned i = 0; i < ch.bds.size(); ++i) {
-      const DmaChain::Bd &bd = ch.bds[i];
       b.setInsertionPointToEnd(bdBlocks[i]);
-      auto acq = AIE::UseLockOp::create(
-          b, loc, bd.acq, AIE::LockAction::AcquireGreaterEqual, bd.acqVal);
-      if (bd.acqDisabled)
-        acq->setAttr("acq_en", b.getBoolAttr(false));
-      AIE::DMABDOp bdOp;
-      if (bd.pat.dims.empty()) {
-        bdOp = AIE::DMABDOp::create(b, loc, bd.buf, bd.pat.offset, bd.pat.len);
-      } else {
-        SmallVector<AIE::BDDimLayoutAttr> dl;
-        for (Dim d : bd.pat.dims)
-          dl.push_back(
-              AIE::BDDimLayoutAttr::get(b.getContext(), d.size, d.stride));
-        if (bd.pat.pads.empty()) {
-          bdOp = AIE::DMABDOp::create(
-              b, loc, bd.buf, bd.pat.offset, bd.pat.len,
-              AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl));
-        } else {
-          SmallVector<AIE::BDPadLayoutAttr> pl;
-          for (auto [pb, pa] : bd.pat.pads)
-            pl.push_back(AIE::BDPadLayoutAttr::get(b.getContext(), pb, pa));
-          bdOp = AIE::DMABDOp::create(
-              b, loc, bd.buf, bd.pat.offset, bd.pat.len,
-              AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl),
-              AIE::BDPadLayoutArrayAttr::get(b.getContext(), pl));
-        }
-      }
-      if (int id = bd.pktId >= 0 ? bd.pktId : ch.pktId; id >= 0)
-        bdOp.setPacketAttr(AIE::PacketInfoAttr::get(b.getContext(), 0, id));
-      AIE::UseLockOp::create(b, loc, bd.rel, AIE::LockAction::Release,
-                             bd.relVal);
-      AIE::NextBDOp::create(b, loc, bdBlocks[(i + 1) % bdBlocks.size()]);
+      emitBd(b, loc, ch.bds[i], ch.pktId);
+      bool last = i + 1 == bdBlocks.size();
+      AIE::NextBDOp::create(b, loc,
+                            ch.repeat >= 0 && last
+                                ? endBlk
+                                : bdBlocks[(i + 1) % bdBlocks.size()]);
     }
     startBlk = next;
   }
@@ -4437,7 +4511,9 @@ std::string Lowering::emit() {
   for (auto &[k, e] : m.l2ends) {
     DmaChain c{
         e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, e.ch, {}};
+    SmallVector<unsigned> opStart;
     for (L2Op &o : e.ops) {
+      opStart.push_back(c.bds.size());
       L2Buf &lb = m.l2bufs[o.first];
       BufPairs &bp = l2[o.first];
       Pattern empty;
@@ -4481,6 +4557,21 @@ std::string Lowering::emit() {
       }
     }
     c.pktId = m.pktId.count(e.sub) ? m.pktId.lookup(e.sub) : -1;
+    // Finite tasks, one per unit, one after another on the channel.
+    if (!e.tasks.empty()) {
+      opStart.push_back(c.bds.size());
+      unsigned op = 0;
+      for (auto [len, reps] : e.tasks) {
+        DmaChain u{c.dir, c.channel, {}};
+        u.pktId = c.pktId;
+        u.repeat = reps - 1;
+        u.bds.assign(c.bds.begin() + opStart[op],
+                     c.bds.begin() + opStart[op + len]);
+        memChains[e.mem].push_back(std::move(u));
+        op += len;
+      }
+      continue;
+    }
     if (e.issued >= 0) {
       // Its descriptor, at a fixed address the core can write: the buffer
       // at the top of the memtile, the BD the highest its channel reaches.
@@ -6011,6 +6102,11 @@ std::string Lowering::emit() {
     for (auto &[lock, ts] : outstanding)
       retire(ts);
     retire(hostTasks);
+    // Finite memtile tasks: the device reloaded for the next run.
+    if (reset)
+      AIEX::NpuLoadPdiOp::create(
+          b, loc, FlatSymbolRefAttr::get(ctx, segName.str() + "_reset"),
+          IntegerAttr(), IntegerAttr(), IntegerAttr(), AIEX::ExpandModeAttr());
   }
   b.setInsertionPointToEnd(&dev.getRegion().front());
   AIE::EndOp::create(b, loc);
@@ -6025,6 +6121,30 @@ std::string Lowering::emit() {
       fn = air::declareExternalCallee(dev, core, call.getCallee(),
                                       call.getCalleeType());
     air::matchCallToCallee(call, fn);
+  }
+
+  // The device the sequence reloads after a run: a copy with no sequence
+  // and no code, which sets up its locks and DMAs again.
+  if (reset) {
+    OpBuilder rb(ctx);
+    rb.setInsertionPointAfter(dev);
+    auto clone = cast<AIE::DeviceOp>(rb.clone(*dev));
+    clone.setSymName(segName.str() + "_reset");
+    SmallVector<Operation *> seqs;
+    clone.walk([&](AIE::RuntimeSequenceOp q) { seqs.push_back(q); });
+    for (Operation *q : seqs)
+      q->erase();
+    clone.walk([&](AIE::CoreOp core) {
+      Region &body = core.getBody();
+      body.dropAllReferences();
+      body.getBlocks().clear();
+      OpBuilder cb = OpBuilder::atBlockEnd(&body.emplaceBlock());
+      AIE::EndOp::create(cb, core.getLoc());
+      core.removeLinkWithAttr();
+      core.removeLinkFilesAttr();
+      core.removeLinkMergeFilesAttr();
+      core.removeElfFileAttr();
+    });
   }
 
   for (auto &[at, t] : tiles)
