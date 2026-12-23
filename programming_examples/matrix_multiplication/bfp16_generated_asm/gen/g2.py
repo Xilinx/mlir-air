@@ -1624,11 +1624,16 @@ def obj_text(cfg, lines, name="gemm_stripe"):
     The body expects p0 = A, p1 = B, p2 = C + s * stripe elements (the C pointer of this strip).
     """
     body = "\n".join(lines).replace("${:uid}", "0")
-    used = set(re.findall(r"(?<![\w.])(r\d+|p\d)(?!\w)", body))
+    reg = r"(?<![\w.])(r\d+|p\d)(?!\w)"
+    used = set(re.findall(reg, body))
+    # The arguments other than the three pointers, s and stripe are compile-time constants of the body, so their
+    # registers are free once the glue has run: the body's callee-saved scalars move there and need no save.
+    free = [r for r in ["r%d" % i for i in range(2, 8)] if r not in used]
     csr = [r for r in ["r%d" % i for i in range(8, 16)] + ["p6", "p7"] if r in used]
-    frame = max(
-        64, (4 * len(csr) + 63) // 64 * 64
-    )  # paddxm immediates are multiples of 64
+    ren = {r: free.pop(0) for r in csr if r.startswith("r") and free}
+    body = re.sub(reg, lambda m: ren.get(m.group(1), m.group(1)), body)
+    csr = [r for r in csr if r not in ren]
+    frame = (4 * len(csr) + 63) // 64 * 64  # paddxm immediates are multiples of 64
     esz = 2 if cfg.esz == 4 else 1  # log2 of the C element bytes
     out = [
         "\t.text",
@@ -1636,48 +1641,28 @@ def obj_text(cfg, lines, name="gemm_stripe"):
         "\t.globl " + name,
         "\t.type " + name + ",@function",
         name + ":",
-        "paddxm [sp], #%d" % frame,
     ]
-    out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
-    # crRnd = conv_even (12) for the bfp16 conversions; p2 += (s * stripe) << esz, every result used >= 4 later
+    if frame:
+        out += ["paddxm [sp], #%d" % frame]
+        out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
+    # p2 += (s * stripe) << esz (RULES R7: mul visible at +2, the rest at +1); crRnd = conv_even (12) for the
+    # bfp16 conversions. r0, r1 and the scratch registers are dead before the body reads its own registers.
     out += [
+        "mul r0, r0, r1; mova r7, #%d; mov r6, p2" % esz,
         "mov crrnd, #12",
-        "mul r0, r0, r1",
-        "nop",
-        "nop",
-        "nop",
-        "mova r1, #%d" % esz,
-        "nop",
-        "nop",
-        "nop",
-        "lshl r0, r0, r1",
-        "mov r1, p2",
-        "nop",
-        "nop",
-        "nop",
-        "add r0, r1, r0",
-        "nop",
-        "nop",
-        "nop",
+        "lshl r0, r0, r7",
+        "add r0, r6, r0",
         "movs p2, r0",
-        "nop",
-        "nop",
-        "nop",
-        "nop",
         ".p2align 4",
     ]
     out += [body]
-    out += ["nop"] * 8  # every result of the body lands before the restores
+    # ret lr has 5 delay slots; results of the body's last ops (pops land at +8) are in before the caller runs
+    out += ["nop", "nop"]
     out += ["lda %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
-    out += ["nop"] * 3 + [
-        "ret lr",
-        "nop",
-        "nop",
-        "nop",
-        "paddxm [sp], #-%d" % frame,
-        "nop",
-        ".p2align 4",
-    ]
+    if csr:
+        out += ["nop"] * 6
+    out += ["ret lr", "nop", "nop", "nop", "paddxm [sp], #-%d" % frame if frame else "nop", "nop"]
+    out += [".p2align 4"]
     return "\n".join(out) + "\n"
 
 
