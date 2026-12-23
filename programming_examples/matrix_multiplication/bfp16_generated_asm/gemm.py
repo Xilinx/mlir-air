@@ -51,7 +51,7 @@ class Config:
             # the first tile that divides the problem and fits L1 and the memtile
             for t in TILES:
                 try:
-                    self.__init__(M, K, N, t[0], t[1], tk, hm, hn, na, nch)
+                    self.__init__(M, K, N, t[0], t[1], tk, hm, hn, na, nch, order, nb)
                     return
                 except AssertionError:
                     continue
