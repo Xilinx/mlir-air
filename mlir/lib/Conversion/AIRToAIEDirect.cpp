@@ -641,9 +641,9 @@ struct L2Buf {
   /// Several fills (drains) on more than one channel: each gets its own lock
   /// pair, as a counting lock would let one channel take another's turn.
   bool fillPairs = false, drainPairs = false;
-  /// Several fills, then one send repeated (air.refeed_count): a chain of
-  /// locks, fill k passing the buffer on to fill k + 1 and the last to the
-  /// sends, as air-to-aie does.
+  /// Several fills and several sends (or one send repeated by
+  /// air.refeed_count): a chain of locks, fill k passing the buffer on to
+  /// fill k + 1 and the last to the sends.
   bool chain = false;
   int mem = -1; // memtile column
 };
@@ -693,6 +693,20 @@ struct Ring {
   SmallVector<unsigned> bdOps;
   /// The first `period` of them are the DMA's BDs, repeated.
   unsigned period = 0;
+  /// A lock pair per slot instead of one counting pair: the core takes the
+  /// slots in another order than the DMA frees them.
+  bool perSlot = false;
+  /// All its ops in one block.
+  bool oneBlock = true;
+  /// A packet drain ring sharing the DMA channel of another (index): the
+  /// channel sends both rings' BDs in program order.
+  int mergedInto = -1;
+  /// The slot op i uses.
+  unsigned slotOf(unsigned i) const {
+    return llvm::find(slotBufs, bufs[i]) - slotBufs.begin();
+  }
+  /// The slots' buffers, in order of first use.
+  SmallVector<memref::AllocOp> slotBufs;
   /// Drains: per op, the times its put sends the slot (air.refeed_count).
   SmallVector<int> times;
   int maxTimes = 1;
@@ -903,6 +917,30 @@ BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend) {
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
             arith::ExtUIOp, arith::TruncIOp>(d)) {
       v = d->getOperand(0);
+      continue;
+    }
+    if (auto ap = dyn_cast<affine::AffineApplyOp>(d)) {
+      // Linear in its one operand not known here.
+      Value x;
+      for (Value o : ap.getMapOperands())
+        if (!evalIndex(o, Env())) {
+          if (x)
+            return nullptr;
+          x = o;
+        }
+      if (!x)
+        return nullptr;
+      auto at = [&](int64_t k) {
+        Env e;
+        e[x] = k;
+        return evalIndex(ap.getResult(), e);
+      };
+      auto f0 = at(0), f1 = at(1), f2 = at(2);
+      if (!f0 || !f1 || !f2 || *f2 - *f1 != *f1 - *f0)
+        return nullptr;
+      addend += scale * *f0;
+      scale *= *f1 - *f0;
+      v = x;
       continue;
     }
     if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(d)) {
@@ -1812,8 +1850,16 @@ std::optional<std::string> Lowering::analyzeL2() {
     L2Buf &lb = m.l2bufs[b];
     lb.fills = f;
     lb.drains = round - f;
-    if (lb.fills > 1 && lb.drains > 1)
-      return std::string("memtile buffer filled and drained several times");
+    // Several fills and several drains: the fills in turn, then the drains,
+    // along a chain of locks.
+    if (lb.fills > 1 && lb.drains > 1) {
+      if (lb.drains > (int)tm.getMaxLockValue())
+        return "memtile buffer filled and drained several times (" +
+               std::to_string(lb.fills) + " and " + std::to_string(lb.drains) +
+               ", @" + subsOf[b].first.begin()->getKey().str() + ")";
+      lb.chain = true;
+      continue;
+    }
     lb.fillPairs = lb.fills > 1 && (subsOf[b].first.size() > 1 ||
                                     lb.fills > (int)tm.getMaxLockValue());
     lb.drainPairs = lb.drains > 1 && (subsOf[b].second.size() > 1 ||
@@ -2102,11 +2148,13 @@ std::optional<std::string> Lowering::analyzeCores() {
               return "@" + k.str() + " core ops under a branch on data " +
                      "differ";
           }
-          r.slots =
-              llvm::SmallPtrSet<Operation *, 4>(r.bufs.begin(), r.bufs.end())
-                  .size();
+          for (auto b : r.bufs)
+            if (!llvm::is_contained(r.slotBufs, b))
+              r.slotBufs.push_back(b);
+          r.slots = r.slotBufs.size();
+          // Buffers that do not take turns: a lock pair per slot.
           if (r.bufs.size() % r.slots)
-            return "@" + k.str() + " buffers of a ring not periodic";
+            r.perSlot = true;
           // A slot sent several times a put: the core takes and gives that
           // many credits; the DMA moves one a send.
           if (r.maxTimes > 1 &&
@@ -2114,10 +2162,13 @@ std::optional<std::string> Lowering::analyzeCores() {
             return "@" + k.str() + " re-fed core send";
           for (unsigned i = r.slots; i < r.bufs.size(); ++i)
             if (r.bufs[i] != r.bufs[i - r.slots])
-              return "@" + k.str() + " buffers of a ring not periodic";
+              r.perSlot = true;
+          if (r.perSlot && r.maxTimes > 1)
+            return "@" + k.str() + " re-fed core send";
           llvm::SetVector<Block *> blocks;
           for (auto op : r.ops)
             blocks.insert(blockOf[op]);
+          r.oneBlock = blocks.size() == 1;
           // Over several blocks, with several slots no block is inside
           // another (a turn may run on from one block into the next, as the
           // DMA's BDs do), and the patterns repeat with the slots.
@@ -2161,7 +2212,7 @@ std::optional<std::string> Lowering::analyzeCores() {
           // The uses of each slot, as (block, position) of their top-level op.
           llvm::DenseMap<Operation *, SmallVector<std::pair<Block *, unsigned>>>
               usesOf;
-          for (auto a : ArrayRef(r.bufs).take_front(r.slots)) {
+          for (auto a : ArrayRef(r.slotBufs)) {
             SmallVector<Value> vs;
             // The slot's buffer, and those of other blocks of a branch on
             // data it stands for.
@@ -2242,10 +2293,12 @@ std::optional<std::string> Lowering::analyzeCores() {
               served.insert({ub, up});
               edge = r.fill ? std::max<int>(edge, up) : std::min<int>(edge, up);
             }
+            // Lock operations out of slot order: a lock pair per slot, so
+            // that a slot is taken only when the DMA has freed it.
             auto [pit, _] = prev.try_emplace(blk, -1);
             if (edge < pit->second)
-              return "@" + k.str() + " slot lock operations out of order";
-            pit->second = edge;
+              r.perSlot = true;
+            pit->second = std::max(pit->second, edge);
             r.anchors.push_back(flats[blk][edge]);
           }
           // Uses of a sent slot after its last put in the block run on as
@@ -2257,7 +2310,7 @@ std::optional<std::string> Lowering::analyzeCores() {
             unsigned &lp = lastPut[{r.bufs[vi].getOperation(), blk}];
             lp = std::max(lp, at);
           }
-          for (auto a : ArrayRef(r.bufs).take_front(r.slots))
+          for (auto a : ArrayRef(r.slotBufs))
             for (auto u : usesOf[a]) {
               if (served.count(u))
                 continue;
@@ -2271,25 +2324,28 @@ std::optional<std::string> Lowering::analyzeCores() {
                              : " slot used after its put");
             }
         }
-        // A buffer belongs to one ring at most, but for a relay: a fill ring
+        // A buffer belongs to one ring at most, but for a relay (a fill ring
         // and a drain ring over the same slots in the same order, which the
-        // core uses for nothing but those gets and puts.
+        // core uses for nothing but those gets and puts) and for drain rings
+        // that each send it: the core takes each ring's slot before writing
+        // it, and each DMA frees its own.
         llvm::DenseMap<Operation *, unsigned> ringOfBuf;
         for (auto &[_, ri] : c.ringIdx) {
           Ring &r = m.rings[ri];
-          for (auto a : ArrayRef(r.bufs).take_front(r.slots)) {
+          for (auto a : ArrayRef(r.slotBufs)) {
             auto [it, fresh] = ringOfBuf.try_emplace(a, ri);
             if (fresh)
               continue;
             Ring &o = m.rings[it->second];
+            if (!r.fill && !o.fill)
+              continue;
             Ring &f = r.fill ? r : o, &d = r.fill ? o : r;
             unsigned di = r.fill ? it->second : ri;
             unsigned fi = r.fill ? ri : it->second;
             if (f.fill == d.fill || f.slots != d.slots ||
-                !llvm::equal(ArrayRef(f.bufs).take_front(f.slots),
-                             ArrayRef(d.bufs).take_front(d.slots)))
+                !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs)))
               return std::string("core buffer in two rings");
-            for (auto b : ArrayRef(f.bufs).take_front(f.slots)) {
+            for (auto b : ArrayRef(f.slotBufs)) {
               SmallVector<Value> vs{b.getResult()};
               if (auto e = dyn_cast<air::ExecuteOp>(b->getParentOp()))
                 for (Value res : e.getResults())
@@ -2308,6 +2364,8 @@ std::optional<std::string> Lowering::analyzeCores() {
                     return std::string("core buffer in two rings");
                 }
             }
+            if (f.perSlot || d.perSlot)
+              return std::string("relay with a lock pair per slot");
             d.relayOf = fi;
             f.relayed = true;
             (void)di;
@@ -2834,8 +2892,6 @@ std::optional<std::string> Lowering::analyzeStreams() {
       if (sl == rl && sl == Level::L3)
         return "@" + s.str() + " within one level";
     }
-    if (rs.size() > 1 && sl == Level::L1)
-      return "@" + s.str() + " broadcast from a core";
   }
   // Packet streams carry an id, unique in the device, which the BDs at both
   // ends name; or ids the channel pins. A kernel that writes the header into
@@ -2956,15 +3012,48 @@ std::optional<std::string> Lowering::place() {
     return order;
   };
 
-  // Core ends.
+  // Core ends. A core with more drains than channels sends its packet
+  // drains, each one turn of BDs in one block, on one channel.
+  {
+    llvm::MapVector<unsigned, SmallVector<unsigned>> drainsOf;
+    for (auto [ri, r] : llvm::enumerate(m.rings))
+      if (!r.fill)
+        drainsOf[r.core].push_back(ri);
+    for (auto &[core, ds] : drainsOf) {
+      if (ds.size() <= 2)
+        continue;
+      SmallVector<unsigned> pk;
+      for (unsigned ri : ds) {
+        Ring &r = m.rings[ri];
+        if (m.packetEnds.contains(r.sub) && r.relayOf < 0 && r.oneBlock &&
+            r.period == r.bdOps.size())
+          pk.push_back(ri);
+      }
+      if (pk.size() < 2)
+        continue;
+      for (unsigned ri : ArrayRef(pk).drop_front())
+        m.rings[ri].mergedInto = pk.front();
+    }
+  }
   llvm::DenseMap<std::pair<unsigned, int>, int> coreUsed;
   for (Ring &r : m.rings) {
+    if (r.mergedInto >= 0)
+      continue;
     int &n = coreUsed[{r.core, r.fill ? 0 : 1}];
     if (n >= 2)
-      return std::string("out of core DMA channels");
+      return "out of core DMA channels (@" + r.sub + " at " +
+             std::to_string(m.cores[r.core].col) + "," +
+             std::to_string(m.cores[r.core].row) + ")";
     r.ch = n++;
     Core &c = m.cores[r.core];
     (r.fill ? m.dst : m.src)[r.sub] = Port{(int)c.col, (int)c.row, r.ch};
+  }
+  for (Ring &r : m.rings) {
+    if (r.mergedInto < 0)
+      continue;
+    r.ch = m.rings[r.mergedInto].ch;
+    Core &c = m.cores[r.core];
+    m.src[r.sub] = Port{(int)c.col, (int)c.row, r.ch};
   }
   for (Core &c : m.cores)
     if (2 * c.ringIdx.size() > tm.getNumLocks(c.col, c.row))
@@ -3156,6 +3245,8 @@ struct DmaChain {
     Pattern pat;
     /// T14: the acquire is present but disabled.
     bool acqDisabled = false;
+    /// Its own packet id, on a channel several packet streams share.
+    int pktId = -1;
   };
   SmallVector<Bd> bds;
   int pktId = -1; // a sender of a packet stream: its BDs' packet id
@@ -3208,9 +3299,8 @@ void emitChains(OpBuilder &b, Location loc, Region &region,
               AIE::BDPadLayoutArrayAttr::get(b.getContext(), pl));
         }
       }
-      if (ch.pktId >= 0)
-        bdOp.setPacketAttr(
-            AIE::PacketInfoAttr::get(b.getContext(), 0, ch.pktId));
+      if (int id = bd.pktId >= 0 ? bd.pktId : ch.pktId; id >= 0)
+        bdOp.setPacketAttr(AIE::PacketInfoAttr::get(b.getContext(), 0, id));
       AIE::UseLockOp::create(b, loc, bd.rel, AIE::LockAction::Release,
                              bd.relVal);
       AIE::NextBDOp::create(b, loc, bdBlocks[(i + 1) % bdBlocks.size()]);
@@ -3399,32 +3489,84 @@ std::string Lowering::emit() {
       l1Buf[ci][x] = l1Buf[ci][y];
     }
   }
-  for (Ring &r : m.rings) {
+  // Per ring with a lock pair per slot: the pairs.
+  std::vector<SmallVector<RingLocks>> slotLocks(m.rings.size());
+  for (auto [ri, r] : llvm::enumerate(m.rings)) {
     AIE::TileOp t = tile(m.cores[r.core].col, m.cores[r.core].row);
+    if (r.perSlot) {
+      for (unsigned s = 0; s < r.slots; ++s)
+        slotLocks[ri].push_back({lock(t, r.maxTimes), lock(t, 0)});
+      ringLocks.push_back(slotLocks[ri].front());
+      continue;
+    }
     // A relay's drain takes the slots as the core hands them over, so its
     // count starts at 0; it frees them to the fill ring.
     RingLocks lk{lock(t, r.relayOf >= 0 ? 0 : r.slots * r.maxTimes),
                  lock(t, 0)};
     ringLocks.push_back(lk);
   }
+  // The lock pair op i of ring ri takes.
+  auto pairOf = [&](unsigned ri, unsigned i) {
+    Ring &r = m.rings[ri];
+    return r.perSlot ? slotLocks[ri][r.slotOf(i)] : ringLocks[ri];
+  };
+  // Per ring, its chain and the program position of each BD's op.
+  std::vector<DmaChain> ringChain;
+  std::vector<SmallVector<unsigned>> bdAt(m.rings.size());
+  llvm::DenseMap<Operation *, unsigned> opPos;
+  for (Model::Herd &H : m.herds)
+    H.op.walk<WalkOrder::PreOrder>(
+        [&](Operation *op) { opPos.try_emplace(op, opPos.size()); });
   for (auto [ri, r] : llvm::enumerate(m.rings)) {
     RingLocks lk = ringLocks[ri];
     Value freed = r.relayOf >= 0 ? ringLocks[r.relayOf].prod : lk.prod;
     DmaChain c{
         r.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, r.ch, {}};
-    // One BD per slot when the patterns repeat with the slots (fills write
-    // whole buffers).
     ArrayRef<unsigned> seq = r.bdOps;
     for (unsigned j = 0; j < r.period; ++j) {
       unsigned i = seq[j];
       Value buf = l1Buf[r.core][r.bufs[i]];
+      if (r.perSlot) {
+        lk = pairOf(ri, i);
+        freed = lk.prod;
+      }
       if (r.fill) {
         c.bds.push_back({lk.prod, 1, buf, lk.cons, 1, r.pats[i]});
       } else {
         c.bds.push_back({lk.cons, 1, buf, freed, 1, r.pats[i]});
       }
+      bdAt[ri].push_back(opPos.lookup(r.ops[i]));
     }
     c.pktId = m.pktId.count(r.sub) ? m.pktId.lookup(r.sub) : -1;
+    ringChain.push_back(std::move(c));
+  }
+  // Rings sharing a channel: one chain of their BDs in program order, each
+  // with its own packet id.
+  for (auto [ri, r] : llvm::enumerate(m.rings)) {
+    if (r.mergedInto < 0)
+      continue;
+    DmaChain &root = ringChain[r.mergedInto];
+    for (DmaChain *ch : {&root, &ringChain[ri]})
+      for (auto &bd : ch->bds)
+        if (bd.pktId < 0)
+          bd.pktId = ch->pktId;
+    root.bds.append(ringChain[ri].bds);
+    bdAt[r.mergedInto].append(bdAt[ri]);
+  }
+  for (auto [ri, r] : llvm::enumerate(m.rings)) {
+    if (r.mergedInto >= 0)
+      continue;
+    DmaChain &c = ringChain[ri];
+    SmallVector<unsigned> idx;
+    for (unsigned j = 0; j < c.bds.size(); ++j)
+      idx.push_back(j);
+    ArrayRef<unsigned> at = bdAt[ri];
+    llvm::stable_sort(idx,
+                      [&](unsigned a, unsigned b) { return at[a] < at[b]; });
+    SmallVector<DmaChain::Bd> sorted;
+    for (unsigned j : idx)
+      sorted.push_back(c.bds[j]);
+    c.bds = std::move(sorted);
     coreChains[r.core].push_back(std::move(c));
   }
 
@@ -3630,19 +3772,21 @@ std::string Lowering::emit() {
     // The core's slot acquires (drains) and releases (fills), by anchor.
     llvm::DenseMap<Operation *, SmallVector<std::pair<Value, int>>>
         acquireBefore, releaseAfter;
-    llvm::DenseMap<Operation *, int> sends; // a put's credits
+    llvm::DenseMap<Operation *, int> sends;    // a put's credits
+    llvm::DenseMap<Operation *, Value> consOf; // the lock a get or put uses
     for (auto &[_, ri] : c.ringIdx) {
       Ring &r = m.rings[ri];
       for (auto [i, op] : llvm::enumerate(r.ops)) {
         ringOf[op] = ri;
         sends[op] = r.times[i];
+        consOf[op] = pairOf(ri, i).cons;
       }
       // In a relay the DMAs free and take the slots, not the core.
       if (r.relayed || r.relayOf >= 0)
         continue;
       for (auto [i, a] : llvm::enumerate(r.anchors))
         (r.fill ? releaseAfter : acquireBefore)[a].push_back(
-            {ringLocks[ri].prod, r.times[i]});
+            {pairOf(ri, i).prod, r.times[i]});
     }
     // Constants defined above the herd and used in it.
     herd.getBody().walk([&](Operation *op) {
@@ -3763,11 +3907,11 @@ std::string Lowering::emit() {
           auto n = cast<air::ChannelIssueOp>(b.clone(op, map));
           n.getAsyncDependenciesMutable().clear();
         } else if (auto get = dyn_cast<air::ChannelGetOp>(op)) {
-          AIE::UseLockOp::create(b, loc, ringLocks[ringOf[get]].cons,
+          AIE::UseLockOp::create(b, loc, consOf[get],
                                  AIE::LockAction::AcquireGreaterEqual, 1);
         } else if (auto put = dyn_cast<air::ChannelPutOp>(op)) {
-          AIE::UseLockOp::create(b, loc, ringLocks[ringOf[put]].cons,
-                                 AIE::LockAction::Release, sends[put]);
+          AIE::UseLockOp::create(b, loc, consOf[put], AIE::LockAction::Release,
+                                 sends[put]);
         } else if (auto f = dyn_cast<scf::ForOp>(op)) {
           SmallVector<Value> inits;
           SmallVector<unsigned> kept;
