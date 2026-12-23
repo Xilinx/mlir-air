@@ -641,6 +641,9 @@ struct ShimTask {
   int64_t issueId = -1;
   int bdId = -1;
   std::optional<int64_t> starts;
+  /// A stand-in for a transfer of a run that does not make it: its shim
+  /// channel is allocated, but it moves nothing.
+  bool phantom = false;
   /// The lowest and highest element offsets the task touches.
   std::pair<int64_t, int64_t> extent() const {
     int64_t lo = offset, hi = offset;
@@ -733,8 +736,9 @@ struct Ring {
   /// A lock pair per slot instead of one counting pair: the core takes the
   /// slots in another order than the DMA frees them.
   bool perSlot = false;
-  /// All its ops in one block.
+  /// The ops the DMA follows all in one block, and which.
   bool oneBlock = true;
+  Block *bdBlock = nullptr;
   /// A packet drain ring sharing the DMA channel of another (index): the
   /// channel sends both rings' BDs in program order.
   int mergedInto = -1;
@@ -1359,6 +1363,20 @@ public:
   Reserve res;
   /// The device's name when the segment has none.
   std::string defaultSegName = "segment_0";
+  /// Whether a herd's L1 operand (by herd name and operand index) passes
+  /// data between the herd's cores, decided once for every run of a loop
+  /// around the launch; else decided here.
+  llvm::StringMap<bool> crossCoreHint;
+  bool crossCore(air::HerdOp h, Value opnd) {
+    if (!crossCoreHint.empty() && h.getSymName())
+      for (auto [i, o] : llvm::enumerate(h.getKernelOperands()))
+        if (o == opnd)
+          if (auto it = crossCoreHint.find(h.getSymName()->str() + "#" +
+                                           std::to_string(i));
+              it != crossCoreHint.end())
+            return it->second;
+    return air::herdBufferHasCrossCoreDependence(h, opnd);
+  }
   /// Set when emit() made a device that cannot be used, with the reason.
   std::optional<std::string> emitFailure;
   /// The sequence runs the launch more than once: a core reports when it
@@ -2112,8 +2130,7 @@ std::optional<std::string> Lowering::analyzeCores() {
               if (H2.inst == H.inst && H2.op != herd)
                 for (auto [x, y] : H2.l1)
                   users += y == outer;
-            if (outer && users == 0 &&
-                !air::herdBufferHasCrossCoreDependence(herd, outer))
+            if (outer && users == 0 && !crossCore(herd, outer))
               if ((a = allocOf(outer)))
                 c.argOf[a] = ba;
           }
@@ -2278,7 +2295,12 @@ std::optional<std::string> Lowering::analyzeCores() {
           llvm::SetVector<Block *> blocks;
           for (auto op : r.ops)
             blocks.insert(blockOf[op]);
-          r.oneBlock = blocks.size() == 1;
+          // (the ops the DMA follows, in one block)
+          r.oneBlock = true;
+          for (unsigned i : r.bdOps)
+            r.oneBlock &= blockOf[r.ops[i]] == blockOf[r.ops[r.bdOps[0]]];
+          if (!r.bdOps.empty())
+            r.bdBlock = blockOf[r.ops[r.bdOps[0]]];
           // Over several blocks, with several slots no block is inside
           // another (a turn may run on from one block into the next, as the
           // DMA's BDs do), and the patterns repeat with the slots.
@@ -2546,6 +2568,13 @@ std::optional<std::string> Lowering::analyzeShim() {
         if (getElementTypeOrSelf(base->type) !=
             getElementTypeOrSelf(outerOperand.getType()))
           return fail("host view of another element type");
+        if (op->hasAttr("air.direct_phantom")) {
+          t.phantom = true;
+          t.offset = 0;
+          t.bdDims = {Dim{1, 1}};
+          m.tasks.push_back(t);
+          return;
+        }
         auto bt = cast<BaseMemRefType>(op.getMemref().getType());
         // Dimensions, outermost first: launch ids, enclosing loops, the
         // pattern.
@@ -2864,7 +2893,7 @@ std::optional<std::string> Lowering::analyzeShim() {
   // within a loop they would interleave, which one task per op cannot.
   llvm::StringMap<SmallVector<Operation *>> opsOf;
   for (auto &[op, env] : sites)
-    if (auto sb = subOf(op, env))
+    if (auto sb = subOf(op, env); sb && !op->hasAttr("air.direct_phantom"))
       opsOf[internSub(*sb)].push_back(op);
   for (auto &[k, ops] : opsOf) {
     if (ops.size() < 2)
@@ -3015,6 +3044,12 @@ std::optional<std::string> Lowering::analyzeStreams() {
     if (!subs[k].from.empty()) {
       Sub b = subs[k];
       b.from.clear();
+      // On a one-element bundle, with or without indices: one subchannel.
+      air::ChannelOp d = chanDecl.lookup(b.ch);
+      if (d && llvm::all_of(d.getSize(), [](Attribute a) {
+            return cast<IntegerAttr>(a).getInt() == 1;
+          }))
+        b.idx.clear();
       sendersOf[b.key()].push_back(k);
     }
   for (auto &[k, rl] : m.recvLevel) {
@@ -3030,13 +3065,23 @@ std::optional<std::string> Lowering::analyzeStreams() {
       sender.idx.push_back(sz == 1 ? 0 : r.idx[d]);
     }
     std::string sk = sender.key();
-    // A sender written without indices on a one-element bundle.
+    // On a one-element bundle, a sender written without indices, or a
+    // receiver written without them.
+    auto known = [&](const std::string &x) {
+      return m.sendLevel.count(x) || sendersOf.count(x);
+    };
     bool allZero = llvm::all_of(sender.idx, [](int64_t i) { return i == 0; });
     std::string bare = Sub{r.ch, {}, r.inst, ""}.key();
-    if (!m.sendLevel.count(sk) && !sendersOf.count(sk) && allZero &&
-        (m.sendLevel.count(bare) || sendersOf.count(bare)))
+    Sub zeros{r.ch, SmallVector<int64_t, 2>(size.size(), 0), r.inst, ""};
+    bool one = llvm::all_of(
+        size, [](Attribute a) { return cast<IntegerAttr>(a).getInt() == 1; });
+    if (!known(sk) && allZero && known(bare))
       sk = bare;
+    else if (!known(sk) && r.idx.empty() && one && known(zeros.key()))
+      sk = zeros.key();
     // Several senders, each its own stream to the receiver.
+    if (one && sendersOf.count(bare))
+      sk = bare;
     if (auto it = sendersOf.find(sk); it != sendersOf.end()) {
       for (StringRef t : it->second) {
         m.streams[t].push_back(k);
@@ -3095,6 +3140,14 @@ std::optional<std::string> Lowering::analyzeStreams() {
                           return c && *c == 0;
                         });
   };
+  // A launch run several times lowers to one device: its streams in an
+  // order no run's program order changes.
+  if (reruns) {
+    auto v = m.streams.takeVector();
+    llvm::stable_sort(v, [](auto &a, auto &b) { return a.first < b.first; });
+    for (auto &x : v)
+      m.streams.insert(std::move(x));
+  }
   llvm::StringMap<int> autoIds;
   for (auto &[k, rs] : m.streams) {
     air::ChannelOp decl = chanDecl.lookup(subs[k].ch);
@@ -3177,23 +3230,26 @@ std::optional<std::string> Lowering::place() {
     return order;
   };
 
-  // Core ends. A core with more drains than channels sends its packet
-  // drains, each one turn of BDs in one block, on one channel.
+  // Core ends. A core with more rings in a direction than channels moves
+  // its packet streams, each one turn of BDs in one block, on one channel.
   {
-    llvm::MapVector<unsigned, SmallVector<unsigned>> drainsOf;
+    llvm::MapVector<std::pair<unsigned, int>, SmallVector<unsigned>> drainsOf;
     for (auto [ri, r] : llvm::enumerate(m.rings))
-      if (!r.fill)
-        drainsOf[r.core].push_back(ri);
+      drainsOf[{r.core, r.fill ? 0 : 1}].push_back(ri);
     for (auto &[core, ds] : drainsOf) {
       if (ds.size() <= 2)
         continue;
       SmallVector<unsigned> pk;
       for (unsigned ri : ds) {
         Ring &r = m.rings[ri];
-        if (m.packetEnds.contains(r.sub) && r.relayOf < 0 && r.oneBlock &&
-            r.period == r.bdOps.size())
+        if (m.packetEnds.contains(r.sub) && r.relayOf < 0 && !r.relayed &&
+            r.oneBlock && r.period == r.bdOps.size())
           pk.push_back(ri);
       }
+      // (those of one block: the channel takes their BDs in its order)
+      llvm::erase_if(pk, [&](unsigned ri) {
+        return m.rings[ri].bdBlock != m.rings[pk.front()].bdBlock;
+      });
       if (pk.size() < 2)
         continue;
       for (unsigned ri : ArrayRef(pk).drop_front())
@@ -3218,7 +3274,7 @@ std::optional<std::string> Lowering::place() {
       continue;
     r.ch = m.rings[r.mergedInto].ch;
     Core &c = m.cores[r.core];
-    m.src[r.sub] = Port{(int)c.col, (int)c.row, r.ch};
+    (r.fill ? m.dst : m.src)[r.sub] = Port{(int)c.col, (int)c.row, r.ch};
   }
   for (Core &c : m.cores)
     if (2 * c.ringIdx.size() > tm.getNumLocks(c.col, c.row))
@@ -3368,40 +3424,69 @@ std::optional<std::string> Lowering::place() {
   }
 
   // Shim ends: the column of the memtile at the other end, or the nearest.
-  auto &used = res.shim; // (col, dir) -> count
-  for (ShimTask &t : m.tasks) {
-    auto &ports = t.isPut ? m.src : m.dst;
-    if (ports.count(t.sub))
-      continue;
-    int pref = 0;
-    for (StringRef o : partners[((t.isPut ? "s:" : "r:") + t.sub)]) {
-      auto &other = t.isPut ? m.dst : m.src;
-      if (auto it = other.find(o); it != other.end())
-        pref = it->second.col;
-    }
-    Port p;
-    bool packet = t.isPut && m.packetEnds.contains(t.sub);
-    for (int c : byDistance(pref)) {
-      if (!tm.isShimNOCTile(c, 0))
-        continue;
-      int &n = used[{c, t.isPut ? 1 : 0}];
-      if (n < 2) {
-        p = Port{c, 0, n++};
-        if (packet)
-          res.packetShim[c].push_back(p.ch);
-        break;
+  // Packet streams may share a channel; when the channels run out, they
+  // take theirs after the others.
+  auto savedShim = res.shim;
+  auto savedPacket = res.packetShim;
+  auto savedSrc = m.src, savedDst = m.dst;
+  auto assign = [&](bool packetsLast) -> bool {
+    auto &used = res.shim; // (col, dir) -> count
+    // (in reruns, in an order of their subchannels, as for the streams)
+    SmallVector<ShimTask *> order;
+    for (ShimTask &t : m.tasks)
+      order.push_back(&t);
+    if (reruns)
+      llvm::stable_sort(order, [](ShimTask *a, ShimTask *b) {
+        return std::make_pair(a->isPut, a->sub) <
+               std::make_pair(b->isPut, b->sub);
+      });
+    for (int pass = 0; pass < 2; ++pass)
+      for (ShimTask *tp : order) {
+        ShimTask &t = *tp;
+        bool packet = t.isPut && m.packetEnds.contains(t.sub);
+        if (packetsLast ? (packet != (pass == 1)) : pass == 1)
+          continue;
+        auto &ports = t.isPut ? m.src : m.dst;
+        if (ports.count(t.sub))
+          continue;
+        int pref = 0;
+        for (StringRef o : partners[((t.isPut ? "s:" : "r:") + t.sub)]) {
+          auto &other = t.isPut ? m.dst : m.src;
+          if (auto it = other.find(o); it != other.end())
+            pref = it->second.col;
+        }
+        Port p;
+        for (int c : byDistance(pref)) {
+          if (!tm.isShimNOCTile(c, 0))
+            continue;
+          int &n = used[{c, t.isPut ? 1 : 0}];
+          if (n < 2) {
+            p = Port{c, 0, n++};
+            if (packet)
+              res.packetShim[c].push_back(p.ch);
+            break;
+          }
+        }
+        // A packet stream may share a channel with other packet streams.
+        for (int c : byDistance(pref)) {
+          if (p.valid() || !packet || res.packetShim[c].empty())
+            continue;
+          p = Port{c, 0, res.packetShim[c].front()};
+        }
+        if (!p.valid())
+          return false;
+        ports[t.sub] = p;
+        m.shimAlloc[t.sub] = "air_" + t.sub;
       }
-    }
-    // A packet stream may share a channel with other packet streams.
-    for (int c : byDistance(pref)) {
-      if (p.valid() || !packet || res.packetShim[c].empty())
-        continue;
-      p = Port{c, 0, res.packetShim[c].front()};
-    }
-    if (!p.valid())
+    return true;
+  };
+  if (!assign(false)) {
+    res.shim = savedShim;
+    res.packetShim = savedPacket;
+    m.src = savedSrc;
+    m.dst = savedDst;
+    if (!assign(true))
       return std::string("out of shim DMA channels");
-    ports[t.sub] = p;
-    m.shimAlloc[t.sub] = "air_" + t.sub;
   }
   return std::nullopt;
 }
@@ -3649,8 +3734,7 @@ std::string Lowering::emit() {
       for (auto [arg, opnd] : H.l1)
         herdsOf[opnd].insert(H.op);
     for (auto &[opnd, hs] : herdsOf)
-      if (hs.size() > 1 || air::herdBufferHasCrossCoreDependence(
-                               cast<air::HerdOp>(hs.front()), opnd)) {
+      if (hs.size() > 1 || crossCore(cast<air::HerdOp>(hs.front()), opnd)) {
         OpBuilder::InsertionGuard g(b);
         b.setInsertionPointToStart(&dev.getRegion().front());
         sharedL1[opnd] =
@@ -3785,7 +3869,16 @@ std::string Lowering::emit() {
 
   // Shim allocations and flows.
   llvm::StringSet<> allocated;
-  for (ShimTask &t : m.tasks) {
+  SmallVector<ShimTask *> allocOrder;
+  for (ShimTask &t : m.tasks)
+    allocOrder.push_back(&t);
+  if (reruns)
+    llvm::stable_sort(allocOrder, [](ShimTask *a, ShimTask *b) {
+      return std::make_pair(a->isPut, a->sub) <
+             std::make_pair(b->isPut, b->sub);
+    });
+  for (ShimTask *tp : allocOrder) {
+    ShimTask &t = *tp;
     if (!allocated.insert(t.sub).second)
       continue;
     bool mm2s = t.isPut;
@@ -4410,6 +4503,10 @@ std::string Lowering::emit() {
                           [&](auto &x) { return channelOf(*x.second) == ch; });
     };
     for (ShimTask &t : m.tasks) {
+      if (t.phantom) {
+        taskOps.push_back(AIEX::DMAConfigureTaskForOp());
+        continue;
+      }
       if (t.issueId >= 0) {
         auto task = AIEX::DMAConfigureTaskForOp::create(
             b, loc, idx, FlatSymbolRefAttr::get(ctx, m.shimAlloc[t.sub]), true,
@@ -4595,6 +4692,57 @@ std::string Lowering::emit() {
   return segName.str();
 }
 
+/// In a herd: a buffer received on one channel in a block of a branch on
+/// data and sent on another, where another block of the branch receives the
+/// first channel into a buffer of its own. The receive's buffer is then
+/// shared across the branch, so the send takes a copy of its own, as with
+/// air-to-aie.
+void splitRelays(air::HerdOp herd) {
+  SmallVector<std::pair<air::ChannelGetOp, air::ChannelPutOp>> todo;
+  herd.walk([&](air::ChannelGetOp get) {
+    Operation *br = get->getParentOp();
+    while (br && br != herd && !isa<scf::IfOp, scf::IndexSwitchOp>(br))
+      br = br->getParentOp();
+    if (!br || br == herd)
+      return;
+    bool elsewhere = false;
+    for (Region &rg : br->getRegions())
+      if (!rg.isAncestor(get->getParentRegion()))
+        rg.walk([&](air::ChannelGetOp o) {
+          elsewhere |= o.getChanName() == get.getChanName() &&
+                       o.getMemref() != get.getMemref();
+        });
+    if (!elsewhere)
+      return;
+    for (Operation *u : get.getMemref().getUsers())
+      if (auto put = dyn_cast<air::ChannelPutOp>(u))
+        if (put->getBlock() == get->getBlock() &&
+            put.getChanName() != get.getChanName() &&
+            put.getMixedOffsets().empty())
+          todo.push_back({get, put});
+  });
+  for (auto [get, put] : todo) {
+    auto ty = dyn_cast<MemRefType>(get.getMemref().getType());
+    if (!ty || ty.getRank() != 1 || !ty.hasStaticShape())
+      continue;
+    OpBuilder b(put);
+    Location loc = put.getLoc();
+    Value copy = memref::AllocOp::create(b, loc, ty);
+    Value c0 = arith::ConstantIndexOp::create(b, loc, 0);
+    Value n = arith::ConstantIndexOp::create(b, loc, ty.getNumElements());
+    Value c1 = arith::ConstantIndexOp::create(b, loc, 1);
+    auto f = scf::ForOp::create(b, loc, c0, n, c1);
+    {
+      OpBuilder::InsertionGuard g(b);
+      b.setInsertionPointToStart(f.getBody());
+      Value v = memref::LoadOp::create(b, loc, get.getMemref(),
+                                       ValueRange{f.getInductionVar()});
+      memref::StoreOp::create(b, loc, v, copy, ValueRange{f.getInductionVar()});
+    }
+    put.getSrcMutable().assign(copy);
+  }
+}
+
 /// Inside `region` (an air.launch or air.segment body): uses of its
 /// arguments whose operands have known values become constants, and the
 /// branches those values decide are replaced by the ops of the branch taken.
@@ -4632,6 +4780,59 @@ void specialize(Operation *hier) {
       auto t = takenBlock(op, Env());
       if (!t)
         continue;
+      // A segment's memtile transfers are the device's in every run: when
+      // the block taken has none, another block's stand in (their channels
+      // wait for data this run does not send).
+      auto hasChannels = [](Block *blk) {
+        return blk && blk->walk([](air::ChannelInterface) {
+                           return WalkResult::interrupt();
+                         })
+                          .wasInterrupted();
+      };
+      if (isa<air::SegmentOp>(hier) && !hasChannels(*t) &&
+          llvm::all_of(op->getResultTypes(),
+                       [](Type ty) { return isa<air::AsyncTokenType>(ty); }))
+        for (Region &rg : op->getRegions())
+          if (!rg.empty() && hasChannels(&rg.front())) {
+            t = &rg.front();
+            break;
+          }
+      // A launch's host transfers in the blocks not taken stay as
+      // stand-ins: their shim channels and flows are the device's in every
+      // run, though this run moves no data on them.
+      if (isa<air::LaunchOp>(hier)) {
+        OpBuilder pb(op);
+        for (Region &rg : op->getRegions())
+          for (Block &blk : rg) {
+            if (*t == &blk)
+              continue;
+            blk.walk([&](air::ChannelInterface ch) {
+              auto arg = dyn_cast<BlockArgument>(ch.getMemref());
+              if (!arg || arg.getOwner() != &body)
+                return;
+              SmallVector<Value> idx;
+              for (Value i : ch.getIndices()) {
+                auto x = evalIndex(i, Env());
+                if (!x)
+                  return;
+                idx.push_back(
+                    arith::ConstantIndexOp::create(pb, op->getLoc(), *x));
+              }
+              Operation *ph;
+              if (isa<air::ChannelPutOp>(ch.getOperation()))
+                ph = air::ChannelPutOp::create(
+                    pb, op->getLoc(), TypeRange(), ValueRange(),
+                    ch.getChanName(), idx, ch.getMemref(), ValueRange(),
+                    ValueRange(), ValueRange());
+              else
+                ph = air::ChannelGetOp::create(
+                    pb, op->getLoc(), TypeRange(), ValueRange(),
+                    ch.getChanName(), idx, ch.getMemref(), ValueRange(),
+                    ValueRange(), ValueRange());
+              ph->setAttr("air.direct_phantom", pb.getUnitAttr());
+            });
+          }
+      }
       if (*t) {
         Operation *yield = (*t)->getTerminator();
         for (auto [r, y] : llvm::zip(op->getResults(), yield->getOperands()))
@@ -4650,6 +4851,9 @@ void specialize(Operation *hier) {
   if (isa<air::LaunchOp>(hier))
     for (auto sg : llvm::to_vector(body.getOps<air::SegmentOp>()))
       specialize(sg);
+  if (isa<air::SegmentOp>(hier))
+    for (auto h : llvm::to_vector(body.getOps<air::HerdOp>()))
+      splitRelays(h);
 }
 
 struct AIRToAIEDirectPass
@@ -4882,6 +5086,17 @@ struct AIRToAIEDirectPass
           op.print(os, state);
       return t;
     };
+    // Which L1 herd operands pass data between cores, from the loop's
+    // launch itself: every run must lower them alike.
+    llvm::StringMap<bool> hint;
+    launch.walk([&](air::HerdOp h) {
+      if (!h.getSymName())
+        return;
+      for (auto [i, o] : llvm::enumerate(h.getKernelOperands()))
+        if (auto ty = dyn_cast<MemRefType>(o.getType()); ty && air::isL1(ty))
+          hint[h.getSymName()->str() + "#" + std::to_string(i)] =
+              air::herdBufferHasCrossCoreDependence(h, o);
+    });
     OpBuilder b(loop);
     // The induction variable's values, made for the iterations' launches.
     SmallVector<Operation *> made;
@@ -4905,6 +5120,7 @@ struct AIRToAIEDirectPass
       Lowering l(module, inst, dev, clOutputElf, clStackSize, clEmitWhileLoop,
                  /*shared=*/true);
       l.reruns = true;
+      l.crossCoreHint = hint;
       if (auto r = l.analyze()) {
         inst.erase();
         why = "loop iteration " + std::to_string(k) + ": " + *r;
