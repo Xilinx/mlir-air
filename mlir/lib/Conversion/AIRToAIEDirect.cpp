@@ -393,8 +393,11 @@ struct Pattern {
   int64_t offset = 0;
   int64_t len = 0;
   SmallVector<Dim> dims;
+  /// Per dim, elements of padding before and after (memtile sends only);
+  /// empty for none.
+  SmallVector<std::pair<int64_t, int64_t>> pads;
   bool operator==(const Pattern &o) const {
-    return offset == o.offset && len == o.len &&
+    return offset == o.offset && len == o.len && pads == o.pads &&
            llvm::equal(dims, o.dims, [](const Dim &x, const Dim &y) {
              return x.size == y.size && x.stride == y.stride;
            });
@@ -417,7 +420,14 @@ std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
     return std::nullopt;
   offs.insert(offs.begin(), sizes.size() - offs.size(),
               OpFoldResult(Builder(op.getContext()).getIndexAttr(0)));
-  for (auto [o, s, st] : llvm::zip(offs, sizes, op.getMixedStrides())) {
+  // A stride-0 outermost dim (a repeat) is dropped, as air-to-aie does.
+  auto strides = op.getMixedStrides();
+  unsigned first = 0;
+  if (sizes.size() > 1 && getConstantIntValue(strides[0]) == 0)
+    first = 1;
+  for (auto [o, s, st] : llvm::zip(ArrayRef(offs).drop_front(first),
+                                   ArrayRef(sizes).drop_front(first),
+                                   ArrayRef(strides).drop_front(first))) {
     auto cs = getConstantIntValue(s), cst = getConstantIntValue(st);
     if (!cs || !cst)
       return std::nullopt;
@@ -429,6 +439,25 @@ std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
     p.offset += *ov * *cst;
     p.len *= *cs;
     dims.push_back({*cs, *cst});
+  }
+  // Padding: the dims stay as written, each sent with its padding.
+  auto before = op->getAttrOfType<DenseI32ArrayAttr>("pad_before");
+  auto after = op->getAttrOfType<DenseI32ArrayAttr>("pad_after");
+  if (before || after) {
+    if (!before || !after || before.size() != (int64_t)sizes.size() ||
+        after.size() != (int64_t)sizes.size())
+      return std::nullopt;
+    p.len = 1;
+    for (auto [i, d] : llvm::enumerate(dims)) {
+      int64_t pb = before[first + i], pa = after[first + i];
+      // A dim of one element and no padding changes nothing.
+      if (d.size == 1 && pb == 0 && pa == 0)
+        continue;
+      p.dims.push_back(d);
+      p.pads.push_back({pb, pa});
+      p.len *= d.size + pb + pa;
+    }
+    return p;
   }
   p.dims = simplify(dims);
   // A single contiguous run needs no dims.
@@ -452,6 +481,25 @@ std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
     ++i;
   }
   return p;
+}
+
+/// Whether `p` visits every element of a buffer of `n` elements exactly
+/// once: offset 0, and its dims, smallest stride first, each stepping over
+/// all the smaller ones.
+bool coversOnce(const Pattern &p, int64_t n) {
+  if (p.len != n || p.offset != 0)
+    return false;
+  if (p.dims.empty())
+    return true;
+  SmallVector<Dim> ds(p.dims);
+  llvm::sort(ds, [](Dim a, Dim b) { return a.stride < b.stride; });
+  int64_t span = 1;
+  for (Dim d : ds) {
+    if (d.stride != span)
+      return false;
+    span *= d.size;
+  }
+  return span == n;
 }
 
 /// A tile BD dim of stride 0 repeats data; air-to-aie drops such a dim, so
@@ -625,6 +673,11 @@ struct Ring {
   /// is acquired. Ops of the flattened block the ring runs in.
   SmallVector<Operation *> anchors;
   int ch = -1;
+  /// A relay: the fill ring whose slots this drain ring sends on, the core
+  /// using them for nothing else. The core hands each slot over (taking the
+  /// fill's lock, giving the drain's); the drain frees it for the fill.
+  int relayOf = -1;
+  bool relayed = false; // a fill ring a drain ring relays
 };
 
 /// Where a stream end is: a tile and a DMA channel on it.
@@ -661,6 +714,8 @@ struct Model {
   SmallVector<Core> cores;
   std::vector<Ring> rings;
   std::vector<ShimTask> tasks;
+  /// Senders of packet streams: their packet ids.
+  llvm::StringMap<int> pktId;
   /// Streams: sender subchannel to its receivers.
   llvm::MapVector<StringRef, SmallVector<StringRef>> streams;
   llvm::StringMap<Port> src, dst; // the DMA port of each end
@@ -758,18 +813,64 @@ LogicalResult flatten(Block &blk, const Env &env,
   return success();
 }
 
-/// A host buffer as a function argument and an element offset into it: the
-/// argument itself, or a contiguous view of it (casts, static subviews,
-/// reinterpret casts and reshapes, maybe through air.execute).
-std::optional<std::pair<BlockArgument, int64_t>> hostBase(Value v,
-                                                          func::FuncOp f) {
+/// The buffers a function allocates and returns (not its arguments, nor
+/// views of them), in the order it returns them.
+SmallVector<Value> returnedAllocs(func::FuncOp f) {
+  SmallVector<Value> rs;
+  for (Value v : f.getBody().front().getTerminator()->getOperands()) {
+    Value w = v;
+    while (auto r = dyn_cast<OpResult>(w)) {
+      if (auto e = dyn_cast<air::ExecuteOp>(r.getOwner())) {
+        if (r.getResultNumber() == 0)
+          break;
+        w = e.getBody().getTerminator()->getOperand(r.getResultNumber() - 1);
+        continue;
+      }
+      if (isa<ViewLikeOpInterface>(r.getOwner())) {
+        w = r.getOwner()->getOperand(0);
+        continue;
+      }
+      break;
+    }
+    if (w.getDefiningOp<memref::AllocOp>() && !llvm::is_contained(rs, v))
+      rs.push_back(v);
+  }
+  return rs;
+}
+
+/// The runtime sequence's arguments: the function's, then the buffers it
+/// allocates and returns.
+SmallVector<Type> hostArgTypes(func::FuncOp f) {
+  SmallVector<Type> ts(f.getArgumentTypes());
+  for (Value v : returnedAllocs(f))
+    ts.push_back(v.getType());
+  return ts;
+}
+
+/// A host buffer: which runtime sequence argument (a function argument, or a
+/// buffer the function allocates and returns, after the arguments) and an
+/// element offset into it.
+struct HostRef {
+  unsigned index;
+  Type type;
+  int64_t offset;
+};
+
+/// The host buffer `v` is: an argument, a returned allocation, or a
+/// contiguous view of one (casts, static subviews, reinterpret casts and
+/// reshapes, maybe through air.execute).
+std::optional<HostRef> hostBase(Value v, func::FuncOp f) {
   int64_t off = 0;
   bool absolute = false; // a reinterpret cast fixed the offset from the base
+  SmallVector<Value> allocs = returnedAllocs(f);
   while (true) {
+    for (auto [i, r] : llvm::enumerate(allocs))
+      if (r == v)
+        return HostRef{(unsigned)(f.getNumArguments() + i), v.getType(), off};
     if (auto a = dyn_cast<BlockArgument>(v)) {
       if (a.getOwner() != &f.getBody().front())
         return std::nullopt;
-      return std::make_pair(a, off);
+      return HostRef{a.getArgNumber(), a.getType(), off};
     }
     Operation *d = v.getDefiningOp();
     if (!d)
@@ -827,7 +928,8 @@ std::optional<std::pair<BlockArgument, int64_t>> hostBase(Value v,
 /// an air.execute of such ops).
 bool isHostView(Operation *op) {
   if (isa<memref::SubViewOp, memref::CastOp, memref::ReinterpretCastOp,
-          memref::CollapseShapeOp, memref::ExpandShapeOp>(op))
+          memref::CollapseShapeOp, memref::ExpandShapeOp, memref::AllocOp,
+          memref::DeallocOp>(op))
     return true;
   if (auto e = dyn_cast<air::ExecuteOp>(op))
     return llvm::all_of(e.getBody().without_terminator(),
@@ -849,6 +951,9 @@ struct Reserve {
   llvm::DenseMap<std::pair<int, int>, int> shim; // (col, dir) -> channels
   std::map<std::pair<int, int>, int> locks;      // tile -> next lock id
   std::string prefix;                            // for buffer names
+  int nextPktId = 0;
+  /// Shim MM2S channels packet streams send on, per column.
+  std::map<int, SmallVector<int>> packetShim;
 };
 
 class Lowering {
@@ -1055,6 +1160,10 @@ std::optional<std::string> Lowering::analyze() {
 }
 
 std::optional<std::string> Lowering::analyzeStructure() {
+  // Returned buffers follow the arguments of the runtime sequence.
+  for (Type t : m.func.getResultTypes())
+    if (!isa<MemRefType>(t))
+      return std::string("function returns a non-buffer");
   // A send repeated air.refeed_count times is not lowered here.
   WalkResult rf = m.launch.walk([&](Operation *op) {
     if (auto c = op->getAttrOfType<IntegerAttr>("air.refeed_count"))
@@ -1067,6 +1176,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
   for (auto ch : module.getOps<air::ChannelOp>()) {
     if (ch.getChannelType() != "npu_dma_stream" &&
         ch.getChannelType() != "dma_stream" &&
+        ch.getChannelType() != "npu_dma_packet" &&
         ch.getChannelType() != "npu_cascade")
       return "channel type " + ch.getChannelType().str();
     chanDecl[ch.getSymName()] = ch;
@@ -1292,8 +1402,12 @@ std::optional<std::string> Lowering::analyzeStructure() {
   WalkResult cw = m.func.walk([&](air::ChannelInterface op) {
     if (!chanDecl.count(op.getChanName()))
       return WalkResult::interrupt();
-    if (op->hasAttr("pad_before") || op->hasAttr("pad_after") ||
-        op->hasAttr("packet_id") || op->hasAttr("packet_ids"))
+    // Padding is a memtile send's (the memtile DMA pads).
+    bool padded = op->hasAttr("pad_before") || op->hasAttr("pad_after");
+    if (padded && (levelOf(op) != Level::L2 ||
+                   !isa<air::ChannelPutOp>(op.getOperation())))
+      return WalkResult::interrupt();
+    if (op->hasAttr("packet_id") || op->hasAttr("packet_ids"))
       return WalkResult::interrupt();
     return WalkResult::advance();
   });
@@ -1583,15 +1697,17 @@ std::optional<std::string> Lowering::analyzeCores() {
           auto a = allocOf(op.getMemref());
           if (!a || !herd->isAncestor(a))
             return "@" + k.str() + " core buffer not allocated in the herd";
-          if (r.fill) {
-            if (!op.getMixedSizes().empty())
-              return "@" + k.str() + " core fill with an access pattern";
-          } else {
+          {
             auto p = bdPattern(op, c.env);
             if (!p)
-              return "@" + k.str() + " core put pattern not constant";
+              return "@" + k.str() + " core access pattern not constant";
             if (hasZeroStride(*p))
               return "@" + k.str() + " core BD with a stride-0 dim";
+            // A fill writes its whole slot (maybe in another order), so that
+            // each get hands the core a full buffer.
+            if (r.fill &&
+                !coversOnce(*p, cast<MemRefType>(a.getType()).getNumElements()))
+              return "@" + k.str() + " core fill of part of a buffer";
             r.pats.push_back(*p);
           }
           r.ops.push_back(op);
@@ -1723,20 +1839,72 @@ std::optional<std::string> Lowering::analyzeCores() {
             pit->second = edge;
             r.anchors.push_back(flats[blk][edge]);
           }
+          // Uses of a sent slot after its last put in the block run on as
+          // the DMA reads it, as with air-to-aie; the next acquire waits for
+          // the DMA.
+          llvm::DenseMap<std::pair<Operation *, Block *>, unsigned> lastPut;
+          for (auto [vi, op] : llvm::enumerate(r.ops)) {
+            auto [blk, at] = pos[op];
+            unsigned &lp = lastPut[{r.bufs[vi].getOperation(), blk}];
+            lp = std::max(lp, at);
+          }
           for (auto a : ArrayRef(r.bufs).take_front(r.slots))
-            for (auto u : usesOf[a])
-              if (!served.count(u))
-                return "@" + k.str() +
-                       (r.fill ? " slot used before its get"
-                               : " slot used after its put");
+            for (auto u : usesOf[a]) {
+              if (served.count(u))
+                continue;
+              if (!r.fill) {
+                auto it = lastPut.find({a.getOperation(), u.first});
+                if (it != lastPut.end() && u.second > it->second)
+                  continue;
+              }
+              return "@" + k.str() +
+                     (r.fill ? " slot used before its get"
+                             : " slot used after its put");
+            }
         }
-        // A buffer belongs to one ring at most.
-        llvm::SmallPtrSet<Operation *, 8> seen;
-        for (auto &[_, ri] : c.ringIdx)
-          for (auto a :
-               ArrayRef(m.rings[ri].bufs).take_front(m.rings[ri].slots))
-            if (!seen.insert(a).second)
+        // A buffer belongs to one ring at most, but for a relay: a fill ring
+        // and a drain ring over the same slots in the same order, which the
+        // core uses for nothing but those gets and puts.
+        llvm::DenseMap<Operation *, unsigned> ringOfBuf;
+        for (auto &[_, ri] : c.ringIdx) {
+          Ring &r = m.rings[ri];
+          for (auto a : ArrayRef(r.bufs).take_front(r.slots)) {
+            auto [it, fresh] = ringOfBuf.try_emplace(a, ri);
+            if (fresh)
+              continue;
+            Ring &o = m.rings[it->second];
+            Ring &f = r.fill ? r : o, &d = r.fill ? o : r;
+            unsigned di = r.fill ? it->second : ri;
+            unsigned fi = r.fill ? ri : it->second;
+            if (f.fill == d.fill || f.slots != d.slots ||
+                !llvm::equal(ArrayRef(f.bufs).take_front(f.slots),
+                             ArrayRef(d.bufs).take_front(d.slots)))
               return std::string("core buffer in two rings");
+            for (auto b : ArrayRef(f.bufs).take_front(f.slots)) {
+              SmallVector<Value> vs{b.getResult()};
+              if (auto e = dyn_cast<air::ExecuteOp>(b->getParentOp()))
+                for (Value res : e.getResults())
+                  vs.push_back(res);
+              for (unsigned i = 0; i < vs.size(); ++i)
+                for (Operation *u : vs[i].getUsers()) {
+                  if (isa<ViewLikeOpInterface>(u)) {
+                    for (Value v : u->getResults())
+                      vs.push_back(v);
+                    continue;
+                  }
+                  if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u))
+                    continue;
+                  if (!llvm::is_contained(f.ops, u) &&
+                      !llvm::is_contained(d.ops, u))
+                    return std::string("core buffer in two rings");
+                }
+            }
+            d.relayOf = fi;
+            f.relayed = true;
+            (void)di;
+            break;
+          }
+        }
         m.cores.push_back(std::move(c));
       }
     }
@@ -1778,8 +1946,8 @@ std::optional<std::string> Lowering::analyzeShim() {
         auto base = hostBase(outerOperand, m.func);
         if (!base)
           return fail("host buffer not a function argument or a view of one");
-        t.argIndex = base->first.getArgNumber();
-        if (getElementTypeOrSelf(base->first.getType()) !=
+        t.argIndex = base->index;
+        if (getElementTypeOrSelf(base->type) !=
             getElementTypeOrSelf(outerOperand.getType()))
           return fail("host view of another element type");
         auto bt = cast<BaseMemRefType>(op.getMemref().getType());
@@ -1868,7 +2036,7 @@ std::optional<std::string> Lowering::analyzeShim() {
         }
         for (unsigned d = 0; d < sizes.size(); ++d)
           inner.push_back({sizes[d], strides[d]});
-        t.offset = total.base + base->second;
+        t.offset = total.base + base->offset;
         inner = simplify(inner);
         // Hardware limits of a shim BD, the innermost size in 32-bit words.
         int shimCol = 0;
@@ -1895,12 +2063,17 @@ std::optional<std::string> Lowering::analyzeShim() {
           auto stepOk = [&](int64_t f) {
             return inner[i].stride * f * elemBytes / 4 <= stepMax;
           };
+          // The innermost run stays whole 32-bit words.
+          bool innermost = i + 1 == (int)inner.size() && inner[i].stride == 1;
+          auto wordOk = [&](int64_t f) {
+            return !innermost || f * elemBytes % 4 == 0;
+          };
           int64_t f = lim;
-          while (f > 1 && (inner[i].size % f || !stepOk(f)))
+          while (f > 1 && (inner[i].size % f || !stepOk(f) || !wordOk(f)))
             --f;
           if (f <= 1) {
             f = lim;
-            while (f > 1 && inner[i].size % f)
+            while (f > 1 && (inner[i].size % f || !wordOk(f)))
               --f;
           }
           if (f <= 1)
@@ -2187,6 +2360,17 @@ std::optional<std::string> Lowering::analyzeStreams() {
     if (rs.size() > 1 && sl == Level::L1)
       return "@" + s.str() + " broadcast from a core";
   }
+  // Packet streams carry an id, unique in the device, which the BDs at both
+  // ends name.
+  for (auto &[k, rs] : m.streams) {
+    air::ChannelOp decl = chanDecl.lookup(subs[k].ch);
+    if (!decl || decl.getChannelType() != "npu_dma_packet")
+      continue;
+    int id = res.nextPktId++;
+    m.pktId[k] = id;
+    for (StringRef r : rs)
+      m.pktId[r] = id;
+  }
   return std::nullopt;
 }
 
@@ -2380,14 +2564,23 @@ std::optional<std::string> Lowering::place() {
         pref = it->second.col;
     }
     Port p;
+    bool packet = t.isPut && m.pktId.count(t.sub);
     for (int c : byDistance(pref)) {
       if (!tm.isShimNOCTile(c, 0))
         continue;
       int &n = used[{c, t.isPut ? 1 : 0}];
       if (n < 2) {
         p = Port{c, 0, n++};
+        if (packet)
+          res.packetShim[c].push_back(p.ch);
         break;
       }
+    }
+    // A packet stream may share a channel with other packet streams.
+    for (int c : byDistance(pref)) {
+      if (p.valid() || !packet || res.packetShim[c].empty())
+        continue;
+      p = Port{c, 0, res.packetShim[c].front()};
     }
     if (!p.valid())
       return std::string("out of shim DMA channels");
@@ -2415,6 +2608,7 @@ struct DmaChain {
     bool acqDisabled = false;
   };
   SmallVector<Bd> bds;
+  int pktId = -1; // a sender of a packet stream: its BDs' packet id
 };
 
 void emitChains(OpBuilder &b, Location loc, Region &region,
@@ -2442,17 +2636,31 @@ void emitChains(OpBuilder &b, Location loc, Region &region,
           b, loc, bd.acq, AIE::LockAction::AcquireGreaterEqual, bd.acqVal);
       if (bd.acqDisabled)
         acq->setAttr("acq_en", b.getBoolAttr(false));
+      AIE::DMABDOp bdOp;
       if (bd.pat.dims.empty()) {
-        AIE::DMABDOp::create(b, loc, bd.buf, bd.pat.offset, bd.pat.len);
+        bdOp = AIE::DMABDOp::create(b, loc, bd.buf, bd.pat.offset, bd.pat.len);
       } else {
         SmallVector<AIE::BDDimLayoutAttr> dl;
         for (Dim d : bd.pat.dims)
           dl.push_back(
               AIE::BDDimLayoutAttr::get(b.getContext(), d.size, d.stride));
-        AIE::DMABDOp::create(
-            b, loc, bd.buf, bd.pat.offset, bd.pat.len,
-            AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl));
+        if (bd.pat.pads.empty()) {
+          bdOp = AIE::DMABDOp::create(
+              b, loc, bd.buf, bd.pat.offset, bd.pat.len,
+              AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl));
+        } else {
+          SmallVector<AIE::BDPadLayoutAttr> pl;
+          for (auto [pb, pa] : bd.pat.pads)
+            pl.push_back(AIE::BDPadLayoutAttr::get(b.getContext(), pb, pa));
+          bdOp = AIE::DMABDOp::create(
+              b, loc, bd.buf, bd.pat.offset, bd.pat.len,
+              AIE::BDDimLayoutArrayAttr::get(b.getContext(), dl),
+              AIE::BDPadLayoutArrayAttr::get(b.getContext(), pl));
+        }
       }
+      if (ch.pktId >= 0)
+        bdOp.setPacketAttr(
+            AIE::PacketInfoAttr::get(b.getContext(), 0, ch.pktId));
       AIE::UseLockOp::create(b, loc, bd.rel, AIE::LockAction::Release,
                              bd.relVal);
       AIE::NextBDOp::create(b, loc, bdBlocks[(i + 1) % bdBlocks.size()]);
@@ -2590,6 +2798,7 @@ std::string Lowering::emit() {
         c.bds.push_back({mine[0], acqV, bp.buf, theirs[0], acqV, o.second});
       }
     }
+    c.pktId = m.pktId.count(k) ? m.pktId.lookup(k) : -1;
     memChains[e.mem].push_back(std::move(c));
   }
 
@@ -2624,26 +2833,31 @@ std::string Lowering::emit() {
   }
   for (Ring &r : m.rings) {
     AIE::TileOp t = tile(m.cores[r.core].col, m.cores[r.core].row);
-    RingLocks lk{lock(t, r.slots), lock(t, 0)};
+    // A relay's drain takes the slots as the core hands them over, so its
+    // count starts at 0; it frees them to the fill ring.
+    RingLocks lk{lock(t, r.relayOf >= 0 ? 0 : r.slots), lock(t, 0)};
     ringLocks.push_back(lk);
+  }
+  for (auto [ri, r] : llvm::enumerate(m.rings)) {
+    RingLocks lk = ringLocks[ri];
+    Value freed = r.relayOf >= 0 ? ringLocks[r.relayOf].prod : lk.prod;
     DmaChain c{
         r.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, r.ch, {}};
     // One BD per slot when the patterns repeat with the slots (fills write
     // whole buffers).
     unsigned nbd = r.slots;
-    for (unsigned i = r.slots; !r.fill && i < r.pats.size(); ++i)
+    for (unsigned i = r.slots; i < r.pats.size(); ++i)
       if (!(r.pats[i] == r.pats[i - r.slots]))
         nbd = r.bufs.size();
     for (unsigned i = 0; i < nbd; ++i) {
       Value buf = l1Buf[r.core][r.bufs[i]];
       if (r.fill) {
-        Pattern p;
-        p.len = cast<MemRefType>(r.bufs[i].getType()).getNumElements();
-        c.bds.push_back({lk.prod, 1, buf, lk.cons, 1, p});
+        c.bds.push_back({lk.prod, 1, buf, lk.cons, 1, r.pats[i]});
       } else {
-        c.bds.push_back({lk.cons, 1, buf, lk.prod, 1, r.pats[i]});
+        c.bds.push_back({lk.cons, 1, buf, freed, 1, r.pats[i]});
       }
     }
+    c.pktId = m.pktId.count(r.sub) ? m.pktId.lookup(r.sub) : -1;
     coreChains[r.core].push_back(std::move(c));
   }
 
@@ -2663,6 +2877,22 @@ std::string Lowering::emit() {
   }
   for (auto &[s, rs] : m.streams) {
     Port sp = m.src.lookup(s);
+    // A packet stream: one packet flow from its sender to its receivers.
+    if (auto id = m.pktId.find(s); id != m.pktId.end()) {
+      auto pf = AIE::PacketFlowOp::create(b, loc, (uint8_t)id->second, nullptr,
+                                          nullptr);
+      OpBuilder::InsertionGuard g(b);
+      b.setInsertionPointToStart(b.createBlock(&pf.getPorts()));
+      AIE::PacketSourceOp::create(b, loc, tile(sp.col, sp.row),
+                                  AIE::WireBundle::DMA, sp.ch);
+      for (StringRef r : rs) {
+        Port dp = m.dst.lookup(r);
+        AIE::PacketDestOp::create(b, loc, tile(dp.col, dp.row),
+                                  AIE::WireBundle::DMA, dp.ch);
+      }
+      AIE::EndOp::create(b, loc);
+      continue;
+    }
     for (StringRef r : rs) {
       Port dp = m.dst.lookup(r);
       AIE::FlowOp::create(b, loc, tile(sp.col, sp.row), AIE::WireBundle::DMA,
@@ -2770,6 +3000,9 @@ std::string Lowering::emit() {
       Ring &r = m.rings[ri];
       for (auto op : r.ops)
         ringOf[op] = ri;
+      // In a relay the DMAs free and take the slots, not the core.
+      if (r.relayed || r.relayOf >= 0)
+        continue;
       for (Operation *a : r.anchors)
         (r.fill ? releaseAfter : acquireBefore)[a].push_back(
             ringLocks[ri].prod);
@@ -2919,7 +3152,7 @@ std::string Lowering::emit() {
         b, loc, b.getStringAttr(seqName), nullptr, nullptr, nullptr, nullptr);
     OpBuilder::InsertionGuard g(b);
     Block *sb = b.createBlock(&seq.getBody());
-    for (Type t : m.func.getArgumentTypes())
+    for (Type t : hostArgTypes(m.func))
       sb->addArgument(t, loc);
     b.setInsertionPointToEnd(sb);
     // Values the sequence computes from the function's arguments.
@@ -2962,14 +3195,20 @@ std::string Lowering::emit() {
     }
     // The shim task queue depth: tasks in flight per channel.
     constexpr unsigned queueDepth = 4;
+    // Tasks in flight, per shim DMA channel (packet streams may share one).
     llvm::StringMap<std::deque<AIEX::DMAConfigureTaskForOp>> inFlight;
+    auto channelOf = [&](const ShimTask &t) {
+      Port p = t.isPut ? m.src.lookup(t.sub) : m.dst.lookup(t.sub);
+      return (std::to_string(p.col) + (t.isPut ? "m" : "s") +
+              std::to_string(p.ch));
+    };
     SmallVector<AIEX::DMAConfigureTaskForOp> taskOps;
     for (ShimTask &t : m.tasks) {
       // Transfers this task must follow: each, and the tasks before it on
       // its channel, in order, so that each await takes its own task's
       // completion.
       for (unsigned gi : t.after) {
-        auto &gq = inFlight[m.tasks[gi].sub];
+        auto &gq = inFlight[channelOf(m.tasks[gi])];
         auto it = llvm::find(gq, taskOps[gi]);
         if (it == gq.end())
           continue; // already awaited
@@ -2983,7 +3222,7 @@ std::string Lowering::emit() {
             break;
         }
       }
-      auto &q = inFlight[t.sub];
+      auto &q = inFlight[channelOf(t)];
       if (q.size() == queueDepth) {
         auto oldest = q.front();
         q.pop_front();
@@ -3010,6 +3249,9 @@ std::string Lowering::emit() {
         auto bd =
             AIE::DMABDOp::create(b, loc, sb->getArgument(t.argIndex), t.offset,
                                  len, AIE::BDDimLayoutArrayAttr::get(ctx, dl));
+        if (t.isPut)
+          if (auto id = m.pktId.find(t.sub); id != m.pktId.end())
+            bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
         if (t.dynLen) {
           // The run's length as the sequence computes it, in elements.
           OpBuilder::InsertionGuard g4(b);
@@ -3031,7 +3273,7 @@ std::string Lowering::emit() {
     }
     // Drains finish before the sequence ends; every task is freed.
     for (ShimTask &t : m.tasks) {
-      auto &q = inFlight[t.sub];
+      auto &q = inFlight[channelOf(t)];
       while (!q.empty()) {
         auto task = q.front();
         q.pop_front();
@@ -3385,7 +3627,7 @@ struct AIRToAIEDirectPass
           b, loc, b.getStringAttr(fn.getSymName()), nullptr, nullptr, nullptr,
           nullptr);
       Block *msb = b.createBlock(&mainSeq.getBody());
-      for (Type t : fn.getArgumentTypes())
+      for (Type t : hostArgTypes(fn))
         msb->addArgument(t, loc);
       b.setInsertionPointToStart(msb);
       for (const std::string &n : names) {

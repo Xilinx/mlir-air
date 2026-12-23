@@ -1,17 +1,18 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2' | FileCheck %s
 
-// A construct the pass does not lower (here a packet channel) leaves the
+// A construct the pass does not lower (here a module-level global) leaves the
 // module as it was, with the reason as an attribute; aircc then takes the
 // other lowering.
 
-// CHECK: module attributes {air.direct_unsupported = "channel type npu_dma_packet
+// CHECK: module attributes {air.direct_unsupported = "module-level op memref.global
 // CHECK-NOT: aie.device
 // CHECK: air.launch
 // CHECK: air.segment @seg
 // CHECK: air.herd @h
 
 module {
-  air.channel @In [1] {channel_type = "npu_dma_packet"}
+  air.channel @In [1]
+  memref.global "private" @table : memref<4xi32> = dense<0>
   air.channel @ToCore [1, 1]
   air.channel @FromCore [1, 1]
   air.channel @Out [1]
