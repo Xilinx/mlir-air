@@ -54,6 +54,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -94,20 +95,14 @@ def build_module(waves, maxl, cap=None):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    r_zero = k_("router_hy", "router_zero")
-    r_mvm = k_("router_hy", "router_mvm", [i32, i32])
     r_bias = k_("router_hy", "router_bias")
     r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
-    r_slot = k_("router_hy", "router_slot", [i32, i32, i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     K = types.SimpleNamespace(
-        r_zero=r_zero,
-        r_mvm=r_mvm,
         r_bias=r_bias,
         r_topk=r_topk,
-        r_slot=r_slot,
     )
 
     arr = MvmArray(
@@ -360,18 +355,19 @@ def build_module(waves, maxl, cap=None):
                         @h.body
                         def _(tx):
                             p = h.private()
-                            x = air.alloc([D], bf16, scope=p)
-                            blk = air.alloc([CB * RB], bf16, scope=p)
-                            lg = air.alloc([MB.N_LG], f32, scope=p)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 to_ab.get(x)
                                 ab_w.get(blk)
                                 r_bias(blk, lg)
-                                r_zero(lg)
+                                MR.router_zero(lg, E)
                                 for rb in air.sequential(0, A.NRB_R):
                                     for cb in air.sequential(0, NCB_X):
                                         ab_w.get(blk)
-                                        r_mvm(blk, x, lg, rb, cb)
+                                        MR.router_mvm(blk, x, lg, xs, rb, cb)
                                 logits[:] = lg[:]
 
                     # ---- router: each layer's dense weights, then its two
@@ -388,7 +384,7 @@ def build_module(waves, maxl, cap=None):
                         WD,
                         WE,
                         l1,
-                        K,
+                        topk=K.r_topk,
                     )
 
                     # ---- GLU

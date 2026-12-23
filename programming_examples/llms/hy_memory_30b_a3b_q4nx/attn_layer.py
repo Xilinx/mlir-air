@@ -48,6 +48,7 @@ from rope_core import rope_compute  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.06
@@ -105,8 +106,6 @@ def build_module(L):
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
-    r_zero = k_("router_hy", "router_zero")
-    r_mvm = k_("router_hy", "router_mvm", [i32, i32])
     r_bias = k_("router_hy", "router_bias")
     r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
 
@@ -380,17 +379,18 @@ def build_module(L):
                         @h.body
                         def _(tx):
                             p = h.private()
-                            x = air.alloc([D], bf16, scope=p)
-                            blk = air.alloc([CB * RB], bf16, scope=p)
-                            lg = air.alloc([MB.N_LG], f32, scope=p)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             to_ab.get(x)
                             ab_w.get(blk)
                             r_bias(blk, lg)
-                            r_zero(lg)
+                            MR.router_zero(lg, E)
                             for rb in air.sequential(0, NRB_R):
                                 for cb in air.sequential(0, NCB_X):
                                     ab_w.get(blk)
-                                    r_mvm(blk, x, lg, rb, cb)
+                                    MR.router_mvm(blk, x, lg, xs, rb, cb)
                             logits[:] = lg[:]
 
                     with air.herd(
