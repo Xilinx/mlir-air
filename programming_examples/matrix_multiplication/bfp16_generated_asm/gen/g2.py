@@ -442,6 +442,10 @@ class Gen2:
         self.bex = ["ex%d" % i for i in range(6, 12)]
         self.brot, self.level, self.arot, self.arot2, self.alevel = 0, 0, 0, 0, 0
         # row pairs per loop body: the dm rotation must be uniform across iterations
+        if self.cols and not 1 <= self.cols <= R:
+            raise ValueError(
+                f"--cols {self.cols}: a loop body takes 1 to {R} row pairs (m / 16)"
+            )
         RU = self.cols or 1
         while R % RU or (RU < R and (RU * cfg.N8 // 2) % 5):
             RU += 1

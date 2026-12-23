@@ -46,13 +46,17 @@ MEMTILE_BYTES = 512 * 1024
 class Config:
     def __init__(self, M, K, N, tm=None, tn=None, tk=64, hm=4, hn=8, na=2, nch=3):
         if tm is None:
-            tm, tn = next(
-                (t for t in TILES if M % (hm * t[0]) == 0 and N % (hn * t[1]) == 0),
-                (None, None),
+            # the first tile that divides the problem and fits L1 and the memtile
+            for t in TILES:
+                try:
+                    self.__init__(M, K, N, t[0], t[1], tk, hm, hn, na, nch)
+                    return
+                except AssertionError:
+                    continue
+            raise AssertionError(
+                f"no C tile in {TILES} divides M = {M}, N = {N} on a {hm} x {hn} "
+                f"herd and fits L1 and the memtile at K = {K}"
             )
-            assert (
-                tm
-            ), f"no C tile in {TILES} divides M = {M}, N = {N} on a {hm} x {hn} herd"
         self.M, self.K, self.N = M, K, N
         self.tm, self.tn, self.tk, self.hm, self.hn, self.na, self.nch = (
             tm,
