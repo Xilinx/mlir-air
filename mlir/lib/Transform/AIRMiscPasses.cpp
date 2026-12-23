@@ -3655,20 +3655,32 @@ void AIRAnnotateRefeedPass::runOnOperation() {
 // one fill (several are warned about), every send on one channel endpoint,
 // only static scf.for / affine.for loops between a send and the fill's block,
 // and no count on the alloc already.
-// Whether `put`'s operands (not its tokens) are computed from `iv`.
-static bool sendDependsOn(air::ChannelPutOp put, Value iv) {
-  SmallVector<Value> work(put->getOperands());
+// Whether `put` sends the same data every trip of `loop`: each operand but
+// its tokens is defined outside the loop, or computed inside it from such
+// values by ops without regions. A block argument of the loop (its induction
+// variable, a loop-carried value) or an op with a region (an air.execute
+// yielding a value) counts as varying.
+static bool sameEveryTrip(air::ChannelPutOp put, Operation *loop) {
+  SmallVector<Value> work;
+  for (Value v : put->getOperands())
+    if (!isa<air::AsyncTokenType>(v.getType()))
+      work.push_back(v);
   llvm::DenseSet<Value> seen;
   while (!work.empty()) {
     Value v = work.pop_back_val();
-    if (v == iv)
-      return true;
-    if (isa<air::AsyncTokenType>(v.getType()) || !seen.insert(v).second)
+    if (!seen.insert(v).second)
       continue;
-    if (Operation *d = v.getDefiningOp())
-      work.append(d->getOperands().begin(), d->getOperands().end());
+    Region *r = v.getParentRegion();
+    if (!loop->isAncestor(r->getParentOp()))
+      continue; // defined outside the loop
+    Operation *d = v.getDefiningOp();
+    if (!d || d->getNumRegions())
+      return false;
+    for (Value o : d->getOperands())
+      if (!isa<air::AsyncTokenType>(o.getType()))
+        work.push_back(o);
   }
-  return false;
+  return true;
 }
 
 void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
@@ -3705,20 +3717,16 @@ void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
       for (Operation *op = put->getParentOp(); op != fillParent;
            op = op->getParentOp()) {
         std::optional<int64_t> trips;
-        Value iv;
-        if (auto f = dyn_cast<scf::ForOp>(op)) {
+        if (auto f = dyn_cast<scf::ForOp>(op))
           trips = air::getStaticScfForTripCountAsInt(f);
-          iv = f.getInductionVar();
-        } else if (auto f = dyn_cast<affine::AffineForOp>(op)) {
+        else if (auto f = dyn_cast<affine::AffineForOp>(op))
           trips = air::getStaticAffineForTripCountAsInt(f);
-          iv = f.getInductionVar();
-        } else {
+        else
           return;
-        }
-        // A send whose offsets, sizes or strides follow the loop sends a
-        // different part each trip: the trips split the fill, they do not
-        // send it again.
-        if (sendDependsOn(put, iv))
+        // A send whose offsets, sizes or strides may change from trip to
+        // trip sends a different part each time: the trips split the fill,
+        // they do not send it again.
+        if (!sameEveryTrip(put, op))
           return;
         if (!trips || *trips < 1)
           return;

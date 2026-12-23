@@ -394,6 +394,58 @@ func.func @split_sends() {
 
 // -----
 
+// The same split, its offset computed by an air.execute in the loop: not
+// counted.
+// CHECK-LABEL: @split_sends_execute
+// CHECK-NOT: air.refeed_count
+// CHECK: return
+air.channel @in [1]
+air.channel @in2 [1]
+air.channel @out [1]
+func.func @split_sends_execute() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c256 = arith.constant 256 : index
+  %b = memref.alloc() : memref<512xbf16, 1>
+  %m = memref.alloc() : memref<512xbf16, 1>
+  air.channel.get @in[] (%b[] [] []) : (memref<512xbf16, 1>)
+  scf.for %h = %c0 to %c2 step %c1 {
+    air.channel.get @in2[] (%m[] [] []) : (memref<512xbf16, 1>)
+    %t, %o = air.execute -> (index) {
+      %x = arith.muli %h, %c256 : index
+      air.execute_terminator %x : index
+    }
+    air.channel.put @out[] (%b[%o] [%c256] [%c1]) : (memref<512xbf16, 1>)
+  }
+  return
+}
+
+// -----
+
+// The same split, its offset carried from trip to trip: not counted.
+// CHECK-LABEL: @split_sends_carried
+// CHECK-NOT: air.refeed_count
+// CHECK: return
+air.channel @in [1]
+air.channel @out [1]
+func.func @split_sends_carried() {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c256 = arith.constant 256 : index
+  %b = memref.alloc() : memref<512xbf16, 1>
+  air.channel.get @in[] (%b[] [] []) : (memref<512xbf16, 1>)
+  %r = scf.for %h = %c0 to %c2 step %c1 iter_args(%off = %c0) -> (index) {
+    air.channel.put @out[] (%b[%off] [%c256] [%c1]) : (memref<512xbf16, 1>)
+    %n = arith.addi %off, %c256 : index
+    scf.yield %n : index
+  }
+  return
+}
+
+// -----
+
 // The fill inside the loop: one send a fill, nothing to record.
 // CHECK-LABEL: @refilled
 // CHECK-NOT: air.refeed_count
