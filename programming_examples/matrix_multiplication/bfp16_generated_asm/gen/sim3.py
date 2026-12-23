@@ -1,10 +1,10 @@
 """Symbolic cycle simulator for gen/g2.py kernels.
 
-Same timing convention as RULES.md (reads at T+u-1, results visible at T+d). Accumulator registers are tracked per
+Timing convention: an operand is read at T+u-1 and a result is visible at T+d (llvm-aie's AIE2P scheduling model). Accumulator registers are tracked per
 512-bit quarter (bmll/bmlh/bmhl/bmhh = quarters 0..3 of dm i). Values are symbolic: ('acc', (mt, nt), quarter, count);
 vector inputs ('A', mt, kt) / ('B', nt, kt) from their addresses.
 Fifo model: fill/pop load 64 B each from 64-aligned pointers, a pop consumes 72 B. A stream restart (pos register
-r24/r25 = 0, then fill) is only allowed with an empty fifo: on hardware, bytes left over are not discarded (RULES R21).
+r24/r25 = 0, then fill) is only allowed with an empty fifo: on hardware, bytes left over are not discarded.
 """
 
 import re
@@ -193,7 +193,7 @@ class Sim:
                     v = val(ops[1])
                 self.write(T + 1, ops[0], v, desc)
                 if ops[0] in POSFIFO and v == 0 and R.get(POSFIFO[ops[0]]):
-                    # HW (RULES R21): pos = 0 does not discard bytes left in the fifo; streams must end empty
+                    # on hardware, pos = 0 does not discard bytes left in the fifo; streams must end empty
                     self.err(
                         f"{desc}: stream restart with {R.get(POSFIFO[ops[0]])} left in the fifo"
                     )

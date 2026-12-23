@@ -4,15 +4,15 @@
 One call accumulates an m x n f32 tile of C with the product of an m x k strip of A and a k x n strip of B
 (--m, --k, --n), all in 8x8 blocks:
   A  bfp16ebs8 (72 B blocks [m0][k0]), order [m2][k1][m1]: row pairs, then k, then the two rows of a pair
-  B  bfp16ebs8 (72 B blocks [n0][k0], RULES R20), order [n2][k1][n1]
+  B  bfp16ebs8 (72 B blocks [n0][k0]), order [n2][k1][n1]
   C  f32, two halves --half elements apart (row m1 = 0 / 1 of each row pair), each [m2][n2][n1][m0][n0]
 
 Schedule: 2x2 blocks of 8x8 C tiles (a row pair x a column pair), one accumulation chain per tile; the chains of
-consecutive blocks rotate over dm0..dm4 so a block's C loads overlap the previous block's VMACs (RULES R36). A and B
-stream through the lf0 / lf1 fifos (fill.512 / pop.576, RULES R3, R4, R10) into ex0..ex5 / ex6..ex11; the A stream
-restarts per block, the B stream per row pair. C tiles are loaded and stored as accumulator quarters (vlda / vst bm,
-RULES R17, R18). Everything is list-scheduled (dependences with operand cycles, slots and functional-unit stages from
-llvm-aie's AIE2P scheduling model, RULES.md): one segment for the whole call, or a jnz loop over row pairs (--cols).
+consecutive blocks rotate over dm0..dm4 so a block's C loads overlap the previous block's VMACs. A and B
+stream through the lf0 / lf1 fifos (fill.512 / pop.576) into ex0..ex5 / ex6..ex11; the A stream
+restarts per block, the B stream per row pair. C tiles are loaded and stored as accumulator quarters (vlda / vst bm).
+Everything is list-scheduled (dependences with operand cycles, slots and functional-unit stages from
+llvm-aie's AIE2P scheduling model): one segment for the whole call, or a jnz loop over row pairs (--cols).
 The strategy search simulates every strategy and loop body size with sim3.py and keeps the fastest error-free kernel
 within --max-bundles; --sim reports its simulation, --obj-asm writes it.
 """
@@ -33,10 +33,10 @@ def fmt(bd):
 
 
 ESZ = 4  # bytes per C element (f32)
-# the four 512-bit quarters of an accumulator dm (RULES R17)
+# the four 512-bit quarters of an accumulator dm
 QN = ("bmll", "bmlh", "bmhl", "bmhh")
 
-# functional-unit stages (RULES.md R23)
+# functional-unit stages (llvm-aie AIE2PGenSchedule.td)
 RES = {
     "c_ld": [("AGI", 0), ("DMADA", 1), ("DMWM", 6)],  # vlda bm (8721)
     "st_bm": [("DMXWRS", 1), ("DMADS", 1)],  # vst bm (9903)
@@ -248,7 +248,7 @@ class Gen2:
     def move(self, seg, p, target):
         d = target - self.ptr[p]
         if d:
-            if -512 <= d < 512 and d % 32 == 0:  # paddb immediate range (RULES R26)
+            if -512 <= d < 512 and d % 32 == 0:  # paddb immediate range
                 seg.add(("ldb",), "paddb [%s], #%d" % (p, d), [(p, 0)], [(p, 1)])
             else:
                 mr = self.mreg(d)
@@ -377,7 +377,7 @@ class Gen2:
     @staticmethod
     def cbank(m1):
         """a C load and a C store of the same m1 half (one L1 bank in the GEMM's layout) never share a cycle (both
-        access memory one cycle after issue, RES c_ld DMADA / st_bm DMADS; RULES R41)
+        access memory one cycle after issue, RES c_ld DMADA / st_bm DMADS)
         """
         return [("CBANK%d" % m1, 1)]
 
@@ -441,7 +441,7 @@ class Gen2:
         self.aex = ["ex%d" % i for i in range(6)]
         self.bex = ["ex%d" % i for i in range(6, 12)]
         self.brot, self.level, self.arot, self.arot2, self.alevel = 0, 0, 0, 0, 0
-        # row pairs per loop body: the dm rotation must be uniform across iterations (RULES R36)
+        # row pairs per loop body: the dm rotation must be uniform across iterations
         RU = self.cols or 1
         while R % RU or (RU < R and (RU * cfg.N8 // 2) % 5):
             RU += 1
@@ -499,7 +499,7 @@ class Gen2:
 
 # Strategies the search tries (with every row-pair count per loop body): so = "qi" stores the two m1 halves
 # quarter by quarter; stagger = priority step between the last block's chains. Every one keeps a C load and a C store
-# of one bank out of the same bundle (cbank): on hardware that costs a stall cycle (RULES R41), the simulator does not
+# of one bank out of the same bundle (cbank): on hardware that costs a stall cycle, the simulator does not
 # model it.
 STRATS = [
     dict(so="qi", stagger=4),
@@ -564,7 +564,7 @@ def obj_text(lines, name="gemm_stripe"):
     if frame:
         out += ["paddxm [sp], #%d" % frame]
         out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
-    # p2 += (s * stripe) << esz (RULES R7: mul visible at +2, the rest at +1). r0, r1 and the scratch registers are
+    # p2 += (s * stripe) << esz (mul visible at +2, the rest at +1). r0, r1 and the scratch registers are
     # dead before the body reads its own registers.
     out += [
         "mul r0, r0, r1; mova r7, #%d; mov r6, p2" % esz,
@@ -625,7 +625,7 @@ def main():
     )
     a = ap.parse_args()
     cfg = Cfg2(a.m, a.k, a.n, a.half)
-    # simulate strategies x row pairs per loop body, keep the fastest within the code budget (RULES R42)
+    # simulate strategies x row pairs per loop body, keep the fastest within the code budget
     best = None
     R = cfg.M8 // 2
     for st in STRATS:

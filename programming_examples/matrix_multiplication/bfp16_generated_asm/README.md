@@ -8,8 +8,8 @@ the per-core microkernel `gemm_stripe` is AIE2P assembly written by a generator 
 
 AIE2P exposes its pipeline: an instruction reads and writes its registers at fixed cycles, and nothing stalls on a
 register hazard. `gen/g2.py` builds the kernel's schedule from those timing rules (operand read / write cycles,
-slots and functional-unit stages from llvm-aie's AIE2P scheduling model; every rule and its source is listed in
-`gen/RULES.md`), simulates the result cycle by cycle (`gen/sim3.py`, checked against a numpy model) and writes it
+slots and functional-unit stages from llvm-aie's AIE2P scheduling model, and our own hardware measurements),
+simulates the result cycle by cycle (`gen/sim3.py`, checked against a numpy model) and writes it
 out. For the 64 x 64 x 112 tile it schedules 999 cycles per call against the 896-cycle VMAC bound (90%).
 
 The kernel is emitted as a standalone assembler function (`--obj-asm`) and assembled by Peano, so no inline-asm
