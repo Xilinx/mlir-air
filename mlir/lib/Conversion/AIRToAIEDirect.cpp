@@ -3593,7 +3593,12 @@ std::optional<std::string> Lowering::analyzeShim() {
         if (g.argIndex != p.argIndex || ghi < plo || phi < glo)
           continue;
         // Tasks spanning loop or launch iterations cannot wait per
-        // iteration.
+        // iteration. A receive into memory an earlier send read (the
+        // device writes what it made from what it read) is left unordered
+        // there, as with air-to-aie.
+        bool war = g.isPut && !p.isPut;
+        if ((launchIters > 1 || inLoop(p.op) || inLoop(d)) && war)
+          continue;
         if (launchIters > 1)
           return std::string("host transfers ordered in a launch loop");
         if (inLoop(p.op) || inLoop(d))
