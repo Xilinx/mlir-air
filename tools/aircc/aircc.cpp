@@ -1434,12 +1434,18 @@ static LogicalResult runAieCompilation() {
   bool direct = directLowering;
   if (const char *e = std::getenv("AIR_DIRECT_LOWERING"))
     direct = direct || StringRef(e) == "1";
-  if (direct && !isAIE4 && traceSize == 0) {
+  if (direct && !isAIE4) {
     std::string pipeline =
         "builtin.module(air-to-aie-direct{device=" + deviceName.getValue() +
         " output-elf=" + (outputFormat == OF_elf ? "true" : "false") +
         " emit-while-loop=" + (omitWhileTrueLoop ? "false" : "true") +
         " coalesce-shim-dma=" + (coalesceShimDma ? "true" : "false") +
+        (traceSize > 0 ? " trace-size=" + std::to_string(traceSize) +
+                             " trace-offset=" + std::to_string(traceOffset)
+                       : std::string()) +
+        (traceSize > 0 && !traceTiles.empty()
+             ? " trace-tiles=" + llvm::join(traceTiles, ",")
+             : std::string()) +
         (stackSize.getNumOccurrences() > 0
              ? " stack-size=" + std::to_string(stackSize.getValue())
              : std::string()) +

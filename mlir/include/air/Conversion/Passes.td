@@ -357,6 +357,13 @@ def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
            "Merge consecutive contiguous host transfers of a launch that "
            "keeps its shim DMA order (air.preserve_shim_dma_order) on one "
            "subchannel into one.">,
+    Option<"clTraceSize", "trace-size", "unsigned", /*default=*/"0",
+           "Trace the cores and memtiles into a buffer of this many bytes; "
+           "0 traces nothing.">,
+    Option<"clTraceOffset", "trace-offset", "unsigned", /*default=*/"0",
+           "Byte offset of the trace buffer.">,
+    ListOption<"clTraceTiles", "trace-tiles", "std::string",
+          "With trace-size, trace only these core tiles, each col:row.">,
   ];
 }
 

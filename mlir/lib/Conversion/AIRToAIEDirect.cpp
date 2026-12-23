@@ -1387,6 +1387,8 @@ public:
   /// Merge consecutive contiguous host transfers of a launch that keeps its
   /// shim DMA order (as air-to-aie's coalesce-shim-dma does).
   bool coalesce = false;
+  // Shim DMA S2MM 1 drains each column's trace.
+  bool trace = false;
   /// Set when emit() made a device that cannot be used, with the reason.
   std::optional<std::string> emitFailure;
   /// The sequence runs the launch more than once: a core reports when it
@@ -3564,7 +3566,7 @@ std::optional<std::string> Lowering::place() {
           if (!tm.isShimNOCTile(c, 0))
             continue;
           int &n = used[{c, t.isPut ? 1 : 0}];
-          if (n < 2) {
+          if (n < (trace && !t.isPut ? 1 : 2)) {
             p = Port{c, 0, n++};
             if (packet)
               res.packetShim[c].push_back(p.ch);
@@ -4903,14 +4905,59 @@ void specialize(Operation *hier) {
                          })
                           .wasInterrupted();
       };
-      if (isa<air::SegmentOp>(hier) && !hasChannels(*t) &&
-          llvm::all_of(op->getResultTypes(),
-                       [](Type ty) { return isa<air::AsyncTokenType>(ty); }))
+      bool tokensOnly = llvm::all_of(op->getResultTypes(), [](Type ty) {
+        return isa<air::AsyncTokenType>(ty);
+      });
+      if (isa<air::SegmentOp>(hier) && !hasChannels(*t) && tokensOnly)
         for (Region &rg : op->getRegions())
           if (!rg.empty() && hasChannels(&rg.front())) {
             t = &rg.front();
             break;
           }
+      // Blocks with transfers of different shapes: the memtile program has
+      // each block's, one turn of each loop whose turns are alike, in turn,
+      // as air-to-aie's does (their buffers take turns as one ring).
+      if (isa<air::SegmentOp>(hier) && tokensOnly) {
+        SmallVector<Block *> alts;
+        for (Region &rg : op->getRegions())
+          if (!rg.empty() && hasChannels(&rg.front()))
+            alts.push_back(&rg.front());
+        auto shape = [](Block *blk) {
+          std::string sig;
+          blk->walk([&](air::ChannelInterface ch) {
+            sig += (isa<air::ChannelPutOp>(ch.getOperation()) ? ">" : "<") +
+                   ch.getChanName().str() + ";";
+          });
+          return sig;
+        };
+        if (alts.size() > 1 && llvm::any_of(alts, [&](Block *x) {
+              return shape(x) != shape(alts.front());
+            })) {
+          OpBuilder ub(op);
+          for (Block *alt : alts) {
+            IRMapping map;
+            for (Operation &o : alt->without_terminator()) {
+              Operation *c = ub.clone(o, map);
+              auto f = dyn_cast<scf::ForOp>(c);
+              if (f && f.getInductionVar().use_empty() &&
+                  llvm::all_of(f.getRegionIterArgs(), [](BlockArgument a) {
+                    return isa<air::AsyncTokenType>(a.getType());
+                  }))
+                f.getUpperBoundMutable().assign(arith::AddIOp::create(
+                    ub, f.getLoc(), f.getLowerBound(), f.getStep()));
+            }
+          }
+          for (Value r : op->getResults())
+            r.replaceAllUsesWith(air::WaitAllOp::create(
+                                     ub, op->getLoc(),
+                                     air::AsyncTokenType::get(op->getContext()),
+                                     ValueRange())
+                                     .getAsyncToken());
+          op->erase();
+          changed = true;
+          break;
+        }
+      }
       // A launch's host transfers in the blocks not taken stay as
       // stand-ins: their shim channels and flows are the device's in every
       // run, though this run moves no data on them.
@@ -5052,6 +5099,7 @@ struct AIRToAIEDirectPass
                    clEmitWhileLoop, /*shared=*/true);
         l.res = r;
         l.coalesce = clCoalesceShimDma;
+        l.trace = clTraceSize > 0;
         if (auto why = l.analyze())
           return "function " + funcs[fi].getSymName().str() + ": " + *why;
         l.emit();
@@ -5236,6 +5284,7 @@ struct AIRToAIEDirectPass
                  /*shared=*/true);
       l.reruns = true;
       l.coalesce = clCoalesceShimDma;
+      l.trace = clTraceSize > 0;
       l.crossCoreHint = hint;
       if (auto r = l.analyze()) {
         inst.erase();
@@ -5298,6 +5347,42 @@ struct AIRToAIEDirectPass
     return name;
   }
 
+  // Trace flows from every traced tile to its column's shim, and the
+  // sequences' writes that configure them; or why not.
+  std::optional<std::string> addTrace(ModuleOp module) {
+    if (clTraceSize == 0)
+      return std::nullopt;
+    SmallVector<std::string> tiles(clTraceTiles.begin(), clTraceTiles.end());
+    for (auto d : module.getOps<AIE::DeviceOp>()) {
+      llvm::DenseSet<int> used;
+      d.walk([&](AIE::PacketFlowOp f) { used.insert(f.IDInt()); });
+      int next = 0;
+      auto nextId = [&]() {
+        while (used.count(next))
+          ++next;
+        used.insert(next);
+        return next++;
+      };
+      if (failed(air::createTracePacketFlows(d, tiles, nextId)))
+        return std::string("trace-tiles");
+      if (llvm::any_of(used, [](int id) { return id > 31; }))
+        return std::string("out of packet ids for the trace");
+    }
+    // Below the shim BDs pinned for transfers cores start.
+    auto firstBd = [](AIE::DeviceOp d, int) {
+      int low = 16;
+      d.walk([&](AIE::DMABDOp bd) {
+        if (auto id = bd.getBdId())
+          low = std::min<int>(low, *id);
+      });
+      return low - 1;
+    };
+    if (failed(air::insertTraceConfig(module, clTraceSize, clTraceOffset,
+                                      firstBd)))
+      return std::string("trace configuration");
+    return std::nullopt;
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     auto dev = AIE::symbolizeAIEDevice(clDevice);
@@ -5358,6 +5443,10 @@ struct AIRToAIEDirectPass
         dropDevices();
         return unsupported(*why);
       }
+      if (auto why = addTrace(module)) {
+        dropDevices();
+        return unsupported(*why);
+      }
       if (auto why = verifyDevices()) {
         dropDevices();
         return unsupported(*why);
@@ -5409,6 +5498,7 @@ struct AIRToAIEDirectPass
       ls.back()->defaultSegName = "segment_" + std::to_string(i);
       ls.back()->ranByMain = launches.size() > 1;
       ls.back()->coalesce = clCoalesceShimDma;
+      ls.back()->trace = clTraceSize > 0;
       if (auto reason = ls.back()->analyze())
         return unsupported(launches.size() > 1
                                ? "launch " + std::to_string(i) + ": " + *reason
@@ -5425,6 +5515,10 @@ struct AIRToAIEDirectPass
         names.size()) {
       dropDevices();
       return unsupported("launches lower to devices of one name");
+    }
+    if (auto why = addTrace(module)) {
+      dropDevices();
+      return unsupported(*why);
     }
     MLIRContext *ctx = module.getContext();
     // A device the verifier rejects is a gap in the analysis: drop the

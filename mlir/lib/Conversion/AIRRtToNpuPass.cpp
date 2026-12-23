@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "air/Conversion/AIRRtToNpuPass.h"
+#include "air/Conversion/AIRToAIECalls.h"
 #include "air/Dialect/AIR/AIRDialect.h"
 #include "air/Dialect/AIRRt/AIRRtDialect.h"
 #include "air/Dialect/AIRRt/AIRRtOps.h"
@@ -1196,6 +1197,285 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
 } // namespace
 
 namespace xilinx {
+namespace air {
+
+// Each element of 'port' is a {Port_N_Master_Slave, Port_N_ID} pair. They
+// will be read sequentially to select up to 8 stream switch ports to
+// monitor, using the select register at address {col, row, offset}.
+static void insertNpuWriteStreamSwitchEventSel(
+    OpBuilder &builder, std::vector<std::pair<uint8_t, uint8_t>> &ports,
+    uint32_t offset, IntegerAttr col, IntegerAttr row) {
+  uint32_t v0 = 0;
+  for (unsigned i = 0; i < std::min(ports.size(), (size_t)4); i++) {
+    v0 |= (ports[i].second << (i * 8));
+    v0 |= (ports[i].first << ((i * 8) + 5));
+  }
+  auto loc0 = builder.getUnknownLoc();
+  auto i32Ty = builder.getI32Type();
+  Value addrVal0 = arith::ConstantOp::create(builder, loc0, i32Ty,
+                                             builder.getI32IntegerAttr(offset));
+  Value dataVal0 = arith::ConstantOp::create(builder, loc0, i32Ty,
+                                             builder.getI32IntegerAttr(v0));
+  AIEX::NpuWrite32Op::create(builder, loc0, addrVal0, dataVal0,
+                             FlatSymbolRefAttr{}, col, row);
+  uint32_t v1 = 0;
+  if (ports.size() > 4)
+    for (unsigned i = 4; i < std::min(ports.size(), (size_t)8); i++) {
+      v1 |= (ports[i].second << ((i - 4) * 8));
+      v1 |= (ports[i].first << (((i - 4) * 8) + 5));
+    }
+  Value addrVal1 = arith::ConstantOp::create(
+      builder, loc0, i32Ty, builder.getI32IntegerAttr(offset + 0x4));
+  Value dataVal1 = arith::ConstantOp::create(builder, loc0, i32Ty,
+                                             builder.getI32IntegerAttr(v1));
+  AIEX::NpuWrite32Op::create(builder, loc0, addrVal1, dataVal1,
+                             FlatSymbolRefAttr{}, col, row);
+}
+
+// up to 8 events (up to 64 bits) will be written to the 8 event slots
+// (bytes) at address {col, row, offset}
+static void insertNpuWriteTraceEvents(OpBuilder &builder,
+                                      SmallVectorImpl<uint32_t> &events,
+                                      uint32_t offset, IntegerAttr col,
+                                      IntegerAttr row) {
+  uint32_t v0 = 0;
+  for (unsigned i = 0; i < std::min(events.size(), (size_t)4); i++)
+    v0 |= ((events[i] & 0xff) << (i * 8));
+  uint32_t v1 = 0;
+  if (events.size() > 4)
+    for (unsigned i = 4; i < std::min(events.size(), (size_t)8); i++)
+      v1 |= ((events[i] & 0xff) << ((i - 4) * 8));
+
+  auto loc1 = builder.getUnknownLoc();
+  auto i32Ty1 = builder.getI32Type();
+  Value addrV0 = arith::ConstantOp::create(builder, loc1, i32Ty1,
+                                           builder.getI32IntegerAttr(offset));
+  Value dataV0 = arith::ConstantOp::create(builder, loc1, i32Ty1,
+                                           builder.getI32IntegerAttr(v0));
+  AIEX::NpuWrite32Op::create(builder, loc1, addrV0, dataV0, FlatSymbolRefAttr{},
+                             col, row);
+  Value addrV1 = arith::ConstantOp::create(
+      builder, loc1, i32Ty1, builder.getI32IntegerAttr(offset + 0x4));
+  Value dataV1 = arith::ConstantOp::create(builder, loc1, i32Ty1,
+                                           builder.getI32IntegerAttr(v1));
+  AIEX::NpuWrite32Op::create(builder, loc1, addrV1, dataV1, FlatSymbolRefAttr{},
+                             col, row);
+}
+
+// configure events to monitor
+LogicalResult
+insertTraceConfig(ModuleOp module, int64_t trace_size, int64_t trace_offset,
+                  llvm::function_ref<int(AIE::DeviceOp, int)> firstBd) {
+  // Either container: the rolled path has already turned the control func
+  // into its runtime_sequence by the time this runs.
+  DenseSet<Operation *> coreFuncs = functionsCalledByCores(module);
+  SmallVector<Operation *> funcOps;
+  module.walk([&](mlir::func::FuncOp f) {
+    if (!isCoreCode(f, coreFuncs))
+      funcOps.push_back(f);
+  });
+  module.walk([&](AIE::RuntimeSequenceOp s) { funcOps.push_back(s); });
+
+  for (auto f : funcOps) {
+    OpBuilder builder(f);
+    auto d = f->getParentOfType<AIE::DeviceOp>();
+    if (!d)
+      continue;
+
+    auto &target_model = d.getTargetModel();
+    std::map<int, int> chanToIdMap;
+    if (f->getRegion(0).empty())
+      continue;
+    builder.setInsertionPointToStart(&f->getRegion(0).front());
+    // Helper: emit NpuWrite32Op from integer address/value literals.
+    auto makeNpuWrite32Fn = [&](uint32_t addr, uint32_t val,
+                                IntegerAttr colAttr, IntegerAttr rowAttr) {
+      auto loc = builder.getUnknownLoc();
+      auto ty = builder.getI32Type();
+      Value addrV = arith::ConstantOp::create(builder, loc, ty,
+                                              builder.getI32IntegerAttr(addr));
+      Value dataV = arith::ConstantOp::create(builder, loc, ty,
+                                              builder.getI32IntegerAttr(val));
+      AIEX::NpuWrite32Op::create(builder, loc, addrV, dataV,
+                                 FlatSymbolRefAttr{}, colAttr, rowAttr);
+    };
+    for (auto pktFlow : d.getOps<AIE::PacketFlowOp>()) {
+      Region &r = pktFlow.getPorts();
+      Block &b = r.front();
+      int flowID = pktFlow.IDInt();
+      // Value-initialize: AIE::Port is a plain aggregate, and a packet
+      // flow region without a PacketSourceOp / PacketDestOp would
+      // otherwise leave these indeterminate before the bundle check.
+      AIE::Port sourcePort{}, destPort{};
+      AIE::TileOp srcTile, destTile;
+
+      // find all packet flow with trace port as source
+      for (Operation &Op : b.getOperations()) {
+        if (auto pktSrc = dyn_cast_if_present<AIE::PacketSourceOp>(Op)) {
+          srcTile = dyn_cast_if_present<AIE::TileOp>(
+              pktSrc.getTile().getDefiningOp());
+          sourcePort = pktSrc.port();
+        } else if (auto pktDest = dyn_cast_if_present<AIE::PacketDestOp>(Op)) {
+          destTile = dyn_cast_if_present<AIE::TileOp>(
+              pktDest.getTile().getDefiningOp());
+          destPort = pktDest.port();
+        }
+      }
+      if (sourcePort.bundle != AIE::WireBundle::Trace)
+        continue;
+
+      int srcColIndex = srcTile.colIndex();
+      int srcRowIndex = srcTile.rowIndex();
+      int dstColIndex = destTile.colIndex();
+      int dstRowIndex = destTile.rowIndex();
+      if (!target_model.isCoreTile(srcColIndex, srcRowIndex) &&
+          !target_model.isMemTile(srcColIndex, srcRowIndex)) {
+        pktFlow->emitOpError("unsupported trace src.");
+        return failure();
+      }
+      if (!target_model.isShimNOCTile(dstColIndex, dstRowIndex)) {
+        pktFlow->emitOpError("unsupported trace dest.");
+        return failure();
+      }
+      int pkt_type = 0;
+      if (target_model.isMemTile(srcColIndex, srcRowIndex))
+        pkt_type = 3;
+      else if (sourcePort.channel == 1)
+        pkt_type = 1;
+      int buff_size = trace_size / target_model.columns();
+      int buff_offset = trace_offset; // todo: get from func args?
+      buff_offset += dstColIndex * buff_size;
+      auto col = builder.getIntegerAttr(builder.getI32Type(), srcColIndex);
+      auto row = builder.getIntegerAttr(builder.getI32Type(), srcRowIndex);
+      // configure tile trace
+      if (target_model.isCoreTile(srcColIndex, srcRowIndex)) {
+        // event boardcast to sync timer
+        uint32_t core_reg_timer_control = 0x34000;
+        uint32_t core_reg_trace_control0 = 0x340D0;
+        uint32_t core_reg_trace_control1 = 0x340D4;
+        uint32_t core_event_broadcast_15 = 122;
+        makeNpuWrite32Fn(core_reg_timer_control, core_event_broadcast_15 << 8,
+                         col, row);
+        makeNpuWrite32Fn(core_reg_trace_control0, core_event_broadcast_15 << 16,
+                         col, row);
+        makeNpuWrite32Fn(core_reg_trace_control1, pkt_type << 12 | flowID, col,
+                         row);
+
+        // configure events to monitor
+        // todo: allow user to specify?
+        // INSTR_VECTOR, INSTR_EVENT_1, INSTR_EVENT_0, true,
+        // PORT_RUNNING_1 PORT_RUNNING_0, LOCK_RELEASE_REQ,LOCK_ACQUIRE_REQ
+        SmallVector<uint32_t> trace_events = {37, 34, 33, 1, 79, 75, 45, 44};
+        uint32_t core_reg_trace_event0 = 0x340E0;
+        insertNpuWriteTraceEvents(builder, trace_events, core_reg_trace_event0,
+                                  col, row);
+
+        // configure ports to monitor
+        // todo: allow user to specify?
+        // {Port_N_Master_Slave, Port_N_ID}
+        std::vector<std::pair<uint8_t, uint8_t>> ports{{1, 1}, {0, 1}};
+        uint32_t core_reg_strm_sw_event_sel_0 = 0x3FF00;
+        insertNpuWriteStreamSwitchEventSel(
+            builder, ports, core_reg_strm_sw_event_sel_0, col, row);
+
+      } else if (target_model.isMemTile(dstColIndex, srcRowIndex)) {
+        // event boardcast to sync timer
+        uint32_t mem_reg_timer_control = 0x94000;
+        uint32_t mem_reg_trace_control0 = 0x940D0;
+        uint32_t mem_reg_trace_control1 = 0x940D4;
+        uint32_t mem_event_broadcast_15 = 157;
+        makeNpuWrite32Fn(mem_reg_timer_control, mem_event_broadcast_15 << 8,
+                         col, row);
+        makeNpuWrite32Fn(mem_reg_trace_control0, mem_event_broadcast_15 << 16,
+                         col, row);
+        makeNpuWrite32Fn(mem_reg_trace_control1, pkt_type << 12 | flowID, col,
+                         row);
+
+        // configure events to monitor
+        // todo: allow user to specify?
+        // PORT_RUNNING_2, PORT_RUNNING_1, PORT_RUNNING_0, true,
+        // PORT_RUNNING_6, PORT_RUNNING_5, PORT_RUNNING_4, PORT_RUNNING_3
+        SmallVector<uint32_t> trace_events = {88, 84, 80, 1, 104, 100, 96, 92};
+        uint32_t mem_reg_trace_event0 = 0x940E0;
+        insertNpuWriteTraceEvents(builder, trace_events, mem_reg_trace_event0,
+                                  col, row);
+
+        // {Port_N_Master_Slave, Port_N_ID}
+        std::vector<std::pair<uint8_t, uint8_t>> ports{
+            {1, 0}, {1, 1}, {1, 2}, {0, 0}, {0, 1}, {0, 2}, {0, 3}};
+        uint32_t mem_reg_strm_sw_event_sel_0 = 0xB0F00;
+        insertNpuWriteStreamSwitchEventSel(
+            builder, ports, mem_reg_strm_sw_event_sel_0, col, row);
+      }
+
+      // configure shim tile
+      if (chanToIdMap.count(dstColIndex) == 0)
+        chanToIdMap[dstColIndex] = firstBd ? firstBd(d, dstColIndex) : 15;
+      int bdID = chanToIdMap[dstColIndex];
+      if (bdID < 4) {
+        pktFlow->emitOpError("runs out of bd_id.");
+        return failure();
+      }
+
+      // The BD length is in 32-bit words; buff_size is in bytes.
+      AIEX::NpuWriteBdOp::create(
+          builder, builder.getUnknownLoc(), dstColIndex, bdID, buff_size / 4,
+          buff_offset,
+          /*enable_packet*/ 1, /*out_of_order_id*/ 0,
+          /*packet_id*/ flowID, pkt_type,
+          /* d0_size */ 0, /* d0_stride */ 0, /* d1_size */ 0,
+          /* d1_stride */ 0, /* d2_size */ 0, /* d2_stride */ 0,
+          /* iteration_current */ 0, /* iteration_size */ 0,
+          /* iteration_stride */ 0, /* next_bd */ 0, dstRowIndex,
+          /* use_next_bd */ 0,
+          /* valid_bd */ 1, /* lock_rel_val */ 0, /* lock_rel_id */ 0,
+          /* lock_acq_enable */ 0, /* lock_acq_val */ 0,
+          /* lock_acq_id */ 0,
+          /* d0_zero_before */ 0, /* d1_zero_before */ 0,
+          /* d2_zero_before */ 0,
+          /* d0_zero_after */ 0, /* d1_zero_after */ 0,
+          /* d2_zero_after */ 0, /* burst_length */ 0,
+          /* axcache */ nullptr, /* channel */ nullptr,
+          /* direction */ nullptr, /* d3_size */ nullptr,
+          /* d3_stride */ nullptr);
+      uint32_t addr = (dstColIndex << target_model.getColumnShift()) |
+                      (0x1D004 + bdID * 0x20);
+      {
+        auto patchLoc = builder.getUnknownLoc();
+        Value buffOffsetVal =
+            arith::ConstantOp::create(builder, patchLoc, builder.getI32Type(),
+                                      builder.getI32IntegerAttr(buff_offset));
+        AIEX::NpuAddressPatchOp::create(builder, patchLoc, addr,
+                                        /* addr_val */ Value(),
+                                        /* ddr_id */ 2, buffOffsetVal);
+      }
+
+      int address;
+      if (destPort.channel == 0)
+        address = 0x1D204;
+      else if (destPort.channel == 1)
+        address = 0x1D20C;
+      else {
+        pktFlow->emitOpError("unknown trace dest.");
+        return failure();
+      }
+      makeNpuWrite32Fn(
+          address, bdID,
+          builder.getIntegerAttr(builder.getI32Type(), dstColIndex),
+          builder.getIntegerAttr(builder.getI32Type(), dstRowIndex));
+      chanToIdMap[dstColIndex]--;
+    }
+
+    // broadcast event to sync timer
+    auto zero = builder.getIntegerAttr(builder.getI32Type(), 0);
+    makeNpuWrite32Fn(0x34000, 127 << 8, zero, zero);
+    makeNpuWrite32Fn(0x3404C, 127, zero, zero);
+    makeNpuWrite32Fn(0x34008, 127, zero, zero);
+  }
+  return success();
+}
+
+} // namespace air
 
 #define GEN_PASS_DECL_AIRRTTONPU
 #define GEN_PASS_DEF_AIRRTTONPU
@@ -7692,281 +7972,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
-  // Each element of 'port' is a {Port_N_Master_Slave, Port_N_ID} pair. They
-  // will be read sequentially to select up to 8 stream switch ports to
-  // monitor, using the select register at address {col, row, offset}.
-  void insertNpuWriteStreamSwitchEventSel(
-      OpBuilder &builder, std::vector<std::pair<uint8_t, uint8_t>> &ports,
-      uint32_t offset, IntegerAttr col, IntegerAttr row) {
-    uint32_t v0 = 0;
-    for (unsigned i = 0; i < std::min(ports.size(), (size_t)4); i++) {
-      v0 |= (ports[i].second << (i * 8));
-      v0 |= (ports[i].first << ((i * 8) + 5));
-    }
-    auto loc0 = builder.getUnknownLoc();
-    auto i32Ty = builder.getI32Type();
-    Value addrVal0 = arith::ConstantOp::create(
-        builder, loc0, i32Ty, builder.getI32IntegerAttr(offset));
-    Value dataVal0 = arith::ConstantOp::create(builder, loc0, i32Ty,
-                                               builder.getI32IntegerAttr(v0));
-    AIEX::NpuWrite32Op::create(builder, loc0, addrVal0, dataVal0,
-                               FlatSymbolRefAttr{}, col, row);
-    uint32_t v1 = 0;
-    if (ports.size() > 4)
-      for (unsigned i = 4; i < std::min(ports.size(), (size_t)8); i++) {
-        v1 |= (ports[i].second << ((i - 4) * 8));
-        v1 |= (ports[i].first << (((i - 4) * 8) + 5));
-      }
-    Value addrVal1 = arith::ConstantOp::create(
-        builder, loc0, i32Ty, builder.getI32IntegerAttr(offset + 0x4));
-    Value dataVal1 = arith::ConstantOp::create(builder, loc0, i32Ty,
-                                               builder.getI32IntegerAttr(v1));
-    AIEX::NpuWrite32Op::create(builder, loc0, addrVal1, dataVal1,
-                               FlatSymbolRefAttr{}, col, row);
-  }
-
-  // up to 8 events (up to 64 bits) will be written to the 8 event slots
-  // (bytes) at address {col, row, offset}
-  void insertNpuWriteTraceEvents(OpBuilder &builder,
-                                 SmallVectorImpl<uint32_t> &events,
-                                 uint32_t offset, IntegerAttr col,
-                                 IntegerAttr row) {
-    uint32_t v0 = 0;
-    for (unsigned i = 0; i < std::min(events.size(), (size_t)4); i++)
-      v0 |= ((events[i] & 0xff) << (i * 8));
-    uint32_t v1 = 0;
-    if (events.size() > 4)
-      for (unsigned i = 4; i < std::min(events.size(), (size_t)8); i++)
-        v1 |= ((events[i] & 0xff) << ((i - 4) * 8));
-
-    auto loc1 = builder.getUnknownLoc();
-    auto i32Ty1 = builder.getI32Type();
-    Value addrV0 = arith::ConstantOp::create(builder, loc1, i32Ty1,
-                                             builder.getI32IntegerAttr(offset));
-    Value dataV0 = arith::ConstantOp::create(builder, loc1, i32Ty1,
-                                             builder.getI32IntegerAttr(v0));
-    AIEX::NpuWrite32Op::create(builder, loc1, addrV0, dataV0,
-                               FlatSymbolRefAttr{}, col, row);
-    Value addrV1 = arith::ConstantOp::create(
-        builder, loc1, i32Ty1, builder.getI32IntegerAttr(offset + 0x4));
-    Value dataV1 = arith::ConstantOp::create(builder, loc1, i32Ty1,
-                                             builder.getI32IntegerAttr(v1));
-    AIEX::NpuWrite32Op::create(builder, loc1, addrV1, dataV1,
-                               FlatSymbolRefAttr{}, col, row);
-  }
-
-  // configure events to monitor
   LogicalResult insertNpuWrite32ForTrace(ModuleOp module, int64_t trace_size,
                                          int64_t trace_offset) {
-    // Either container: the rolled path has already turned the control func
-    // into its runtime_sequence by the time this runs.
-    DenseSet<Operation *> coreFuncs = functionsCalledByCores(module);
-    SmallVector<Operation *> funcOps;
-    module.walk([&](mlir::func::FuncOp f) {
-      if (!isCoreCode(f, coreFuncs))
-        funcOps.push_back(f);
-    });
-    module.walk([&](AIE::RuntimeSequenceOp s) { funcOps.push_back(s); });
-
-    for (auto f : funcOps) {
-      OpBuilder builder(f);
-      auto d = f->getParentOfType<AIE::DeviceOp>();
-      if (!d)
-        continue;
-
-      auto &target_model = d.getTargetModel();
-      std::map<int, int> chanToIdMap;
-      if (f->getRegion(0).empty())
-        continue;
-      builder.setInsertionPointToStart(&f->getRegion(0).front());
-      // Helper: emit NpuWrite32Op from integer address/value literals.
-      auto makeNpuWrite32Fn = [&](uint32_t addr, uint32_t val,
-                                  IntegerAttr colAttr, IntegerAttr rowAttr) {
-        auto loc = builder.getUnknownLoc();
-        auto ty = builder.getI32Type();
-        Value addrV = arith::ConstantOp::create(
-            builder, loc, ty, builder.getI32IntegerAttr(addr));
-        Value dataV = arith::ConstantOp::create(builder, loc, ty,
-                                                builder.getI32IntegerAttr(val));
-        AIEX::NpuWrite32Op::create(builder, loc, addrV, dataV,
-                                   FlatSymbolRefAttr{}, colAttr, rowAttr);
-      };
-      for (auto pktFlow : d.getOps<AIE::PacketFlowOp>()) {
-        Region &r = pktFlow.getPorts();
-        Block &b = r.front();
-        int flowID = pktFlow.IDInt();
-        // Value-initialize: AIE::Port is a plain aggregate, and a packet
-        // flow region without a PacketSourceOp / PacketDestOp would
-        // otherwise leave these indeterminate before the bundle check.
-        AIE::Port sourcePort{}, destPort{};
-        AIE::TileOp srcTile, destTile;
-
-        // find all packet flow with trace port as source
-        for (Operation &Op : b.getOperations()) {
-          if (auto pktSrc = dyn_cast_if_present<AIE::PacketSourceOp>(Op)) {
-            srcTile = dyn_cast_if_present<AIE::TileOp>(
-                pktSrc.getTile().getDefiningOp());
-            sourcePort = pktSrc.port();
-          } else if (auto pktDest =
-                         dyn_cast_if_present<AIE::PacketDestOp>(Op)) {
-            destTile = dyn_cast_if_present<AIE::TileOp>(
-                pktDest.getTile().getDefiningOp());
-            destPort = pktDest.port();
-          }
-        }
-        if (sourcePort.bundle != AIE::WireBundle::Trace)
-          continue;
-
-        int srcColIndex = srcTile.colIndex();
-        int srcRowIndex = srcTile.rowIndex();
-        int dstColIndex = destTile.colIndex();
-        int dstRowIndex = destTile.rowIndex();
-        if (!target_model.isCoreTile(srcColIndex, srcRowIndex) &&
-            !target_model.isMemTile(srcColIndex, srcRowIndex)) {
-          pktFlow->emitOpError("unsupported trace src.");
-          return failure();
-        }
-        if (!target_model.isShimNOCTile(dstColIndex, dstRowIndex)) {
-          pktFlow->emitOpError("unsupported trace dest.");
-          return failure();
-        }
-        int pkt_type = 0;
-        if (target_model.isMemTile(srcColIndex, srcRowIndex))
-          pkt_type = 3;
-        else if (sourcePort.channel == 1)
-          pkt_type = 1;
-        int buff_size = trace_size / target_model.columns();
-        int buff_offset = trace_offset; // todo: get from func args?
-        buff_offset += dstColIndex * buff_size;
-        auto col = builder.getIntegerAttr(builder.getI32Type(), srcColIndex);
-        auto row = builder.getIntegerAttr(builder.getI32Type(), srcRowIndex);
-        // configure tile trace
-        if (target_model.isCoreTile(srcColIndex, srcRowIndex)) {
-          // event boardcast to sync timer
-          uint32_t core_reg_timer_control = 0x34000;
-          uint32_t core_reg_trace_control0 = 0x340D0;
-          uint32_t core_reg_trace_control1 = 0x340D4;
-          uint32_t core_event_broadcast_15 = 122;
-          makeNpuWrite32Fn(core_reg_timer_control, core_event_broadcast_15 << 8,
-                           col, row);
-          makeNpuWrite32Fn(core_reg_trace_control0,
-                           core_event_broadcast_15 << 16, col, row);
-          makeNpuWrite32Fn(core_reg_trace_control1, pkt_type << 12 | flowID,
-                           col, row);
-
-          // configure events to monitor
-          // todo: allow user to specify?
-          // INSTR_VECTOR, INSTR_EVENT_1, INSTR_EVENT_0, true,
-          // PORT_RUNNING_1 PORT_RUNNING_0, LOCK_RELEASE_REQ,LOCK_ACQUIRE_REQ
-          SmallVector<uint32_t> trace_events = {37, 34, 33, 1, 79, 75, 45, 44};
-          uint32_t core_reg_trace_event0 = 0x340E0;
-          insertNpuWriteTraceEvents(builder, trace_events,
-                                    core_reg_trace_event0, col, row);
-
-          // configure ports to monitor
-          // todo: allow user to specify?
-          // {Port_N_Master_Slave, Port_N_ID}
-          std::vector<std::pair<uint8_t, uint8_t>> ports{{1, 1}, {0, 1}};
-          uint32_t core_reg_strm_sw_event_sel_0 = 0x3FF00;
-          insertNpuWriteStreamSwitchEventSel(
-              builder, ports, core_reg_strm_sw_event_sel_0, col, row);
-
-        } else if (target_model.isMemTile(dstColIndex, srcRowIndex)) {
-          // event boardcast to sync timer
-          uint32_t mem_reg_timer_control = 0x94000;
-          uint32_t mem_reg_trace_control0 = 0x940D0;
-          uint32_t mem_reg_trace_control1 = 0x940D4;
-          uint32_t mem_event_broadcast_15 = 157;
-          makeNpuWrite32Fn(mem_reg_timer_control, mem_event_broadcast_15 << 8,
-                           col, row);
-          makeNpuWrite32Fn(mem_reg_trace_control0, mem_event_broadcast_15 << 16,
-                           col, row);
-          makeNpuWrite32Fn(mem_reg_trace_control1, pkt_type << 12 | flowID, col,
-                           row);
-
-          // configure events to monitor
-          // todo: allow user to specify?
-          // PORT_RUNNING_2, PORT_RUNNING_1, PORT_RUNNING_0, true,
-          // PORT_RUNNING_6, PORT_RUNNING_5, PORT_RUNNING_4, PORT_RUNNING_3
-          SmallVector<uint32_t> trace_events = {88,  84,  80, 1,
-                                                104, 100, 96, 92};
-          uint32_t mem_reg_trace_event0 = 0x940E0;
-          insertNpuWriteTraceEvents(builder, trace_events, mem_reg_trace_event0,
-                                    col, row);
-
-          // {Port_N_Master_Slave, Port_N_ID}
-          std::vector<std::pair<uint8_t, uint8_t>> ports{
-              {1, 0}, {1, 1}, {1, 2}, {0, 0}, {0, 1}, {0, 2}, {0, 3}};
-          uint32_t mem_reg_strm_sw_event_sel_0 = 0xB0F00;
-          insertNpuWriteStreamSwitchEventSel(
-              builder, ports, mem_reg_strm_sw_event_sel_0, col, row);
-        }
-
-        // configure shim tile
-        if (chanToIdMap.count(dstColIndex) == 0)
-          chanToIdMap[dstColIndex] = 15;
-        int bdID = chanToIdMap[dstColIndex];
-        if (bdID < 4) {
-          pktFlow->emitOpError("runs out of bd_id.");
-          return failure();
-        }
-
-        // The BD length is in 32-bit words; buff_size is in bytes.
-        AIEX::NpuWriteBdOp::create(
-            builder, builder.getUnknownLoc(), dstColIndex, bdID, buff_size / 4,
-            buff_offset,
-            /*enable_packet*/ 1, /*out_of_order_id*/ 0,
-            /*packet_id*/ flowID, pkt_type,
-            /* d0_size */ 0, /* d0_stride */ 0, /* d1_size */ 0,
-            /* d1_stride */ 0, /* d2_size */ 0, /* d2_stride */ 0,
-            /* iteration_current */ 0, /* iteration_size */ 0,
-            /* iteration_stride */ 0, /* next_bd */ 0, dstRowIndex,
-            /* use_next_bd */ 0,
-            /* valid_bd */ 1, /* lock_rel_val */ 0, /* lock_rel_id */ 0,
-            /* lock_acq_enable */ 0, /* lock_acq_val */ 0,
-            /* lock_acq_id */ 0,
-            /* d0_zero_before */ 0, /* d1_zero_before */ 0,
-            /* d2_zero_before */ 0,
-            /* d0_zero_after */ 0, /* d1_zero_after */ 0,
-            /* d2_zero_after */ 0, /* burst_length */ 0,
-            /* axcache */ nullptr, /* channel */ nullptr,
-            /* direction */ nullptr, /* d3_size */ nullptr,
-            /* d3_stride */ nullptr);
-        uint32_t addr = (dstColIndex << target_model.getColumnShift()) |
-                        (0x1D004 + bdID * 0x20);
-        {
-          auto patchLoc = builder.getUnknownLoc();
-          Value buffOffsetVal =
-              arith::ConstantOp::create(builder, patchLoc, builder.getI32Type(),
-                                        builder.getI32IntegerAttr(buff_offset));
-          AIEX::NpuAddressPatchOp::create(builder, patchLoc, addr,
-                                          /* addr_val */ Value(),
-                                          /* ddr_id */ 2, buffOffsetVal);
-        }
-
-        int address;
-        if (destPort.channel == 0)
-          address = 0x1D204;
-        else if (destPort.channel == 1)
-          address = 0x1D20C;
-        else {
-          pktFlow->emitOpError("unknown trace dest.");
-          return failure();
-        }
-        makeNpuWrite32Fn(
-            address, bdID,
-            builder.getIntegerAttr(builder.getI32Type(), dstColIndex),
-            builder.getIntegerAttr(builder.getI32Type(), dstRowIndex));
-        chanToIdMap[dstColIndex]--;
-      }
-
-      // broadcast event to sync timer
-      auto zero = builder.getIntegerAttr(builder.getI32Type(), 0);
-      makeNpuWrite32Fn(0x34000, 127 << 8, zero, zero);
-      makeNpuWrite32Fn(0x3404C, 127, zero, zero);
-      makeNpuWrite32Fn(0x34008, 127, zero, zero);
-    }
-    return success();
+    return air::insertTraceConfig(module, trace_size, trace_offset);
   }
 
   // Renumber aiex.npu.dma_memcpy_nd ops per column of AIEs.

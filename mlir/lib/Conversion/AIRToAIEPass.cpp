@@ -2744,6 +2744,150 @@ static bool repeatsBody(air::SegmentOp body, air::SegmentOp seg) {
   return true;
 }
 
+/// Packet flows from the trace port of every core and memtile in `device`,
+/// or of the cores `traceTiles` lists, to its column's shim DMA S2MM 1, ids
+/// drawn from `nextId`.
+LogicalResult createTracePacketFlows(AIE::DeviceOp device,
+                                     ArrayRef<std::string> traceTiles,
+                                     llvm::function_ref<int()> nextId) {
+  OpBuilder builder(device);
+  const auto &target_model = device.getTargetModel();
+
+  // Collect existing TileOps
+  DenseMap<AIE::TileID, AIE::TileOp> tiles;
+  for (auto tile : device.getOps<AIE::TileOp>()) {
+    int colIndex = tile.colIndex();
+    int rowIndex = tile.rowIndex();
+    tiles[{colIndex, rowIndex}] = tile;
+  }
+
+  // On AIE2 core tiles the only legal switchbox destinations for the
+  // Trace source bundle are FIFO and South (see AIE2TargetModel::
+  // isLegalTileConnection in mlir-aie's AIETargetModel.cpp). When the
+  // South channels of a compute-tile switchbox are already saturated by
+  // circuit-switched data flows (the tile's own outbound DMA flow plus
+  // any passthrough from tiles above it in the same column), the
+  // pathfinder can't route Trace through South, falls back to the
+  // Trace<->DMA0 hardware mux, and ends up generating an
+  // 'aie.packet_rules source=DMA:0' that collides with the circuit
+  // 'aie.connect source=DMA:0' for the local data flow:
+  //   'aie.packet_rules' op packet switched source DMA0 cannot match
+  //   another connect or masterset operation
+  // (regressed by mlir-aie #3139 centroid-ing the data shim onto the
+  // herd column, which concentrates all data flows on a single column
+  // and saturates every south channel of every compute tile in that
+  // column.)
+  //
+  // Estimate the south-bound circuit pressure on each compute tile and
+  // skip trace emission when the pressure would consume every South
+  // channel. Pressure for tile (col, row) = local outbound circuit
+  // flows that exit south + outbound circuit flows from tiles strictly
+  // above (col, row) in the same column (since the pathfinder routes
+  // them straight down through (col, row)'s switchbox).
+  const int southCapacity = 4; // AIE2 compute tile: South ch 0..3
+  DenseMap<int, SmallVector<int>> colToSouthRows;
+  auto getTileLike = [](Value v) -> AIE::TileLike {
+    return dyn_cast_or_null<AIE::TileLike>(v.getDefiningOp());
+  };
+  for (auto flow : device.getOps<AIE::FlowOp>()) {
+    auto srcT = getTileLike(flow.getSource());
+    auto dstT = getTileLike(flow.getDest());
+    if (!srcT || !dstT)
+      continue;
+    if (!srcT.isCoreTile())
+      continue;
+    auto srcCol = srcT.tryGetCol(), srcRow = srcT.tryGetRow();
+    auto dstCol = dstT.tryGetCol(), dstRow = dstT.tryGetRow();
+    if (!srcCol || !srcRow)
+      continue;
+    // Same-column south-bound flow: dst col matches src col, dst row
+    // strictly less than src row. If dst has unknown coords (logical
+    // memtile awaiting placement), assume it lands on the same column
+    // as its consumer core (the herd column) -- which is the typical
+    // post-#3139 placement and the case that triggers the conflict.
+    bool isSouth = false;
+    if (dstCol && dstRow)
+      isSouth = (*dstCol == *srcCol) && (*dstRow < *srcRow);
+    else if (dstT.isMemTile())
+      isSouth = true; // unplaced memtile assumed south of the herd
+    if (!isSouth)
+      continue;
+    colToSouthRows[*srcCol].push_back(*srcRow);
+  }
+  auto southPressureAt = [&](int col, int row) -> int {
+    int pressure = 0;
+    auto it = colToSouthRows.find(col);
+    if (it == colToSouthRows.end())
+      return 0;
+    for (int r : it->second)
+      if (r >= row)
+        ++pressure;
+    return pressure;
+  };
+
+  std::set<std::pair<int, int>> only;
+  for (StringRef spec : traceTiles) {
+    auto [col, row] = spec.split(':');
+    int c, r;
+    if (col.getAsInteger(10, c) || row.getAsInteger(10, r)) {
+      return device.emitError("trace-tiles: expected col:row, got '")
+             << spec << "'";
+    }
+    if (!target_model.isCoreTile(0, r)) {
+      return device.emitError("trace-tiles: ") << spec << " is not a core tile";
+    }
+    only.insert({c, r});
+  }
+  // An unrolled segment's device is merged at this column.
+  int colOffset = 0;
+  if (auto ux = device->getAttrOfType<IntegerAttr>("segment_unroll_x"))
+    colOffset = ux.getInt() * target_model.columns();
+
+  // Create packet flows
+  for (auto srcTile : device.getOps<AIE::TileOp>()) {
+    int srcColIndex = srcTile.colIndex();
+    int srcRowIndex = srcTile.rowIndex();
+    AIE::TileOp destTile;
+    bool listed = only.count({srcColIndex + colOffset, srcRowIndex});
+    if (!only.empty() && !listed)
+      continue;
+
+    if (target_model.isCoreTile(srcColIndex, srcRowIndex) ||
+        target_model.isMemTile(srcColIndex, srcRowIndex)) {
+      if (target_model.isCoreTile(srcColIndex, srcRowIndex) && !listed &&
+          southPressureAt(srcColIndex, srcRowIndex) >= southCapacity)
+        continue;
+      int destColIndex = srcColIndex; // todo: allocation?
+      int destRowIndex = 0;
+      if (!tiles[{destColIndex, destRowIndex}]) {
+        builder.setInsertionPointToStart(device.getBody());
+        destTile = AIE::TileOp::create(builder, builder.getUnknownLoc(),
+                                       destColIndex, destRowIndex);
+        tiles[{destColIndex, destRowIndex}] = destTile;
+      } else {
+        destTile = tiles[{destColIndex, destRowIndex}];
+      }
+      int destChan = 1; // todo: allocation?
+
+      builder.setInsertionPoint(device.getBody()->getTerminator());
+      auto keep_pkt_header = builder.getBoolAttr(true);
+      // Trace packets terminate at shim DMA -> draw from the shim id pool.
+      // assignShimPacketID skips ids already claimed by intra-device flows
+      // placed earlier in this device (latent collision: pre-redesign trace
+      // could reuse an id from the device's intra-device pass).
+      auto pktFlow = AIE::PacketFlowOp::create(
+          builder, builder.getUnknownLoc(), nextId(), keep_pkt_header, nullptr);
+      builder.createBlock(&pktFlow.getPorts());
+      AIE::PacketSourceOp::create(builder, builder.getUnknownLoc(), srcTile,
+                                  AIE::WireBundle::Trace, 0);
+      AIE::PacketDestOp::create(builder, builder.getUnknownLoc(), destTile,
+                                AIE::WireBundle::DMA, destChan);
+      AIE::EndOp::create(builder, builder.getUnknownLoc());
+    }
+  }
+  return success();
+}
+
 /// A buffer in L1 that the cores `coreOps` share: placed on a tile they all
 /// reach, their uses of `memref` replaced by it, and their accesses ordered
 /// with locks.
@@ -11281,139 +11425,9 @@ public:
   }
 
   void createTracePacketFlow(AIE::DeviceOp device) {
-    OpBuilder builder(device);
-    const auto &target_model = device.getTargetModel();
-
-    // Collect existing TileOps
-    DenseMap<AIE::TileID, AIE::TileOp> tiles;
-    for (auto tile : device.getOps<AIE::TileOp>()) {
-      int colIndex = tile.colIndex();
-      int rowIndex = tile.rowIndex();
-      tiles[{colIndex, rowIndex}] = tile;
-    }
-
-    // On AIE2 core tiles the only legal switchbox destinations for the
-    // Trace source bundle are FIFO and South (see AIE2TargetModel::
-    // isLegalTileConnection in mlir-aie's AIETargetModel.cpp). When the
-    // South channels of a compute-tile switchbox are already saturated by
-    // circuit-switched data flows (the tile's own outbound DMA flow plus
-    // any passthrough from tiles above it in the same column), the
-    // pathfinder can't route Trace through South, falls back to the
-    // Trace<->DMA0 hardware mux, and ends up generating an
-    // 'aie.packet_rules source=DMA:0' that collides with the circuit
-    // 'aie.connect source=DMA:0' for the local data flow:
-    //   'aie.packet_rules' op packet switched source DMA0 cannot match
-    //   another connect or masterset operation
-    // (regressed by mlir-aie #3139 centroid-ing the data shim onto the
-    // herd column, which concentrates all data flows on a single column
-    // and saturates every south channel of every compute tile in that
-    // column.)
-    //
-    // Estimate the south-bound circuit pressure on each compute tile and
-    // skip trace emission when the pressure would consume every South
-    // channel. Pressure for tile (col, row) = local outbound circuit
-    // flows that exit south + outbound circuit flows from tiles strictly
-    // above (col, row) in the same column (since the pathfinder routes
-    // them straight down through (col, row)'s switchbox).
-    const int southCapacity = 4; // AIE2 compute tile: South ch 0..3
-    DenseMap<int, SmallVector<int>> colToSouthRows;
-    auto getTileLike = [](Value v) -> AIE::TileLike {
-      return dyn_cast_or_null<AIE::TileLike>(v.getDefiningOp());
-    };
-    for (auto flow : device.getOps<AIE::FlowOp>()) {
-      auto srcT = getTileLike(flow.getSource());
-      auto dstT = getTileLike(flow.getDest());
-      if (!srcT || !dstT)
-        continue;
-      if (!srcT.isCoreTile())
-        continue;
-      auto srcCol = srcT.tryGetCol(), srcRow = srcT.tryGetRow();
-      auto dstCol = dstT.tryGetCol(), dstRow = dstT.tryGetRow();
-      if (!srcCol || !srcRow)
-        continue;
-      // Same-column south-bound flow: dst col matches src col, dst row
-      // strictly less than src row. If dst has unknown coords (logical
-      // memtile awaiting placement), assume it lands on the same column
-      // as its consumer core (the herd column) -- which is the typical
-      // post-#3139 placement and the case that triggers the conflict.
-      bool isSouth = false;
-      if (dstCol && dstRow)
-        isSouth = (*dstCol == *srcCol) && (*dstRow < *srcRow);
-      else if (dstT.isMemTile())
-        isSouth = true; // unplaced memtile assumed south of the herd
-      if (!isSouth)
-        continue;
-      colToSouthRows[*srcCol].push_back(*srcRow);
-    }
-    auto southPressureAt = [&](int col, int row) -> int {
-      int pressure = 0;
-      auto it = colToSouthRows.find(col);
-      if (it == colToSouthRows.end())
-        return 0;
-      for (int r : it->second)
-        if (r >= row)
-          ++pressure;
-      return pressure;
-    };
-
-    std::set<std::pair<int, int>> only;
-    for (StringRef spec : clTraceTiles) {
-      auto [col, row] = spec.split(':');
-      int c, r;
-      if (col.getAsInteger(10, c) || row.getAsInteger(10, r)) {
-        device.emitError("trace-tiles: expected col:row, got '") << spec << "'";
-        signalPassFailure();
-        return;
-      }
-      if (!target_model.isCoreTile(0, r)) {
-        device.emitError("trace-tiles: ") << spec << " is not a core tile";
-        signalPassFailure();
-        return;
-      }
-      only.insert({c, r});
-    }
-    // An unrolled segment's device is merged at this column.
-    int colOffset = 0;
-    if (auto ux = device->getAttrOfType<IntegerAttr>("segment_unroll_x"))
-      colOffset = ux.getInt() * target_model.columns();
-
-    // Create packet flows
-    for (auto srcTile : device.getOps<AIE::TileOp>()) {
-      int srcColIndex = srcTile.colIndex();
-      int srcRowIndex = srcTile.rowIndex();
-      AIE::TileOp destTile;
-      bool listed = only.count({srcColIndex + colOffset, srcRowIndex});
-      if (!only.empty() && !listed)
-        continue;
-
-      if (target_model.isCoreTile(srcColIndex, srcRowIndex) ||
-          target_model.isMemTile(srcColIndex, srcRowIndex)) {
-        if (target_model.isCoreTile(srcColIndex, srcRowIndex) && !listed &&
-            southPressureAt(srcColIndex, srcRowIndex) >= southCapacity)
-          continue;
-        int destColIndex = srcColIndex; // todo: allocation?
-        int destRowIndex = 0;
-        if (!tiles[{destColIndex, destRowIndex}]) {
-          builder.setInsertionPointToStart(device.getBody());
-          destTile = AIE::TileOp::create(builder, builder.getUnknownLoc(),
-                                         destColIndex, destRowIndex);
-          tiles[{destColIndex, destRowIndex}] = destTile;
-        } else {
-          destTile = tiles[{destColIndex, destRowIndex}];
-        }
-        int destChan = 1; // todo: allocation?
-
-        builder.setInsertionPoint(device.getBody()->getTerminator());
-        auto keep_pkt_header = builder.getBoolAttr(true);
-        // Trace packets terminate at shim DMA -> draw from the shim id pool.
-        // assignShimPacketID skips ids already claimed by intra-device flows
-        // placed earlier in this device (latent collision: pre-redesign trace
-        // could reuse an id from the device's intra-device pass).
-        (void)createPacketFlowOp(
-            builder, assignShimPacketID(), srcTile, AIE::WireBundle::Trace, 0,
-            destTile, AIE::WireBundle::DMA, destChan, keep_pkt_header);
-      }
-    }
+    if (failed(air::createTracePacketFlows(
+            device, clTraceTiles, [&]() { return assignShimPacketID(); })))
+      signalPassFailure();
   }
 
   void runTestPatterns() {

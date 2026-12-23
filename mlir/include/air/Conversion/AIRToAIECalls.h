@@ -46,6 +46,23 @@ lowerSharedL1Buffer(mlir::Value memref,
                     const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
                     uint64_t &id);
 
+/// Packet flows from the trace port of every core and memtile in `device`,
+/// or of the cores `traceTiles` lists (col:row), to its column's shim DMA
+/// S2MM 1, with ids from `nextId`.
+mlir::LogicalResult
+createTracePacketFlows(AIE::DeviceOp device,
+                       llvm::ArrayRef<std::string> traceTiles,
+                       llvm::function_ref<int()> nextId);
+
+/// Writes, at the start of every runtime sequence in `module`, the trace
+/// configuration of each trace packet flow's source tile and the shim BD
+/// that drains it into the trace buffer: `traceSize` bytes split over the
+/// columns, from `traceOffset`. Shim BD ids are taken from
+/// `firstBd(device, col)` downward, or from the last.
+mlir::LogicalResult insertTraceConfig(
+    mlir::ModuleOp module, int64_t traceSize, int64_t traceOffset,
+    llvm::function_ref<int(AIE::DeviceOp, int)> firstBd = nullptr);
+
 /// What an issuing core is given: two control buffers, their locks, the
 /// semaphore the host releases once per armed BD, and a control and a reply
 /// packet flow per shim tile it starts transfers on.
