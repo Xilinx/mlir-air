@@ -36,7 +36,9 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     lq = lk = seq
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
-    assert tq == lkp == hd == 64 and seq % lqp == 0
+    # K|V chunks are relayed in pairs (seq a multiple of 512) and kv heads ping-pong in pairs between two memtile
+    # buffers (n_kv even)
+    assert tq == lkp == hd == 64 and seq % (2 * lqp) == 0 and n_kv % 2 == 0
     gqa = n_heads // n_kv
     NJ = gqa // H  # q heads per segment instance, computed together
     assert NJ == 2

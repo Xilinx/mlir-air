@@ -242,8 +242,15 @@ class LlamaQ4nxPrefill:
             False,
             tag="layer",
         )
-        self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16)[:N]
-        self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16)[:N]
+        if "k_heads" in inter:  # per head [n_kv][S][hd] (the bfp16 layer)
+            for dst, src in (
+                (self.kv_k[k], inter["k_heads"]),
+                (self.kv_v[k], inter["v_heads"]),
+            ):
+                dst[:N] = src[:, :N].transpose(1, 0, 2).reshape(N, -1)
+        else:
+            self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16)[:N]
+            self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16)[:N]
         return out
 
     def prefill(self, ids, payload=None):

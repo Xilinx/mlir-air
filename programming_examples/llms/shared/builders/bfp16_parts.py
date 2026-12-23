@@ -34,6 +34,12 @@ PS = (
 )  # the same as 16-bit slots (operands written by kernels through bf16 buffers)
 
 
+def rmsp_fits(emb):
+    """Whether emit_rmsp's core buffers fit L1: the norm weights, 8 bf16 rows and their packed bfp16 (27 B per
+    column)."""
+    return emb * 2 + 8 * emb * 2 + emb // 64 * 8 * 72 <= bg.L1_BYTES
+
+
 def kernel_objects(emb):
     """The objects the kernel links, built in the current directory: the generated microkernels for the two tiles,
     the pack, fused RMSNorm + pack and SwiGLU epilogue kernels."""
