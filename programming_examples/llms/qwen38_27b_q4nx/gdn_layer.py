@@ -59,6 +59,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from rms_core import moe_rms_norm, residual_add  # noqa: E402
 
 # a check's bound on the relative L2 error
@@ -115,7 +116,6 @@ def build_module():
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    glu_s = k_("q38_ffn", "glu_shared_round", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
@@ -372,16 +372,16 @@ def build_module():
                             gsilu(on, z, on, DV)
                             to_asm.put(on)
 
-                    with air.herd([range(1)], name="glu", shape=(1,), at=GLU_AT) as h:
+                    with DL.herd("glu", GLU_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            hsl = air.alloc([I], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            hsl = air.alloc([I], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_GU):
                                 arr.out_y.get(u, indices=[0, GLU])
-                                glu_s(hsl, u, j)
+                                MG.glu_shared_round(hsl, u, j)
                             to_asm.put(hsl)
 
                     # one x buffer: every phase after z brings its own input
@@ -451,7 +451,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("q38_ffn", "gdn_prep", "gdn_decode", "gate"):
+    for k in ("gdn_prep", "gdn_decode", "gate"):
         common.compile_kernel(k)
 
     from reference import Reference, rmsnorm, t

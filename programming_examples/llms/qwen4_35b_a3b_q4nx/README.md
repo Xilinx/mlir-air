@@ -188,7 +188,7 @@ the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
 | `hc_host.py` | the host's records for the HC core, the n-gram rows, the indexer's pools, RoPE, the head mixer |
 | `lm_head.py` | the Q8 LM head |
 | `gemv.py` | the GEMV array's Q8 / Q4_K / bf16 units, as air.api functions |
-| `kernels/` | `hcore.cc`, `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`: the prefill's and the decode's attention) |
+| `kernels/` | `hcore.cc`, the host C (`q4_host.c`, `attn_host.c`: the prefill's and the decode's attention) |
 | `check_vs_hf.py` | the reference against HF transformers |
 | `hf_model.py` | transformers' Qwen4-MoE model with the bundle's weights or the bf16 checkpoint's (`check_vs_hf.py`, `make accuracy`, `make tasks`) |
 | `verify_adapter.py` | the NPU and the references for `make accuracy` and `make tasks` (`verify/accuracy.py`, `verify/lm_eval_npu.py`) |

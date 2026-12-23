@@ -79,33 +79,6 @@ public:
     return {fwdEdges[i].begin(), fwdEdges[i].end()};
   }
 
-  /**
-   * \return The vertices in topological order. If the graph contains a cycle,
-   *         the subset of vertices which can be scheduled is returned, so that
-   *         the returned vector is smaller than the number of vertices in the
-   *         graph.
-   * */
-  std::vector<VertexId> getSchedule() const;
-
-  /**
-   * \return The topological closure of the graph. See
-   *         https://en.wikipedia.org/wiki/Transitive_closure
-   *
-   *         If out[i][j] is true, then there is a path from i to j (or i == i).
-   *
-   * */
-  std::vector<std::vector<bool>> getClosure() const;
-
-  /**
-   * Apply a transitive reduction to this graph. This reduces the number of
-   * edges to the minimal set possible which does not change the transitive
-   * closure of this graph. See
-   * https://en.wikipedia.org/wiki/Transitive_reduction
-   *
-   * O(n^2) memory, O(n^3) operations (same as boost).
-   * */
-  void applyTransitiveReduction();
-
 protected:
   // These methods are protected, as they are intended to be called by their
   // derived classes.
@@ -119,9 +92,6 @@ protected:
     fwdEdges = {};
     bwdEdges = {};
   }
-
-  // Given that fwdEdges is up-to-date, update bwdEdges to correspond.
-  void updateBwdEdgesFromFwdEdges();
 
 private:
   // The edges.

@@ -13,7 +13,7 @@
 
 // CHECK-LABEL: func.func @scf_if_with_results
 // CHECK: %[[IF:.*]]:2 = scf.if %{{.*}} -> (vector<64xbf16>, !air.async.token)
-// CHECK: air.execute [%[[IF]]#1
+// CHECK: air.execute [{{.*}}%[[IF]]#1]
 // CHECK-NEXT: vector.transfer_write %[[IF]]#0
 func.func @scf_if_with_results(%a: memref<64xbf16>, %c: i1) {
   %i = arith.constant 0 : index
@@ -32,7 +32,7 @@ func.func @scf_if_with_results(%a: memref<64xbf16>, %c: i1) {
 
 // CHECK-LABEL: func.func @affine_if_with_results
 // CHECK: %[[AIF:.*]]:2 = affine.if #{{.*}}(%{{.*}}) -> (vector<64xbf16>, !air.async.token)
-// CHECK: air.execute [%[[AIF]]#1
+// CHECK: air.execute [{{.*}}%[[AIF]]#1]
 // CHECK-NEXT: vector.transfer_write %[[AIF]]#0
 #set = affine_set<(d0) : (d0 == 0)>
 func.func @affine_if_with_results(%a: memref<64xbf16>, %n: index) {

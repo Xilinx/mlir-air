@@ -37,38 +37,34 @@ public:
     auto module = getOperation();
 
     for (auto func : module.getOps<func::FuncOp>()) {
-      // Pre processing
       // Re-trace ops which depend on air.hierarchies
       // (Removes obsolete dep edges after -canonicalize)
       if (failed(canonicalizer.redoDepTraceIfDepOnHier(func)))
         signalPassFailure();
 
-      // Parse dependency graphs
-      hostGraph = dependencyGraph(func, true);
-      if (failed(canonicalizer.parseCommandGraphs(func, hostGraph, dep_ctx)))
-        return signalPassFailure();
+      // Drop the dependencies another dependency of the same op implies.
+      pruneImpliedDependencies(func);
 
-      // Transitive reduction
-      xilinx::air::dependencyGraph trHostGraph;
-      canonicalizer.canonicalizeGraphs(hostGraph, trHostGraph);
-
-      // Dump DOT files if requested
+      ChannelLookupCacheScope channelLookups;
+      // Dump DOT files if requested: the graph of the result.
       if (clDumpGraph) {
+        dependencyGraph graph = dependencyGraph(func, true);
+        dependencyContext ctx;
+        if (failed(canonicalizer.parseCommandGraphs(func, graph, ctx)))
+          return signalPassFailure();
         std::string dumpDir = clDumpDir;
-        dumpDotGraphFiles(trHostGraph, dumpDir);
+        dumpDotGraphFiles(graph, dumpDir);
         SmallString<128> combinedPath(dumpDir);
         llvm::sys::path::append(combinedPath, "combined.dot");
-        dumpCombinedDotGraph(trHostGraph, std::string(combinedPath));
+        dumpCombinedDotGraph(graph, std::string(combinedPath));
       }
 
-      // Post processing
-      // Update dependency list
-      canonicalizer.updateDepList(func, trHostGraph);
+      // Cleanup op ids. Only leave dma, channel and hierarchy ids.
+      canonicalizer.renumberIds(func, dep_ctx);
     }
   }
 
 private:
-  xilinx::air::dependencyGraph hostGraph;
   xilinx::air::dependencyContext dep_ctx;
 };
 

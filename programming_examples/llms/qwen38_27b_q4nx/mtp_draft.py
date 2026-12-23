@@ -49,6 +49,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from rms_core import moe_rms_norm, residual_add  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -81,7 +82,6 @@ def build_module(maxl):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    glu_s = k_("q38_ffn", "glu_shared_round", [i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
@@ -373,16 +373,16 @@ def build_module(maxl):
                             gsig(on, z, on, DQ)
                             to_asm.put(on)
 
-                    with air.herd([range(1)], name="glu", shape=(1,), at=G.GLU_AT) as h:
+                    with DL.herd("glu", G.GLU_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            hsl = air.alloc([I], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            hsl = air.alloc([I], bf16, scope=p, vector=16)
                             for j in air.sequential(0, G.RG_GU):
                                 arr.out_y.get(u, indices=[0, GLU])
-                                glu_s(hsl, u, j)
+                                MG.glu_shared_round(hsl, u, j)
                             to_asm.put(hsl)
 
                     arr.herd(I, flush, phases)
@@ -433,7 +433,7 @@ def fc_input(w, h, tok, norms):
 
 def compile_mtp(maxl):
     """Kernels and the head's ELF, built in cwd; (artifact, params.txt)."""
-    for k in ("q38_ffn", "gate"):
+    for k in ("gate",):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

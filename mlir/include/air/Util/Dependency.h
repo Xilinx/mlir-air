@@ -361,6 +361,11 @@ struct dependencyContext {
 
 using VertexId = dependencyGraph::VertexId;
 
+// Drops each dependency of an async op under `root` that another dependency
+// of the op waits for in every execution, and repeated ones (D86; VeIR
+// Veir/Air/TokPrune.lean).
+void pruneImpliedDependencies(Operation *root);
+
 class dependencyCanonicalizer {
   using Graph = dependencyGraph::Graph;
   typedef std::tuple<bool, bool, bool, bool> graphGranularityProperties;
@@ -372,13 +377,9 @@ public:
                                    std::string granularity = "herd",
                                    bool dump_dot = false,
                                    std::string dump_dir = "");
-  void canonicalizeRecursive(const dependencyGraph &src, dependencyGraph &dst);
-  void buildEmptyGraphStructure(const dependencyGraph &src,
-                                dependencyGraph &dst);
-  void canonicalizeGraphs(const dependencyGraph &global_graph,
-                          dependencyGraph &);
-
-  void updateDepList(func::FuncOp func, dependencyGraph &global_graph);
+  // Numbers the DMA, channel and hierarchy ops as parseCommandGraphs does and
+  // removes every other op's id.
+  void renumberIds(func::FuncOp func, dependencyContext &dep_ctx);
   std::pair<VertexId, dependencyGraph *>
   getVertexFromOp(Operation *op, const dependencyContext &dep_ctx,
                   std::string front_or_back = "front");
@@ -446,12 +447,6 @@ private:
   void updatePointerFromHierarchyTerminatorToGraph(dependencyGraph &G,
                                                    dependencyGraph &subG);
   void updatePointerFromHierarchyOpToGraph(dependencyGraph &G);
-  void transitiveReductionImpl(const Graph &asyncExecuteGraph,
-                               Graph &asyncExecuteGraphTR);
-  void purgeAllDependencyLists(dependencyGraph &graph);
-  void fillAllDependencyListsFromTR(dependencyGraph &graph);
-  void purgeAIRDepList(dependencyGraph &graph);
-  void fillAIRDepListUsingGraphTR(dependencyGraph &graph);
 };
 
 //===----------------------------------------------------------------------===//

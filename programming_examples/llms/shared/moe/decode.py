@@ -15,6 +15,7 @@ from air.api import bf16, f32, i32
 from ....fused_decode.rms_core import moe_residual_add, moe_rms_norm
 from ..decode.array import Phase
 from ..decode.layer import copy_round, herd, l2, wave_loop
+from . import glu as G
 
 
 def moe_l1(seg, n_experts):
@@ -74,7 +75,6 @@ def rms_core(
     rg_o,
     n_xn2,
     chans,
-    k,
     shared=None,
     gated=True,
     xn_side=None,
@@ -86,8 +86,8 @@ def rms_core(
     takes it from the host. `shared` = the shared expert's down rounds, which
     this core takes and sends on, times sigmoid(xn2 . wsg) if `gated` (wsg a
     host input after w2). `xn_side` (default: with a shared expert) also sends
-    the first normed x on xs_ch. `rounding_mode` is the one the model's kernels
-    on this core run in."""
+    the first normed x on xs_ch. `rounding_mode` is the one the model's
+    operations on this core run in."""
     to_rms, xn_ch, xs_ch, out_dest = chans
     gate = bool(shared) and gated
     xn_side = bool(shared) if xn_side is None else xn_side
@@ -102,7 +102,8 @@ def rms_core(
             b = {n: air.alloc([d], bf16, scope=p, vector=16) for n in names}
             u = air.alloc([arr.round], bf16, scope=p, vector=16)
             if gate:
-                gsc = air.alloc([16], bf16, scope=p)
+                gsc = air.alloc([16], bf16, scope=p, vector=16)
+                part = air.alloc([16], f32, scope=p, vector=16)
             x, xn, xn2, mix, y = b["x"], b["xn"], b["xn2"], b["mix"], b["y"]
             for j in wave_loop(pw):
                 ins = ("xin", "w1", "w2") + ("wsg",) * gate
@@ -121,7 +122,7 @@ def rms_core(
                 moe_rms_norm(xn2, x, b["w2"], d, eps, p)
                 if gate:
                     # done with xn2 before it goes
-                    k.sg_dot(xn2, b["wsg"], gsc, d)
+                    G.shared_gate_dot(xn2, b["wsg"], gsc, part)
                 for _t in range(n_xn2):
                     xn_ch.put(xn2)
                 xs_ch.put(xn2)
@@ -130,7 +131,7 @@ def rms_core(
                         arr.out_y.get(u, indices=[0, out_dest])
                         copy_round(b["sdn"], u, jj)
                     if gate:
-                        k.sg_apply(gsc, b["sdn"], d)
+                        G.shared_gate_apply(gsc, b["sdn"])
                     xs_ch.put(b["sdn"])
                 to_rms.get(b["moe"])
                 moe_residual_add(y, x, b["moe"], d)
@@ -230,16 +231,18 @@ def router_core(
                         )
 
 
-def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):
+def glu_core(
+    arr, pw, at, dims, rounds, l1, chans, glu_dest, rounding_mode, shared=None
+):
     """Per layer and turn: each expert's gate/up rounds through the GLU, its
     output to the array, then the down rounds weighted into the sum. `shared` =
     its gate/up rounds adds the shared expert's GLU first and its down output
-    (from to_glu) to the sum."""
+    (from to_glu) to the sum. `rounding_mode` is the model's."""
     d, i_exp, ncol = dims
     slices, rg_dn, turns = rounds
     _, scores, turn_go = l1
     to_asm, glu_y, to_glu = chans
-    with herd("glu", at) as h:
+    with herd("glu", at, rounding_mode=rounding_mode) as h:
 
         @h.body
         def _(tx):
@@ -247,20 +250,20 @@ def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):
             u = air.alloc([arr.round], bf16, scope=p, vector=16)
             g = air.alloc([arr.round], bf16, scope=p, vector=16)
             if shared:
-                hsl = air.alloc([i_exp], bf16, scope=p)
-            hh = air.alloc([ncol * i_exp], bf16, scope=p)
+                hsl = air.alloc([i_exp], bf16, scope=p, vector=16)
+            hh = air.alloc([ncol * i_exp], bf16, scope=p, vector=16)
             if shared:
-                sdn = air.alloc([d], bf16, scope=p)
-            acc = air.alloc([d], f32, scope=p)
-            y = air.alloc([d], bf16, scope=p)
-            sc = air.alloc([16], f32, scope=p)
+                sdn = air.alloc([d], bf16, scope=p, vector=16)
+            acc = air.alloc([d], f32, scope=p, vector=16)
+            y = air.alloc([d], bf16, scope=p, vector=16)
+            sc = air.alloc([16], f32, scope=p, vector=16)
             for _j in wave_loop(pw):
                 if shared:
                     for jj in air.sequential(0, shared):
                         arr.out_y.get(u, indices=[0, glu_dest])
-                        k.glu_s(hsl, u, jj)
+                        G.glu_shared_round(hsl, u, jj)
                     to_asm.put(hsl)
-                k.acc_zero(acc, d)
+                G.acc_zero(acc)
                 sc[:] = scores[:]
                 for t in range(turns):
                     for s_ in air.sequential(0, slices):
@@ -268,18 +271,18 @@ def glu_core(arr, pw, at, dims, rounds, l1, chans, k, glu_dest, shared=None):
                         arr.out_y.get(u, indices=[0, glu_dest])
                         g[:] = u[:]
                         arr.out_y.get(u, indices=[0, glu_dest])
-                        k.glu_e(hh, g, u, s_)
+                        G.glu_expert_round(hh, g, u, s_)
                     to_asm.put(hh)
                     if t + 1 < turns:
                         turn_go[:] = sc[:]
                     for rg in air.sequential(0, rg_dn):
                         arr.out_y.get(u, indices=[0, glu_dest])
-                        k.acc_r(acc, u, sc, t, rg)
+                        G.moe_acc_round(acc, u, sc, t, rg)
                 if shared:
                     to_glu.get(sdn)
-                    k.out_k(y, sdn, acc, d)
+                    G.moe_out(y, sdn, acc)
                 else:
-                    k.out_k(y, acc, d)
+                    G.moe_out_routed(y, acc)
                 glu_y.put(y)
 
 
