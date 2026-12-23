@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// With an mlir-aie that has the AIE4 Vector->AIEVec lowering, aircc runs it on
+// With an aiecc that has the AIE4 Vector->AIEVec lowering, aircc runs it on
 // npu3 by default.
 
 // REQUIRES: aie4_vectorization

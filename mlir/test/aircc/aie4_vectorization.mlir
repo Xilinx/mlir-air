@@ -6,7 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 // aircc runs mlir-aie's AIE4 vectorization on npu3 unless told not to, where
-// mlir-aie has it (aie4_vectorization_default.mlir), and refuses the flag for
+// aiecc has it (aie4_vectorization_default.mlir), and refuses the flag for
 // other devices only when it is asked for.
 
 // RUN: rm -rf %t && mkdir -p %t

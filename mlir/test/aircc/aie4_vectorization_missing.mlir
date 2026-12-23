@@ -5,7 +5,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-// With an mlir-aie without the AIE4 Vector->AIEVec lowering, aircc leaves it
+// With an aiecc without the AIE4 Vector->AIEVec lowering, aircc leaves it
 // off on npu3 and refuses a request for it.
 
 // UNSUPPORTED: aie4_vectorization
@@ -17,7 +17,7 @@
 // OFF: aiecc
 // OFF-NOT: enable-aie4-vectorization
 
-// ON: Error: --enable-aie4-vectorization needs an mlir-aie with the AIE4 Vector->AIEVec lowering.
+// ON: Error: --enable-aie4-vectorization needs an aiecc with the AIE4 Vector->AIEVec lowering, and {{.*}}aiecc{{.*}} does not have it.
 
 module {
   func.func @copy(%arg0: memref<64xi32>, %arg1: memref<64xi32>) {
