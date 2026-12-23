@@ -10,9 +10,9 @@
 
 #include "aie/Dialect/AIE/Transforms/AIEPlacer.h"
 
-#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
