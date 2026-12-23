@@ -291,6 +291,20 @@ ChannelOp getChannelDeclarationThroughSymbol(ChannelInterface op);
 // Names of the channels whose transfers a core starts at run time: those an
 // air.channel.issue inside a herd names.
 llvm::DenseSet<StringRef> getChannelsStartedByCores(Operation *root);
+
+// Channel ends. An end is a put or get on a memref (ChannelInterface) or the
+// core stream port of an "npu_core_stream" channel (air.channel.stream_get /
+// stream_put), which has no memref. Code that pairs a channel's ends, counts
+// them or renames their channel goes through these, so a stream end is seen
+// wherever a put or get would be.
+bool isCoreStreamEnd(Operation *op);
+ChannelOp getChannelDeclarationOfEnd(ChannelEndInterface end);
+// The puts and stream_puts (`puts`), or the gets and stream_gets, of `channel`
+// under `scope` (default: the module), in walk order.
+std::vector<Operation *> getChannelEnds(ChannelOp channel, bool puts,
+                                        Operation *scope = nullptr);
+// The ends on the other side of `end`'s channel.
+std::vector<Operation *> getTheOtherChannelEnds(ChannelEndInterface end);
 // Single-buffer count-free re-broadcast count (see AIRDialect.h
 // attrs::RefeedCount): N re-sends of one resident buffer per production. Reads
 // the count off `op` (per-emission override) falling back to its channel
@@ -332,10 +346,14 @@ public:
   ArrayRef<ChannelGetOp> getGets(ChannelOp channel) const;
   ArrayRef<ChannelPutOp> getPuts(StringRef channelName) const;
   ArrayRef<ChannelGetOp> getGets(StringRef channelName) const;
+  // Every sending (`puts`) or receiving end of the channel, core stream ends
+  // included.
+  ArrayRef<Operation *> getEnds(StringRef channelName, bool puts) const;
 
 private:
   llvm::DenseMap<StringRef, std::vector<ChannelPutOp>> puts;
   llvm::DenseMap<StringRef, std::vector<ChannelGetOp>> gets;
+  llvm::DenseMap<StringRef, std::vector<Operation *>> sendEnds, receiveEnds;
   Operation *builtScope = nullptr;
 };
 
@@ -407,7 +425,7 @@ bool chainEndpointsShareStage(Operation *a, Operation *b);
 
 // Get integer index to metadataArray, from channel bundle indices.
 std::optional<int>
-getIndexToMetadataArrayFromChannelIndices(air::ChannelInterface op);
+getIndexToMetadataArrayFromChannelIndices(air::ChannelEndInterface op);
 void getSizesFromIntegerSet(MLIRContext *ctx, IntegerSet int_set,
                             SmallVector<int, 2> &lbs_int,
                             SmallVector<int, 2> &ubs_int);

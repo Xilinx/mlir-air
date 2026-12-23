@@ -645,6 +645,11 @@ def air_ChannelOp : air_Op<"channel",
       Use DMA engines to send and receive data, with routing performed over a packet-switched network.
     - **"npu_cascade"**:
       Use processor cores to send and receive data via cascade connections between adjacent tiles.
+    - **"npu_core_stream"**:
+      The herd-side end is a core's stream port, named by `air.channel.stream_get` or
+      `air.channel.stream_put` and read or written by the kernel itself. The other end is a
+      DMA put or get on L2 or L3. The core gets no buffer descriptor and no lock for it.
+      A `core_port` integer attribute pins the port; otherwise ports are handed out in order.
     - **"npu_mmio"**:
       Use host-side MMIO writes (e.g. `aiex.npu.blockwrite`) issued from the runtime
       sequence to deliver a constant payload directly into a tile-local L1 buffer.
@@ -756,7 +761,7 @@ def air_ChannelOp : air_Op<"channel",
   let hasCanonicalizer = 1;
 }
 
-def air_ChannelPutOp : air_Op<"channel.put", [air_AsyncOpInterface, 
+def air_ChannelPutOp : air_Op<"channel.put", [air_AsyncOpInterface, air_ChannelEndInterface,
                                               air_MemcpyInterface, 
                                               air_ChannelInterface, 
                                               AttrSizedOperandSegments,
@@ -954,7 +959,7 @@ def air_ChannelPutOp : air_Op<"channel.put", [air_AsyncOpInterface,
   let hasVerifier = 1;
 }
 
-def air_ChannelGetOp : air_Op<"channel.get", [air_AsyncOpInterface, 
+def air_ChannelGetOp : air_Op<"channel.get", [air_AsyncOpInterface, air_ChannelEndInterface,
                                               air_MemcpyInterface, 
                                               air_ChannelInterface, 
                                               AttrSizedOperandSegments,
@@ -1137,6 +1142,61 @@ def air_ChannelGetOp : air_Op<"channel.get", [air_AsyncOpInterface,
     }]>
   ];
   let hasCanonicalizer = 1;
+  let hasVerifier = 1;
+}
+
+def air_ChannelStreamGetOp : air_Op<"channel.stream_get", [air_ChannelEndInterface]>,
+    Arguments<(ins FlatSymbolRefAttr:$chan_name, Variadic<Index>:$indices)>,
+    Results<(outs air_Stream:$stream)> {
+  let summary = "A core's input stream port, the receiving end of a channel.";
+  let description = [{
+    Inside an `air.herd`, names this core's end of an `npu_core_stream`
+    channel: one of the core's input stream ports. It moves no data. The
+    result is passed to a kernel, which reads the port itself; lowering
+    replaces it with the port number as an `i32`.
+
+    The sending end is an ordinary `air.channel.put` on an L2 or L3 memref.
+    There is no lock on the core's side: the stream's backpressure is the
+    only synchronization, so the kernel must read exactly what the put sends.
+
+    ```mlir
+    %w = air.channel.stream_get @weights[%tx, %ty] : !air.stream
+    func.call @kernel(%a, %w) : (memref<32x256xi8, 2>, !air.stream) -> ()
+    ```
+  }];
+  let assemblyFormat = [{
+    $chan_name `[` $indices `]` attr-dict `:` type($stream)
+  }];
+  let extraClassDeclaration = [{
+    int32_t getId() {
+      if (auto id_attr = (*this)->getAttrOfType<IntegerAttr>("id"))
+        return id_attr.getInt();
+      return -1;
+    }
+  }];
+  let hasVerifier = 1;
+}
+
+def air_ChannelStreamPutOp : air_Op<"channel.stream_put", [air_ChannelEndInterface]>,
+    Arguments<(ins FlatSymbolRefAttr:$chan_name, Variadic<Index>:$indices)>,
+    Results<(outs air_Stream:$stream)> {
+  let summary = "A core's output stream port, the sending end of a channel.";
+  let description = [{
+    Inside an `air.herd`, names this core's output stream port as the sending
+    end of an `npu_core_stream` channel. The kernel writes the port; the
+    receiving end is an ordinary `air.channel.get` on an L2 or L3 memref. See
+    `air.channel.stream_get`.
+  }];
+  let assemblyFormat = [{
+    $chan_name `[` $indices `]` attr-dict `:` type($stream)
+  }];
+  let extraClassDeclaration = [{
+    int32_t getId() {
+      if (auto id_attr = (*this)->getAttrOfType<IntegerAttr>("id"))
+        return id_attr.getInt();
+      return -1;
+    }
+  }];
   let hasVerifier = 1;
 }
 

@@ -877,7 +877,7 @@ public:
     auto module = clonedOp->getParentOfType<ModuleOp>();
     DenseMap<StringRef, std::string> chanRenameMap;
 
-    clonedOp.walk([&](air::ChannelInterface chOp) {
+    clonedOp.walk([&](air::ChannelEndInterface chOp) {
       auto chanName = chOp.getChanName();
       if (chanRenameMap.count(chanName))
         return;
@@ -897,7 +897,7 @@ public:
       clonedChan.setSymName(newName);
     }
 
-    clonedOp.walk([&](air::ChannelInterface chOp) {
+    clonedOp.walk([&](air::ChannelEndInterface chOp) {
       auto it = chanRenameMap.find(chOp.getChanName());
       if (it != chanRenameMap.end()) {
         chOp->setAttr("chan_name",

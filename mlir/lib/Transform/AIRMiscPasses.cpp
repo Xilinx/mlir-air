@@ -376,6 +376,101 @@ public:
     return success();
   }
 
+  // Rewrites the core stream ends (air.channel.stream_get/put) of an
+  // npu_core_stream channel with the same dispatch as its gets. An end hands
+  // its port to a kernel, so each branch yields the new end's stream handle in
+  // place of the old one.
+  static LogicalResult rewriteCoreStreamEnds(
+      air::ChannelOp channelOp, ModuleOp moduleOp, int64_t specializeDim,
+      int64_t numSegments, MutableArrayRef<air::ChannelOp> specializedChannels,
+      PatternRewriter &rewriter, Location loc, MLIRContext *ctx) {
+    std::vector<Operation *> ends;
+    for (bool puts : {true, false})
+      for (Operation *op : air::getChannelEnds(channelOp, puts, moduleOp))
+        if (air::isCoreStreamEnd(op))
+          ends.push_back(op);
+    for (Operation *op : ends) {
+      auto end = cast<air::ChannelEndInterface>(op);
+      auto herd = op->getParentOfType<air::HerdOp>();
+      if (!herd)
+        return op->emitOpError("a core stream end must be inside air.herd");
+      if (end.getIndices().size() <= (size_t)specializeDim)
+        return op->emitOpError("has fewer indices than the specialized "
+                               "dimension requires");
+      OpBuilder::InsertionGuard g(rewriter);
+      rewriter.setInsertionPoint(op);
+      Value idxVal = end.getIndices()[specializeDim];
+      SmallVector<Value, 4> indices(end.getIndices().begin(),
+                                    end.getIndices().end());
+      indices[specializeDim] = getValueOrCreateConstantIndexOp(
+          rewriter, loc, rewriter.getIndexAttr(0));
+      Type streamTy = op->getResult(0).getType();
+      auto makeEnd = [&](int64_t i) -> Value {
+        OperationState st(op->getLoc(), op->getName());
+        st.addOperands(indices);
+        st.addAttribute(
+            "chan_name",
+            FlatSymbolRefAttr::get(ctx, specializedChannels[i].getSymName()));
+        st.addAttributes(op->getDiscardableAttrDictionary().getValue());
+        st.addTypes(streamTy);
+        return rewriter.create(st)->getResult(0);
+      };
+
+      // Static index: the specialized channel directly.
+      if (auto idxOpt = getConstantIntValue(idxVal)) {
+        if (*idxOpt < 0 || *idxOpt >= numSegments)
+          return op->emitOpError("channel index out of range");
+        rewriter.replaceOp(op, makeEnd(*idxOpt));
+        continue;
+      }
+
+      SmallVector<Value, 4> herdIds;
+      for (BlockArgument arg : herd.getIds())
+        herdIds.push_back(Value(arg));
+      int64_t herdDimIdx = -1;
+      for (size_t d = 0; d < herdIds.size(); ++d)
+        if (idxVal == herdIds[d])
+          herdDimIdx = d;
+      SmallVector<int64_t, 2> extents;
+      for (Value sz : herd.getSizeOperands())
+        extents.push_back(*getConstantIntValue(sz));
+
+      // Segment i, else the dispatch over the segments after it.
+      std::function<Value(int64_t)> dispatch = [&](int64_t i) -> Value {
+        if (i == numSegments - 1)
+          return makeEnd(i);
+        if (herdDimIdx >= 0) {
+          SmallVector<AffineExpr, 4> exprs;
+          SmallVector<bool, 4> eqFlags;
+          makeBroadcastAffineSetConstraints(extents, herdDimIdx, i, ctx, exprs,
+                                            eqFlags);
+          auto intSet = IntegerSet::get(0, herdIds.size(), exprs, eqFlags);
+          auto aif = affine::AffineIfOp::create(rewriter, loc, streamTy, intSet,
+                                                herdIds, true);
+          rewriter.setInsertionPointToStart(aif.getThenBlock());
+          affine::AffineYieldOp::create(rewriter, loc, makeEnd(i));
+          rewriter.setInsertionPointToStart(aif.getElseBlock());
+          affine::AffineYieldOp::create(rewriter, loc, dispatch(i + 1));
+          rewriter.setInsertionPointAfter(aif);
+          return aif.getResult(0);
+        }
+        auto cond = arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::eq, idxVal,
+            arith::ConstantIndexOp::create(rewriter, loc, i));
+        auto ifOp =
+            scf::IfOp::create(rewriter, loc, streamTy, cond, /*withElse=*/true);
+        rewriter.setInsertionPointToStart(ifOp.thenBlock());
+        scf::YieldOp::create(rewriter, loc, makeEnd(i));
+        rewriter.setInsertionPointToStart(ifOp.elseBlock());
+        scf::YieldOp::create(rewriter, loc, dispatch(i + 1));
+        rewriter.setInsertionPointAfter(ifOp);
+        return ifOp.getResult(0);
+      };
+      rewriter.replaceOp(op, dispatch(0));
+    }
+    return success();
+  }
+
   LogicalResult matchAndRewrite(air::ChannelOp channelOp,
                                 PatternRewriter &rewriter) const override {
     auto loc = rewriter.getUnknownLoc();
@@ -452,6 +547,9 @@ public:
           rewriter.getArrayAttr(newSize), channelOp.getChannelType());
       newChan->setAttr("broadcast_shape", ArrayAttr::get(rewriter.getContext(),
                                                          newBcastShapeAttrs));
+      // An npu_core_stream channel keeps its core stream port.
+      if (auto port = channelOp->getAttr("core_port"))
+        newChan->setAttr("core_port", port);
       specializedChannels.push_back(newChan);
     }
 
@@ -463,6 +561,11 @@ public:
     if (failed(rewriteChannelGetUsers(channelOp, moduleOp, specializeDim,
                                       numSegments, specializedChannels,
                                       rewriter, loc, ctx)))
+      return failure();
+
+    if (failed(rewriteCoreStreamEnds(channelOp, moduleOp, specializeDim,
+                                     numSegments, specializedChannels, rewriter,
+                                     loc, ctx)))
       return failure();
 
     // Remove the original channel op
@@ -2124,6 +2227,17 @@ AIRSplitL2MemrefForBufferConstraintPass::getTargetMemrefAllocs(
         continue;
     }
 
+    // A channel ending at a core's stream port names that port; its far end
+    // is not split away from it.
+    auto hasCoreStreamChannel = [](auto &channels) {
+      return llvm::any_of(channels, [](auto &entry) {
+        return entry.first.getChannelType() == "npu_core_stream";
+      });
+    };
+    if (hasCoreStreamChannel(MM2SChannels) ||
+        hasCoreStreamChannel(S2MMChannels))
+      continue;
+
     // Get tiling factor.
     int tilingFactor =
         std::max(getChanCount(MM2SChannels), getChanCount(S2MMChannels));
@@ -2136,7 +2250,7 @@ AIRSplitL2MemrefForBufferConstraintPass::getTargetMemrefAllocs(
           [](std::pair<air::ChannelOp, SmallVector<SmallVector<Value>>>
                  mapEntry) {
             return llvm::any_of(
-                air::getChannelGetOpThroughSymbol(mapEntry.first),
+                air::getChannelEnds(mapEntry.first, /*puts=*/false),
                 [](Operation *ci) {
                   return ci->getParentOfType<air::HerdOp>();
                 });
@@ -2148,7 +2262,7 @@ AIRSplitL2MemrefForBufferConstraintPass::getTargetMemrefAllocs(
           [](std::pair<air::ChannelOp, SmallVector<SmallVector<Value>>>
                  mapEntry) {
             return llvm::any_of(
-                air::getChannelPutOpThroughSymbol(mapEntry.first),
+                air::getChannelEnds(mapEntry.first, /*puts=*/true),
                 [](Operation *ci) {
                   return ci->getParentOfType<air::HerdOp>();
                 });

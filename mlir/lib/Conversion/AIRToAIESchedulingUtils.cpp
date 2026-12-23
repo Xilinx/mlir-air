@@ -3116,8 +3116,8 @@ static int effectiveColForMemTileLTO(AIE::LogicalTileOp mtLTO) {
       auto chan = dyn_cast<air::ChannelInterface>(bufUser);
       if (!chan)
         continue;
-      for (air::ChannelInterface peer :
-           air::getTheOtherChannelOpThroughSymbol(chan)) {
+      for (Operation *peer : air::getTheOtherChannelEnds(
+               cast<air::ChannelEndInterface>(chan.getOperation()))) {
         auto core = peer->getParentOfType<AIE::CoreOp>();
         if (!core)
           continue;
@@ -4429,6 +4429,79 @@ air::CascadeAllocator::getBuffer(uint64_t, AIE::TileOp,
   return bufferOp;
 }
 
+// CoreStreamAllocator impl.
+
+FailureOr<air::allocation_info_t>
+air::CoreStreamAllocator::alloc(Operation *op) {
+  bool isInput = isa<air::ChannelStreamGetOp>(op);
+  auto core = op->getParentOfType<AIE::CoreOp>();
+  if (!core)
+    return op->emitOpError("core stream end not outlined in an aie.core op.");
+  AIE::TileOp tile = core.getTileOp();
+  auto chan = getChannelDeclarationOfEnd(cast<air::ChannelEndInterface>(op));
+  if (!chan)
+    return op->emitOpError("channel declaration not found.");
+  auto &allocs = isInput ? get_allocs : put_allocs;
+
+  // A channel keeps its port on a tile however many ends it has there.
+  auto ofChannel = [&](Operation *other) {
+    auto end = dyn_cast<air::ChannelEndInterface>(other);
+    return end && getChannelDeclarationOfEnd(end) == chan;
+  };
+  for (auto &t : allocs)
+    if (t.foundAlloc(tile) && llvm::any_of(t.memcpyOps, ofChannel)) {
+      t.memcpyOps.push_back(op);
+      return t;
+    }
+
+  const auto &tm = device.getTargetModel();
+  int col = tile.getCol(), row = tile.getRow();
+  int numPorts =
+      isInput
+          ? tm.getNumDestSwitchboxConnections(col, row, AIE::WireBundle::Core)
+          : tm.getNumSourceSwitchboxConnections(col, row,
+                                                AIE::WireBundle::Core);
+  llvm::SmallSet<int, 4> used;
+  for (auto &t : allocs)
+    if (t.foundAlloc(tile))
+      used.insert(t.dma_channel.channel);
+  int port = -1;
+  if (auto pin = chan->getAttrOfType<IntegerAttr>("core_port")) {
+    port = pin.getInt();
+    if (port >= numPorts)
+      return op->emitOpError("core_port ")
+             << port << " is not a core " << (isInput ? "input" : "output")
+             << " stream port of tile (" << col << ", " << row
+             << "), whose ports are 0 to " << numPorts - 1;
+    if (used.contains(port))
+      return op->emitOpError("core_port ")
+             << port << " of tile (" << col << ", " << row
+             << ") is taken by another channel";
+  } else {
+    for (int p = 0; p < numPorts && port < 0; p++)
+      if (!used.contains(p))
+        port = p;
+  }
+  if (port < 0 || port >= numPorts)
+    return op->emitOpError("no free core ")
+           << (isInput ? "input" : "output") << " stream port on tile (" << col
+           << ", " << row << "), which has " << numPorts;
+
+  air::allocation_info_t output = {
+      tile,
+      col,
+      row,
+      AIE::DMAChannel{
+          isInput ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, port},
+      /*tile_channel*/ port,
+      /*packet_flow_id=*/-1,
+      /*otherSideLTO=*/nullptr,
+      /*dma_id*/ std::vector<int>{},
+      {op}};
+  allocs.push_back(output);
+  return output;
+}
+
 // MemcpyBundleAsFlow impl.
 
 LogicalResult
@@ -4514,6 +4587,40 @@ air::MemcpyBundleAsFlow::pushBackMemcpyOpToBundle(air::ChannelPutOp memcpyOp) {
   // doing multiple puts (loop / ping-pong) stays ONE producer, while distinct
   // producer tiles (packet fan-in convergence) become N. See
   // simpleDMAChannelAllocation.
+  return success();
+}
+
+LogicalResult air::MemcpyBundleAsFlow::pushBackCoreStreamEnd(Operation *end) {
+  auto endIf = cast<air::ChannelEndInterface>(end);
+  auto chan = air::getChannelDeclarationOfEnd(endIf);
+  if (!chan)
+    return end->emitOpError("channel declaration not found");
+  air_flow_op = chan.getOperation();
+  memcpyResourceType = chan.getChannelType().str();
+  if (isa<air::ChannelStreamPutOp>(end)) {
+    MM2S.push_back(end);
+    return success();
+  }
+  // A receiving end takes its broadcast destination slot as a get does.
+  int alloc_id = 0;
+  if (chan->hasAttr("broadcast_shape")) {
+    auto bcast_sizes = extractFromIntegerArrayAttr<int64_t>(
+        chan->getAttrOfType<mlir::ArrayAttr>("broadcast_shape"));
+    auto bcast_sizes_stdvec =
+        std::vector<unsigned>(bcast_sizes.begin(), bcast_sizes.end());
+    for (int iter = 0; iter < numS2MMAllocs; iter++) {
+      std::vector<unsigned> position =
+          getMDVectorFromIterator(bcast_sizes_stdvec, iter);
+      auto indices_uint = convertVecOfConstIndexToVecOfUInt(endIf.getIndices());
+      for (unsigned dim = 0; dim < indices_uint.size(); dim++)
+        if (bcast_sizes_stdvec[dim] == 1)
+          indices_uint[dim] = 0;
+      if (indices_uint == position)
+        alloc_id = iter;
+    }
+  }
+  S2MM[alloc_id].push_back(end);
+  S2MM_memspace = air::MemorySpace::L1;
   return success();
 }
 
@@ -4739,6 +4846,9 @@ void air::reorderL3PacketPutsByFlowOrder(
 // keeps the per-endpoint dispatch working uniformly for any MemcpyInterface op.
 static std::optional<air::MemorySpace>
 getMemcpyEndpointMemorySpace(Operation *o, bool isSource) {
+  // A core stream end is the core's own stream port.
+  if (air::isCoreStreamEnd(o))
+    return air::MemorySpace::L1;
   auto memcpyOpIf = dyn_cast_if_present<air::MemcpyInterface>(o);
   if (!memcpyOpIf)
     return std::nullopt;
@@ -4810,8 +4920,8 @@ LogicalResult air::simpleDMAChannelAllocation(
     std::vector<air::MemcpyBundleAsFlow> &memcpy_flows,
     air::ShimDMAAllocator &shim_dma_alloc,
     air::MemTileDMAAllocator &memtile_dma_alloc,
-    TileDMAAllocator &tile_dma_alloc,
-    air::CascadeAllocator &core_cascade_alloc) {
+    TileDMAAllocator &tile_dma_alloc, air::CascadeAllocator &core_cascade_alloc,
+    air::CoreStreamAllocator &core_stream_alloc) {
   for (auto &f : memcpy_flows) {
     // MMIO channels carry data via host-side runtime-sequence blockwrites,
     // not DMA. They consume no DMA channel, BD, or routing resource and
@@ -4836,6 +4946,13 @@ LogicalResult air::simpleDMAChannelAllocation(
         auto pms = getMM2SProducerMemorySpace(o);
         if (pms != air::MemorySpace::L1 && pms != air::MemorySpace::L2)
           continue;
+        if (air::isCoreStreamEnd(o)) {
+          auto alloc_res = core_stream_alloc.alloc(o);
+          if (failed(alloc_res))
+            return failure();
+          f.MM2S_alloc[0] = alloc_res.value();
+          continue;
+        }
         auto memcpyOpIf = cast<air::MemcpyInterface>(o);
         AIE::TileOp coreTile; // valid for L1 producers
         if (pms == air::MemorySpace::L1) {
@@ -4878,7 +4995,8 @@ LogicalResult air::simpleDMAChannelAllocation(
           }
         } else { // L2 (memtile) producer
           if (f.memcpyResourceType != "npu_dma_stream" &&
-              f.memcpyResourceType != "npu_dma_packet")
+              f.memcpyResourceType != "npu_dma_packet" &&
+              f.memcpyResourceType != "npu_core_stream")
             return memcpyOpIf->emitOpError(
                 "only supports npu_dma_stream or npu_dma_packet "
                 "connections at L2 memory");
@@ -4901,6 +5019,13 @@ LogicalResult air::simpleDMAChannelAllocation(
       for (auto o : f.S2MM[i]) {
         if (getS2MMReceiverMemorySpace(o) != air::MemorySpace::L1)
           continue;
+        if (air::isCoreStreamEnd(o)) {
+          auto alloc_res = core_stream_alloc.alloc(o);
+          if (failed(alloc_res))
+            return failure();
+          f.S2MM_alloc[i] = alloc_res.value();
+          continue;
+        }
         auto memcpyOpIf = cast<air::MemcpyInterface>(o);
         auto core = memcpyOpIf->getParentOfType<AIE::CoreOp>();
         if (!core) {
@@ -4951,7 +5076,8 @@ LogicalResult air::simpleDMAChannelAllocation(
         // Report error if the data movement lowers to neither dma stream
         // (aie.flow) nor dma packet flow (aie.packet_flow).
         if (f.memcpyResourceType != "npu_dma_stream" &&
-            f.memcpyResourceType != "npu_dma_packet")
+            f.memcpyResourceType != "npu_dma_packet" &&
+            f.memcpyResourceType != "npu_core_stream")
           return memcpyOpIf->emitOpError(
               "only supports npu_dma_stream or npu_dma_packet "
               "connections at L2 memory");
@@ -5013,7 +5139,8 @@ LogicalResult air::simpleDMAChannelAllocation(
             continue;
           auto memcpyOpIf = cast<air::MemcpyInterface>(o);
           if (f.memcpyResourceType != "npu_dma_stream" &&
-              f.memcpyResourceType != "npu_dma_packet")
+              f.memcpyResourceType != "npu_dma_packet" &&
+              f.memcpyResourceType != "npu_core_stream")
             return memcpyOpIf->emitOpError(
                 "only supports npu_dma_stream or npu_dma_packet "
                 "connections at L3 memory");
@@ -5039,7 +5166,8 @@ LogicalResult air::simpleDMAChannelAllocation(
       for (auto o : f.S2MM.front()) {
         auto memcpyOpIf = cast<air::MemcpyInterface>(o);
         if (f.memcpyResourceType != "npu_dma_stream" &&
-            f.memcpyResourceType != "npu_dma_packet")
+            f.memcpyResourceType != "npu_dma_packet" &&
+            f.memcpyResourceType != "npu_core_stream")
           return memcpyOpIf->emitOpError(
               "only supports npu_dma_stream or npu_dma_packet "
               "connections at L3 memory");
@@ -5074,7 +5202,9 @@ LogicalResult air::simpleDMAChannelAllocation(
 
 LogicalResult
 air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
-  using Port = std::tuple<Operation *, AIE::DMAChannelDir, int>;
+  // (tile, direction, channel, whether the port is a core stream port rather
+  // than a DMA channel)
+  using Port = std::tuple<Operation *, AIE::DMAChannelDir, int, int>;
   struct Route {
     MemcpyBundleAsFlow *flow;
     bool packet;
@@ -5085,8 +5215,12 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
   SmallVector<Route> routes;
   for (auto &f : memcpy_flows) {
     bool packet = f.memcpyResourceType == "npu_dma_packet";
-    if (!packet && f.memcpyResourceType != "npu_dma_stream")
+    if (!packet && f.memcpyResourceType != "npu_dma_stream" &&
+        f.memcpyResourceType != "npu_core_stream")
       continue;
+    auto isCore = [](allocation_info_t &a) -> int {
+      return !a.memcpyOps.empty() && air::isCoreStreamEnd(a.memcpyOps.front());
+    };
     for (int j = 0; j < f.numMM2SAllocs; j++)
       for (int i = 0; i < f.numS2MMAllocs; i++) {
         auto &mm2s = f.MM2S_alloc[j];
@@ -5096,14 +5230,14 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
         routes.push_back(
             {&f, packet,
              Port{mm2s.getDmaTile().getOperation(), mm2s.dma_channel.direction,
-                  mm2s.dma_channel.channel},
+                  mm2s.dma_channel.channel, isCore(mm2s)},
              Port{s2mm.getDmaTile().getOperation(), s2mm.dma_channel.direction,
-                  s2mm.dma_channel.channel}});
+                  s2mm.dma_channel.channel, isCore(s2mm)}});
       }
   }
 
   auto describe = [](const Port &port) {
-    auto [op, dir, chan] = port;
+    auto [op, dir, chan, core] = port;
     std::string str;
     llvm::raw_string_ostream os(str);
     auto tile = cast<AIE::TileLike>(op);
@@ -5117,8 +5251,12 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
       os << *row;
     else
       os << "?";
-    os << ") " << (dir == AIE::DMAChannelDir::MM2S ? "MM2S" : "S2MM")
-       << " channel " << chan;
+    if (core)
+      os << ") core " << (dir == AIE::DMAChannelDir::MM2S ? "output" : "input")
+         << " stream port " << chan;
+    else
+      os << ") " << (dir == AIE::DMAChannelDir::MM2S ? "MM2S" : "S2MM")
+         << " channel " << chan;
     return str;
   };
   // air.tile_dma_channel is the explicit override, but only where the result
@@ -5157,9 +5295,9 @@ air::verifyDmaPortSharing(std::vector<MemcpyBundleAsFlow> &memcpy_flows) {
   // logical tiles not yet placed may still be placed on the same tile, so only
   // placed tiles at different coordinates count.
   auto provablyDifferent = [](const Port &a, const Port &b) {
-    auto [opA, dirA, chanA] = a;
-    auto [opB, dirB, chanB] = b;
-    if (dirA != dirB || chanA != chanB)
+    auto [opA, dirA, chanA, coreA] = a;
+    auto [opB, dirB, chanB, coreB] = b;
+    if (dirA != dirB || chanA != chanB || coreA != coreB)
       return true;
     if (opA == opB)
       return false;

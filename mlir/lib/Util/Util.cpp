@@ -2079,27 +2079,34 @@ int air::getIdAttr(Operation *op) {
     return -1;
 }
 
-// Re-assign operation ids for air::MemcpyInterface ops.
+// Ops renumbered with the memcpy ops: core stream ends carry an id too, which
+// links them to their far ends as it does for a put or get.
+static bool hasMemcpyId(Operation *op) {
+  return isa<air::MemcpyInterface>(op) || air::isCoreStreamEnd(op);
+}
+
+// Re-assign operation ids for air::MemcpyInterface ops and core stream ends.
 void air::renumberMemcpyIfOps(Region *region) {
   unsigned id = 0;
-  region->walk([&](air::MemcpyInterface memcpyOpIf) {
-    memcpyOpIf->setAttr(
-        "id", mlir::IntegerAttr::get(
-                  mlir::IntegerType::get(memcpyOpIf->getContext(), 32), ++id));
+  region->walk([&](Operation *op) {
+    if (!hasMemcpyId(op))
+      return;
+    op->setAttr("id", mlir::IntegerAttr::get(
+                          mlir::IntegerType::get(op->getContext(), 32), ++id));
   });
 }
-// Re-assign operation ids for air::MemcpyInterface ops, and keep a reverse_map
-// which recovers the original op ids.
+// Re-assign operation ids for air::MemcpyInterface ops and core stream ends,
+// and keep a reverse_map which recovers the original op ids.
 void air::renumberMemcpyIfOps(Region *region, std::map<int, int> &reverse_map) {
   unsigned id = 0;
-  region->walk([&](air::MemcpyInterface memcpyOpIf) {
+  region->walk([&](Operation *op) {
+    if (!hasMemcpyId(op))
+      return;
     // Update a reverse map for op ids
-    if (memcpyOpIf->hasAttr("id")) {
-      reverse_map[id + 1] = memcpyOpIf.getId();
-    }
-    memcpyOpIf->setAttr(
-        "id", mlir::IntegerAttr::get(
-                  mlir::IntegerType::get(memcpyOpIf->getContext(), 32), ++id));
+    if (auto old = op->getAttrOfType<IntegerAttr>("id"))
+      reverse_map[id + 1] = old.getInt();
+    op->setAttr("id", mlir::IntegerAttr::get(
+                          mlir::IntegerType::get(op->getContext(), 32), ++id));
   });
 }
 
@@ -2386,6 +2393,53 @@ bool air::sinkIntoRegion(RewriterBase &rewriter, Region &region,
   return any;
 }
 
+bool air::isCoreStreamEnd(Operation *op) {
+  return isa_and_present<air::ChannelStreamGetOp, air::ChannelStreamPutOp>(op);
+}
+
+air::ChannelOp air::getChannelDeclarationOfEnd(air::ChannelEndInterface end) {
+  if (!end)
+    return air::ChannelOp();
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    for (Operation *parent = end->getParentOp(); parent;
+         parent = parent->getParentOp())
+      if (parent->hasTrait<OpTrait::SymbolTable>())
+        if (auto chanOp = cache->lookupDeclaration(parent, end.getChanName()))
+          return chanOp;
+    return air::ChannelOp();
+  }
+  return SymbolTable::lookupNearestSymbolFrom<air::ChannelOp>(
+      end.getOperation(),
+      StringAttr::get(end->getContext(), end.getChanName()));
+}
+
+std::vector<Operation *> air::getChannelEnds(air::ChannelOp channel, bool puts,
+                                             Operation *scope) {
+  if (!channel)
+    return {};
+  if (!scope)
+    scope = channel->getParentOfType<ModuleOp>();
+  auto name =
+      channel->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName());
+  if (auto *cache = ChannelLookupCacheScope::active()) {
+    auto ends = cache->indexFor(scope).getEnds(name.getValue(), puts);
+    return std::vector<Operation *>(ends.begin(), ends.end());
+  }
+  std::vector<Operation *> ends;
+  scope->walk<WalkOrder::PreOrder>([&](air::ChannelEndInterface end) {
+    bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
+    if (isPut == puts && end.getChanName() == name.getValue())
+      ends.push_back(end.getOperation());
+  });
+  return ends;
+}
+
+std::vector<Operation *>
+air::getTheOtherChannelEnds(air::ChannelEndInterface end) {
+  bool isPut = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(end);
+  return getChannelEnds(getChannelDeclarationOfEnd(end), !isPut);
+}
+
 // Get channel declaration through channel symbol
 air::ChannelOp
 air::getChannelDeclarationThroughSymbol(air::ChannelInterface op) {
@@ -2478,6 +2532,10 @@ void air::ChannelIndex::rebuild(Operation *scope) {
       puts[put.getChanName()].push_back(put);
     else if (auto get = dyn_cast<air::ChannelGetOp>(op))
       gets[get.getChanName()].push_back(get);
+    if (auto end = dyn_cast<air::ChannelEndInterface>(op)) {
+      bool sends = isa<air::ChannelPutOp, air::ChannelStreamPutOp>(op);
+      (sends ? sendEnds : receiveEnds)[end.getChanName()].push_back(op);
+    }
   });
   builtScope = scope;
 }
@@ -2485,7 +2543,18 @@ void air::ChannelIndex::rebuild(Operation *scope) {
 void air::ChannelIndex::clear() {
   puts.clear();
   gets.clear();
+  sendEnds.clear();
+  receiveEnds.clear();
   builtScope = nullptr;
+}
+
+ArrayRef<Operation *> air::ChannelIndex::getEnds(StringRef channelName,
+                                                 bool puts) const {
+  auto &ends = puts ? sendEnds : receiveEnds;
+  auto it = ends.find(channelName);
+  if (it == ends.end())
+    return {};
+  return it->second;
 }
 
 ArrayRef<air::ChannelPutOp>
@@ -2812,12 +2881,11 @@ air::getTheOtherChannelOpThroughSymbol(air::ChannelInterface op) {
 
 // Get integer index to metadataArray, from channel bundle indices.
 std::optional<int>
-air::getIndexToMetadataArrayFromChannelIndices(air::ChannelInterface op) {
+air::getIndexToMetadataArrayFromChannelIndices(air::ChannelEndInterface op) {
   std::optional<int> res = std::nullopt;
   std::vector<unsigned> indicesUint =
       air::convertVecOfConstIndexToVecOfUInt(op.getIndices());
-  auto channelBundleSize =
-      air::getChannelDeclarationThroughSymbol(op).getSize();
+  auto channelBundleSize = air::getChannelDeclarationOfEnd(op).getSize();
 
   auto arrayAttrToUIntVector =
       [](mlir::ArrayAttr attr) -> std::vector<unsigned int> {

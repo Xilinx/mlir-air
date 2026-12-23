@@ -123,7 +123,7 @@ every hand-written matmul in the tree does; a 1-D herd is also unaffected.
 """
 
 from . import ops
-from ._channel import Channel, channel
+from ._channel import Channel, Stream, channel
 from ._compile import CompiledKernel, LaunchContext, compile, launch
 from ._extern import ExternKernel, extern
 from ._loop import parallel, sequential
@@ -191,6 +191,7 @@ __all__ = [
     "HerdContext",
     "ExternKernel",
     "Channel",
+    "Stream",
     "CompiledKernel",
     "Buffer",
     "BufferSlice",

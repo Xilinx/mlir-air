@@ -1056,9 +1056,9 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   int64_t herd_size_x = h.getNumCols();
   int64_t herd_size_y = h.getNumRows();
 
-  h.walk([&](air::ChannelInterface op) {
+  h.walk([&](air::ChannelEndInterface op) {
     if (!aie_device.lookupSymbol(op.getChanName())) {
-      auto ch = air::getChannelDeclarationThroughSymbol(op);
+      auto ch = air::getChannelDeclarationOfEnd(op);
       builder.clone(*ch.getOperation());
     }
   });
@@ -4708,13 +4708,40 @@ struct SpecializeChannelBundlePattern
         getChannelPutOpThroughSymbol(channel, device);
     std::vector<air::ChannelGetOp> channelGets =
         getChannelGetOpThroughSymbol(channel, device);
+    // Core stream ends are split along with the puts and gets. A stream end
+    // takes the bundle element its indices name in the bundle's dimensions
+    // and keeps its indices in the broadcast dimensions, which pick its
+    // destination within the split channel's broadcast.
+    auto bundleSize = extractFromIntegerArrayAttr<int64_t>(channel.getSize());
+    SmallVector<std::pair<Operation *, unsigned>> streamEnds;
+    for (bool puts : {true, false})
+      for (Operation *end : getChannelEnds(channel, puts, device)) {
+        if (!air::isCoreStreamEnd(end))
+          continue;
+        auto indices = air::convertVecOfConstIndexToVecOfUInt(
+            cast<air::ChannelEndInterface>(end).getIndices());
+        if (indices.size() != bundleSize.size())
+          return end->emitOpError("core stream end's channel indices are not "
+                                  "compile-time constants");
+        unsigned element = 0;
+        for (auto [idx, size] : llvm::zip(indices, bundleSize)) {
+          unsigned i = size > 1 ? idx : 0;
+          if (i >= size)
+            return end->emitOpError("core stream end's channel index ")
+                   << idx << " is out of the bundle's range " << size;
+          element = element * size + i;
+        }
+        streamEnds.push_back({end, element});
+      }
 
     // Walk through each element in a channel bundle
+    SmallVector<std::string> splitNames;
     auto bundle_size = extractFromIntegerArrayAttr<int64_t>(channel.getSize());
     auto bundle_size_stdvec = convertToStdVec(bundle_size);
     for (unsigned iter = 0; iter < (unsigned)channel.getBundleSize(); iter++) {
       rewriter.setInsertionPoint(channel);
       auto cname = air::createChannelName(device.getOperation());
+      splitNames.push_back(cname);
       // Add chan name to chan name map
       chan_to_chan_map[cname] = channel.getName().str();
       SmallVector<int64_t, 2> channel_sizes = {1, 1};
@@ -4815,6 +4842,27 @@ struct SpecializeChannelBundlePattern
           }
         }
       }
+    }
+
+    for (auto [end, element] : streamEnds) {
+      rewriter.setInsertionPoint(end);
+      OperationState st(end->getLoc(), end->getName());
+      st.addAttribute("chan_name", FlatSymbolRefAttr::get(rewriter.getContext(),
+                                                          splitNames[element]));
+      st.addAttributes(end->getDiscardableAttrDictionary().getValue());
+      // On a broadcast, the indices in the broadcast dimensions stay; the
+      // bundle's dimensions become 0.
+      if (channel->hasAttr("broadcast_shape")) {
+        SmallVector<Value> indices;
+        for (auto [idx, size] : llvm::zip(
+                 cast<air::ChannelEndInterface>(end).getIndices(), bundleSize))
+          indices.push_back(size > 1 ? arith::ConstantIndexOp::create(
+                                           rewriter, end->getLoc(), 0)
+                                     : idx);
+        st.addOperands(indices);
+      }
+      st.addTypes(end->getResultTypes());
+      rewriter.replaceOp(end, rewriter.create(st)->getResults());
     }
 
     // Erase bundled channel ops and their corresponding put/get ops
@@ -5031,8 +5079,9 @@ private:
 
 // By specializing each air.channel op in a channel bundle, this function
 // removes air.channel bundled representation in a aie.device op.
-void specializeChannelBundle(
-    AIE::DeviceOp &d, std::map<std::string, std::string> &chan_to_chan_map) {
+LogicalResult
+specializeChannelBundle(AIE::DeviceOp &d,
+                        std::map<std::string, std::string> &chan_to_chan_map) {
   auto ctx = d->getContext();
   RewritePatternSet patterns(ctx);
   air::DmaBdLimits limits =
@@ -5044,10 +5093,21 @@ void specializeChannelBundle(
   for (auto chan : d.getOps<air::ChannelOp>())
     channels.push_back(chan);
   if (channels.empty())
-    return;
+    return success();
   (void)applyOpPatternsGreedily(
       channels, std::move(patterns),
       GreedyRewriteConfig().setStrictness(GreedyRewriteStrictness::AnyOp));
+  // A core stream end left on a bundle could not be split (the pattern said
+  // why); its port cannot be allocated.
+  WalkResult res = d.walk([](air::ChannelEndInterface end) {
+    if (!air::isCoreStreamEnd(end))
+      return WalkResult::advance();
+    auto chan = air::getChannelDeclarationOfEnd(end);
+    if (chan && chan.getBundleSize() > 1)
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return failure(res.wasInterrupted());
 }
 
 // Maps used by the index_switch arm-buffer helpers below: channel name ->
@@ -5316,16 +5376,20 @@ static void removeOrphanedChannels(AIE::DeviceOp &d) {
   SmallVector<Operation *> opsToRemove;
 
   for (auto channel : d.getOps<air::ChannelOp>()) {
-    auto puts = getChannelPutOpThroughSymbol(channel, d);
-    auto gets = getChannelGetOpThroughSymbol(channel, d);
+    // Core stream ends count as ends.
+    auto puts = air::getChannelEnds(channel, /*puts=*/true, d);
+    auto gets = air::getChannelEnds(channel, /*puts=*/false, d);
 
-    // Orphaned: has puts but no gets, or has gets but no puts
+    // Orphaned: has puts but no gets, or has gets but no puts. A core stream
+    // end is kept: its handle is a kernel's argument, and there is no token to
+    // bypass it with.
     if ((puts.empty() && !gets.empty()) || (!puts.empty() && gets.empty())) {
+      if (llvm::any_of(llvm::concat<Operation *>(puts, gets),
+                       air::isCoreStreamEnd))
+        continue;
       channelsToRemove.push_back(channel);
-      for (auto put : puts)
-        opsToRemove.push_back(put);
-      for (auto get : gets)
-        opsToRemove.push_back(get);
+      llvm::append_range(opsToRemove, puts);
+      llvm::append_range(opsToRemove, gets);
     }
   }
 
@@ -6142,7 +6206,8 @@ public:
       return success();
 
     // Stage: Specialize channel bundle
-    specializeChannelBundle(device, chan_to_chan_map);
+    if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+      return failure();
     // Remove orphaned channels that have puts but no gets (or vice versa).
     // This cleans up channels cloned from L3 that don't match any channel
     // in this device's segment unroll iteration.
@@ -7429,6 +7494,7 @@ public:
                                 air::MemTileDMAAllocator &memtile_dma_alloc,
                                 air::TileDMAAllocator &tile_dma_alloc,
                                 air::CascadeAllocator &core_cascade_alloc,
+                                air::CoreStreamAllocator &core_stream_alloc,
                                 AIRToAIEConversionOptions options) {
 
     std::vector<Operation *> dma_memcpy_ops;
@@ -7475,6 +7541,27 @@ public:
             "unknown memcpy op type. Expected air::MemcpyInterface.");
       }
     }
+    // A core stream end joins its channel's flow: the far end gets a DMA
+    // channel as usual, the core end a stream port.
+    if constexpr (std::is_same_v<T, air::ChannelInterface>) {
+      SmallVector<Operation *> streamEnds;
+      aie_device.walk([&](Operation *op) {
+        if (air::isCoreStreamEnd(op))
+          streamEnds.push_back(op);
+      });
+      for (Operation *end : streamEnds) {
+        auto endIf = cast<air::ChannelEndInterface>(end);
+        auto chan = air::getChannelDeclarationOfEnd(endIf);
+        if (!chan)
+          return end->emitOpError("failed to get air.channel declaration.");
+        auto [it, isNew] =
+            flowOfChannel.try_emplace(endIf.getChanName(), memcpy_flows.size());
+        if (isNew)
+          memcpy_flows.push_back(air::MemcpyBundleAsFlow(chan));
+        if (failed(memcpy_flows[it->second].pushBackCoreStreamEnd(end)))
+          return failure();
+      }
+    }
     pairingLookups.reset();
 
     // Align shared-MM2S packet pkt_ids and launch-side L3 put IR order with
@@ -7490,7 +7577,7 @@ public:
       air::ChannelLookupCacheScope channelLookups;
       r = simpleDMAChannelAllocation(memcpy_flows, shim_dma_alloc,
                                      memtile_dma_alloc, tile_dma_alloc,
-                                     core_cascade_alloc);
+                                     core_cascade_alloc, core_stream_alloc);
     }
     if (failed(r))
       return r;
@@ -7740,16 +7827,30 @@ public:
       }
     }
 
-    // Pass 3: stream and cascade flows.
+    // Pass 3: stream, core stream and cascade flows.
     for (auto &f : memcpy_flows) {
       if (f.memcpyResourceType != "npu_dma_stream" &&
+          f.memcpyResourceType != "npu_core_stream" &&
           f.memcpyResourceType != "npu_cascade")
         continue;
       for (int i = 0; i < f.numS2MMAllocs; i++) {
         for (int j = 0; j < f.numMM2SAllocs; j++) {
           if (isInvalidAlloc(f, j, i))
             continue;
-          if (f.memcpyResourceType == "npu_dma_stream")
+          if (f.memcpyResourceType == "npu_core_stream") {
+            // The core's end is its stream port, not its DMA.
+            auto end = [](air::allocation_info_t &a) {
+              return air::isCoreStreamEnd(a.memcpyOps.front())
+                         ? AIE::WireBundle::Core
+                         : AIE::WireBundle::DMA;
+            };
+            getFlowOp(aie_device, f.MM2S_alloc[j].getDmaTile()->getResult(0),
+                      end(f.MM2S_alloc[j]),
+                      (uint32_t)f.MM2S_alloc[j].dma_channel.channel,
+                      f.S2MM_alloc[i].getDmaTile()->getResult(0),
+                      end(f.S2MM_alloc[i]),
+                      (uint32_t)f.S2MM_alloc[i].dma_channel.channel);
+          } else if (f.memcpyResourceType == "npu_dma_stream")
             getFlowOp(aie_device, f.MM2S_alloc[j].getDmaTile()->getResult(0),
                       AIE::WireBundle::DMA,
                       (uint32_t)f.MM2S_alloc[j].dma_channel.channel,
@@ -7846,7 +7947,9 @@ public:
     auto ctx = chan_o->getContext();
     auto internalIndices = chan_o.getIndices();
     bool shim_chans_annotated = false;
-    for (auto the_other_chan_o : getTheOtherChannelOpThroughSymbol(chan_o)) {
+    for (Operation *other : getTheOtherChannelEnds(
+             cast<air::ChannelEndInterface>(chan_o.getOperation()))) {
+      auto the_other_chan_o = cast<air::ChannelEndInterface>(other);
       // Many on shim, one on air.hierarchy.
       if (!internalIndices.empty() &&
           internalIndices.size() == the_other_chan_o.getIndices().size()) {
@@ -8011,7 +8114,8 @@ public:
     if (auto ci = dyn_cast_if_present<air::ChannelInterface>(
             memcpyOpIf.getOperation())) {
       // Get index to metadataArray based on channel indices.
-      auto iter = air::getIndexToMetadataArrayFromChannelIndices(ci);
+      auto iter = air::getIndexToMetadataArrayFromChannelIndices(
+          cast<air::ChannelEndInterface>(ci.getOperation()));
       if (!iter) {
         ci->emitOpError(
             "channel indices failed to convert to metadataArray index.");
@@ -8048,9 +8152,13 @@ public:
                                   : dma.getSrcMemref().getType());
     if (auto chan =
             dyn_cast_if_present<air::ChannelInterface>(dmaOp.getOperation())) {
-      air::ChannelInterface tileSideChannelOp =
-          air::getTheOtherChannelOpThroughSymbol(chan).front();
-      return cast<MemRefType>(tileSideChannelOp.getMemref().getType());
+      // The tile side's memref, or this end's own when the tile side is a
+      // core's stream port, which has none.
+      for (Operation *other : air::getTheOtherChannelEnds(
+               cast<air::ChannelEndInterface>(chan.getOperation())))
+        if (auto tileSide = dyn_cast<air::ChannelInterface>(other))
+          return cast<MemRefType>(tileSide.getMemref().getType());
+      return dyn_cast<MemRefType>(chan.getMemref().getType());
     }
     return nullptr;
   }
@@ -8153,12 +8261,13 @@ public:
     std::map<std::string, std::vector<air::allocation_info_t>>
         shimChanSymbolToAlloc;
     // The ops at the other end of each shim-side channel op.
-    std::vector<std::vector<air::ChannelInterface>> tileSideOps;
+    std::vector<std::vector<Operation *>> tileSideOps;
     for (air::MemcpyInterface memcpyIfOp : shimSideMemcpyIfOps) {
       auto &ops = tileSideOps.emplace_back();
       if (auto ci = dyn_cast_if_present<air::ChannelInterface>(
               memcpyIfOp.getOperation()))
-        ops = air::getTheOtherChannelOpThroughSymbol(ci);
+        ops = air::getTheOtherChannelEnds(
+            cast<air::ChannelEndInterface>(ci.getOperation()));
     }
     for (air::allocation_info_t &t : allocs) {
       // Currently, air::allocation_info_t only links the shim allocations to
@@ -8168,9 +8277,10 @@ public:
       auto linked = [&](size_t i) {
         Operation *op = shimSideMemcpyIfOps[i].getOperation();
         if (isa_and_present<air::ChannelInterface>(op))
-          return llvm::any_of(tileSideOps[i], [&](auto tileSideChannelOp) {
-            return llvm::is_contained(linkedTileSideDmaIds,
-                                      tileSideChannelOp.getId());
+          return llvm::any_of(tileSideOps[i], [&](Operation *tileSide) {
+            return llvm::is_contained(
+                linkedTileSideDmaIds,
+                cast<air::ChannelEndInterface>(tileSide).getId());
           });
         if (auto dmaOp = dyn_cast_if_present<air::DmaMemcpyNdOp>(op))
           return llvm::is_contained(linkedTileSideDmaIds, dmaOp.getId());
@@ -8489,8 +8599,10 @@ public:
                   auto linkedTileSideDmaIds =
                       getOriginalTileSideDmaIds(t, chanRenumberReverseMap);
                   std::optional<int> lin;
-                  for (auto tileSideChannelOp :
-                       air::getTheOtherChannelOpThroughSymbol(ci)) {
+                  for (Operation *tileSide : air::getTheOtherChannelEnds(
+                           cast<air::ChannelEndInterface>(ci.getOperation()))) {
+                    auto tileSideChannelOp =
+                        cast<air::ChannelEndInterface>(tileSide);
                     if (!llvm::is_contained(linkedTileSideDmaIds,
                                             tileSideChannelOp.getId()))
                       continue;
@@ -10621,6 +10733,46 @@ public:
     return nullptr;
   }
 
+  // Replaces the core stream ends (air.channel.stream_get/put) on `core` with
+  // the stream port each was given. A kernel call that took an end's handle
+  // gets the port number as an i32, and the kernel is redeclared with i32 for
+  // its !air.stream parameters.
+  LogicalResult finishCoreStreamEnds(AIE::CoreOp core,
+                                     air::CoreStreamAllocator &alloc) {
+    auto tile = core.getTileOp();
+    OpBuilder b(core->getContext());
+    auto i32 = b.getI32Type();
+    for (auto *allocs : {&alloc.get_allocs, &alloc.put_allocs})
+      for (auto &a : *allocs) {
+        if (!a.foundAlloc(tile))
+          continue;
+        for (Operation *end : a.memcpyOps) {
+          b.setInsertionPoint(end);
+          Value port = arith::ConstantIntOp::create(b, end->getLoc(),
+                                                    a.dma_channel.channel, 32);
+          for (OpOperand &use :
+               llvm::make_early_inc_range(end->getResult(0).getUses())) {
+            auto call = dyn_cast<func::CallOp>(use.getOwner());
+            if (!call)
+              return use.getOwner()->emitOpError(
+                  "takes a core stream handle; only a kernel call can");
+            use.set(port);
+            auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
+                call, call.getCalleeAttr());
+            if (!callee)
+              return call.emitOpError("callee not found");
+            SmallVector<Type> args;
+            for (Type t : callee.getFunctionType().getInputs())
+              args.push_back(isa<air::StreamType>(t) ? i32 : t);
+            callee.setType(FunctionType::get(
+                b.getContext(), args, callee.getFunctionType().getResults()));
+          }
+          end->erase();
+        }
+      }
+    return success();
+  }
+
   // Lower mmio-typed channels into runtime-sequence MMIO writes.
   //
   // For each `air.channel @c [...] {channel_type = "npu_mmio"}`:
@@ -10972,11 +11124,12 @@ public:
     air::TileDMAAllocator tileDmaAlloc(device);
     air::MemTileDMAAllocator memTileDmaAlloc(device);
     air::CascadeAllocator core_cascade_alloc(device);
+    air::CoreStreamAllocator core_stream_alloc(device);
 
     // Place memcpy ops onto DMA tiles, channels and flows
-    auto r = placeDMAChannelsAndRouteFlows<T>(device, shimDmaAlloc,
-                                              memTileDmaAlloc, tileDmaAlloc,
-                                              core_cascade_alloc, options);
+    auto r = placeDMAChannelsAndRouteFlows<T>(
+        device, shimDmaAlloc, memTileDmaAlloc, tileDmaAlloc, core_cascade_alloc,
+        core_stream_alloc, options);
     if (failed(r))
       return r;
 
@@ -11110,6 +11263,9 @@ public:
           }
         }
       }
+
+      if (failed(finishCoreStreamEnds(core, core_stream_alloc)))
+        return failure();
     }
 
     // Generate L3 DMA program
@@ -11685,7 +11841,8 @@ public:
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
         lowerAirExecuteAndScfTokens(device);
-        specializeChannelBundle(device, chan_to_chan_map);
+        if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+          return failure();
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
             device->hasAttr("segment_unroll_y"))
@@ -11706,7 +11863,8 @@ public:
             device_options.use_lock_race_condition_fix, targetLaunches, bodies);
         specializeHerdAffineIf(device);
         lowerAirExecuteAndScfTokens(device);
-        specializeChannelBundle(device, chan_to_chan_map);
+        if (failed(specializeChannelBundle(device, chan_to_chan_map)))
+          return failure();
         // Only remove orphaned channels when segment unroll is active
         if (device->hasAttr("segment_unroll_x") ||
             device->hasAttr("segment_unroll_y"))
