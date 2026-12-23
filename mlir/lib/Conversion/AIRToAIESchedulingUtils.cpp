@@ -12,6 +12,7 @@
 
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -882,8 +883,10 @@ static LogicalResult linearizeFills(Block &block,
       }
       continue;
     }
-    // A plain nesting (one region, one block, run once): look through it.
-    if (isa<scf::IfOp, scf::IndexSwitchOp, scf::WhileOp, scf::ParallelOp>(op) ||
+    // A plain nesting (one region, one block, run once): look through it. Any
+    // other loop (affine.for, say) repeats its body a number of times this
+    // walk does not know, so it is not one.
+    if (isa<scf::IfOp, scf::IndexSwitchOp, LoopLikeOpInterface>(op) ||
         op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
       return failure();
     if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out)))

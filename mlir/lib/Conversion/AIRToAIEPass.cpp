@@ -12207,6 +12207,12 @@ public:
       SmallVector<AIE::DMAStartOp> starts;
       std::map<uint32_t, unsigned> used;
       std::set<std::pair<AIE::DMAChannelDir, int>> taken;
+      // A channel started more than once moves with all its starts or not at
+      // all; it stays.
+      std::map<std::pair<AIE::DMAChannelDir, int>, int> startsOn;
+      dma.walk([&](AIE::DMAStartOp start) {
+        startsOn[{start.getChannelDir(), start.getChannelIndex()}]++;
+      });
       dma.walk([&](AIE::DMAStartOp start) {
         starts.push_back(start);
         used[poolOf(start.getChannelIndex(), start.getChannelDir())] +=
@@ -12251,7 +12257,8 @@ public:
           SmallVector<AIE::DMAStartOp> cands;
           for (AIE::DMAStartOp s : starts)
             if (poolOf(s.getChannelIndex(), s.getChannelDir()) == pool &&
-                !fedFromShim(s) && packetEnds.empty())
+                !fedFromShim(s) && packetEnds.empty() &&
+                startsOn[{s.getChannelDir(), s.getChannelIndex()}] == 1)
               cands.push_back(s);
           llvm::stable_sort(cands, [&](AIE::DMAStartOp a, AIE::DMAStartOp b) {
             return bdCount(a) < bdCount(b);
