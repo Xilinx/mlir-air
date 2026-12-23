@@ -282,8 +282,10 @@ def reused(where):
 
     The second use finds the first's ``scf.index_switch`` memoised. ``where``
     places the two uses: both in the launch body, the second inside a branch
-    (the switch dominates it, so it is reused), or one in each arm of a branch
-    (neither dominates the other, so each arm makes its own).
+    (the switch dominates it, so it is reused), one in each arm of a branch
+    (neither dominates the other, so each arm makes its own), or the first
+    after a branch and the second in that branch's ``otherwise()``, filled
+    later (the switch follows the branch, so the arm makes its own).
     """
     Wt = air.tensor([4, W], i32)
     s = air.tensor([], i32, name="s")
@@ -296,6 +298,12 @@ def reused(where):
             if where == "arms":
                 with ops.branch(wave == 0) as arm:
                     f.put(Wt[e, :])
+                with arm.otherwise():
+                    f.put(Wt[e, :])
+            elif where == "after_branch":
+                with ops.branch(wave == 0) as arm:
+                    f.put(Wt[0, :])
+                f.put(Wt[e, :])
                 with arm.otherwise():
                     f.put(Wt[e, :])
             else:
@@ -350,3 +358,17 @@ print(reused("nested"))
 # CHECK: scf.index_switch
 # CHECK: air.channel.put {{.*}}@F
 print(reused("arms"))
+
+# The first use after a branch, the second in its later-filled otherwise():
+# the switch follows the scf.if, so the else arm makes its own.
+# CHECK-LABEL: func.func @reused_after_branch
+# CHECK: scf.if
+# CHECK-NOT: scf.index_switch
+# CHECK: } else {
+# CHECK: scf.index_switch
+# CHECK: air.channel.put {{.*}}@F
+# CHECK: }
+# CHECK: %[[E:.*]] = scf.index_switch
+# CHECK: affine.apply {{.*}}[%[[E]]]
+# CHECK-NEXT: air.channel.put {{.*}}@F
+print(reused("after_branch"))
