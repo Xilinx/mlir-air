@@ -3627,30 +3627,6 @@ static bool readsRefedL2Buffer(air::ChannelPutOp put) {
   return alloc && air::getRefeedCount(alloc) > 1;
 }
 
-// Whether a loop beside `forOp` with the same trip count sends the buffer
-// `put` reads on the same channel. The two loops' sends then fold into one
-// task (air-to-aie groups equal counts), which takes them in turn instead of
-// loop by loop; unrolled, each keeps its own BDs in order.
-static bool hasEqualTripResendSibling(scf::ForOp forOp, air::ChannelPutOp put) {
-  auto trips = air::getStaticScfForTripCountAsInt(forOp);
-  Value root = air::resolveBufferRoot(put.getSrcMemref());
-  for (Operation &op : *forOp->getBlock()) {
-    auto other = dyn_cast<scf::ForOp>(&op);
-    if (!other || other == forOp ||
-        air::getStaticScfForTripCountAsInt(other) != trips)
-      continue;
-    WalkResult r = other.getBody()->walk([&](air::ChannelPutOp p) {
-      if (p.getChanName() == put.getChanName() &&
-          air::resolveBufferRoot(p.getSrcMemref()) == root)
-        return WalkResult::interrupt();
-      return WalkResult::advance();
-    });
-    if (r.wasInterrupted())
-      return true;
-  }
-  return false;
-}
-
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
   // Loops at or above `scope` are not counted in the compound trip count. For a
   // rolled tile body these are the inter-tile loops, which are not part of the
@@ -3759,9 +3735,7 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
     // endpoint with another send: one invariant put of a buffer whose sends a
     // fill are counted on it. Unrolled, each trip would take a BD of the
     // channel; as a loop, air-to-aie makes it one task repeating its BD.
-    // (Not when its sizes or strides change with the loop, nor when a sibling
-    // loop of the same trips resends the buffer: see
-    // hasEqualTripResendSibling.)
+    // (Not when its sizes or strides change with the loop.)
     if (!someIVInOffsets) {
       SmallVector<air::ChannelInterface> chans;
       for (auto &o : for_op.getBody()->without_terminator())
@@ -3772,8 +3746,7 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
                      : air::ChannelPutOp();
       if (put && readsRefedL2Buffer(put) &&
           llvm::none_of(air::getSizesAsValues(put), ivReachesValue) &&
-          llvm::none_of(air::getStridesAsValues(put), ivReachesValue) &&
-          !hasEqualTripResendSibling(for_op, put))
+          llvm::none_of(air::getStridesAsValues(put), ivReachesValue))
         return failure();
     }
     // The guard is for a buffer refilled every iteration. A buffer filled once

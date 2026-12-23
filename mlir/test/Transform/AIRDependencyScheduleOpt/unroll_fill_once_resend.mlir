@@ -432,21 +432,18 @@ module {
 // -----
 
 // Two loops of the same trips sending slices of one counted buffer on one
-// channel: both rolled, their sends would fold into one task taking them in
-// turn (A, B, A, B). One of them is unrolled, so the two keep different counts
-// and go out A, A, B, B (refeed_equal_trip_siblings.mlir in AIRToAIE).
-// CHECK-LABEL: @refed_equal_trip_siblings_unrolled
+// channel stay rolled too: air-to-aie keeps them apart as tasks, so the
+// slices go out loop by loop (refeed_equal_trip_siblings.mlir in AIRToAIE).
+// CHECK-LABEL: @refed_equal_trip_siblings_rolled
 // CHECK:       scf.for
 // CHECK-NEXT:    air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[%c0] [%c128] [%c1])
-// CHECK:       scf.yield
-// CHECK-NEXT:  }
-// CHECK-NEXT:  air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[] [] [])
-// CHECK-NEXT:  air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[] [] [])
+// CHECK:       scf.for
+// CHECK-NEXT:    air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[] [] [])
 
 module {
   air.channel @chan_e_in [1]
   air.channel @chan_e_out [1]
-  func.func @refed_equal_trip_siblings_unrolled(%arg0: memref<4x64xi32>) {
+  func.func @refed_equal_trip_siblings_rolled(%arg0: memref<4x64xi32>) {
     %0 = air.launch async () in () args(%a = %arg0) : memref<4x64xi32> {
       %p = air.channel.put async @chan_e_in[] (%a[] [] []) {id = 1 : i32} : (memref<4x64xi32>)
       %1 = air.segment @seg_cls async {

@@ -9,19 +9,18 @@
 
 // A memtile buffer counted 4 sends a fill, sent by two loops of 2 trips in a
 // row on one channel: its first half twice, then its second half twice, to a
-// core that takes all four in one loop. The memtile sends A, A, B, B, not one
-// chain of A and B taken in turn.
+// core that takes all four in one loop. Each loop is a task of its own, so the
+// memtile sends A, A, B, B, not one chain of A and B taken in turn.
 
 // CHECK-LABEL: aie.memtile_dma
 // CHECK: aie.dma_start(MM2S, 0, ^{{.*}}, ^{{.*}}, repeat_count = 1)
 // CHECK-NEXT: ^
 // CHECK-NEXT: aie.use_lock
 // CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<128xi32, 1 : i32> offset = 0 len = 64)
-// CHECK: aie.dma_start(MM2S, 0,
-// CHECK-NOT: offset = 0 len = 64
-// CHECK: aie.dma_bd(%{{.*}} : memref<128xi32, 1 : i32> offset = 64 len = 64)
-// CHECK-NOT: offset = 0 len = 64
-// CHECK: aie.dma_bd(%{{.*}} : memref<128xi32, 1 : i32> offset = 64 len = 64)
+// CHECK: aie.dma_start(MM2S, 0, ^{{.*}}, ^{{.*}}, repeat_count = 1)
+// CHECK-NEXT: ^
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<128xi32, 1 : i32> offset = 64 len = 64)
 // CHECK: aie.dma_start(S2MM
 
 module {

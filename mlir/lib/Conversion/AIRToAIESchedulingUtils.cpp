@@ -748,10 +748,11 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     // A core runs its loops one after the other, so there transfers repeated
     // by fixed loops share a task only within one loop: two loops with equal
     // trip counts run their transfers loop by loop, not interleaved trip by
-    // trip. (A segment's loops are asynchronous: the chain takes sibling
-    // loops' transfers in turn, as below.)
-    bool otherLoop =
-        rep > 0 && !n.runTime && n.fixedBelow != taskLoop && isSequential(o);
+    // trip. So do the loops resending a re-fed buffer, whose count takes its
+    // sends in program order. (Other loops of a segment are asynchronous: the
+    // chain takes sibling loops' transfers in turn, as below.)
+    bool otherLoop = rep > 0 && !n.runTime && n.fixedBelow != taskLoop &&
+                     (isSequential(o) || refed(o));
     if (repeatCounts.empty() || repeatCounts.back().first != rep || otherLoop)
       repeatCounts.emplace_back(rep, llvm::SetVector<Operation *>());
     taskLoop = n.runTime ? nullptr : n.fixedBelow;
