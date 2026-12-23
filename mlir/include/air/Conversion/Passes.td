@@ -367,6 +367,62 @@ def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
   ];
 }
 
+def AIRL1BankPlacement : Pass<"air-l1-bank-placement", "ModuleOp"> {
+  let summary = "Keep the buffers a kernel accesses together in different L1 banks";
+  let constructor = "xilinx::airrt::createAIRL1BankPlacementPass()";
+  let description = [{
+    A core memory is split into banks (4 x 16 KB on AIE2P); two accesses to one
+    bank in one cycle stall. A kernel declared with
+    `air.spread_operands_across_banks` reads and writes the buffers it is
+    passed together, so this pass places the L1 buffers of every core calling
+    one: the buffers passed together by each such call share as few bank bytes
+    as possible, then the layout ends as low as possible. Buffers may straddle
+    a bank boundary, which aiecc's own bank-aware allocation does not do, and
+    the other buffers of the tile are packed after them. Spreading can leave
+    gaps the default packing would not, which a kernel whose accesses do not
+    collide pays for and does not win back: it is the kernel's declaration that
+    asks for it. The pass sets `address` on every buffer of those tiles and
+    leaves tiles with fewer than two such buffers, more than seven, or a buffer
+    already placed, alone.
+  }];
+}
+
+def AIRCtrlPktShimSharing : Pass<"air-ctrl-pkt-shim-sharing", "ModuleOp"> {
+  let summary = "Let control packets share the shim input channels of a design";
+  let constructor = "xilinx::airrt::createAIRCtrlPktShimSharingPass()";
+  let description = [{
+    Prepares a lowered design (devices with runtime sequences, as airrt-to-npu
+    leaves them) to be configured by control packets (aiecc
+    --load-pdi-to-ctrl-pkt). The control overlay needs a shim MM2S channel in
+    every column it configures; a design that feeds its memtiles through both
+    MM2S channels of a column leaves it none. The packets of the overlay can
+    share a channel with packet-switched application data, since they flow
+    only while a configuration loads or is torn down:
+
+    - every shim input -- a circuit-switched flow or the packet flows out of
+      a shim MM2S channel -- becomes packet routes between named endpoints
+      (`aie.route_endpoint`, `aie.route`), each pinned to the channel it used:
+      a circuit takes a packet id free in its device, a packet flow keeps its
+      id unless a tile controller owns it, in which case its tasks and the
+      receiving BDs that filter on it move to a free one. The receiving
+      `aie.dma_start` names its endpoint (one per channel, which merged packet
+      routes share), and the runtime tasks on the channel carry the header.
+      An input stays as it is where it cannot be rewritten whole: a core or
+      host issues on it by channel and BD id, a packet flow keeps its header,
+      a broadcast branch ends at a core's stream port, or a receiving channel
+      also takes a stream that stays. The pass fails if no packet id is left;
+    - the column control overlay is generated
+      (aie-generate-column-control-overlay, with its configuration transport);
+    - each overlay shim channel lists the application shim inputs of its
+      column as allowed to share it (`aie.shareable_with`).
+  }];
+  let options = [
+    Option<"clMulticastSpan", "multicast-span", "unsigned", /*default=*/"1",
+           "Columns of each control multicast of the overlay (as "
+           "aie-generate-column-control-overlay)">
+  ];
+}
+
 def AIRRtToNpu : Pass<"airrt-to-npu", "ModuleOp"> {
   let summary = "Lower AIRRt dialect to AIEX.npu dialect";
   let constructor = "xilinx::airrt::createAIRRtToNpuPass()";

@@ -3007,6 +3007,7 @@ private:
 };
 
 static bool isFilledOncePerLaunchIteration(scf::ForOp for_op);
+static bool readsRefedL2Buffer(air::ChannelPutOp put);
 
 // Whether `forOp` runs at least one trip wherever it runs: it sits, under
 // loops of static trip count only, in the then region of an scf.if on its
@@ -3228,10 +3229,14 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
         }
         return false;
       };
+      // (A buffer that counts its sends a fill, air.refeed_count, needs every
+      // send too, however it is filled.)
+      auto put = dyn_cast<air::ChannelPutOp>(channel_op.getOperation());
       if (llvm::none_of(offsets, reachesIV) &&
           ((isa<air::ChannelGetOp>(channel_op) &&
             channel_op->getParentOfType<air::HerdOp>()) ||
-           isFilledOncePerLaunchIteration(for_op)))
+           isFilledOncePerLaunchIteration(for_op) ||
+           (put && readsRefedL2Buffer(put))))
         return failure();
     }
 
@@ -3611,6 +3616,17 @@ static bool isFilledOncePerLaunchIteration(scf::ForOp for_op) {
   return any && written && once;
 }
 
+// The memtile buffer `put` reads carries air.refeed_count: its sends a fill
+// are counted on the buffer, not by its BDs.
+static bool readsRefedL2Buffer(air::ChannelPutOp put) {
+  Value m = put.getSrcMemref();
+  auto ty = dyn_cast<BaseMemRefType>(m.getType());
+  if (!ty || !air::isL2(ty))
+    return false;
+  auto alloc = air::resolveBufferRoot(m).getDefiningOp<memref::AllocOp>();
+  return alloc && air::getRefeedCount(alloc) > 1;
+}
+
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
   // Loops at or above `scope` are not counted in the compound trip count. For a
   // rolled tile body these are the inter-tile loops, which are not part of the
@@ -3715,6 +3731,24 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
         }
       return WalkResult::advance();
     });
+    // A re-feed loop air-annotate-refeed kept, as its put shares a channel
+    // endpoint with another send: one invariant put of a buffer whose sends a
+    // fill are counted on it. Unrolled, each trip would take a BD of the
+    // channel; as a loop, air-to-aie makes it one task repeating its BD.
+    // (Not when its sizes or strides change with the loop.)
+    if (!someIVInOffsets) {
+      SmallVector<air::ChannelInterface> chans;
+      for (auto &o : for_op.getBody()->without_terminator())
+        if (auto c = dyn_cast<air::ChannelInterface>(o))
+          chans.push_back(c);
+      auto put = chans.size() == 1
+                     ? dyn_cast<air::ChannelPutOp>(chans[0].getOperation())
+                     : air::ChannelPutOp();
+      if (put && readsRefedL2Buffer(put) &&
+          llvm::none_of(air::getSizesAsValues(put), ivReachesValue) &&
+          llvm::none_of(air::getStridesAsValues(put), ivReachesValue))
+        return failure();
+    }
     // The guard is for a buffer refilled every iteration. A buffer filled once
     // per launch iteration and re-sent every iteration (a B-stationary GEMM
     // tile) needs the unroll: its lock must count the re-sends.

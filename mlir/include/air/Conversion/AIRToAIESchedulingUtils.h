@@ -70,9 +70,14 @@ constexpr int kUnsupportedRunTimeRepeatCount = kRunTimeRepeatCount + 1;
 // given; it then maps the transfer to that number, for getCircularChainBDs.
 // The transfers folded onto one BD must all run that number of times, unless
 // the chain has only that BD.
+//
+// Tasks of a fixed loop's body are repeated a trip at a time. When that would
+// make more than `maxTasks` tasks (0: no limit), the loop's trips stay in the
+// tasks' counts instead and `tooManyTasks`, if given, is set.
 SmallVector<std::pair<int, llvm::SetVector<Operation *>>>
 getRepeatCounts(std::vector<Operation *> memcpy_ops,
-                llvm::DenseMap<Operation *, int64_t> *timesPerTrip = nullptr);
+                llvm::DenseMap<Operation *, int64_t> *timesPerTrip = nullptr,
+                unsigned maxTasks = 0, bool *tooManyTasks = nullptr);
 
 // True if the two ops lower to interchangeable BDs (same memref and matching
 // offsets/sizes/strides for channel ops; structural equivalence for dma ops).

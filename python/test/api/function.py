@@ -102,6 +102,39 @@ def a_type_of_its_own_per_signature():
     print(launch.mlir())
 
 
+@air.function(minsize=True)
+def small(src, dst):
+    dst[:] = src[0:32] * 2.0
+
+
+# CHECK-LABEL: TEST: minsize_stays_out_of_line
+# Built for size, and out of line even from a single call, where inlining
+# would give it the core's optimization.
+# CHECK: func.func private @small(
+# CHECK-SAME: llvm.no_inline
+# CHECK-SAME: llvm.passthrough = ["minsize", "optsize"]
+@run
+def minsize_stays_out_of_line():
+    S = air.tensor([128], f32)
+    D = air.tensor([32], f32)
+    with air.launch(name="fn5") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,)) as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    a = air.alloc([128], f32, scope=p, vector=16)
+                    b = air.alloc([32], f32, scope=p, vector=16)
+                    ops.load(a, S)
+                    small(a, b)
+                    ops.store(b, D)
+
+    print(launch.mlir())
+
+
 @air.function
 def double(t):
     t[:] = t[:] * 2.0

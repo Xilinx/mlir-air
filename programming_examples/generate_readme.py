@@ -94,6 +94,12 @@ EXAMPLES = [
     },
     {
         "category": "Linear Algebra",
+        "name": "Matrix Multiplication (bfp16ebs8, generated asm kernel)",
+        "path": "matrix_multiplication/bfp16_generated_asm",
+        "datatypes": "bfp16ebs8 in / f32 acc / bf16 out",
+    },
+    {
+        "category": "Linear Algebra",
         "name": "Matrix Multiplication (ragged K, cascade)",
         "path": "matrix_multiplication/bf16_ragged_k",
         "datatypes": "bf16 in / f32 out",

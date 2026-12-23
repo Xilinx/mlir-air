@@ -54,6 +54,8 @@ class ExternKernel:
         signature=None,
         emit_c_interface=True,
         link_with_mode=None,
+        no_lock_acquires=False,
+        spread_operands_across_banks=False,
     ):
         if not isinstance(name, str) or not name:
             raise TypeError("air.extern(name) takes the kernel's C symbol name")
@@ -93,6 +95,12 @@ class ExternKernel:
         # module rather than linking an object beside it, which is what a .ll
         # kernel needs.
         self.link_with_mode = link_with_mode
+        # The kernel acquires no lock itself, which lets the device teardown of
+        # control-packet configuration drain the locks of the cores calling it.
+        self.no_lock_acquires = no_lock_acquires
+        # The kernel accesses its buffer arguments together: air-l1-bank-placement
+        # spreads them over the L1 banks rather than packing them.
+        self.spread_operands_across_banks = spread_operands_across_banks
         # The declaration, materialised at the first call from the call's own
         # argument types, and reused after that -- unless `signature` was given,
         # in which case it is emitted eagerly, below.
@@ -128,21 +136,31 @@ class ExternKernel:
         that needs source order says so by giving the signature, which is also
         the only way to know the argument types before the first call.
         """
-        from air.ir import InsertionPoint, StringAttr, UnitAttr
-        from air.dialects.func import FuncOp
-
         from ._trace import active_trace
 
         types = [_declared_type(t) for t in signature]
         trace = active_trace()
         with _after_declarations(trace.module):
-            decl = FuncOp(self.name, (types, []), visibility="private")
-            decl.attributes["link_with"] = StringAttr.get(self.link_with)
-            if self.link_with_mode is not None:
-                decl.attributes["link_with_mode"] = StringAttr.get(self.link_with_mode)
-            if self.emit_c_interface:
-                decl.attributes["llvm.emit_c_interface"] = UnitAttr.get()
+            decl = self._declare(types)
         self._decl, self._arg_types = decl, types
+
+    def _declare(self, types):
+        """The private declaration of the kernel taking `types`, at the
+        current insertion point."""
+        from air.ir import StringAttr, UnitAttr
+        from air.dialects.func import FuncOp
+
+        decl = FuncOp(self.name, (types, []), visibility="private")
+        decl.attributes["link_with"] = StringAttr.get(self.link_with)
+        if self.link_with_mode is not None:
+            decl.attributes["link_with_mode"] = StringAttr.get(self.link_with_mode)
+        if self.emit_c_interface:
+            decl.attributes["llvm.emit_c_interface"] = UnitAttr.get()
+        if self.no_lock_acquires:
+            decl.attributes["aie.no_lock_acquires"] = UnitAttr.get()
+        if self.spread_operands_across_banks:
+            decl.attributes["air.spread_operands_across_banks"] = UnitAttr.get()
+        return decl
 
     def __repr__(self):
         return f"air.api.extern({self.name!r}, link_with={self.link_with!r})"
@@ -167,9 +185,9 @@ class ExternKernel:
         return self._decl
 
     def __call__(self, *args):
-        from air.ir import InsertionPoint, StringAttr, UnitAttr
+        from air.ir import InsertionPoint
         from air.dialects import arith
-        from air.dialects.func import CallOp, FuncOp
+        from air.dialects.func import CallOp
 
         from ._trace import active_trace, current_herd
 
@@ -213,14 +231,7 @@ class ExternKernel:
             # Declarations go at the top of the module, as the hand-written
             # examples emit them, so the IR reads the same way.
             with InsertionPoint.at_block_begin(trace.module.body):
-                decl = FuncOp(self.name, (types, []), visibility="private")
-                decl.attributes["link_with"] = StringAttr.get(self.link_with)
-                if self.link_with_mode is not None:
-                    decl.attributes["link_with_mode"] = StringAttr.get(
-                        self.link_with_mode
-                    )
-                if self.emit_c_interface:
-                    decl.attributes["llvm.emit_c_interface"] = UnitAttr.get()
+                decl = self._declare(types)
             self._decl, self._arg_types = decl, types
         elif [str(t) for t in types] != [str(t) for t in self._arg_types]:
             values, types = self._unify_layouts(values, types)
@@ -639,6 +650,8 @@ def extern(
     signature=None,
     emit_c_interface=True,
     link_with_mode=None,
+    no_lock_acquires=False,
+    spread_operands_across_banks=False,
 ):
     """Declare a hand-written kernel from ``link_with``; call it in a herd.
 
@@ -647,6 +660,15 @@ def extern(
     order, rather than at the first call in reverse order of it.
     ``emit_c_interface=False`` drops ``llvm.emit_c_interface``, and
     ``link_with_mode="merge"`` links the kernel's IR into the core module.
+    ``no_lock_acquires=True`` states the kernel acquires no lock itself
+    (``aie.no_lock_acquires``), so the teardown of control-packet configuration
+    can drain the locks of the cores calling it.
+    ``spread_operands_across_banks=True`` states it accesses its buffer
+    arguments together, so the L1 buffers each call passes are spread over
+    different memory banks where they fit, even where that leaves gaps the
+    default packing would not: worth it for a kernel that streams operands at
+    a load or store per cycle (a GEMM microkernel), not for one that does
+    not.
     """
     return ExternKernel(
         name,
@@ -655,6 +677,8 @@ def extern(
         signature=signature,
         emit_c_interface=emit_c_interface,
         link_with_mode=link_with_mode,
+        no_lock_acquires=no_lock_acquires,
+        spread_operands_across_banks=spread_operands_across_banks,
     )
 
 
