@@ -10,24 +10,36 @@ AIE2P exposes its pipeline: an instruction reads and writes its registers at fix
 register hazard. `gen/g2.py` builds the kernel's schedule from those timing rules (operand read / write cycles,
 slots and functional-unit stages from llvm-aie's AIE2P scheduling model; every rule and its source is listed in
 `gen/RULES.md`), simulates the result cycle by cycle (`gen/sim3.py`, checked against a numpy model) and writes it
-out. For the 64 x 64 x 128 tile used here it schedules 1138 cycles per call against the 1024-cycle VMAC bound (90%).
+out. For the 64 x 64 x 112 tile it schedules 999 cycles per call against the 896-cycle VMAC bound (90%).
 
 The kernel is emitted as a standalone assembler function (`--obj-asm`) and assembled by Peano, so no inline-asm
-support is needed in the compiler. It follows Peano's AIE2P calling convention (pointers in p0..p2, i32 in r0..r5;
-r8..r15, p6, p7 saved and restored). `kernels.cc` has the two small helpers (zero the f32 accumulator, cast it to
-bf16 in place).
+support is needed in the compiler. It follows Peano's AIE2P calling convention (pointers in p0..p2, i32 in r0..r5);
+the body's scalar registers are moved into argument registers it does not need, so nothing is saved or restored.
+`kernels.cc` has the two small helpers (zero the f32 accumulator, cast it to bf16 in place), written so that Peano
+pipelines them to one store per cycle.
 
 ## Dataflow (`gemm.py`)
 
-Each core owns a 64 x 128 tile of C and walks K in steps of 64: per step it receives one B tile and one A strip and
-calls `gemm_stripe` once. B is stationary: a column's B slice (all of K, in 4 chunks) stays in its memtile for all
-row groups of a column group; A streams in K steps through a ring of 8 buffers per memtile. C leaves through the
-column's memtile, which reorders the core's blocked tile into rows of a `[N / 128][M][128]` C.
+Each core owns a tm x tn tile of C (64 x 112 or 80 x 96, picked from M and N) and walks K in steps of 64: per step it
+receives one B tile and one A strip and calls `gemm_stripe` once. A pass computes one row group of A times one column
+group of B on the 4 x 8 herd.
+
+- B is stationary: a column's B slice (all of K, in 3 chunks) stays in its memtile for all row groups of a column
+  group, so B is read from DDR about once and A once per column group. A streams in K steps through a ring of 2
+  buffers per memtile; AIR double-buffers the cores' A and B.
+- Staggered columns: all columns walk the row groups together (A is broadcast along a row), but column block j
+  switches to its next column group j * gm / stag passes after block 0, so the memtiles reload B at different
+  passes and a reload hides behind the other columns' compute. An offset column's first and last loads of B serve
+  fewer passes than the others; AIR gives each load its own lock count.
+- C leaves through the column's memtile, which reorders the core's blocked tile into rows of a `[N / tn][M][tn]` C.
+
+All of it (tile, number of column blocks, each column's loads and C order) is derived from M, K and N.
 
 ## Run
 
 ```
-make run PEANO_INSTALL_DIR=<llvm-aie>          # 2048 x 2048 x 2048, checks the result bit for bit
+make run PEANO_INSTALL_DIR=<llvm-aie>          # 2048 x 2048 x 1792, checks the result bit for bit
+make run M=2560 K=3584 N=4608 PEANO_INSTALL_DIR=<llvm-aie>
 make profile PEANO_INSTALL_DIR=<llvm-aie>      # + latency over 20 runs
 ```
 

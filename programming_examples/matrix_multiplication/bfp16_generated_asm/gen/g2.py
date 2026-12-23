@@ -1661,7 +1661,14 @@ def obj_text(cfg, lines, name="gemm_stripe"):
     out += ["lda %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
     if csr:
         out += ["nop"] * 6
-    out += ["ret lr", "nop", "nop", "nop", "paddxm [sp], #-%d" % frame if frame else "nop", "nop"]
+    out += [
+        "ret lr",
+        "nop",
+        "nop",
+        "nop",
+        "paddxm [sp], #-%d" % frame if frame else "nop",
+        "nop",
+    ]
     out += [".p2align 4"]
     return "\n".join(out) + "\n"
 
