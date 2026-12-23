@@ -4405,8 +4405,13 @@ static LogicalResult verifyCoreStreamEnd(Operation *op, StringRef chanName,
   // other end, an element of the bundle.
   auto extents = extractFromIntegerArrayAttr<int64_t>(chan.getSize());
   if (isa<air::ChannelStreamGetOp>(op))
-    if (auto bcast = chan->getAttrOfType<ArrayAttr>("broadcast_shape"))
+    if (auto bcast = chan->getAttrOfType<ArrayAttr>("broadcast_shape")) {
       extents = extractFromIntegerArrayAttr<int64_t>(bcast);
+      int64_t dests = llvm::product_of(extents);
+      if (indices.empty() && dests > 1)
+        return op->emitOpError("needs channel indices: @")
+               << chanName << " broadcasts to " << dests << " destinations";
+    }
   for (auto [i, idx] : llvm::enumerate(indices)) {
     auto c = getConstantIntValue(idx);
     if (c && i < extents.size() && (*c < 0 || *c >= extents[i]))

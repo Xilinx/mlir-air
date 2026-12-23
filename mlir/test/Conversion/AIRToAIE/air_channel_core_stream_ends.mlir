@@ -167,3 +167,41 @@ module {
     return
   }
 }
+
+// -----
+
+// A function with a body hands the stream handle on to the kernel: both take
+// the port number as an i32.
+
+// CHECK-LABEL: aie.device
+// CHECK: func.call @wrap(%{{.*}}, %{{.*}}) : (memref<64xi32>, i32) -> ()
+// CHECK: func.func private @wrap(%{{.*}}: memref<64xi32>, %[[P:.*]]: i32)
+// CHECK-NEXT: call @consume(%{{.*}}, %[[P]]) : (memref<64xi32>, i32) -> ()
+// CHECK: func.func private @consume(memref<64xi32>, i32)
+
+module {
+  air.channel @x [1, 1] {channel_type = "npu_core_stream"}
+  func.func private @consume(memref<64xi32, 2>, !air.stream)
+  func.func @wrap(%l: memref<64xi32, 2>, %s: !air.stream) {
+    func.call @consume(%l, %s) : (memref<64xi32, 2>, !air.stream) -> ()
+    return
+  }
+  func.func @f(%a: memref<1024xi32>) {
+    air.launch () in () args(%arg = %a) : memref<1024xi32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c1024 = arith.constant 1024 : index
+      air.channel.put @x[%c0, %c0] (%arg[%c0] [%c1024] [%c1]) : (memref<1024xi32>)
+      air.segment @seg {
+        %h1 = arith.constant 1 : index
+        air.herd @h tile (%tx, %ty) in (%sx = %h1, %sy = %h1) {
+          %l = memref.alloc() : memref<64xi32, 2>
+          %i = air.channel.stream_get @x[%tx, %ty] : !air.stream
+          func.call @wrap(%l, %i) : (memref<64xi32, 2>, !air.stream) -> ()
+          memref.dealloc %l : memref<64xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}
