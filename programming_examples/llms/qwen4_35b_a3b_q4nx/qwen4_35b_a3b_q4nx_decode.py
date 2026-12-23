@@ -199,8 +199,8 @@ def build_module(waves):
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("ab_router", "ab_zero"), k_("ab_router", "ab_mvm", [i32, i32])
-    ab_act = k_("ab_router", "ab_activate")
+    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
+    ab_act = k_("gdn_prep", "ab_activate")
     r_topk = k_("router", "router_topk_at", [i32, i32])
     r_round = k_("router", "router_logits_round")
     q8rt = gemv.bf16_step16  # the router logits on the array
@@ -208,15 +208,12 @@ def build_module(waves):
     q8sig = gemv.q8h_step_sig
     bf16u = gemv.bf16_step  # the indexer's projections
     assert NU_HU == 2
-    r_slot = k_("router", "router_slot", [i32, i32, i32])
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
     # the shared cores' kernels; the GDN output gate is sigmoid(z)
     K = types.SimpleNamespace(
-        r_topk=r_topk,
-        r_slot=r_slot,
         ab_zero=ab_zero,
         ab_mvm=ab_mvm,
         ab_act=ab_act,
@@ -551,7 +548,6 @@ def build_module(waves):
                         WD,
                         WE,
                         l1,
-                        K,
                         logit_src,
                         # the qkv padding only for the GDN layers (j < ngw)
                         # (the indexer's units, or a GDN layer's first, for every layer)
@@ -561,6 +557,7 @@ def build_module(waves):
                             (U_PAD1, G_DENSE, None),
                         ],
                         turn_loop=True,
+                        topk=r_topk,
                     )
 
                     # ---- GLU: the shared expert's, scaled by its gate, and
@@ -1250,14 +1247,14 @@ def compile_kernels():
     # (f32_math.h), the precision of Qwen4's reference. The router core's
     # top-k keeps the bf16 exp2.
     act = lambda k: (
-        ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep", "ab_router") else []
+        ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep") else []
     )  # noqa: E731
     # the HC core's object for size: its program memory holds both mixers
     common.compile_kernel("hcore", ["-Os"])
-    for k in ("gate", "gdn_prep", "gdn_decode", "ab_router"):
+    for k in ("gate", "gdn_prep", "gdn_decode"):
         common.compile_kernel(k, act(k))
-    # the router core's object alone (its logits come from the GEMV array)
-    common.compile_kernel("router", ["-DROUTER_CORE_ONLY"])
+    # the router core's object (its logits come from the GEMV array)
+    common.compile_kernel("router")
 
 
 def compile_all(waves, maxl):

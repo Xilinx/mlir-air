@@ -15,6 +15,8 @@ import argparse
 import os
 import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -25,6 +27,12 @@ import hy_memory_30b_a3b_q4nx_weights as W
 from air import api as air
 from air.api import bf16, f32, i32
 from air.backend.xrt import XRTBackend
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
 E, D, RB, CB, K = W.N_EXPERTS, W.D, 32, 256, W.TOP_K
 NRB, NCB = E // RB, D // CB
@@ -76,8 +84,6 @@ def build_topk(n):
 
 
 def build_real():
-    zero = air.extern("router_zero", link_with="router_hy.o")
-    mvm = air.extern("router_mvm", link_with="router_hy.o", scalars=[i32, i32])
     rbias = air.extern("router_bias", link_with="router_hy.o")
     topk = air.extern("router_topk_sig_at", link_with="router_hy.o", scalars=[i32, i32])
     Wt = air.tensor([NRB * NCB + 1, CB * RB], bf16)  # bias block, then router
@@ -103,19 +109,20 @@ def build_real():
                         @h.body
                         def _(tx):
                             p = h.private()
-                            w = air.alloc([CB * RB], bf16, scope=p)
-                            x = air.alloc([D], bf16, scope=p)
-                            lg = air.alloc([NL], f32, scope=p)
+                            w = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            lg = air.alloc([NL], f32, scope=p, vector=16)
                             idx = air.alloc([16], i32, scope=p)
                             sc = air.alloc([16], f32, scope=p)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             x_in.get(x)
                             w_in.get(w)
                             rbias(w, lg)
-                            zero(lg)
+                            MR.router_zero(lg, E)
                             for rb in air.sequential(0, NRB):
                                 for cb in air.sequential(0, NCB):
                                     w_in.get(w)
-                                    mvm(w, x, lg, rb, cb)
+                                    MR.router_mvm(w, x, lg, xs, rb, cb)
                             topk(lg, idx, sc, 0, 0)
                             i_out.put(idx)
                             s_out.put(sc)

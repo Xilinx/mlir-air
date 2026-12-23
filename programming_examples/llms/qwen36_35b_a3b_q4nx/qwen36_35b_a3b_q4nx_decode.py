@@ -94,12 +94,8 @@ def build_module(waves, maxl):
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("ab_router", "ab_zero"), k_("ab_router", "ab_mvm", [i32, i32])
-    ab_act = k_("ab_router", "ab_activate")
-    r_zero = k_("ab_router", "router_zero")
-    r_mvm = k_("ab_router", "router_mvm", [i32, i32])
-    r_topk = k_("router", "router_topk_at", [i32, i32])
-    r_slot = k_("router", "router_slot", [i32, i32, i32])
+    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
+    ab_act = k_("gdn_prep", "ab_activate")
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
@@ -110,10 +106,6 @@ def build_module(waves, maxl):
     fin = k_("attn_kv_q36", "attn_kv_fin")
     o_nat = k_("attn_kv_q36", "o_natural")
     K = types.SimpleNamespace(
-        r_zero=r_zero,
-        r_mvm=r_mvm,
-        r_topk=r_topk,
-        r_slot=r_slot,
         ab_zero=ab_zero,
         ab_mvm=ab_mvm,
         ab_act=ab_act,
@@ -275,9 +267,10 @@ def build_module(waves, maxl):
 
                     # ---- alpha / beta (GDN layers) and the router GEMV
                     def router(p):
-                        lg = air.alloc([E], f32, scope=p)
+                        lg = air.alloc([E], f32, scope=p, vector=16)
+                        xs = air.alloc([16], bf16, scope=p, vector=16)
                         return lambda j, x, blk: MD.router_gemv(
-                            x, blk, lg, logits, to_ab, ab_w, K, G.NRB_R, NCB_X
+                            x, blk, lg, logits, to_ab, ab_w, xs, G.NRB_R, NCB_X
                         )
 
                     GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w), K, router)
@@ -451,7 +444,6 @@ def build_module(waves, maxl):
                         WD,
                         WE,
                         l1,
-                        K,
                     )
 
                     # ---- GLU, with the shared expert
@@ -662,13 +654,7 @@ def compile_all(waves, maxl):
     """Kernels, the layers' ELF here and the LM head's in lm/."""
     import lm_head as LM
 
-    for k in (
-        "gate",
-        "router",
-        "gdn_prep",
-        "gdn_decode",
-        "ab_router",
-    ):
+    for k in ("gate", "gdn_prep", "gdn_decode"):
         common.compile_kernel(k)
     common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max

@@ -8,8 +8,8 @@
 //   per expert, picks the experts only), weights s / (sum s + 1e-20) * 2.826
 //   over those TOP_K.
 //
-// router.cc provides the router GEMV (router_mvm, router_zero). The logits
-// buffer the router core reads holds [z (N_EXPERTS) | bias (N_EXPERTS) | flag
+// The router GEMV (router_mvm, router_zero) is air.api's. The logits buffer
+// the router core reads holds [z (N_EXPERTS) | bias (N_EXPERTS) | flag
 // (16)]: router_bias puts the bias and the flag there from the layer's bias
 // block. A nonzero flag marks a dense layer, whose FFN the decode runs as TOP_K
 // expert-shaped chunks in the first TOP_K expert slots: the router then picks
@@ -20,11 +20,17 @@
 // the bf16 exp2 instruction: the bias decides between experts whose scores
 // are close, so the scores need float32 accuracy.
 
+#include <stdint.h>
+
 #include "f32_math.h"
-#include "router.cc"
 
 namespace {
 
+#ifndef MOE_N_EXPERTS
+#define MOE_N_EXPERTS 256
+#endif
+constexpr int N_EXPERTS = MOE_N_EXPERTS;
+constexpr int TOP_K = 8;
 constexpr float ROUTER_SCALE = 2.826f;
 using namespace f32_math;
 

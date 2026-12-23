@@ -1,21 +1,16 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: MIT
 //
-// Qwen3.6 MoE router, transcribed from FastFlowLM's
-// FLM_Xclbin/Qwen3_6/qwen3_6_moe_decoding (router.cc, ab_proj.cc, sort.hpp,
-// nonLinearFunction.h): the router GEMV into float32 logits, a partial
-// selection of the TOP_K largest logits, then a float32 softmax over those
-// alone (the renormalized top-k of a softmax over every expert).
-//
-// A router block is 32 experts x 256 inputs of bf16, column-major; FLM splits
-// each block's rows between two cores, 16 apiece. The expert weight fetches
-// FLM issues by control packet come from the compiler here.
+// Qwen4's router core: the top-k and its softmax, and the logits from the
+// GEMV array, transcribed from FastFlowLM's
+// FLM_Xclbin/Qwen3_6/qwen3_6_moe_decoding (router.cc, sort.hpp,
+// nonLinearFunction.h): a partial selection of the TOP_K largest logits, then
+// a float32 softmax over those alone. Built for size: the core's program
+// memory also holds its DMA issue code.
 
 #include <stdint.h>
 
 #include <aie_api/aie.hpp>
-
-#include "aie_kernels/aie_kernel_utils.h"
 
 namespace {
 
@@ -24,61 +19,12 @@ namespace {
 #endif
 constexpr int N_EXPERTS = MOE_N_EXPERTS;
 constexpr int TOP_K = 8;
-constexpr int BLOCK_ROWS = 32;
-constexpr int BLOCK_COLS = 256;
-constexpr int HALF = BLOCK_ROWS / 2;
 
-// acc[0:16] += the 16 rows from `rows` of a column-major 32 x 256 block . x
-#ifndef ROUTER_CORE_ONLY
-inline void matvec_half(const bfloat16 *blk, int rows, const bfloat16 *x,
-                        float *acc) {
-  aie::accum<accfloat, HALF> a;
-  a.from_vector(aie::load_v<HALF>(acc));
-  const bfloat16 *col = blk + rows;
-  AIE_PREPARE_FOR_PIPELINING
-  AIE_LOOP_RANGE(BLOCK_COLS / 16, BLOCK_COLS / 16)
-  for (int c = 0; c < BLOCK_COLS; c += 16) {
-    aie::vector<bfloat16, 16> xv = aie::load_v<16>(x + c);
-    aie::vector<bfloat16, HALF> w[16];
-    AIE_LOOP_UNROLL_FULL
-    for (int k = 0; k < 16; k++)
-      w[k] = aie::load_v<HALF>(col + (c + k) * BLOCK_ROWS);
-    a = aie::accumulate<HALF>(a, xv, 0, w[0], w[1], w[2], w[3], w[4], w[5],
-                              w[6], w[7], w[8], w[9], w[10], w[11], w[12],
-                              w[13], w[14], w[15]);
-  }
-  aie::store_v(acc, a.template to_vector<float>());
-}
-
-#endif
 } // namespace
 
-// ROUTER_CORE_ONLY: the router core's object alone (top-k, slots, logits
-// from the GEMV array), its kernels built for size (they run once a layer and
-// share program memory with the core's DMA issue code)
-#ifdef ROUTER_CORE_ONLY
 #define ROUTER_SIZE __attribute__((minsize))
-#else
-#define ROUTER_SIZE
-#endif
 
 extern "C" {
-
-#ifndef ROUTER_CORE_ONLY
-void router_zero(float *__restrict logits) {
-  for (int i = 0; i < N_EXPERTS; i += 16)
-    aie::store_v(logits + i, aie::zeros<float, 16>());
-}
-
-// Both halves of block (rb, cb) on one core.
-void router_mvm(bfloat16 *__restrict blk, bfloat16 *__restrict x_full,
-                float *__restrict logits, int rb, int cb) {
-  for (int h = 0; h < 2; h++)
-    matvec_half(blk, h * HALF, x_full + cb * BLOCK_COLS,
-                logits + rb * BLOCK_ROWS + h * HALF);
-}
-
-#endif
 
 // index[0:TOP_K] = the experts of the TOP_K largest logits, largest first,
 // offset by base; score[0:TOP_K] = their softmax. FastFlowLM's selection: a
@@ -148,12 +94,6 @@ ROUTER_SIZE void router_logits_round(bfloat16 *__restrict u,
                                      float *__restrict logits) {
   for (int k = 0; k < N_EXPERTS; k++)
     logits[k] = (float)u[2 * k] + (float)u[2 * k + 1];
-}
-
-// index[slot] = a + b: a row the core starts a transfer of
-void router_slot(int32_t *__restrict index, int32_t slot, int32_t a,
-                 int32_t b) {
-  index[slot] = a + b;
 }
 
 } // extern "C"

@@ -54,6 +54,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.1
@@ -71,14 +72,6 @@ LOGITS, ROUTER, GLU_AT, RMS_AT = (MOE_COL, 3), (MOE_COL, 4), (MOE_COL, 5), (2, 2
 
 def build_module():
     step, flush = q4k.step, q4k.flush
-    r_ = lambda n, s=(): air.extern(  # noqa: E731
-        n, link_with="router.o", scalars=list(s)
-    )
-    r_zero, r_mvm, r_topk = (
-        r_("router_zero"),
-        r_("router_mvm", [i32, i32]),
-        r_("router_topk", [i32]),
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -163,37 +156,34 @@ def build_module():
                     )
                     arr.feed(seg, blk)
 
-                    with air.herd(
-                        [range(1)], name="logits", shape=(1,), at=LOGITS
-                    ) as hl:
+                    with DL.herd("logits", LOGITS) as hl:
 
                         @hl.body
                         def _(tx):
                             p = hl.private()
-                            x = air.alloc([D], bf16, scope=p)
-                            w = air.alloc([CB * RB], bf16, scope=p)
-                            lg = air.alloc([E], f32, scope=p)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            w = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            lg = air.alloc([E], f32, scope=p, vector=16)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             x_r.get(x)
-                            r_zero(lg)
+                            MR.router_zero(lg)
                             for rb in air.sequential(0, NRB_R):
                                 for cb in air.sequential(0, NCB_X):
                                     wr_r.get(w)
-                                    r_mvm(w, x, lg, rb, cb)
+                                    MR.router_mvm(w, x, lg, xs, rb, cb)
                             logits[:] = lg[:]
 
-                    with air.herd(
-                        [range(1)], name="router", shape=(1,), at=ROUTER
-                    ) as hr:
+                    with DL.herd("router", ROUTER, rounding_mode="downward") as hr:
 
                         @hr.body
                         def _(tx):
                             p = hr.private()
-                            lg = air.alloc([E], f32, scope=p)
-                            idx = air.alloc([16], i32, scope=p)
-                            sc = air.alloc([16], f32, scope=p)
+                            lg = air.alloc([E], f32, scope=p, vector=16)
+                            idx = air.alloc([16], i32, scope=p, vector=16)
+                            sc = air.alloc([16], f32, scope=p, vector=16)
                             go = air.alloc([16], f32, scope=p)
                             lg[:] = logits[:]
-                            r_topk(lg, idx, sc, 0)
+                            MR.router_topk(lg, idx, sc, MR.TopkScratch(p, E), 0)
                             scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
@@ -377,7 +367,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("router")
     w = W.Qwen36Q4nx()
     x = w.embed([a.token])[0]
     x = (x / np.sqrt((x * x).mean() + W.EPS) * w.norms(a.layer)[1]).astype(bfloat16)
