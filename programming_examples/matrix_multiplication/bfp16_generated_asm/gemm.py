@@ -20,8 +20,8 @@ last loads serve fewer passes than the others (AIR counts each load's sends sepa
 
 The microkernel (gen/g2.py) is generated from AIE2P scheduling rules and written as a standalone assembler
 function, assembled by Peano into an object. Its first K step of a C tile writes the f32 tile instead of
-accumulating (no clearing); air.api code (ops.cast) casts it to bf16 (round to nearest even), in place on two views
-of one L1 byte buffer.
+accumulating (no clearing); a second generated function, gemm_stripe_cast, casts the tile to bf16 in place (round to
+nearest even) once per pass.
 
 DDR layouts (the host packs them):
   A: [M / tm][K / tk][m2][k1][m1 2][m0 8][k0 8] bfp16    B: [N / tn][K / tk][n2][k1][n1 2][n0 8][k0 8] bfp16
@@ -37,8 +37,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from air import api as air
-from air.api import ops
-from air.api.types import bf16, f32, i8, i16, i32
+from air.api.types import i8, i16, i32
 
 # C tiles (tm x tn) the generated kernel is scheduled for, in order of preference
 TILES = [(64, 112), (80, 96), (64, 128), (64, 64)]
@@ -127,15 +126,20 @@ class Config:
 
 
 def kernels(kernel_o, name="gemm_stripe"):
-    """The microkernel `name` (gen/g2.py --obj-asm, --name) from kernel_o. It streams A and B and reads and writes C
-    together: its operands are spread over the L1 banks."""
-    return air.extern(
+    """The microkernel `name` and its C tile cast `name`_cast (gen/g2.py --obj-asm, --name) from kernel_o. The
+    microkernel streams A and B and reads and writes C together: its operands are spread over the L1 banks.
+    """
+    stripe = air.extern(
         name,
         link_with=kernel_o,
         scalars=[i32] * 3,
         no_lock_acquires=True,
         spread_operands_across_banks=True,
     )
+    cast = air.extern(
+        name + "_cast", link_with=kernel_o, scalars=[i32], no_lock_acquires=True
+    )
+    return stripe, cast
 
 
 def tensors(c, crow=False, names=("A", "B", "C")):
@@ -163,7 +167,7 @@ def emit(
     c_out=None,
 ):
     """The GEMM as one segment of the current launch body: C = A B with the tensors of `tensors` (C row-major
-    [M][N] with crow), microkernel k = kernels(...). `prefix` names its channels, segment and herd, so
+    [M][N] with crow), k = kernels(...) (the microkernel and the cast). `prefix` names its channels, segment and herd, so
     that several GEMMs can share one module.
 
     For a design that chains GEMMs and other kernels on one set of tensors:
@@ -174,7 +178,7 @@ def emit(
                 is the first c_out C elements (16-bit) of the buffer, already in their final order (no memtile reorder).
     With c.order "s" A and B both stream in K steps (no held B slice: K is not limited by the memtile).
     """
-    stripe = k
+    stripe, cast = k
     bch = air.channel(prefix + "Bin", size=[c.hn, 1], broadcast_shape=[c.hn, c.hm])
     ach = air.channel(prefix + "Ain", size=[1, c.hm], broadcast_shape=[c.hn, c.hm])
     co = air.channel(prefix + "Cout", size=[c.hn, c.hm])
@@ -323,8 +327,6 @@ def emit(
                     # the f32 C tile: written by the first K step, cast to bf16 in place (its first half) once per
                     # pass
                     acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
-                    acc_f32 = acc.view_as(f32, [c.c_tile], vector=16)
-                    acc_bf16 = acc.view_as(bf16, [c.c_tile], vector=32)
                     for p in air.sequential(passes):
                         for kk in air.sequential(c.kt):
                             # one A and one B buffer per K step: AIR's ping-pong transform doubles them
@@ -341,7 +343,7 @@ def emit(
                                 kk == 0,  # first K step: C = A B
                             )
                         if epi is None:
-                            acc_bf16[:] = ops.cast(acc_f32[:], bf16)
+                            cast(acc, acc, c.c_tile)
                         else:
                             epi(acc, acc)
                         co.put(
