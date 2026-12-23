@@ -43,6 +43,19 @@ namespace {
 // The attribute aie-generate-column-control-overlay puts on what it creates.
 constexpr StringLiteral overlayMark = "aie.is_ctrl_pkt_overlay";
 
+// The DMA programs of `tile`.
+SmallVector<Operation *> receivingPrograms(AIE::DeviceOp device,
+                                           AIE::TileOp tile) {
+  SmallVector<Operation *> programs;
+  for (auto mem : device.getOps<AIE::MemOp>())
+    if (mem.getTile() == tile.getResult())
+      programs.push_back(mem);
+  for (auto mem : device.getOps<AIE::MemTileDMAOp>())
+    if (mem.getTile() == tile.getResult())
+      programs.push_back(mem);
+  return programs;
+}
+
 // The S2MM aie.dma_start of the DMA program of `tile` on `channel`, or null
 // when there is none or more than one.
 AIE::DMAStartOp findReceiver(AIE::DeviceOp device, AIE::TileOp tile,
@@ -60,12 +73,8 @@ AIE::DMAStartOp findReceiver(AIE::DeviceOp device, AIE::TileOp tile,
       ++count;
     });
   };
-  for (auto mem : device.getOps<AIE::MemOp>())
-    if (mem.getTile() == tile.getResult())
-      scan(mem);
-  for (auto mem : device.getOps<AIE::MemTileDMAOp>())
-    if (mem.getTile() == tile.getResult())
-      scan(mem);
+  for (Operation *program : receivingPrograms(device, tile))
+    scan(program);
   return count == 1 ? found : AIE::DMAStartOp();
 }
 
@@ -84,8 +93,9 @@ using RxKey = std::pair<Operation *, int>;
 // yet for a circuit) and receiving channels.
 struct Route {
   AIE::ShimDMAAllocationOp alloc;
-  std::optional<int> id;
+  std::optional<int> id; // the flow's packet id, none for a circuit
   SmallVector<RxKey> dests;
+  int newId = -1; // the route's
 };
 
 // The packet ids the runtime tasks of allocation `name` stamp on their BDs.
@@ -104,11 +114,34 @@ llvm::SmallSetVector<int, 2> taskPacketIds(AIE::DeviceOp device,
   return ids;
 }
 
+// Whether a runtime task or a core issues transfers on `alloc` by its channel
+// and BD ids (air.device_issue_*, air.host_issue_*), or anything but a runtime
+// task names it: those keep their channel as it is.
+bool boundToChannel(AIE::DeviceOp device, AIE::ShimDMAAllocationOp alloc) {
+  auto uses = SymbolTable::getSymbolUses(alloc.getSymNameAttr(), device);
+  if (!uses)
+    return true;
+  for (const SymbolTable::SymbolUse &use : *uses) {
+    auto task = dyn_cast<AIEX::DMAConfigureTaskForOp>(use.getUser());
+    if (!task)
+      return true;
+    for (NamedAttribute a : task->getAttrs())
+      if (a.getName().getValue().starts_with("air.device_issue") ||
+          a.getName().getValue().starts_with("air.host_issue"))
+        return true;
+  }
+  return false;
+}
+
 // The routes `chan` becomes, or nothing when it cannot be rewritten: an
-// allocation it cannot tell its packet flows apart by, a packet flow keeping
-// its header, or a receiver that is not a DMA channel.
+// allocation bound to its channel, one it cannot tell its packet flows apart
+// by, a packet flow keeping its header, or a receiver that is not a DMA
+// channel (one branch of a broadcast left behind would lose its framing).
 std::optional<SmallVector<Route>> planRoutes(AIE::DeviceOp device,
                                              const ShimChannel &chan) {
+  for (auto alloc : chan.allocs)
+    if (boundToChannel(device, alloc))
+      return std::nullopt;
   auto rx = [](Value tile, int channel) -> std::optional<RxKey> {
     if (auto op = tile.getDefiningOp<AIE::TileOp>())
       return RxKey{op, channel};
@@ -120,6 +153,8 @@ std::optional<SmallVector<Route>> planRoutes(AIE::DeviceOp device,
       return std::nullopt;
     Route r{chan.allocs.front(), std::nullopt, {}};
     for (auto flow : chan.flows) {
+      if (flow.getDestBundle() != AIE::WireBundle::DMA)
+        return std::nullopt;
       auto key = rx(flow.getDest(), flow.getDestChannel());
       if (!key)
         return std::nullopt;
@@ -157,10 +192,11 @@ std::optional<SmallVector<Route>> planRoutes(AIE::DeviceOp device,
 }
 
 // Rewrites the shim inputs of `device` -- circuits and packet flows out of a
-// shim MM2S channel -- as packet routes between named endpoints. Returns the
-// shim input endpoints made, per column.
-void routeShimInputs(AIE::DeviceOp device,
-                     llvm::MapVector<int, SmallVector<StringAttr>> &byColumn) {
+// shim MM2S channel -- as packet routes between named endpoints, each pinned
+// to the channel it had. Adds the shim input endpoints made to `byColumn`.
+LogicalResult
+routeShimInputs(AIE::DeviceOp device,
+                llvm::MapVector<int, SmallVector<StringAttr>> &byColumn) {
   MLIRContext *ctx = device.getContext();
   OpBuilder builder(ctx);
   auto dma = AIE::WireBundleAttr::get(ctx, AIE::WireBundle::DMA);
@@ -182,9 +218,8 @@ void routeShimInputs(AIE::DeviceOp device,
       ++streamsIn[{tile, channel}];
   };
   for (auto flow : device.getOps<AIE::FlowOp>()) {
-    if (flow.getDestBundle() != AIE::WireBundle::DMA)
-      continue;
-    arrive(flow.getDest(), flow.getDestChannel());
+    if (flow.getDestBundle() == AIE::WireBundle::DMA)
+      arrive(flow.getDest(), flow.getDestChannel());
     auto tile = flow.getSource().getDefiningOp<AIE::TileOp>();
     if (!tile || flow.getSourceBundle() != AIE::WireBundle::DMA ||
         !flow.getVias().empty())
@@ -248,13 +283,29 @@ void routeShimInputs(AIE::DeviceOp device,
     changed = !drop.empty();
   }
 
-  // Controller ids are taken under the control overlay: an input keeping one
-  // moves to a free id, and so do its tasks.
+  // Each route's packet id, settled before anything changes: a circuit takes
+  // a free one, and so does a packet flow whose id a tile controller owns
+  // under the control overlay.
   llvm::SmallDenseSet<int> controllerIds;
   for (auto &[tile, id] :
        device.getTargetModel().getTileToControllerIdMap(true))
     controllerIds.insert(id);
   AIE::PacketIdSpace ids(device, /*reserveControllerIds=*/true);
+  for (auto &[key, routes] : plans)
+    for (Route &r : routes)
+      if (!r.id || controllerIds.contains(*r.id)) {
+        std::optional<int> fresh = ids.takeLowestFrom(0);
+        if (!fresh)
+          return r.alloc.emitError(
+              "no packet id left to route this shim input");
+        r.newId = *fresh;
+      } else {
+        r.newId = *r.id;
+      }
+
+  auto pin = [&](int64_t channel) {
+    return IntegerAttr::get(IntegerType::get(ctx, 32), channel);
+  };
   llvm::DenseMap<RxKey, StringAttr> made;
   for (auto &[key, routes] : plans) {
     ShimChannel &chan = channels[key];
@@ -262,25 +313,18 @@ void routeShimInputs(AIE::DeviceOp device,
       builder.setInsertionPoint(alloc);
       AIE::RouteEndpointOp::create(
           builder, alloc.getLoc(), alloc.getSymNameAttr(), alloc.getTile(), dma,
-          IntegerAttr(), AIE::PacketInfoAttr(), alloc.getSymNameAttr(),
-          alloc.getConsumedByAttr());
+          pin(alloc.getChannelIndex()), AIE::PacketInfoAttr(),
+          alloc.getSymNameAttr(), alloc.getConsumedByAttr());
     }
     for (Route &r : routes) {
-      std::optional<int> id = r.id;
-      if (!id || controllerIds.contains(*id))
-        id = ids.takeLowestFrom(0);
-      if (!id) {
-        r.alloc.emitWarning("no packet id left for this shim input");
-        continue;
-      }
-      auto packet = AIE::PacketInfoAttr::get(ctx, 0, *id);
+      auto packet = AIE::PacketInfoAttr::get(ctx, 0, r.newId);
       StringAttr name = r.alloc.getSymNameAttr();
       builder.setInsertionPoint(r.alloc);
       SmallVector<Attribute> dests;
       for (RxKey d : r.dests) {
         StringAttr &rxName = made[d];
+        auto tile = cast<AIE::TileOp>(d.first);
         if (!rxName) {
-          auto tile = cast<AIE::TileOp>(d.first);
           rxName = StringAttr::get(
               ctx, "air_shim_rx_" + std::to_string(tile.colIndex()) + "_" +
                        std::to_string(tile.rowIndex()) + "_" +
@@ -288,9 +332,17 @@ void routeShimInputs(AIE::DeviceOp device,
           receivers[d].setChannelAttr(FlatSymbolRefAttr::get(rxName));
           AIE::RouteEndpointOp::create(
               builder, tile.getLoc(), rxName, tile.getResult(), dma,
-              IntegerAttr(), AIE::PacketInfoAttr(), StringAttr(), ArrayAttr());
+              pin(d.second), AIE::PacketInfoAttr(), StringAttr(), ArrayAttr());
         }
         dests.push_back(FlatSymbolRefAttr::get(rxName));
+        // A receiving BD that filters on the old id follows it.
+        if (r.id && *r.id != r.newId)
+          for (Operation *program : receivingPrograms(device, tile))
+            program->walk([&](AIE::DMABDOp bd) {
+              auto old = bd.getPacketAttr();
+              if (old && old.getPktId() == r.id)
+                bd.setPacketAttr(packet);
+            });
       }
       AIE::RouteOp::create(builder, r.alloc.getLoc(),
                            builder.getArrayAttr({FlatSymbolRefAttr::get(name)}),
@@ -317,6 +369,7 @@ void routeShimInputs(AIE::DeviceOp device,
       alloc.erase();
     }
   }
+  return success();
 }
 
 struct AIRCtrlPktShimSharingPass
@@ -331,7 +384,8 @@ struct AIRCtrlPktShimSharingPass
     ModuleOp module = getOperation();
     llvm::MapVector<int, SmallVector<StringAttr>> byColumn;
     for (auto device : module.getOps<AIE::DeviceOp>())
-      routeShimInputs(device, byColumn);
+      if (failed(routeShimInputs(device, byColumn)))
+        return signalPassFailure();
 
     AIE::AIEGenerateColumnControlOverlayOptions options;
     options.configuration = true;

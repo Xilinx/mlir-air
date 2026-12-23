@@ -346,11 +346,16 @@ def AIRCtrlPktShimSharing : Pass<"air-ctrl-pkt-shim-sharing", "ModuleOp"> {
 
     - every shim input -- a circuit-switched flow or the packet flows out of
       a shim MM2S channel -- becomes packet routes between named endpoints
-      (`aie.route_endpoint`, `aie.route`): a circuit takes a packet id free in
-      its device, a packet flow keeps its id unless a tile controller owns it.
-      The receiving `aie.dma_start` names its endpoint (one per channel, which
-      merged packet routes share), and the runtime tasks on the channel carry
-      the packet header;
+      (`aie.route_endpoint`, `aie.route`), each pinned to the channel it used:
+      a circuit takes a packet id free in its device, a packet flow keeps its
+      id unless a tile controller owns it, in which case its tasks and the
+      receiving BDs that filter on it move to a free one. The receiving
+      `aie.dma_start` names its endpoint (one per channel, which merged packet
+      routes share), and the runtime tasks on the channel carry the header.
+      An input stays as it is where it cannot be rewritten whole: a core or
+      host issues on it by channel and BD id, a packet flow keeps its header,
+      a broadcast branch ends at a core's stream port, or a receiving channel
+      also takes a stream that stays. The pass fails if no packet id is left;
     - the column control overlay is generated
       (aie-generate-column-control-overlay, with its configuration transport);
     - each overlay shim channel lists the application shim inputs of its

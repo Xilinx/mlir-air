@@ -9,19 +9,19 @@
 
 // Circuits: both shim MM2S channels of column 0 feed the array, which leaves
 // the control overlay none of its own. Each circuit out of a shim MM2S channel
-// becomes a packet route between named endpoints (a broadcast keeps its
-// destinations), the receiving DMA programs name their endpoints, the runtime
+// becomes a packet route between named endpoints pinned to the channels the
+// circuit used (a broadcast keeps its destinations), the receiving DMA programs name their endpoints, the runtime
 // tasks stamp the route's header, and the overlay's channel may be shared with
 // the column's inputs. The output channel stays as it is.
 
 // CHECK-LABEL: aie.device(npu2) @seg
 // CHECK-NOT: aie.flow(%{{.*}}tile_0_0, DMA
-// CHECK: aie.route_endpoint @in0(%[[SHIM:.*]]) DMA {fifoName = "in0"}
-// CHECK: aie.route_endpoint @air_shim_rx_0_2_0(%{{.*}}) DMA
+// CHECK: aie.route_endpoint @in0(%[[SHIM:.*]]) DMA {channelIndex = 0 : i32, fifoName = "in0"}
+// CHECK: aie.route_endpoint @air_shim_rx_0_2_0(%{{.*}}) DMA {channelIndex = 0 : i32}
 // CHECK: aie.route from @in0 to [@air_shim_rx_0_2_0] {packet = #aie.packet_info<pkt_id = [[ID0:[0-9]+]]>}
-// CHECK: aie.route_endpoint @in1(%[[SHIM]]) DMA {fifoName = "in1"}
-// CHECK: aie.route_endpoint @air_shim_rx_0_2_1(%{{.*}}) DMA
-// CHECK: aie.route_endpoint @air_shim_rx_1_2_0(%{{.*}}) DMA
+// CHECK: aie.route_endpoint @in1(%[[SHIM]]) DMA {channelIndex = 1 : i32, fifoName = "in1"}
+// CHECK: aie.route_endpoint @air_shim_rx_0_2_1(%{{.*}}) DMA {channelIndex = 1 : i32}
+// CHECK: aie.route_endpoint @air_shim_rx_1_2_0(%{{.*}}) DMA {channelIndex = 0 : i32}
 // CHECK: aie.route from @in1 to [@air_shim_rx_0_2_1, @air_shim_rx_1_2_0] {packet = #aie.packet_info<pkt_id = [[ID1:[0-9]+]]>}
 // CHECK: aie.shim_dma_allocation @out0(%[[SHIM]], S2MM, 0)
 // CHECK: aie.dma_start(S2MM, @air_shim_rx_0_2_0
@@ -37,18 +37,20 @@
 
 // Packet-switched inputs: two allocations share shim MM2S 0, their flows
 // (ids 3 and 31) merge into one memtile S2MM channel. Each allocation becomes
-// an endpoint with a route per id its tasks stamp, the receiving channel one
-// endpoint both routes name. 31 is a tile controller's id, taken under the
-// overlay: that route and its tasks move to a free id.
+// an endpoint on that one channel with a route per id its tasks stamp, the
+// receiving channel one endpoint both routes name. 31 is a tile controller's
+// id, taken under the overlay: that route, its tasks and the receiving BD that
+// filters on it move to a free id.
 
 // CHECK-LABEL: aie.device(npu2) @pkt
 // CHECK-NOT: aie.packet_flow
-// CHECK: aie.route_endpoint @w(%{{.*}}) DMA {fifoName = "w"}
-// CHECK: aie.route_endpoint @air_shim_rx_0_1_0(%{{.*}}) DMA
+// CHECK: aie.route_endpoint @w(%[[S:.*]]) DMA {channelIndex = 0 : i32, fifoName = "w"}
+// CHECK: aie.route_endpoint @air_shim_rx_0_1_0(%{{.*}}) DMA {channelIndex = 0 : i32}
 // CHECK: aie.route from @w to [@air_shim_rx_0_1_0] {packet = #aie.packet_info<pkt_id = 3>}
-// CHECK: aie.route_endpoint @x(%{{.*}}) DMA {fifoName = "x"}
+// CHECK: aie.route_endpoint @x(%[[S]]) DMA {channelIndex = 0 : i32, fifoName = "x"}
 // CHECK: aie.route from @x to [@air_shim_rx_0_1_0] {packet = #aie.packet_info<pkt_id = [[FREE:[0-9]+]]>}
 // CHECK: aie.dma_start(S2MM, @air_shim_rx_0_1_0
+// CHECK: aie.dma_bd({{.*}}) {packet = #aie.packet_info<pkt_id = [[FREE]]>}
 // CHECK: aiex.dma_configure_task_for @w
 // CHECK: {packet = #aie.packet_info<pkt_id = 3>}
 // CHECK: aiex.dma_configure_task_for @x
@@ -152,7 +154,7 @@ module {
       %0 = aie.dma_start(S2MM, 0, ^bb1, ^bb2)
     ^bb1:
       aie.use_lock(%l, AcquireGreaterEqual, %c1)
-      aie.dma_bd(%b : memref<64xi32> offset = 0 len = 64)
+      aie.dma_bd(%b : memref<64xi32> offset = 0 len = 64) {packet = #aie.packet_info<pkt_id = 31>}
       aie.use_lock(%l, Release, %c1)
       aie.next_bd ^bb1
     ^bb2:
