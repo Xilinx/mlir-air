@@ -202,8 +202,9 @@ def _bfp16_layer_call(cache, args, layer_idx):
 
 
 def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
-    """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates
-    (seq-first, bf16) that the KV cache is taken from."""
+    """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates the
+    KV cache is taken from, per head (k_heads / v_heads [n_kv][S][HD], views of the shared K | V buffer).
+    """
     from air_examples.llms.shared.builders import layer_bfp16 as L
 
     q, o = shapes
@@ -211,12 +212,10 @@ def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
     args = cache._prefill_args[f"bfp16_L{layer_idx}"]
     args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
     r = _bfp16_layer_call(cache, args, layer_idx)
+    # K | V blocks of 64 positions per head: per head, the K (V) blocks in order are the cache's [S][HD] rows
     blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
-    seq_first = lambda p: np.ascontiguousarray(  # noqa: E731
-        blocks[:, :, p].reshape(q.NKVH, S, q.HD).transpose(1, 0, 2).reshape(S, -1)
-    )
-    intermediates["k_roped"] = seq_first(0)
-    intermediates["v"] = seq_first(1)
+    intermediates["k_heads"] = blocks[:, :, 0].reshape(q.NKVH, S, q.HD)
+    intermediates["v_heads"] = blocks[:, :, 1].reshape(q.NKVH, S, q.HD)
     out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out
     return out, intermediates

@@ -505,18 +505,22 @@ def run_npu_prefill(
         # Extract KV cache from intermediates (CPU: reshape + transpose +
         # cast + slice-assign). 16 invocations per prefill, one per layer.
         with prefill_cache.profiler.time_cpu("kv_cache_extract"):
-            k_roped = intermediates["k_roped"]
-            v_raw = intermediates["v"]
-            k_cache[layer_idx, :, :seq_len, :] = (
-                k_roped.astype(bfloat16)
-                .reshape(seq_len, n_kv_heads, head_dim)
-                .transpose(1, 0, 2)
-            )
-            v_cache[layer_idx, :, :seq_len, :] = (
-                v_raw.astype(bfloat16)
-                .reshape(seq_len, n_kv_heads, head_dim)
-                .transpose(1, 0, 2)
-            )
+            if "k_heads" in intermediates:  # already per head (the bfp16 layer)
+                k_cache[layer_idx, :, :seq_len, :] = intermediates["k_heads"]
+                v_cache[layer_idx, :, :seq_len, :] = intermediates["v_heads"]
+            else:
+                k_roped = intermediates["k_roped"]
+                v_raw = intermediates["v"]
+                k_cache[layer_idx, :, :seq_len, :] = (
+                    k_roped.astype(bfloat16)
+                    .reshape(seq_len, n_kv_heads, head_dim)
+                    .transpose(1, 0, 2)
+                )
+                v_cache[layer_idx, :, :seq_len, :] = (
+                    v_raw.astype(bfloat16)
+                    .reshape(seq_len, n_kv_heads, head_dim)
+                    .transpose(1, 0, 2)
+                )
 
         prefill_cache.profiler.end_layer(layer_idx, t0)
 
