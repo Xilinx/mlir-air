@@ -119,28 +119,21 @@ class Config:
         return out
 
 
-def kernels(kernel_o, name="gemm_stripe", helpers_o=None):
-    """The microkernel `name` (gen/g2.py --obj-asm, --name) from kernel_o, and the two C helpers of kernels.cc from
-    helpers_o (default: the same object). A core links the objects of the externs it calls, so GEMMs of several
-    tiles in one design use kernels of distinct names and may share one helpers object.
-    """
-    helpers_o = helpers_o or kernel_o
+def helpers(helpers_o):
+    """The two C helpers of kernels.cc (zero_c_f32, c_f32_to_bf16) from helpers_o."""
     return (
-        _extern(name, kernel_o, 6),
-        _extern("zero_c_f32", helpers_o, 1),
-        _extern("c_f32_to_bf16", helpers_o, 1),
+        air.extern("zero_c_f32", link_with=helpers_o, scalars=[i32]),
+        air.extern("c_f32_to_bf16", link_with=helpers_o, scalars=[i32]),
     )
 
 
-_EXTERNS = {}
-
-
-def _extern(name, obj, n_i32):
-    """One air.extern per (symbol, object): a symbol is declared once however many GEMMs call it."""
-    key = (name, obj)
-    if key not in _EXTERNS:
-        _EXTERNS[key] = air.extern(name, link_with=obj, scalars=[i32] * n_i32)
-    return _EXTERNS[key]
+def kernels(kernel_o, name="gemm_stripe", shared=None):
+    """The microkernel `name` (gen/g2.py --obj-asm, --name) from kernel_o and the C helpers: shared = helpers(...)
+    when several GEMMs of one design (kernels of distinct names, one helpers object) call them; a declaration is
+    per module, so the helpers are made once per design. Default: the helpers in kernel_o.
+    """
+    zero_c, cast = shared or helpers(kernel_o)
+    return (air.extern(name, link_with=kernel_o, scalars=[i32] * 6), zero_c, cast)
 
 
 def tensors(c, crow=False, names=("A", "B", "C")):

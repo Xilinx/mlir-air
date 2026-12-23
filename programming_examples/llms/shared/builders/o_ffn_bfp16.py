@@ -16,11 +16,10 @@ The GEMMs are matrix_multiplication/bfp16_generated_asm's design (A and B in bfp
 generated AIE2P assembly microkernels); O and gate|up keep B in the memtiles with staggered columns, down streams A
 and B (its B slice of all K does not fit a memtile). Weights are packed on the host once (pack_weights).
 
-Args, in order: attn, wo, x, ffn_norm, wgu0, wgu1, wd (inputs), pa, proj, res1, pn, ps, down, out.
+Args, in order: attn, wo, x, ffn_norm, wgu0, wgu1, wd (inputs), pa, proj, res1, pn, ps, down, out; with packed_attn
+the packed attention output pa first, no attn: pa, wo, x, ffn_norm, wgu0, wgu1, wd, proj, res1, pn, ps, down, out.
 """
 
-import os
-import subprocess
 import sys
 import types
 from pathlib import Path
@@ -37,14 +36,13 @@ from air.api.types import bf16, i8, i32
 from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 from air_examples.llms.shared.builders.o_ffn_multi import _emit_add
 
-KERNELS = Path(__file__).resolve().parents[1] / "kernels_bfp16"
-GEMM_DIR = Path(bg.__file__).resolve().parent
-
-ACC = 8192  # elements per half of every GEMM's core C buffer: the largest tile (64 x 128, 128 x 64)
-STRIP = 4608  # bytes of one 64 x 64 packed bfp16 A strip
-PS = (
-    STRIP // 2
-)  # the same as bf16 slots (ps is written by the epilogues as 16-bit data)
+from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
+    ACC,
+    PS,
+    emit_pack,
+    emit_rmsp,
+    kernel_objects,  # noqa: F401 (the callers build the objects through this module)
+)
 
 
 class Shapes:
@@ -59,188 +57,24 @@ class Shapes:
         self.d = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
 
 
-def kernel_objects(emb):
-    """The objects the kernel links, built in the current directory: the generated microkernels for the two tiles,
-    the GEMMs' C helpers, the pack, fused RMSNorm + pack and SwiGLU epilogue kernels."""
-    from air_examples.llms.shared.infra.external_kernels import _compile_kernel
-
-    for tm, tn in ((64, 128), (128, 64)):
-        name = f"gemm_{tm}x{tn}"
-        if Path(f"{name}.o").exists():
-            continue
-        subprocess.check_call(
-            [
-                sys.executable,
-                str(GEMM_DIR / "gen" / "g2.py"),
-                "--m",
-                str(tm),
-                "--k",
-                "64",
-                "--n",
-                str(tn),
-                "--half",
-                str(tm * tn // 2),
-                "--max-bundles",
-                "3000",
-                "--name",
-                name,
-                "--obj-asm",
-                f"{name}.s",
-            ],
-            stdout=subprocess.DEVNULL,
-        )
-        peano = os.environ["PEANO_INSTALL_DIR"]
-        subprocess.check_call(
-            [
-                os.path.join(peano, "bin", "clang"),
-                "--target=aie2p-none-unknown-elf",
-                "-c",
-                f"{name}.s",
-                "-o",
-                f"{name}.o",
-            ]
-        )
-    _compile_kernel(GEMM_DIR / "kernels.cc", "bfp16_gemm_helpers.o")
-    _compile_kernel(KERNELS / "pack_a.cc", "pack_a.o")
-    _compile_kernel(KERNELS / "rmsp.cc", f"rmsp_{emb}.o", [f"-DRMSP_N={emb}"])
-    _compile_kernel(KERNELS / "swiglu_pack.cc", "swiglu_pack.o")
-
-
-def emit_pack(A, P, M, K, pack, kc=256):
-    """P = packed bfp16 A of the bf16 [M][K] A (the GEMM's [M/64][K/64][4 x 1152 B] layout). Column x takes the
-    64-row tile j * 8 + x, kc columns at a time; core y packs its 16 rows (pack_a16) into 1152 B per K tile.
+def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False):
+    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb).
+    packed_attn: the attention output arrives packed (flash_attn_bfp16's pa, the first argument); no pack launch.
     """
-    assert M % 512 == 0 and K % kc == 0 and kc % 64 == 0
-    KT, nkt, S = K // 64, kc // 64, 1152
-    inl3, outl3 = air.channel("PkInL3", size=[8]), air.channel("PkOutL3", size=[8])
-    toc = air.channel("PkToCore", size=[8, 4])
-    fromc = air.channel("PkFromCore", size=[8, 4])
-    with air.segment(name="pk_seg") as seg:
-
-        @seg.body
-        def _():
-            l2in = [
-                air.alloc([64, kc], bf16, scope=seg.private(), column=x)
-                for x in range(8)
-            ]
-            l2out = [
-                air.alloc([nkt, 4, S], i8, scope=seg.private(), column=x)
-                for x in range(8)
-            ]
-            # DDR side: a tile's packed bytes for kc columns are one contiguous run of nkt * 4 * S
-            for j in air.sequential(M // 512):
-                for c in air.sequential(K // kc):
-                    for x in range(8):
-                        r = (j * 8 + x) * 64
-                        inl3.put(A[r : r + 64, c * kc : c * kc + kc], indices=[x])
-                    for x in range(8):
-                        o = ((j * 8 + x) * KT + c * nkt) * 4 * S
-                        outl3.get(P[o : o + nkt * 4 * S], indices=[x])
-            # memtile side: 16 rows to each core of the column, the cores' slices back in [kt][m2] order
-            for j in air.sequential(M // 512):
-                for c in air.sequential(K // kc):
-                    for x in range(8):
-                        inl3.get(l2in[x], indices=[x])
-                        for y in range(4):
-                            toc.put(l2in[x][y * 16 : (y + 1) * 16, :], indices=[x, y])
-                        for y in range(4):
-                            fromc.get(l2out[x][:, y, :], indices=[x, y])
-                        outl3.put(l2out[x], indices=[x])
-            with air.herd([range(8), range(4)], name="pk_herd", shape=(8, 4)) as h:
-
-                @h.body
-                def _(tx, ty):
-                    for j in air.sequential(M // 512):
-                        for c in air.sequential(K // kc):
-                            t_in = air.alloc([16, kc], bf16, scope=h.private())
-                            t_out = air.alloc([nkt, S], i8, scope=h.private())
-                            toc.get(t_in, indices=[tx, ty])
-                            pack(t_in, t_out, nkt)
-                            fromc.put(t_out, indices=[tx, ty])
-
-
-def emit_rmsp(X, W, P, M, K, rmsp):
-    """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X (rmsp8: f32 reduction, bf16 epilogue, as the
-    weighted_rms_norm example). Column x takes the 64-row tile j * 8 + x in two halves h; core y gets the 8 rows
-    y * 16 + h * 8 .. (its A rows m2 = y, m1 = h), and the memtile scatters its 72 B slots into the A layout.
-    """
-    KT, S = K // 64, 72
-    inl3, outl3 = air.channel("RpInL3", size=[8]), air.channel("RpOutL3", size=[8])
-    wl3 = air.channel("RpWL3", size=[8])
-    toc, fromc = air.channel("RpToCore", size=[8, 4]), air.channel(
-        "RpFromCore", size=[8, 4]
-    )
-    wtoc = air.channel("RpWToCore", size=[8, 1], broadcast_shape=[8, 4])
-    # rows of a 64-row tile in (h, y, r) order: row y * 16 + h * 8 + r
-    Xv = X.reshape(M // 64, 4, 2, 8, K)
-    with air.segment(name="rp_seg") as seg:
-
-        @seg.body
-        def _():
-            l2in = [
-                air.alloc([64, K], bf16, scope=seg.private(), column=x)
-                for x in range(8)
-            ]
-            l2out = [
-                air.alloc([KT, 4, 8, 2, S], i8, scope=seg.private(), column=x)
-                for x in range(8)
-            ]
-            l2w = [
-                air.alloc([K], bf16, scope=seg.private(), column=x) for x in range(8)
-            ]
-            # DDR side (one transfer per tile and direction)
-            for x in range(8):
-                wl3.put(W, indices=[x])
-            for j in air.sequential(M // 512):
-                for x in range(8):
-                    t = j * 8 + x
-                    inl3.put(
-                        Xv[t : t + 1, :, :, :, :].transpose(0, 2, 1, 3, 4), indices=[x]
-                    )
-                for x in range(8):
-                    o = (j * 8 + x) * KT * STRIP
-                    outl3.get(P[o : o + KT * STRIP], indices=[x])
-            # memtile side
-            for x in range(8):
-                wl3.get(l2w[x], indices=[x])
-                wtoc.put(l2w[x], indices=[x, 0])
-            for j in air.sequential(M // 512):
-                for x in range(8):
-                    inl3.get(l2in[x], indices=[x])
-                    for hh in range(2):
-                        for y in range(4):
-                            r = (hh * 4 + y) * 8
-                            toc.put(l2in[x][r : r + 8, :], indices=[x, y])
-                        for y in range(4):
-                            fromc.get(l2out[x][:, y, :, hh, :], indices=[x, y])
-                    outl3.put(l2out[x], indices=[x])
-            with air.herd([range(8), range(4)], name="rp_herd", shape=(8, 4)) as h:
-
-                @h.body
-                def _(tx, ty):
-                    w1 = air.alloc([K], bf16, scope=h.private())
-                    wtoc.get(w1, indices=[tx, ty])
-                    for j in air.sequential(M // 512):
-                        for hh in air.sequential(2):
-                            t_in = air.alloc([8, K], bf16, scope=h.private())
-                            t_out = air.alloc([KT * 8 * S], i8, scope=h.private())
-                            toc.get(t_in, indices=[tx, ty])
-                            rmsp(t_in, w1, t_out)
-                            fromc.put(t_out, indices=[tx, ty])
-
-
-def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192):
-    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb)."""
     sh = Shapes(seq, emb, hidden)
     S, E, H = seq, emb, hidden
     o, gu, d = sh.o, sh.gu, sh.d
-    k_mm = bg.kernels("gemm_64x128.o", "gemm_64x128", "bfp16_gemm_helpers.o")
-    k_dn = bg.kernels("gemm_128x64.o", "gemm_128x64", "bfp16_gemm_helpers.o")
+    hl = bg.helpers("bfp16_gemm_helpers.o")
+    k_mm = bg.kernels("gemm_64x128.o", "gemm_64x128", hl)
+    k_dn = bg.kernels("gemm_128x64.o", "gemm_128x64", hl)
     pack = air.extern("pack_a16", link_with="pack_a.o", scalars=[i32])
     rmsp = air.extern("rmsp8", link_with=f"rmsp_{emb}.o")
     swiglu = air.extern("swiglu_pack_c", link_with="swiglu_pack.o")
 
-    attn = air.tensor([S, E], bf16, name="attn")
+    if packed_attn:
+        pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+    else:
+        attn = air.tensor([S, E], bf16, name="attn")
     wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
     x = air.tensor([S, E], bf16, name="x")
     ffn_norm = air.tensor([E], bf16, name="ffn_norm")
@@ -249,7 +83,8 @@ def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192):
         for h in range(2)
     ]
     wd = air.tensor([d.gn, d.hn, d.kt * d.b_tile], i8, name="wd")
-    pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+    if not packed_attn:
+        pa = air.tensor([S * E * 9 // 8], i8, name="pa")
     proj = air.tensor([S, E], bf16, name="proj")
     res1 = air.tensor([S, E], bf16, name="res1")
     pn = air.tensor([S * E * 9 // 8], i8, name="pn")
@@ -281,9 +116,11 @@ def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192):
 
     with air.launch(name="o_ffn") as launch:
 
-        @launch.body
-        def _():
-            emit_pack(attn, pa, S, E, pack)
+        if not packed_attn:
+
+            @launch.body
+            def _():
+                emit_pack(attn, pa, S, E, pack)
 
         @launch.body
         def _():

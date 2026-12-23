@@ -94,6 +94,169 @@ def _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim):
         return None
 
 
+def _bfp16_backend(instance):
+    """aircc options of the bfp16 kernels (qkv_bfp16, flash_attn_bfp16, o_ffn_bfp16)."""
+    return {
+        "omit_while_true_loop": False,
+        "output_format": "elf",
+        "instance_name": instance,
+        "runtime_loop_tiling_sizes": [2, 2],
+        "omit_pingpong": "L2",
+    }
+
+
+def _bfp16_layer(config, seq_len, cpu_attn):
+    """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
+    flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
+    (flash_attn_bfp16), O + FFN (o_ffn_bfp16) -- else None (the bf16 kernels, or CPU attention).
+    """
+    from air_examples.llms.shared.builders.qkv_bfp16 import Shapes
+
+    if cpu_attn:
+        return None
+    o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
+    if o is None or seq_len % 256 or config.n_heads != 4 * config.n_kv_heads:
+        return None
+    try:
+        q = Shapes(
+            seq_len, config.emb_dim, config.n_heads, config.n_kv_heads, config.head_dim
+        )
+    except AssertionError:
+        return None
+    return q, o
+
+
+def _compile_bfp16_layer(cache, config, seq_len):
+    from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
+    from air_examples.llms.shared.builders.flash_attn_bfp16 import (
+        build_flash_attn_bfp16,
+    )
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import build_o_ffn_bfp16
+    from air_examples.llms.shared.builders.qkv_bfp16 import build_qkv_bfp16
+
+    c = config
+    kernel_objects(c.emb_dim)
+    for name, mod in (
+        (
+            "qkv_bfp16",
+            build_qkv_bfp16(seq_len, c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim),
+        ),
+        (
+            "flash_attn_bfp16",
+            build_flash_attn_bfp16(seq_len, c.n_heads, c.n_kv_heads, c.head_dim),
+        ),
+        (
+            "o_ffn",
+            build_o_ffn_bfp16(seq_len, c.emb_dim, c.hidden_dim, packed_attn=True),
+        ),
+    ):
+        instance = {"qkv_bfp16": "qkv", "flash_attn_bfp16": "flash_attn"}.get(
+            name, name
+        )
+        cache.compile_and_cache(
+            name, mod, {"verbose": cache.verbose, **_bfp16_backend(instance)}
+        )
+
+
+# qkv_bfp16 args: x, attn_norm, wqkv, lut_q, lut_k, then px, qkv (intermediates), qp, kvb, kvp (outputs)
+_QKV_STATIC, _QKV_INTER, _QKV_OUT = {1, 2, 3, 4}, {5, 6, 7, 8, 9}, [7, 8, 9]
+# o_ffn_bfp16 with packed_attn: pa, wo, x, ffn_norm, wgu0, wgu1, wd, then proj, res1, pn, ps, down, out
+_POFFN_STATIC, _POFFN_INTER, _POFFN_OUT = {1, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, 12
+
+
+def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
+    """Per-layer args of qkv_bfp16 and o_ffn_bfp16 (packed_attn): weights packed once on the host."""
+    from air_examples.llms.shared.builders import o_ffn_bfp16, qkv_bfp16
+    from air_examples.llms.shared.builders.bfp16_parts import PS
+
+    q, o = shapes
+    S, E, H = o.S, o.E, o.H
+    bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
+    i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
+    lut = rope_lut_bf16[:S]
+    qkv_args = [
+        bf(S, E),  # x (dynamic)
+        np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
+        qkv_bfp16.pack_weights(q, lw.wq, lw.wk, lw.wv),
+        np.repeat(lut, config.n_heads, axis=0).flatten(),
+        np.repeat(lut, config.n_kv_heads, axis=0).flatten(),
+        i8(S * E * 9 // 8),  # px
+        bf(S, q.N),  # qkv
+        bf(q.NH * (S // 64) * PS),  # qp
+        bf(q.NKVH * S * 2 * q.HD),  # kvb
+        bf(q.NKVH * (S // 64) * 2 * PS),  # kvp
+    ]
+    wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
+        o, lw.wo, lw.w_gate, lw.w_up, lw.w_down
+    )
+    offn_args = [
+        i8(S * E * 9 // 8),  # pa (dynamic)
+        wo,
+        bf(S, E),  # x (dynamic)
+        np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
+        wgu0,
+        wgu1,
+        wd,
+        bf(S, E),  # proj
+        bf(S, E),  # res1
+        i8(S * E * 9 // 8),  # pn
+        bf(S // 64, H // 64, PS),  # ps
+        bf(S, E),  # down
+        bf(S * E),  # out
+    ]
+    return qkv_args, offn_args
+
+
+def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
+    """One layer on the bfp16 kernels; returns its output and fills the K / V intermediates (seq-first, bf16) that
+    the KV cache is taken from."""
+    q, o = shapes
+    S = o.S
+    qkv_args, offn_args = cache._prefill_args[f"bfp16_L{layer_idx}"]
+    qkv_args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
+    r = cache.load_and_run(
+        "qkv_bfp16",
+        _bfp16_backend("qkv"),
+        *qkv_args,
+        output_indices=_QKV_OUT,
+        static_input_indices=_QKV_STATIC,
+        intermediate_indices=_QKV_INTER,
+        bo_key=f"qkv_bfp16_L{layer_idx}",
+        shared_nonstatic=True,
+    )
+    qp, kvb, kvp = r[7], r[8], r[9]
+    blocks = np.asarray(kvb).reshape(q.NKVH, S // 64, 2, 64, q.HD)
+    seq_first = lambda p: np.ascontiguousarray(  # noqa: E731
+        blocks[:, :, p].reshape(q.NKVH, S, q.HD).transpose(1, 0, 2).reshape(S, -1)
+    )
+    intermediates["k_roped"] = seq_first(0)
+    intermediates["v"] = seq_first(1)
+    r = cache.load_and_run(
+        "flash_attn_bfp16",
+        _bfp16_backend("flash_attn"),
+        qp,
+        kvp,
+        offn_args[0],
+        output_indices=[2],
+        bo_key=f"flash_attn_bfp16_L{layer_idx}",
+    )
+    offn_args[0] = r[2]
+    offn_args[2] = qkv_args[0]
+    r = cache.load_and_run(
+        "o_ffn",
+        _bfp16_backend("o_ffn"),
+        *offn_args,
+        output_indices=[_POFFN_OUT],
+        static_input_indices=_POFFN_STATIC,
+        intermediate_indices=_POFFN_INTER,
+        bo_key=f"o_ffn_L{layer_idx}",
+        shared_nonstatic=True,
+    )
+    out = r[_POFFN_OUT].reshape(S, o.E)
+    intermediates["ffn_out"] = out
+    return out, intermediates
+
+
 # bfp16 o_ffn args: attn, wo, x, ffn_norm, wgu0, wgu1, wd, then pa, proj, res1, pn, ps, down (intermediates), out
 _BFP16_OFFN_STATIC = {1, 3, 4, 5, 6}
 _BFP16_OFFN_INTER = {7, 8, 9, 10, 11, 12, 13}
@@ -223,6 +386,14 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=True):
     # this line to reject a point whose engines came out at some other seq_len.
     print(f"Compiling prefill kernels (seq_len={seq_len})...")
     print(f"{'='*60}\n")
+
+    if _bfp16_layer(config, seq_len, cpu_attn):
+        _compile_bfp16_layer(cache, config, seq_len)
+        cache._save_manifest()
+        print(
+            f"\nAll {len(cache.artifacts)} kernels compiled and cached to {cache.cache_dir}/"
+        )
+        return
 
     # External GEMM objects, compiled before any compile_and_cache so every ELF
     # that links one finds it. One object per distinct GEMM spec.
@@ -438,6 +609,14 @@ def run_transformer_block(
 
     if verbose:
         print(f"  Layer {layer_idx}: Running transformer block...")
+
+    bfp16 = _bfp16_layer(config, seq_len, cpu_attn)
+    if bfp16:
+        if f"bfp16_L{layer_idx}" not in _arg_cache:
+            _arg_cache[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
+                bfp16, layer_weights, rope_lut_bf16, config
+            )
+        return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, intermediates)
 
     # 1-6. RMSNorm + Q/K/V Projection + RoPE Q+K [6-launch multi-launch ELF]
     kv_dim = n_kv_heads * head_dim  # 512
@@ -660,8 +839,37 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
     _arg_cache = getattr(cache, "_prefill_args", {})
     cache._prefill_args = _arg_cache
 
+    bfp16 = (
+        _bfp16_layer(config, seq_len, False)
+        if "qkv_bfp16" in cache.artifacts and not per_layer_rope
+        else None
+    )
     for layer_idx in range(config.n_layers):
         lw = weights.layers[layer_idx]
+        if bfp16:
+            qkv_args, offn_args = _bfp16_layer_args(bfp16, lw, rope_lut_bf16, config)
+            _arg_cache[f"bfp16_L{layer_idx}"] = (qkv_args, offn_args)
+            cache.load_and_run(
+                "qkv_bfp16",
+                _bfp16_backend("qkv"),
+                *qkv_args,
+                output_indices=_QKV_OUT,
+                static_input_indices=_QKV_STATIC,
+                intermediate_indices=_QKV_INTER,
+                bo_key=f"qkv_bfp16_L{layer_idx}",
+                shared_nonstatic=True,
+            )
+            cache.load_and_run(
+                "o_ffn",
+                _bfp16_backend("o_ffn"),
+                *offn_args,
+                output_indices=[_POFFN_OUT],
+                static_input_indices=_POFFN_STATIC,
+                intermediate_indices=_POFFN_INTER,
+                bo_key=f"o_ffn_L{layer_idx}",
+                shared_nonstatic=True,
+            )
+            continue
         if per_layer_rope:
             rope_lut_q = np.repeat(rope_lut_bf16[layer_idx], n_heads, axis=0).flatten()
             rope_lut_k = np.repeat(
