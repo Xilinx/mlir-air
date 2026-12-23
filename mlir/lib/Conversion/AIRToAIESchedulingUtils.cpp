@@ -3666,13 +3666,20 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   AIE::LogicalTileOp tileLT = nullptr;
   if (isPacketFlowOp && isHostReadback && shimPin < 0)
     tileLT = spreadShimLTO(col, /*forPacket=*/true);
-  // A broadcast out of DDR has no column of its own either: its bucket column
-  // is only its first destination's. Taking that bucket stacks every such
-  // broadcast on one shim tile next to the column's own flows, and they then
-  // share its bandwidth while the other shim tiles idle. Take the existing
-  // shim LTO with the fewest channels in use instead, the nearest on a tie.
-  if (!tileLT && isBroadcastL3Put && isMM2S.value() && !isPacketFlowOp &&
-      shimPin < 0)
+  // A broadcast out of DDR to memtiles, one a column, has no column of its own
+  // either: its bucket column is only its first destination's. Taking that
+  // bucket stacks every such broadcast on one shim tile next to the column's
+  // own flows, and they then share its bandwidth while the other shim tiles
+  // idle. Take the existing shim LTO with the fewest channels in use instead,
+  // the nearest on a tie. (A broadcast to cores may stay in one column, and
+  // keeps that column's shim.)
+  bool toMemTiles = false;
+  if (auto lt = dyn_cast_or_null<AIE::LogicalTileOp>(otherSideOp))
+    toMemTiles = lt.getTileType() == AIE::AIETileType::MemTile;
+  else if (auto t = dyn_cast_or_null<AIE::TileOp>(otherSideOp))
+    toMemTiles = t.isMemTile();
+  if (!tileLT && isBroadcastL3Put && toMemTiles && isMM2S.value() &&
+      !isPacketFlowOp && shimPin < 0)
     tileLT = spreadShimLTO(bucketCol, /*forPacket=*/false,
                            /*fewestFirst=*/true);
   if (!tileLT)
