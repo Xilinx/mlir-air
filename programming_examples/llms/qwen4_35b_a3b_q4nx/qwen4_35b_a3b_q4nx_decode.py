@@ -15,7 +15,7 @@
 #   sublayer's output back into the streams (kernels/hcore.cc). Memtile 5
 #   stages its float32 records from the host and its side outputs.
 #   Q8_0 dense weights. Every dense projection, the mixers' included, is Q8_0,
-#   in FastFlowLM's 16-row half-block units (kernels/q8h_mvm.cc), two per 32 x
+#   in FastFlowLM's 16-row half-block units (gemv.py), two per 32 x
 #   256 block, the routed experts' Q4_K block size: one GEMV array carries
 #   both.
 #   The MoE output comes to the HC core as the array's down projections'
@@ -68,6 +68,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 import common  # noqa: E402
+import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
 import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
@@ -127,7 +128,7 @@ NU_HD = 2 * D // CB  # a mixer's down: a column reads one stream (hc_host.mixer_
 NCB_X, NCB_H = D // CB, I // CB
 NRB_R = E // RB
 # the router logits on the array: one round, a core's 16 logits over all of
-# x, 2 bf16 units per column block (mvm.cc bf16_step16)
+# x, 2 bf16 units per column block (gemv.bf16_step16)
 RG_RT, NU_RT = 1, 2 * NCB_X
 # a column's dense units in phase order, [round x unit][4][UNIT]
 PHASES = (
@@ -181,12 +182,10 @@ def build_module(waves):
     k_ = lambda o, n, s=(): air.extern(  # noqa: E731
         n, link_with=f"{o}.o", scalars=list(s)
     )
-    q8 = k_("mvm", "q8h_step", [i32])
-    q4 = k_("mvm", "q4k_step", [i32])
-    q8s = k_("mvm", "q8h_step_s", [i32, i32])  # on x buffer 1, at an offset
-    q8p = k_("mvm", "q8h_step_p", [i32, i32])  # a mixer's down: a stream a column
-    q4s = k_("mvm", "q4k_step_s", [i32, i32])
-    flush = k_("mvm", "q4k_flush")
+    q8, q4 = gemv.q8h_step, gemv.q4k_step
+    q8s, q4s = gemv.q8h_step, gemv.q4k_step  # on x buffer 1, at an offset
+    q8p = gemv.q8h_step_p  # a mixer's down: a stream a column
+    flush = gemv.flush
     hc_load = k_("hcore", "hc_load", [i32])
     hc_norm = k_("hcore", "hc_norm", [i32])
     hc_dacc = k_("hcore", "hc_down_acc", [i32])
@@ -206,10 +205,10 @@ def build_module(waves):
     ab_act = k_("ab_router", "ab_activate")
     r_topk = k_("router", "router_topk_at", [i32, i32])
     r_round = k_("router", "router_logits_round")
-    q8rt = k_("mvm", "bf16_step16", [i32])  # the router logits on the array
+    q8rt = gemv.bf16_step16  # the router logits on the array
     # a mixer's up projection, its sigmoid applied (one column block)
-    q8sig = k_("mvm", "q8h_step_sig", [i32])
-    bf16u = k_("mvm", "bf16_step", [i32])  # the indexer's projections
+    q8sig = gemv.q8h_step_sig
+    bf16u = gemv.bf16_step  # the indexer's projections
     assert NU_HU == 2
     r_slot = k_("router", "router_slot", [i32, i32, i32])
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
@@ -239,6 +238,7 @@ def build_module(waves):
         acc_words=2 * RB,
         columns=COLUMNS,
         shared_x=True,
+        **gemv.ARRAY,
     )
 
     assert arr.round == IDX_ROUND, arr.round
@@ -1253,8 +1253,7 @@ def compile_kernels():
     act = lambda k: (
         ["-DDECODE_F32_ACT"] if k in ("glu4", "gate", "gdn_prep", "ab_router") else []
     )  # noqa: E731
-    for k in ("mvm", "glu4"):
-        common.compile_kernel(k, ["-DDECODE_ROUND_NEAREST", *act(k)])
+    common.compile_kernel("glu4", ["-DDECODE_ROUND_NEAREST", *act("glu4")])
     # the HC core's object for size: its program memory holds both mixers
     common.compile_kernel("hcore", ["-Os"])
     for k in ("gate", "gdn_prep", "gdn_decode", "ab_router"):

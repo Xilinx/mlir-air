@@ -152,7 +152,7 @@ if __name__ == "__main__":
     for rg in range(N_EXP_RG):
         ysum = exps[rg].astype(np.float64).reshape(4, 128).sum(0)
         res2[:, 128 * rg : 128 * (rg + 1)] += inj[:, None] * ysum[None]
-    # the up projection's rounds as the array sends them: sigmoid(gate) (mvm.cc q8h_step_sig)
+    # the up projection's rounds as the array sends them: sigmoid(gate) (gemv.q8h_step_sig)
     sg = sig(gate.astype(np.float64)).astype(bfloat16)
     g_rounds = (
         sg.reshape(HC, H.ROUNDS, H.COLS).transpose(1, 0, 2).reshape(H.ROUNDS, 512)

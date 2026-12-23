@@ -47,14 +47,14 @@ vision tower is out of scope.
 
 The decode is Qwen3.6's wave (`qwen4_35b_a3b_q4nx_decode.py`): the 16-core
 GEMV array (`shared/decode/array.py`) streams every dense projection, Q8_0 in
-FastFlowLM's 16-row half-block units (`kernels/q8h_mvm.cc`), and the routed
+FastFlowLM's 16-row half-block units (`gemv.py`), and the routed
 experts (Q4_K); the cores around it are Qwen3.6's (conv, alpha / beta, the
 recurrence column, gate, router, GLU). Qwen4 adds:
 
 - **the HC core** (2, 2), `kernels/hcore.cc`: it holds the four float32
   streams in L1 for the wave, norms them for each mixer's down projection,
   takes the down projection's partials and SiLU, mixes the up projection's
-  gates (the array applies their sigmoid, `mvm.cc q8h_step_sig`) into the
+  gates (the array applies their sigmoid, `gemv.q8h_step_sig`) into the
   sublayer's input, takes the inject dots while the array runs the sublayer,
   and combines the sublayer's output (the o / shared-down / expert-down
   rounds) back into the streams. Float32 products use native bf16 hi / lo
@@ -187,7 +187,8 @@ the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
 | `prefill.py`, `fused_spec.py`, `prefill_pack.py`, `fused_build.py` | the prefill on the fused prefill device |
 | `hc_host.py` | the host's records for the HC core, the n-gram rows, the indexer's pools, RoPE, the head mixer |
 | `lm_head.py` | the Q8 LM head |
-| `kernels/` | `hcore.cc`, `mvm.cc` (Q8 / Q4_K / bf16 units), `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`: the prefill's and the decode's attention) |
+| `gemv.py` | the GEMV array's Q8 / Q4_K / bf16 units, as air.api functions |
+| `kernels/` | `hcore.cc`, `glu4.cc`, the host C (`q4_host.c`, `attn_host.c`: the prefill's and the decode's attention) |
 | `check_vs_hf.py` | the reference against HF transformers |
 | `hf_model.py` | transformers' Qwen4-MoE model with the bundle's weights or the bf16 checkpoint's (`check_vs_hf.py`, `make accuracy`, `make tasks`) |
 | `verify_adapter.py` | the NPU and the references for `make accuracy` and `make tasks` (`verify/accuracy.py`, `verify/lm_eval_npu.py`) |
