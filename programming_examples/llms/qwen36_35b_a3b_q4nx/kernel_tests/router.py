@@ -5,26 +5,32 @@
 # blocks against x, then the top 8 experts and their softmax weights.
 import argparse
 import os
+import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
 from ml_dtypes import bfloat16
 
-import common
+import common  # noqa: F401  (puts the example on sys.path)
 import qwen36_35b_a3b_q4nx_weights as W
 from air import api as air
 from air.api import bf16, f32, i32
 from air.backend.xrt import XRTBackend
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
 E, D, RB, CB = W.N_EXPERTS, W.D, 32, 256
 NRB, NCB = E // RB, D // CB
 
 
 def build_module():
-    zero = air.extern("router_zero", link_with="router.o")
-    mvm = air.extern("router_mvm", link_with="router.o", scalars=[i32, i32])
-    topk = air.extern("router_topk", link_with="router.o", scalars=[i32])
     Wt = air.tensor([NRB, NCB, CB * RB], bf16)
     X = air.tensor([D], bf16)
     IDX = air.tensor([16], i32)
@@ -48,23 +54,26 @@ def build_module():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="router", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)], name="router", shape=(1,), rounding_mode="downward"
+                    ) as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            w = air.alloc([CB * RB], bf16, scope=p)
-                            x = air.alloc([D], bf16, scope=p)
-                            logits = air.alloc([E], f32, scope=p)
-                            idx = air.alloc([16], i32, scope=p)
-                            sc = air.alloc([16], f32, scope=p)
+                            w = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
+                            logits = air.alloc([E], f32, scope=p, vector=16)
+                            idx = air.alloc([16], i32, scope=p, vector=16)
+                            sc = air.alloc([16], f32, scope=p, vector=16)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             x_in.get(x)
-                            zero(logits)
+                            MR.router_zero(logits)
                             for rb in air.sequential(0, NRB):
                                 for cb in air.sequential(0, NCB):
                                     w_in.get(w)
-                                    mvm(w, x, logits, rb, cb)
-                            topk(logits, idx, sc, 0)
+                                    MR.router_mvm(w, x, logits, xs, rb, cb)
+                            MR.router_topk(logits, idx, sc, MR.TopkScratch(p, E), 0)
                             i_out.put(idx)
                             s_out.put(sc)
 
@@ -97,7 +106,6 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("router")
     w = W.Qwen36Q4nx()
     router = w.router(a.layer)[0]
     blocks = pack(router)

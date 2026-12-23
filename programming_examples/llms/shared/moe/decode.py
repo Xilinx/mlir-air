@@ -16,6 +16,7 @@ from ....fused_decode.rms_core import moe_residual_add, moe_rms_norm
 from ..decode.array import Phase
 from ..decode.layer import copy_round, herd, l2, wave_loop
 from . import glu as G
+from . import router as R
 
 
 def moe_l1(seg, n_experts):
@@ -138,15 +139,15 @@ def rms_core(
                 xs_ch.put(y)
 
 
-def router_gemv(x, blk, lg, logits, to_ab, ab_w, k, nrb, ncb):
+def router_gemv(x, blk, lg, logits, to_ab, ab_w, xs, nrb, ncb):
     """One layer's router logits: x times the router weights, block by block,
-    into the shared logits."""
+    into the shared logits; xs: bf16 [16] (router.router_mvm's)."""
     to_ab.get(x)
-    k.r_zero(lg)
+    R.router_zero(lg)
     for rb in air.sequential(0, nrb):
         for cb in air.sequential(0, ncb):
             ab_w.get(blk)
-            k.r_mvm(blk, x, lg, rb, cb)
+            R.router_mvm(blk, x, lg, xs, rb, cb)
     logits[:] = lg[:]
 
 
@@ -162,10 +163,10 @@ def router_core(
     wd,
     we,
     l1,
-    k,
     logit_src=None,
     dense_parts=None,
     turn_loop=False,
+    topk=None,
 ):
     """Each layer's dense weights, then its turns of experts, on the array's
     shim channels. The logits come from the router GEMV core's shared L1, or
@@ -175,22 +176,33 @@ def router_core(
     the layers j of the wave that read the slice (under runtime loops), or
     None for always: a layer kind with fewer units skips the slice its phases
     do not read. `turn_loop`: the turns as one runtime loop (one copy of
-    their DMA issue code, for a core short of program memory)."""
+    their DMA issue code, for a core short of program memory). `topk(lg, idx,
+    sc, a, b)` picks the experts; by default router.router_topk_at, rounding
+    downward."""
     # the GLU core signals once between turns; the looped turns wait t times
     assert not turn_loop or turns <= 2, "turn_loop takes at most two turns"
     logits, scores, turn_go = l1
-    with herd("router", at, params=[ebase, lbase]) as h:
+    rounding = None if topk else "downward"
+    with herd("router", at, params=[ebase, lbase], rounding_mode=rounding) as h:
 
         @h.body
         def _(tx):
             p = h.private()
-            lg = air.alloc([n_experts], f32, scope=p)
-            idx = air.alloc([16], i32, scope=p)
-            sc = air.alloc([16], f32, scope=p)
+            lg = air.alloc([n_experts], f32, scope=p, vector=16)
+            idx = air.alloc([16], i32, scope=p, vector=16)
+            sc = air.alloc([16], f32, scope=p, vector=16)
             go = air.alloc([16], f32, scope=p)
+            if topk is None:
+                scratch = R.TopkScratch(p, n_experts)
+
+                def pick(lg, idx, sc, a, b):
+                    R.router_topk_at(lg, idx, sc, scratch, a, b)
+
+            else:
+                pick = topk
             fill = logit_src(p) if logit_src else None
             for j in wave_loop(pw):
-                k.r_slot(idx, 8, lbase, j)
+                R.router_slot(idx, 8, lbase, j)
                 for lo, hi, when in dense_parts or [(None, None, None)]:
 
                     def put(lo=lo, hi=hi):
@@ -206,7 +218,7 @@ def router_core(
                     fill(lg)
                 else:
                     lg[:] = logits[:]
-                k.r_topk(lg, idx, sc, ebase, j)
+                pick(lg, idx, sc, ebase, j)
                 scores[:] = sc[:]
                 if turn_loop:
                     for t in air.sequential(0, turns):

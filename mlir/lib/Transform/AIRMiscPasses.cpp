@@ -3655,6 +3655,34 @@ void AIRAnnotateRefeedPass::runOnOperation() {
 // one fill (several are warned about), every send on one channel endpoint,
 // only static scf.for / affine.for loops between a send and the fill's block,
 // and no count on the alloc already.
+// Whether `put` sends the same data every trip of `loop`: each operand but
+// its tokens is defined outside the loop, or computed inside it from such
+// values by ops without regions. A block argument of the loop (its induction
+// variable, a loop-carried value) or an op with a region (an air.execute
+// yielding a value) counts as varying.
+static bool sameEveryTrip(air::ChannelPutOp put, Operation *loop) {
+  SmallVector<Value> work;
+  for (Value v : put->getOperands())
+    if (!isa<air::AsyncTokenType>(v.getType()))
+      work.push_back(v);
+  llvm::DenseSet<Value> seen;
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    Region *r = v.getParentRegion();
+    if (!loop->isAncestor(r->getParentOp()))
+      continue; // defined outside the loop
+    Operation *d = v.getDefiningOp();
+    if (!d || d->getNumRegions())
+      return false;
+    for (Value o : d->getOperands())
+      if (!isa<air::AsyncTokenType>(o.getType()))
+        work.push_back(o);
+  }
+  return true;
+}
+
 void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
   module.walk([&](memref::AllocOp alloc) {
     if (!air::isL2(alloc.getType()) || alloc->hasAttr(air::attrs::RefeedCount))
@@ -3694,6 +3722,11 @@ void AIRAnnotateRefeedPass::annotateResidentReads(ModuleOp module) {
         else if (auto f = dyn_cast<affine::AffineForOp>(op))
           trips = air::getStaticAffineForTripCountAsInt(f);
         else
+          return;
+        // A send whose offsets, sizes or strides may change from trip to
+        // trip sends a different part each time: the trips split the fill,
+        // they do not send it again.
+        if (!sameEveryTrip(put, op))
           return;
         if (!trips || *trips < 1)
           return;

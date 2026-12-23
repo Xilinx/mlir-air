@@ -62,6 +62,7 @@ from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.gdn import step as GS  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import moe_rms_norm  # noqa: E402
 from rope import rope_weights  # noqa: E402
@@ -111,7 +112,6 @@ def build_module(waves, maxl, cap=None):
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    r_slot = k_("router", "router_slot", [i32, i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsilu = k_("gate", "gate_silu", [i32])
@@ -534,7 +534,7 @@ def build_module(waves, maxl, cap=None):
                             idx = air.alloc([16], i32, scope=p)
 
                             def issue(j):
-                                r_slot(idx, 8, lbase, j)
+                                MR.router_slot(idx, 8, lbase, j)
                                 arr.put_weights(
                                     lambda i, hh: [WD[idx[8], i, hh, :, :, :]]
                                 )
@@ -810,7 +810,7 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    for k in ("gate", "router", "gdn_prep"):
+    for k in ("gate", "gdn_prep"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

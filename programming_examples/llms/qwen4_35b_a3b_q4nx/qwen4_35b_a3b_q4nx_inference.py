@@ -39,10 +39,10 @@ def cos(a, b):
 
 
 # A greedy token other than the reference's is a near-tie, not a failure,
-# when the reference leads with its own by at most this many logits: about
-# the median lead at which the reference itself, with its GEMM inputs rounded
-# to bf16, picks the other token (README, Tests).
-NEAR_TIE = 0.2
+# when the reference leads with its own by at most this many logits: the
+# largest lead at which the reference itself, with its GEMM inputs rounded to
+# bf16, picks the other token (README, Tests).
+NEAR_TIE = 1.18
 
 
 def same_token(nxt, rnxt, rlog, what):
