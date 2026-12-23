@@ -3129,19 +3129,6 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         }
       };
 
-      // Force mode: upgrade all shim-bound channels unconditionally.
-      if (clForceShimPacketFlow) {
-        if (!inputChannels.empty() || !outputChannels.empty())
-          seg->emitRemark() << "force-upgrading "
-                            << inputChannels.size() + outputChannels.size()
-                            << " shim-bound channels to dma_packet";
-        for (auto chanOp : inputChannels)
-          chanOp.setChannelType(StringAttr::get(context, "npu_dma_packet"));
-        for (auto chanOp : outputChannels)
-          chanOp.setChannelType(StringAttr::get(context, "npu_dma_packet"));
-        return;
-      }
-
       if (inputPressure > shimChannelsPerCol)
         upgradeToPacket(inputChannels, "input", inputPressure);
       if (outputPressure > shimChannelsPerCol)

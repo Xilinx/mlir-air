@@ -21,6 +21,7 @@ list(APPEND CONVERSION_SOURCES
 )
 if(AIR_ENABLE_AIE)
   list(APPEND CONVERSION_SOURCES
+    AIRCtrlPktShimSharing.cpp
     AIRRtToNpuPass.cpp
   )
 endif()
