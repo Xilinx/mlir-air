@@ -20,8 +20,8 @@ last loads serve fewer passes than the others (AIR counts each load's sends sepa
 
 The microkernel (gen/g2.py) is generated from AIE2P scheduling rules and written as a standalone assembler
 function, assembled by Peano into an object. Its first K step of a C tile writes the f32 tile instead of
-accumulating (no clearing); air.api code (ops.cast) casts it to bf16 (round to nearest even), in place on two views
-of one L1 byte buffer.
+accumulating (no clearing); a second generated function, gemm_stripe_cast, casts the tile to bf16 in place (round to
+nearest even) once per pass.
 
 DDR layouts (the host packs them):
   A: [M / tm][K / tk][m2][k1][m1 2][m0 8][k0 8] bfp16    B: [N / tn][K / tk][n2][k1][n1 2][n0 8][k0 8] bfp16
@@ -37,8 +37,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from air import api as air
-from air.api import ops
-from air.api.types import bf16, f32, i8, i32
+from air.api.types import i8, i32
 
 # C tiles (tm x tn) the generated kernel is scheduled for, in order of preference
 TILES = [(64, 112), (80, 96), (64, 128), (64, 64)]
@@ -121,6 +120,7 @@ class Config:
 
 def build(c, kernel_o):
     stripe = air.extern("gemm_stripe", link_with=kernel_o, scalars=[i32] * 3)
+    cast = air.extern("gemm_stripe_cast", link_with=kernel_o, scalars=[i32])
     A = air.tensor([c.M // c.tm, c.kt, c.a_strip], i8, name="A")
     B = air.tensor(
         [c.gn, c.hn, c.kt * c.b_tile], i8, name="B"
@@ -251,8 +251,6 @@ def build(c, kernel_o):
                             # the f32 C tile: written by the first K step, cast to bf16 in place (its first half) once
                             # per pass
                             acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
-                            acc_f32 = acc.view_as(f32, [c.c_tile], vector=16)
-                            acc_bf16 = acc.view_as(bf16, [c.c_tile], vector=32)
                             for p in air.sequential(passes):
                                 for k in air.sequential(c.kt):
                                     # one A and one B buffer per K step: AIR's ping-pong transform doubles them
@@ -268,7 +266,7 @@ def build(c, kernel_o):
                                         c.m2 * c.n2 * 128,
                                         k == 0,  # first K step: C = A B
                                     )
-                                acc_bf16[:] = ops.cast(acc_f32[:], bf16)
+                                cast(acc, acc, c.c_tile)
                                 co.put(acc[0 : c.c_tile * 2], indices=[tx, ty])
 
     return launch
