@@ -51,6 +51,7 @@ from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 # a check's bound on the relative L2 error
 TOL = 0.06
@@ -101,10 +102,6 @@ def build_module(L):
     o_nat = k_("attn_kv_q36", "o_natural")
     r_zero, r_mvm = k_("router", "router_zero"), k_("router", "router_mvm", [i32, i32])
     r_topk = k_("router", "router_topk", [i32])
-    glu_e = k_("moe_glu", "glu_expert_round", [i32])
-    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    acc_zero = k_("moe_glu", "acc_zero", [i32])
-    out_k = k_("moe_glu", "moe_out_routed", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -407,18 +404,18 @@ def build_module(L):
                                         ]
                                     )
 
-                    with DL.herd("glu", GLU_AT) as h:
+                    with DL.herd("glu", GLU_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
                             u = air.alloc([arr.round], bf16, scope=p, vector=16)
                             g = air.alloc([arr.round], bf16, scope=p, vector=16)
-                            hh = air.alloc([NCOL * I], bf16, scope=p)
-                            acc = air.alloc([D], f32, scope=p)
-                            y = air.alloc([D], bf16, scope=p)
-                            sc = air.alloc([16], f32, scope=p)
-                            acc_zero(acc, D)
+                            hh = air.alloc([NCOL * I], bf16, scope=p, vector=16)
+                            acc = air.alloc([D], f32, scope=p, vector=16)
+                            y = air.alloc([D], bf16, scope=p, vector=16)
+                            sc = air.alloc([16], f32, scope=p, vector=16)
+                            MG.acc_zero(acc)
                             sc[:] = scores[:]
                             for t in range(TURNS):
                                 for s_ in air.sequential(0, SLICES):
@@ -426,14 +423,14 @@ def build_module(L):
                                     arr.out_y.get(u, indices=[0, GLU])
                                     g[:] = u[:]
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    glu_e(hh, g, u, s_)
+                                    MG.glu_expert_round(hh, g, u, s_)
                                 to_asm.put(hh)
                                 if t + 1 < TURNS:
                                     turn_go[:] = sc[:]
                                 for rg in air.sequential(0, RG_DN):
                                     arr.out_y.get(u, indices=[0, GLU])
-                                    acc_r(acc, u, sc, t, rg)
-                            out_k(y, acc, D)
+                                    MG.moe_acc_round(acc, u, sc, t, rg)
+                            MG.moe_out_routed(y, acc)
                             glu_y.put(y)
 
                     arr.herd([DQ, DQ], flush, phases)
@@ -480,8 +477,7 @@ def rope_weights(pos, qn, kn):
 
 
 def compile_kernels():
-    for k in ("moe_glu", "router"):
-        common.compile_kernel(k)
+    common.compile_kernel("router")
     common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max
     common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)

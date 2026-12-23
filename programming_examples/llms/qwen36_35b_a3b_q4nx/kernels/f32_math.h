@@ -5,9 +5,9 @@
 // exp by range reduction and a polynomial, the reciprocal by Newton steps
 // (relative error < 1e-7 each), for where the bf16 exp2 instruction's error
 // (about 0.4%) is too much: a router's scores, a gate that scales a residual.
-// With -DDECODE_F32_ACT, ffn.cc's, gate.cc's and gdn_prep.cc's activations
-// (sigmoid, SiLU, exp) use these instead of the tanh and exp2 instructions
-// (ffn.cc's and gate.cc's sigmoid: sigmoid_native).
+// With -DDECODE_F32_ACT, gate.cc's and gdn_prep.cc's activations (sigmoid,
+// SiLU, exp) use these instead of the tanh and exp2 instructions (gate.cc's
+// sigmoid: sigmoid_native).
 
 #ifndef F32_MATH_H
 #define F32_MATH_H

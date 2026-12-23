@@ -91,13 +91,6 @@ def build_module(waves, maxl):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    sg_dot = k_("moe_glu", "shared_gate_dot", [i32])
-    sg_apply = k_("moe_glu", "shared_gate_apply", [i32])
-    glu_s = k_("moe_glu", "glu_shared_round", [i32])
-    glu_e = k_("moe_glu", "glu_expert_round", [i32])
-    acc_r = k_("moe_glu", "moe_acc_round", [i32, i32])
-    acc_zero = k_("moe_glu", "acc_zero", [i32])
-    out_k = k_("moe_glu", "moe_out", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
@@ -117,13 +110,6 @@ def build_module(waves, maxl):
     fin = k_("attn_kv_q36", "attn_kv_fin")
     o_nat = k_("attn_kv_q36", "o_natural")
     K = types.SimpleNamespace(
-        sg_dot=sg_dot,
-        sg_apply=sg_apply,
-        glu_s=glu_s,
-        glu_e=glu_e,
-        acc_r=acc_r,
-        acc_zero=acc_zero,
-        out_k=out_k,
         r_zero=r_zero,
         r_mvm=r_mvm,
         r_topk=r_topk,
@@ -283,7 +269,6 @@ def build_module(waves, maxl):
                         G.RG_O,
                         1,
                         (to_rms, xn_ch, xs_ch, RMS),
-                        K,
                         shared=G.RG_SDN,
                         eps=W.EPS,
                     )
@@ -478,8 +463,8 @@ def build_module(waves, maxl):
                         (G.RG_GU // 2, G.RG_DN, TURNS),
                         l1,
                         (to_asm, glu_y, to_glu),
-                        K,
                         GLU,
+                        "downward",
                         shared=G.RG_SGU,
                     )
 
@@ -678,7 +663,6 @@ def compile_all(waves, maxl):
     import lm_head as LM
 
     for k in (
-        "moe_glu",
         "gate",
         "router",
         "gdn_prep",

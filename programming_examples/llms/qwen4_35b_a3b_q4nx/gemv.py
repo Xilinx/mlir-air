@@ -29,7 +29,7 @@ from air.api import ops  # noqa: E402
 from air.api._index import coerce_index  # noqa: E402
 from air.api._trace import current_herd  # noqa: E402
 from air.api.types import bf16, f32, i8, i16  # noqa: E402
-from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.decode import q4k, sigmoid  # noqa: E402
 from air_examples.llms.shared.decode.q4k import _bf, _f, _value  # noqa: E402
 
 COLS, GROUPS = 256, 8
@@ -68,7 +68,7 @@ class Scratch:
         for name, n, dtype, lanes in _FIELDS:
             setattr(self, name, air.alloc([n], dtype, scope=scope, vector=lanes))
         self.q4k = q4k.Scratch(scope)
-        self.sig = SigScratch(scope)
+        self.sig = sigmoid.Scratch(scope)
 
     def buffers(self):
         """The working buffers in the order a function takes them."""
@@ -207,90 +207,14 @@ def bf16_step16(x, w, acc, i, scratch=None):
         acc[0:32].reshape(16, 2)[...] = sc.st.reshape(2, 16).transpose(1, 0)
 
 
-def _bf16(v):
-    """v rounded to bf16 to nearest even, as a C++ bfloat16 literal is."""
-    import numpy as np
-    from ml_dtypes import bfloat16
-
-    return float(np.float32(v).astype(bfloat16))
-
-
-LOG2E_HI = _bf16(-1.4453125)
-LOG2E_LO = _bf16(1.4453125 - 1.44269504088896341)
-POLY = [_bf16(0.0096181), 0.0555041, 0.2402265, 0.6931472]
-
-
-class SigScratch:
-    """sigmoid's intermediates, 32 lanes, each its own buffer, so no two of
-    its steps fuse into one."""
-
-    def __init__(self, scope):
-        def buf(dtype):
-            return air.alloc([32], dtype, scope=scope, vector=32)
-
-        self.x, self.mb, self.fh, self.fl = (buf(bf16) for _ in range(4))
-        self.th, self.tl, self.ph, self.pl = (buf(bf16) for _ in range(4))
-        self.sc, self.dh, self.dl, self.r0 = (buf(bf16) for _ in range(4))
-        self.rh, self.rl = buf(bf16), buf(bf16)
-        self.w, self.m, self.f, self.u = (buf(f32) for _ in range(4))
-        self.t, self.p, self.d, self.q, self.r = (buf(f32) for _ in range(5))
-        self.v, self.out = buf(f32), buf(f32)
-
-    NAMES = ("x mb fh fl th tl ph pl sc dh dl r0 rh rl w m f u t p d q r v out").split()
-
-
-def _sigmoid(ss):
-    """ss.out = sigmoid(bf16(ss.v)) from bf16 products into f32 and
-    integer adds on the bits only, as FastFlowLM's native sigmoid: w =
-    -x log2(e); n = round(w) by bf16(w + 192); 2^f by a quartic; 2^n from
-    its exponent bits; 1 / (1 + 2^w) by a bit-pattern guess and two Newton
-    steps. Each step is the kernel's own operation, so the same bits."""
-    ss.x[:] = ops.maximum(ops.minimum(_bf(ss.v[:]), 40.0), -40.0)
-    x = _f(ss.x[:])
-    ss.w[:] = ops.fma(x, LOG2E_LO, ops.fma(x, LOG2E_HI, 0.0))
-    ss.m[:] = ss.w[:] + 192.0
-    ss.mb[:] = _bf(ss.m[:])
-    ss.f[:] = ss.m[:] - _f(ss.mb[:])
-    ss.fh[:] = _bf(ss.f[:])
-    ss.fl[:] = _bf(ss.f[:] - _f(ss.fh[:]))
-    fh = _f(ss.fh[:])
-    ss.u[:] = ops.fma(fh, POLY[0], 0.0)
-    ss.t[:] = ss.u[:] + POLY[1]
-    for c in POLY[2:]:
-        ss.u[:] = ops.fma(fh, _f(_bf(ss.t[:])), 0.0)
-        ss.t[:] = ss.u[:] + c
-    ss.th[:] = _bf(ss.t[:])
-    ss.tl[:] = _bf(ss.t[:] - _f(ss.th[:]))
-    th = _f(ss.th[:])
-    ss.p[:] = ops.fma(_f(ss.fl[:]), th, ops.fma(fh, _f(ss.tl[:]), ops.fma(fh, th, 1.0)))
-    ss.ph[:] = _bf(ss.p[:])
-    ss.pl[:] = _bf(ss.p[:] - _f(ss.ph[:]))
-    # 2^n: n + 127 in the exponent bits
-    ss.sc[:] = ops.bitcast((ops.bitcast(ss.mb[:], i16) - (0x4340 - 127)) << 7, bf16)
-    sc = _f(ss.sc[:])
-    ss.d[:] = ops.fma(_f(ss.pl[:]), sc, ops.fma(_f(ss.ph[:]), sc, 1.0))
-    ss.dh[:] = _bf(ss.d[:])
-    ss.dl[:] = _bf(ss.d[:] - _f(ss.dh[:]))
-    dh, dl = _f(ss.dh[:]), _f(ss.dl[:])
-    ss.r0[:] = ops.bitcast(0x7EF3 - ops.bitcast(ss.dh[:], i16), bf16)
-    r0 = _f(ss.r0[:])
-    ss.q[:] = ops.fma(-dl, r0, ops.fma(-dh, r0, 1.0))
-    ss.r[:] = ops.fma(r0, _f(_bf(ss.q[:])), r0)
-    ss.rh[:] = _bf(ss.r[:])
-    ss.rl[:] = _bf(ss.r[:] - _f(ss.rh[:]))
-    rh, rl = _f(ss.rh[:]), _f(ss.rl[:])
-    ss.q[:] = ops.fma(-dl, rh, ops.fma(-dh, rl, ops.fma(-dh, rh, 1.0)))
-    ss.out[:] = ops.fma(rh, _f(_bf(ss.q[:])), ss.r[:])
-
-
 @air.function
 def _q8h_sig(acc, *rest):
     *bufs, i = rest
-    ss = types.SimpleNamespace(**dict(zip(SigScratch.NAMES, bufs)))
+    ss = sigmoid.Scratch.of(bufs)
     with ops.branch(i == 1):
         # lane by lane, so the 32 rows at once give the kernel's 16 at a time
         ss.v[:] = acc[0:32]
-        _sigmoid(ss)
+        sigmoid.native(ss)
         acc[0:32] = ss.out[:]
 
 
@@ -298,7 +222,7 @@ def q8h_step_sig(x, w, acc, i, scratch=None):
     """q8h_step; after unit 1, acc[0:32] <- sigmoid(bf16(acc[0:32]))."""
     sc = scratch or Scratch(current_herd().private())
     q8h_step(x, w, acc, i, scratch=sc)
-    _q8h_sig(acc, *(getattr(sc.sig, n) for n in SigScratch.NAMES), i)
+    _q8h_sig(acc, *sc.sig.buffers(), i)
 
 
 def flush(acc, y):
