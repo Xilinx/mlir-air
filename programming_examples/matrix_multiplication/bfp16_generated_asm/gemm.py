@@ -19,7 +19,8 @@ offset starts part way into column group 0 and finishes group 0's first row grou
 last loads serve fewer passes than the others (AIR counts each load's sends separately).
 
 The microkernel (gen/g2.py) is generated from AIE2P scheduling rules and written as a standalone assembler
-function, assembled by Peano into an object; kernels.cc has the C clear and the f32 -> bf16 cast.
+function, assembled by Peano into an object. The f32 C tile is cleared and cast to bf16 (round to nearest even, in
+place) by air.api code (ops.fill, ops.cast) on two views of one L1 byte buffer.
 
 DDR layouts (the host packs them):
   A: [M / tm][K / tk][m2][k1][m1 2][m0 8][k0 8] bfp16    B: [N / tn][K / tk][n2][k1][n1 2][n0 8][k0 8] bfp16
@@ -35,7 +36,8 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from air import api as air
-from air.api.types import i8, i16, i32
+from air.api import ops
+from air.api.types import bf16, f32, i8, i32
 
 # C tiles (tm x tn) the generated kernel is scheduled for, in order of preference
 TILES = [(64, 112), (80, 96), (64, 128), (64, 64)]
@@ -118,15 +120,13 @@ class Config:
 
 def build(c, kernel_o):
     stripe = air.extern("gemm_stripe", link_with=kernel_o, scalars=[i32] * 6)
-    zero_c = air.extern("zero_c_f32", link_with=kernel_o, scalars=[i32])
-    cast = air.extern("c_f32_to_bf16", link_with=kernel_o, scalars=[i32])
     A = air.tensor([c.M // c.tm, c.kt, c.a_strip], i8, name="A")
     B = air.tensor(
         [c.gn, c.hn, c.kt * c.b_tile], i8, name="B"
     )  # [N / tn][K / tk][tile]
     C = air.tensor(
-        [c.gn, c.hn, c.gm, c.hm * c.c_tile], i16, name="C"
-    )  # [N / tn][M][tn]
+        [c.gn, c.hn, c.gm, c.hm * c.c_tile * 2], i8, name="C"
+    )  # [N / tn][M][tn] bf16
     bch = air.channel("Bin", size=[c.hn, 1], broadcast_shape=[c.hn, c.hm])
     ach = air.channel("Ain", size=[1, c.hm], broadcast_shape=[c.hn, c.hm])
     co = air.channel("Cout", size=[c.hn, c.hm])
@@ -164,7 +164,7 @@ def build(c, kernel_o):
                     ]
                     l2_c = [
                         air.alloc(
-                            [1, c.hm, c.c_tile], i16, scope=seg.private(), column=x
+                            [1, c.hm, c.c_tile * 2], i8, scope=seg.private(), column=x
                         )
                         for x in range(c.hn)
                     ]
@@ -176,14 +176,14 @@ def build(c, kernel_o):
                             for y in range(c.hm):
                                 co.get(
                                     l2_c[x][0, y, :]
-                                    .reshape(1, c.m2, 2, c.c_tile // (c.m2 * 2))
+                                    .reshape(1, c.m2, 2, c.c_tile // c.m2)
                                     .transpose(2, 0, 1, 3),
                                     indices=[x, y],
                                 )
                         for x in range(c.hn):
                             cl3.put(
                                 l2_c[x]
-                                .reshape(c.hm * c.tm // 8, c.n2 * 2, 8, 8)
+                                .reshape(c.hm * c.tm // 8, c.n2 * 2, 8, 16)
                                 .transpose(0, 2, 1, 3),
                                 indices=[x],
                             )
@@ -247,11 +247,12 @@ def build(c, kernel_o):
 
                         @h.body
                         def _(tx, ty):
-                            acc = air.alloc(
-                                [2, c.c_tile], i16, scope=h.private()
-                            )  # f32 C
+                            # the f32 C tile, cast to bf16 in place (its first half) once per pass
+                            acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
+                            acc_f32 = acc.view_as(f32, [c.c_tile], vector=16)
+                            acc_bf16 = acc.view_as(bf16, [c.c_tile], vector=32)
                             for p in air.sequential(passes):
-                                zero_c(acc, c.c_tile)
+                                ops.fill(acc_f32, 0.0)
                                 for k in air.sequential(c.kt):
                                     # one A and one B buffer per K step: AIR's ping-pong transform doubles them
                                     b1 = air.alloc([c.b_tile], i8, scope=h.private())
@@ -269,10 +270,8 @@ def build(c, kernel_o):
                                         c.n2,
                                         c.k1,
                                     )
-                                cast(
-                                    acc, acc, c.c_tile
-                                )  # in place: bf16 C in the first half
-                                co.put(acc[0, :], indices=[tx, ty])
+                                acc_bf16[:] = ops.cast(acc_f32[:], bf16)
+                                co.put(acc[0 : c.c_tile * 2], indices=[tx, ty])
 
     return launch
 
@@ -325,7 +324,7 @@ def main():
     )
     p.add_argument(
         "--kernel-o",
-        help="object with gemm_stripe, zero_c_f32, c_f32_to_bf16",
+        help="object with gemm_stripe",
     )
     p.add_argument(
         "--compile-mode",
@@ -364,8 +363,8 @@ def main():
         .astype(bfloat16)
     )
     ref = (
-        ref.reshape(a.M, a.N // c.tn, c.tn).transpose(1, 0, 2).copy().view(np.int16)
-    )  # [N/tn][M][tn] bf16 bits
+        ref.reshape(a.M, a.N // c.tn, c.tn).transpose(1, 0, 2).copy().view(np.int8)
+    )  # [N/tn][M][tn] bf16 bytes
     from air.backend.xrt_runner import XRTRunner
 
     # AIR double-buffers the cores' A and B (L1 ping-pong); the memtile buffers are the design's own (no L2 ping-pong)
@@ -384,7 +383,7 @@ def main():
                 pack_a(c, A).view(np.int8).reshape(c.M // c.tm, c.kt, c.a_strip),
                 pack_b(c, W).view(np.int8).reshape(c.gn, c.hn, c.kt * c.b_tile),
             ],
-            expected_outputs=[ref.reshape(c.gn, c.hn, c.gm, c.hm * c.c_tile)],
+            expected_outputs=[ref.reshape(c.gn, c.hn, c.gm, c.hm * c.c_tile * 2)],
             rtol=0,
             atol=0,
         )

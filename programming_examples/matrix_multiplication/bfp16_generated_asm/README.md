@@ -15,8 +15,8 @@ out. For the 64 x 64 x 112 tile it schedules 999 cycles per call against the 896
 The kernel is emitted as a standalone assembler function (`--obj-asm`) and assembled by Peano, so no inline-asm
 support is needed in the compiler. It follows Peano's AIE2P calling convention (pointers in p0..p2, i32 in r0..r5);
 the body's scalar registers are moved into argument registers it does not need, so nothing is saved or restored.
-`kernels.cc` has the two small helpers (zero the f32 accumulator, cast it to bf16 in place), written so that Peano
-pipelines them to one store per cycle.
+The f32 accumulator is cleared and cast to bf16 in place (round to nearest even) by air.api code: `ops.fill` and
+`ops.cast` on an f32 and a bf16 view (`view_as`) of one L1 byte buffer.
 
 ## Dataflow (`gemm.py`)
 
