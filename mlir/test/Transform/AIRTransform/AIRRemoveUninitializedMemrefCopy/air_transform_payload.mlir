@@ -257,9 +257,12 @@ func.func @test_copy_of_loop_carried_buffer(%x: memref<8xf32, 2>) {
 // a fill.
 // CHECK-LABEL: @test_copy_of_buffer_allocated_in_loop
 // CHECK: scf.for
+// CHECK: %[[M:.*]] = memref.alloc() : memref<8xf32, 2>
+// CHECK: linalg.fill ins(%{{.*}} : f32) outs(%[[M]] : memref<8xf32, 2>)
 // CHECK: %[[T:.*]] = memref.alloc() : memref<8xf32, 2>
-// CHECK-NOT: memref.copy %{{.*}}, %[[T]]
+// CHECK-NOT: memref.copy %[[M]], %[[T]]
 // CHECK: linalg.fill ins(%{{.*}} : f32) outs(%[[T]] : memref<8xf32, 2>)
+// CHECK: linalg.generic
 func.func @test_copy_of_buffer_allocated_in_loop(%x: memref<8xf32, 2>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
