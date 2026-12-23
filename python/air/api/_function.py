@@ -1,0 +1,169 @@
+# ./python/air/api/_function.py -*- Python -*-
+#
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""A function written with air.api ops and called from herd bodies.
+
+    @air.function
+    def unit(x, w, acc, i):
+        ...                      # air.api ops on x, w, acc; i is an index
+
+    unit(x, wb, acc, 2 * k + half)
+
+What a hand-written kernel reached by ``air.extern`` gives a core, without the
+kernel: one body however many places call it, its arguments values at run
+time. A region a core repeats is shared by air-to-aie only while the copies
+are the same computation, and a call site's constants -- a column block known
+there, an offset -- are folded into its copy before that, so each such site
+grows a body of its own. A function's arguments are not folded into it.
+
+Buffer arguments are whole L1 buffers, passed as memrefs; every other
+argument is an ``index``, a Python int included. The function is emitted once
+per distinct list of argument types, at its first call with them; its body
+allocates nothing, so working buffers are passed in like the rest.
+"""
+
+from ._index import coerce_index, materialize_index
+from ._value import Buffer
+
+__all__ = ["Function", "function"]
+
+
+class Function:
+    """A private ``func.func`` traced from a Python function, callable from a
+    herd."""
+
+    def __init__(self, body, name):
+        self.body = body
+        self.name = name
+        # per trace: the declarations made so far, by argument types, and
+        # each one's call sites per herd
+        self._trace = None
+        self._specs = {}
+        self._sites = {}
+
+    def __repr__(self):
+        return f"air.api.function({self.name!r})"
+
+    def __call__(self, *args):
+        from air.dialects import arith
+        from air.dialects.func import CallOp
+        from air.ir import IndexType, IntegerAttr
+
+        from ._extern import _core_slab
+        from ._trace import active_trace, current_herd
+
+        herd = current_herd()
+        trace = active_trace()
+        if self._trace is not trace:
+            self._trace, self._specs, self._sites = trace, {}, {}
+
+        values, buffers = [], []
+        for pos, arg in enumerate(args):
+            if isinstance(arg, Buffer):
+                if arg.space != "L1" or arg.value is None:
+                    raise TypeError(
+                        f"{self.name}: argument {pos} is {arg!r}; a function "
+                        "takes L1 buffers that have been allocated"
+                    )
+                values.append(_core_slab(arg))
+                buffers.append(arg)
+                continue
+            index = materialize_index(arg)
+            if isinstance(index, int):
+                index = arith.ConstantOp(
+                    IndexType.get(), IntegerAttr.get(IndexType.get(), index)
+                ).result
+            values.append(index)
+            buffers.append(None)
+
+        key = tuple(str(v.type) for v in values)
+        decl = self._specs.get(key)
+        if decl is None:
+            decl = self._specs[key] = self._define(trace, values, buffers)
+        self._inline(decl, key, herd)
+        return CallOp(decl, values)
+
+    def _inline(self, decl, key, herd):
+        """One body for a core that calls it from two places or more, which
+        is the point; inlined where a core calls it once, which costs no code
+        and keeps the call's values in the caller's registers."""
+        from air.ir import UnitAttr
+
+        sites = self._sites.setdefault(key, {})
+        sites[id(herd)] = sites.get(id(herd), 0) + 1
+        repeated = max(sites.values()) > 1
+        for attr in ("llvm.always_inline", "llvm.no_inline"):
+            if attr in decl.attributes:
+                del decl.attributes[attr]
+        decl.attributes["llvm.no_inline" if repeated else "llvm.always_inline"] = (
+            UnitAttr.get()
+        )
+
+    def _define(self, trace, values, buffers):
+        from air.dialects.func import FuncOp, ReturnOp
+        from air.ir import (
+            ArrayAttr,
+            Attribute,
+            DictAttr,
+            InsertionPoint,
+            MemRefType,
+            UnitAttr,
+        )
+
+        names = {
+            str(op.attributes["sym_name"]).strip('"')
+            for op in trace.module.body.operations
+            if "sym_name" in op.attributes
+        }
+        name, n = self.name, 0
+        while name in names:
+            n += 1
+            name = f"{self.name}_{n}"
+        with InsertionPoint(trace.module.body):
+            func = FuncOp(name, ([v.type for v in values], []), visibility="private")
+            entry = func.add_entry_block()
+        # Internal, so the backend may bind an argument every call passes the
+        # same buffer to that buffer, as it does a kernel object's.
+        func.attributes["llvm.linkage"] = Attribute.parse("#llvm.linkage<internal>")
+        # Each buffer argument is taken to be its own memory, as a herd's
+        # allocations are; air-to-aie drops the claim for an argument a call
+        # passes alongside the same buffer.
+        func.arg_attrs = ArrayAttr.get(
+            [
+                DictAttr.get({"llvm.noalias": UnitAttr.get()} if b is not None else {})
+                for b in buffers
+            ]
+        )
+        params = []
+        for arg, buffer in zip(entry.arguments, buffers):
+            if buffer is None:
+                params.append(coerce_index(arg))
+                continue
+            params.append(
+                Buffer(
+                    list(MemRefType(arg.type).shape),
+                    buffer.dtype,
+                    scope=buffer.scope,
+                    vector_width=buffer.vector_width,
+                    value=arg,
+                    space="L1",
+                    vector_width_explicit=buffer.vector_width_explicit,
+                    target=buffer.target,
+                )
+            )
+        with InsertionPoint(entry):
+            self.body(*params)
+            ReturnOp([])
+        return func
+
+
+def function(body=None, *, name=None):
+    """Decorate a Python function as an air.api function; ``name`` is its
+    symbol, the Python name by default."""
+
+    def wrap(fn):
+        return Function(fn, name or fn.__name__)
+
+    return wrap(body) if body is not None else wrap
