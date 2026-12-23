@@ -5552,6 +5552,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // code). (Awaiting it in its own trip would block the control program on a
   // transfer whose consumer may need the next trip's feeds.) In a loop that
   // stays -- a run-time trip count -- the feed is awaited before its free.
+  // So does one whose unrolled trips would hold more descriptors at once than
+  // a shim tile has (see unrollExceedsShimBDs).
   static bool freesUnawaited(Operation *op) {
     bool found = false;
     op->walk([&](AIEX::DMAFreeTaskOp free) {
@@ -5562,6 +5564,87 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         found = true;
     });
     return found;
+  }
+
+  // Whether unrolling `loop` would need more descriptors on a shim tile than
+  // it has. Unrolled, a trip's feeds freed unawaited in the loop body keep
+  // their descriptors through the next trip (see protectLoopFeedDescriptors),
+  // so at a point of a trip the tile holds: the tasks started before the loop
+  // and released only after it (a drain started up front), the previous
+  // trip's feeds, and this trip's tasks started and not yet awaited or freed.
+  // Tasks in an inner loop left rolled are awaited before their free, in
+  // their own trip.
+  static bool unrollExceedsShimBDs(scf::ForOp loop) {
+    auto device = loop->getParentOfType<AIE::DeviceOp>();
+    if (!device)
+      return false;
+    unsigned budget =
+        device.getTargetModel().getNumBDs(AIE::AIETileType::ShimNOCTile);
+    auto tileOf =
+        [](AIEX::DMAConfigureTaskForOp cfg) -> std::optional<int64_t> {
+      if (auto hw = shimChannelOf(cfg))
+        return *hw / 128; // (tile, direction, channel): see shimChannelOf
+      return std::nullopt;
+    };
+    // Whether `a` comes before `b` in program order, neither inside the
+    // other.
+    auto before = [](Operation *a, Operation *b) {
+      for (Operation *x = a; x; x = x->getParentOp())
+        if (Operation *y = x->getBlock()->findAncestorOpInBlock(*b))
+          return x != y && x->isBeforeInBlock(y);
+      return false;
+    };
+    auto isAwaited = [](AIEX::DMAConfigureTaskForOp cfg) {
+      return llvm::any_of(cfg->getUsers(), [](Operation *u) {
+        return isa<AIEX::DMAAwaitTaskOp>(u);
+      });
+    };
+    llvm::DenseMap<int64_t, unsigned> around, carried, live, peak;
+    auto seq = loop->getParentOfType<AIE::RuntimeSequenceOp>();
+    seq.walk([&](AIEX::DMAConfigureTaskForOp cfg) {
+      if (loop->isAncestor(cfg) || !before(cfg, loop))
+        return;
+      bool releasedBefore = llvm::any_of(cfg->getUsers(), [&](Operation *u) {
+        return isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u) &&
+               before(u, loop);
+      });
+      if (auto t = tileOf(cfg); t && !releasedBefore)
+        ++around[*t];
+    });
+    Block *body = loop.getBody();
+    loop.getBody()->walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(op)) {
+        if (auto t = tileOf(cfg)) {
+          unsigned &l = live[*t];
+          peak[*t] = std::max(peak[*t], ++l);
+        }
+        return;
+      }
+      Value task;
+      if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(op))
+        task = aw.getTask();
+      else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(op))
+        task = fr.getTask();
+      auto cfg = task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                      : AIEX::DMAConfigureTaskForOp();
+      auto t = cfg ? tileOf(cfg) : std::nullopt;
+      if (!t || !loop->isAncestor(cfg))
+        return;
+      // Released once, by its await or else by its free. A feed of the loop
+      // body freed unawaited is held through the next trip instead.
+      if (isa<AIEX::DMAFreeTaskOp>(op) && isAwaited(cfg))
+        return;
+      if (isa<AIEX::DMAFreeTaskOp>(op) && cfg->getBlock() == body) {
+        ++carried[*t];
+        return;
+      }
+      if (live[*t])
+        --live[*t];
+    });
+    return llvm::any_of(peak, [&](auto &kv) {
+      return around.lookup(kv.first) + carried.lookup(kv.first) + kv.second >
+             budget;
+    });
   }
 
   void protectLoopFeedDescriptors(ModuleOp module) {
@@ -5584,7 +5667,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         for (auto f : loops) {
           auto trips = f.getStaticTripCount();
           if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
-              !freesUnawaited(f))
+              !freesUnawaited(f) || unrollExceedsShimBDs(f))
             continue;
           // Each op cloned for trip t of this loop carries (loop, t); an
           // outer loop unrolled later overwrites it, so in the end an op
