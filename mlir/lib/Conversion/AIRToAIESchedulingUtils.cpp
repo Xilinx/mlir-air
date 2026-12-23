@@ -562,6 +562,61 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
           anySharedLoop = true;
     if (!anySharedLoop)
       return false;
+    // A buffer moved only outside the loops that hold the rotation is not in
+    // it when it stays as it is through them: they read it (a core's weights
+    // before its loop, of the same shape as the loop's buffers), or nothing in
+    // them fills it and it is sent from them (a memtile's copy of those
+    // weights, received and sent once). A circular chain through it would wait
+    // for, or write, that buffer again after each turn. (A peeled first fill
+    // that the loops neither read nor send stays in the rotation.) Every
+    // transfer counts here, not only those left after folding repeats: a
+    // buffer moved again inside the loops is rotated.
+    llvm::DenseMap<Operation *, unsigned> allSites;
+    for (auto *op : allOps)
+      if (auto loop = op->getParentOfType<LoopLikeOpInterface>())
+        ++allSites[loop.getOperation()];
+    llvm::SmallVector<Operation *> sharedLoops;
+    llvm::DenseSet<Value> rotated;
+    for (auto *op : allOps)
+      if (auto loop = op->getParentOfType<LoopLikeOpInterface>())
+        if (allSites[loop.getOperation()] >= 2) {
+          if (auto ci = dyn_cast<air::ChannelInterface>(op))
+            rotated.insert(air::resolveBufferRoot(ci.getMemref()));
+          if (!llvm::is_contained(sharedLoops, loop.getOperation()))
+            sharedLoops.push_back(loop.getOperation());
+        }
+    auto inSharedLoop = [&](Operation *op) {
+      return llvm::any_of(sharedLoops,
+                          [&](Operation *l) { return l->isAncestor(op); });
+    };
+    // The users of the buffer `root`, through any view of it.
+    auto usersOf = [&](Value root) {
+      llvm::SmallDenseSet<Value> views;
+      air::collectBufferAliases(root, views);
+      SmallVector<Operation *> users;
+      for (Value v : views)
+        llvm::append_range(users, v.getUsers());
+      return users;
+    };
+    bool sends = isa<air::ChannelPutOp>(firstOp);
+    auto resident = [&](Value b) {
+      Value root = air::resolveBufferRoot(b);
+      if (rotated.contains(root))
+        return false;
+      bool read = false, filled = false, sent = false;
+      for (Operation *user : usersOf(root)) {
+        bool in = inSharedLoop(user);
+        if (isa<air::ChannelGetOp>(user))
+          filled |= in;
+        else if (isa<air::ChannelPutOp>(user))
+          sent |= !in;
+        else
+          read |= in;
+      }
+      return read || (!filled && (sends || sent));
+    };
+    if (llvm::any_of(uniqueBuffers, resident))
+      return false;
     // Loops that run one after the other (isSequential): buffers rotated in
     // two of them (each loop's ping-pong pair) are two rotations taken in turn,
     // not one rotation over all four -- unless each loop takes every buffer
