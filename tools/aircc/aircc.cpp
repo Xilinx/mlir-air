@@ -1497,6 +1497,7 @@ static LogicalResult runAieCompilation() {
       os << ",aie.device(aie-assign-bd-ids)";
     os << "," << airrtToNpuPass;
     os << "," AIR_CANONICALIZE ",cse";
+    os << ",air-l1-bank-placement";
     if (ctrlPkt)
       os << ",air-ctrl-pkt-shim-sharing{multicast-span=" << resolvedNumCols
          << "}";

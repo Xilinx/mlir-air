@@ -20,6 +20,7 @@ using namespace mlir;
 
 std::unique_ptr<mlir::Pass> createAIRRtToNpuPass();
 std::unique_ptr<mlir::Pass> createAIRCtrlPktShimSharingPass();
+std::unique_ptr<mlir::Pass> createAIRL1BankPlacementPass();
 
 } // namespace airrt
 } // namespace xilinx
