@@ -48,6 +48,13 @@ lowerSharedL1Buffer(mlir::Value memref,
                     AIE::TileOp owner = nullptr,
                     AIE::BufferOp *created = nullptr);
 
+/// Outlines the compute regions of the cores in `device` that bind to
+/// nothing per core into functions, one per set of equivalent regions that
+/// more than one core (or call) runs, named __air_core_compute_shared_<n>
+/// with n counted from `shared`. A function a core calls more than once is
+/// kept out of line, so that its frame is not part of the core's.
+void shareCoreComputeInDevice(AIE::DeviceOp device, unsigned &shared);
+
 /// Packet flows from the trace port of every core and memtile in `device`,
 /// or of the cores `traceTiles` lists (col:row), to its column's shim DMA
 /// S2MM 1, with ids from `nextId`.

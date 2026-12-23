@@ -49,6 +49,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Utils/MemRefUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -4383,7 +4384,10 @@ void emitBd(OpBuilder &b, Location loc, const DmaChain::Bd &bd, int chPkt) {
           AIE::BDPadLayoutArrayAttr::get(b.getContext(), pl));
     }
   }
-  if (int id = bd.pktId >= 0 ? bd.pktId : chPkt; id >= 0)
+  // (a zero-length BD only syncs locks: it moves no packet, and a
+  // zero-length BD with packets enabled is undefined)
+  int id = bd.pktId >= 0 ? bd.pktId : chPkt;
+  if (id >= 0 && bd.pat.len > 0)
     bdOp.setPacketAttr(AIE::PacketInfoAttr::get(b.getContext(), 0, id));
   AIE::UseLockOp::create(b, loc, bd.rel, AIE::LockAction::Release, bd.relVal);
 }
@@ -6452,7 +6456,8 @@ struct AIRToAIEDirectPass
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<AIE::AIEDialect, AIEX::AIEXDialect, cf::ControlFlowDialect,
                     scf::SCFDialect, arith::ArithDialect, DLTIDialect,
-                    vector::VectorDialect, memref::MemRefDialect>();
+                    vector::VectorDialect, memref::MemRefDialect,
+                    LLVM::LLVMDialect>();
   }
   /// Several functions, each one launch of one segment, all of one name:
   /// one device holding every function's hardware and a runtime sequence per
@@ -6954,6 +6959,14 @@ struct AIRToAIEDirectPass
       return unsupported(*why);
     }
     MLIRContext *ctx = module.getContext();
+    // Computations the cores share go into functions, as air-to-aie's do: a
+    // core that runs one more than once calls it out of line, so that its
+    // frame is not part of the core's.
+    {
+      unsigned shared = 0;
+      for (auto d : module.getOps<AIE::DeviceOp>())
+        air::shareCoreComputeInDevice(d, shared);
+    }
     // A device the verifier rejects is a gap in the analysis: drop the
     // devices and leave the program to the other lowering.
     {

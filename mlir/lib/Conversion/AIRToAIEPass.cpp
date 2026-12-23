@@ -867,7 +867,7 @@ static void setInlining(func::FuncOp rep, ArrayRef<func::CallOp> calls) {
       rep.setArgAttr(i, "llvm.noalias", UnitAttr::get(ctx));
 }
 
-static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
+void shareCoreComputeInDevice(AIE::DeviceOp device, unsigned &shared) {
   SmallVector<ShareCandidate> cands;
   device.walk([&](AIE::CoreOp core) {
     SmallVector<Operation *> ops;
@@ -12286,7 +12286,9 @@ public:
       return;
     }
     unsigned shared = 0;
-    module.walk([&](AIE::DeviceOp device) { shareInDevice(device, shared); });
+    module.walk([&](AIE::DeviceOp device) {
+      shareCoreComputeInDevice(device, shared);
+    });
   }
 
   // Packet-flow id tracking.
