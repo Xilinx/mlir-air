@@ -8059,6 +8059,18 @@ private:
         herds.insert(x->getParentOfType<air::HerdOp>());
     if (herds.size() != 1)
       return false;
+    // A core loop holding transfers of both interleaves them (a causal
+    // attention's K and V blocks, in each of two loops one after the other):
+    // the two are not each a loop's of their own.
+    {
+      llvm::SmallPtrSet<Operation *, 4> aLoops;
+      for (air::ChannelInterface x : coreOps(chan_a))
+        if (auto l = x->getParentOfType<scf::ForOp>())
+          aLoops.insert(l);
+      for (air::ChannelInterface y : coreOps(chan_b))
+        if (auto l = y->getParentOfType<scf::ForOp>(); l && aLoops.count(l))
+          return false;
+    }
     for (air::ChannelInterface x : coreOps(chan_a))
       for (air::ChannelInterface y : coreOps(chan_b)) {
         auto lx = x->getParentOfType<scf::ForOp>();
