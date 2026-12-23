@@ -2722,13 +2722,15 @@ static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
     }
   });
 
-  // A write after the copy in a loop around both, with the allocation outside
-  // the loop, reaches the copy in the next trip: a value carried in the buffer
-  // from one trip to the next.
+  // A write after the copy in a sequential loop around both, with the
+  // allocation outside the loop, reaches the copy in the next trip: a value
+  // carried in the buffer from one trip to the next. The iterations of a
+  // parallel loop (scf.forall, scf.parallel) do not pass values to each other
+  // through memory.
   for (Operation *loop = beforeOp->getParentOp();
        writeCount <= 1 && loop && !loop->isAncestor(allocOp);
        loop = loop->getParentOp()) {
-    if (!isa<LoopLikeOpInterface>(loop))
+    if (!isa<scf::ForOp, scf::WhileOp, affine::AffineForOp>(loop))
       continue;
     loop->walk([&](Operation *op) {
       if (op != loop && writesToAlloc(op) &&

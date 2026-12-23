@@ -282,3 +282,33 @@ func.func @test_copy_of_buffer_allocated_in_loop(%x: memref<8xf32, 2>) {
   }
   return
 }
+
+// -----
+
+// The iterations of an scf.forall do not pass values through memory: each
+// reads its part of the output before it writes it back, and that read is of
+// the buffer as left before the loop, so it still becomes a fill.
+// CHECK-LABEL: @test_copy_in_forall_of_part_written_back
+// CHECK: scf.forall
+// CHECK: %[[T:.*]] = memref.alloc() : memref<64xf32, 2>
+// CHECK-NOT: memref.copy %{{.*}}, %[[T]]
+// CHECK: linalg.fill ins(%{{.*}} : f32) outs(%[[T]] : memref<64xf32, 2>)
+// CHECK: memref.copy %[[T]], %{{.*}}
+func.func @test_copy_in_forall_of_part_written_back(%x: memref<64xf32, 2>) {
+  %zero = arith.constant 0.0 : f32
+  %out = memref.alloc() : memref<256xf32, 1>
+  linalg.fill ins(%zero : f32) outs(%out : memref<256xf32, 1>)
+  scf.forall (%i) in (4) {
+    %off = affine.apply affine_map<(d0) -> (d0 * 64)>(%i)
+    %part = memref.subview %out[%off] [64] [1] : memref<256xf32, 1> to memref<64xf32, strided<[1], offset: ?>, 1>
+    %t = memref.alloc() : memref<64xf32, 2>
+    memref.copy %part, %t : memref<64xf32, strided<[1], offset: ?>, 1> to memref<64xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<64xf32, 2>) outs(%t : memref<64xf32, 2>) {
+    ^bb0(%in: f32, %o: f32):
+      %0 = arith.addf %in, %o : f32
+      linalg.yield %0 : f32
+    }
+    memref.copy %t, %part : memref<64xf32, 2> to memref<64xf32, strided<[1], offset: ?>, 1>
+  }
+  return
+}
