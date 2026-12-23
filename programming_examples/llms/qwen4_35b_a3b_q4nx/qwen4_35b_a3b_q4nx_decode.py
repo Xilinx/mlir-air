@@ -491,7 +491,7 @@ def build_module(waves):
                     # ---- gate: DeltaNet norm and sigmoid gate, or the
                     # attention's sigmoid gate
                     gtc = types.SimpleNamespace(GATE_AT=GATE_AT, RG_Z=RG_Z, HD=HD)
-                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), GATE, k=K)
 
                     # ---- the attention layer's q, k, v projections, as the
                     # array gives them, to the host (it norms and ropes them)

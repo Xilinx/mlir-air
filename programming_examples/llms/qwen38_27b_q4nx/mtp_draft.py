@@ -50,6 +50,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from rms_core import moe_rms_norm, residual_add  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -87,7 +88,6 @@ def build_module(maxl):
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     o_nat = k_("attn_kv_q36", "o_natural")
-    z_rd, gsig = k_("gate", "z_round", [i32]), k_("gate", "gate_sigmoid", [i32])
 
     arr = MvmArray(
         row_block=G.RB,
@@ -356,21 +356,19 @@ def build_module(maxl):
                     for c, (col, row) in enumerate(A.CU_LOC):
                         unit(c, col, row)
 
-                    with air.herd(
-                        [range(1)], name="gate", shape=(1,), at=G.GATE_AT
-                    ) as h:
+                    with DL.herd("gate", G.GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            z = air.alloc([DQ], bf16, scope=p)
-                            on = air.alloc([DQ], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            z = air.alloc([DQ], bf16, scope=p, vector=16)
+                            on = air.alloc([DQ], bf16, scope=p, vector=16)
                             for j in air.sequential(0, A.RG_G):
                                 arr.out_y.get(u, indices=[0, GATE])
-                                z_rd(z, u, j)
+                                GG.z_round(z, u, j)
                             o_gate.get(on)
-                            gsig(on, z, on, DQ)
+                            GG.gate_sigmoid(on, z, on)
                             to_asm.put(on)
 
                     with DL.herd("glu", G.GLU_AT, rounding_mode="downward") as h:
@@ -433,8 +431,6 @@ def fc_input(w, h, tok, norms):
 
 def compile_mtp(maxl):
     """Kernels and the head's ELF, built in cwd; (artifact, params.txt)."""
-    for k in ("gate",):
-        common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
     art = XRTBackend(instance_name="mtp", output_format="elf").compile(

@@ -9,6 +9,7 @@ from air import api as air
 from air.api import bf16, f32
 
 from ..decode.layer import herd, l2, wave_loop
+from . import gate as GG
 
 
 def state_memtile(seg, ngw, g, chans):
@@ -104,29 +105,44 @@ def conv_core(arr, ngw, g, ab_sh, chans, k, dest):
                     kvq_ch.put(kvq, indices=[0])
 
 
-def gate_core(arr, pw, ngw, g, dq, chans, k, dest):
+def gate_core(arr, pw, ngw, g, dq, chans, dest, k=None):
     """Per layer: z from the array, then the DeltaNet norm and SiLU gate (GDN
-    layers) or the sigmoid gate (attention layers) on the mixer output."""
+    layers) or the sigmoid gate (attention layers) on the mixer output. `k`:
+    a model's own kernels (z_rd, dn, gsilu, gsig) instead of gate.py's, which
+    round downward."""
     o_in, to_asm = chans
-    with herd("gate", g.GATE_AT) as h:
+    with herd("gate", g.GATE_AT, rounding_mode=None if k else "downward") as h:
 
         @h.body
         def _(tx):
             p = h.private()
-            u = air.alloc([arr.round], bf16, scope=p)
-            z = air.alloc([dq], bf16, scope=p)
-            wn = air.alloc([g.HD], bf16, scope=p)
-            o = air.alloc([dq], bf16, scope=p)
-            on = air.alloc([dq], bf16, scope=p)
+            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+            z = air.alloc([dq], bf16, scope=p, vector=16)
+            wn = air.alloc([g.HD], bf16, scope=p, vector=16)
+            o = air.alloc([dq], bf16, scope=p, vector=16)
+            on = air.alloc([dq], bf16, scope=p, vector=16)
+            if k is None:
+                acc = air.alloc([16], f32, scope=p, vector=16)
+                st = air.alloc([16], f32, scope=p, vector=16)
             for j in wave_loop(pw):
                 for jj in air.sequential(0, g.RG_Z):
                     arr.out_y.get(u, indices=[0, dest])
-                    k.z_rd(z, u, jj)
+                    if k:
+                        k.z_rd(z, u, jj)
+                    else:
+                        GG.z_round(z, u, jj)
                 o_in.get(wn)
                 o_in.get(o)
                 with air.ops.branch(j < ngw):
-                    k.dn(on, o, wn)
-                    k.gsilu(on, z, on, dq)
+                    if k:
+                        k.dn(on, o, wn)
+                        k.gsilu(on, z, on, dq)
+                    else:
+                        GG.dn_norm_rhv(on, o, wn, acc, st)
+                        GG.gate_silu(on, z, on)
                 with air.ops.branch(j >= ngw):
-                    k.gsig(on, z, o, dq)
+                    if k:
+                        k.gsig(on, z, o, dq)
+                    else:
+                        GG.gate_sigmoid(on, z, o)
                 to_asm.put(on)

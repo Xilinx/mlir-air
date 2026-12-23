@@ -97,10 +97,6 @@ def build_module(waves, maxl):
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    z_rd = k_("gate", "z_round", [i32])
-    dn = k_("gate", "dn_norm_rhv")
-    gsilu = k_("gate", "gate_silu", [i32])
-    gsig = k_("gate", "gate_sigmoid", [i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
@@ -112,10 +108,6 @@ def build_module(waves, maxl):
         conv_k=conv_k,
         l2n=l2n,
         pack=pack,
-        z_rd=z_rd,
-        dn=dn,
-        gsilu=gsilu,
-        gsig=gsig,
     )
 
     arr = MvmArray(
@@ -324,7 +316,7 @@ def build_module(waves, maxl):
                         step_core(r)
 
                     # ---- gate: DeltaNet norm and SiLU gate, or sigmoid gate
-                    GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), GATE)
 
                     # ---- RoPE (attention layers)
                     with herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as h:
@@ -657,7 +649,7 @@ def compile_all(waves, maxl):
     """Kernels, the layers' ELF here and the LM head's in lm/."""
     import lm_head as LM
 
-    for k in ("gate", "gdn_prep"):
+    for k in ("gdn_prep",):
         common.compile_kernel(k)
     common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max

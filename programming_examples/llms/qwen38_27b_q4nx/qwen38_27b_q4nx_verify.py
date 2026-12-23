@@ -65,6 +65,7 @@ from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from rms_core import rms_apply, rms_inv  # noqa: E402
 from rope import rope_weights  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
@@ -113,10 +114,6 @@ def build_module(waves, maxl):
     ab_zero2 = k_("gdn_prep2", "ab_zero2")
     ab_mvm2 = k_("gdn_prep2", "ab_mvm2", [i32, i32, i32])
     ab_act2 = k_("gdn_prep2", "ab_activate2")
-    z_rd2 = k_("gate2", "z_round2", [i32, i32])
-    dn = k_("gate2", "dn_norm_rhv")
-    gsilu = k_("gate2", "gate_silu_tz", [i32, i32])
-    gsig = k_("gate2", "gate_sigmoid_tz", [i32, i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
@@ -441,20 +438,22 @@ def build_module(waves, maxl):
                         step_core(r)
 
                     # ---- gate: each token's mixer output gated into z
-                    with herd("gate", G.GATE_AT) as h:
+                    with herd("gate", G.GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([rnd], bf16, scope=p)
-                            z = air.alloc([2 * DQ], bf16, scope=p)
-                            wn = air.alloc([HD], bf16, scope=p)
-                            o = air.alloc([DQ], bf16, scope=p)
-                            on = air.alloc([DQ], bf16, scope=p)
+                            u = air.alloc([rnd], bf16, scope=p, vector=16)
+                            z = air.alloc([2 * DQ], bf16, scope=p, vector=16)
+                            wn = air.alloc([HD], bf16, scope=p, vector=16)
+                            o = air.alloc([DQ], bf16, scope=p, vector=16)
+                            on = air.alloc([DQ], bf16, scope=p, vector=16)
+                            acc = air.alloc([16], f32, scope=p, vector=16)
+                            st = air.alloc([16], f32, scope=p, vector=16)
                             for j in wave_loop(pw):
                                 for jj in air.sequential(0, G.RG_Z):
                                     arr.out_y.get(u, indices=[0, GATE])
-                                    z_rd2(z, u, jj, DQ)
+                                    GG.z_round2(z, u, jj)
                                 for t in range(2):
                                     for r in range(R):
                                         o_in.get(o[r * NV * 32 : (r + 1) * NV * 32])
@@ -462,11 +461,11 @@ def build_module(waves, maxl):
                                     # the norm in every layer (unused in an
                                     # attention layer): wn used only in a
                                     # branch would never be handed back
-                                    dn(on, o, wn)
+                                    GG.dn_norm_rhv(on, o, wn, acc, st)
                                     with air.ops.branch(j < ngw):
-                                        gsilu(z, on, DQ, t)
+                                        GG.gate_silu_tz(z, on, t)
                                     with air.ops.branch(j >= ngw):
-                                        gsig(z, o, DQ, t)
+                                        GG.gate_sigmoid_tz(z, o, t)
                                 to_asm.put(z)
                                 if dbg_z is not None:
                                     dbg_z.put(z)
@@ -746,7 +745,7 @@ def layer_weights2(w, l):
 
 def compile_all(maxl):
     """Kernels and the verify ELF (one wave), here."""
-    for k in ("gdn_prep2", "gate2"):
+    for k in ("gdn_prep2",):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

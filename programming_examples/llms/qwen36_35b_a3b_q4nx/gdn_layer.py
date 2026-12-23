@@ -61,6 +61,7 @@ from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 import moe_block  # noqa: E402
 
@@ -120,8 +121,6 @@ def build_module():
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    dn = k_("gate", "dn_norm_rhv")
-    z_rd, gsilu = k_("gate", "z_round", [i32]), k_("gate", "gate_silu", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -380,32 +379,34 @@ def build_module():
                                 s_out.put(so, indices=[tx, ty])
                             o_ch.put(o, indices=[tx, ty])
 
-                    with air.herd([range(1)], name="dn", shape=(1,), at=DN_AT) as h:
+                    with DL.herd("dn", DN_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            w = air.alloc([HD], bf16, scope=p)
-                            o = air.alloc([R * NV * 32], bf16, scope=p)
-                            y = air.alloc([DV], bf16, scope=p)
+                            w = air.alloc([HD], bf16, scope=p, vector=16)
+                            o = air.alloc([R * NV * 32], bf16, scope=p, vector=16)
+                            y = air.alloc([DV], bf16, scope=p, vector=16)
+                            acc = air.alloc([16], f32, scope=p, vector=16)
+                            st = air.alloc([16], f32, scope=p, vector=16)
                             to_dn.get(w)
                             to_dn.get(o)
-                            dn(y, o, w)
+                            GG.dn_norm_rhv(y, o, w, acc, st)
                             dn_ch.put(y)
 
-                    with air.herd([range(1)], name="gate", shape=(1,), at=GATE_AT) as h:
+                    with DL.herd("gate", GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            z = air.alloc([DV], bf16, scope=p)
-                            on = air.alloc([DV], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            z = air.alloc([DV], bf16, scope=p, vector=16)
+                            on = air.alloc([DV], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_Z):
                                 arr.out_y.get(u, indices=[0, GATE])
-                                z_rd(z, u, j)
+                                GG.z_round(z, u, j)
                             dn_ch.get(on)
-                            gsilu(on, z, on, DV)
+                            GG.gate_silu(on, z, on)
                             to_asm.put(on)
 
                     with DL.herd("router", ROUTER_AT, rounding_mode="downward") as h:
@@ -572,7 +573,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("gdn_prep", "gate"):
+    for k in ("gdn_prep",):
         common.compile_kernel(k)
 
     from reference import Reference, rmsnorm, t

@@ -51,6 +51,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from gdn_layer import (  # noqa: E402
     BB,
     CB,
@@ -117,7 +118,6 @@ def build_module(L):
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv", "attn_kv_blk", [i32, i32])
     fin = k_("attn_kv", "attn_kv_fin")
-    z_rd, gsig = k_("gate", "z_round", [i32]), k_("gate", "gate_sigmoid", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -393,19 +393,19 @@ def build_module(L):
                     for c, (col, row) in enumerate(CU_LOC):
                         unit(c, col, row)
 
-                    with air.herd([range(1)], name="gate", shape=(1,), at=GATE_AT) as h:
+                    with DL.herd("gate", GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            z = air.alloc([DQ], bf16, scope=p)
-                            on = air.alloc([DQ], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            z = air.alloc([DQ], bf16, scope=p, vector=16)
+                            on = air.alloc([DQ], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_G):
                                 arr.out_y.get(u, indices=[0, GATE])
-                                z_rd(z, u, j)
+                                GG.z_round(z, u, j)
                             o_gate.get(on)
-                            gsig(on, z, on, DQ)
+                            GG.gate_sigmoid(on, z, on)
                             to_asm.put(on)
 
                     with DL.herd("glu", GLU_AT, rounding_mode="downward") as h:
@@ -466,8 +466,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("gate",):
-        common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv"):
         common.compile_kernel(k, engine=True)
 
