@@ -4075,176 +4075,216 @@ std::optional<std::string> Lowering::place() {
   llvm::stable_sort(groups, [&](unsigned a, unsigned b) {
     return groupEnds[a].size() > groupEnds[b].size();
   });
-  for (unsigned g : groups) {
-    SmallVector<unsigned> &bufs = groupBufs[g];
-    int64_t bytes = 0;
-    for (unsigned b : bufs) {
-      auto t = cast<MemRefType>(m.l2bufs[b].alloc.getType());
-      bytes += t.getNumElements() * t.getElementTypeBitWidth() / 8;
-    }
-    // Preferred column: the mean column of the cores at the other ends.
-    int64_t sum = 0, n = 0;
-    for (StringRef k : groupEnds[g]) {
+  // Short of room: buffers filled from several channels and drained once
+  // pass the buffer along a chain of locks instead, the fills in turn, as
+  // air-to-aie's do; the drain needs no sync BDs. Likewise buffers filled
+  // once and sent once on each of several channels, the sends in turn.
+  // Whether any buffer changed.
+  auto economize = [&](ArrayRef<unsigned> bufList,
+                       ArrayRef<StringRef> endList) {
+    bool any = false;
+    // Buffers filled once and sent once on each of several channels.
+    auto drainOnce = [&](const L2Buf &lb) {
+      return lb.drainPairs && !lb.fillPairs && lb.fills == 1 &&
+             llvm::all_of(lb.pairs, [](auto &p) { return p.second == 1; });
+    };
+    // Their sends in turn: each channel takes the same turn in all of
+    // them, or two channels could each wait for the other.
+    llvm::StringMap<int> turn;
+    bool sameTurns = true;
+    for (StringRef k : endList) {
       L2End &e = m.l2ends[k];
-      for (StringRef o : partners[k]) {
-        auto &ports = e.fill ? m.src : m.dst;
-        if (auto it = ports.find(o); it != ports.end()) {
-          sum += it->second.col;
-          ++n;
-        }
+      if (e.fill)
+        continue;
+      for (L2Op &o : e.ops)
+        if (drainOnce(m.l2bufs[o.first]))
+          sameTurns &= turn.try_emplace(e.sub, o.k).first->second == o.k;
+    }
+    for (unsigned b : bufList) {
+      L2Buf &lb = m.l2bufs[b];
+      if (lb.fillPairs && !lb.drainPairs && lb.drains == 1) {
+        lb.chain = true;
+        lb.fillPairs = false;
+        lb.pairs.clear();
+        any = true;
+      } else if (sameTurns && drainOnce(lb)) {
+        lb.drainChain = true;
+        lb.drainPairs = false;
+        lb.pairs.clear();
+        any = true;
       }
     }
-    int pref = n ? (int)((sum + n / 2) / n) : m.herds.front().col;
-    // A column the program pins a buffer to (air.memtile_col) comes first.
-    SmallVector<int> order = byDistance(pref);
-    for (unsigned b : bufs)
-      if (auto pin = m.l2bufs[b].alloc->getAttrOfType<IntegerAttr>(
-              air::attrs::MemtileCol)) {
-        int pc = pin.getInt();
-        if (pc >= 0 && pc < cols && tm.isMemTile(pc, memRow)) {
-          llvm::erase(order, pc);
-          order.insert(order.begin(), pc);
-          break;
-        }
-      }
-    // The group on memtile `c`, its ends on the free channels whose BD pools
-    // have the most room; with `repack`, the column's earlier ends too.
-    auto tryColumn = [&](int c, bool repack) {
-      MemUse u = mu[c];
-      if (u.bytes + bytes > (int64_t)tm.getMemTileSize())
-        return false;
-      u.bytes += bytes;
+    return any;
+  };
+  // Two passes: first each group the program pins to a column
+  // (air.memtile_col) on that column alone, then the rest, nearest first. A
+  // pinned group that spills over takes its room only after every pin has
+  // had its own column.
+  llvm::DenseSet<unsigned> done;
+  for (int pass = 0; pass < 2; ++pass)
+    for (unsigned g : groups) {
+      if (done.contains(g))
+        continue;
+      SmallVector<unsigned> &bufs = groupBufs[g];
+      int64_t bytes = 0;
       for (unsigned b : bufs) {
-        L2Buf &lb = m.l2bufs[b];
-        u.locks +=
-            lb.sink    ? lb.sinkSubs
-            : lb.chain ? lb.fills + 1
-            : lb.drainChain
-                ? lb.drains + 1
-                : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
+        auto t = cast<MemRefType>(m.l2bufs[b].alloc.getType());
+        bytes += t.getNumElements() * t.getElementTypeBitWidth() / 8;
       }
-      if (u.locks > tm.getNumLocks(c, memRow))
-        return false;
-      SmallVector<StringRef> ends(groupEnds[g]);
-      if (repack) {
-        u.s2mm = mu0[c].s2mm;
-        u.mm2s = mu0[c].mm2s;
-        u.bds = mu0[c].bds;
-        for (auto &[k, e] : m.l2ends)
-          if (e.mem == c)
-            ends.push_back(k);
-      }
-      // Ends with the most BDs first.
-      llvm::stable_sort(ends, [&](StringRef a, StringRef b) {
-        return bdCount(m.l2ends[a]) > bdCount(m.l2ends[b]);
-      });
-      SmallVector<std::pair<StringRef, int>> chans;
-      for (StringRef k : ends) {
+      // Preferred column: the mean column of the cores at the other ends.
+      int64_t sum = 0, n = 0;
+      for (StringRef k : groupEnds[g]) {
         L2End &e = m.l2ends[k];
-        unsigned &busy = e.fill ? u.s2mm : u.mm2s;
-        auto dir = e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S;
-        unsigned need = bdCount(e);
-        int best = -1;
-        int64_t bestRoom = -1;
-        for (int ch = 0; ch < 6; ++ch) {
-          if (busy & (1u << ch))
-            continue;
-          uint32_t pool = tm.getBdPoolId(c, memRow, ch, dir);
-          int64_t room =
-              (int64_t)tm.getNumBDsInPool(c, memRow, pool) - u.bds[pool] - need;
-          if (room >= 0 && room > bestRoom) {
-            best = ch;
-            bestRoom = room;
+        for (StringRef o : partners[k]) {
+          auto &ports = e.fill ? m.src : m.dst;
+          if (auto it = ports.find(o); it != ports.end()) {
+            sum += it->second.col;
+            ++n;
           }
         }
-        if (best < 0)
-          return false;
-        busy |= 1u << best;
-        u.bds[tm.getBdPoolId(c, memRow, best, dir)] += need;
-        chans.push_back({k, best});
       }
-      mu[c] = u;
+      int pref = n ? (int)((sum + n / 2) / n) : m.herds.front().col;
+      // A column the program pins a buffer to (air.memtile_col) comes first.
+      SmallVector<int> order = byDistance(pref);
+      int pinCol = -1;
       for (unsigned b : bufs)
-        m.l2bufs[b].mem = c;
-      for (auto &[k, ch] : chans) {
-        L2End &e = m.l2ends[k];
-        e.mem = c;
-        e.ch = ch;
-        (e.fill ? m.dst : m.src)[e.sub] = Port{c, memRow, ch};
-      }
-      return true;
-    };
-    bool placed = false;
-    for (int attempt = 0; attempt < 2 && !placed; ++attempt) {
-      // Short of room: buffers filled from several channels and drained
-      // once pass the buffer along a chain of locks instead, the fills in
-      // turn, as air-to-aie's do; the drain needs no sync BDs.
-      if (attempt) {
-        bool any = false;
-        // Buffers filled once and sent once on each of several channels.
-        auto drainOnce = [&](const L2Buf &lb) {
-          return lb.drainPairs && !lb.fillPairs && lb.fills == 1 &&
-                 llvm::all_of(lb.pairs, [](auto &p) { return p.second == 1; });
-        };
-        // Their sends in turn: each channel takes the same turn in all of
-        // them, or two channels could each wait for the other.
-        llvm::StringMap<int> turn;
-        bool sameTurns = true;
-        for (StringRef k : groupEnds[g]) {
-          L2End &e = m.l2ends[k];
-          if (e.fill)
-            continue;
-          for (L2Op &o : e.ops)
-            if (drainOnce(m.l2bufs[o.first]))
-              sameTurns &= turn.try_emplace(e.sub, o.k).first->second == o.k;
+        if (auto pin = m.l2bufs[b].alloc->getAttrOfType<IntegerAttr>(
+                air::attrs::MemtileCol)) {
+          int pc = pin.getInt();
+          if (pc >= 0 && pc < cols && tm.isMemTile(pc, memRow)) {
+            llvm::erase(order, pc);
+            order.insert(order.begin(), pc);
+            pinCol = pc;
+            break;
+          }
         }
+      // The group on memtile `c`, its ends on the free channels whose BD pools
+      // have the most room; with `repack`, the column's earlier ends too.
+      auto tryColumn = [&](int c, bool repack) {
+        MemUse u = mu[c];
+        if (u.bytes + bytes > (int64_t)tm.getMemTileSize())
+          return false;
+        u.bytes += bytes;
         for (unsigned b : bufs) {
           L2Buf &lb = m.l2bufs[b];
-          if (lb.fillPairs && !lb.drainPairs && lb.drains == 1) {
-            lb.chain = true;
-            lb.fillPairs = false;
-            lb.pairs.clear();
-            any = true;
-          } else if (sameTurns && drainOnce(lb)) {
-            lb.drainChain = true;
-            lb.drainPairs = false;
-            lb.pairs.clear();
-            any = true;
-          }
+          u.locks +=
+              lb.sink    ? lb.sinkSubs
+              : lb.chain ? lb.fills + 1
+              : lb.drainChain
+                  ? lb.drains + 1
+                  : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
         }
-        if (!any)
-          break;
+        if (u.locks > tm.getNumLocks(c, memRow))
+          return false;
+        SmallVector<StringRef> ends(groupEnds[g]);
+        if (repack) {
+          u.s2mm = mu0[c].s2mm;
+          u.mm2s = mu0[c].mm2s;
+          u.bds = mu0[c].bds;
+          for (auto &[k, e] : m.l2ends)
+            if (e.mem == c)
+              ends.push_back(k);
+        }
+        // Ends with the most BDs first.
+        llvm::stable_sort(ends, [&](StringRef a, StringRef b) {
+          return bdCount(m.l2ends[a]) > bdCount(m.l2ends[b]);
+        });
+        SmallVector<std::pair<StringRef, int>> chans;
+        for (StringRef k : ends) {
+          L2End &e = m.l2ends[k];
+          unsigned &busy = e.fill ? u.s2mm : u.mm2s;
+          auto dir =
+              e.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S;
+          unsigned need = bdCount(e);
+          int best = -1;
+          int64_t bestRoom = -1;
+          for (int ch = 0; ch < 6; ++ch) {
+            if (busy & (1u << ch))
+              continue;
+            uint32_t pool = tm.getBdPoolId(c, memRow, ch, dir);
+            int64_t room = (int64_t)tm.getNumBDsInPool(c, memRow, pool) -
+                           u.bds[pool] - need;
+            if (room >= 0 && room > bestRoom) {
+              best = ch;
+              bestRoom = room;
+            }
+          }
+          if (best < 0)
+            return false;
+          busy |= 1u << best;
+          u.bds[tm.getBdPoolId(c, memRow, best, dir)] += need;
+          chans.push_back({k, best});
+        }
+        mu[c] = u;
+        for (unsigned b : bufs)
+          m.l2bufs[b].mem = c;
+        for (auto &[k, ch] : chans) {
+          L2End &e = m.l2ends[k];
+          e.mem = c;
+          e.ch = ch;
+          (e.fill ? m.dst : m.src)[e.sub] = Port{c, memRow, ch};
+        }
+        return true;
+      };
+      if (pass == 0) {
+        if (pinCol < 0)
+          continue;
+        order.assign({pinCol});
       }
+      bool placed = false;
+      for (int attempt = 0; attempt < 2 && !placed; ++attempt) {
+        if (attempt == 1 && !economize(bufs, groupEnds[g]))
+          continue;
+        for (int c : order)
+          if ((placed = tryColumn(c, false)))
+            break;
+      }
+      // Still short of room: the column's channels dealt out again, its
+      // earlier ends with this group's, the BD pools balanced over them all.
       for (int c : order)
-        if ((placed = tryColumn(c, false)))
+        if (!placed && (placed = tryColumn(c, true)))
           break;
-    }
-    // Still short of room: the column's channels dealt out again, its
-    // earlier ends with this group's, the BD pools balanced over them all.
-    for (int c : order)
-      if (!placed && (placed = tryColumn(c, true)))
-        break;
-    if (!placed) {
-      int s2mm = 0, mm2s = 0;
-      unsigned nbd = 0;
-      for (StringRef k : groupEnds[g]) {
-        (m.l2ends[k].fill ? s2mm : mm2s)++;
-        nbd += bdCount(m.l2ends[k]);
+      // Still short: the buffers already on the column take the cheaper form
+      // too, and the column is dealt out again.
+      for (int c : order) {
+        if (placed)
+          break;
+        SmallVector<unsigned> colBufs(bufs);
+        SmallVector<StringRef> colEnds(groupEnds[g]);
+        for (auto [b, lb] : llvm::enumerate(m.l2bufs))
+          if (lb.mem == c)
+            colBufs.push_back(b);
+        for (auto &[k, e] : m.l2ends)
+          if (e.mem == c)
+            colEnds.push_back(k);
+        if (economize(colBufs, colEnds))
+          placed = tryColumn(c, true);
       }
-      return "memtile buffers do not fit (" + std::to_string(bufs.size()) +
-             " buffers, " + std::to_string(bytes) + " bytes, " +
-             std::to_string(s2mm) + "+" + std::to_string(mm2s) + " channels, " +
-             std::to_string(nbd) + " BDs:" +
-             [&] {
-               std::string ends;
-               for (StringRef k : groupEnds[g])
-                 ends += " @" + m.l2ends[k].sub + "#" +
-                         std::to_string(bdCount(m.l2ends[k]));
-               return ends;
-             }() +
-             ")";
+      if (placed)
+        done.insert(g);
+      else if (pass == 0)
+        continue;
+      if (!placed) {
+        int s2mm = 0, mm2s = 0;
+        unsigned nbd = 0;
+        for (StringRef k : groupEnds[g]) {
+          (m.l2ends[k].fill ? s2mm : mm2s)++;
+          nbd += bdCount(m.l2ends[k]);
+        }
+        return "memtile buffers do not fit (" + std::to_string(bufs.size()) +
+               " buffers, " + std::to_string(bytes) + " bytes, " +
+               std::to_string(s2mm) + "+" + std::to_string(mm2s) +
+               " channels, " + std::to_string(nbd) + " BDs:" +
+               [&] {
+                 std::string ends;
+                 for (StringRef k : groupEnds[g])
+                   ends += " @" + m.l2ends[k].sub + "#" +
+                           std::to_string(bdCount(m.l2ends[k]));
+                 return ends;
+               }() +
+               ")";
+      }
     }
-  }
 
   // Shim ends: the column of the memtile at the other end, or the nearest.
   // Packet streams may share a channel; when the channels run out, they
