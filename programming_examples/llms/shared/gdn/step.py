@@ -137,7 +137,9 @@ def _step(si, so, kvq, out, *rest):
 def gdn_step_h(si, so, kvq, out, chunk, h, scratch):
     """The step of head h into out[32 h ..]; kvq: the head's [k, alpha | v,
     beta | q] slots as an i8 buffer of 6 SLOT bytes; si, so: [DK][VC] float32
-    (32-lane buffers); scratch: a Scratch."""
+    (32-lane buffers); scratch: a Scratch. Its bf16 roundings are the
+    herd's: a herd rounding downward gives FastFlowLM's (gdn_decode.o's)
+    state and output bits."""
     _step(si, so, kvq, out, *scratch.buffers(), chunk, VC * h)
 
 
