@@ -120,7 +120,13 @@ static void breakBranchRelays(ModuleOp module) {
       for (Region &r : sw.getCaseRegions())
         regions.push_back(&r);
       regions.push_back(&sw.getDefaultRegion());
-      for (Region *r : regions) {
+      // (the channels each block sends on)
+      SmallVector<llvm::StringSet<>> sendsOn(regions.size());
+      for (unsigned i = 0; i < regions.size(); ++i)
+        regions[i]->walk(
+            [&](air::ChannelPutOp p) { sendsOn[i].insert(p.getChanName()); });
+      for (unsigned ri = 0; ri < regions.size(); ++ri) {
+        Region *r = regions[ri];
         if (r->empty())
           continue;
         llvm::DenseSet<Value> got;
@@ -128,8 +134,13 @@ static void breakBranchRelays(ModuleOp module) {
         SmallVector<air::ChannelPutOp> puts;
         r->walk([&](air::ChannelPutOp p) {
           auto ty = dyn_cast<MemRefType>(p.getMemref().getType());
+          // (only a channel another block sends on too needs one buffer
+          // for both)
+          bool elsewhere = false;
+          for (unsigned j = 0; j < sendsOn.size(); ++j)
+            elsewhere |= j != ri && sendsOn[j].contains(p.getChanName());
           if (got.contains(p.getMemref()) && ty && ty.hasStaticShape() &&
-              ty.getLayout().isIdentity())
+              ty.getLayout().isIdentity() && elsewhere)
             puts.push_back(p);
         });
         // (a buffer per channel and type: the block's sends on a channel
@@ -364,6 +375,17 @@ std::optional<int64_t> evalIndex(Value v, const Env &env) {
     if (isa<arith::DivSIOp, arith::DivUIOp>(d))
       return *a / *b;
     return *a % *b;
+  }
+  if (isa<arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp, arith::MaxUIOp>(d)) {
+    auto a = evalIndex(d->getOperand(0), env);
+    auto b = evalIndex(d->getOperand(1), env);
+    if (!a || !b)
+      return std::nullopt;
+    // (unsigned: both taken as unsigned)
+    if (isa<arith::MinUIOp, arith::MaxUIOp>(d) && (*a < 0 || *b < 0))
+      return std::nullopt;
+    return isa<arith::MinSIOp, arith::MinUIOp>(d) ? std::min(*a, *b)
+                                                  : std::max(*a, *b);
   }
   return std::nullopt;
 }
@@ -1216,7 +1238,8 @@ BlockArgument funcArgOf(Value v) {
 /// `v` as `scale * a + addend` of a function argument `a`, through casts,
 /// adds and multiplies by values known here and the hierarchy operands it is
 /// tied to; null if it is not of that form.
-BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend) {
+BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend,
+                              const Env &env = Env()) {
   scale = 1;
   addend = 0;
   while (true) {
@@ -1239,7 +1262,7 @@ BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend) {
       // Linear in its one operand not known here.
       Value x;
       for (Value o : ap.getMapOperands())
-        if (!evalIndex(o, Env())) {
+        if (!evalIndex(o, env)) {
           if (x)
             return nullptr;
           x = o;
@@ -1260,8 +1283,8 @@ BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend) {
       continue;
     }
     if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(d)) {
-      auto l = evalIndex(d->getOperand(0), Env());
-      auto r = evalIndex(d->getOperand(1), Env());
+      auto l = evalIndex(d->getOperand(0), env);
+      auto r = evalIndex(d->getOperand(1), env);
       if (l.has_value() == r.has_value())
         return nullptr;
       int64_t k = l ? *l : *r;
@@ -3008,6 +3031,46 @@ std::optional<std::string> Lowering::analyzeCores() {
           for (Block *blk : blocks)
             for (auto [i, o] : llvm::enumerate(flats[blk]))
               pos[o] = {blk, i};
+          // Other channels' gets and puts on a slot of this ring: the slot
+          // passes between them in turn, each ring with its own lock pair,
+          // as air-to-aie's do.
+          // A buffer several channels move, in turn: each ring takes it at
+          // its own transfers, and the core's uses between them rely on
+          // the program's order, as with air-to-aie.
+          // (an op in a block of a branch this tile does not take is not
+          // one)
+          auto runs = [&](Operation *u) {
+            for (Operation *q = u; q && q != herd; q = q->getParentOp()) {
+              Operation *br = q->getParentOp();
+              if (br &&
+                  isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(br))
+                if (auto tb = takenBlock(br, c.env); tb && *tb != q->getBlock())
+                  return false;
+            }
+            return true;
+          };
+          auto sharedBuf = [&](memref::AllocOp a) {
+            llvm::StringSet<> chans;
+            herd.walk([&](air::ChannelInterface g) {
+              if (isa<air::ChannelGetOp, air::ChannelPutOp>(g) &&
+                  !isCascade(g) && allocOf(g.getMemref()) == a && runs(g))
+                chans.insert(g.getChanName());
+            });
+            return chans.size() > 1;
+          };
+          auto othersInto = [&](memref::AllocOp a) {
+            SmallVector<Operation *> gs;
+            StringRef own =
+                cast<air::ChannelInterface>(r.ops.front()).getChanName();
+            herd.walk([&](air::ChannelInterface g) {
+              if (!llvm::is_contained(r.ops, g.getOperation()) &&
+                  isa<air::ChannelGetOp, air::ChannelPutOp>(g) &&
+                  g.getChanName() != own && !isCascade(g) &&
+                  allocOf(g.getMemref()) == a && runs(g))
+                gs.push_back(g);
+            });
+            return gs;
+          };
           // The uses of each slot, as (block, position) of their top-level op.
           llvm::DenseMap<Operation *, SmallVector<std::pair<Block *, unsigned>>>
               usesOf;
@@ -3072,6 +3135,19 @@ std::optional<std::string> Lowering::analyzeCores() {
                   if (!r.fill && loop && isa<scf::ForOp>(loop) && at &&
                       loop->isBeforeInBlock(at) && reads)
                     continue;
+                  // A fill's slot the core reuses after the loop the gets
+                  // are in, up to a send of it: the send's ring takes it
+                  // before the loop, as air-to-aie's does.
+                  if (r.fill && loop && isa<scf::ForOp>(loop) && at &&
+                      loop->isBeforeInBlock(at) &&
+                      llvm::any_of(
+                          loop->getBlock()->getOperations(), [&](Operation &o) {
+                            auto put = dyn_cast<air::ChannelPutOp>(&o);
+                            return put &&
+                                   (at == &o || at->isBeforeInBlock(&o)) &&
+                                   llvm::is_contained(vs, put.getMemref());
+                          }))
+                    continue;
                   // A write before the loop a block of sends is in.
                   bool before = false;
                   for (Block *rb : blocks) {
@@ -3091,6 +3167,20 @@ std::optional<std::string> Lowering::analyzeCores() {
                   }
                   if (before)
                     continue;
+                  if (sharedBuf(a))
+                    continue;
+                  // A use after another channel's get on the slot, or before
+                  // its put, in that op's block: that ring serves it.
+                  if (llvm::any_of(othersInto(a), [&](Operation *g) {
+                        Block *gb = g->getBlock();
+                        Operation *ua = gb->findAncestorOpInBlock(*u);
+                        if (!ua || ua == g)
+                          return ua != nullptr;
+                        return isa<air::ChannelGetOp>(g)
+                                   ? g->isBeforeInBlock(ua)
+                                   : ua->isBeforeInBlock(g);
+                      }))
+                    continue;
                   return "@" + k.str() + " slot used outside its ring's block";
                 }
                 uses.push_back(pos[t]);
@@ -3102,6 +3192,18 @@ std::optional<std::string> Lowering::analyzeCores() {
           for (unsigned vi = 0; vi < r.ops.size(); ++vi) {
             auto [blk, at] = pos[r.ops[vi]];
             bound[vi] = r.fill ? flats[blk].size() : -1;
+            // (another channel's get into the slot bounds this visit too; its
+            // sends do not, as several rings may send one slot)
+            for (Operation *g : othersInto(r.bufs[vi]))
+              if (Operation *o = isa<air::ChannelGetOp>(g)
+                                     ? blk->findAncestorOpInBlock(*g)
+                                     : nullptr)
+                if (pos.count(o) && pos[o].first == blk) {
+                  if (r.fill && pos[o].second > at)
+                    bound[vi] = std::min<int>(bound[vi], pos[o].second);
+                  if (!r.fill && pos[o].second < at)
+                    bound[vi] = std::max<int>(bound[vi], pos[o].second);
+                }
             for (unsigned vj = 0; vj < r.ops.size(); ++vj) {
               if (vj == vi || r.bufs[vj] != r.bufs[vi])
                 continue;
@@ -3157,6 +3259,19 @@ std::optional<std::string> Lowering::analyzeCores() {
             for (auto u : usesOf[a]) {
               if (served.count(u))
                 continue;
+              if (sharedBuf(a))
+                continue;
+              // (after another channel's get on the slot, or before its put,
+              // in its block)
+              if (llvm::any_of(othersInto(a), [&](Operation *g) {
+                    Operation *ga = u.first->findAncestorOpInBlock(*g);
+                    if (!ga || !pos.count(ga) || pos[ga].first != u.first)
+                      return false;
+                    return isa<air::ChannelGetOp>(g)
+                               ? pos[ga].second <= u.second
+                               : pos[ga].second >= u.second;
+                  }))
+                continue;
               if (!r.fill) {
                 auto it = lastPut.find({a.getOperation(), u.first});
                 if (it != lastPut.end() && u.second > it->second)
@@ -3184,9 +3299,52 @@ std::optional<std::string> Lowering::analyzeCores() {
               continue;
             if (r.chainNext == (int)it->second)
               continue;
+            // Two channels on one slot in turn, each with its pair, where
+            // the slot is no relay: the transfers keep their own order, as
+            // with air-to-aie.
+            // (one buffer in common; a ring with others gets a pair per
+            // slot)
+            unsigned common =
+                llvm::count_if(r.slotBufs, [&](memref::AllocOp b) {
+                  return llvm::is_contained(o.slotBufs, b);
+                });
+            auto canSplit = [](Ring &x) {
+              return x.slots == 1 || (x.maxTimes == 1 && x.relayOf < 0 &&
+                                      !x.relayed && x.chainNext < 0);
+            };
+            bool ownPairs = common == 1 && canSplit(r) && canSplit(o);
+            auto split = [&]() {
+              for (Ring *x : {&r, &o})
+                if (x->slots > 1)
+                  x->perSlot = true;
+            };
+            if (r.fill && o.fill && ownPairs) {
+              split();
+              continue;
+            }
             Ring &f = r.fill ? r : o, &d = r.fill ? o : r;
             unsigned di = r.fill ? it->second : ri;
             unsigned fi = r.fill ? ri : it->second;
+            // A fill's one slot that the core reuses after the loop its
+            // gets are in and sends from there: each ring keeps its pair,
+            // the send's taking the slot before the loop, as air-to-aie's
+            // does.
+            if (f.fill != d.fill && f.slots == 1 && d.slots == 1 &&
+                f.slotBufs == d.slotBufs) {
+              Block *fb = blockOf.lookup(f.ops.front());
+              auto loop =
+                  fb ? dyn_cast<scf::ForOp>(fb->getParentOp()) : scf::ForOp();
+              if (loop &&
+                  llvm::all_of(
+                      f.ops,
+                      [&](Operation *o) { return blockOf.lookup(o) == fb; }) &&
+                  llvm::all_of(d.ops, [&](Operation *o) {
+                    Operation *a = loop->getBlock()->findAncestorOpInBlock(*o);
+                    return blockOf.lookup(o) == loop->getBlock() && a &&
+                           loop->isBeforeInBlock(a);
+                  }))
+                continue;
+            }
             // (some of the fill's slots only: those it relays)
             bool partial =
                 f.fill != d.fill && !d.perSlot && d.relayOf < 0 &&
@@ -3197,9 +3355,15 @@ std::optional<std::string> Lowering::analyzeCores() {
                 });
             if (!partial &&
                 (f.fill == d.fill || f.slots != d.slots ||
-                 !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs))))
+                 !llvm::equal(ArrayRef(f.slotBufs), ArrayRef(d.slotBufs)))) {
+              if (ownPairs) {
+                split();
+                continue;
+              }
               return "core buffer in two rings (@" + f.sub + ", @" + d.sub +
                      ")";
+            }
+            bool other = false; // a use outside the relay's windows
             // The core's own uses of the slots: each between a get and the
             // put after it, in the block they run in, while the core holds
             // the slot.
@@ -3256,10 +3420,18 @@ std::optional<std::string> Lowering::analyzeCores() {
                   if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u))
                     continue;
                   if (!llvm::is_contained(f.ops, u) &&
-                      !llvm::is_contained(d.ops, u) && !held(u))
-                    return "core buffer in two rings (@" + f.sub + ", @" +
-                           d.sub + ")";
+                      !llvm::is_contained(d.ops, u) && !held(u)) {
+                    if (!ownPairs)
+                      return "core buffer in two rings (@" + f.sub + ", @" +
+                             d.sub + ")";
+                    other = true;
+                  }
                 }
+            }
+            // (no relay: the core uses the slot between them)
+            if (other) {
+              split();
+              continue;
             }
             if (partial) {
               // The fill's slots each a lock pair: the drain frees the ones
@@ -3399,17 +3571,18 @@ std::optional<std::string> Lowering::analyzeShim() {
             }
             if (run) {
               Value len = cast<Value>(v);
-              if (outputElf) {
+              int64_t lsc, lad;
+              BlockArgument lfa = outputElf
+                                      ? affineInFuncArg(len, lsc, lad, env)
+                                      : BlockArgument();
+              if (lfa && lsc * unit > 0 && lad * unit >= 0) {
                 // A scratchpad parameter of a function argument: the BD moves
                 // `lenBase` elements plus `lenUnit` per unit of it.
-                int64_t sc, ad;
-                BlockArgument fa = affineInFuncArg(len, sc, ad);
-                if (!fa || sc * unit <= 0 || ad * unit < 0)
-                  return fail("run-time host transfer length in ELF output");
-                t.lenArg = fa.getArgNumber();
-                t.lenUnit = sc * unit;
-                t.lenBase = ad * unit;
+                t.lenArg = lfa.getArgNumber();
+                t.lenUnit = lsc * unit;
+                t.lenBase = lad * unit;
               } else {
+                // (else computed by the sequence, as air-to-aie's is)
                 IRMapping none;
                 if (failed(seqValue(len, env, nullptr, none)))
                   return fail("host transfer size not computable at run time");
@@ -3430,7 +3603,7 @@ std::optional<std::string> Lowering::analyzeShim() {
                   mt && mt.getRank() == (int64_t)ms.size() &&
                   !mt.isDynamicDim(d)) {
                 int64_t sc, ad;
-                if (BlockArgument fa = affineInFuncArg(len, sc, ad))
+                if (BlockArgument fa = affineInFuncArg(len, sc, ad, env))
                   t.lenBound = {(int64_t)fa.getArgNumber(), sc * unit,
                                 ad * unit, mt.getDimSize(d) * unit};
               }
@@ -3445,7 +3618,7 @@ std::optional<std::string> Lowering::analyzeShim() {
               // (affine in an argument, which the host keeps in range)
               Value n = cast<Value>(v);
               int64_t sc, ad;
-              BlockArgument fa = affineInFuncArg(n, sc, ad);
+              BlockArgument fa = affineInFuncArg(n, sc, ad, env);
               if (!fa || sc <= 0)
                 return fail("run-time host repeat count not affine");
               t.repArg = fa.getArgNumber();
@@ -3495,13 +3668,14 @@ std::optional<std::string> Lowering::analyzeShim() {
             Value ov = cast<Value>(offs[d]);
             int64_t sc, ad;
             if (outputElf) {
-              BlockArgument fa = affineInFuncArg(ov, sc, ad);
-              if (!fa || t.offArg >= 0)
-                return fail("host transfer offset not affine");
-              t.offArg = fa.getArgNumber();
-              t.offScale = sc * strides[skip + d];
-              total.base += ad * strides[skip + d];
-              continue;
+              BlockArgument fa = affineInFuncArg(ov, sc, ad, env);
+              if (fa && t.offArg < 0) {
+                t.offArg = fa.getArgNumber();
+                t.offScale = sc * strides[skip + d];
+                total.base += ad * strides[skip + d];
+                continue;
+              }
+              // (else computed by the sequence, as air-to-aie's is)
             }
             IRMapping none;
             if (failed(seqValue(ov, env, nullptr, none)))
