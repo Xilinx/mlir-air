@@ -24,7 +24,7 @@ all: run
 kernel:
 	@if [ ! -x "$(PEANO_INSTALL_DIR)/bin/clang" ]; then echo "Error: set PEANO_INSTALL_DIR (llvm-aie)."; exit 1; fi
 	mkdir -p $(BUILD_DIR)
-	cd $(BUILD_DIR) && $(PYTHON) $(srcdir)/gen/g2.py --case qkvq --m $(TM) --k 64 --n $(TN) --half $$(( $(TM) * $(TN) / 2 )) --ctype f32 \
+	cd $(BUILD_DIR) && $(PYTHON) $(srcdir)/gen/g2.py --m $(TM) --k 64 --n $(TN) --half $$(( $(TM) * $(TN) / 2 )) \
 		--max-bundles 3000 --sim --obj-asm gemm_stripe.s
 	$(PEANO_INSTALL_DIR)/bin/clang --target=aie2p-none-unknown-elf -c $(BUILD_DIR)/gemm_stripe.s -o $(BUILD_DIR)/gemm_stripe.o
 	$(PEANO_INSTALL_DIR)/bin/clang++ $(CXXFLAGS) -c $(srcdir)/kernels.cc -o $(BUILD_DIR)/helpers.o

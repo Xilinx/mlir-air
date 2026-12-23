@@ -3,8 +3,7 @@
 //
 // The two C-tile helpers of the generated-asm GEMM (gen/g2.py writes
 // gemm_stripe itself): clear the f32 accumulator, and cast it to bf16 in
-// place once per tile (round to nearest even, as the generated kernel's
-// conversions).
+// place once per tile (round to nearest even).
 
 #include <aie_api/aie.hpp>
 
