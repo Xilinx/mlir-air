@@ -521,13 +521,14 @@ def cast(x, dtype, signed=True):
 
     Two results of that sweep are worth knowing before using this:
 
-    * **f32 -> bf16 rounds to nearest even on npu2.** aie-standard-lowering
-      runs a core that holds such a conversion with the rounding mode set to
-      conv_even, so the cast matches numpy bit for bit, ties included
-      (test/xrt/69_cast_f32_bf16_rne, in place on two views of one buffer).
-      The sweep this list comes from ran on npu1 before that, and saw
-      rounding toward negative infinity there; npu1 has not been measured
-      again.
+    * **f32 -> bf16 rounds to nearest even on npu2 by default.** A herd that
+      leaves ``rounding_mode`` unset runs its cores, where they hold such a
+      conversion, in conv_even (aie-standard-lowering), so the cast matches
+      numpy bit for bit, ties included (test/xrt/69_cast_f32_bf16_rne, in
+      place on two views of one buffer). ``air.herd(rounding_mode=...)``
+      overrides it. The sweep this list comes from ran on npu1 before that,
+      and saw rounding toward negative infinity there; npu1 has not been
+      measured again.
     * **Narrowing between integer types is refused**, not supported-with-caveats.
       See ``_conversion_op`` below for the measurement.
 
