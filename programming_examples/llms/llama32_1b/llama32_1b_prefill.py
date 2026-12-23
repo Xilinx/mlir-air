@@ -128,44 +128,20 @@ def _bfp16_layer(config, seq_len, cpu_attn):
 
 def _compile_bfp16_layer(cache, config, seq_len):
     from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
-    from air_examples.llms.shared.builders.flash_attn_bfp16 import (
-        build_flash_attn_bfp16,
-    )
-    from air_examples.llms.shared.builders.o_ffn_bfp16 import build_o_ffn_bfp16
-    from air_examples.llms.shared.builders.qkv_bfp16 import build_qkv_bfp16
+    from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
     c = config
     kernel_objects(c.emb_dim)
-    for name, mod in (
-        (
-            "qkv_bfp16",
-            build_qkv_bfp16(seq_len, c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim),
-        ),
-        (
-            "flash_attn_bfp16",
-            build_flash_attn_bfp16(seq_len, c.n_heads, c.n_kv_heads, c.head_dim),
-        ),
-        (
-            "o_ffn",
-            build_o_ffn_bfp16(seq_len, c.emb_dim, c.hidden_dim, packed_attn=True),
-        ),
-    ):
-        instance = {"qkv_bfp16": "qkv", "flash_attn_bfp16": "flash_attn"}.get(
-            name, name
-        )
-        cache.compile_and_cache(
-            name, mod, {"verbose": cache.verbose, **_bfp16_backend(instance)}
-        )
-
-
-# qkv_bfp16 args: x, attn_norm, wqkv, lut_q, lut_k, then px, qkv (intermediates), qp, kvb, kvp (outputs)
-_QKV_STATIC, _QKV_INTER, _QKV_OUT = {1, 2, 3, 4}, {5, 6, 7, 8, 9}, [7, 8, 9]
-# o_ffn_bfp16 with packed_attn: pa, wo, x, ffn_norm, wgu0, wgu1, wd, then proj, res1, pn, ps, down, out
-_POFFN_STATIC, _POFFN_INTER, _POFFN_OUT = {1, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}, 12
+    mod = build_layer_bfp16(
+        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim
+    )
+    cache.compile_and_cache(
+        "layer_bfp16", mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
+    )
 
 
 def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
-    """Per-layer args of qkv_bfp16 and o_ffn_bfp16 (packed_attn): weights packed once on the host."""
+    """layer_bfp16's args for one layer (see its docstring): weights packed once on the host, the rest zeros."""
     from air_examples.llms.shared.builders import o_ffn_bfp16, qkv_bfp16
     from air_examples.llms.shared.builders.bfp16_parts import PS
 
@@ -174,7 +150,10 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
     lut = rope_lut_bf16[:S]
-    qkv_args = [
+    wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
+        o, lw.wo, lw.w_gate, lw.w_up, lw.w_down
+    )
+    return [
         bf(S, E),  # x (dynamic)
         np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
         qkv_bfp16.pack_weights(q, lw.wq, lw.wk, lw.wv),
@@ -185,14 +164,8 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         bf(q.NH * (S // 64) * PS),  # qp
         bf(q.NKVH * S * 2 * q.HD),  # kvb
         bf(q.NKVH * (S // 64) * 2 * PS),  # kvp
-    ]
-    wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
-        o, lw.wo, lw.w_gate, lw.w_up, lw.w_down
-    )
-    offn_args = [
-        i8(S * E * 9 // 8),  # pa (dynamic)
+        i8(S * E * 9 // 8),  # pa
         wo,
-        bf(S, E),  # x (dynamic)
         np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
         wgu0,
         wgu1,
@@ -204,55 +177,34 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         bf(S, E),  # down
         bf(S * E),  # out
     ]
-    return qkv_args, offn_args
 
 
 def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
-    """One layer on the bfp16 kernels; returns its output and fills the K / V intermediates (seq-first, bf16) that
-    the KV cache is taken from."""
+    """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates
+    (seq-first, bf16) that the KV cache is taken from."""
+    from air_examples.llms.shared.builders import layer_bfp16 as L
+
     q, o = shapes
     S = o.S
-    qkv_args, offn_args = cache._prefill_args[f"bfp16_L{layer_idx}"]
-    qkv_args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
+    args = cache._prefill_args[f"bfp16_L{layer_idx}"]
+    args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
     r = cache.load_and_run(
-        "qkv_bfp16",
-        _bfp16_backend("qkv"),
-        *qkv_args,
-        output_indices=_QKV_OUT,
-        static_input_indices=_QKV_STATIC,
-        intermediate_indices=_QKV_INTER,
-        bo_key=f"qkv_bfp16_L{layer_idx}",
+        "layer_bfp16",
+        _bfp16_backend("layer"),
+        *args,
+        output_indices=[L.KVB, L.OUT],
+        static_input_indices=L.STATIC,
+        intermediate_indices=L.INTER,
+        bo_key=f"layer_bfp16_L{layer_idx}",
         shared_nonstatic=True,
     )
-    qp, kvb, kvp = r[7], r[8], r[9]
-    blocks = np.asarray(kvb).reshape(q.NKVH, S // 64, 2, 64, q.HD)
+    blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
     seq_first = lambda p: np.ascontiguousarray(  # noqa: E731
         blocks[:, :, p].reshape(q.NKVH, S, q.HD).transpose(1, 0, 2).reshape(S, -1)
     )
     intermediates["k_roped"] = seq_first(0)
     intermediates["v"] = seq_first(1)
-    r = cache.load_and_run(
-        "flash_attn_bfp16",
-        _bfp16_backend("flash_attn"),
-        qp,
-        kvp,
-        offn_args[0],
-        output_indices=[2],
-        bo_key=f"flash_attn_bfp16_L{layer_idx}",
-    )
-    offn_args[0] = r[2]
-    offn_args[2] = qkv_args[0]
-    r = cache.load_and_run(
-        "o_ffn",
-        _bfp16_backend("o_ffn"),
-        *offn_args,
-        output_indices=[_POFFN_OUT],
-        static_input_indices=_POFFN_STATIC,
-        intermediate_indices=_POFFN_INTER,
-        bo_key=f"o_ffn_L{layer_idx}",
-        shared_nonstatic=True,
-    )
-    out = r[_POFFN_OUT].reshape(S, o.E)
+    out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out
     return out, intermediates
 
@@ -841,32 +793,24 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
 
     bfp16 = (
         _bfp16_layer(config, seq_len, False)
-        if "qkv_bfp16" in cache.artifacts and not per_layer_rope
+        if "layer_bfp16" in cache.artifacts and not per_layer_rope
         else None
     )
     for layer_idx in range(config.n_layers):
         lw = weights.layers[layer_idx]
         if bfp16:
-            qkv_args, offn_args = _bfp16_layer_args(bfp16, lw, rope_lut_bf16, config)
-            _arg_cache[f"bfp16_L{layer_idx}"] = (qkv_args, offn_args)
+            from air_examples.llms.shared.builders import layer_bfp16 as L
+
+            args = _bfp16_layer_args(bfp16, lw, rope_lut_bf16, config)
+            _arg_cache[f"bfp16_L{layer_idx}"] = args
             cache.load_and_run(
-                "qkv_bfp16",
-                _bfp16_backend("qkv"),
-                *qkv_args,
-                output_indices=_QKV_OUT,
-                static_input_indices=_QKV_STATIC,
-                intermediate_indices=_QKV_INTER,
-                bo_key=f"qkv_bfp16_L{layer_idx}",
-                shared_nonstatic=True,
-            )
-            cache.load_and_run(
-                "o_ffn",
-                _bfp16_backend("o_ffn"),
-                *offn_args,
-                output_indices=[_POFFN_OUT],
-                static_input_indices=_POFFN_STATIC,
-                intermediate_indices=_POFFN_INTER,
-                bo_key=f"o_ffn_L{layer_idx}",
+                "layer_bfp16",
+                _bfp16_backend("layer"),
+                *args,
+                output_indices=[L.KVB, L.OUT],
+                static_input_indices=L.STATIC,
+                intermediate_indices=L.INTER,
+                bo_key=f"layer_bfp16_L{layer_idx}",
                 shared_nonstatic=True,
             )
             continue

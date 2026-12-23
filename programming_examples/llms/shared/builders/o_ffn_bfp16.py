@@ -31,7 +31,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 from air import api as air
-from air.api.types import bf16, i8, i32
+from air.api.types import bf16, i8
 
 from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 from air_examples.llms.shared.builders.o_ffn_multi import _emit_add
@@ -41,6 +41,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     PS,
     emit_pack,
     emit_rmsp,
+    externs,
     kernel_objects,  # noqa: F401 (the callers build the objects through this module)
 )
 
@@ -57,40 +58,40 @@ class Shapes:
         self.d = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
 
 
-def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False):
-    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb).
-    packed_attn: the attention output arrives packed (flash_attn_bfp16's pa, the first argument); no pack launch.
-    """
-    sh = Shapes(seq, emb, hidden)
-    S, E, H = seq, emb, hidden
-    o, gu, d = sh.o, sh.gu, sh.d
-    hl = bg.helpers("bfp16_gemm_helpers.o")
-    k_mm = bg.kernels("gemm_64x128.o", "gemm_64x128", hl)
-    k_dn = bg.kernels("gemm_128x64.o", "gemm_128x64", hl)
-    pack = air.extern("pack_a16", link_with="pack_a.o", scalars=[i32])
-    rmsp = air.extern("rmsp8", link_with=f"rmsp_{emb}.o")
-    swiglu = air.extern("swiglu_pack_c", link_with="swiglu_pack.o")
+def tensors(sh, packed_attn=False):
+    """The kernel's tensors, in argument order (a namespace; attn is None with packed_attn)."""
+    from types import SimpleNamespace
 
+    S, E, H, o, gu, d = sh.S, sh.E, sh.H, sh.o, sh.gu, sh.d
+    t = SimpleNamespace(attn=None)
     if packed_attn:
-        pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+        t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
     else:
-        attn = air.tensor([S, E], bf16, name="attn")
-    wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
-    x = air.tensor([S, E], bf16, name="x")
-    ffn_norm = air.tensor([E], bf16, name="ffn_norm")
-    wgu = [
+        t.attn = air.tensor([S, E], bf16, name="attn")
+    t.wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
+    t.x = air.tensor([S, E], bf16, name="x")
+    t.ffn_norm = air.tensor([E], bf16, name="ffn_norm")
+    t.wgu = [
         air.tensor([gu.gn, gu.hn, gu.kt * gu.b_tile], i8, name=f"wgu{h}")
         for h in range(2)
     ]
-    wd = air.tensor([d.gn, d.hn, d.kt * d.b_tile], i8, name="wd")
+    t.wd = air.tensor([d.gn, d.hn, d.kt * d.b_tile], i8, name="wd")
     if not packed_attn:
-        pa = air.tensor([S * E * 9 // 8], i8, name="pa")
-    proj = air.tensor([S, E], bf16, name="proj")
-    res1 = air.tensor([S, E], bf16, name="res1")
-    pn = air.tensor([S * E * 9 // 8], i8, name="pn")
-    ps = air.tensor([S // 64, H // 64, PS], bf16, name="ps")
-    down = air.tensor([S, E], bf16, name="down")
-    out = air.tensor([S * E], bf16, name="out")
+        t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+    t.proj = air.tensor([S, E], bf16, name="proj")
+    t.res1 = air.tensor([S, E], bf16, name="res1")
+    t.pn = air.tensor([S * E * 9 // 8], i8, name="pn")
+    t.ps = air.tensor([S // 64, H // 64, PS], bf16, name="ps")
+    t.down = air.tensor([S, E], bf16, name="down")
+    t.out = air.tensor([S * E], bf16, name="out")
+    return t
+
+
+def bodies(launch, sh, t, k):
+    """Register the launch bodies on `launch`: tensors t (as `tensors`; the pack launch only when t.attn is set),
+    kernels k (bfp16_parts.externs)."""
+    S, E, H = sh.S, sh.E, sh.H
+    o, gu, d = sh.o, sh.gu, sh.d
 
     def a_rows(P, cfg):
         Pv = P.reshape(cfg.M // cfg.tm, cfg.kt, cfg.a_strip)
@@ -114,84 +115,92 @@ def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False):
             name + "_herd",
         )
 
+    if t.attn is not None:
+
+        @launch.body
+        def _():
+            emit_pack(t.attn, t.pa, S, E, k.pack)
+
+    @launch.body
+    def _():
+        bg.emit(
+            o,
+            t.pa,
+            t.wo,
+            t.proj,
+            k.mm,
+            crow=True,
+            prefix="o",
+            acc_len=ACC,
+            a_row=a_rows(t.pa, o),
+        )
+
+    @launch.body
+    def _():
+        add(t.proj, t.x, t.res1, True, "radd")
+
+    @launch.body
+    def _():
+        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, k.rmsp, prefix="frp")
+
+    def gate_up(h):
+        # N tile (g, x) of half h is SwiGLU column tile h * H / 128 + g * hn + x of ps
+        off = h * H // 128
+
+        def c_pass(g, xx, r):
+            c = off + g * gu.hn + xx
+            return t.ps[r * gu.hm : (r + 1) * gu.hm, c : c + 1, :]
+
+        def body():
+            bg.emit(
+                gu,
+                t.pn,
+                t.wgu[h],
+                t.ps,
+                k.mm,
+                prefix=f"gu{h}",
+                acc_len=ACC,
+                a_row=a_rows(t.pn, gu),
+                c_pass=c_pass,
+                epi=k.swiglu,
+                c_out=PS,
+            )
+
+        return body
+
+    for h in range(2):
+        launch.body(gate_up(h))
+
+    @launch.body
+    def _():
+        # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
+        pv = t.ps.reshape(S // 128, 2, H // 64, PS)
+        bg.emit(
+            d,
+            t.ps,
+            t.wd,
+            t.down,
+            k.dn,
+            crow=True,
+            prefix="dn",
+            acc_len=ACC,
+            a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
+        )
+
+    @launch.body
+    def _():
+        add(t.down, t.res1, t.out, False, "fadd")
+
+
+def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False):
+    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb).
+    packed_attn: the attention output arrives packed (flash_attn_bfp16's pa, the first argument); no pack launch.
+    """
+    sh = Shapes(seq, emb, hidden)
+    k = externs(emb)
+    t = tensors(sh, packed_attn)
     with air.launch(name="o_ffn") as launch:
-
-        if not packed_attn:
-
-            @launch.body
-            def _():
-                emit_pack(attn, pa, S, E, pack)
-
-        @launch.body
-        def _():
-            bg.emit(
-                o,
-                pa,
-                wo,
-                proj,
-                k_mm,
-                crow=True,
-                prefix="o",
-                acc_len=ACC,
-                a_row=a_rows(pa, o),
-            )
-
-        @launch.body
-        def _():
-            add(proj, x, res1, True, "radd")
-
-        @launch.body
-        def _():
-            emit_rmsp(res1, ffn_norm, pn, S, E, rmsp)
-
-        def gate_up(h):
-            # N tile (g, x) of half h is SwiGLU column tile h * H / 128 + g * hn + x of ps
-            off = h * H // 128
-
-            def c_pass(g, xx, r):
-                t = off + g * gu.hn + xx
-                return ps[r * gu.hm : (r + 1) * gu.hm, t : t + 1, :]
-
-            def body():
-                bg.emit(
-                    gu,
-                    pn,
-                    wgu[h],
-                    ps,
-                    k_mm,
-                    prefix=f"gu{h}",
-                    acc_len=ACC,
-                    a_row=a_rows(pn, gu),
-                    c_pass=c_pass,
-                    epi=swiglu,
-                    c_out=PS,
-                )
-
-            return body
-
-        for h in range(2):
-            launch.body(gate_up(h))
-
-        @launch.body
-        def _():
-            # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
-            pv = ps.reshape(S // 128, 2, H // 64, PS)
-            bg.emit(
-                d,
-                ps,
-                wd,
-                down,
-                k_dn,
-                crow=True,
-                prefix="dn",
-                acc_len=ACC,
-                a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
-            )
-
-        @launch.body
-        def _():
-            add(down, res1, out, False, "fadd")
-
+        bodies(launch, sh, t, k)
     return launch.build(target="npu2")
 
 

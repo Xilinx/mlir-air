@@ -21,7 +21,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, i8
+from air.api.types import bf16, i8, i32
 
 from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 
@@ -207,16 +207,56 @@ def fa_kernel_object():
     )
 
 
-def emit_pack(A, P, M, K, pack, kc=256):
+def externs(emb=2048):
+    """Every kernel the bfp16 layer kernels call, declared once per module (a declaration belongs to the module it
+    is made in): the GEMM microkernels and their helpers, pack, RMSNorm + pack, SwiGLU epilogue, RoPE / pack, and
+    flash attention's kernels (fa_bfp16.o)."""
+    from types import SimpleNamespace
+
+    hl = bg.helpers("bfp16_gemm_helpers.o")
+    fa = lambda n, **kw: air.extern(n, link_with="fa_bfp16.o", **kw)  # noqa: E731
+    return SimpleNamespace(
+        mm=bg.kernels("gemm_64x128.o", "gemm_64x128", hl),
+        dn=bg.kernels("gemm_128x64.o", "gemm_128x64", hl),
+        pack=air.extern("pack_a16", link_with="pack_a.o", scalars=[i32]),
+        rmsp=air.extern("rmsp8", link_with=f"rmsp_{emb}.o"),
+        swiglu=air.extern("swiglu_pack_c", link_with="swiglu_pack.o"),
+        rope_q=air.extern("rope_pack_q64", link_with="pack_kv.o"),
+        rope_k=air.extern("rope_pack_k64", link_with="pack_kv.o"),
+        pack_v=air.extern("pack_vt64c", link_with="pack_kv.o"),
+        fa=SimpleNamespace(
+            zero_gp=fa("fa2_zero8k_asm"),
+            zero_sp=fa("zero_fill_sp_bf16"),
+            neg_inf_up=fa("neg_inf_fill_up_bf16"),
+            maximum_up_u=fa("maximum_up_u_bf16"),
+            accum_sp_r_s=fa("accum_sp_r_s"),
+            vector_copy=fa("vector_copy_32elems", scalars=[i32]),
+            qk=fa("fa2_qkbq"),
+            sm=fa("fa2_sm", scalars=[i32, i32]),
+            sm_nd=fa("fa2_sm_nd"),
+            pvb=fa("fa2_pvb"),
+            merge_gp=fa("fa2_merge"),
+            merge_gp_div=fa("fa2_merge_div"),
+            exp_d=fa("fa2_exp_d"),
+            casc_put=fa("fa2_casc_put"),
+            casc_get=fa("fa2_casc_get"),
+            pk=fa("fa2_pk"),
+        ),
+    )
+
+
+def emit_pack(A, P, M, K, pack, kc=256, prefix="pk"):
     """P = packed bfp16 A of the bf16 [M][K] A (the GEMM's [M/64][K/64][4 x 1152 B] layout). Column x takes the
     64-row tile j * 8 + x, kc columns at a time; core y packs its 16 rows (pack_a16) into 1152 B per K tile.
     """
     assert M % 512 == 0 and K % kc == 0 and kc % 64 == 0
     KT, nkt, S = K // 64, kc // 64, 1152
-    inl3, outl3 = air.channel("PkInL3", size=[8]), air.channel("PkOutL3", size=[8])
-    toc = air.channel("PkToCore", size=[8, 4])
-    fromc = air.channel("PkFromCore", size=[8, 4])
-    with air.segment(name="pk_seg") as seg:
+    inl3, outl3 = air.channel(prefix + "InL3", size=[8]), air.channel(
+        prefix + "OutL3", size=[8]
+    )
+    toc = air.channel(prefix + "ToCore", size=[8, 4])
+    fromc = air.channel(prefix + "FromCore", size=[8, 4])
+    with air.segment(name=prefix + "_seg") as seg:
 
         @seg.body
         def _():
@@ -247,7 +287,9 @@ def emit_pack(A, P, M, K, pack, kc=256):
                         for y in range(4):
                             fromc.get(l2out[x][:, y, :], indices=[x, y])
                         outl3.put(l2out[x], indices=[x])
-            with air.herd([range(8), range(4)], name="pk_herd", shape=(8, 4)) as h:
+            with air.herd(
+                [range(8), range(4)], name=prefix + "_herd", shape=(8, 4)
+            ) as h:
 
                 @h.body
                 def _(tx, ty):
@@ -260,21 +302,23 @@ def emit_pack(A, P, M, K, pack, kc=256):
                             fromc.put(t_out, indices=[tx, ty])
 
 
-def emit_rmsp(X, W, P, M, K, rmsp):
+def emit_rmsp(X, W, P, M, K, rmsp, prefix="rp", l3_type=None):
     """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X (rmsp8: f32 reduction, bf16 epilogue, as the
     weighted_rms_norm example). Column x takes the 64-row tile j * 8 + x in two halves h; core y gets the 8 rows
     y * 16 + h * 8 .. (its A rows m2 = y, m1 = h), and the memtile scatters its 72 B slots into the A layout.
     """
     KT, S = K // 64, 72
-    inl3, outl3 = air.channel("RpInL3", size=[8]), air.channel("RpOutL3", size=[8])
-    wl3 = air.channel("RpWL3", size=[8])
-    toc, fromc = air.channel("RpToCore", size=[8, 4]), air.channel(
-        "RpFromCore", size=[8, 4]
+    ct = {"channel_type": l3_type} if l3_type else {}
+    inl3 = air.channel(prefix + "InL3", size=[8], **ct)
+    outl3 = air.channel(prefix + "OutL3", size=[8])
+    wl3 = air.channel(prefix + "WL3", size=[8], **ct)
+    toc, fromc = air.channel(prefix + "ToCore", size=[8, 4]), air.channel(
+        prefix + "FromCore", size=[8, 4]
     )
-    wtoc = air.channel("RpWToCore", size=[8, 1], broadcast_shape=[8, 4])
+    wtoc = air.channel(prefix + "WToCore", size=[8, 1], broadcast_shape=[8, 4])
     # rows of a 64-row tile in (h, y, r) order: row y * 16 + h * 8 + r
     Xv = X.reshape(M // 64, 4, 2, 8, K)
-    with air.segment(name="rp_seg") as seg:
+    with air.segment(name=prefix + "_seg") as seg:
 
         @seg.body
         def _():
@@ -315,7 +359,9 @@ def emit_rmsp(X, W, P, M, K, rmsp):
                         for y in range(4):
                             fromc.get(l2out[x][:, y, :, hh, :], indices=[x, y])
                     outl3.put(l2out[x], indices=[x])
-            with air.herd([range(8), range(4)], name="rp_herd", shape=(8, 4)) as h:
+            with air.herd(
+                [range(8), range(4)], name=prefix + "_herd", shape=(8, 4)
+            ) as h:
 
                 @h.body
                 def _(tx, ty):

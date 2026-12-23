@@ -35,6 +35,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     PS,
     emit_rmsp,
     emit_rope,
+    externs,
 )
 
 
@@ -49,63 +50,83 @@ class Shapes:
         self.g = bg.Config(seq, emb, self.N, tm=64, tn=128, nch=3)
 
 
+def tensors(sh):
+    """The kernel's tensors, in argument order (a namespace)."""
+    from types import SimpleNamespace
+
+    S, E, g = sh.S, sh.E, sh.g
+    return SimpleNamespace(
+        x=air.tensor([S, E], bf16, name="x"),
+        attn_norm=air.tensor([E], bf16, name="attn_norm"),
+        wqkv=air.tensor([g.gn, g.hn, g.kt * g.b_tile], i8, name="wqkv"),
+        lut_q=air.tensor([S * sh.NQ], bf16, name="lut_q"),
+        lut_k=air.tensor([S * sh.NKV], bf16, name="lut_k"),
+        px=air.tensor([S * E * 9 // 8], i8, name="px"),
+        qkv=air.tensor([S, sh.N], bf16, name="qkv"),
+        qp=air.tensor([sh.NH * (S // 64) * PS], bf16, name="qp"),
+        kvb=air.tensor([sh.NKVH * S * 2 * sh.HD], bf16, name="kvb"),
+        kvp=air.tensor([sh.NKVH * (S // 64) * 2 * PS], bf16, name="kvp"),
+    )
+
+
+def bodies(launch, sh, t, k):
+    """Register the 5 launch bodies on `launch`: tensors t (as `tensors`), kernels k (bfp16_parts.externs)."""
+    S, E, g = sh.S, sh.E, sh.g
+
+    @launch.body
+    def _():
+        emit_rmsp(t.x, t.attn_norm, t.px, S, E, k.rmsp, prefix="arp")
+
+    @launch.body
+    def _():
+        pxv = t.px.reshape(S // 64, g.kt, g.a_strip)
+        bg.emit(
+            g,
+            t.px,
+            t.wqkv,
+            t.qkv,
+            k.mm,
+            crow=True,
+            prefix="qkv",
+            acc_len=ACC,
+            a_row=lambda r: pxv[r : r + 1, :, :],
+        )
+
+    @launch.body
+    def _():
+        emit_rope(t.qkv, t.lut_q, None, t.qp, S, sh.NH, sh.HD, 0, "q", k.rope_q)
+
+    @launch.body
+    def _():
+        # 4 cores: 8 would need more packet ids than a column has for its flows
+        emit_rope(
+            t.qkv,
+            t.lut_k,
+            t.kvb,
+            t.kvp,
+            S,
+            sh.NKVH,
+            sh.HD,
+            sh.NQ,
+            "k",
+            k.rope_k,
+            herd_x=4,
+        )
+
+    @launch.body
+    def _():
+        emit_rope(
+            t.qkv, None, t.kvb, t.kvp, S, sh.NKVH, sh.HD, sh.NQ + sh.NKV, "v", k.pack_v
+        )
+
+
 def build_qkv_bfp16(seq=2048, emb=2048, n_heads=32, n_kv=8, hd=64):
     """The kernel (an air.api launch of 5 bodies) as an MLIR module; objects from bfp16_parts.kernel_objects(emb)."""
     sh = Shapes(seq, emb, n_heads, n_kv, hd)
-    S, E, g = seq, emb, sh.g
-    k_mm = bg.kernels(
-        "gemm_64x128.o", "gemm_64x128", bg.helpers("bfp16_gemm_helpers.o")
-    )
-    rmsp = air.extern("rmsp8", link_with=f"rmsp_{emb}.o")
-    rq = air.extern("rope_pack_q64", link_with="pack_kv.o")
-    rk = air.extern("rope_pack_k64", link_with="pack_kv.o")
-    pv = air.extern("pack_vt64c", link_with="pack_kv.o")
-
-    x = air.tensor([S, E], bf16, name="x")
-    attn_norm = air.tensor([E], bf16, name="attn_norm")
-    wqkv = air.tensor([g.gn, g.hn, g.kt * g.b_tile], i8, name="wqkv")
-    lut_q = air.tensor([S * n_heads * hd], bf16, name="lut_q")
-    lut_k = air.tensor([S * n_kv * hd], bf16, name="lut_k")
-    px = air.tensor([S * E * 9 // 8], i8, name="px")
-    qkv = air.tensor([S, sh.N], bf16, name="qkv")
-    qp = air.tensor([n_heads * (S // 64) * PS], bf16, name="qp")
-    kvb = air.tensor([n_kv * S * 2 * hd], bf16, name="kvb")
-    kvp = air.tensor([n_kv * (S // 64) * 2 * PS], bf16, name="kvp")
-
+    k = externs(emb)
+    t = tensors(sh)
     with air.launch(name="qkv") as launch:
-
-        @launch.body
-        def _():
-            emit_rmsp(x, attn_norm, px, S, E, rmsp)
-
-        @launch.body
-        def _():
-            pxv = px.reshape(S // 64, g.kt, g.a_strip)
-            bg.emit(
-                g,
-                px,
-                wqkv,
-                qkv,
-                k_mm,
-                crow=True,
-                prefix="qkv",
-                acc_len=ACC,
-                a_row=lambda r: pxv[r : r + 1, :, :],
-            )
-
-        @launch.body
-        def _():
-            emit_rope(qkv, lut_q, None, qp, S, n_heads, hd, 0, "q", rq)
-
-        @launch.body
-        def _():
-            # 4 cores: 8 would need more packet ids than a column has for its flows
-            emit_rope(qkv, lut_k, kvb, kvp, S, n_kv, hd, sh.NQ, "k", rk, herd_x=4)
-
-        @launch.body
-        def _():
-            emit_rope(qkv, None, kvb, kvp, S, n_kv, hd, sh.NQ + sh.NKV, "v", pv)
-
+        bodies(launch, sh, t, k)
     return launch.build(target="npu2")
 
 
