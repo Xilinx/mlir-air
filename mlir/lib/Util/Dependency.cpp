@@ -3142,16 +3142,18 @@ void ScopeClaims::analyze(Operation *op) {
     Value arg = forOp.getRegionIterArgs()[*k];
     Value yield = forOp.getBody()->getTerminator()->getOperand(*k);
     llvm::BitVector initial = closure(forOp.getInitArgs()[*k]);
-    auto known = carries.find(op);
-    if (known != carries.end() && !known->second) {
+    // Read before analysing the body: inner loops add entries to `carries`.
+    std::optional<bool> known;
+    if (auto it = carries.find(op); it != carries.end())
+      known = it->second;
+    if (known && !*known) {
       set(arg, llvm::BitVector());
       analyze(forOp.getRegion());
       return;
     }
     set(arg, initial);
     analyze(forOp.getRegion());
-    bool carried =
-        known != carries.end() || yield == arg || waitsFor(yield, arg);
+    bool carried = known || yield == arg || waitsFor(yield, arg);
     carries[op] = carried;
     if (carried) {
       set(forOp.getResult(*k), std::move(initial));
