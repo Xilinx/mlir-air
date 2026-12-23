@@ -58,11 +58,12 @@ import mlp_block2 as M2  # noqa: E402
 import qwen38_27b_q4nx_decode as DEC  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from rms_core import rms_apply, rms_inv  # noqa: E402
 from rope import rope_weights  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
@@ -112,7 +113,6 @@ def build_module(waves, maxl):
     ab_mvm2 = k_("gdn_prep2", "ab_mvm2", [i32, i32, i32])
     ab_act2 = k_("gdn_prep2", "ab_activate2")
     r_slot = k_("router", "router_slot", [i32, i32, i32])
-    gstep = k_("gdn_decode2", "gdn_step_ho", [i32, i32, i32])
     z_rd2 = k_("gate2", "z_round2", [i32, i32])
     dn = k_("gate2", "dn_norm_rhv")
     gsilu = k_("gate2", "gate_silu_tz", [i32, i32])
@@ -408,29 +408,31 @@ def build_module(waves, maxl):
                     n = NV * 32
 
                     def step_core(r):
-                        with herd(f"step{r}", (STEP_COL, 2 + r)) as h:
+                        with herd(
+                            f"step{r}", (STEP_COL, 2 + r), rounding_mode="downward"
+                        ) as h:
 
                             @h.body
                             def _(tx):
                                 p = h.private()
                                 kq = [
-                                    air.alloc([3 * SLOT], bf16, scope=p)
-                                    for _ in range(2)
+                                    air.alloc([6 * SLOT], i8, scope=p) for _ in range(2)
                                 ]
                                 # the state in, after token 0 (S1), after token
                                 # 1 (S2): stepping token 1 back into si sent it
                                 # before the step wrote it
-                                si = air.alloc([HD * 32], f32, scope=p)
-                                s1 = air.alloc([HD * 32], f32, scope=p)
-                                s2 = air.alloc([HD * 32], f32, scope=p)
+                                si = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                s1 = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                s2 = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                gs = GS.Scratch(p)
                                 og_ = air.alloc([2 * n], bf16, scope=p)
                                 for _j in wave_loop(ngw):
                                     for hh in air.sequential(0, NV):
                                         for t in range(2):
                                             kvq_ch.get(kq[t], indices=[r])
                                         s_in.get(si, indices=[r])
-                                        gstep(si, s1, kq[0], og_, r, hh, 0)
-                                        gstep(s1, s2, kq[1], og_, r, hh, n)
+                                        GS.gdn_step_ho(si, s1, kq[0], og_, r, hh, 0, gs)
+                                        GS.gdn_step_ho(s1, s2, kq[1], og_, r, hh, n, gs)
                                         s_out.put(s1, indices=[r])
                                         s_out.put(s2, indices=[r])
                                     og_p.put(og_, indices=[r])
@@ -744,7 +746,7 @@ def layer_weights2(w, l):
 
 def compile_all(maxl):
     """Kernels and the verify ELF (one wave), here."""
-    for k in ("gdn_prep2", "gdn_decode2", "gate2", "router"):
+    for k in ("gdn_prep2", "gate2", "router"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
