@@ -9842,6 +9842,13 @@ public:
         if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
           if (infiniteBDLoopMode)
             iterating = foldIteratingChain(bd_ops);
+        // (fills with counts of their own are BDs of their own)
+        if (iterating && llvm::any_of(bd_ops, [](Operation *op) {
+              auto mc = cast<air::MemcpyInterface>(op);
+              return mc.getDstMemref() &&
+                     air::getFillLockCounts(mc.getDstMemref()).has_value();
+            }))
+          iterating.reset();
         // (only an iteration the target encodes: else the chain as it is)
         if (iterating) {
           auto tileType = tile.getTileType();
@@ -10029,9 +10036,22 @@ public:
           std::optional<int64_t> lockCount;
           if (dmaAlloc.heldLockBuffers.contains(bufOp))
             lockCount = holds ? ownCount : 1;
+          // Fills read different numbers of times each count their own reads;
+          // the write lock starts at the last fill's.
+          std::optional<std::pair<int64_t, int64_t>> fillCounts;
+          if (dir == AIE::DMAChannelDir::S2MM && !lockCount)
+            if (auto fc = air::getFillLockCounts(memcpyOp.getDstMemref())) {
+              auto it = fc->prevOwn.find(memcpyOp.getOperation());
+              if (it != fc->prevOwn.end()) {
+                fillCounts = it->second;
+                locks.value().second.setInit(
+                    static_cast<int32_t>(fc->writeLockInit));
+              }
+            }
           auto newBD = generateDmaBd<bufferOpTy>(
               loc, dir, locks.value(), tile, targetModel, bd, memcpyOp,
-              bufferOp.value(), chan, lockRaceConditionFixV2, lockCount);
+              bufferOp.value(), chan, lockRaceConditionFixV2, lockCount,
+              fillCounts);
           // Attribute task_id is necessary to ensure that BDs do not get shared
           // across tasks, otherwise MLIR may fold BDs and cause BD sharing
           // across tasks.
@@ -10139,13 +10159,14 @@ public:
   }
 
   template <typename bufferOpTy>
-  FailureOr<AIE::DMABDOp>
-  generateDmaBd(mlir::Location loc, AIE::DMAChannelDir dir,
-                std::pair<AIE::LockOp, AIE::LockOp> locks, AIE::TileLike tile,
-                const AIE::AIETargetModel &targetModel, Block *bd,
-                air::MemcpyInterface memcpyOp, bufferOpTy bufferOp, int chan,
-                bool lockRaceConditionFixV2 = false,
-                std::optional<int64_t> lockCount = std::nullopt) {
+  FailureOr<AIE::DMABDOp> generateDmaBd(
+      mlir::Location loc, AIE::DMAChannelDir dir,
+      std::pair<AIE::LockOp, AIE::LockOp> locks, AIE::TileLike tile,
+      const AIE::AIETargetModel &targetModel, Block *bd,
+      air::MemcpyInterface memcpyOp, bufferOpTy bufferOp, int chan,
+      bool lockRaceConditionFixV2 = false,
+      std::optional<int64_t> lockCount = std::nullopt,
+      std::optional<std::pair<int64_t, int64_t>> fillCounts = std::nullopt) {
     bool UsesSemaphoreLocks =
         targetModel.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks);
     bool isMM2S = (dir == AIE::DMAChannelDir::MM2S);
@@ -10211,6 +10232,13 @@ public:
         lockAqValue = refeedN;
         lockRelValue = refeedN;
       }
+    }
+    // A fill of a buffer whose fills are read different numbers of times
+    // (air::getFillLockCounts): wait for the previous fill's reads, enable its
+    // own.
+    if (fillCounts && UsesSemaphoreLocks && !isMM2S) {
+      lockAqValue = fillCounts->first;
+      lockRelValue = fillCounts->second;
     }
     auto ndcpy = cast<air::MemcpyInterface>(memcpyOp);
 
@@ -12114,7 +12142,180 @@ public:
       }
     }
 
+    rebalanceMemtileBdPools(module);
     return result;
+  }
+
+  // A memtile's DMA channels draw their BDs from pools by channel index (on
+  // AIE2, even channels from one and odd from the other), and channels are
+  // allocated lowest index first, so one pool can overflow while the other has
+  // room: a buffer refilled with a BD per fill on channel 0 next to MM2S 0 and
+  // MM2S 2. Moves channels of a full pool to free indices of the same
+  // direction in a pool that takes their BDs, renaming the channel in its
+  // dma_start and in every flow on it. A memtile that already fits, or that
+  // something other than its DMA, buffers, locks and flows names, is left as
+  // it is; so is a channel fed from a shim, whose South port reaches only some
+  // channels.
+  static void rebalanceMemtileBdPools(ModuleOp module) {
+    module.walk([&](AIE::MemTileDMAOp dma) {
+      auto tile =
+          dyn_cast_if_present<AIE::TileLike>(dma.getTile().getDefiningOp());
+      if (!tile)
+        return;
+      const AIE::AIETargetModel &tm =
+          dma->getParentOfType<AIE::DeviceOp>().getTargetModel();
+      // As in findBdPoolOverflows: every memtile has the same BD layout, so a
+      // tile not placed yet uses any memtile's coordinates.
+      std::optional<int> col = tile.tryGetCol(), row = tile.tryGetRow();
+      for (int c = 0; c < tm.columns() && !(col && row); c++)
+        for (int r = 0; r < tm.rows() && !(col && row); r++)
+          if (tm.isMemTile(c, r)) {
+            col = c;
+            row = r;
+          }
+      if (!col || !row)
+        return;
+      SmallVector<AIE::FlowOp> flows;
+      SmallVector<Operation *> packetEnds;
+      for (Operation *user : dma.getTile().getUsers()) {
+        if (isa<AIE::MemTileDMAOp, AIE::BufferOp, AIE::LockOp>(user))
+          continue;
+        if (auto flow = dyn_cast<AIE::FlowOp>(user)) {
+          flows.push_back(flow);
+          continue;
+        }
+        if (isa<AIE::PacketSourceOp, AIE::PacketDestOp>(user)) {
+          packetEnds.push_back(user);
+          continue;
+        }
+        return;
+      }
+
+      auto bdCount = [](AIE::DMAStartOp start) {
+        unsigned n = 0;
+        llvm::SmallPtrSet<Block *, 8> visited;
+        for (Block *b = start.getDest(); b && visited.insert(b).second;) {
+          n += llvm::range_size(b->getOps<AIE::DMABDOp>());
+          auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
+          b = next ? next.getDest() : nullptr;
+        }
+        return n;
+      };
+      auto poolOf = [&](int channel, AIE::DMAChannelDir dir) {
+        return tm.getBdPoolId(*col, *row, channel, dir);
+      };
+      SmallVector<AIE::DMAStartOp> starts;
+      std::map<uint32_t, unsigned> used;
+      std::set<std::pair<AIE::DMAChannelDir, int>> taken;
+      // A channel started more than once moves with all its starts or not at
+      // all; it stays.
+      std::map<std::pair<AIE::DMAChannelDir, int>, int> startsOn;
+      dma.walk([&](AIE::DMAStartOp start) {
+        startsOn[{start.getChannelDir(), start.getChannelIndex()}]++;
+      });
+      dma.walk([&](AIE::DMAStartOp start) {
+        starts.push_back(start);
+        used[poolOf(start.getChannelIndex(), start.getChannelDir())] +=
+            bdCount(start);
+        taken.insert({start.getChannelDir(), start.getChannelIndex()});
+      });
+      // A flow on an index nothing starts still holds that port.
+      for (AIE::FlowOp flow : flows) {
+        if (flow.getSource() == dma.getTile() &&
+            flow.getSourceBundle() == AIE::WireBundle::DMA)
+          taken.insert({AIE::DMAChannelDir::MM2S, flow.getSourceChannel()});
+        if (flow.getDest() == dma.getTile() &&
+            flow.getDestBundle() == AIE::WireBundle::DMA)
+          taken.insert({AIE::DMAChannelDir::S2MM, flow.getDestChannel()});
+      }
+      auto capacity = [&](uint32_t pool) {
+        return tm.getNumBDsInPool(*col, *row, pool);
+      };
+      auto fedFromShim = [&](AIE::DMAStartOp start) {
+        if (start.getChannelDir() != AIE::DMAChannelDir::S2MM)
+          return false;
+        return llvm::any_of(flows, [&](AIE::FlowOp flow) {
+          auto src = dyn_cast_if_present<AIE::TileLike>(
+              flow.getSource().getDefiningOp());
+          return flow.getDest() == dma.getTile() &&
+                 flow.getDestChannel() == start.getChannelIndex() &&
+                 (!src || src.isShimTile());
+        });
+      };
+      // MM2S channels feed the switchbox (its DMA destinations), S2MM channels
+      // are fed by it.
+      int channels[2] = {
+          int(tile.getNumDestConnections(AIE::WireBundle::DMA)),
+          int(tile.getNumSourceConnections(AIE::WireBundle::DMA))};
+      for (bool moved = true; moved;) {
+        moved = false;
+        for (auto &entry : used) {
+          // Named copies: a lambda below captures them.
+          uint32_t pool = entry.first;
+          unsigned &n = entry.second;
+          if (n <= capacity(pool))
+            continue;
+          // The smallest channel that empties the pool enough, else the
+          // largest one that fits somewhere.
+          SmallVector<AIE::DMAStartOp> cands;
+          for (AIE::DMAStartOp s : starts)
+            if (poolOf(s.getChannelIndex(), s.getChannelDir()) == pool &&
+                !fedFromShim(s) && packetEnds.empty() &&
+                startsOn[{s.getChannelDir(), s.getChannelIndex()}] == 1)
+              cands.push_back(s);
+          llvm::stable_sort(cands, [&](AIE::DMAStartOp a, AIE::DMAStartOp b) {
+            return bdCount(a) < bdCount(b);
+          });
+          unsigned over = n - capacity(pool);
+          AIE::DMAStartOp pick;
+          int to = -1;
+          auto target = [&](AIE::DMAStartOp s) {
+            AIE::DMAChannelDir dir = s.getChannelDir();
+            int limit = channels[dir == AIE::DMAChannelDir::MM2S ? 0 : 1];
+            for (int c = 0; c < limit; c++) {
+              uint32_t p = poolOf(c, dir);
+              if (p != pool && !taken.count({dir, c}) &&
+                  used[p] + bdCount(s) <= capacity(p))
+                return c;
+            }
+            return -1;
+          };
+          for (AIE::DMAStartOp s : cands)
+            if (bdCount(s) >= over && (to = target(s)) >= 0) {
+              pick = s;
+              break;
+            }
+          for (auto it = cands.rbegin(); !pick && it != cands.rend(); ++it)
+            if ((to = target(*it)) >= 0)
+              pick = *it;
+          if (!pick)
+            continue;
+          AIE::DMAChannelDir dir = pick.getChannelDir();
+          int from = pick.getChannelIndex();
+          unsigned bds = bdCount(pick);
+          for (AIE::FlowOp flow : flows) {
+            if (dir == AIE::DMAChannelDir::MM2S &&
+                flow.getSource() == dma.getTile() &&
+                flow.getSourceBundle() == AIE::WireBundle::DMA &&
+                flow.getSourceChannel() == from)
+              flow.setSourceChannel(to);
+            if (dir == AIE::DMAChannelDir::S2MM &&
+                flow.getDest() == dma.getTile() &&
+                flow.getDestBundle() == AIE::WireBundle::DMA &&
+                flow.getDestChannel() == from)
+              flow.setDestChannel(to);
+          }
+          pick.setChannelAttr(
+              IntegerAttr::get(IntegerType::get(pick.getContext(), 32), to));
+          taken.erase({dir, from});
+          taken.insert({dir, to});
+          n -= bds;
+          used[poolOf(to, dir)] += bds;
+          moved = true;
+          break;
+        }
+      }
+    });
   }
 
   // A memtile BD pool that use-lock-race-condition-fix pushed past its size.
