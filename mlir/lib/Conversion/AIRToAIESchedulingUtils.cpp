@@ -1528,19 +1528,25 @@ static bool isSameChannelFifo(air::MemcpyInterface a, air::MemcpyInterface b) {
 
 // Whether `send`, a send of a re-fed memtile buffer counted `n` sends a fill,
 // is made once on each trip of the static loops between it and the buffer's
-// fill: those loops' trips multiply to n.
+// fill: the fill is in a block around the send, and those loops' trips
+// multiply to n.
 static bool isSentOnceATrip(Operation *send, int64_t n) {
   auto memcpy = dyn_cast<air::MemcpyInterface>(send);
   if (!memcpy || !memcpy.getSrcMemref())
     return false;
-  Value buf = memcpy.getSrcMemref();
+  auto ty = dyn_cast<BaseMemRefType>(memcpy.getSrcMemref().getType());
+  if (!ty || !air::isL2(ty))
+    return false;
+  llvm::SmallDenseSet<Value> views;
+  air::collectBufferAliases(air::resolveBufferRoot(memcpy.getSrcMemref()),
+                            views);
   Operation *fill = nullptr;
-  for (Operation *user : buf.getUsers())
-    if (auto get = dyn_cast<air::ChannelGetOp>(user))
-      if (get.getDstMemref() == buf) {
-        fill = user;
-        break;
-      }
+  for (Value v : views)
+    for (Operation *user : v.getUsers())
+      if (auto get = dyn_cast<air::ChannelGetOp>(user))
+        if (views.contains(get.getDstMemref()) &&
+            get->getBlock()->findAncestorOpInBlock(*send))
+          fill = user;
   if (!fill)
     return false;
   int64_t trips = 1;
