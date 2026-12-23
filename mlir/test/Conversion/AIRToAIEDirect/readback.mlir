@@ -1,17 +1,20 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2' | FileCheck %s
 
 // The host sends back what it received: the send waits for the receive of
-// the part it reads, and not for the receive of the other part.
+// the part it reads, and not for the receive of the other part, which starts
+// before that wait.
 
 // CHECK: aie.runtime_sequence @f(%[[X:.*]]: memref<64xi32>, %[[Y:.*]]: memref<128xi32>)
 // CHECK: %[[OUT0:.*]] = aiex.dma_configure_task_for @air_Out_0
 // CHECK-NEXT: aie.dma_bd(%[[Y]] : memref<128xi32> offset = 0 len = 64
+// CHECK: %[[OUT1:.*]] = aiex.dma_configure_task_for @air_Out_0
+// CHECK-NEXT: aie.dma_bd(%[[Y]] : memref<128xi32> offset = 64 len = 64
+// CHECK-NOT: aiex.dma_await_task(%[[OUT1]])
 // CHECK: aiex.dma_await_task(%[[OUT0]])
 // CHECK-NEXT: aiex.dma_free_task(%[[OUT0]])
 // CHECK-NEXT: aiex.dma_configure_task_for @air_In_0
 // CHECK-NEXT: aie.dma_bd(%[[Y]] : memref<128xi32> offset = 0 len = 64
-// CHECK: %[[OUT1:.*]] = aiex.dma_configure_task_for @air_Out_0
-// CHECK-NEXT: aie.dma_bd(%[[Y]] : memref<128xi32> offset = 64 len = 64
+// CHECK: aiex.dma_await_task(%[[OUT1]])
 
 module {
   air.channel @In [1]

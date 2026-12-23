@@ -60,6 +60,7 @@
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -69,6 +70,7 @@
 #include "llvm/ADT/StringSet.h"
 
 #include <deque>
+#include <functional>
 #include <optional>
 #include <set>
 
@@ -5620,7 +5622,8 @@ std::string Lowering::emit() {
       return (std::to_string(p.col) + (t.isPut ? "m" : "s") +
               std::to_string(p.ch));
     };
-    SmallVector<AIEX::DMAConfigureTaskForOp> taskOps;
+    SmallVector<AIEX::DMAConfigureTaskForOp> taskOps(m.tasks.size());
+    llvm::BitVector issued(m.tasks.size());
     // Tasks cores start, per arm lock: written and not yet armed (pending),
     // and armed and not yet retired (outstanding). A batch is armed before
     // anything waits or another task takes one of its channels.
@@ -5674,46 +5677,23 @@ std::string Lowering::emit() {
       return llvm::any_of(ts,
                           [&](auto &x) { return channelOf(*x.second) == ch; });
     };
-    for (ShimTask &t : m.tasks) {
-      if (t.phantom) {
-        taskOps.push_back(AIEX::DMAConfigureTaskForOp());
-        continue;
-      }
-      if (t.issueId >= 0) {
-        auto task = AIEX::DMAConfigureTaskForOp::create(
-            b, loc, idx, FlatSymbolRefAttr::get(ctx, m.shimAlloc[t.sub]), true,
-            0, Value());
-        OpBuilder::InsertionGuard g3(b);
-        b.setInsertionPointToEnd(b.createBlock(&task.getBody()));
-        SmallVector<AIE::BDDimLayoutAttr> dl;
-        int64_t len = 1;
-        // (its iteration the fourth dim, a step per start)
-        if (t.iteration) {
-          dl.push_back(AIE::BDDimLayoutAttr::get(ctx, t.iteration->size,
-                                                 t.iteration->stride));
-          for (size_t i = t.bdDims.size(); i < 3; ++i)
-            dl.push_back(AIE::BDDimLayoutAttr::get(ctx, 1, 0));
-        }
-        for (Dim d : t.bdDims) {
-          dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
-          len *= d.size;
-        }
-        auto bd =
-            AIE::DMABDOp::create(b, loc, sb->getArgument(t.argIndex), t.offset,
-                                 len, AIE::BDDimLayoutArrayAttr::get(ctx, dl));
-        if (auto id = m.pktId.find(t.sub); id != m.pktId.end())
-          bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
-        bd.setBdIdAttr(b.getI32IntegerAttr(t.bdId));
-        AIE::EndOp::create(b, loc);
-        if (t.hostIssued)
-          hostTasks.push_back({task, &t});
-        else
-          pending[issueArm[t.issueId].getOperation()].push_back({task, &t});
-        taskOps.push_back(task);
-        continue;
-      }
-      // Another task on a channel of the cores' tasks queues behind them.
+    // Whether a task on `ch` waits for the cores' tasks on it first.
+    auto busy = [&](StringRef ch) {
+      return llvm::any_of(pending,
+                          [&](auto &kv) { return onChannel(kv.second, ch); }) ||
+             llvm::any_of(outstanding,
+                          [&](auto &kv) { return onChannel(kv.second, ch); });
+    };
+    std::function<void(unsigned)> startAhead;
+    auto emitHost = [&](unsigned ti) {
+      ShimTask &t = m.tasks[ti];
+      issued.set(ti);
       std::string ch = channelOf(t);
+      // Before the sequence waits on anything, it starts the tasks after
+      // this one that can go now: the wait may need their transfers.
+      if (!t.after.empty() || inFlight[ch].size() == queueDepth || busy(ch))
+        startAhead(ti);
+      // Another task on a channel of the cores' tasks queues behind them.
       if (llvm::any_of(pending,
                        [&](auto &kv) { return onChannel(kv.second, ch); }))
         flush();
@@ -5880,7 +5860,70 @@ std::string Lowering::emit() {
         start->setAttr("repeat_parameter", FlatSymbolRefAttr::get(ctx, name));
       }
       q.push_back(task);
-      taskOps.push_back(task);
+      taskOps[ti] = task;
+    };
+    // Start the host tasks after task `ti` that wait for nothing: no
+    // transfer to follow, room in their channel's queue, and no earlier task
+    // on their channel still to start. Starting them cannot block, and a
+    // sequence that waits first can deadlock: e.g. on its input queue while
+    // the cores wait on an output the host has not yet asked for.
+    startAhead = [&](unsigned ti) {
+      llvm::StringSet<> held;
+      held.insert(channelOf(m.tasks[ti]));
+      for (unsigned j = ti + 1, e = m.tasks.size(); j < e; ++j) {
+        ShimTask &u = m.tasks[j];
+        if (issued[j] || u.phantom)
+          continue;
+        std::string uc = channelOf(u);
+        if (u.issueId >= 0 || !u.after.empty() || held.contains(uc) ||
+            inFlight[uc].size() == queueDepth || busy(uc)) {
+          held.insert(uc);
+          continue;
+        }
+        emitHost(j);
+      }
+    };
+    for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti) {
+      if (issued[ti])
+        continue;
+      ShimTask &t = m.tasks[ti];
+      issued.set(ti);
+      if (t.phantom)
+        continue;
+      if (t.issueId >= 0) {
+        auto task = AIEX::DMAConfigureTaskForOp::create(
+            b, loc, idx, FlatSymbolRefAttr::get(ctx, m.shimAlloc[t.sub]), true,
+            0, Value());
+        OpBuilder::InsertionGuard g3(b);
+        b.setInsertionPointToEnd(b.createBlock(&task.getBody()));
+        SmallVector<AIE::BDDimLayoutAttr> dl;
+        int64_t len = 1;
+        // (its iteration the fourth dim, a step per start)
+        if (t.iteration) {
+          dl.push_back(AIE::BDDimLayoutAttr::get(ctx, t.iteration->size,
+                                                 t.iteration->stride));
+          for (size_t i = t.bdDims.size(); i < 3; ++i)
+            dl.push_back(AIE::BDDimLayoutAttr::get(ctx, 1, 0));
+        }
+        for (Dim d : t.bdDims) {
+          dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
+          len *= d.size;
+        }
+        auto bd =
+            AIE::DMABDOp::create(b, loc, sb->getArgument(t.argIndex), t.offset,
+                                 len, AIE::BDDimLayoutArrayAttr::get(ctx, dl));
+        if (auto id = m.pktId.find(t.sub); id != m.pktId.end())
+          bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
+        bd.setBdIdAttr(b.getI32IntegerAttr(t.bdId));
+        AIE::EndOp::create(b, loc);
+        if (t.hostIssued)
+          hostTasks.push_back({task, &t});
+        else
+          pending[issueArm[t.issueId].getOperation()].push_back({task, &t});
+        taskOps[ti] = task;
+        continue;
+      }
+      emitHost(ti);
     }
     // Host issues: each shim task's channel sends its token under the
     // shim's controller id; a table entry per issue sets the length and
