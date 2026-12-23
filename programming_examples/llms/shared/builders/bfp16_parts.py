@@ -214,16 +214,21 @@ def externs(emb=2048):
     from types import SimpleNamespace
 
     hl = bg.helpers("bfp16_gemm_helpers.o")
-    fa = lambda n, **kw: air.extern(n, link_with="fa_bfp16.o", **kw)  # noqa: E731
+
+    def ext(name, obj, **kw):
+        # none of these kernels acquires a lock: control-packet teardown can drain its callers' locks
+        return air.extern(name, link_with=obj, no_lock_acquires=True, **kw)
+
+    fa = lambda n, **kw: ext(n, "fa_bfp16.o", **kw)  # noqa: E731
     return SimpleNamespace(
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128", hl),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64", hl),
-        pack=air.extern("pack_a16", link_with="pack_a.o", scalars=[i32]),
-        rmsp=air.extern("rmsp8", link_with=f"rmsp_{emb}.o"),
-        swiglu=air.extern("swiglu_pack_c", link_with="swiglu_pack.o"),
-        rope_q=air.extern("rope_pack_q64", link_with="pack_kv.o"),
-        rope_k=air.extern("rope_pack_k64", link_with="pack_kv.o"),
-        pack_v=air.extern("pack_vt64c", link_with="pack_kv.o"),
+        pack=ext("pack_a16", "pack_a.o", scalars=[i32]),
+        rmsp=ext("rmsp8", f"rmsp_{emb}.o"),
+        swiglu=ext("swiglu_pack_c", "swiglu_pack.o"),
+        rope_q=ext("rope_pack_q64", "pack_kv.o"),
+        rope_k=ext("rope_pack_k64", "pack_kv.o"),
+        pack_v=ext("pack_vt64c", "pack_kv.o"),
         fa=SimpleNamespace(
             zero_gp=fa("fa2_zero8k_asm"),
             zero_sp=fa("zero_fill_sp_bf16"),

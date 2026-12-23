@@ -95,13 +95,14 @@ def _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim):
 
 
 def _bfp16_backend(instance):
-    """aircc options of the bfp16 kernels (qkv_bfp16, flash_attn_bfp16, o_ffn_bfp16)."""
+    """aircc options of the bfp16 layer kernel; its devices are configured by control packets."""
     return {
         "omit_while_true_loop": False,
         "output_format": "elf",
         "instance_name": instance,
         "runtime_loop_tiling_sizes": [2, 2],
         "omit_pingpong": "L2",
+        "ctrl_pkt_configure": True,
     }
 
 

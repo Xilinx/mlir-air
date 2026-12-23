@@ -120,10 +120,14 @@ class Config:
 
 
 def helpers(helpers_o):
-    """The two C helpers of kernels.cc (zero_c_f32, c_f32_to_bf16) from helpers_o."""
+    """The two C helpers of kernels.cc (zero_c_f32, c_f32_to_bf16) from helpers_o. No kernel here acquires a lock."""
     return (
-        air.extern("zero_c_f32", link_with=helpers_o, scalars=[i32]),
-        air.extern("c_f32_to_bf16", link_with=helpers_o, scalars=[i32]),
+        air.extern(
+            "zero_c_f32", link_with=helpers_o, scalars=[i32], no_lock_acquires=True
+        ),
+        air.extern(
+            "c_f32_to_bf16", link_with=helpers_o, scalars=[i32], no_lock_acquires=True
+        ),
     )
 
 
@@ -133,7 +137,8 @@ def kernels(kernel_o, name="gemm_stripe", shared=None):
     per module, so the helpers are made once per design. Default: the helpers in kernel_o.
     """
     zero_c, cast = shared or helpers(kernel_o)
-    return (air.extern(name, link_with=kernel_o, scalars=[i32] * 6), zero_c, cast)
+    mm = air.extern(name, link_with=kernel_o, scalars=[i32] * 6, no_lock_acquires=True)
+    return (mm, zero_c, cast)
 
 
 def tensors(c, crow=False, names=("A", "B", "C")):
