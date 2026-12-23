@@ -38,6 +38,7 @@
 #include "air/Conversion/AIRToAIEDirect.h"
 #include "air/Conversion/AIRToAIECalls.h"
 #include "air/Dialect/AIR/AIRDialect.h"
+#include "air/Util/Util.h"
 
 #include "aie/Dialect/AIE/IR/AIEDialect.h"
 #include "aie/Dialect/AIE/IR/AIETargetModel.h"
@@ -61,6 +62,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
@@ -483,23 +485,14 @@ std::optional<Pattern> bdPattern(air::ChannelInterface op, const Env &env) {
   return p;
 }
 
-/// Whether `p` visits every element of a buffer of `n` elements exactly
-/// once: offset 0, and its dims, smallest stride first, each stepping over
-/// all the smaller ones.
-bool coversOnce(const Pattern &p, int64_t n) {
-  if (p.len != n || p.offset != 0)
-    return false;
+/// Whether `p` touches only elements [0, n).
+bool within(const Pattern &p, int64_t n) {
+  int64_t lo = p.offset, hi = p.offset;
   if (p.dims.empty())
-    return true;
-  SmallVector<Dim> ds(p.dims);
-  llvm::sort(ds, [](Dim a, Dim b) { return a.stride < b.stride; });
-  int64_t span = 1;
-  for (Dim d : ds) {
-    if (d.stride != span)
-      return false;
-    span *= d.size;
-  }
-  return span == n;
+    hi += p.len - 1;
+  for (Dim d : p.dims)
+    (d.stride < 0 ? lo : hi) += (d.size - 1) * d.stride;
+  return lo >= 0 && hi < n;
 }
 
 /// A tile BD dim of stride 0 repeats data; air-to-aie drops such a dim, so
@@ -515,12 +508,16 @@ struct Sub {
   SmallVector<int64_t, 2> idx;
   /// The segment instance, for a channel private to each instance.
   int inst = -1;
+  /// A sender of a packet channel that several places send on: which.
+  std::string from;
   std::string key() const {
     std::string k = ch.str();
     for (int64_t i : idx)
       k += "_" + std::to_string(i);
     if (inst >= 0)
       k += "#" + std::to_string(inst);
+    if (!from.empty())
+      k += "." + from;
     return k;
   }
 };
@@ -604,9 +601,21 @@ struct ShimTask {
   /// contiguous run. The value, with the ids `dynEnv` fixes.
   Value dynLen;
   Env dynEnv;
+  /// Run-time terms of the offset (with `dynEnv`), each times its stride; in
+  /// ELF output instead a scratchpad parameter the host sets to
+  /// `offScale` times argument `offArg`.
+  SmallVector<std::pair<Value, int64_t>> dynOff;
+  int64_t offArg = -1, offScale = 0;
   /// Drains (by task index) to wait for before this task starts: they write
   /// host memory it reads.
   SmallVector<unsigned> after;
+  /// A transfer a core starts (air.channel.issue): the issue id. The host
+  /// writes its BD, pinned to `bdId`, and arms the core; the core patches the
+  /// address and queues it `starts` times a run (none: once; 0: a number
+  /// the host does not know).
+  int64_t issueId = -1;
+  int bdId = -1;
+  std::optional<int64_t> starts;
   /// The lowest and highest element offsets the task touches.
   std::pair<int64_t, int64_t> extent() const {
     int64_t lo = offset, hi = offset;
@@ -617,6 +626,9 @@ struct ShimTask {
       (d.stride < 0 ? lo : hi) += (d.size - 1) * d.stride;
     if (dynLen)
       hi = std::numeric_limits<int64_t>::max();
+    if (!dynOff.empty() || offArg >= 0)
+      return {std::numeric_limits<int64_t>::min(),
+              std::numeric_limits<int64_t>::max()};
     return {lo, hi};
   }
 };
@@ -629,6 +641,10 @@ struct L2Buf {
   /// Several fills (drains) on more than one channel: each gets its own lock
   /// pair, as a counting lock would let one channel take another's turn.
   bool fillPairs = false, drainPairs = false;
+  /// Several fills, then one send repeated (air.refeed_count): a chain of
+  /// locks, fill k passing the buffer on to fill k + 1 and the last to the
+  /// sends, as air-to-aie does.
+  bool chain = false;
   int mem = -1; // memtile column
 };
 
@@ -644,6 +660,7 @@ struct L2Op {
 struct L2End {
   std::string sub;
   bool fill;
+  Operation *first = nullptr; // its first op
   /// One period of its BDs.
   SmallVector<L2Op> ops;
   int mem = -1, ch = -1;
@@ -656,6 +673,9 @@ struct Core {
   Env env;
   /// Rings by subchannel key.
   llvm::MapVector<StringRef, unsigned> ringIdx;
+  /// Buffers of blocks of a branch on data that share another block's
+  /// buffer (only one block runs): buffer to the one it shares.
+  llvm::DenseMap<Operation *, Operation *> l1Alias;
 };
 
 struct Ring {
@@ -668,6 +688,14 @@ struct Ring {
   SmallVector<memref::AllocOp> bufs;
   unsigned slots = 0;
   SmallVector<Pattern> pats; // drains: the put's pattern
+  /// The ops (indices) whose transfers the DMA makes in turn: all of them,
+  /// but for one block of each branch on data.
+  SmallVector<unsigned> bdOps;
+  /// The first `period` of them are the DMA's BDs, repeated.
+  unsigned period = 0;
+  /// Drains: per op, the times its put sends the slot (air.refeed_count).
+  SmallVector<int> times;
+  int maxTimes = 1;
   /// Per op, where the core's other lock operation goes: for a fill, the op
   /// after which the slot is released; for a drain, the op before which it
   /// is acquired. Ops of the flattened block the ring runs in.
@@ -705,19 +733,34 @@ struct Model {
     /// Herd arguments passed at run time instead: each core reads them from
     /// a buffer the runtime sequence writes, after a lock it sets.
     SmallVector<Value> rtp;
+    /// Per run-time argument, the scratchpad parameter it is read from
+    /// instead, and the function argument the host writes it from; or no
+    /// name.
+    SmallVector<std::pair<std::string, int64_t>> param;
+    /// L1 buffers from outside the herd: argument and operand.
+    SmallVector<std::pair<Value, Value>> l1;
   };
-  SmallVector<Herd> herds;
+  std::vector<Herd> herds;
   SmallVector<int64_t> launchSizes;
   SmallVector<L2Buf> l2bufs;
-  llvm::MapVector<StringRef, L2End> l2ends; // by subchannel key (stable)
-  std::deque<std::string> keys;             // storage for keys
+  /// By direction and subchannel ("r:" or "s:" and its key; stable).
+  llvm::MapVector<StringRef, L2End> l2ends;
+  std::deque<std::string> keys; // storage for keys
   SmallVector<Core> cores;
   std::vector<Ring> rings;
   std::vector<ShimTask> tasks;
-  /// Senders of packet streams: their packet ids.
+  /// Ends of packet streams whose BDs carry a packet id: the id.
   llvm::StringMap<int> pktId;
+  /// Both ends of every packet stream.
+  llvm::StringSet<> packetEnds;
+  /// Per receiver of a packet stream: the ids of the flows to it, and
+  /// whether they keep the packet header in the data.
+  llvm::StringMap<SmallVector<int>> flowIds;
+  llvm::StringSet<> keepHeader;
   /// Streams: sender subchannel to its receivers.
   llvm::MapVector<StringRef, SmallVector<StringRef>> streams;
+  /// A sender one of several on a packet channel: the key they share.
+  llvm::StringMap<StringRef> baseOf;
   llvm::StringMap<Port> src, dst; // the DMA port of each end
   llvm::StringMap<std::string> shimAlloc;
   /// Cascade streams, core to core: sender and receiver core per subchannel,
@@ -729,6 +772,8 @@ struct Model {
   llvm::DenseMap<std::pair<unsigned, Operation *>, Pattern> cascadeRun;
   /// The level of each subchannel's sending and receiving ends.
   llvm::MapVector<StringRef, Level> sendLevel, recvLevel;
+  /// Transfers cores start, by issue id: the issues.
+  llvm::MapVector<int64_t, SmallVector<air::ChannelIssueOp>> coreIssues;
 };
 
 // ---------------------------------------------------------------------------
@@ -787,8 +832,8 @@ std::optional<Block *> takenBlock(Operation *op, const Env &env) {
 
 /// The ops of `blk` as tile `env` runs them: a branch the tile decides is
 /// replaced by the ops of the block it takes, followed by the branch op itself
-/// (which then stands for binding its results). A branch the tile does not
-/// decide stays (scf.if only). Terminators are dropped.
+/// (which then stands for binding its results). A branch on data (scf.if or
+/// scf.index_switch) stays. Terminators are dropped.
 LogicalResult flatten(Block &blk, const Env &env,
                       SmallVectorImpl<Operation *> &out) {
   for (Operation &op : blk) {
@@ -797,7 +842,7 @@ LogicalResult flatten(Block &blk, const Env &env,
     if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op)) {
       auto t = takenBlock(&op, env);
       if (!t) {
-        if (isa<scf::IfOp>(op)) {
+        if (isa<scf::IfOp, scf::IndexSwitchOp>(op)) {
           out.push_back(&op);
           continue;
         }
@@ -811,6 +856,78 @@ LogicalResult flatten(Block &blk, const Env &env,
     out.push_back(&op);
   }
   return success();
+}
+
+/// The function argument `v` is, through the hierarchy operands it is tied
+/// to and casts of its width: a value fixed for a run and known only then.
+/// Null if it is anything else (a loop's induction variable, a computed
+/// value).
+BlockArgument funcArgOf(Value v) {
+  while (true) {
+    while (Operation *d = v.getDefiningOp()) {
+      if (!isa<arith::IndexCastOp, arith::TruncIOp, arith::ExtUIOp,
+               arith::ExtSIOp, arith::BitcastOp>(d))
+        return nullptr;
+      v = d->getOperand(0);
+    }
+    auto a = cast<BlockArgument>(v);
+    Operation *owner = a.getOwner()->getParentOp();
+    if (isa<func::FuncOp>(owner))
+      return a;
+    auto hier = dyn_cast<air::HierarchyInterface>(owner);
+    if (!hier)
+      return nullptr;
+    v = hier.getTiedKernelOperand(a);
+    if (!v)
+      return nullptr;
+  }
+}
+
+/// `v` as `scale * a + addend` of a function argument `a`, through casts,
+/// adds and multiplies by values known here and the hierarchy operands it is
+/// tied to; null if it is not of that form.
+BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend) {
+  scale = 1;
+  addend = 0;
+  while (true) {
+    if (auto a = dyn_cast<BlockArgument>(v)) {
+      Operation *owner = a.getOwner()->getParentOp();
+      if (isa<func::FuncOp>(owner))
+        return a;
+      auto hier = dyn_cast<air::HierarchyInterface>(owner);
+      if (!hier || !(v = hier.getTiedKernelOperand(a)))
+        return nullptr;
+      continue;
+    }
+    Operation *d = v.getDefiningOp();
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+            arith::ExtUIOp, arith::TruncIOp>(d)) {
+      v = d->getOperand(0);
+      continue;
+    }
+    if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp>(d)) {
+      auto l = evalIndex(d->getOperand(0), Env());
+      auto r = evalIndex(d->getOperand(1), Env());
+      if (l.has_value() == r.has_value())
+        return nullptr;
+      int64_t k = l ? *l : *r;
+      Value x = l ? d->getOperand(1) : d->getOperand(0);
+      if (isa<arith::MulIOp>(d)) {
+        scale *= k;
+        addend *= k;
+      } else if (isa<arith::AddIOp>(d) || r) {
+        // (x + k) or (x - k)
+        addend += isa<arith::AddIOp>(d) ? scale * k : -scale * k;
+      } else {
+        // (k - x)
+        addend += scale * k;
+        scale = -scale;
+      }
+      v = x;
+      continue;
+    }
+    return nullptr;
+  }
 }
 
 /// The buffers a function allocates and returns (not its arguments, nor
@@ -1107,7 +1224,7 @@ private:
   }
   std::optional<Sub> subOf(air::ChannelInterface op, const Env &env,
                            int inst = -1) {
-    Sub s{op.getChanName(), {}};
+    Sub s{op.getChanName(), {}, -1, ""};
     for (Value i : op.getIndices()) {
       auto x = evalIndex(i, env);
       if (!x)
@@ -1119,8 +1236,24 @@ private:
     if (inst >= 0 && m.segEnvs.size() > 1 &&
         !hostChans.contains(op.getChanName()))
       s.inst = inst;
+    // Senders of a packet channel several places send on are told apart:
+    // the host, the memtiles, or a core.
+    if (isa<air::ChannelPutOp>(op.getOperation()) &&
+        converging.contains(op.getChanName())) {
+      if (auto h = op->getParentOfType<air::HerdOp>()) {
+        auto ids = h.getIds();
+        auto tx = env.find(ids[0]), ty = env.find(ids[1]);
+        s.from = (h.getSymName() ? h.getSymName()->str() : "herd") + "_" +
+                 (tx != env.end() ? std::to_string(tx->second) : "?") + "_" +
+                 (ty != env.end() ? std::to_string(ty->second) : "?");
+      } else {
+        s.from = op->getParentOfType<air::SegmentOp>() ? "mem" : "host";
+      }
+    }
     return s;
   }
+  /// Packet channels several places send on (the host, the memtiles, cores).
+  llvm::StringSet<> converging;
 
   ModuleOp module;
   AIE::AIEDevice device;
@@ -1136,6 +1269,12 @@ public:
   Reserve res;
   /// The device's name when the segment has none.
   std::string defaultSegName = "segment_0";
+  /// Set when emit() made a device that cannot be used, with the reason.
+  std::optional<std::string> emitFailure;
+  /// The sequence runs the launch more than once: a core reports when it
+  /// has read its run-time arguments, and the sequence waits for that before
+  /// writing the next ones.
+  bool reruns = false;
 
 private:
   llvm::StringMap<air::ChannelOp> chanDecl;
@@ -1164,15 +1303,20 @@ std::optional<std::string> Lowering::analyzeStructure() {
   for (Type t : m.func.getResultTypes())
     if (!isa<MemRefType>(t))
       return std::string("function returns a non-buffer");
-  // A send repeated air.refeed_count times is not lowered here.
-  WalkResult rf = m.launch.walk([&](Operation *op) {
-    if (auto c = op->getAttrOfType<IntegerAttr>("air.refeed_count"))
-      if (c.getInt() > 1)
-        return WalkResult::interrupt();
+  // A send repeated air.refeed_count times: lowered at a core (the put
+  // counts its sends) and at a memtile (the buffer counts its sends a fill),
+  // not from the host.
+  WalkResult rf = m.launch.walk([&](air::ChannelPutOp op) {
+    if (air::getRefeedCount(cast<air::ChannelInterface>(op.getOperation())) <=
+        1)
+      return WalkResult::advance();
+    auto ty = dyn_cast<MemRefType>(op.getSrcMemref().getType());
+    if (!ty || !air::isL1(ty))
+      return WalkResult::interrupt();
     return WalkResult::advance();
   });
   if (rf.wasInterrupted())
-    return std::string("air.refeed_count");
+    return std::string("air.refeed_count on a host or memtile send");
   for (auto ch : module.getOps<air::ChannelOp>()) {
     if (ch.getChannelType() != "npu_dma_stream" &&
         ch.getChannelType() != "dma_stream" &&
@@ -1180,6 +1324,21 @@ std::optional<std::string> Lowering::analyzeStructure() {
         ch.getChannelType() != "npu_cascade")
       return "channel type " + ch.getChannelType().str();
     chanDecl[ch.getSymName()] = ch;
+  }
+  {
+    llvm::StringMap<llvm::SmallPtrSet<Operation *, 2>> places;
+    m.launch.walk([&](air::ChannelPutOp op) {
+      Operation *place = op->getParentOfType<air::HerdOp>();
+      if (!place)
+        place = op->getParentOfType<air::SegmentOp>();
+      if (!place)
+        place = m.launch;
+      places[op.getChanName()].insert(place);
+    });
+    for (auto &[name, ps] : places)
+      if (ps.size() > 1 && chanDecl.count(name) &&
+          chanDecl[name].getChannelType() == "npu_dma_packet")
+        converging.insert(name);
   }
   for (Value s : m.launch.getSizeOperands()) {
     auto c = constIndex(s);
@@ -1344,30 +1503,57 @@ std::optional<std::string> Lowering::analyzeStructure() {
       // Operands known here become constants; otherwise (or when devices
       // are shared, as each function passes its own) all are passed at run
       // time.
-      bool runtime = shared;
+      // An L1 buffer from outside the herd is the cores' own, or one they
+      // share (see lowerSharedL1Buffer).
+      bool runtime = shared, known = true;
+      unsigned nInt = 0;
       for (auto [arg, opnd] :
            llvm::zip(h.getKernelArguments(), h.getKernelOperands())) {
+        if (auto ty = dyn_cast<MemRefType>(arg.getType())) {
+          if (!air::isL1(ty) || !ty.hasStaticShape() || m.segEnvs.size() > 1)
+            return std::string("herd with operands");
+          hi.l1.push_back({arg, opnd});
+          continue;
+        }
         if (!arg.getType().isIntOrIndex())
           return std::string("herd with operands");
+        ++nInt;
         if (!evalIndex(opnd, env))
-          runtime = true;
+          runtime = true, known = false;
       }
-      // The sequence writes them once, before its transfers: as constants
-      // of a static TXN only (ELF output has none), and for one run of the
-      // core.
-      if (runtime && !h.getKernelOperands().empty()) {
-        if (outputElf)
-          return std::string("run-time herd operands in ELF output");
+      // The sequence writes them before its transfers, once per run of the
+      // core: values known here, or ones a static TXN computes from its
+      // arguments (ELF output has no such arguments).
+      // In ELF output, a run's own value (a function argument) is read from
+      // the scratchpad the host writes per run, as air-to-aie does.
+      bool params = outputElf && !known;
+      if (params && !h.getSymNameAttr())
+        return std::string("run-time operands of an unnamed herd in ELF");
+      if (runtime && nInt) {
         if (llvm::any_of(m.launchSizes, [](int64_t n) { return n != 1; }))
           return std::string("run-time herd operands in a launch loop");
       }
       for (auto [arg, opnd] :
            llvm::zip(h.getKernelArguments(), h.getKernelOperands())) {
+        if (isa<MemRefType>(arg.getType()))
+          continue;
         if (runtime) {
-          IRMapping none;
-          if (failed(seqValue(opnd, env, nullptr, none)))
-            return std::string("herd operand not computable at run time");
+          std::string param;
+          int64_t argNo = -1;
+          if (params && !evalIndex(opnd, env)) {
+            BlockArgument fa = funcArgOf(opnd);
+            if (!fa)
+              return std::string("run-time herd operands in ELF output");
+            param = "__air_param_" + h.getSymName()->str() + "_" +
+                    std::to_string(hi.rtp.size());
+            argNo = fa.getArgNumber();
+          } else {
+            IRMapping none;
+            if (failed(seqValue(opnd, env, nullptr, none)))
+              return std::string("herd operand not computable at run time");
+          }
           hi.rtp.push_back(arg);
+          hi.param.push_back({param, argNo});
           continue;
         }
         hi.args.push_back({arg, *evalIndex(opnd, env)});
@@ -1376,11 +1562,20 @@ std::optional<std::string> Lowering::analyzeStructure() {
     }
   }
   WalkResult hw = WalkResult::advance();
+  std::string badOp;
   for (air::HerdOp h : herds) {
     hw = h.getBody().walk([&](Operation *op) {
+      badOp = op->getName().getStringRef().str();
       if (isa<scf::ParallelOp, scf::WhileOp, air::HerdOp, air::SegmentOp>(op))
         return WalkResult::interrupt();
       // AIR ops the core lowering knows; any other one stays unlowered.
+      if (auto issue = dyn_cast<air::ChannelIssueOp>(op)) {
+        // A core starts an L3 put, `offset` elements further in.
+        if (issue.getLength() || !issue.getOffset())
+          return WalkResult::interrupt();
+        m.coreIssues[issue.getIssueId()].push_back(issue);
+        return WalkResult::advance();
+      }
       if (op->getDialect() && op->getDialect()->getNamespace() == "air" &&
           !isa<air::ExecuteOp, air::ExecuteTerminatorOp, air::WaitAllOp,
                air::ChannelGetOp, air::ChannelPutOp, air::HerdTerminatorOp>(op))
@@ -1397,7 +1592,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
       break;
   }
   if (hw.wasInterrupted())
-    return std::string("herd body construct not supported");
+    return "herd body op " + badOp + " not supported";
   // Only channel ops between levels the schemes cover.
   WalkResult cw = m.func.walk([&](air::ChannelInterface op) {
     if (!chanDecl.count(op.getChanName()))
@@ -1429,6 +1624,57 @@ std::optional<std::string> Lowering::analyzeL2() {
   std::optional<std::string> err;
   Env env;
   unsigned seg = 0;
+  // A segment loop whose trips are alike (its induction variable and any
+  // carried value unused but tokens) and whose channels and buffers only its
+  // own ops use.
+  llvm::DenseMap<std::pair<Operation *, unsigned>, bool> aloneMemo;
+  auto alone = [&](scf::ForOp f) {
+    auto [it, fresh] = aloneMemo.try_emplace({f, seg}, false);
+    if (!fresh)
+      return it->second;
+    if (!f.getInductionVar().use_empty())
+      return false;
+    for (BlockArgument a : f.getRegionIterArgs())
+      if (!isa<air::AsyncTokenType>(a.getType()) && !a.use_empty())
+        return false;
+    // Subchannels, or whole channels where an index is not known here.
+    auto keyOf = [&](air::ChannelInterface op) -> std::string {
+      if (auto s = subOf(op, m.segEnvs[seg], seg))
+        return internSub(*s).str();
+      return op.getChanName().str();
+    };
+    llvm::StringSet<> keys, chans;
+    llvm::SmallPtrSet<Operation *, 8> bufs;
+    bool ok = true;
+    f.walk([&](air::ChannelInterface op) {
+      std::string k = keyOf(op);
+      keys.insert(k);
+      chans.insert(op.getChanName());
+      if (k == op.getChanName())
+        keys.insert(op.getChanName().str() + "*");
+      if (auto a = allocOf(op.getMemref()))
+        bufs.insert(a);
+      else
+        ok = false;
+    });
+    m.segment.walk<WalkOrder::PreOrder>([&](Operation *o) {
+      if (isa<air::HerdOp>(o))
+        return WalkResult::skip();
+      auto op = dyn_cast<air::ChannelInterface>(o);
+      if (!op || f->isAncestor(o))
+        return WalkResult::advance();
+      std::string k = keyOf(op);
+      bool whole = k == op.getChanName();
+      if (keys.contains(k) || (whole && chans.contains(k)) ||
+          keys.contains(op.getChanName().str() + "*"))
+        ok = false;
+      auto a = allocOf(op.getMemref());
+      if (!a || bufs.contains(a))
+        ok = false;
+      return WalkResult::advance();
+    });
+    return it->second = ok;
+  };
   std::function<void(Block &)> run = [&](Block &blk) {
     for (Operation &op : blk) {
       if (err)
@@ -1450,6 +1696,16 @@ std::optional<std::string> Lowering::analyzeL2() {
         if (!lb || !ub || !st || *st <= 0) {
           err = "segment loop bounds not constant";
           return;
+        }
+        // Every trip alike, on channels and buffers no other segment op
+        // uses: two trips show all its ends do, as each repeats its BDs.
+        int64_t trips = 0;
+        for (int64_t i = *lb; i < *ub && trips < 3; i += *st)
+          ++trips;
+        if (trips > 2 && alone(f)) {
+          for (int64_t i = 0; i < 2; ++i)
+            run(*f.getBody());
+          continue;
         }
         for (int64_t i = *lb; i < *ub; i += *st) {
           env[f.getInductionVar()] = i;
@@ -1524,14 +1780,16 @@ std::optional<std::string> Lowering::analyzeL2() {
     StringRef k = internSub(*s);
     if (segOf.try_emplace(k, in.seg).first->second != in.seg)
       return "@" + k.str() + " shared by segment instances";
-    L2End &e = m.l2ends[k];
+    // A memtile end per subchannel and direction: a stream may run from
+    // one memtile to another.
+    StringRef ek = intern((fill ? "r:" : "s:") + k.str());
+    L2End &e = m.l2ends[ek];
     if (e.sub.empty()) {
       e.sub = k.str();
       e.fill = fill;
-    } else if (e.fill != fill) {
-      return "@" + k.str() + " both sent and received at a memtile";
+      e.first = in.op;
     }
-    seqs[k].push_back({it->second, *p, kk});
+    seqs[ek].push_back({it->second, *p, kk});
     (fill ? subsOf[it->second].first : subsOf[it->second].second).insert(k);
     auto &lv = fill ? m.recvLevel : m.sendLevel;
     if (auto l = lv.find(k); l != lv.end() && l->second != Level::L2)
@@ -1560,6 +1818,28 @@ std::optional<std::string> Lowering::analyzeL2() {
                                     lb.fills > (int)tm.getMaxLockValue());
     lb.drainPairs = lb.drains > 1 && (subsOf[b].second.size() > 1 ||
                                       lb.drains > (int)tm.getMaxLockValue());
+  }
+  // A buffer whose alloc counts its sends a fill (air.refeed_count): the
+  // sends the program shows, or one send standing for that many.
+  for (auto [b, lb] : llvm::enumerate(m.l2bufs)) {
+    int64_t n = air::getRefeedCount(lb.alloc.getOperation());
+    if (n <= 1 || n == lb.drains)
+      continue;
+    if (lb.drains != 1 || n > (int64_t)tm.getMaxLockValue())
+      return std::string("memtile buffer re-fed in a way not lowered here");
+    lb.drains = n;
+    if (lb.fills > 1) {
+      lb.chain = true;
+      lb.fillPairs = lb.drainPairs = false;
+    }
+    for (auto &[k, seq] : seqs) {
+      if (m.l2ends[k].fill)
+        continue;
+      SmallVector<L2Op> out;
+      for (L2Op &o : seq)
+        out.append(o.first == b ? n : 1, o);
+      seq = std::move(out);
+    }
   }
   // Each end's BDs: the shortest period of its sequence.
   auto same = [](const L2Op &x, const L2Op &y) {
@@ -1615,6 +1895,8 @@ std::optional<std::string> Lowering::analyzeCores() {
         // The block each channel op runs in, once affine.ifs are resolved.
         llvm::DenseMap<Operation *, Block *> blockOf;
         llvm::DenseMap<Block *, SmallVector<Operation *>> flats;
+        // Channel ops under a branch on data.
+        llvm::SmallPtrSet<Operation *, 8> underData;
         std::function<LogicalResult(Block &)> visit = [&](Block &b) {
           SmallVector<Operation *> &flat = flats[&b];
           if (failed(flatten(b, c.env, flat)))
@@ -1622,14 +1904,12 @@ std::optional<std::string> Lowering::analyzeCores() {
           for (Operation *op : flat) {
             if (isa<air::ChannelInterface>(op))
               blockOf[op] = &b;
-            bool decided = isa<affine::AffineIfOp, scf::IndexSwitchOp>(op) ||
-                           (isa<scf::IfOp>(op) && takenBlock(op, c.env));
-            if (isa<scf::IfOp>(op) && !decided) {
-              bool chan = false;
-              op->walk([&](air::ChannelInterface) { chan = true; });
-              if (chan)
-                return failure();
-            }
+            // A branch on data runs one of its blocks: each is visited.
+            bool decided = isa<affine::AffineIfOp>(op) ||
+                           (isa<scf::IfOp, scf::IndexSwitchOp>(op) &&
+                            takenBlock(op, c.env));
+            if (isa<scf::IfOp, scf::IndexSwitchOp>(op) && !decided)
+              op->walk([&](air::ChannelInterface ch) { underData.insert(ch); });
             for (Region &r : op->getRegions())
               if (!decided && !isa<air::ExecuteOp>(op))
                 for (Block &nb : r)
@@ -1703,15 +1983,17 @@ std::optional<std::string> Lowering::analyzeCores() {
               return "@" + k.str() + " core access pattern not constant";
             if (hasZeroStride(*p))
               return "@" + k.str() + " core BD with a stride-0 dim";
-            // A fill writes its whole slot (maybe in another order), so that
-            // each get hands the core a full buffer.
+            // A fill writes within its slot; one that writes part of it
+            // leaves the rest as it was, as with air-to-aie.
             if (r.fill &&
-                !coversOnce(*p, cast<MemRefType>(a.getType()).getNumElements()))
-              return "@" + k.str() + " core fill of part of a buffer";
+                !within(*p, cast<MemRefType>(a.getType()).getNumElements()))
+              return "@" + k.str() + " core fill outside its buffer";
             r.pats.push_back(*p);
           }
           r.ops.push_back(op);
           r.bufs.push_back(a);
+          r.times.push_back(r.fill ? 1 : air::getRefeedCount(op));
+          r.maxTimes = std::max(r.maxTimes, r.times.back());
         }
         // Lock points. Each op of a ring is one visit of its slot. A fill's
         // visit serves the uses after its get, up to the slot's next get in
@@ -1721,37 +2003,156 @@ std::optional<std::string> Lowering::analyzeCores() {
         // order; a ring over several blocks has one slot and one pattern.
         for (auto &[k, ri] : c.ringIdx) {
           Ring &r = m.rings[ri];
+          // Ops under a branch on data: a run takes one block of the branch.
+          // The DMA's BDs are those of the first block with ops of the ring;
+          // any other such block must make the same transfers.
+          if (llvm::none_of(r.ops, [&](air::ChannelInterface o) {
+                return underData.contains(o);
+              })) {
+            for (unsigned i = 0; i < r.ops.size(); ++i)
+              r.bdOps.push_back(i);
+          } else {
+            llvm::DenseMap<Operation *, unsigned> idxOf;
+            for (auto [i, o] : llvm::enumerate(r.ops))
+              idxOf[o] = i;
+            bool differ = false;
+            std::function<SmallVector<unsigned>(Block &)> seqOf =
+                [&](Block &blk) {
+                  SmallVector<unsigned> out;
+                  for (Operation &op : blk) {
+                    if (auto it = idxOf.find(&op); it != idxOf.end()) {
+                      out.push_back(it->second);
+                      continue;
+                    }
+                    bool data = isa<scf::IfOp, scf::IndexSwitchOp>(op) &&
+                                !takenBlock(&op, c.env);
+                    std::optional<SmallVector<unsigned>> chosen;
+                    for (Region &rg : op.getRegions())
+                      for (Block &nb : rg) {
+                        SmallVector<unsigned> sub = seqOf(nb);
+                        if (!data) {
+                          out.append(sub);
+                          continue;
+                        }
+                        if (sub.empty())
+                          continue;
+                        if (!chosen) {
+                          chosen = sub;
+                          continue;
+                        }
+                        // Each block's transfers up to repetition: the DMA
+                        // repeats its BDs.
+                        auto period = [&](ArrayRef<unsigned> q) {
+                          for (unsigned p = 1; p < q.size(); ++p) {
+                            if (q.size() % p)
+                              continue;
+                            bool rep = true;
+                            for (unsigned j = p; rep && j < q.size(); ++j)
+                              rep = r.pats[q[j]] == r.pats[q[j - p]] &&
+                                    r.bufs[q[j]] == r.bufs[q[j - p]];
+                            if (rep)
+                              return SmallVector<unsigned>(q.take_front(p));
+                          }
+                          return SmallVector<unsigned>(q);
+                        };
+                        SmallVector<unsigned> ps = period(sub),
+                                              pc = period(*chosen);
+                        bool same = ps.size() == pc.size();
+                        for (unsigned j = 0; same && j < ps.size(); ++j) {
+                          memref::AllocOp x = r.bufs[ps[j]], y = r.bufs[pc[j]];
+                          same = r.pats[ps[j]] == r.pats[pc[j]];
+                          if (!same || x == y)
+                            continue;
+                          // Buffers each block allocates for itself: one
+                          // buffer serves both, as only one block runs.
+                          // No other ring may use them.
+                          auto ringOnly = [&](memref::AllocOp a) {
+                            SmallVector<Value> vs{a.getResult()};
+                            if (auto e =
+                                    dyn_cast<air::ExecuteOp>(a->getParentOp()))
+                              vs.append(e->result_begin(), e->result_end());
+                            for (Value v : vs)
+                              for (Operation *u : v.getUsers())
+                                if (isa<air::ChannelInterface>(u) &&
+                                    !idxOf.count(u))
+                                  return false;
+                            return true;
+                          };
+                          same = x.getType() == y.getType() &&
+                                 op.isProperAncestor(x) &&
+                                 op.isProperAncestor(y) && ringOnly(x) &&
+                                 ringOnly(y) &&
+                                 (!c.l1Alias.count(x) ||
+                                  c.l1Alias[x] == y.getOperation());
+                          if (same)
+                            c.l1Alias[x] = y;
+                        }
+                        differ |= !same;
+                      }
+                    if (chosen)
+                      out.append(*chosen);
+                  }
+                  return out;
+                };
+            r.bdOps = seqOf(herd.getBody().front());
+            for (auto &b : r.bufs)
+              if (auto it = c.l1Alias.find(b); it != c.l1Alias.end())
+                b = cast<memref::AllocOp>(it->second);
+            if (differ)
+              return "@" + k.str() + " core ops under a branch on data " +
+                     "differ";
+          }
           r.slots =
               llvm::SmallPtrSet<Operation *, 4>(r.bufs.begin(), r.bufs.end())
                   .size();
           if (r.bufs.size() % r.slots)
             return "@" + k.str() + " buffers of a ring not periodic";
+          // A slot sent several times a put: the core takes and gives that
+          // many credits; the DMA moves one a send.
+          if (r.maxTimes > 1 &&
+              (r.slots > 1 || r.maxTimes > (int)tm.getMaxLockValue()))
+            return "@" + k.str() + " re-fed core send";
           for (unsigned i = r.slots; i < r.bufs.size(); ++i)
             if (r.bufs[i] != r.bufs[i - r.slots])
               return "@" + k.str() + " buffers of a ring not periodic";
           llvm::SetVector<Block *> blocks;
           for (auto op : r.ops)
             blocks.insert(blockOf[op]);
-          // Over several blocks, each block's ops are whole turns of the
-          // slots, so a turn is never split across blocks, and with several
-          // slots no block is inside another; the patterns repeat with the
-          // slots.
+          // Over several blocks, with several slots no block is inside
+          // another (a turn may run on from one block into the next, as the
+          // DMA's BDs do), and the patterns repeat with the slots.
+          // The DMA's BDs: the shortest run of the transfers that repeats
+          // to make them all.
+          {
+            ArrayRef<unsigned> q = r.bdOps;
+            r.period = q.size();
+            for (unsigned p = 1; p < q.size(); ++p) {
+              if (q.size() % p)
+                continue;
+              bool rep = true;
+              for (unsigned j = p; rep && j < q.size(); ++j)
+                rep = r.pats[q[j]] == r.pats[q[j - p]] &&
+                      r.bufs[q[j]] == r.bufs[q[j - p]];
+              if (rep) {
+                r.period = p;
+                break;
+              }
+            }
+          }
           if (blocks.size() > 1) {
             for (Block *blk : blocks) {
-              int n = llvm::count_if(r.ops, [&](air::ChannelInterface o) {
-                return blockOf[o] == blk;
-              });
-              if (n % r.slots)
-                return "@" + k.str() + " core ops in different blocks";
               for (Block *other : blocks)
                 if (r.slots > 1 && other != blk &&
                     other->getParentOp()->isAncestor(blk->getParentOp()) &&
                     other->getParentOp() != blk->getParentOp())
                   return "@" + k.str() + " core ops in nested blocks";
-            }
-            for (unsigned i = r.slots; i < r.pats.size(); ++i)
-              if (!(r.pats[i] == r.pats[i - r.slots]))
+              // A block runs any number of times: whole runs of the BDs.
+              unsigned n = llvm::count_if(r.bdOps, [&](unsigned i) {
+                return blockOf[r.ops[i]] == blk;
+              });
+              if (n % r.period)
                 return "@" + k.str() + " core ops in different blocks";
+            }
           }
           llvm::DenseMap<Operation *, std::pair<Block *, unsigned>> pos;
           for (Block *blk : blocks)
@@ -1761,10 +2162,18 @@ std::optional<std::string> Lowering::analyzeCores() {
           llvm::DenseMap<Operation *, SmallVector<std::pair<Block *, unsigned>>>
               usesOf;
           for (auto a : ArrayRef(r.bufs).take_front(r.slots)) {
-            SmallVector<Value> vs{a.getResult()};
-            if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
-              for (Value res : e.getResults())
-                vs.push_back(res);
+            SmallVector<Value> vs;
+            // The slot's buffer, and those of other blocks of a branch on
+            // data it stands for.
+            for (auto [x, y] : c.l1Alias)
+              if (y == a.getOperation() || x == a.getOperation())
+                vs.push_back(x->getResult(0));
+            vs.push_back(a.getResult());
+            for (unsigned i = 0, n = vs.size(); i < n; ++i)
+              if (auto e = dyn_cast<air::ExecuteOp>(
+                      vs[i].getDefiningOp()->getParentOp()))
+                for (Value res : e.getResults())
+                  vs.push_back(res);
             for (unsigned i = 0; i < vs.size(); ++i)
               for (Operation *u : vs[i].getUsers())
                 if (isa<ViewLikeOpInterface>(u))
@@ -1978,9 +2387,14 @@ std::optional<std::string> Lowering::analyzeShim() {
           auto ms = op.getMixedSizes();
           for (auto [d, v] : llvm::enumerate(ms)) {
             auto c = getConstantIntValue(v);
-            // The innermost run may have a length known at run time.
+            if (!c)
+              c = evalIndex(cast<Value>(v), env);
+            // The innermost run may have a length known at run time; a full
+            // ELF holds one only as a scratchpad parameter, not lowered here.
             if (!c && d + 1 == ms.size() &&
                 getConstantIntValue(op.getMixedStrides().back()) == 1) {
+              if (outputElf)
+                return fail("run-time host transfer length in ELF output");
               IRMapping none;
               if (failed(seqValue(cast<Value>(v), env, nullptr, none)))
                 return fail("host transfer size not computable at run time");
@@ -2017,8 +2431,27 @@ std::optional<std::string> Lowering::analyzeShim() {
               l = linearize(cast<Value>(offs[d]), allIvs, &env);
             }
           }
-          if (!l)
-            return fail("host transfer offset not affine");
+          if (!l) {
+            // A value known at run time: computed by the sequence, or in ELF
+            // output a scratchpad parameter of a function argument.
+            Value ov = cast<Value>(offs[d]);
+            int64_t sc, ad;
+            if (outputElf) {
+              BlockArgument fa = affineInFuncArg(ov, sc, ad);
+              if (!fa || t.offArg >= 0)
+                return fail("host transfer offset not affine");
+              t.offArg = fa.getArgNumber();
+              t.offScale = sc * strides[skip + d];
+              total.base += ad * strides[skip + d];
+              continue;
+            }
+            IRMapping none;
+            if (failed(seqValue(ov, env, nullptr, none)))
+              return fail("host transfer offset not affine");
+            t.dynOff.push_back({ov, strides[skip + d]});
+            t.dynEnv = env;
+            continue;
+          }
           total.base += l->base * strides[skip + d];
           for (auto &[iv, c] : l->coef)
             total.coef[iv] += c * strides[skip + d];
@@ -2243,6 +2676,33 @@ std::optional<std::string> Lowering::analyzeShim() {
     if (err)
       return err;
   }
+  // Transfers cores start: one BD each, which the core finds by its id.
+  {
+    llvm::DenseMap<Operation *, unsigned> nTasks;
+    for (ShimTask &t : m.tasks)
+      ++nTasks[t.op];
+    llvm::DenseSet<int64_t> seenIds;
+    for (ShimTask &t : m.tasks) {
+      auto id = t.op->getAttrOfType<IntegerAttr>("air.device_issue");
+      if (!id)
+        continue;
+      if (!m.coreIssues.count(id.getInt()))
+        return std::string("transfer the host issues");
+      if (!t.isPut || nTasks[t.op] != 1 || t.repeat || t.iteration ||
+          t.dynLen || !t.dynOff.empty() || t.offArg >= 0 ||
+          !seenIds.insert(id.getInt()).second)
+        return std::string("core-issued transfer not one plain BD");
+      auto isu = m.coreIssues[id.getInt()];
+      if (isu.size() > 1 && !t.op->hasAttr("air.device_issue_count"))
+        return std::string("core-issued transfer started by several issues");
+      t.issueId = id.getInt();
+      if (auto n = t.op->getAttrOfType<IntegerAttr>("air.device_issue_count"))
+        t.starts = n.getInt();
+    }
+    for (auto &[id, isu] : m.coreIssues)
+      if (!seenIds.contains(id))
+        return std::string("core issue without its host transfer");
+  }
   for (ShimTask &t : m.tasks) {
     if (t.bdDims.size() > 3 || t.repeat > 255 ||
         (t.iteration && t.iteration->size > 64))
@@ -2289,6 +2749,8 @@ std::optional<std::string> Lowering::analyzeShim() {
         ShimTask &g = m.tasks[gi];
         if (g.isPut && p.isPut)
           continue;
+        if (g.issueId >= 0 || p.issueId >= 0)
+          return std::string("host transfer ordered with a core-issued one");
         auto [glo, ghi] = g.extent();
         if (g.argIndex != p.argIndex || ghi < plo || phi < glo)
           continue;
@@ -2322,11 +2784,19 @@ std::optional<std::string> Lowering::analyzeStreams() {
   }
   for (auto &[k, _] : m.sendLevel)
     m.streams[k];
+  // Tagged senders (see subOf), by the key they share.
+  llvm::StringMap<SmallVector<StringRef>> sendersOf;
+  for (auto &[k, _] : m.sendLevel)
+    if (!subs[k].from.empty()) {
+      Sub b = subs[k];
+      b.from.clear();
+      sendersOf[b.key()].push_back(k);
+    }
   for (auto &[k, rl] : m.recvLevel) {
     const Sub &r = subs[k];
     air::ChannelOp decl = chanDecl[r.ch];
     // Receiver index to sender index: a bundle dim of size 1 broadcasts.
-    Sub sender{r.ch, {}, r.inst};
+    Sub sender{r.ch, {}, r.inst, ""};
     auto size = decl.getSize();
     if (!r.idx.empty() && r.idx.size() != size.size())
       return "@" + k.str() + " index rank";
@@ -2336,14 +2806,21 @@ std::optional<std::string> Lowering::analyzeStreams() {
     }
     std::string sk = sender.key();
     // A sender written without indices on a one-element bundle.
-    if (!m.sendLevel.count(sk)) {
-      bool allZero = llvm::all_of(sender.idx, [](int64_t i) { return i == 0; });
-      std::string bare = Sub{r.ch, {}, r.inst}.key();
-      if (allZero && m.sendLevel.count(bare))
-        sk = bare;
-      else
-        return "@" + k.str() + " has no sender";
+    bool allZero = llvm::all_of(sender.idx, [](int64_t i) { return i == 0; });
+    std::string bare = Sub{r.ch, {}, r.inst, ""}.key();
+    if (!m.sendLevel.count(sk) && !sendersOf.count(sk) && allZero &&
+        (m.sendLevel.count(bare) || sendersOf.count(bare)))
+      sk = bare;
+    // Several senders, each its own stream to the receiver.
+    if (auto it = sendersOf.find(sk); it != sendersOf.end()) {
+      for (StringRef t : it->second) {
+        m.streams[t].push_back(k);
+        m.baseOf[t] = intern(sk);
+      }
+      continue;
     }
+    if (!m.sendLevel.count(sk))
+      return "@" + k.str() + " has no sender";
     m.streams[intern(sk)].push_back(k);
   }
   for (auto &[s, rs] : m.streams) {
@@ -2352,25 +2829,96 @@ std::optional<std::string> Lowering::analyzeStreams() {
     Level sl = m.sendLevel.lookup(s);
     for (StringRef r : rs) {
       Level rl = m.recvLevel.lookup(r);
-      // Core to core streams run DMA to DMA; other ends of one level do not
-      // exist (host to host) or are not lowered (memtile to memtile).
-      if (sl == rl && sl != Level::L1)
+      // Core to core and memtile to memtile streams run DMA to DMA; host to
+      // host ones do not exist.
+      if (sl == rl && sl == Level::L3)
         return "@" + s.str() + " within one level";
     }
     if (rs.size() > 1 && sl == Level::L1)
       return "@" + s.str() + " broadcast from a core";
   }
   // Packet streams carry an id, unique in the device, which the BDs at both
-  // ends name.
+  // ends name; or ids the channel pins. A kernel that writes the header into
+  // the data (several pinned ids, or a header the receiver keeps) leaves the
+  // BDs without one, as with air-to-aie.
+  llvm::DenseSet<int> pinnedAll;
+  for (auto &[_, ch] : chanDecl)
+    if (auto ids = ch.getPacketIDs())
+      for (Attribute a : ids)
+        if (auto i = dyn_cast<IntegerAttr>(a))
+          pinnedAll.insert(i.getInt());
+  auto freshId = [&]() {
+    while (pinnedAll.count(res.nextPktId))
+      ++res.nextPktId;
+    return res.nextPktId++;
+  };
+  // The first receive of a subchannel: whether it writes from offset 0.
+  auto receivesAtZero = [&](StringRef r) {
+    Operation *op = nullptr;
+    for (ShimTask &t : m.tasks)
+      if (!op && !t.isPut && t.sub == r)
+        op = t.op;
+    for (Ring &rg : m.rings)
+      if (!op && rg.fill && rg.sub == r)
+        op = rg.ops.front();
+    if (auto it = m.l2ends.find(intern(("r:" + r).str()));
+        !op && it != m.l2ends.end())
+      op = it->second.first;
+    if (!op)
+      return false;
+    return llvm::all_of(cast<air::ChannelInterface>(op).getMixedOffsets(),
+                        [](OpFoldResult o) {
+                          auto c = getConstantIntValue(o);
+                          return c && *c == 0;
+                        });
+  };
+  llvm::StringMap<int> autoIds;
   for (auto &[k, rs] : m.streams) {
     air::ChannelOp decl = chanDecl.lookup(subs[k].ch);
     if (!decl || decl.getChannelType() != "npu_dma_packet")
       continue;
-    int id = res.nextPktId++;
+    SmallVector<int> pinned;
+    if (auto ids = decl.getPacketIDs())
+      for (Attribute a : ids)
+        pinned.push_back(cast<IntegerAttr>(a).getInt());
+    bool keep = decl->hasAttr(air::attrs::KeepPktHeader);
+    bool kernelHeader = keep || pinned.size() > 1 ||
+                        decl->hasAttr(air::attrs::SrcWritesPktHeader);
+    // Senders of one subchannel share its ids.
+    StringRef base = m.baseOf.count(k) ? m.baseOf.lookup(k) : k;
+    int &autoId = autoIds.try_emplace(base, -1).first->second;
+    auto shared = [&]() {
+      if (autoId < 0)
+        autoId = freshId();
+      return autoId;
+    };
+    m.packetEnds.insert(k);
+    for (auto [i, r] : llvm::enumerate(rs)) {
+      m.packetEnds.insert(r);
+      SmallVector<int> &ids = m.flowIds[r];
+      if (pinned.empty())
+        ids = {shared()};
+      else if (pinned.size() == 1)
+        ids = {pinned[0]};
+      else if (rs.size() == 1)
+        ids = pinned;
+      else if (i < pinned.size())
+        ids = {pinned[i]};
+      else
+        ids = {shared()};
+      // Only the receive that writes from the start keeps the header.
+      if (keep && receivesAtZero(r))
+        m.keepHeader.insert(r);
+    }
+    if (kernelHeader)
+      continue;
+    int id = pinned.size() == 1 ? pinned[0] : shared();
     m.pktId[k] = id;
     for (StringRef r : rs)
       m.pktId[r] = id;
   }
+  if (res.nextPktId > 32)
+    return std::string("out of packet ids");
   return std::nullopt;
 }
 
@@ -2466,7 +3014,7 @@ std::optional<std::string> Lowering::place() {
     int64_t sum = 0, n = 0;
     for (StringRef k : groupEnds[g]) {
       L2End &e = m.l2ends[k];
-      for (StringRef o : partners[((e.fill ? "r:" : "s:") + k).str()]) {
+      for (StringRef o : partners[k]) {
         auto &ports = e.fill ? m.src : m.dst;
         if (auto it = ports.find(o); it != ports.end()) {
           sum += it->second.col;
@@ -2483,9 +3031,10 @@ std::optional<std::string> Lowering::place() {
       u.bytes += bytes;
       for (unsigned b : bufs) {
         L2Buf &lb = m.l2bufs[b];
-        u.locks +=
-            2 * ((lb.fillPairs || lb.drainPairs) ? std::max(lb.fills, lb.drains)
-                                                 : 1);
+        u.locks += lb.chain ? lb.fills + 1
+                            : 2 * ((lb.fillPairs || lb.drainPairs)
+                                       ? std::max(lb.fills, lb.drains)
+                                       : 1);
       }
       if (u.locks > tm.getNumLocks(c, memRow))
         continue;
@@ -2532,7 +3081,7 @@ std::optional<std::string> Lowering::place() {
         L2End &e = m.l2ends[k];
         e.mem = c;
         e.ch = ch;
-        (e.fill ? m.dst : m.src)[k] = Port{c, memRow, ch};
+        (e.fill ? m.dst : m.src)[e.sub] = Port{c, memRow, ch};
       }
       placed = true;
       break;
@@ -2547,7 +3096,8 @@ std::optional<std::string> Lowering::place() {
       return "memtile buffers do not fit (" + std::to_string(bufs.size()) +
              " buffers, " + std::to_string(bytes) + " bytes, " +
              std::to_string(s2mm) + "+" + std::to_string(mm2s) + " channels, " +
-             std::to_string(nbd) + " BDs, @" + groupEnds[g].front().str() + ")";
+             std::to_string(nbd) + " BDs, @" +
+             m.l2ends[groupEnds[g].front()].sub + ")";
     }
   }
 
@@ -2564,7 +3114,7 @@ std::optional<std::string> Lowering::place() {
         pref = it->second.col;
     }
     Port p;
-    bool packet = t.isPut && m.pktId.count(t.sub);
+    bool packet = t.isPut && m.packetEnds.contains(t.sub);
     for (int c : byDistance(pref)) {
       if (!tm.isShimNOCTile(c, 0))
         continue;
@@ -2758,6 +3308,12 @@ std::string Lowering::emit() {
     AIE::TileOp t = tile(lb.mem, memRow);
     BufPairs bp;
     bp.buf = buffer(t, cast<MemRefType>(lb.alloc.getType()));
+    if (lb.chain) {
+      for (int i = 0; i <= lb.fills; ++i)
+        bp.prod.push_back(lock(t, i ? 0 : lb.drains));
+      l2.push_back(bp);
+      continue;
+    }
     int n = (lb.fillPairs || lb.drainPairs) ? std::max(lb.fills, lb.drains) : 1;
     int init = n > 1 ? 1 : lb.fills * lb.drains;
     for (int i = 0; i < n; ++i) {
@@ -2781,7 +3337,14 @@ std::string Lowering::emit() {
       bool ownPairs = e.fill ? lb.fillPairs : lb.drainPairs;
       SmallVector<Value> &mine = e.fill ? bp.prod : bp.cons;
       SmallVector<Value> &theirs = e.fill ? bp.cons : bp.prod;
-      if (otherPairs) {
+      if (lb.chain) {
+        int f = lb.fills, d = lb.drains;
+        if (e.fill)
+          c.bds.push_back(
+              {bp.prod[o.k], d, bp.buf, bp.prod[o.k + 1], d, o.second});
+        else
+          c.bds.push_back({bp.prod[f], 1, bp.buf, bp.prod[0], 1, o.second});
+      } else if (otherPairs) {
         int n = mine.size();
         for (int i = 1; i < n; ++i)
           c.bds.push_back({mine[i], 1, bp.buf, theirs[i], 0, empty});
@@ -2798,7 +3361,7 @@ std::string Lowering::emit() {
         c.bds.push_back({mine[0], acqV, bp.buf, theirs[0], acqV, o.second});
       }
     }
-    c.pktId = m.pktId.count(k) ? m.pktId.lookup(k) : -1;
+    c.pktId = m.pktId.count(e.sub) ? m.pktId.lookup(e.sub) : -1;
     memChains[e.mem].push_back(std::move(c));
   }
 
@@ -2830,12 +3393,18 @@ std::string Lowering::emit() {
       }
     };
     visit(m.herds[c.herd].op.getBody().front());
+    for (auto [x, y] : c.l1Alias) {
+      if (Value own = l1Buf[ci].lookup(x); own && own != l1Buf[ci][y])
+        own.getDefiningOp()->erase();
+      l1Buf[ci][x] = l1Buf[ci][y];
+    }
   }
   for (Ring &r : m.rings) {
     AIE::TileOp t = tile(m.cores[r.core].col, m.cores[r.core].row);
     // A relay's drain takes the slots as the core hands them over, so its
     // count starts at 0; it frees them to the fill ring.
-    RingLocks lk{lock(t, r.relayOf >= 0 ? 0 : r.slots), lock(t, 0)};
+    RingLocks lk{lock(t, r.relayOf >= 0 ? 0 : r.slots * r.maxTimes),
+                 lock(t, 0)};
     ringLocks.push_back(lk);
   }
   for (auto [ri, r] : llvm::enumerate(m.rings)) {
@@ -2845,11 +3414,9 @@ std::string Lowering::emit() {
         r.fill ? AIE::DMAChannelDir::S2MM : AIE::DMAChannelDir::MM2S, r.ch, {}};
     // One BD per slot when the patterns repeat with the slots (fills write
     // whole buffers).
-    unsigned nbd = r.slots;
-    for (unsigned i = r.slots; i < r.pats.size(); ++i)
-      if (!(r.pats[i] == r.pats[i - r.slots]))
-        nbd = r.bufs.size();
-    for (unsigned i = 0; i < nbd; ++i) {
+    ArrayRef<unsigned> seq = r.bdOps;
+    for (unsigned j = 0; j < r.period; ++j) {
+      unsigned i = seq[j];
       Value buf = l1Buf[r.core][r.bufs[i]];
       if (r.fill) {
         c.bds.push_back({lk.prod, 1, buf, lk.cons, 1, r.pats[i]});
@@ -2877,20 +3444,28 @@ std::string Lowering::emit() {
   }
   for (auto &[s, rs] : m.streams) {
     Port sp = m.src.lookup(s);
-    // A packet stream: one packet flow from its sender to its receivers.
-    if (auto id = m.pktId.find(s); id != m.pktId.end()) {
-      auto pf = AIE::PacketFlowOp::create(b, loc, (uint8_t)id->second, nullptr,
-                                          nullptr);
-      OpBuilder::InsertionGuard g(b);
-      b.setInsertionPointToStart(b.createBlock(&pf.getPorts()));
-      AIE::PacketSourceOp::create(b, loc, tile(sp.col, sp.row),
-                                  AIE::WireBundle::DMA, sp.ch);
-      for (StringRef r : rs) {
-        Port dp = m.dst.lookup(r);
-        AIE::PacketDestOp::create(b, loc, tile(dp.col, dp.row),
-                                  AIE::WireBundle::DMA, dp.ch);
+    // A packet stream: a packet flow from its sender per id, to the
+    // receivers of that id that keep (or strip) the header alike.
+    if (m.packetEnds.contains(s)) {
+      llvm::MapVector<std::pair<int, int>, SmallVector<StringRef>> groups;
+      for (StringRef r : rs)
+        for (int id : m.flowIds.lookup(r))
+          groups[{id, (int)m.keepHeader.contains(r)}].push_back(r);
+      for (auto &[key, dests] : groups) {
+        auto pf = AIE::PacketFlowOp::create(
+            b, loc, (uint8_t)key.first,
+            key.second ? b.getBoolAttr(true) : nullptr, nullptr);
+        OpBuilder::InsertionGuard g(b);
+        b.setInsertionPointToStart(b.createBlock(&pf.getPorts()));
+        AIE::PacketSourceOp::create(b, loc, tile(sp.col, sp.row),
+                                    AIE::WireBundle::DMA, sp.ch);
+        for (StringRef r : dests) {
+          Port dp = m.dst.lookup(r);
+          AIE::PacketDestOp::create(b, loc, tile(dp.col, dp.row),
+                                    AIE::WireBundle::DMA, dp.ch);
+        }
+        AIE::EndOp::create(b, loc);
       }
-      AIE::EndOp::create(b, loc);
       continue;
     }
     for (StringRef r : rs) {
@@ -2926,7 +3501,8 @@ std::string Lowering::emit() {
 
   // Run-time herd arguments: per core, a buffer and the lock that says it
   // holds a run's values.
-  SmallVector<Value> rtpBuf(m.cores.size()), rtpLock(m.cores.size());
+  SmallVector<Value> rtpBuf(m.cores.size()), rtpLock(m.cores.size()),
+      rtpFree(m.cores.size());
   SmallVector<std::string> rtpName(m.cores.size());
   for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
     Core &c = m.cores[ci];
@@ -2942,6 +3518,47 @@ std::string Lowering::emit() {
     rtpLock[ci] = AIE::LockOp::create(
         b, loc, t, b.getI32IntegerAttr(nextLock[t]++), b.getI32IntegerAttr(0),
         b.getStringAttr("__air_herd_lock_" + at));
+    if (reruns)
+      rtpFree[ci] = AIE::LockOp::create(
+          b, loc, t, b.getI32IntegerAttr(nextLock[t]++), b.getI32IntegerAttr(1),
+          b.getStringAttr("__air_herd_free_" + at));
+    // Scratchpad parameters are the module's, one per herd slot, with the
+    // sequence argument the host writes each from.
+    for (auto &[name, argNo] : m.herds[c.herd].param) {
+      if (name.empty() || module.lookupSymbol(name))
+        continue;
+      OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
+      auto p = AIEX::ScratchpadParameterOp::create(
+          mb, loc, mb.getStringAttr(name), TypeAttr::get(mb.getI32Type()),
+          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+      p->setAttr("air.source", mb.getDenseI64ArrayAttr({argNo, 1, 0}));
+    }
+  }
+
+  // L1 buffers from outside the herds: a buffer per core, or, used by
+  // several herds or passing data between a herd's cores, one they share,
+  // made once the cores exist; a stand-in until then.
+  llvm::MapVector<Value, Value> sharedL1; // operand -> stand-in
+  SmallVector<llvm::DenseMap<Value, Value>> l1Of(m.cores.size());
+  {
+    llvm::MapVector<Value, llvm::SmallSetVector<Operation *, 2>> herdsOf;
+    for (Model::Herd &H : m.herds)
+      for (auto [arg, opnd] : H.l1)
+        herdsOf[opnd].insert(H.op);
+    for (auto &[opnd, hs] : herdsOf)
+      if (hs.size() > 1 || air::herdBufferHasCrossCoreDependence(
+                               cast<air::HerdOp>(hs.front()), opnd)) {
+        OpBuilder::InsertionGuard g(b);
+        b.setInsertionPointToStart(&dev.getRegion().front());
+        sharedL1[opnd] =
+            memref::AllocOp::create(b, loc, cast<MemRefType>(opnd.getType()));
+      }
+    for (auto [ci, c] : llvm::enumerate(m.cores))
+      for (auto [arg, opnd] : m.herds[c.herd].l1)
+        l1Of[ci][arg] =
+            sharedL1.count(opnd)
+                ? sharedL1[opnd]
+                : buffer(tile(c.col, c.row), cast<MemRefType>(opnd.getType()));
   }
 
   // Cores: the herd body for each tile, without tokens, run forever.
@@ -2975,14 +3592,27 @@ std::string Lowering::emit() {
       map.map(arg, arith::ConstantOp::create(b, loc,
                                              b.getIntegerAttr(arg.getType(), v))
                        .getResult());
+    for (auto [arg, v] : l1Of[ci])
+      map.map(arg, v);
     // Each run: wait for its arguments, then read them.
     if (rtpBuf[ci]) {
       AIE::UseLockOp::create(b, loc, rtpLock[ci],
                              AIE::LockAction::AcquireGreaterEqual, 1);
       for (auto [i, arg] : llvm::enumerate(m.herds[c.herd].rtp)) {
-        Value x = memref::LoadOp::create(
-            b, loc, rtpBuf[ci],
-            ValueRange{arith::ConstantIndexOp::create(b, loc, i)});
+        StringRef param = m.herds[c.herd].param[i].first;
+        Value x;
+        if (!param.empty()) {
+          x = AIEX::ReadScratchpadParameterOp::create(
+              b, loc, b.getI32Type(), FlatSymbolRefAttr::get(ctx, param),
+              /*buffer=*/nullptr);
+          // The herd lock already holds the core until the run's values are
+          // in place.
+          core->setAttr("emit_parameter_sync_preamble", b.getBoolAttr(false));
+        } else {
+          x = memref::LoadOp::create(
+              b, loc, rtpBuf[ci],
+              ValueRange{arith::ConstantIndexOp::create(b, loc, i)});
+        }
         Type ty = arg.getType();
         if (ty.isIndex())
           x = arith::IndexCastOp::create(b, loc, ty, x);
@@ -2992,20 +3622,27 @@ std::string Lowering::emit() {
           x = arith::TruncIOp::create(b, loc, ty, x);
         map.map(arg, x);
       }
+      if (rtpFree[ci])
+        AIE::UseLockOp::create(b, loc, rtpFree[ci], AIE::LockAction::Release,
+                               1);
     }
     llvm::DenseMap<Operation *, unsigned> ringOf; // channel op -> ring
     // The core's slot acquires (drains) and releases (fills), by anchor.
-    llvm::DenseMap<Operation *, SmallVector<Value>> acquireBefore, releaseAfter;
+    llvm::DenseMap<Operation *, SmallVector<std::pair<Value, int>>>
+        acquireBefore, releaseAfter;
+    llvm::DenseMap<Operation *, int> sends; // a put's credits
     for (auto &[_, ri] : c.ringIdx) {
       Ring &r = m.rings[ri];
-      for (auto op : r.ops)
+      for (auto [i, op] : llvm::enumerate(r.ops)) {
         ringOf[op] = ri;
+        sends[op] = r.times[i];
+      }
       // In a relay the DMAs free and take the slots, not the core.
       if (r.relayed || r.relayOf >= 0)
         continue;
-      for (Operation *a : r.anchors)
+      for (auto [i, a] : llvm::enumerate(r.anchors))
         (r.fill ? releaseAfter : acquireBefore)[a].push_back(
-            ringLocks[ri].prod);
+            {ringLocks[ri].prod, r.times[i]});
     }
     // Constants defined above the herd and used in it.
     herd.getBody().walk([&](Operation *op) {
@@ -3024,9 +3661,9 @@ std::string Lowering::emit() {
       for (Operation *opp : flat) {
         Operation &op = *opp;
         if (auto it = acquireBefore.find(&op); it != acquireBefore.end())
-          for (Value l : it->second)
+          for (auto [l, n] : it->second)
             AIE::UseLockOp::create(b, loc, l,
-                                   AIE::LockAction::AcquireGreaterEqual, 1);
+                                   AIE::LockAction::AcquireGreaterEqual, n);
         if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op) &&
             takenBlock(&op, c.env)) {
           // The taken block's ops are cloned; bind the results to what it
@@ -3067,6 +3704,37 @@ std::string Lowering::emit() {
           }
           for (auto [j, k] : llvm::enumerate(kept))
             map.map(i.getResult(k), ni.getResult(j));
+        } else if (auto sw = dyn_cast<scf::IndexSwitchOp>(op)) {
+          // A switch on data: kept, tokens dropped.
+          SmallVector<Type> types;
+          SmallVector<unsigned> kept;
+          for (auto [j, r] : llvm::enumerate(sw.getResults()))
+            if (!isa<air::AsyncTokenType>(r.getType())) {
+              types.push_back(r.getType());
+              kept.push_back(j);
+            }
+          auto ns = scf::IndexSwitchOp::create(b, sw.getLoc(), types,
+                                               map.lookupOrDefault(sw.getArg()),
+                                               sw.getCases(), sw.getNumCases());
+          SmallVector<std::pair<Region *, Region *>> regions{
+              {&sw.getDefaultRegion(), &ns.getDefaultRegion()}};
+          for (auto [rs, rd] :
+               llvm::zip(sw.getCaseRegions(), ns.getCaseRegions()))
+            regions.push_back({&rs, &rd});
+          for (auto [rs, rd] : regions) {
+            Block *nb = new Block();
+            rd->push_back(nb);
+            cloneBlock(rs->front(), nb);
+            SmallVector<Value> ys;
+            for (Value v : rs->front().getTerminator()->getOperands())
+              if (!isa<air::AsyncTokenType>(v.getType()))
+                ys.push_back(map.lookupOrDefault(v));
+            OpBuilder::InsertionGuard g4(b);
+            b.setInsertionPointToEnd(nb);
+            scf::YieldOp::create(b, sw.getLoc(), ys);
+          }
+          for (auto [j, k] : llvm::enumerate(kept))
+            map.map(sw.getResult(k), ns.getResult(j));
         } else if (auto e = dyn_cast<air::ExecuteOp>(op)) {
           Block &eb = e.getBody();
           for (Operation &in : eb.without_terminator()) {
@@ -3090,12 +3758,16 @@ std::string Lowering::emit() {
                    isCascade(cast<air::ChannelInterface>(op))) {
           emitCascade(b, loc, cast<air::ChannelInterface>(op),
                       m.cascadeRun.lookup({ci, &op}), map);
+        } else if (isa<air::ChannelIssueOp>(op)) {
+          // Lowered once the device's DMAs and flows are all there.
+          auto n = cast<air::ChannelIssueOp>(b.clone(op, map));
+          n.getAsyncDependenciesMutable().clear();
         } else if (auto get = dyn_cast<air::ChannelGetOp>(op)) {
           AIE::UseLockOp::create(b, loc, ringLocks[ringOf[get]].cons,
                                  AIE::LockAction::AcquireGreaterEqual, 1);
         } else if (auto put = dyn_cast<air::ChannelPutOp>(op)) {
           AIE::UseLockOp::create(b, loc, ringLocks[ringOf[put]].cons,
-                                 AIE::LockAction::Release, 1);
+                                 AIE::LockAction::Release, sends[put]);
         } else if (auto f = dyn_cast<scf::ForOp>(op)) {
           SmallVector<Value> inits;
           SmallVector<unsigned> kept;
@@ -3129,8 +3801,8 @@ std::string Lowering::emit() {
           b.clone(op, map);
         }
         if (auto it = releaseAfter.find(&op); it != releaseAfter.end())
-          for (Value l : it->second)
-            AIE::UseLockOp::create(b, loc, l, AIE::LockAction::Release, 1);
+          for (auto [l, n] : it->second)
+            AIE::UseLockOp::create(b, loc, l, AIE::LockAction::Release, n);
       }
     };
     cloneBlock(herd.getBody().front(), body);
@@ -3142,6 +3814,137 @@ std::string Lowering::emit() {
     else
       AIE::EndOp::create(b, loc);
   }
+  {
+    std::string err;
+    ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
+      if (d.getSeverity() != DiagnosticSeverity::Error)
+        return failure();
+      if (err.empty())
+        err = d.str();
+      return success();
+    });
+    uint64_t id = 0;
+    for (auto &[opnd, standIn] : sharedL1) {
+      llvm::SmallSet<AIE::CoreOp, 2> users;
+      for (Operation *u : standIn.getUsers())
+        if (auto core = u->getParentOfType<AIE::CoreOp>())
+          users.insert(core);
+      if (users.empty())
+        continue;
+      if (failed(air::lowerSharedL1Buffer(standIn, users, id))) {
+        emitFailure = "shared L1 buffer: " + err;
+        break;
+      }
+    }
+    for (auto &[opnd, standIn] : sharedL1)
+      if (standIn.use_empty())
+        standIn.getDefiningOp()->erase();
+      else if (!emitFailure)
+        emitFailure = std::string("shared L1 buffer used outside the cores");
+  }
+
+  // Transfers the cores start: a core sends control packets to the shim
+  // tile whose BD it patches and queues; the host writes the BD and arms
+  // the core (see lowerDeviceIssue).
+  llvm::DenseMap<int64_t, AIE::LockOp> issueArm; // issue id -> arm lock
+  llvm::DenseMap<int64_t, int> issueCtrlId;      // issue id -> controller id
+  if (!emitFailure && !m.coreIssues.empty()) {
+    SmallVector<air::ChannelIssueOp> issues;
+    dev.walk([&](air::ChannelIssueOp op) { issues.push_back(op); });
+    llvm::DenseMap<int64_t, ShimTask *> taskOf;
+    for (ShimTask &t : m.tasks)
+      if (t.issueId >= 0)
+        taskOf[t.issueId] = &t;
+    auto controllerIds = tm.getTileToControllerIdMap(true);
+    llvm::DenseSet<int> usedPkt;
+    for (auto &[_, ids] : m.flowIds)
+      for (int id : ids)
+        usedPkt.insert(id);
+    auto freePacketId = [&]() {
+      int id = 1;
+      while (usedPkt.count(id) || llvm::any_of(controllerIds, [&](auto &kv) {
+               return kv.second == id;
+             }))
+        ++id;
+      usedPkt.insert(id);
+      return id;
+    };
+    auto packetFlow = [&](int id, Value src, AIE::WireBundle sb, int sc,
+                          Value dst, AIE::WireBundle db, int dc) {
+      OpBuilder::InsertionGuard g(b);
+      b.setInsertionPointToEnd(&dev.getRegion().front());
+      auto f = AIE::PacketFlowOp::create(b, loc, id, nullptr, nullptr);
+      b.setInsertionPointToStart(b.createBlock(&f.getPorts()));
+      AIE::PacketSourceOp::create(b, loc, src, sb, sc);
+      AIE::PacketDestOp::create(b, loc, dst, db, dc);
+      AIE::EndOp::create(b, loc);
+    };
+    llvm::DenseMap<Operation *, air::DeviceIssueCore> ics;
+    llvm::DenseMap<int64_t, Operation *> issuer;
+    llvm::DenseMap<Operation *, int> nextBd;
+    for (air::ChannelIssueOp issue : issues) {
+      int64_t id = issue.getIssueId();
+      auto core = issue->getParentOfType<AIE::CoreOp>();
+      ShimTask *t = taskOf.lookup(id);
+      auto [it, fresh] = issuer.try_emplace(id, core);
+      if (!t || it->second != core) {
+        emitFailure = std::string("a transfer several cores start");
+        break;
+      }
+      if (!ics.count(core)) {
+        std::string err;
+        ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
+          if (d.getSeverity() != DiagnosticSeverity::Error)
+            return failure();
+          err = d.str();
+          return success();
+        });
+        auto ic = air::setUpDeviceIssueCore(core, /*onChip=*/false);
+        if (failed(ic)) {
+          emitFailure = "core-issued transfer: " + err;
+          break;
+        }
+        ics[core] = *ic;
+      }
+      air::DeviceIssueCore &ic = ics[core];
+      auto ctile = cast<AIE::TileOp>(core.getTile().getDefiningOp());
+      Port p = m.src.lookup(t->sub);
+      AIE::TileOp shim = tile(p.col, p.row);
+      auto [pk, newShim] = ic.targetPackets.try_emplace(shim.getResult());
+      if (newShim) {
+        pk->second = {freePacketId(), freePacketId()};
+        packetFlow(pk->second.first, ctile, AIE::WireBundle::DMA, ic.mm2s, shim,
+                   AIE::WireBundle::TileControl, 0);
+        packetFlow(pk->second.second, shim, AIE::WireBundle::TileControl, 0,
+                   ctile, AIE::WireBundle::DMA, ic.s2mm);
+        // The id aiecc would give the shim tile: the host programs it into
+        // the channel for the core's tokens.
+        if (!shim->hasAttr("controller_id"))
+          shim->setAttr("controller_id",
+                        AIE::PacketInfoAttr::get(
+                            ctx, 0, controllerIds.lookup({p.col, p.row})));
+      }
+      if (t->bdId < 0) {
+        auto [nb, _] = nextBd.try_emplace(
+            shim.getOperation(), tm.getNumBDs(AIE::AIETileType::ShimNOCTile));
+        t->bdId = --nb->second;
+      }
+      bool reused = t->op->hasAttr("air.device_issue_count");
+      bool token = !t->starts || *t->starts != 0;
+      Type elem = cast<BaseMemRefType>(
+                      cast<air::ChannelInterface>(t->op).getMemref().getType())
+                      .getElementType();
+      air::lowerDeviceIssue(issue, ic, p.ch, t->bdId, pk->second.first,
+                            pk->second.second, elem, reused, token);
+      issueArm[id] = ic.armed;
+      issueCtrlId[id] =
+          cast<AIE::PacketInfoAttr>(shim->getAttr("controller_id"))
+              .assignedId();
+    }
+  }
+
+  if (emitFailure)
+    return segName.str();
 
   // Runtime sequence.
   {
@@ -3161,6 +3964,24 @@ std::string Lowering::emit() {
       smap.map(fa, sa);
     // Run-time herd arguments first, then the locks that release the cores.
     {
+      // A core that reruns: wait until it has read its previous arguments.
+      for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
+        if (!rtpFree[ci])
+          continue;
+        auto lock = cast<AIE::LockOp>(rtpFree[ci].getDefiningOp());
+        auto i32 = [&](int64_t v) {
+          return arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(v));
+        };
+        std::optional<uint32_t> addr =
+            tm.getLocalLockAddress(lock.getLockIDValue(), lock.getTileID());
+        assert(addr && "a core lock has an address");
+        uint32_t mask = llvm::NextPowerOf2(tm.getMaxLockValue()) - 1;
+        AIEX::NpuMaskPollOp::create(b, loc, i32(*addr), i32(1), i32(mask),
+                                    nullptr,
+                                    b.getI32IntegerAttr(lock.colIndex()),
+                                    b.getI32IntegerAttr(lock.rowIndex()));
+        AIEX::SetLockOp::create(b, loc, rtpFree[ci], i32(0));
+      }
       for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
         if (!rtpBuf[ci])
           continue;
@@ -3168,6 +3989,8 @@ std::string Lowering::emit() {
         // Values depend on the segment instance: computed per core.
         IRMapping cmap = smap;
         for (auto [i, arg] : llvm::enumerate(H.rtp)) {
+          if (!H.param[i].first.empty())
+            continue;
           Value opnd;
           for (auto [ka, ko] :
                llvm::zip(H.op.getKernelArguments(), H.op.getKernelOperands()))
@@ -3203,10 +4026,95 @@ std::string Lowering::emit() {
               std::to_string(p.ch));
     };
     SmallVector<AIEX::DMAConfigureTaskForOp> taskOps;
+    // Tasks cores start, per arm lock: written and not yet armed (pending),
+    // and armed and not yet retired (outstanding). A batch is armed before
+    // anything waits or another task takes one of its channels.
+    using Issued =
+        SmallVector<std::pair<AIEX::DMAConfigureTaskForOp, ShimTask *>>;
+    llvm::MapVector<Operation *, Issued> pending, outstanding;
+    std::set<std::pair<int, int>> tokenChannels;
+    auto retire = [&](Issued &ts) {
+      for (auto [task, t] : ts) {
+        Port p = m.src.lookup(t->sub);
+        auto c = [&](int64_t v) -> Value {
+          return arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(v));
+        };
+        // The core asked for a token per start.
+        for (int64_t i = 0, n = t->starts.value_or(1); i < n; ++i)
+          AIEX::NpuSyncOp::create(
+              b, loc, c(p.col), c(p.row),
+              c(static_cast<int64_t>(AIE::DMAChannelDir::MM2S)), c(p.ch), c(1),
+              c(1));
+        AIEX::DMAFreeTaskOp::create(b, loc, task.getResult());
+      }
+      ts.clear();
+    };
+    auto flush = [&]() {
+      for (auto &[lock, ts] : pending) {
+        if (ts.empty())
+          continue;
+        retire(outstanding[lock]);
+        auto c = [&](int64_t v) -> Value {
+          return arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(v));
+        };
+        // The core's tokens go out under the controller id in the channel's
+        // control register, which only a host start would set.
+        for (auto [task, t] : ts) {
+          Port p = m.src.lookup(t->sub);
+          if (!tokenChannels.insert({p.col, p.ch}).second)
+            continue;
+          uint32_t ctrl = tm.getDmaControlAddress(p.col, p.row, p.ch,
+                                                  AIE::DMAChannelDir::MM2S);
+          AIEX::NpuMaskWrite32Op::create(b, loc, c(ctrl),
+                                         c(issueCtrlId.lookup(t->issueId) << 8),
+                                         c(0x1F00), nullptr, nullptr, nullptr);
+        }
+        AIEX::SetLockOp::create(b, loc, lock->getResult(0), c(ts.size()));
+        outstanding[lock] = std::move(ts);
+        ts.clear();
+      }
+    };
+    auto onChannel = [&](const Issued &ts, StringRef ch) {
+      return llvm::any_of(ts,
+                          [&](auto &x) { return channelOf(*x.second) == ch; });
+    };
     for (ShimTask &t : m.tasks) {
+      if (t.issueId >= 0) {
+        auto task = AIEX::DMAConfigureTaskForOp::create(
+            b, loc, idx, FlatSymbolRefAttr::get(ctx, m.shimAlloc[t.sub]), true,
+            0, Value());
+        OpBuilder::InsertionGuard g3(b);
+        b.setInsertionPointToEnd(b.createBlock(&task.getBody()));
+        SmallVector<AIE::BDDimLayoutAttr> dl;
+        int64_t len = 1;
+        for (Dim d : t.bdDims) {
+          dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
+          len *= d.size;
+        }
+        auto bd =
+            AIE::DMABDOp::create(b, loc, sb->getArgument(t.argIndex), t.offset,
+                                 len, AIE::BDDimLayoutArrayAttr::get(ctx, dl));
+        if (auto id = m.pktId.find(t.sub); id != m.pktId.end())
+          bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
+        bd.setBdIdAttr(b.getI32IntegerAttr(t.bdId));
+        AIE::EndOp::create(b, loc);
+        pending[issueArm[t.issueId].getOperation()].push_back({task, &t});
+        taskOps.push_back(task);
+        continue;
+      }
+      // Another task on a channel of the cores' tasks queues behind them.
+      std::string ch = channelOf(t);
+      if (llvm::any_of(pending,
+                       [&](auto &kv) { return onChannel(kv.second, ch); }))
+        flush();
+      for (auto &[lock, ts] : outstanding)
+        if (onChannel(ts, ch))
+          retire(ts);
       // Transfers this task must follow: each, and the tasks before it on
       // its channel, in order, so that each await takes its own task's
       // completion.
+      if (!t.after.empty() || inFlight[ch].size() == queueDepth)
+        flush();
       for (unsigned gi : t.after) {
         auto &gq = inFlight[channelOf(m.tasks[gi])];
         auto it = llvm::find(gq, taskOps[gi]);
@@ -3265,6 +4173,39 @@ std::string Lowering::emit() {
           bd.getLenMutable().assign(n);
           bd.removeStaticLenAttr();
         }
+        if (!t.dynOff.empty()) {
+          // The run's offset as the sequence computes it, in elements.
+          OpBuilder::InsertionGuard g4(b);
+          b.setInsertionPoint(task);
+          IRMapping tmap = smap;
+          Value off = arith::ConstantIndexOp::create(b, loc, t.offset);
+          for (auto [v, stride] : t.dynOff) {
+            Value x = *seqValue(v, t.dynEnv, &b, tmap);
+            if (!x.getType().isIndex())
+              x = arith::IndexCastOp::create(b, loc, b.getIndexType(), x);
+            off = arith::AddIOp::create(
+                b, loc, off,
+                arith::MulIOp::create(
+                    b, loc, x, arith::ConstantIndexOp::create(b, loc, stride)));
+          }
+          off = arith::IndexCastOp::create(b, loc, b.getI32Type(), off);
+          bd.getOffsetMutable().assign(off);
+          bd.removeStaticOffsetAttr();
+        }
+        if (t.offArg >= 0) {
+          // The host writes the parameter per run; firmware adds it to the
+          // BD's offset.
+          std::string name = "__air_param_argoff_" + std::to_string(t.offArg);
+          if (t.offScale != 1)
+            name += "_x" + std::to_string(t.offScale) + "_p0";
+          if (!module.lookupSymbol(name)) {
+            OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
+            AIEX::ScratchpadParameterOp::create(
+                mb, loc, mb.getStringAttr(name), TypeAttr::get(mb.getI32Type()),
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+          }
+          bd.setOffsetParameterAttr(FlatSymbolRefAttr::get(ctx, name));
+        }
         AIE::EndOp::create(b, loc);
       }
       AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
@@ -3272,6 +4213,7 @@ std::string Lowering::emit() {
       taskOps.push_back(task);
     }
     // Drains finish before the sequence ends; every task is freed.
+    flush();
     for (ShimTask &t : m.tasks) {
       auto &q = inFlight[channelOf(t)];
       while (!q.empty()) {
@@ -3284,6 +4226,8 @@ std::string Lowering::emit() {
         AIEX::DMAFreeTaskOp::create(b, loc, task.getResult());
       }
     }
+    for (auto &[lock, ts] : outstanding)
+      retire(ts);
   }
   b.setInsertionPointToEnd(&dev.getRegion().front());
   AIE::EndOp::create(b, loc);
@@ -3303,6 +4247,63 @@ std::string Lowering::emit() {
   for (auto &[at, t] : tiles)
     res.locks[at] = nextLock[t];
   return segName.str();
+}
+
+/// Inside `region` (an air.launch or air.segment body): uses of its
+/// arguments whose operands have known values become constants, and the
+/// branches those values decide are replaced by the ops of the branch taken.
+/// Herds and segments below are left alone; segment bodies are visited when
+/// `region` is a launch's.
+void specialize(Operation *hier) {
+  Block &body = hier->getRegion(0).front();
+  OpBuilder b(hier->getContext());
+  b.setInsertionPointToStart(&body);
+  auto hop = cast<air::HierarchyInterface>(hier);
+  for (auto [arg, opnd] :
+       llvm::zip(hop.getKernelArguments(), hop.getKernelOperands())) {
+    if (!arg.getType().isIntOrIndex() || arg.use_empty())
+      continue;
+    auto v = evalIndex(opnd, Env());
+    if (!v)
+      continue;
+    BlockArgument(arg).replaceAllUsesWith(
+        arith::ConstantOp::create(b, hier->getLoc(),
+                                  b.getIntegerAttr(arg.getType(), *v))
+            .getResult());
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<Operation *> branches;
+    hier->getRegion(0).walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (isa<air::HerdOp, air::SegmentOp>(op))
+        return WalkResult::skip();
+      if (isa<scf::IfOp, scf::IndexSwitchOp>(op))
+        branches.push_back(op);
+      return WalkResult::advance();
+    });
+    for (Operation *op : branches) {
+      auto t = takenBlock(op, Env());
+      if (!t)
+        continue;
+      if (*t) {
+        Operation *yield = (*t)->getTerminator();
+        for (auto [r, y] : llvm::zip(op->getResults(), yield->getOperands()))
+          r.replaceAllUsesWith(y);
+        yield->erase();
+        op->getBlock()->getOperations().splice(op->getIterator(),
+                                               (*t)->getOperations());
+      } else if (op->getNumResults()) {
+        continue;
+      }
+      op->erase();
+      changed = true;
+      break;
+    }
+  }
+  if (isa<air::LaunchOp>(hier))
+    for (auto sg : llvm::to_vector(body.getOps<air::SegmentOp>()))
+      specialize(sg);
 }
 
 struct AIRToAIEDirectPass
@@ -3389,6 +4390,9 @@ struct AIRToAIEDirectPass
         if (auto why = l.analyze())
           return "function " + funcs[fi].getSymName().str() + ": " + *why;
         l.emit();
+        if (l.emitFailure)
+          return "function " + funcs[fi].getSymName().str() + ": " +
+                 *l.emitFailure;
         // The device just made is the last one.
         AIE::DeviceOp d;
         for (auto x : module.getOps<AIE::DeviceOp>())
@@ -3484,6 +4488,138 @@ struct AIRToAIEDirectPass
     return std::nullopt;
   }
 
+  /// A loop of constant bounds around a launch: the launch for each value
+  /// of the loop's induction variable, lowered to one device that every
+  /// iteration must agree on, and one runtime sequence running them in turn.
+  /// Returns the device's name, or the reason it is not lowered.
+  FailureOr<std::string> lowerLoop(ModuleOp module, scf::ForOp loop,
+                                   AIE::AIEDevice dev, std::string &why) {
+    auto lb = constIndex(loop.getLowerBound()),
+         ub = constIndex(loop.getUpperBound()), st = constIndex(loop.getStep());
+    if (!lb || !ub || !st || *st < 1) {
+      why = "function-level loop bounds not constant";
+      return failure();
+    }
+    air::LaunchOp launch;
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      if (auto l = dyn_cast<air::LaunchOp>(op)) {
+        if (launch) {
+          why = "several launches in a function-level loop";
+          return failure();
+        }
+        launch = l;
+        continue;
+      }
+      if (!isa<air::WaitAllOp, arith::ConstantOp>(op)) {
+        why =
+            "function-level loop body op " + op.getName().getStringRef().str();
+        return failure();
+      }
+    }
+    if (!launch) {
+      why = "function-level loop without a launch";
+      return failure();
+    }
+    if (loop->getNumResults() && llvm::any_of(loop->getResults(), [](Value r) {
+          return !r.use_empty() && !isa<air::AsyncTokenType>(r.getType());
+        })) {
+      why = "function-level loop with results";
+      return failure();
+    }
+    // The device without its runtime sequences.
+    auto hardware = [](AIE::DeviceOp d) {
+      std::string t;
+      llvm::raw_string_ostream os(t);
+      AsmState state(d, OpPrintingFlags().assumeVerified());
+      for (Operation &op : d.getRegion().front())
+        if (!isa<AIE::RuntimeSequenceOp>(op))
+          op.print(os, state);
+      return t;
+    };
+    OpBuilder b(loop);
+    // The induction variable's values, made for the iterations' launches.
+    SmallVector<Operation *> made;
+    auto cleanup = llvm::scope_exit([&] {
+      for (Operation *op : made)
+        op->erase();
+    });
+    AIE::DeviceOp base;
+    AIE::RuntimeSequenceOp baseSeq;
+    std::string name, first;
+    SmallVector<Operation *> baseOps;
+    for (int64_t k = *lb; k < *ub; k += *st) {
+      IRMapping map;
+      made.push_back(arith::ConstantIndexOp::create(b, loop.getLoc(), k));
+      map.map(loop.getInductionVar(), made.back()->getResult(0));
+      for (auto [ia, init] :
+           llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs()))
+        map.map(ia, init);
+      auto inst = cast<air::LaunchOp>(b.clone(*launch, map));
+      specialize(inst);
+      Lowering l(module, inst, dev, clOutputElf, clStackSize, clEmitWhileLoop,
+                 /*shared=*/true);
+      l.reruns = true;
+      if (auto r = l.analyze()) {
+        inst.erase();
+        why = "loop iteration " + std::to_string(k) + ": " + *r;
+        return failure();
+      }
+      std::string n = l.emit();
+      inst.erase();
+      if (l.emitFailure) {
+        why = "loop iteration " + std::to_string(k) + ": " + *l.emitFailure;
+        return failure();
+      }
+      AIE::DeviceOp d;
+      for (auto x : module.getOps<AIE::DeviceOp>())
+        d = x;
+      if (!base) {
+        base = d;
+        name = n;
+        first = hardware(d);
+        base.setSymName(n + "__loop");
+        for (Operation &op : base.getRegion().front())
+          if (!isa<AIE::RuntimeSequenceOp>(op))
+            baseOps.push_back(&op);
+          else
+            baseSeq = cast<AIE::RuntimeSequenceOp>(op);
+        continue;
+      }
+      if (hardware(d) != first) {
+        why = "loop iterations lower to different hardware";
+        return failure();
+      }
+      // Append this iteration's sequence to the first one's, its uses of the
+      // device's ops (equal, so in the same order) mapped to the first's.
+      IRMapping dm;
+      unsigned i = 0;
+      AIE::RuntimeSequenceOp seq;
+      for (Operation &op : d.getRegion().front()) {
+        if (auto s = dyn_cast<AIE::RuntimeSequenceOp>(op)) {
+          seq = s;
+          continue;
+        }
+        for (auto [x, y] : llvm::zip(op.getResults(), baseOps[i]->getResults()))
+          dm.map(x, y);
+        ++i;
+      }
+      Block &to = baseSeq.getBody().front();
+      Block &from = seq.getBody().front();
+      for (auto [x, y] : llvm::zip(from.getArguments(), to.getArguments()))
+        dm.map(x, y);
+      OpBuilder sb = OpBuilder::atBlockEnd(&to);
+      for (Operation &op : from)
+        sb.clone(op, dm);
+      d.erase();
+    }
+    if (!base) {
+      why = "function-level loop without iterations";
+      return failure();
+    }
+    base.setSymName(name);
+    return name;
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     auto dev = AIE::symbolizeAIEDevice(clDevice);
@@ -3553,9 +4689,14 @@ struct AIRToAIEDirectPass
         return unsupported("module-level op " +
                            op.getName().getStringRef().str());
     SmallVector<air::LaunchOp> launches;
+    scf::ForOp loop;
     for (Operation &op : fn.getBody().front()) {
       if (auto l = dyn_cast<air::LaunchOp>(op)) {
         launches.push_back(l);
+        continue;
+      }
+      if (auto f = dyn_cast<scf::ForOp>(op); f && !loop) {
+        loop = f;
         continue;
       }
       if (!isa<air::WaitAllOp, arith::ConstantOp, func::ReturnOp>(op) &&
@@ -3563,14 +4704,27 @@ struct AIRToAIEDirectPass
         return unsupported("function body op " +
                            op.getName().getStringRef().str());
     }
-    if (launches.empty())
+    SmallVector<std::string> names;
+    if (loop) {
+      if (!launches.empty())
+        return unsupported("launches beside a function-level loop");
+      std::string why;
+      auto n = lowerLoop(module, loop, *dev, why);
+      if (failed(n)) {
+        dropDevices();
+        return unsupported(why);
+      }
+      names.push_back(*n);
+    }
+    if (launches.empty() && !loop)
       return unsupported("no air.launch");
     // Several launches run one after another, each its own device; only a
     // full ELF has a device that runs them in turn.
     if (launches.size() > 1 && !clOutputElf)
       return unsupported("several launches outside ELF output");
     SmallVector<std::unique_ptr<Lowering>> ls;
-    for (auto [i, l] : llvm::enumerate(launches)) {
+    for (auto [i, l] : llvm::enumerate(loop ? ArrayRef<air::LaunchOp>()
+                                            : ArrayRef(launches))) {
       ls.push_back(std::make_unique<Lowering>(module, l, *dev, clOutputElf,
                                               clStackSize, clEmitWhileLoop));
       ls.back()->defaultSegName = "segment_" + std::to_string(i);
@@ -3579,9 +4733,13 @@ struct AIRToAIEDirectPass
                                ? "launch " + std::to_string(i) + ": " + *reason
                                : *reason);
     }
-    SmallVector<std::string> names;
-    for (auto &l : ls)
+    for (auto &l : ls) {
       names.push_back(l->emit());
+      if (l->emitFailure) {
+        dropDevices();
+        return unsupported(*l->emitFailure);
+      }
+    }
     if (llvm::SmallSet<std::string, 8>(names.begin(), names.end()).size() !=
         names.size()) {
       dropDevices();

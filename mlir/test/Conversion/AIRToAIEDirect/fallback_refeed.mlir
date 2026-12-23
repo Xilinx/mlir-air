@@ -1,8 +1,9 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2' | FileCheck %s
 
-// A send repeated by air.refeed_count is left to the other lowering.
+// A memtile send that carries its own air.refeed_count (a memtile's count
+// belongs on its buffer) is left to the other lowering.
 
-// CHECK: air.direct_unsupported = "air.refeed_count
+// CHECK: air.direct_unsupported = "air.refeed_count on a host or memtile send
 // CHECK-NOT: aie.device
 
 module {

@@ -5,16 +5,20 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// How a core calls an external kernel, shared by air-to-aie and
-// air-to-aie-direct.
+// What air-to-aie and air-to-aie-direct lower alike: how a core calls an
+// external kernel, an L1 buffer several cores share, and a transfer a core
+// starts (air.channel.issue).
 //
 //===----------------------------------------------------------------------===//
 
 #ifndef AIR_TO_AIE_CALLS_H
 #define AIR_TO_AIE_CALLS_H
 
+#include "air/Dialect/AIR/AIRDialect.h"
+
 #include "aie/Dialect/AIE/IR/AIEDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "llvm/ADT/SmallSet.h"
 
 namespace xilinx {
 namespace air {
@@ -31,6 +35,55 @@ mlir::func::FuncOp declareExternalCallee(AIE::DeviceOp device, AIE::CoreOp core,
 /// new one if a result type changed.
 mlir::func::CallOp matchCallToCallee(mlir::func::CallOp call,
                                      mlir::func::FuncOp fn);
+
+/// An L1 buffer, defined outside the cores `coreOps` and used in them, made
+/// one aie.buffer on a tile whose memory every one of them reaches; their
+/// accesses are ordered with locks on that tile. Fails, with an error on the
+/// buffer's defining op, when no tile or lock protocol fits. `id` numbers
+/// the buffers made.
+mlir::LogicalResult
+lowerSharedL1Buffer(mlir::Value memref,
+                    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
+                    uint64_t &id);
+
+/// What an issuing core is given: two control buffers, their locks, the
+/// semaphore the host releases once per armed BD, and a control and a reply
+/// packet flow per shim tile it starts transfers on.
+struct DeviceIssueCore {
+  AIE::BufferOp out, in;
+  AIE::LockOp outProd, outCons, inProd, inCons, armed;
+  // Released once the runtime sequence has written the core's on-chip
+  // descriptors (memtile, core tile); `started` records that it was taken.
+  AIE::LockOp ready;
+  AIE::BufferOp started;
+  // An L3 transfer the core starts more than once per run (in a loop, or in
+  // unrolled copies of one): whether this run has taken the host's arm, and
+  // the BD's address as armed.
+  llvm::DenseMap<int64_t, std::pair<AIE::BufferOp, AIE::BufferOp>> reused;
+  int mm2s = -1, s2mm = -1;
+  llvm::DenseMap<mlir::Value, std::pair<int, int>> targetPackets;
+};
+
+/// Sets up `core` to send control packets: free DMA channels on its tile,
+/// the control buffers and locks, and their descriptors in its aie.mem. A
+/// core that only patches on-chip descriptors (`onChip`) needs no replies.
+mlir::FailureOr<DeviceIssueCore> setUpDeviceIssueCore(AIE::CoreOp core,
+                                                      bool onChip);
+
+/// Replaces `issue`, in a core, with the core's side of starting BD `bdId` on
+/// MM2S `channel` of a shim tile, through packet `ctrlPkt` and reply
+/// `replyPkt`.
+void lowerDeviceIssue(ChannelIssueOp issue, DeviceIssueCore &ic, int channel,
+                      uint32_t bdId, uint32_t ctrlPkt, uint32_t replyPkt,
+                      mlir::Type elemType, bool reused, bool token);
+
+/// Replaces `issue`, in a core, with the core's side of starting BD `bdId` on
+/// `channel` of a memtile or core tile laid out as (col, row): it writes
+/// `word`, the BD's address word, with the issue's offset added.
+void lowerOnChipIssue(ChannelIssueOp issue, DeviceIssueCore &ic, int col,
+                      int row, AIE::DMAChannelDir dir, int channel,
+                      uint32_t bdId, uint32_t ctrlPkt, uint32_t word,
+                      mlir::Type elemType);
 
 } // namespace air
 } // namespace xilinx

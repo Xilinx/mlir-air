@@ -5,8 +5,16 @@
 // after a lock the runtime sequence sets, once per run; the sequence writes
 // it before any transfer.
 
-// A full ELF has no run-time values to write: the other lowering takes it.
-// ELF: air.direct_unsupported = "run-time herd operands in ELF output
+// A full ELF has no run-time values to write: the core reads the operand
+// from a scratchpad parameter the host writes from sequence argument 2, still
+// after the lock.
+// ELF: aiex.scratchpad_parameter @__air_param_h_0 : i32 {air.source = array<i64: 2, 1, 0>}
+// ELF: aie.core
+// ELF: aie.use_lock(%{{.*}}, AcquireGreaterEqual
+// ELF: aiex.read_scratchpad_parameter @__air_param_h_0 : i32
+// ELF: emit_parameter_sync_preamble = false
+// ELF-NOT: aiex.npu.rtp_write
+// ELF: aiex.set_lock
 
 // CHECK-LABEL: aie.device(npu2) @seg
 // CHECK-DAG: %[[RTP:.*]] = aie.buffer(%{{.*}}) {sym_name = "__air_herd_rtp_0_2"} : memref<1xi32>
