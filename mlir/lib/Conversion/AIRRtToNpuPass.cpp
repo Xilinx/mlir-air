@@ -5638,6 +5638,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // code). (Awaiting it in its own trip would block the control program on a
   // transfer whose consumer may need the next trip's feeds.) In a loop that
   // stays -- a run-time trip count -- the feed is awaited before its free.
+  // So does one whose unrolled trips would hold more descriptors at once than
+  // a shim tile has (see protectLoopFeedDescriptors).
   static bool freesUnawaited(Operation *op) {
     bool found = false;
     op->walk([&](AIEX::DMAFreeTaskOp free) {
@@ -5650,133 +5652,223 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     return found;
   }
 
+  // The descriptors the tasks of `seq` hold at once on each shim tile, in
+  // program order: a task holds its BDs from its configure until it is
+  // awaited or freed. A loop that stays is followed through one trip, its
+  // feeds being awaited in the trip. Returns the first task that takes a tile
+  // past its descriptors, or null.
+  static AIEX::DMAConfigureTaskForOp
+  firstTaskPastShimBDs(AIE::RuntimeSequenceOp seq) {
+    auto device = seq->getParentOfType<AIE::DeviceOp>();
+    if (!device)
+      return {};
+    unsigned budget =
+        device.getTargetModel().getNumBDs(AIE::AIETileType::ShimNOCTile);
+    auto bdsOf = [](AIEX::DMAConfigureTaskForOp cfg) {
+      unsigned n = 0;
+      cfg.walk([&](AIE::DMABDOp) { ++n; });
+      return n;
+    };
+    llvm::DenseMap<int64_t, unsigned> held;
+    llvm::DenseSet<Operation *> released;
+    AIEX::DMAConfigureTaskForOp past;
+    seq.walk<WalkOrder::PreOrder>([&](Operation *op) {
+      if (auto cfg = dyn_cast<AIEX::DMAConfigureTaskForOp>(op)) {
+        if (auto hw = shimChannelOf(cfg)) {
+          // (tile, direction, channel): see shimChannelOf
+          unsigned &n = held[*hw / 128];
+          n += bdsOf(cfg);
+          if (n > budget) {
+            past = cfg;
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::skip();
+      }
+      Value task;
+      if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(op))
+        task = aw.getTask();
+      else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(op))
+        task = fr.getTask();
+      auto cfg = task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                      : AIEX::DMAConfigureTaskForOp();
+      if (cfg && released.insert(cfg).second)
+        if (auto hw = shimChannelOf(cfg))
+          held[*hw / 128] -= bdsOf(cfg);
+      return WalkResult::advance();
+    });
+    return past;
+  }
+
+  // Unrolled loops whose trips hold more descriptors at once than a shim tile
+  // has are left rolled: the sequence is protected on a copy, and if a task
+  // takes a tile past its descriptors there, the outermost loop it was
+  // unrolled from stays a loop in the next attempt.
   void protectLoopFeedDescriptors(ModuleOp module) {
-    constexpr int64_t maxUnrolledTrips = 256;
     SmallVector<AIE::RuntimeSequenceOp> seqs;
     module.walk([&](AIE::RuntimeSequenceOp seq) { seqs.push_back(seq); });
     for (auto seq : seqs) {
       if (seq.getBody().empty())
         continue;
-      // Mark the frees in loops: their clones keep the mark.
-      seq.walk([&](AIEX::DMAFreeTaskOp free) {
-        if (free->getParentOfType<LoopLikeOpInterface>())
-          free->setAttr("air.loop_free", UnitAttr::get(free->getContext()));
+      // Name the loops, so that a copy's loops are known by the original's.
+      int64_t nextName = 0;
+      seq.walk([&](scf::ForOp f) {
+        f->setAttr(
+            "air.feed_loop",
+            IntegerAttr::get(IntegerType::get(f.getContext(), 64), nextName++));
       });
-      int64_t nextLoopId = 1;
-      for (bool changed = true; changed;) {
-        changed = false;
-        SmallVector<scf::ForOp> loops;
-        seq.walk([&](scf::ForOp f) { loops.push_back(f); }); // innermost first
-        for (auto f : loops) {
-          auto trips = f.getStaticTripCount();
-          if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
-              !freesUnawaited(f))
-            continue;
-          // Each op cloned for trip t of this loop carries (loop, t); an
-          // outer loop unrolled later overwrites it, so in the end an op
-          // names the outermost unrolled trip it belongs to. A loop unrolled
-          // after an outer one (its trip count a select on the outer index,
-          // folded only then) is inside a trip already: its ops keep it.
-          int64_t loopId = nextLoopId++;
-          bool inTrip = f->hasAttr("air.unrolled_trip");
-          auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
-            if (inTrip)
-              return;
-            op->walk([&](Operation *o) {
-              o->setAttr("air.unrolled_trip",
-                         b.getI64IntegerAttr((loopId << 20) | t));
-            });
-          };
-          Operation *parent = f->getParentOp();
-          if (trips->getZExtValue() > 1
-                  ? succeeded(
-                        loopUnrollByFactor(f, trips->getZExtValue(), annotate))
-                  : succeeded(loopUnrollFull(f))) {
-            // Fold what the trips' constants decide (a phase's tile count is
-            // a select on the phase index): the loops inside then have
-            // constant trip counts of their own.
-            SmallVector<Operation *> arith;
-            parent->walk([&](Operation *op) {
-              if (isa<arith::ArithDialect>(op->getDialect()))
-                arith.push_back(op);
-            });
-            GreedyRewriteConfig fold;
-            fold.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
-            (void)applyOpPatternsGreedily(arith, FrozenRewritePatternSet(),
-                                          fold);
-            changed = true;
-            break;
-          }
+      llvm::DenseSet<int64_t> rolled;
+      while (true) {
+        OpBuilder b(seq);
+        auto copy = cast<AIE::RuntimeSequenceOp>(b.clone(*seq));
+        std::optional<int64_t> keep = protectSequence(copy, rolled);
+        if (keep && rolled.insert(*keep).second) {
+          copy->erase();
+          continue;
+        }
+        seq->erase();
+        seq = copy;
+        break;
+      }
+      seq.walk([](scf::ForOp f) { f->removeAttr("air.feed_loop"); });
+    }
+  }
+
+  // protectLoopFeedDescriptors on one sequence, leaving the loops named in
+  // `rolled` as loops. Returns the name of the outermost loop unrolled into
+  // the first task that takes a shim tile past its descriptors, if any.
+  std::optional<int64_t>
+  protectSequence(AIE::RuntimeSequenceOp seq,
+                  const llvm::DenseSet<int64_t> &rolled) {
+    constexpr int64_t maxUnrolledTrips = 256;
+    // The loop name of each unrolled loop's trip tag.
+    llvm::DenseMap<int64_t, int64_t> nameOf;
+    // Mark the frees in loops: their clones keep the mark.
+    seq.walk([&](AIEX::DMAFreeTaskOp free) {
+      if (free->getParentOfType<LoopLikeOpInterface>())
+        free->setAttr("air.loop_free", UnitAttr::get(free->getContext()));
+    });
+    int64_t nextLoopId = 1;
+    for (bool changed = true; changed;) {
+      changed = false;
+      SmallVector<scf::ForOp> loops;
+      seq.walk([&](scf::ForOp f) { loops.push_back(f); }); // innermost first
+      for (auto f : loops) {
+        auto trips = f.getStaticTripCount();
+        auto name = f->getAttrOfType<IntegerAttr>("air.feed_loop");
+        if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
+            !freesUnawaited(f) || (name && rolled.contains(name.getInt())))
+          continue;
+        // Each op cloned for trip t of this loop carries (loop, t); an
+        // outer loop unrolled later overwrites it, so in the end an op
+        // names the outermost unrolled trip it belongs to. A loop unrolled
+        // after an outer one (its trip count a select on the outer index,
+        // folded only then) is inside a trip already: its ops keep it.
+        int64_t loopId = nextLoopId++;
+        if (name)
+          nameOf[loopId] = name.getInt();
+        bool inTrip = f->hasAttr("air.unrolled_trip");
+        auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
+          if (inTrip)
+            return;
+          op->walk([&](Operation *o) {
+            o->setAttr("air.unrolled_trip",
+                       b.getI64IntegerAttr((loopId << 20) | t));
+          });
+        };
+        Operation *parent = f->getParentOp();
+        if (trips->getZExtValue() > 1 ? succeeded(loopUnrollByFactor(
+                                            f, trips->getZExtValue(), annotate))
+                                      : succeeded(loopUnrollFull(f))) {
+          // Fold what the trips' constants decide (a phase's tile count is
+          // a select on the phase index): the loops inside then have
+          // constant trip counts of their own.
+          SmallVector<Operation *> arith;
+          parent->walk([&](Operation *op) {
+            if (isa<arith::ArithDialect>(op->getDialect()))
+              arith.push_back(op);
+          });
+          GreedyRewriteConfig fold;
+          fold.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+          (void)applyOpPatternsGreedily(arith, FrozenRewritePatternSet(), fold);
+          changed = true;
+          break;
         }
       }
-      // The unrolled trips' guards are constants now.
-      SmallVector<Operation *> guards;
-      seq.walk([&](Operation *op) {
-        if (isa<arith::ArithDialect>(op->getDialect()) || isa<scf::IfOp>(op))
-          guards.push_back(op);
-      });
-      RewritePatternSet patterns(seq->getContext());
-      scf::IfOp::getCanonicalizationPatterns(patterns, seq->getContext());
-      GreedyRewriteConfig config;
-      config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
-      (void)applyOpPatternsGreedily(guards, std::move(patterns), config);
+    }
+    // The unrolled trips' guards are constants now.
+    SmallVector<Operation *> guards;
+    seq.walk([&](Operation *op) {
+      if (isa<arith::ArithDialect>(op->getDialect()) || isa<scf::IfOp>(op))
+        guards.push_back(op);
+    });
+    RewritePatternSet patterns(seq->getContext());
+    scf::IfOp::getCanonicalizationPatterns(patterns, seq->getContext());
+    GreedyRewriteConfig config;
+    config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+    (void)applyOpPatternsGreedily(guards, std::move(patterns), config);
 
-      Block &top = seq.getBody().front();
-      Operation *end = &top.back();
-      if (!end->hasTrait<OpTrait::IsTerminator>())
-        end = nullptr;
-      llvm::DenseMap<Operation *, Operation *> movedAfter;
-      seq.walk([&](AIEX::DMAFreeTaskOp free) {
-        if (!free->hasAttr("air.loop_free"))
-          return;
-        free->removeAttr("air.loop_free");
-        auto cfg = free.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
-        if (!cfg || llvm::any_of(cfg.getResult().getUsers(), [](Operation *u) {
-              return isa<AIEX::DMAAwaitTaskOp>(u);
-            }))
-          return;
-        if (free->getBlock() == &top) {
-          // The end of a trip proves nothing about its feeds, so the
-          // descriptor is held through the next trip of the outermost
-          // unrolled loop it came from (the next wave of the decode, say) and
-          // given back at that trip's end, once the feed is awaited -- which
-          // by then waits for nothing in practice, and does not hold up the
-          // next trip's feeds behind this one's consumers. A feed of the last
-          // trip keeps its descriptor to the end, as in straight-line code. A
-          // trip ends after its last tagged op; the ops between (an inner
-          // unroll's index arithmetic, say) carry no tag.
-          Operation *nextEnd = nullptr;
-          if (auto tr = free->getAttrOfType<IntegerAttr>("air.unrolled_trip")) {
-            int64_t next = tr.getInt() + 1; // (loop << 20) | trip
-            for (Operation *o = free->getNextNode(); o; o = o->getNextNode())
-              if (auto ot = o->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
-                if (ot.getInt() == next)
-                  nextEnd = o;
-          }
-          if (!nextEnd) {
-            if (end)
-              free->moveBefore(end);
-            else
-              free->moveBefore(&top, top.end());
-            return;
-          }
-          // After the ones moved there before it: in program order.
-          Operation *&after = movedAfter[nextEnd];
-          free->moveAfter(after ? after : nextEnd);
-          after = free;
-          cfg.setIssueToken(true);
-          OpBuilder b(free);
-          AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
+    Block &top = seq.getBody().front();
+    Operation *end = &top.back();
+    if (!end->hasTrait<OpTrait::IsTerminator>())
+      end = nullptr;
+    llvm::DenseMap<Operation *, Operation *> movedAfter;
+    seq.walk([&](AIEX::DMAFreeTaskOp free) {
+      if (!free->hasAttr("air.loop_free"))
+        return;
+      free->removeAttr("air.loop_free");
+      auto cfg = free.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+      if (!cfg || llvm::any_of(cfg.getResult().getUsers(), [](Operation *u) {
+            return isa<AIEX::DMAAwaitTaskOp>(u);
+          }))
+        return;
+      if (free->getBlock() == &top) {
+        // The end of a trip proves nothing about its feeds, so the
+        // descriptor is held through the next trip of the outermost
+        // unrolled loop it came from (the next wave of the decode, say) and
+        // given back at that trip's end, once the feed is awaited -- which
+        // by then waits for nothing in practice, and does not hold up the
+        // next trip's feeds behind this one's consumers. A feed of the last
+        // trip keeps its descriptor to the end, as in straight-line code. A
+        // trip ends after its last tagged op; the ops between (an inner
+        // unroll's index arithmetic, say) carry no tag.
+        Operation *nextEnd = nullptr;
+        if (auto tr = free->getAttrOfType<IntegerAttr>("air.unrolled_trip")) {
+          int64_t next = tr.getInt() + 1; // (loop << 20) | trip
+          for (Operation *o = free->getNextNode(); o; o = o->getNextNode())
+            if (auto ot = o->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
+              if (ot.getInt() == next)
+                nextEnd = o;
+        }
+        if (!nextEnd) {
+          if (end)
+            free->moveBefore(end);
+          else
+            free->moveBefore(&top, top.end());
           return;
         }
-        if (cfg->getBlock() != free->getBlock())
-          return;
+        // After the ones moved there before it: in program order.
+        Operation *&after = movedAfter[nextEnd];
+        free->moveAfter(after ? after : nextEnd);
+        after = free;
         cfg.setIssueToken(true);
         OpBuilder b(free);
         AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
-      });
-      seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
-    }
+        return;
+      }
+      if (cfg->getBlock() != free->getBlock())
+        return;
+      cfg.setIssueToken(true);
+      OpBuilder b(free);
+      AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
+    });
+    std::optional<int64_t> keep;
+    if (auto past = firstTaskPastShimBDs(seq))
+      if (auto tr = past->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
+        if (auto it = nameOf.find(tr.getInt() >> 20); it != nameOf.end())
+          keep = it->second;
+    seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
+    return keep;
   }
 
   // Repair dominance after the pass's reordering. Every hoist moves a
