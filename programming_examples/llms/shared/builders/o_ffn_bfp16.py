@@ -42,6 +42,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     emit_rmsp,
     externs,
     rmsp_fits,
+    swiglu_epilogue,
     kernel_objects,  # noqa: F401 (the callers build the objects through this module)
 )
 
@@ -161,7 +162,7 @@ def bodies(launch, sh, t, k):
                 prefix=f"gu{h}",
                 a_row=a_rows(t.pn, gu),
                 c_pass=c_pass,
-                epi=k.swiglu,
+                epi=swiglu_epilogue,
                 c_out=PS,
             )
 

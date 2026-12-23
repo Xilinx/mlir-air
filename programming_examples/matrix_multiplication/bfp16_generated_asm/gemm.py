@@ -174,8 +174,9 @@ def emit(
       a_row(r)  A's region for row tile r (all of K, a_strip bytes per K step; default A[r]); its element type is
                 A's, so A may be another kernel's i16 output;
       c_pass(g, x, r)  C's region for row group r of N tile (g, x) (default: as `tensors` lays C out);
-      epi, c_out  an epilogue kernel epi(acc, acc) in place of the bf16 cast (acc: the f32 C tile as bytes), whose output
-                is the first c_out C elements (16-bit) of the buffer, already in their final order (no memtile reorder).
+      epi, c_out  an epilogue in place of the bf16 cast: epi(acc) emits the code that turns the f32 C tile (acc, as
+                bytes) into the first c_out 16-bit C elements of the buffer, already in their final order (no memtile
+                reorder).
     With c.order "s" A and B both stream in K steps (no held B slice: K is not limited by the memtile).
     """
     stripe, cast = k
@@ -345,7 +346,7 @@ def emit(
                         if epi is None:
                             cast(acc, acc, c.c_tile)
                         else:
-                            epi(acc, acc)
+                            epi(acc)
                         co.put(
                             acc[0 : c_out * 2], indices=[tx, ty]
                         )  # bytes of 16-bit C
