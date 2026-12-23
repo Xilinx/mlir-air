@@ -203,7 +203,7 @@ theorem reach_reduce_of_edge {g : DepGraph} (hf : g.Forward) :
         exact ih (y - x) (by omega) x y hxy (Nat.le_refl _)
       exact first.trans rest
 
-/-- **The reduction preserves reachability**, on any graph with a topological numbering. -/
+/-- The reduction preserves reachability, on any graph with a topological numbering. -/
 theorem reach_reduce_iff {g : DepGraph} (hf : g.Forward) {u v : Nat} :
     Reach g.reduce u v ↔ Reach g u v := by
   constructor
@@ -258,7 +258,7 @@ private theorem reach_of_edges_reach {g h : DepGraph}
   | refl => exact .refl _
   | step _ hp ih => exact ih.trans (edges _ _ hp)
 
-/-- **Checker soundness.** If `sameReach g h` then both graphs are forward, have the same events,
+/-- Checker soundness. If `sameReach g h` then both graphs are forward, have the same events,
 and order them identically. -/
 theorem sameReach_sound {g h : DepGraph} (hc : sameReach g h = true) :
     g.size = h.size ∧ g.Forward ∧ h.Forward ∧ ∀ u v, Reach g u v ↔ Reach h u v := by
@@ -344,7 +344,7 @@ theorem reachRows_spec (g : DepGraph) (k : Nat) :
       rw [← hs, getD_push_size, hs]
       exact testBit_rowOf (fun w' hw' => hr w' (by omega)) u
 
-/-- **The rows answer exactly what `reachB` answers.** -/
+/-- The rows answer exactly what `reachB` answers. -/
 theorem reachFast_eq (g : DepGraph) (u v : Nat) : g.reachFast g.reachRows u v = g.reachB u v := by
   have ⟨hs, hr⟩ := reachRows_spec g g.size
   by_cases h : v < g.reachRows.size

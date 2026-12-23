@@ -280,7 +280,7 @@ def checkH (p : Prog) (idx : Array (List Nat)) (t : List Label) : Option Bool :=
     | some S => if doneH p S then some true else if stuckH p idx S then some false else none
   else none
 
-/-- **`some true` is right**: `t` is an execution, and it completes. -/
+/-- `some true` is right: `t` is an execution, and it completes. -/
 theorem checkH_true {idx : Array (List Nat)} {t : List Label} (h : checkH p idx t = some true) :
     ∃ G, Run p [] t G ∧ Done p G := by
   simp only [checkH] at h
@@ -298,7 +298,7 @@ theorem checkH_true {idx : Array (List Nat)} {t : List Label} (h : checkH p idx 
       · split at h <;> simp at h
   · simp at h
 
-/-- **`some false` is right**: no execution completes; every execution deadlocks. -/
+/-- `some false` is right: no execution completes; every execution deadlocks. -/
 theorem checkH_false {idx : Array (List Nat)} {t : List Label} (h : checkH p idx t = some false) :
     ¬ ∃ t G, Run p [] t G ∧ Done p G := by
   simp only [checkH] at h
@@ -356,7 +356,7 @@ theorem reach_hb_of {g : DepGraph} {t : List Label} (hg : HBEdges p g t) {a b : 
     obtain ⟨x, hx, hxz⟩ := ih z hw
     exact ⟨x, hx, .step hxz hz⟩
 
-/-- **The race check is sound** for any graph of `hbPreds` edges. -/
+/-- The race check is sound for any graph of `hbPreds` edges. -/
 theorem raceFree_of_racesG {g : DepGraph} {fp : LFp} {t : List Label} (hg : HBEdges p g t)
     (h : racesG g fp t = []) : RaceFree p fp (· ∈ t) := by
   intro x y hx hy hne hc
@@ -592,7 +592,7 @@ theorem group_mem {fp : LFp} {t : List Label} {e : Entry} (he : e ∈ emitted fp
     List.mem_filter, beq_iff_eq]
   exact ⟨e, ⟨he, rfl⟩, rfl⟩
 
-/-- **The location-by-location race check is sound.** -/
+/-- The location-by-location race check is sound. -/
 theorem raceFree_of_racesOk {g : DepGraph} {fp : LFp} {t : List Label} (hg : HBEdges p g t)
     (h : racesOk g fp t = true) : RaceFree p fp (· ∈ t) := by
   intro x y hx hy hne hc
@@ -674,7 +674,7 @@ theorem wf_of_wfB (h : wfB p = true) : WF p := by
 
 /-! ### What the fast check buys -/
 
-/-- **The fast check, end to end.** If `checkH` accepts a proposed execution `t` as complete and
+/-- The fast check, end to end. If `checkH` accepts a proposed execution `t` as complete and
 `racesOk` finds no race on it, every complete execution of the program ends with the memory `t`
 ends with. -/
 theorem outcome_uniqueH {V : Type} {fp : LFp} {eff : Label → Mem V → Mem V} {idx : Array (List Nat)}

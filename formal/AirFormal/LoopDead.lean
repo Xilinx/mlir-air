@@ -7,9 +7,9 @@ namespace AirFormal
 
 @[expose] public section
 
-/-! # Phase 2b: completion for every trip count
+/-! # Completion for every trip count
 
-See `SCALE_DESIGN.md` §3.2. A program completes when its labels can be ranked so that everything a
+A program completes when its labels can be ranked so that everything a
 label waits for (`hbPreds`) ranks lower (`completes_of_rank`). The ranking is given on a loop
 template extended with channels and checked there, for every trip count.
 -/
@@ -49,7 +49,7 @@ theorem run_sorted_rel (r : Label → Label → Prop) (hirr : ∀ a, ¬ r a a) {
           · exact Or.inr ⟨hz', hlt⟩)
     exact ⟨G, .cons hEn (hn l (List.mem_cons_self ..)) r'⟩
 
-/-- **Completion from a ranking**: labels `L` (every event's finish among them), each enabled once
+/-- Completion from a ranking: labels `L` (every event's finish among them), each enabled once
 all of `L` has fired, each waiting only for labels of `L` of a lower `key`: the program completes. -/
 theorem completes_of_rank (L : List Label) (key : Label → List Nat) (hnd : L.Nodup)
     (hen : ∀ l ∈ L, En p L l) (hpre : ∀ l ∈ L, ∀ z ∈ hbPreds p l, z ∈ L ∧ key z < key l)
@@ -161,7 +161,7 @@ def DStream.head (σ : DStream) : Nat := (σ.puts.head?.map (·.ev)).getD 0
 /-- A stream's first get event (its first put when nothing gets it). -/
 def DStream.gHead (σ : DStream) : Nat := ((σ.slots.findSome? (·.1.head?)).map (·.ev)).getD σ.head
 
-/-- The ranking (`SCALE_DESIGN.md` §3.2): per loop its alignment class and scale; the classes in
+/-- The ranking: per loop its alignment class and scale; the classes in
 the key's order; per event the classes it comes after (outside them; before the others it is
 outside of), its start and finish offsets in each of its loops, and the places of its start and
 finish in the order of one time unit; the streams. -/
@@ -521,7 +521,7 @@ def phasesOk : Bool :=
     | none => true
     | some q => decide (q < D.streams.size) && D.phaseOk D.streams[q]! σ
 
-/-- **The check**: events, edges, streams and phases. -/
+/-- The check: events, edges, streams and phases. -/
 def deadOk : Bool :=
   (List.range D.T.loops.size).all D.evOk && D.T.edges.all D.edgeOk && D.streams.all D.streamOk &&
     D.phasesOk
@@ -643,7 +643,7 @@ theorem head_loops {σ : DStream} (hs : D.shapeOk σ = true) (hloc : σ.isLocal 
       have hg : g ∈ sg.1 := List.mem_of_mem_head? hh
       simpa using side_loops hloc (hso sg hsg) hg
 
-/-- **An element between its run's start and finish**: for a side of a stream that checks, an
+/-- An element between its run's start and finish: for a side of a stream that checks, an
 event moving element `e` (in its run, in the iteration `e / P`) starts no later and finishes no
 earlier than `e`'s coordinates on that side. -/
 theorem side_coords {σ : DStream} {segs : List Seg} {P : Nat} {g : Seg} {e : Nat}
@@ -803,7 +803,7 @@ theorem push_lt_pull {σ : DStream} {e π π' : Nat} {it : Iter} (hs : D.shapeOk
   · exact lt_of_le_map (pair_lt (Or.inl h)) _ fun C hC =>
       Nat.le_of_eq (coordEl_side_eq hs (Or.inr hl) false true C hC)
 
-/-- **Phases in turn**: when the check holds, every element of the earlier phase ranks below every
+/-- Phases in turn: when the check holds, every element of the earlier phase ranks below every
 element of the later one, on either side. -/
 theorem phase_lt {σp σ : DStream} {get : Bool} (hsp : D.shapeOk σp = true) (hs : D.shapeOk σ = true)
     (hok : D.phaseOk σp σ = true) {e e' : Nat} {it it' : Iter} {π π' : Nat} :
@@ -1010,7 +1010,7 @@ structure ElemRealized (D : DCert) (p : Prog) (evOf : Nat → Nat × Iter) (elOf
         (D.streams[(elOf k).1]!.isLocal = true → elIt j = elIt k)) ∨
       D.streams[(elOf k).1]!.prevPhase = some (elOf j).1)
 
-/-- **`p` realizes `D` for trip counts `n`** (class lengths `tot`): `evOf` and `elOf` give each event
+/-- `p` realizes `D` for trip counts `n` (class lengths `tot`): `evOf` and `elOf` give each event
 and element its place in the template; every dependency of an event is an edge of the template
 relating their instances; the loops of a class agree in length. -/
 structure RealizesD (D : DCert) (n tot : Nat → Nat) (p : Prog) (evOf : Nat → Nat × Iter)
@@ -1487,7 +1487,7 @@ theorem en_all (hc : D.deadOk = true) (hr : RealizesD D n tot p evOf elOf elIt) 
     · obtain ⟨ej, hej, hbj, _⟩ := prev_facts hc hr hel hj
       exact Or.inr (mem_all_xfer.mpr ⟨ej, hej, by rw [hbj, hb]⟩)
 
-/-- **Completion for every trip count**: when the certificate checks, every program realizing it
+/-- Completion for every trip count: when the certificate checks, every program realizing it
 (for any trip counts `n` its classes align) has a complete execution. -/
 theorem completes_of_deadOk (hc : D.deadOk = true) (hr : RealizesD D n tot p evOf elOf elIt) :
     ∃ t G, Run p [] t G ∧ Done p G :=
@@ -1502,7 +1502,7 @@ theorem completes_of_deadOk (hc : D.deadOk = true) (hr : RealizesD D n tot p evO
       | xfer k => exact pre_xfer hc hr hl hz)
     (fun _ hv => mem_all_finish.mpr hv)
 
-/-- **One outcome for every trip count**: with phase 2a's certificate (race-freedom) and phase 2b's
+/-- One outcome for every trip count: with the loop template's certificate (race-freedom) and the completion
 (completion), for any trip counts, a complete execution exists and every complete execution ends
 with its memory. -/
 theorem outcome_every_trip {V : Type} {T : Template} {fp : Chan.LFp}

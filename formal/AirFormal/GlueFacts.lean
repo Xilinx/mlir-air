@@ -90,7 +90,7 @@ theorem cov_foldl_runsStep (ps : List Int) {acc : List (Int × Int)} (h : Proper
     · rintro ((h1 | h1) | h1) <;> simp [h1]
     · rintro (h1 | h1 | h1) <;> simp [h1]
 
-/-- **`runsOf` covers exactly its positions.** -/
+/-- `runsOf` covers exactly its positions. -/
 theorem cov_runsOf_iff (ps : List Int) (x : Int) : Cov (runsOf ps) x ↔ x ∈ ps := by
   have hrev : Cov (runsOf ps) x ↔ Cov (ps.foldl runsStep []) x := by
     simp [runsOf_eq, Cov]

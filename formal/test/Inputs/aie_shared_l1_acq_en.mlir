@@ -1,4 +1,4 @@
-// mlir-air programming_examples/shared_l1_single_herd (mlir-air f7531d006, npu2), npu.air.mlir printed generic.
+// mlir-air programming_examples/shared_l1_single_herd (npu2), npu.air.mlir printed generic.
 // The memtile's S2MM chain releases its consumers' locks in BDs whose acquire has acq_en = false (T14).
 "builtin.module"() ({
   "aie.device"() <{device = 8 : i32, sym_name = "seg"}> ({

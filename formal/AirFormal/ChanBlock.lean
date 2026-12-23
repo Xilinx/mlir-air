@@ -6,14 +6,14 @@ namespace AirFormal
 
 @[expose] public section
 
-/-! # Chunks built from blocks (phase 1b, `SCALE_DESIGN.md` §2b)
+/-! # Chunks built from blocks 
 
-Phase 1 builds the element program, then groups its elements into chunks and checks the grouping
+Chunking builds the element program, then groups its elements into chunks and checks the grouping
 element by element (`validB`). Here a program's streams are given as *blocks*: runs of a stream's
 elements with one put, the same gets and buffering, and a previous block. The element program and
 its chunking are definitions (`expand`, `chunkingOf`), never computed: `valid_expand` proves the
 chunking valid from checks per block (`blocksOkB`), and `chunked_expand` proves the chunked
-program is the one computed from the blocks directly (`chunkProg`). Every phase 1 theorem then
+program is the one computed from the blocks directly (`chunkProg`). Every theorem about chunked transfers then
 applies with `p := expand g bs`.
 -/
 
@@ -206,7 +206,7 @@ theorem blast_eq {c : Nat} (hpos : 0 < blen bs c) :
     blast bs c = bstart bs c + (blen bs c - 1) := by
   simp [blast]; omega
 
-/-- **The blocks' chunking is a chunking** of the element program they describe. -/
+/-- The blocks' chunking is a chunking of the element program they describe. -/
 theorem valid_expand (g : DepGraph) (h : blocksOkB bs = true) : Valid (expand bs g) (chunkingOf bs) := by
   have hsz := expand_size (bs := bs) g
   refine ⟨?cover, ?mem, ?nonempty, ?prev, ?same, ?first, ?notSelf, ?xfer⟩
@@ -280,7 +280,7 @@ theorem valid_expand (g : DepGraph) (h : blocksOkB bs = true) : Valid (expand bs
 def chunkProg (g : DepGraph) (bs : Array Block) : Prog :=
   ⟨g, bs.map fun b => ⟨b.src, b.dsts, b.prev, b.buffered⟩⟩
 
-/-- **The chunked program of the blocks' element program is `chunkProg`.** -/
+/-- The chunked program of the blocks' element program is `chunkProg`. -/
 theorem chunked_expand (g : DepGraph) (h : blocksOkB bs = true) :
     chunked (expand bs g) (chunkingOf bs) = chunkProg g bs := by
   simp only [chunked, chunkProg, Prog.mk.injEq]
@@ -385,7 +385,7 @@ theorem expandFrom_eq (c : Nat) :
     simp only [blockElems]
     exact List.map_congr_left fun a _ => mkElemFast_eq
 
-/-- **The element program, computed in one pass.** -/
+/-- The element program, computed in one pass. -/
 theorem expandFrom_zero (g : DepGraph) : (expandFrom bs 0 0).toArray = (expand bs g).elems := by
   have h := expandFrom_eq (bs := bs) 0
   simp only [bstart, offs, List.range_zero, List.map_nil, List.sum_nil, Nat.sub_zero] at h
@@ -463,7 +463,7 @@ def blockOf (st : Array Nat) (n k : Nat) : Option (Nat × Nat) :=
     some (c, k - st[c]?.getD 0)
   else none
 
-/-- **The block of a member is its block.** -/
+/-- The block of a member is its block. -/
 theorem blockOf_member {c a : Nat} (hc : c < bs.size) (ha : a < blen bs c) :
     blockOf (startsArr bs) bs.size (bstart bs c + a) = some (c, a) := by
   obtain ⟨_, hst⟩ := startsArr_spec (bs := bs)

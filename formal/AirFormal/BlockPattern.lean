@@ -8,7 +8,7 @@ namespace AirFormal
 
 @[expose] public section
 
-/-! # A pattern's positions, one at a time and over an interval (phase 1b)
+/-! # A pattern's positions, one at a time and over an interval
 
 A block's members are consecutive indices of its endpoints' patterns. `posAt` gives the position
 of one index without listing the pattern (`getElem?_positionsFrom`), and `patRanges` the positions
@@ -37,7 +37,7 @@ end Chan
 theorem length_positionsFrom' (base : Int) (ds : List Dim) :
     (positionsFrom base ds).length = inner ds := length_positionsFrom base ds
 
-/-- **`posAt` is the listed position.** -/
+/-- `posAt` is the listed position. -/
 theorem getElem?_positionsFrom (base : Int) (ds : List Dim) {j : Nat} (h : j < inner ds) :
     (positionsFrom base ds)[j]? = some (posAt base ds j) := by
   induction ds generalizing base j with
@@ -77,7 +77,7 @@ def patRanges (base : Int) : List Dim → Nat → Nat → List (Int × Int)
         patRanges (base + (d.offset + (k : Int)) * d.stride) (e :: es) (max lo (k * B) - k * B)
           (min hi ((k + 1) * B) - k * B)
 
-/-- **Every index of the interval is in the ranges.** -/
+/-- Every index of the interval is in the ranges. -/
 theorem patRanges_cov (base : Int) (ds : List Dim) {lo hi j : Nat} (h1 : lo ≤ j) (h2 : j < hi)
     (h3 : j < inner ds) : Chan.Cov (patRanges base ds lo hi) (posAt base ds j) := by
   induction ds generalizing base lo hi j with
@@ -149,7 +149,7 @@ def ranges : PosSrc → Nat → Nat → List (Int × Int)
 /-- Every element's position, listed (for what needs them all: bare pointers' extents). -/
 def toList (P : PosSrc) : List (Option Int) := (List.range P.count).map P.posOf
 
-/-- **Every position of the interval is in its ranges.** -/
+/-- Every position of the interval is in its ranges. -/
 theorem ranges_cov (P : PosSrc) {lo hi j : Nat} {q : Int} (h1 : lo ≤ j) (h2 : j < hi)
     (h : P.posOf j = some q) : Chan.Cov (P.ranges lo hi) q := by
   cases P with

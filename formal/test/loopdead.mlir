@@ -1,4 +1,4 @@
-// Phase 2b: completion for every trip count of the symbolic loops (LoopDead, LoopDeadGen).
+// Completion for every trip count of the symbolic loops (LoopDead, LoopDeadGen).
 // The cases are in Inputs/loopdead.air.mlir.src. Without --args, the loop bounds are symbolic.
 //
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/loopdead.mlir 2>/dev/null | filecheck %s

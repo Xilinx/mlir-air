@@ -18,20 +18,20 @@ streams. `AirFormal.Instance` uses them to instantiate a function's events, comp
 reads and writes (`AirFormal.Race`), and run them on a memory.
 
 The meaning follows `SEMANTICS.md`:
-- **D14:** access patterns;
-- **D19:** top-level memref arguments are distinct buffers;
-- **D20:** a DMA is a stream, with zero padding on the source side;
-- **D21:** within one DMA, a location read at step `i` and written at step `j` is well defined
+- D14: access patterns;
+- D19: top-level memref arguments are distinct buffers;
+- D20: a DMA is a stream, with zero padding on the source side;
+- D21: within one DMA, a location read at step `i` and written at step `j` is well defined
   iff `i ≤ j`, and the last of several writes wins;
-- **D22:** an op the model does not interpret reads and writes every memref it touches (linalg:
+- D22: an op the model does not interpret reads and writes every memref it touches (linalg:
   `ins` read, `outs` read and written), and its values are opaque;
-- **D23:** a non-constant pattern is evaluated when running and is the whole buffer statically;
-- **D17:** `memref.dealloc` writes the whole buffer.
+- D23: a non-constant pattern is evaluated when running and is the whole buffer statically;
+- D17: `memref.dealloc` writes the whole buffer.
 
 A DMA without `async` is synchronous (D24): the host waits for it, so it orders everything after
 it, as a blocking `air.wait_all` does.
 
-**Refused, each with a diagnostic:**
+Refused, each with a diagnostic:
 - a DMA on a view (a subview or reshape result), which the canonicalizer folds away;
 - `memref.load`/`store` through a view;
 - a memref type with a non-identity layout or a dynamic shape;
@@ -217,7 +217,7 @@ def decodeList (stat : Array Int) (dyn : Array ValuePtr) : Except String (Array 
     else out := out.push (.inl v)
   return out
 
-/-- D14 (decided 2026-11-20): an explicit pattern on a view addresses the view's buffer from the
+/-- D14: an explicit pattern on a view addresses the view's buffer from the
 position of the view's element 0 (`base`), in elements of the buffer: position
 `base + Σ (o_i + k_i) · s_i`. As a pattern on the buffer: a leading dimension of size 1 whose
 offset is `base`. (With `base` 0 this is D14b.) -/

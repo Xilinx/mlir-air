@@ -1,4 +1,4 @@
-// Generated from layer3_loops.air.mlir.src with air-opt (mlir-air 9b81b5de0) --mlir-print-op-generic --mlir-print-local-scope
+// Generated from layer3_loops.air.mlir.src with air-opt --mlir-print-op-generic --mlir-print-local-scope
 "builtin.module"() ({
   "func.func"() <{function_type = (memref<8xi32>, memref<8xi32>) -> (), sym_name = "chain"}> ({
   ^bb0(%arg23: memref<8xi32>, %arg24: memref<8xi32>):

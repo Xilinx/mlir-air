@@ -31,7 +31,7 @@ another label that writes that element. -/
 def KillsBeforeUse (p : Prog) (fp : LFp) (S : Label → Prop) (b : Nat) : Prop :=
   ∀ y x, S y → x.1 = b → LReads fp y x → ∃ w, w ≠ y ∧ HB p w y ∧ LWrites fp w x
 
-/-- **What a killed buffer holds at the start changes nothing outside it.** Two memories that
+/-- What a killed buffer holds at the start changes nothing outside it. Two memories that
 agree outside the buffers of `B` (and on what was written there already) still agree there after
 the same labels fire. -/
 theorem Run.scratch_irrelevant {fp : LFp} {eff : Label → Mem V → Mem V} (hfr : LFramed fp eff)
@@ -65,7 +65,7 @@ theorem Run.scratch_irrelevant {fp : LFp} {eff : Label → Mem V → Mem V} (hfr
           · exact Or.inr ⟨w, hwF, hwx⟩
     exact ih (hi.cons he) hk' step
 
-/-- **D72 for a whole execution**: memories that differ only in buffers of `B`, each killed
+/-- D72 for a whole execution: memories that differ only in buffers of `B`, each killed
 before use, end the same outside those buffers. -/
 theorem scratch_irrelevant {fp : LFp} {eff : Label → Mem V → Mem V} (hfr : LFramed fp eff)
     {B : Nat → Prop} {t G : List Label} (r : Run p [] t G)
@@ -91,7 +91,7 @@ def killsOk (reach : Nat → Nat → Bool) (rfp : RFp) (t : List Label) (b : Nat
           | some w => w != y && reach i j && lwritesBR rfp w (b, q)
           | none => false
 
-/-- **The check is sound**, for any `reach` whose answers are orders of every execution. -/
+/-- The check is sound, for any `reach` whose answers are orders of every execution. -/
 theorem killsBeforeUse_of_killsOk {reach : Nat → Nat → Bool} {rfp : RFp} {t : List Label} {b : Nat}
     (hr : ∀ i j, reach i j = true → PosHB p t i j) (h : killsOk reach rfp t b = true) :
     KillsBeforeUse p (toLFp rfp) (· ∈ t) b := by
@@ -129,7 +129,7 @@ theorem killsBeforeUse_of_killsOk {reach : Nat → Nat → Bool} {rfp : RFp} {t 
 
 /-! ### Every complete execution -/
 
-/-- **D72 in every complete execution**: when one complete execution shows each buffer of `B`
+/-- D72 in every complete execution: when one complete execution shows each buffer of `B`
 killed before use, every complete execution ends the same outside those buffers, whatever they
 hold at the start. Complete executions fire the same labels (as in `deterministic`). -/
 theorem scratch_irrelevant_complete {fp : LFp} {eff : Label → Mem V → Mem V} (hw : WF p)
@@ -146,7 +146,7 @@ theorem scratch_irrelevant_complete {fp : LFp} {eff : Label → Mem V → Mem V}
     simpa using (h.mem y).mp hyG
   exact scratch_irrelevant hfr h' (fun b hb y x hy => hk b hb y x (sub y hy)) hm
 
-/-- **The check as `air-veir` runs it**: on an execution `checkH` shows complete, with orders from
+/-- The check as `air-veir` runs it: on an execution `checkH` shows complete, with orders from
 the event graph (`labelReach`), `killsOk` for each buffer of `B` makes their contents at the start
 irrelevant outside them in every complete execution. -/
 theorem scratch_irrelevant_of_killsOk {rfp : RFp} {eff : Label → Mem V → Mem V}

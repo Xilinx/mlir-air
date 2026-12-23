@@ -55,7 +55,7 @@ theorem mem_hbPreds_read_prev {p : Prog} {k j : Nat} {e : Elem} (hk : p.elems[k]
     (hj : e.prev = some j) : Label.read j ∈ hbPreds p (.read k) := by
   simp [hbPreds, hk, hj, optL]
 
-/-- **What a label waits for, fired, enables it** when it is enabled in some state. -/
+/-- What a label waits for, fired, enables it when it is enabled in some state. -/
 theorem en_of_hbPreds_fired {p : Prog} {F F' : List Label} {l : Label} (he : En p F' l)
     (hpre : ∀ z ∈ hbPreds p l, z ∈ F) : En p F l := by
   cases l with
@@ -137,7 +137,7 @@ theorem SameStreams.en {p q : Prog} (h : SameStreams p q) {F : List Label} {l : 
   | pull k i => obtain ⟨e, hk, rest⟩ := he; exact ⟨e, h.elems ▸ hk, rest⟩
   | xfer k => obtain ⟨e, hk, rest⟩ := he; exact ⟨e, h.elems ▸ hk, rest⟩
 
-/-- **Enabledness carries over**: a label enabled in `p` in some state is enabled in `q` once what
+/-- Enabledness carries over: a label enabled in `p` in some state is enabled in `q` once what
 it waits for in `q` has fired. -/
 theorem en_transfer {p q : Prog} (h : SameStreams p q) {F F' : List Label} {l : Label}
     (he : En p F' l) (hpre : ∀ z ∈ Chan.hbPreds q l, z ∈ F) : En q F l := by
@@ -195,7 +195,7 @@ theorem run_of_sorted {p q : Prog} (h : SameStreams p q) {G : List Label} (hi : 
     rw [← this]
     exact .cons hen hl rest
 
-/-- **A potential gives an execution**: when `p` completes with `t`, `q` has the same streams,
+/-- A potential gives an execution: when `p` completes with `t`, `q` has the same streams,
 everything `q` makes a label of `t` wait for is in `t`, and a potential strictly increases along it,
 then `q` completes. -/
 theorem complete_of_potential {p q : Prog} (h : SameStreams p q) {t G : List Label}
@@ -243,7 +243,7 @@ theorem countP_lt {α : Type} (P Q : α → Prop) [DecidablePred P] [DecidablePr
       · by_cases hqa : Q a <;> simp [hpa, hqa] <;> omega
 
 open Classical in
-/-- **No cycle, a potential**: the number of elements of `S` that reach a label. -/
+/-- No cycle, a potential: the number of elements of `S` that reach a label. -/
 theorem potential_of_acyclic (S : List Label) (E : Label → Label → Prop)
     (hac : ∀ x ∈ S, ¬ Relation.TransGen E x x)
     (hclosed : ∀ z l, E z l → l ∈ S → z ∈ S) :
@@ -359,7 +359,7 @@ def Rp (p : Prog) (I : Iters) (B A' : Node) : Prop :=
 /-- Iteration `A` has a blocking event. -/
 def Blk (I : Iters) (A : Node) : Prop := ∃ b, A ∈ I.it b ∧ I.blk b = true
 
-/-- **The iteration graph**: `A → A'` when `A` has a blocking event and another iteration `B` of
+/-- The iteration graph: `A → A'` when `A` has a blocking event and another iteration `B` of
 its loop, not `A'`, is needed by a blocking event of `A'`. A cycle-free graph means no order of the
 iterations deadlocks (`serialize_completes`). -/
 def Gss (p : Prog) (I : Iters) (A A' : Node) : Prop :=
@@ -458,7 +458,7 @@ theorem stepInv {p : Prog} {I : Iters} {pos : Node → Nat} {X Y : Node}
         exact Or.inr ⟨Y', hg, hst, hrt.tail ⟨hY, B, hl, hne, hlt, hr⟩, Or.inr ⟨hl', hlt'⟩⟩
       · exact Or.inr ⟨Z, .tail hg ⟨blk_of_tg hst, B, hl'.symm, hne', hBZ, hr⟩, hxz, .refl _, Or.inl rfl⟩
 
-/-- **A cycle of steps is a cycle of the iteration graph.** -/
+/-- A cycle of steps is a cycle of the iteration graph. -/
 theorem gss_cycle {p : Prog} {I : Iters} {pos : Node → Nat} :
     ∀ n X, pos X = n → Relation.TransGen (IterStep p I pos) X X → ∃ W, Relation.TransGen (Gss p I) W W := by
   intro n
@@ -488,7 +488,7 @@ theorem idx_lt_of_hbPreds {p : Prog} {t G : List Label} (r : Run p [] t G) {l z 
       ite_eq_right_iff.mpr (fun h => absurd h hl₁), List.idxOf_cons_self]
     simpa using List.idxOf_lt_length_of_mem hz₁
 
-/-- **Every order of the iterations completes** when `p` completes and the iteration graph has no
+/-- Every order of the iterations completes when `p` completes and the iteration graph has no
 cycle. -/
 theorem serialize_completes {p : Prog} {t G : List Label} (r : Run p [] t G) (hd : Done p G)
     (I : Iters) (hac : ∀ W, ¬ Relation.TransGen (Gss p I) W W) (pos : Node → Nat) :
@@ -564,7 +564,7 @@ theorem anc_of_hb {p : Prog} {t G : List Label} {track : Nat → Bool} {anc : La
     have := ih hzt
     rw [← heq, Nat.testBit_or, this, Bool.true_or]
 
-/-- **The check**: `anc` is closed along `hbPreds` on `t`, and every edge of the iteration graph,
+/-- The check: `anc` is closed along `hbPreds` on `t`, and every edge of the iteration graph,
 read from `anc`, goes up in `ρ`. -/
 def gssOkB (p : Prog) (I : Iters) (t : List Label) (anc : Label → Nat) (ρ : Node → Nat) : Bool :=
   let n := p.graph.size
@@ -644,7 +644,7 @@ theorem gss_acyclic_of_okB {p : Prog} {t G : List Label} {I : Iters} {anc : Labe
 
 /-! ### D80 verdicts -/
 
-/-- **D80, no deadlock**: when `t` is checked to complete `p` and the certificate checks, every
+/-- D80, no deadlock: when `t` is checked to complete `p` and the certificate checks, every
 order of the parallel loops' iterations completes. -/
 theorem d80_free {p : Prog} {idx : Array (List Nat)} {t : List Label} {I : Iters}
     {anc : Label → Nat} {ρ : Node → Nat} (hc : checkH p idx t = some true)
@@ -673,7 +673,7 @@ theorem d80_free_chunkedV {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {t
   rw [← chunked_serialize] at h
   exact (completes_iff (valid_serialize hv I pos)).mp h
 
-/-- **D80, no deadlock, on chunked transfers**: the same, checked on the chunked program. -/
+/-- D80, no deadlock, on chunked transfers: the same, checked on the chunked program. -/
 theorem d80_free_chunked {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {tc : List Label}
     {I : Iters} {anc : Label → Nat} {ρ : Node → Nat} (hv : validB p ch = true)
     (hc : checkH (chunked p ch) idx tc = some true) (hin : I.InRange p.graph.size)
@@ -683,7 +683,7 @@ theorem d80_free_chunked {p : Prog} {ch : Chunking} {idx : Array (List Nat)} {tc
   rw [← chunked_serialize] at h
   exact (completes_iff (valid_serialize (valid_of_validB hv) I pos)).mp h
 
-/-- **D80, a deadlock**: one order of the iterations whose program a checked execution leaves
+/-- D80, a deadlock: one order of the iterations whose program a checked execution leaves
 stuck. -/
 theorem d80_deadlock {p : Prog} {idx : Array (List Nat)} {t : List Label} {I : Iters}
     {pos : Node → Nat} (hc : checkH (serialize p I pos) idx t = some false) :

@@ -181,7 +181,7 @@ theorem joinFold_inR {x : Int} : ∀ (rs acc : List (Int × Int)), ValidRuns acc
       · exact .inl (.inr h)
       · exact .inr h
 
-/-- **`joinRuns` keeps the positions.** -/
+/-- `joinRuns` keeps the positions. -/
 theorem inR_joinRuns {x : Int} {rs : List (Int × Int)} (hv : ValidRuns rs) :
     InR x (joinRuns rs) ↔ InR x rs := by
   unfold joinRuns
@@ -204,7 +204,7 @@ theorem dimRuns_valid : ∀ (base : Int) (ds : List Dim), ValidRuns (dimRuns bas
     obtain ⟨k, -, hk⟩ := List.mem_flatMap.mp hr
     exact dimRuns_valid _ (e :: ds) r hk
 
-/-- **`dimRuns` touches exactly the positions of the pattern.** -/
+/-- `dimRuns` touches exactly the positions of the pattern. -/
 theorem inR_dimRuns {x : Int} : ∀ (base : Int) (ds : List Dim),
     InR x (dimRuns base ds) ↔ x ∈ positionsFrom base ds
   | base, [] => by simp [dimRuns, positionsFrom, InR]; omega
@@ -280,7 +280,7 @@ if a transfer. -/
 def Covering (x : Int) (cov : List Nat) (p : Nat × RAcc) : Prop :=
   covers p.1 = true ∧ p.2.kind = .write ∧ InR x p.2.ranges ∧ (isEnd p.1 = true → p.1 ∈ cov)
 
-/-- **`scanMem` misses nothing the rule orders**: an earlier access `(u, b)` it conflicts with at
+/-- `scanMem` misses nothing the rule orders: an earlier access `(u, b)` it conflicts with at
 `x`, ordered before it, is either given, or after a covering write that is given before it (newer)
 and whose event is not `u`'s other end. `Q` carries covering accesses from before `L`. -/
 theorem scanMem_complete (hends : ∀ u w, ends u w = true → isEnd w = true) (x : Int)
@@ -413,7 +413,7 @@ theorem scanSlot_sub (ord covers : Nat → Bool) : ∀ (L : List Nat) (w : Nat),
         · exact (scanSlot_sub ord covers rest w h).imp (List.mem_cons_of_mem _) id
     · exact (scanSlot_sub ord covers rest w h).imp (List.mem_cons_of_mem _) id
 
-/-- **`scanSlot` misses nothing**: an earlier transfer ordered before it is given, or after a covering
+/-- `scanSlot` misses nothing: an earlier transfer ordered before it is given, or after a covering
 one given before it (newer). -/
 theorem scanSlot_complete (ord covers : Nat → Bool) (u : Nat) (hu : ord u = true) :
     ∀ (L : List Nat), u ∈ L → u ∈ scanSlot ord covers L ∨
@@ -598,7 +598,7 @@ theorem fullEdge_iff (inp : DeriveInput) (u v : Nat) :
     · exact ⟨⟨h1, h2⟩, .inl (.inr ⟨a, ha, b, hb, ⟨hab, hk⟩, hm⟩)⟩
     · exact ⟨⟨h1, h2⟩, .inr ⟨⟨k, hk⟩, hs.trans hk.symm⟩⟩
 
-/-- **Every edge the derivation gives is one of the rule's.** -/
+/-- Every edge the derivation gives is one of the rule's. -/
 theorem edges_sound (inp : DeriveInput) {u v : Nat} (h : u ∈ inp.edges v) :
     inp.fullEdge u v = true := by
   rw [fullEdge_iff]
@@ -611,7 +611,7 @@ theorem edges_sound (inp : DeriveInput) {u v : Nat} (h : u ∈ inp.edges v) :
     obtain ⟨hlt, hsu⟩ := (mem_index_bySlot inp k v u).mp hm
     exact ⟨hlt, ho, .inr (.inr ⟨k, hk, hsu⟩)⟩
 
-/-- **Every edge of the rule is a path of the derivation's edges** (with `g`'s). -/
+/-- Every edge of the rule is a path of the derivation's edges (with `g`'s). -/
 theorem edges_reach (inp : DeriveInput) (ok : inp.Ok) (g : DepGraph) :
     ∀ v, v < g.size → ∀ u, inp.fullEdge u v = true → DepGraph.Reach (g.addEdges inp.edges) u v := by
   intro v
@@ -676,7 +676,7 @@ theorem edges_nil (inp : DeriveInput) (h : ∀ u v, inp.ord u v = false) (v : Na
   · obtain ⟨_, ho⟩ := scanSlot_sub _ _ _ u hs
     simp [h] at ho
 
-/-- **The reduction keeps the rule's order**: added to any graph, the derivation's edges reach
+/-- The reduction keeps the rule's order: added to any graph, the derivation's edges reach
 exactly what the rule's every edge reaches. -/
 theorem reach_edges_iff (inp : DeriveInput) (ok : inp.Ok) (g : DepGraph) (u v : Nat) :
     DepGraph.Reach (g.addEdges inp.edges) u v ↔ DepGraph.Reach (g.addEdges inp.fullEdges) u v := by
@@ -777,7 +777,7 @@ theorem IProgram.deriveOrder_graph (ctx : IRContext OpCode) (ip : IProgram) :
     · intro i h1 h2
       simp [hnil]
 
-/-- **D77's order**: `deriveOrder` orders exactly what the program's own edges and every edge of
+/-- D77's order: `deriveOrder` orders exactly what the program's own edges and every edge of
 the rule (`DeriveInput.fullEdge`) order together. -/
 theorem IProgram.deriveOrder_reach_iff (ctx : IRContext OpCode) (ip : IProgram) (u v : Nat) :
     DepGraph.Reach (ip.deriveOrder ctx).prog.graph u v ↔

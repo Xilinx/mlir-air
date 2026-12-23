@@ -8,19 +8,19 @@ open Veir
 
 @[expose] public section
 
-/-! # C6 target model: AIE2P DMA buffer descriptors and locks
+/-! # The AIE model: AIE2P DMA buffer descriptors and locks
 
 An executable model of an `aie.device` as `air-to-aie` and `airrt-to-npu` leave it. The hardware
 decisions it encodes are T1-T5 in `AIE_SEMANTICS.md`:
-- **T1:** locks are counting semaphores (`AcquireGreaterEqual v` waits for ≥ v and subtracts;
+- T1: locks are counting semaphores (`AcquireGreaterEqual v` waits for ≥ v and subtracts;
   `Release v` adds), without an upper bound.
-- **T2:** a DMA channel walks its BD chain: each BD's acquires, its transfer, its releases, then
+- T2: a DMA channel walks its BD chain: each BD's acquires, its transfer, its releases, then
   `next_bd`; `aie.end` stops the chain.
-- **T3:** streams have no buffering. A word moves only when the sending channel and every
+- T3: streams have no buffering. A word moves only when the sending channel and every
   receiving channel of its flow take part.
-- **T4:** cores run in program order and are persistent, so a `cf.br` back to a block loops
+- T4: cores run in program order and are persistent, so a `cf.br` back to a block loops
   forever.
-- **T5:** `repeat_count = N` runs the whole task N + 1 times, re-acquiring its locks each time.
+- T5: `repeat_count = N` runs the whole task N + 1 times, re-acquiring its locks each time.
 
 Everything not covered is refused, naming the op.
 
@@ -293,7 +293,7 @@ def bdPositions (ctx : IRContext OpCode) (op : OperationPtr) (numel : Option Nat
   let props := unregProps ctx op
   for unsupported in ["dimensions", "out_of_order_id", "offset_parameter", "length_parameter"] do
     if (findProp props unsupported).isSome then
-      throw s!"aie.dma_bd: '{unsupported}' is not supported yet"
+      throw s!"aie.dma_bd: '{unsupported}' is not supported"
   let operands := op.getOperands! ctx
   if operands.size != 1 then throw "aie.dma_bd: runtime offsets or lengths are not supported"
   let offset := (propInt ctx op "static_offset").getD 0
@@ -841,7 +841,7 @@ partial def coreCode (ctx : IRContext OpCode) (op : OperationPtr) : EM (Array In
           counters := ctr'
         code := code.push (.exec #[.opaque 3 #[] #[] #[] #[]] (← get).coreNRegs #[] #[])
       else if n == "cf.cond_br" || n == "scf.if" || n == "scf.while" then
-        throw s!"core: '{n}' is not supported yet"
+        throw s!"core: '{n}' is not supported"
       else
         pure ()
     if !pending.isEmpty then
@@ -951,7 +951,7 @@ partial def runtimeSeq (ctx : IRContext OpCode) (op : OperationPtr) : EM Unit :=
       let some t := (← get).taskOf[(o.getOperands! ctx)[0]!]? | throw "aiex.dma_await_task: unknown task"
       modify fun st => { st with runtime := st.runtime.push (.await t) }
     | "aiex.dma_free_task" | "arith.constant" => pure ()
-    | n => throw s!"runtime sequence: '{n}' is not supported yet"
+    | n => throw s!"runtime sequence: '{n}' is not supported"
 
 /-- The declarations cores refer to: tiles, locks, buffers, and funcs with a body (T16). -/
 def declare (ctx : IRContext OpCode) (o : OperationPtr) : EM Unit := do
@@ -1055,7 +1055,7 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
         let sch := ((propInt ctx o "source_channel").getD 0).toNat
         let db := ((propInt ctx o "dest_bundle").getD 0).toNat
         let dch := ((propInt ctx o "dest_channel").getD 0).toNat
-        -- WireBundle 1 is DMA (AIEAttrs.td); cores and cascades on streams are not modelled yet.
+        -- WireBundle 1 is DMA (AIEAttrs.td); cores and cascades on streams are not modelled.
         if sb != 1 || db != 1 then throw s!"aie.flow: only DMA-to-DMA flows are supported (bundles {sb} -> {db})"
         modify fun st => { st with flows := st.flows.push ((sc, sr, sb, sch), (dc, dr, db, dch)) }
       | "aie.packet_flow" =>
@@ -1064,7 +1064,7 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
             | some (.integerAttr i) => i.value != 0
             | some a => (Attribute.toString a).startsWith "true"
             | none => false) || hasAttrNamed ctx o "keep_pkt_header" then
-          throw "aie.packet_flow: keep_pkt_header is not supported yet"
+          throw "aie.packet_flow: keep_pkt_header is not supported"
         let some body := (o.getRegion! ctx 0).getFirstBlock! ctx | throw "aie.packet_flow: empty"
         let mut src : Option (Int × Int × Nat × Nat) := none
         let mut dsts : Array (Int × Int × Nat × Nat) := #[]
@@ -1095,7 +1095,7 @@ partial def extract (ctx : IRContext OpCode) (device : OperationPtr) : Except St
       -- A function the cores call: a call to one with a body runs the body (T16); one without
       -- is opaque (D22).
       | "func.func" => pure ()
-      | n => throw s!"aie.device: '{n}' is not supported yet"
+      | n => throw s!"aie.device: '{n}' is not supported"
   let ((), st) ← go.run {}
   -- Routes: each sending channel to every channel its flows reach.
   let mut routes : Array (Array Nat) := Array.replicate st.chans.size #[]

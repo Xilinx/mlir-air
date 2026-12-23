@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C6 phase 2: translation-validate AIR's lowering (aircc) on small data-movement programs.
+"""Translation-validate AIR's lowering (aircc) on small data-movement programs.
 
 Every program moves N elements from the host through a herd (and optionally an L2 buffer in the
 segment, or a broadcast to two tiles) and back, in K chunks. The herd relays each chunk in place
@@ -7,7 +7,7 @@ segment, or a broadcast to two tiles) and back, in K chunks. The herd relays eac
 program:
 
 1. VeIR's AIR model must find the input race-free and deadlock-free (`air-veir races`). Its one
-   outcome (`deterministic`, C3) is `air-veir outcome`.
+   outcome (`deterministic`) is `air-veir outcome`.
 2. `aircc --output-format=none` lowers it; the `npu.*.mlir` it leaves is the AIE design.
 3. VeIR's AIE model (`air-veir aie`, AIE_SEMANTICS.md) explores every interleaving of the design.
    It must not deadlock, and its only outcome must be the AIR outcome.

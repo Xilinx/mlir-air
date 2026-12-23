@@ -44,7 +44,7 @@ theorem forward (n : Nat) (fp : Footprint) : (conflictGraph n fp).Forward :=
 
 end conflictGraph
 
-/-- **The rule is enough**: the graph it builds is race-free. -/
+/-- The rule is enough: the graph it builds is race-free. -/
 theorem raceFree_conflictGraph (n : Nat) (fp : Footprint) : RaceFree (conflictGraph n fp) fp := by
   intro u v hu hv hne hc
   simp only [conflictGraph.size_eq] at hu hv
@@ -52,7 +52,7 @@ theorem raceFree_conflictGraph (n : Nat) (fp : Footprint) : RaceFree (conflictGr
   · exact .inl (.single (conflictGraph.mem_predsOf.mpr ⟨hv, hlt, hc⟩))
   · exact .inr (.single (conflictGraph.mem_predsOf.mpr ⟨hu, hlt, hc.symm⟩))
 
-/-- **The rule is exact**: a forward graph is race-free if and only if every pair the rule orders
+/-- The rule is exact: a forward graph is race-free if and only if every pair the rule orders
 is ordered by one of its token paths. -/
 theorem raceFree_iff_reaches_conflictGraph {g : DepGraph} {fp : Footprint} (hf : g.Forward) :
     RaceFree g fp ↔
@@ -68,7 +68,7 @@ theorem raceFree_iff_reaches_conflictGraph {g : DepGraph} {fp : Footprint} (hf :
     · exact .inl (h u v (conflictGraph.mem_predsOf.mpr ⟨hv, hlt, hc⟩))
     · exact .inr (h v u (conflictGraph.mem_predsOf.mpr ⟨hu, hlt, hc.symm⟩))
 
-/-- **The rule is least**: every order the rule builds is an order of each race-free forward graph
+/-- The rule is least: every order the rule builds is an order of each race-free forward graph
 over the same events. A pair a race-free graph orders beyond this is not needed against races. -/
 theorem DepGraph.Reach.of_conflictGraph {g : DepGraph} {fp : Footprint} (hf : g.Forward)
     (hr : RaceFree g fp) {u v : Nat} (p : DepGraph.Reach (conflictGraph g.size fp) u v) :
@@ -107,7 +107,7 @@ theorem Forward.eraseEdge {g : DepGraph} (hf : g.Forward) (u v : Nat) :
 
 end DepGraph
 
-/-- **When an edge can go**: without `u → v` the graph stays race-free exactly when every pair the
+/-- When an edge can go: without `u → v` the graph stays race-free exactly when every pair the
 rule orders is still ordered. -/
 theorem raceFree_eraseEdge_iff {g : DepGraph} {fp : Footprint} (hf : g.Forward) (u v : Nat) :
     RaceFree (g.eraseEdge u v) fp ↔
@@ -143,7 +143,7 @@ theorem edgeRedundantB_of_raceFree {g : DepGraph} {fp : Footprint} (hf : g.Forwa
   · exact .inr (DepGraph.reachB_of_reach (hf.eraseEdge u v)
       (hall a b (conflictGraph.mem_predsOf.mpr ⟨hb, hab, eventsConflictB_iff.mp hc⟩)))
 
-/-- **The edge decision is exact**: `edgeRedundantB` is true if and only if the graph without the
+/-- The edge decision is exact: `edgeRedundantB` is true if and only if the graph without the
 edge is race-free. -/
 theorem edgeRedundantB_iff {g : DepGraph} {fp : Footprint} (hf : g.Forward) (u v : Nat) :
     edgeRedundantB g fp u v = true ↔ RaceFree (g.eraseEdge u v) fp :=

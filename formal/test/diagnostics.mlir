@@ -17,7 +17,7 @@
 // RUN: not air-veir graph %S/Inputs/unknown_type.mlir 2>&1 | filecheck %s --check-prefix=UNKNOWN
 // UNKNOWN: 'air.wait_all': result #0 must be an async token, but got !air.token
 
-// Layer 2 refuses what it has not been given a meaning for yet.
+// Layer 2 refuses what it has not been given a meaning for.
 // A DMA without async is synchronous (D24): it runs, and orders what comes after it.
 // RUN: air-veir graph --allow-unregistered-dialect %S/Inputs/blocking_dma.mlir | filecheck %s --check-prefix=SYNCDMA
 // SYNCDMA: event 0: air.dma_memcpy_nd (blocking) waits for [], keeps []
@@ -40,4 +40,4 @@
 // Scopes: AIR's launch/segment/herd hierarchy is instantiated since layer 5 (hierarchy.mlir),
 // but reduce does not rewrite it.
 // RUN: not air-veir reduce --allow-unregistered-dialect %S/fixture_prune_redundant_edges.mlir.in 2>&1 | filecheck %s --check-prefix=HIER
-// HIER: reduce does not support air.launch/segment/herd/rank yet
+// HIER: reduce does not support air.launch/segment/herd/rank

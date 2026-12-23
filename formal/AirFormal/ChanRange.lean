@@ -131,7 +131,7 @@ def isEnd (E : Array Int) (lo : Int) : Bool :=
   let i := lowerBound E lo
   decide (i < E.size) && E[i]! == lo
 
-/-- **The race check on ranges**: the ends are sorted and include every range's start, and each
+/-- The race check on ranges: the ends are sorted and include every range's start, and each
 piece's accesses are ordered (`scanOk`). -/
 def racesOkRange (reach : Nat → Nat → Bool) (rfp : RFp) (t : List Label) : Bool :=
   let em := ends rfp t
@@ -174,7 +174,7 @@ theorem isEnd_mem {E : Array Int} {lo : Int} (h : isEnd E lo = true) : lo ∈ E.
   rw [← he]
   simp [hi]
 
-/-- **The range check is sound**, for the positions of the ranges, for any `reach` that only
+/-- The range check is sound, for the positions of the ranges, for any `reach` that only
 claims orders `HB` has. -/
 theorem raceFree_of_racesOkRange {reach : Nat → Nat → Bool} {rfp : RFp} {t : List Label}
     (hs : ∀ i j, reach i j = true → PosHB p t i j) (h : racesOkRange reach rfp t = true) :
@@ -245,7 +245,7 @@ theorem raceFree_of_racesOkRangeE {idx : Array (List Nat)} {rfp : RFp} {t : List
     (h : racesOkRangeE p idx rfp t = true) : RaceFree p (toLFp rfp) (· ∈ t) :=
   raceFree_of_racesOkRange (fun _ _ hr => labelReach_sound rfl rfl hr) h
 
-/-- **Outcomes, with footprints as ranges**: `outcome_uniqueE` with `racesOkRangeE`. -/
+/-- Outcomes, with footprints as ranges: `outcome_uniqueE` with `racesOkRangeE`. -/
 theorem outcome_uniqueR {V : Type} {rfp : RFp} {eff : Label → Mem V → Mem V} {idx : Array (List Nat)}
     {t : List Label} (hw : wfB p = true) (hfr : LFramed (toLFp rfp) eff)
     (hc : checkH p idx t = some true) (hr : racesOkRangeE p idx rfp t = true)
@@ -338,7 +338,7 @@ theorem elems_cov {a : RAcc} {q : Int} : q ∈ a.elems ↔ Cov a.ranges q := by
     simp only [RAcc.elems, List.mem_flatMap, List.mem_map, List.mem_range]
     refine ⟨(lo, hi), hr, (q - lo).toNat, ?_, ?_⟩ <;> simp at h1 h2 ⊢ <;> omega
 
-/-- **Each member's access is covered by its chunked label's.** -/
+/-- Each member's access is covered by its chunked label's. -/
 theorem chunkRFp_cov (hv : Valid p ch) (rfp : RFp) {x : Label} (hx : Kinded p x) :
     ∀ a ∈ toLFp rfp x, ∃ b ∈ toLFp (chunkRFp ch rfp) (up ch x), Covers a b := by
   intro a ha
@@ -478,14 +478,14 @@ def summaryWith (m : Std.HashMap Label (List RAcc × Bool × List (Nat × Bool))
     (rfp : RFp) (slot : Nat) (X : Label) : List RAcc × Bool × List (Nat × Bool) :=
   (m[X]?).getD (chunkSummary ch rfp slot X)
 
-/-- **The footprint from the summaries is `chunkRFp`.** -/
+/-- The footprint from the summaries is `chunkRFp`. -/
 theorem summaryWith_fp (rfp : RFp) (slot : Nat) (ls : List Label) :
     (fun X => (summaryWith (memoOnce (chunkSummary ch rfp slot) ls) ch rfp slot X).1) = chunkRFp ch rfp := by
   funext X
   simp only [summaryWith]
   rw [memoOnce_get, chunkSummary_eq]
 
-/-- **The chunk condition from the summaries is `condBR`.** -/
+/-- The chunk condition from the summaries is `condBR`. -/
 theorem summaryWith_cond (rfp : RFp) (slot : Nat) (ls tc : List Label) :
     condBRWith ch (fun X => (summaryWith (memoOnce (chunkSummary ch rfp slot) ls) ch rfp slot X).2.1)
       (fun X => (summaryWith (memoOnce (chunkSummary ch rfp slot) ls) ch rfp slot X).2.2) tc =
@@ -493,7 +493,7 @@ theorem summaryWith_cond (rfp : RFp) (slot : Nat) (ls tc : List Label) :
   simp only [summaryWith, memoOnce_get]
   simp only [chunkSummary_eq, condBR_eq_with]
 
-/-- **The chunked verdicts, with footprints as ranges.** -/
+/-- The chunked verdicts, with footprints as ranges. -/
 theorem chunked_soundR {rfp : RFp} {slot : Nat} {idx : Array (List Nat)} {tc : List Label}
     (hv : validB p ch = true) (hcond : condBR ch rfp slot tc = true)
     (hc : checkH (chunked p ch) idx tc = some true)
@@ -506,7 +506,7 @@ theorem chunked_soundR {rfp : RFp} {slot : Nat} {idx : Array (List Nat)} {tc : L
   exact raceFree_of_chunked hv' (condOk_of_condB hv' (condB_of_condBR hcond))
     (fun x hx => chunkRFp_cov hv' rfp hx) (fun x h => ⟨h.1, h.2⟩) (raceFree_of_racesOkRangeE hr)
 
-/-- **The chunked verdicts**, for a chunking known valid (`Valid`, not checked by `validB`) and a
+/-- The chunked verdicts, for a chunking known valid (`Valid`, not checked by `validB`) and a
 chunked footprint `cfp` that covers each member's (not only `chunkRFp`). -/
 theorem chunked_soundCov {rfp cfp : RFp} {slot : Nat} {idx : Array (List Nat)} {tc : List Label}
     (hv : Valid p ch) (hcond : condBR ch rfp slot tc = true)
@@ -520,12 +520,12 @@ theorem chunked_soundCov {rfp cfp : RFp} {slot : Nat} {idx : Array (List Nat)} {
   exact raceFree_of_chunked hv (condOk_of_condB hv (condB_of_condBR hcond)) hcov
     (fun x h => ⟨h.1, h.2⟩) (raceFree_of_racesOkRangeE hr)
 
-/-- **Deadlock, through a chunking known valid.** -/
+/-- Deadlock, through a chunking known valid. -/
 theorem chunked_deadlockV {idx : Array (List Nat)} {tc : List Label} (hv : Valid p ch)
     (hc : checkH (chunked p ch) idx tc = some false) : ¬ ∃ t G, Run p [] t G ∧ Done p G :=
   fun h => checkH_false hc ((completes_iff hv).mpr h)
 
-/-- **Outcomes, through a chunking known valid and a covering chunked footprint.** -/
+/-- Outcomes, through a chunking known valid and a covering chunked footprint. -/
 theorem outcome_uniqueCov {V : Type} {rfp cfp : RFp} {eff : Label → Mem V → Mem V} {slot : Nat}
     {idx : Array (List Nat)} {tc : List Label} (hw : wfB p = true) (hfr : LFramed (toLFp rfp) eff)
     (hv : Valid p ch) (hcond : condBR ch rfp slot tc = true)
@@ -548,7 +548,7 @@ theorem outcome_uniqueCov {V : Type} {rfp cfp : RFp} {eff : Label → Mem V → 
     exact hrf x y (mem x hx) (mem y hy) hne hcf
   exact (deterministic (wf_of_wfB hw) hfr r dG h d hS m).symm
 
-/-- **Outcomes, on chunks, with footprints as ranges.** -/
+/-- Outcomes, on chunks, with footprints as ranges. -/
 theorem outcome_uniqueCR {V : Type} {rfp : RFp} {eff : Label → Mem V → Mem V} {slot : Nat}
     {idx : Array (List Nat)} {tc : List Label} (hw : wfB p = true) (hfr : LFramed (toLFp rfp) eff)
     (hv : validB p ch = true) (hcond : condBR ch rfp slot tc = true)

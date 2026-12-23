@@ -1,6 +1,6 @@
-# Target model for C6: AIE2P DMA buffer descriptors and locks
+# The AIE model: AIE2P DMA buffer descriptors and locks
 
-C6 asks what AIR cannot express relative to a target model. The target chosen (2026-11-14) is
+To ask what AIR cannot express, and to check what `air-to-aie` produces, the model has a target:
 the AIE2P (NPU2) DMA and lock machinery, at the level `air-to-aie` and `airrt-to-npu` produce:
 `aie.device` before `aiecc`. Each decision below says what the model assumes about the hardware
 and who confirmed it. As in `SEMANTICS.md`, nothing is encoded before it is confirmed.
@@ -107,7 +107,7 @@ tested by `formal/test/aie.mlir`.
 - **In-place relays:** `air-to-aie` lowers an in-place relay (get into a buffer, then put it, in a loop) to
   ping-pong BDs whose S2MM can refill a buffer before the MM2S has sent it. The lowered design has
   4 outcomes; the AIR input has 1.
-- Phase 2 (`formal/test/bounded/check_lowering.py`, 24 in-place relay programs):
+- Translation validation (`formal/test/bounded/check_lowering.py`, 24 in-place relay programs):
   - 14 lowered correctly;
   - 6 are the in-place relay above: every K = 4 case within the bound, and only those;
   - 4 exceeded 2M states (a 2×1 herd through L2). With partial-order reduction, 2 of them
@@ -117,7 +117,7 @@ tested by `formal/test/aie.mlir`.
 
   The memtile relay is lowered correctly; the L1 relay with a core between its S2MM and MM2S
   is not.
-- Phase 2, extended: 60 programs (in-place or copy relays; direct, L2, or broadcast to two
+- Translation validation, extended: 60 programs (in-place or copy relays; direct, L2, or broadcast to two
   tiles). Results:
   - 50 correct, including all 30 copy relays;
   - 8 are the in-place relay above: every in-place K = 4 case that completes;
@@ -125,7 +125,6 @@ tested by `formal/test/aie.mlir`.
   - 0 mismatches with and without partial-order reduction.
 - Packet relays (24 programs, results returned through packet flows): 20 correct; 4 are the in-place relay above,
   the in-place K = 4 cases.
-- Phase 3, the expressiveness catalogue: [`C6_EXPRESSIVENESS.md`](C6_EXPRESSIVENESS.md).
 - `shared_l1_single_herd` (2026-11-20): a build of 2026-09-30 can deadlock: the memtile's four
   MM2S channels share one counting lock pair, and a channel whose BD ring loops can take another's
   token. Current builds give each consumer its own locks, releasing them in BDs whose acquire is

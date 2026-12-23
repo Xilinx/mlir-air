@@ -1,4 +1,4 @@
-// A 1x1 herd fed three L3 inputs as packets (mlir-air f7531d006, npu2), npu.air.mlir printed generic.
+// A 1x1 herd fed three L3 inputs as packets (npu2), npu.air.mlir printed generic.
 // The shim tasks carry the packet on their dma_bd; two shim channels feed one in-order S2MM ring.
 "builtin.module"() ({
   "aie.device"() <{device = 8 : i32, sym_name = "seg"}> ({

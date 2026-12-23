@@ -8,9 +8,9 @@ open Veir
 
 @[expose] public section
 
-/-! # The chunked footprint and chunk condition, from the blocks (phase 1b)
+/-! # The chunked footprint and chunk condition, from the blocks from the blocks
 
-Phase 1 computes a chunked label's footprint by visiting its members (`Chan.chunkSummary`). Here
+With chunks built from the element program, a chunked label's footprint is computed by visiting its members (`Chan.chunkSummary`). Here
 it is computed from the block's ends (`IProgram.blockRFp`): a member's position at an end is its
 pattern's position at its index, so the block's positions there are its pattern's over the
 block's interval of indices (`PosSrc.ranges`). `blockRFp_cov` proves it covers every member's
@@ -115,7 +115,7 @@ theorem ChanModel.member_meta {cm : ChanModel} (h : cm.blocksSaneB = true) {c : 
   have hc' : c < cm.bmeta.size := by rw [h.1]; exact hc
   simp [hc']
 
-/-- **A member's read is inside its block's.** -/
+/-- A member's read is inside its block's. -/
 theorem cov_read (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     (h : cm.blocksSaneB = true) {c a : Nat} (hc : c < cm.blocks.size) (ha : a < Chan.blen cm.blocks c) :
     ∀ acc ∈ ip.labelRFp ca cm r0 (.read (Chan.bstart cm.blocks c + a)),
@@ -197,7 +197,7 @@ theorem cov_read (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Arra
               List.mem_append, List.mem_filterMap]
             exact Or.inr ⟨(hv, n), hmem, by revert heq; cases hv <;> simp⟩
 
-/-- **A member's access at a destination end is inside its block's.** -/
+/-- A member's access at a destination end is inside its block's. -/
 theorem cov_dst (ip : IProgram) (cm : ChanModel) (h : cm.blocksSaneB = true) {c a : Nat}
     (hc : c < cm.blocks.size) (ha : a < Chan.blen cm.blocks c) (i : Nat) :
     ∀ acc ∈ cm.dstAccessR ip (Chan.bstart cm.blocks c + a) i,
@@ -254,7 +254,7 @@ theorem cov_dst (ip : IProgram) (cm : ChanModel) (h : cm.blocksSaneB = true) {c 
             simp only [IProgram.dynReads, List.mem_filterMap]
             exact Or.inr ⟨(hv, n), hmem, by revert heq; cases hv <;> simp⟩
 
-/-- **The blocks' footprint covers every member's** (`Chan.chunked_soundCov`'s `hcov`). -/
+/-- The blocks' footprint covers every member's (`Chan.chunked_soundCov`'s `hcov`). -/
 theorem blockRFp_cov (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     (h : cm.blocksSaneB = true) :
     ∀ x, Chan.Kinded (Chan.expand cm.blocks cm.graph) x →
@@ -337,7 +337,7 @@ theorem width_chunkingOf (bs : Array Chan.Block) (X : Chan.Label) :
     · simp [Chan.Chunking.len, Chan.chunkingOf, hc, Chan.blen]; rfl
   cases X <;> simp [Chan.width, bwidth, hlen]
 
-/-- **A member's footprint is inside its block's**, for any member of a block (also one whose
+/-- A member's footprint is inside its block's, for any member of a block (also one whose
 label does not fire, as `Chan.condBR` asks of every member). -/
 theorem cov_member (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     (h : cm.blocksSaneB = true) (X : Chan.Label) {a : Nat} (ha : a < bwidth cm.blocks X) :
@@ -475,7 +475,7 @@ theorem dstAccess_not_slot (ip : IProgram) (cm : ChanModel) (hr : cm.sidesRealB 
         · exact hb
         · rw [dynReads_buf ip hdr]; exact hne
 
-/-- **An element's label touches the slot buffer only at its own element.** -/
+/-- An element's label touches the slot buffer only at its own element. -/
 theorem slot_only (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     (hr : cm.sidesRealB ip.buffers.size = true) (x : Chan.Label) (hx : (Chan.elemOf x).isSome = true) :
     ∀ acc ∈ ip.labelRFp ca cm r0 x, acc.buf != ip.slotBuf ||
@@ -570,7 +570,7 @@ theorem kinds_dominated (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0
     · rw [← hbuf]; simp [hns]
     · intro hw; simp at hw; simp [hkind hw]
 
-/-- **The chunk condition, from the blocks.** -/
+/-- The chunk condition, from the blocks. -/
 theorem condBR_of_blocks (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     (h : cm.blocksSaneB = true) (hr : cm.sidesRealB ip.buffers.size = true) {tc : List Chan.Label}
     (hc : ip.blockCondB cm.blocks (ip.blockRFp ca cm r0) tc = true) :
@@ -641,7 +641,7 @@ theorem expandL_chunkingOf (bs : Array Chan.Block) (X : Chan.Label) :
     | rfl
     | exact List.map_congr_left fun a ha => by simp only [Chan.memL]; rw [hmem _ a (List.mem_range.mp ha)]
 
-/-- **The verdicts on the blocks' chunked program are the element program's.** Completes and
+/-- The verdicts on the blocks' chunked program are the element program's. Completes and
 race-free when the chunked program completes and its footprints do not race. -/
 theorem blocks_sound (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     {idx : Array (List Nat)} {tc : List Chan.Label}
@@ -657,7 +657,7 @@ theorem blocks_sound (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : 
   exact Chan.chunked_soundCov (Chan.valid_expand cm.graph hok) (condBR_of_blocks ip ca cm r0 h hr hcond)
     (blockRFp_cov ip ca cm r0 h) hc hrace
 
-/-- **Deadlock, on the blocks.** -/
+/-- Deadlock, on the blocks. -/
 theorem blocks_deadlock (cm : ChanModel) {idx : Array (List Nat)} {tc : List Chan.Label}
     (hok : Chan.blocksOkB cm.blocks = true)
     (hc : Chan.checkH (Chan.chunkProg cm.graph cm.blocks) idx tc = some false) :
@@ -665,7 +665,7 @@ theorem blocks_deadlock (cm : ChanModel) {idx : Array (List Nat)} {tc : List Cha
   rw [← Chan.chunked_expand cm.graph hok] at hc
   exact Chan.chunked_deadlockV (Chan.valid_expand cm.graph hok) hc
 
-/-- **One outcome, on the blocks**: every complete execution of the element program ends as the
+/-- One outcome, on the blocks: every complete execution of the element program ends as the
 blocks' execution, expanded by `bexpandL`, does. -/
 theorem blocks_outcome {V : Type} (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel) (r0 : Array (List RAcc))
     {eff : Chan.Label → Mem V → Mem V} {idx : Array (List Nat)} {tc : List Chan.Label}

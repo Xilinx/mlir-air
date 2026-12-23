@@ -10,7 +10,7 @@ A synchronous program runs in program order with buffered transfers (D30, D35); 
 deadlock that way (a get before enough has been put) are skipped.
 
 air-dependency makes every endpoint async. Its output (and canonicalize's) must then:
-- not deadlock (C2);
+- not deadlock;
 - order same-direction endpoints (D33);
 - be race-free (D6).
 

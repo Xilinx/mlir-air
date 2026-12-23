@@ -40,7 +40,7 @@ after the one before it left there.
 
 ## What is proven
 
-- `Run.replay` / `completes_from_anywhere`: **deadlock does not depend on the schedule.** If one
+- `Run.replay` / `completes_from_anywhere`: deadlock does not depend on the schedule. If one
   execution completes, then from every state any execution reaches, some execution still
   completes. So no execution of such a program can get stuck.
 - `check_true` / `check_false`: a checker that fires enabled labels greedily decides it, both
@@ -131,7 +131,7 @@ theorem AllStarted.mono {F G : List Label} {e : Elem} (h : AllStarted F e) (s : 
     AllStarted G e :=
   ⟨h.1, fun o ho => let ⟨d, hd, hds⟩ := h.2 o ho; ⟨d, hd, s _ hds⟩⟩
 
-/-- **Enabled labels stay enabled** as more labels fire. -/
+/-- Enabled labels stay enabled as more labels fire. -/
 theorem En.mono {F G : List Label} {l : Label} (h : En p F l) (s : Sub F G) : En p G l := by
   cases l with
   | start v => exact ⟨h.1, fun u hu => s _ (h.2 u hu)⟩
@@ -184,7 +184,7 @@ theorem append {F t G : List Label} {l : Label} (r : Run p F t G) (he : En p G l
   | nil => exact .cons he hn (.nil _)
   | cons h₁ h₂ _ ih => exact .cons h₁ h₂ (ih he hn)
 
-/-- **Replaying an execution after another one.** The labels of `t` that have not fired yet
+/-- Replaying an execution after another one. The labels of `t` that have not fired yet
 can still fire, in `t`'s order, after any execution that fired more. -/
 theorem replay {F t G H : List Label} (r : Run p F t G) (s : Sub F H) :
     ∃ H', Run p H (t.filter fun l => decide (l ∉ H)) H' ∧ Sub G H' ∧ Sub H H' := by
@@ -217,7 +217,7 @@ theorem replay {F t G H : List Label} (r : Run p F t G) (s : Sub F H) :
 
 end Run
 
-/-- **Deadlock does not depend on the schedule.** If some execution completes, then from any
+/-- Deadlock does not depend on the schedule. If some execution completes, then from any
 state an execution reaches, the program can still complete. -/
 theorem completes_from_anywhere {s t F G : List Label} (hc : Run p [] t G) (hd : Done p G)
     (_hs : Run p [] s F) : ∃ u H, Run p F u H ∧ Done p H := by
@@ -488,7 +488,7 @@ def check (p : Prog) : Option Bool :=
   let F := greedy p ((cands p).length + 1) []
   if doneB p F then some true else if stuckB p F then some false else none
 
-/-- **A `true` answer is right**: some execution completes. -/
+/-- A `true` answer is right: some execution completes. -/
 theorem check_true (h : check p = some true) : ∃ t G, Run p [] t G ∧ Done p G := by
   simp only [check] at h
   obtain ⟨t, r⟩ := greedy_run (p := p) ((cands p).length + 1) (Run.nil [])
@@ -496,7 +496,7 @@ theorem check_true (h : check p = some true) : ∃ t G, Run p [] t G ∧ Done p 
   · next hd => exact ⟨t, _, r, doneB_iff.mp hd⟩
   · split at h <;> simp at h
 
-/-- **A `false` answer is right**: no execution completes. Every execution deadlocks. -/
+/-- A `false` answer is right: no execution completes. Every execution deadlocks. -/
 theorem check_false (h : check p = some false) : ¬ ∃ t G, Run p [] t G ∧ Done p G := by
   simp only [check] at h
   obtain ⟨t, r⟩ := greedy_run (p := p) ((cands p).length + 1) (Run.nil [])

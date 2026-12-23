@@ -166,7 +166,7 @@ theorem mem_optL_of {o : Option Nat} {f : Nat → Label} {j : Nat} (h : o = some
     f j ∈ optL o f := by
   subst h; simp [optL]
 
-/-- **What enables a label is what `hbPreds` lists**: a label enabled once is enabled whenever its
+/-- What enables a label is what `hbPreds` lists: a label enabled once is enabled whenever its
 predecessors have fired. -/
 theorem en_of_preds {H G : List Label} {l : Label} (he : En p H l)
     (hG : ∀ z ∈ hbPreds p l, z ∈ G) : En p G l := by
@@ -294,7 +294,7 @@ theorem pairwise_idxOf {t : List Label} (h : t.Nodup) :
     · simp [List.idxOf_cons, hne b hb]
     · simpa [List.idxOf_cons, hne _ ha, hne _ hb] using hab
 
-/-- **Reordering**: for labels `q` closed under `hbPreds` in a complete execution `t`, firing those
+/-- Reordering: for labels `q` closed under `hbPreds` in a complete execution `t`, firing those
 of `t` in `q` first, then the others, each in `t`'s order, is a complete execution too. -/
 theorem reorder {t G : List Label} (q : Label → Bool) (hr : Run p [] t G) (hd : Done p G)
     (hq : ∀ l ∈ t, q l = true → ∀ z ∈ hbPreds p l, q z = true) :
@@ -379,7 +379,7 @@ def certB (p : Prog) (idx : Array (List Nat)) (arr : Array Label) (i j : Nat) (m
 theorem getElem!_of {t : List Label} {w : Nat} {l : Label} (h : t[w]? = some l) : t[w]! = l := by
   simp [List.getElem!_eq_getElem?_getD, h]
 
-/-- **A certified witness**: when `certB` checks on a complete execution `t`, another complete
+/-- A certified witness: when `certB` checks on a complete execution `t`, another complete
 execution fires `t[j]` before `t[i]`. -/
 theorem witness_sound {idx : Array (List Nat)} {t G : List Label} {i j : Nat} {mark : Array Bool}
     {ix : Std.HashMap Label Nat} (hr : Run p [] t G) (hd : Done p G) (hc : IdxComplete p idx)
@@ -458,7 +458,7 @@ theorem witness_sound {idx : Array (List Nat)} {t G : List Label} {i j : Nat} {m
 
 /-! ### On chunked transfers -/
 
-/-- **A certified witness on chunks**: when `certB` checks on the chunked program's complete
+/-- A certified witness on chunks: when `certB` checks on the chunked program's complete
 execution `tc`, for members `x` of `tc[i]` and `y` of `tc[j]`, a complete execution of the element
 program fires `y` before `x` (and `tc`, expanded, fires `x` before `y`). -/
 theorem witness_soundC {ch : Chunking} {tc Gc : List Label} {i j : Nat} {mark : Array Bool}
@@ -476,7 +476,7 @@ theorem witness_soundC {ch : Chunking} {tc Gc : List Label} {i j : Nat} {mark : 
   · simp [List.flatMap_append, hab]
   · exact List.mem_append_right _ (List.mem_flatMap.mpr ⟨X, hXc, hx⟩)
 
-/-- **A certified witness inside chunks**: `certB` on the element program and the chunked
+/-- A certified witness inside chunks: `certB` on the element program and the chunked
 execution `tc`, expanded (a complete execution, `Chan.expand_run`). -/
 theorem witness_soundE {ch : Chunking} {tc Gc : List Label} {i j : Nat} {mark : Array Bool}
     {ix : Std.HashMap Label Nat} (hv : validB p ch = true)

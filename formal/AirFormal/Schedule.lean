@@ -55,7 +55,7 @@ theorem scheduleB.go_sound {g : DepGraph} {done l : List Nat} (h : scheduleB.go 
     obtain ⟨⟨⟨hlt, hnd⟩, hp⟩, hrest⟩ := h
     refine .cons hlt (by simpa using hnd) hp (ih hrest)
 
-/-- **A checked schedule is a schedule.** -/
+/-- A checked schedule is a schedule. -/
 theorem scheduleB_sound {g : DepGraph} {l : List Nat} (h : scheduleB g l = true) : Schedule g l := by
   simp only [scheduleB, Bool.and_eq_true, List.all_eq_true, List.mem_range,
     List.contains_iff_mem] at h
@@ -93,7 +93,7 @@ theorem Stuck.never_fires {g : DepGraph} {s : List Nat} (hs : Stuck g s) {done l
       · exact hvs hy
       · exact hd y hy hyd
 
-/-- **A stuck set rules out every schedule**: the program deadlocks. -/
+/-- A stuck set rules out every schedule: the program deadlocks. -/
 theorem no_schedule_of_stuck {g : DepGraph} {s : List Nat} (hs : Stuck g s)
     (hlt : ∀ x ∈ s, x < g.size) : ¬ ∃ l, Schedule g l := by
   rintro ⟨l, hv, hall⟩

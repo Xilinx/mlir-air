@@ -9,7 +9,7 @@ open Veir
 
 @[expose] public section
 
-/-! # C6: what the AIE exploration proves
+/-! # What the AIE exploration proves
 
 The AIE model's semantics (`AIE_SEMANTICS.md`, T1-T10) is the step function `Model.steps`, each
 step followed by the moves with no effect (`Model.settle`). A state is final once a core faulted
@@ -17,9 +17,9 @@ or the runtime sequence finished (the host then reads its memory). `Reach` is th
 execution reaches.
 
 An exploration answers with a certificate, checked here:
-- **every listed state is reachable** (`parents_sound`): each state but the first names a listed
+- every listed state is reachable (`parents_sound`): each state but the first names a listed
   parent and which of its successors it is, and that is recomputed;
-- **every reachable state is listed** (`closed_complete`), when the list is closed under
+- every reachable state is listed (`closed_complete`), when the list is closed under
   successors: each listed state's successors are listed. Membership is decided by equality of
   states, bucketed by `St.key`; a hash collision cannot make the check pass.
 
@@ -156,7 +156,7 @@ theorem Cert.closed_complete {m : Model} {c : Cert} (h : c.closedB m = true) :
     rw [hs'] at hmem
     exact memB_sound hmem
 
-/-- **What a checked, closed certificate buys**: its states are exactly the reachable ones. -/
+/-- What a checked, closed certificate buys: its states are exactly the reachable ones. -/
 theorem Cert.exact {m : Model} {c : Cert} (hp : c.parentsB m = true) (hc : c.closedB m = true)
     (s : St) : Reach m s ↔ s ∈ c.states.toList := by
   constructor

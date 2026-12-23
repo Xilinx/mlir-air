@@ -15,7 +15,7 @@ the footprint: an event changes only what it declares it writes, and what it wri
 on what it declares it reads.
 
 `deterministic`: if no two unordered events conflict, every complete execution ends with the same
-memory, whatever the schedule. This is checklist C3 for memory, and the event-level half of D7.
+memory, whatever the schedule. This is the event-level half of D7.
 D7 itself, about interleavings *inside* event bodies, is not proven here.
 
 The proof: two events with no token path between them, in a race-free program, do not conflict,
@@ -57,7 +57,7 @@ theorem not_conflict_rw {fp : Footprint} {u v : Nat} {l : Loc} (h : ¬ EventsCon
   obtain ⟨b, hb, hbk, hbb, hbx⟩ := hv
   exact h ⟨a, ha, b, hb, hab.trans hbb.symm, Or.inr hbk, l.2, hax, hbx⟩
 
-/-- **Non-conflicting effects commute.** -/
+/-- Non-conflicting effects commute. -/
 theorem effects_commute {fp : Footprint} {eff : Nat → Mem V → Mem V} (hfr : Framed fp eff)
     {u v : Nat} (hnc : ¬ EventsConflict fp u v) (m : Mem V) :
     eff u (eff v m) = eff v (eff u m) := by
@@ -215,7 +215,7 @@ theorem runEffects_bubble {eff : Nat → Mem V → Mem V} {a : Nat} {xs ys : Lis
     rw [ih (fun x' hx' => hcomm x' (List.mem_cons_of_mem _ hx')) (eff x m)]
     rw [hcomm x (List.mem_cons_self ..) m]
 
-/-- **Any two allowed finishing orders of the same events give the same memory**, in a race-free
+/-- Any two allowed finishing orders of the same events give the same memory, in a race-free
 program with framed effects. -/
 theorem runEffects_eq {g : DepGraph} {fp : Footprint} {eff : Nat → Mem V → Mem V}
     (hfr : Framed fp eff) (hrf : RaceFree g fp) :
@@ -356,7 +356,7 @@ theorem traceInv_steps {g : DepGraph} {eff : Nat → Mem V → Mem V} {m₀ : Me
     have := ih h1
     cases l <;> simpa [finishes, List.append_assoc] using this
 
-/-- **Race-free programs are deterministic.** In a race-free program (on a forward graph) whose
+/-- Race-free programs are deterministic. In a race-free program (on a forward graph) whose
 effects are framed by its footprint, every complete execution from the same memory ends with the
 same memory. -/
 theorem deterministic {g : DepGraph} {fp : Footprint} {eff : Nat → Mem V → Mem V}

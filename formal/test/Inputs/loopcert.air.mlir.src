@@ -1,5 +1,5 @@
 module {
-  // Phase 2a. Each iteration writes buf[0] after the previous one: the token chain orders them,
+  // Each iteration writes buf[0] after the previous one: the token chain orders them,
   // for every %n.
   func.func @chain(%buf: memref<16xi32>, %n: index) {
     %c0 = arith.constant 0 : index

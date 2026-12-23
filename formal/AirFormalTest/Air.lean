@@ -70,8 +70,8 @@ theorem cyclic_simultaneous_drop_unsound :
 /-! ### Axioms
 
 The theorems below use only Lean's standard axioms: `propext`, `Quot.sound` and
-`Classical.choice` (since Lean v4.38 the core lemmas the proofs use bring in `Classical.choice`;
-for the AIR instance the IR and runtime-value types in its statement do too). Nothing depends on
+`Classical.choice` (the core lemmas the proofs use bring it in; for the AIR instance, the IR and
+runtime-value types in its statement do too). Nothing depends on
 `sorryAx`, on `Lean.ofReduceBool` (no `native_decide`), or on an axiom of this development. -/
 
 /--

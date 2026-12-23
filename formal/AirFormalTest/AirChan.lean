@@ -6,7 +6,7 @@ answer is known, and the axioms the theorems rest on. -/
 
 open AirFormal AirFormal.Chan
 
-/-- D51 (confirmed 2026-11-14). An async put of 4 elements; a sync get takes elements 0-1; an
+/-- D51. An async put of 4 elements; a sync get takes elements 0-1; an
 async get after it in program order takes elements 2-3. Elements 0-1 are buffered (their get is
 sync), 2-3 meet. It completes. -/
 private def d51 : Prog where

@@ -69,7 +69,7 @@ theorem sumFrom_add (a : Int) (ns sts : List Int) : sumFrom a ns sts = a + sumFr
     | cons stv sts =>
       rw [sumFrom_cons, sumFrom_cons, ih, ih (0 + n * stv)]; omega
 
-/-- **What `linearPos` computes**: each index an integer within its dimension, and the sum. -/
+/-- What `linearPos` computes: each index an integer within its dimension, and the sum. -/
 theorem linearPos_spec {α : Type} {toInt : α → Option Int} :
     ∀ (shape : List Nat) (strides : List Int) (idx : List α) (a q : Int),
       idx.length = shape.length → strides.length = shape.length →
@@ -113,7 +113,7 @@ theorem rowMajor_length (shape : List Nat) : (rowMajor shape).length = shape.len
   | nil => rfl
   | cons d ds ih => simp [rowMajor, ih]
 
-/-- **A place within every dimension lies in the buffer**: with row-major strides, the sum is in
+/-- A place within every dimension lies in the buffer: with row-major strides, the sum is in
 `[0, Π shape)`. -/
 theorem rowMajor_bound : ∀ (shape : List Nat) (ns : List Int),
     ns.length = shape.length → (∀ p ∈ ns.zip shape, 0 ≤ p.1 ∧ p.1 < p.2) →
@@ -157,7 +157,7 @@ theorem execPlace_congr (ip : IProgram) (what unknown : String) {st st' : ExecSt
     ip.execPlace what unknown st ins bufAt first = ip.execPlace what unknown st' ins bufAt first := by
   simp [IProgram.execPlace, hfr]
 
-/-- **A `memref.load`** writes no memory, and reads only the place it addresses. -/
+/-- A `memref.load` writes no memory, and reads only the place it addresses. -/
 theorem execLoad_step (ip : IProgram) {st st' : ExecSt} (inner : OperationPtr) (ins : Array Val)
     (hv : st.vals = st'.vals) (hfr : st.freed = st'.freed) (R : Loc → Prop)
     (hplace : ∀ bq, ip.execPlace "memref.load" "memref.load of an unknown buffer" st ins 0 1 = .ok bq → R bq)
@@ -293,7 +293,7 @@ theorem execPlace_ok {ip : IProgram} {what unknown : String} {st : ExecSt} {ins 
           simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hl
           exact ⟨hb, hl, hq⟩
 
-/-- **The place a `memref.load` reads is one its footprint reads**: the place known before
+/-- The place a `memref.load` reads is one its footprint reads: the place known before
 running, or anywhere in the buffer, which contains it. -/
 theorem load_place_declared {ctx : IRContext OpCode} {ip : IProgram} {v : Nat} {s : MState}
     {bpos : Std.HashMap ValuePtr (Nat × Array Int)} {fs : FpSt} {st : ExecSt}
@@ -394,7 +394,7 @@ theorem extract_toList {α : Type} (a : Array α) (k : Nat) :
     (a.extract k a.size).toList = a.toList.drop k := by
   rw [Array.toList_extract, List.extract_eq_drop_take, List.take_of_length_le (by simp)]
 
-/-- **A place `execPlace` gives is known before running as far as it can be**: its buffer as the
+/-- A place `execPlace` gives is known before running as far as it can be: its buffer as the
 operand's, its position as `fpIndex` gives it if that is known, and in the buffer anyway. -/
 theorem place_static {ctx : IRContext OpCode} {ip : IProgram} {v : Nat} {s : MState} {fs : FpSt}
     {st : ExecSt} {inner : OperationPtr} {ins : Array Val} {what unknown : String}
@@ -442,7 +442,7 @@ theorem fdoes_whole {ip : IProgram} {b : Nat} {q : Int} {acc : List RAcc} {k : A
     FDoes acc k (b, q) :=
   ⟨_, hm, rfl, rfl, by simp [IProgram.wholeOf, Chan.inRanges]; omega⟩
 
-/-- **What a `memref.store` is said to write**: the place it writes, and, where that place is
+/-- What a `memref.store` is said to write: the place it writes, and, where that place is
 not known before running, the whole buffer, which it is said to read as well. -/
 theorem store_declared {ctx : IRContext OpCode} {ip : IProgram} {v : Nat} {s : MState}
     {bpos : Std.HashMap ValuePtr (Nat × Array Int)} {fs : FpSt} {st : ExecSt}
@@ -480,7 +480,7 @@ theorem store_declared {ctx : IRContext OpCode} {ip : IProgram} {v : Nat} {s : M
     · right; exact ⟨⟨b, .read, ip.wholeOf b⟩, by simp [IProgram.fpWrite], rfl, hb', hr⟩
     · simp at hk'
 
-/-- **A `memref.store`** writes its value at its place, and nothing else. -/
+/-- A `memref.store` writes its value at its place, and nothing else. -/
 theorem execStore_step (ip : IProgram) {st st' : ExecSt} (ins : Array Val)
     (hv : st.vals = st'.vals) (hfr : st.freed = st'.freed) (W R : Loc → Prop)
     (hdecl : ∀ bq, ip.execPlace "memref.store" "memref.store to an unknown buffer" st ins 1 2 = .ok bq →
@@ -795,7 +795,7 @@ theorem fdoes_runsOf {acc : List RAcc} {k : AccessKind} {b : Nat} {ps : List Int
 
 /-! ### Element-by-element copies -/
 
-/-- **A copy between places the footprint knows** writes exactly the places it is said to write,
+/-- A copy between places the footprint knows writes exactly the places it is said to write,
 from the places it is said to read. -/
 theorem copyLike_step (ctx : IRContext OpCode) (ip : IProgram) (v : Nat)
     (bpos : Std.HashMap ValuePtr (Nat × Array Int)) (fs : FpSt) {st st' : ExecSt} (inner : OperationPtr)
@@ -885,7 +885,7 @@ theorem insertAll_on (m m' : Std.HashMap (Nat × Int) Val) (ps : List (Nat × In
     (y : Loc) (h : y ∈ ps) : (insertAll m ps f)[y]? = (insertAll m' ps f)[y]? :=
   insertPairs_on _ m m' y ⟨(y, f y), by simp only [List.mem_map]; exact ⟨y, h, rfl⟩, rfl⟩
 
-/-- **A linalg op on places the footprint knows** reads only what it is said to read and writes
+/-- A linalg op on places the footprint knows reads only what it is said to read and writes
 exactly what it is said to write. -/
 theorem elementwise_step (ctx : IRContext OpCode) (ip : IProgram) (v : Nat)
     (bpos : Std.HashMap ValuePtr (Nat × Array Int)) (fs : FpSt) {st st' : ExecSt} (inner : OperationPtr)
@@ -1048,7 +1048,7 @@ theorem copyFold_agree (a b : Nat) (S : Loc → Prop) :
     · rw [hm _ hp.1]
     · exact hm y hy
 
-/-- **An op not interpreted**, or a `memref.copy` between whole buffers, reads only what it is said
+/-- An op not interpreted, or a `memref.copy` between whole buffers, reads only what it is said
 to read and writes exactly what it is said to write, given that the buffers its operands are known
 to be before running are those they are. -/
 theorem other_step (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState)
@@ -1292,7 +1292,7 @@ theorem dealloc_reads {ctx : IRContext OpCode} {ip : IProgram} {v : Nat}
     · cases hka
   · simp at ha
 
-/-- **One op of a body**, whatever it is, reads only what its footprint says it reads and writes
+/-- One op of a body, whatever it is, reads only what its footprint says it reads and writes
 exactly what it says it writes: from memories agreeing on what it reads, it ends in the same way
 (the same fault, or the same values and deallocations, the memories agreeing on what it writes and
 each unchanged elsewhere). Given that the values and buffers known before running are those the
@@ -1423,7 +1423,7 @@ def Sound (ip : IProgram) (v : Nat) (s : MState) (fs : FpSt) (st : ExecSt) : Pro
   (∀ o x, ip.fpValOf v fs o = some x → ip.lookupVal v s st.vals o = some x) ∧
     (∀ o, ip.bufAt v st.vals o = ip.fpBufOf v fs o)
 
-/-- **A body** reads only what its footprint says it reads and writes exactly what it says it
+/-- A body reads only what its footprint says it reads and writes exactly what it says it
 writes, given an invariant `Inv` (on the ops still to run) that keeps what is known before
 running sound. -/
 theorem body_step (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) {s s' : MState}
@@ -1503,7 +1503,7 @@ theorem fpBufOf_congr {ip : IProgram} {v : Nat} {fs fs' : FpSt} {o : ValuePtr}
     (h : fs.localBuf[o]? = fs'.localBuf[o]?) : ip.fpBufOf v fs o = ip.fpBufOf v fs' o := by
   simp only [IProgram.fpBufOf, h]
 
-/-- **The common part of each op's step**: an op that changes values only at its results, and at
+/-- The common part of each op's step: an op that changes values only at its results, and at
 its results has known values that are the values and known
 buffers that are the buffers, keeps the invariant. -/
 theorem inv_of_shape {ip : IProgram} {v : Nat} {s : MState} {op : OperationPtr}
@@ -1646,7 +1646,7 @@ theorem res_ne {op : OperationPtr} {i j : Nat} (h : i ≠ j) :
     (ValuePtr.opResult ⟨op, i⟩ == ValuePtr.opResult ⟨op, j⟩) = false := by
   simp [h]
 
-/-- **Each op keeps the invariant**: what is known before running stays sound. -/
+/-- Each op keeps the invariant: what is known before running stays sound. -/
 theorem execOp_inv (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s : MState)
     (bpos : Std.HashMap ValuePtr (Nat × Array Int)) {op : OperationPtr} {ops : List OperationPtr}
     {fs : FpSt} {st t : ExecSt} (hinv : BodyInv ip v s (op :: ops) fs st)
@@ -2038,7 +2038,7 @@ theorem finishExecute_eq (ctx : IRContext OpCode) (ip : IProgram) (v : Nat) (s :
   rw [he, Array.foldlM_toList]
   rfl
 
-/-- **The finish of an `air.execute` or synchronous op is framed by its footprint**
+/-- The finish of an `air.execute` or synchronous op is framed by its footprint
 (`LabelFramed`): the body's ops and the results it yields. Given that the buffers its footprint
 names are real buffers, that the results its body reads are of events it depends on, and that
 its ops are each there once, define results not from outside, and take no async tokens. -/
@@ -2228,7 +2228,7 @@ theorem dmaEntries_mono {f g : ValuePtr → Option Val} (hfg : ∀ vp x, f vp = 
     obtain ⟨x, hx, hn⟩ := hy
     exact ⟨x, hfg vp x hx, hn⟩
 
-/-- **What a DMA kept whole does when it runs**: its buffers as its operands name them, its
+/-- What a DMA kept whole does when it runs: its buffers as its operands name them, its
 pattern from offsets, sizes and strides, every position it reads or writes in its buffer. -/
 theorem dmaPlan_ok {ip : IProgram} {info : DmaInfo} {res : ValuePtr → Option Val}
     {freed : Std.HashSet Nat} {sb db : Nat} {stream : List (Option Int)} {dpos : List Int}
@@ -2343,7 +2343,7 @@ theorem dmaKnown_mono {f g : ValuePtr → Option Val} (hfg : ∀ vp x, f vp = so
   exact ⟨a1, dmaEntries_mono hfg h1, a2, dmaEntries_mono hfg h2, a3, dmaEntries_mono hfg h3,
     a4, dmaEntries_mono hfg h4, a5, dmaEntries_mono hfg h5, a6, dmaEntries_mono hfg h6, hE⟩
 
-/-- **What a DMA kept whole is said to touch**, against what it does: the elements of its stream,
+/-- What a DMA kept whole is said to touch, against what it does: the elements of its stream,
 read; the positions it writes, written; and what it is said to write but may not, read. -/
 theorem dmaFootprint_facts {ip : IProgram} {v : Nat} {s : MState} {info : DmaInfo}
     {freed : Std.HashSet Nat} {sb db : Nat} {stream : List (Option Int)} {dpos : List Int}
@@ -2386,7 +2386,7 @@ theorem dmaFootprint_facts {ip : IProgram} {v : Nat} {s : MState} {info : DmaInf
     · rw [inRanges_iff_cov, cov_runsOf_iff] at hr
       exact ⟨hba.symm, hr⟩
 
-/-- **The finish of a DMA kept whole is framed by its footprint** (`LabelFramed`), given that
+/-- The finish of a DMA kept whole is framed by its footprint (`LabelFramed`), given that
 the buffers its footprint names are real buffers and that the results it reads are of events its
 `dataDeps` list. -/
 theorem labelFramed_finish_wholeDma (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
@@ -2617,7 +2617,7 @@ theorem labelFramed_finish_execute' (ctx : IRContext OpCode) (ip : IProgram) (ca
   exact labelFramed_finish_execute ctx ip ca cm _ v e hd hi hep hev hkind hfp
     (realBufs_sound hreal) hnt hn henv (depsOk_sound hdeps)
 
-/-- **The finish of a DMA kept whole is framed by the footprint `footprintsR` gives**, when the
+/-- The finish of a DMA kept whole is framed by the footprint `footprintsR` gives, when the
 checks of what that assumes hold. -/
 theorem labelFramed_finish_wholeDma' (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (v : Nat) (e : Event)

@@ -124,7 +124,7 @@ section
 variable {fp : LFp} {eff : Label → Mem V → Mem V} {idx : Array (List Nat)}
   {ix : Std.HashMap Label Nat} {t : List Label}
 
-/-- **A result, once written, is the complete execution `t`'s**, when the program is race-free
+/-- A result, once written, is the complete execution `t`'s, when the program is race-free
 on its labels: in every execution, partial or complete, in which `finish v` has fired, location
 `(B, v)` holds what `t` ends with. -/
 theorem value_after_writerRF (hw : wfB p = true) (hfr : LFramed fp eff) {G₀ : List Label}
@@ -141,7 +141,7 @@ theorem value_after_writerRF (hw : wfB p = true) (hfr : LFramed fp eff) {G₀ : 
   subst this
   exact ru.not_mem _ hz hxF
 
-/-- **A result, once written, is the checked execution's.** -/
+/-- A result, once written, is the checked execution's. -/
 theorem value_after_writer (hw : wfB p = true) (hfr : LFramed fp eff)
     (hc : checkH p idx t = some true) (hr : racesOkE p idx fp t = true)
     {B : Nat} (hB : soleWritersB fp (cands p) B = true) {v : Nat}
@@ -150,7 +150,7 @@ theorem value_after_writer (hw : wfB p = true) (hfr : LFramed fp eff)
   obtain ⟨G₀, r₀, d₀⟩ := checkH_true hc
   exact value_after_writerRF hw hfr r₀ d₀ (raceFree_of_racesOkE hr) hB hs hx m
 
-/-- **D59: what a decision reads**, from a complete execution `t` on whose labels the program is
+/-- D59: what a decision reads, from a complete execution `t` on whose labels the program is
 race-free. If `t` fires `finish v` (position `i`) before a label `y` reading `(B, v)` (position
 `j`), then in every execution, when `y` fires, `(B, v)` holds what `t` ends with. -/
 theorem decision_readsRF (hw : wfB p = true) (hfr : LFramed fp eff) {G₀ : List Label}
@@ -201,7 +201,7 @@ theorem decision_readsRF (hw : wfB p = true) (hfr : LFramed fp eff) {G₀ : List
   obtain ⟨H, r₁, _⟩ := hs.split
   exact value_after_writerRF hw hfr r₀ d₀ hrf hB r₁ hpre m
 
-/-- **D59: what a decision reads**, from the checks. -/
+/-- D59: what a decision reads, from the checks. -/
 theorem decision_reads (hw : wfB p = true) (hfr : LFramed fp eff)
     (hc : checkH p idx t = some true) (hr : racesOkE p idx fp t = true)
     {B : Nat} (hB : soleWritersB fp (cands p) B = true) {v : Nat} {y : Label}

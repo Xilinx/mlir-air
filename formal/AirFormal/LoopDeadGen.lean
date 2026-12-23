@@ -9,7 +9,7 @@ open Veir
 
 @[expose] public section
 
-/-! # Phase 2b: the certificate of completion (`SCALE_DESIGN.md` §3.2)
+/-! # The certificate of completion for every trip count
 
 What is extracted here is trusted, as `LoopTemplate` is: the streams of the template (from the
 sample's channel model) and which loops have equal lengths (from their bounds in the IR). The
@@ -19,7 +19,7 @@ each event is outside a class, the offsets and the order of one time unit.
 
 Two loops' trip counts are equal when they are the same constant, or the same expression of the
 same values: the same arith/affine ops in the same order, of the function's arguments and
-constants, through the `args` of launch, segment and herd (decided 2026-11-19). A trip count is
+constants, through the `args` of launch, segment and herd. A trip count is
 `c * E`, `c` a constant; loops `n_L = c_L * E` and `n_L' = c_L' * E` align with scales `s_L * c_L =
 s_L' * c_L'`.
 -/

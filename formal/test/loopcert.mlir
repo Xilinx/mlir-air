@@ -1,4 +1,4 @@
-// Phase 2a (SCALE_DESIGN.md §3.1): a function whose loop bound is not known, or whose loops are
+// Loop templates: a function whose loop bound is not known, or whose loops are
 // too large to instantiate, is checked through a loop template; the certificate proves
 // race-freedom for every trip count (LoopCert.raceFree_of_certOk), or reports the pair it cannot
 // order or separate.

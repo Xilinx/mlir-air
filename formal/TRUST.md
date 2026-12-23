@@ -1,8 +1,8 @@
 # What the proofs cover, and what is trusted
 
 The proofs in `AirFormal/` are checked by Lean's kernel and use Lean's standard axioms only
-(`utils/build-air-veir.sh --check`). What they establish is narrower than "AIR is correct", and
-this file says where the line is.
+(`utils/build-air-veir.sh --check`). They are statements about a model of AIR. This file lists
+what is proven about the model, what was decided about AIR's meaning, and what is trusted.
 
 ## Proven
 

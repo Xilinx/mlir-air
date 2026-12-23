@@ -8,9 +8,9 @@ namespace AirFormal.Syntax
 
 /-! # MLIR syntax VeIR's parser does not read, rewritten into syntax it does
 
-`air-veir` reads MLIR-AIR in MLIR's generic form. Four things MLIR prints there are outside what
-VeIR's parser reads, and VeIR's parser is not ours to change. `normalize` rewrites them, as text,
-before VeIR parses the input, into syntax it reads and that means the same to this model:
+`air-veir` reads MLIR-AIR in MLIR's generic form. VeIR's parser does not read four things MLIR
+prints there. `normalize` rewrites them, as text, before VeIR parses the input, into syntax it
+reads and that means the same to this model:
 
 * an integer literal without a type, ending an element of an array or a dictionary (`size = [1,
   1]`), which MLIR reads as an `i64`: it gets ` : i64`;
@@ -22,8 +22,7 @@ before VeIR parses the input, into syntax it reads and that means the same to th
 
 `typeString` and `affineText` (the model's readers of types and affine attributes) read the last
 two back as `memref<...>` and `affine_map<...>`. `denormalize` turns printed IR back into MLIR's
-syntax. Neither is proven: they are checked by the model giving byte-identical results on the
-regression inputs before and after this replaced patches to VeIR's parser.
+syntax. Neither is proven; `test/syntax.mlir` and `test/roundtrip.mlir` test them.
 
 The scan follows the nesting of `<...>` (in which nothing is rewritten but `i1` array elements),
 of string literals, and of `<{...}>` property dictionaries, `{...}` and `[...]`. A `>` after `-`

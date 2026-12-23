@@ -1,4 +1,4 @@
-// Generated from layer2_cases.air.mlir.src with air-opt (mlir-air 9b81b5de0) --mlir-print-op-generic --mlir-print-local-scope
+// Generated from layer2_cases.air.mlir.src with air-opt --mlir-print-op-generic --mlir-print-local-scope
 "builtin.module"() ({
   "func.func"() <{function_type = (memref<4xi32>, memref<1xi32>) -> (), sym_name = "stride0_dst"}> ({
   ^bb0(%arg17: memref<4xi32>, %arg18: memref<1xi32>):

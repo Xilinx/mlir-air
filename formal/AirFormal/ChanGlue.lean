@@ -26,7 +26,7 @@ are only known when running stays one event (D7, D23).
 - the outcome: that execution, run on concrete memory. When it is race-free, every execution
   ends the same way (`Chan.outcome_uniqueR`).
 
-**Not proven** (this file is the trusted glue):
+Not proven (this file is the trusted glue):
 - that the elements built here are those D28–D34 and D51 describe for the IR;
 - that the concrete effects (`IProgram.finish`, the copies below) are framed by the footprints
   (`Chan.LFramed`).
@@ -35,7 +35,7 @@ Puts from different subchannels feeding one stream with no token order (packet f
 whole in any order (D52): `putOrders` lists the orders, and each gives its own model; the
 program's executions are those of all of them.
 
-Not covered yet, and refused: a slot fed both by a broadcast put and by other puts.
+Not covered, and refused: a slot fed both by a broadcast put and by other puts.
 -/
 
 /-- One end of a block: the buffer, its pattern, and the pattern index of the block's first
@@ -63,7 +63,7 @@ structure BlockMeta where
   dsts : List (Option SideInfo)
 deriving Inhabited
 
-/-- The channel model, by blocks (phase 1b): the element program is `Chan.expand blocks graph`,
+/-- The channel model, by blocks: the element program is `Chan.expand blocks graph`,
 built only when asked for (`prog`). -/
 structure ChanModel where
   graph : DepGraph
@@ -166,8 +166,8 @@ def IProgram.putOrders (ip : IProgram) (ca : ChanAnalysis) (limit : Nat := 64) :
       throw s!"more than {limit} orders of puts across the program's streams (D52); too many to check one by one"
   return choices
 
-/-- The most elements the element model is checked or run on: past it, that takes minutes and
-gigabytes. The model is built by blocks whatever its size; only what needs elements is refused. -/
+/-- The most elements the element model is checked or run on: past it, that is too slow and
+too large. The model is built by blocks whatever its size; only what needs elements is refused. -/
 def maxElems : Nat := 4000000
 
 /-- Where a block of a segment starts: at the segment's start, and, when members join (buffered,
@@ -192,7 +192,7 @@ def IProgram.chanModel (ip : IProgram) (ca : ChanAnalysis)
   for (c, fs, i) in streams do
     for (c', fs', i') in streams do
       if c == c' && i == i' && fs != fs' && fs.any fs'.contains then
-        throw s!"@{c}: slot(s) fed both as {fs} and as {fs'}; mixing broadcast and other puts on one slot is not in the proven channel model yet"
+        throw s!"@{c}: slot(s) fed both as {fs} and as {fs'}; mixing broadcast and other puts on one slot is not in the proven channel model"
   let mut blocks : Array Chan.Block := #[]
   let mut bm : Array BlockMeta := #[]
   let mut nElems := 0
@@ -638,7 +638,7 @@ structure ChanVerdict where
   /-- For the first race: an execution, checked by `Chan.checkH`, firing its two labels the other
   way round. -/
   alt : Option (Chan.Label × Chan.Label × List Chan.Label) := none
-  /-- Phase 1: the verdicts were found on chunked transfers (`Chan.chunked_soundR`): how many chunks
+  /-- The verdicts were found on chunked transfers (`Chan.chunked_soundR`): how many chunks
   for how many elements. -/
   chunks : Option (Nat × Nat) := none
   /-- For each witness, the theorem that proves another complete execution fires it the other way
@@ -649,7 +649,7 @@ structure ChanVerdict where
   /-- On blocks (`IProgram.blockVerdict`): the chunked execution, one label per block. -/
   ctrace : Option (List Chan.Label) := none
 
-/-- Phase 1: consecutive elements of a stream that one put sends to the same gets, all buffered or
+/-- Consecutive elements of a stream that one put sends to the same gets, all buffered or
 all not, are one chunk, unless an element reads the buffer it writes (the chunk condition would
 fail). Checked by `Chan.validB` and `Chan.condB`, not trusted. -/
 def ChanModel.chunking (cm : ChanModel) : Chan.Chunking := Id.run do

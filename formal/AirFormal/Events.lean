@@ -152,7 +152,7 @@ theorem steps_transfer {g h : DepGraph} {sem : Sem σ} {c c' : Config σ} {t : L
   | cons s _ ih =>
     exact .cons (step_transfer hfg size reach hc s) (ih (closed_step hc s))
 
-/-- **Same reachability, same traces.** Two forward graphs on the same events that order them
+/-- Same reachability, same traces. Two forward graphs on the same events that order them
 identically admit exactly the same executions, under any event semantics, from any configuration
 in which every started event's dependencies are done. -/
 theorem steps_iff_of_reach {g h : DepGraph} {sem : Sem σ} {c c' : Config σ} {t : List Label}
@@ -164,7 +164,7 @@ theorem steps_iff_of_reach {g h : DepGraph} {sem : Sem σ} {c c' : Config σ} {t
   exact ⟨steps_transfer hfh size.symm hhg hc,
     steps_transfer hfg size hgh (closed_of_reach hhg hc)⟩
 
-/-- **The transitive reduction of `air-dependency-canonicalize` does not change behaviour.** On a
+/-- The transitive reduction of `air-dependency-canonicalize` does not change behaviour. On a
 forward graph, the reduced graph and the original admit the same executions from the start, under
 every event semantics. -/
 theorem steps_reduce_iff {g : DepGraph} {sem : Sem σ} {s : σ} {c : Config σ} {t : List Label}
@@ -194,7 +194,7 @@ theorem steps_of_sameReach {g h : DepGraph} {sem : Sem σ} {s : σ} {c : Config 
 /-! ### Progress
 
 Every forward graph can run to completion, under any semantics whose steps can always be taken.
-This is checklist item C2 for the async layer: dependencies alone never deadlock. It stops being
+For the async layer: dependencies alone never deadlock. It stops being
 true once events can block on each other for other reasons -- a channel `get` waiting for its
 `put` -- which is why it is stated here, before those exist. -/
 
@@ -204,7 +204,7 @@ theorem Steps.append {g : DepGraph} {sem : Sem σ} {c c' c'' : Config σ} {t t' 
   | nil => exact h₂
   | cons s _ ih => exact .cons s (ih h₂)
 
-/-- **Progress.** On a forward graph, if starting and finishing an event can always take a step,
+/-- Progress. On a forward graph, if starting and finishing an event can always take a step,
 some execution from the start finishes every event. -/
 theorem progress {g : DepGraph} {sem : Sem σ} (hf : g.Forward)
     (hstart : ∀ v s, ∃ s', sem.onStart v s s') (hfinish : ∀ v s, ∃ s', sem.onFinish v s s')

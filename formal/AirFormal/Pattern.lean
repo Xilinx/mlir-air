@@ -97,7 +97,7 @@ theorem positionsFrom_zeroOffsets (b : Int) (ds : List SubviewDim) :
     simp only [SubviewDim.linearOffset, List.map_cons, List.sum_cons]
     grind
 
-/-- **The fixed fold is right**: it touches exactly the subview's elements, in the same order. -/
+/-- The fixed fold is right: it touches exactly the subview's elements, in the same order. -/
 theorem positions_foldFixed (base : Int) (ds : List SubviewDim) :
     positions (foldFixed base ds) = subviewFrom base ds := by
   simp [positions, foldFixed, positionsFrom, positionsFrom_zeroOffsets]
@@ -172,7 +172,7 @@ def subviewDims (offs : List Int) (sizes : List Nat) (steps : List Int) (shape :
     List SubviewDim :=
   ((offs.zip sizes).zip (steps.zip (rowStrides shape))).map fun ((o, n), (s, l)) => ⟨o, n, s, l⟩
 
-/-- **A subview that stays in its dimensions stays in its source**: on a row-major source of
+/-- A subview that stays in its dimensions stays in its source: on a row-major source of
 `shape`, each element's position from `base` is in `[base, base + Π shape)`. -/
 theorem subviewFrom_bounds : ∀ (ds : List SubviewDim) (shape : List Nat) (base q : Int),
     ds.map (·.layout) = rowStrides shape → inDims ds shape = true →
@@ -201,7 +201,7 @@ theorem subviewFrom_bounds : ∀ (ds : List SubviewDim) (shape : List Nat) (base
     rw [Int.add_mul, Int.one_mul] at b
     constructor <;> omega
 
-/-- **Subview folding with a step.** With a step of 2, AIR's fold touches different elements than the subview:
+/-- Subview folding with a step. With a step of 2, AIR's fold touches different elements than the subview:
 `memref.subview %m[4] [4] [2]` selects 4, 6, 8, 10, and the folded pattern 8, 10, 12, 14. -/
 theorem foldAsAIR_wrong :
     subviewFrom 0 [⟨4, 4, 2, 1⟩] = [4, 6, 8, 10] ∧

@@ -22,7 +22,7 @@ The labels of `AirFormal.ChanSem` act on memory:
 labels that touch a common location, one of them writing it, are ordered by `HB`.
 
 - `deterministic`: in a race-free program whose effects are framed by their footprints, every
-  complete execution ends with the same memory (C3 for channels).
+  complete execution ends with the same memory.
 - `racesL_nil`: the race checker, run on one complete execution, is sound.
 
 D36 follows rather than being assumed:
@@ -295,7 +295,7 @@ theorem mem_optL {o : Option Nat} {f : Nat → Label} {z : Label} (h : z ∈ opt
   unfold optL at h
   split at h <;> simp_all
 
-/-- **What `hbPreds` lists has fired** whenever a label is enabled. -/
+/-- What `hbPreds` lists has fired whenever a label is enabled. -/
 theorem hb_sound {F : List Label} {l : Label} (hi : Inv p F) (he : En p F l) :
     ∀ z ∈ hbPreds p l, z ∈ F := by
   intro z hz
@@ -374,7 +374,7 @@ theorem HB.fired {F : List Label} {x y : Label} (hi : Inv p F) (h : HB p x y) (h
   | refl => exact hy
   | step _ hz ih => exact ih (hb_sound hi (hi _ hy) _ hz)
 
-/-- **Every execution respects `HB`**: when `y` fires, every other `x` with `HB p x y` already has. -/
+/-- Every execution respects `HB`: when `y` fires, every other `x` with `HB p x y` already has. -/
 theorem HB.before {F : List Label} {x y : Label} (hi : Inv p F) (h : HB p x y) (hne : x ≠ y)
     (he : En p F y) : x ∈ F := by
   cases h with
@@ -594,7 +594,7 @@ theorem fired_of_needed {F : List Label} {l : Label} (hw : WF p) (hi : Inv p F) 
       rw [hk] at hk'; cases hk'; rw [hb] at hb'; cases hb'
     · exact h
 
-/-- **Race-free channel programs are deterministic.** Every complete execution from the same
+/-- Race-free channel programs are deterministic. Every complete execution from the same
 memory ends with the same memory, when every pair of conflicting labels of a complete execution
 is ordered by `HB` and effects are framed by footprints. -/
 theorem deterministic {fp : LFp} {eff : Label → Mem V → Mem V} (hw : WF p)
@@ -672,7 +672,7 @@ theorem reach_hb {t : List Label} {a b : Nat} (r : DepGraph.Reach (posGraph p t)
     obtain ⟨x, hx, hxz⟩ := ih z hw
     exact ⟨x, hx, .step hxz hz⟩
 
-/-- **The race checker is sound**: no reported pair means race-free. -/
+/-- The race checker is sound: no reported pair means race-free. -/
 theorem raceFree_of_racesL {fp : LFp} {t : List Label} (h : racesL p fp t = []) :
     RaceFree p fp (· ∈ t) := by
   intro x y hx hy hne hc
@@ -732,7 +732,7 @@ theorem greedy_rev (fuel : Nat) {F : List Label} (h : Run p [] F.reverse F) :
 theorem run_trace : Run p [] (trace p) (greedy p ((cands p).length + 1) []) :=
   greedy_rev _ (Run.nil [])
 
-/-- **What the whole check buys.** If the greedy execution completes and has no race, then every
+/-- What the whole check buys. If the greedy execution completes and has no race, then every
 complete execution of the program ends with the memory the greedy one ends with. -/
 theorem outcome_unique {fp : LFp} {eff : Label → Mem V → Mem V} (hw : WF p)
     (hfr : LFramed fp eff) (hd : doneB p (greedy p ((cands p).length + 1) []) = true)

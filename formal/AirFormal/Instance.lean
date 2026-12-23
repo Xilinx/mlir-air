@@ -23,10 +23,10 @@ instance remembers:
 The events form an ordinary `Program`, so every layer-1 result about graphs applies to it.
 
 Loop semantics (`SEMANTICS.md` D26, D27, from `docs/AIRComputeModel.md`):
-- **`scf.for`:** iterations are issued in order, and iteration N+1 is ordered after iteration N
+- `scf.for`: iterations are issued in order, and iteration N+1 is ordered after iteration N
   only through the tokens its `iter_args` carry ("an op that does not depend on `%t_prev` may
   begin before iteration N's `scf.yield` fires").
-- **`scf.parallel`:** all iterations are concurrent, and its result is its reduction of the
+- `scf.parallel`: all iterations are concurrent, and its result is its reduction of the
   iterations' values. The reduction region is instantiated as a left fold in iteration order,
   which is exact for the `air.wait_all` reductions AIR uses.
 

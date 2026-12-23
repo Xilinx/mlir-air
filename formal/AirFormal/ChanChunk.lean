@@ -6,7 +6,7 @@ namespace AirFormal
 
 @[expose] public section
 
-/-! # Chunked transfers (phase 1, `SCALE_DESIGN.md` §2)
+/-! # Chunked transfers 
 
 A *chunk* is a run of consecutive elements of one stream that one put sends to the same gets,
 all buffered or all not. The chunked program has one element per chunk; its labels stand for
@@ -723,7 +723,7 @@ theorem later_member (hv : Valid p ch) {X W x w₀ : Label} (hi : Internal X W) 
   · exact ⟨.pull _ _, ⟨⟨hm, by rw [hbm, hb₀]⟩, by simp only [up]; rw [hmc, hk₀c]⟩, by simpa [eidx, elemOf] using hle⟩
   · exact ⟨.xfer _, ⟨⟨hm, by rw [hbm, hb₀]⟩, by simp only [up]; rw [hmc, hk₀c]⟩, by simpa [eidx, elemOf] using hle⟩
 
-/-- **Order transfers from the chunked program**: every member before every member, or along a
+/-- Order transfers from the chunked program: every member before every member, or along a
 chunk's own steps, members in stream order. -/
 theorem hb_transfer (hv : Valid p ch) {X Y : Label} (h : HB (chunked p ch) X Y) :
     (∀ x y, MemOf p ch x X → MemOf p ch y Y → HB p x y) ∨
@@ -782,7 +782,7 @@ theorem element_label {x : Label} (hx : Kinded p x) (h : ∀ v, x ≠ .start v) 
 def Covers (a b : Access) : Prop := a.buf = b.buf ∧ (a.kind = .write → b.kind = .write) ∧
   ∀ e ∈ a.elems, e ∈ b.elems
 
-/-- **Race-freedom transfers from the chunked program**, whose labels' footprints cover their
+/-- Race-freedom transfers from the chunked program, whose labels' footprints cover their
 members', when the chunk condition holds. -/
 theorem raceFree_of_chunked (hv : Valid p ch) {fp fpc : LFp} {S Sc : Label → Prop}
     (hcond : CondOk p ch fp S)
@@ -897,7 +897,7 @@ theorem memL_elem (hv : Valid p ch) {c n : Nat} (hc : c < ch.members.size) (hn :
 theorem prev_succ (hv : Valid p ch) {c n : Nat} (hc : c < ch.members.size) (hn : n + 1 < ch.len c) :
     (p.el (ch.mem c (n + 1))).prev = some (ch.mem c n) := hv.prev c hc n hn
 
-/-- **Each member fires in turn**: while a chunked label `X` that may fire is expanded, its member
+/-- Each member fires in turn: while a chunked label `X` that may fire is expanded, its member
 `n` may fire, and has not. -/
 theorem fire_member (hv : Valid p ch) {Fc F : List Label} {X : Label} {n : Nat}
     (hs : Sim p ch Fc X n F) (he : En (chunked p ch) Fc X) (hX : X ∉ Fc) (hn : n < width ch X) :
@@ -1179,7 +1179,7 @@ theorem expand_label (hv : Valid p ch) {Fc F t : List Label} {X Y : Label}
     · exact hkX
     · exact hs'.kc Z hZ
 
-/-- **A complete execution of the chunked program gives one of the element program**: each
+/-- A complete execution of the chunked program gives one of the element program: each
 chunked label's members, in stream order (`expandL`). -/
 theorem expand_run (hv : Valid p ch) {tc Gc : List Label}
     (hr : Run (chunked p ch) [] tc Gc) (hd : Done (chunked p ch) Gc) :
@@ -1356,7 +1356,7 @@ theorem got_drop {F : List Label} {x : Label} {j i : Nat} (h : Got (x :: F) j i)
   · exact Or.inl ((List.mem_cons.mp h).resolve_left (Ne.symm hx))
   · exact Or.inr ((List.mem_cons.mp h).resolve_left (Ne.symm hx'))
 
-/-- **A chunked label may fire once its last member has**: what its members waited for, outside
+/-- A chunked label may fire once its last member has: what its members waited for, outside
 its chunk, the chunked program has fired. -/
 theorem en_chunked (hv : Valid p ch) {Fc F : List Label} {x : Label}
     (hi : Inv p (x :: F)) (hiF : Inv p F) (ha : Agree p ch Fc F) (hx : En p F x)
@@ -1458,7 +1458,7 @@ theorem en_chunked (hv : Valid p ch) {Fc F : List Label} {x : Label}
       have hgj := got_drop (hpre j hj i (by simpa [ecOf] using hi')) (by simp) (by simp; exact Ne.symm hjk)
       exact got_fc hv hiF ha hcj (by rw [hlast]; exact hgj)
 
-/-- **A complete execution of the element program gives one of the chunked program**: a chunked
+/-- A complete execution of the element program gives one of the chunked program: a chunked
 label fires when its last member has. -/
 theorem chunked_of_completes (hv : Valid p ch) {t G : List Label} (hr : Run p [] t G)
     (hd : Done p G) : ∃ tc Gc, Run (chunked p ch) [] tc Gc ∧ Done (chunked p ch) Gc := by
@@ -1499,7 +1499,7 @@ theorem chunked_of_completes (hv : Valid p ch) {t G : List Label} (hr : Run p []
   rw [mem_finish hy]
   exact hd v (by simpa [chunked] using hv')
 
-/-- **Completion is the same in both programs.** -/
+/-- Completion is the same in both programs. -/
 theorem completes_iff (hv : Valid p ch) :
     (∃ t G, Run (chunked p ch) [] t G ∧ Done (chunked p ch) G) ↔ ∃ t G, Run p [] t G ∧ Done p G :=
   ⟨fun ⟨_, _, hr, hd⟩ => completes_of_chunked hv hr hd, fun ⟨_, _, hr, hd⟩ => chunked_of_completes hv hr hd⟩
@@ -1672,7 +1672,7 @@ theorem elemPos_inj {x y : Label} (hx : elemOf x ≠ none) (hy : elemOf y ≠ no
     | none => exact absurd hey hy
     | some k' => simp only [elemPos, hex, hey] at h; exact congrArg some (Int.ofNat.inj h)
 
-/-- **`condB` decides the chunk condition** for the labels whose chunked labels are in `tc`. -/
+/-- `condB` decides the chunk condition for the labels whose chunked labels are in `tc`. -/
 theorem condOk_of_condB (hv : Valid p ch) {fp : LFp} {slot : Nat} {tc : List Label}
     (h : condB ch fp slot tc = true) : CondOk p ch fp fun x => Kinded p x ∧ up ch x ∈ tc := by
   intro x y _ hSy hkx hky hi hne hlt hconf
@@ -1716,7 +1716,7 @@ theorem condOk_of_condB (hv : Valid p ch) {fp : LFp} {slot : Nat} {tc : List Lab
       · simp [hw] at h1
       · simp [hw] at h2
 
-/-- **The verdicts of the chunked program are the element program's**: if it completes and is
+/-- The verdicts of the chunked program are the element program's: if it completes and is
 race-free, and the chunking and the chunk condition check, the element program completes (and
 then from anywhere, `completes_from_anywhere`) and is race-free on the labels of the chunked
 labels of `tc`. -/
@@ -1732,12 +1732,12 @@ theorem chunked_sound {fp : LFp} {slot : Nat} {idx : Array (List Nat)} {tc : Lis
     (fun x hx a ha => ⟨a, chunkFp_cov hv' fp hx a ha, rfl, id, fun _ h => h⟩)
     (fun x h => ⟨h.1, h.2⟩) (raceFree_of_racesOkE hr)
 
-/-- **A deadlock of the chunked program is one of the element program.** -/
+/-- A deadlock of the chunked program is one of the element program. -/
 theorem chunked_deadlock {idx : Array (List Nat)} {tc : List Label} (hv : validB p ch = true)
     (hc : checkH (chunked p ch) idx tc = some false) : ¬ ∃ t G, Run p [] t G ∧ Done p G :=
   fun h => checkH_false hc ((completes_iff (valid_of_validB hv)).mpr h)
 
-/-- **Outcomes, through the chunked program**: the expansion of its complete execution is a
+/-- Outcomes, through the chunked program: the expansion of its complete execution is a
 complete execution of the element program, and every complete execution of the element program
 ends as it does. -/
 theorem outcome_uniqueC {V : Type} {fp : LFp} {eff : Label → Mem V → Mem V} {slot : Nat}

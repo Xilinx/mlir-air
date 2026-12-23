@@ -1,4 +1,4 @@
-// air-dependency's output for overlapping accesses of different shapes, which it missed (mlir-air 9b81b5de0)
+// air-dependency's output for overlapping accesses of different shapes, which it missed
 "builtin.module"() ({
   "func.func"() <{function_type = (memref<4x8xi32>, memref<1x8xi32>) -> (), sym_name = "f"}> ({
   ^bb0(%arg0: memref<4x8xi32>, %arg1: memref<1x8xi32>):

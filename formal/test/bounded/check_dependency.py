@@ -16,7 +16,7 @@ Run from formal/ after utils/build-air-veir.sh:
 
 Prints how many programs air-dependency leaves racy, by kind, with examples; exits 1 if any.
 
-It also checks the model against its own theorem (`deterministic`, checklist C3): every program
+It also checks the model against its own theorem (`deterministic`): every program
 Race-free programs have one outcome by `Chan.outcome_uniqueH`; that is not re-tested here.
 The implementation is not proven to satisfy that theorem's framing assumption, so this checks it.
 """
@@ -148,7 +148,7 @@ def main():
         f"{len(progs)} program(s) of {args.dmas} DMA(s): {inputs_racy} racy before air-dependency, "
         f"{racy} racy after it"
     )
-    # C3 (race-free programs have one outcome) is a theorem now: Chan.outcome_uniqueH.
+    # Race-free programs have one outcome: Chan.outcome_uniqueH.
     for k, n in sorted(kinds.items(), key=lambda kv: -kv[1]):
         print(f"  {n:6} {k}")
     for e in examples:

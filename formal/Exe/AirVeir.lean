@@ -22,7 +22,7 @@ import AirFormal.Schedule
 
 /-! # `air-veir`: AIR async programs in VeIR
 
-See `formal/AirFormal/README.md` for what each command establishes and what it does not. -/
+See `formal/README.md` for what each command establishes and what it does not. -/
 
 open Veir
 open AirFormal
@@ -34,7 +34,7 @@ Read MLIR-AIR in MLIR's generic form (`air-opt --mlir-print-op-generic`) and wor
 async events and the memory they touch: functions whose body is air.execute, air.wait_all,
 air.dma_memcpy_nd, arith and memref.alloc, with air.execute bodies of arith, memref and
 (uninterpreted) linalg operations. Anything else is refused with a diagnostic. See
-formal/AirFormal/SEMANTICS.md for what each construct means here.
+formal/docs/SEMANTICS.md for what each construct means here.
 
 Commands:
   graph <file>         print each function's event graph, the edges the
@@ -49,8 +49,8 @@ Commands:
                        A function whose loop bounds are not known, or that is
                        too large to instantiate, is checked through a loop
                        template: race-free for every trip count, or the pair
-                       not established (phase 2a)
-  template <file>      print each function's loop template (phase 2a): its
+                       not established
+  template <file>      print each function's loop template: its
                        events, edges and footprints, and the certificate
   print <file>         read the module and print it back in MLIR's generic form
   reduce <file>        print the module with each event's dependency operands
@@ -60,18 +60,18 @@ Commands:
                        and order them identically (sameReach, proven sound in
                        AirFormal.DepGraph); otherwise print an order one allows
                        and the other forbids
-  aie <file>           C6: explore every aie.device (after air-to-aie and
-                       airrt-to-npu; formal/AirFormal/AIE_SEMANTICS.md): every interleaving
+  aie <file>           explore every aie.device (after air-to-aie and
+                       airrt-to-npu; formal/docs/AIE_SEMANTICS.md): every interleaving
                        of locks, DMA transfers, cores and the runtime sequence.
                        Prints a deadlock with a run reaching it, and the distinct
                        outcomes of host memory; exit 1 if either is wrong
-  aie-cores <file>     C6: each core of every aie.device as the model's program (T16:
+  aie-cores <file>     each core of every aie.device as the model's program (T16:
                        calls to funcs with a body inlined), to compare two versions
                        of a device core by core
   framing <file>       test that each label's effect stays within its footprint, on the
                        executions the model proposes (not a proof: Chan.LFramed is assumed
                        by the proven checks)
-  outcome <file>       C6: one complete run's host memory per function, printed as
+  outcome <file>       one complete run's host memory per function, printed as
                        `aie` prints it (for a race-free program, its only outcome)
 
 Options:
@@ -774,7 +774,7 @@ def raceLines (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis) (cm :
         if let some m := msg then out := out ++ [m]
   return out
 
-/-- Phase 2a: when a function cannot be instantiated (a loop bound not known, or too many
+/-- When a function cannot be instantiated (a loop bound not known, or too many
 instances), race-freedom for every trip count of its symbolic loops, from a loop template
 (`LoopTemplate`, trusted) and its certificate (`LoopCert.raceFree_of_certOk`, proven). `none`
 when there is no template to try. -/
@@ -790,7 +790,7 @@ def templateVerdict (ctx : IRContext OpCode) (func : OperationPtr) (name : Strin
       match (List.range s.tev.size).find? (s.tev[·]! == t) with
       | some v => s!"'{opName ctx s.ip.prog.events[v]!.op}'"
       | none => s!"template event {t}"
-    -- Phase 2b: completion for every trip count.
+    -- Completion for every trip count.
     let dead := match LoopDeadGen.certificate ctx T s with
       | .ok D =>
         if D.deadOk then "completes for every trip count (proven, LoopDead.completes_of_deadOk; \
@@ -818,7 +818,7 @@ def templateVerdict (ctx : IRContext OpCode) (func : OperationPtr) (name : Strin
       IO.println s!"  {dead}"
       return some false
 
-/-- Print each function's loop template (phase 2a): its events, edges, footprints and the closure's
+/-- Print each function's loop template: its events, edges, footprints and the closure's
 size, and the first pair the certificate does not establish. -/
 def cmdTemplate (args : Args) (file : String) : IO Unit := do
   let (ctx, top) ← load args file
@@ -1027,9 +1027,9 @@ def cmdReduce (args : Args) (file : String) : IO Unit := do
   for func in topLevelFuncs ctx.raw top do
     let ip ← extractOrThrow ctx.raw func (args.scalarArgs.getD [])
     if ip.loops > 0 then
-      throw (IO.userError s!"@{funcName ctx.raw func}: reduce does not support loops yet; check can validate another tool's rewrite")
+      throw (IO.userError s!"@{funcName ctx.raw func}: reduce does not support loops; check can validate another tool's rewrite")
     if ip.prog.events.any (·.kind == .scopeStart) then
-      throw (IO.userError s!"@{funcName ctx.raw func}: reduce does not support air.launch/segment/herd/rank yet; check can validate another tool's rewrite")
+      throw (IO.userError s!"@{funcName ctx.raw func}: reduce does not support air.launch/segment/herd/rank; check can validate another tool's rewrite")
     let p := ip.prog
     -- The checker `sameReach_sound` covers; a `false` here would be a bug in `reducedGraph`.
     unless DepGraph.sameReach p.graph p.reducedGraph do
@@ -1162,8 +1162,8 @@ def cmdFraming (args : Args) (file : String) : IO Bool := do
       for l in unmet.take 20 do IO.println l
   return clean
 
-/-- C6 phase 2: one complete run's host memory. For a program `races` finds race-free and
-deadlock-free, it is the only outcome (`deterministic`, C3). -/
+/-- One complete run's host memory. For a program `races` finds race-free and
+deadlock-free, it is the only outcome (`deterministic`). -/
 def cmdOutcome (args : Args) (file : String) : IO Unit := do
   let (ctx, top) ← load args file
   for func in topLevelFuncs ctx.raw top do
@@ -1195,7 +1195,7 @@ def cmdOutcome (args : Args) (file : String) : IO Unit := do
     | some b => IO.println s!"@{name}: {b}"
     | none => IO.println s!"@{name}: {" | ".intercalate outs}"
 
-/-- C6: each core of every `aie.device` as the model's program. -/
+/-- Each core of every `aie.device` as the model's program. -/
 def cmdAieCores (args : Args) (file : String) : IO Unit := do
   let (ctx, top) ← load args file
   let some mb := (top.getRegion! ctx.raw 0).getFirstBlock! ctx.raw | return
@@ -1215,7 +1215,7 @@ def cmdAieCores (args : Args) (file : String) : IO Unit := do
           IO.println s!"  {c}:"
           for i in code, k in [0:code.size] do IO.println s!"    {k}: {i}"
 
-/-- C6: explore every `aie.device` (AIE_SEMANTICS.md, `AirFormal.Aie`). -/
+/-- Explore every `aie.device` (AIE_SEMANTICS.md, `AirFormal.Aie`). -/
 def cmdAie (args : Args) (file : String) : IO Bool := do
   let (ctx, top) ← load args file
   let mut ok := true

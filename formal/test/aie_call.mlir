@@ -1,6 +1,6 @@
 // T16: a core's call to a func with a body in the device runs that body in place; a cast of a
-// buffer names that buffer. The inputs are air-to-aie outputs of mlir-air PR #2510, which outlines
-// the lock-free compute cores repeat into shared funcs: two cores each store 7 into their own
+// buffer names that buffer. The inputs are air-to-aie outputs in which the lock-free compute cores
+// repeat is outlined into shared funcs: two cores each store 7 into their own
 // buffer through one shared func, and the ring-stream relay of
 // air_channel_release_ring_stream.mlir with its compute shared.
 //

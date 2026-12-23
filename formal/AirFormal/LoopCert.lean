@@ -8,7 +8,7 @@ namespace AirFormal
 
 @[expose] public section
 
-/-! # Race-freedom for every loop bound (phase 2a, `SCALE_DESIGN.md` §3.1)
+/-! # Race-freedom for every loop bound 
 
 A *template* is a program in which each event inside a loop appears once; an *instance* is an
 event with an iteration for each loop around it. For every assignment `n` of trip counts, the
@@ -122,7 +122,7 @@ def compRel (inA inB inC : Bool) (r₁ r₂ : Rel) : Option Rel :=
   | false, false, false, .any, .any => some .any
   | _, _, _, _, _ => none
 
-/-- **Composition is sound on one loop**: for source and target iterations the composed relation
+/-- Composition is sound on one loop: for source and target iterations the composed relation
 relates, a middle iteration exists that relates to both, within the loop's bound. -/
 theorem compRel_ok {inA inB inC : Bool} {r₁ r₂ r : Rel} (h : compRel inA inB inC r₁ r₂ = some r)
     {n i j : Nat} (hi : inA = true → i < n) (hj : inB = true → j < n)
@@ -258,7 +258,7 @@ def compose (ls : Loops) (f g : Fact) : Option Fact :=
            guard := normGuard (f.guard ++ g.guard ++ midOnly.map (·, false)) }
   else none
 
-/-- **Composition is sound**: through a middle instance that exists for every pair related. -/
+/-- Composition is sound: through a middle instance that exists for every pair related. -/
 theorem compose_holds {ls : Loops} {n : Nat → Nat} {R : Nat → Iter → Nat → Iter → Prop}
     (htrans : ∀ a ia c ic b ib, R a ia c ic → R c ic b ib → R a ia b ib)
     {f g h : Fact} (hc : compose ls f g = some h) (hf : f.Holds ls n R) (hg : g.Holds ls n R) :
@@ -430,7 +430,7 @@ def unionRel (inA inB : Bool) (r₁ r₂ : Rel) : Option Rel :=
   | true, false, .last, .notLast => some .any
   | _, _, _, _ => none
 
-/-- **A union holds only where one of its parts does.** -/
+/-- A union holds only where one of its parts does. -/
 theorem unionRel_ok {inA inB : Bool} {r₁ r₂ r : Rel} (h : unionRel inA inB r₁ r₂ = some r)
     {n i j : Nat} (hi : inA = true → i < n)
     (hr : r.holds n (side inA i) (side inB j) = true) :
@@ -1103,7 +1103,7 @@ structure Template where
   edges : List Fact
   fuel : Nat := 32
   /-- Dependencies of the samples no edge covers (template events): race-freedom does not need
-  them; completion (phase 2b) needs every dependency to be an edge. -/
+  them; completion for every trip count needs every dependency to be an edge. -/
   uncovered : List (Nat × Nat) := []
 deriving Inhabited
 
@@ -1185,7 +1185,7 @@ def Template.facts (T : Template) : List Fact :=
   let init := prune [] (T.edges ++ (List.range T.loops.size).map (reflFact T.loops))
   closeSN T.loops T.fuel init init
 
-/-- **The certificate**: every pair of accesses of every pair of events passes `pairOk`. -/
+/-- The certificate: every pair of accesses of every pair of events passes `pairOk`. -/
 def Template.certOk (T : Template) : Bool :=
   let m := byPair T.facts
   let facts (v w : Nat) := m.getD (v, w) []
@@ -1252,7 +1252,7 @@ theorem allowed_holds {fwd : Bool} {o : Ordering} {r : Rel} (h : allowed fwd o r
               exact Nat.le_of_lt (Nat.compare_eq_gt.mp ho))
         | cases h
 
-/-- **The ordering check is sound**: a fact orders the two instances. -/
+/-- The ordering check is sound: a fact orders the two instances. -/
 theorem orderedOk_sound {ls : Loops} {facts : List Fact} {v w : Nat} {σ : Region}
     (h : orderedOk ls facts v w σ = true) {n : Nat → Nat} {R : Nat → Iter → Nat → Iter → Prop}
     (hf : ∀ f ∈ facts, f.Holds ls n R) {iv iw : Iter} (hv : Valid ls n v iv)
@@ -1305,7 +1305,7 @@ theorem orderedOk_sound {ls : Loops} {facts : List Fact} {v w : Nat} {σ : Regio
     rwa [hs, hd] at this
 
 open Chan in
-/-- **Race-freedom for every bound**: if the certificate checks, every channel program the template
+/-- Race-freedom for every bound: if the certificate checks, every channel program the template
 stands for, for any trip counts, is race-free. -/
 theorem raceFree_of_certOk {T : Template} (hc : T.certOk = true) {n : Nat → Nat} {p : Prog}
     {fp : LFp} {num : Nat → Iter → Nat} {loc : Nat → Iter → Int → Nat × Int} {exempt : Nat → Prop}

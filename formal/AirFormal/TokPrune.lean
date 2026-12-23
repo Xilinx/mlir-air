@@ -12,10 +12,9 @@ namespace AirFormal.TokPrune
 already waits for it. Which tokens a token waits for depends on the execution: a branch op's
 token is the token its taken region yields, and an `scf.for` iteration argument is the initial
 token in the first iteration and the previous iteration's yield after that (D26). A pass decides
-statically, so it may only use what a token waits for in *every* execution. Before D86 the pass
-reduced one graph holding every region of every branch and a loop that waits for its initial
-token in every iteration; a path through one region is not a path when another region runs
-(mlir-air #2700).
+statically, so it may only use what a token waits for in every execution. A graph holding every
+region of every branch at once, or a loop that waits for its initial token in every iteration,
+is not such a guarantee: a path through one region is not a path when another region runs.
 
 ## The model
 
@@ -526,7 +525,7 @@ theorem reach_of_edge {g h : DepGraph} (hf : g.Forward) (hsub : ∀ v u, u ∈ h
       have hwv : w < v := hf v w (hsub v w hw)
       exact .step (ih w hwv (r.trans rw)) hw
 
-/-- **Pruning keeps every execution's order.** Run from a state where the invariant holds (for
+/-- Pruning keeps every execution's order. Run from a state where the invariant holds (for
 example no events and no visible tokens), a program whose claims satisfy `OK` builds a pruned
 graph with exactly the reachability of the full one, whatever regions and iteration counts the
 execution takes. -/
@@ -837,7 +836,7 @@ theorem ok_ana {lo hi : Nat} {ss : List Stmt} (h : WFL lo hi ss) : OK (ana ss) s
 theorem mdown_ana (ss : List Stmt) : MDown (ana ss) :=
   mdownL (fun _ _ h => by simp at h) ss
 
-/-- **The analysis is safe.** For a program numbered in order, dropping each dependency that
+/-- The analysis is safe. For a program numbered in order, dropping each dependency that
 another dependency of the same op waits for by `ana`'s claims keeps every execution's order. -/
 theorem prune_ana {lo hi : Nat} {ss : List Stmt} (h : WFL lo hi ss) {env' : Env} {st' : St}
     (hx : Exec (ana ss) (fun _ => none) ⟨#[], #[]⟩ ss env' st') :
@@ -980,7 +979,7 @@ theorem agreeR {L lo hi : Nat} (hL : L ≤ lo) {M M' : Nat → List Nat} (h : Ag
 termination_by structural rs => rs
 end
 
-/-- **A loop's decision is the same under claims that agree from `L` on.** Two analyses of the
+/-- A loop's decision is the same under claims that agree from `L` on. Two analyses of the
 same loop whose claims agree on every token from `L` on (`L` at most the loop's start), for
 example a first analysis of an enclosing loop's body and its second one, decide alike whether
 the yield waits for the iteration argument. -/

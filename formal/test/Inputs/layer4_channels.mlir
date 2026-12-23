@@ -1,4 +1,4 @@
-// Generated from layer4_channels.air.mlir.src with air-opt (mlir-air 9b81b5de0) --mlir-print-op-generic --mlir-print-local-scope
+// Generated from layer4_channels.air.mlir.src with air-opt --mlir-print-op-generic --mlir-print-local-scope
 "builtin.module"() ({
   "air.channel"() <{channel_type = "npu_dma_stream", size = [], sym_name = "C"}> : () -> ()
   "air.channel"() <{channel_type = "npu_dma_stream", size = [1, 1], sym_name = "B"}> {broadcast_shape = [1, 2]} : () -> ()

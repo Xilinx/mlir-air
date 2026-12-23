@@ -116,7 +116,7 @@ theorem hierBranch_eq (ir : IRView) (hids : IdsAreBlockArgs ir) (g : Edges) (v o
         · simp [hid, hrest]
     exact step _ (fun id hid => hids h id hid) g
 
-/-- **The induction-variable branch of `pushTileIndexAsDep` does nothing.** -/
+/-- The induction-variable branch of `pushTileIndexAsDep` does nothing. -/
 theorem pushTileIndex_eq (ir : IRView) (hids : IdsAreBlockArgs ir) (g : Edges) (v op : Nat) :
     pushTileIndex ir g v op = pushTileIndex' ir g v op := by
   unfold pushTileIndex pushTileIndex'
@@ -178,7 +178,7 @@ strides of what the op reads, of what it writes, and its scalar operands twice, 
 def tileLoops (ir : IRView) (g : Edges) (reads writes ins outs : List Nat) (op : Nat) : Edges :=
   pushAll ir (pushAll ir (pushAll ir (pushAll ir g reads op) writes op) ins op) outs op
 
-/-- **The "outs" loop adds nothing.** `getPartialMemrefFromOp` fills the scalar "ins" and "outs"
+/-- The "outs" loop adds nothing. `getPartialMemrefFromOp` fills the scalar "ins" and "outs"
 from the same call (`getAllAccessedScalarOperandsFromOp`, `Dependency.cpp`), so they are equal,
 and pushing a list again adds no edge. -/
 theorem tileLoops_outs_redundant (ir : IRView) (g : Edges) (reads writes scalars : List Nat)
@@ -216,7 +216,7 @@ def WorkEdge (ir : WorkIR) (start : List Nat) (op : Nat) (e : Nat × Nat) : Prop
   ∃ v d, Reached ir start v ∧ ir.defOp v = some d ∧ ir.isExecute d = true ∧
     tileEdge ir.toIRView v op = some e
 
-/-- **The loops add no edge the worklist does not.** The worklist starts from the op's operands,
+/-- The loops add no edge the worklist does not. The worklist starts from the op's operands,
 or for an `air.execute` from the values its body uses that are defined above it
 (`getUsedValuesDefinedAbove`). The hypotheses say what MLIR gives:
 * `hstart`: a value the loops push whose `air.execute` properly dominates `op` is in the start
@@ -324,7 +324,7 @@ def DeallocOrCopyFacts (o : OpDesc) : Prop :=
     o.storeToReshapeAlloc = false ∧ o.isReshapeLike = false ∧ o.isLoopLike = false ∧
     o.isOffsetSizeStride = false ∧ o.isMetadataOrAssume = false ∧ o.isTerminator = false
 
-/-- **The `memref.dealloc` and `memref.copy` cases do what the last `else` does.** -/
+/-- The `memref.dealloc` and `memref.copy` cases do what the last `else` does. -/
 theorem firstTraversal_eq (o : OpDesc) (hf : DeallocOrCopyFacts o) :
     firstTraversal o = firstTraversal' o := by
   unfold firstTraversal firstTraversal'
@@ -368,7 +368,7 @@ def hierEdges (trace : Nat → Mode → Edges) (access : Nat → ArgAccess) (n :
     Prop :=
   ∃ i < n, ∃ m ∈ hierModes (access i), e ∈ trace i m
 
-/-- **The climb adds no edge `H` does not.** An inner op reads argument `i` (the climb's mode is
+/-- The climb adds no edge `H` does not. An inner op reads argument `i` (the climb's mode is
 `raw`) only if some op in the body reads it, and writes it (`wawWar`) only if some op writes it.
 `getHierarchyArgAccess` sees those ops through the same read/write helpers
 (`getAll{Read,Write}AccessedMemrefOperandsFromOp`) and views, so it reports at least a read, or a
@@ -418,7 +418,7 @@ def runLateIR {IR G : Type} : List (LateStep IR G) → IR → IR
   | [], ir => ir
   | st :: rest, ir => runLateIR rest (st.ir ir)
 
-/-- **The graph updates after the third traversal do not change the IR the pass ends with.** -/
+/-- The graph updates after the third traversal do not change the IR the pass ends with. -/
 theorem runLate_ir {IR G : Type} (steps : List (LateStep IR G)) (ir : IR) (g : G) :
     (runLate steps (ir, g)).1 = runLateIR steps ir := by
   induction steps generalizing ir g with
@@ -434,7 +434,7 @@ fourth traversal fills. For a `wait_all` of the input the lookup default-inserts
 /-- The dependencies the fill gives such a `wait_all`. -/
 def waitAllFill (g : DepGraph) : List Nat := g.predsOf 0
 
-/-- **On a forward graph the fill adds nothing**: vertex `0` has no predecessor. The graph is
+/-- On a forward graph the fill adds nothing: vertex `0` has no predecessor. The graph is
 forward when every dependency points to an op the first traversal numbered earlier; the only
 backward edges the second traversal makes are from an `air.execute` to an `air.execute` nested in
 it, and the pass's output is then not valid IR in any case. -/

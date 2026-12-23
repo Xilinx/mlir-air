@@ -17,8 +17,8 @@ utils/build-air-veir.sh --check    # also audit the proofs (see "Proofs" below)
 ```
 
 The script needs [elan](https://github.com/leanprover/elan); Lake then installs the Lean version in
-`lean-toolchain` and fetches VeIR. The first build compiles VeIR too and takes about 15 minutes;
-later builds are incremental. `--test` needs `lit` and `filecheck` (`pip install lit filecheck`).
+`lean-toolchain` and fetches VeIR. The first build compiles VeIR
+too; later builds are incremental. `--test` needs `lit` and `filecheck` (`pip install lit filecheck`).
 
 ## Using `air-veir`
 

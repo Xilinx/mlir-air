@@ -9,7 +9,7 @@ open Veir
 
 @[expose] public section
 
-/-! # Templates from sampled instantiations (phase 2a, `SCALE_DESIGN.md` §3.1)
+/-! # Templates from sampled instantiations 
 
 The extraction of a `LoopCert.Template` from IR. Like `Instance.lean`, this is trusted: the
 template is taken to be what the program stands for, for every trip count of its symbolic loops

@@ -54,7 +54,7 @@ theorem RAcc.Conflicts.symm {a b : RAcc} (h : a.Conflicts b) : b.Conflicts a := 
   obtain ⟨hb, hw, q, ha, hb'⟩ := h
   exact ⟨hb.symm, hw.symm, q, hb', ha⟩
 
-/-- **D82.** Every pair of distinct events that conflict is ordered by a token path, unless they
+/-- D82. Every pair of distinct events that conflict is ordered by a token path, unless they
 are the two ends of a transfer (`ex`). -/
 def TokRaceFree (g : DepGraph) (fp : Nat → List RAcc) (ex : Nat → Nat → Bool) : Prop :=
   ∀ u v, u < g.size → v < g.size → u ≠ v → ex u v = false → ex v u = false →
@@ -178,7 +178,7 @@ theorem mem_tokRaces {g : DepGraph} {fp : Nat → List RAcc} {ex : Nat → Nat �
     List.any_eq_true.mpr ⟨a, ha, RAcc.conflictsB_iff.mpr hab⟩
   simp [hlt, hx1, hx2, hc, hr]
 
-/-- **The D82 check is sound**: when it passes, every conflicting pair of events, other than the
+/-- The D82 check is sound: when it passes, every conflicting pair of events, other than the
 two ends of a transfer, is ordered by a token path. -/
 theorem tokRaceFree_of_tokRaceFreeB {g : DepGraph} {fp : Nat → List RAcc} {ex : Nat → Nat → Bool}
     {nb : Nat} (h : tokRaceFreeB g fp ex nb = true) : TokRaceFree g fp ex := by
@@ -219,7 +219,7 @@ def tokRacesWith (g : DepGraph) (fp : Nat → List RAcc) (ex : Nat → Nat → B
       if u < v && !ex u v && !ex v u && !g.reachFast rows u v &&
           (fp u).any (fun a => a.conflictsB b) then some (u, v) else none
 
-/-- **Sound with any candidates that include every conflicting event.** -/
+/-- Sound with any candidates that include every conflicting event. -/
 theorem tokRaceFree_of_tokRacesWith {g : DepGraph} {fp : Nat → List RAcc} {ex : Nat → Nat → Bool}
     {cands : Nat → RAcc → List Nat}
     (hc : ∀ u v a b, u < v → v < g.size → a ∈ fp u → b ∈ fp v → a.Conflicts b → u ∈ cands v b)
@@ -363,7 +363,7 @@ theorem ptIdx_spec (fp : Nat → List RAcc) (n : Nat) :
     · obtain rfl : u = n := by omega
       exact addPts_new ha hp hr
 
-/-- **The candidates include every conflicting event.** -/
+/-- The candidates include every conflicting event. -/
 theorem tokCands_complete {n nb : Nat} {fp : Nat → List RAcc} (hbelow : bufsBelowB n fp nb = true) :
     ∀ u v a b, u < v → v < n → a ∈ fp u → b ∈ fp v → a.Conflicts b → u ∈ tokCands n fp nb v b := by
   intro u v a b hlt hv ha hb hab
@@ -395,7 +395,7 @@ theorem tokCands_complete {n nb : Nat} {fp : Nat → List RAcc} (hbelow : bufsBe
 def tokRaceFreeCB (g : DepGraph) (fp : Nat → List RAcc) (ex : Nat → Nat → Bool) (nb : Nat) : Bool :=
   bufsBelowB g.size fp nb && (tokRacesWith g fp ex (tokCands g.size fp nb)).isEmpty
 
-/-- **The D82 check, with candidates by position, is sound.** -/
+/-- The D82 check, with candidates by position, is sound. -/
 theorem tokRaceFree_of_tokRaceFreeCB {g : DepGraph} {fp : Nat → List RAcc} {ex : Nat → Nat → Bool}
     {nb : Nat} (h : tokRaceFreeCB g fp ex nb = true) : TokRaceFree g fp ex := by
   simp only [tokRaceFreeCB, Bool.and_eq_true] at h

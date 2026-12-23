@@ -345,7 +345,7 @@ def plan (ctx : IRContext OpCode) (func : OperationPtr) (known : List (Option In
 A size decides how many elements a transfer moves, and so how the streams balance: there is no
 finite cover of its values here. The values below are tried, each verdict proven for its value;
 a value not clean refutes "for every value", and otherwise only the values tried are checked. Sizes
-are positive (decided 2026-11-20). -/
+are positive. -/
 
 /-- The values tried for an argument that decides a transfer's size. -/
 def sizeSamples : List Int := [1, 2, 3]

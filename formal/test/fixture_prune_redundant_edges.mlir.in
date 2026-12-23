@@ -1,4 +1,4 @@
-// Generated from mlir-air 9b81b5de0 mlir/test/Transform/AIRDependencyCanonicalization/prune_redundant_edges.mlir (MIT) with
+// Generated from mlir-air mlir/test/Transform/AIRDependencyCanonicalization/prune_redundant_edges.mlir (MIT) with
 //   air-opt --mlir-print-op-generic --mlir-print-local-scope
 
 "builtin.module"() ({

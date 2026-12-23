@@ -155,7 +155,7 @@ theorem hb_owner_finish {x : Label} {v : Nat} (h : ownerL p x = some v) : HB p x
       exact HB.single (this ▸ mem_hbPreds_finish_got hk hd)
     · cases hs
 
-/-- **Events the dependency graph orders**: `a`'s finish comes before `b`'s start. -/
+/-- Events the dependency graph orders: `a`'s finish comes before `b`'s start. -/
 theorem hb_finish_start {a b : Nat} (r : DepGraph.Reach p.graph a b) (hne : a ≠ b) :
     HB p (.finish a) (.start b) := by
   induction r with
@@ -437,7 +437,7 @@ theorem labelReach_sound {idx : Array (List Nat)} {depth : Nat} {g : DepGraph} {
 def racesOkR (reach : Nat → Nat → Bool) (fp : LFp) (t : List Label) : Bool :=
   (groups (emitted fp t)).toList.all fun (_, arr) => scanOk reach 0 none [] arr.toList
 
-/-- **The race check is sound** for any `reach` that only claims orders `HB` has. -/
+/-- The race check is sound for any `reach` that only claims orders `HB` has. -/
 theorem raceFree_of_racesOkR {reach : Nat → Nat → Bool} {fp : LFp} {t : List Label}
     (hs : ∀ i j, reach i j = true → PosHB p t i j) (h : racesOkR reach fp t = true) :
     RaceFree p fp (· ∈ t) := by
@@ -489,7 +489,7 @@ theorem raceFree_of_racesOkE {idx : Array (List Nat)} {fp : LFp} {t : List Label
     (h : racesOkE p idx fp t = true) : RaceFree p fp (· ∈ t) :=
   raceFree_of_racesOkR (fun _ _ hr => labelReach_sound rfl rfl hr) h
 
-/-- **The fast check, end to end, through the event graph**: `outcome_uniqueH` with `racesOkE`. -/
+/-- The fast check, end to end, through the event graph: `outcome_uniqueH` with `racesOkE`. -/
 theorem outcome_uniqueE {V : Type} {fp : LFp} {eff : Label → Mem V → Mem V} {idx : Array (List Nat)}
     {t : List Label} (hw : wfB p = true) (hfr : LFramed fp eff)
     (hc : checkH p idx t = some true) (hr : racesOkE p idx fp t = true)

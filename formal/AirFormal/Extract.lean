@@ -43,7 +43,7 @@ issues the first one. `func.return` is not an event: returning does not wait for
 events, and returning a token hands the wait to the caller (`SEMANTICS.md`, D5).
 
 Every choice above about what AIR means is recorded, with whether an AIR developer has confirmed
-it, in `formal/AirFormal/SEMANTICS.md`.
+it, in `formal/docs/SEMANTICS.md`.
 -/
 
 inductive EventKind where
@@ -393,7 +393,7 @@ def Program.sem (ctx : IRContext OpCode) (p : Program) : Sem RunState where
   onStart _ s s' := s' = s
   onFinish v s s' := s' = p.finishEvent ctx v s
 
-/-- **The AIR instance of the main theorem.** For an extracted program whose graph is forward,
+/-- The AIR instance of the main theorem. For an extracted program whose graph is forward,
 reducing its dependencies admits exactly the same executions -- the same values, the same faults
 -- as the original. -/
 theorem Program.steps_reduce_iff (ctx : IRContext OpCode) (p : Program) (hf : p.graph.Forward)
@@ -492,7 +492,7 @@ theorem Program.reducedGraph_between (p : Program) :
 theorem Program.size_reducedGraph (p : Program) : p.reducedGraph.size = p.graph.size := by
   simp [DepGraph.size, Program.reducedGraph, Program.graph]
 
-/-- **The AIR rewrite preserves behaviour.** The graph `air-veir reduce` leaves admits exactly the
+/-- The AIR rewrite preserves behaviour. The graph `air-veir reduce` leaves admits exactly the
 executions of the original, under the program's semantics. What is not proven is that
 `applyReduction` produces IR whose extracted graph is `reducedGraph`; `air-veir reduce` checks
 that per run with `sameReach`. -/

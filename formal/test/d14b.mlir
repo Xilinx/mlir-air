@@ -1,6 +1,6 @@
 // D14b: an explicit pattern (sizes and strides given) on a view whose element 0 lies at position 0
 // of its buffer addresses the buffer as on the buffer itself, as AIR's canonicalizer folds it
-// (ComposeMemrefOp). On a view at another offset, D14 (decided 2026-11-20): the pattern starts at the
+// (ComposeMemrefOp). On a view at another offset, D14: the pattern starts at the
 // view's element 0 and counts in elements of the buffer.
 
 // RUN: air-veir outcome --allow-unregistered-dialect %S/Inputs/d14b_view_pattern.mlir 2>/dev/null | filecheck %s

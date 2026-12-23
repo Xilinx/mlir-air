@@ -1,4 +1,4 @@
-// C6 target model (formal/AirFormal/AIE_SEMANTICS.md): an aie.device after air-to-aie and airrt-to-npu,
+// The AIE model (formal/docs/AIE_SEMANTICS.md): an aie.device after air-to-aie and airrt-to-npu,
 // explored over every interleaving of locks, DMA transfers, cores and the runtime sequence.
 // Verdicts come with a certificate checked by Veir.Air.AieCert: every listed state is reachable,
 // and, when the list is closed under the model's steps, it is every reachable state.
@@ -142,3 +142,12 @@
 // PKTBD-NEXT: proven (AieCert.Cert.exact)
 // PKTBD-NEXT: no deadlock
 // PKTBD-NEXT: 3 distinct outcome(s) of host memory
+
+// What an iteration argument of a core's scf.for may point to is found by compiling the body
+// until it stops growing. Rotating 8 addresses settles within the 8 compilations allowed; 9 does
+// not, and the core is refused rather than compiled with what it may point to still incomplete.
+// RUN: air-veir aie %S/Inputs/aie_core_rotate_8.mlir 2>/dev/null | filecheck %s --check-prefix=ROT8
+// ROT8: no deadlock
+// ROT8: no race
+// RUN: not air-veir aie %S/Inputs/aie_core_rotate_9.mlir 2>&1 | filecheck %s --check-prefix=ROT9
+// ROT9: refused: core: the buffers an scf.for's iteration arguments point to did not stabilize within 8 compilations of its body

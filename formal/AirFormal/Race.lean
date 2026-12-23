@@ -112,7 +112,7 @@ theorem mem_races {g : DepGraph} {fp : Footprint} {u v : Nat} :
     refine ⟨v, hv, u, hu, ?_⟩
     simp [eventsConflictB_iff.mpr hc, hr]
 
-/-- **The race checker is exact** on forward graphs. -/
+/-- The race checker is exact on forward graphs. -/
 theorem raceFreeB_iff {g : DepGraph} {fp : Footprint} (hf : g.Forward) :
     raceFreeB g fp = true ↔ RaceFree g fp := by
   constructor
@@ -155,7 +155,7 @@ theorem raceFree_iff_of_reach {g h : DepGraph} {fp : Footprint} (size : g.size =
     · exact Or.inl ((reach u v).mpr r)
     · exact Or.inr ((reach v u).mpr r)
 
-/-- **`air-dependency-canonicalize` cannot create a race**, nor hide one. -/
+/-- `air-dependency-canonicalize` cannot create a race, nor hide one. -/
 theorem raceFree_reduce_iff {g : DepGraph} {fp : Footprint} (hf : g.Forward) :
     RaceFree g.reduce fp ↔ RaceFree g fp :=
   raceFree_iff_of_reach (DepGraph.size_reduce g) fun _ _ => DepGraph.reach_reduce_iff hf

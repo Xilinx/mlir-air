@@ -1,6 +1,6 @@
 import AirFormal.AieCert
 
-/-! The axioms the C6 exploration's certificate theorems rest on (`AirFormal.AieCert`). -/
+/-! The axioms the AIE exploration's certificate theorems rest on (`AirFormal.AieCert`). -/
 
 open AirFormal.Aie
 

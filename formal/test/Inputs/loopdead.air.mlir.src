@@ -1,7 +1,7 @@
 module {
   air.channel @ca [1, 1]
   air.channel @cb [1, 1]
-  // Phase 2b. Iteration i of the segment's loop puts what iteration i of the herd's loop gets:
+  // Iteration i of the segment's loop puts what iteration i of the herd's loop gets:
   // the loops are aligned (one bound, passed down as args), and every trip count completes.
   func.func @aligned(%n: index) {
     %c1 = arith.constant 1 : index

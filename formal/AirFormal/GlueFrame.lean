@@ -77,7 +77,7 @@ theorem inRanges_one {q : Int} : Chan.inRanges [(q, q + 1)] q = true := by
 theorem inRanges_whole {p n : Int} (h0 : 0 ≤ p) (h1 : p < n) : Chan.inRanges [(0, n)] p = true := by
   simp [Chan.inRanges]; omega
 
-/-- **The read of a stream element is framed by its footprint.** On two states that agree
+/-- The read of a stream element is framed by its footprint. On two states that agree
 wherever `labelRFp` says the read reads, with the same buffers deallocated, `readElem` gives the
 same value or the same fault. -/
 theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
@@ -199,7 +199,7 @@ theorem readElem_congr (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
                 (inRanges_whole (by omega) (by omega))
               rw [hfp, hs]; simp [hd]
 
-/-- **The read of a stream element writes only its slot**: the value `readElem` gives, or a
+/-- The read of a stream element writes only its slot: the value `readElem` gives, or a
 fault. -/
 theorem fireLabel_read (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (k : Nat) (h : s.m.fault = none) :
@@ -217,7 +217,7 @@ theorem fireLabel_read (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
 def DstDoes (ip : IProgram) (cm : ChanModel) (k i : Nat) (kind : AccessKind) (x : Loc) : Prop :=
   ∃ a ∈ cm.dstAccessR ip k i, a.kind = kind ∧ a.buf = x.1 ∧ Chan.inRanges a.ranges x.2 = true
 
-/-- **Where a stream element is written depends only on what its footprint reads.** -/
+/-- Where a stream element is written depends only on what its footprint reads. -/
 theorem dstPos_congr (ip : IProgram) (cm : ChanModel) (s s' : LState) (k i : Nat)
     (hfr : s.m.freed = s'.m.freed)
     (ha : ∀ x, DstDoes ip cm k i .read x → LState.AgreeAt ip s s' x) :
@@ -285,7 +285,7 @@ theorem dstPos_congr (ip : IProgram) (cm : ChanModel) (s s' : LState) (k i : Nat
         simp only [Option.map_some, Option.getD_some, Std.HashMap.getD_eq_getD_getElem?,
           (resAgree iss hin).2]
 
-/-- **A stream element is written where its footprint says it writes.** -/
+/-- A stream element is written where its footprint says it writes. -/
 theorem dstPos_written (ip : IProgram) (cm : ChanModel) (s : LState) (k i b : Nat) (q : Int)
     (h : ip.dstPos cm s k i = .ok (some (b, q))) : DstDoes ip cm k i .write (b, q) := by
   unfold IProgram.dstPos at h
@@ -328,7 +328,7 @@ theorem dstPos_written (ip : IProgram) (cm : ChanModel) (s : LState) (k i b : Na
               exact ⟨⟨b₀, .write, [(0, (ip.buffers[b₀]!.type.numel : Int))]⟩, by simp, rfl, rfl,
                 inRanges_whole (by simp only [hs] at hp; omega) (by simp only [hs] at hp; omega)⟩
 
-/-- **The write of a stream element at one slot** puts its slot's value where `dstPos` says, and
+/-- The write of a stream element at one slot puts its slot's value where `dstPos` says, and
 changes nothing else, or faults. -/
 theorem fireLabel_pull (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (k i : Nat) (h : s.m.fault = none) :
@@ -341,7 +341,7 @@ theorem fireLabel_pull (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
     LState.takeMem, LState.putMem]
   rcases ip.dstPos cm s k i with e | (_ | bq) <;> rfl
 
-/-- **The write of a stream element at every slot at once** (a broadcast) puts its slot's value
+/-- The write of a stream element at every slot at once (a broadcast) puts its slot's value
 where `dstPos` says for each slot, and changes nothing else, or faults. -/
 theorem fireLabel_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (k : Nat) (h : s.m.fault = none) :
@@ -431,13 +431,13 @@ theorem fireLabel_push (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalys
     (cm : ChanModel) (s : LState) (k : Nat) : ip.fireLabel ctx ca cm s (.push k) = s := by
   simp only [IProgram.fireLabel]; split <;> rfl
 
-/-- **The start of an event** changes nothing, and its footprint writes nothing. -/
+/-- The start of an event changes nothing, and its footprint writes nothing. -/
 theorem labelFramed_start (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (v : Nat) : LabelFramed ctx ip ca cm r0 (.start v) :=
   labelFramed_of_id (fireLabel_start ctx ip ca cm · v) fun x => by
     simp [Chan.lwritesBR, IProgram.labelRFp]
 
-/-- **An element entering a stream's buffer** changes nothing, and its footprint is empty. -/
+/-- An element entering a stream's buffer changes nothing, and its footprint is empty. -/
 theorem labelFramed_push (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (k : Nat) : LabelFramed ctx ip ca cm r0 (.push k) :=
   labelFramed_of_id (fireLabel_push ctx ip ca cm · k) fun x => by
@@ -511,7 +511,7 @@ theorem read_writes_slot (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   rw [lwritesBR_iff, hR]
   exact ⟨_, List.mem_cons_self .., rfl, rfl, by simp [Chan.inRanges]; omega⟩
 
-/-- **The read of a stream element is framed by its footprint** (`LabelFramed`). -/
+/-- The read of a stream element is framed by its footprint (`LabelFramed`). -/
 theorem labelFramed_read (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (k : Nat)
     (hbuf : ∀ b q, cm.srcLocAt k = some (b, q) → b < ip.buffers.size) :
@@ -671,7 +671,7 @@ theorem dstPos_buf {ip : IProgram} {cm : ChanModel} {s : LState} {k i b : Nat} {
         · simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
           exact ⟨q₀, by rw [h.1]⟩
 
-/-- **The write of a stream element at one slot is framed by its footprint** (`LabelFramed`). -/
+/-- The write of a stream element at one slot is framed by its footprint (`LabelFramed`). -/
 theorem labelFramed_pull (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (k i : Nat)
     (hbuf : ∀ b q, cm.dstAt k i = some (b, q) → b < ip.buffers.size) :
@@ -816,7 +816,7 @@ theorem xfer_writes_iff {ip : IProgram} {ca : ChanAnalysis} {cm : ChanModel} {r0
   · rintro ⟨i, hi, a, ha, hk, hb, hx⟩
     exact ⟨a, List.mem_cons_of_mem _ (List.mem_flatMap.mpr ⟨i, List.mem_range.mpr hi, ha⟩), hk, hb, hx⟩
 
-/-- **A broadcast write of a stream element is framed by its footprint** (`LabelFramed`). -/
+/-- A broadcast write of a stream element is framed by its footprint (`LabelFramed`). -/
 theorem labelFramed_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (k : Nat)
     (hbuf : ∀ i b q, cm.dstAt k i = some (b, q) → b < ip.buffers.size) :
@@ -892,7 +892,7 @@ theorem labelFramed_xfer (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnal
 
 /-! ### The finish of an event -/
 
-/-- **The finish of an event**: nothing for a DMA split into streams; for an issue, its offset;
+/-- The finish of an event: nothing for a DMA split into streams; for an issue, its offset;
 for a get, the zeros of its padding; otherwise the event's own effect (`IProgram.finish`). -/
 theorem fireLabel_finish (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (s : LState) (v : Nat) (h : s.m.fault = none) :
@@ -996,14 +996,14 @@ theorem labelFramed_finish_of_id {ctx : IRContext OpCode} {ip : IProgram} {ca : 
     · exact ha _ (finish_reads_self ip ca cm r0 v)
     · exact absurd hk (hex a ha')
 
-/-- **The finish of a DMA split into streams** (its elements move by labels of their own). -/
+/-- The finish of a DMA split into streams (its elements move by labels of their own). -/
 theorem labelFramed_finish_dma (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (v : Nat) (hd : cm.dmaEvents.contains v = true) :
     LabelFramed ctx ip ca cm r0 (.finish v) :=
   labelFramed_finish_of_id (fun s hf => by rw [fireLabel_finish ctx ip ca cm s v hf]; simp [hd])
     (fun a ha => by simp [finishExtra, hd] at ha)
 
-/-- **The finish of a put** (its elements move by labels of their own). -/
+/-- The finish of a put (its elements move by labels of their own). -/
 theorem labelFramed_finish_put (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (v : Nat) (ep : Endpoint)
     (hi : ip.issues[v]? = none) (he : ca.endpoints[v]? = some ep) (hp : ep.isPut = true) :
@@ -1015,7 +1015,7 @@ theorem labelFramed_finish_put (ctx : IRContext OpCode) (ip : IProgram) (ca : Ch
 theorem inRanges_iff_cov {rs : List (Int × Int)} {q : Int} : Chan.inRanges rs q = true ↔ Chan.Cov rs q := by
   simp only [Chan.inRanges, List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, Chan.Cov]
 
-/-- **The finish of a get**: the zeros of its padding, where its footprint writes. -/
+/-- The finish of a get: the zeros of its padding, where its footprint writes. -/
 theorem labelFramed_finish_get (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (v : Nat) (ep : Endpoint)
     (hd : cm.dmaEvents.contains v = false) (hi : ip.issues[v]? = none)
@@ -1095,7 +1095,7 @@ theorem finish_writes_self (ip : IProgram) (ca : ChanAnalysis) (cm : ChanModel)
   rw [lwritesBR_iff, labelRFp_finish]
   exact ⟨_, List.mem_cons_self .., rfl, rfl, by simp [Chan.inRanges]; omega⟩
 
-/-- **The finish of an issue**: the offset it gives, from the results its footprint reads. -/
+/-- The finish of an issue: the offset it gives, from the results its footprint reads. -/
 theorem labelFramed_finish_issue (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (r0 : Array (List RAcc)) (v : Nat) (ii : IssueInfo)
     (hd : cm.dmaEvents.contains v = false) (hi : ip.issues[v]? = some ii)
