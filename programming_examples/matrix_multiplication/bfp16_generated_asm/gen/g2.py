@@ -610,6 +610,54 @@ def obj_text(lines, name="gemm_stripe"):
     return "\n".join(out) + "\n"
 
 
+def cast_text(name):
+    """`name`(s, d, n): d[i] = bf16(s[i]) for i < n, round to nearest even (it sets crRnd to conv_even); n a
+    multiple of 128, at least 256. d may be s: each 128-value block is loaded (8 x 64 B into accumulator quarters)
+    before its four 64 B bf16 stores, which land below every block not yet loaded. One load and, in the loop,
+    one store per cycle: a zero-overhead loop over the blocks after the first, the last block's stores in the
+    delay slots of ret. The bundles around the loop are padded with nops so that its first and last bundles start
+    on 16-byte boundaries, as the hardware loop needs."""
+    body = name + "_body"
+    end = name + "_end"
+    lines = [
+        "mova r1, #128; nopx",
+        "vlda bmll4, [p0], #64; movxm ls, #" + body,
+        "vlda bmlh4, [p0], #64; movxm le, #" + end,
+        "vlda bmhl0, [p0], #64; ltu r27, r1, r0",
+        "vlda bmhh0, [p0], #64; sel.nez r0, r0, r1, r27",
+        "vlda bmhl1, [p0], #64; add r0, r0, #-1; mov r1, #-7",
+        "vlda bmhh1, [p0], #64; lshl r0, r0, r1",
+        "vlda bmhl2, [p0], #64; add r0, r0, #1; mov crrnd, #12",
+        "vlda bmhh2, [p0], #64; nopb; nops; nopx; add.nc lc, r0, #-1; nopv",
+        body + ":",
+        "vlda bmll4, [p0], #64; nopb; nops; nopxm; nopv",
+        "vlda bmlh4, [p0], #64; nopb; nops; nopxm; nopv",
+        "vlda bmhl0, [p0], #64; nopb; nops; nopxm; nopv",
+        "vlda bmhh0, [p0], #64; nopb; nops; nopxm; nopv",
+        "vlda bmhl1, [p0], #64; nopb; vst.conv.bf16.fp32 cml4, [p1], #64; nopxm; nopv",
+        "vlda bmhh1, [p0], #64; vst.conv.bf16.fp32 cmh0, [p1], #64; nopx",
+        "vlda bmhl2, [p0], #64; vst.conv.bf16.fp32 cmh1, [p1], #64",
+        end + ":",
+        "vlda bmhh2, [p0], #64; nopb; vst.conv.bf16.fp32 cmh2, [p1], #64; nopxm; nopv",
+        "nopa; nopb; nopx",
+        "nop",
+        "ret lr",
+        "vst.conv.bf16.fp32 cml4, [p1], #64",
+        "vst.conv.bf16.fp32 cmh0, [p1], #64",
+        "vst.conv.bf16.fp32 cmh1, [p1], #64",
+        "vst.conv.bf16.fp32 cmh2, [p1], #64",
+        "nop",
+    ]
+    head = [
+        "\t.text",
+        "\t.p2align 4",
+        "\t.globl " + name,
+        "\t.type " + name + ",@function",
+        name + ":",
+    ]
+    return "\n".join(head + lines + [".p2align 4"]) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -639,7 +687,8 @@ def main():
     ap.add_argument(
         "--obj-asm",
         default=None,
-        help="write gemm_stripe as a standalone assembler function",
+        help="write gemm_stripe, and gemm_stripe_cast (the C tile's in-place f32 -> bf16 cast), as standalone "
+        "assembler functions",
     )
     a = ap.parse_args()
     cfg = Cfg2(a.m, a.k, a.n, a.half)
@@ -679,6 +728,7 @@ def main():
     if a.obj_asm:
         with open(a.obj_asm, "w") as f:
             f.write(obj_text(asm_lines(cfg, "${:uid}", a.cols, strat)))
+            f.write(cast_text("gemm_stripe_cast"))
 
 
 if __name__ == "__main__":
