@@ -631,6 +631,16 @@ struct ShimTask {
   /// `dynLen` counts blocks of this many elements; in ELF output the length
   /// is `lenBase` plus `lenUnit` times argument `lenArg`.
   int64_t dynUnit = 1, lenArg = -1, lenUnit = 0, lenBase = 0;
+  /// A run-time count of the outermost dim, which is not contiguous with the
+  /// rest: the task's iteration, run `dynRep` times (at most its size); in
+  /// ELF output a parameter the host sets to `repScale` times argument
+  /// `repArg` plus `repAddend`, less one.
+  Value dynRep;
+  int64_t repArg = -1, repScale = 0, repAddend = 0;
+  /// A run-time length's outer dim, the BD's iteration; and the bound the
+  /// host keeps the length within (argument, scale, addend, most).
+  std::optional<Dim> runIter;
+  SmallVector<int64_t> lenBound;
   /// Drains (by task index) to wait for before this task starts: they write
   /// host memory it reads.
   SmallVector<unsigned> after;
@@ -641,6 +651,9 @@ struct ShimTask {
   int64_t issueId = -1;
   int bdId = -1;
   std::optional<int64_t> starts;
+  /// Started by the host with a length it knows at run time (see
+  /// Model::HostIssue).
+  bool hostIssued = false;
   /// A stand-in for a transfer of a run that does not make it: its shim
   /// channel is allocated, but it moves nothing.
   bool phantom = false;
@@ -652,7 +665,7 @@ struct ShimTask {
       ds.push_back(*iteration);
     for (Dim d : ds)
       (d.stride < 0 ? lo : hi) += (d.size - 1) * d.stride;
-    if (dynLen)
+    if (dynLen || dynRep)
       hi = std::numeric_limits<int64_t>::max();
     if (!dynOff.empty() || offArg >= 0)
       return {std::numeric_limits<int64_t>::min(),
@@ -852,6 +865,19 @@ struct Model {
     int ch = -1;
   };
   std::vector<L1Issue> l1Issues;
+  /// Transfers the host starts with a length it knows at run time (an
+  /// air.channel.issue in the segment): `scale * arg + addend` units of at
+  /// most `bound`. Their descriptors wait unstarted; a shim MM2S streams
+  /// control packets from a table, one entry per length, that set the
+  /// length and queue it.
+  struct HostIssue {
+    air::ChannelIssueOp op;
+    int64_t bound;
+    unsigned arg;
+    int64_t scale, addend;
+    Port ctl; // the shim channel streaming its control packets
+  };
+  llvm::MapVector<int64_t, HostIssue> hostIssues;
 };
 
 // ---------------------------------------------------------------------------
@@ -1063,6 +1089,10 @@ SmallVector<Type> hostArgTypes(func::FuncOp f) {
   SmallVector<Type> ts(f.getArgumentTypes());
   for (Value v : returnedAllocs(f))
     ts.push_back(v.getType());
+  // The table of control packets for host-issued lengths, last.
+  if (auto n = f->getAttrOfType<IntegerAttr>("air.ctrl_table_words"))
+    ts.push_back(
+        MemRefType::get({n.getInt()}, IntegerType::get(f.getContext(), 32)));
   return ts;
 }
 
@@ -1644,6 +1674,19 @@ std::optional<std::string> Lowering::analyzeStructure() {
             affine::AffineApplyOp>(op) ||
         isa<arith::ArithDialect>(op.getDialect()))
       continue;
+    if (auto issue = dyn_cast<air::ChannelIssueOp>(op)) {
+      auto bound = issue->getAttrOfType<IntegerAttr>("air.length_bound");
+      if (!issue.getLength() || issue.getOffset() || !bound ||
+          (issue.getAsyncToken() && !issue.getAsyncToken().use_empty()))
+        return std::string("host issue not a bounded length");
+      int64_t sc, ad;
+      BlockArgument a = affineInFuncArg(issue.getLength(), sc, ad);
+      if (!a || sc <= 0)
+        return std::string("host-issued length not affine in an argument");
+      m.hostIssues[issue.getIssueId()] = {
+          issue, bound.getInt(), a.getArgNumber(), sc, ad, Port{}};
+      continue;
+    }
     return "segment body op " + op.getName().getStringRef().str();
   }
   if (herds.empty())
@@ -1906,7 +1949,7 @@ std::optional<std::string> Lowering::analyzeL2() {
       }
       if (isa<air::HerdOp, air::ExecuteOp, air::WaitAllOp,
               affine::AffineApplyOp, scf::YieldOp, affine::AffineYieldOp,
-              air::SegmentTerminatorOp>(op) ||
+              air::SegmentTerminatorOp, air::ChannelIssueOp>(op) ||
           isa<arith::ArithDialect>(op.getDialect()))
         continue;
       err = "segment body op " + op.getName().getStringRef().str();
@@ -2081,8 +2124,7 @@ std::optional<std::string> Lowering::analyzeL2() {
     if (ids.size() == 1 && *ids.begin() < 0)
       continue;
     int64_t id = *ids.rbegin();
-    auto isu = m.coreIssues.lookup(id);
-    if (isu.empty())
+    if (m.coreIssues.lookup(id).empty() && !m.hostIssues.count(id))
       continue;
     L2End &e = m.l2ends[k];
     // (its sends in a round, the same transfer: one descriptor)
@@ -2765,11 +2807,20 @@ std::optional<std::string> Lowering::analyzeShim() {
                   unit *= *n;
               }
             }
-            // (Outer dims of the innermost run stay dims of the task.)
+            // (Outer dims of the innermost run stay dims of the task; one of
+            // more than one element becomes the BD's iteration.)
+            std::optional<Dim> runIter;
+            unsigned runIterAt = 0;
             for (unsigned i = 0; run && d + 1 < ms.size() && i < d; ++i) {
               auto n = getConstantIntValue(ms[i]);
               if (!n && isa<Value>(ms[i]))
                 n = evalIndex(cast<Value>(ms[i]), env);
+              auto st = getConstantIntValue(mst[i]);
+              if (n && *n > 1 && st && !runIter) {
+                runIter = Dim{*n, *st};
+                runIterAt = i;
+                continue;
+              }
               run = n == 1;
             }
             if (run) {
@@ -2794,6 +2845,46 @@ std::optional<std::string> Lowering::analyzeShim() {
               t.dynEnv = env;
               c = 1;
               inRun = true;
+              if (runIter) {
+                // (the outer dim's place in the sizes: one, its runs are
+                // the task's)
+                sizes[runIterAt] = 1;
+                t.runIter = runIter;
+              }
+              // The host keeps the length within the buffer's dim.
+              if (auto mt = dyn_cast<MemRefType>(bt);
+                  mt && mt.getRank() == (int64_t)ms.size() &&
+                  !mt.isDynamicDim(d)) {
+                int64_t sc, ad;
+                if (BlockArgument fa = affineInFuncArg(len, sc, ad))
+                  t.lenBound = {(int64_t)fa.getArgNumber(), sc * unit,
+                                ad * unit, mt.getDimSize(d) * unit};
+              }
+            }
+            // A run-time count of the outermost dim: the task repeats over
+            // it, up to the dim's extent in the buffer.
+            if (!c && d == 0 && ms.size() > 1 && !t.dynLen) {
+              auto mt = dyn_cast<MemRefType>(bt);
+              if (!mt || mt.getRank() != (int64_t)ms.size() ||
+                  mt.isDynamicDim(0))
+                return fail("host transfer size not constant");
+              // (affine in an argument, which the host keeps in range)
+              Value n = cast<Value>(v);
+              int64_t sc, ad;
+              BlockArgument fa = affineInFuncArg(n, sc, ad);
+              if (!fa || sc <= 0)
+                return fail("run-time host repeat count not affine");
+              t.repArg = fa.getArgNumber();
+              t.repScale = sc;
+              t.repAddend = ad;
+              if (!outputElf) {
+                IRMapping none;
+                if (failed(seqValue(n, env, nullptr, none)))
+                  return fail("host transfer size not computable at run time");
+              }
+              t.dynRep = n;
+              t.dynEnv = env;
+              c = mt.getDimSize(0);
             }
             if (!c)
               return fail("host transfer size not constant");
@@ -2968,6 +3059,7 @@ std::optional<std::string> Lowering::analyzeShim() {
         for (auto [i, iv] : llvm::enumerate(m.launch.getIds()))
           if (auto it = env.find(iv); it != env.end())
             t.firstIteration += it->second * launchStride[i];
+        size_t firstNew = m.tasks.size();
         SmallVector<int64_t> idx(split, 0);
         while (true) {
           ShimTask u = t;
@@ -2985,6 +3077,30 @@ std::optional<std::string> Lowering::analyzeShim() {
             idx[d--] = 0;
           if (d < 0)
             break;
+        }
+        if (t.runIter) {
+          if (m.tasks.size() != firstNew + 1 || m.tasks.back().iteration ||
+              m.tasks.back().repeat || t.runIter->size > iterMax ||
+              t.runIter->stride * elemBytes / 4 > stepMax)
+            return fail("run-time host length beside other dims");
+          m.tasks.back().iteration = t.runIter;
+          m.tasks.back().repeat = t.runIter->size - 1;
+        }
+        // A run-time repeat: the outermost dim is the task's iteration.
+        if (t.dynRep) {
+          if (m.tasks.size() != firstNew + 1)
+            return fail("run-time host repeat count over several tasks");
+          ShimTask &u = m.tasks.back();
+          if (!u.iteration && u.repeat == 0 && u.bdDims.size() > 1) {
+            u.iteration = u.bdDims.front();
+            u.bdDims.erase(u.bdDims.begin());
+          } else if (!u.iteration || u.repeat + 1 != u.iteration->size) {
+            return fail("run-time host repeat count not of the outermost dim");
+          }
+          if (u.iteration->size > iterMax ||
+              u.iteration->stride * elemBytes / 4 > stepMax)
+            return fail("run-time host repeat beyond BD iteration limits");
+          u.repeat = u.iteration->size - 1;
         }
       };
   SmallVector<std::pair<air::ChannelInterface, Env>> sites;
@@ -3079,12 +3195,18 @@ std::optional<std::string> Lowering::analyzeShim() {
       auto id = t.op->getAttrOfType<IntegerAttr>("air.device_issue");
       if (!id)
         continue;
-      if (!m.coreIssues.count(id.getInt()))
+      bool host = m.hostIssues.count(id.getInt());
+      if (!m.coreIssues.count(id.getInt()) && !host)
         return std::string("transfer the host issues");
       if (!t.isPut || nTasks[t.op] != 1 || t.repeat || t.iteration ||
           t.dynLen || !t.dynOff.empty() || t.offArg >= 0 ||
           !seenIds.insert(id.getInt()).second)
         return std::string("core-issued transfer not one plain BD");
+      if (host) {
+        t.issueId = id.getInt();
+        t.hostIssued = true;
+        continue;
+      }
       auto isu = m.coreIssues[id.getInt()];
       if (isu.size() > 1 && !t.op->hasAttr("air.device_issue_count"))
         return std::string("core-issued transfer started by several issues");
@@ -3100,6 +3222,9 @@ std::optional<std::string> Lowering::analyzeShim() {
     for (auto &[id, isu] : m.coreIssues)
       if (!seenIds.contains(id))
         return std::string("core issue without its host transfer");
+    for (auto &[id, hi] : m.hostIssues)
+      if (!seenIds.contains(id))
+        return std::string("host issue without its transfer");
   }
   for (ShimTask &t : m.tasks) {
     if (t.bdDims.size() > 3 || t.repeat > 255 ||
@@ -3718,6 +3843,23 @@ std::optional<std::string> Lowering::place() {
     m.dst = savedDst;
     if (!assign(true))
       return std::string("out of shim DMA channels");
+  }
+  // Host issues: a free shim MM2S of the target's column streams the
+  // control packets.
+  for (auto &[id, hi] : m.hostIssues) {
+    int col = -1;
+    for (ShimTask &t : m.tasks)
+      if (t.issueId == id && t.hostIssued)
+        col = m.src.lookup(t.sub).col;
+    for (auto &[_, e] : m.l2ends)
+      if (e.issued == id)
+        col = e.mem;
+    if (col < 0)
+      return std::string("host issue without its transfer");
+    int &n = res.shim[{col, 1}];
+    if (n >= 2)
+      return std::string("no shim MM2S channel for host-issue control packets");
+    hi.ctl = Port{col, 0, n++};
   }
   return std::nullopt;
 }
@@ -4759,6 +4901,162 @@ std::string Lowering::emit() {
     }
   }
 
+  // Host issues: the descriptors' BDs, below any pinned on the same shim;
+  // the control packets, one entry of a table per length; their stream.
+  llvm::DenseMap<int64_t, int64_t> ctrlBase; // issue id -> table entry 0
+  if (!emitFailure && !m.hostIssues.empty()) {
+    for (ShimTask &t : m.tasks) {
+      if (!t.hostIssued || t.bdId >= 0)
+        continue;
+      int col = m.src.lookup(t.sub).col;
+      int low = tm.getNumBDs(AIE::AIETileType::ShimNOCTile);
+      for (ShimTask &u : m.tasks)
+        if (u.isPut && u.bdId >= 0 && m.src.lookup(u.sub).col == col)
+          low = std::min(low, u.bdId);
+      t.bdId = low - 1;
+    }
+    llvm::DenseSet<int> usedPkt;
+    dev.walk([&](AIE::PacketFlowOp f) { usedPkt.insert(f.IDInt()); });
+    auto controllerIds = tm.getTileToControllerIdMap(true);
+    for (auto &[_, id] : controllerIds)
+      usedPkt.insert(id);
+    SmallVector<int32_t> table;
+    SmallVector<int64_t> bounds;
+    uint32_t localMask = (1u << tm.getRowShift()) - 1;
+    for (auto &[id0, hi] : m.hostIssues) {
+      int64_t id = id0;
+      int col, row, tchan, bdId = -1, pkt = -1;
+      int64_t lenWords;
+      if (auto mt = llvm::find_if(
+              memTemplates,
+              [&](MemTemplate &x) { return m.l2ends[x.end].issued == id; });
+          mt != memTemplates.end()) {
+        col = mt->col;
+        row = memRow;
+        tchan = mt->ch;
+        bdId = mt->bdId;
+        auto ty = cast<MemRefType>(mt->bd.buf.getType());
+        lenWords = mt->bd.pat.len * ty.getElementTypeBitWidth() / 32;
+        if (auto it = m.pktId.find(m.l2ends[mt->end].sub); it != m.pktId.end())
+          pkt = it->second;
+      } else {
+        auto t = llvm::find_if(m.tasks, [&](ShimTask &x) {
+          return x.hostIssued && x.issueId == id;
+        });
+        Port p = m.src.lookup(t->sub);
+        col = p.col;
+        row = p.row;
+        tchan = p.ch;
+        bdId = t->bdId;
+        int64_t n = 1;
+        for (Dim d : t->bdDims)
+          n *= d.size;
+        lenWords = n *
+                   cast<BaseMemRefType>(
+                       cast<air::ChannelInterface>(t->op).getMemref().getType())
+                       .getElementTypeBitWidth() /
+                   32;
+        if (auto it = m.pktId.find(t->sub); it != m.pktId.end())
+          pkt = it->second;
+        AIE::TileOp shim = tile(col, row);
+        if (!shim->hasAttr("controller_id"))
+          shim->setAttr("controller_id",
+                        AIE::PacketInfoAttr::get(
+                            ctx, 0, controllerIds.lookup({col, row})));
+      }
+      if (lenWords % hi.bound) {
+        emitFailure = std::string("host-issued length unit not whole words");
+        break;
+      }
+      int64_t unitWords = lenWords / hi.bound;
+      auto dir = AIE::DMAChannelDir::MM2S;
+      int flowId = 1;
+      while (usedPkt.count(flowId))
+        ++flowId;
+      usedPkt.insert(flowId);
+      {
+        OpBuilder::InsertionGuard g(b);
+        b.setInsertionPointToEnd(&dev.getRegion().front());
+        AIE::TileOp shim = tile(hi.ctl.col, 0);
+        auto f = AIE::PacketFlowOp::create(b, loc, flowId, nullptr, nullptr);
+        b.setInsertionPointToStart(b.createBlock(&f.getPorts()));
+        AIE::PacketSourceOp::create(b, loc, shim, AIE::WireBundle::DMA,
+                                    hi.ctl.ch);
+        AIE::PacketDestOp::create(b, loc, tile(col, row),
+                                  AIE::WireBundle::TileControl, 0);
+        AIE::EndOp::create(b, loc);
+        b.setInsertionPointAfter(f);
+        AIE::ShimDMAAllocationOp::create(
+            b, loc, b.getStringAttr("__air_ctrltab_" + std::to_string(id)),
+            shim, AIE::DMAChannelDirAttr::get(ctx, AIE::DMAChannelDir::MM2S),
+            b.getI64IntegerAttr(hi.ctl.ch), b.getBoolAttr(false), nullptr,
+            nullptr);
+      }
+      // One entry per length: write the BD's word 0, then queue it.
+      const AIE::DmaBdLayout *layout = tm.getDmaBdLayout(col, row);
+      uint32_t word0Addr =
+          tm.getDmaBdAddress(col, row, bdId, tchan, dir) & localMask;
+      uint32_t queueAddr =
+          tm.getLocalDmaControlAddress(col, row, tchan, dir) + 4;
+      uint32_t fields = 0;
+      if (pkt >= 0)
+        fields = layout->enablePacket.place(1) | layout->packetType.place(0) |
+                 layout->packetId.place(pkt);
+      // A shim task's completion token is what the host waits on.
+      uint32_t queueWord =
+          tm.isShimNOCTile(col, row) ? (1u << 31) | bdId : bdId;
+      uint32_t hdr = air::ctrlPacketHeader(hi.ctl.col, 0, flowId);
+      ctrlBase[id] = table.size();
+      for (int64_t v = 1; v <= hi.bound; v++)
+        for (uint32_t w :
+             {hdr, air::ctrlPacketWord(flowId, false, 1, word0Addr),
+              fields | layout->bufferLength.place(v * unitWords), hdr,
+              air::ctrlPacketWord(flowId, false, 1, queueAddr), queueWord})
+          table.push_back(static_cast<int32_t>(w));
+      bounds.append({(int64_t)hi.arg, hi.scale, hi.addend, hi.bound});
+    }
+    if (!emitFailure) {
+      if (module->hasAttr("air.ctrl_table")) {
+        emitFailure = std::string("a second control-packet table");
+      } else {
+        module->setAttr("air.ctrl_table", DenseI32ArrayAttr::get(ctx, table));
+        SmallVector<int64_t> all;
+        if (auto prev =
+                module->getAttrOfType<DenseI64ArrayAttr>("air.ctrl_bounds"))
+          all.append(prev.asArrayRef().begin(), prev.asArrayRef().end());
+        for (size_t i = 0; i + 3 < bounds.size(); i += 4) {
+          bool seen = false;
+          for (size_t j = 0; j + 3 < all.size() && !seen; j += 4)
+            seen = ArrayRef(all).slice(j, 4) == ArrayRef(bounds).slice(i, 4);
+          if (!seen)
+            all.append(bounds.begin() + i, bounds.begin() + i + 4);
+        }
+        module->setAttr("air.ctrl_bounds", DenseI64ArrayAttr::get(ctx, all));
+        m.func->setAttr("air.ctrl_table_words",
+                        b.getI64IntegerAttr(table.size()));
+      }
+    }
+  }
+
+  // Run-time repeat counts: the host keeps each within its task's count.
+  for (ShimTask &t : m.tasks) {
+    if (!t.dynRep && t.lenBound.empty())
+      continue;
+    SmallVector<int64_t> all;
+    if (auto prev = module->getAttrOfType<DenseI64ArrayAttr>("air.ctrl_bounds"))
+      all.append(prev.asArrayRef().begin(), prev.asArrayRef().end());
+    SmallVector<int64_t> e =
+        t.dynRep ? SmallVector<int64_t>{t.repArg, t.repScale, t.repAddend,
+                                        t.repeat + 1}
+                 : t.lenBound;
+    bool seen = false;
+    for (size_t j = 0; j + 3 < all.size() && !seen; j += 4)
+      seen = ArrayRef(all).slice(j, 4) == ArrayRef(e);
+    if (!seen)
+      all.append(e.begin(), e.end());
+    module->setAttr("air.ctrl_bounds", DenseI64ArrayAttr::get(ctx, all));
+  }
+
   if (emitFailure)
     return segName.str();
 
@@ -4912,6 +5210,7 @@ std::string Lowering::emit() {
     using Issued =
         SmallVector<std::pair<AIEX::DMAConfigureTaskForOp, ShimTask *>>;
     llvm::MapVector<Operation *, Issued> pending, outstanding;
+    Issued hostTasks; // host-issued tasks, written and not yet started
     std::set<std::pair<int, int>> tokenChannels;
     auto retire = [&](Issued &ts) {
       for (auto [task, t] : ts) {
@@ -4982,7 +5281,10 @@ std::string Lowering::emit() {
           bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
         bd.setBdIdAttr(b.getI32IntegerAttr(t.bdId));
         AIE::EndOp::create(b, loc);
-        pending[issueArm[t.issueId].getOperation()].push_back({task, &t});
+        if (t.hostIssued)
+          hostTasks.push_back({task, &t});
+        else
+          pending[issueArm[t.issueId].getOperation()].push_back({task, &t});
         taskOps.push_back(task);
         continue;
       }
@@ -5022,18 +5324,37 @@ std::string Lowering::emit() {
         AIEX::DMAAwaitTaskOp::create(b, loc, oldest.getResult());
         AIEX::DMAFreeTaskOp::create(b, loc, oldest.getResult());
       }
+      // A run-time repeat count: computed here, or in ELF output a parameter
+      // the host writes, at most the task's own count.
+      Value repVal;
+      if (t.dynRep && !outputElf) {
+        IRMapping tmap = smap;
+        Value n = *seqValue(t.dynRep, t.dynEnv, &b, tmap);
+        if (n.getType().isIndex())
+          n = arith::IndexCastOp::create(b, loc, b.getI32Type(), n);
+        else if (n.getType() != b.getI32Type())
+          n = arith::TruncIOp::create(b, loc, b.getI32Type(), n);
+        repVal = arith::SubIOp::create(
+            b, loc, n,
+            arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1)));
+      }
       auto task = AIEX::DMAConfigureTaskForOp::create(
           b, loc, idx, FlatSymbolRefAttr::get(ctx, m.shimAlloc[t.sub]), false,
-          static_cast<uint32_t>(t.repeat), Value());
+          repVal ? 0 : static_cast<uint32_t>(t.repeat), repVal);
       {
         OpBuilder::InsertionGuard g3(b);
         Block *tb = b.createBlock(&task.getBody());
         b.setInsertionPointToEnd(tb);
         SmallVector<AIE::BDDimLayoutAttr> dl;
         int64_t len = 1;
-        if (t.iteration)
+        // The iteration is the fourth dim: fewer BD dims are padded with
+        // ones.
+        if (t.iteration && !t.dynLen) {
           dl.push_back(AIE::BDDimLayoutAttr::get(ctx, t.iteration->size,
                                                  t.iteration->stride));
+          for (size_t i = t.bdDims.size(); i < 3; ++i)
+            dl.push_back(AIE::BDDimLayoutAttr::get(ctx, 1, 0));
+        }
         for (Dim d : t.bdDims) {
           dl.push_back(AIE::BDDimLayoutAttr::get(ctx, d.size, d.stride));
           len *= d.size;
@@ -5044,17 +5365,29 @@ std::string Lowering::emit() {
         if (t.isPut)
           if (auto id = m.pktId.find(t.sub); id != m.pktId.end())
             bd.setPacketAttr(AIE::PacketInfoAttr::get(ctx, 0, id->second));
+        // A run of run-time length: its outer dim is an iteration of the
+        // BD, not one of its dims.
+        if (t.iteration && t.dynLen)
+          bd.setIterationAttr(AIE::BDIterationAttr::get(
+              ctx, t.iteration->size, t.iteration->stride, 0));
         if (t.lenArg >= 0) {
           // The host writes the argument per run; firmware adds that many
           // units to the BD's length.
           std::string name = "__air_param_arglen_" + std::to_string(t.lenArg);
+          // An iterated BD keeps a length of at least one unit: the
+          // parameter adds one less.
+          int64_t base = t.lenBase;
+          if (t.iteration && base == 0) {
+            name += "_x1_m1";
+            base = t.lenUnit;
+          }
           if (!module.lookupSymbol(name)) {
             OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
             AIEX::ScratchpadParameterOp::create(
                 mb, loc, mb.getStringAttr(name), TypeAttr::get(mb.getI32Type()),
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
           }
-          bd.setStaticLenAttr(b.getI32IntegerAttr(t.lenBase));
+          bd.setStaticLenAttr(b.getI32IntegerAttr(base));
           bd.setLengthParameterAttr(FlatSymbolRefAttr::get(ctx, name));
           bd.setLengthUnitAttr(b.getI32IntegerAttr(t.lenUnit));
         } else if (t.dynLen) {
@@ -5107,9 +5440,92 @@ std::string Lowering::emit() {
         }
         AIE::EndOp::create(b, loc);
       }
-      AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      auto start = AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      if (t.dynRep && outputElf) {
+        int64_t c0 = t.repAddend - 1;
+        std::string name = "__air_param_argrep_" + std::to_string(t.repArg) +
+                           "_x" + std::to_string(t.repScale) + "_" +
+                           (c0 < 0 ? "m" : "p") +
+                           std::to_string(c0 < 0 ? -c0 : c0);
+        if (!module.lookupSymbol(name)) {
+          OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
+          AIEX::ScratchpadParameterOp::create(
+              mb, loc, mb.getStringAttr(name), TypeAttr::get(mb.getI32Type()),
+              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
+        start->setAttr("repeat_parameter", FlatSymbolRefAttr::get(ctx, name));
+      }
       q.push_back(task);
       taskOps.push_back(task);
+    }
+    // Host issues: each shim task's channel sends its token under the
+    // shim's controller id; a table entry per issue sets the length and
+    // queues the descriptor.
+    for (auto [task, t] : hostTasks) {
+      Port p = m.src.lookup(t->sub);
+      if (!tokenChannels.insert({p.col, p.ch}).second)
+        continue;
+      auto c = [&](int64_t v) -> Value {
+        return arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(v));
+      };
+      auto shim = tile(p.col, p.row);
+      int ctrlId = cast<AIE::PacketInfoAttr>(shim->getAttr("controller_id"))
+                       .assignedId();
+      uint32_t ctrl =
+          tm.getDmaControlAddress(p.col, p.row, p.ch, AIE::DMAChannelDir::MM2S);
+      AIEX::NpuMaskWrite32Op::create(b, loc, c(ctrl), c(ctrlId << 8), c(0x1F00),
+                                     nullptr, nullptr, nullptr);
+    }
+    for (auto &[id, hi] : m.hostIssues) {
+      constexpr int64_t entryWords = 6;
+      Value tbl = sb->getArgument(sb->getNumArguments() - 1);
+      auto task = AIEX::DMAConfigureTaskForOp::create(
+          b, loc, idx,
+          FlatSymbolRefAttr::get(ctx, "__air_ctrltab_" + std::to_string(id)),
+          false, 0, Value());
+      {
+        OpBuilder::InsertionGuard g3(b);
+        b.setInsertionPointToEnd(b.createBlock(&task.getBody()));
+        auto bd = AIE::DMABDOp::create(
+            b, loc, tbl, 0, entryWords,
+            AIE::BDDimLayoutArrayAttr::get(
+                ctx, {AIE::BDDimLayoutAttr::get(ctx, entryWords, 1)}));
+        // Entry (length - 1) of the issue's part of the table.
+        int64_t k = entryWords * hi.scale;
+        int64_t c0 = entryWords * (hi.addend - 1) + ctrlBase.lookup(id);
+        if (outputElf) {
+          std::string name = "__air_param_argoff_" + std::to_string(hi.arg) +
+                             "_x" + std::to_string(k) + "_" +
+                             (c0 < 0 ? "m" : "p") +
+                             std::to_string(c0 < 0 ? -c0 : c0);
+          if (!module.lookupSymbol(name)) {
+            OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
+            AIEX::ScratchpadParameterOp::create(
+                mb, loc, mb.getStringAttr(name), TypeAttr::get(mb.getI32Type()),
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+          }
+          bd.setOffsetParameterAttr(FlatSymbolRefAttr::get(ctx, name));
+        } else {
+          OpBuilder::InsertionGuard g4(b);
+          b.setInsertionPoint(task);
+          auto i64 = [&](int64_t v) -> Value {
+            return arith::ConstantOp::create(b, loc, b.getI64IntegerAttr(v));
+          };
+          Value x = sb->getArgument(hi.arg);
+          if (x.getType().isIndex())
+            x = arith::IndexCastOp::create(b, loc, b.getI64Type(), x);
+          else if (x.getType() != b.getI64Type())
+            x = arith::ExtSIOp::create(b, loc, b.getI64Type(), x);
+          Value off = arith::AddIOp::create(
+              b, loc, arith::MulIOp::create(b, loc, x, i64(k)), i64(c0));
+          off = arith::TruncIOp::create(b, loc, b.getI32Type(), off);
+          bd.getOffsetMutable().assign(off);
+          bd.removeStaticOffsetAttr();
+        }
+        AIE::EndOp::create(b, loc);
+      }
+      AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      AIEX::DMAFreeTaskOp::create(b, loc, task.getResult());
     }
     // Drains finish before the sequence ends; every task is freed.
     flush();
@@ -5127,6 +5543,7 @@ std::string Lowering::emit() {
     }
     for (auto &[lock, ts] : outstanding)
       retire(ts);
+    retire(hostTasks);
   }
   b.setInsertionPointToEnd(&dev.getRegion().front());
   AIE::EndOp::create(b, loc);
@@ -5731,6 +6148,10 @@ struct AIRToAIEDirectPass
       return signalPassFailure();
     }
     auto unsupported = [&](const std::string &why) {
+      module->removeAttr("air.ctrl_table");
+      module->removeAttr("air.ctrl_bounds");
+      for (auto f : module.getOps<func::FuncOp>())
+        f->removeAttr("air.ctrl_table_words");
       module->setAttr(kUnsupported,
                       StringAttr::get(module.getContext(),
                                       why + " [" + census(module) + "]"));
