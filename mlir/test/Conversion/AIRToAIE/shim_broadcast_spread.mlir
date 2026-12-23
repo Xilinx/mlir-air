@@ -195,3 +195,122 @@ module {
     return
   }
 }
+
+// -----
+
+// Column 0's shim tile has channels 2 and 3 pinned (@p2, @p3), column 1's has
+// one flow (@q1). The broadcast @x would take the least used tile, column 1's,
+// on channel 1, which a later broadcast in the same bucket (@y) is pinned to;
+// channels flows are pinned to are left free, so @x stays on column 0's tile
+// and @y gets channel 1 there.
+
+// CHECK-LABEL: aie.device(npu3)
+// CHECK-DAG: aie.shim_dma_allocation @air_p2(%[[S0:[a-z_0-9]+]], MM2S, 2)
+// CHECK-DAG: aie.shim_dma_allocation @air_x(%[[S0]], MM2S, 0)
+// CHECK-DAG: aie.shim_dma_allocation @air_y(%[[S0]], MM2S, 1)
+
+module {
+  air.channel @p2 [1] {air.shim_dma_channel = 2 : i32}
+  air.channel @p3 [1] {air.shim_dma_channel = 3 : i32}
+  air.channel @q1 [1]
+  air.channel @x [1, 1] {broadcast_shape = [1, 2]}
+  air.channel @y [1, 1] {air.shim_dma_channel = 1 : i32, broadcast_shape = [1, 2]}
+  air.channel @w [2]
+  func.func @f(%a: memref<4096xi32>) {
+    air.launch () in () args(%pa = %a) : memref<4096xi32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c128 = arith.constant 128 : index
+      %c256 = arith.constant 256 : index
+      %c384 = arith.constant 384 : index
+      %c512 = arith.constant 512 : index
+      air.channel.put @p2[%c0] (%pa[%c0] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @p3[%c0] (%pa[%c128] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @q1[%c0] (%pa[%c256] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @x[%c0, %c0] (%pa[%c384] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @y[%c0, %c0] (%pa[%c512] [%c128] [%c1]) : (memref<4096xi32>)
+      air.segment @seg {
+        %i0 = arith.constant 0 : index
+        %i1 = arith.constant 1 : index
+        %i2 = arith.constant 2 : index
+        %i128 = arith.constant 128 : index
+        %i256 = arith.constant 256 : index
+        %i384 = arith.constant 384 : index
+        %b0 = memref.alloc() {air.memtile_col = 0 : i32} : memref<640xi32, 1>
+        %b1 = memref.alloc() {air.memtile_col = 1 : i32} : memref<640xi32, 1>
+        air.channel.get @p2[%i0] (%b0[%i0] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @p3[%i0] (%b0[%i128] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @q1[%i0] (%b1[%i0] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @x[%i0, %i0] (%b0[%i256] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @x[%i0, %i1] (%b1[%i256] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @y[%i0, %i0] (%b0[%i384] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @y[%i0, %i1] (%b1[%i384] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.put @w[%i0] (%b0[] [] []) : (memref<640xi32, 1>)
+        air.channel.put @w[%i1] (%b1[] [] []) : (memref<640xi32, 1>)
+        air.herd @h tile (%tx, %ty) in (%sx = %i2, %sy = %i1) {
+          %l = memref.alloc() : memref<640xi32, 2>
+          air.channel.get @w[%tx] (%l[] [] []) : (memref<640xi32, 2>)
+          memref.dealloc %l : memref<640xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// The same with a flow to column 1's memtile pinned to channel 1 (@z): it
+// keeps channel 1 of column 1's shim tile.
+
+// CHECK-LABEL: aie.device(npu3)
+// CHECK-DAG: aie.shim_dma_allocation @air_q1(%[[S1:[a-z_0-9]+]], MM2S, 0)
+// CHECK-DAG: aie.shim_dma_allocation @air_z(%[[S1]], MM2S, 1)
+
+module {
+  air.channel @p2 [1] {air.shim_dma_channel = 2 : i32}
+  air.channel @p3 [1] {air.shim_dma_channel = 3 : i32}
+  air.channel @q1 [1]
+  air.channel @x [1, 1] {broadcast_shape = [1, 2]}
+  air.channel @z [1] {air.shim_dma_channel = 1 : i32}
+  air.channel @w [2]
+  func.func @f(%a: memref<4096xi32>) {
+    air.launch () in () args(%pa = %a) : memref<4096xi32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c128 = arith.constant 128 : index
+      %c256 = arith.constant 256 : index
+      %c384 = arith.constant 384 : index
+      %c512 = arith.constant 512 : index
+      air.channel.put @p2[%c0] (%pa[%c0] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @p3[%c0] (%pa[%c128] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @q1[%c0] (%pa[%c256] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @x[%c0, %c0] (%pa[%c384] [%c128] [%c1]) : (memref<4096xi32>)
+      air.channel.put @z[%c0] (%pa[%c512] [%c128] [%c1]) : (memref<4096xi32>)
+      air.segment @seg {
+        %i0 = arith.constant 0 : index
+        %i1 = arith.constant 1 : index
+        %i2 = arith.constant 2 : index
+        %i128 = arith.constant 128 : index
+        %i256 = arith.constant 256 : index
+        %i384 = arith.constant 384 : index
+        %b0 = memref.alloc() {air.memtile_col = 0 : i32} : memref<640xi32, 1>
+        %b1 = memref.alloc() {air.memtile_col = 1 : i32} : memref<640xi32, 1>
+        air.channel.get @p2[%i0] (%b0[%i0] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @p3[%i0] (%b0[%i128] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @q1[%i0] (%b1[%i0] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @x[%i0, %i0] (%b0[%i256] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @x[%i0, %i1] (%b1[%i256] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.get @z[%i0] (%b1[%i384] [%i128] [%i1]) : (memref<640xi32, 1>)
+        air.channel.put @w[%i0] (%b0[] [] []) : (memref<640xi32, 1>)
+        air.channel.put @w[%i1] (%b1[] [] []) : (memref<640xi32, 1>)
+        air.herd @h tile (%tx, %ty) in (%sx = %i2, %sy = %i1) {
+          %l = memref.alloc() : memref<640xi32, 2>
+          air.channel.get @w[%tx] (%l[] [] []) : (memref<640xi32, 2>)
+          memref.dealloc %l : memref<640xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}

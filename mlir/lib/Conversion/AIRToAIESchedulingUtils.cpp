@@ -3630,9 +3630,11 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   auto pinTaken = [&](AIE::LogicalTileOp lt) {
     return shimPin >= 0 && channelsUsedOn(lt).count(shimPin);
   };
-  // fewestFirst ranks by (channels used, distance) instead.
-  auto spreadShimLTO = [&](int fromCol, bool forPacket,
-                           bool fewestFirst = false) -> AIE::LogicalTileOp {
+  // fewestFirst ranks by (channels used, distance) instead. A tile whose next
+  // free channel is in `keepFree` is skipped.
+  auto spreadShimLTO =
+      [&](int fromCol, bool forPacket, bool fewestFirst = false,
+          const std::set<int> *keepFree = nullptr) -> AIE::LogicalTileOp {
     AIE::LogicalTileOp best = nullptr;
     std::pair<int, int> bestKey = {std::numeric_limits<int>::max(),
                                    std::numeric_limits<int>::max()};
@@ -3647,9 +3649,17 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
         continue;
       if (pinTaken(lt))
         continue;
-      int used = (int)channelsUsedOn(lt).size();
+      std::set<int> usedChans = channelsUsedOn(lt);
+      int used = (int)usedChans.size();
       if (used >= shimDmaChannels)
         continue;
+      if (keepFree) {
+        int next = 0;
+        while (usedChans.count(next))
+          next++;
+        if (keepFree->count(next))
+          continue;
+      }
       int ltCol = ltoBucketCol(lt);
       int dist = (ltCol < 0 || fromCol < 0) ? shimDmaChannels
                                             : std::abs(ltCol - fromCol);
@@ -3679,9 +3689,23 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   else if (auto t = dyn_cast_or_null<AIE::TileOp>(otherSideOp))
     toMemTiles = t.isMemTile();
   if (!tileLT && isBroadcastL3Put && toMemTiles && isMM2S.value() &&
-      !isPacketFlowOp && shimPin < 0)
+      !isPacketFlowOp && shimPin < 0) {
+    // A pinned flow takes its channel on whichever shim tile it goes to:
+    // leave the channels flows are pinned to free for them.
+    std::set<int> pinned;
+    if (auto module = memcpyOp->getParentOfType<ModuleOp>())
+      module.walk([&](air::ChannelOp decl) {
+        Attribute a = decl->getAttr(air::attrs::ShimDmaChannel);
+        if (auto i = dyn_cast_if_present<IntegerAttr>(a))
+          pinned.insert(i.getInt());
+        else if (auto pins = dyn_cast_if_present<ArrayAttr>(a))
+          for (Attribute e : pins)
+            if (auto i = dyn_cast<IntegerAttr>(e))
+              pinned.insert(i.getInt());
+      });
     tileLT = spreadShimLTO(bucketCol, /*forPacket=*/false,
-                           /*fewestFirst=*/true);
+                           /*fewestFirst=*/true, &pinned);
+  }
   if (!tileLT)
     walkBucketLTOs([&](AIE::LogicalTileOp lt) {
       auto used = channelsUsedOn(lt);
