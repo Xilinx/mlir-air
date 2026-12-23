@@ -230,7 +230,7 @@ def emit_rmsp(X, W, P, M, K, rmsp):
 
 
 def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192):
-    """The kernel (an air.api launch of 8 bodies); its objects come from kernel_objects(emb)."""
+    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb)."""
     sh = Shapes(seq, emb, hidden)
     S, E, H = seq, emb, hidden
     o, gu, d = sh.o, sh.gu, sh.d
@@ -355,7 +355,7 @@ def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192):
         def _():
             add(down, res1, out, False, "fadd")
 
-    return launch
+    return launch.build(target="npu2")
 
 
 def pack_weights(sh, wo, w_gate, w_up, w_down):
