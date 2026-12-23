@@ -2273,6 +2273,17 @@ std::optional<std::string> Lowering::analyzeL2() {
       return std::string("memtile access pattern not constant");
     if (hasZeroStride(*p))
       return std::string("memtile BD with a stride-0 dim");
+    // A buffer an earlier pass shrank to one tile (air.shrinkage) keeps the
+    // offsets of the buffer it was cut from where a loop sets them: past
+    // its end, the pattern stands at its start, as with air-to-aie.
+    if (auto sh = a->getAttrOfType<BoolAttr>("air.shrinkage");
+        sh && sh.getValue()) {
+      int64_t n = cast<MemRefType>(a.getType()).getNumElements();
+      Pattern at0 = *p;
+      at0.offset = 0;
+      if (!within(*p, n) && within(at0, n))
+        p = at0;
+    }
     auto s = subOf(in.op, in.env, in.seg);
     if (!s)
       return std::string("memtile subchannel index not constant");
@@ -2342,6 +2353,13 @@ std::optional<std::string> Lowering::analyzeL2() {
       lb.chain = true;
       continue;
     }
+    // Filled once and sent more times than a lock counts, on one channel
+    // each way, with no re-feed count: as air-to-aie's circular BDs do, a
+    // fill per send, the stream bringing each.
+    if (lb.fills == 1 && lb.drains > (int)tm.getMaxLockValue() &&
+        subsOf[b].first.size() == 1 && subsOf[b].second.size() == 1 &&
+        air::getRefeedCount(lb.alloc.getOperation()) <= 1)
+      lb.drains = 1;
     lb.fillPairs = lb.fills > 1 && (subsOf[b].first.size() > 1 ||
                                     lb.fills > (int)tm.getMaxLockValue());
     lb.drainPairs = lb.drains > 1 && (subsOf[b].second.size() > 1 ||
