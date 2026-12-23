@@ -59,6 +59,7 @@ from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 import moe_block  # noqa: E402
 
@@ -116,12 +117,8 @@ def build_module():
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("ab_router", "ab_zero"), k_("ab_router", "ab_mvm", [i32, i32])
-    ab_act = k_("ab_router", "ab_activate")
-    r_zero, r_mvm = k_("ab_router", "router_zero"), k_(
-        "ab_router", "router_mvm", [i32, i32]
-    )
-    r_topk = k_("router", "router_topk", [i32])
+    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
+    ab_act = k_("gdn_prep", "ab_activate")
     gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     dn = k_("gate", "dn_norm_rhv")
     z_rd, gsilu = k_("gate", "z_round", [i32]), k_("gate", "gate_silu", [i32])
@@ -309,10 +306,11 @@ def build_module():
                         @h.body
                         def _(tx):
                             p = h.private()
-                            x = air.alloc([D], bf16, scope=p)
+                            x = air.alloc([D], bf16, scope=p, vector=16)
                             adt = air.alloc([4 * NV], bf16, scope=p)
-                            blk = air.alloc([CB * RB], bf16, scope=p)
+                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
                             ab = air.alloc([2 * NV], f32, scope=p)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             to_ab.get(x)
                             ab_w.get(blk)
                             adt[:] = blk[0 : 4 * NV]
@@ -323,13 +321,13 @@ def build_module():
                                     ab_mvm(blk, x, ab, rb, cb)
                             ab_act(ab, adt)
                             ab_sh[:] = ab[:]
-                            lg = air.alloc([E], f32, scope=p)
+                            lg = air.alloc([E], f32, scope=p, vector=16)
                             to_ab.get(x)
-                            r_zero(lg)
+                            MR.router_zero(lg)
                             for rb in air.sequential(0, NRB_R):
                                 for cb in air.sequential(0, NCB_X):
                                     ab_w.get(blk)
-                                    r_mvm(blk, x, lg, rb, cb)
+                                    MR.router_mvm(blk, x, lg, xs, rb, cb)
                             logits[:] = lg[:]
 
                     with air.herd([range(1)], name="conv", shape=(1,), at=CONV_AT) as h:
@@ -405,19 +403,17 @@ def build_module():
                             gsilu(on, z, on, DV)
                             to_asm.put(on)
 
-                    with air.herd(
-                        [range(1)], name="router", shape=(1,), at=ROUTER_AT
-                    ) as h:
+                    with DL.herd("router", ROUTER_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            lg = air.alloc([E], f32, scope=p)
-                            idx = air.alloc([16], i32, scope=p)
-                            sc = air.alloc([16], f32, scope=p)
+                            lg = air.alloc([E], f32, scope=p, vector=16)
+                            idx = air.alloc([16], i32, scope=p, vector=16)
+                            sc = air.alloc([16], f32, scope=p, vector=16)
                             go = air.alloc([16], f32, scope=p)
                             lg[:] = logits[:]
-                            r_topk(lg, idx, sc, 0)
+                            MR.router_topk(lg, idx, sc, MR.TopkScratch(p, E), 0)
                             scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
@@ -571,13 +567,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in (
-        "gdn_prep",
-        "gdn_decode",
-        "gate",
-        "ab_router",
-        "router",
-    ):
+    for k in ("gdn_prep", "gdn_decode", "gate"):
         common.compile_kernel(k)
 
     from reference import Reference, rmsnorm, t

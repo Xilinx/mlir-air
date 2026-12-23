@@ -63,6 +63,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from rms_core import rms_apply, rms_inv  # noqa: E402
 from rope import rope_weights  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
@@ -111,7 +112,6 @@ def build_module(waves, maxl):
     ab_zero2 = k_("gdn_prep2", "ab_zero2")
     ab_mvm2 = k_("gdn_prep2", "ab_mvm2", [i32, i32, i32])
     ab_act2 = k_("gdn_prep2", "ab_activate2")
-    r_slot = k_("router", "router_slot", [i32, i32, i32])
     gstep = k_("gdn_decode2", "gdn_step_ho", [i32, i32, i32])
     z_rd2 = k_("gate2", "z_round2", [i32, i32])
     dn = k_("gate2", "dn_norm_rhv")
@@ -652,7 +652,7 @@ def build_module(waves, maxl):
                             idx = air.alloc([16], i32, scope=p)
 
                             def issue(j):
-                                r_slot(idx, 8, lbase, j)
+                                MR.router_slot(idx, 8, lbase, j)
                                 arr.put_weights(
                                     lambda i, hh: [WD[idx[8], i, hh, :, :, :]]
                                 )
@@ -744,7 +744,7 @@ def layer_weights2(w, l):
 
 def compile_all(maxl):
     """Kernels and the verify ELF (one wave), here."""
-    for k in ("gdn_prep2", "gdn_decode2", "gate2", "router"):
+    for k in ("gdn_prep2", "gdn_decode2", "gate2"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)
