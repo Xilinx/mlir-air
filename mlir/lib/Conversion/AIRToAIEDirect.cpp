@@ -774,6 +774,10 @@ struct L2Buf {
   /// air.refeed_count): a chain of locks, fill k passing the buffer on to
   /// fill k + 1 and the last to the sends.
   bool chain = false;
+  /// Filled and never sent (a sink): each filling subchannel runs on a lock
+  /// of its own that its BD takes and gives back; their number.
+  bool sink = false;
+  unsigned sinkSubs = 0;
   int mem = -1; // memtile column
 };
 
@@ -876,6 +880,8 @@ struct Model {
   struct Herd {
     air::HerdOp op;
     unsigned inst = 0;
+    /// Runs per launch run: the trips of a segment loop it is in.
+    int64_t reps = 1;
     int64_t cols = 1, rows = 1, col = 0, row = 0;
     /// Index-typed herd arguments, with their values.
     SmallVector<std::pair<Value, int64_t>> args;
@@ -1738,6 +1744,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
   SmallVector<air::HerdOp> herds;
   if (m.loneHerd)
     herds.push_back(m.loneHerd);
+  llvm::DenseMap<Operation *, int64_t> herdReps;
   for (Operation &op : m.segment ? m.segment.getBody().front().getOperations()
                                  : m.launch.getBody().front().getOperations()) {
     if (!m.segment)
@@ -1745,6 +1752,20 @@ std::optional<std::string> Lowering::analyzeStructure() {
     if (auto h = dyn_cast<air::HerdOp>(op)) {
       herds.push_back(h);
       continue;
+    }
+    // A herd in a segment loop runs once a trip; the loop's index means
+    // nothing to it.
+    if (auto f = dyn_cast<scf::ForOp>(op)) {
+      for (auto h : f.getBody()->getOps<air::HerdOp>()) {
+        auto trips = air::getStaticScfForTripCountAsInt(f);
+        if (!trips || *trips < 1 ||
+            llvm::any_of(f.getInductionVar().getUsers(), [&](Operation *u) {
+              return h->isAncestor(u) || u == h.getOperation();
+            }))
+          return std::string("herd in a segment loop");
+        herds.push_back(h);
+        herdReps[h] = *trips;
+      }
     }
     if (auto e = dyn_cast<air::ExecuteOp>(op)) {
       for (Operation &in : e.getBody().without_terminator())
@@ -1775,7 +1796,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
   if (herds.empty())
     return std::string("segment without a herd");
   WalkResult nested = segOp->walk([&](air::HerdOp h) {
-    return h->getParentOp() == segOp || h == m.loneHerd
+    return h->getParentOp() == segOp || h == m.loneHerd || herdReps.count(h)
                ? WalkResult::advance()
                : WalkResult::interrupt();
   });
@@ -1785,6 +1806,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
   for (air::HerdOp h : herds) {
     Model::Herd mh;
     mh.op = h;
+    mh.reps = herdReps.lookup(h) ? herdReps.lookup(h) : 1;
     auto sizes = h.getSizeOperands();
     auto c = constIndex(sizes[0]), r = constIndex(sizes[1]);
     if (!c || !r)
@@ -2110,8 +2132,23 @@ std::optional<std::string> Lowering::analyzeL2() {
   // A buffer is used in rounds: f fills, then d drains, repeated.
   for (auto [b, seq] : llvm::enumerate(useSeq)) {
     size_t f = seq.find('d');
-    if (f == std::string::npos || f == 0)
-      return std::string("memtile buffer without both a fill and a drain");
+    // Only filled: the data goes nowhere, as with air-to-aie.
+    if (f == std::string::npos) {
+      L2Buf &lb = m.l2bufs[b];
+      lb.sink = true;
+      lb.fills = seq.size();
+      lb.sinkSubs = subsOf[b].first.size();
+      continue;
+    }
+    if (f == 0) {
+      std::string subs;
+      for (auto &k : subsOf[b].first)
+        subs += " <@" + k.getKey().str();
+      for (auto &k : subsOf[b].second)
+        subs += " >@" + k.getKey().str();
+      return "memtile buffer without both a fill and a drain (" + seq + subs +
+             ")";
+    }
     size_t round = seq.find('f', f);
     if (round == std::string::npos)
       round = seq.size();
@@ -3846,7 +3883,8 @@ std::optional<std::string> Lowering::place() {
       for (unsigned b : bufs) {
         L2Buf &lb = m.l2bufs[b];
         u.locks +=
-            lb.chain
+            lb.sink ? lb.sinkSubs
+            : lb.chain
                 ? lb.fills + 1
                 : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
       }
@@ -4192,12 +4230,17 @@ std::string Lowering::emit() {
   struct BufPairs {
     Value buf;
     SmallVector<Value> prod, cons;
+    llvm::StringMap<Value> sinkLock; // a sink's lock per filling subchannel
   };
   SmallVector<BufPairs> l2;
   for (L2Buf &lb : m.l2bufs) {
     AIE::TileOp t = tile(lb.mem, memRow);
     BufPairs bp;
     bp.buf = buffer(t, cast<MemRefType>(lb.alloc.getType()));
+    if (lb.sink) {
+      l2.push_back(bp);
+      continue;
+    }
     if (lb.chain) {
       for (int i = 0; i <= lb.fills; ++i)
         bp.prod.push_back(lock(t, i ? 0 : lb.drains));
@@ -4240,7 +4283,13 @@ std::string Lowering::emit() {
       bool ownPairs = e.fill ? lb.fillPairs : lb.drainPairs;
       SmallVector<Value> &mine = e.fill ? bp.prod : bp.cons;
       SmallVector<Value> &theirs = e.fill ? bp.cons : bp.prod;
-      if (lb.chain) {
+      if (lb.sink) {
+        // Each fill takes its lock and gives it back: nothing waits for it.
+        Value &l = bp.sinkLock[e.sub];
+        if (!l)
+          l = lock(tile(lb.mem, memRow), 1);
+        c.bds.push_back({l, 1, bp.buf, l, 1, o.second});
+      } else if (lb.chain) {
         int f = lb.fills, d = lb.drains;
         if (e.fill)
           c.bds.push_back(
@@ -4842,10 +4891,23 @@ std::string Lowering::emit() {
             AIE::UseLockOp::create(b, loc, l, AIE::LockAction::Release, n);
       }
     };
-    cloneBlock(herd.getBody().front(), body);
+    // The herd body runs once per launch iteration (times its runs in a
+    // segment loop); without the endless loop the core runs it that often.
+    if (!emitWhileLoop && m.herds[c.herd].reps > 1) {
+      b.setInsertionPointToEnd(body);
+      auto reps = scf::ForOp::create(
+          b, loc, arith::ConstantIndexOp::create(b, loc, 0),
+          arith::ConstantIndexOp::create(b, loc, m.herds[c.herd].reps),
+          arith::ConstantIndexOp::create(b, loc, 1));
+      Block *rb = reps.getBody();
+      rb->getTerminator()->erase();
+      cloneBlock(herd.getBody().front(), rb);
+      b.setInsertionPointToEnd(rb);
+      scf::YieldOp::create(b, loc);
+    } else {
+      cloneBlock(herd.getBody().front(), body);
+    }
     b.setInsertionPointToEnd(body);
-    // The herd body runs once per launch iteration; without the endless loop
-    // the core runs it once.
     if (emitWhileLoop)
       cf::BranchOp::create(b, loc, body);
     else
