@@ -5755,6 +5755,17 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       seq.walk([&](scf::ForOp f) { loops.push_back(f); }); // innermost first
       for (auto f : loops) {
         auto trips = f.getStaticTripCount();
+        // A loop whose count folded to zero (once an outer loop is unrolled:
+        // a causal attention's blocks before the diagonal, in its first
+        // program) runs no trip: its results are its initial values.
+        // (loopUnrollFull leaves such a loop in place, and it would be found
+        // again on every round.)
+        if (trips && trips->isZero()) {
+          f.replaceAllUsesWith(f.getInitArgs());
+          f.erase();
+          changed = true;
+          break;
+        }
         auto name = f->getAttrOfType<IntegerAttr>("air.feed_loop");
         if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
             !freesUnawaited(f) || (name && rolled.contains(name.getInt())))
