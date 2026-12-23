@@ -352,6 +352,11 @@ def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
            "(stack_size).">,
     Option<"clEmitWhileLoop", "emit-while-loop", "bool", /*default=*/"true",
            "Run each core's herd body in an endless loop; otherwise once.">,
+    Option<"clCoalesceShimDma", "coalesce-shim-dma", "bool",
+           /*default=*/"false",
+           "Merge consecutive contiguous host transfers of a launch that "
+           "keeps its shim DMA order (air.preserve_shim_dma_order) on one "
+           "subchannel into one.">,
   ];
 }
 

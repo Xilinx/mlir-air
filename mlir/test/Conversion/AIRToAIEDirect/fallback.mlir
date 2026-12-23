@@ -1,10 +1,10 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2' | FileCheck %s
 
-// A construct the pass does not lower (here a module-level global) leaves the
-// module as it was, with the reason as an attribute; aircc then takes the
-// other lowering.
+// A construct the pass does not lower (here a second function, without a
+// launch) leaves the module as it was, with the reason as an attribute;
+// aircc then takes the other lowering.
 
-// CHECK: module attributes {air.direct_unsupported = "module-level op memref.global
+// CHECK: module attributes {air.direct_unsupported = "function without a launch
 // CHECK-NOT: aie.device
 // CHECK: air.launch
 // CHECK: air.segment @seg
@@ -12,7 +12,9 @@
 
 module {
   air.channel @In [1]
-  memref.global "private" @table : memref<4xi32> = dense<0>
+  func.func @g() {
+    return
+  }
   air.channel @ToCore [1, 1]
   air.channel @FromCore [1, 1]
   air.channel @Out [1]

@@ -827,6 +827,10 @@ struct Model {
   llvm::DenseMap<std::pair<unsigned, Operation *>, Pattern> cascadeRun;
   /// The level of each subchannel's sending and receiving ends.
   llvm::MapVector<StringRef, Level> sendLevel, recvLevel;
+  /// npu_mmio channels: the constant each sends.
+  llvm::StringMap<DenseElementsAttr> mmioData;
+  /// Core buffers that start with a constant: the constant.
+  llvm::DenseMap<Operation *, DenseElementsAttr> initOf;
   /// Transfers cores start, by issue id: the issues.
   llvm::MapVector<int64_t, SmallVector<air::ChannelIssueOp>> coreIssues;
 };
@@ -1377,6 +1381,12 @@ public:
             return it->second;
     return air::herdBufferHasCrossCoreDependence(h, opnd);
   }
+  /// The function runs several launches: a device runs each in turn, so the
+  /// sequence is named after the device.
+  bool ranByMain = false;
+  /// Merge consecutive contiguous host transfers of a launch that keeps its
+  /// shim DMA order (as air-to-aie's coalesce-shim-dma does).
+  bool coalesce = false;
   /// Set when emit() made a device that cannot be used, with the reason.
   std::optional<std::string> emitFailure;
   /// The sequence runs the launch more than once: a core reports when it
@@ -1429,9 +1439,36 @@ std::optional<std::string> Lowering::analyzeStructure() {
     if (ch.getChannelType() != "npu_dma_stream" &&
         ch.getChannelType() != "dma_stream" &&
         ch.getChannelType() != "npu_dma_packet" &&
-        ch.getChannelType() != "npu_cascade")
+        ch.getChannelType() != "npu_cascade" &&
+        ch.getChannelType() != "npu_mmio")
       return "channel type " + ch.getChannelType().str();
     chanDecl[ch.getSymName()] = ch;
+  }
+  // An npu_mmio channel: the host sends a constant, which the core's
+  // buffer starts with; nothing moves at run time.
+  {
+    bool bad = false;
+    m.launch.walk([&](air::ChannelInterface op) {
+      auto d = chanDecl.lookup(op.getChanName());
+      if (!d || d.getChannelType() != "npu_mmio")
+        return;
+      if (isa<air::ChannelGetOp>(op.getOperation())) {
+        bad |= levelOf(op) != Level::L1;
+        return;
+      }
+      auto gg = op.getMemref().getDefiningOp<memref::GetGlobalOp>();
+      auto g = gg ? module.lookupSymbol<memref::GlobalOp>(gg.getNameAttr())
+                  : memref::GlobalOp();
+      auto init =
+          g ? dyn_cast_if_present<DenseElementsAttr>(g.getInitialValueAttr())
+            : DenseElementsAttr();
+      if (levelOf(op) != Level::L3 || !init || !op.getMixedOffsets().empty())
+        bad = true;
+      else
+        m.mmioData[op.getChanName()] = init;
+    });
+    if (bad)
+      return std::string("npu_mmio channel not a host constant to a core");
   }
   {
     // Places: the host, a memtile (a column the program pins buffers to,
@@ -1471,7 +1508,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
     }
     if (isa<air::ChannelPutOp, air::ChannelGetOp, air::WaitAllOp,
             affine::AffineApplyOp, scf::ForOp, scf::ParallelOp,
-            air::LaunchTerminatorOp>(op) ||
+            air::LaunchTerminatorOp, memref::GetGlobalOp>(op) ||
         isa<arith::ArithDialect>(op.getDialect()))
       continue;
     // A branch computing values only (read where they are used).
@@ -2074,6 +2111,17 @@ std::optional<std::string> Lowering::analyzeCores() {
         });
         for (Operation *o : chOps) {
           auto op = cast<air::ChannelInterface>(o);
+          if (auto it = m.mmioData.find(op.getChanName());
+              it != m.mmioData.end()) {
+            auto a = allocOf(op.getMemref());
+            if (!a || !herd->isAncestor(a) ||
+                cast<MemRefType>(a.getType()).getNumElements() !=
+                    it->second.getNumElements() ||
+                !op.getMixedOffsets().empty())
+              return std::string("npu_mmio receive not of a whole buffer");
+            m.initOf[a] = it->second;
+            continue;
+          }
           auto s = subOf(op, c.env, H.inst);
           if (!s)
             return std::string("core subchannel index not constant");
@@ -2850,7 +2898,7 @@ std::optional<std::string> Lowering::analyzeShim() {
       };
   SmallVector<std::pair<air::ChannelInterface, Env>> sites;
   m.launch.getBody().walk([&](air::ChannelInterface op) {
-    if (err || levelOf(op) != Level::L3)
+    if (err || levelOf(op) != Level::L3 || m.mmioData.count(op.getChanName()))
       return;
     if (isCascade(op)) {
       err = "cascade channel at the host";
@@ -3018,6 +3066,62 @@ std::optional<std::string> Lowering::analyzeShim() {
           return std::string("host transfer waits for a later one");
         p.after.push_back(gi);
       }
+    }
+  }
+  // Coalescing: a transfer that runs right after another of its subchannel,
+  // from where it ended, in the same launch iteration, joins it. Only plain
+  // one-run transfers no ordering names.
+  if (coalesce && m.launch->hasAttr("air.preserve_shim_dma_order")) {
+    llvm::DenseSet<unsigned> ordered;
+    for (ShimTask &t : m.tasks)
+      for (unsigned g : t.after)
+        ordered.insert(g);
+    // A run of contiguous elements: its length, else 0.
+    auto runOf = [](const ShimTask &t) -> int64_t {
+      int64_t n = 1;
+      for (int i = (int)t.bdDims.size() - 1; i >= 0; --i) {
+        if (t.bdDims[i].stride != n)
+          return 0;
+        n *= t.bdDims[i].size;
+      }
+      return n;
+    };
+    auto plain = [&](unsigned i) {
+      ShimTask &t = m.tasks[i];
+      return !t.phantom && t.issueId < 0 && !t.dynLen && t.dynOff.empty() &&
+             t.offArg < 0 && !t.iteration && t.repeat == 0 && runOf(t) &&
+             t.after.empty() && !ordered.contains(i);
+    };
+    llvm::StringMap<unsigned> last; // subchannel -> its last task
+    SmallVector<bool> gone(m.tasks.size(), false);
+    for (unsigned i = 0; i < m.tasks.size(); ++i) {
+      ShimTask &t = m.tasks[i];
+      auto it = last.find(t.sub);
+      if (it != last.end() && plain(i) && plain(it->second)) {
+        ShimTask &h = m.tasks[it->second];
+        int64_t a = runOf(h), c = runOf(t);
+        if (h.argIndex == t.argIndex && h.isPut == t.isPut &&
+            h.firstIteration == t.firstIteration && h.offset + a == t.offset) {
+          // One linear run, which the shim BD takes as its length.
+          h.bdDims = {Dim{a + c, 1}};
+          gone[i] = true;
+          continue;
+        }
+      }
+      last[t.sub] = i;
+    }
+    if (llvm::is_contained(gone, true)) {
+      SmallVector<int> newIdx(m.tasks.size(), -1);
+      std::vector<ShimTask> kept;
+      for (unsigned i = 0; i < m.tasks.size(); ++i)
+        if (!gone[i]) {
+          newIdx[i] = kept.size();
+          kept.push_back(std::move(m.tasks[i]));
+        }
+      for (ShimTask &t : kept)
+        for (unsigned &g : t.after)
+          g = newIdx[g];
+      m.tasks = std::move(kept);
     }
   }
   return std::nullopt;
@@ -3781,6 +3885,14 @@ std::string Lowering::emit() {
         own.getDefiningOp()->erase();
       l1Buf[ci][x] = l1Buf[ci][y];
     }
+    // Buffers an npu_mmio channel fills with a constant.
+    for (auto [a, init] : m.initOf)
+      if (Value buf = l1Buf[ci].lookup(a)) {
+        auto ty = cast<MemRefType>(buf.getType());
+        cast<AIE::BufferOp>(buf.getDefiningOp())
+            .setInitialValueAttr(init.reshape(
+                RankedTensorType::get(ty.getShape(), ty.getElementType())));
+      }
     // A herd's own L1 operand: its rings name the operand's alloc.
     for (auto [arg, opnd] : m.herds[c.herd].l1)
       if (auto a = allocOf(opnd); a && !sharedL1.count(opnd))
@@ -4187,8 +4299,9 @@ std::string Lowering::emit() {
           auto n = cast<air::ChannelIssueOp>(b.clone(op, map));
           n.getAsyncDependenciesMutable().clear();
         } else if (auto get = dyn_cast<air::ChannelGetOp>(op)) {
-          AIE::UseLockOp::create(b, loc, consOf[get],
-                                 AIE::LockAction::AcquireGreaterEqual, 1);
+          if (!m.mmioData.count(get.getChanName()))
+            AIE::UseLockOp::create(b, loc, consOf[get],
+                                   AIE::LockAction::AcquireGreaterEqual, 1);
         } else if (auto put = dyn_cast<air::ChannelPutOp>(op)) {
           AIE::UseLockOp::create(b, loc, consOf[put], AIE::LockAction::Release,
                                  sends[put]);
@@ -4373,8 +4486,9 @@ std::string Lowering::emit() {
   // Runtime sequence.
   {
     // A full ELF runs the device's sequence from a device named main.
-    std::string seqName = outputElf ? (segName.getValue() + "_sequence").str()
-                                    : m.func.getSymName().str();
+    std::string seqName = outputElf || ranByMain
+                              ? (segName.getValue() + "_sequence").str()
+                              : m.func.getSymName().str();
     auto seq = AIE::RuntimeSequenceOp::create(
         b, loc, b.getStringAttr(seqName), nullptr, nullptr, nullptr, nullptr);
     OpBuilder::InsertionGuard g(b);
@@ -4937,6 +5051,7 @@ struct AIRToAIEDirectPass
         Lowering l(module, launches[fi], dev, false, clStackSize,
                    clEmitWhileLoop, /*shared=*/true);
         l.res = r;
+        l.coalesce = clCoalesceShimDma;
         if (auto why = l.analyze())
           return "function " + funcs[fi].getSymName().str() + ": " + *why;
         l.emit();
@@ -5120,6 +5235,7 @@ struct AIRToAIEDirectPass
       Lowering l(module, inst, dev, clOutputElf, clStackSize, clEmitWhileLoop,
                  /*shared=*/true);
       l.reruns = true;
+      l.coalesce = clCoalesceShimDma;
       l.crossCoreHint = hint;
       if (auto r = l.analyze()) {
         inst.erase();
@@ -5200,7 +5316,7 @@ struct AIRToAIEDirectPass
       if (!f.isExternal())
         funcs.push_back(f);
     for (Operation &op : module.getBody()->getOperations())
-      if (!isa<func::FuncOp, air::ChannelOp>(op))
+      if (!isa<func::FuncOp, air::ChannelOp, memref::GlobalOp>(op))
         return unsupported("module-level op " +
                            op.getName().getStringRef().str());
     if (funcs.empty())
@@ -5232,6 +5348,9 @@ struct AIRToAIEDirectPass
         ch.erase();
       for (auto f : llvm::make_early_inc_range(module.getOps<func::FuncOp>()))
         f.erase();
+      for (auto g :
+           llvm::make_early_inc_range(module.getOps<memref::GlobalOp>()))
+        g.erase();
     };
     // Several functions: one device they share, a runtime sequence each.
     if (funcs.size() > 1) {
@@ -5247,7 +5366,7 @@ struct AIRToAIEDirectPass
     }
     func::FuncOp fn = funcs.front();
     for (Operation &op : module.getBody()->getOperations())
-      if (!isa<func::FuncOp, air::ChannelOp>(op))
+      if (!isa<func::FuncOp, air::ChannelOp, memref::GlobalOp>(op))
         return unsupported("module-level op " +
                            op.getName().getStringRef().str());
     SmallVector<air::LaunchOp> launches;
@@ -5280,16 +5399,16 @@ struct AIRToAIEDirectPass
     }
     if (launches.empty() && !loop)
       return unsupported("no air.launch");
-    // Several launches run one after another, each its own device; only a
-    // full ELF has a device that runs them in turn.
-    if (launches.size() > 1 && !clOutputElf)
-      return unsupported("several launches outside ELF output");
+    // Several launches run one after another, each its own device, run in
+    // turn by a device of the function's sequence.
     SmallVector<std::unique_ptr<Lowering>> ls;
     for (auto [i, l] : llvm::enumerate(loop ? ArrayRef<air::LaunchOp>()
                                             : ArrayRef(launches))) {
       ls.push_back(std::make_unique<Lowering>(module, l, *dev, clOutputElf,
                                               clStackSize, clEmitWhileLoop));
       ls.back()->defaultSegName = "segment_" + std::to_string(i);
+      ls.back()->ranByMain = launches.size() > 1;
+      ls.back()->coalesce = clCoalesceShimDma;
       if (auto reason = ls.back()->analyze())
         return unsupported(launches.size() > 1
                                ? "launch " + std::to_string(i) + ": " + *reason
@@ -5336,11 +5455,14 @@ struct AIRToAIEDirectPass
       }
     }
     Location loc = fn.getLoc();
-    if (clOutputElf) {
+    if (clOutputElf || launches.size() > 1) {
       OpBuilder b(ctx);
       b.setInsertionPointToEnd(module.getBody());
-      auto mainDev =
-          AIE::DeviceOp::create(b, loc, *dev, "main", FlatSymbolRefAttr());
+      // (in a full ELF named main; else the default device)
+      auto mainDev = AIE::DeviceOp::create(
+          b, loc, AIE::AIEDeviceAttr::get(ctx, *dev),
+          clOutputElf ? b.getStringAttr("main") : StringAttr(),
+          FlatSymbolRefAttr());
       Block *mb = b.createBlock(&mainDev.getRegion());
       b.setInsertionPointToStart(mb);
       auto mainSeq = AIE::RuntimeSequenceOp::create(
@@ -5368,6 +5490,8 @@ struct AIRToAIEDirectPass
       ch.erase();
     for (auto f : llvm::make_early_inc_range(module.getOps<func::FuncOp>()))
       f.erase();
+    for (auto g : llvm::make_early_inc_range(module.getOps<memref::GlobalOp>()))
+      g.erase();
   }
 };
 
