@@ -62,10 +62,11 @@ def analyse(path, value):
         return errs[0][:160]
     out, cur = {}, None
     for line in v.stdout.splitlines():
-        m = re.match(r"^@(\w+):.*?(\d+) race\(s\)", line)
+        m = re.match(r"^@(\w+):.*?(\d+) race\(s\)(?:, (\d+) problem\(s\))?", line)
         if m:
             cur = m.group(1)
-            out[cur] = [False, int(m.group(2)), 0, False, []]
+            # Problems inside single events (an out-of-bounds DMA, ...) are errors too.
+            out[cur] = [False, int(m.group(2)), int(m.group(3) or 0), False, []]
         elif cur and line.startswith("  branches reached"):
             out[cur][4] = [
                 (n, int(k), [int(x) for x in rs.split(",") if x.strip()])

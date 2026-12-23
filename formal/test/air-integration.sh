@@ -38,7 +38,11 @@ semantic() {
   fi
   "$AIR_VEIR" reduce "$1" > "$TMP/r.mlir" || { echo "  [$2] FAIL: reduce"; return 1; }
   "$AIR_OPT" "$TMP/r.mlir" -o /dev/null || { echo "  [$2] FAIL: air-opt rejects the reduction"; return 1; }
-  echo "  [$2] reduction: $("$AIR_VEIR" check "$1" "$TMP/r.mlir")" || return 1
+  if out=$("$AIR_VEIR" check "$1" "$TMP/r.mlir"); then
+    echo "  [$2] reduction: $out"
+  else
+    echo "  [$2] FAIL reduction: $out"; return 1
+  fi
   "$AIR_OPT" "$1" -air-dependency-canonicalize $GENERIC > "$TMP/c.mlir" 2>/dev/null \
     || { echo "  [$2] air-dependency-canonicalize failed on it"; return 0; }
   if out=$("$AIR_VEIR" check "$1" "$TMP/c.mlir"); then

@@ -582,6 +582,7 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
       -- Compile the body until the provenance its iteration arguments carry is stable.
       let mut res := (#[], regs, nregs, #[], #[])
       let mut yields : Array Arg := #[]
+      let mut stable := false
       for _ in [0:8] do
         res ← compileStmts ctx (blockOps ctx body) regs nregs
         let (ys, yvs) ← yieldOf body res.2.1
@@ -589,8 +590,14 @@ partial def compileStmts (ctx : IRContext OpCode) (ops : Array OperationPtr)
         let es ← get
         let grow := (bargs.extract 1 bargs.size).zip yvs |>.filter fun (a, y) =>
           !(((es.ptrBufs[y]?).getD #[]).all ((es.ptrBufs[a]?).getD #[]).contains)
-        if grow.isEmpty then break
+        if grow.isEmpty then
+          stable := true
+          break
         for (a, y) in grow do setProv a ((es.ptrBufs[y]?).getD #[])
+      -- A body compiled with provenance still growing could miss an access: refuse it.
+      unless stable do
+        throw "core: the buffers an scf.for's iteration arguments point to did not stabilize \
+          within 8 compilations of its body"
       let (stmts, regs', nregs', rs, ws) := res
       regs := regs'
       nregs := nregs'

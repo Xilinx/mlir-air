@@ -117,10 +117,9 @@ def check_file(air_opt, path, data, tmp, report):
     elif run([air_opt, red, "-o", os.devnull]).returncode != 0:
         fail("air-opt rejects the reduction")
     else:
-        c = run([AIR_VEIR, "check", path, red])
-        for f, ls in per_func(c.stdout).items():
-            if not ls[0].startswith("OK"):
-                fail(f"@{f}: C5 model reduction", " | ".join(ls))
+        check_verdicts(
+            run([AIR_VEIR, "check", path, red]), runs, "C5 model reduction", fail
+        )
 
     # C5: AIR's own pass.
     cxx = os.path.join(tmp, "c.mlir")
@@ -128,13 +127,27 @@ def check_file(air_opt, path, data, tmp, report):
     if p.returncode != 0:
         fail("air-dependency-canonicalize failed", p.stderr.strip()[:300])
     else:
-        c = run([AIR_VEIR, "check", path, cxx])
-        if not c.stdout.strip():
-            fail("air-veir check on the C++ output failed", c.stderr.strip()[:300])
-        for f, ls in per_func(c.stdout).items():
-            if not ls[0].startswith("OK"):
-                fail(f"@{f}: C5 air-dependency-canonicalize", " | ".join(ls))
+        check_verdicts(
+            run([AIR_VEIR, "check", path, cxx]),
+            runs,
+            "C5 air-dependency-canonicalize",
+            fail,
+        )
     return ok
+
+
+def check_verdicts(c, funcs, label, fail):
+    """`air-veir check` succeeded and said OK for every function `run` reported."""
+    if c.returncode != 0:
+        fail(f"{label}: air-veir check failed", (c.stderr or c.stdout).strip()[:300])
+        return
+    verdicts = per_func(c.stdout)
+    for f in funcs:
+        ls = verdicts.get(f)
+        if not ls:
+            fail(f"@{f}: {label}: no verdict")
+        elif not ls[0].startswith("OK"):
+            fail(f"@{f}: {label}", " | ".join(ls))
 
 
 def main():
