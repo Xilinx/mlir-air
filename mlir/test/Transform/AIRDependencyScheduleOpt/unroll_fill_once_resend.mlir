@@ -340,3 +340,139 @@ module {
     return
   }
 }
+
+// -----
+
+// The sibling case with the second loop sending a view of the buffer: the
+// count is found on the buffer behind the view, and the loops stay rolled.
+// CHECK-LABEL: @refed_view_rolled
+// CHECK:       scf.for
+// CHECK-NEXT:    air.channel.put async {{.*}} @chan_v_out[]
+// CHECK:       scf.for
+// CHECK-NEXT:    air.channel.put async {{.*}} @chan_v_out[]
+
+module {
+  air.channel @chan_v_in [1]
+  air.channel @chan_v_out [1]
+  func.func @refed_view_rolled(%arg0: memref<4x64xi32>) {
+    %0 = air.launch async () in () args(%a = %arg0) : memref<4x64xi32> {
+      %p = air.channel.put async @chan_v_in[] (%a[] [] []) {id = 1 : i32} : (memref<4x64xi32>)
+      %1 = air.segment @seg_cls async {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c3 = arith.constant 3 : index
+        %c64 = arith.constant 64 : index
+        %t0, %buf = air.execute -> (memref<4x64xi32, 1 : i32>) {
+          %alloc = memref.alloc() {air.refeed_count = 5 : i32} : memref<4x64xi32, 1 : i32>
+          air.execute_terminator %alloc : memref<4x64xi32, 1 : i32>
+        }
+        %g = air.channel.get async [%t0] @chan_v_in[] (%buf[] [] []) {id = 2 : i32} : (memref<4x64xi32, 1 : i32>)
+        %ta = scf.for %iv = %c0 to %c2 step %c1 iter_args(%arg = %g) -> (!air.async.token) {
+          %q = air.channel.put async [%arg] @chan_v_out[] (%buf[%c0, %c0] [%c2, %c64] [%c64, %c1]) {id = 3 : i32} : (memref<4x64xi32, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %view = memref.subview %buf[0, 0] [4, 64] [1, 1] : memref<4x64xi32, 1 : i32> to memref<4x64xi32, strided<[64, 1]>, 1 : i32>
+        %tb = scf.for %iv = %c0 to %c3 step %c1 iter_args(%arg = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%arg] @chan_v_out[] (%view[] [] []) {id = 4 : i32} : (memref<4x64xi32, strided<[64, 1]>, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %t1 = air.execute [%tb] {
+          memref.dealloc %buf : memref<4x64xi32, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A send whose size changes with the loop is not one repeated BD: unrolled.
+// CHECK-LABEL: @refed_varying_size_unrolled
+// CHECK:       air.channel.put async {{.*}} @chan_s_out[] (%{{.*}}[%c0] [%c64] [%c1])
+// CHECK-NEXT:  air.channel.put async {{.*}} @chan_s_out[] (%{{.*}}[%c0] [%c128] [%c1])
+// CHECK-NEXT:  scf.for
+
+module {
+  air.channel @chan_s_in [1]
+  air.channel @chan_s_out [1]
+  func.func @refed_varying_size_unrolled(%arg0: memref<4x64xi32>) {
+    %0 = air.launch async () in () args(%a = %arg0) : memref<4x64xi32> {
+      %p = air.channel.put async @chan_s_in[] (%a[] [] []) {id = 1 : i32} : (memref<4x64xi32>)
+      %1 = air.segment @seg_cls async {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c3 = arith.constant 3 : index
+        %c64 = arith.constant 64 : index
+        %t0, %buf = air.execute -> (memref<4x64xi32, 1 : i32>) {
+          %alloc = memref.alloc() {air.refeed_count = 5 : i32} : memref<4x64xi32, 1 : i32>
+          air.execute_terminator %alloc : memref<4x64xi32, 1 : i32>
+        }
+        %g = air.channel.get async [%t0] @chan_s_in[] (%buf[] [] []) {id = 2 : i32} : (memref<4x64xi32, 1 : i32>)
+        %ta = scf.for %iv = %c0 to %c2 step %c1 iter_args(%arg = %g) -> (!air.async.token) {
+          %rows = arith.addi %iv, %c1 : index
+          %q = air.channel.put async [%arg] @chan_s_out[] (%buf[%c0, %c0] [%rows, %c64] [%c64, %c1]) {id = 3 : i32} : (memref<4x64xi32, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %tb = scf.for %iv = %c0 to %c3 step %c1 iter_args(%arg = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%arg] @chan_s_out[] (%buf[] [] []) {id = 4 : i32} : (memref<4x64xi32, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %t1 = air.execute [%tb] {
+          memref.dealloc %buf : memref<4x64xi32, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Two loops of the same trips sending slices of one counted buffer on one
+// channel: both rolled, their sends would fold into one task taking them in
+// turn (A, B, A, B). One of them is unrolled, so the two keep different counts
+// and go out A, A, B, B (refeed_equal_trip_siblings.mlir in AIRToAIE).
+// CHECK-LABEL: @refed_equal_trip_siblings_unrolled
+// CHECK:       scf.for
+// CHECK-NEXT:    air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[%c0] [%c128] [%c1])
+// CHECK:       scf.yield
+// CHECK-NEXT:  }
+// CHECK-NEXT:  air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[] [] [])
+// CHECK-NEXT:  air.channel.put async {{.*}} @chan_e_out[] (%{{.*}}[] [] [])
+
+module {
+  air.channel @chan_e_in [1]
+  air.channel @chan_e_out [1]
+  func.func @refed_equal_trip_siblings_unrolled(%arg0: memref<4x64xi32>) {
+    %0 = air.launch async () in () args(%a = %arg0) : memref<4x64xi32> {
+      %p = air.channel.put async @chan_e_in[] (%a[] [] []) {id = 1 : i32} : (memref<4x64xi32>)
+      %1 = air.segment @seg_cls async {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c3 = arith.constant 3 : index
+        %c64 = arith.constant 64 : index
+        %t0, %buf = air.execute -> (memref<4x64xi32, 1 : i32>) {
+          %alloc = memref.alloc() {air.refeed_count = 4 : i32} : memref<4x64xi32, 1 : i32>
+          air.execute_terminator %alloc : memref<4x64xi32, 1 : i32>
+        }
+        %g = air.channel.get async [%t0] @chan_e_in[] (%buf[] [] []) {id = 2 : i32} : (memref<4x64xi32, 1 : i32>)
+        %ta = scf.for %iv = %c0 to %c2 step %c1 iter_args(%arg = %g) -> (!air.async.token) {
+          %q = air.channel.put async [%arg] @chan_e_out[] (%buf[%c0, %c0] [%c2, %c64] [%c64, %c1]) {id = 3 : i32} : (memref<4x64xi32, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %tb = scf.for %iv = %c0 to %c2 step %c1 iter_args(%arg = %ta) -> (!air.async.token) {
+          %q = air.channel.put async [%arg] @chan_e_out[] (%buf[] [] []) {id = 4 : i32} : (memref<4x64xi32, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %t1 = air.execute [%tb] {
+          memref.dealloc %buf : memref<4x64xi32, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
