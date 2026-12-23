@@ -211,9 +211,12 @@ std::optional<int64_t> getStaticScfForTripCountAsInt(scf::ForOp for_op);
 std::optional<int64_t>
 getStaticAffineForTripCountAsInt(affine::AffineForOp for_op);
 
-// Multiplies static trip counts of every scf.for / affine.for strictly between
-// `inner` and `outer` in the parent-op chain. Returns nullopt if any such loop
-// has a non-static trip count; returns 1 if no loops sit between. With
+// How many times `inner` runs per run of `outer`'s body: the product of the
+// trip counts of every scf.for / affine.for strictly between them in the
+// parent-op chain, or, where a loop's bounds follow from the induction
+// variables of loops around it in that range (a triangular nest), the sum
+// over those loops' iterations. Returns nullopt if a loop's bounds depend on
+// anything else (a run-time value); returns 1 if no loops sit between. With
 // `strict`, any other op between them but an air.execute (which runs its body
 // once) or an scf.if (counted as if taken) makes the count unknown too.
 std::optional<int64_t> getStaticTripCountInRange(Operation *inner,
