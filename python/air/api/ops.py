@@ -521,12 +521,13 @@ def cast(x, dtype, signed=True):
 
     Two results of that sweep are worth knowing before using this:
 
-    * **A float result is rounded toward negative infinity, not to nearest.**
-      Converting to bf16 differs from numpy's round-half-to-even by up to one
-      ULP (2^-7 relative). That is not a property of this op -- a plain
-      ``c[:] = a[:] + b[:]`` on bf16 buffers differs from numpy the same way --
-      but an exact comparison against a numpy reference will fail on roughly
-      half of all inputs, so compare with a tolerance.
+    * **f32 -> bf16 rounds to nearest even on npu2.** aie-standard-lowering
+      runs a core that holds such a conversion with the rounding mode set to
+      conv_even, so the cast matches numpy bit for bit, ties included
+      (test/xrt/69_cast_f32_bf16_rne, in place on two views of one buffer).
+      The sweep this list comes from ran on npu1 before that, and saw
+      rounding toward negative infinity there; npu1 has not been measured
+      again.
     * **Narrowing between integer types is refused**, not supported-with-caveats.
       See ``_conversion_op`` below for the measurement.
 
