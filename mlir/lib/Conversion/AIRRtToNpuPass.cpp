@@ -32,6 +32,7 @@
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -6175,23 +6176,86 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             return {*hw, StringRef()};
           return {-1, cfg.getAlloc().getLeafReference().getValue()};
         };
+        // A task of this block awaited or freed in some arms of a branch: the
+        // branch, and which arms await it and which free it.
+        struct InArms {
+          Operation *branch;
+          llvm::SmallBitVector awaited, freed;
+        };
+        llvm::DenseMap<Operation *, InArms> inArms;
+        // A release of such a task after the branch may repeat, on the paths
+        // through some arms, what they did: a second free of a descriptor, or
+        // an await of a token already consumed or of a freed task. Release it
+        // instead at the end of each arm where it does not, so that every
+        // path releases it once. A free after arms that only awaited is the
+        // usual pair, and stays.
+        auto releaseInArms = [&](Operation *release,
+                                 AIEX::DMAConfigureTaskForOp cfg) {
+          auto it = inArms.find(cfg);
+          if (it == inArms.end() || !it->second.branch)
+            return false;
+          InArms &arms = it->second;
+          bool isAwait = isa<AIEX::DMAAwaitTaskOp>(release);
+          auto repeats = [&](unsigned i) {
+            return arms.freed[i] || (isAwait && arms.awaited[i]);
+          };
+          unsigned n = arms.branch->getNumRegions();
+          if (llvm::none_of(llvm::seq(0u, n), repeats))
+            return false;
+          for (auto [i, r] : llvm::enumerate(arms.branch->getRegions())) {
+            if (repeats(i))
+              continue;
+            if (r.empty()) {
+              // an scf.if without an else
+              OpBuilder b(r.getContext());
+              b.setInsertionPointToStart(&r.emplaceBlock());
+              scf::YieldOp::create(b, release->getLoc());
+            }
+            OpBuilder b(r.front().getTerminator());
+            b.clone(*release);
+            (isAwait ? arms.awaited : arms.freed).set(i);
+          }
+          stale.push_back(release);
+          return true;
+        };
         for (Operation &o : llvm::make_early_inc_range(*blk)) {
           // A task of this block awaited or freed in a nested region, on
           // some path only, can neither be counted as open here nor be
-          // awaited again: its token may be gone. Stop tracking it.
+          // awaited again: its token may be gone. Stop tracking it, and
+          // remember in which arms of a branch it was released.
           if (o.getNumRegions()) {
-            o.walk([&](Operation *n) {
-              Value task;
-              if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
-                task = aw.getTask();
-              else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(n))
-                task = fr.getTask();
-              auto cfg = task
-                             ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
-                             : AIEX::DMAConfigureTaskForOp();
-              if (cfg && cfg->getBlock() == blk)
+            bool branch = isa<scf::IfOp, scf::IndexSwitchOp>(o);
+            for (auto [i, r] : llvm::enumerate(o.getRegions()))
+              r.walk([&](Operation *n) {
+                Value task;
+                if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
+                  task = aw.getTask();
+                else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(n))
+                  task = fr.getTask();
+                auto cfg =
+                    task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                         : AIEX::DMAConfigureTaskForOp();
+                if (!cfg || cfg->getBlock() != blk)
+                  return;
+                // Released before the branch, on every path to it.
+                if (released.contains(cfg)) {
+                  stale.push_back(n);
+                  return;
+                }
                 llvm::erase(open[channelOf(cfg)], cfg);
-            });
+                unsigned arms = o.getNumRegions();
+                auto [it, fresh] =
+                    inArms.try_emplace(cfg, InArms{branch ? &o : nullptr,
+                                                   llvm::SmallBitVector(arms),
+                                                   llvm::SmallBitVector(arms)});
+                // Released in a loop, or in two branches: leave it.
+                if (!fresh && it->second.branch != &o)
+                  it->second.branch = nullptr;
+                if (it->second.branch)
+                  (isa<AIEX::DMAAwaitTaskOp>(n) ? it->second.awaited
+                                                : it->second.freed)
+                      .set(i);
+              });
             continue;
           }
           if (auto start = dyn_cast<AIEX::DMAStartTaskOp>(&o)) {
@@ -6215,7 +6279,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (auto free = dyn_cast<AIEX::DMAFreeTaskOp>(&o)) {
             auto cfg =
                 free.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
-            if (!cfg)
+            if (!cfg || releaseInArms(free, cfg))
               continue;
             if (released.contains(cfg)) {
               stale.push_back(free);
@@ -6231,7 +6295,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             continue;
           auto cfg =
               await.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
-          if (!cfg)
+          if (!cfg || releaseInArms(await, cfg))
             continue;
           if (released.contains(cfg)) {
             // Already awaited, or freed, in order further up.
