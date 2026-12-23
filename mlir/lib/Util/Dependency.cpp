@@ -3015,7 +3015,8 @@ public:
     if (region.empty())
       return;
     llvm::SmallPtrSet<Block *, 8> seen;
-    for (Block *block : llvm::ReversePostOrderTraversal<Block *>(&region.front())) {
+    for (Block *block :
+         llvm::ReversePostOrderTraversal<Block *>(&region.front())) {
       seen.insert(block);
       for (Operation &op : *block)
         analyze(&op);
@@ -3149,7 +3150,8 @@ void ScopeClaims::analyze(Operation *op) {
     }
     set(arg, initial);
     analyze(forOp.getRegion());
-    bool carried = known != carries.end() || yield == arg || waitsFor(yield, arg);
+    bool carried =
+        known != carries.end() || yield == arg || waitsFor(yield, arg);
     carries[op] = carried;
     if (carried) {
       set(forOp.getResult(*k), std::move(initial));
