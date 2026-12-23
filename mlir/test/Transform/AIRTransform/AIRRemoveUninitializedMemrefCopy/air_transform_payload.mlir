@@ -217,3 +217,65 @@ func.func @test_mixed_copy_types() {
   }
   return
 }
+
+// -----
+
+// A buffer filled before a loop and written back at the end of each trip (a
+// running max): the copy out of it reads the previous trip's value, not the
+// fill, so it stays.
+// CHECK-LABEL: @test_copy_of_loop_carried_buffer
+// CHECK: %[[M:.*]] = memref.alloc() : memref<8xf32, 2>
+// CHECK: scf.for
+// CHECK: %[[T:.*]] = memref.alloc() : memref<8xf32, 2>
+// CHECK-NOT: linalg.fill
+// CHECK: memref.copy %[[M]], %[[T]]
+// CHECK: memref.copy %[[T]], %[[M]]
+func.func @test_copy_of_loop_carried_buffer(%x: memref<8xf32, 2>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %ninf = arith.constant 0xFF800000 : f32
+  %m = memref.alloc() : memref<8xf32, 2>
+  linalg.fill ins(%ninf : f32) outs(%m : memref<8xf32, 2>)
+  scf.for %i = %c0 to %c4 step %c1 {
+    %t = memref.alloc() : memref<8xf32, 2>
+    memref.copy %m, %t : memref<8xf32, 2> to memref<8xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<8xf32, 2>) outs(%t : memref<8xf32, 2>) {
+    ^bb0(%in: f32, %out: f32):
+      %0 = arith.maxnumf %in, %out : f32
+      linalg.yield %0 : f32
+    }
+    memref.copy %t, %m : memref<8xf32, 2> to memref<8xf32, 2>
+  }
+  return
+}
+
+// -----
+
+// The same with the buffer allocated in the loop: each trip has a buffer of
+// its own, so the write after the copy does not reach it, and the copy becomes
+// a fill.
+// CHECK-LABEL: @test_copy_of_buffer_allocated_in_loop
+// CHECK: scf.for
+// CHECK: %[[T:.*]] = memref.alloc() : memref<8xf32, 2>
+// CHECK-NOT: memref.copy %{{.*}}, %[[T]]
+// CHECK: linalg.fill ins(%{{.*}} : f32) outs(%[[T]] : memref<8xf32, 2>)
+func.func @test_copy_of_buffer_allocated_in_loop(%x: memref<8xf32, 2>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %ninf = arith.constant 0xFF800000 : f32
+  scf.for %i = %c0 to %c4 step %c1 {
+    %m = memref.alloc() : memref<8xf32, 2>
+    linalg.fill ins(%ninf : f32) outs(%m : memref<8xf32, 2>)
+    %t = memref.alloc() : memref<8xf32, 2>
+    memref.copy %m, %t : memref<8xf32, 2> to memref<8xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<8xf32, 2>) outs(%t : memref<8xf32, 2>) {
+    ^bb0(%in: f32, %out: f32):
+      %0 = arith.maxnumf %in, %out : f32
+      linalg.yield %0 : f32
+    }
+    memref.copy %t, %m : memref<8xf32, 2> to memref<8xf32, 2>
+  }
+  return
+}
