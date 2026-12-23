@@ -202,6 +202,28 @@ std::optional<int64_t> evalIndex(Value v, const Env &env) {
       return std::nullopt;
     return evalIndex(*c ? sel.getTrueValue() : sel.getFalseValue(), env);
   }
+  // A branch's result: what the block it takes yields.
+  if (isa<scf::IfOp, scf::IndexSwitchOp>(d)) {
+    Block *blk = nullptr;
+    if (auto i = dyn_cast<scf::IfOp>(d)) {
+      auto c = evalIndex(i.getCondition(), env);
+      if (!c)
+        return std::nullopt;
+      blk = *c ? &i.getThenRegion().front() : &i.getElseRegion().front();
+    } else {
+      auto sw = cast<scf::IndexSwitchOp>(d);
+      auto x = evalIndex(sw.getArg(), env);
+      if (!x)
+        return std::nullopt;
+      blk = &sw.getDefaultRegion().front();
+      for (auto [c, r] : llvm::zip(sw.getCases(), sw.getCaseRegions()))
+        if (c == *x)
+          blk = &r.front();
+    }
+    return evalIndex(
+        blk->getTerminator()->getOperand(cast<OpResult>(v).getResultNumber()),
+        env);
+  }
   if (isa<arith::AndIOp, arith::OrIOp, arith::XOrIOp>(d)) {
     auto a = evalIndex(d->getOperand(0), env);
     auto b = evalIndex(d->getOperand(1), env);
@@ -644,6 +666,16 @@ struct L2Buf {
   /// Several fills (drains) on more than one channel: each gets its own lock
   /// pair, as a counting lock would let one channel take another's turn.
   bool fillPairs = false, drainPairs = false;
+  /// With pairs: the subchannels of that side, and the transfers each makes
+  /// a round. Each has a counting pair: its transfers run in order on its
+  /// channel.
+  SmallVector<std::pair<std::string, int>> pairs;
+  unsigned pairOf(StringRef sub) const {
+    for (auto [i, p] : llvm::enumerate(pairs))
+      if (p.first == sub)
+        return i;
+    return 0;
+  }
   /// Several fills and several sends (or one send repeated by
   /// air.refeed_count): a chain of locks, fill k passing the buffer on to
   /// fill k + 1 and the last to the sends.
@@ -1288,8 +1320,7 @@ private:
                  (tx != env.end() ? std::to_string(tx->second) : "?") + "_" +
                  (ty != env.end() ? std::to_string(ty->second) : "?");
       } else if (op->getParentOfType<air::SegmentOp>()) {
-        auto a = allocOf(op.getMemref());
-        s.from = "mem" + std::to_string(a ? memSender.lookup(a) : 0);
+        s.from = "mem" + memSenderTag(allocOf(op.getMemref()));
       } else {
         s.from = "host";
       }
@@ -1299,8 +1330,18 @@ private:
   /// Packet channels several places send on (the host, memtile buffers,
   /// cores).
   llvm::StringSet<> converging;
-  /// Memtile buffers that send on such channels, numbered.
+  /// A memtile buffer sending on such a channel: the column the program
+  /// pins it to (buffers there send on one channel, in turn, as with
+  /// air-to-aie), or the buffer.
   llvm::DenseMap<Operation *, unsigned> memSender;
+  std::string memSenderTag(memref::AllocOp a) {
+    if (!a)
+      return "";
+    if (auto pin = a->getAttrOfType<IntegerAttr>(air::attrs::MemtileCol))
+      return "c" + std::to_string(pin.getInt());
+    auto [it, fresh] = memSender.try_emplace(a, memSender.size());
+    return "b" + std::to_string(it->second);
+  }
 
   ModuleOp module;
   AIE::AIEDevice device;
@@ -1373,17 +1414,17 @@ std::optional<std::string> Lowering::analyzeStructure() {
     chanDecl[ch.getSymName()] = ch;
   }
   {
-    // Places: the host, a memtile buffer, a herd.
-    llvm::StringMap<llvm::SmallPtrSet<Operation *, 2>> places;
+    // Places: the host, a memtile (a column the program pins buffers to,
+    // or a buffer), a herd.
+    llvm::StringMap<llvm::StringSet<>> places;
     m.launch.walk([&](air::ChannelPutOp op) {
-      Operation *place = op->getParentOfType<air::HerdOp>();
-      if (!place && op->getParentOfType<air::SegmentOp>()) {
-        place = allocOf(op.getMemref());
-        if (place && !memSender.count(place))
-          memSender[place] = memSender.size();
-      }
-      if (!place)
-        place = m.launch;
+      std::string place;
+      if (auto h = op->getParentOfType<air::HerdOp>())
+        place = "herd" + std::to_string((uintptr_t)h.getOperation());
+      else if (op->getParentOfType<air::SegmentOp>())
+        place = "mem" + memSenderTag(allocOf(op.getMemref()));
+      else
+        place = "host";
       places[op.getChanName()].insert(place);
     });
     for (auto &[name, ps] : places)
@@ -1412,6 +1453,16 @@ std::optional<std::string> Lowering::analyzeStructure() {
             affine::AffineApplyOp, scf::ForOp, scf::ParallelOp,
             air::LaunchTerminatorOp>(op) ||
         isa<arith::ArithDialect>(op.getDialect()))
+      continue;
+    // A branch computing values only (read where they are used).
+    if (isa<scf::IfOp, scf::IndexSwitchOp>(op) && op.getNumResults() &&
+        !op.walk([](Operation *o) {
+             return isa<arith::ArithDialect>(o->getDialect()) ||
+                            isa<scf::YieldOp, scf::IfOp, scf::IndexSwitchOp,
+                                affine::AffineApplyOp>(o)
+                        ? WalkResult::advance()
+                        : WalkResult::interrupt();
+           }).wasInterrupted())
       continue;
     return "launch body op " + op.getName().getStringRef().str();
   }
@@ -1877,6 +1928,21 @@ std::optional<std::string> Lowering::analyzeL2() {
                                     lb.fills > (int)tm.getMaxLockValue());
     lb.drainPairs = lb.drains > 1 && (subsOf[b].second.size() > 1 ||
                                       lb.drains > (int)tm.getMaxLockValue());
+  }
+  // Lock pairs, one per subchannel of the side that has several.
+  for (auto [b, lb] : llvm::enumerate(m.l2bufs)) {
+    if (!lb.fillPairs && !lb.drainPairs)
+      continue;
+    int rounds = useSeq[b].size() / (lb.fills + lb.drains);
+    for (auto &[ek, seq] : seqs) {
+      L2End &e = m.l2ends[ek];
+      if (e.fill != lb.fillPairs)
+        continue;
+      unsigned bi = b;
+      int n = llvm::count_if(seq, [&](const L2Op &o) { return o.first == bi; });
+      if (n)
+        lb.pairs.push_back({e.sub, n / std::max(rounds, 1)});
+    }
   }
   // A buffer whose alloc counts its sends a fill (air.refeed_count): the
   // sends the program shows, or one send standing for that many.
@@ -3062,10 +3128,8 @@ std::optional<std::string> Lowering::place() {
     unsigned n = 0;
     for (L2Op &o : e.ops) {
       L2Buf &lb = m.l2bufs[o.first];
-      if (e.fill && lb.drainPairs)
-        n += 2 * lb.drains - 1;
-      else if (!e.fill && lb.fillPairs)
-        n += 2 * lb.fills - 1;
+      if ((e.fill && lb.drainPairs) || (!e.fill && lb.fillPairs))
+        n += 2 * lb.pairs.size() - 1;
       else
         n += 1;
     }
@@ -3188,18 +3252,30 @@ std::optional<std::string> Lowering::place() {
       }
     }
     int pref = n ? (int)((sum + n / 2) / n) : m.herds.front().col;
+    // A column the program pins a buffer to (air.memtile_col) comes first.
+    SmallVector<int> order = byDistance(pref);
+    for (unsigned b : bufs)
+      if (auto pin = m.l2bufs[b].alloc->getAttrOfType<IntegerAttr>(
+              air::attrs::MemtileCol)) {
+        int pc = pin.getInt();
+        if (pc >= 0 && pc < cols && tm.isMemTile(pc, memRow)) {
+          llvm::erase(order, pc);
+          order.insert(order.begin(), pc);
+          break;
+        }
+      }
     bool placed = false;
-    for (int c : byDistance(pref)) {
+    for (int c : order) {
       MemUse u = mu[c];
       if (u.bytes + bytes > (int64_t)tm.getMemTileSize())
         continue;
       u.bytes += bytes;
       for (unsigned b : bufs) {
         L2Buf &lb = m.l2bufs[b];
-        u.locks += lb.chain ? lb.fills + 1
-                            : 2 * ((lb.fillPairs || lb.drainPairs)
-                                       ? std::max(lb.fills, lb.drains)
-                                       : 1);
+        u.locks +=
+            lb.chain
+                ? lb.fills + 1
+                : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
       }
       if (u.locks > tm.getNumLocks(c, memRow))
         continue;
@@ -3480,10 +3556,13 @@ std::string Lowering::emit() {
       l2.push_back(bp);
       continue;
     }
-    int n = (lb.fillPairs || lb.drainPairs) ? std::max(lb.fills, lb.drains) : 1;
-    int init = n > 1 ? 1 : lb.fills * lb.drains;
-    for (int i = 0; i < n; ++i) {
-      bp.prod.push_back(lock(t, init));
+    if (lb.fillPairs || lb.drainPairs) {
+      for (auto &[_, cnt] : lb.pairs) {
+        bp.prod.push_back(lock(t, cnt));
+        bp.cons.push_back(lock(t, 0));
+      }
+    } else {
+      bp.prod.push_back(lock(t, lb.fills * lb.drains));
       bp.cons.push_back(lock(t, 0));
     }
     l2.push_back(bp);
@@ -3511,17 +3590,20 @@ std::string Lowering::emit() {
         else
           c.bds.push_back({bp.prod[f], 1, bp.buf, bp.prod[0], 1, o.second});
       } else if (otherPairs) {
+        // Each pair's transfers of the round, then its credits back.
         int n = mine.size();
+        auto cnt = [&](int i) { return lb.pairs[i].second; };
         for (int i = 1; i < n; ++i)
-          c.bds.push_back({mine[i], 1, bp.buf, theirs[i], 0, empty});
-        c.bds.push_back({mine[0], 1, bp.buf, theirs[0], 1, o.second});
+          c.bds.push_back({mine[i], cnt(i), bp.buf, theirs[i], 0, empty});
+        c.bds.push_back({mine[0], cnt(0), bp.buf, theirs[0], cnt(0), o.second});
         for (int i = 1; i < n; ++i) {
-          DmaChain::Bd sync{mine[i], 1, bp.buf, theirs[i], 1, empty};
+          DmaChain::Bd sync{mine[i], cnt(i), bp.buf, theirs[i], cnt(i), empty};
           sync.acqDisabled = true;
           c.bds.push_back(sync);
         }
       } else if (ownPairs) {
-        c.bds.push_back({mine[o.k], 1, bp.buf, theirs[o.k], 1, o.second});
+        unsigned i = lb.pairOf(e.sub);
+        c.bds.push_back({mine[i], 1, bp.buf, theirs[i], 1, o.second});
       } else {
         int acqV = e.fill ? lb.drains : lb.fills;
         c.bds.push_back({mine[0], acqV, bp.buf, theirs[0], acqV, o.second});
