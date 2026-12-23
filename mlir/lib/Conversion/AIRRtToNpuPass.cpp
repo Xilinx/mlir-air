@@ -6212,9 +6212,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                                       /*withElseRegion=*/true);
           } else {
             auto sw = cast<scf::IndexSwitchOp>(arms.branch);
-            guard = scf::IndexSwitchOp::create(b, loc, TypeRange{},
-                                               sw.getArg(), sw.getCases(),
-                                               sw.getCases().size());
+            guard =
+                scf::IndexSwitchOp::create(b, loc, TypeRange{}, sw.getArg(),
+                                           sw.getCases(), sw.getCases().size());
             for (Region &r : guard->getRegions()) {
               OpBuilder rb(r.getContext());
               rb.setInsertionPointToStart(&r.emplaceBlock());
