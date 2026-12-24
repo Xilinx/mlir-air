@@ -3384,6 +3384,51 @@ dependencyCanonicalizer::toPositionString(std::vector<unsigned> position) {
   return output;
 }
 
+// Views that cover the whole buffer they are made from: an access through one
+// is an access of the same elements as through the buffer.
+static bool isWholeBufferView(Operation *op) {
+  return isa_and_present<memref::CollapseShapeOp, memref::ExpandShapeOp,
+                         memref::ReshapeOp, memref::CastOp>(op);
+}
+
+// Adds every other whole-buffer view of each memref in `memrefs`: the views it
+// was made from, and the views made from those. An op that accesses the
+// buffer through another view (a hierarchy op whose operand is a
+// collapse_shape of it, say) is a use of that view, not of the memref traced.
+// Views of part of the buffer (subview, ...) are not followed: they may not
+// overlap what the traced op accesses, and a dependency on an op that does not
+// can deadlock (a channel.get whose put is inside the hierarchy op).
+static void addViewAliases(SmallVector<air::partialMemref, 1> &memrefs) {
+  SmallVector<air::partialMemref, 1> views;
+  for (auto &m : memrefs) {
+    Value root = m.memrefValue;
+    while (isWholeBufferView(root.getDefiningOp()))
+      root = root.getDefiningOp()->getOperand(0);
+    llvm::SmallDenseSet<Value> aliases{root};
+    SmallVector<Value> worklist{root};
+    while (!worklist.empty()) {
+      Value current = worklist.pop_back_val();
+      for (OpOperand &use : current.getUses()) {
+        Operation *user = use.getOwner();
+        Value result;
+        // A view made in an air.execute and yielded by it: the execute's
+        // result is the view (result 0 is the token).
+        if (isa<air::ExecuteTerminatorOp>(user) &&
+            isWholeBufferView(current.getDefiningOp()))
+          result = user->getParentOp()->getResult(use.getOperandNumber() + 1);
+        else if (isWholeBufferView(user) && use.getOperandNumber() == 0)
+          result = user->getResult(0);
+        if (result && aliases.insert(result).second)
+          worklist.push_back(result);
+      }
+    }
+    for (Value alias : aliases)
+      if (alias != m.memrefValue)
+        views.push_back(air::partialMemref(alias));
+  }
+  llvm::append_range(memrefs, views);
+}
+
 // Re-trace ops which depend on air.hierarchy
 LogicalResult
 dependencyCanonicalizer::redoDepTraceIfDepOnHier(func::FuncOp func) {
@@ -3421,6 +3466,8 @@ dependencyCanonicalizer::redoDepTraceIfDepOnHier(func::FuncOp func) {
       }
     }
     if (hasDepToHier) {
+      addViewAliases(sink_op_memref_reads);
+      addViewAliases(sink_op_memref_writes);
       // Snapshot before erasing to avoid mutating OperandRange while iterating.
       for (auto dep : llvm::to_vector(dep_list)) {
         if (dep.getDefiningOp() &&
@@ -3480,6 +3527,8 @@ dependencyCanonicalizer::redoDepTraceIfDepOnHier(func::FuncOp func) {
     }
     if (herd_memref_reads.empty())
       continue;
+    addViewAliases(herd_memref_reads);
+    addViewAliases(herd_memref_writes);
 
     // Erase hierarchy deps and re-trace.
     for (auto dep : llvm::to_vector(dep_list)) {
