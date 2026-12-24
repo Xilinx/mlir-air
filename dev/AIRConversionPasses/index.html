@@ -1232,6 +1232,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#-air-l1-bank-placement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        -air-l1-bank-placement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#-air-linalg-to-func" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1489,6 +1500,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#-air-l1-bank-placement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        -air-l1-bank-placement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#-air-linalg-to-func" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1651,6 +1673,21 @@ insertSegment is set to true.</p>
 <p><strong>Options</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>-insert-segment : Option to insert an air.segment around the herd. 
 </code></pre></div>
+<h3 id="-air-l1-bank-placement"><code>-air-l1-bank-placement</code><a class="headerlink" href="#-air-l1-bank-placement" title="Permanent link">&para;</a></h3>
+<p><em>Keep the buffers a kernel accesses together in different L1 banks</em></p>
+<p>A core memory is split into banks (4 x 16 KB on AIE2P); two accesses to one
+bank in one cycle stall. A kernel declared with
+<code>air.spread_operands_across_banks</code> reads and writes the buffers it is
+passed together, so this pass places the L1 buffers of every core calling
+one: the buffers passed together by each such call share as few bank bytes
+as possible, then the layout ends as low as possible. Buffers may straddle
+a bank boundary, which aiecc's own bank-aware allocation does not do, and
+the other buffers of the tile are packed after them. Spreading can leave
+gaps the default packing would not, which a kernel whose accesses do not
+collide pays for and does not win back: it is the kernel's declaration that
+asks for it. The pass sets <code>address</code> on every buffer of those tiles and
+leaves tiles with fewer than two such buffers, more than seven, or a buffer
+already placed, alone.</p>
 <h3 id="-air-linalg-to-func"><code>-air-linalg-to-func</code><a class="headerlink" href="#-air-linalg-to-func" title="Permanent link">&para;</a></h3>
 <p><em>Convert the operations from the linalg dialect into the function calls</em></p>
 <p><strong>Options</strong></p>
