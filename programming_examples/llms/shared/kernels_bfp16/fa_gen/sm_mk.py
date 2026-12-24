@@ -17,9 +17,9 @@ O = sys.argv[1]
 os.makedirs(O, exist_ok=True)
 G = os.path.dirname(os.path.abspath(__file__))
 B = os.environ["PEANO_INSTALL_DIR"] + "/bin"
-KERNELS = ("smax", "smp", "resc", "zero", "merge", "cput", "cget", "swiglu")
+KERNELS = ("smax", "smp", "resc", "zero", "merge", "cput", "cget", "swiglu", "pk")
 # the flash attention functions (sm.s) and the gate|up GEMM's epilogue (swiglu.s), in objects of their own
-FA = "fa2_smax_asm,fa2_smp_asm,fa2_resc_asm,fa2_zero8k_asm,fa2_merge_asm,fa2_cput_asm,fa2_cget_asm,fa2_init_asm,fa2_mask_asm"
+FA = "fa2_smax_asm,fa2_smp_asm,fa2_resc_asm,fa2_zero8k_asm,fa2_merge_asm,fa2_cput_asm,fa2_cget_asm,fa2_init_asm,fa2_mask_asm,fa2_pk_asm"
 
 
 def asm(layout, tag):

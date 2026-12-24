@@ -1805,6 +1805,81 @@ def sim_swiglu(bundles, seed=0):
     )
 
 
+def pk_ops(B0=4, P=48):
+    """fa2_pk_asm(o, out): the finished O block (bf16 [qb][cb] 8 x 8 tiles) as the O GEMM's packed bfp16 A in out:
+    block (mi, k1, m1) is tile (mi * 2 + m1, k1), widened to f32 and converted. p0 / p1 walk the tiles of row blocks
+    mi * 2 / mi * 2 + 1 and skip the other's 8 tiles (m0 = 1024 B) after each row group; p2 is the stream. Tile j
+    of row group mi starts at B0 + mi * P + 3 j: loads at +0, +1, conversion at +8, push and flush at +12, +13
+    (three stream ops per tile)."""
+
+    def at(op, c):
+        op.at = max(0, c)
+        return op
+
+    def skip(p):
+        return Op(
+            "PADDA_pstm_nrm",
+            "padda [%s], m0" % p,
+            [(p, "ptr"), ("m0", "mod")],
+            [(p, "ptr_out")],
+            ("padd", p, 1024),
+        )
+
+    ops = [movxm("r26", 0), movxm("m0", 1024)]
+    for mi in range(4):
+        for j in range(16):
+            k1, m1 = divmod(j, 2)
+            s0 = B0 + mi * P + 3 * j
+            pt = "p0" if m1 == 0 else "p1"
+            d, ex = ("0", "ex0") if j % 2 == 0 else ("1", "ex2")
+            ops += [
+                at(vlda_conv("cml" + d, pt), s0),
+                at(vlda_conv("cmh" + d, pt), s0 + 1),
+            ]
+            ops += [
+                at(vconv_bfp(ex, "dm" + d), s0 + 8),
+                at(push(ex), s0 + 12),
+                at(flush(), s0 + 13),
+            ]
+            if mi < 3 and j == 14:
+                ops.append(at(skip("p0"), s0 + 2))
+            if mi < 3 and j == 15:
+                ops.append(at(skip("p1"), s0 + 2))
+    return ops
+
+
+def sim_pk(bundles, seed=0):
+    rng = np.random.default_rng(seed)
+    O = bf16_round(rng.standard_normal(4096).astype(np.float32))
+    mem = np.zeros(1 << 16, np.uint8)
+    mem[0x1000 : 0x1000 + 8192] = bf16_bytes(O)
+    sim = Sim(mem, {"p0": 0x1000, "p1": 0x1000 + 1024, "p2": 0x4000})
+    sim.run2(bundles)
+    t = O.reshape(8, 8, 64)  # [qb][cb][r c]
+    want = []
+    for mi in range(4):
+        for k1 in range(8):
+            for m1 in range(2):
+                e, m = bfp16_blocks(t[mi * 2 + m1, k1])
+                want.append(
+                    np.concatenate(
+                        [
+                            np.concatenate(
+                                [e[i : i + 1], m[i * 8 : i * 8 + 8].view(np.uint8)]
+                            )
+                            for i in range(8)
+                        ]
+                    )
+                )
+    want = np.concatenate(want)
+    got = mem[0x4000 : 0x4000 + 4608]
+    return (
+        []
+        if np.array_equal(got, want)
+        else ["blocks differ at %d bytes" % int(np.count_nonzero(got != want))]
+    )
+
+
 def kernels():
     """flat schedules of the kernels, with the hardware-loop setup (ls, le, lc) at the start"""
     out = {}
@@ -1817,6 +1892,7 @@ def kernels():
         ("cput", cput_ops, 8),
         ("cget", cget_ops, 8),
         ("swiglu", swiglu_ops, 48),
+        ("pk", pk_ops, 48),
     ):
         setup = lambda n: [
             movxm_lbl("ls", ".L%s_ls_UID" % name),
@@ -1883,6 +1959,7 @@ def main():
             ("init", sim_init(K["init"][0])),
             ("mask", sim_mask(K["mask"][0])),
             ("swiglu", sim_swiglu(K["swiglu"][0])),
+            ("pk", sim_pk(K["pk"][0])),
         ):
             print("sim", nm, "OK" if not errs else errs)
             ok &= not errs
@@ -1899,6 +1976,7 @@ def main():
                 "cput",
                 "cget",
                 "swiglu",
+                "pk",
             ):
                 f.write(
                     "\t.text\n\t.globl %s\n%s:\n" % (name, name)
@@ -1966,6 +2044,11 @@ def obj_func(name, key, nptr, bundles, lines):
 # through two pointers and the copy of r at cst + 256 B; fa2_smp_asm(s, ka, rep, rsb, cst, sp) reads S's halves at
 # s and s + 4096 B and rep at rep and rep + 512 B.
 ARGS = {
+    # fa2_pk_asm(o, out): row blocks mi * 2 and mi * 2 + 1 of o through two pointers, 1024 B apart
+    "fa2_pk_asm": (
+        2,
+        ["mov p2, p1", "mov p1, p0", "movxm m0, #1024", "padda [p1], m0"],
+    ),
     # swiglu_asm(c, m2): row group m2's gate tiles at c + m2 * 4096 (+ 16384 for m1 = 1), up tiles 2048 B on,
     # its blocks pushed from c + m2 * 1152
     "swiglu_asm": (
@@ -2035,6 +2118,7 @@ OBJ_KEYS = {
     "fa2_init_asm": "init",
     "fa2_mask_asm": "mask",
     "swiglu_asm": "swiglu",
+    "fa2_pk_asm": "pk",
 }
 
 
@@ -2050,6 +2134,7 @@ def asm_funcs(K, lines):
         ("fa2_init_asm", 1, K["init"][0], lines["init"]),
         ("fa2_mask_asm", 2, K["mask"][0], lines["mask"]),
         ("swiglu_asm", 5, K["swiglu"][0], lines["swiglu"]),
+        ("fa2_pk_asm", 3, K["pk"][0], lines["pk"]),
     ]
 
 

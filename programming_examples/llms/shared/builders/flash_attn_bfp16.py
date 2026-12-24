@@ -69,20 +69,6 @@ def merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv):
     rl[:] = rl[:] * inv[:]
 
 
-@air.function(minsize=True)
-def pack_o(o, out, stage):
-    """O ([qb][cb] 8 x 8 tiles) as the O GEMM's packed A in out: block (mi, k1, m1) is tile (mi * 2 + m1, k1)."""
-    tiles = o.reshape(4, 2, 8, 8, 8)
-    blocks = out.view_as(bfp16ebs8, [4, 8, 2])
-    for mi in air.sequential(4):
-        for k1 in air.sequential(8):
-            ops.encode_bfp16(
-                tiles[mi : mi + 1, :, k1 : k1 + 1, :, :].transpose(0, 2, 1, 3, 4),
-                blocks[mi : mi + 1, k1 : k1 + 1, :],
-                staging=stage,
-            )
-
-
 def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs)."""
     lq = lk = seq
@@ -209,7 +195,6 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                         # [0, 128): the row-sum vmac's ones rows (tile m1 has row m1 = 1); [128, 192): r copy
                         cst = air.alloc([192], bf16, scope=p)
                         mga = air.alloc([512], bf16, scope=p)  # the merge's scratch
-                        stage = air.alloc([2 * 64], bf16, scope=p)
                         # the merge's per-row values (max and sum from the cascade, factors, sum)
                         up_c, sp_c, up_s, rc, rl, st, inv = (
                             air.alloc([tq], bf16, scope=p, vector=32) for _ in range(7)
@@ -303,7 +288,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                     with north.otherwise():
                                         with ops.branch(ty == 0) as south:
                                             gp_c, _ = merge(j, True)
-                                            pack_o(gp_c, ka, stage)
+                                            f.pk(gp_c, ka)  # the packed O
                                             gp2l2.put(ka, indices=[tx, 0])
                                         with south.otherwise():
                                             gp_c, sp_c = merge(j, False)

@@ -22,6 +22,20 @@ import sys
 
 # def: (itinerary, slot, ops, byp, stages, mem)
 TABLE = {
+    "PADDA_pstm_nrm": (
+        "II_PADDA_pstm_nrm",
+        "lda",
+        {"ptr_out": 1, "ptr": 1, "mod": 1},
+        {},
+        [
+            ("AGUA__AGI_I", 0),
+            ("AGUA__AGU_C1", 0),
+            ("AGUA__AG_P", 0),
+            ("M_RA_PORT", 0),
+            ("AGUA__DM_AD_DEAD", 1),
+        ],
+        None,
+    ),
     "VLDA_dmx_lda_bm_pstm_nrm_imm": (
         "II_VLDA_dmx_lda_bm_pstm_nrm_imm",
         "lda",
