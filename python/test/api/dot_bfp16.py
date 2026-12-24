@@ -98,6 +98,47 @@ def no_staging():
     )
 
 
+def encode_transposed(rows, xq, w, acc):
+    # Each tile transposed: a block row is a column of the tile.
+    ops.encode_bfp16(w[0:4096].reshape(64, 8, 8), xq, staging=staging, transpose=True)
+
+
+# CHECK-LABEL: TEST: transpose
+# CHECK: scf.for {{.*}} to %c64
+# CHECK-COUNT-8: vector.transfer_read {{.*}} vector<8xbf16>
+# CHECK: vector.transpose {{.*}} [1, 0] : vector<8x8xbf16> to vector<8x8xbf16>
+# CHECK: vector.transfer_write {{.*}} vector<64xbf16>
+# CHECK: aievec.encode_bfp16_blocks {{.*}} {blocks = 64 : i64}
+@run
+def transpose():
+    print(build(encode_transposed))
+
+
+# CHECK-LABEL: TEST: transpose_no_staging
+# CHECK: ValueError: air.api.ops.encode_bfp16: transpose= gathers the tiles; pass staging= to gather them
+@run
+def transpose_no_staging():
+    build(
+        lambda rows, xq, w, acc: ops.encode_bfp16(
+            w[0:4096].reshape(64, 8, 8), xq, transpose=True
+        )
+    )
+
+
+# CHECK-LABEL: TEST: staging_shares_src
+# CHECK: ValueError: air.api.ops.encode_bfp16: staging is in src's own buffer; the gather would overwrite rows it has yet to read
+@run
+def staging_shares_src():
+    def body(rows, xq, w, acc):
+        raw = air.alloc([2 * 8192], i8, scope=scope)
+        src = raw.view_as(bf16, [64, 8, 8])
+        ops.encode_bfp16(
+            src, xq, staging=raw.view_as(bf16, [4096], at=8192), transpose=True
+        )
+
+    build(body)
+
+
 def contract(rows, xq, w, acc):
     # 2 loops x 2 n tiles x 2 m groups, the a blocks shared by both loops.
     ops.dot(
@@ -275,7 +316,7 @@ def three_groups_dot():
 
 
 # CHECK-LABEL: TEST: staging_is_src
-# CHECK: ValueError: air.api.ops.encode_bfp16: staging is src's own buffer; the gather would overwrite rows it has yet to read
+# CHECK: ValueError: air.api.ops.encode_bfp16: staging is in src's own buffer; the gather would overwrite rows it has yet to read
 @run
 def staging_is_src():
     build(

@@ -401,7 +401,8 @@ static SmallVector<int64_t> getUnitSlots(ArrayRef<Operation *> ops,
 // header for why adjacency in program order gates the merge.
 SmallVector<std::pair<int, llvm::SetVector<Operation *>>>
 air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
-                     llvm::DenseMap<Operation *, int64_t> *timesPerTrip) {
+                     llvm::DenseMap<Operation *, int64_t> *timesPerTrip,
+                     unsigned maxTasks, bool *tooManyTasks) {
   SmallVector<std::pair<int, llvm::SetVector<Operation *>>> repeatCounts;
   // Every transfer, before repeats are folded away below.
   const std::vector<Operation *> allOps = memcpy_ops;
@@ -560,6 +561,61 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
         if (++loopSiteCount[loop.getOperation()] >= 2)
           anySharedLoop = true;
     if (!anySharedLoop)
+      return false;
+    // A buffer moved only outside the loops that hold the rotation is not in
+    // it when it stays as it is through them: they read it (a core's weights
+    // before its loop, of the same shape as the loop's buffers), or nothing in
+    // them fills it and it is sent from them (a memtile's copy of those
+    // weights, received and sent once). A circular chain through it would wait
+    // for, or write, that buffer again after each turn. (A peeled first fill
+    // that the loops neither read nor send stays in the rotation.) Every
+    // transfer counts here, not only those left after folding repeats: a
+    // buffer moved again inside the loops is rotated.
+    llvm::DenseMap<Operation *, unsigned> allSites;
+    for (auto *op : allOps)
+      if (auto loop = op->getParentOfType<LoopLikeOpInterface>())
+        ++allSites[loop.getOperation()];
+    llvm::SmallVector<Operation *> sharedLoops;
+    llvm::DenseSet<Value> rotated;
+    for (auto *op : allOps)
+      if (auto loop = op->getParentOfType<LoopLikeOpInterface>())
+        if (allSites[loop.getOperation()] >= 2) {
+          if (auto ci = dyn_cast<air::ChannelInterface>(op))
+            rotated.insert(air::resolveBufferRoot(ci.getMemref()));
+          if (!llvm::is_contained(sharedLoops, loop.getOperation()))
+            sharedLoops.push_back(loop.getOperation());
+        }
+    auto inSharedLoop = [&](Operation *op) {
+      return llvm::any_of(sharedLoops,
+                          [&](Operation *l) { return l->isAncestor(op); });
+    };
+    // The users of the buffer `root`, through any view of it.
+    auto usersOf = [&](Value root) {
+      llvm::SmallDenseSet<Value> views;
+      air::collectBufferAliases(root, views);
+      SmallVector<Operation *> users;
+      for (Value v : views)
+        llvm::append_range(users, v.getUsers());
+      return users;
+    };
+    bool sends = isa<air::ChannelPutOp>(firstOp);
+    auto resident = [&](Value b) {
+      Value root = air::resolveBufferRoot(b);
+      if (rotated.contains(root))
+        return false;
+      bool read = false, filled = false, sent = false;
+      for (Operation *user : usersOf(root)) {
+        bool in = inSharedLoop(user);
+        if (isa<air::ChannelGetOp>(user))
+          filled |= in;
+        else if (isa<air::ChannelPutOp>(user))
+          sent |= !in;
+        else
+          read |= in;
+      }
+      return read || (!filled && (sends || sent));
+    };
+    if (llvm::any_of(uniqueBuffers, resident))
       return false;
     // Loops that run one after the other (isSequential): buffers rotated in
     // two of them (each loop's ping-pong pair) are two rotations taken in turn,
@@ -748,16 +804,44 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     // A core runs its loops one after the other, so there transfers repeated
     // by fixed loops share a task only within one loop: two loops with equal
     // trip counts run their transfers loop by loop, not interleaved trip by
-    // trip. (A segment's loops are asynchronous: the chain takes sibling
-    // loops' transfers in turn, as below.)
-    bool otherLoop =
-        rep > 0 && !n.runTime && n.fixedBelow != taskLoop && isSequential(o);
+    // trip. So do the loops resending a re-fed buffer, whose count takes its
+    // sends in program order. (Other loops of a segment are asynchronous: the
+    // chain takes sibling loops' transfers in turn, as below.)
+    bool otherLoop = rep > 0 && !n.runTime && n.fixedBelow != taskLoop &&
+                     (isSequential(o) || refed(o));
     if (repeatCounts.empty() || repeatCounts.back().first != rep || otherLoop)
       repeatCounts.emplace_back(rep, llvm::SetVector<Operation *>());
     taskLoop = n.runTime ? nullptr : n.fixedBelow;
     repeatCounts.back().second.insert(o);
   }
 
+  // The fixed loop whose body is the common region runs the transfers' tasks
+  // once a trip, in order. Each transfer's count above includes its trips; with
+  // one task that is the task's count, but several tasks of one trip are not
+  // one run of each: [A x4, B] x3 is not A x12, B x3. Take the loop out of the
+  // counts and repeat the trip's tasks.
+  Operation *owner = commonRegion->getParentOp();
+  std::optional<int64_t> trips;
+  if (auto f = dyn_cast_if_present<scf::ForOp>(owner))
+    trips = air::getStaticScfForTripCountAsInt(f);
+  else if (auto f = dyn_cast_if_present<affine::AffineForOp>(owner))
+    trips = air::getStaticAffineForTripCountAsInt(f);
+  if (repeatCounts.size() > 1 && trips && *trips > 1 &&
+      llvm::all_of(repeatCounts, [&](auto &t) {
+        return t.first >= 0 && (t.first + 1) % *trips == 0;
+      })) {
+    if (maxTasks && *trips * repeatCounts.size() > maxTasks) {
+      if (tooManyTasks)
+        *tooManyTasks = true;
+      return repeatCounts;
+    }
+    SmallVector<std::pair<int, llvm::SetVector<Operation *>>> trip;
+    for (auto &[rep, ops] : repeatCounts)
+      trip.emplace_back((rep + 1) / *trips - 1, ops);
+    repeatCounts.clear();
+    for (int64_t k = 0; k < *trips; k++)
+      repeatCounts.append(trip.begin(), trip.end());
+  }
   return repeatCounts;
 }
 
@@ -1526,6 +1610,46 @@ static bool isSameChannelFifo(air::MemcpyInterface a, air::MemcpyInterface b) {
   });
 }
 
+// Whether `send`, a send of a re-fed memtile buffer counted `n` sends a fill,
+// is made once on each trip of the static loops between it and the buffer's
+// fill: the fill is in a block around the send, and those loops' trips
+// multiply to n.
+static bool isSentOnceATrip(Operation *send, int64_t n) {
+  auto memcpy = dyn_cast<air::MemcpyInterface>(send);
+  if (!memcpy || !memcpy.getSrcMemref())
+    return false;
+  auto ty = dyn_cast<BaseMemRefType>(memcpy.getSrcMemref().getType());
+  if (!ty || !air::isL2(ty))
+    return false;
+  llvm::SmallDenseSet<Value> views;
+  air::collectBufferAliases(air::resolveBufferRoot(memcpy.getSrcMemref()),
+                            views);
+  Operation *fill = nullptr;
+  for (Value v : views)
+    for (Operation *user : v.getUsers())
+      if (auto get = dyn_cast<air::ChannelGetOp>(user))
+        if (views.contains(get.getDstMemref()) &&
+            get->getBlock()->findAncestorOpInBlock(*send))
+          fill = user;
+  if (!fill)
+    return false;
+  int64_t trips = 1;
+  for (Operation *op = send->getParentOp(); op && !op->isAncestor(fill);
+       op = op->getParentOp()) {
+    std::optional<int64_t> t;
+    if (auto f = dyn_cast<scf::ForOp>(op))
+      t = air::getStaticScfForTripCountAsInt(f);
+    else if (auto f = dyn_cast<affine::AffineForOp>(op))
+      t = air::getStaticAffineForTripCountAsInt(f);
+    else
+      continue;
+    if (!t)
+      return false;
+    trips *= *t;
+  }
+  return trips == n;
+}
+
 SmallVector<Operation *> air::getCircularChainBDs(
     ArrayRef<Operation *> ops, ArrayRef<Operation *> unit,
     llvm::function_ref<std::optional<int64_t>(Operation *)> sendsPerFill,
@@ -1545,6 +1669,14 @@ SmallVector<Operation *> air::getCircularChainBDs(
     }
     sends.push_back(*n);
   }
+  // A send of a re-fed memtile buffer made once on every trip of the loops
+  // between it and the buffer's fill (air-annotate-refeed counts those trips)
+  // goes out once a trip, in program order with the trip's other transfers:
+  // one BD, the chain's passes being the trips. Only a send whose count is not
+  // its loops' trips (a folded re-send loop) is several sends back to back.
+  for (size_t i = 0; i < unit.size(); i++)
+    if (sends[i] > 1 && isSentOnceATrip(unit[i], sends[i]))
+      sends[i] = 1;
   bool refed = llvm::any_of(sends, [](int64_t n) { return n != 1; });
   if (!refed && llvm::all_of(times, [](int64_t n) { return n == 1; }))
     return bds;
@@ -3630,7 +3762,11 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   auto pinTaken = [&](AIE::LogicalTileOp lt) {
     return shimPin >= 0 && channelsUsedOn(lt).count(shimPin);
   };
-  auto spreadShimLTO = [&](int fromCol, bool forPacket) -> AIE::LogicalTileOp {
+  // fewestFirst ranks by (channels used, distance) instead. A tile whose next
+  // free channel is in `keepFree` is skipped.
+  auto spreadShimLTO =
+      [&](int fromCol, bool forPacket, bool fewestFirst = false,
+          const std::set<int> *keepFree = nullptr) -> AIE::LogicalTileOp {
     AIE::LogicalTileOp best = nullptr;
     std::pair<int, int> bestKey = {std::numeric_limits<int>::max(),
                                    std::numeric_limits<int>::max()};
@@ -3645,13 +3781,22 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
         continue;
       if (pinTaken(lt))
         continue;
-      int used = (int)channelsUsedOn(lt).size();
+      std::set<int> usedChans = channelsUsedOn(lt);
+      int used = (int)usedChans.size();
       if (used >= shimDmaChannels)
         continue;
+      if (keepFree) {
+        int next = 0;
+        while (usedChans.count(next))
+          next++;
+        if (keepFree->count(next))
+          continue;
+      }
       int ltCol = ltoBucketCol(lt);
       int dist = (ltCol < 0 || fromCol < 0) ? shimDmaChannels
                                             : std::abs(ltCol - fromCol);
-      std::pair<int, int> key = {dist, used};
+      std::pair<int, int> key =
+          fewestFirst ? std::make_pair(used, dist) : std::make_pair(dist, used);
       if (key < bestKey) {
         best = lt;
         bestKey = key;
@@ -3663,6 +3808,36 @@ FailureOr<air::allocation_info_t> air::ShimDMAAllocator::allocNewDmaChannel(
   AIE::LogicalTileOp tileLT = nullptr;
   if (isPacketFlowOp && isHostReadback && shimPin < 0)
     tileLT = spreadShimLTO(col, /*forPacket=*/true);
+  // A broadcast out of DDR to memtiles, one a column, has no column of its own
+  // either: its bucket column is only its first destination's. Taking that
+  // bucket stacks every such broadcast on one shim tile next to the column's
+  // own flows, and they then share its bandwidth while the other shim tiles
+  // idle. Take the existing shim LTO with the fewest channels in use instead,
+  // the nearest on a tie. (A broadcast to cores may stay in one column, and
+  // keeps that column's shim.)
+  bool toMemTiles = false;
+  if (auto lt = dyn_cast_or_null<AIE::LogicalTileOp>(otherSideOp))
+    toMemTiles = lt.getTileType() == AIE::AIETileType::MemTile;
+  else if (auto t = dyn_cast_or_null<AIE::TileOp>(otherSideOp))
+    toMemTiles = t.isMemTile();
+  if (!tileLT && isBroadcastL3Put && toMemTiles && isMM2S.value() &&
+      !isPacketFlowOp && shimPin < 0) {
+    // A pinned flow takes its channel on whichever shim tile it goes to:
+    // leave the channels flows are pinned to free for them.
+    std::set<int> pinned;
+    if (auto module = memcpyOp->getParentOfType<ModuleOp>())
+      module.walk([&](air::ChannelOp decl) {
+        Attribute a = decl->getAttr(air::attrs::ShimDmaChannel);
+        if (auto i = dyn_cast_if_present<IntegerAttr>(a))
+          pinned.insert(i.getInt());
+        else if (auto pins = dyn_cast_if_present<ArrayAttr>(a))
+          for (Attribute e : pins)
+            if (auto i = dyn_cast<IntegerAttr>(e))
+              pinned.insert(i.getInt());
+      });
+    tileLT = spreadShimLTO(bucketCol, /*forPacket=*/false,
+                           /*fewestFirst=*/true, &pinned);
+  }
   if (!tileLT)
     walkBucketLTOs([&](AIE::LogicalTileOp lt) {
       auto used = channelsUsedOn(lt);

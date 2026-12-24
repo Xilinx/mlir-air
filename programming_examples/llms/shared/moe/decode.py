@@ -167,6 +167,7 @@ def router_core(
     dense_parts=None,
     turn_loop=False,
     topk=None,
+    minsize=False,
 ):
     """Each layer's dense weights, then its turns of experts, on the array's
     shim channels. The logits come from the router GEMV core's shared L1, or
@@ -178,7 +179,7 @@ def router_core(
     do not read. `turn_loop`: the turns as one runtime loop (one copy of
     their DMA issue code, for a core short of program memory). `topk(lg, idx,
     sc, a, b)` picks the experts; by default router.router_topk_at, rounding
-    downward."""
+    downward, built for size with `minsize`."""
     # the GLU core signals once between turns; the looped turns wait t times
     assert not turn_loop or turns <= 2, "turn_loop takes at most two turns"
     logits, scores, turn_go = l1
@@ -196,7 +197,7 @@ def router_core(
                 scratch = R.TopkScratch(p, n_experts)
 
                 def pick(lg, idx, sc, a, b):
-                    R.router_topk_at(lg, idx, sc, scratch, a, b)
+                    R.router_topk_at(lg, idx, sc, scratch, a, b, minsize)
 
             else:
                 pick = topk

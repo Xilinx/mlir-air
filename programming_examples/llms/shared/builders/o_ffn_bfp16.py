@@ -1,0 +1,228 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""O projection + residual + FFN with bfp16 GEMMs: one air.api kernel of 8 launches.
+
+  1. pack      attn [S][E] bf16              -> pa, the O GEMM's packed bfp16 A
+  2. O GEMM    pa x wo                        -> proj [S][E] bf16
+  3. add       proj + x                       -> res1
+  4. norm      RMSNorm(res1) * ffn_norm, packed -> pn (the normed activations are not written)
+  5-6. gate|up two GEMMs pn x [gate | up] (weights interleaved per 64 columns), each with an epilogue that writes
+               SiLU(gate) * up straight into ps, the down GEMM's packed bfp16 A (half of its K tiles each)
+  7. down GEMM ps x wd                        -> down [S][E] bf16
+  8. add       down + res1                    -> out [S * E]
+
+The GEMMs are matrix_multiplication/bfp16_generated_asm's design (A and B in bfp16ebs8, f32 accumulation in L1,
+generated AIE2P assembly microkernels); O and gate|up keep B in the memtiles with staggered columns, down streams A
+and B (its B slice of all K does not fit a memtile). Weights are packed on the host once (pack_weights).
+
+Args, in order: attn, wo, x, ffn_norm, wgu0, wgu1, wd (inputs), pa, proj, res1, pn, ps, down, out; with packed_attn
+the packed attention output pa first, no attn: pa, wo, x, ffn_norm, wgu0, wgu1, wd, proj, res1, pn, ps, down, out.
+"""
+
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+
+from air import api as air
+from air.api.types import bf16, i8
+
+from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
+from air_examples.llms.shared.builders.o_ffn_multi import _emit_add
+
+from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
+    PS,
+    emit_pack,
+    emit_rmsp,
+    externs,
+    rmsp_fits,
+    swiglu_epilogue,
+    kernel_objects,  # noqa: F401 (the callers build the objects through this module)
+)
+
+
+class Shapes:
+    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size H."""
+
+    def __init__(self, seq, emb, hidden):
+        self.S, self.E, self.H = seq, emb, hidden
+        assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 2048 == 0
+        assert rmsp_fits(emb)
+        self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
+        # each gate|up GEMM covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64
+        self.gu = bg.Config(seq, emb, hidden, tm=64, tn=128, nch=2)
+        self.d = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
+
+
+def tensors(sh, packed_attn=False):
+    """The kernel's tensors, in argument order (a namespace; attn is None with packed_attn)."""
+    from types import SimpleNamespace
+
+    S, E, H, o, gu, d = sh.S, sh.E, sh.H, sh.o, sh.gu, sh.d
+    t = SimpleNamespace(attn=None)
+    if packed_attn:
+        t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+    else:
+        t.attn = air.tensor([S, E], bf16, name="attn")
+    t.wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
+    t.x = air.tensor([S, E], bf16, name="x")
+    t.ffn_norm = air.tensor([E], bf16, name="ffn_norm")
+    t.wgu = [
+        air.tensor([gu.gn, gu.hn, gu.kt * gu.b_tile], i8, name=f"wgu{h}")
+        for h in range(2)
+    ]
+    t.wd = air.tensor([d.gn, d.hn, d.kt * d.b_tile], i8, name="wd")
+    if not packed_attn:
+        t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+    t.proj = air.tensor([S, E], bf16, name="proj")
+    t.res1 = air.tensor([S, E], bf16, name="res1")
+    t.pn = air.tensor([S * E * 9 // 8], i8, name="pn")
+    t.ps = air.tensor([S // 64, H // 64, PS], bf16, name="ps")
+    t.down = air.tensor([S, E], bf16, name="down")
+    t.out = air.tensor([S * E], bf16, name="out")
+    return t
+
+
+def bodies(launch, sh, t, k):
+    """Register the launch bodies on `launch`: tensors t (as `tensors`; the pack launch only when t.attn is set),
+    kernels k (bfp16_parts.externs)."""
+    S, E, H = sh.S, sh.E, sh.H
+    o, gu, d = sh.o, sh.gu, sh.d
+
+    def a_rows(P, cfg):
+        Pv = P.reshape(cfg.M // cfg.tm, cfg.kt, cfg.a_strip)
+        return lambda r: Pv[r : r + 1, :, :]
+
+    def add(a, b, dst, out_2d, name):
+        n = S * E
+        _emit_add(
+            a,
+            b,
+            dst,
+            n,
+            E,
+            n // 8,
+            bf16,
+            16,
+            8,
+            1,
+            out_2d,
+            name + "_seg",
+            name + "_herd",
+        )
+
+    if t.attn is not None:
+
+        @launch.body
+        def _():
+            emit_pack(t.attn, t.pa, S, E)
+
+    @launch.body
+    def _():
+        bg.emit(
+            o,
+            t.pa,
+            t.wo,
+            t.proj,
+            k.mm,
+            crow=True,
+            prefix="o",
+            a_row=a_rows(t.pa, o),
+        )
+
+    @launch.body
+    def _():
+        add(t.proj, t.x, t.res1, True, "radd")
+
+    @launch.body
+    def _():
+        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp")
+
+    def gate_up(h):
+        # N tile (g, x) of half h is SwiGLU column tile h * H / 128 + g * hn + x of ps
+        off = h * H // 128
+
+        def c_pass(g, xx, r):
+            c = off + g * gu.hn + xx
+            return t.ps[r * gu.hm : (r + 1) * gu.hm, c : c + 1, :]
+
+        def body():
+            bg.emit(
+                gu,
+                t.pn,
+                t.wgu[h],
+                t.ps,
+                k.mm,
+                prefix=f"gu{h}",
+                a_row=a_rows(t.pn, gu),
+                c_pass=c_pass,
+                epi=swiglu_epilogue(k.swiglu),
+                c_out=PS,
+            )
+
+        return body
+
+    for h in range(2):
+        launch.body(gate_up(h))
+
+    @launch.body
+    def _():
+        # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
+        pv = t.ps.reshape(S // 128, 2, H // 64, PS)
+        bg.emit(
+            d,
+            t.ps,
+            t.wd,
+            t.down,
+            k.dn,
+            crow=True,
+            prefix="dn",
+            a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
+        )
+
+    @launch.body
+    def _():
+        add(t.down, t.res1, t.out, False, "fadd")
+
+
+def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False):
+    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb).
+    packed_attn: the attention output arrives packed (flash_attn_bfp16's pa, the first argument); no pack launch.
+    """
+    sh = Shapes(seq, emb, hidden)
+    k = externs(emb)
+    t = tensors(sh, packed_attn)
+    with air.launch(name="o_ffn") as launch:
+        bodies(launch, sh, t, k)
+    return launch.build(target="npu2")
+
+
+def pack_weights(sh, wo, w_gate, w_up, w_down):
+    """Host packing, once per layer: wo [E][E], w_gate / w_up [E][H], w_down [H][E] (x @ W orientation) -> the
+    GEMMs' packed B operands (int8 views): wo, wgu0, wgu1 (gate and up columns interleaved per 64, half of H each),
+    wd."""
+    f32 = lambda w: np.asarray(w, dtype=np.float32)
+    E, H = sh.E, sh.H
+    g, u = f32(w_gate), f32(w_up)
+    wgu = []
+    for h in range(2):
+        cols = slice(h * H // 2, (h + 1) * H // 2)
+        gi = g[:, cols].reshape(E, H // 128, 1, 64)
+        ui = u[:, cols].reshape(E, H // 128, 1, 64)
+        wgu.append(
+            bg.pack_b(sh.gu, np.concatenate([gi, ui], axis=2).reshape(E, H))
+            .view(np.int8)
+            .reshape(sh.gu.gn, sh.gu.hn, -1)
+        )
+    return (
+        bg.pack_b(sh.o, f32(wo)).view(np.int8).reshape(sh.o.gn, sh.o.hn, -1),
+        wgu[0],
+        wgu[1],
+        bg.pack_b(sh.d, f32(w_down)).view(np.int8).reshape(sh.d.gn, sh.d.hn, -1),
+    )

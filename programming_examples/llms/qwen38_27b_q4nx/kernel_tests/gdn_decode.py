@@ -7,17 +7,26 @@
 # chunk of the state in and out.
 import argparse
 import os
+import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
 from ml_dtypes import bfloat16
 
-import common
+import common  # noqa: F401  (puts the example on sys.path)
 import qwen38_27b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32
+from air.api import bf16, f32, i8
 from air.backend.xrt import XRTBackend
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 
 # the output's element-wise atol, over max |want|: twice the worst measured
 # over seeds 0-2 (4.2e-3)
@@ -29,7 +38,6 @@ SLOT = DV + 32  # a vector and its float32 scalar, padded
 
 
 def build_module():
-    step = air.extern("gdn_step", link_with="gdn_decode.o", scalars=[i32])
     KVQ = air.tensor([H, 3 * SLOT], bf16)
     S = air.tensor([H, R, DK * VC], f32)
     SO = air.tensor([H, R, DK * VC], f32)
@@ -52,19 +60,25 @@ def build_module():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1), range(R)], name="gdn", shape=(1, R)) as he:
+                    with air.herd(
+                        [range(1), range(R)],
+                        name="gdn",
+                        shape=(1, R),
+                        rounding_mode="downward",
+                    ) as he:
 
                         @he.body
                         def _(tx, ty):
                             p = he.private()
-                            kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                            si = air.alloc([DK * VC], f32, scope=p)
-                            so = air.alloc([DK * VC], f32, scope=p)
+                            kvq = air.alloc([6 * SLOT], i8, scope=p)
+                            si = air.alloc([DK * VC], f32, scope=p, vector=32)
+                            so = air.alloc([DK * VC], f32, scope=p, vector=32)
+                            gs = GS.Scratch(p)
                             o = air.alloc([VC], bf16, scope=p)
                             for _h in air.sequential(0, H):
                                 kvq_in.get(kvq, indices=[tx, ty])
                                 s_in.get(si, indices=[tx, ty])
-                                step(si, so, kvq, o, ty)
+                                GS.gdn_step_h(si, so, kvq, o, ty, 0, gs)
                                 s_out.put(so, indices=[tx, ty])
                                 o_out.put(o, indices=[tx, ty])
 
@@ -103,7 +117,6 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("gdn_decode")
     rng = np.random.default_rng(a.seed)
     unit = lambda x: x / np.linalg.norm(x, axis=-1, keepdims=True)  # noqa: E731
     q = (unit(rng.standard_normal((H, DK))) / np.sqrt(DK)).astype(bfloat16)

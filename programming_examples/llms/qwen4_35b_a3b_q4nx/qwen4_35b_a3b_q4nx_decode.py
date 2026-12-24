@@ -71,13 +71,15 @@ import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
 import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from air_examples.llms.shared.decode import sigmoid as SIG  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 
 # ---- sizes and the tile map (Qwen3.6's, gdn_layer.py / attn_layer.py)
 R, RB, CB, BB = 4, 32, 256, W.UNIT
@@ -201,14 +203,11 @@ def build_module(waves):
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    r_topk = k_("router", "router_topk_at", [i32, i32])
-    r_round = k_("router", "router_logits_round")
     q8rt = gemv.bf16_step16  # the router logits on the array
     # a mixer's up projection, its sigmoid applied (one column block)
     q8sig = gemv.q8h_step_sig
     bf16u = gemv.bf16_step  # the indexer's projections
     assert NU_HU == 2
-    gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
@@ -532,7 +531,7 @@ def build_module(waves):
 
                         def fill(lg):
                             arr.out_y.get(u, indices=[0, ROUTER])
-                            r_round(u, lg)
+                            MR.router_logits_round(u, lg)
 
                         return fill
 
@@ -557,7 +556,8 @@ def build_module(waves):
                             (U_PAD1, G_DENSE, None),
                         ],
                         turn_loop=True,
-                        topk=r_topk,
+                        # its program memory also holds the DMA issue code
+                        minsize=True,
                     )
 
                     # ---- GLU: the shared expert's, scaled by its gate, and
@@ -675,14 +675,17 @@ def build_module(waves):
                     ]
 
                     def step_core(r):
-                        with herd(f"step{r}", (STEP_COL, 2 + r)) as hs:
+                        with herd(
+                            f"step{r}", (STEP_COL, 2 + r), rounding_mode="downward"
+                        ) as hs:
 
                             @hs.body
                             def _(tx):
                                 p = hs.private()
-                                kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                                si = air.alloc([HD * 32], f32, scope=p)
-                                so = air.alloc([HD * 32], f32, scope=p)
+                                kvq = air.alloc([6 * SLOT], i8, scope=p)
+                                si = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                so = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                gs = GS.Scratch(p)
                                 o = air.alloc([NV * 32], bf16, scope=p)
                                 n = NV * 32
                                 if r < R - 1:
@@ -691,7 +694,7 @@ def build_module(waves):
                                     for hh_ in air.sequential(0, NV):
                                         kvq_ch.get(kvq, indices=[r])
                                         s_in.get(si, indices=[r])
-                                        gstep(si, so, kvq, o, r, hh_)
+                                        GS.gdn_step_h(si, so, kvq, o, r, hh_, gs)
                                         s_out.put(so, indices=[r])
                                     if r == R - 1:
                                         relay[r - 1][:] = o[:]
@@ -1244,17 +1247,14 @@ class Q4Decoder(DL.Decoder):
 def compile_kernels():
     """The wave's kernel objects, here."""
     # Qwen3.6's activations (FLM's tanh sigmoid, bf16 exp2) in float32 math
-    # (f32_math.h), the precision of Qwen4's reference. The router core's
-    # top-k keeps the bf16 exp2.
+    # (f32_math.h), the precision of Qwen4's reference.
     act = lambda k: (
         ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep") else []
     )  # noqa: E731
     # the HC core's object for size: its program memory holds both mixers
     common.compile_kernel("hcore", ["-Os"])
-    for k in ("gate", "gdn_prep", "gdn_decode"):
+    for k in ("gate", "gdn_prep"):
         common.compile_kernel(k, act(k))
-    # the router core's object (its logits come from the GEMV array)
-    common.compile_kernel("router")
 
 
 def compile_all(waves, maxl):

@@ -54,13 +54,14 @@ import gdn_layer as G  # noqa: E402
 import mlp_block  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import moe_rms_norm  # noqa: E402
@@ -111,7 +112,6 @@ def build_module(waves, maxl, cap=None):
     pack = k_("gdn_prep", "gdn_pack", [i32])
     ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
     ab_act = k_("gdn_prep", "ab_activate")
-    gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsilu = k_("gate", "gate_silu", [i32])
@@ -352,14 +352,17 @@ def build_module(waves, maxl, cap=None):
                     ]
 
                     def step_core(r):
-                        with herd(f"step{r}", (STEP_COL, 2 + r)) as h:
+                        with herd(
+                            f"step{r}", (STEP_COL, 2 + r), rounding_mode="downward"
+                        ) as h:
 
                             @h.body
                             def _(tx):
                                 p = h.private()
-                                kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                                si = air.alloc([HD * 32], f32, scope=p)
-                                so = air.alloc([HD * 32], f32, scope=p)
+                                kvq = air.alloc([6 * SLOT], i8, scope=p)
+                                si = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                so = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                gs = GS.Scratch(p)
                                 n = NV * 32
                                 # this core's output, then those below it, sent
                                 # on in one piece; the bottom core's alone
@@ -368,7 +371,7 @@ def build_module(waves, maxl, cap=None):
                                     for hh in air.sequential(0, NV):
                                         kvq_ch.get(kvq, indices=[r])
                                         s_in.get(si, indices=[r])
-                                        gstep(si, so, kvq, og_[0:n], r, hh)
+                                        GS.gdn_step_ho(si, so, kvq, og_, r, hh, 0, gs)
                                         s_out.put(so, indices=[r])
                                     # [o_r | o_{r+1} ..] to the core below
                                     if r == R - 1:
@@ -807,7 +810,7 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    for k in ("gate", "gdn_prep", "gdn_decode"):
+    for k in ("gate", "gdn_prep"):
         common.compile_kernel(k)
     for k in ("attn_qk", "attn_kv_q36"):
         common.compile_kernel(k, engine=True)

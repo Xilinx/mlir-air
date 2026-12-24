@@ -438,6 +438,7 @@ class XRTBackend(AirBackend):
         n_warmup_iters: int = 10,
         device=None,
         allow_deadlock_prone_routing: bool = False,
+        ctrl_pkt_configure: bool = False,
     ):
         """Constructor for XRTBackend
 
@@ -490,6 +491,7 @@ class XRTBackend(AirBackend):
                 hardware context and leaves buffers allocated against the
                 shared device valid.
             allow_deadlock_prone_routing: route flows aiecc's static check cannot prove drain; for designs whose transfer order rules the cycle out.
+            ctrl_pkt_configure: with output_format="elf" on npu2, configure the devices by control packets instead of PDI loads (aircc --ctrl-pkt-configure).
         """
         super().__init__()
         self.verbose = verbose
@@ -524,6 +526,7 @@ class XRTBackend(AirBackend):
         self.coalesce_shim_dma = coalesce_shim_dma
         self.enable_aie4_vectorization = enable_aie4_vectorization
         self.allow_deadlock_prone_routing = allow_deadlock_prone_routing
+        self.ctrl_pkt_configure = ctrl_pkt_configure
         self.trace_offset = trace_offset
         self.trace_size = trace_size
         self.currently_loaded = False
@@ -732,6 +735,8 @@ class XRTBackend(AirBackend):
 
             if self.allow_deadlock_prone_routing:
                 aircc_options += ["--allow-deadlock-prone-routing"]
+            if self.ctrl_pkt_configure:
+                aircc_options += ["--ctrl-pkt-configure"]
 
             if self.omit_pingpong:
                 # Handle both bool (True -> "all") and string ("L1", "L2", "all")

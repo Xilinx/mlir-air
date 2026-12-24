@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 from ml_dtypes import bfloat16
 
+
 import types
 
 import sys
@@ -25,6 +26,30 @@ import sys
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(Path(__file__).resolve().parents[3])
 ]
+
+
+def _wait_for_run(run, xrt, poll_s=50e-6):
+    """Wait for an ELF run by polling its state every `poll_s`: a host blocked in
+    run.wait2() can wake a good part of a millisecond after the run ends, a poll
+    within about one interval. A run that ends other than completed raises, as a
+    timed-out run would otherwise pass for one."""
+    s = xrt.ert_cmd_state
+    pending = {
+        getattr(s, n)
+        for n in (
+            "ERT_CMD_STATE_NEW",
+            "ERT_CMD_STATE_QUEUED",
+            "ERT_CMD_STATE_RUNNING",
+            "ERT_CMD_STATE_SUBMITTED",
+        )
+        if hasattr(s, n)
+    }
+    state = run.state()
+    while state in pending:
+        time.sleep(poll_s)
+        state = run.state()
+    if state != s.ERT_CMD_STATE_COMPLETED:
+        raise RuntimeError(f"NPU kernel run did not complete: {state}")
 
 
 def prepare_air_project():
@@ -850,7 +875,7 @@ class KernelCache:
                 for i, bo in enumerate(bos):
                     run.set_arg(i, bo)
                 run.start()
-                run.wait2()
+                _wait_for_run(run, xrt)
             else:
                 h = backend.kernel(3, backend.bo_instr, len(backend.instr_v), *bos)
                 h.wait()

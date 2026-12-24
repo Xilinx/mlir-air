@@ -521,12 +521,14 @@ def cast(x, dtype, signed=True):
 
     Two results of that sweep are worth knowing before using this:
 
-    * **A float result is rounded toward negative infinity, not to nearest.**
-      Converting to bf16 differs from numpy's round-half-to-even by up to one
-      ULP (2^-7 relative). That is not a property of this op -- a plain
-      ``c[:] = a[:] + b[:]`` on bf16 buffers differs from numpy the same way --
-      but an exact comparison against a numpy reference will fail on roughly
-      half of all inputs, so compare with a tolerance.
+    * **f32 -> bf16 rounds to nearest even on npu2 by default.** A herd that
+      leaves ``rounding_mode`` unset runs its cores, where they hold such a
+      conversion, in conv_even (aie-standard-lowering), so the cast matches
+      numpy bit for bit, ties included (test/xrt/69_cast_f32_bf16_rne, in
+      place on two views of one buffer). ``air.herd(rounding_mode=...)``
+      overrides it. The sweep this list comes from ran on npu1 before that,
+      and saw rounding toward negative infinity there; npu1 has not been
+      measured again.
     * **Narrowing between integer types is refused**, not supported-with-caveats.
       See ``_conversion_op`` below for the measurement.
 
@@ -2393,7 +2395,7 @@ def _matmul_bfp16(lhs, rhs, acc):
     ).result
 
 
-def encode_bfp16(src, dst, staging=None):
+def encode_bfp16(src, dst, staging=None, transpose=False):
     """``dst`` = ``src``'s 8x8 tiles as bfp16ebs8 blocks, converted as
     :func:`dot`'s bf16 contraction converts its ``a`` blocks. npu2 only.
 
@@ -2407,7 +2409,10 @@ def encode_bfp16(src, dst, staging=None):
     The conversion is ``aievec.encode_bfp16_blocks``, which reads tiles of 64
     consecutive values. When ``src``'s tiles are not that, give ``staging``,
     an L1 buffer of ``src``'s type and at least 64 values per tile: the rows
-    are gathered into it first. Returns a :class:`Token`.
+    are gathered into it first. With ``transpose``, each tile is transposed
+    before it is converted (a block row is a column of the tile in ``src``);
+    the tiles are then always gathered, so ``staging`` is required. Returns a
+    :class:`Token`.
     """
     from air.dialects import arith, vector
     from air.dialects.scf import ForOp, yield_
@@ -2488,13 +2493,18 @@ def encode_bfp16(src, dst, staging=None):
         return v
 
     contiguous = same(sst[:-1], row_major(grid + rows, 8), grid + rows)
-    if contiguous:
+    if contiguous and not transpose:
         tmem, tbase = _flat_memref(sbuf), sbase
     else:
         if staging is None:
             raise ValueError(
-                "air.api.ops.encode_bfp16: src's tiles are not 64 consecutive "
-                "values each; pass staging= to gather them"
+                "air.api.ops.encode_bfp16: "
+                + (
+                    "transpose= gathers the tiles"
+                    if transpose
+                    else "src's tiles are not 64 consecutive values each"
+                )
+                + "; pass staging= to gather them"
             )
         if not isinstance(staging, Buffer) or staging.space != "L1":
             raise TypeError(
@@ -2505,9 +2515,13 @@ def encode_bfp16(src, dst, staging=None):
                     else type(staging).__name__
                 )
             )
-        if staging is sbuf:
+
+        def backing(buf):  # a view_as view's memory is its base buffer's
+            return getattr(buf, "view_of", None) or buf
+
+        if backing(staging) is backing(sbuf):
             raise ValueError(
-                "air.api.ops.encode_bfp16: staging is src's own buffer; the "
+                "air.api.ops.encode_bfp16: staging is in src's own buffer; the "
                 "gather would overwrite rows it has yet to read"
             )
         if staging.dtype is not sbuf.dtype:
@@ -2560,6 +2574,8 @@ def encode_bfp16(src, dst, staging=None):
                     [True],
                 )
                 tile = vector.insert(rv, tile, [], [r])
+            if transpose:
+                tile = vector.transpose(tile_ty, tile, [1, 0])
             vector.transfer_write(
                 None,
                 vector.shape_cast(VectorType.get([64], ety), tile),

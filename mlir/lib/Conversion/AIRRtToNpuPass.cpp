@@ -1181,6 +1181,35 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
            "hangs, unless another design runs in between";
     return false;
   };
+  // Locks a core's own code releases: the core may do so at any time.
+  llvm::SmallPtrSet<Operation *, 8> coreReleased;
+  device.walk([&](xilinx::AIE::CoreOp core) {
+    core.walk([&](xilinx::AIE::UseLockOp use) {
+      if (use.getAction() == xilinx::AIE::LockAction::Release)
+        if (auto lock = use.getLock().getDefiningOp<xilinx::AIE::LockOp>())
+          coreReleased.insert(lock.getOperation());
+    });
+  });
+  // Whether the circular channel `c` cannot move data between two runs: an
+  // S2MM fed only by streams the control code queues, or an MM2S that waits
+  // on some lock and only on locks no core and no circular channel (itself
+  // included) releases.
+  auto idleBetweenRuns = [&](const RearmChannel &c) {
+    if (c.corePushes)
+      return false;
+    if (c.dir == xilinx::AIE::DMAChannelDir::S2MM)
+      return !c.onCoreTile && fedOnlyFromShim(device, c.tile, c.index);
+    if (c.acquired.empty())
+      return false;
+    for (xilinx::AIE::LockOp lock : c.acquired) {
+      if (coreReleased.contains(lock.getOperation()))
+        return false;
+      for (auto &[k, r] : channels)
+        if (r.released.contains(lock) && !(r.finite && !r.corePushes))
+          return false;
+    }
+    return true;
+  };
   for (RearmChannel *ch : finite) {
     // A core-tile MM2S task drains data its core produces, and a core that
     // is not held until the run starts may have produced and signalled it
@@ -1189,13 +1218,18 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
       return leave(ch, "a core-tile MM2S channel may hold its core's output");
     // Setting a lock back to its initial value is only sound when every
     // user of the lock is re-armed with it: a circular or core-queued channel
-    // may hold a credit of it at this point. A lock that starts at zero is
-    // the exception, and is left alone rather than set, when nothing can
-    // release it between two runs: a run that completed gave every credit of
-    // it back (a buffer's "full" lock once all its fills are read), and a
-    // channel that releases it moves only data the control code queues (a
-    // shim stream). A channel fed by a core could release it before the
-    // re-arm, to a finite task the reset then drops.
+    // that takes the lock may hold a credit of it at this point. A lock that
+    // starts at zero is the exception, and is left alone rather than set,
+    // when nothing can release it between two runs: a run that completed gave
+    // every credit of it back (a buffer's "full" lock once all its fills are
+    // read), and a channel that releases it moves only data the control code
+    // queues (a shim stream). A channel fed by a core could release it before
+    // the re-arm, to a finite task the reset then drops. A channel that only
+    // gives a lock that starts above zero back (a circular reader freeing the
+    // buffer a finite task fills) holds no credit of it once the run
+    // completed, provided it cannot run between two runs: the lock is set
+    // back, which also returns a credit a finite task took before its channel
+    // was reset.
     for (auto &[key, other] : channels) {
       if (&other == ch || (other.finite && !other.corePushes))
         continue;
@@ -1204,10 +1238,19 @@ bool rearmTileDmaTasks(xilinx::AIE::DeviceOp device) {
       for (xilinx::AIE::LockOp lock : ch->acquired) {
         if (!other.used.contains(lock))
           continue;
-        if (lock.getInit().value_or(0) != 0)
-          return leave(ch, (Twine("a lock it takes starts above zero and ") +
-                            user + " uses it too")
-                               .str());
+        if (lock.getInit().value_or(0) != 0) {
+          if (other.acquired.contains(lock) || other.corePushes)
+            return leave(
+                ch, (Twine("a lock it takes starts above zero and ") + user +
+                     (other.acquired.contains(lock) ? " takes" : " uses") +
+                     " it too")
+                        .str());
+          if (!idleBetweenRuns(other))
+            return leave(ch, (Twine("a lock it takes is released by ") + user +
+                              " that can move data between two runs")
+                                 .str());
+          continue;
+        }
         if (other.corePushes || other.onCoreTile ||
             (other.released.contains(lock) &&
              (other.dir != xilinx::AIE::DMAChannelDir::S2MM ||
@@ -5702,8 +5745,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
   // Unrolled loops whose trips hold more descriptors at once than a shim tile
   // has are left rolled: the sequence is protected on a copy, and if a task
-  // takes a tile past its descriptors there, the outermost loop it was
-  // unrolled from stays a loop in the next attempt.
+  // takes a tile past its descriptors there, the innermost loop it was
+  // unrolled from stays a loop in the next attempt (then the next one out,
+  // if that is not enough).
   void protectLoopFeedDescriptors(ModuleOp module) {
     SmallVector<AIE::RuntimeSequenceOp> seqs;
     module.walk([&](AIE::RuntimeSequenceOp seq) { seqs.push_back(seq); });
@@ -5735,14 +5779,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   }
 
   // protectLoopFeedDescriptors on one sequence, leaving the loops named in
-  // `rolled` as loops. Returns the name of the outermost loop unrolled into
-  // the first task that takes a shim tile past its descriptors, if any.
+  // `rolled` as loops. Returns the name of the innermost loop not yet kept
+  // rolled that was unrolled into the first task that takes a shim tile past
+  // its descriptors, if any.
   std::optional<int64_t>
   protectSequence(AIE::RuntimeSequenceOp seq,
                   const llvm::DenseSet<int64_t> &rolled) {
     constexpr int64_t maxUnrolledTrips = 256;
-    // The loop name of each unrolled loop's trip tag.
-    llvm::DenseMap<int64_t, int64_t> nameOf;
     // Mark the frees in loops: their clones keep the mark.
     seq.walk([&](AIEX::DMAFreeTaskOp free) {
       if (free->getParentOfType<LoopLikeOpInterface>())
@@ -5776,10 +5819,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // after an outer one (its trip count a select on the outer index,
         // folded only then) is inside a trip already: its ops keep it.
         int64_t loopId = nextLoopId++;
-        if (name)
-          nameOf[loopId] = name.getInt();
         bool inTrip = f->hasAttr("air.unrolled_trip");
         auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
+          // The names of the loops each op was unrolled from, innermost
+          // first: the names are in post-order, so of the loops around an op
+          // an inner one has the smaller name, whatever order they unroll in.
+          if (name)
+            op->walk([&](Operation *o) {
+              SmallVector<Attribute> loops;
+              if (auto a = o->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
+                loops.assign(a.begin(), a.end());
+              loops.push_back(name);
+              llvm::sort(loops, [](Attribute x, Attribute y) {
+                return cast<IntegerAttr>(x).getInt() <
+                       cast<IntegerAttr>(y).getInt();
+              });
+              o->setAttr("air.unrolled_loops", b.getArrayAttr(loops));
+            });
           if (inTrip)
             return;
           op->walk([&](Operation *o) {
@@ -5873,12 +5929,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       OpBuilder b(free);
       AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
     });
+    // The innermost loop the task was unrolled from that is not kept rolled
+    // already: an outer loop left rolled would leave the loops inside it,
+    // whose counts may depend on its index (a causal attention's key blocks
+    // before the diagonal, per program), with run-time counts, which a
+    // static instruction stream cannot hold.
     std::optional<int64_t> keep;
     if (auto past = firstTaskPastShimBDs(seq))
-      if (auto tr = past->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
-        if (auto it = nameOf.find(tr.getInt() >> 20); it != nameOf.end())
-          keep = it->second;
-    seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
+      if (auto loops = past->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
+        for (Attribute a : loops)
+          if (!rolled.contains(cast<IntegerAttr>(a).getInt())) {
+            keep = cast<IntegerAttr>(a).getInt();
+            break;
+          }
+    seq.walk([](Operation *o) {
+      o->removeAttr("air.unrolled_trip");
+      o->removeAttr("air.unrolled_loops");
+    });
     return keep;
   }
 
