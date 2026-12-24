@@ -75,23 +75,38 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     lq = lk = seq
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
-    # K|V chunks are relayed in pairs (seq a multiple of 512) and kv heads ping-pong in pairs between two memtile
-    # buffers (n_kv even)
-    assert tq == lkp == hd == 64 and seq % (2 * lqp) == 0 and n_kv % 2 == 0
-    assert n_heads in (n_kv, 2 * H * n_kv), (
-        f"flash attention supports MHA and GQA {2 * H}, got {n_heads} q heads "
-        f"for {n_kv} kv heads"
-    )
+    # K|V chunks are relayed in pairs (seq a multiple of 512) and steps ping-pong in pairs between two memtile
+    # buffers
+    assert tq == lkp == 64 and hd in (64, 128) and seq % (2 * lqp) == 0
+    assert n_heads % n_kv == 0
     gqa = n_heads // n_kv
-    # Each segment instance u walks NG kv-head steps g; a core computes NJ q heads per K|V block, heads
-    # g * H * NJ + u * NJ + j. GQA 4: both instances see every kv head, two of its q heads each. MHA: the instances
-    # split the kv heads (kv head g * H + u) and a core computes its one q head.
-    assert (n_kv if gqa > 1 else n_kv // H) % 2 == 0  # kv-head steps ping-pong in pairs
-    NJ = gqa // H if gqa > 1 else 1
-    NG, NLX = (n_kv if gqa > 1 else n_kv // H), lq // lqp
+    BW = 64 * 72  # bytes of one packed 64 x 64 operand
+    HB = (
+        hd // 64
+    )  # 64-column halves of a head: S = Q K^T over all of hd, O = P V per half
+    QW = (
+        HB * BW
+    )  # one packed Q or K block (the A / B operand of S = Q K^T); V^T is HB operands of O = P V
+    # Each segment instance u walks NG steps g, each a kv head's K|V blocks; a core computes NJ q heads per K|V block.
+    #   head dim 64, GQA 4: both instances see every kv head, heads g * H * NJ + u * NJ + j (two each);
+    #   head dim 64, MHA: the instances split the kv heads (kv head g * H + u), one q head each;
+    #   head dim 128 (any GQA): the instances split the kv heads and a core computes one q head per step: step
+    #   j * G + g is q head (g * H + u) * gqa + j of kv head g * H + u (G = n_kv / H), its K|V read once per step.
+    if HB == 1:
+        assert n_heads in (n_kv, 2 * H * n_kv), (
+            f"flash attention supports MHA and GQA {2 * H}, got {n_heads} q heads "
+            f"for {n_kv} kv heads"
+        )
+        NJ = gqa // H if gqa > 1 else 1
+        NG = n_kv if gqa > 1 else n_kv // H
+    else:
+        assert n_kv % H == 0
+        G, NJ = n_kv // H, 1
+        NG = G * gqa
+    assert NG % 2 == 0  # steps ping-pong in pairs
+    NLX = lq // lqp
     CPS = lk // lkp // NS  # K|V blocks per stage
     NB = 2 * CPS  # K and V^T operands per stage
-    BW = 64 * 72  # bytes of one packed 64 x 64 operand
 
     def nch(
         lx,
@@ -122,17 +137,30 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     def _():
         for u in range(H):
             for x in range(NQ):
-                # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
-                qin[x].put(
-                    qp.reshape(NG, H, NJ, NLX, NQ, BW)[
+                if HB == 1:
+                    # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
+                    q_u = qp.reshape(NG, H, NJ, NLX, NQ, BW)[
                         :, u : u + 1, :, :, x : x + 1, :
-                    ].transpose(0, 1, 3, 2, 4, 5),
-                    indices=[u],
-                )
+                    ].transpose(0, 1, 3, 2, 4, 5)
+                else:
+                    # heads (g*H + u)*gqa + j, q block lx*NQ + x, walked (j, g, lx)
+                    q_u = qp.reshape(G, H, gqa, NLX, NQ, QW)[
+                        :, u : u + 1, :, :, x : x + 1, :
+                    ].transpose(2, 0, 1, 3, 4, 5)
+                qin[x].put(q_u, indices=[u])
             for s in range(NS):
                 ss = (
                     NS - 1 - s
                 )  # stage s takes blocks 4c + 3 - s (the diagonal on stage 0)
+                if HB > 1:  # kv heads g * H + u, once per q head j
+                    for _j in range(gqa):
+                        kvin[s].put(
+                            kvp.reshape(G, H, CPS, NS, 2, QW)[
+                                :, u : u + 1, :, ss : ss + 1, :, :
+                            ],
+                            indices=[u],
+                        )
+                    continue
                 if gqa > 1:  # every kv head
                     kv_u = kvp.reshape(NG, CPS, NS, 2, BW)[:, :, ss : ss + 1, :, :]
                 else:  # kv heads g * H + u
@@ -146,17 +174,25 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
             @seg.body
             def _(seg_x, seg_y):
                 kv_l2 = [
-                    [air.alloc([NB * BW], i8, scope=seg.private()) for _ in range(2)]
+                    [air.alloc([NB * QW], i8, scope=seg.private()) for _ in range(2)]
                     for _ in range(NS)
                 ]
-                q_l2 = [air.alloc([BW], i8, scope=seg.private()) for _ in range(NQ)]
+                q_l2 = [air.alloc([QW], i8, scope=seg.private()) for _ in range(NQ)]
                 gp_l2 = [
-                    air.alloc([NJ, 4608], i8, scope=seg.private()) for _ in range(NQ)
+                    air.alloc([NJ * HB, 4608], i8, scope=seg.private())
+                    for _ in range(NQ)
                 ]
 
-                qs = [air.alloc([BW], i8, scope=seg.per_core()) for _ in range(NJ)]
-                kv = [air.alloc([BW], i8, scope=seg.per_core()) for _ in range(2)]
-                vb = [air.alloc([BW], i8, scope=seg.per_core()) for _ in range(2)]
+                qs = [air.alloc([QW], i8, scope=seg.per_core()) for _ in range(NJ)]
+                # K and V^T (its HB operands) of a K|V block: two of each, alternating, at head dim 64; one at 128,
+                # where two do not fit in L1
+                nkv = 2 if HB == 1 else 1
+                kv = [air.alloc([QW], i8, scope=seg.per_core()) for _ in range(nkv)]
+                vb = [
+                    [air.alloc([BW], i8, scope=seg.per_core()) for _ in range(HB)]
+                    for _ in range(nkv)
+                ]
+                kv, vb = kv * (2 // nkv), vb * (2 // nkv)
 
                 # K|V: a kv-head step's blocks of stage s are loaded once and relayed per q pass; steps 2 g2 and
                 # 2 g2 + 1 ping-pong between the two memtile buffers
@@ -166,7 +202,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                             kvin[s].get(kb, indices=[seg_x])
                             for lx in range(NLX):
                                 kv2l1[s].put(
-                                    kb[0 : 2 * nch(lx) * BW], indices=[seg_x, 0, 0]
+                                    kb[0 : 2 * nch(lx) * QW], indices=[seg_x, 0, 0]
                                 )
 
                 for x in range(NQ):
@@ -185,8 +221,9 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                             [tq, lkp], bf16, scope=p
                         )  # S, P's scratch, the merged O
                         gp = [
-                            air.alloc([tq, hd], bf16, scope=p) for _ in range(NJ)
-                        ]  # O per head
+                            [air.alloc([tq, 64], bf16, scope=p) for _ in range(HB)]
+                            for _ in range(NJ)
+                        ]  # O per head, as its 64-column halves
                         up = [
                             air.alloc([tq], bf16, scope=p, vector=32) for _ in range(NJ)
                         ]  # running max
@@ -220,7 +257,8 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                         for _g in air.sequential(0, NG):
                             for lx in air.sequential(0, NLX):
                                 for j in range(NJ):
-                                    f.zero_gp(gp[j])
+                                    for g_h in gp[j]:
+                                        f.zero_gp(g_h)
                                     ops.fill(sp[j], 0.0)
                                     ops.fill(up[j], LOWEST)
                                 for j in range(NJ):
@@ -241,20 +279,22 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                         # S = Q K^T; the online softmax: up = max(up, row max), r = exp2(old up -
                                         # up), P = exp2(S - up) as the PV GEMM's A in ka, sp = sp * r + row sum
                                         # of P (r and its copy in cst)
-                                        f.qk(qs[j], kbuf, g_t)
+                                        (f.qk if HB == 1 else f.qk128)(qs[j], kbuf, g_t)
                                         with ops.branch(q_block == kv_block):
                                             f.mask(g_t)
                                         f.smax(g_t, mt, up[j], r_tmp[j], rep, cst)
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
 
                                     def pv(j):
-                                        # O = O * r + P V; resc skips O * 1 when no row max moved
-                                        f.resc(gp[j], gp[j], r_tmp[j], mt, rep)
-                                        f.pv(ka, vbuf, gp[j])
+                                        # O = O * r + P V, by halves; resc skips O * 1 when no row max moved
+                                        for g_h, v_h in zip(gp[j], vbuf):
+                                            f.resc(g_h, g_h, r_tmp[j], mt, rep)
+                                            f.pv(ka, v_h, g_h)
 
                                     with ops.branch(q_block >= kv_block):
                                         qk_sm(0)
-                                    get_kv(vbuf)  # V^T
+                                    for v_h in vbuf:  # V^T
+                                        get_kv(v_h)
                                     with ops.branch(q_block >= kv_block):
                                         pv(0)  # P of head 0 is in ka
                                         for j in range(1, NJ):
@@ -288,13 +328,55 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                             up_c, sp_c, up[j], sp[j], up_s, rc, rl, st
                                         )
                                     f.merge(
-                                        g_t, g_t, rc, mga, gp[j], rl
+                                        g_t, g_t, rc, mga, gp[j][0], rl
                                     )  # O_c * rc + O * rl
                                     return g_t, sp_c
 
-                                for j in range(NJ):
+                                def merge_halves(j):
+                                    """Head j's (max, sum) merged with the north neighbour's first (head dim 128),
+                                    then its O halves one by one into g_t; yields each merged half.
+                                    """
+                                    cascade_up.get(up_c, indices=[tx, ty])
+                                    cascade_sp.get(sp_c, indices=[tx, ty])
+                                    with ops.branch(ty == 0) as last:
+                                        merge_factors_final(
+                                            up_c,
+                                            sp_c,
+                                            up[j],
+                                            sp[j],
+                                            up_s,
+                                            rc,
+                                            rl,
+                                            st,
+                                            inv,
+                                        )
+                                    with last.otherwise():
+                                        merge_factors(
+                                            up_c, sp_c, up[j], sp[j], up_s, rc, rl, st
+                                        )
+                                        cascade_up.put(up[j], indices=[tx, ty - 1])
+                                        cascade_sp.put(sp_c, indices=[tx, ty - 1])
+                                    for g_h in gp[j]:
+                                        f.casc_get(g_t)
+                                        f.merge(g_t, g_t, rc, mga, g_h, rl)
+                                        with ops.branch(ty == 0) as last:
+                                            f.pk(g_t, ka)  # the packed O half
+                                            gp2l2.put(ka, indices=[tx, 0])
+                                        with last.otherwise():
+                                            f.casc_put(g_t)
+
+                                for j in range(NJ if HB > 1 else 0):
                                     with ops.branch(ty == NS - 1) as north:
-                                        f.casc_put(gp[j])
+                                        cascade_up.put(up[j], indices=[tx, ty - 1])
+                                        cascade_sp.put(sp[j], indices=[tx, ty - 1])
+                                        for g_h in gp[j]:
+                                            f.casc_put(g_h)
+                                    with north.otherwise():
+                                        merge_halves(j)
+
+                                for j in range(NJ if HB == 1 else 0):
+                                    with ops.branch(ty == NS - 1) as north:
+                                        f.casc_put(gp[j][0])
                                         cascade_up.put(up[j], indices=[tx, ty - 1])
                                         cascade_sp.put(sp[j], indices=[tx, ty - 1])
                                     with north.otherwise():
@@ -310,29 +392,33 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
 
                 for x in range(NQ):
                     for _ in air.sequential(0, NG * NLX):
-                        for j in range(NJ):
+                        for j in range(NJ * HB):
                             gp2l2.get(gp_l2[x][j : j + 1, :], indices=[x, 0])
                         gpout[x].put(gp_l2[x], indices=[seg_x])
 
         for u in range(H):
             for x in range(NQ):
-                # [q block lx*NQ + x][head g*H*NJ + u*NJ + j][4608 B]: (g, lx, NJ x 4608 contiguous)
-                gpout[x].get(
-                    pa.reshape(NLX, NQ, NG, H, NJ * 4608)[
+                if HB == 1:
+                    # [q block lx*NQ + x][head g*H*NJ + u*NJ + j][4608 B]: (g, lx, NJ x 4608 contiguous)
+                    pa_u = pa.reshape(NLX, NQ, NG, H, NJ * 4608)[
                         :, x : x + 1, :, u : u + 1, :
-                    ].transpose(2, 0, 1, 3, 4),
-                    indices=[u],
-                )
+                    ].transpose(2, 0, 1, 3, 4)
+                else:
+                    # [q block lx*NQ + x][head (g*H + u)*gqa + j][half][4608 B]: (j, g, lx)
+                    pa_u = pa.reshape(NLX, NQ, G, H, gqa, HB * 4608)[
+                        :, x : x + 1, :, u : u + 1, :, :
+                    ].transpose(4, 2, 0, 1, 3, 5)
+                gpout[x].get(pa_u, indices=[u])
 
 
 def tensors(seq=2048, n_heads=32, n_kv=8, hd=64):
     """The kernel's tensors, in argument order: qp, kvp (inputs), pa (output)."""
     from types import SimpleNamespace
 
-    BW, NBLK = 64 * 72, seq // 64
+    QW, NBLK = 64 * 72 * hd // 64, seq // 64
     return SimpleNamespace(
-        qp=air.tensor([n_heads * NBLK * BW], i8, name="qp"),
-        kvp=air.tensor([n_kv * NBLK * 2 * BW], i8, name="kvp"),
+        qp=air.tensor([n_heads * NBLK * QW], i8, name="qp"),
+        kvp=air.tensor([n_kv * NBLK * 2 * QW], i8, name="kvp"),
         pa=air.tensor([seq * n_heads * hd * 9 // 8], i8, name="pa"),
     )
 

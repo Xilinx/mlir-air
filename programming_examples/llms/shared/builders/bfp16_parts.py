@@ -101,7 +101,7 @@ def fa_kernel_object():
     (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
     the padded kernel).
     """
-    if Path("fa_bfp16.o").exists():
+    if Path("fa_bfp16.o").exists() and Path("fa_qk128.o").exists():
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
     gen = KERNELS / "fa_gen"
@@ -127,8 +127,14 @@ def fa_kernel_object():
             int(f.split()[0], 16) for f in out.splitlines() if f.endswith(" " + name)
         )
 
-    for name, extra in (("fa2_gemm_impl_z", ["--cz"]), ("fa2_gemm_impl", [])):
-        ga = ["--mode", "pipe", "--m2", "4", "--n2", "4", "--k1", "8", *extra]
+    # (name, k1, C = A B^T): the 64 x 64 x 64 GEMMs, and S = Q K^T over head dim 128 (its own object, so that
+    # head-dim-64 kernels do not carry it)
+    for name, k1, extra in (
+        ("fa2_gemm_impl_z", 8, ["--cz"]),
+        ("fa2_gemm_impl", 8, []),
+        ("fa2_qk128_z", 16, ["--cz"]),
+    ):
+        ga = ["--mode", "pipe", "--m2", "4", "--n2", "4", "--k1", str(k1), *extra]
         py(gen / "gemm_gen.py", *ga, "--pad", "0", "--asm", "pro.s", "--pro-only")
         asm("pro.s", "pro.o")
         pad = -sym("pro.o", "proend") % 16
@@ -163,6 +169,7 @@ def fa_kernel_object():
             "fa_bfp16.o",
         ]
     )
+    os.replace("fa2_qk128_z.o", "fa_qk128.o")
 
 
 def externs(emb=2048):
@@ -183,6 +190,9 @@ def externs(emb=2048):
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
         fa=SimpleNamespace(
             qk=fa("fa2_gemm_impl_z"),  # C = A B^T
+            qk128=air.extern(  # S = Q K^T over head dim 128
+                "fa2_qk128_z", link_with="fa_qk128.o", no_lock_acquires=True
+            ),
             pv=fa("fa2_gemm_impl"),  # C += A B^T
             smax=fa("fa2_smax_asm"),
             smp=fa("fa2_smp_asm"),
