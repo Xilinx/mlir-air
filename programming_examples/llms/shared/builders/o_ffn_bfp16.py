@@ -162,7 +162,7 @@ def bodies(launch, sh, t, k):
                 prefix=f"gu{h}",
                 a_row=a_rows(t.pn, gu),
                 c_pass=c_pass,
-                epi=swiglu_epilogue,
+                epi=swiglu_epilogue(k.swiglu),
                 c_out=PS,
             )
 

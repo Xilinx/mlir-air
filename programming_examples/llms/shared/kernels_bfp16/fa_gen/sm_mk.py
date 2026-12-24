@@ -17,7 +17,9 @@ O = sys.argv[1]
 os.makedirs(O, exist_ok=True)
 G = os.path.dirname(os.path.abspath(__file__))
 B = os.environ["PEANO_INSTALL_DIR"] + "/bin"
-KERNELS = ("smax", "smp", "resc", "zero", "merge", "cput", "cget")
+KERNELS = ("smax", "smp", "resc", "zero", "merge", "cput", "cget", "swiglu")
+# the flash attention functions (sm.s) and the gate|up GEMM's epilogue (swiglu.s), in objects of their own
+FA = "fa2_smax_asm,fa2_smp_asm,fa2_resc_asm,fa2_zero8k_asm,fa2_merge_asm,fa2_cput_asm,fa2_cget_asm,fa2_init_asm,fa2_mask_asm"
 
 
 def asm(layout, tag):
@@ -85,8 +87,13 @@ for n in KERNELS:
     )
     assert ls % 16 == 0 and last % 16 == 0 and last - le == 16, n
 subprocess.run(
-    f"{sys.executable} {G}/sm_gen.py --sim --layout {O}/layout.json --obj-asm {O}/sm.s",
+    f"{sys.executable} {G}/sm_gen.py --sim --layout {O}/layout.json --obj-asm {O}/sm.s --funcs {FA}",
     shell=True,
     check=True,
 )
-print("wrote", f"{O}/sm.s")
+subprocess.run(
+    f"{sys.executable} {G}/sm_gen.py --layout {O}/layout.json --obj-asm {O}/swiglu.s --funcs swiglu_asm",
+    shell=True,
+    check=True,
+)
+print("wrote", f"{O}/sm.s", f"{O}/swiglu.s")

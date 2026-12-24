@@ -22,6 +22,37 @@ import sys
 
 # def: (itinerary, slot, ops, byp, stages, mem)
 TABLE = {
+    "VLDA_dmx_lda_bm_pstm_nrm_imm": (
+        "II_VLDA_dmx_lda_bm_pstm_nrm_imm",
+        "lda",
+        {"dst": 7, "ptr_out": 1, "ptr": 1, "imm": 1},
+        {},
+        [
+            ("AGUA__AGI_I", 0),
+            ("AGUA__AGU_C1", 0),
+            ("AGUA__AGU_M_CG20S", 0),
+            ("AGUA__AG_P", 0),
+            ("DM_ADA", 1),
+            ("DM_WM_L0_PORT", 6),
+        ],
+        5,
+    ),
+    "VTANH": (
+        "II_VTANH",
+        "mv",
+        {"dst": 2, "src": 1},
+        {"dst": "MV_Bypass", "src": "NoBypass"},
+        [("DM_RM_L0_PORT", 0)],
+        None,
+    ),
+    "VCONV_fp32_bf16_mv_ups_xbf": (
+        "II_VCONV_fp32_bf16_mv_ups_xbf",
+        "mv",
+        {"dst": 2, "src": 1},
+        {"dst": "NoBypass", "src": "MV_Bypass"},
+        [("DM_WM_L0_PORT", 1)],
+        None,
+    ),
     "VMOV_st_mv_mcd_x": (
         "II_VMOV_st_mv_mcd_x",
         "st",

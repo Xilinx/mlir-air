@@ -138,6 +138,7 @@ def fa_kernel_object():
         asm(f"{name}.s", f"{name}.o")
     py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
+    asm("smgen/swiglu.s", "swiglu.o")
     subprocess.check_call(
         [
             os.path.join(peano, "ld.lld"),
@@ -162,6 +163,9 @@ def externs(emb=2048):
         return air.extern(name, link_with="fa_bfp16.o", no_lock_acquires=True)
 
     return SimpleNamespace(
+        swiglu=air.extern(
+            "swiglu_asm", link_with="swiglu.o", scalars=[i32], no_lock_acquires=True
+        ),
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
         fa=SimpleNamespace(
@@ -180,31 +184,16 @@ def externs(emb=2048):
     )
 
 
-def swiglu_epilogue(acc):
-    """The gate|up GEMM's epilogue on its core's f32 C tile `acc` (64 x 128 as bytes, the generated kernel's layout
-    [m1 2][m2 4][n2 8][n1 2][m0 8][n0 8]; columns 0..63 gate, 64..127 up): SiLU(gate) * up as the down GEMM's packed
-    bfp16 A strip, [m2][k1][m1] blocks of 72 B at the start of acc. SiLU(g) = g * 0.5 * (1 + tanh(g / 2)) in bf16,
-    the product with up in f32, written over the gate tiles; then each (m2, n2)'s four tiles are packed. Their
-    blocks land below every gate tile packed after them."""
-    for i in range(8):  # (m1, m2): its 512 gate values, then its 512 up values
-        gv = acc.view_as(f32, [512], at=i * 4096, vector=64)
-        uv = acc.view_as(f32, [512], at=i * 4096 + 2048, vector=64)
-        g = ops.cast(gv[:], bf16)
-        t = ops.cast(ops.tanh(ops.cast(g, f32) * 0.5), bf16)
-        sil = ops.cast(g * (t + 1.0), bf16)
-        gv[:] = ops.cast(sil, f32) * ops.cast(ops.cast(uv[:], bf16) * 0.5, f32)
-    tiles = acc.view_as(
-        f32, [2, 4, 8, 2, 8, 8]
-    )  # [m1][m2][n2][n1][m0][n0], gate at n2 < 4
-    blocks = acc.view_as(bfp16ebs8, [4, 4, 2, 2])  # [m2][n2][n1][m1]
-    stage = air.alloc([4 * 64], f32, scope=acc.scope)
-    for m2 in air.sequential(4):
-        for n2 in air.sequential(4):
-            ops.encode_bfp16(
-                tiles[:, m2 : m2 + 1, n2 : n2 + 1, :, :, :].transpose(1, 2, 3, 0, 4, 5),
-                blocks[m2 : m2 + 1, n2 : n2 + 1, :, :],
-                staging=stage,
-            )
+def swiglu_epilogue(swiglu):
+    """The gate|up GEMM's epilogue on its core's f32 C tile (64 x 128 as bytes; columns 0..63 gate, 64..127 up):
+    SiLU(gate) * up as the down GEMM's packed bfp16 A strip at the start of the tile, by the generated swiglu
+    (sm_gen.py), one row group at a time."""
+
+    def epi(acc):
+        for m2 in air.sequential(4):
+            swiglu(acc, m2)
+
+    return epi
 
 
 def emit_pack(A, P, M, K, kc=256, prefix="pk"):
