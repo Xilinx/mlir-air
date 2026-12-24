@@ -59,7 +59,8 @@ Commands:
                        check that two versions of a module have the same events
                        and order them identically (sameReach, proven sound in
                        AirFormal.DepGraph); otherwise print an order one allows
-                       and the other forbids
+                       and the other forbids, and whether the second only adds
+                       order (keepsReach)
   aie <file>           explore every aie.device (after air-to-aie and
                        airrt-to-npu; formal/docs/AIE_SEMANTICS.md): every interleaving
                        of locks, DMA transfers, cores and the runtime sequence.
@@ -1077,6 +1078,9 @@ def cmdCheck (args : Args) (before after : String) : IO Bool := do
     else
       ok := false
       IO.println s!"FAIL @{name}: the dependency graphs order the events differently"
+      if DepGraph.keepsReach p1.graph p2.graph then
+        IO.println s!"  the second only adds order: every execution it allows, the first allows \
+          (keepsReach, proven sound in AirFormal.DepGraph)"
       if let some o := counterexample p1.graph p2.graph args.maxOrders then
         IO.println s!"  the second allows finishing order {o}, which the first forbids"
         IO.println s!"  running that order: {outcome ip1 (ip1.run c1.raw o)}"
