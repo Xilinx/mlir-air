@@ -175,6 +175,7 @@ def externs(emb=2048):
             casc_put=fa("fa2_cput_asm"),
             casc_get=fa("fa2_cget_asm"),
             init=fa("fa2_init_asm"),
+            mask=fa("fa2_mask_asm"),
         ),
     )
 

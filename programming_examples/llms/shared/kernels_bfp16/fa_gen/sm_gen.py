@@ -1575,13 +1575,8 @@ def sim_zero(bundles):
 
 
 def init_ops():
-    """fa2_init_asm(cst, above): the constant tables of flash attention's cores. cst[0, 128) = the row-sum vmac's
-    ones rows (tile m1 has row m1 = 1.0: values 0..7 and 72..79); above = 1.0 where an 8 x 8 tile's column is past
-    its row, else 0."""
-
-    def signed(v):
-        return v - (1 << 32) if v >= 1 << 31 else v
-
+    """fa2_init_asm(cst): cst[0, 128) = the row-sum vmac's ones rows of flash attention's cores (tile m1 has row
+    m1 = 1.0: values 0..7 and 72..79)."""
     ops = [
         movxm("r0", 0x3F80),
         movxm("r1", 0, True),
@@ -1590,33 +1585,91 @@ def init_ops():
     ]
     for x, mask in (("x2", 0xFF), ("x3", 0xFF00)):
         ops += [movxm("r16", mask), vsel16(x, "x1", "x0", "r16")]
-    ops += [vst_x("x2", "p0"), vst_x("x1", "p0"), vst_x("x3", "p0"), vst_x("x1", "p0")]
-    # rows 0..3 and 4..7 of the tile: lanes r * 8 + c with c > r
-    for x, mask in (("x4", 0xF0F8FCFE), ("x5", 0x0080C0E0)):
-        ops += [
-            movxm("r17", signed(mask)),
-            vsel16(x, "x1", "x0", "r17"),
-            vst_x(x, "p1"),
-        ]
-    return ops
+    return ops + [
+        vst_x("x2", "p0"),
+        vst_x("x1", "p0"),
+        vst_x("x3", "p0"),
+        vst_x("x1", "p0"),
+    ]
 
 
 def sim_init(bundles):
     mem = np.full(1 << 16, 0xAB, np.uint8)
-    sim = Sim(mem, {"p0": 0x1000, "p1": 0x2000})
+    sim = Sim(mem, {"p0": 0x1000})
     sim.run2(bundles)
-    one = np.uint16(0x3F80)
     cst = np.zeros(128, np.uint16)
-    cst[0:8] = cst[72:80] = one
-    above = np.where(
-        np.arange(8)[None, :] > np.arange(8)[:, None], one, np.uint16(0)
-    ).reshape(-1)
-    errs = []
-    if not np.array_equal(mem[0x1000:0x1100].view(np.uint16), cst):
-        errs.append("cst wrong")
-    if not np.array_equal(mem[0x2000:0x2080].view(np.uint16), above):
-        errs.append("above wrong")
-    return errs
+    cst[0:8] = cst[72:80] = 0x3F80
+    return (
+        [] if np.array_equal(mem[0x1000:0x1100].view(np.uint16), cst) else ["cst wrong"]
+    )
+
+
+def mask_ops():
+    """fa2_mask_asm(s): the diagonal score block masked for causal attention, in place: s is [qb][cb] 8 x 8 bf16
+    tiles; the tiles past the diagonal (cb > qb) and the values past the diagonal of each diagonal tile become
+    LOWEST, the most negative bf16, which exp2 turns into 0. p0 walks the diagonal tiles' loads, p1 the stores.
+    """
+
+    def signed(v):
+        return v - (1 << 32) if v >= 1 << 31 else v
+
+    def pad(p, v):  # immediates in [-512, 511]
+        return Op(
+            "PADDA_pstm_nrm_imm",
+            "padda [%s], #%d" % (p, v),
+            [(p, "ptr")],
+            [(p, "ptr_out")],
+            ("padd", p, v),
+        )
+
+    def step(p, v):
+        out = []
+        while v:
+            d = max(-512, min(511 // 64 * 64, v))
+            out.append(pad(p, d))
+            v -= d
+        return out
+
+    low = "x0"
+    ops = [
+        movxm("r0", 0xFF7F),
+        vbcst16(low, "r0"),
+        movxm("r16", signed(0xF0F8FCFE)),
+        movxm("r17", 0x0080C0E0),
+    ]
+    for qb in range(8):
+        lo, hi = ("x2", "x3") if qb % 2 == 0 else ("x4", "x5")
+        mlo, mhi = ("x6", "x7") if qb % 2 == 0 else ("x8", "x9")
+        ops += [vldb_x(lo, "p0"), vldb_x(hi, "p0")]
+        ops += [vsel16(mlo, lo, low, "r16"), vsel16(mhi, hi, low, "r17")]
+        ops += [vst_x(mlo, "p1"), vst_x(mhi, "p1")]
+        for _ in range(qb + 1, 8):
+            ops += [vst_x(low, "p1"), vst_x(low, "p1")]
+        if qb < 7:
+            ops += step("p0", 8 * 128)  # to the next diagonal tile: 9 tiles on, 1 read
+            ops += step("p1", (qb + 1) * 128)  # 8 - qb tiles written
+    return ops
+
+
+def sim_mask(bundles, seed=0):
+    rng = np.random.default_rng(seed)
+    S = bf16_round(rng.standard_normal(4096).astype(np.float32))
+    mem = np.zeros(1 << 16, np.uint8)
+    mem[0x1000 : 0x1000 + 8192] = bf16_bytes(S)
+    sim = Sim(mem, {"p0": 0x1000, "p1": 0x1000})
+    sim.run2(bundles)
+    want = S.reshape(8, 8, 8, 8).copy()  # [qb][cb][r][c]
+    lowest = np.frombuffer(np.uint16(0xFF7F).tobytes(), np.uint16).view(np.uint16)
+    low = bytes_bf16(np.frombuffer(np.uint16(0xFF7F).tobytes(), np.uint8))[0]
+    for qb in range(8):
+        want[qb, qb + 1 :] = low
+        want[qb, qb][np.arange(8)[None, :] > np.arange(8)[:, None]] = low
+    got = bytes_bf16(mem[0x1000 : 0x1000 + 8192])
+    return (
+        []
+        if np.array_equal(got, want.reshape(-1))
+        else ["S differs at %d values" % int(np.count_nonzero(got != want.reshape(-1)))]
+    )
 
 
 def kernels():
@@ -1644,6 +1697,7 @@ def kernels():
         ), name
         out[name] = (b, per)
     out["init"] = (schedule(init_ops()), None)
+    out["mask"] = (schedule(mask_ops()), None)
     return out
 
 
@@ -1688,6 +1742,7 @@ def main():
             ("merge", sim_merge(K["merge"][0])),
             ("casc", sim_casc(K["cput"][0], K["cget"][0])),
             ("init", sim_init(K["init"][0])),
+            ("mask", sim_mask(K["mask"][0])),
         ):
             print("sim", nm, "OK" if not errs else errs)
             ok &= not errs
@@ -1765,10 +1820,11 @@ def obj_func(name, key, nptr, bundles, lines):
     return "\n".join(out) + "\n"
 
 
-# Functions whose body reads pointers into one buffer: fa2_smax_asm(s, mt, up, r, rep, cst) reads the tile maxima
+# Functions whose body reads pointers into one buffer: fa2_mask_asm(s) loads and stores s through two pointers; fa2_smax_asm(s, mt, up, r, rep, cst) reads the tile maxima
 # through two pointers and the copy of r at cst + 256 B; fa2_smp_asm(s, ka, rep, rsb, cst, sp) reads S's halves at
 # s and s + 4096 B and rep at rep and rep + 512 B.
 ARGS = {
+    "fa2_mask_asm": (1, ["mov p1, p0"]),
     "fa2_smax_asm": (
         6,
         [
@@ -1808,6 +1864,7 @@ OBJ_KEYS = {
     "fa2_cput_asm": "cput",
     "fa2_cget_asm": "cget",
     "fa2_init_asm": "init",
+    "fa2_mask_asm": "mask",
 }
 
 
@@ -1820,7 +1877,8 @@ def asm_funcs(K, lines):
         ("fa2_merge_asm", 6, K["merge"][0], lines["merge"]),
         ("fa2_cput_asm", 1, K["cput"][0], lines["cput"]),
         ("fa2_cget_asm", 1, K["cget"][0], lines["cget"]),
-        ("fa2_init_asm", 2, K["init"][0], lines["init"]),
+        ("fa2_init_asm", 1, K["init"][0], lines["init"]),
+        ("fa2_mask_asm", 2, K["mask"][0], lines["mask"]),
     ]
 
 

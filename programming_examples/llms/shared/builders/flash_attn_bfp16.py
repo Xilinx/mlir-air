@@ -37,23 +37,6 @@ LOWEST = float(
 )  # the most negative bf16, not -inf
 
 
-@air.function(minsize=True)
-def mask_diagonal(s, above):
-    """The diagonal score block s ([qb][cb] 8 x 8 tiles as rows of 64) masked: the tiles above the diagonal and the
-    values above each diagonal tile's own diagonal (where `above` is 1) become LOWEST, so exp2 makes them 0.
-    """
-    for qb in air.sequential(8):
-        for cb in air.sequential(8):
-            t = s[qb * 8 + cb : qb * 8 + cb + 1, :]
-            with ops.branch(cb == qb) as diag:
-                s[qb * 8 + cb : qb * 8 + cb + 1, :] = ops.select(
-                    above[:] > 0.5, LOWEST, t
-                )
-            with diag.otherwise():
-                with ops.branch(cb > qb):
-                    s[qb * 8 + cb : qb * 8 + cb + 1, :] = t * 0.0 + LOWEST
-
-
 def _exp_d(a, b, out):
     # out = exp2(a - b), the difference in bf16 and floored at LOWEST
     out[:] = ops.cast(ops.exp2(ops.cast(ops.maximum(a[:] - b[:], LOWEST), f32)), bf16)
@@ -81,7 +64,7 @@ merge_factors = air.function(minsize=True)(_merge_factors)
 def merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv):
     """merge_factors, then both factors divided by the sum: the merged O is final."""
     _merge_factors(up_c, sp_c, up, sp, up_s, rc, rl, st)
-    inv[:] = ops.cast(1.0 / sp_c[:], bf16)
+    inv[:] = ops.cast(1.0 / ops.cast(sp_c[:], f32), bf16)
     rc[:] = rc[:] * inv[:]
     rl[:] = rl[:] * inv[:]
 
@@ -208,10 +191,10 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                             air.alloc([tq, hd], bf16, scope=p) for _ in range(NJ)
                         ]  # O per head
                         up = [
-                            air.alloc([tq, 1], bf16, scope=p) for _ in range(NJ)
+                            air.alloc([tq], bf16, scope=p, vector=32) for _ in range(NJ)
                         ]  # running max
                         sp = [
-                            air.alloc([tq, 1], bf16, scope=p) for _ in range(NJ)
+                            air.alloc([tq], bf16, scope=p, vector=32) for _ in range(NJ)
                         ]  # running sum
                         ka = air.alloc(
                             [BW], i8, scope=p
@@ -226,15 +209,12 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                         # [0, 128): the row-sum vmac's ones rows (tile m1 has row m1 = 1); [128, 192): r copy
                         cst = air.alloc([192], bf16, scope=p)
                         mga = air.alloc([512], bf16, scope=p)  # the merge's scratch
-                        above = air.alloc(
-                            [1, 64], bf16, scope=p
-                        )  # 1 above an 8 x 8 tile's diagonal
                         stage = air.alloc([2 * 64], bf16, scope=p)
                         # the merge's per-row values (max and sum from the cascade, factors, sum)
                         up_c, sp_c, up_s, rc, rl, st, inv = (
-                            air.alloc([tq, 1], bf16, scope=p) for _ in range(7)
+                            air.alloc([tq], bf16, scope=p, vector=32) for _ in range(7)
                         )
-                        f.init(cst, above)
+                        f.init(cst)
 
                         def get_kv(buf):
                             for s in range(NS):
@@ -255,7 +235,9 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                     kv_block = chunk * NS + (NS - 1) - ty
                                     get_kv(kbuf)  # K
                                     r_tmp = [
-                                        air.alloc([tq, 1], bf16, scope=h.private())
+                                        air.alloc(
+                                            [tq], bf16, scope=h.private(), vector=32
+                                        )
                                         for _ in range(NJ)
                                     ]
 
@@ -265,7 +247,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                         # of P (r and its copy in cst)
                                         f.qk(qs[j], kbuf, g_t)
                                         with ops.branch(q_block == kv_block):
-                                            mask_diagonal(g_t, above)
+                                            f.mask(g_t)
                                         f.smax(g_t, mt, up[j], r_tmp[j], rep, cst)
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
 
