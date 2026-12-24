@@ -275,6 +275,23 @@ theorem sameReach_sound {g h : DepGraph} (hc : sameReach g h = true) :
     have hv : v < g.size := hsz ▸ mem_predsOf_lt hp
     exact reach_of_reachB ((hall v hv).2 u hp)
 
+/-- Whether `h` orders every pair `g` orders: each edge of `g` is a path of `h`. `h` may order more
+pairs; a rewrite that only adds dependencies passes. -/
+def keepsReach (g h : DepGraph) : Bool :=
+  g.size == h.size && g.forwardB && h.forwardB &&
+  (List.range g.size).all fun v => (g.predsOf v).all fun u => h.reachB u v
+
+/-- Checker soundness. If `keepsReach g h` then both graphs are forward, have the same events, and
+`h` orders whatever `g` orders. -/
+theorem keepsReach_sound {g h : DepGraph} (hc : keepsReach g h = true) :
+    g.size = h.size ∧ g.Forward ∧ h.Forward ∧ ∀ u v, Reach g u v → Reach h u v := by
+  simp only [keepsReach, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at hc
+  obtain ⟨⟨⟨hsz, hfg⟩, hfh⟩, hall⟩ := hc
+  refine ⟨hsz, forward_of_forwardB hfg, forward_of_forwardB hfh, fun u v => ?_⟩
+  apply reach_of_edges_reach
+  intro u v hp
+  exact reach_of_reachB (hall v (mem_predsOf_lt hp) u hp)
+
 /-! ### Reachability in polynomial time
 
 `reachB` searches without remembering what it visited, which is exponential on graphs with many
@@ -359,6 +376,15 @@ def sameReachFast (g h : DepGraph) : Bool :=
   g.size == h.size && g.forwardB && h.forwardB &&
   (List.range g.size).all fun v =>
     (g.predsOf v).all (fun u => h.reachFast rh u v) && (h.predsOf v).all (fun u => g.reachFast rg u v)
+
+def keepsReachFast (g h : DepGraph) : Bool :=
+  let rh := h.reachRows
+  g.size == h.size && g.forwardB && h.forwardB &&
+  (List.range g.size).all fun v => (g.predsOf v).all fun u => h.reachFast rh u v
+
+@[csimp] theorem keepsReach_eq_keepsReachFast : @keepsReach = @keepsReachFast := by
+  funext g h
+  simp [keepsReach, keepsReachFast, reachFast_eq]
 
 /-- Compiled code runs `sameReachFast`; proofs keep `sameReach`. -/
 @[csimp] theorem sameReach_eq_sameReachFast : @sameReach = @sameReachFast := by
