@@ -50,8 +50,9 @@ def build_layer_bfp16(seq=2048, emb=2048, hidden=8192, n_heads=32, n_kv=8, hd=64
     to = SimpleNamespace(attn=None, pa=tf.pa, x=tq.x)
     to.wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
     to.ffn_norm = air.tensor([E], bf16, name="ffn_norm")
+    gf = osh.gufull
     to.wgu = [
-        air.tensor([gu.gn, gu.hn, gu.kt * gu.b_tile], i8, name=f"wgu{h}")
+        air.tensor([gf.gn, gf.hn, gf.kt * gf.b_tile], i8, name=f"wgu{h}")
         for h in range(2)
     ]
     df = osh.dfull
