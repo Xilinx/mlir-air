@@ -1,4 +1,5 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2 output-elf=true' | FileCheck %s
+// RUN: air-opt %s -air-to-aie-direct='device=npu3 output-elf=true' | FileCheck %s --check-prefix=AIE4
 
 // A memtile channel's BDs with no short period: one receive into R, then
 // fifteen of A and B in turn, 31 BDs, more than a channel's BD pool holds.
@@ -21,6 +22,9 @@
 // CHECK-NOT: aie.runtime_sequence
 // CHECK: aie.core(
 // CHECK-NEXT: aie.end
+
+// An AIE4 device is not reloaded between runs, which these tasks rely on.
+// AIE4: air.direct_unsupported = "AIE4 device reset between runs
 
 module {
   air.channel @In [1]

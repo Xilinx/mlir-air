@@ -1460,7 +1460,7 @@ static LogicalResult runAieCompilation() {
   bool direct = directLowering;
   if (const char *e = std::getenv("AIR_DIRECT_LOWERING"))
     direct = direct || StringRef(e) == "1";
-  if (direct && !isAIE4) {
+  if (direct) {
     std::string pipeline =
         "builtin.module(air-to-aie-direct{device=" + deviceName.getValue() +
         " output-elf=" + (outputFormat == OF_elf ? "true" : "false") +

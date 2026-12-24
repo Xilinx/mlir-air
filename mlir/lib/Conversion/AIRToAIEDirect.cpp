@@ -3944,7 +3944,10 @@ std::optional<std::string> Lowering::analyzeShim() {
         int64_t wrapMax = (int64_t(1) << tm.getDmaBdWrapBits(shimCol, 0)) - 1;
         int64_t stepMax = int64_t(1) << tm.getDmaBdStepBits(shimCol, 0);
         int64_t iterMax = int64_t(1) << tm.getDmaBdIterBits(shimCol, 0);
-        unsigned maxDims = tm.getBDMaxDims(AIE::AIETileType::ShimNOCTile);
+        // (a fourth dim, where a shim BD has one, repeats the lower three
+        // as an iteration does: three address dims)
+        unsigned maxDims =
+            std::min(tm.getBDMaxDims(AIE::AIETileType::ShimNOCTile), 3u);
         int64_t elemBytes = bt.getElementTypeBitWidth() / 8;
         if (elemBytes == 0)
           return fail("host element narrower than a byte");
@@ -4210,13 +4213,19 @@ std::optional<std::string> Lowering::analyzeShim() {
       if (!seenIds.contains(id))
         return std::string("host issue without its transfer");
   }
-  for (ShimTask &t : m.tasks) {
-    if (t.bdDims.size() > 3 || t.repeat > 255 ||
-        (t.iteration && t.iteration->size > 64))
-      return std::string("host transfer exceeds BD limits");
-    for (unsigned i = 0; i + 1 < t.bdDims.size(); ++i)
-      if (t.bdDims[i].size > 1023)
+  {
+    // The fields of a shim BD.
+    auto shim = AIE::AIETileType::ShimNOCTile;
+    int64_t maxWrap = (int64_t(1) << tm.getDmaBdWrapBits(shim)) - 1;
+    int64_t maxIter = int64_t(1) << tm.getDmaBdIterBits(shim);
+    for (ShimTask &t : m.tasks) {
+      if (t.bdDims.size() > 3 || t.repeat > (int64_t)tm.getMaxRepeatCount() ||
+          (t.iteration && t.iteration->size > maxIter))
         return std::string("host transfer exceeds BD limits");
+      for (unsigned i = 0; i + 1 < t.bdDims.size(); ++i)
+        if (t.bdDims[i].size > maxWrap)
+          return std::string("host transfer exceeds BD limits");
+    }
   }
   std::stable_sort(m.tasks.begin(), m.tasks.end(),
                    [](const ShimTask &a, const ShimTask &b) {
@@ -4913,7 +4922,11 @@ std::optional<std::string> Lowering::place() {
           if (!tm.isShimNOCTile(c, 0))
             continue;
           int &n = used[{c, t.isPut ? 1 : 0}];
-          if (n < (trace && !t.isPut ? 1 : 2)) {
+          // (the trace takes one S2MM)
+          int cap = tm.getNumDMAChannels(c, 0,
+                                         t.isPut ? AIE::DMAChannelDir::MM2S
+                                                 : AIE::DMAChannelDir::S2MM);
+          if (n < (trace && !t.isPut ? cap - 1 : cap)) {
             p = Port{c, 0, n++};
             if (packet)
               res.packetShim[c].push_back(p.ch);
@@ -4954,7 +4967,7 @@ std::optional<std::string> Lowering::place() {
     if (col < 0)
       return std::string("host issue without its transfer");
     int &n = res.shim[{col, 1}];
-    if (n >= 2)
+    if (n >= (int)tm.getNumDMAChannels(col, 0, AIE::DMAChannelDir::MM2S))
       return std::string("no shim MM2S channel for host-issue control packets");
     hi.ctl = Port{col, 0, n++};
   }
@@ -7675,7 +7688,20 @@ struct AIRToAIEDirectPass
       }
     }
     Location loc = fn.getLoc();
-    if (clOutputElf || launches.size() > 1) {
+    // An AIE4 full ELF runs one device as it is: the device named main, its
+    // sequence the function's. Its runs do not reload the device, so one
+    // that is reset by a reload between runs is not lowered here.
+    bool aie4 = isa<AIE::BaseNPU3TargetModel>(AIE::getTargetModel(*dev));
+    if (aie4 && clOutputElf && names.size() == 1) {
+      if (module.lookupSymbol(names.front() + "_reset")) {
+        dropDevices();
+        return unsupported("AIE4 device reset between runs");
+      }
+      auto d = module.lookupSymbol<AIE::DeviceOp>(names.front());
+      d.setSymName("main");
+      for (auto seq : d.getOps<AIE::RuntimeSequenceOp>())
+        seq.setSymName(fn.getSymName());
+    } else if (clOutputElf || launches.size() > 1) {
       OpBuilder b(ctx);
       b.setInsertionPointToEnd(module.getBody());
       // (in a full ELF named main; else the default device)
