@@ -48,17 +48,31 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
 
 
 class Shapes:
-    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size H."""
+    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size `hidden`. The kernel runs the FFN
+    at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
+    SiLU(0) * 0 adds nothing."""
 
     def __init__(self, seq, emb, hidden):
-        self.S, self.E, self.H = seq, emb, hidden
-        assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 2048 == 0
+        self.S, self.E, self.hidden = seq, emb, hidden
+        self.H = H = -(-hidden // 2048) * 2048
+        assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 64 == 0
         assert rmsp_supports(emb)
         self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
-        # each gate|up GEMM covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64
-        self.gu = bg.Config(seq, emb, hidden, tm=64, tn=128, nch=2)
+        # each gate|up half covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64; a half
+        # runs as the fewest GEMMs (parts) of at most 8 column groups: more need more memtile buffer descriptors
+        # than a channel has
+        self.gufull = bg.Config(seq, emb, H, tm=64, tn=128, nch=2)
+        n = -(-self.gufull.gn // 8)
+        # the column groups of each part: as even as they can be, the first ones one larger
+        self.gu_parts = [
+            self.gufull.gn // n + (q < self.gufull.gn % n) for q in range(n)
+        ]
+        self.gu = {
+            g: bg.Config(seq, emb, g * 1024, tm=64, tn=128, nch=2)
+            for g in set(self.gu_parts)
+        }
         # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
-        self.dfull = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
+        self.dfull = bg.Config(seq, H, emb, tm=128, tn=64, order="s")
         self.nd = next(
             (
                 n
@@ -70,14 +84,14 @@ class Shapes:
         assert (
             self.nd
         ), f"down GEMM: {self.dfull.gm} row groups need more than 16 passes"
-        self.d = bg.Config(seq, hidden, emb // self.nd, tm=128, tn=64, order="s")
+        self.d = bg.Config(seq, H, emb // self.nd, tm=128, tn=64, order="s")
 
 
 def tensors(sh, packed_attn=False):
     """The kernel's tensors, in argument order (a namespace; attn is None with packed_attn)."""
     from types import SimpleNamespace
 
-    S, E, H, o, gu, d = sh.S, sh.E, sh.H, sh.o, sh.gu, sh.d
+    S, E, H, o, d = sh.S, sh.E, sh.H, sh.o, sh.d
     t = SimpleNamespace(attn=None)
     if packed_attn:
         t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
@@ -86,8 +100,9 @@ def tensors(sh, packed_attn=False):
     t.wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
     t.x = air.tensor([S, E], bf16, name="x")
     t.ffn_norm = air.tensor([E], bf16, name="ffn_norm")
+    gf = sh.gufull
     t.wgu = [
-        air.tensor([gu.gn, gu.hn, gu.kt * gu.b_tile], i8, name=f"wgu{h}")
+        air.tensor([gf.gn, gf.hn, gf.kt * gf.b_tile], i8, name=f"wgu{h}")
         for h in range(2)
     ]
     df = sh.dfull
@@ -107,7 +122,7 @@ def bodies(launch, sh, t, k):
     """Register the launch bodies on `launch`: tensors t (as `tensors`; the pack launch only when t.attn is set),
     kernels k (bfp16_parts.externs)."""
     S, E, H = sh.S, sh.E, sh.H
-    o, gu, d = sh.o, sh.gu, sh.d
+    o, d = sh.o, sh.d
 
     def a_rows(P, cfg):
         Pv = P.reshape(cfg.M // cfg.tm, cfg.kt, cfg.a_strip)
@@ -158,9 +173,11 @@ def bodies(launch, sh, t, k):
     def _():
         emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp")
 
-    def gate_up(h):
-        # N tile (g, x) of half h is SwiGLU column tile h * H / 128 + g * hn + x of ps
-        off = h * H // 128
+    def gate_up(h, q):
+        # N tile (g, x) of part q of half h (column groups g0 ..) is SwiGLU column tile h * H / 128 +
+        # (g0 + g) * hn + x of ps
+        g0, gu = sum(sh.gu_parts[:q]), sh.gu[sh.gu_parts[q]]
+        off = h * H // 128 + g0 * gu.hn
 
         def c_pass(g, xx, r):
             c = off + g * gu.hn + xx
@@ -170,10 +187,10 @@ def bodies(launch, sh, t, k):
             bg.emit(
                 gu,
                 t.pn,
-                t.wgu[h],
+                t.wgu[h][g0 : g0 + gu.gn, :, :],
                 t.ps,
                 k.mm,
-                prefix=f"gu{h}",
+                prefix=f"gu{h}{q}" if len(sh.gu_parts) > 1 else f"gu{h}",
                 a_row=a_rows(t.pn, gu),
                 c_pass=c_pass,
                 epi=swiglu_epilogue(k.swiglu),
@@ -183,7 +200,8 @@ def bodies(launch, sh, t, k):
         return body
 
     for h in range(2):
-        launch.body(gate_up(h))
+        for q in range(len(sh.gu_parts)):
+            launch.body(gate_up(h, q))
 
     def down(q):
         # column groups q * d.gn .. of the down GEMM
@@ -234,24 +252,25 @@ def pack_weights(sh, wo, w_gate, w_up, w_down):
     """Host packing, once per layer: wo [E][E], w_gate / w_up [E][H], w_down [H][E] (x @ W orientation) -> the
     GEMMs' packed B operands (int8 views): wo, wgu0, wgu1 (gate and up columns interleaved per 64, half of H each),
     wd."""
-    f32 = lambda w: np.asarray(w, dtype=np.float32)
-    E, H = sh.E, sh.H
-    g, u = f32(w_gate), f32(w_up)
+    E, H, pad = sh.E, sh.H, sh.H - sh.hidden
+    f32 = lambda w: np.asarray(w, dtype=np.float32)  # noqa: E731
+    g = np.pad(f32(w_gate), ((0, 0), (0, pad)))
+    u = np.pad(f32(w_up), ((0, 0), (0, pad)))
     wgu = []
     for h in range(2):
         cols = slice(h * H // 2, (h + 1) * H // 2)
         gi = g[:, cols].reshape(E, H // 128, 1, 64)
         ui = u[:, cols].reshape(E, H // 128, 1, 64)
         wgu.append(
-            bg.pack_b(sh.gu, np.concatenate([gi, ui], axis=2).reshape(E, H))
+            bg.pack_b(sh.gufull, np.concatenate([gi, ui], axis=2).reshape(E, H))
             .view(np.int8)
-            .reshape(sh.gu.gn, sh.gu.hn, -1)
+            .reshape(sh.gufull.gn, sh.gufull.hn, -1)
         )
     return (
         bg.pack_b(sh.o, f32(wo)).view(np.int8).reshape(sh.o.gn, sh.o.hn, -1),
         wgu[0],
         wgu[1],
-        bg.pack_b(sh.dfull, f32(w_down))
+        bg.pack_b(sh.dfull, np.pad(f32(w_down), ((0, pad), (0, 0))))
         .view(np.int8)
         .reshape(sh.dfull.gn, sh.dfull.hn, -1),
     )
