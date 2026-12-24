@@ -11,9 +11,9 @@ open Veir
 /-! # D77's rules: an order derived from conflicts
 
 Not the meaning of ops written without `async` (that is line by line, D81), and not applied by the
-instantiation. These are the rules `air-dependency` follows when it turns line-by-line code into an
-async program (SEMANTICS.md D77): event `u` before event `v` in program order, at least one of
-them written without `async`, gets an edge `u → v` when
+instantiation or by any `air-veir` command. A set of rules for turning line-by-line code into an
+async program (SEMANTICS.md D77); no pass is claimed to follow them. Event `u` before event `v` in
+program order, at least one of them written without `async`, gets an edge `u → v` when
 
 - they touch a common element and one of them writes it (RAW, WAR, WAW), or
 - `u` is written without `async` and `v` reads a result of it (an offset included, D62); a result

@@ -521,8 +521,9 @@ extent reads an undefined value. `formal/test/d63.mlir`.
 D77 first made these rules the meaning of ops written without `async`. That is withdrawn (D81): a
 program means what it does run line by line, and the front-end programs D77 was meant to accept
 (test/xrt 30, 56, 57: a get written before the segment that produces its data) are bugs. What
-remains are the rules `air-dependency` follows when it turns line-by-line code into an async
-program, an optimisation whose result must equal the line-by-line program's:
+remains is a set of rules for turning line-by-line code into an async program, an optimisation
+whose result must equal the line-by-line program's. No pass is claimed to follow them, and
+`air-veir` does not apply them:
 
 1. Event `u` before `v` in program order, at least one of them written without `async`, gets an
    edge `u → v` when they touch a common element and one writes it, when `u` is written without
