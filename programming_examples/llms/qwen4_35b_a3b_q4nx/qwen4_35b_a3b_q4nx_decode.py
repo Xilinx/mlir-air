@@ -472,7 +472,7 @@ def build_module(waves):
                     def router(p):
                         return lambda j, x, blk: to_ab.get(x)
 
-                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), K, router)
+                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), router, k=K)
 
                     # ---- conv (GDN layers)
                     cconst = types.SimpleNamespace(
@@ -485,13 +485,13 @@ def build_module(waves):
                         SLOT=SLOT,
                     )
                     GD.conv_core(
-                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), K, CONV
+                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), CONV, k=K
                     )
 
                     # ---- gate: DeltaNet norm and sigmoid gate, or the
                     # attention's sigmoid gate
                     gtc = types.SimpleNamespace(GATE_AT=GATE_AT, RG_Z=RG_Z, HD=HD)
-                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), GATE, k=K)
 
                     # ---- the attention layer's q, k, v projections, as the
                     # array gives them, to the host (it norms and ropes them)

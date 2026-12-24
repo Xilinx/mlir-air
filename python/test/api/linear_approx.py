@@ -14,7 +14,7 @@ rounding mode.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32
+from air.api.types import bf16, f32, i32
 
 TABLE = ops.Lut([float(i) for i in range(16)], step_bits=-2, bias=2, name="tab")
 
@@ -76,6 +76,54 @@ def lookup():
 @run
 def held_to_16_lanes():
     print(build(lambda b: ops.linear_approx(b[:], TABLE) * b[:], vector=32))
+
+
+# CHECK-LABEL: TEST: f32_result
+# dtype=f32 keeps the lookup's own f32 result: it feeds the f32 product
+# unrounded, and only the cast back to bf16 rounds.
+# CHECK: %[[F:.*]] = aievec.linear_approx {{.*}} -> vector<16xf32>
+# CHECK-NOT: arith.truncf
+# CHECK: %[[M:.*]] = arith.mulf %[[F]], {{.*}} : vector<16xf32>
+# CHECK: arith.truncf %[[M]] to_nearest_even : vector<16xf32> to vector<16xbf16>
+@run
+def f32_result():
+    print(
+        build(
+            lambda b: ops.cast(ops.linear_approx(b[:], TABLE, f32) * 2.0, bf16),
+            vector=16,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: f32_untyped_operand
+# The lookup reads bf16 even where its operand names no type.
+# CHECK: %[[S:.*]] = arith.select {{.*}} : vector<16xi1>, vector<16xbf16>
+# CHECK: aievec.linear_approx %[[S]], {{.*}} -> vector<16xf32>
+@run
+def f32_untyped_operand():
+    print(
+        build(
+            lambda b: ops.cast(
+                ops.linear_approx(ops.select(b[:] > 0.0, 0.25, 0.5), TABLE, f32),
+                bf16,
+            ),
+            vector=16,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: f32_needs_a_cast
+# CHECK: TypeError: air.api.ops.linear_approx with dtype=f32 gives f32 but is computed in a bf16 expression; wrap it in ops.cast to bf16
+@run
+def f32_needs_a_cast():
+    build(lambda b: ops.linear_approx(b[:], TABLE, f32), vector=16)
+
+
+# CHECK-LABEL: TEST: bf16_or_f32
+# CHECK: TypeError: air.api.ops.linear_approx gives bf16 or f32, got i32
+@run
+def bf16_or_f32():
+    ops.linear_approx(air.tensor([16], bf16)[:], TABLE, i32)
 
 
 # CHECK-LABEL: TEST: one_table_per_module

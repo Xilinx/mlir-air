@@ -92,31 +92,10 @@ def build_module(waves, maxl):
         n, link_with=f"{o}.o", scalars=list(s)
     )
     step, flush = q4k.step, q4k.flush
-    conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
-    l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
-    pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
-    ab_act = k_("gdn_prep", "ab_activate")
-    z_rd = k_("gate", "z_round", [i32])
-    dn = k_("gate", "dn_norm_rhv")
-    gsilu = k_("gate", "gate_silu", [i32])
-    gsig = k_("gate", "gate_sigmoid", [i32])
     qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
     kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
     fin = k_("attn_kv_q36", "attn_kv_fin")
     o_nat = k_("attn_kv_q36", "o_natural")
-    K = types.SimpleNamespace(
-        ab_zero=ab_zero,
-        ab_mvm=ab_mvm,
-        ab_act=ab_act,
-        conv_k=conv_k,
-        l2n=l2n,
-        pack=pack,
-        z_rd=z_rd,
-        dn=dn,
-        gsilu=gsilu,
-        gsig=gsig,
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -273,10 +252,10 @@ def build_module(waves, maxl):
                             x, blk, lg, logits, to_ab, ab_w, xs, G.NRB_R, NCB_X
                         )
 
-                    GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w), K, router)
+                    GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w), router)
 
                     # ---- conv (GDN layers)
-                    GD.conv_core(arr, ngw, G, ab_sh, (cw_in, cw_out, kvq_ch), K, CONV)
+                    GD.conv_core(arr, ngw, G, ab_sh, (cw_in, cw_out, kvq_ch), CONV)
 
                     # ---- the recurrence column (GDN layers); outputs passed
                     # down the column through shared L1
@@ -324,7 +303,7 @@ def build_module(waves, maxl):
                         step_core(r)
 
                     # ---- gate: DeltaNet norm and SiLU gate, or sigmoid gate
-                    GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), GATE)
 
                     # ---- RoPE (attention layers)
                     with herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as h:
@@ -657,8 +636,6 @@ def compile_all(waves, maxl):
     """Kernels, the layers' ELF here and the LM head's in lm/."""
     import lm_head as LM
 
-    for k in ("gate", "gdn_prep"):
-        common.compile_kernel(k)
     common.compile_kernel("attn_qk", engine=True)
     # skip the rescale of a block that moves no running max
     common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
