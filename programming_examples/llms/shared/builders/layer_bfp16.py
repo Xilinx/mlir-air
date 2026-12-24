@@ -39,7 +39,7 @@ def build_layer_bfp16(seq=2048, emb=2048, hidden=8192, n_heads=32, n_kv=8, hd=64
     """The kernel as an MLIR module; its objects come from bfp16_parts.kernel_objects(emb)."""
     qsh = qkv_bfp16.Shapes(seq, emb, n_heads, n_kv, hd)
     osh = o_ffn_bfp16.Shapes(seq, emb, hidden)
-    S, E, H, o, gu, d = seq, emb, osh.H, osh.o, osh.gu, osh.d
+    S, E, H, o, d = seq, emb, osh.H, osh.o, osh.d
     k = externs(emb)
     tq = qkv_bfp16.tensors(qsh)
     tf = SimpleNamespace(

@@ -172,7 +172,9 @@ def _run_bfp16_offn(
     key = f"o_ffn_L{layer_idx}"
     # the packed weights preload_prefill_weights made, if it ran
     args = getattr(cache, "_prefill_args", {}).get(key) or arg_cache.get(key)
-    if args is None:
+    if args is None or (
+        key not in cache._cached_bos and args[min(_BFP16_OFFN_STATIC)].strides == (0,)
+    ):  # none yet, or released below and the device buffers gone since
         args = arg_cache[key] = _bfp16_offn_args(sh, layer_weights)
     args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.E)
     args[2] = x_bf16.reshape(sh.S, sh.E).astype(bfloat16, copy=False)
@@ -186,6 +188,10 @@ def _run_bfp16_offn(
         bo_key=key,
         shared_nonstatic=True,
     )
+    # the packed weights are now in the layer's device buffers and are not written again: keep only their size
+    for i in _BFP16_OFFN_STATIC:
+        a = args[i].reshape(-1)
+        args[i] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
     return results[_BFP16_OFFN_OUT].reshape(sh.S, sh.E)
 
 
