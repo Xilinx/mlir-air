@@ -6238,7 +6238,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           // remember in which arms of a branch it was released.
           if (o.getNumRegions()) {
             bool branch = isa<scf::IfOp, scf::IndexSwitchOp>(o);
-            for (auto [i, r] : llvm::enumerate(o.getRegions()))
+            for (auto [idx, region] : llvm::enumerate(o.getRegions())) {
+              // named copies: a lambda cannot capture structured bindings
+              unsigned i = idx;
+              Region &r = region;
               r.walk([&](Operation *n) {
                 Value task;
                 if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
@@ -6272,6 +6275,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                                                 : it->second.freed)
                       .set(i);
               });
+            }
             continue;
           }
           if (auto start = dyn_cast<AIEX::DMAStartTaskOp>(&o)) {
