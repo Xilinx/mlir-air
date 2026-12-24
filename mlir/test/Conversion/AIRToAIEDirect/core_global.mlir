@@ -4,11 +4,11 @@
 // the core's memory space, as air-to-aie's.
 
 // CHECK-LABEL: aie.device(npu2) @seg
-// CHECK: memref.global "private" constant @tab_0 : memref<4xi32> = dense<[1, 2, 3, 4]> {air.copy_of = @tab}
 // CHECK: aie.core(
 // CHECK: %[[G:.*]] = memref.get_global @tab_0 : memref<4xi32>
 // CHECK: %[[C:.*]] = memref.memory_space_cast %[[G]] : memref<4xi32> to memref<4xi32, 2 : i32>
 // CHECK: memref.load %[[C]]
+// CHECK: memref.global "private" constant @tab_0 : memref<4xi32> = dense<[1, 2, 3, 4]> {air.copy_of = @tab}
 
 module {
   air.channel @Out [1]

@@ -6109,41 +6109,6 @@ std::string Lowering::emit() {
     else
       AIE::EndOp::create(b, loc);
   }
-  // A constant global a core reads: the device's copy, in the core's memory
-  // space, as air-to-aie's.
-  if (!emitFailure) {
-    std::string err;
-    ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
-      if (d.getSeverity() != DiagnosticSeverity::Error)
-        return failure();
-      if (err.empty())
-        err = d.str();
-      return success();
-    });
-    SmallVector<memref::GetGlobalOp> reads;
-    dev.walk([&](AIE::CoreOp core) {
-      core.walk([&](memref::GetGlobalOp r) { reads.push_back(r); });
-    });
-    for (memref::GetGlobalOp read : reads) {
-      auto global = module.lookupSymbol<memref::GlobalOp>(read.getNameAttr());
-      FailureOr<memref::GlobalOp> copy =
-          global ? air::copyConstantGlobal(dev, global, read)
-                 : FailureOr<memref::GlobalOp>(failure());
-      if (failed(copy)) {
-        emitFailure = "core global: " +
-                      (err.empty() ? std::string("not a module global") : err);
-        break;
-      }
-      OpBuilder gb(read);
-      Value v = memref::GetGlobalOp::create(gb, read.getLoc(), copy->getType(),
-                                            copy->getSymName());
-      if (v.getType() != read.getType())
-        v = memref::MemorySpaceCastOp::create(gb, read.getLoc(), read.getType(),
-                                              v);
-      read.replaceAllUsesWith(v);
-      read.erase();
-    }
-  }
   {
     std::string err;
     ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
@@ -7089,6 +7054,43 @@ std::string Lowering::emit() {
   b.setInsertionPointToEnd(&dev.getRegion().front());
   AIE::EndOp::create(b, loc);
 
+  // A constant global a core reads: the device's copy, in the core's memory
+  // space, as air-to-aie's.
+  if (!emitFailure) {
+    std::string err;
+    ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
+      if (d.getSeverity() != DiagnosticSeverity::Error)
+        return failure();
+      if (err.empty())
+        err = d.str();
+      return success();
+    });
+    SmallVector<memref::GetGlobalOp> reads;
+    dev.walk([&](AIE::CoreOp core) {
+      core.walk([&](memref::GetGlobalOp r) { reads.push_back(r); });
+    });
+    for (memref::GetGlobalOp read : reads) {
+      auto global = module.lookupSymbol<memref::GlobalOp>(read.getNameAttr());
+      FailureOr<memref::GlobalOp> copy =
+          global ? air::copyConstantGlobal(dev, global, read)
+                 : FailureOr<memref::GlobalOp>(failure());
+      if (failed(copy)) {
+        emitFailure = "core global: " +
+                      (err.empty() ? std::string("not a module global") : err);
+        break;
+      }
+      OpBuilder gb(read);
+      Value v = memref::GetGlobalOp::create(gb, read.getLoc(), copy->getType(),
+                                            copy->getSymName());
+      if (v.getType() != read.getType())
+        v = memref::MemorySpaceCastOp::create(gb, read.getLoc(), read.getType(),
+                                              v);
+      read.replaceAllUsesWith(v);
+      read.erase();
+    }
+  }
+  if (emitFailure)
+    return segName.str();
   // Kernel calls: declared in the device as external kernels take them.
   SmallVector<func::CallOp> calls;
   dev.walk([&](func::CallOp call) { calls.push_back(call); });
