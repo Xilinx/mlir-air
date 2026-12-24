@@ -9,6 +9,7 @@ Packed bfp16 operands are blocks of 8 values sharing an exponent (72 B per 8 x 8
 operand is 4608 B, [m2 4][k1 8][m1 2] tiles (A) as the generated GEMM kernels read them.
 """
 
+import math
 import os
 import subprocess
 import sys
@@ -382,16 +383,22 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
     The DMAs move a block as 8 x 8 tiles in (row block, column block) order, so the core computes and converts
     whole tiles; x1's tile k1 pairs with x2's tile k1 + 4. The stores put the blocks in the operands' orders.
     """
-    assert hd == 64 and S % (herd_x * 64) == 0
+    assert hd == 64 and S % (herd_x * 64) == 0 and heads % 2 == 0
     spt, nblk, X = S // herd_x, S // 64, herd_x
+    # A DDR read takes the 64-row blocks of a group of hg heads (rows of hg * hd values, not hd); a column holds two
+    # groups, so the next one arrives while its core works on this one.
+    hg = math.gcd(heads // 2, 8)
     lut = LUT.reshape(S, heads, hd) if LUT is not None else None
     pk4 = pk.reshape(heads, nblk, 2 if kind != "q" else 1, STRIP)
     out4 = out.reshape(heads, nblk, 2, 64 * hd) if out is not None else None
 
-    def tiles(
-        b,
-    ):  # a [64][64] L2 block read as 8 x 8 tiles in (row block, column block) order
-        return b.reshape(8, 8, 8, 8).transpose(0, 2, 1, 3)
+    def tiles(b, j=0, n=1):
+        """Block j of the n [64][64] blocks side by side in the L2 buffer b ([64][n * 64]) as 8 x 8 tiles in (row
+        block, column block) order."""
+        if n == 1:
+            return b.reshape(8, 8, 8, 8).transpose(0, 2, 1, 3)
+        v = b.reshape(8, 8, n, 8, 8)[:, :, j : j + 1, :, :]
+        return v.transpose(0, 2, 3, 1, 4)
 
     def untile(b):  # tiles (row block, column block) read back as the [64][64] rows
         return b.reshape(8, 8, 8, 8).transpose(0, 2, 1, 3)
@@ -429,7 +436,10 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
         @seg.body
         def _():
             sp = seg.private()
-            l2x = [air.alloc([64, hd], bf16, scope=sp, column=x) for x in range(X)]
+            l2x = [
+                [air.alloc([64, hg * hd], bf16, scope=sp, column=x) for _ in range(2)]
+                for x in range(X)
+            ]
             l2p = [air.alloc([STRIP], i8, scope=sp, column=x) for x in range(X)]
             l2l = (
                 [air.alloc([64, hd], bf16, scope=sp, column=x) for x in range(X)]
@@ -448,22 +458,19 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                     s0, blk = lb * 64 + x * spt, lb + x * (spt // 64)
                     if kind != "v":
                         lin.put(lut[s0 : s0 + 64, 0:1, :], indices=[x])
-                    for hh in air.sequential(0, heads):
-                        c0 = col_off + hh * hd
-                        xin.put(QKV[s0 : s0 + 64, c0 : c0 + hd], indices=[x])
+                    for g in air.sequential(0, heads // hg):
+                        c0 = col_off + g * hg * hd
+                        xin.put(QKV[s0 : s0 + 64, c0 : c0 + hg * hd], indices=[x])
+                        pq = pp if kind != "q" else 0
                         if kind != "q":
                             oc.get(
-                                out4[hh : hh + 1, blk : blk + 1, pp : pp + 1, :],
+                                out4[
+                                    g * hg : g * hg + hg, blk : blk + 1, pp : pp + 1, :
+                                ],
                                 indices=[x],
                             )
                         pc.get(
-                            pk4[
-                                hh : hh + 1,
-                                blk : blk + 1,
-                                (pp if kind != "q" else 0) : (pp if kind != "q" else 0)
-                                + 1,
-                                :,
-                            ],
+                            pk4[g * hg : g * hg + hg, blk : blk + 1, pq : pq + 1, :],
                             indices=[x],
                         )
             # memtile side: tiles to the core, blocks and rows back in the operands' orders
@@ -472,14 +479,17 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                     if kind != "v":
                         lin.get(l2l[x], indices=[x])
                         lc.put(tiles(l2l[x]), indices=[x, 0])
-                    for hh in air.sequential(0, heads):
-                        xin.get(l2x[x], indices=[x])
-                        xc.put(tiles(l2x[x]), indices=[x, 0])
-                        if kind != "q":
-                            oin.get(l2o[x], indices=[x, 0])
-                            oc.put(untile(l2o[x]), indices=[x])
-                        pin.get(l2p[x], indices=[x, 0])
-                        pc.put(blocks_out(l2p[x]), indices=[x])
+                    for g in air.sequential(0, heads // hg, 2):
+                        for u in range(2):
+                            xin.get(l2x[x][u], indices=[x])
+                            for j in range(hg):
+                                xc.put(tiles(l2x[x][u], j, hg), indices=[x, 0])
+                        for j in air.sequential(2 * hg):
+                            if kind != "q":
+                                oin.get(l2o[x], indices=[x, 0])
+                                oc.put(untile(l2o[x]), indices=[x])
+                            pin.get(l2p[x], indices=[x, 0])
+                            pc.put(blocks_out(l2p[x]), indices=[x])
             with air.herd(
                 [range(X), range(1)], name=f"rope{kind}_herd", shape=(X, 1)
             ) as h:
