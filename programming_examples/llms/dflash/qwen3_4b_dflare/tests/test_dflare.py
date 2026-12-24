@@ -158,6 +158,14 @@ class WeightsTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
+    def test_capacity_holds_a_block(self):
+        from dataclasses import replace
+
+        config = selected_config("target", 24)
+        with self.assertRaisesRegex(ValueError, "at least one block"):
+            replace(config, capacity=16)
+        self.assertEqual(replace(config, capacity=32).build_length, 9)
+
     def test_selected_drafter_has_seven_layers(self):
         for block in (8, 16, 24):
             self.assertEqual(selected_config("drafter", block).layers, 7)

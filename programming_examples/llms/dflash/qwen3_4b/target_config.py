@@ -85,6 +85,8 @@ class TargetConfig:
         # attention counts a block's visible keys in i16 lanes
         if self.capacity > 32752:
             raise ValueError("KV capacity must be at most 32752")
+        if self.capacity < self.batch:
+            raise ValueError("KV capacity must hold at least one block")
 
     @property
     def build_length(self):
