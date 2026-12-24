@@ -237,8 +237,8 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
 
                                     def pv(j):
-                                        # O = O * r + P V (r = 1 exactly for the rows whose max did not move)
-                                        f.resc(gp[j], gp[j], r_tmp[j], mt)
+                                        # O = O * r + P V; resc skips O * 1 when no row max moved
+                                        f.resc(gp[j], gp[j], r_tmp[j], mt, rep)
                                         f.pv(ka, vbuf, gp[j])
 
                                     with ops.branch(q_block >= kv_block):

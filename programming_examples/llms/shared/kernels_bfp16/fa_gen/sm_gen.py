@@ -2024,7 +2024,7 @@ def obj_func(name, key, nptr, bundles, lines):
     out += derive
     out += ["mov crrnd, #12"] + ["nop"] * 7  # loads visible at +7
     out += [".p2align 4", "%s:" % key] + [l.replace("_UID", "_0") for l in lines]
-    out += ["nop"] * 4
+    out += [".L%s_done:" % name] + ["nop"] * 4
     out += ["lda %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
     if csr:
         out += ["nop"] * 6
@@ -2044,6 +2044,15 @@ def obj_func(name, key, nptr, bundles, lines):
 # through two pointers and the copy of r at cst + 256 B; fa2_smp_asm(s, ka, rep, rsb, cst, sp) reads S's halves at
 # s and s + 4096 B and rep at rep and rep + 512 B.
 ARGS = {
+    # fa2_resc_asm(ld, st, r, scratch, rep): nothing to rescale (O * 1) when the 32-bit flag the max sweep leaves at
+    # rep + 1024 B is 0
+    "fa2_resc_asm": (
+        5,
+        ["movxm dj0, #1024", "lda r0, [p4, dj0]"]
+        + ["nop"] * 7  # the flag is visible 7 cycles after its load
+        + ["jz r0, #.Lfa2_resc_asm_done"]
+        + ["nop"] * 5,  # delay slots
+    ),
     # fa2_pk_asm(o, out): row blocks mi * 2 and mi * 2 + 1 of o through two pointers, 1024 B apart
     "fa2_pk_asm": (
         2,
