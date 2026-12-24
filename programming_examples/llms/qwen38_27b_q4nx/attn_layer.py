@@ -446,7 +446,7 @@ def weights(w, layer):
     n1, n2 = w.norms(layer)
     for n, v in (("w1", n1), ("w2", n2)):
         misc[MISC[n][0] : MISC[n][1]] = np.asarray(v).astype(bfloat16).ravel()
-    *_, qn, kn = w.attn(layer)
+    qn, kn = w.attn_norms(layer)
     return wd, misc, qn, kn
 
 
