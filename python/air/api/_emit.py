@@ -120,7 +120,7 @@ _TRANSCENDENTAL_WIDTH = {"npu3": 32}
 # tanh and exp2 give the same bits at 32 lanes as at 16 for every bf16 input.
 _WIDE_UNARY_OPS = {"npu2": {"tanh": 32, "exp2": 32}}
 
-# The lanes of one aievec.linear_approx.
+# The lanes of one aievec.linear_approx or aievec.parallel_lookup.
 _LINEAR_APPROX_LANES = 16
 
 # Comparison predicates. The float side uses the *ordered* forms: ordered means
@@ -626,8 +626,9 @@ def _source_type(node):
 
 
 def _has_linear_approx(node):
-    """Whether an ``ops.linear_approx`` appears anywhere in the expression."""
-    if node.kind == "unary" and node.op == "linear_approx":
+    """Whether an ``ops.linear_approx`` or ``ops.lookup`` appears anywhere in
+    the expression."""
+    if node.kind == "unary" and node.op in ("linear_approx", "lookup"):
         return True
     return any(_has_linear_approx(arg) for arg in node.args)
 
@@ -1984,35 +1985,61 @@ def _result(v):
     return v.result if hasattr(v, "result") else v
 
 
-def _linear_approx(node, x, region, vectorized):
-    """aievec.linear_approx of ``x`` over ``node``'s table, rounded to bf16
-    unless the node's type is f32."""
-    from air.ir import F32Type, IntegerAttr, IntegerType, Operation, VectorType
-    from air.dialects.memref import get_global
+def _check_lookup(node, region, vectorized):
+    """An npu2 lookup of bf16, 16 lanes a vector, as ops.linear_approx and
+    ops.lookup are."""
     from ._trace import current_target
     from .types import bf16
 
+    what = f"air.api.ops.{node.op}"
     target = current_target()
     if target != "npu2":
-        raise NotImplementedError(
-            f"air.api.ops.linear_approx is an npu2 lookup; the target is {target}"
-        )
+        raise NotImplementedError(f"{what} is an npu2 lookup; the target is {target}")
     if node.dtype and region.dtype is not node.dtype:
         raise TypeError(
-            f"air.api.ops.linear_approx with dtype={node.dtype.name} gives "
+            f"{what} with dtype={node.dtype.name} gives "
             f"{node.dtype.name} but is computed in a {region.dtype.name} "
             f"expression; wrap it in ops.cast to {region.dtype.name}"
         )
     source = node.args[0].element_dtype() if node.dtype else region.dtype
     if source not in (bf16, None):
-        raise TypeError(f"air.api.ops.linear_approx reads bf16, got {source.name}")
+        raise TypeError(f"{what} reads bf16, got {source.name}")
     if not vectorized or region.vec_ty.shape[0] != _LINEAR_APPROX_LANES:
         raise NotImplementedError(
-            f"air.api.ops.linear_approx computes {_LINEAR_APPROX_LANES} lanes "
+            f"{what} computes {_LINEAR_APPROX_LANES} lanes "
             f"at a time; give the destination a tile shape that is a multiple "
             f"of {_LINEAR_APPROX_LANES} (air.alloc(..., vector=W) with "
             f"shape[-1] % W == 0)"
         )
+
+
+def _lookup(node, x, region, vectorized):
+    """aievec.parallel_lookup of ``x`` in ``node``'s table."""
+    from air.ir import IntegerAttr, IntegerType, Operation
+    from air.dialects.memref import get_global
+
+    _check_lookup(node, region, vectorized)
+    table, fixed_bits = node.scalar
+    tables = [_result(get_global(ty, name)) for name, ty in table._globals()]
+    i32 = IntegerType.get_signless(32)
+    return Operation.create(
+        "aievec.parallel_lookup",
+        results=[region.vec_ty],
+        operands=[x, *tables],
+        attributes={
+            "fixed_bits": IntegerAttr.get(i32, fixed_bits),
+            "step_bits": IntegerAttr.get(i32, table.step_bits),
+        },
+    ).result
+
+
+def _linear_approx(node, x, region, vectorized):
+    """aievec.linear_approx of ``x`` over ``node``'s table, rounded to bf16
+    unless the node's type is f32."""
+    from air.ir import F32Type, IntegerAttr, IntegerType, Operation, VectorType
+    from air.dialects.memref import get_global
+
+    _check_lookup(node, region, vectorized)
     table = node.scalar
     tables = [_result(get_global(ty, name)) for name, ty in table._globals()]
     i32 = IntegerType.get_signless(32)
@@ -2177,6 +2204,9 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
         x = node.args[0]
         x = recur(x, regions[_source_type(node)]) if _lut_f32(node) else recur(x)
         return _linear_approx(node, x, region, vectorized)
+
+    if node.kind == "unary" and node.op == "lookup":
+        return _lookup(node, recur(node.args[0]), region, vectorized)
 
     if node.kind == "unary" and node.op == "neg":
         if ops is _INT_OPS:

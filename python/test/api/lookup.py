@@ -1,0 +1,124 @@
+# ./python/test/api/lookup.py -*- Python -*-
+
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# RUN: %PYTHON %s | FileCheck %s
+
+"""air.api lowers ops.lookup to aievec.parallel_lookup over an ops.Lut of
+bf16 entries.
+
+The table is two private constant L1 globals, each entry block of 16 stored
+twice; each lookup is 16 lanes.
+"""
+
+from air import api as air
+from air.api import ops
+from air.api.types import bf16, f32
+
+TABLE = ops.Lut([float(i) for i in range(32)], step_bits=4, dtype=bf16, name="tab")
+SEGMENTS = ops.Lut([0.0] * 16, step_bits=-2, bias=2, name="seg")
+
+
+def build(body, dtype=bf16, vector=None, target="npu2"):
+    x = air.tensor([2048], dtype)
+    out = air.tensor([2048], dtype)
+
+    with air.launch(name="pl", target=target) as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(0, 1024, 512), rounding_mode="to_nearest_even") as h:
+
+                @h.body
+                def _(tx):
+                    (tn,) = h.tile_sizes
+                    x_buf = air.alloc([tn], dtype, scope=h.private(), vector=vector)
+                    o_buf = air.alloc([tn], dtype, scope=h.private(), vector=vector)
+                    air.ops.load(x_buf, x[tx * tn : tx * tn + tn])
+                    o_buf[:] = body(x_buf)
+                    air.ops.store(o_buf, out[tx * tn : tx * tn + tn])
+
+    return launch.mlir(target=target)
+
+
+def run(f):
+    print("\nTEST:", f.__name__)
+    try:
+        f()
+    except Exception as e:
+        print(f"{type(e).__name__}: {e}")
+    return f
+
+
+# CHECK-LABEL: TEST: lookup
+# Each block of 16 entries is stored twice.
+# CHECK: memref.global "private" constant @tab_ab : memref<64xbf16, 2 : i32> = dense<[0.000000e+00, {{.*}}, 1.500000e+01, 0.000000e+00, {{.*}}, 1.500000e+01, 1.600000e+01, {{.*}}]> alignment = 64
+# CHECK-NEXT: memref.global "private" constant @tab_cd : memref<64xbf16, 2 : i32>
+# CHECK: %[[X:.*]] = vector.transfer_read {{.*}} vector<16xbf16>
+# CHECK: %[[AB:.*]] = memref.get_global @tab_ab : memref<64xbf16, 2 : i32>
+# CHECK: %[[CD:.*]] = memref.get_global @tab_cd : memref<64xbf16, 2 : i32>
+# CHECK: aievec.parallel_lookup %[[X]], %[[AB]], %[[CD]] {fixed_bits = 8 : i32, step_bits = 4 : i32} : vector<16xbf16>, memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32> -> vector<16xbf16>
+@run
+def lookup():
+    print(build(lambda b: ops.lookup(b[:], TABLE, 8)))
+
+
+# CHECK-LABEL: TEST: held_to_16_lanes
+# A wider default narrows to the 16 lanes of one lookup, for the whole
+# expression.
+# CHECK: aievec.parallel_lookup {{.*}} -> vector<16xbf16>
+# CHECK: arith.mulf {{.*}} : vector<16xbf16>
+# CHECK-NOT: vector<32xbf16>
+@run
+def held_to_16_lanes():
+    print(build(lambda b: ops.lookup(b[:], TABLE, 8) * b[:], vector=32))
+
+
+# CHECK-LABEL: TEST: not_npu1
+# CHECK: NotImplementedError: air.api.ops.lookup is an npu2 lookup; the target is npu1
+@run
+def not_npu1():
+    build(lambda b: ops.lookup(b[:], TABLE, 8), target="npu1")
+
+
+# CHECK-LABEL: TEST: bf16_only
+# CHECK: TypeError: air.api.ops.lookup reads bf16, got f32
+@run
+def bf16_only():
+    build(lambda b: ops.lookup(b[:], TABLE, 8), dtype=f32, vector=16)
+
+
+# CHECK-LABEL: TEST: needs_entries
+# CHECK: TypeError: air.api.ops.lookup needs an air.api.ops.Lut of bf16 entries, got Lut
+@run
+def needs_entries():
+    ops.lookup(air.tensor([16], bf16)[:], SEGMENTS, 8)
+
+
+# CHECK-LABEL: TEST: segments_not_entries
+# CHECK: TypeError: air.api.ops.linear_approx needs a table of segments; a bf16 ops.Lut is for ops.lookup
+@run
+def segments_not_entries():
+    ops.linear_approx(air.tensor([16], bf16)[:], TABLE)
+
+
+# CHECK-LABEL: TEST: power_of_two
+# CHECK: ValueError: air.api.ops.Lut of bf16 needs a power of two of entries, at least 16, got 24
+@run
+def power_of_two():
+    ops.Lut([0.0] * 24, step_bits=0, dtype=bf16)
+
+
+# CHECK-LABEL: TEST: no_bias
+# CHECK: ValueError: air.api.ops.Lut of bf16 entries takes no bias
+@run
+def no_bias():
+    ops.Lut([0.0] * 16, step_bits=0, bias=1, dtype=bf16)
+
+
+# CHECK-LABEL: TEST: step_in_range
+# CHECK: ValueError: air.api.ops.Lut step_bits 16 is not a shift of a 16-bit index
+@run
+def step_in_range():
+    ops.Lut([0.0] * 16, step_bits=16, dtype=bf16)

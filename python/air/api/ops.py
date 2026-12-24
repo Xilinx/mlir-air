@@ -86,6 +86,7 @@ __all__ = [
     "rsqrt",
     "Lut",
     "linear_approx",
+    "lookup",
     "sigmoid",
     "silu",
     "gelu",
@@ -1484,16 +1485,44 @@ def rsqrt(x):
 
 
 class Lut:
-    """A piecewise-linear table for :func:`linear_approx`.
+    """A piecewise-linear table for :func:`linear_approx`, or with
+    ``dtype=bf16`` a table of entries for :func:`lookup`.
 
     ``words`` are the table ``aie::lut<4, float, bfloat16>`` takes, four f32
     words per segment in its parallel-lookup layout; ``step_bits`` is the
-    segment width's exponent and ``bias`` the segment of ``x = 0``. Each core
-    that reads the table holds two copies of it, so that the lookup can read
-    both at once.
+    segment width's exponent and ``bias`` the segment of ``x = 0``. A bf16
+    table's ``words`` are its entries, a power of two of them, and
+    ``step_bits`` the right shift of an index. Each core that reads the table
+    holds two copies of it, so that the lookup can read both at once.
     """
 
-    def __init__(self, words, step_bits, bias, name="lut"):
+    def __init__(self, words, step_bits, bias=0, name="lut", dtype=None):
+        from .types import bf16
+
+        self.dtype = dtype
+        if dtype is bf16:
+            n = len(words)
+            if n < 16 or n & (n - 1):
+                raise ValueError(
+                    f"air.api.ops.Lut of bf16 needs a power of two of entries, "
+                    f"at least 16, got {n}"
+                )
+            if bias:
+                raise ValueError("air.api.ops.Lut of bf16 entries takes no bias")
+            if not 0 <= step_bits < 16:
+                raise ValueError(
+                    f"air.api.ops.Lut step_bits {step_bits} is not a shift of "
+                    f"a 16-bit index"
+                )
+            self.words, self.step_bits, self.bias = tuple(words), int(step_bits), 0
+            self.name = name
+            self._module, self._symbols = None, None
+            return
+        if dtype is not None:
+            raise TypeError(
+                f"air.api.ops.Lut holds f32 segments or bf16 entries, got "
+                f"{dtype.name}"
+            )
         words = tuple(float(w) for w in words)
         if not words or len(words) % 4:
             raise ValueError(
@@ -1527,14 +1556,21 @@ class Lut:
         module = active_trace().module
         if self._module is module:
             return self._symbols
-        f32 = F32Type.get()
-        n = len(self.words)
+        if self.dtype is None:
+            elt, words = F32Type.get(), np.array(self.words, dtype=np.float32)
+        else:
+            from air.ir import BF16Type
+            from ml_dtypes import bfloat16
+
+            # every 16 entries followed by a copy of them, as aie::lut<4>
+            # lays out 16-bit entries
+            e = np.array(self.words, dtype=bfloat16).reshape(-1, 1, 16)
+            elt, words = BF16Type.get(), np.concatenate([e, e], 1).reshape(-1)
+        n = len(words)
         ty = MemRefType.get(
-            [n], f32, memory_space=IntegerAttr.get(IntegerType.get_signless(32), 2)
+            [n], elt, memory_space=IntegerAttr.get(IntegerType.get_signless(32), 2)
         )
-        value = DenseElementsAttr.get(
-            np.array(self.words, dtype=np.float32), type=RankedTensorType.get([n], f32)
-        )
+        value = DenseElementsAttr.get(words, type=RankedTensorType.get([n], elt))
         taken = {
             op.attributes["sym_name"].value
             for op in module.body.operations
@@ -1576,6 +1612,11 @@ def linear_approx(x, table, dtype=None):
             f"air.api.ops.linear_approx needs an air.api.ops.Lut, got "
             f"{type(table).__name__}"
         )
+    if table.dtype is not None:
+        raise TypeError(
+            "air.api.ops.linear_approx needs a table of segments; a bf16 "
+            "ops.Lut is for ops.lookup"
+        )
     if dtype not in (None, bf16, f32):
         raise TypeError(
             f"air.api.ops.linear_approx gives bf16 or f32, got {dtype.name}"
@@ -1584,6 +1625,28 @@ def linear_approx(x, table, dtype=None):
     expr.scalar = table
     # an f32 result is an element type of its own, as a cast's is
     expr.dtype = dtype if dtype is f32 else None
+    return expr
+
+
+def lookup(x, table, fixed_bits):
+    """``table``'s entry for each lane of bf16 ``x``: x scaled by
+    ``2^fixed_bits`` to an integer (rounded as the herd's rounding mode),
+    its low 16 bits shifted right by the table's ``step_bits``, the index
+    wrapping to the table.
+
+    Computes ``aie::parallel_lookup<uint16, aie::lut<4, bfloat16,
+    bfloat16>>`` on ``bfloat16_to_int(x, fixed_bits)`` with
+    ``aievec.parallel_lookup``: 16 lanes at a time, npu2 only.
+    """
+    from .types import bf16
+
+    if not isinstance(table, Lut) or table.dtype is not bf16:
+        raise TypeError(
+            f"air.api.ops.lookup needs an air.api.ops.Lut of bf16 entries, got "
+            f"{type(table).__name__}"
+        )
+    expr = _unary("lookup", BufferExpr.coerce(x))
+    expr.scalar = (table, int(fixed_bits))
     return expr
 
 

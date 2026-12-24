@@ -49,13 +49,13 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 import attn_layer as A  # noqa: E402
-import common  # noqa: E402
 import gdn_layer as G  # noqa: E402
 import mlp_block  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
@@ -103,14 +103,7 @@ def build_module(waves, maxl, cap=None):
     cap = cap or maxl
     assert maxl % 16 == 0 and maxl <= cap
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     step, flush = q4k.step, q4k.flush
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    o_nat = k_("attn_kv_q36", "o_natural")
 
     arr = MvmArray(
         row_block=RB,
@@ -430,7 +423,7 @@ def build_module(waves, maxl, cap=None):
                     ]
 
                     def unit(c, col, row):
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
@@ -445,10 +438,8 @@ def build_module(waves, maxl, cap=None):
                                     air.alloc([A.BLK], bf16, scope=p)
                                     for _ in range(KPU)
                                 ]
-                                mm = [
-                                    air.alloc([16], bf16, scope=p) for _ in range(KPU)
-                                ]
-                                cc = [air.alloc([8], f32, scope=p) for _ in range(KPU)]
+                                mm = [AT.running_max(p) for _ in range(KPU)]
+                                sc = AT.scratch(p, DH, QHP, QR, "qk")
                                 # this unit's KV heads' q (a kernel takes one
                                 # buffer shape, so not slices of qf)
                                 for u in range(W.NKV):
@@ -460,17 +451,17 @@ def build_module(waves, maxl, cap=None):
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         k_cu.get(kb[kk], indices=[c])
-                                        qk(
+                                        AT.qk_blk(
                                             q[kk],
                                             kb[kk],
                                             mm[kk],
-                                            cc[kk],
                                             s_blk[c][kk],
                                             b,
                                             Lp,
+                                            sc,
                                         )
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
@@ -479,22 +470,25 @@ def build_module(waves, maxl, cap=None):
                                     air.alloc([A.BLK], bf16, scope=p)
                                     for _ in range(KPU)
                                 ]
-                                yy = [
-                                    air.alloc([QHP * DH], f32, scope=p)
-                                    for _ in range(KPU)
-                                ]
-                                ll = [air.alloc([16], f32, scope=p) for _ in range(KPU)]
-                                o = air.alloc([QR * DH], bf16, scope=p)
-                                on = air.alloc([QR * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QHP, QR, "kv", lazy=False)
+                                yy, ll = zip(*(AT.kv_state(p, sc) for _ in range(KPU)))
                                 ou = air.alloc([UO], bf16, scope=p)
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         v_cu.get(vb[kk], indices=[c])
-                                        kv(s_blk[c][kk], vb[kk], yy[kk], ll[kk], b, Lp)
+                                        AT.kv_blk(
+                                            s_blk[c][kk],
+                                            vb[kk],
+                                            yy[kk],
+                                            ll[kk],
+                                            b,
+                                            Lp,
+                                            sc,
+                                        )
                                 for kk in range(KPU):
-                                    fin(yy[kk], ll[kk], o)
-                                    o_nat(on, o)
-                                    ou[kk * QR * DH : (kk + 1) * QR * DH] = on[:]
+                                    AT.kv_fin_natural(
+                                        yy[kk], ll[kk], ou, sc, kk * QR * DH
+                                    )
                                 o_cu.put(ou, indices=[c])
 
                     for c, (col, row) in enumerate(A.CU_LOC):
@@ -783,14 +777,12 @@ class Q38Decoder(DL.Decoder):
 
 
 def compile_all(waves, maxl, reads=()):
-    """Kernels, the layers' ELFs and the LM head's in lm/: one layers' ELF
+    """The layers' ELFs and the LM head's in lm/: one layers' ELF
     reading the whole cache of maxl positions, here, and one per entry of
     reads reading only that many, in read<n>/. Returns ([(positions read,
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    for k in ("attn_qk", "attn_kv_q36"):
-        common.compile_kernel(k, engine=True)
     here = os.getcwd()
     decs = []
     for read in sorted({*reads, maxl}):

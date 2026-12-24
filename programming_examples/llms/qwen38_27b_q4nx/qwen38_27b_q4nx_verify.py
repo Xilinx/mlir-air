@@ -60,6 +60,7 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
@@ -106,14 +107,6 @@ def build_module(waves, maxl):
     nl, ng = pw * waves, ngw * waves
     assert maxl % 16 == 0
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    o_nat = k_("attn_kv_q36", "o_natural")
 
     arr = M2.TwoTokenArray(
         q4k.step2,
@@ -546,7 +539,7 @@ def build_module(waves, maxl):
                     ]
 
                     def unit(c, col, row):
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
@@ -570,13 +563,10 @@ def build_module(waves, maxl):
                                 ]
                                 kb = air.alloc([A.BLK], bf16, scope=p)
                                 mm = [
-                                    [air.alloc([16], bf16, scope=p) for _ in range(2)]
+                                    [AT.running_max(p) for _ in range(2)]
                                     for _ in range(KPU)
                                 ]
-                                cc = [
-                                    [air.alloc([8], f32, scope=p) for _ in range(2)]
-                                    for _ in range(KPU)
-                                ]
+                                sc = AT.scratch(p, DH, QHP, QR, "qk")
                                 for t in range(2):
                                     for hd in range(NCU * KPU):
                                         mine = hd // KPU == c
@@ -586,35 +576,40 @@ def build_module(waves, maxl):
                                     for kk in range(KPU):
                                         k_cu.get(kb, indices=[c])
                                         for t in range(2):
-                                            qk(
+                                            AT.qk_blk(
                                                 q[kk][t],
                                                 kb,
                                                 mm[kk][t],
-                                                cc[kk][t],
                                                 s_blk[c][kk][t],
                                                 b,
                                                 Lp.as_index() - 1 + t,
+                                                sc,
                                             )
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([A.BLK], bf16, scope=p)
-                                yy = [
-                                    [
-                                        air.alloc([QHP * DH], f32, scope=p)
-                                        for _ in range(2)
-                                    ]
+                                # four calls each: one body for program memory,
+                                # and a smaller rescale copy for L1
+                                sc = AT.scratch(
+                                    p,
+                                    DH,
+                                    QHP,
+                                    QR,
+                                    "kv",
+                                    lazy=False,
+                                    outline=True,
+                                    rescale_lanes=256,
+                                )
+                                st = [
+                                    [AT.kv_state(p, sc) for _ in range(2)]
                                     for _ in range(KPU)
                                 ]
-                                ll = [
-                                    [air.alloc([16], f32, scope=p) for _ in range(2)]
-                                    for _ in range(KPU)
-                                ]
-                                o = air.alloc([QR * DH], bf16, scope=p)
-                                on = air.alloc([QR * DH], bf16, scope=p)
+                                yy = [[y for y, _ in r] for r in st]
+                                ll = [[l for _, l in r] for r in st]
                                 ou = air.alloc([2 * UO], bf16, scope=p)
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
@@ -623,20 +618,21 @@ def build_module(waves, maxl):
                                         # one key shorter, and its call
                                         # zeroes that key's value in vb
                                         for t in (1, 0):
-                                            kv(
+                                            AT.kv_blk(
                                                 s_blk[c][kk][t],
                                                 vb,
                                                 yy[kk][t],
                                                 ll[kk][t],
                                                 b,
                                                 Lp.as_index() - 1 + t,
+                                                sc,
                                             )
                                 for t in range(2):
                                     for kk in range(KPU):
-                                        fin(yy[kk][t], ll[kk][t], o)
-                                        o_nat(on, o)
                                         o0 = (kk * 2 + t) * QR * DH
-                                        ou[o0 : o0 + QR * DH] = on[:]
+                                        AT.kv_fin_natural(
+                                            yy[kk][t], ll[kk][t], ou, sc, o0
+                                        )
                                 # [KV head][token][QR x DH]: KV head kk on
                                 # og_p[2 c + kk], as a step core's [token][n]
                                 # (one run: a strided put's rows are too long
@@ -753,9 +749,7 @@ def layer_weights2(w, l):
 
 
 def compile_all(maxl):
-    """Kernels and the verify ELF (one wave), here."""
-    for k in ("attn_qk", "attn_kv_q36"):
-        common.compile_kernel(k, engine=True)
+    """The verify ELF (one wave), here."""
     art = XRTBackend(instance_name="verify", output_format="elf").compile(
         build_module(1, maxl)
     )
