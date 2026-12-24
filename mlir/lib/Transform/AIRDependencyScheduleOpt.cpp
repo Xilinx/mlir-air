@@ -2646,6 +2646,20 @@ LogicalResult eraseOpFromScfFor(RewriterBase &rewriter, scf::ForOp sfo,
 
 // Utility function to fold a single affine.apply op into scf.for loop bounds.
 // Returns success if the transformation was applied.
+// Whether `arg` is the induction variable of the scf.for or affine.for whose
+// body it belongs to, not one of the loop's iteration arguments (a value it
+// carries from one trip to the next, which folding into the bounds would
+// replace with the induction variable, and shift the bounds every other use
+// of the induction variable sees).
+static bool isLoopInductionVar(BlockArgument arg) {
+  Operation *parent = arg.getOwner() ? arg.getOwner()->getParentOp() : nullptr;
+  if (auto sfo = dyn_cast_if_present<scf::ForOp>(parent))
+    return arg == sfo.getInductionVar();
+  if (auto afo = dyn_cast_if_present<affine::AffineForOp>(parent))
+    return arg == afo.getInductionVar();
+  return false;
+}
+
 static FailureOr<scf::ForOp> foldSingleAffineApplyIntoScfForBounds(
     scf::ForOp sfo, affine::AffineApplyOp apply, RewriterBase &rewriter) {
   auto ctx = apply->getContext();
@@ -2656,7 +2670,7 @@ static FailureOr<scf::ForOp> foldSingleAffineApplyIntoScfForBounds(
   auto ivArg = llvm::dyn_cast_if_present<BlockArgument>(val);
   if (!ivArg)
     return failure();
-  if (!ivArg.getOwner())
+  if (!isLoopInductionVar(ivArg))
     return failure();
   if (ivArg.getOwner()->getParentOp() != sfo.getOperation())
     return failure();
@@ -2722,7 +2736,7 @@ struct CanonicalizeAffineApplyOnLoopInductionVar
     auto ivArg = llvm::dyn_cast_if_present<BlockArgument>(val);
     if (!ivArg)
       return failure();
-    if (!ivArg.getOwner())
+    if (!isLoopInductionVar(ivArg))
       return failure();
     if (!val.hasOneUse())
       return failure();
@@ -2795,7 +2809,7 @@ struct CanonicalizeArithMuliOpOnLoopInductionVar
       auto ivArg = llvm::dyn_cast_if_present<BlockArgument>(val);
       if (!ivArg)
         continue;
-      if (!ivArg.getOwner())
+      if (!isLoopInductionVar(ivArg))
         continue;
       if (!val.hasOneUse())
         continue;
@@ -2880,7 +2894,7 @@ struct CanonicalizeArithAddiOpOnLoopInductionVar
       auto ivArg = llvm::dyn_cast_if_present<BlockArgument>(val);
       if (!ivArg)
         continue;
-      if (!ivArg.getOwner())
+      if (!isLoopInductionVar(ivArg))
         continue;
       if (!val.hasOneUse())
         continue;
@@ -2964,7 +2978,7 @@ struct CanonicalizeArithIndexCastOpOnLoopInductionVar
     auto ivArg = llvm::dyn_cast_if_present<BlockArgument>(val);
     if (!ivArg)
       return failure();
-    if (!ivArg.getOwner())
+    if (!isLoopInductionVar(ivArg))
       return failure();
     if (!val.hasOneUse())
       return failure();
