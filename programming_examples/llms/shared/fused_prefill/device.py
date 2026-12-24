@@ -57,6 +57,9 @@ MM_OBJ, MM_SUF = "mm_m32n64.o", "_m32n64"
 GEMM_OBJ = "gemm_bfp16.o"
 
 NQT = 4  # cores per attention column
+# a device's host buffers (aiecc): the GEMM's three, then three per attention
+# group (q, its KV records, o), until the groups are more than that fits
+ARG_BUFS = 16
 
 
 class Attn(NamedTuple):
@@ -854,12 +857,15 @@ def _attention(name, gs, wave, puts, externs, rtps):
     gpout = air.channel(f"{name}GpOut", size=[1])
 
     def shim(g, Q, KV, nkv, rounds):
-        qin.put(Q[0 : rounds * NQT * qt])
+        # Q, O: a group's own tensor, or (shared tensor, its offset)
+        Q, qo = Q if isinstance(Q, tuple) else (Q, 0)
+        qin.put(Q[qo : qo + rounds * NQT * qt])
         _kv_put(kvin, KV, g, nkv, rounds)
 
     def drain(O, rounds):
+        O, oo = O if isinstance(O, tuple) else (O, 0)
         # after the segment: a get waits for what the segment sends
-        gpout.get(O[0 : rounds * NQT * ot])
+        gpout.get(O[oo : oo + rounds * NQT * ot])
 
     for g, Q, KV, O, n, _, _, _, rounds in gs:
         if rounds:
@@ -969,6 +975,24 @@ def _attention(name, gs, wave, puts, externs, rtps):
         gpout.put(gp_l2)
 
     return body
+
+
+def attn_shared(cfg):
+    """Whether cfg's attention groups share one q and one o buffer (each its
+    slice of them, in config order) and keep a KV buffer each: when three
+    buffers a group do not fit the device's ARG_BUFS."""
+    return 3 + 3 * len(cfg.attn) > ARG_BUFS
+
+
+def attn_slots(cfg):
+    """Per attention group its (q, KV, o) host-buffer argument, after the
+    GEMM's three: three of its own, or with attn_shared the shared q, its KV
+    and the shared o."""
+    names = list(cfg.attn)
+    if not attn_shared(cfg):
+        return {a: (3 + 3 * i, 4 + 3 * i, 5 + 3 * i) for i, a in enumerate(names)}
+    n = len(names)
+    return {a: (3, 4 + i, 4 + n) for i, a in enumerate(names)}
 
 
 def _kv_tensor(g, nkv):
@@ -1108,10 +1132,28 @@ def build(cfg, op, *shape, name="fused_prefill", own=False):
             air.tensor([(1 + g["pair"]) * M, g["n"]], bf16),
         )
     att = {}
+    sizes = {}
     for a, ga in cfg.attn.items():
         nr = max(1, at[a]["rounds"])
-        o = nr * attn_rows(ga) * ga.dh
-        q = nr * NQT * q_tile(ga)
+        sizes[a] = (nr * NQT * q_tile(ga), nr * attn_rows(ga) * ga.dh)
+    if attn_shared(cfg):
+        # one q and one o for every group (its slice), declared in argument
+        # order around the groups' KV buffers (attn_slots)
+        qs, os_ = set(v[0] for v in sizes.values()), set(v[1] for v in sizes.values())
+        assert len(qs) == 1 and len(os_) == 1, sizes
+        (q,), (o,) = qs, os_
+        Qs = air.tensor([len(sizes) * q], bf16)
+        kvs = {
+            a: _kv_tensor(ga, KV_CAP // ga.lkp if runtime else at[a]["nkv"])
+            for a, ga in cfg.attn.items()
+        }
+        Os = air.tensor([len(sizes) * o], bf16)
+        for i, a in enumerate(cfg.attn):
+            att[a] = ((Qs, i * q), kvs[a], (Os, i * o))
+    for a, ga in cfg.attn.items():
+        if a in att:
+            continue
+        q, o = sizes[a]
         att[a] = (
             air.tensor([q], bf16),
             _kv_tensor(ga, KV_CAP // ga.lkp if runtime else at[a]["nkv"]),

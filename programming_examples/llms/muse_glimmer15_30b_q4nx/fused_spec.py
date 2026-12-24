@@ -2,16 +2,15 @@
 # SPDX-License-Identifier: MIT
 """Muse Glimmer 1.5 30B's prefill attention device (shared/fused_prefill),
 beside the prefill's GEMM (f32_gemm.py) on a hw context of its own: 32 query
-heads in four groups of 8, a group per column (columns 0 and 1 on KV head 0,
-2 and 3 on KV head 1), head_dim 128, causal; the sliding-window layers' op
-("s") keeps the last 2048 keys, the full layers' ("f") all of them, both on
-the same groups. No GEMMs.
+heads in eight groups of 4, a group per column (columns 0-3 on KV head 0, 4-7
+on KV head 1), head_dim 128, causal; the sliding-window layers' op ("s")
+keeps the last 2048 keys, the full layers' ("f") all of them, both on the same
+groups. No GEMMs.
 
-The two hw contexts take turns on the array (the GEMM has every column),
-so the attention's time adds to the GEMMs': it takes as many
-columns as it can. A group is a column, and its q, K / V and output are
-three of the device's host buffers, of which it has 16 (aiecc): four
-groups, so the two ops share them."""
+The two hw contexts take turns on the array (the GEMM has every column), so
+the attention's time adds to the GEMMs': it takes every column. Eight groups
+are more than three host buffers each fit, so they share one q and one o
+buffer (device.attn_shared) and keep a KV buffer each."""
 
 import sys
 import types
@@ -29,7 +28,7 @@ from air_examples.llms.shared.fused_prefill.build import attn_points  # noqa: E4
 
 DH, HEADS, WINDOW = W.DH, W.NQ, W.WINDOW
 max_len = 4096  # FastFlowLM's max_prefill_len for this model
-COLS = 4  # a group of HEADS / COLS query heads per column
+COLS = 8  # a group of HEADS / COLS query heads per column
 
 
 def config(max_len):
