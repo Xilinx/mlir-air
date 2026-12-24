@@ -68,14 +68,18 @@ class Shapes:
             if emb % (8 * tn) == 0
         )
         # each gate|up half covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64; a half
-        # runs as ngu GEMMs of at most 8 column groups (more need more memtile buffer descriptors than a channel has)
+        # runs as the fewest GEMMs (parts) of at most 8 column groups: more need more memtile buffer descriptors
+        # than a channel has
         self.gufull = bg.Config(seq, emb, H, tm=64, tn=128, nch=2)
-        self.ngu = next(
-            n
-            for n in range(1, self.gufull.gn + 1)
-            if self.gufull.gn % n == 0 and self.gufull.gn // n <= 8
-        )
-        self.gu = bg.Config(seq, emb, H // self.ngu, tm=64, tn=128, nch=2)
+        n = -(-self.gufull.gn // 8)
+        # the column groups of each part: as even as they can be, the first ones one larger
+        self.gu_parts = [
+            self.gufull.gn // n + (q < self.gufull.gn % n) for q in range(n)
+        ]
+        self.gu = {
+            g: bg.Config(seq, emb, g * 1024, tm=64, tn=128, nch=2)
+            for g in set(self.gu_parts)
+        }
         # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
         self.dfull = bg.Config(seq, H, emb, tm=d_tm, tn=d_tn, order="s")
         self.nd = next(
@@ -98,7 +102,7 @@ def tensors(sh, packed_attn=False):
     """The kernel's tensors, in argument order (a namespace; attn is None with packed_attn)."""
     from types import SimpleNamespace
 
-    S, E, H, o, gu, d = sh.S, sh.E, sh.H, sh.o, sh.gu, sh.d
+    S, E, H, o, d = sh.S, sh.E, sh.H, sh.o, sh.d
     t = SimpleNamespace(attn=None)
     if packed_attn:
         t.pa = air.tensor([S * sh.Q * 9 // 8], i8, name="pa")
@@ -129,7 +133,7 @@ def bodies(launch, sh, t, k):
     """Register the launch bodies on `launch`: tensors t (as `tensors`; the pack launch only when t.attn is set),
     kernels k (bfp16_parts.externs)."""
     S, E, H = sh.S, sh.E, sh.H
-    o, gu, d = sh.o, sh.gu, sh.d
+    o, d = sh.o, sh.d
 
     def a_rows(P, cfg):
         Pv = P.reshape(cfg.M // cfg.tm, cfg.kt, cfg.a_strip)
@@ -181,8 +185,10 @@ def bodies(launch, sh, t, k):
         emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp")
 
     def gate_up(h, q):
-        # N tile (g, x) of part q of half h is SwiGLU column tile h * H / 128 + (q * gn + g) * hn + x of ps
-        off = h * H // 128 + q * gu.gn * gu.hn
+        # N tile (g, x) of part q of half h (column groups g0 ..) is SwiGLU column tile h * H / 128 +
+        # (g0 + g) * hn + x of ps
+        g0, gu = sum(sh.gu_parts[:q]), sh.gu[sh.gu_parts[q]]
+        off = h * H // 128 + g0 * gu.hn
 
         def c_pass(g, xx, r):
             c = off + g * gu.hn + xx
@@ -192,10 +198,10 @@ def bodies(launch, sh, t, k):
             bg.emit(
                 gu,
                 t.pn,
-                t.wgu[h][q * gu.gn : (q + 1) * gu.gn, :, :],
+                t.wgu[h][g0 : g0 + gu.gn, :, :],
                 t.ps,
                 k.mm,
-                prefix=f"gu{h}{q}" if sh.ngu > 1 else f"gu{h}",
+                prefix=f"gu{h}{q}" if len(sh.gu_parts) > 1 else f"gu{h}",
                 a_row=a_rows(t.pn, gu),
                 c_pass=c_pass,
                 epi=swiglu_epilogue(k.swiglu),
@@ -205,7 +211,7 @@ def bodies(launch, sh, t, k):
         return body
 
     for h in range(2):
-        for q in range(sh.ngu):
+        for q in range(len(sh.gu_parts)):
             launch.body(gate_up(h, q))
 
     def down(q):
