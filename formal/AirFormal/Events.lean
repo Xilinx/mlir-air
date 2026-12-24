@@ -191,6 +191,14 @@ theorem steps_of_sameReach {g h : DepGraph} {sem : Sem σ} {s : σ} {c : Config 
   have ⟨size, hfg, hfh, reach⟩ := DepGraph.sameReach_sound hc
   steps_iff_of_reach hfg hfh size reach (closed_init _ s)
 
+/-- What a checker accepting `keepsReach g h` buys: every execution of `h` is an execution of `g`.
+A rewrite that adds dependencies (`h`) and drops none of `g`'s order runs nothing `g` could not. -/
+theorem steps_of_keepsReach {g h : DepGraph} {sem : Sem σ} {s : σ} {c : Config σ} {t : List Label}
+    (hc : DepGraph.keepsReach g h = true) :
+    Steps h sem (Config.init s) t c → Steps g sem (Config.init s) t c :=
+  have ⟨size, hfg, _, reach⟩ := DepGraph.keepsReach_sound hc
+  steps_transfer hfg size reach (closed_init _ s)
+
 /-! ### Progress
 
 Every forward graph can run to completion, under any semantics whose steps can always be taken.

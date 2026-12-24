@@ -28,6 +28,9 @@ those parts of the program were not checked. Coverage is reported by the instant
 proven.
 
   AIR_OPT=/path/to/air-opt test/sweep_dependency.py /path/to/mlir-air/mlir/test/Transform/AIRDependency/*.mlir
+
+With `--verdicts`, one line per function with its verdict and nothing else (no details, coverage or
+totals), for test/pass_check.py to compare against its expected verdicts.
 """
 
 import os
@@ -138,11 +141,13 @@ def worst(verdicts, rank):
 
 def main():
     air_opt = os.environ.get("AIR_OPT") or sys.exit("set AIR_OPT to an air-opt binary")
+    verdicts_only = "--verdicts" in sys.argv[1:]
+    files = [a for a in sys.argv[1:] if a != "--verdicts"]
     totals = {}
     arms = [0, 0]  # regions reached, regions in all
     with tempfile.TemporaryDirectory() as tmp:
         pi, po = os.path.join(tmp, "in.mlir"), os.path.join(tmp, "out.mlir")
-        for f in sys.argv[1:]:
+        for f in files:
             base = os.path.basename(f)[: -len(".mlir")]
             ins, outs = chunks(air_opt, f, []), chunks(air_opt, f, ["-air-dependency"])
             if outs is None:
@@ -259,6 +264,9 @@ def main():
                                 else:
                                     v = "ok"
                                 per[fn].append((vec, v, show(t)))
+                if not per and not refusals:
+                    print(f"{tag}: no function")
+                    continue
                 if not per:
                     val, why = refusals[0]
                     print(f"{tag}: REFUSED: {why}")
@@ -270,6 +278,9 @@ def main():
                     rank = ASYNC_RANK if is_async else RANK
                     v = worst([r[1] for r in rs], rank)
                     totals[v] = totals.get(v, 0) + 1
+                    if verdicts_only:
+                        print(f"{tag} @{fn}: {v}")
+                        continue
                     if v not in ("ok", "async ok"):
                         if (
                             len({r[1] for r in rs}) == 1
@@ -306,8 +317,9 @@ def main():
                             f"{tag} @{fn}: not reached by {values} (and mixed vectors): "
                             + "; ".join(missing)
                         )
-    print("totals:", totals)
-    print(f"branch regions reached on the inputs: {arms[0]} of {arms[1]}")
+    if not verdicts_only:
+        print("totals:", totals)
+        print(f"branch regions reached on the inputs: {arms[0]} of {arms[1]}")
 
 
 if __name__ == "__main__":

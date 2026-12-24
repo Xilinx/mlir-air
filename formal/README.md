@@ -65,6 +65,7 @@ The main theorems:
 | `DepGraph.reach_reduce_iff`, `DepGraph.reach_between_iff` | The transitive reduction of an event graph, and any graph between it and the original, has the original's reachability |
 | `steps_reduce_iff`, `steps_between_iff` | Such a graph admits exactly the executions of the original, under every event semantics |
 | `DepGraph.sameReach_sound` | `air-veir check`'s comparison is sound |
+| `steps_of_keepsReach` | When `air-veir check` reports that the second program only adds order, every execution of the second is one of the first |
 | `deterministic` | A race-free program whose effects stay within its footprint ends with the same memory in every complete execution |
 | `raceFree_iff_reaches_conflictGraph` | A program is race-free exactly when its token paths order every pair of conflicting events |
 | `DeriveInput.reach_edges_iff` | The dependency rule `air-dependency` follows, as derived, orders what the full rule orders |
@@ -78,6 +79,23 @@ The model is of AIR's semantics, not of the C++ code. Where a pass implements a 
 its source names the theorem (for example `air-dependency-canonicalize` and `TokPrune.prune_ana`).
 That the C++ follows the model is checked by reading it and by running `air-veir` on the pass's
 inputs and outputs, not proven. See `TRUST.md`.
+
+## Checking the passes in CI
+
+`formal/test/pass_check.py` runs `air-dependency` and `air-dependency-canonicalize` on MLIR-AIR's own
+lit inputs and checks each output against its input with `air-veir` (`races`, `check`). The verdicts
+are compared with `formal/test/pass_check_expected.txt`; the compiler-only CI job runs it with the
+`air-opt` it builds:
+
+```bash
+formal/test/pass_check.py --air-opt build/bin/air-opt            # compare
+formal/test/pass_check.py --air-opt build/bin/air-opt --update   # accept new verdicts
+```
+
+A change of verdict fails until the expected file is updated in the same change. A pass that makes a
+race or deadlock the input does not have (`introduced`), or drops order (`loses order`), fails
+always. A construct the model does not cover shows up as a refusal: either give it a meaning here
+(`docs/SEMANTICS.md`) or accept the refusal with `--update`.
 
 ## Updating VeIR
 
