@@ -13,7 +13,7 @@ Measured on NPU2 (AIE2P), `make profile N_TOKENS=32`, 2026-06-28.
 
 | Phase | Measured | Notes |
 |-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **~1.35 s** (`make profile-prefill`) | O + FFN on the bfp16 kernel; head_dim=128 attention still on the bf16 head-first FA |
+| Prefill / TTFT (2048 tokens) | **~0.53 s** (`make profile-prefill`) | each layer one bfp16 kernel: RMSNorm + QKV + RoPE, flash attention (head_dim 128), O + FFN |
 | Decode / TPOT (steady-state) | **4.7 tok/s** | 28 layers; full decode O+FFN now on NPU |
 
 ## Model Config
