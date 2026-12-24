@@ -1682,8 +1682,13 @@ public:
                                            std::to_string(i));
               it != crossCoreHint.end())
             return it->second;
-    return air::herdBufferHasCrossCoreDependence(h, opnd);
+    // (decided once per herd and buffer: every core asks)
+    auto [it, fresh] = crossCoreMemo.try_emplace({h.getOperation(), opnd});
+    if (fresh)
+      it->second = air::herdBufferHasCrossCoreDependence(h, opnd);
+    return it->second;
   }
+  llvm::DenseMap<std::pair<Operation *, Value>, bool> crossCoreMemo;
   /// The function runs several launches: a device runs each in turn, so the
   /// sequence is named after the device.
   bool ranByMain = false;
