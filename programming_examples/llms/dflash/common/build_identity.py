@@ -54,7 +54,10 @@ def identity_sources(kind, model_dirs):
             COMMON / "owner_ops.py",
             COMMON / "proj_ops.py",
             COMMON / "attn_ops.py",
+            # attn_ops' generated assembler function, and the generators it uses
+            COMMON / "pv_gen.py",
         ]
+        sources += sorted((EXAMPLES / "llms/shared/kernels_bfp16/fa_gen").glob("*.py"))
         fused = EXAMPLES / "fused_decode"
         sources += (
             list(fused.glob("*.py"))
