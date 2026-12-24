@@ -78,10 +78,17 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     # K|V chunks are relayed in pairs (seq a multiple of 512) and kv heads ping-pong in pairs between two memtile
     # buffers (n_kv even)
     assert tq == lkp == hd == 64 and seq % (2 * lqp) == 0 and n_kv % 2 == 0
+    assert n_heads in (n_kv, 2 * H * n_kv), (
+        f"flash attention supports MHA and GQA {2 * H}, got {n_heads} q heads "
+        f"for {n_kv} kv heads"
+    )
     gqa = n_heads // n_kv
-    NJ = gqa // H  # q heads per segment instance, computed together
-    assert NJ == 2
-    NG, NLX = n_kv, lq // lqp
+    # Each segment instance u walks NG kv-head steps g; a core computes NJ q heads per K|V block, heads
+    # g * H * NJ + u * NJ + j. GQA 4: both instances see every kv head, two of its q heads each. MHA: the instances
+    # split the kv heads (kv head g * H + u) and a core computes its one q head.
+    assert (n_kv if gqa > 1 else n_kv // H) % 2 == 0  # kv-head steps ping-pong in pairs
+    NJ = gqa // H if gqa > 1 else 1
+    NG, NLX = (n_kv if gqa > 1 else n_kv // H), lq // lqp
     CPS = lk // lkp // NS  # K|V blocks per stage
     NB = 2 * CPS  # K and V^T operands per stage
     BW = 64 * 72  # bytes of one packed 64 x 64 operand
@@ -115,7 +122,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     def _():
         for u in range(H):
             for x in range(NQ):
-                # heads g*gqa + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
+                # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
                 qin[x].put(
                     qp.reshape(NG, H, NJ, NLX, NQ, BW)[
                         :, u : u + 1, :, :, x : x + 1, :
@@ -126,10 +133,13 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                 ss = (
                     NS - 1 - s
                 )  # stage s takes blocks 4c + 3 - s (the diagonal on stage 0)
-                kvin[s].put(
-                    kvp.reshape(NG, CPS, NS, 2, BW)[:, :, ss : ss + 1, :, :],
-                    indices=[u],
-                )
+                if gqa > 1:  # every kv head
+                    kv_u = kvp.reshape(NG, CPS, NS, 2, BW)[:, :, ss : ss + 1, :, :]
+                else:  # kv heads g * H + u
+                    kv_u = kvp.reshape(NG, H, CPS, NS, 2, BW)[
+                        :, u : u + 1, :, ss : ss + 1, :, :
+                    ]
+                kvin[s].put(kv_u, indices=[u])
 
         with air.segment([range(H), range(1)], name="attn_seg") as seg:
 
@@ -148,7 +158,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                 kv = [air.alloc([BW], i8, scope=seg.per_core()) for _ in range(2)]
                 vb = [air.alloc([BW], i8, scope=seg.per_core()) for _ in range(2)]
 
-                # K|V: a kv head's blocks of stage s are loaded once and relayed per q pass; kv heads 2 g2 and
+                # K|V: a kv-head step's blocks of stage s are loaded once and relayed per q pass; steps 2 g2 and
                 # 2 g2 + 1 ping-pong between the two memtile buffers
                 for s in range(NS):
                     for _g2 in air.sequential(0, NG // 2):
@@ -247,8 +257,9 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                     get_kv(vbuf)  # V^T
                                     with ops.branch(q_block >= kv_block):
                                         pv(0)  # P of head 0 is in ka
-                                        qk_sm(1)
-                                        pv(1)
+                                        for j in range(1, NJ):
+                                            qk_sm(j)
+                                            pv(j)
 
                                 for c2 in air.sequential(0, CPS // 2):
                                     with ops.branch(c2 * 2 <= lx):
@@ -305,7 +316,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
 
         for u in range(H):
             for x in range(NQ):
-                # [q block lx*NQ + x][head g*gqa + u*NJ + j][4608 B]: (g, lx, 2 x 4608 contiguous)
+                # [q block lx*NQ + x][head g*H*NJ + u*NJ + j][4608 B]: (g, lx, NJ x 4608 contiguous)
                 gpout[x].get(
                     pa.reshape(NLX, NQ, NG, H, NJ * 4608)[
                         :, x : x + 1, :, u : u + 1, :
