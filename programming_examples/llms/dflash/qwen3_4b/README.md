@@ -1,10 +1,11 @@
-# Qwen3-4B DFlash B8 and B16
+# Qwen3-4B DFlash B8, B16 and B24
 
 Run Qwen3-4B with greedy, thinking-disabled speculative decoding on AMD NPU2.
 The selected mapping uses cached normalized activations, parallel attention
 shards, native K layout, and reuse of the attention P/V operands.
 B8 is the default; set `BLOCK_SIZE=16` for the two-wave B16 mapping described
-in [B16](docs/b16-megakernel.md). Measured results and their scope are in
+in [B16](docs/b16-megakernel.md), or `BLOCK_SIZE=24` for the three-wave
+[B24](docs/b24-megakernel.md) mapping. Measured results and their scope are in
 [validation](docs/validation.md).
 
 ## Environment
@@ -55,6 +56,9 @@ make run BLOCK_SIZE=16
 make verify BLOCK_SIZE=16
 make compile-baseline BLOCK_SIZE=16
 make full20 BLOCK_SIZE=16
+
+make compile BLOCK_SIZE=24
+make verify BLOCK_SIZE=24
 ```
 
 NPU execution is serialized with `/tmp/mlir-air-npu.lock`. `chat` treats each prompt as an
@@ -73,18 +77,19 @@ The local Full20 LIT completes in **13.8 minutes** with cached builds; see
 | Component | Source and computation |
 |---|---|
 | Target | `FastFlowLM/Qwen3-4B-NPU2` Q4NX bundle for `Qwen/Qwen3-4B`; 36 decoder layers |
-| Drafter | `z-lab/Qwen3-4B-DFlash-b16`; five layers, executed with block size 8 or 16 |
+| Drafter | `z-lab/Qwen3-4B-DFlash-b16`; five layers, executed with block size 8, 16 or 24 |
 | Decoder projections | Group32 affine Q4 weights; BF16 activations; BFP16 matrix products with FP32 accumulators |
 | Context preparation | Official BF16 projection weights; BF16/BFP16 matrix products, normalization and RoPE |
 | Host loop | Greedy acceptance; no sampling or thinking mode |
 
 The checkpoint is trained at block size 16. B8 uses its first eight positions;
-B16 uses all sixteen. Each round processes one anchor and `BLOCK_SIZE - 1`
+B16 uses all sixteen; B24 is an execution configuration beyond the training
+block size. Each round processes one anchor and `BLOCK_SIZE - 1`
 proposed positions, emitting between one and `BLOCK_SIZE` new tokens.
-B8 artifacts default to `build/`, B16 to `build_b16/`. If you override
+B8 artifacts default to `build/`, B16 to `build_b16/`, B24 to `build_b24/`. If you override
 `BUILD_DIR`, use a distinct directory for each block size; the builder rejects
 configuration mismatches. Checkpoints, packed weights, and benchmark downloads
-are shared across both configurations.
+are shared across all configurations.
 
 `model_paths.py` records exact checkpoint revisions. Packed caches default to
 `~/.cache/mlir-air/dflash/qwen3_4b/` and can be overridden with

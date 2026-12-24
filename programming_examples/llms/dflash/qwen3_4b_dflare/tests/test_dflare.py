@@ -159,7 +159,7 @@ class WeightsTest(unittest.TestCase):
 
 class ConfigTest(unittest.TestCase):
     def test_selected_drafter_has_seven_layers(self):
-        for block in (8, 16):
+        for block in (8, 16, 24):
             self.assertEqual(selected_config("drafter", block).layers, 7)
             self.assertEqual(selected_config("target", block).layers, 36)
 

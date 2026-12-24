@@ -136,7 +136,7 @@ class TargetDecoder(DecoderState):
                 f"Packed weight cache is missing: {packed_cache}; run make weights"
             )
         streamed = (
-            self.batch == 16 if stream_weights is None else stream_weights
+            self.batch >= 16 if stream_weights is None else stream_weights
         ) and (self.layers == 36 or self.config.role == "drafter")
         if streamed:
             from common.weight_io import upload_weights

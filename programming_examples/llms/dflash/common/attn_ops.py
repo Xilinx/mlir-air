@@ -47,11 +47,18 @@ EXP_CONSTANTS = (
 )
 
 
+def pv_seed_kernel():
+    """_pv_full's block product for a group whose corrections are all 1, the
+    generated function of pv_gen.py: pv_seed_asm(s, v, y, y2, group). One
+    declaration per module, shared by its shards' Scratch."""
+    return air.extern("pv_seed_asm", link_with="pv_seed.o", scalars=[i32])
+
+
 class Scratch:
     """A shard core's temporaries and constants. causal shifts a pair's
-    second query one key further."""
+    second query one key further; pv_seed is pv_seed_kernel()'s kernel."""
 
-    def __init__(self, scope, causal):
+    def __init__(self, scope, causal, pv_seed):
         def buf(n, dtype, width):
             return air.alloc([n], dtype, scope=scope, vector=width)
 
@@ -109,6 +116,7 @@ class Scratch:
         self.bias = buf(128, f32, 32)
         self.inv = buf(16, bf16, 16)
         self.invb = buf(32, bf16, 32)
+        self.pv_seed = pv_seed
 
 
 def exp_bf16(dst, x, sc, n=32):
@@ -349,10 +357,6 @@ def _pv_full(s, v, y, y2, den, c, sc, reuse):
     for group in air.sequential(0, GROUPS):
         for pair in air.sequential(0, PAIRS):
             _pv_den(s, den, c, pair, group, sc)
-            co = (pair * GROUPS + group) * ROWS
-            sc.corrb[pair * 64 : pair * 64 + 64] = ops.cast(
-                c[co : co + 8].reshape(8, 1).broadcast_to(8, 8), bf16
-            )
         so = group * KEYS * ROWS
         # [K half][pair][row][key]
         a = sg[:, so : so + 128].reshape(PAIRS, 2, 8, 8).transpose(1, 0, 3, 2)
@@ -360,15 +364,11 @@ def _pv_full(s, v, y, y2, den, c, sc, reuse):
         def at(pair, d):
             return (pair * GROUPS + group) * (DH // 8 * 32) + d * 32
 
-        def product(d, seeded):
+        def product(d):
             blk = (group * (DH // 8) + d) * 64
             for pair in range(PAIRS):
                 for i in range(2):
-                    t = sc.t2[pair * 64 + i * 32 : pair * 64 + i * 32 + 32]
-                    if seeded:
-                        t[:] = (y, y2)[i][at(pair, d) : at(pair, d) + 32]
-                    else:
-                        t[:] = 0.0
+                    sc.t2[pair * 64 + i * 32 : pair * 64 + i * 32 + 32] = 0.0
             ops.dot(
                 a,
                 vg[:, blk : blk + 64].reshape(1, 2, 8, 8),
@@ -377,6 +377,11 @@ def _pv_full(s, v, y, y2, den, c, sc, reuse):
             )
 
         def rescaled():
+            for pair in range(PAIRS):
+                co = (pair * GROUPS + group) * ROWS
+                sc.corrb[pair * 64 : pair * 64 + 64] = ops.cast(
+                    c[co : co + 8].reshape(8, 1).broadcast_to(8, 8), bf16
+                )
             # c * y first, rounded as the kernel's own product is; then the
             # block product is added to it
             for d in air.sequential(0, DH // 8):
@@ -386,24 +391,17 @@ def _pv_full(s, v, y, y2, den, c, sc, reuse):
                         yq = (y, y2)[i][at(pair, d) : at(pair, d) + 32]
                         yq[:] = ops.cast(sc.corrb[q], f32) * yq[:]
             for d in air.sequential(0, DH // 8):
-                product(d, False)
+                product(d)
                 for pair in range(PAIRS):
                     for i in range(2):
                         q = slice(pair * 64 + i * 32, pair * 64 + i * 32 + 32)
                         yq = (y, y2)[i][at(pair, d) : at(pair, d) + 32]
                         yq[:] = sc.t2[q] + yq[:]
 
-        def seeded():
-            for d in air.sequential(0, DH // 8):
-                product(d, True)
-                for pair in range(PAIRS):
-                    for i in range(2):
-                        q = slice(pair * 64 + i * 32, pair * 64 + i * 32 + 32)
-                        (y, y2)[i][at(pair, d) : at(pair, d) + 32] = sc.t2[q]
-
         if reuse:
             with ops.branch(sc.moved[group] < 1) as unit:
-                seeded()
+                # y, y2 += S V as one block product onto the stored sums
+                sc.pv_seed(s, v, y, y2, group)
             with unit.otherwise():
                 rescaled()
         else:

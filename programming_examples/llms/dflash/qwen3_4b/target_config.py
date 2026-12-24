@@ -17,6 +17,7 @@ import sys
 from types import SimpleNamespace
 
 ABI_VERSION = 1
+PROJECTION_SCHEDULES = {8: "groups", 16: "2x2", 24: "3x1"}
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ class TargetConfig:
 
     def __post_init__(self):
         # Mapping choices are recorded in each artifact, but are not tuning
-        # options: this example ships explicit B8 and B16 floorplans.
+        # options: this example ships explicit B8, B16 and B24 floorplans.
         from dataclasses import fields
 
         variable = {
@@ -61,9 +62,9 @@ class TargetConfig:
             "batch",
             "projection_schedule",
         }
-        if self.batch not in (8, 16):
-            raise ValueError("Block size must be 8 or 16")
-        if self.projection_schedule != ("2x2" if self.batch == 16 else "groups"):
+        if self.batch not in (8, 16, 24):
+            raise ValueError("Block size must be 8, 16 or 24")
+        if self.projection_schedule != PROJECTION_SCHEDULES[self.batch]:
             raise ValueError("Projection schedule must match the selected block size")
         for field in fields(self):
             if (
@@ -123,7 +124,10 @@ def load_geometry(config, length=None):
         raise ValueError("build length must cover the configured KV capacity")
     if str(FUSED) not in sys.path:
         sys.path.insert(0, str(FUSED))
-    with builder_environment(config, length):
+    # The geometry pads the KV cache to whole 16-position blocks of this length.
+    # B24's last anchor, capacity - 23, is in the second-to-last block, but its
+    # rows reach the last; size the cache for the whole capacity.
+    with builder_environment(config, max(length, config.capacity - 15)):
         spec = importlib.util.spec_from_file_location(
             "_dflash_upstream_geometry", FUSED / "fused_decode.py"
         )
@@ -209,11 +213,11 @@ def load_layout(config, length=None):
     fd = load_geometry(config, length)
     b = config.batch
 
-    def outy_tokmajor(row_stride, base=0, rounds=1):
+    def outy_tokmajor(row_stride, base=0, rounds=1, tokens=None):
         if config.token_packets:
             return (
                 [0, 0, 0, base],
-                [rounds, b, fd.N_PAIRS, fd.PAIR_PAY],
+                [rounds, tokens or b, fd.N_PAIRS, fd.PAIR_PAY],
                 [fd.PAYLOAD, row_stride, fd.PAIR_PAY, 1],
             )
         return (
@@ -222,6 +226,8 @@ def load_layout(config, length=None):
             [fd.PAIR_PAY, row_stride, 1],
         )
 
+    # B24 carries projection activations as bfp16ebs8 blocks.
+    _xbfp = b == 24
     extra = {
         "BATCH": b,
         "CAUSAL": config.causal,
@@ -254,15 +260,34 @@ def load_layout(config, length=None):
         "PAYLOAD_B": fd.PAYLOAD * b,
         "L1_VEC_BF16": 32,
         "STG_W": max(2 * fd.COL_BLOCK, fd.PAYLOAD),
-        "XCHUNK": (1 if b == 16 else 2) * fd.COL_BLOCK,
-        "XCHUNK_MUL": 1 if b == 16 else 2,
+        # Rows of a GLU slice per transfer: B24 takes a slice as three groups
+        # of eight rows, so the GLU core's buffers stay at B8's size.
+        "GLU_TOKENS": 8 if _xbfp else b,
+        # bfp16ebs8 projection inputs: a 256-wide chunk is 32 k-steps of b // 8
+        # blocks.
+        "X_BFP16": _xbfp,
+        "B24_FP": dict(
+            owners=[(5, 4), (5, 3), (5, 2)],
+            relays=[(2, 4), (5, 5)],
+            rope_q=(2, 5),
+            rope_kv=(2, 2),
+            glu=(2, 3),
+        ),
+        "XCHUNK": (1 if b >= 16 else 2) * fd.COL_BLOCK,
+        "XCHUNK_MUL": 1 if b >= 16 else 2,
         "VOCAB_DEST": fd.GLU_DEST,
         "VOC_SLICE_RNDS": fd.GLU_SLICE // fd.PAYLOAD,
         "VOC_ROTATIONS": fd.VOCAB_RNDS // (2 * (fd.GLU_SLICE // fd.PAYLOAD)),
         "_ATTN_COLS": {col for col, _, _ in fd.ATTN_CU_LOC},
+        # Producers write blocks group-major; the projection reads them
+        # k-step-major, b // 8 blocks per k-step.
         "_XFEED_BD": (
-            [fd.COL_BLOCK // 8, b, 8],
-            [8, (1 if b == 16 else 2) * fd.COL_BLOCK, 1],
+            ([32, b // 8, 72], [72, 32 * 72, 1])
+            if _xbfp
+            else (
+                [fd.COL_BLOCK // 8, b, 8],
+                [8, (1 if b >= 16 else 2) * fd.COL_BLOCK, 1],
+            )
         ),
         "outy_tokmajor": outy_tokmajor,
         "contextlib": __import__("contextlib"),
