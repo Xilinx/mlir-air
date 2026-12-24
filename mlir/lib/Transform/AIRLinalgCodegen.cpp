@@ -2764,15 +2764,28 @@ static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
        loop = loop->getParentOp()) {
     if (!isa<scf::ForOp, scf::WhileOp, affine::AffineForOp>(loop))
       continue;
+    // (only for a copy in the loop's body itself, so that a write after it
+    // in the body can reach only later trips)
     auto forOp = dyn_cast<scf::ForOp>(loop);
-    bool perTrip = forOp && isPerTripSlice(copied, forOp);
+    bool perTrip = forOp && beforeOp->getParentOp() == loop &&
+                   isPerTripSlice(copied, forOp);
+    // Whether `op` writes only to the copied slice, after the copy in the
+    // trip: ops whose writes stay in the operand they are given.
+    auto writesSliceAfterCopy = [&](Operation *op) {
+      if (!isa<memref::CopyOp, linalg::LinalgOp, vector::TransferWriteOp,
+               memref::StoreOp>(op))
+        return false;
+      Operation *inBody = forOp.getBody()->findAncestorOpInBlock(*op);
+      return inBody && beforeOp->isBeforeInBlock(inBody) &&
+             llvm::all_of(op->getOperands(), [&](Value operand) {
+               return operand == copied || traceToAlloc(operand) != allocOp;
+             });
+    };
     loop->walk([&](Operation *op) {
       if (op == loop || !writesToAlloc(op) ||
           xilinx::air::opOrAncestorIsDominantOver(op, beforeOp))
         return;
-      if (perTrip && llvm::all_of(op->getOperands(), [&](Value operand) {
-            return operand == copied || traceToAlloc(operand) != allocOp;
-          }))
+      if (perTrip && writesSliceAfterCopy(op))
         return;
       writeCount = 2;
     });

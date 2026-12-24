@@ -397,3 +397,73 @@ func.func @test_copy_of_same_slice_each_trip(%x: memref<4xf32, 2>) {
   }
   return
 }
+
+// -----
+
+// A call given the slice may write past it (into later trips' slices), so the
+// copy stays.
+// CHECK-LABEL: @test_copy_of_slice_passed_to_call
+// CHECK: scf.for
+// CHECK: %[[T:.*]] = memref.alloc() : memref<4xf32, 2>
+// CHECK: memref.copy %{{.*}}, %[[T]]
+func.func private @slice_writer(memref<4xf32, strided<[1], offset: ?>, 1>)
+func.func @test_copy_of_slice_passed_to_call(%x: memref<4xf32, 2>) {
+  %c0 = arith.constant 0 : index
+  %c4 = arith.constant 4 : index
+  %c16 = arith.constant 16 : index
+  %zero = arith.constant 0.0 : f32
+  %row = memref.alloc() : memref<16xf32, 1>
+  linalg.fill ins(%zero : f32) outs(%row : memref<16xf32, 1>)
+  scf.for %i = %c0 to %c16 step %c4 {
+    %part = memref.subview %row[%i] [4] [1] : memref<16xf32, 1> to memref<4xf32, strided<[1], offset: ?>, 1>
+    %t = memref.alloc() : memref<4xf32, 2>
+    memref.copy %part, %t : memref<4xf32, strided<[1], offset: ?>, 1> to memref<4xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<4xf32, 2>) outs(%t : memref<4xf32, 2>) {
+    ^bb0(%in: f32, %o: f32):
+      %0 = arith.addf %in, %o : f32
+      linalg.yield %0 : f32
+    }
+    func.call @slice_writer(%part) : (memref<4xf32, strided<[1], offset: ?>, 1>) -> ()
+  }
+  return
+}
+
+// -----
+
+// In a region of several blocks, a fill of the slice on one path reaches the
+// copy without dominating it: the copy stays rather than becoming the fill
+// made before the loop.
+// CHECK-LABEL: @test_copy_after_conditional_fill_of_slice
+// CHECK: scf.for
+// CHECK: scf.execute_region
+// CHECK: %[[T:.*]] = memref.alloc() : memref<4xf32, 2>
+// CHECK: memref.copy %{{.*}}, %[[T]]
+func.func @test_copy_after_conditional_fill_of_slice(%x: memref<4xf32, 2>, %c: i1) {
+  %c0 = arith.constant 0 : index
+  %c4 = arith.constant 4 : index
+  %c16 = arith.constant 16 : index
+  %zero = arith.constant 0.0 : f32
+  %one = arith.constant 1.0 : f32
+  %row = memref.alloc() : memref<16xf32, 1>
+  linalg.fill ins(%zero : f32) outs(%row : memref<16xf32, 1>)
+  scf.for %i = %c0 to %c16 step %c4 {
+    %part = memref.subview %row[%i] [4] [1] : memref<16xf32, 1> to memref<4xf32, strided<[1], offset: ?>, 1>
+    scf.execute_region {
+      cf.cond_br %c, ^fill, ^use
+    ^fill:
+      linalg.fill ins(%one : f32) outs(%part : memref<4xf32, strided<[1], offset: ?>, 1>)
+      cf.br ^use
+    ^use:
+      %t = memref.alloc() : memref<4xf32, 2>
+      memref.copy %part, %t : memref<4xf32, strided<[1], offset: ?>, 1> to memref<4xf32, 2>
+      linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<4xf32, 2>) outs(%t : memref<4xf32, 2>) {
+      ^bb0(%in: f32, %o: f32):
+        %0 = arith.addf %in, %o : f32
+        linalg.yield %0 : f32
+      }
+      memref.copy %t, %part : memref<4xf32, 2> to memref<4xf32, strided<[1], offset: ?>, 1>
+      scf.yield
+    }
+  }
+  return
+}
