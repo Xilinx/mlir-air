@@ -1,0 +1,86 @@
+// Decision D80: the iterations of scf.parallel, scf.forall and affine.parallel may run in any order,
+// one at a time or overlapping; a program must complete in every such order.
+module {
+  air.channel @F [2, 1]
+  air.channel @D []
+  air.channel @E []
+  air.channel @G0 []
+  air.channel @G1 []
+
+  // Each iteration puts to its own herd tile; no iteration waits for another. Every order completes.
+  func.func @independent(%a: memref<2x4xi32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    scf.forall (%i) in (2) {
+      %c0 = arith.constant 0 : index
+      %c4 = arith.constant 4 : index
+      %c1i = arith.constant 1 : index
+      air.channel.put @F[%i, %c0] (%a[%i, %c0] [%c1i, %c4] [%c4, %c1i]) : (memref<2x4xi32>)
+    }
+    air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) {
+      %l1 = memref.alloc() : memref<4xi32, 2 : i32>
+      air.channel.get @F[%x, %y] (%l1[] [] []) : (memref<4xi32, 2 : i32>)
+      memref.dealloc %l1 : memref<4xi32, 2 : i32>
+    }
+    return
+  }
+
+  // Iteration 1's get waits for what iteration 0 puts. Overlapping, both complete; run iteration 1
+  // first, alone, and its get never gets the data.
+  func.func @get_needs_other(%a: memref<4xi32>, %b: memref<4xi32>) {
+    scf.forall (%i) in (2) {
+      %c0 = arith.constant 0 : index
+      %is0 = arith.cmpi eq, %i, %c0 : index
+      scf.if %is0 {
+        air.channel.put @D[] (%a[] [] []) : (memref<4xi32>)
+      } else {
+        air.channel.get @D[] (%b[] [] []) : (memref<4xi32>)
+      }
+    }
+    return
+  }
+
+  // The same with async ops: nothing in an iteration blocks, so no order makes one wait for another.
+  func.func @async_ends(%a: memref<4xi32>, %b: memref<4xi32>) {
+    scf.forall (%i) in (2) {
+      %c0 = arith.constant 0 : index
+      %is0 = arith.cmpi eq, %i, %c0 : index
+      scf.if %is0 {
+        %p = air.channel.put async @E[] (%a[] [] []) : (memref<4xi32>)
+      } else {
+        %g = air.channel.get async @E[] (%b[] [] []) : (memref<4xi32>)
+      }
+    }
+    return
+  }
+
+  // Two loops, one per tile: each tile's iteration 0 gets what the other tile's iteration 1 puts.
+  // Neither loop waits on itself, but with both run in order 0 then 1, each first iteration waits
+  // for an iteration the other loop has not started.
+  func.func @two_loops() {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    air.herd @h tile (%x, %y) in (%sx=%c2, %sy=%c1) {
+      scf.forall (%i) in (2) {
+        %b = memref.alloc() : memref<4xi32, 2 : i32>
+        %c0 = arith.constant 0 : index
+        %x0 = arith.cmpi eq, %x, %c0 : index
+        %i0 = arith.cmpi eq, %i, %c0 : index
+        scf.if %x0 {
+          scf.if %i0 {
+            air.channel.get @G0[] (%b[] [] []) : (memref<4xi32, 2 : i32>)
+          } else {
+            air.channel.put @G1[] (%b[] [] []) : (memref<4xi32, 2 : i32>)
+          }
+        } else {
+          scf.if %i0 {
+            air.channel.get @G1[] (%b[] [] []) : (memref<4xi32, 2 : i32>)
+          } else {
+            air.channel.put @G0[] (%b[] [] []) : (memref<4xi32, 2 : i32>)
+          }
+        }
+      }
+    }
+    return
+  }
+}

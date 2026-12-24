@@ -1,0 +1,92 @@
+// Decision D78: herds of one name are phases of one herd, on the same cores. An L1 buffer allocated
+// outside them, used only by them, is one copy per core that a core keeps from phase to phase.
+module {
+  // Phase 1 fills each core's state from its part of %in; phase 2 writes it to its part of %out.
+  func.func @phases(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c4 = arith.constant 4 : index
+    %ta, %st = air.execute -> (memref<4xi32, 2 : i32>) {
+      %m = memref.alloc() : memref<4xi32, 2 : i32>
+      air.execute_terminator %m : memref<4xi32, 2 : i32>
+    }
+    %h1 = air.herd @h async [%ta] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %i=%in) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%s[] [] [], %i[%off] [%c4_h] [%c1_h]) : (memref<4xi32, 2 : i32>, memref<8xi32>)
+    }
+    %h2 = air.herd @h async [%h1] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %o=%out) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%o[%off] [%c4_h] [%c1_h], %s[] [] []) : (memref<8xi32>, memref<4xi32, 2 : i32>)
+    }
+    return
+  }
+
+  // The same with two names: two herds, and so one buffer the cores share (D46). They race.
+  func.func @two_names(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %ta, %st = air.execute -> (memref<4xi32, 2 : i32>) {
+      %m = memref.alloc() : memref<4xi32, 2 : i32>
+      air.execute_terminator %m : memref<4xi32, 2 : i32>
+    }
+    %h1 = air.herd @fill async [%ta] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %i=%in) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%s[] [] [], %i[%off] [%c4_h] [%c1_h]) : (memref<4xi32, 2 : i32>, memref<8xi32>)
+    }
+    %h2 = air.herd @drain async [%h1] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %o=%out) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%o[%off] [%c4_h] [%c1_h], %s[] [] []) : (memref<8xi32>, memref<4xi32, 2 : i32>)
+    }
+    return
+  }
+
+  // One name, but the second phase does not wait for the first: each core's copy races.
+  func.func @phases_unordered(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %ta, %st = air.execute -> (memref<4xi32, 2 : i32>) {
+      %m = memref.alloc() : memref<4xi32, 2 : i32>
+      air.execute_terminator %m : memref<4xi32, 2 : i32>
+    }
+    %h1 = air.herd @h async [%ta] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %i=%in) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%s[] [] [], %i[%off] [%c4_h] [%c1_h]) : (memref<4xi32, 2 : i32>, memref<8xi32>)
+    }
+    %h2 = air.herd @h async [%ta] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %o=%out) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%o[%off] [%c4_h] [%c1_h], %s[] [] []) : (memref<8xi32>, memref<4xi32, 2 : i32>)
+    }
+    return
+  }
+
+  // One phase that reads the state before writing it: not shown written before read, so one
+  // buffer the cores share (D72), as before.
+  func.func @read_first(%out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %ta, %st = air.execute -> (memref<4xi32, 2 : i32>) {
+      %m = memref.alloc() : memref<4xi32, 2 : i32>
+      air.execute_terminator %m : memref<4xi32, 2 : i32>
+    }
+    %h1 = air.herd @h async [%ta] tile (%x, %y) in (%sx=%c2, %sy=%c1) args(%s=%st, %o=%out) : memref<4xi32, 2 : i32>, memref<8xi32> {
+      %c4_h = arith.constant 4 : index
+      %c1_h = arith.constant 1 : index
+      %off = arith.muli %x, %c4_h : index
+      air.dma_memcpy_nd (%o[%off] [%c4_h] [%c1_h], %s[] [] []) : (memref<8xi32>, memref<4xi32, 2 : i32>)
+      air.dma_memcpy_nd (%s[] [] [], %o[%off] [%c4_h] [%c1_h]) : (memref<4xi32, 2 : i32>, memref<8xi32>)
+    }
+    return
+  }
+}

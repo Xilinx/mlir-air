@@ -362,8 +362,8 @@ struct dependencyContext {
 using VertexId = dependencyGraph::VertexId;
 
 // Drops each dependency of an async op under `root` that another dependency
-// of the op waits for in every execution, and repeated ones (D86; VeIR
-// Veir/Air/TokPrune.lean).
+// of the op waits for in every execution, and repeated ones (D86;
+// formal/AirFormal/TokPrune.lean).
 void pruneImpliedDependencies(Operation *root);
 
 class dependencyCanonicalizer {
