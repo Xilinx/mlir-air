@@ -27,4 +27,4 @@ if __name__ == "__main__":
     import prefill as P
 
     for m in P.GMS:
-        print("built", F.build_gemm(out / "gemm", m, P.GK, P.GN))
+        print("built", F.build_gemm(out / "gemm", m, P.GEMM_KINDS))

@@ -62,8 +62,8 @@ GMS = (1024, 2048)
 ORDER = {
     1: [(1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0), (5, 0, 0), (0, 0, 1)],
     2: [
-        (1, 0, 0), (2, 0, 0), (1, 1, 0), (3, 0, 0), (2, 1, 0), (4, 0, 0),
-        (3, 1, 0), (5, 0, 0), (0, 0, 1), (4, 1, 0), (5, 1, 0), (0, 1, 1),
+        (1, 0, 0), (1, 1, 0), (2, 0, 0), (2, 1, 0), (3, 0, 0), (3, 1, 0),
+        (4, 0, 0), (4, 1, 0), (5, 0, 0), (0, 0, 1), (5, 1, 0), (0, 1, 1),
     ],
 }  # fmt: skip
 # the up | gate GEMM: all of K in one run (64 x 64 tiles), NG columns a run of
@@ -71,6 +71,9 @@ ORDER = {
 # GEMM's A, the GLU buffer [GM / 64][GLU_KT][4608 B] (f32_gemm "glu")
 GKF, NG = W.D, 3072
 GLU_KT = W.I // 64
+# the kernels of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm): q | gate | k |
+# v and o, up | gate with the GLU, down on the GLU buffer
+GEMM_KINDS = [("plain", GK, GN, 0), ("glu", GKF, NG, GLU_KT), ("dn", GK, GN, GLU_KT)]
 
 
 class AttnEngine(Engine):
@@ -107,17 +110,12 @@ class MusePrefill:
         self.at = AttnEngine(build_dir / "attn", S.config(MAX_LEN), MAX_LEN)
         self.lib = F.host_lib(build_dir)
         gd = build_dir / "gemm"
-        self.gs = {
-            m: F.F32Gemm(gd / f"gemm_plain_m{m}.xclbin", m, GK, GN, self.lib)
-            for m in GMS
-        }
+        ctx = {m: F.gemm_ctx(gd / f"gemm_m{m}.xclbin") for m in GMS}
+        self.gs = {m: F.F32Gemm(ctx[m], "plain", m, GK, GN, self.lib) for m in GMS}
         self.gglu = {
-            m: F.F32Gemm(gd / f"gemm_glu_m{m}.xclbin", m, GKF, NG, self.lib, tn=64)
-            for m in GMS
+            m: F.F32Gemm(ctx[m], "glu", m, GKF, NG, self.lib, tn=64) for m in GMS
         }
-        self.gdn = {
-            m: F.F32Gemm(gd / f"gemm_dn_m{m}.xclbin", m, GK, GN, self.lib) for m in GMS
-        }
+        self.gdn = {m: F.F32Gemm(ctx[m], "dn", m, GK, GN, self.lib) for m in GMS}
         self.g = self.gs[GMS[-1]]
         self.w = w
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
@@ -287,11 +285,12 @@ class MusePrefill:
         norm and the q | gate | k | v GEMM, 1 the q / k norms, RoPE and the
         attention, 2 the output gate and the o GEMM, 3 the post-attention and
         pre-MLP norms and the up | gate GEMM, 4 the GLU and the down GEMM, 5
-        the post-MLP norm. The GEMM device runs its runs in the order they
-        are queued, so the halves' stages go in an order (ORDER) in which
-        every wait on the device has the other half's GEMMs queued behind it,
-        and the next layer's first half starts before this one's second half
-        ends."""
+        the post-MLP norm. The device runs its runs in the order they are
+        queued, so the halves' stages go in an order (ORDER) in which every
+        wait on the device has the other half's runs queued behind it, the
+        two halves' runs of a kernel go back to back (a change of kernel or
+        hw context reloads the array, 2-4 ms), and the next layer's first
+        half starts before this one's second half ends."""
         gm = next(m for m in GMS if 2 * m >= n)
         self.g, self.gl, self.gd = self.gs[gm], self.gglu[gm], self.gdn[gm]
         self.A, self.C, self.U = self._gemm_bufs(gm)

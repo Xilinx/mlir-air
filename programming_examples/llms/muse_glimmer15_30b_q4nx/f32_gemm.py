@@ -15,6 +15,7 @@ value) into the GEMM's bfp16 B layout, a buffer per piece."""
 
 import ctypes
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -162,43 +163,60 @@ def _module(G, kind, c, kernel_o, sw_o, glu_kt):
     return launch
 
 
-def build_gemm(out_dir, M, KP, NP, kind="plain", glu_kt=0):
-    """The GEMM (_module's kind) of shape (M, KP, NP) into out_dir /
-    gemm_<kind>_m<M>.xclbin and .insts.bin, its microkernel generated
-    (gen/g2.py) for its tile: TM x TN, or 64 x 64 for "glu"."""
+def build_gemm(out_dir, M, kinds):
+    """The GEMMs kinds ((kind, KP, NP, glu_kt) each: _module's kind of shape
+    (M, KP, NP)) in one xclbin, out_dir / gemm_m<M>.xclbin (one hw context),
+    and their instructions gemm_m<M>_<kind>.insts.bin, each microkernel
+    generated (gen/g2.py) for its tile: TM x TN, or 64 x 64 for "glu". A kind
+    whose array configuration (PDI) is an earlier kind's runs on that kind's
+    kernel, with its own instructions: switching kernels reloads the array
+    (2-4 ms). gemm_m<M>.kernels.json maps each kind to its kernel; the first
+    is MLIR_AIE (the one Ctx opens)."""
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     G = gemm_example()
-    if kind == "glu":
-        c = G.Config(M, KP, NP, tm=64, tn=64)
-    else:
-        c = G.Config(M, KP, NP)
-        assert (c.tm, c.tn, c.tk) == (TM, TN, TK), (c.tm, c.tn, c.tk)
-    name = f"gemm_{kind}_m{M}"
-    work = out / f"work_{kind}_m{M}"
-    work.mkdir(exist_ok=True)
-    kernel_o = _microkernel(work, c.tm, c.tn)
-    sw_o = _swiglu64(work) if kind == "glu" else None
     from air.backend.xrt import XRTBackend
 
-    cwd = Path.cwd()
-    try:
-        os.chdir(work)
-        module = _module(G, kind, c, kernel_o, sw_o, glu_kt).build(target="npu2")
-        be = XRTBackend(
-            output_format="xclbin",
-            kernel_name="MLIR_AIE",
-            instance_name="gemm",
-            omit_while_true_loop=False,
-            omit_pingpong="L2",
-        )
-        be.compile(module, output_binary_name="gemm", insts="gemm.insts.bin")
-        be.unload()
-    finally:
-        os.chdir(cwd)
-    for ext in ("xclbin", "insts.bin"):
-        shutil.copy(work / f"gemm.{ext}", out / f"{name}.{ext}")
-    return out / f"{name}.xclbin"
+    xclbin = out / f"gemm_m{M}.xclbin"
+    prev, pdis, kmap = "", {}, {}
+    for kind, KP, NP, glu_kt in kinds:
+        if kind == "glu":
+            c = G.Config(M, KP, NP, tm=64, tn=64)
+        else:
+            c = G.Config(M, KP, NP)
+            assert (c.tm, c.tn, c.tk) == (TM, TN, TK), (c.tm, c.tn, c.tk)
+        work = out / f"work_{kind}_m{M}"
+        work.mkdir(exist_ok=True)
+        kernel_o = _microkernel(work, c.tm, c.tn)
+        sw_o = _swiglu64(work) if kind == "glu" else None
+        kname = f"gemm_{kind}" if prev else "MLIR_AIE"
+        cwd = Path.cwd()
+        try:
+            os.chdir(work)
+            module = _module(G, kind, c, kernel_o, sw_o, glu_kt).build(target="npu2")
+            be = XRTBackend(
+                output_format="xclbin",
+                kernel_name=kname,
+                instance_name=f"gemm_{kind}",
+                kernel_id=hex(0x901 + len(pdis)),
+                xclbin_input=prev,
+                omit_while_true_loop=False,
+                omit_pingpong="L2",
+            )
+            be.compile(module, output_binary_name="gemm", insts="gemm.insts.bin")
+            be.unload()
+        finally:
+            os.chdir(cwd)
+        shutil.copy(work / "gemm.insts.bin", out / f"gemm_m{M}_{kind}.insts.bin")
+        pdi = (work / "air_project" / "seg.pdi").read_bytes()
+        if pdi in pdis:
+            kmap[kind] = pdis[pdi]
+        else:
+            pdis[pdi] = kmap[kind] = kname
+            prev = str(work / "gemm.xclbin")
+    shutil.copy(prev, xclbin)
+    xclbin.with_suffix(".kernels.json").write_text(json.dumps(kmap))
+    return xclbin
 
 
 def _poll(r):
@@ -211,16 +229,27 @@ def _poll(r):
         time.sleep(2e-5)
 
 
-class F32Gemm:
-    """The GEMM of shape (M, KP, NP) (build_gemm's xclbin, on its own hw
-    context), its buffers and runs."""
+def gemm_ctx(xclbin):
+    """build_gemm's xclbin on its hw context, shared by its kernels."""
+    ctx = Ctx(xrt.device(0), xclbin)
+    ctx.path = xclbin
+    return ctx
 
-    def __init__(self, xclbin, M, KP, NP, lib, tn=TN):
+
+class F32Gemm:
+    """The GEMM kernel gemm_<kind> of shape (M, KP, NP) on build_gemm's
+    xclbin's hw context ctx (gemm_ctx), its buffers and runs."""
+
+    def __init__(self, ctx, kind, M, KP, NP, lib, tn=TN):
         self.M, self.KP, self.NP, self.lib, self.tn = M, KP, NP, lib, tn
-        xclbin = Path(xclbin)
-        self.ctx = Ctx(xrt.device(0), xclbin)
-        words = np.fromfile(xclbin.with_suffix(".insts.bin"), np.uint32)
-        self.insts = self.ctx.insts(words)[0], words.size
+        self.ctx = ctx
+        kmap = json.loads(Path(ctx.path).with_suffix(".kernels.json").read_text())
+        self.kern = xrt.kernel(ctx.ctx, kmap[kind])
+        words = np.fromfile(
+            Path(ctx.path).with_name(f"{Path(ctx.path).stem}_{kind}.insts.bin"),
+            np.uint32,
+        )
+        self.insts = ctx.insts(words)[0], words.size
         self.dev_t, self.n_runs = 0.0, 0
 
     def bo(self, nbytes, arg):
@@ -284,7 +313,7 @@ class F32Gemm:
     # ---- runs ----
 
     def start(self, a, b, c):
-        r = xrt.run(self.ctx.kern)
+        r = xrt.run(self.kern)
         for i, v in enumerate((3, *self.insts, a[0], b, c[0])):
             r.set_arg(i, v)
         r.start()
