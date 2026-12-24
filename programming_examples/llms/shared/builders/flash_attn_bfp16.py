@@ -1,11 +1,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Causal GQA flash attention on packed bfp16 operands (head dim 64), writing the O projection's packed A.
+"""Causal GQA flash attention on packed bfp16 operands (head dim 64 or 128), writing the O projection's packed A.
 
-Inputs (qkv_bfp16): qp = Q x log2e / sqrt(64) as the generated GEMM's packed A, [head][q block][PS]; kvp = K and V^T
-as its packed B, [kv head][block][K | V^T][PS] (64-row blocks of 4608 B). Output: pa, the O
-GEMM's packed A, [q block][head][4608 B].
+Inputs (qkv_bfp16): qp = Q x log2e / sqrt(hd) as the generated GEMM's packed A, [head][q block][hd / 64 x 4608 B];
+kvp = K and V^T as its packed B, [kv head][block][K | V^T][hd / 64 x 4608 B]. Output: pa, the O GEMM's packed A,
+[q block][head][hd / 64 x 4608 B]. The layout below is head dim 64's; bodies() describes head dim 128's.
 
 Two segment instances u, each a 4 x 4 herd: column x takes q block lx * 4 + x of q pass lx, row (cascade stage) s
 takes key blocks 4 c + 3 - s; a core computes both q heads 4 g + 2 u + j (j = 0, 1) of kv head g per K|V block, so
