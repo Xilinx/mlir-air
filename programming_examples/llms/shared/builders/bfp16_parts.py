@@ -43,11 +43,14 @@ def rmsp_fits(emb):
 
 
 def rmsp_supports(emb):
-    """Whether emit_rmsp handles an embedding of emb: whole rows, or chunks of emb / 4 columns with a memtile holding
-    half a 64-row tile and the whole tile's packed output (_emit_rmsp_chunked)."""
+    """Whether emit_rmsp handles an embedding of emb: whole rows, or chunks of emb / 4 columns
+    (_emit_rmsp_chunked)."""
     if rmsp_fits(emb):
         return True
-    return emb % 256 == 0 and 32 * emb * 2 + emb // 64 * 4608 <= bg.MEMTILE_BYTES
+    # a column's memtile: half a tile of rows, the tile's packed output and the norm weights
+    return (
+        emb % 256 == 0 and 32 * emb * 2 + emb // 64 * 4608 + emb * 2 <= bg.MEMTILE_BYTES
+    )
 
 
 def kernel_objects(emb):

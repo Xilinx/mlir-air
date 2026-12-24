@@ -60,10 +60,16 @@ class Shapes:
         # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
         self.dfull = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
         self.nd = next(
-            n
-            for n in range(1, self.dfull.gn + 1)
-            if self.dfull.gn % n == 0 and self.dfull.gm * self.dfull.gn // n <= 16
+            (
+                n
+                for n in range(1, self.dfull.gn + 1)
+                if self.dfull.gn % n == 0 and self.dfull.gm * self.dfull.gn // n <= 16
+            ),
+            None,
         )
+        assert (
+            self.nd
+        ), f"down GEMM: {self.dfull.gm} row groups need more than 16 passes"
         self.d = bg.Config(seq, hidden, emb // self.nd, tm=128, tn=64, order="s")
 
 

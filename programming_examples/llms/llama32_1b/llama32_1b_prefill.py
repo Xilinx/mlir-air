@@ -170,9 +170,10 @@ def _run_bfp16_offn(
     if not sh:
         return None
     key = f"o_ffn_L{layer_idx}"
-    if key not in arg_cache:
-        arg_cache[key] = _bfp16_offn_args(sh, layer_weights)
-    args = arg_cache[key]
+    # the packed weights preload_prefill_weights made, if it ran
+    args = getattr(cache, "_prefill_args", {}).get(key) or arg_cache.get(key)
+    if args is None:
+        args = arg_cache[key] = _bfp16_offn_args(sh, layer_weights)
     args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.E)
     args[2] = x_bf16.reshape(sh.S, sh.E).astype(bfloat16, copy=False)
     results = cache.load_and_run(
