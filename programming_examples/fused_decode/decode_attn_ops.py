@@ -61,8 +61,7 @@ class Scratch:
     tables, as getExpBf16 and getInvBf16, and hands the corrections over in
     f32. gate multiplies o by the mixer's output on a full-attention wave,
     see conv_o. mask_v zeroes the values of a block's keys out of reach.
-    Without lazy, y is rescaled even where every correction is 1, which the
-    f32 product does not leave exactly as it was. outline makes kv_blk and
+    outline makes kv_blk and
     kv_fin_natural one function body each however many times the core calls
     them. rescale_lanes is how much of y a rescale copies at once, rounded
     down to whole dh tiles."""
@@ -86,7 +85,6 @@ class Scratch:
         lut=False,
         gate=False,
         mask_v=False,
-        lazy=True,
         outline=False,
         rescale_lanes=YC_LANES,
     ):
@@ -96,7 +94,7 @@ class Scratch:
         self.scale, self.seeded, self.scalar_l = scale, seeded, scalar_l
         self.split, self.native, self.reduce_l = split, native, reduce_l
         self.window, self.parts = window, parts > 1
-        self.lut, self.gate, self.mask_v, self.lazy = lut, gate, mask_v, lazy
+        self.lut, self.gate, self.mask_v = lut, gate, mask_v
         self.outline = outline
         # the dh tiles of y a rescale copies at once: whole tiles, a divisor
         # of dh / 8
@@ -106,8 +104,6 @@ class Scratch:
                 f"rescale_lanes {rescale_lanes} is {self.rescale_tiles} tiles of "
                 f"{8 * rows}, which does not divide dh / 8 = {dh // 8}"
             )
-        if not (lut or lazy):
-            raise NotImplementedError("only the lut form rescales every block")
         if lut and self.parts:
             raise NotImplementedError("the context split's merge has no lut form")
         # the real rows
@@ -580,8 +576,8 @@ def _outlined(name, fn, sc, *args):
 def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
     """l = l c + the rows' score sums and y = c y + S V for block blk. The
     rescale is rounded first; the product is then added to it, or with
-    seeded accumulated onto it. With sc.lazy, a block whose corrections are
-    all exactly 1 skips the rescale. A block past the context is skipped."""
+    seeded accumulated onto it. A block whose corrections are all exactly 1
+    skips the rescale. A block past the context is skipped."""
     if sc.outline:
         assert m_last is None and sc.lut
         _outlined("kv_blk", kv_blk, sc, s, v, y, l, blk, rtp)
@@ -667,14 +663,11 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
                         corr(ch % tile) * sc.yc[ch : ch + 32]
                     )
 
-        if sc.lazy:
-            sc.off[:] = ops.select(
-                ops.not_equal(ops.bitcast(sc.c2[:], i32), 0x3F800000), 1, 0
-            )
-            sc.moved[0:1] = ops.reduce_max(sc.off[:])
-            with ops.branch(sc.moved[0] > 0):
-                rescale()
-        else:
+        sc.off[:] = ops.select(
+            ops.not_equal(ops.bitcast(sc.c2[:], i32), 0x3F800000), 1, 0
+        )
+        sc.moved[0:1] = ops.reduce_max(sc.off[:])
+        with ops.branch(sc.moved[0] > 0):
             rescale()
         vg = v.reshape(2, kv, dh // 8 * 64)
         # [K half][1][row][key]

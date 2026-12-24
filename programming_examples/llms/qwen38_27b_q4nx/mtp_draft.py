@@ -308,7 +308,7 @@ def build_module(maxl):
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([A.BLK], bf16, scope=p)
-                                sc = AT.scratch(p, DH, QHP, QR, "kv", lazy=False)
+                                sc = AT.scratch(p, DH, QHP, QR, "kv")
                                 yy, ll = zip(*(AT.kv_state(p, sc) for _ in range(KPU)))
                                 ou = air.alloc([UO], bf16, scope=p)
                                 for b in air.sequential(0, nb):
