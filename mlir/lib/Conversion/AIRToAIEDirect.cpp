@@ -756,12 +756,40 @@ struct Sub {
   }
 };
 
+/// A function the module defines for cores to call: one with a body that
+/// launches nothing and moves no data, called from a herd or from another
+/// such function, which a core's call clones into the device.
+bool isCoreFunc(func::FuncOp f, llvm::SmallPtrSetImpl<Operation *> &seen) {
+  if (f.isExternal() || !seen.insert(f).second)
+    return false;
+  if (f.walk([](Operation *op) {
+         return isa<air::HierarchyInterface, air::ChannelInterface,
+                    air::DmaMemcpyNdOp>(op)
+                    ? WalkResult::interrupt()
+                    : WalkResult::advance();
+       }).wasInterrupted())
+    return false;
+  auto module = f->getParentOfType<ModuleOp>();
+  auto uses = SymbolTable::getSymbolUses(f, module);
+  return uses && llvm::any_of(*uses, [&](const SymbolTable::SymbolUse &u) {
+           Operation *user = u.getUser();
+           if (user->getParentOfType<air::HerdOp>())
+             return true;
+           auto caller = user->getParentOfType<func::FuncOp>();
+           return caller && caller != f && isCoreFunc(caller, seen);
+         });
+}
+bool isCoreFunc(func::FuncOp f) {
+  llvm::SmallPtrSet<Operation *, 4> seen;
+  return isCoreFunc(f, seen);
+}
+
 /// The constructs a module uses, for reporting coverage.
 std::string census(ModuleOp module) {
   std::set<std::string> f;
   unsigned funcs = 0, launches = 0;
   for (auto fn : module.getOps<func::FuncOp>())
-    if (!fn.isExternal())
+    if (!fn.isExternal() && !isCoreFunc(fn))
       ++funcs;
   if (funcs > 1)
     f.insert("multi-func");
@@ -1035,6 +1063,8 @@ struct Ring {
 /// Where a stream end is: a tile and a DMA channel on it.
 struct Port {
   int col = -1, row = -1, ch = -1;
+  /// A core's stream port rather than a DMA channel.
+  bool core = false;
   bool valid() const { return ch >= 0; }
 };
 
@@ -1088,6 +1118,9 @@ struct Model {
   /// A sender one of several on a packet channel: the key they share.
   llvm::StringMap<StringRef> baseOf;
   llvm::StringMap<Port> src, dst; // the DMA port of each end
+  /// A core's end of an npu_core_stream channel: its stream port, per core
+  /// and stream op.
+  llvm::DenseMap<std::pair<unsigned, Operation *>, int> streamPort;
   llvm::StringMap<std::string> shimAlloc;
   /// Cascade streams, core to core: sender and receiver core per subchannel,
   /// and each cascade op's run over its buffer (per core).
@@ -1765,6 +1798,7 @@ std::optional<std::string> Lowering::analyzeStructure() {
         ch.getChannelType() != "dma_stream" &&
         ch.getChannelType() != "npu_dma_packet" &&
         ch.getChannelType() != "npu_cascade" &&
+        ch.getChannelType() != "npu_core_stream" &&
         ch.getChannelType() != "npu_mmio")
       return "channel type " + ch.getChannelType().str();
     chanDecl[ch.getSymName()] = ch;
@@ -2091,12 +2125,13 @@ std::optional<std::string> Lowering::analyzeStructure() {
       }
       if (op->getDialect() && op->getDialect()->getNamespace() == "air" &&
           !isa<air::ExecuteOp, air::ExecuteTerminatorOp, air::WaitAllOp,
-               air::ChannelGetOp, air::ChannelPutOp, air::HerdTerminatorOp>(op))
+               air::ChannelGetOp, air::ChannelPutOp, air::HerdTerminatorOp,
+               air::ChannelStreamGetOp, air::ChannelStreamPutOp>(op))
         return WalkResult::interrupt();
       if (auto call = dyn_cast<func::CallOp>(op)) {
         auto callee =
             module.lookupSymbol<func::FuncOp>(call.getCalleeAttr().getAttr());
-        if (!callee || !callee.isExternal())
+        if (!callee || !(callee.isExternal() || isCoreFunc(callee)))
           return WalkResult::interrupt();
       }
       return WalkResult::advance();
@@ -2610,6 +2645,85 @@ std::optional<std::string> Lowering::analyzeCores() {
           if (blockOf.count(op))
             chOps.push_back(op);
         });
+        // npu_core_stream ends: a stream port of the core, the one the
+        // channel names or the next free one; no DMA, buffer or lock.
+        {
+          std::string bad;
+          std::map<std::pair<bool, int>, bool> portTaken;
+          SmallVector<std::pair<Operation *, StringRef>> ends;
+          herd.getBody().walk([&](air::ChannelEndInterface e) {
+            Operation *op = e.getOperation();
+            if (!isa<air::ChannelStreamGetOp, air::ChannelStreamPutOp>(op))
+              return;
+            for (Operation *q = op; q && q != herd; q = q->getParentOp()) {
+              Operation *br = q->getParentOp();
+              if (br &&
+                  isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(br)) {
+                auto tb = takenBlock(br, c.env);
+                if (!tb) {
+                  bad = "core stream end under a branch on data";
+                  return;
+                }
+                if (*tb != q->getBlock())
+                  return;
+              }
+            }
+            Sub s{e.getChanName(), {}, -1, ""};
+            for (Value i : e.getIndices()) {
+              auto x = evalIndex(i, c.env);
+              if (!x) {
+                bad = "core stream index not constant";
+                return;
+              }
+              s.idx.push_back(*x);
+            }
+            if (H.inst >= 0 && m.segEnvs.size() > 1 &&
+                !hostChans.contains(e.getChanName()))
+              s.inst = H.inst;
+            StringRef k = internSub(s);
+            bool in = isa<air::ChannelStreamGetOp>(op);
+            if (auto d = chanDecl.lookup(e.getChanName()))
+              if (auto cp = d->getAttrOfType<IntegerAttr>("core_port"))
+                portTaken[{in, (int)cp.getInt()}] = true;
+            ends.push_back({op, k});
+          });
+          if (!bad.empty())
+            return bad;
+          llvm::StringMap<int> portOf; // (one end, taken more than once)
+          for (auto [op, k] : ends) {
+            bool in = isa<air::ChannelStreamGetOp>(op);
+            if (auto it = portOf.find(k); it != portOf.end()) {
+              m.streamPort[{coreIdx, op}] = it->second;
+              continue;
+            }
+            auto &lv = in ? m.recvLevel : m.sendLevel;
+            if (lv.count(k))
+              return "@" + k.str() + " one end in two places";
+            lv[k] = Level::L1;
+            if (m.packetEnds.contains(k))
+              return "@" + k.str() + " core stream as packets";
+            int port = -1;
+            auto d = chanDecl.lookup(
+                cast<air::ChannelEndInterface>(op).getChanName());
+            if (auto cp = d ? d->getAttrOfType<IntegerAttr>("core_port")
+                            : IntegerAttr())
+              port = cp.getInt();
+            else
+              for (int p = 0; port < 0; ++p)
+                if (!portTaken[{in, p}])
+                  port = p;
+            portTaken[{in, port}] = true;
+            int n = in ? tm.getNumDestSwitchboxConnections(
+                             c.col, c.row, AIE::WireBundle::Core)
+                       : tm.getNumSourceSwitchboxConnections(
+                             c.col, c.row, AIE::WireBundle::Core);
+            if (port >= n)
+              return "@" + k.str() + " out of core stream ports";
+            (in ? m.dst : m.src)[k] = Port{(int)c.col, (int)c.row, port, true};
+            m.streamPort[{coreIdx, op}] = port;
+            portOf[k] = port;
+          }
+        }
         for (Operation *o : chOps) {
           auto op = cast<air::ChannelInterface>(o);
           if (auto it = m.mmioData.find(op.getChanName());
@@ -5624,9 +5738,11 @@ std::string Lowering::emit() {
     }
     for (StringRef r : rs) {
       Port dp = m.dst.lookup(r);
-      AIE::FlowOp::create(b, loc, tile(sp.col, sp.row), AIE::WireBundle::DMA,
-                          sp.ch, tile(dp.col, dp.row), AIE::WireBundle::DMA,
-                          dp.ch);
+      auto bundle = [](const Port &p) {
+        return p.core ? AIE::WireBundle::Core : AIE::WireBundle::DMA;
+      };
+      AIE::FlowOp::create(b, loc, tile(sp.col, sp.row), bundle(sp), sp.ch,
+                          tile(dp.col, dp.row), bundle(dp), dp.ch);
     }
   }
 
@@ -5917,6 +6033,12 @@ std::string Lowering::emit() {
                    isCascade(cast<air::ChannelInterface>(op))) {
           emitCascade(b, loc, cast<air::ChannelInterface>(op),
                       m.cascadeRun.lookup({ci, &op}), map);
+        } else if (isa<air::ChannelStreamGetOp, air::ChannelStreamPutOp>(op)) {
+          // The kernel takes the core's stream port by number.
+          int port = m.streamPort.lookup({ci, &op});
+          map.map(op.getResult(0),
+                  arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(port))
+                      .getResult());
         } else if (isa<air::ChannelIssueOp>(op)) {
           // Lowered once the device's DMAs and flows are all there.
           auto n = cast<air::ChannelIssueOp>(b.clone(op, map));
@@ -6973,13 +7095,59 @@ std::string Lowering::emit() {
   llvm::DenseMap<StringAttr, func::FuncOp> fns;
   for (auto f : dev.getOps<func::FuncOp>())
     fns[f.getSymNameAttr()] = f;
+  // A core stream handle a function takes is the port's number.
+  auto retypeStreams = [&]() {
+    auto retype = [&](Type t) -> Type {
+      return isa<air::StreamType>(t) ? Type(b.getI32Type()) : t;
+    };
+    for (auto f : dev.getOps<func::FuncOp>()) {
+      FunctionType ft = f.getFunctionType();
+      SmallVector<Type> ins = llvm::map_to_vector(ft.getInputs(), retype);
+      f.setType(FunctionType::get(ctx, ins, ft.getResults()));
+      if (!f.isExternal())
+        for (BlockArgument a : f.getArguments())
+          a.setType(retype(a.getType()));
+    }
+  };
   for (func::CallOp call : calls) {
     auto core = call->getParentOfType<AIE::CoreOp>();
     func::FuncOp &fn = fns[call.getCalleeAttr().getAttr()];
+    // A function the module defines: its clone, as air-to-aie's.
+    auto orig = module.lookupSymbol<func::FuncOp>(call.getCalleeAttr());
+    bool defined = orig && isCoreFunc(orig);
+    if (!fn && defined) {
+      FailureOr<func::FuncOp> c = air::cloneDefinedCallee(dev, core, orig);
+      if (failed(c)) {
+        emitFailure = "core callee @" + orig.getSymName().str();
+        return segName.str();
+      }
+      fn = *c;
+      retypeStreams();
+    }
+    if (fn && defined)
+      air::narrowNoAlias(call, fn);
     if (!fn)
       fn = air::declareExternalCallee(dev, core, call.getCallee(),
                                       call.getCalleeType());
     air::matchCallToCallee(call, fn);
+  }
+  // The functions cloned for cores: no async tokens in the device, the
+  // dependences the program states being its order.
+  for (auto f : dev.getOps<func::FuncOp>()) {
+    if (f.isExternal())
+      continue;
+    air::lowerAirExecuteIn(f.getRegion(), tm, /*canonicalizeChannels=*/false);
+    air::lowerScfAirTokensIn(f.getRegion());
+    SmallVector<air::WaitAllOp> waits;
+    f.walk([&](air::WaitAllOp w) { waits.push_back(w); });
+    for (air::WaitAllOp w : llvm::reverse(waits)) {
+      if (!w->use_empty()) {
+        emitFailure =
+            "core callee @" + f.getSymName().str() + " keeps an async token";
+        return segName.str();
+      }
+      w.erase();
+    }
   }
 
   // The device the sequence reloads after a run: a copy with no sequence
@@ -7621,7 +7789,7 @@ struct AIRToAIEDirectPass
     // One function holding the launches, in order; nothing else to lower.
     SmallVector<func::FuncOp> funcs;
     for (auto f : module.getOps<func::FuncOp>())
-      if (!f.isExternal())
+      if (!f.isExternal() && !isCoreFunc(f))
         funcs.push_back(f);
     for (Operation &op : module.getBody()->getOperations())
       if (!isa<func::FuncOp, air::ChannelOp, memref::GlobalOp>(op))

@@ -524,7 +524,7 @@ static void toDefaultMemorySpace(func::FuncOp f) {
 // `call` does not prove disjoint from the other memref arguments (different
 // buffers, or both only read). Only the frontend sets it, as __restrict in a C
 // kernel; it stays where every call proves it.
-static void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
+void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
   auto writes = [&](unsigned i) {
     bool r = false, w = false;
     air::getFuncArgAccess(fn, i, r, w);
@@ -943,7 +943,7 @@ void shareCoreComputeInDevice(AIE::DeviceOp device, unsigned &shared) {
 // core, globals copied by `copyConstantGlobal`. The callee is kept a function
 // of its own rather than inlined into the core, so that it is compiled
 // separately from the code around the call.
-static FailureOr<func::FuncOp>
+FailureOr<func::FuncOp>
 cloneDefinedCallee(AIE::DeviceOp device, AIE::CoreOp core, func::FuncOp orig) {
   ModuleOp parentModule = device->getParentOfType<ModuleOp>();
   auto clone = [&](func::FuncOp f) -> FailureOr<func::FuncOp> {

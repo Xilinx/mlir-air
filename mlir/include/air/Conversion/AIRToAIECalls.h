@@ -50,6 +50,22 @@ lowerSharedL1Buffer(mlir::Value memref,
                     AIE::TileOp owner = nullptr,
                     AIE::BufferOp *created = nullptr, bool warn = true);
 
+/// Clones `orig`, a function the module defines and `core` calls, into
+/// `device`, with the functions and globals it refers to.
+mlir::FailureOr<mlir::func::FuncOp> cloneDefinedCallee(AIE::DeviceOp device,
+                                                       AIE::CoreOp core,
+                                                       mlir::func::FuncOp orig);
+
+/// Inlines the air.execute bodies in `region`, and drops the async tokens
+/// its scf loops carry.
+void lowerAirExecuteIn(mlir::Region &region, const AIE::AIETargetModel &tm,
+                       bool canonicalizeChannels);
+void lowerScfAirTokensIn(mlir::Region &region);
+
+/// Drops llvm.noalias from the memref arguments of `fn` that `call` does not
+/// show to be disjoint from its other memref arguments.
+void narrowNoAlias(mlir::func::CallOp call, mlir::func::FuncOp fn);
+
 /// The device's copy of the constant `global`, which `user` in a core reads:
 /// one already there, or a new private constant named apart from the
 /// device's and the module's symbols. Fails, with an error on `user`, when
