@@ -62,6 +62,13 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 from air_examples.llms.shared.builders.o_ffn_multi import build_named_add
+
+# llama32_1b's bfp16 O + FFN kernel selection, shared with this model
+_LLAMA1B = Path(__file__).resolve().parents[1] / "llama32_1b"
+if str(_LLAMA1B) not in sys.path:
+    sys.path.insert(0, str(_LLAMA1B))
+from llama32_1b_prefill import _compile_bfp16_offn, _run_bfp16_offn  # noqa: E402
+
 from qwen25_1_5b_cpu_helpers import attention_reference
 
 import types
@@ -642,27 +649,29 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         "rms_qkv_bias_rope", fused_mod, _rms_qkv_bias_rope_backend(verbose)
     )
 
-    print("\n--- o_res_norm (O proj + Residual + FFN RMSNorm) ---")
-    ores_mod, ores_scratch = build_o_res_norm_module(seq_len, emb_dim)
-    _ORES_SCRATCH_FOR = ores_scratch
-    cache.compile_and_cache("o_res_norm", ores_mod, _o_res_norm_backend(verbose))
+    # O + FFN: the bfp16 kernel if the shapes fit, else the bf16 ELFs
+    if not _compile_bfp16_offn(cache, config, seq_len):
+        print("\n--- o_res_norm (O proj + Residual + FFN RMSNorm) ---")
+        ores_mod, ores_scratch = build_o_res_norm_module(seq_len, emb_dim)
+        _ORES_SCRATCH_FOR = ores_scratch
+        cache.compile_and_cache("o_res_norm", ores_mod, _o_res_norm_backend(verbose))
 
-    print("\n--- gate_up (FUSED Gate+Up GEMM, direct) ---")
-    cache.compile_and_cache(
-        "gate_up",
-        build_gate_up_module(seq_len, emb_dim, hidden_dim),
-        _gate_up_backend(verbose),
-    )
+        print("\n--- gate_up (FUSED Gate+Up GEMM, direct) ---")
+        cache.compile_and_cache(
+            "gate_up",
+            build_gate_up_module(seq_len, emb_dim, hidden_dim),
+            _gate_up_backend(verbose),
+        )
 
-    print("\n--- swiglu (NPU SwiGLU: silu(gate)*up) ---")
-    cache.compile_and_cache(
-        "swiglu", build_swiglu_module(seq_len, hidden_dim), _swiglu_backend(verbose)
-    )
+        print("\n--- swiglu (NPU SwiGLU: silu(gate)*up) ---")
+        cache.compile_and_cache(
+            "swiglu", build_swiglu_module(seq_len, hidden_dim), _swiglu_backend(verbose)
+        )
 
-    print("\n--- down_add (Down GEMM [launch 0] + FFN Add) ---")
-    down_mod, down_scratch = build_down_add_module(seq_len, emb_dim, hidden_dim)
-    _DOWN_SCRATCH_FOR = down_scratch
-    cache.compile_and_cache("down_add", down_mod, _down_add_backend(verbose))
+        print("\n--- down_add (Down GEMM [launch 0] + FFN Add) ---")
+        down_mod, down_scratch = build_down_add_module(seq_len, emb_dim, hidden_dim)
+        _DOWN_SCRATCH_FOR = down_scratch
+        cache.compile_and_cache("down_add", down_mod, _down_add_backend(verbose))
 
     # Flash Attention (head-first, head_dim=128). Skip if using CPU fallback.
     if not cpu_attn:
@@ -786,6 +795,16 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
             layer_idx,
             np.zeros((seq_len, emb_dim), dtype=bfloat16),
         )
+
+        # O + FFN on the bfp16 kernel: one warmup call per layer packs and writes its weights
+        cache._prefill_args = getattr(cache, "_prefill_args", {})
+        zq = np.zeros((seq_len, config.n_heads * config.head_dim), dtype=bfloat16)
+        zx = np.zeros((seq_len, config.emb_dim), dtype=bfloat16)
+        if (
+            _run_bfp16_offn(cache, config, lw, zq, zx, layer_idx, cache._prefill_args)
+            is not None
+        ):
+            continue
 
         # o_res_norm: static {1,5}. Outputs res1 (arg4), normed2 (arg6).
         ores_args = [
@@ -965,6 +984,19 @@ def run_transformer_block_qwen25(
     inter["attn_out"] = attn_out
 
     # ---- Stage E: O proj + Residual + FFN ----
+    cache._prefill_args = getattr(cache, "_prefill_args", {})
+    out = _run_bfp16_offn(
+        cache,
+        config,
+        layer_weights,
+        attn_out,
+        np.asarray(x_bf16, dtype=bfloat16).reshape(seq_len, config.emb_dim),
+        layer_idx,
+        cache._prefill_args,
+    )
+    if out is not None:
+        inter["ffn_out"] = out
+        return out, inter
     ores_scratch = _ORES_SCRATCH_FOR
     down_scratch = _DOWN_SCRATCH_FOR
     if ores_scratch is None or down_scratch is None:
