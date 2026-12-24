@@ -2395,7 +2395,7 @@ def _matmul_bfp16(lhs, rhs, acc):
     ).result
 
 
-def encode_bfp16(src, dst, staging=None):
+def encode_bfp16(src, dst, staging=None, transpose=False):
     """``dst`` = ``src``'s 8x8 tiles as bfp16ebs8 blocks, converted as
     :func:`dot`'s bf16 contraction converts its ``a`` blocks. npu2 only.
 
@@ -2409,7 +2409,10 @@ def encode_bfp16(src, dst, staging=None):
     The conversion is ``aievec.encode_bfp16_blocks``, which reads tiles of 64
     consecutive values. When ``src``'s tiles are not that, give ``staging``,
     an L1 buffer of ``src``'s type and at least 64 values per tile: the rows
-    are gathered into it first. Returns a :class:`Token`.
+    are gathered into it first. With ``transpose``, each tile is transposed
+    before it is converted (a block row is a column of the tile in ``src``);
+    the tiles are then always gathered, so ``staging`` is required. Returns a
+    :class:`Token`.
     """
     from air.dialects import arith, vector
     from air.dialects.scf import ForOp, yield_
@@ -2490,13 +2493,18 @@ def encode_bfp16(src, dst, staging=None):
         return v
 
     contiguous = same(sst[:-1], row_major(grid + rows, 8), grid + rows)
-    if contiguous:
+    if contiguous and not transpose:
         tmem, tbase = _flat_memref(sbuf), sbase
     else:
         if staging is None:
             raise ValueError(
-                "air.api.ops.encode_bfp16: src's tiles are not 64 consecutive "
-                "values each; pass staging= to gather them"
+                "air.api.ops.encode_bfp16: "
+                + (
+                    "transpose= gathers the tiles"
+                    if transpose
+                    else "src's tiles are not 64 consecutive values each"
+                )
+                + "; pass staging= to gather them"
             )
         if not isinstance(staging, Buffer) or staging.space != "L1":
             raise TypeError(
@@ -2562,6 +2570,8 @@ def encode_bfp16(src, dst, staging=None):
                     [True],
                 )
                 tile = vector.insert(rv, tile, [], [r])
+            if transpose:
+                tile = vector.transpose(tile_ty, tile, [1, 0])
             vector.transfer_write(
                 None,
                 vector.shape_cast(VectorType.get([64], ety), tile),
