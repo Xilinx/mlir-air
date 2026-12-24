@@ -43,8 +43,6 @@ def rmsp_fits(emb):
 def kernel_objects(emb):
     """The objects the kernel links, built in the current directory: the generated microkernels for the two tiles,
     the pack, fused RMSNorm + pack and SwiGLU epilogue kernels."""
-    from air_examples.llms.shared.infra.external_kernels import _compile_kernel
-
     for tm, tn in ((64, 128), (128, 64)):
         name = f"gemm_{tm}x{tn}"
         if Path(f"{name}.o").exists():
@@ -81,15 +79,14 @@ def kernel_objects(emb):
                 f"{name}.o",
             ]
         )
-    _compile_kernel(KERNELS / "pack_kv.cc", "pack_kv.o")
     fa_kernel_object()
 
 
 def fa_kernel_object():
-    """fa_bfp16.o in the current directory: fa_kernels.cc, the attention kernel's small helpers (attn_npu2.cc, only
-    the functions the design calls kept), and generated assembly functions -- the 64 x 64 x 64 bfp16 GEMMs (C = A B^T
-    and C += A B^T, gemm_gen.py) and the softmax / rescale / merge / zero sweeps (sm_gen.py). The generators place
-    each kernel's loop on a 16-byte boundary in two passes (a size probe, then the padded kernel).
+    """fa_bfp16.o in the current directory: flash attention's generated assembly functions -- the 64 x 64 x 64
+    bfp16 GEMMs (C = A B^T and C += A B^T, gemm_gen.py) and the softmax / rescale / merge / zero / cascade sweeps
+    (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
+    the padded kernel).
     """
     if Path("fa_bfp16.o").exists():
         return
@@ -141,64 +138,10 @@ def fa_kernel_object():
         asm(f"{name}.s", f"{name}.o")
     py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
-    flags = [
-        "-O2",
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        "-DNDEBUG",
-        "-D__AIE_API_AIE_ADF_HPP__",
-        "-Wno-parentheses",
-        "-Wno-attributes",
-        "-Wno-macro-redefined",
-        "-Wno-empty-body",
-        "-Wno-deprecated-declarations",
-        f"-I{os.environ['MLIR_AIE_INSTALL_DIR']}/include",
-        "-DBIT_WIDTH=8",
-        "-Dlqp=64",
-        "-Dlkp=64",
-        "-Ddk=64",
-        "-Ddk_full=64",
-        "-Ddv=64",
-        "-Ddv_full=64",
-        "-DROUND_CONV_EVEN",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-        "-ffunction-sections",
-    ]
-    attn = (
-        Path(__file__).resolve().parents[3] / "flash_attention" / "kernel_fusion_based"
-    )
-    cxx = os.path.join(peano, "clang++")
-    subprocess.check_call(
-        [cxx, *flags, f"-I{attn}", str(attn / "attn_npu2.cc"), "-c", "-o", "attn_all.o"]
-    )
-    keep = [
-        "zero_fill_sp_bf16",
-        "neg_inf_fill_up_bf16",
-        "maximum_up_u_bf16",
-        "accum_sp_r_s",
-        "vector_copy_32elems",
-    ]
-    lld = os.path.join(peano, "ld.lld")
     subprocess.check_call(
         [
-            lld,
+            os.path.join(peano, "ld.lld"),
             "-r",
-            "--gc-sections",
-            *[a for k in keep for a in ("-u", k)],
-            "attn_all.o",
-            "-o",
-            "attn_helpers.o",
-        ]
-    )
-    subprocess.check_call(
-        [cxx, *flags, str(KERNELS / "fa_kernels.cc"), "-c", "-o", "fa_kernels.o"]
-    )
-    subprocess.check_call(
-        [
-            lld,
-            "-r",
-            "fa_kernels.o",
-            "attn_helpers.o",
             "fa2_gemm_impl_z.o",
             "fa2_gemm_impl.o",
             "fa_sm.o",
@@ -210,38 +153,28 @@ def fa_kernel_object():
 
 def externs(emb=2048):
     """Every kernel the bfp16 layer kernels call, declared once per module (a declaration belongs to the module it
-    is made in): the GEMM microkernels, pack, RMSNorm + pack, SwiGLU epilogue, RoPE / pack, and
-    flash attention's kernels (fa_bfp16.o)."""
+    is made in): the GEMM microkernels and flash attention's generated functions (fa_bfp16.o).
+    """
     from types import SimpleNamespace
 
-    def ext(name, obj, **kw):
+    def fa(name):
         # none of these kernels acquires a lock: control-packet teardown can drain its callers' locks
-        return air.extern(name, link_with=obj, no_lock_acquires=True, **kw)
+        return air.extern(name, link_with="fa_bfp16.o", no_lock_acquires=True)
 
-    fa = lambda n, **kw: ext(n, "fa_bfp16.o", **kw)  # noqa: E731
     return SimpleNamespace(
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
-        rope_q=ext("rope_pack_q64", "pack_kv.o"),
-        rope_k=ext("rope_pack_k64", "pack_kv.o"),
-        pack_v=ext("pack_vt64c", "pack_kv.o"),
         fa=SimpleNamespace(
+            qk=fa("fa2_gemm_impl_z"),  # C = A B^T
+            pv=fa("fa2_gemm_impl"),  # C += A B^T
+            smax=fa("fa2_smax_asm"),
+            smp=fa("fa2_smp_asm"),
+            resc=fa("fa2_resc_asm"),
+            merge=fa("fa2_merge_asm"),
             zero_gp=fa("fa2_zero8k_asm"),
-            zero_sp=fa("zero_fill_sp_bf16"),
-            neg_inf_up=fa("neg_inf_fill_up_bf16"),
-            maximum_up_u=fa("maximum_up_u_bf16"),
-            accum_sp_r_s=fa("accum_sp_r_s"),
-            vector_copy=fa("vector_copy_32elems", scalars=[i32]),
-            qk=fa("fa2_qkbq"),
-            sm=fa("fa2_sm", scalars=[i32, i32]),
-            sm_nd=fa("fa2_sm_nd"),
-            pvb=fa("fa2_pvb"),
-            merge_gp=fa("fa2_merge"),
-            merge_gp_div=fa("fa2_merge_div"),
-            exp_d=fa("fa2_exp_d"),
-            casc_put=fa("fa2_casc_put"),
-            casc_get=fa("fa2_casc_get"),
-            pk=fa("fa2_pk"),
+            casc_put=fa("fa2_cput_asm"),
+            casc_get=fa("fa2_cget_asm"),
+            init=fa("fa2_init_asm"),
         ),
     )
 
@@ -444,18 +377,25 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
                             fromc.put(t_out, indices=[tx, ty])
 
 
-def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, fn, herd_x=8):
+def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
     """RoPE of `heads` heads of width hd at columns col_off.. of the row-major [S][nqkv] QKV, one 64-row block of one
-    head per core step (the LUT rows, [cos | sin] per position, are the same for every head):
-      "q": rope_pack_q64 -> pk = Q x log2e / 8 as flash attention's packed A, [head][q block][PS];
-      "k": rope_pack_k64 -> out (bf16 [head][block][K | V][64][hd], kv_part 0) and pk (packed K, [head][block][K |
-           V^T][PS]);
-      "v": no rotation, pack_vt64c -> out (kv_part 1) and pk (packed V^T)."""
+    head per core step (the LUT rows, [cos | sin] per position, are the same for every head), as the llms/ half-split
+    RoPE: [x1 c - x2 s | x1 s + x2 c] in f32, rounded once to bf16. Then the generated GEMM's packed operands of
+    flash attention, 64 x 64 bf16 -> 64 blocks of 72 B:
+      "q": pk = rotated Q x log2e / 8 (scaled in f32) as the A operand, [head][q block][PS]: block (mi, k1, m1) is
+           rows (m1 * 4 + mi) * 8 .. + 8, columns k1 * 8 .. + 8;
+      "k": out = rotated K (bf16 [head][block][K | V][64][hd], kv_part 0), pk = it as the B operand of S = Q K^T
+           ([head][block][K | V^T][PS]): block (ri, k1, r1) is keys ri * 16 + r1 * 8 .. + 8, columns k1 * 8 .. + 8;
+      "v": no rotation, out = V (kv_part 1), pk = V^T as the B operand of O = P V: block (ri, k1, r1) is the
+           columns ri * 16 + r1 * 8 .. + 8 of keys k1 * 8 .. + 8, transposed."""
     assert hd == 64 and S % (herd_x * 64) == 0
     spt, nblk = S // herd_x, S // 64
     lut = LUT.reshape(S, heads, hd) if LUT is not None else None
-    pk4 = pk.reshape(heads, nblk, 2 if kind != "q" else 1, PS)
-    out4 = out.reshape(heads, nblk, 2, 64 * hd) if out is not None else None
+    pk4 = pk.reshape(heads, nblk, 2 if kind != "q" else 1, STRIP)
+    out5 = out.reshape(heads, nblk, 2, 64, hd) if out is not None else None
+    from ml_dtypes import bfloat16
+
+    log2e_8 = float(bfloat16(1.4426950408889634 / 8))  # the scale as a bf16 value
     with air.segment(name=f"rope{kind}_seg") as seg:
 
         @seg.body
@@ -466,15 +406,26 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, fn, herd_x=8):
 
                 @h.body
                 def _(tx, ty):
-                    l1_in = air.alloc([64, hd], bf16, scope=h.private())
+                    p = h.private()
+                    l1_in = air.alloc([64, hd], bf16, scope=p, vector=32)
                     l1_lut = (
-                        air.alloc([64, hd], bf16, scope=h.private())
+                        air.alloc([64, hd], bf16, scope=p, vector=32)
                         if kind != "v"
                         else None
                     )
                     # not l1_in: its input and output DMAs would race
-                    l1_out = air.alloc([64 * hd], bf16, scope=h.private())
-                    l1_pk = air.alloc([PS], bf16, scope=h.private())
+                    l1_out = (
+                        air.alloc([64, hd], bf16, scope=p, vector=32)
+                        if kind != "q"
+                        else None
+                    )
+                    l1_pk = air.alloc([STRIP], i8, scope=p)
+                    blocks = l1_pk.view_as(bfp16ebs8, [4, 8, 2])
+                    if kind == "q":
+                        qs = air.alloc([64, hd], f32, scope=p, vector=32)
+                        stage = air.alloc([16 * 64], f32, scope=p)
+                    else:
+                        stage = air.alloc([16 * 64], bf16, scope=p)
                     for lb in air.sequential(0, spt // 64):
                         s0 = lb * 64 + tx * spt
                         blk = lb + tx * (spt // 64)
@@ -483,18 +434,55 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, fn, herd_x=8):
                         for hh in air.sequential(0, heads):
                             c0 = col_off + hh * hd
                             ops.load(l1_in, QKV[s0 : s0 + 64, c0 : c0 + hd])
+                            if kind == "v":
+                                l1_out[:] = l1_in[:]
+                                # [k1][i][ri][r1][j] -> tiles (ri, k1, r1), each transposed
+                                tiles = l1_in.reshape(8, 8, 4, 2, 8).transpose(
+                                    2, 0, 3, 1, 4
+                                )
+                                tr = True
+                            else:
+                                x1, x2 = ops.cast(l1_in[:, 0:32], f32), ops.cast(
+                                    l1_in[:, 32:64], f32
+                                )
+                                c, sn = ops.cast(l1_lut[:, 0:32], f32), ops.cast(
+                                    l1_lut[:, 32:64], f32
+                                )
+                                lo, hi = x1 * c - x2 * sn, x1 * sn + x2 * c
+                                tr = False
+                                if kind == "q":
+                                    qs[:, 0:32] = (
+                                        ops.cast(ops.cast(lo, bf16), f32) * log2e_8
+                                    )
+                                    qs[:, 32:64] = (
+                                        ops.cast(ops.cast(hi, bf16), f32) * log2e_8
+                                    )
+                                    # [m1][mi][r][k1][j] -> tiles (mi, k1, m1)
+                                    tiles = qs.reshape(2, 4, 8, 8, 8).transpose(
+                                        1, 3, 0, 2, 4
+                                    )
+                                else:
+                                    l1_out[:, 0:32] = ops.cast(lo, bf16)
+                                    l1_out[:, 32:64] = ops.cast(hi, bf16)
+                                    # [ri][r1][i][k1][j] -> tiles (ri, k1, r1)
+                                    tiles = l1_out.reshape(4, 2, 8, 8, 8).transpose(
+                                        0, 3, 1, 2, 4
+                                    )
+                            for ri in air.sequential(4):
+                                ops.encode_bfp16(
+                                    tiles[ri : ri + 1, :, :, :, :],
+                                    blocks[ri : ri + 1, :, :],
+                                    staging=stage,
+                                    transpose=tr,
+                                )
                             if kind == "q":
-                                fn(l1_in, l1_lut, l1_out, l1_pk)
                                 ops.store(l1_pk, pk4[hh : hh + 1, blk : blk + 1, :, :])
                                 continue
-                            p = int(kind == "v")
-                            if kind == "k":
-                                fn(l1_in, l1_lut, l1_out, l1_pk)
-                            else:
-                                fn(l1_in, l1_out, l1_pk)
+                            pp = int(kind == "v")
                             ops.store(
-                                l1_out, out4[hh : hh + 1, blk : blk + 1, p : p + 1, :]
+                                l1_out,
+                                out5[hh : hh + 1, blk : blk + 1, pp : pp + 1, :, :],
                             )
                             ops.store(
-                                l1_pk, pk4[hh : hh + 1, blk : blk + 1, p : p + 1, :]
+                                l1_pk, pk4[hh : hh + 1, blk : blk + 1, pp : pp + 1, :]
                             )

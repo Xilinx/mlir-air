@@ -165,7 +165,7 @@ def _compile_bfp16_layer(cache, config, seq_len):
 def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     """layer_bfp16's args for one layer (see its docstring): weights packed once on the host, the rest zeros."""
     from air_examples.llms.shared.builders import o_ffn_bfp16, qkv_bfp16
-    from air_examples.llms.shared.builders.bfp16_parts import PS
+    from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
 
     q, o = shapes
     S, E, H = o.S, o.E, o.H
@@ -183,9 +183,9 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         np.repeat(lut, config.n_kv_heads, axis=0).flatten(),
         i8(S * E * 9 // 8),  # px
         bf(S, q.N),  # qkv
-        bf(q.NH * (S // 64) * PS),  # qp
+        i8(q.NH * (S // 64) * STRIP),  # qp
         bf(q.NKVH * S * 2 * q.HD),  # kvb
-        bf(q.NKVH * (S // 64) * 2 * PS),  # kvp
+        i8(q.NKVH * (S // 64) * 2 * STRIP),  # kvp
         i8(S * E * 9 // 8),  # pa
         wo,
         np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),

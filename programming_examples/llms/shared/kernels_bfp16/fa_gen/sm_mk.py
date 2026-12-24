@@ -17,7 +17,7 @@ O = sys.argv[1]
 os.makedirs(O, exist_ok=True)
 G = os.path.dirname(os.path.abspath(__file__))
 B = os.environ["PEANO_INSTALL_DIR"] + "/bin"
-KERNELS = ("smax", "smp", "resc", "zero", "merge")
+KERNELS = ("smax", "smp", "resc", "zero", "merge", "cput", "cget")
 
 
 def asm(layout, tag):

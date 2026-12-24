@@ -32,6 +32,7 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import (
 )  # noqa: E402
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     PS,
+    STRIP,
     emit_rmsp,
     emit_rope,
     externs,
@@ -63,9 +64,9 @@ def tensors(sh):
         lut_k=air.tensor([S * sh.NKV], bf16, name="lut_k"),
         px=air.tensor([S * E * 9 // 8], i8, name="px"),
         qkv=air.tensor([S, sh.N], bf16, name="qkv"),
-        qp=air.tensor([sh.NH * (S // 64) * PS], bf16, name="qp"),
+        qp=air.tensor([sh.NH * (S // 64) * STRIP], i8, name="qp"),
         kvb=air.tensor([sh.NKVH * S * 2 * sh.HD], bf16, name="kvb"),
-        kvp=air.tensor([sh.NKVH * (S // 64) * 2 * PS], bf16, name="kvp"),
+        kvp=air.tensor([sh.NKVH * (S // 64) * 2 * STRIP], i8, name="kvp"),
     )
 
 
@@ -93,7 +94,7 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rope(t.qkv, t.lut_q, None, t.qp, S, sh.NH, sh.HD, 0, "q", k.rope_q)
+        emit_rope(t.qkv, t.lut_q, None, t.qp, S, sh.NH, sh.HD, 0, "q")
 
     @launch.body
     def _():
@@ -108,15 +109,12 @@ def bodies(launch, sh, t, k):
             sh.HD,
             sh.NQ,
             "k",
-            k.rope_k,
             herd_x=4,
         )
 
     @launch.body
     def _():
-        emit_rope(
-            t.qkv, None, t.kvb, t.kvp, S, sh.NKVH, sh.HD, sh.NQ + sh.NKV, "v", k.pack_v
-        )
+        emit_rope(t.qkv, None, t.kvb, t.kvp, S, sh.NKVH, sh.HD, sh.NQ + sh.NKV, "v")
 
 
 def build_qkv_bfp16(seq=2048, emb=2048, n_heads=32, n_kv=8, hd=64):

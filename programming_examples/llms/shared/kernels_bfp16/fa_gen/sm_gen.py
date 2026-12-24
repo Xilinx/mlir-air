@@ -774,6 +774,55 @@ def sim_merge(bundles, seed=0):
     )
 
 
+def vmov_mcd(x):  # cascade write of one 512-bit vector (st slot)
+    return Op("VMOV_st_mv_mcd_x", f"vmov mcd, {x}", [(x, "src")], [], ("mcd", x))
+
+
+def vmov_scd(x):  # cascade read of one 512-bit vector (lda slot)
+    return Op("VMOV_lda_mv_scd_x", f"vmov {x}, scd", [], [(x, "dst")], ("scd", x))
+
+
+def cput_ops():
+    """fa2_cput_asm(p0): one 8 KB tile out over the cascade, loads of vector i+8 overlap the writes of vector i"""
+    return [
+        o
+        for i in range(128)
+        for o in (vldb_x("x%d" % (i % 8), "p0"), vmov_mcd("x%d" % (i % 8)))
+    ]
+
+
+def cget_ops():
+    """fa2_cget_asm(p0): one 8 KB tile in from the cascade"""
+    return [
+        o
+        for i in range(128)
+        for o in (vmov_scd("x%d" % (i % 8)), vst_x("x%d" % (i % 8), "p0"))
+    ]
+
+
+def sim_casc(put, get):
+    rng = np.random.default_rng(3)
+    data = rng.integers(0, 256, 8192, dtype=np.uint8)
+    mem = np.zeros(1 << 16, np.uint8)
+    mem[0x1000:0x3000] = data
+    sim = Sim(mem, {"p0": 0x1000})
+    sim.casc_out = []
+    sim.run2(put)
+    out = np.concatenate(sim.casc_out) if sim.casc_out else np.zeros(0, np.uint8)
+    errs = (
+        []
+        if out.size == 8192 and np.array_equal(out, data)
+        else ["put stream wrong (%d B)" % out.size]
+    )
+    mem2 = np.zeros(1 << 16, np.uint8)
+    sim2 = Sim(mem2, {"p0": 0x4000})
+    sim2.casc_in = [data[i : i + 64] for i in range(0, 8192, 64)]
+    sim2.run2(get)
+    if not np.array_equal(mem2[0x4000:0x6000], data):
+        errs.append("get wrong")
+    return errs
+
+
 def sim_resc(bundles, seed=0):
     rng = np.random.default_rng(seed)
     O = bf16_round((rng.standard_normal(4096) * 2).astype(np.float32))
@@ -1223,6 +1272,10 @@ class Sim:
         elif k == "max":
             a, b = bytes_bf16(v["s1"]), bytes_bf16(v["s2"])
             out.append((op.sem[1], bf16_bytes(np.maximum(a, b)), d("d")))
+        elif k == "mcd":
+            self.casc_out.append(np.array(v["src"][:64], np.uint8))
+        elif k == "scd":
+            out.append((op.sem[1], np.array(self.casc_in.pop(0), np.uint8), d("dst")))
         elif k == "movp":
             out.append((op.sem[1], int(v["src"]), d("dst")))
         elif k in ("and", "or"):
@@ -1521,6 +1574,51 @@ def sim_zero(bundles):
     return [] if ok else ["zero region wrong"]
 
 
+def init_ops():
+    """fa2_init_asm(cst, above): the constant tables of flash attention's cores. cst[0, 128) = the row-sum vmac's
+    ones rows (tile m1 has row m1 = 1.0: values 0..7 and 72..79); above = 1.0 where an 8 x 8 tile's column is past
+    its row, else 0."""
+
+    def signed(v):
+        return v - (1 << 32) if v >= 1 << 31 else v
+
+    ops = [
+        movxm("r0", 0x3F80),
+        movxm("r1", 0, True),
+        vbcst16("x0", "r0"),
+        vbcst16("x1", "r1"),
+    ]
+    for x, mask in (("x2", 0xFF), ("x3", 0xFF00)):
+        ops += [movxm("r16", mask), vsel16(x, "x1", "x0", "r16")]
+    ops += [vst_x("x2", "p0"), vst_x("x1", "p0"), vst_x("x3", "p0"), vst_x("x1", "p0")]
+    # rows 0..3 and 4..7 of the tile: lanes r * 8 + c with c > r
+    for x, mask in (("x4", 0xF0F8FCFE), ("x5", 0x0080C0E0)):
+        ops += [
+            movxm("r17", signed(mask)),
+            vsel16(x, "x1", "x0", "r17"),
+            vst_x(x, "p1"),
+        ]
+    return ops
+
+
+def sim_init(bundles):
+    mem = np.full(1 << 16, 0xAB, np.uint8)
+    sim = Sim(mem, {"p0": 0x1000, "p1": 0x2000})
+    sim.run2(bundles)
+    one = np.uint16(0x3F80)
+    cst = np.zeros(128, np.uint16)
+    cst[0:8] = cst[72:80] = one
+    above = np.where(
+        np.arange(8)[None, :] > np.arange(8)[:, None], one, np.uint16(0)
+    ).reshape(-1)
+    errs = []
+    if not np.array_equal(mem[0x1000:0x1100].view(np.uint16), cst):
+        errs.append("cst wrong")
+    if not np.array_equal(mem[0x2000:0x2080].view(np.uint16), above):
+        errs.append("above wrong")
+    return errs
+
+
 def kernels():
     """flat schedules of the kernels, with the hardware-loop setup (ls, le, lc) at the start"""
     out = {}
@@ -1530,6 +1628,8 @@ def kernels():
         ("resc", resc_ops, 32),
         ("zero", zero_ops, 16),
         ("merge", merge_ops, 32),
+        ("cput", cput_ops, 8),
+        ("cget", cget_ops, 8),
     ):
         setup = lambda n: [
             movxm_lbl("ls", ".L%s_ls_UID" % name),
@@ -1543,6 +1643,7 @@ def kernels():
             loopify(b, per)[0]
         ), name
         out[name] = (b, per)
+    out["init"] = (schedule(init_ops()), None)
     return out
 
 
@@ -1585,6 +1686,8 @@ def main():
             ("resc", sim_resc(K["resc"][0])),
             ("zero", sim_zero(K["zero"][0])),
             ("merge", sim_merge(K["merge"][0])),
+            ("casc", sim_casc(K["cput"][0], K["cget"][0])),
+            ("init", sim_init(K["init"][0])),
         ):
             print("sim", nm, "OK" if not errs else errs)
             ok &= not errs
@@ -1598,6 +1701,8 @@ def main():
                 "resc",
                 "zero",
                 "merge",
+                "cput",
+                "cget",
             ):
                 f.write(
                     "\t.text\n\t.globl %s\n%s:\n" % (name, name)
@@ -1611,10 +1716,11 @@ def main():
 
 
 def obj_func(name, key, nptr, bundles, lines):
-    """One generated kernel as a standalone assembler function name(p0, ..., p{nptr-1}) for Peano's AIE2P calling
-    convention: pointer arguments in p0..p5, the 7th and 8th on the stack at [sp - 4] and [sp - 8] on entry; r8..r15,
-    p6, p7 and lr callee-saved; ret lr has 5 delay slots. The body (label `key`, aligned as sm_mk laid it out) sees
-    argument i in p_i and crRnd = 12."""
+    """One generated kernel as a standalone assembler function for Peano's AIE2P calling convention: pointer
+    arguments in p0..p5, the 7th and 8th on the stack at [sp - 4] and [sp - 8] on entry; r8..r15, p6, p7 and lr
+    callee-saved; ret lr has 5 delay slots. The body (label `key`, aligned as sm_mk laid it out) reads its nptr
+    pointers in p0..p{nptr-1} and crRnd = 12: argument i in p_i, or as ARGS[name] derives them from fewer
+    arguments."""
     import re as _re
 
     used = set()
@@ -1637,8 +1743,10 @@ def obj_func(name, key, nptr, bundles, lines):
     if frame:
         out += ["paddxm [sp], #%d" % frame]
         out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
-    for i in range(6, nptr):  # stack arguments, below the caller's sp (now sp - frame)
+    nargs, derive = ARGS.get(name, (nptr, []))
+    for i in range(6, nargs):  # stack arguments, below the caller's sp (now sp - frame)
         out += ["lda p%d, [sp, #-%d]" % (i, frame + 4 * (i - 5))]
+    out += derive
     out += ["mov crrnd, #12"] + ["nop"] * 7  # loads visible at +7
     out += [".p2align 4", "%s:" % key] + [l.replace("_UID", "_0") for l in lines]
     out += ["nop"] * 4
@@ -1657,12 +1765,49 @@ def obj_func(name, key, nptr, bundles, lines):
     return "\n".join(out) + "\n"
 
 
+# Functions whose body reads pointers into one buffer: fa2_smax_asm(s, mt, up, r, rep, cst) reads the tile maxima
+# through two pointers and the copy of r at cst + 256 B; fa2_smp_asm(s, ka, rep, rsb, cst, sp) reads S's halves at
+# s and s + 4096 B and rep at rep and rep + 512 B.
+ARGS = {
+    "fa2_smax_asm": (
+        6,
+        [
+            "mov p6, p5",
+            "mov p5, p4",
+            "mov p4, p3",
+            "mov p3, p2",
+            "mov p2, p1",
+            "movxm m0, #256",
+            "padda [p6], m0",
+        ],
+    ),
+    "fa2_smp_asm": (
+        6,
+        [
+            "mov p7, p5",
+            "mov p6, p4",
+            "mov p5, p3",
+            "mov p4, p2",
+            "mov p3, p2",
+            "mov p2, p1",
+            "mov p1, p0",
+            "movxm m0, #512",
+            "padda [p4], m0",
+            "movxm m0, #4096",
+            "padda [p1], m0",
+        ],
+    ),
+}
+
 OBJ_KEYS = {
     "fa2_smax_asm": "smax",
     "fa2_smp_asm": "smp",
     "fa2_resc_asm": "resc",
     "fa2_zero8k_asm": "zero",
     "fa2_merge_asm": "merge",
+    "fa2_cput_asm": "cput",
+    "fa2_cget_asm": "cget",
+    "fa2_init_asm": "init",
 }
 
 
@@ -1673,6 +1818,9 @@ def asm_funcs(K, lines):
         ("fa2_resc_asm", 4, K["resc"][0], lines["resc"]),
         ("fa2_zero8k_asm", 1, K["zero"][0], lines["zero"]),
         ("fa2_merge_asm", 6, K["merge"][0], lines["merge"]),
+        ("fa2_cput_asm", 1, K["cput"][0], lines["cput"]),
+        ("fa2_cget_asm", 1, K["cget"][0], lines["cget"]),
+        ("fa2_init_asm", 2, K["init"][0], lines["init"]),
     ]
 
 

@@ -22,6 +22,22 @@ import sys
 
 # def: (itinerary, slot, ops, byp, stages, mem)
 TABLE = {
+    "VMOV_st_mv_mcd_x": (
+        "II_VMOV_st_mv_mcd_x",
+        "st",
+        {"src": 1, "crMCDEn": 1},
+        {},
+        [("P_DMV_WRS", 0), ("QEY_RS_L0_PORT", 0)],
+        None,
+    ),
+    "VMOV_lda_mv_scd_x": (
+        "II_VMOV_lda_mv_scd_x",
+        "lda",
+        {"dst": 7, "crSCDEn": 5},
+        {},
+        [("SCD_CTL", 5), ("QEY_WA_L0_PORT", 6), ("SCD", 6)],
+        None,
+    ),
     "AND": ("II_AND", "alu", {"d0": 1, "s0": 1, "s1": 1}, {}, [], None),
     "MOVA": (
         "II_MOVA",
