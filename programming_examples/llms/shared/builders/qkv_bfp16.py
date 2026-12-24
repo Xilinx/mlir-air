@@ -4,7 +4,7 @@
 """RMSNorm + QKV projection + RoPE with a bfp16 GEMM, writing flash attention's packed operands: one air.api kernel
 of 5 launches.
 
-  1. rmsp   RMSNorm(x) * attn_norm, packed      -> px, the GEMM's bfp16 A
+  1. RMSNorm(x) * attn_norm, packed            -> px, the GEMM's bfp16 A
   2. GEMM   px x [wq | wk | wv]                 -> qkv [S][NQ + 2 NKV] bf16
   3. RoPE Q (x log2e / sqrt(hd))                -> qp  [head][q block][PS], flash attention's packed A
   4. RoPE K                                     -> kvb (bf16 [kv head][block][K | V][64][hd], the decode cache's
@@ -31,7 +31,6 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import (
     gemm as bg,
 )  # noqa: E402
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
-    PS,
     STRIP,
     emit_rmsp,
     emit_rope,

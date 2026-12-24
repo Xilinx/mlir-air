@@ -6,7 +6,7 @@
   1. pack      attn [S][E] bf16              -> pa, the O GEMM's packed bfp16 A
   2. O GEMM    pa x wo                        -> proj [S][E] bf16
   3. add       proj + x                       -> res1
-  4. rmsp      RMSNorm(res1) * ffn_norm, packed -> pn (the normed activations are not written)
+  4. norm      RMSNorm(res1) * ffn_norm, packed -> pn (the normed activations are not written)
   5-6. gate|up two GEMMs pn x [gate | up] (weights interleaved per 64 columns), each with an epilogue that writes
                SiLU(gate) * up straight into ps, the down GEMM's packed bfp16 A (half of its K tiles each)
   7. down GEMM ps x wd                        -> down [S][E] bf16

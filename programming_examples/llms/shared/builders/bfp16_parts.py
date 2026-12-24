@@ -3,7 +3,7 @@
 
 """Pieces of the bfp16 llama-style layer kernels (o_ffn_bfp16, qkv_bfp16): the kernel objects and the emitters of
 one launch body each -- activations packed as the GEMMs' bfp16 A, fused RMSNorm + pack, RoPE writing flash
-attention's packed operands.
+attention's packed operands, the gate|up GEMM's SwiGLU epilogue.
 
 Packed bfp16 operands are blocks of 8 values sharing an exponent (72 B per 8 x 8 tile); a 64 x 64 A strip or B
 operand is 4608 B, [m2 4][k1 8][m1 2] tiles (A) as the generated GEMM kernels read them.
@@ -41,8 +41,8 @@ def rmsp_fits(emb):
 
 
 def kernel_objects(emb):
-    """The objects the kernel links, built in the current directory: the generated microkernels for the two tiles,
-    the pack, fused RMSNorm + pack and SwiGLU epilogue kernels."""
+    """The objects the kernels link, built in the current directory: the generated GEMM microkernels for the two
+    tiles, and flash attention's and the SwiGLU epilogue's generated functions."""
     for tm, tn in ((64, 128), (128, 64)):
         name = f"gemm_{tm}x{tn}"
         if Path(f"{name}.o").exists():

@@ -1,13 +1,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""sm_gen.py: generator of flash attention's softmax and output sweeps as AIE2P assembler functions.
+"""sm_gen.py: generator of the bfp16 layer's vector sweeps as AIE2P assembler functions.
 
+Flash attention:
   fa2_smax_asm    per row block the elementwise max over its S tiles, the row max, the new running max and the
                   rescale factors r = exp2(old max - new max)
   fa2_smp_asm     P = exp2(S - max) pushed as the bfp16 A operand of the PV GEMM, the row sums of P, the running sum
   fa2_resc_asm    O = O * r per row, in place
   fa2_merge_asm   O = O * fc + Op * fl per row (two partial results of a cascade), in place
+  fa2_mask_asm    the causal mask of a diagonal score block
+  fa2_pk_asm      the finished O as the O GEMM's packed bfp16 A
   fa2_zero8k_asm  8 KB of zeros
+  fa2_init_asm    the row-sum table
+  fa2_cput_asm, fa2_cget_asm  an 8 KB tile out / in over the cascade
+The gate|up GEMM's epilogue:
+  swiglu_asm      SiLU(gate) * up as the down GEMM's packed bfp16 A
 
 Ops are listed in program order with fixed registers; a list scheduler places each at the earliest cycle that
 satisfies the timing of itin.py (an op issued at T reads an operand of cycle u at T+u-1; a def of cycle d is visible
@@ -1694,7 +1701,6 @@ def sim_mask(bundles, seed=0):
     sim = Sim(mem, {"p0": 0x1000, "p1": 0x1000})
     sim.run2(bundles)
     want = S.reshape(8, 8, 8, 8).copy()  # [qb][cb][r][c]
-    lowest = np.frombuffer(np.uint16(0xFF7F).tobytes(), np.uint16).view(np.uint16)
     low = bytes_bf16(np.frombuffer(np.uint16(0xFF7F).tobytes(), np.uint8))[0]
     for qb in range(8):
         want[qb, qb + 1 :] = low
