@@ -51,6 +51,12 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 from air_examples.llms.shared.infra.cache import KernelCache, Profiler
 
+# llama32_1b's bfp16 O + FFN kernel selection, shared with this model
+_LLAMA1B = Path(__file__).resolve().parents[1] / "llama32_1b"
+if str(_LLAMA1B) not in sys.path:
+    sys.path.insert(0, str(_LLAMA1B))
+from llama32_1b_prefill import _compile_bfp16_offn, _run_bfp16_offn  # noqa: E402
+
 import types
 
 # ---------------------------------------------------------------------------
@@ -187,11 +193,12 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
     )
 
     print("\n--- o_ffn (O proj + Residual + FFN) ---")
-    cache.compile_and_cache(
-        "o_ffn",
-        build_o_ffn_module(seq_len, emb_dim, hidden_dim),
-        _o_ffn_backend(verbose),
-    )
+    if not _compile_bfp16_offn(cache, config, seq_len):
+        cache.compile_and_cache(
+            "o_ffn",
+            build_o_ffn_module(seq_len, emb_dim, hidden_dim),
+            _o_ffn_backend(verbose),
+        )
 
     # Flash Attention (head-first, head_dim=128). Skip if using CPU fallback.
     if not cpu_attn:
@@ -273,10 +280,23 @@ def _o_ffn_call(
 
     Used by both preload_prefill_weights (warmup, activations zeroed) and the
     block runner, so the warmup BO set lines up with the real call. Returns the
-    cache.load_and_run result tuple; arg 14 is the block output.
+    block output [seq_len][emb_dim].
     """
     emb_dim = config.emb_dim
     hidden_dim = config.hidden_dim
+    args_cache = getattr(cache, "_prefill_args", {})
+    cache._prefill_args = args_cache
+    out = _run_bfp16_offn(
+        cache,
+        config,
+        lw,
+        attn_out,
+        np.asarray(x_resid, dtype=bfloat16).reshape(seq_len, emb_dim),
+        layer_idx,
+        args_cache,
+    )
+    if out is not None:
+        return out
 
     def act(cols):
         return np.zeros((seq_len, cols), dtype=bfloat16)
@@ -300,7 +320,7 @@ def _o_ffn_call(
     ]
     shapes, scratch = _o_ffn_scratch(seq_len, emb_dim, hidden_dim)
     args += [np.zeros(shape, dtype=np.float32) for shape in shapes]
-    return cache.load_and_run(
+    results = cache.load_and_run(
         "o_ffn",
         _o_ffn_backend(verbose),
         *args,
@@ -310,6 +330,7 @@ def _o_ffn_call(
         bo_key=f"o_ffn_L{layer_idx}",
         shared_nonstatic=True,
     )
+    return results[14].reshape(seq_len, emb_dim)
 
 
 def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
@@ -446,9 +467,8 @@ def run_transformer_block_qwen3(
     inter["attn_out"] = attn_out
 
     # ---- Stage E: O proj + Residual + FFN ----
-    results = _o_ffn_call(
+    output_bf16 = _o_ffn_call(
         cache, layer_weights, config, seq_len, layer_idx, attn_out, x_bf16, verbose
     )
-    output_bf16 = results[14].reshape(seq_len, emb_dim)
     inter["ffn_out"] = output_bf16
     return output_bf16, inter
