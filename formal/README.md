@@ -81,5 +81,7 @@ inputs and outputs, not proven. See `TRUST.md`.
 
 ## Updating VeIR
 
-Change `rev` in `lakefile.toml` and `lean-toolchain` to the new VeIR revision and its Lean version,
-then run `utils/build-air-veir.sh --test --check` and fix what breaks.
+The VeIR version is set in one place: `rev` in `lakefile.toml`. Change it to the new commit and run
+`utils/build-air-veir.sh --test --check`. The script sets `lean-toolchain` to that commit's Lean
+version and updates `lake-manifest.json`; commit the three files together. CI refuses the three
+when they disagree.
