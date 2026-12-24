@@ -28,6 +28,7 @@ Usage:
     --profile         # Enable timing instrumentation
 """
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -113,7 +114,8 @@ def _bfp16_layer(config, seq_len, cpu_attn):
     """
     from air_examples.llms.shared.builders.qkv_bfp16 import Shapes
 
-    if cpu_attn:
+    # TEMPORAL_CAUSAL_SKIP=1 opts in to the temporal flash attention of the bf16 kernels
+    if cpu_attn or os.environ.get("TEMPORAL_CAUSAL_SKIP") == "1":
         return None
     o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
     # Longer sequences need more BD ids on one memtile channel than it has once control packets share it.

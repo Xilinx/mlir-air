@@ -78,11 +78,14 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     # K|V chunks are relayed in pairs (seq a multiple of 512) and kv heads ping-pong in pairs between two memtile
     # buffers (n_kv even)
     assert tq == lkp == hd == 64 and seq % (2 * lqp) == 0 and n_kv % 2 == 0
+    assert n_heads in (n_kv, 2 * H * n_kv), (
+        f"flash attention supports MHA and GQA {2 * H}, got {n_heads} q heads "
+        f"for {n_kv} kv heads"
+    )
     gqa = n_heads // n_kv
     # Each segment instance u walks NG kv-head steps g; a core computes NJ q heads per K|V block, heads
     # g * H * NJ + u * NJ + j. GQA 4: both instances see every kv head, two of its q heads each. MHA: the instances
     # split the kv heads (kv head g * H + u) and a core computes its one q head.
-    assert gqa in (1, 2 * H), f"flash attention supports MHA and GQA {2 * H}, got {gqa}"
     assert (n_kv if gqa > 1 else n_kv // H) % 2 == 0  # kv-head steps ping-pong in pairs
     NJ = gqa // H if gqa > 1 else 1
     NG, NLX = (n_kv if gqa > 1 else n_kv // H), lq // lqp
