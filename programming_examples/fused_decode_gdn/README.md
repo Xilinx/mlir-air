@@ -34,7 +34,7 @@ The fork keeps `fused_decode`'s one-dispatch property; FLM's own Qwen3.5 decode 
 | (5,3) | SiLU(gate) * up | `fused_decode`; SiLU on bf16 MACs |
 | (4,2)-(4,5) | 2 attention CUs (1 KV head and 4 query heads each, head dim 256); the kv core applies the sigmoid output gate, or takes the GDN output | `fused_decode`, `conv_o_pass` extended |
 | (5,4) stage, (5,5) conv | the three mixer phases land on the stage tile, which runs q/k-norm + partial RoPE (64 of 256) on attention waves; the conv tile takes the 16 GDN heads' rows, computes their gates (beta, decay) in one 16-lane pass, and the attention gate's sigmoid | the LFM2 hybrid arm, new code (`gdn_mix.py`) |
-| (3,2)-(3,5) | Gated DeltaNet herd: 4 heads per core; causal conv over the history, q/k l2-norm, the delta rule on the FP32 state (bf16 hi + lo), gated RMSNorm | new (`gdn_step.cc`), FLM's column mapping |
+| (3,2)-(3,5) | Gated DeltaNet herd: 4 heads per core; causal conv over the history, q/k l2-norm, the delta rule on the FP32 state (bf16 hi + lo), gated RMSNorm | new (`gdn_step.py`), FLM's column mapping |
 | memtile 3_1 | scatters the conv tile's rows to the 4 cores; gathers their outputs | new |
 | (5,2) | mixer-output tile: GDN output or attention gate, by the arm, to the kv cores (`@mixToCU`) | new |
 
@@ -91,10 +91,10 @@ The compile gate is `llms/qwen35_0_8b_q4nx/run_npu2_compile.lit`.
 |---|---|
 | `fused_decode_gdn.py` | The builder: `fused_decode.py` with the `qwen3.5-0.8b` entry, the GDN herd, the mixer tiles, the hand-offs |
 | `models/qwen3.5-0.8b.h` | Model constants for the kernels |
-| `kernels/gdn_step.cc` | Gated DeltaNet herd (chunk interpreter) |
+| `gdn_step.py` | Gated DeltaNet herd (chunk interpreter), as air.api ops |
 | `gdn_mix.py`, `gdn_math.py` | Stage, conv and mixer-output tiles, as air.api ops |
 | `proj_pairs.py` | Projection blocks: Q4K and affine, column-pair layout, as air.api ops |
-| `act_n.py` | GLU: FP32-accurate SiLU on bf16 MACs (`kernels/act_n.h`), as air.api ops |
+| `act_n.py` | GLU and GDN conv: FP32-accurate SiLU on bf16 MACs, as air.api ops |
 | `kernels/attn_kv.cc`, `kernels/model_spec.h` | Changed copies of `fused_decode`'s |
 | remaining `kernels/*` | Unchanged copies of `fused_decode`'s |
 

@@ -182,6 +182,7 @@ _sys.path.insert(
 
 import act_n
 import gdn_mix
+import gdn_step
 import proj_pairs
 from proj_qmm_pack import (
     ROW_BLOCK,  # 32
@@ -1688,7 +1689,7 @@ CONV_ST_BASE = KV_GROUP * KV_LAYER if HYBRID_MIXER else 0
 # of GDN_W words in DDR, the output the same layout:
 #   [reset | (X, 8 state units) x 4 heads | NOP]
 # X  = [q k v (384) | z (128) | b a (hi, lo) | . | hist (3 x 384) | taps |
-#       -exp(A_log), dt_bias | . | norm w]   (kernels/gdn_step.cc)
+#       -exp(A_log), dt_bias | . | norm w]   (gdn_step.py)
 # The token's output buffer is the next token's input buffer (the host swaps
 # the gdn_a / gdn_b arguments), so hist and the state stay device-resident.
 GDN_W = 4096
@@ -1879,15 +1880,9 @@ def build_module():
         convo_l1 = MemRefType.get(
             [CONV_DIM if CONV_MIXER else 1], bf16, memory_space=l1
         )
-        # GDN: the conv tile's [GDN rows | sigmoid(gate)] and the herd's chunks
+        # GDN: the conv tile's [GDN rows | sigmoid(gate)]
         gdnxo_l1 = MemRefType.get([GDN_IN + CONV_DIM], bf16, memory_space=l1)
-        gchunk_l1 = MemRefType.get([GDN_W], bf16, memory_space=l1)
         gdnx_l1 = MemRefType.get([GDN_IN], bf16, memory_space=l1)
-        gdnx4_l1 = MemRefType.get([GDN_HPC * GDN_X_ROWS], bf16, memory_space=l1)
-        gdno_l1 = MemRefType.get([GDN_HPC * 128], bf16, memory_space=l1)
-        gctx_l1 = MemRefType.get([1024], bf16, memory_space=l1)
-        gfs_l1 = MemRefType.get([16], f32, memory_space=l1)
-        gst_l1 = MemRefType.get([16], i32, memory_space=l1)
         # ATTN S3a flash-attn (1 CU; attn_iso proven shapes). DH=64, 8 Q heads,
         # 2 KV heads per CU -> DQ=OSZ=512, DK=128, k/v block 16x128, scores 192.
         aq_l1 = MemRefType.get([DQ_PADDED_PER_CU], bf16, memory_space=l1)  # q per CU
@@ -1986,14 +1981,6 @@ def build_module():
         # phi-2's GLU: glu_aie(hid, x, arm, slice), its own glu.o
         if MODEL.get("PARALLEL_RESIDUAL"):
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        if GDN:
-            # Qwen3.5's GDN herd (kernels/gdn_step.cc). OPERAND ORDER: the last
-            # memref of a call is the one AIR treats as written.
-            gdn_step = _kernel(
-                "gdn_step",
-                [gchunk_l1, gdnx4_l1, gdno_l1, gctx_l1, gfs_l1, gst_l1, gchunk_l1, i32],
-                "gdn_step.o",
-            )
         # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
         # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
         # L=16..128); online-softmax state lives in L1 and persists across the
@@ -3974,7 +3961,7 @@ def build_module():
                         )
 
                     # ===== Gated DeltaNet herd: column 3, 4 cores =====
-                    # a chunk interpreter (kernels/gdn_step.cc): one get, one
+                    # a chunk interpreter (gdn_step.py): one get, one
                     # call, one put per chunk, two buffers in turn. GDN_CH
                     # chunks per decode wave; idle on the lm-head waves (no
                     # traffic is issued for them).
@@ -3982,8 +3969,8 @@ def build_module():
                         [range(1), range(4)],
                         name="gdn",
                         at=(GDN_PCOL, 2),
-                        link_with="gdn_step.o",
                         params=[air_api.rtp(_core_arm)],
+                        rounding_mode="to_nearest_even",
                     )
 
                     @_gdn_h.body
@@ -3995,44 +3982,30 @@ def build_module():
                         def _dec():
                             # two input and two output chunk buffers, used in
                             # turn
-                            g_in = [
-                                air_api.alloc([GDN_W], api_types.bf16, scope=_gp)
-                                for _ in range(2)
-                            ]
-                            g_out = [
-                                air_api.alloc([GDN_W], api_types.bf16, scope=_gp)
-                                for _ in range(2)
-                            ]
-                            g_ctx = air_api.alloc([1024], api_types.bf16, scope=_gp)
-                            g_fs = air_api.alloc([16], api_types.f32, scope=_gp)
-                            g_st = air_api.alloc([16], api_types.i32, scope=_gp)
-                            g_x = air_api.alloc(
-                                [GDN_HPC * GDN_X_ROWS], api_types.bf16, scope=_gp
-                            )
-                            g_o = air_api.alloc(
-                                [GDN_HPC * 128], api_types.bf16, scope=_gp
-                            )
-                            _core = arith.index_cast(i32, ty)
+                            def _buf(n, dtype, lanes):
+                                return air_api.alloc(
+                                    [n], dtype, scope=_gp, vector=lanes
+                                )
+
+                            g_in = [_buf(GDN_W, api_types.bf16, 32) for _ in range(2)]
+                            g_out = [_buf(GDN_W, api_types.bf16, 32) for _ in range(2)]
+                            g_ctx = gdn_step.ctx_alloc(_gp)
+                            g_fs = _buf(16, api_types.f32, 16)
+                            g_st = _buf(16, api_types.i32, 16)
+                            g_x = _buf(GDN_HPC * GDN_X_ROWS, api_types.bf16, 32)
+                            g_o = _buf(GDN_HPC * 128, api_types.bf16, 32)
+                            g_sc = gdn_step.Scratch(_gp)
                             _CH["gdnX2"].get(
                                 g_x[0 : GDN_HPC * GDN_X_ROWS], indices=[0, ty]
                             )
-                            # the core index and the wave's arm (the kernel
-                            # skips the delta rule on an attention wave, whose
-                            # chunks still move: the herd's dataflow is the
-                            # same on every decode wave)
-                            _carg = arith.addi(
-                                _core,
-                                arith.muli(
-                                    _arm,
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(i32, 16), None
-                                    ).result,
-                                ),
-                            )
+                            # the wave's arm (the step skips the delta rule on
+                            # an attention wave, whose chunks still move: the
+                            # herd's dataflow is the same on every decode wave)
+                            _wave = _cidx(arith.index_cast(idx_t, _arm))
                             for _it in air_api.sequential(GDN_CH // 2):
                                 for _p in range(2):
                                     _CH["gdnIn"].get(g_in[_p], indices=[0, ty])
-                                    gdn_step(
+                                    gdn_step.gdn_step(
                                         g_in[_p],
                                         g_x,
                                         g_o,
@@ -4040,12 +4013,15 @@ def build_module():
                                         g_fs,
                                         g_st,
                                         g_out[_p],
-                                        _carg,
+                                        _wave,
+                                        g_sc,
                                     )
                                     _CH["gdnOut"].put(g_out[_p], indices=[0, ty])
                             # the core's 4 heads' gated outputs, once per wave
                             _CH["gdnO"].put(g_o[0 : GDN_HPC * 128], indices=[ty])
                             for _b in g_in + g_out + [g_ctx, g_fs, g_st, g_x, g_o]:
+                                air_api.dealloc(_b)
+                            for _b in gdn_step.buffers(g_sc):
                                 air_api.dealloc(_b)
                             yield_([])
 
