@@ -2500,8 +2500,8 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
     def backing(buf):  # a view_as view's memory is its base buffer's
         return getattr(buf, "view_of", None) or buf
 
-    # In registers: bf16 tiles (the 16-bit transpose of aievec.to_bfp16) whose blocks do not overwrite rows still
-    # to be read (src and dst in different buffers). Otherwise the tiles are transposed while gathered to staging.
+    # aievec.to_bfp16 transposes 16-bit tiles only, and writing blocks before every row is read is safe only when
+    # src and dst are different buffers; anything else is transposed while gathered into staging.
     if transpose and sbuf.dtype is bf16 and backing(sbuf) is not backing(dbuf):
         _encode_bfp16_transposed(
             sbuf, sbase, sst, grid, rows, dbuf, dbase, const, address, row_major
