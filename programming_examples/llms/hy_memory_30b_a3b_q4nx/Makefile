@@ -93,7 +93,7 @@ verify:
 	$(MAKE) -f $(srcdir)/Makefile run MAXL=64 READS=16 GEN=14 FUSED_PREFILL_DIR= \
 		BUILD_DIR=build_reads
 	$(PYTHON) $(srcdir)/check_vs_hf.py
-	PYTHONPATH=$(srcdir)/.. $(PYTHON) $(srcdir)/../verify/verify_runner.py \
+	$(PYTHON) $(srcdir)/../verify/verify_runner.py \
 		--runner=$(RUNNER_ADAPTER) --prompts topk_token \
 		--model $(MODEL_CHOICE) --max-prompts $(MAX_PROMPTS)
 
