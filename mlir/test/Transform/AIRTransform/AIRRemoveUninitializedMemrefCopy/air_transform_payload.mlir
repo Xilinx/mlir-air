@@ -312,3 +312,88 @@ func.func @test_copy_in_forall_of_part_written_back(%x: memref<64xf32, 2>) {
   }
   return
 }
+
+// -----
+
+// Each trip copies a slice of its own out of an output row (offset the
+// induction variable, size the step) and writes it back: a later trip never
+// reads what an earlier one wrote, so the row is still uninitialized when
+// copied, and the copy goes (a softmax's output streamed in chunks).
+// CHECK-LABEL: @test_copy_of_slice_per_trip
+// CHECK: scf.for
+// CHECK: %[[T:.*]] = memref.alloc() : memref<4xf32, 2>
+// CHECK-NOT: memref.copy %{{.*}}, %[[T]]
+// CHECK: linalg.generic
+// CHECK: memref.copy %[[T]], %{{.*}}
+func.func @test_copy_of_slice_per_trip(%x: memref<4xf32, 2>) {
+  %c0 = arith.constant 0 : index
+  %c4 = arith.constant 4 : index
+  %c16 = arith.constant 16 : index
+  %row = memref.alloc() : memref<16xf32, 1>
+  scf.for %i = %c0 to %c16 step %c4 {
+    %part = memref.subview %row[%i] [4] [1] : memref<16xf32, 1> to memref<4xf32, strided<[1], offset: ?>, 1>
+    %t = memref.alloc() : memref<4xf32, 2>
+    memref.copy %part, %t : memref<4xf32, strided<[1], offset: ?>, 1> to memref<4xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<4xf32, 2>) outs(%t : memref<4xf32, 2>) {
+    ^bb0(%in: f32, %o: f32):
+      %0 = math.exp %in : f32
+      linalg.yield %0 : f32
+    }
+    memref.copy %t, %part : memref<4xf32, 2> to memref<4xf32, strided<[1], offset: ?>, 1>
+  }
+  return
+}
+
+// -----
+
+// The slices overlap when they are longer than the step: a trip reads what
+// the one before wrote, so the copy stays.
+// CHECK-LABEL: @test_copy_of_overlapping_slices
+// CHECK: scf.for
+// CHECK: %[[T:.*]] = memref.alloc() : memref<8xf32, 2>
+// CHECK: memref.copy %{{.*}}, %[[T]]
+func.func @test_copy_of_overlapping_slices(%x: memref<8xf32, 2>) {
+  %c0 = arith.constant 0 : index
+  %c4 = arith.constant 4 : index
+  %c16 = arith.constant 16 : index
+  %row = memref.alloc() : memref<24xf32, 1>
+  scf.for %i = %c0 to %c16 step %c4 {
+    %part = memref.subview %row[%i] [8] [1] : memref<24xf32, 1> to memref<8xf32, strided<[1], offset: ?>, 1>
+    %t = memref.alloc() : memref<8xf32, 2>
+    memref.copy %part, %t : memref<8xf32, strided<[1], offset: ?>, 1> to memref<8xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<8xf32, 2>) outs(%t : memref<8xf32, 2>) {
+    ^bb0(%in: f32, %o: f32):
+      %0 = arith.addf %in, %o : f32
+      linalg.yield %0 : f32
+    }
+    memref.copy %t, %part : memref<8xf32, 2> to memref<8xf32, strided<[1], offset: ?>, 1>
+  }
+  return
+}
+
+// -----
+
+// Every trip copies the same slice: a value carried from one trip to the
+// next, so the copy stays.
+// CHECK-LABEL: @test_copy_of_same_slice_each_trip
+// CHECK: scf.for
+// CHECK: %[[T:.*]] = memref.alloc() : memref<4xf32, 2>
+// CHECK: memref.copy %{{.*}}, %[[T]]
+func.func @test_copy_of_same_slice_each_trip(%x: memref<4xf32, 2>) {
+  %c0 = arith.constant 0 : index
+  %c4 = arith.constant 4 : index
+  %c16 = arith.constant 16 : index
+  %row = memref.alloc() : memref<16xf32, 1>
+  scf.for %i = %c0 to %c16 step %c4 {
+    %part = memref.subview %row[%c4] [4] [1] : memref<16xf32, 1> to memref<4xf32, strided<[1], offset: ?>, 1>
+    %t = memref.alloc() : memref<4xf32, 2>
+    memref.copy %part, %t : memref<4xf32, strided<[1], offset: ?>, 1> to memref<4xf32, 2>
+    linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} ins(%x : memref<4xf32, 2>) outs(%t : memref<4xf32, 2>) {
+    ^bb0(%in: f32, %o: f32):
+      %0 = arith.maxnumf %in, %o : f32
+      linalg.yield %0 : f32
+    }
+    memref.copy %t, %part : memref<4xf32, 2> to memref<4xf32, strided<[1], offset: ?>, 1>
+  }
+  return
+}
