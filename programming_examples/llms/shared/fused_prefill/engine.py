@@ -588,6 +588,8 @@ class Engine:
             self.chunk_attn[key] = dict(
                 parts=parts, ib=ib, iv=iv, run=fp.run(ib, iv.size, bos), pt=None
             )
+            if shared is not None:
+                self.chunk_attn[key]["shared"] = shared
             if shared is not None and self.attn_format != "bf16":
                 # every group's q, heads in order: one q_bfp for the chunk
                 g0 = self.cfg.attn[at["groups"][0]]
@@ -616,8 +618,13 @@ class Engine:
         if g.noncausal:
             nend = -(-nk // g.lkp)
         rec = self.kv_rec(g) * 2
+        shared = ch.get("shared")
+        if shared is not None:
+            # every group's q in one buffer: one sync
+            shared[0].sync(TO)
         for a, p, kp in zip(at["groups"], ch["parts"], kv["parts"]):
-            p["q"].sync(TO)
+            if shared is None:
+                p["q"].sync(TO)
             sk = (id(kp["bo"]), k0)
             sub = kp.setdefault("subs", {}).get(sk)
             if sub is None:
@@ -642,8 +649,11 @@ class Engine:
         self.by_op[tag] = self.by_op.get(tag, 0.0) + dt
         if "COMPLETED" not in str(st):
             raise RuntimeError(f"fused prefill {tag}: {st}")
-        for p in ch["parts"]:
-            p["o"].sync(FROM)
+        if ch.get("shared") is not None:
+            ch["shared"][1].sync(FROM)
+        else:
+            for p in ch["parts"]:
+                p["o"].sync(FROM)
         return ch["parts"]
 
     def kv_rec(self, g):

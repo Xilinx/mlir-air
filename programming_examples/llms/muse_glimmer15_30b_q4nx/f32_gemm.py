@@ -52,7 +52,7 @@ def host_lib(out_dir):
             check=True,
         )  # fmt: skip
     lib = ctypes.CDLL(str(so))
-    lib.q4k_pack_b.argtypes = [_p] + [_i] * 6 + [_p]
+    lib.q4k_pack_b.argtypes = [_p] + [_i] * 7 + [_p]
     lib.pack_a_f32.argtypes = [_p, _l, _i, _i, _i, _i, _i, _p]
     lib.pack_a_bf16.argtypes = [_p, _l, _l, _i, _i, _i, _i, _i, _p]
     for f in (lib.sum_c_f32, lib.sum_c_bf16):
@@ -62,6 +62,7 @@ def host_lib(out_dir):
     lib.rms_pack_a.argtypes = [_p, _l, _i, _i, _i, _p, _f, _i, _i, _p]
     lib.post_add.argtypes = [_p, _i, _i, _i, _l, _i, _i, _p, _f, _p, _l]
     lib.glu_pack.argtypes = [_p, _i, _p, _i, _l, _i, _i, _i, _i, _p]
+    lib.o_gate_pack.argtypes = [_p] + [_i] * 6 + [_p, _i, _i, _i, _p]
     return lib
 
 
@@ -73,36 +74,117 @@ def gemm_example():
     return mod
 
 
-def build_gemm(out_dir, M, KP, NP):
-    """The GEMM of shape (M, KP, NP) into out_dir / gemm_m<M>.xclbin and
-    gemm_m<M>.insts.bin: its microkernel generated (gen/g2.py) for the tile
-    the example picks, which must be TM x TN, the layout the host packs and
-    reads."""
-    out = Path(out_dir).resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    G = gemm_example()
-    c = G.Config(M, KP, NP)
-    assert (c.tm, c.tn, c.tk) == (TM, TN, TK), (c.tm, c.tn, c.tk)
-    work = out / f"work_m{M}"
-    work.mkdir(exist_ok=True)
-    peano = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin" / "clang"
+SM_GEN = HERE.parents[0] / "shared" / "kernels_bfp16" / "fa_gen" / "sm_gen.py"
+PS_HALF = 288  # bf16 elements of a half A tile's row group: 4 k1 x 2 m1 x 72 B / 2
+
+
+def _peano():
+    return str(Path(os.environ["PEANO_INSTALL_DIR"]) / "bin" / "clang")
+
+
+def _microkernel(work, tm, tn):
+    """gen/g2.py's microkernel (and its cast) for a tm x tn C tile, work/kernel.o."""
     subprocess.run(
-        [sys.executable, str(GEMM_DIR / "gen" / "g2.py"), "--m", str(TM), "--k",
-         str(TK), "--n", str(TN), "--half", str(TM * TN // 2), "--max-bundles",
+        [sys.executable, str(GEMM_DIR / "gen" / "g2.py"), "--m", str(tm), "--k",
+         str(TK), "--n", str(tn), "--half", str(tm * tn // 2), "--max-bundles",
          "3000", "--sim", "--obj-asm", "gemm_stripe.s"],
         cwd=work, check=True,
     )  # fmt: skip
     subprocess.run(
-        [str(peano), "--target=aie2p-none-unknown-elf", "-c", "gemm_stripe.s", "-o",
+        [_peano(), "--target=aie2p-none-unknown-elf", "-c", "gemm_stripe.s", "-o",
          "kernel.o"],
         cwd=work, check=True,
     )  # fmt: skip
+    return work / "kernel.o"
+
+
+def _swiglu64(work):
+    """sm_gen.py's swiglu64_asm (the 64 x 64 tile's SiLU(gate) * up epilogue),
+    work/swiglu64.o."""
+    subprocess.run(
+        [sys.executable, str(SM_GEN), "--sim", "--obj-asm", "sm.s", "--funcs",
+         "swiglu64_asm"],
+        cwd=work, check=True,
+    )  # fmt: skip
+    subprocess.run(
+        [_peano(), "--target=aie2p-none-unknown-elf", "-c", "sm.s", "-o",
+         "swiglu64.o"],
+        cwd=work, check=True,
+    )  # fmt: skip
+    return work / "swiglu64.o"
+
+
+def _module(G, kind, c, kernel_o, sw_o, glu_kt):
+    """The GEMM's module: "plain" C = A B, row-major C; "glu" (64 x 64 tiles
+    of [32 gate | 32 up] columns) SiLU(gate) * up as packed bfp16 into the
+    GLU buffer G_ [M / 64][glu_kt][4 m2][2 halves][PS_HALF] (its N tile t:
+    K tile t / 2, half t % 2, of the next GEMM's A); "dn" C = A B with A the
+    GLU buffer (rows glu_kt K tiles apart, the first kt read)."""
+    from air import api as air
+    from air.api.types import bf16, i8, i32
+
+    k = G.kernels(str(kernel_o))
+    MT = c.M // c.tm
+    if kind == "dn":
+        A = air.tensor([MT, glu_kt, c.a_strip // 2], bf16, name="A")
+    else:
+        A = air.tensor([MT, c.kt, c.a_strip], i8, name="A")
+    B = air.tensor([c.gn, c.hn, c.kt * c.b_tile], i8, name="B")
+    kw = {}
+    if kind == "glu":
+        C = air.tensor([MT, glu_kt, 4, 2, PS_HALF], bf16, name="C")
+        sw = air.extern(
+            "swiglu64_asm", link_with=str(sw_o), scalars=[i32], no_lock_acquires=True
+        )
+
+        def c_pass(g, x, r):
+            t = g * c.hn + x
+            return C[
+                r * c.hm : (r + 1) * c.hm, t // 2 : t // 2 + 1, :, t % 2 : t % 2 + 1, :
+            ]
+
+        def epi(acc):
+            for m2 in air.sequential(4):
+                sw(acc, m2)
+
+        kw = dict(c_pass=c_pass, epi=epi, c_out=4 * PS_HALF)
+    else:
+        C = air.tensor([c.M, c.N], bf16, name="C")
+        kw = dict(crow=True)
+        if kind == "dn":
+            kw["a_row"] = lambda r: A[r : r + 1, 0 : c.kt, :]
+    with air.launch([range(1)], name="gemm") as launch:
+
+        @launch.body
+        def _(gl):
+            G.emit(c, A, B, C, k, **kw)
+
+    return launch
+
+
+def build_gemm(out_dir, M, KP, NP, kind="plain", glu_kt=0):
+    """The GEMM (_module's kind) of shape (M, KP, NP) into out_dir /
+    gemm_<kind>_m<M>.xclbin and .insts.bin, its microkernel generated
+    (gen/g2.py) for its tile: TM x TN, or 64 x 64 for "glu"."""
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    G = gemm_example()
+    if kind == "glu":
+        c = G.Config(M, KP, NP, tm=64, tn=64)
+    else:
+        c = G.Config(M, KP, NP)
+        assert (c.tm, c.tn, c.tk) == (TM, TN, TK), (c.tm, c.tn, c.tk)
+    name = f"gemm_{kind}_m{M}"
+    work = out / f"work_{kind}_m{M}"
+    work.mkdir(exist_ok=True)
+    kernel_o = _microkernel(work, c.tm, c.tn)
+    sw_o = _swiglu64(work) if kind == "glu" else None
     from air.backend.xrt import XRTBackend
 
     cwd = Path.cwd()
     try:
         os.chdir(work)
-        module = G.build(c, str(work / "kernel.o"), crow=True).build(target="npu2")
+        module = _module(G, kind, c, kernel_o, sw_o, glu_kt).build(target="npu2")
         be = XRTBackend(
             output_format="xclbin",
             kernel_name="MLIR_AIE",
@@ -115,8 +197,8 @@ def build_gemm(out_dir, M, KP, NP):
     finally:
         os.chdir(cwd)
     for ext in ("xclbin", "insts.bin"):
-        shutil.copy(work / f"gemm.{ext}", out / f"gemm_m{M}.{ext}")
-    return out / f"gemm_m{M}.xclbin"
+        shutil.copy(work / f"gemm.{ext}", out / f"{name}.{ext}")
+    return out / f"{name}.xclbin"
 
 
 def _poll(r):
@@ -133,8 +215,8 @@ class F32Gemm:
     """The GEMM of shape (M, KP, NP) (build_gemm's xclbin, on its own hw
     context), its buffers and runs."""
 
-    def __init__(self, xclbin, M, KP, NP, lib):
-        self.M, self.KP, self.NP, self.lib = M, KP, NP, lib
+    def __init__(self, xclbin, M, KP, NP, lib, tn=TN):
+        self.M, self.KP, self.NP, self.lib, self.tn = M, KP, NP, lib, tn
         xclbin = Path(xclbin)
         self.ctx = Ctx(xrt.device(0), xclbin)
         words = np.fromfile(xclbin.with_suffix(".insts.bin"), np.uint32)
@@ -155,7 +237,7 @@ class F32Gemm:
         nrb, ncb = blocks.shape[:2]
         kps = -(-K // self.KP)
         nps = -(-N // self.NP)
-        nbytes = self.NP // TN * self.KP // TK * 8064
+        nbytes = self.NP * self.KP * 9 // 8
         out = []
         for kp in range(kps):
             row = []
@@ -163,7 +245,7 @@ class F32Gemm:
                 b, m = self.bo(nbytes, 1)
                 self.lib.q4k_pack_b(
                     blocks.ctypes.data, nrb, ncb, kp * self.KP, self.KP,
-                    npc * self.NP, self.NP, m.ctypes.data,
+                    npc * self.NP, self.NP, self.tn, m.ctypes.data,
                 )  # fmt: skip
                 b.sync(TO)
                 row.append(b)
@@ -215,7 +297,10 @@ class F32Gemm:
             raise RuntimeError(f"f32 GEMM run ended in {st}")
         self.dev_t += time.perf_counter() - t0
         self.n_runs += 1
-        c[0].sync(FROM)
+        # an output the host does not read (c[1] None, the next GEMM's A)
+        # stays on the device side
+        if c[1] is not None:
+            c[0].sync(FROM)
         return c[1]
 
 

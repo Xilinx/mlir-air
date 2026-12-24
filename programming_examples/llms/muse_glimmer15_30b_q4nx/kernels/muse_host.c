@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 //
 // Host side of Muse Glimmer's prefill on the f32-accumulating bfp16 GEMM
-// (tm 64, tn 112, tk 64; A [M/64][K/64][m2 4][k1 8][m1 2][m0 8][k0 8] and B
-// [N/112][K/64][n2 7][k1 8][n1 2][n0 8][k0 8], each 8 x 8 block as 8 bfp16
+// (tm 64, tn 112 or 64, tk 64; A [M/64][K/64][m2 4][k1 8][m1 2][m0 8][k0 8]
+// and B [N/tn][K/64][n2][k1 8][n1 2][n0 8][k0 8], each 8 x 8 block as 8 bfp16
 // groups of 8 k, 9 bytes each). The weights are the bundle's Q4_K blocks,
 // dequantized here exactly as the cores' dq4k_bfp16 would dequantize them.
 #include "../../shared/fused_prefill/kernels/hostops.c"
@@ -12,7 +12,6 @@
 // row_threads(), at most NT)
 #define PACK_THREADS 16
 #define GA_TILE 4608L // 64 x 64 bfp16
-#define GB_TILE 8064L // 112 x 64 bfp16
 
 // f32 -> one bfp16 group, as the AIE2P converts an f32 accumulator: the block
 // exponent from the largest |x|, each mantissa rounded to nearest even, the
@@ -53,14 +52,16 @@ static inline float bf_f(uint16_t b) {
 
 // Q4_K blocks [nrb][ncb][4736] (32 output columns by 256 k each, the bundle's
 // layout) -> the B of a GEMM piece: K [k0, k0 + kp), N [n0, n0 + npc) (k0, kp
-// multiples of 256, npc of 112), zero past the weight's K and N. Per element
+// multiples of 256, npc of tn), B tiles tn wide, zero past the weight's K and
+// N. Per element
 //   w = fma(128 + q, S s_j, M m_j - 128 S s_j)
 // in f32 with S s_j, M m_j rounded to bf16, as dq4k_bfp16 computes it, then
 // rounded to bfp16 by bfp_group_f32.
 void q4k_pack_b(const uint8_t *blocks, int nrb, int ncb, int k0, int kp, int n0,
-                int npc, uint8_t *dst) {
+                int npc, int tn, uint8_t *dst) {
   const int kt = kp / 64;
-  memset(dst, 0, (size_t)npc / 112 * kt * GB_TILE);
+  const long gb = (long)tn * 64 * 9 / 8; // one tn x 64 B tile
+  memset(dst, 0, (size_t)npc / tn * kt * gb);
   const int rb0 = n0 / 32, rb1 = (n0 + npc + 31) / 32;
   const int cb0 = k0 / 256;
   const int cb1 = (k0 + kp) / 256 < ncb ? (k0 + kp) / 256 : ncb;
@@ -90,8 +91,8 @@ void q4k_pack_b(const uint8_t *blocks, int nrb, int ncb, int k0, int kp, int n0,
             }
             int k = cb * 256 + kk - k0; // within the piece
             long off =
-                ((long)(n / 112) * kt + k / 64) * GB_TILE +
-                ((((n % 112) / 16 * 8 + (k % 64) / 8) * 2 + (n % 16) / 8) * 8 +
+                ((long)(n / tn) * kt + k / 64) * gb +
+                ((((n % tn) / 16 * 8 + (k % 64) / 8) * 2 + (n % 16) / 8) * 8 +
                  n % 8) *
                     9;
             bfp_group_f32(w, dst + off);
@@ -292,6 +293,52 @@ void glu_pack(const uint16_t *const *u, int nu, const uint16_t *const *g,
                 (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
     for (int b = 0; b < w / 64; b++) {
       int col = c0 + 64 * b;
+      uint8_t *d = dsts[col / kp] + base + (long)((col % kp) / 64) * GA_TILE;
+#ifdef __AVX512F__
+      bfp_row_avx512(y + 64 * b, 8, d, 144);
+#else
+      for (int kb = 0; kb < 8; kb++) {
+        uint16_t bb[8];
+        for (int q = 0; q < 8; q++)
+          bb[q] = f2bf(y[64 * b + kb * 8 + q]);
+        bfp_group(bb, 1, d + 144L * kb);
+      }
+#endif
+    }
+  }
+}
+
+// The attention's output of heads [h0, h0 + nh), gated as q35_host.c's
+// o_gate_tile gates it (bf16(o bf16(sigmoid(gate)))), packed straight into
+// the o GEMM's A: a chunk's rows [0, t) at A row r0, columns h0 dh on (K
+// pieces kp wide, dsts[i]; whole 64-column blocks). o [nh][M / tq] tiles of
+// tq x dh as the attention cores write them, gate bf16 [t, ldg] (its column
+// h0 dh first).
+void o_gate_pack(const uint16_t *o, int t, int nh, int dh, int M, int tq,
+                 int h0, const uint16_t *gate, int ldg, int r0, int kp,
+                 uint8_t *const *dsts) {
+  const int kt = kp / 64, n = nh * dh;
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++) {
+    float y[n];
+    const uint16_t *g = gate + (long)r * ldg + (long)h0 * dh;
+    for (int h = 0; h < nh; h++) {
+      const uint16_t *b = o + (long)h * M * dh + (long)(r / tq) * tq * dh;
+      for (int i0 = 0; i0 < dh; i0 += 8) {
+        const uint16_t *src = b + t8(r % tq, i0, tq);
+        for (int i = 0; i < 8; i++) {
+          int c = h * dh + i0 + i;
+          float sg = bf_f(f2bf(1.f / (1.f + vexp(-bf_f(g[c])))));
+          y[c] = bf_f(f2bf(bf_f(src[i]) * sg));
+        }
+      }
+    }
+    int row = r0 + r;
+    long base = (long)(row / 64) * kt * GA_TILE +
+                (((row % 64) / 16 * 8) * 2 + (row % 16) / 8) * 72 +
+                (row % 8) * 9;
+    for (int b = 0; b < n / 64; b++) {
+      int col = h0 * dh + 64 * b;
       uint8_t *d = dsts[col / kp] + base + (long)((col % kp) / 64) * GA_TILE;
 #ifdef __AVX512F__
       bfp_row_avx512(y + 64 * b, 8, d, 144);
