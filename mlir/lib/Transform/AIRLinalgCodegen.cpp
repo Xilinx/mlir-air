@@ -2704,8 +2704,7 @@ static bool isPerTripSlice(Value view, scf::ForOp loop) {
 }
 
 static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
-                                          Operation *beforeOp,
-                                          Value copied) {
+                                          Operation *beforeOp, Value copied) {
   Value allocResult = allocOp.getResult();
 
   // Get the function containing both operations
