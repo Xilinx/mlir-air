@@ -1707,6 +1707,8 @@ public:
   /// has read its run-time arguments, and the sequence waits for that before
   /// writing the next ones.
   bool reruns = false;
+  /// Whether to leave out warnings of what is lowered.
+  bool quiet = false;
 
 private:
   llvm::StringMap<air::ChannelOp> chanDecl;
@@ -5942,7 +5944,8 @@ std::string Lowering::emit() {
         });
       }
       AIE::BufferOp made;
-      if (failed(air::lowerSharedL1Buffer(standIn, users, id, owner, &made))) {
+      if (failed(air::lowerSharedL1Buffer(standIn, users, id, owner, &made,
+                                          !quiet))) {
         emitFailure = "shared L1 buffer: " + err;
         break;
       }
@@ -7388,23 +7391,12 @@ struct AIRToAIEDirectPass
         map.map(ia, init);
       auto inst = cast<air::LaunchOp>(b.clone(*launch, map));
       specialize(inst);
-      // Iterations after the first, whose hardware must be the first's,
-      // would repeat its warnings; drop them, and the printing of the ops
-      // they are about.
-      MLIRContext *ctx = module.getContext();
-      std::optional<ScopedDiagnosticHandler> quiet;
-      bool printOps = ctx->shouldPrintOpOnDiagnostic();
-      auto restore =
-          llvm::scope_exit([&] { ctx->printOpOnDiagnostic(printOps); });
-      if (base) {
-        ctx->printOpOnDiagnostic(false);
-        quiet.emplace(ctx, [](Diagnostic &d) {
-          return success(d.getSeverity() != DiagnosticSeverity::Error);
-        });
-      }
       Lowering l(module, inst, dev, clOutputElf, clStackSize, clEmitWhileLoop,
                  /*shared=*/true);
       l.reruns = true;
+      // (iterations after the first, whose hardware must be the first's,
+      // would repeat its warnings)
+      l.quiet = static_cast<bool>(base);
       l.coalesce = clCoalesceShimDma;
       l.trace = clTraceSize > 0;
       l.crossCoreHint = hint;

@@ -42,11 +42,12 @@ mlir::func::CallOp matchCallToCallee(mlir::func::CallOp call,
 /// buffer's defining op, when no tile or lock protocol fits. `id` numbers
 /// the buffers made. With `owner`, the buffer goes on that tile (the cores'
 /// own, whose DMA moves it) or nowhere; `created` is set to the buffer.
+/// Without `warn`, a buffer only written or only read is not warned of.
 mlir::LogicalResult
 lowerSharedL1Buffer(mlir::Value memref,
                     const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, uint64_t &id,
                     AIE::TileOp owner = nullptr,
-                    AIE::BufferOp *created = nullptr);
+                    AIE::BufferOp *created = nullptr, bool warn = true);
 
 /// Outlines the compute regions of the cores in `device` that bind to
 /// nothing per core into functions, one per set of equivalent regions that

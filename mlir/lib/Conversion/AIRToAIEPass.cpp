@@ -1959,9 +1959,11 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
 /// \param ownerTile The tile that owns the shared buffer
 /// \param coreOps Set of cores that use the shared buffer
 /// \param alloc The AIR allocation of the buffer, for diagnostics
-static LogicalResult allocateSharedL1BufferLocks(
-    AIE::DeviceOp aie_device, AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
-    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, Operation *alloc) {
+static LogicalResult
+allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
+                            AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
+                            const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
+                            Operation *alloc, bool warn) {
 
   const auto &targetModel = aie_device.getTargetModel();
   bool usesSemaphoreLocks =
@@ -2104,11 +2106,12 @@ static LogicalResult allocateSharedL1BufferLocks(
     // prevent deadlock
     strategy = LockStrategy::Mutex;
     // Emit warning about potential deadlock pattern that was avoided
-    sharedBuffer->emitWarning()
-        << "shared L1 buffer has "
-        << (hasAnyProducer ? "write-only" : "read-only")
-        << " access pattern; using mutex lock to avoid producer/consumer "
-           "deadlock";
+    if (warn)
+      sharedBuffer->emitWarning()
+          << "shared L1 buffer has "
+          << (hasAnyProducer ? "write-only" : "read-only")
+          << " access pattern; using mutex lock to avoid producer/consumer "
+             "deadlock";
     LLVM_DEBUG(llvm::dbgs()
                << "AIRToAIE: Using mutex lock for shared L1 buffer " << bufName
                << " - " << (hasAnyProducer ? "write-only" : "read-only")
@@ -2894,7 +2897,7 @@ LogicalResult createTracePacketFlows(AIE::DeviceOp device,
 LogicalResult lowerSharedL1Buffer(Value memref,
                                   const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
                                   uint64_t &sharedBufferId, AIE::TileOp owner,
-                                  AIE::BufferOp *created) {
+                                  AIE::BufferOp *created, bool warn) {
   // SHARED L1 BUFFER: used by multiple cores/herds.
   // Allocate a single aie.buffer on one "owner" tile and have all cores
   // reference it. The downstream mlir-aie compiler will validate that
@@ -3100,7 +3103,8 @@ LogicalResult lowerSharedL1Buffer(Value memref,
   // Allocate producer/consumer locks for shared L1 buffer synchronization
   auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
   if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer, ownerTile,
-                                         coreOps, memref.getDefiningOp())))
+                                         coreOps, memref.getDefiningOp(),
+                                         warn)))
     return failure();
   return success();
 }
