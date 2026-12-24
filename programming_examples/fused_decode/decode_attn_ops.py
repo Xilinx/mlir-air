@@ -64,7 +64,8 @@ class Scratch:
     Without lazy, y is rescaled even where every correction is 1, which the
     f32 product does not leave exactly as it was. outline makes kv_blk and
     kv_fin_natural one function body each however many times the core calls
-    them. rescale_lanes is how much of y a rescale copies at once."""
+    them. rescale_lanes is how much of y a rescale copies at once, rounded
+    down to whole dh tiles."""
 
     def __init__(
         self,
@@ -96,7 +97,15 @@ class Scratch:
         self.split, self.native, self.reduce_l = split, native, reduce_l
         self.window, self.parts = window, parts > 1
         self.lut, self.gate, self.mask_v, self.lazy = lut, gate, mask_v, lazy
-        self.outline, self.rescale_lanes = outline, rescale_lanes
+        self.outline = outline
+        # the dh tiles of y a rescale copies at once: whole tiles, a divisor
+        # of dh / 8
+        self.rescale_tiles = max(rescale_lanes // (8 * rows), 1)
+        if (dh // 8) % self.rescale_tiles:
+            raise ValueError(
+                f"rescale_lanes {rescale_lanes} is {self.rescale_tiles} tiles of "
+                f"{8 * rows}, which does not divide dh / 8 = {dh // 8}"
+            )
         if not (lut or lazy):
             raise NotImplementedError("only the lut form rescales every block")
         if lut and self.parts:
@@ -199,7 +208,7 @@ class Scratch:
             if lut:
                 self.corrf = buf(8 * rows, f32, 32)
                 # y's tiles before a rescale
-                self.yc = buf(max(rescale_lanes, 8 * rows), f32, 32)
+                self.yc = buf(self.rescale_tiles * 8 * rows, f32, 32)
                 # getInvBf16's operands and steps
                 self.lf = buf(16, f32, 16)
                 ops.fill(self.lf, 1.0)
@@ -650,7 +659,7 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
                 return
             # an f32 product is a long chain: y is rescaled from a copy, a few
             # tiles at a time, so that its reads and writes can overlap
-            n = max(sc.rescale_lanes // tile, 1)
+            n = sc.rescale_tiles
             for d in air.sequential(0, dh // 8, n):
                 sc.yc[:] = y[d * tile : (d + n) * tile]
                 for ch in range(0, n * tile, 32):
