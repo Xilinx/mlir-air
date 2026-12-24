@@ -210,3 +210,65 @@ void glu_c(const uint16_t *const *u, int nu, const uint16_t *const *g, int ng,
     glu_run(su, sg, w, y + (long)r * ldy);
   }
 }
+
+// ---- the norms fused with their neighbours ----
+
+// The A of K pieces kp wide (npieces of them, dsts[i] the i-th, [Mp / 64]
+// row tiles as pack_a_f32 writes them) of rms(x) * w over each row's kx
+// columns (hostops' rms, its order of operations); rows past t and columns
+// past kx zero.
+void rms_pack_a(const float *x, long ldx, int kx, int t, int Mp, const float *w,
+                float eps, int kp, int npieces, uint8_t *const *dsts) {
+  const int kt = kp / 64;
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < Mp; r++) {
+    long base = (long)(r / 64) * kt * GA_TILE +
+                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
+    float y[kx];
+    if (r < t) {
+      const float *a = x + r * ldx;
+      float inv = 1.f / sqrtf(sumsq(a, kx) / kx + eps);
+      for (int j = 0; j < kx; j++)
+        y[j] = a[j] * inv * w[j];
+    }
+    for (int i = 0; i < npieces; i++)
+      for (int s = 0; s < kt; s++) {
+        int k0 = i * kp + s * 64;
+        uint8_t *d = dsts[i] + base + s * GA_TILE;
+        if (r >= t || k0 >= kx) {
+          for (int kb = 0; kb < 8; kb++)
+            memset(d + 144L * kb, 0, 9);
+          continue;
+        }
+#ifdef __AVX512F__
+        bfp_row_avx512(y + k0, 8, d, 144);
+#else
+        for (int kb = 0; kb < 8; kb++) {
+          uint16_t b[8];
+          for (int q = 0; q < 8; q++)
+            b[q] = f2bf(y[k0 + kb * 8 + q]);
+          bfp_group(b, 1, d + 144L * kb);
+        }
+#endif
+      }
+  }
+}
+
+// x[r] += rms(y[r]) * w, y the GEMM's output: nn N pieces gn wide (the last
+// to d), each the sum of its nk K pieces' C buffers (srcs[npc * nk + kp],
+// bf16 rows of stride ldc) in piece order
+void post_add(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
+              int t, int d, const float *w, float eps, float *x, long ldx) {
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++) {
+    float y[d];
+    for (int npc = 0; npc < nn; npc++) {
+      int c0 = npc * gn, wd = d - c0 < gn ? d - c0 : gn;
+      csum_run(srcs + npc * nk, nk, (long)r * ldc, wd, y + c0);
+    }
+    float inv = 1.f / sqrtf(sumsq(y, d) / d + eps);
+    float *xr = x + r * ldx;
+    for (int j = 0; j < d; j++)
+      xr[j] += y[j] * inv * w[j];
+  }
+}

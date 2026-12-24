@@ -139,7 +139,9 @@ class MusePrefill:
             vec = lambda part: np.ascontiguousarray(  # noqa: E731
                 w.vec(L, part), np.float32
             )
-            n_in, n_pa, n_pf, n_po = (np.asarray(v, np.float32) for v in w.norms(L))
+            n_in, n_pa, n_pf, n_po = (
+                np.ascontiguousarray(v, np.float32) for v in w.norms(L)
+            )
             sa, m_ = "self_attn.", "mlp."
             self.p.append(
                 dict(
@@ -288,6 +290,19 @@ class MusePrefill:
                 if j + dj < nl:
                     stages[st](x, j + dj, h)
 
+    def _rms_pack(self, A, x, t, w):
+        """rms(x[:t]) * w into the A buffers A (one per K piece), synced."""
+        t0 = time.perf_counter()
+        x = np.ascontiguousarray(x)
+        dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
+        self.lib.rms_pack_a(
+            x.ctypes.data, x.shape[1], x.shape[1], t, self.g.M, w.ctypes.data,
+            W.EPS, GK, len(A), dsts,
+        )  # fmt: skip
+        for a in A:
+            a[0].sync(F.TO)
+        self._t("pack", t0)
+
     def _pack(self, A, x, t):
         t0 = time.perf_counter()
         for kp, a in enumerate(A):
@@ -310,7 +325,7 @@ class MusePrefill:
     def _s_qkv(self, x, j, h):
         r0, t = self.rows[h]
         A = self.A[h]["x"]
-        self._pack(A, H.rms(x[r0 : r0 + t], self.p[j]["n_in"], W.EPS), t)
+        self._rms_pack(A, x[r0 : r0 + t], t, self.p[j]["n_in"])
         self.pend[("qgkv", h)] = self._start("qgkv", j, h, A, self._all("qgkv", j))
 
     def _s_attn(self, x, j, h):
@@ -360,7 +375,7 @@ class MusePrefill:
         )
         self._t("host", t0)
         A = self.A[h]["x"]
-        self._pack(A, H.rms(xh, p["n_pf"], W.EPS), t)
+        self._rms_pack(A, xh, t, p["n_pf"])
         nk, nn = len(self.wt[j]["gu"]), len(self.wt[j]["gu"][0])
         order = [
             (k, n) for i in range(nn // 2) for n in (i, i + nn // 2) for k in range(nk)
@@ -399,15 +414,12 @@ class MusePrefill:
         r0, t = self.rows[h]
         runs = self.pend.pop(("dn", h))
         nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
-        yn = np.empty((t, W.D), np.float32)
-        for npc in range(nnd):
-            n0 = npc * GN
-            w_ = min(GN, W.D - n0)
-            self._piece(runs, npc, range(nkd), t, w_, yn[:, n0:], W.D)
+        cs = [c for npc in range(nnd) for c in self._cs(runs, npc, range(nkd))]
         t0 = time.perf_counter()
-        yd = torch.from_numpy(yn)
-        yd = yd * torch.rsqrt(yd.pow(2).mean(-1, keepdim=True) + W.POST_EPS)
-        torch.from_numpy(x)[r0 : r0 + t] += yd * torch.from_numpy(self.p[j]["n_po"])
+        self.lib.post_add(
+            F.ptrs(cs), nkd, nnd, GN, self.g.NP, t, W.D, self.p[j]["n_po"].ctypes.data,
+            W.POST_EPS, x[r0:].ctypes.data, W.D,
+        )  # fmt: skip
         self._t("host", t0)
 
     def _o_gate(self, parts, t, qg):
