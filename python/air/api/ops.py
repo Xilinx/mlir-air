@@ -2515,9 +2515,13 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
                     else type(staging).__name__
                 )
             )
-        if staging is sbuf:
+
+        def backing(buf):  # a view_as view's memory is its base buffer's
+            return getattr(buf, "view_of", None) or buf
+
+        if backing(staging) is backing(sbuf):
             raise ValueError(
-                "air.api.ops.encode_bfp16: staging is src's own buffer; the "
+                "air.api.ops.encode_bfp16: staging is in src's own buffer; the "
                 "gather would overwrite rows it has yet to read"
             )
         if staging.dtype is not sbuf.dtype:
