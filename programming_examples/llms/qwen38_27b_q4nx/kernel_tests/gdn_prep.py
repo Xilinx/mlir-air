@@ -52,9 +52,11 @@ def build_module():
     X = air.tensor([W.D], bf16)
     # [A | dt bias] f32 at the head of a block, then the projection's blocks
     AB = air.tensor([1 + NRB_AB * W.D // CB, CB * RB], bf16)
-    KVQ = air.tensor([NV, 3 * SLOT], bf16)
+    # the packed heads, then each chunk's next cache [x1, x2, x3]
+    OUT = air.tensor([NV * 3 * SLOT + NCH * 3 * HD], bf16)
     # the other inputs in the order the core takes them, on one flow
     u_in, b_in, kvq_out = (air.channel(n) for n in ("UIn", "BIn", "KVQOut"))
+    ho_out = air.channel("HOOut")
 
     with air.launch(name="gdn_prep") as launch:
 
@@ -64,7 +66,8 @@ def build_module():
             b_in.put(HX)
             b_in.put(X)
             b_in.put(AB)
-            kvq_out.get(KVQ)
+            kvq_out.get(OUT[0 : NV * 3 * SLOT])
+            ho_out.get(OUT[NV * 3 * SLOT :])
             with air.segment(name="seg") as seg:
 
                 @seg.body
@@ -103,6 +106,7 @@ def build_module():
                                         c = rd * 4 + k
                                         b_in.get(hx)
                                         GP.gdn_conv_cache(hx, u, cv, ho, sf, c)
+                                        ho_out.put(ho)
                                         if norm is not None:
                                             GP.gdn_l2norm(cv, a0, a1, st, c, norm)
                             b_in.get(x)
@@ -167,9 +171,24 @@ if __name__ == "__main__":
     art = be_.compile(module)
     with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
         run = be_.load(art)
-        out = run(qb[3], hx, xs[3], abw, np.zeros((NV, 3 * SLOT), bfloat16))
+        out = run(
+            qb[3],
+            hx,
+            xs[3],
+            abw,
+            np.zeros(NV * 3 * SLOT + NCH * 3 * HD, bfloat16),
+        )
         be_.unload()
-    kvq = out[4].reshape(NV, 3, SLOT)
+    out_kvq, out_ho = np.split(np.asarray(out[4]), [NV * 3 * SLOT])
+    # the next conv cache: per chunk [x1, x2, x3], copies of bf16 rows, exact
+    ho_want = np.concatenate(
+        [hx.reshape(NCH, 7, HD)[:, 1:3].reshape(NCH, 2 * HD), qb[3].reshape(NCH, HD)],
+        axis=1,
+    )
+    ho_got = out_ho.reshape(NCH, 3 * HD)
+    ok = bool(np.array_equal(ho_got.view(np.uint16), ho_want.view(np.uint16)))
+    print(f"conv cache [x1, x2, x3]: {'exact' if ok else 'BAD'}")
+    kvq = out_kvq.reshape(NV, 3, SLOT)
     f32s = kvq.view(np.uint16)[:, :2, HD : HD + 2].copy().view(np.float32)[..., 0]
     got = dict(
         k=kvq[:, 0, :HD].astype(np.float32),
@@ -180,7 +199,6 @@ if __name__ == "__main__":
     )
     rep = lambda t: t.repeat_interleave(NV // NK, 0).numpy()  # noqa: E731
     want = dict(k=rep(k), v=v.numpy(), q=rep(q), alpha=alpha.numpy(), beta=beta.numpy())
-    ok = True
     for n in ("q", "k", "v", "alpha", "beta"):
         ok &= common.check(n, got[n], want[n], ATOL)
     print("PASS!" if ok else "failed.")

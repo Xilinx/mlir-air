@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 #
 # The mixer output's gate on one core: sigmoid(gate) * o for a full-attention
-# layer, RMSNorm(o) * w * SiLU(z) per value head for a Gated DeltaNet layer.
+# layer, RMSNorm(o) * w * SiLU(z) per value head for a Gated DeltaNet layer
+# (shared/gdn/gate.py, or with --cc gate.cc as Qwen4 builds it).
+import argparse
 import os
 import sys
 import tempfile
@@ -18,7 +20,7 @@ from ml_dtypes import bfloat16
 import common
 import qwen36_35b_a3b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32
+from air.api import bf16, f32, i32
 from air.backend.xrt import XRTBackend
 
 # llms/ is imported as the air_examples package, not through sys.path
@@ -33,7 +35,12 @@ TOL = 0.03
 N = W.NVH * W.DV  # = NQ * DH
 
 
-def build_module():
+def build_module(cc=False):
+    """With cc, gate.o's kernels in place of gate.py's."""
+    if cc:
+        sig = air.extern("gate_sigmoid", link_with="gate.o", scalars=[i32])
+        slu = air.extern("gate_silu", link_with="gate.o", scalars=[i32])
+        nrm = air.extern("dn_norm_rhv", link_with="gate.o")
     IN = air.tensor([4, N], bf16)
     WN = air.tensor([W.DV], bf16)
     OUT = air.tensor([2, N], bf16)
@@ -51,34 +58,53 @@ def build_module():
                 @seg.body
                 def _():
                     with air.herd(
-                        [range(1)], name="gate", shape=(1,), rounding_mode="downward"
+                        [range(1)],
+                        name="gate",
+                        shape=(1,),
+                        rounding_mode=None if cc else "downward",
                     ) as he:
 
                         @he.body
                         def _(tx):
                             p = he.private()
-                            a = air.alloc([N], bf16, scope=p, vector=16)
-                            b = air.alloc([N], bf16, scope=p, vector=16)
-                            y = air.alloc([N], bf16, scope=p, vector=16)
-                            yn = air.alloc([N], bf16, scope=p, vector=16)
-                            w = air.alloc([W.DV], bf16, scope=p, vector=16)
+                            vec = None if cc else 16
+                            a = air.alloc([N], bf16, scope=p, vector=vec)
+                            b = air.alloc([N], bf16, scope=p, vector=vec)
+                            y = air.alloc([N], bf16, scope=p, vector=vec)
+                            yn = air.alloc([N], bf16, scope=p, vector=vec)
+                            w = air.alloc([W.DV], bf16, scope=p, vector=vec)
                             acc = air.alloc([16], f32, scope=p, vector=16)
                             st = air.alloc([16], f32, scope=p, vector=16)
                             x_in.get(a)
                             x_in.get(b)
-                            GG.gate_sigmoid(y, a, b)
+                            if cc:
+                                sig(y, a, b, N)
+                            else:
+                                GG.gate_sigmoid(y, a, b)
                             y_out.put(y)
                             w_in.get(w)
                             x_in.get(a)
                             x_in.get(b)
-                            GG.dn_norm_rhv(yn, b, w, acc, st)
-                            GG.gate_silu(y, a, yn)
+                            if cc:
+                                nrm(yn, b, w)
+                                slu(y, a, yn, N)
+                            else:
+                                GG.dn_norm_rhv(yn, b, w, acc, st)
+                                GG.gate_silu(y, a, yn)
                             y_out.put(y)
 
     return launch.build(target="npu2")
 
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--cc",
+        help="test gate.cc built with these flags instead (Qwen4: -DDECODE_F32_ACT)",
+    )
+    a = ap.parse_args()
+    if a.cc is not None:
+        common.compile_kernel("gate", a.cc.split())
     w = W.Qwen36Q4nx()
     rng = np.random.default_rng(0)
     x = rng.standard_normal((4, N)).astype(bfloat16)  # gate, o, z, o
@@ -87,7 +113,7 @@ if __name__ == "__main__":
     xr = x.copy()
     xr[3] = x[3].reshape(-1, 4, 32).transpose(1, 0, 2).reshape(-1)
     be = XRTBackend(instance_name="gate")
-    art = be.compile(build_module())
+    art = be.compile(build_module(a.cc is not None))
     with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
         run = be.load(art)
         out = run(xr, nw, np.zeros((2, N), bfloat16))[2].reshape(2, N)

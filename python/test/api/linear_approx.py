@@ -95,6 +95,30 @@ def f32_result():
     )
 
 
+# CHECK-LABEL: TEST: f32_untyped_operand
+# The lookup reads bf16 even where its operand names no type.
+# CHECK: %[[S:.*]] = arith.select {{.*}} : vector<16xi1>, vector<16xbf16>
+# CHECK: aievec.linear_approx %[[S]], {{.*}} -> vector<16xf32>
+@run
+def f32_untyped_operand():
+    print(
+        build(
+            lambda b: ops.cast(
+                ops.linear_approx(ops.select(b[:] > 0.0, 0.25, 0.5), TABLE, f32),
+                bf16,
+            ),
+            vector=16,
+        )
+    )
+
+
+# CHECK-LABEL: TEST: f32_needs_a_cast
+# CHECK: TypeError: air.api.ops.linear_approx with dtype=f32 gives f32 but is computed in a bf16 expression; wrap it in ops.cast to bf16
+@run
+def f32_needs_a_cast():
+    build(lambda b: ops.linear_approx(b[:], TABLE, f32), vector=16)
+
+
 # CHECK-LABEL: TEST: bf16_or_f32
 # CHECK: TypeError: air.api.ops.linear_approx gives bf16 or f32, got i32
 @run

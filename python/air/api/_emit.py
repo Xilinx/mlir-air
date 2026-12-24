@@ -514,7 +514,7 @@ def _check_region(node, dst, dtype, expected=None):
             _check_region(arg, dst, source, expected=f"the comparison is of {source}")
         return
     if node.kind in ("cast", "bitcast") or _lut_f32(node):
-        source = node.args[0].element_dtype()
+        source = _source_type(node)
         what = "bitcast" if node.kind == "bitcast" else "cast"
         _check_region(
             node.args[0],
@@ -617,6 +617,14 @@ def _lut_f32(node):
     return node.kind == "unary" and node.op == "linear_approx" and node.dtype
 
 
+def _source_type(node):
+    """The type of the region below a cast or an f32 lookup: an f32 lookup
+    reads bf16, whatever its operand names."""
+    from .types import bf16
+
+    return bf16 if _lut_f32(node) else node.args[0].element_dtype()
+
+
 def _has_linear_approx(node):
     """Whether an ``ops.linear_approx`` appears anywhere in the expression."""
     if node.kind == "unary" and node.op == "linear_approx":
@@ -637,7 +645,7 @@ def _has_refused_op(node, dtype, target):
         or (node.kind == "bitcast" and not _is_repack(node))
         or _lut_f32(node)
     ):
-        source = node.args[0].element_dtype()
+        source = _source_type(node)
         return _has_refused_op(node.args[0], source or dtype, target)
     if node.kind == "compare":
         source = node.element_dtype() or dtype
@@ -718,7 +726,7 @@ def _regions_in(node, dtype, out):
         or (node.kind == "bitcast" and not _is_repack(node))
         or _lut_f32(node)
     ):
-        _regions_in(node.args[0], node.args[0].element_dtype(), out)
+        _regions_in(node.args[0], _source_type(node), out)
         return out
     if node.kind == "compare":
         source = node.element_dtype() or dtype
@@ -750,7 +758,7 @@ def _resolve_switches(node, dtype):
         node.scalar = node.scalar.materialize(dtype)
         return
     if node.kind == "cast" or _lut_f32(node):
-        _resolve_switches(node.args[0], node.args[0].element_dtype() or dtype)
+        _resolve_switches(node.args[0], _source_type(node) or dtype)
         return
     if node.kind == "compare":
         source = node.element_dtype() or dtype
@@ -1764,7 +1772,7 @@ def _check_reduce_regions(node, dtype):
     only the type half applies here.
     """
     if node.kind == "cast" or _lut_f32(node):
-        _check_reduce_regions(node.args[0], node.args[0].element_dtype())
+        _check_reduce_regions(node.args[0], _source_type(node))
         return
     if node.kind == "buffer":
         if dtype is not None and node.buffer.dtype is not dtype:
@@ -1989,8 +1997,14 @@ def _linear_approx(node, x, region, vectorized):
         raise NotImplementedError(
             f"air.api.ops.linear_approx is an npu2 lookup; the target is {target}"
         )
+    if node.dtype and region.dtype is not node.dtype:
+        raise TypeError(
+            f"air.api.ops.linear_approx with dtype={node.dtype.name} gives "
+            f"{node.dtype.name} but is computed in a {region.dtype.name} "
+            f"expression; wrap it in ops.cast to {region.dtype.name}"
+        )
     source = node.args[0].element_dtype() if node.dtype else region.dtype
-    if source is not bf16:
+    if source not in (bf16, None):
         raise TypeError(f"air.api.ops.linear_approx reads bf16, got {source.name}")
     if not vectorized or region.vec_ty.shape[0] != _LINEAR_APPROX_LANES:
         raise NotImplementedError(
@@ -2161,7 +2175,7 @@ def _eval(node, ivs, region, regions, vectorized, load, reads=None):
 
     if node.kind == "unary" and node.op == "linear_approx":
         x = node.args[0]
-        x = recur(x, regions[x.element_dtype()]) if _lut_f32(node) else recur(x)
+        x = recur(x, regions[_source_type(node)]) if _lut_f32(node) else recur(x)
         return _linear_approx(node, x, region, vectorized)
 
     if node.kind == "unary" and node.op == "neg":
