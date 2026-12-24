@@ -70,10 +70,207 @@ import types
 # need BD-ID-recycling tiling [2,2].
 
 
-def _o_ffn_run_backend():
+def _o_ffn_run_backend(bfp16=False):
     from air_examples.llms.shared.infra.backend_presets import O_FFN_BACKEND as _base
 
-    return {**_base, "runtime_loop_tiling_sizes": [2, 2]}
+    # the bfp16 kernel double-buffers its cores' A and B through AIR's L1 ping-pong; its memtile buffers are its own
+    extra = {"omit_pingpong": "L2"} if bfp16 else {}
+    return {**_base, "runtime_loop_tiling_sizes": [2, 2], **extra}
+
+
+def _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim):
+    """The GEMM shapes of the bfp16 O + FFN kernel (shared/builders/o_ffn_bfp16.py), or None where its tiles do not
+    divide the problem or the model needs what only the bf16 kernel (o_ffn_multi.py) has (a residual multiplier, its
+    own RMSNorm builder); that kernel runs there."""
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import Shapes
+
+    if getattr(config, "residual_multiplier", 1.0) != 1.0 or getattr(
+        config, "rms_builder", None
+    ):
+        return None
+    try:
+        return Shapes(seq_len, emb_dim, hidden_dim)
+    except AssertionError:
+        return None
+
+
+def _bfp16_backend(instance):
+    """aircc options of the bfp16 layer kernel; its devices are configured by control packets."""
+    return {
+        "omit_while_true_loop": False,
+        "output_format": "elf",
+        "instance_name": instance,
+        "runtime_loop_tiling_sizes": [2, 2],
+        "omit_pingpong": "L2",
+        "ctrl_pkt_configure": True,
+    }
+
+
+def _bfp16_layer(config, seq_len, cpu_attn):
+    """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
+    flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
+    (flash_attn_bfp16), O + FFN (o_ffn_bfp16) -- else None (the bf16 kernels, or CPU attention).
+    """
+    from air_examples.llms.shared.builders.qkv_bfp16 import Shapes
+
+    if cpu_attn:
+        return None
+    o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
+    # Longer sequences need more BD ids on one memtile channel than it has once control packets share it.
+    if (
+        o is None
+        or seq_len > 2048
+        or config.n_heads != 4 * config.n_kv_heads
+        or config.n_kv_heads % 2
+    ):
+        return None
+    try:
+        q = Shapes(
+            seq_len, config.emb_dim, config.n_heads, config.n_kv_heads, config.head_dim
+        )
+    except AssertionError:
+        return None
+    return q, o
+
+
+def _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16):
+    """_bfp16_layer's shapes if the cache holds the bfp16 layer kernel and the layers share one RoPE table, else
+    None: the kernels that run are the ones compile_all_kernels built."""
+    if "layer_bfp16" not in cache.artifacts or np.ndim(rope_lut_bf16) != 2:
+        return None
+    return _bfp16_layer(config, seq_len, cpu_attn)
+
+
+def _built_bfp16_offn(cache, config, seq_len):
+    """The bfp16 O + FFN kernel's shapes if the cache holds it, else None."""
+    if "o_ffn_bfp16" not in cache.artifacts:
+        return None
+    return _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
+
+
+def _compile_bfp16_layer(cache, config, seq_len):
+    from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
+    from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
+
+    c = config
+    kernel_objects(c.emb_dim)
+    mod = build_layer_bfp16(
+        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim
+    )
+    cache.compile_and_cache(
+        "layer_bfp16", mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
+    )
+
+
+def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
+    """layer_bfp16's args for one layer (see its docstring): weights packed once on the host, the rest zeros."""
+    from air_examples.llms.shared.builders import o_ffn_bfp16, qkv_bfp16
+    from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
+
+    q, o = shapes
+    S, E, H = o.S, o.E, o.H
+    bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
+    i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
+    lut = rope_lut_bf16[:S]
+    wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
+        o, lw.wo, lw.w_gate, lw.w_up, lw.w_down
+    )
+    return [
+        bf(S, E),  # x (dynamic)
+        np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
+        qkv_bfp16.pack_weights(q, lw.wq, lw.wk, lw.wv),
+        np.repeat(lut, config.n_heads, axis=0).flatten(),
+        np.repeat(lut, config.n_kv_heads, axis=0).flatten(),
+        i8(S * E * 9 // 8),  # px
+        bf(S, q.N),  # qkv
+        i8(q.NH * (S // 64) * STRIP),  # qp
+        bf(q.NKVH * S * 2 * q.HD),  # kvb
+        i8(q.NKVH * (S // 64) * 2 * STRIP),  # kvp
+        i8(S * E * 9 // 8),  # pa
+        wo,
+        np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
+        wgu0,
+        wgu1,
+        wd,
+        bf(S, E),  # proj
+        bf(S, E),  # res1
+        i8(S * E * 9 // 8),  # pn
+        bf(S // 64, H // 64, PS),  # ps
+        bf(S, E),  # down
+        bf(S * E),  # out
+    ]
+
+
+def _bfp16_layer_call(cache, args, layer_idx):
+    """Dispatch layer_bfp16 for layer `layer_idx` (the first call per layer allocates its BOs and writes its weights).
+    x and out are one device buffer: a layer's output stays there as the next layer's input (the layer reads x
+    before its last launch writes out); only layer 0's embeddings come from the host, and out's placeholder is never
+    written (resident_alias), or it would clobber them."""
+    from air_examples.llms.shared.builders import layer_bfp16 as L
+
+    return cache.load_and_run(
+        "layer_bfp16",
+        _bfp16_backend("layer"),
+        *args,
+        output_indices=[L.KVB, L.OUT],
+        static_input_indices=L.STATIC,
+        intermediate_indices=L.INTER | ({0} if layer_idx > 0 else set()),
+        bo_key=f"layer_bfp16_L{layer_idx}",
+        shared_nonstatic=True,
+        shared_alias={0: "bfp16_hidden", L.OUT: "bfp16_hidden"},
+        resident_alias=True,
+    )
+
+
+def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
+    """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates the
+    KV cache is taken from, per head (k_heads / v_heads [n_kv][S][HD], views of the shared K | V buffer).
+    """
+    from air_examples.llms.shared.builders import layer_bfp16 as L
+
+    q, o = shapes
+    S = o.S
+    args = cache._prefill_args[f"bfp16_L{layer_idx}"]
+    args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
+    r = _bfp16_layer_call(cache, args, layer_idx)
+    # K | V blocks of 64 positions per head: per head, the K (V) blocks in order are the cache's [S][HD] rows
+    blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
+    intermediates["k_heads"] = blocks[:, :, 0].reshape(q.NKVH, S, q.HD)
+    intermediates["v_heads"] = blocks[:, :, 1].reshape(q.NKVH, S, q.HD)
+    out = r[L.OUT].reshape(S, o.E)
+    intermediates["ffn_out"] = out
+    return out, intermediates
+
+
+# bfp16 o_ffn args: attn, wo, x, ffn_norm, wgu0, wgu1, wd, then pa, proj, res1, pn, ps, down (intermediates), out
+_BFP16_OFFN_STATIC = {1, 3, 4, 5, 6}
+_BFP16_OFFN_INTER = {7, 8, 9, 10, 11, 12, 13}
+_BFP16_OFFN_OUT = 13
+
+
+def _bfp16_offn_args(sh, lw):
+    """The bfp16 o_ffn kernel's args for one layer: its weights packed once (host), the rest zero-filled."""
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import PS, pack_weights
+
+    S, E, H = sh.S, sh.E, sh.H
+    wo, wgu0, wgu1, wd = pack_weights(sh, lw.wo, lw.w_gate, lw.w_up, lw.w_down)
+    bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
+    return [
+        bf(S, E),  # attn (dynamic)
+        wo,
+        bf(S, E),  # x (dynamic)
+        np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
+        wgu0,
+        wgu1,
+        wd,
+        np.zeros(S * E * 9 // 8, dtype=np.int8),  # pa
+        bf(S, E),  # proj
+        bf(S, E),  # res1
+        np.zeros(S * E * 9 // 8, dtype=np.int8),  # pn
+        bf(S // 64, H // 64, PS),  # ps
+        bf(S, E),  # down
+        bf(S * E),  # out
+    ]
 
 
 def _rms_gemms_rope_run_backend():
@@ -175,6 +372,14 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=True):
     print(f"Compiling prefill kernels (seq_len={seq_len})...")
     print(f"{'='*60}\n")
 
+    if _bfp16_layer(config, seq_len, cpu_attn):
+        _compile_bfp16_layer(cache, config, seq_len)
+        cache._save_manifest()
+        print(
+            f"\nAll {len(cache.artifacts)} kernels compiled and cached to {cache.cache_dir}/"
+        )
+        return
+
     # External GEMM objects, compiled before any compile_and_cache so every ELF
     # that links one finds it. One object per distinct GEMM spec.
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
@@ -222,22 +427,28 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=True):
     # 3. O GEMM + Residual Add + FFN (registry-driven fused-cast GEMMs).
     from air_examples.llms.shared.builders.o_ffn_multi import build_o_ffn_module
 
-    o_ffn_backend = {
-        "verbose": cache.verbose,
-        "omit_while_true_loop": False,
-        "output_format": "elf",
-        "instance_name": "o_ffn",
-        "runtime_loop_tiling_sizes": [2, 2],
-    }
-    _o_ffn_mod = build_o_ffn_module(
-        seq_len,
-        emb_dim,
-        hidden_dim,
-        herd_m=gemm_herd_m,
-        residual_multiplier=getattr(config, "residual_multiplier", 1.0),
-        rms_builder=getattr(config, "rms_builder", None),
+    bfp16_offn = _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim)
+    o_ffn_backend = {"verbose": cache.verbose, **_o_ffn_run_backend(bfp16_offn)}
+    if bfp16_offn:
+        from air_examples.llms.shared.builders.o_ffn_bfp16 import (
+            build_o_ffn_bfp16,
+            kernel_objects,
+        )
+
+        kernel_objects(emb_dim)
+        _o_ffn_mod = build_o_ffn_bfp16(seq_len, emb_dim, hidden_dim)
+    else:
+        _o_ffn_mod = build_o_ffn_module(
+            seq_len,
+            emb_dim,
+            hidden_dim,
+            herd_m=gemm_herd_m,
+            residual_multiplier=getattr(config, "residual_multiplier", 1.0),
+            rms_builder=getattr(config, "rms_builder", None),
+        )
+    cache.compile_and_cache(
+        "o_ffn_bfp16" if bfp16_offn else "o_ffn", _o_ffn_mod, o_ffn_backend
     )
-    cache.compile_and_cache("o_ffn", _o_ffn_mod, o_ffn_backend)
 
     # 8. Flash Attention GQA (skip if using CPU attention fallback)
     if not cpu_attn:
@@ -386,6 +597,18 @@ def run_transformer_block(
     if verbose:
         print(f"  Layer {layer_idx}: Running transformer block...")
 
+    bfp16 = _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16)
+    if cpu_attn and not bfp16 and "rms_gemms_rope" not in cache.artifacts:
+        raise RuntimeError(
+            "the prefill kernels were compiled for NPU attention; compile with cpu_attn to run with it"
+        )
+    if bfp16:
+        if f"bfp16_L{layer_idx}" not in _arg_cache:
+            _arg_cache[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
+                bfp16, layer_weights, rope_lut_bf16, config
+            )
+        return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, intermediates)
+
     # 1-6. RMSNorm + Q/K/V Projection + RoPE Q+K [6-launch multi-launch ELF]
     kv_dim = n_kv_heads * head_dim  # 512
     if verbose:
@@ -481,6 +704,28 @@ def run_transformer_block(
             f"    Steps 8-15: O+FFN [8-launch ELF] "
             f"(O: {seq_len}x{emb_dim}, FFN: {seq_len}x{emb_dim}x{hidden_dim})"
         )
+    _offn_key = f"o_ffn_L{layer_idx}"
+    bfp16_offn = _built_bfp16_offn(cache, config, seq_len)
+    if bfp16_offn:
+        if _offn_key not in _arg_cache:
+            _arg_cache[_offn_key] = _bfp16_offn_args(bfp16_offn, layer_weights)
+        cached_args = _arg_cache[_offn_key]
+        cached_args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(seq_len, emb_dim)
+        cached_args[2] = x_bf16.reshape(seq_len, emb_dim).astype(bfloat16, copy=False)
+        _out_idx = _BFP16_OFFN_OUT
+        results = cache.load_and_run(
+            "o_ffn_bfp16",
+            _o_ffn_run_backend(True),
+            *cached_args,
+            output_indices=[_out_idx],
+            static_input_indices=_BFP16_OFFN_STATIC,
+            intermediate_indices=_BFP16_OFFN_INTER,
+            bo_key=_offn_key,
+            shared_nonstatic=True,
+        )
+        output_bf16 = results[_out_idx].reshape(seq_len, emb_dim)
+        intermediates["ffn_out"] = output_bf16
+        return output_bf16, intermediates
     _offn_key = f"o_ffn_L{layer_idx}"
     # o_ffn layout: all outward buffers bf16 (the fused-cast GEMM's own cast
     # launch writes bf16); output arg14; then one f32 C-scratch arg per
@@ -585,8 +830,14 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
     _arg_cache = getattr(cache, "_prefill_args", {})
     cache._prefill_args = _arg_cache
 
+    bfp16 = _built_bfp16_layer(cache, config, seq_len, False, rope_lut_bf16)
     for layer_idx in range(config.n_layers):
         lw = weights.layers[layer_idx]
+        if bfp16:
+            args = _bfp16_layer_args(bfp16, lw, rope_lut_bf16, config)
+            _arg_cache[f"bfp16_L{layer_idx}"] = args
+            _bfp16_layer_call(cache, args, layer_idx)
+            continue
         if per_layer_rope:
             rope_lut_q = np.repeat(rope_lut_bf16[layer_idx], n_heads, axis=0).flatten()
             rope_lut_k = np.repeat(
@@ -628,6 +879,21 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
             shared_nonstatic=True,
         )
 
+        bfp16_offn = _built_bfp16_offn(cache, config, seq_len)
+        if bfp16_offn:
+            offn_args = _bfp16_offn_args(bfp16_offn, lw)
+            _arg_cache[f"o_ffn_L{layer_idx}"] = offn_args
+            cache.load_and_run(
+                "o_ffn_bfp16",
+                _o_ffn_run_backend(True),
+                *offn_args,
+                output_indices=[_BFP16_OFFN_OUT],
+                static_input_indices=_BFP16_OFFN_STATIC,
+                intermediate_indices=_BFP16_OFFN_INTER,
+                bo_key=f"o_ffn_L{layer_idx}",
+                shared_nonstatic=True,
+            )
+            continue
         # o_ffn warmup (allocate + write weights). All-bf16 buffers + output
         # arg14 + one f32 C-scratch arg per fused-cast GEMM from arg15 (the
         # registry decides how many). Matches run_transformer_block's
