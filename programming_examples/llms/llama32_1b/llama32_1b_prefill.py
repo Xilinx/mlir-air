@@ -90,7 +90,7 @@ def _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim):
     ):
         return None
     try:
-        return Shapes(seq_len, emb_dim, hidden_dim)
+        return Shapes(seq_len, emb_dim, hidden_dim, config.n_heads * config.head_dim)
     except AssertionError:
         return None
 
@@ -153,10 +153,10 @@ def _compile_bfp16_offn(cache, config, seq_len):
         kernel_objects,
     )
 
-    kernel_objects(config.emb_dim)
+    kernel_objects(config.emb_dim, sh.tiles)
     cache.compile_and_cache(
         "o_ffn_bfp16",
-        build_o_ffn_bfp16(seq_len, config.emb_dim, config.hidden_dim),
+        build_o_ffn_bfp16(seq_len, config.emb_dim, config.hidden_dim, q_dim=sh.Q),
         {"verbose": cache.verbose, **_o_ffn_run_backend(True)},
     )
     return True
@@ -174,7 +174,7 @@ def _run_bfp16_offn(
     args = getattr(cache, "_prefill_args", {}).get(key) or arg_cache.get(key)
     if args is None:
         args = arg_cache[key] = _bfp16_offn_args(sh, layer_weights)
-    args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.E)
+    args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.Q)
     args[2] = x_bf16.reshape(sh.S, sh.E).astype(bfloat16, copy=False)
     results = cache.load_and_run(
         "o_ffn_bfp16",
@@ -300,18 +300,18 @@ def _bfp16_offn_args(sh, lw):
     """The bfp16 o_ffn kernel's args for one layer: its weights packed once (host), the rest zero-filled."""
     from air_examples.llms.shared.builders.o_ffn_bfp16 import PS, pack_weights
 
-    S, E, H = sh.S, sh.E, sh.H
+    S, E, H, Q = sh.S, sh.E, sh.H, sh.Q
     wo, wgu0, wgu1, wd = pack_weights(sh, lw.wo, lw.w_gate, lw.w_up, lw.w_down)
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     return [
-        bf(S, E),  # attn (dynamic)
+        bf(S, Q),  # attn (dynamic)
         wo,
         bf(S, E),  # x (dynamic)
         np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
         wgu0,
         wgu1,
         wd,
-        np.zeros(S * E * 9 // 8, dtype=np.int8),  # pa
+        np.zeros(S * Q * 9 // 8, dtype=np.int8),  # pa
         bf(S, E),  # proj
         bf(S, E),  # res1
         np.zeros(S * E * 9 // 8, dtype=np.int8),  # pn

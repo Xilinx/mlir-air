@@ -9,6 +9,7 @@ Packed bfp16 operands are blocks of 8 values sharing an exponent (72 B per 8 x 8
 operand is 4608 B, [m2 4][k1 8][m1 2] tiles (A) as the generated GEMM kernels read them.
 """
 
+import functools
 import math
 import os
 import subprocess
@@ -53,11 +54,14 @@ def rmsp_supports(emb):
     )
 
 
-def kernel_objects(emb):
-    """The objects the kernels link, built in the current directory: the generated GEMM microkernels for the two
-    tiles, and flash attention's and the SwiGLU epilogue's generated functions."""
-    for tm, tn in ((64, 128), (128, 64)):
-        name = f"gemm_{tm}x{tn}"
+def kernel_objects(emb, tiles=((64, 128), (128, 64))):
+    """The objects the kernels link, built in the current directory: the generated GEMM microkernels for the C
+    tiles (tm, tn) or (tm, tn, tag) (a second symbol of the same tile, for a call with another A type), and flash
+    attention's and the SwiGLU epilogue's generated functions.
+    """
+    for tile in sorted(set(tiles) | {(64, 128), (128, 64)}):
+        tm, tn = tile[:2]
+        name = f"gemm_{tm}x{tn}" + "".join(tile[2:])
         if Path(f"{name}.o").exists():
             continue
         subprocess.check_call(
@@ -181,6 +185,12 @@ def externs(emb=2048):
         ),
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
+        # the microkernel of any other C tile (kernel_objects builds it), declared once per tile
+        gemm=functools.cache(
+            lambda tm, tn, tag="": bg.kernels(
+                f"gemm_{tm}x{tn}{tag}.o", f"gemm_{tm}x{tn}{tag}"
+            )
+        ),
         fa=SimpleNamespace(
             qk=fa("fa2_gemm_impl_z"),  # C = A B^T
             pv=fa("fa2_gemm_impl"),  # C += A B^T
