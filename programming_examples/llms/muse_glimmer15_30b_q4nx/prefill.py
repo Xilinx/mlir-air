@@ -245,16 +245,6 @@ class MusePrefill:
         self._t("gemm_wait", t0)
         return cs
 
-    def _piece(self, runs, npc, kps, t, w, dst, ld):
-        """N piece npc's output, the K pieces kps summed in f32, into dst's
-        first t rows and w columns (row stride ld): float32, or bf16
-        (rounded) for a uint16 / bfloat16 dst."""
-        cs = self._cs(runs, npc, kps)
-        t0 = time.perf_counter()
-        f = self.lib.sum_c_f32 if dst.dtype == np.float32 else self.lib.sum_c_bf16
-        f(F.ptrs(cs), len(cs), self.g.NP, t, w, dst.ctypes.data, ld)
-        self._t("csum", t0)
-
     def _t(self, k, t0):
         self.times[k] = self.times.get(k, 0.0) + time.perf_counter() - t0
 
@@ -338,15 +328,6 @@ class MusePrefill:
             self.g.pack_a(x, t, a, kp * GK)
         self._t("pack", t0)
 
-    def _rows_out(self, op, j, h, runs, dst, width):
-        """op's output for half h into dst's rows (bf16), N piece by piece."""
-        r0, t = self.rows[h]
-        nk, nn = len(self.wt[j][op]), len(self.wt[j][op][0])
-        for npc in range(nn):
-            n0 = npc * GN
-            w_ = min(GN, width - n0)
-            self._piece(runs, npc, range(nk), t, w_, dst[r0:, n0:], dst.shape[1])
-
     def _all(self, op, j):
         nk, nn = len(self.wt[j][op]), len(self.wt[j][op][0])
         return ((k, n) for n in range(nn) for k in range(nk))
@@ -360,20 +341,20 @@ class MusePrefill:
         self.pend[("qgkv", h)] = self._start("qgkv", j, h, A, self._all("qgkv", j))
 
     def _s_attn(self, x, j, h):
+        """Per chunk of the half, the q | gate | k | v GEMM's output into qg,
+        its q, k and v (qkv_post) and the chunk's attention."""
         L, kvb = self.layers[j], self.kvb[j]
-        self._rows_out(
-            "qgkv", j, h, self.pend.pop(("qgkv", h)), self.qg, self.qg.shape[1]
-        )
+        runs = self.pend.pop(("qgkv", h))
+        nk, nn = len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0])
+        cs = [c for npc in range(nn) for c in self._cs(runs, npc, range(nk))]
         if h == 0:
             self.kv[j] = ([], [])
         t0 = time.perf_counter()
-        # the half's K and V at once, then each chunk's q and attention
-        R0, th = self.rows[h]
-        self._kv_post(j, L, kvb, R0, th, self.qg[R0 : R0 + th])
+        R0 = self.rows[h][0]
         att = []
         for c in self.hchunks[h]:
             r0, tc = self.chunks[c]
-            self._qk_post(j, L, kvb, c, r0, tc, self.qg[r0 : r0 + tc])
+            self._qkv_post(j, L, kvb, c, cs, r0 - R0, r0, tc)
             att.append(self.at.attn_start(kvb, c, r0, tc))
         self._t("attn_pre", t0)
         self.pend[("att", h)] = att
@@ -472,59 +453,33 @@ class MusePrefill:
             a[0].sync(F.TO)
         self._t("host", t0)
 
-    def _qk_post(self, j, L, kvb, c, r0, t, qg):
-        """q (normed, roped but on a full layer) into chunk c's attention q
-        buffers."""
+    def _qkv_post(self, j, L, kvb, c, cs, rc, r0, t):
+        """Chunk c's rows [r0, r0 + t) (rows rc on of the half's C buffers cs)
+        of the q | gate | k | v GEMM summed into qg; its q (normed, roped but
+        on a full layer) into the chunk's attention q buffer, its K (likewise)
+        and V into the layer's records and the kept rows."""
         DH, p = W.DH, self.p[j]
-        rope = None
-        if not W.is_full(L):
-            rope = (self.cs[r0 : r0 + t], self.sn[r0 : r0 + t], DH)
-        at = self.at
-        ch = at.attn_chunk(kvb["op"], c)
-        if "q_all" in ch:
-            # the groups' q in one buffer, heads in order: all heads at once
-            if getattr(self, "q16", None) is None:
-                self.q16 = np.zeros((W.NQ, D.M, DH), bfloat16)
-            H.head_post(
-                qg, t, 0, W.NQ, DH, None, p["qn"], W.EPS, rope, 1.0, self.q16,
-                D.M * DH, DH,
-            )  # fmt: skip
-            if t < D.M:
-                self.q16[:, t:] = 0
-            H.q_bfp(self.q16, ch["parts"][0]["g"].lkp, ch["q_all"])
-        h0 = 0
-        for part in ch["parts"] if "q_all" not in ch else ():
-            hg = part["hg"]
-            qm = at.q_stage(part)
-            H.head_post(
-                qg, t, h0 * DH, hg, DH, None, p["qn"], W.EPS, rope, 1.0, qm,
-                D.M * DH, DH,
-            )  # fmt: skip
-            if t < D.M:
-                qm[:, t:] = 0
-            at.q_write(part, qm)
-            h0 += hg
-
-    def _kv_post(self, j, L, kvb, r0, t, qg):
-        """K (normed, roped but on a full layer) and V of rows [r0, r0 + t)
-        into the layer's records and the kept rows."""
-        DH, p = W.DH, self.p[j]
-        rope = None
-        if not W.is_full(L):
-            rope = (self.cs[r0 : r0 + t], self.sn[r0 : r0 + t], DH)
-        # k and v follow q | gate in the GEMM's output
-        nkv, k0 = W.NKV * DH, 2 * DQ
+        ch = self.at.attn_chunk(kvb["op"], c)
+        # Muse's eight groups share one q buffer: all heads at once
+        assert "q_all" in ch, "Muse's attention groups share their q buffer"
+        nkv = W.NKV * DH
         kb = np.empty((t, nkv), bfloat16)
         vb = np.empty((t, nkv), bfloat16)
-        H.head_post(qg, t, k0, W.NKV, DH, None, p["kn"], W.EPS, rope, 1.0, kb, DH, nkv)
-        H.head_post(
-            qg, t, k0 + nkv, W.NKV, DH, None, None, W.EPS, None, 1.0, vb, DH, nkv
-        )
+        full = W.is_full(L)
+        self.lib.qkv_post(
+            F.ptrs(cs), len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0]), GN,
+            self.g.NP, rc, t, self.qg.shape[1], W.NQ, W.NKV, DH, 2 * DQ,
+            p["qn"].ctypes.data, p["kn"].ctypes.data, W.EPS,
+            None if full else self.cs[r0:].ctypes.data,
+            None if full else self.sn[r0:].ctypes.data, DH // 2, D.M,
+            ch["parts"][0]["g"].lkp, ch["q_all"].ctypes.data,
+            self.qg[r0:].ctypes.data, self.qg.shape[1], kb.ctypes.data,
+            vb.ctypes.data,
+        )  # fmt: skip
         self.kv[j][0].append(kb)
         self.kv[j][1].append(vb)
         # each group reads its q heads' KV head (kv_bo(op, KV_HEADS))
         self.at.kv_append(kvb, r0, kb.reshape(t, W.NKV, DH), vb.reshape(t, W.NKV, DH))
-
 
 def main():
     """The prefill of a prompt against the CPU reference: the last position's

@@ -64,6 +64,8 @@ def host_lib(out_dir):
     lib.post_add.argtypes = [_p, _i, _i, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
     lib.post_add.argtypes += [_i, _i, _i, _p]
     lib.glu_pack.argtypes = [_p, _i, _p, _i, _l, _i, _i, _i, _i, _p]
+    lib.qkv_post.argtypes = [_p, _i, _i, _i, _l] + [_i] * 7 + [_p, _p, _f, _p, _p]
+    lib.qkv_post.argtypes += [_i, _i, _i, _p, _p, _l, _p, _p]
     lib.o_gate_pack.argtypes = [_p] + [_i] * 6 + [_p, _i, _i, _i, _p]
     return lib
 

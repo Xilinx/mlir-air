@@ -297,6 +297,50 @@ void post_add(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
   }
 }
 
+// FastFlowLM's rope_store_kv: per row of an attention chunk, the q | gate
+// | k | v GEMM's output (the sum of its K pieces, nn N pieces gn wide of nk
+// each as post_add takes them, rows r0 + r of the C buffers) rounded to bf16
+// into qg (row stride ldq, w columns), then from it the nq q heads (rms with
+// qn, rotary with the row's cos / sin unless cs is null) packed as bfp16 into
+// q_out as hostops' q_bfp packs [nq][M][dh] (tiles of tq rows; rows [t, M)
+// zero), the nkv k heads (rms with kn, rotary) to k_out and the v heads to
+// v_out (bf16 [t, nkv dh]). q at column 0, k at kc, v at kc + nkv dh.
+void qkv_post(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
+              int r0, int t, int w, int nq, int nkv, int dh, int kc,
+              const float *qn, const float *kn, float eps, const float *cs,
+              const float *sn, int hr, int M, int tq, uint8_t *q_out,
+              uint16_t *qg, long ldq, uint16_t *k_out, uint16_t *v_out) {
+  const int nt = M / tq, nblk = (tq / 8) * (dh / 8);
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < M; r++) {
+    const int ti = r / tq, rr = r % tq;
+    uint8_t *qd = q_out + 72L * nblk * ti + 72L * (rr / 8) * (dh / 8) + 9 * (rr % 8);
+    if (r >= t) {
+      for (int h = 0; h < nq; h++)
+        for (int x = 0; x < dh / 8; x++)
+          memset(qd + 72L * nblk * nt * h + 72 * x, 0, 9);
+      continue;
+    }
+    float y[w];
+    uint16_t *row = qg + (long)r * ldq, qr[nq * dh];
+    for (int npc = 0; npc < nn; npc++) {
+      int c0 = npc * gn, wd = w - c0 < gn ? w - c0 : gn;
+      csum_run(srcs + npc * nk, nk, (long)(r0 + r) * ldc, wd, y + c0);
+    }
+    for (int j = 0; j < w; j++)
+      row[j] = f2bf(y[j]);
+    const float *c = cs ? cs + (long)r * hr : 0, *sv = cs ? sn + (long)r * hr : 0;
+    int h2 = cs ? hr : 0;
+    head_row(row, nq, dh, 0, qn, eps, c, sv, h2, 1.f, qr, dh);
+    for (int h = 0; h < nq; h++)
+      for (int x = 0; x < dh / 8; x++)
+        bfp_group(qr + h * dh + 8 * x, 1, qd + 72L * nblk * nt * h + 72 * x);
+    head_row(row + kc, nkv, dh, 0, kn, eps, c, sv, h2, 1.f, k_out + (long)r * nkv * dh, dh);
+    head_row(row + kc + nkv * dh, nkv, dh, 0, 0, eps, 0, 0, 0, 1.f,
+             v_out + (long)r * nkv * dh, dh);
+  }
+}
+
 // The GLU of an N piece (columns [c0, c0 + w) of the down GEMM's K; w and c0
 // whole 64-column blocks) packed straight into the down GEMM's A: u silu(g),
 // u and g each the sum of its pieces (glu_c), rounded to bf16 and bfp16 as
