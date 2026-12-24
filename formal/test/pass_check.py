@@ -38,10 +38,13 @@ AIR_VEIR = os.path.join(FORMAL, ".lake", "build", "bin", "air-veir")
 EXPECTED = os.path.join(HERE, "pass_check_expected.txt")
 TRANSFORM = os.path.join(REPO, "mlir", "test", "Transform")
 GENERIC = ["--mlir-print-op-generic", "--mlir-print-local-scope"]
-ALWAYS_FAIL = ("introduced", "loses order")
+ALWAYS_FAIL = ("introduced", "adds order, introduced", "loses order")
 
 sys.path.insert(0, HERE)
 import sweep_dependency as sweep  # noqa: E402
+
+# The sweep's air-veir path is relative to formal/; this script runs from anywhere.
+sweep.AIR_VEIR = AIR_VEIR
 
 VERDICTS = (
     sweep.RANK
@@ -130,8 +133,10 @@ def check_canonicalize(air_opt, f, before_passes, tag_base):
                         per[cur] = "events changed"
                 elif cur and "the second only adds order" in line:
                     per[cur] = "adds order"
-            if not per:
+            if not per or any(l.startswith("error") for l in r.stderr.splitlines()):
+                # Refused, possibly after giving verdicts for earlier functions.
                 res.append(f"{tag}: refused: {refusal(r.stderr or r.stdout)}")
+            if not per:
                 continue
             if "adds order" in per.values():
                 worse = bad_somewhere(pi, po, sweep.scalar_values(ci))
@@ -201,7 +206,7 @@ def main():
         results = list(ex.map(lambda j: [f"{j[0]}: {l}" for l in j[1]()], todo))
     got = sorted(l for r in results for l in r)
 
-    hard = [l for l in got if any(l.endswith(": " + v) for v in ALWAYS_FAIL)]
+    hard = [l for l in got if l.rsplit(": ", 1)[-1] in ALWAYS_FAIL]
     if a.update:
         if hard:
             print("not written: these always fail\n  " + "\n  ".join(hard))

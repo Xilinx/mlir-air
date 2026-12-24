@@ -53,10 +53,12 @@ air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @div: 
 air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @nest: same order
 air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @nest_disjoint: same order
 air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @wrap: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#1: refused: error: @huge: more than 20000 event instances; the program is too large to instantiate
 air-dependency-canonicalize after air-dependency: host_read_after_drain#2 @shapes: same order
 air-dependency-canonicalize after air-dependency: host_read_after_drain#3 @stride_nesting: same order
 air-dependency-canonicalize after air-dependency: linalg_generic#0 @generic: same order
 air-dependency-canonicalize after air-dependency: loop_tokens#0 @nested_loop_offsets: same order
+air-dependency-canonicalize after air-dependency: loop_tokens#0: refused: error: @branch_in_loop: 'scf.if' (iteration [0]): the branch condition is not known before running (a branch on a runtime value is not supported)
 air-dependency-canonicalize after air-dependency: many_branches_one_buffer#0: refused: error: @f: 'scf.if' (iteration [0, 0]): the branch condition is not known before running (a branch on a runtime value is not supported)
 air-dependency-canonicalize after air-dependency: matmul_nd#0 @forward: same order
 air-dependency-canonicalize after air-dependency: matmul_parallel#0: refused: error: @forward: more than 20000 event instances; the program is too large to instantiate
