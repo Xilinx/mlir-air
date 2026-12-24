@@ -2410,8 +2410,9 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
     consecutive values. When ``src``'s tiles are not that, give ``staging``,
     an L1 buffer of ``src``'s type and at least 64 values per tile: the rows
     are gathered into it first. With ``transpose``, each tile is transposed
-    before it is converted (a block row is a column of the tile in ``src``);
-    the tiles are then always gathered, so ``staging`` is required. Returns a
+    before it is converted (a block row is a column of the tile in ``src``):
+    tile by tile in registers (``aievec.to_bfp16 transpose``, written through
+    the block-vector store FIFO), so ``staging`` is not used. Returns a
     :class:`Token`.
     """
     from air.dialects import arith, vector
@@ -2493,18 +2494,18 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
         return v
 
     contiguous = same(sst[:-1], row_major(grid + rows, 8), grid + rows)
-    if contiguous and not transpose:
+    if transpose:
+        _encode_bfp16_transposed(
+            sbuf, sbase, sst, grid, rows, dbuf, dbase, const, address, row_major
+        )
+        return Token()
+    if contiguous:
         tmem, tbase = _flat_memref(sbuf), sbase
     else:
         if staging is None:
             raise ValueError(
-                "air.api.ops.encode_bfp16: "
-                + (
-                    "transpose= gathers the tiles"
-                    if transpose
-                    else "src's tiles are not 64 consecutive values each"
-                )
-                + "; pass staging= to gather them"
+                "air.api.ops.encode_bfp16: src's tiles are not 64 consecutive "
+                "values each; pass staging= to gather them"
             )
         if not isinstance(staging, Buffer) or staging.space != "L1":
             raise TypeError(
@@ -2595,6 +2596,78 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
         attributes={"blocks": IntegerAttr.get(i64, ntiles)},
     )
     return Token()
+
+
+def _encode_bfp16_transposed(
+    sbuf, sbase, sst, grid, rows, dbuf, dbase, const, address, row_major
+):
+    """encode_bfp16(transpose=True): each tile's 8 rows read into registers,
+    converted transposed by aievec.to_bfp16 and written as the next block of
+    a one-block store stream at its place in ``dbuf``."""
+    from air.dialects import arith, vector
+    from air.dialects.scf import ForOp, yield_
+    from air.ir import (
+        AffineMap,
+        InsertionPoint,
+        IntegerType,
+        MemRefType,
+        Operation,
+        Type,
+        VectorType,
+    )
+    from .types import bfp16ebs8
+
+    smem, dmem = _flat_memref(sbuf), _flat_memref(dbuf)
+    ety = MemRefType(smem.type).element_type
+    pad = arith.ConstantOp(ety, 0.0).result
+    flat1 = AffineMap.get_minor_identity(1, 1)
+    row_ty, tile_ty = VectorType.get([8], ety), VectorType.get([8, 8], ety)
+    ptr = Type.parse("!llvm.ptr")
+    state = VectorType.get([32], IntegerType.get_signless(32))
+    i32 = IntegerType.get_signless(32)
+    block_strides = row_major(grid, bfp16ebs8.block_bytes)
+    row_index = [
+        [(r // row_major(rows, 1)[d]) % rows[d] for d in range(len(rows))]
+        for r in range(8)
+    ]
+
+    def walk(level, terms, at):
+        if level < len(grid):
+            loop = ForOp(const(0), const(grid[level]), const(1))
+            with InsertionPoint(loop.body):
+                iv = loop.induction_variable
+                walk(
+                    level + 1,
+                    terms + [(iv, sst[level])],
+                    at + [(iv, block_strides[level])],
+                )
+                yield_([])
+            return
+        tile = vector.broadcast(tile_ty, pad)
+        for r, ri in enumerate(row_index):
+            off = sum(i * st for i, st in zip(ri, sst[len(grid) : -1]))
+            rv = vector.transfer_read(
+                row_ty,
+                smem,
+                [address(sbase, terms + [(const(1), off)])],
+                flat1,
+                pad,
+                [True],
+            )
+            tile = vector.insert(rv, tile, [], [r])
+        mant, exp = _to_bfp16(tile, transpose=True)
+        st = Operation.create(
+            "aievec.fifo_start",
+            results=[ptr, state, i32],
+            operands=[dmem, address(dbase, at)],
+        )
+        Operation.create(
+            "aievec.fifo_st_push_bfp16",
+            results=[ptr, state, i32],
+            operands=[*st.results, mant, exp],
+        )
+
+    walk(0, [], [])
 
 
 class _Shaped:
