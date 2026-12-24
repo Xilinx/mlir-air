@@ -294,6 +294,7 @@ class MusePrefill:
         gm = next(m for m in GMS if 2 * m >= n)
         self.g, self.gl, self.gd = self.gs[gm], self.gglu[gm], self.gdn[gm]
         self.A, self.C, self.U = self._gemm_bufs(gm)
+        self.packed = {}
         self.rows = [(h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
         self.hchunks = [
             [c for c, (r0, _) in enumerate(chunks) if h0 <= r0 < h0 + gm]
@@ -353,7 +354,9 @@ class MusePrefill:
     def _s_qkv(self, x, j, h):
         r0, t = self.rows[h]
         A = self.A[h]["x"]
-        self._rms_pack(A, x[r0 : r0 + t], t, self.p[j]["n_in"])
+        # packed by the previous layer's _s_post but in the first layer
+        if not self.packed.pop(h, False):
+            self._rms_pack(A, x[r0 : r0 + t], t, self.p[j]["n_in"])
         self.pend[("qgkv", h)] = self._start("qgkv", j, h, A, self._all("qgkv", j))
 
     def _s_attn(self, x, j, h):
@@ -411,15 +414,8 @@ class MusePrefill:
         runs = self.pend.pop(("o", h))
         nko, nno = len(self.wt[j]["o"]), len(self.wt[j]["o"][0])
         cs = [c for npc in range(nno) for c in self._cs(runs, npc, range(nko))]
-        t0 = time.perf_counter()
-        xh = x[r0 : r0 + t]
-        self.lib.post_add(
-            F.ptrs(cs), nko, nno, GN, self.g.NP, t, W.D, p["n_pa"].ctypes.data,
-            W.POST_EPS, xh.ctypes.data, W.D,
-        )  # fmt: skip
-        self._t("host", t0)
         Au = self.A[h]["u"]
-        self._rms_pack(Au, xh, t, p["n_pf"], GKF)
+        self._post_add(cs, nko, nno, x[r0 : r0 + t], t, p["n_pa"], Au, p["n_pf"], GKF)
         self.pend[("gu", h)] = [
             self.gl.start(Au[0], b, (c, None))
             for b, c in zip(self.wt[j]["gu"][0], self.U[h]["glu"])
@@ -448,16 +444,32 @@ class MusePrefill:
         self.pend[("dn", h)] = dn
 
     def _s_post(self, x, j, h):
-        """x += rms(down) * w_post (eps 1e-8)."""
+        """x += rms(down) * w_post (eps 1e-8), and the next layer's input
+        norm packed into its q | gate | k | v GEMM's A (_s_qkv's)."""
         r0, t = self.rows[h]
         runs = self.pend.pop(("dn", h))
         nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
         cs = [c for npc in range(nnd) for c in self._cs(runs, npc, range(nkd))]
-        t0 = time.perf_counter()
-        self.lib.post_add(
-            F.ptrs(cs), nkd, nnd, GN, self.g.NP, t, W.D, self.p[j]["n_po"].ctypes.data,
-            W.POST_EPS, x[r0:].ctypes.data, W.D,
+        nxt = j + 1 < len(self.layers)
+        self._post_add(
+            cs, nkd, nnd, x[r0 : r0 + t], t, self.p[j]["n_po"],
+            *((self.A[h]["x"], self.p[j + 1]["n_in"], GK) if nxt else ()),
         )  # fmt: skip
+        self.packed[h] = nxt
+
+    def _post_add(self, cs, nk, nn, xh, t, w, A=None, wn=None, kp=GK):
+        """xh[:t] += rms(the sum of the C buffers cs) * w (eps 1e-8); with A,
+        also rms(xh) * wn packed into A (K pieces of kp; _rms_pack's), synced:
+        FastFlowLM's add + norm + pack in one pass over the rows."""
+        t0 = time.perf_counter()
+        dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
+        self.lib.post_add(
+            F.ptrs(cs), nk, nn, GN, self.g.NP, t, W.D, w.ctypes.data, W.POST_EPS,
+            xh.ctypes.data, W.D, None if A is None else wn.ctypes.data, W.EPS,
+            self.g.M, kp, len(A or ()), dsts,
+        )  # fmt: skip
+        for a in A or ():
+            a[0].sync(F.TO)
         self._t("host", t0)
 
     def _qk_post(self, j, L, kvb, c, r0, t, qg):

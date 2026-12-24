@@ -61,7 +61,8 @@ def host_lib(out_dir):
     lib.glu_c.argtypes = [_p, _i, _p, _i, _l, _i, _i, _p, _l]
     _f = ctypes.c_float
     lib.rms_pack_a.argtypes = [_p, _l, _i, _i, _i, _p, _f, _i, _i, _p]
-    lib.post_add.argtypes = [_p, _i, _i, _i, _l, _i, _i, _p, _f, _p, _l]
+    lib.post_add.argtypes = [_p, _i, _i, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
+    lib.post_add.argtypes += [_i, _i, _i, _p]
     lib.glu_pack.argtypes = [_p, _i, _p, _i, _l, _i, _i, _i, _i, _p]
     lib.o_gate_pack.argtypes = [_p] + [_i] * 6 + [_p, _i, _i, _i, _p]
     return lib
