@@ -649,9 +649,9 @@ func::CallOp matchCallToCallee(func::CallOp call, func::FuncOp fn) {
 // global has its own address. The copy is in the default memory space, as the
 // cloned function's memrefs are, and is named apart from every symbol of the
 // device and the module, so that the two can be lowered into one symbol table.
-static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
-                                                      memref::GlobalOp global,
-                                                      Operation *user) {
+FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
+                                               memref::GlobalOp global,
+                                               Operation *user) {
   if (!global.getConstant() ||
       !isa_and_present<ElementsAttr>(global.getInitialValueAttr()))
     return user->emitOpError("refers to ")

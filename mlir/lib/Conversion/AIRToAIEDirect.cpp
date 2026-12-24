@@ -72,6 +72,7 @@
 
 #include <deque>
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <set>
 
@@ -915,6 +916,10 @@ struct L2Buf {
   /// of its own that its BD takes and gives back; their number.
   bool sink = false;
   unsigned sinkSubs = 0;
+  /// Used in phases that do not repeat within a run (fills, then drains,
+  /// then fills again ...): per phase, its transfers. Each phase waits on a
+  /// lock the one before it releases; the last releases the first's.
+  SmallVector<int> phases;
   int mem = -1; // memtile column
 };
 
@@ -925,6 +930,8 @@ struct L2Op {
   unsigned first;
   Pattern second;
   int k = 0;
+  /// Its place in the buffer's fills and drains of a run.
+  int pos = 0;
 };
 
 struct L2End {
@@ -1547,12 +1554,14 @@ private:
         map.map(v, r);
       return r;
     };
-    if (auto it = env.find(v); it != env.end()) {
-      if (!b)
-        return Value();
-      return done(arith::ConstantOp::create(
-          *b, v.getLoc(), b->getIntegerAttr(v.getType(), it->second)));
-    }
+    // (a value known here, whatever computes it)
+    if (v.getType().isIntOrIndex())
+      if (auto x = evalIndex(v, env)) {
+        if (!b)
+          return Value();
+        return done(arith::ConstantOp::create(
+            *b, v.getLoc(), b->getIntegerAttr(v.getType(), *x)));
+      }
     if (auto a = dyn_cast<BlockArgument>(v)) {
       Operation *o = a.getOwner()->getParentOp();
       if (o == m.func)
@@ -2311,7 +2320,8 @@ std::optional<std::string> Lowering::analyzeL2() {
       e.fill = fill;
       e.first = in.op;
     }
-    seqs[ek].push_back({it->second, *p, kk});
+    seqs[ek].push_back(
+        {it->second, *p, kk, (int)useSeq[it->second].size() - 1});
     if (in.folded)
       foldedEnds.insert(ek);
     {
@@ -2347,12 +2357,27 @@ std::optional<std::string> Lowering::analyzeL2() {
     size_t round = seq.find('f', f);
     if (round == std::string::npos)
       round = seq.size();
-    if (seq.size() % round)
-      return std::string("memtile buffer used in uneven rounds");
-    for (size_t i = 0; i < seq.size(); ++i)
-      if (seq[i] != seq[i % round])
-        return std::string("memtile buffer used in uneven rounds");
+    bool even = seq.size() % round == 0;
+    for (size_t i = 0; even && i < seq.size(); ++i)
+      even = seq[i] == seq[i % round];
     L2Buf &lb = m.l2bufs[b];
+    if (!even) {
+      // Phases: the runs of fills and of drains, a run ending in drains.
+      if (seq.back() != 'd' || air::getRefeedCount(lb.alloc.getOperation()) > 1)
+        return std::string("memtile buffer used in uneven rounds");
+      for (size_t i = 0; i < seq.size(); ++i)
+        if (!i || seq[i] != seq[i - 1])
+          lb.phases.push_back(1);
+        else
+          ++lb.phases.back();
+      // (what passes between two phases fits a lock)
+      for (size_t i = 0; i < lb.phases.size(); ++i) {
+        int x = lb.phases[i], y = lb.phases[(i + 1) % lb.phases.size()];
+        if (x / std::gcd(x, y) * y > (int)tm.getMaxLockValue())
+          return std::string("memtile buffer used in uneven rounds");
+      }
+      continue;
+    }
     lb.fills = f;
     lb.drains = round - f;
     // Several fills and several drains: the fills in turn, then the drains,
@@ -2392,6 +2417,17 @@ std::optional<std::string> Lowering::analyzeL2() {
         lb.pairs.push_back({e.sub, n / std::max(rounds, 1)});
     }
   }
+  // A phased buffer's op: its phase.
+  for (auto &[ek, seq] : seqs)
+    for (L2Op &o : seq) {
+      L2Buf &lb = m.l2bufs[o.first];
+      if (lb.phases.empty())
+        continue;
+      int at = 0, ph = 0;
+      while (at + lb.phases[ph] <= o.pos)
+        at += lb.phases[ph++];
+      o.k = ph;
+    }
   // A buffer whose alloc counts its sends a fill (air.refeed_count): the
   // sends the program shows, or one send standing for that many.
   for (auto [b, lb] : llvm::enumerate(m.l2bufs)) {
@@ -2419,7 +2455,9 @@ std::optional<std::string> Lowering::analyzeL2() {
   // whose fills pass it along a chain of locks; a counting pair takes
   // them alike)
   auto same = [&](const L2Op &x, const L2Op &y) {
-    if (x.first != y.first || (x.k != y.k && m.l2bufs[x.first].chain) ||
+    if (x.first != y.first ||
+        (x.k != y.k &&
+         (m.l2bufs[x.first].chain || !m.l2bufs[x.first].phases.empty())) ||
         x.second.offset != y.second.offset || x.second.len != y.second.len ||
         x.second.dims.size() != y.second.dims.size())
       return false;
@@ -4767,8 +4805,9 @@ std::optional<std::string> Lowering::place() {
         for (unsigned b : bufs) {
           L2Buf &lb = m.l2bufs[b];
           u.locks +=
-              lb.sink    ? lb.sinkSubs
-              : lb.chain ? lb.fills + 1
+              lb.sink              ? lb.sinkSubs
+              : !lb.phases.empty() ? lb.phases.size()
+              : lb.chain           ? lb.fills + 1
               : lb.drainChain
                   ? lb.drains + 1
                   : 2 * ((lb.fillPairs || lb.drainPairs) ? lb.pairs.size() : 1);
@@ -5161,6 +5200,15 @@ std::string Lowering::emit() {
       l2.push_back(bp);
       continue;
     }
+    if (!lb.phases.empty()) {
+      // (the first phase's lock holds what the last releases into it)
+      int n = lb.phases.size(), last = lb.phases.back(), first = lb.phases[0];
+      int g = std::gcd(last, first);
+      for (int i = 0; i < n; ++i)
+        bp.prod.push_back(lock(t, i ? 0 : last * (first / g)));
+      l2.push_back(bp);
+      continue;
+    }
     if (lb.chain) {
       for (int i = 0; i <= lb.fills; ++i)
         bp.prod.push_back(lock(t, i ? 0 : lb.drains));
@@ -5217,6 +5265,16 @@ std::string Lowering::emit() {
         if (!l)
           l = lock(tile(lb.mem, memRow), 1);
         c.bds.push_back({l, 1, bp.buf, l, 1, o.second});
+      } else if (!lb.phases.empty()) {
+        // Phase p takes, per transfer, its share of what phase p - 1
+        // released, and releases its share of what phase p + 1 takes.
+        int n = lb.phases.size(), p = o.k;
+        int prev = lb.phases[(p + n - 1) % n], cur = lb.phases[p],
+            next = lb.phases[(p + 1) % n];
+        int acq = prev / std::gcd(prev, cur);
+        int rel = next / std::gcd(cur, next);
+        c.bds.push_back(
+            {bp.prod[p], acq, bp.buf, bp.prod[(p + 1) % n], rel, o.second});
       } else if (lb.chain) {
         int f = lb.fills, d = lb.drains;
         if (e.fill)
@@ -5928,6 +5986,41 @@ std::string Lowering::emit() {
       cf::BranchOp::create(b, loc, body);
     else
       AIE::EndOp::create(b, loc);
+  }
+  // A constant global a core reads: the device's copy, in the core's memory
+  // space, as air-to-aie's.
+  if (!emitFailure) {
+    std::string err;
+    ScopedDiagnosticHandler h(ctx, [&](Diagnostic &d) {
+      if (d.getSeverity() != DiagnosticSeverity::Error)
+        return failure();
+      if (err.empty())
+        err = d.str();
+      return success();
+    });
+    SmallVector<memref::GetGlobalOp> reads;
+    dev.walk([&](AIE::CoreOp core) {
+      core.walk([&](memref::GetGlobalOp r) { reads.push_back(r); });
+    });
+    for (memref::GetGlobalOp read : reads) {
+      auto global = module.lookupSymbol<memref::GlobalOp>(read.getNameAttr());
+      FailureOr<memref::GlobalOp> copy =
+          global ? air::copyConstantGlobal(dev, global, read)
+                 : FailureOr<memref::GlobalOp>(failure());
+      if (failed(copy)) {
+        emitFailure = "core global: " +
+                      (err.empty() ? std::string("not a module global") : err);
+        break;
+      }
+      OpBuilder gb(read);
+      Value v = memref::GetGlobalOp::create(gb, read.getLoc(), copy->getType(),
+                                            copy->getSymName());
+      if (v.getType() != read.getType())
+        v = memref::MemorySpaceCastOp::create(gb, read.getLoc(), read.getType(),
+                                              v);
+      read.replaceAllUsesWith(v);
+      read.erase();
+    }
   }
   {
     std::string err;

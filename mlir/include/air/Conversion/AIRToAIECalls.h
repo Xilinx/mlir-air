@@ -18,6 +18,7 @@
 
 #include "aie/Dialect/AIE/IR/AIEDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "llvm/ADT/SmallSet.h"
 
 namespace xilinx {
@@ -48,6 +49,14 @@ lowerSharedL1Buffer(mlir::Value memref,
                     const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, uint64_t &id,
                     AIE::TileOp owner = nullptr,
                     AIE::BufferOp *created = nullptr, bool warn = true);
+
+/// The device's copy of the constant `global`, which `user` in a core reads:
+/// one already there, or a new private constant named apart from the
+/// device's and the module's symbols. Fails, with an error on `user`, when
+/// `global` is not a constant with an initial value.
+mlir::FailureOr<mlir::memref::GlobalOp>
+copyConstantGlobal(AIE::DeviceOp device, mlir::memref::GlobalOp global,
+                   mlir::Operation *user);
 
 /// Outlines the compute regions of the cores in `device` that bind to
 /// nothing per core into functions, one per set of equivalent regions that
