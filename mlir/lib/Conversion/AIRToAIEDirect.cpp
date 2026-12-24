@@ -2761,6 +2761,35 @@ std::optional<std::string> Lowering::analyzeCores() {
               (at.front().second == one[a] ? x : y).chainFirst = true;
             }
         }
+        // The herd's gets and puts on each buffer this tile runs, cascades
+        // aside, in program order. (An op in a block of a branch this tile
+        // does not take is not one.)
+        auto runs = [&](Operation *u) {
+          for (Operation *q = u; q && q != herd; q = q->getParentOp()) {
+            Operation *br = q->getParentOp();
+            if (br &&
+                isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(br))
+              if (auto tb = takenBlock(br, c.env); tb && *tb != q->getBlock())
+                return false;
+          }
+          return true;
+        };
+        std::optional<llvm::DenseMap<Operation *, SmallVector<Operation *>>>
+            moves;
+        auto movesOf = [&](memref::AllocOp a) -> ArrayRef<Operation *> {
+          if (!moves) {
+            moves.emplace();
+            herd.walk([&](air::ChannelInterface g) {
+              if (!isa<air::ChannelGetOp, air::ChannelPutOp>(g) || isCascade(g))
+                return;
+              if (runs(g))
+                (*moves)[allocOf(g.getMemref())].push_back(g);
+            });
+          }
+          auto it = moves->find(a);
+          return it == moves->end() ? ArrayRef<Operation *>()
+                                    : ArrayRef<Operation *>(it->second);
+        };
         for (auto &[k, ri] : c.ringIdx) {
           Ring &r = m.rings[ri];
           // Ops under a branch on data: a run takes one block of the branch.
@@ -3258,38 +3287,20 @@ std::optional<std::string> Lowering::analyzeCores() {
           // A buffer several channels move, in turn: each ring takes it at
           // its own transfers, and the core's uses between them rely on
           // the program's order, as with air-to-aie.
-          // (an op in a block of a branch this tile does not take is not
-          // one)
-          auto runs = [&](Operation *u) {
-            for (Operation *q = u; q && q != herd; q = q->getParentOp()) {
-              Operation *br = q->getParentOp();
-              if (br &&
-                  isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(br))
-                if (auto tb = takenBlock(br, c.env); tb && *tb != q->getBlock())
-                  return false;
-            }
-            return true;
-          };
           auto sharedBuf = [&](memref::AllocOp a) {
             llvm::StringSet<> chans;
-            herd.walk([&](air::ChannelInterface g) {
-              if (isa<air::ChannelGetOp, air::ChannelPutOp>(g) &&
-                  !isCascade(g) && allocOf(g.getMemref()) == a && runs(g))
-                chans.insert(g.getChanName());
-            });
+            for (Operation *g : movesOf(a))
+              chans.insert(cast<air::ChannelInterface>(g).getChanName());
             return chans.size() > 1;
           };
           auto othersInto = [&](memref::AllocOp a) {
             SmallVector<Operation *> gs;
             StringRef own =
                 cast<air::ChannelInterface>(r.ops.front()).getChanName();
-            herd.walk([&](air::ChannelInterface g) {
-              if (!llvm::is_contained(r.ops, g.getOperation()) &&
-                  isa<air::ChannelGetOp, air::ChannelPutOp>(g) &&
-                  g.getChanName() != own && !isCascade(g) &&
-                  allocOf(g.getMemref()) == a && runs(g))
+            for (Operation *g : movesOf(a))
+              if (!llvm::is_contained(r.ops, g) &&
+                  cast<air::ChannelInterface>(g).getChanName() != own)
                 gs.push_back(g);
-            });
             return gs;
           };
           // The uses of each slot, as (block, position) of their top-level op.
@@ -6436,6 +6447,18 @@ std::string Lowering::emit() {
       return (std::to_string(p.col) + (t.isPut ? "m" : "s") +
               std::to_string(p.ch));
     };
+    // Each task's channel, numbered.
+    SmallVector<std::string> chName;
+    SmallVector<unsigned> chOf;
+    {
+      llvm::StringMap<unsigned> num;
+      for (const ShimTask &t : m.tasks) {
+        auto [it, fresh] = num.try_emplace(channelOf(t), chName.size());
+        if (fresh)
+          chName.push_back(it->first().str());
+        chOf.push_back(it->second);
+      }
+    }
     SmallVector<AIEX::DMAConfigureTaskForOp> taskOps(m.tasks.size());
     llvm::BitVector issued(m.tasks.size());
     // Tasks cores start, per arm lock: written and not yet armed (pending),
@@ -6502,7 +6525,7 @@ std::string Lowering::emit() {
     auto emitHost = [&](unsigned ti) {
       ShimTask &t = m.tasks[ti];
       issued.set(ti);
-      std::string ch = channelOf(t);
+      StringRef ch = chName[chOf[ti]];
       // Before the sequence waits on anything, it starts the tasks after
       // this one that can go now: the wait may need their transfers.
       if (!t.after.empty() || inFlight[ch].size() == queueDepth || busy(ch))
@@ -6520,7 +6543,7 @@ std::string Lowering::emit() {
       if (!t.after.empty() || inFlight[ch].size() == queueDepth)
         flush();
       for (unsigned gi : t.after) {
-        auto &gq = inFlight[channelOf(m.tasks[gi])];
+        auto &gq = inFlight[chName[chOf[gi]]];
         auto it = llvm::find(gq, taskOps[gi]);
         if (it == gq.end())
           continue; // already awaited
@@ -6534,7 +6557,7 @@ std::string Lowering::emit() {
             break;
         }
       }
-      auto &q = inFlight[channelOf(t)];
+      auto &q = inFlight[ch];
       if (q.size() == queueDepth) {
         auto oldest = q.front();
         q.pop_front();
@@ -6682,16 +6705,17 @@ std::string Lowering::emit() {
     // sequence that waits first can deadlock: e.g. on its input queue while
     // the cores wait on an output the host has not yet asked for.
     startAhead = [&](unsigned ti) {
-      llvm::StringSet<> held;
-      held.insert(channelOf(m.tasks[ti]));
-      for (unsigned j = ti + 1, e = m.tasks.size(); j < e; ++j) {
+      // (once every channel is held, no later task can go)
+      llvm::BitVector held(chName.size());
+      held.set(chOf[ti]);
+      for (unsigned j = ti + 1, e = m.tasks.size(); j < e && !held.all(); ++j) {
         ShimTask &u = m.tasks[j];
         if (issued[j] || u.phantom)
           continue;
-        std::string uc = channelOf(u);
-        if (u.issueId >= 0 || !u.after.empty() || held.contains(uc) ||
+        StringRef uc = chName[chOf[j]];
+        if (u.issueId >= 0 || !u.after.empty() || held.test(chOf[j]) ||
             inFlight[uc].size() == queueDepth || busy(uc)) {
-          held.insert(uc);
+          held.set(chOf[j]);
           continue;
         }
         emitHost(j);
@@ -6837,9 +6861,12 @@ std::string Lowering::emit() {
   // Kernel calls: declared in the device as external kernels take them.
   SmallVector<func::CallOp> calls;
   dev.walk([&](func::CallOp call) { calls.push_back(call); });
+  llvm::DenseMap<StringAttr, func::FuncOp> fns;
+  for (auto f : dev.getOps<func::FuncOp>())
+    fns[f.getSymNameAttr()] = f;
   for (func::CallOp call : calls) {
     auto core = call->getParentOfType<AIE::CoreOp>();
-    auto fn = dev.lookupSymbol<func::FuncOp>(call.getCallee());
+    func::FuncOp &fn = fns[call.getCalleeAttr().getAttr()];
     if (!fn)
       fn = air::declareExternalCallee(dev, core, call.getCallee(),
                                       call.getCalleeType());
@@ -7307,15 +7334,28 @@ struct AIRToAIEDirectPass
       why = "function-level loop with results";
       return failure();
     }
-    // The device without its runtime sequences.
-    auto hardware = [](AIE::DeviceOp d) {
-      std::string t;
-      llvm::raw_string_ostream os(t);
-      AsmState state(d, OpPrintingFlags().assumeVerified());
-      for (Operation &op : d.getRegion().front())
-        if (!isa<AIE::RuntimeSequenceOp>(op))
-          op.print(os, state);
-      return t;
+    // Whether two devices are alike but for their runtime sequences.
+    auto sameHardware = [](AIE::DeviceOp x, AIE::DeviceOp y) {
+      auto ops = [](AIE::DeviceOp d) {
+        return llvm::make_filter_range(
+            d.getRegion().front(),
+            [](Operation &op) { return !isa<AIE::RuntimeSequenceOp>(op); });
+      };
+      llvm::DenseMap<Value, Value> eq;
+      auto check = [&](Value a, Value b) {
+        return success(a == b || eq.lookup(a) == b);
+      };
+      auto mark = [&](Value a, Value b) { eq[a] = b; };
+      auto xs = ops(x), ys = ops(y);
+      auto xi = xs.begin(), yi = ys.begin();
+      for (; xi != xs.end() && yi != ys.end(); ++xi, ++yi) {
+        if (!OperationEquivalence::isEquivalentTo(
+                &*xi, &*yi, check, mark, OperationEquivalence::IgnoreLocations))
+          return false;
+        for (auto [a, b] : llvm::zip(xi->getResults(), yi->getResults()))
+          mark(a, b);
+      }
+      return xi == xs.end() && yi == ys.end();
     };
     // Which L1 herd operands pass data between cores, from the loop's
     // launch itself: every run must lower them alike.
@@ -7337,7 +7377,7 @@ struct AIRToAIEDirectPass
     });
     AIE::DeviceOp base;
     AIE::RuntimeSequenceOp baseSeq;
-    std::string name, first;
+    std::string name;
     SmallVector<Operation *> baseOps;
     for (int64_t k = *lb; k < *ub; k += *st) {
       IRMapping map;
@@ -7348,6 +7388,20 @@ struct AIRToAIEDirectPass
         map.map(ia, init);
       auto inst = cast<air::LaunchOp>(b.clone(*launch, map));
       specialize(inst);
+      // Iterations after the first, whose hardware must be the first's,
+      // would repeat its warnings; drop them, and the printing of the ops
+      // they are about.
+      MLIRContext *ctx = module.getContext();
+      std::optional<ScopedDiagnosticHandler> quiet;
+      bool printOps = ctx->shouldPrintOpOnDiagnostic();
+      auto restore =
+          llvm::scope_exit([&] { ctx->printOpOnDiagnostic(printOps); });
+      if (base) {
+        ctx->printOpOnDiagnostic(false);
+        quiet.emplace(ctx, [](Diagnostic &d) {
+          return success(d.getSeverity() != DiagnosticSeverity::Error);
+        });
+      }
       Lowering l(module, inst, dev, clOutputElf, clStackSize, clEmitWhileLoop,
                  /*shared=*/true);
       l.reruns = true;
@@ -7371,7 +7425,6 @@ struct AIRToAIEDirectPass
       if (!base) {
         base = d;
         name = n;
-        first = hardware(d);
         base.setSymName(n + "__loop");
         for (Operation &op : base.getRegion().front())
           if (!isa<AIE::RuntimeSequenceOp>(op))
@@ -7380,7 +7433,7 @@ struct AIRToAIEDirectPass
             baseSeq = cast<AIE::RuntimeSequenceOp>(op);
         continue;
       }
-      if (hardware(d) != first) {
+      if (!sameHardware(base, d)) {
         why = "loop iterations lower to different hardware";
         return failure();
       }
