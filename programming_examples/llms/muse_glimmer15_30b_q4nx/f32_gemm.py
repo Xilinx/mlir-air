@@ -74,7 +74,7 @@ def build_gemm(out_dir, M, KP, NP):
     gemm_m<M>.insts.bin: its microkernel generated (gen/g2.py) for the tile
     the example picks, which must be TM x TN, the layout the host packs and
     reads."""
-    out = Path(out_dir)
+    out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     G = gemm_example()
     c = G.Config(M, KP, NP)

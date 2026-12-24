@@ -130,8 +130,10 @@ def main():
             del pf
     ok = True
     if want is not None:
-        ok = out == want[: len(out)]
-        print(f"reference ids {want[: len(out)]}: {'match' if ok else 'DIFFER'}")
+        # the reference's ids cover the first len(want) tokens
+        n = min(len(out), len(want))
+        ok = out[:n] == want[:n]
+        print(f"reference ids {want[:n]}: {'match' if ok else 'DIFFER'}")
         print("PASS!" if ok else "failed.")
     return 0 if ok else 1
 

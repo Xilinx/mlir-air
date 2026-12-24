@@ -472,7 +472,8 @@ def weights(w, layer):
     wd = np.concatenate([t.reshape(NCOL, -1, R, BB) for t in parts], axis=1)
     assert wd.shape[1] == G_DENSE
     nw = np.concatenate([np.asarray(v) for v in w.norms(layer)]).astype(bfloat16)
-    *_, qn, kn = w.attn(layer)
+    qn = w.vec(layer, "self_attn.q_norm.weight")
+    kn = w.vec(layer, "self_attn.k_norm.weight")
     return wd, nw, qn, kn
 
 

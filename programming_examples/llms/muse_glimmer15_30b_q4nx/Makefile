@@ -43,7 +43,10 @@ FUSED_PREFILL_DIR ?= $(FUSED_DIR)
 # absolute, as the recipes run in their build directories; empty opts out
 override FUSED_PREFILL_DIR := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR)))
 export FUSED_PREFILL_DIR
-FUSED_DEP := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR))/attn/manifest.json)
+# the prefill build's last file: fused_build.py writes the attention device, then
+# the GEMMs, the 2048-row one last
+FUSED_DONE := gemm/gemm_m2048.insts.bin
+FUSED_DEP := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR))/$(FUSED_DONE))
 
 .PHONY: compile compile-fused-prefill run prefill-fused verify profile \
 	profile-prefill clean
@@ -55,14 +58,14 @@ compile:
 compile-fused-prefill:
 	$(PYTHON) $(srcdir)/fused_build.py $(FUSED_DIR)
 
-%/attn/manifest.json:
+%/$(FUSED_DONE):
 	$(PYTHON) $(srcdir)/fused_build.py $*
 
 run: $(FUSED_DEP)
 	mkdir -p $(BUILD_DIR) && cd $(BUILD_DIR) && \
 		$(DRIVER) --maxl $(MAXL) --gen $(GEN) --prompt "$(PROMPT)"
 
-prefill-fused: $(FUSED_DIR)/attn/manifest.json
+prefill-fused: $(FUSED_DIR)/$(FUSED_DONE)
 	$(PYTHON) $(srcdir)/prefill.py $(FUSED_DIR) --prompt "$(PROMPT)" \
 		--prompt-len $(LONG_LEN)
 
