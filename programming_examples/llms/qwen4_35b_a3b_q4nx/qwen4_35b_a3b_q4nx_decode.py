@@ -71,7 +71,7 @@ import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
 import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
@@ -79,6 +79,7 @@ from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from air_examples.llms.shared.decode import sigmoid as SIG  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 
 # ---- sizes and the tile map (Qwen3.6's, gdn_layer.py / attn_layer.py)
 R, RB, CB, BB = 4, 32, 256, W.UNIT
@@ -207,7 +208,6 @@ def build_module(waves):
     q8sig = gemv.q8h_step_sig
     bf16u = gemv.bf16_step  # the indexer's projections
     assert NU_HU == 2
-    gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
@@ -675,14 +675,17 @@ def build_module(waves):
                     ]
 
                     def step_core(r):
-                        with herd(f"step{r}", (STEP_COL, 2 + r)) as hs:
+                        with herd(
+                            f"step{r}", (STEP_COL, 2 + r), rounding_mode="downward"
+                        ) as hs:
 
                             @hs.body
                             def _(tx):
                                 p = hs.private()
-                                kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                                si = air.alloc([HD * 32], f32, scope=p)
-                                so = air.alloc([HD * 32], f32, scope=p)
+                                kvq = air.alloc([6 * SLOT], i8, scope=p)
+                                si = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                so = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                gs = GS.Scratch(p)
                                 o = air.alloc([NV * 32], bf16, scope=p)
                                 n = NV * 32
                                 if r < R - 1:
@@ -691,7 +694,7 @@ def build_module(waves):
                                     for hh_ in air.sequential(0, NV):
                                         kvq_ch.get(kvq, indices=[r])
                                         s_in.get(si, indices=[r])
-                                        gstep(si, so, kvq, o, r, hh_)
+                                        GS.gdn_step_h(si, so, kvq, o, r, hh_, gs)
                                         s_out.put(so, indices=[r])
                                     if r == R - 1:
                                         relay[r - 1][:] = o[:]
@@ -1250,7 +1253,7 @@ def compile_kernels():
     )  # noqa: E731
     # the HC core's object for size: its program memory holds both mixers
     common.compile_kernel("hcore", ["-Os"])
-    for k in ("gate", "gdn_prep", "gdn_decode"):
+    for k in ("gate", "gdn_prep"):
         common.compile_kernel(k, act(k))
 
 
