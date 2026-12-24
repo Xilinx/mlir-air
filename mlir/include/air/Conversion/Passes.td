@@ -332,6 +332,41 @@ def AIRToAIE : Pass<"air-to-aie", "ModuleOp"> {
   }];
 }
 
+def AIRToAIEDirect : Pass<"air-to-aie-direct", "ModuleOp"> {
+  let summary = "Lower a placed AIR module straight to an aie.device with its runtime sequence";
+  let constructor = "xilinx::air::createAIRToAIEDirectPass()";
+  let description = [{
+    Builds a model of the program and emits the aie.device and runtime
+    sequence the air-to-aie and NPU stages would give. A module with a
+    construct the pass does not lower is left unchanged and tagged with
+    `air.direct_unsupported`, naming the construct.
+  }];
+  let options = [
+    Option<"clDevice", "device", "std::string", /*default=*/"\"npu2\"",
+           "AIE device to target.">,
+    Option<"clOutputElf", "output-elf", "bool", /*default=*/"false",
+           "Target a full ELF: the runtime sequence is renamed "
+           "<device>_sequence and a device named main runs it.">,
+    Option<"clStackSize", "stack-size", "unsigned", /*default=*/"2048",
+           "Stack size of each core, unless its herd asks for one "
+           "(stack_size).">,
+    Option<"clEmitWhileLoop", "emit-while-loop", "bool", /*default=*/"true",
+           "Run each core's herd body in an endless loop; otherwise once.">,
+    Option<"clCoalesceShimDma", "coalesce-shim-dma", "bool",
+           /*default=*/"false",
+           "Merge consecutive contiguous host transfers of a launch that "
+           "keeps its shim DMA order (air.preserve_shim_dma_order) on one "
+           "subchannel into one.">,
+    Option<"clTraceSize", "trace-size", "unsigned", /*default=*/"0",
+           "Trace the cores and memtiles into a buffer of this many bytes; "
+           "0 traces nothing.">,
+    Option<"clTraceOffset", "trace-offset", "unsigned", /*default=*/"0",
+           "Byte offset of the trace buffer.">,
+    ListOption<"clTraceTiles", "trace-tiles", "std::string",
+          "With trace-size, trace only these core tiles, each col:row.">,
+  ];
+}
+
 def AIRL1BankPlacement : Pass<"air-l1-bank-placement", "ModuleOp"> {
   let summary = "Keep the buffers a kernel accesses together in different L1 banks";
   let constructor = "xilinx::airrt::createAIRL1BankPlacementPass()";

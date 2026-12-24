@@ -298,6 +298,14 @@ static cl::opt<bool> mergeContiguousFeeds(
              "into one task."),
     cl::init(false), cl::cat(airCompilerOptions));
 
+static cl::opt<bool> directLowering(
+    "direct-lowering",
+    cl::desc("Lower the placed AIR module to the aie.device and its runtime "
+             "sequence in one pass (air-to-aie-direct), where it supports the "
+             "program; otherwise take the general path. Also enabled by "
+             "AIR_DIRECT_LOWERING=1."),
+    cl::init(false), cl::cat(airCompilerOptions));
+
 static cl::opt<bool> coalesceShimDma(
     "coalesce-shim-dma",
     cl::desc("Coalesce consecutive contiguous shim DMA transfers on the same "
@@ -1421,35 +1429,20 @@ static LogicalResult runAieCompilation() {
     os << ")";
   }
 
-  OwningOpRef<ModuleOp> aieModule = std::move(placedModule);
-
-  SmallString<256> aieFile(tmpDir);
-  sys::path::append(aieFile, "aie." + airMlirFilename);
-  if (failed(runPassPipeline(airToAiePipeline, aieModule.get())))
-    return failure();
-  if (failed(saveModule(aieModule.get(), aieFile)))
-    return failure();
-
-  if (debugIr)
-    addCheckpoint("AIR to AIE Conversion Complete", "aie.air.mlir");
-
-  // --- NPU path ---
-  // Build shim DMA BD optimization pass
-  std::string shimBdPass;
-  {
-    raw_string_ostream os(shimBdPass);
-    os << "air-opt-shim-dma-bds{device=" << deviceName.getValue();
-    if (!runtimeLoopTilingSizes.empty()) {
-      os << " shim-dma-tile-sizes=";
-      for (size_t i = 0; i < runtimeLoopTilingSizes.size(); ++i) {
-        if (i > 0)
-          os << ",";
-        os << runtimeLoopTilingSizes[i];
-      }
-    }
-    os << "}";
-  }
-
+  SmallString<256> npuFile(tmpDir);
+  sys::path::append(npuFile, "npu." + airMlirFilename);
+  bool directDone = false;
+  // AIR_DIRECT_REPORT=<file>: append whether this call took the direct path,
+  // or why not.
+  auto reportDirect = [&](StringRef what) {
+    const char *f = std::getenv("AIR_DIRECT_REPORT");
+    if (!f)
+      return;
+    std::error_code ec;
+    raw_fd_ostream os(f, ec, sys::fs::OF_Append | sys::fs::OF_Text);
+    if (!ec)
+      os << what << "\n";
+  };
   // Control-packet configuration replaces the PDI loads of an npu2 full ELF.
   bool ctrlPkt = ctrlPktConfigure && outputFormat == OF_elf && !isAIE4;
   if (ctrlPktConfigure && !ctrlPkt) {
@@ -1457,70 +1450,147 @@ static LogicalResult runAieCompilation() {
                     "on an npu2 device.\n";
     return failure();
   }
-
-  // Build airrt-to-npu pass
-  std::string airrtToNpuPass;
-  {
-    raw_string_ostream os(airrtToNpuPass);
-    os << "airrt-to-npu{";
-    os << " trace-size=" << traceSize;
-    os << " trace-offset=" << traceOffset;
-    bool outputElf = (outputFormat == OF_elf);
-    os << " output-elf=" << (outputElf ? "true" : "false");
-    os << " coalesce-shim-dma=" << (coalesceShimDma ? "true" : "false");
-    os << " unroll-feed-loops=" << (unrollFeedLoops ? "true" : "false");
-    os << " merge-contiguous-feeds="
-       << (mergeContiguousFeeds ? "true" : "false");
-    os << "}";
+  // The passes both lowerings' devices take last: the L1 bank placement of
+  // the kernels that ask for it, and the shim inputs made packet routes for
+  // control-packet configuration.
+  std::string devicePostPasses = "air-l1-bank-placement";
+  if (ctrlPkt)
+    devicePostPasses += ",air-ctrl-pkt-shim-sharing{multicast-span=" +
+                        std::to_string(resolvedNumCols) + "}";
+  bool direct = directLowering;
+  if (const char *e = std::getenv("AIR_DIRECT_LOWERING"))
+    direct = direct || StringRef(e) == "1";
+  if (direct) {
+    std::string pipeline =
+        "builtin.module(air-to-aie-direct{device=" + deviceName.getValue() +
+        " output-elf=" + (outputFormat == OF_elf ? "true" : "false") +
+        " emit-while-loop=" + (omitWhileTrueLoop ? "false" : "true") +
+        " coalesce-shim-dma=" + (coalesceShimDma ? "true" : "false") +
+        (traceSize > 0 ? " trace-size=" + std::to_string(traceSize) +
+                             " trace-offset=" + std::to_string(traceOffset)
+                       : std::string()) +
+        (traceSize > 0 && !traceTiles.empty()
+             ? " trace-tiles=" + llvm::join(traceTiles, ",")
+             : std::string()) +
+        (stackSize.getNumOccurrences() > 0
+             ? " stack-size=" + std::to_string(stackSize.getValue())
+             : std::string()) +
+        "})";
+    if (failed(runPassPipeline(pipeline, placedModule.get())))
+      return failure();
+    if (auto why = placedModule.get()->getAttrOfType<StringAttr>(
+            "air.direct_unsupported")) {
+      if (verbose)
+        llvm::outs() << "Direct lowering not applicable: " << why.getValue()
+                     << "\n";
+      reportDirect(why.getValue());
+      placedModule.get()->removeAttr("air.direct_unsupported");
+    } else {
+      SmallString<256> aieFile(tmpDir);
+      sys::path::append(aieFile, "aie." + airMlirFilename);
+      if (failed(saveModule(placedModule.get(), aieFile)))
+        return failure();
+      if (failed(runPassPipeline("builtin.module(" + devicePostPasses + ")",
+                                 placedModule.get())))
+        return failure();
+      if (failed(saveModule(placedModule.get(), npuFile)))
+        return failure();
+      if (failed(writeHostSidecars(placedModule.get())))
+        return failure();
+      directDone = true;
+      reportDirect("direct");
+    }
   }
 
-  std::string npuPipeline;
-  {
-    raw_string_ostream os(npuPipeline);
-    os << "builtin.module(";
-    // No aie-place-tiles here. AIR sets a col hint on every shim
-    // aie.logical_tile (matching the compute-side col), and the
-    // downstream aiecc placer respects those hints — so airrt-to-npu's
-    // LTO-aware getColFromTileValue() reads the same col aiecc will
-    // pick. Calling the placer here too would mean two independent
-    // placement runs (this one + aiecc's), and any drift between them
-    // produces NPU instructions targeting different shim cols than the
-    // cores aiecc actually places. Place once, in aiecc only.
-    os << shimBdPass;
-    os << "," AIR_CANONICALIZE ",cse";
-    os << ",air-to-std";
-    os << ",symbol-dce";
-    os << ",affine-expand-index-ops";
-    os << "," AIR_CANONICALIZE ",cse";
-    // airrt-to-npu re-arms an AIE4 device's finite tile DMA tasks by BD id.
-    if (isAIE4)
-      os << ",aie.device(aie-assign-bd-ids)";
-    os << "," << airrtToNpuPass;
-    os << "," AIR_CANONICALIZE ",cse";
-    os << ",air-l1-bank-placement";
-    if (ctrlPkt)
-      os << ",air-ctrl-pkt-shim-sharing{multicast-span=" << resolvedNumCols
-         << "}";
-    os << ")";
-  }
+  if (!directDone) {
+    OwningOpRef<ModuleOp> aieModule = std::move(placedModule);
 
-  OwningOpRef<ModuleOp> npuModule = std::move(aieModule);
+    SmallString<256> aieFile(tmpDir);
+    sys::path::append(aieFile, "aie." + airMlirFilename);
+    if (failed(runPassPipeline(airToAiePipeline, aieModule.get())))
+      return failure();
+    if (failed(saveModule(aieModule.get(), aieFile)))
+      return failure();
 
-  SmallString<256> npuFile(tmpDir);
-  sys::path::append(npuFile, "npu." + airMlirFilename);
-  if (failed(runPassPipeline(npuPipeline, npuModule.get())))
-    return failure();
-  if (failed(saveModule(npuModule.get(), npuFile)))
-    return failure();
-  if (failed(writeHostSidecars(npuModule.get())))
-    return failure();
+    if (debugIr)
+      addCheckpoint("AIR to AIE Conversion Complete", "aie.air.mlir");
 
-  if (debugIr) {
-    addCheckpoint("NPU Instruction Generation Complete", "npu.air.mlir");
-    dumpPassLog();
-    if (verbose)
-      llvm::outs() << "Pass log written to: " << debugIrDir << "/pass.log\n";
-  }
+    // --- NPU path ---
+    // Build shim DMA BD optimization pass
+    std::string shimBdPass;
+    {
+      raw_string_ostream os(shimBdPass);
+      os << "air-opt-shim-dma-bds{device=" << deviceName.getValue();
+      if (!runtimeLoopTilingSizes.empty()) {
+        os << " shim-dma-tile-sizes=";
+        for (size_t i = 0; i < runtimeLoopTilingSizes.size(); ++i) {
+          if (i > 0)
+            os << ",";
+          os << runtimeLoopTilingSizes[i];
+        }
+      }
+      os << "}";
+    }
+
+    // Build airrt-to-npu pass
+    std::string airrtToNpuPass;
+    {
+      raw_string_ostream os(airrtToNpuPass);
+      os << "airrt-to-npu{";
+      os << " trace-size=" << traceSize;
+      os << " trace-offset=" << traceOffset;
+      bool outputElf = (outputFormat == OF_elf);
+      os << " output-elf=" << (outputElf ? "true" : "false");
+      os << " coalesce-shim-dma=" << (coalesceShimDma ? "true" : "false");
+      os << " unroll-feed-loops=" << (unrollFeedLoops ? "true" : "false");
+      os << " merge-contiguous-feeds="
+         << (mergeContiguousFeeds ? "true" : "false");
+      os << "}";
+    }
+
+    std::string npuPipeline;
+    {
+      raw_string_ostream os(npuPipeline);
+      os << "builtin.module(";
+      // No aie-place-tiles here. AIR sets a col hint on every shim
+      // aie.logical_tile (matching the compute-side col), and the
+      // downstream aiecc placer respects those hints — so airrt-to-npu's
+      // LTO-aware getColFromTileValue() reads the same col aiecc will
+      // pick. Calling the placer here too would mean two independent
+      // placement runs (this one + aiecc's), and any drift between them
+      // produces NPU instructions targeting different shim cols than the
+      // cores aiecc actually places. Place once, in aiecc only.
+      os << shimBdPass;
+      os << "," AIR_CANONICALIZE ",cse";
+      os << ",air-to-std";
+      os << ",symbol-dce";
+      os << ",affine-expand-index-ops";
+      os << "," AIR_CANONICALIZE ",cse";
+      // airrt-to-npu re-arms an AIE4 device's finite tile DMA tasks by BD id.
+      if (isAIE4)
+        os << ",aie.device(aie-assign-bd-ids)";
+      os << "," << airrtToNpuPass;
+      os << "," AIR_CANONICALIZE ",cse";
+      os << "," << devicePostPasses;
+      os << ")";
+    }
+
+    OwningOpRef<ModuleOp> npuModule = std::move(aieModule);
+    if (failed(runPassPipeline(npuPipeline, npuModule.get())))
+      return failure();
+    if (failed(saveModule(npuModule.get(), npuFile)))
+      return failure();
+    if (failed(writeHostSidecars(npuModule.get())))
+      return failure();
+
+    if (debugIr) {
+      addCheckpoint("NPU Instruction Generation Complete", "npu.air.mlir");
+      dumpPassLog();
+      if (verbose)
+        llvm::outs() << "Pass log written to: " << debugIrDir << "/pass.log\n";
+    }
+
+  } // !directDone
 
   // --- Invoke aiecc for backend compilation ---
   std::string xclbinFile;

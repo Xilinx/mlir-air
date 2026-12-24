@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "air/Conversion/AIRToAIECalls.h"
 #include "air/Conversion/AIRToAIESchedulingUtils.h"
 #include "air/Dialect/AIR/AIRDialect.h"
 #include "air/Dialect/AIRRt/AIRRtDialect.h"
@@ -523,7 +524,7 @@ static void toDefaultMemorySpace(func::FuncOp f) {
 // `call` does not prove disjoint from the other memref arguments (different
 // buffers, or both only read). Only the frontend sets it, as __restrict in a C
 // kernel; it stays where every call proves it.
-static void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
+void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
   auto writes = [&](unsigned i) {
     bool r = false, w = false;
     air::getFuncArgAccess(fn, i, r, w);
@@ -558,9 +559,8 @@ static void narrowNoAlias(func::CallOp call, func::FuncOp fn) {
 // A declaration in `device` of the external function `name`, called with
 // `callType`. Memref layouts are dropped: external kernels take bare pointers.
 // LLVM intrinsics (`llvm.*`) are declared as they are.
-static func::FuncOp declareExternalCallee(AIE::DeviceOp device,
-                                          AIE::CoreOp core, StringRef name,
-                                          FunctionType callType) {
+func::FuncOp declareExternalCallee(AIE::DeviceOp device, AIE::CoreOp core,
+                                   StringRef name, FunctionType callType) {
   SmallVector<Type> inputs;
   for (Type t : callType.getInputs()) {
     auto m = dyn_cast<MemRefType>(t);
@@ -595,7 +595,7 @@ static func::FuncOp declareExternalCallee(AIE::DeviceOp device,
 // Casts the operands of `call`, and its results back, where their types
 // differ from `fn`'s in layout or memory space. Returns the call, which is a
 // new one if a result type changed.
-static func::CallOp matchCallToCallee(func::CallOp call, func::FuncOp fn) {
+func::CallOp matchCallToCallee(func::CallOp call, func::FuncOp fn) {
   FunctionType fnType = fn.getFunctionType();
   OpBuilder b(call);
   SmallVector<Value> newOperands;
@@ -649,9 +649,9 @@ static func::CallOp matchCallToCallee(func::CallOp call, func::FuncOp fn) {
 // global has its own address. The copy is in the default memory space, as the
 // cloned function's memrefs are, and is named apart from every symbol of the
 // device and the module, so that the two can be lowered into one symbol table.
-static FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
-                                                      memref::GlobalOp global,
-                                                      Operation *user) {
+FailureOr<memref::GlobalOp> copyConstantGlobal(AIE::DeviceOp device,
+                                               memref::GlobalOp global,
+                                               Operation *user) {
   if (!global.getConstant() ||
       !isa_and_present<ElementsAttr>(global.getInitialValueAttr()))
     return user->emitOpError("refers to ")
@@ -867,7 +867,7 @@ static void setInlining(func::FuncOp rep, ArrayRef<func::CallOp> calls) {
       rep.setArgAttr(i, "llvm.noalias", UnitAttr::get(ctx));
 }
 
-static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
+void shareCoreComputeInDevice(AIE::DeviceOp device, unsigned &shared) {
   SmallVector<ShareCandidate> cands;
   device.walk([&](AIE::CoreOp core) {
     SmallVector<Operation *> ops;
@@ -943,7 +943,7 @@ static void shareInDevice(AIE::DeviceOp device, unsigned &shared) {
 // core, globals copied by `copyConstantGlobal`. The callee is kept a function
 // of its own rather than inlined into the core, so that it is compiled
 // separately from the code around the call.
-static FailureOr<func::FuncOp>
+FailureOr<func::FuncOp>
 cloneDefinedCallee(AIE::DeviceOp device, AIE::CoreOp core, func::FuncOp orig) {
   ModuleOp parentModule = device->getParentOfType<ModuleOp>();
   auto clone = [&](func::FuncOp f) -> FailureOr<func::FuncOp> {
@@ -1959,9 +1959,11 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
 /// \param ownerTile The tile that owns the shared buffer
 /// \param coreOps Set of cores that use the shared buffer
 /// \param alloc The AIR allocation of the buffer, for diagnostics
-static LogicalResult allocateSharedL1BufferLocks(
-    AIE::DeviceOp aie_device, AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
-    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, Operation *alloc) {
+static LogicalResult
+allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
+                            AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
+                            const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
+                            Operation *alloc, bool warn) {
 
   const auto &targetModel = aie_device.getTargetModel();
   bool usesSemaphoreLocks =
@@ -2104,11 +2106,12 @@ static LogicalResult allocateSharedL1BufferLocks(
     // prevent deadlock
     strategy = LockStrategy::Mutex;
     // Emit warning about potential deadlock pattern that was avoided
-    sharedBuffer->emitWarning()
-        << "shared L1 buffer has "
-        << (hasAnyProducer ? "write-only" : "read-only")
-        << " access pattern; using mutex lock to avoid producer/consumer "
-           "deadlock";
+    if (warn)
+      sharedBuffer->emitWarning()
+          << "shared L1 buffer has "
+          << (hasAnyProducer ? "write-only" : "read-only")
+          << " access pattern; using mutex lock to avoid producer/consumer "
+             "deadlock";
     LLVM_DEBUG(llvm::dbgs()
                << "AIRToAIE: Using mutex lock for shared L1 buffer " << bufName
                << " - " << (hasAnyProducer ? "write-only" : "read-only")
@@ -2744,6 +2747,368 @@ static bool repeatsBody(air::SegmentOp body, air::SegmentOp seg) {
   return true;
 }
 
+/// Packet flows from the trace port of every core and memtile in `device`,
+/// or of the cores `traceTiles` lists, to its column's shim DMA S2MM 1, ids
+/// drawn from `nextId`.
+LogicalResult createTracePacketFlows(AIE::DeviceOp device,
+                                     ArrayRef<std::string> traceTiles,
+                                     llvm::function_ref<int()> nextId) {
+  OpBuilder builder(device);
+  const auto &target_model = device.getTargetModel();
+
+  // Collect existing TileOps
+  DenseMap<AIE::TileID, AIE::TileOp> tiles;
+  for (auto tile : device.getOps<AIE::TileOp>()) {
+    int colIndex = tile.colIndex();
+    int rowIndex = tile.rowIndex();
+    tiles[{colIndex, rowIndex}] = tile;
+  }
+
+  // On AIE2 core tiles the only legal switchbox destinations for the
+  // Trace source bundle are FIFO and South (see AIE2TargetModel::
+  // isLegalTileConnection in mlir-aie's AIETargetModel.cpp). When the
+  // South channels of a compute-tile switchbox are already saturated by
+  // circuit-switched data flows (the tile's own outbound DMA flow plus
+  // any passthrough from tiles above it in the same column), the
+  // pathfinder can't route Trace through South, falls back to the
+  // Trace<->DMA0 hardware mux, and ends up generating an
+  // 'aie.packet_rules source=DMA:0' that collides with the circuit
+  // 'aie.connect source=DMA:0' for the local data flow:
+  //   'aie.packet_rules' op packet switched source DMA0 cannot match
+  //   another connect or masterset operation
+  // (regressed by mlir-aie #3139 centroid-ing the data shim onto the
+  // herd column, which concentrates all data flows on a single column
+  // and saturates every south channel of every compute tile in that
+  // column.)
+  //
+  // Estimate the south-bound circuit pressure on each compute tile and
+  // skip trace emission when the pressure would consume every South
+  // channel. Pressure for tile (col, row) = local outbound circuit
+  // flows that exit south + outbound circuit flows from tiles strictly
+  // above (col, row) in the same column (since the pathfinder routes
+  // them straight down through (col, row)'s switchbox).
+  const int southCapacity = 4; // AIE2 compute tile: South ch 0..3
+  DenseMap<int, SmallVector<int>> colToSouthRows;
+  auto getTileLike = [](Value v) -> AIE::TileLike {
+    return dyn_cast_or_null<AIE::TileLike>(v.getDefiningOp());
+  };
+  for (auto flow : device.getOps<AIE::FlowOp>()) {
+    auto srcT = getTileLike(flow.getSource());
+    auto dstT = getTileLike(flow.getDest());
+    if (!srcT || !dstT)
+      continue;
+    if (!srcT.isCoreTile())
+      continue;
+    auto srcCol = srcT.tryGetCol(), srcRow = srcT.tryGetRow();
+    auto dstCol = dstT.tryGetCol(), dstRow = dstT.tryGetRow();
+    if (!srcCol || !srcRow)
+      continue;
+    // Same-column south-bound flow: dst col matches src col, dst row
+    // strictly less than src row. If dst has unknown coords (logical
+    // memtile awaiting placement), assume it lands on the same column
+    // as its consumer core (the herd column) -- which is the typical
+    // post-#3139 placement and the case that triggers the conflict.
+    bool isSouth = false;
+    if (dstCol && dstRow)
+      isSouth = (*dstCol == *srcCol) && (*dstRow < *srcRow);
+    else if (dstT.isMemTile())
+      isSouth = true; // unplaced memtile assumed south of the herd
+    if (!isSouth)
+      continue;
+    colToSouthRows[*srcCol].push_back(*srcRow);
+  }
+  auto southPressureAt = [&](int col, int row) -> int {
+    int pressure = 0;
+    auto it = colToSouthRows.find(col);
+    if (it == colToSouthRows.end())
+      return 0;
+    for (int r : it->second)
+      if (r >= row)
+        ++pressure;
+    return pressure;
+  };
+
+  std::set<std::pair<int, int>> only;
+  for (StringRef spec : traceTiles) {
+    auto [col, row] = spec.split(':');
+    int c, r;
+    if (col.getAsInteger(10, c) || row.getAsInteger(10, r)) {
+      return device.emitError("trace-tiles: expected col:row, got '")
+             << spec << "'";
+    }
+    if (!target_model.isCoreTile(0, r)) {
+      return device.emitError("trace-tiles: ") << spec << " is not a core tile";
+    }
+    only.insert({c, r});
+  }
+  // An unrolled segment's device is merged at this column.
+  int colOffset = 0;
+  if (auto ux = device->getAttrOfType<IntegerAttr>("segment_unroll_x"))
+    colOffset = ux.getInt() * target_model.columns();
+
+  // Create packet flows
+  for (auto srcTile : device.getOps<AIE::TileOp>()) {
+    int srcColIndex = srcTile.colIndex();
+    int srcRowIndex = srcTile.rowIndex();
+    AIE::TileOp destTile;
+    bool listed = only.count({srcColIndex + colOffset, srcRowIndex});
+    if (!only.empty() && !listed)
+      continue;
+
+    if (target_model.isCoreTile(srcColIndex, srcRowIndex) ||
+        target_model.isMemTile(srcColIndex, srcRowIndex)) {
+      if (target_model.isCoreTile(srcColIndex, srcRowIndex) && !listed &&
+          southPressureAt(srcColIndex, srcRowIndex) >= southCapacity)
+        continue;
+      int destColIndex = srcColIndex; // todo: allocation?
+      int destRowIndex = 0;
+      if (!tiles[{destColIndex, destRowIndex}]) {
+        builder.setInsertionPointToStart(device.getBody());
+        destTile = AIE::TileOp::create(builder, builder.getUnknownLoc(),
+                                       destColIndex, destRowIndex);
+        tiles[{destColIndex, destRowIndex}] = destTile;
+      } else {
+        destTile = tiles[{destColIndex, destRowIndex}];
+      }
+      int destChan = 1; // todo: allocation?
+
+      builder.setInsertionPoint(device.getBody()->getTerminator());
+      auto keep_pkt_header = builder.getBoolAttr(true);
+      // Trace packets terminate at shim DMA -> draw from the shim id pool.
+      // assignShimPacketID skips ids already claimed by intra-device flows
+      // placed earlier in this device (latent collision: pre-redesign trace
+      // could reuse an id from the device's intra-device pass).
+      auto pktFlow = AIE::PacketFlowOp::create(
+          builder, builder.getUnknownLoc(), nextId(), keep_pkt_header, nullptr);
+      builder.createBlock(&pktFlow.getPorts());
+      AIE::PacketSourceOp::create(builder, builder.getUnknownLoc(), srcTile,
+                                  AIE::WireBundle::Trace, 0);
+      AIE::PacketDestOp::create(builder, builder.getUnknownLoc(), destTile,
+                                AIE::WireBundle::DMA, destChan);
+      AIE::EndOp::create(builder, builder.getUnknownLoc());
+    }
+  }
+  return success();
+}
+
+/// A buffer in L1 that the cores `coreOps` share: placed on a tile they all
+/// reach, their uses of `memref` replaced by it, and their accesses ordered
+/// with locks.
+LogicalResult lowerSharedL1Buffer(Value memref,
+                                  const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
+                                  uint64_t &sharedBufferId, AIE::TileOp owner,
+                                  AIE::BufferOp *created, bool warn) {
+  // SHARED L1 BUFFER: used by multiple cores/herds.
+  // Allocate a single aie.buffer on one "owner" tile and have all cores
+  // reference it. The downstream mlir-aie compiler will validate that
+  // the tiles are adjacent and can share L1 memory.
+
+  // Find a tile that has legal memory affinity with all other cores.
+  // Use AIE target model's isLegalMemAffinity() to validate placement.
+  //
+  // Owner-tile preference: a core may acquire a lock on a neighbor tile
+  // (UseLockOp inside a CoreOp is unconstrained), but a DMA/BD block
+  // (aie.mem) may ONLY acquire a lock on its OWN tile (UseLockOp under a
+  // MemOp must AccessesLocalLocks -- see AIEDialect UseLockOp::verify).
+  // A shared buffer that is read/written by a channel put/get becomes a DMA
+  // BD on the accessing tile, so that tile's aie.mem will use the buffer's
+  // prod/cons locks -- which are placed on the owner tile. Therefore the
+  // owner tile MUST be a DMA-accessor tile, otherwise the DMA references a
+  // cross-tile lock and verification fails. Try DMA-accessor tiles first.
+  llvm::SmallDenseSet<Value> ownerBufferAliases;
+  air::collectBufferAliases(memref, ownerBufferAliases);
+  auto coreHasDmaAccess = [&](AIE::CoreOp coreOp) {
+    return coreOp
+        .walk([&](Operation *op) {
+          if (!isa<air::ChannelPutOp, air::ChannelGetOp>(op) ||
+              !accessReachableInCore(op))
+            return WalkResult::advance();
+          for (Value operand : op->getOperands())
+            if (ownerBufferAliases.contains(operand))
+              return WalkResult::interrupt();
+          return WalkResult::advance();
+        })
+        .wasInterrupted();
+  };
+  // Partition once (each core walked a single time): DMA-accessor tiles
+  // first, then the rest, preserving relative order.
+  SmallVector<AIE::CoreOp> orderedCandidates, nonDmaCandidates;
+  for (auto coreOp : coreOps) {
+    if (coreHasDmaAccess(coreOp))
+      orderedCandidates.push_back(coreOp);
+    else
+      nonDmaCandidates.push_back(coreOp);
+  }
+  // Tiles whose DMA accesses the buffer: each would need the buffer's
+  // locks on its own tile, so there can be only one. A cascade channel is
+  // the core's own access, not its DMA's.
+  llvm::SmallDenseSet<Operation *> dmaTiles;
+  for (AIE::CoreOp coreOp : coreOps) {
+    bool viaDma = coreOp
+                      .walk([&](air::ChannelInterface chan) {
+                        if (!accessReachableInCore(chan) ||
+                            !ownerBufferAliases.contains(chan.getMemref()))
+                          return WalkResult::advance();
+                        auto decl =
+                            air::getChannelDeclarationThroughSymbol(chan);
+                        if (decl && decl.getChannelType() == "npu_cascade")
+                          return WalkResult::advance();
+                        return WalkResult::interrupt();
+                      })
+                      .wasInterrupted();
+    if (viaDma)
+      dmaTiles.insert(coreOp.getTileOp());
+  }
+  // Within each group, the cores that only read the buffer first: it
+  // goes in a reader's memory, as a buffer one core writes and its
+  // neighbour reads does, also when the writer reads it too (so the
+  // buffers neighbouring cores each fill, a row-split GEMM's halves,
+  // split between their tiles).
+  auto onlyReads = [&](AIE::CoreOp coreOp) {
+    return !coreOp
+                .walk([&](Operation *op) {
+                  if (!accessReachableInCore(op))
+                    return WalkResult::advance();
+                  bool reads = false, writes = false;
+                  air::getOpAccess(op, ownerBufferAliases, reads, writes);
+                  return writes ? WalkResult::interrupt()
+                                : WalkResult::advance();
+                })
+                .wasInterrupted();
+  };
+  std::stable_partition(orderedCandidates.begin(), orderedCandidates.end(),
+                        onlyReads);
+  std::stable_partition(nonDmaCandidates.begin(), nonDmaCandidates.end(),
+                        onlyReads);
+  orderedCandidates.append(nonDmaCandidates.begin(), nonDmaCandidates.end());
+  // A tile the caller has chosen (its DMA moves the buffer): that one only.
+  if (owner)
+    llvm::erase_if(orderedCandidates,
+                   [&](AIE::CoreOp c) { return c.getTileOp() != owner; });
+
+  AIE::TileOp ownerTile = nullptr;
+  for (auto coreOp : orderedCandidates) {
+    AIE::TileOp candidateTile = coreOp.getTileOp();
+    auto aie_device = candidateTile->getParentOfType<AIE::DeviceOp>();
+    const auto &targetModel = aie_device.getTargetModel();
+    int memCol = candidateTile.getCol();
+    int memRow = candidateTile.getRow();
+
+    // Check if this tile has legal memory affinity with all other cores
+    bool validForAll = true;
+    for (auto otherCore : coreOps) {
+      AIE::TileOp otherTile = otherCore.getTileOp();
+      int coreCol = otherTile.getCol();
+      int coreRow = otherTile.getRow();
+      if (!targetModel.isLegalMemAffinity(coreCol, coreRow, memCol, memRow)) {
+        validForAll = false;
+        break;
+      }
+    }
+    if (validForAll) {
+      ownerTile = candidateTile;
+      break;
+    }
+  }
+
+  if (ownerTile && dmaTiles.size() > 1) {
+    auto diag = memref.getDefiningOp()->emitOpError()
+                << "L1 buffer is shared by the cores of one herd and "
+                   "accessed by the DMAs of "
+                << dmaTiles.size()
+                << " tiles; a tile's DMA can only use locks on its own "
+                   "tile, so it cannot be lowered to a shared L1 buffer. "
+                   "Route the data through a channel instead.";
+    return failure();
+  }
+
+  // No tile has memory affinity with all the cores, so there is no single
+  // shared buffer. Splitting it into copies would change what the cores
+  // see.
+  if (!ownerTile) {
+    auto diag = memref.getDefiningOp()->emitOpError()
+                << "L1 buffer is shared by " << coreOps.size()
+                << " cores, but no tile has legal memory affinity with "
+                   "all of them, so it cannot be lowered to a shared L1 "
+                   "buffer. If each core needs its own copy, allocate it "
+                   "inside the herd body; to move data between cores, "
+                   "route it through a channel (tile DMA + stream switch).";
+    AIE::CoreOp firstCore = *coreOps.begin();
+    auto aie_device = firstCore.getTileOp()->getParentOfType<AIE::DeviceOp>();
+    // Whether any core of the device can address a neighbouring core's
+    // memory at all; if none can, no placement helps.
+    auto anyCoreSharesMemory = [](const AIE::AIETargetModel &tm) {
+      for (int c = 0; c < tm.columns(); c++)
+        for (int r = 0; r < tm.rows(); r++) {
+          if (!tm.isCoreTile(c, r))
+            continue;
+          for (auto [dc, dr] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}})
+            if (tm.isValidTile({c + dc, r + dr}) &&
+                tm.isCoreTile(c + dc, r + dr) &&
+                tm.isLegalMemAffinity(c, r, c + dc, r + dr))
+              return true;
+        }
+      return false;
+    };
+    if (aie_device && !anyCoreSharesMemory(aie_device.getTargetModel()))
+      diag << " Note: compute tiles on this target have no load/store "
+              "interface to a neighbouring tile's data memory, so shared "
+              "L1 between cores is not available at any placement.";
+    // Sorted for a deterministic note.
+    SmallVector<std::pair<int, int>> at;
+    for (AIE::CoreOp c : coreOps)
+      at.push_back({c.getTileOp().getCol(), c.getTileOp().getRow()});
+    llvm::sort(at);
+    diag.attachNote() << "cores at: " << [&] {
+      std::string s;
+      llvm::raw_string_ostream os(s);
+      llvm::interleaveComma(at, os, [&](std::pair<int, int> p) {
+        os << "(" << p.first << ", " << p.second << ")";
+      });
+      return s;
+    }();
+    return failure();
+  }
+
+  // Get the memref type for buffer allocation
+  auto memrefTy = llvm::cast<MemRefType>(memref.getType());
+
+  // Create a single shared buffer on the owner tile
+  OpBuilder bufBuilder(ownerTile);
+  Operation *t = ownerTile.getOperation();
+  while (dyn_cast_or_null<AIE::TileOp>(t->getNextNode()))
+    t = t->getNextNode();
+  bufBuilder.setInsertionPointAfter(t);
+
+  AIE::BufferOp sharedBuffer =
+      allocateBufferOp(sharedBufferId, memrefTy, ownerTile,
+                       bufBuilder.getStringAttr("shared_l1"));
+  if (created)
+    *created = sharedBuffer;
+
+  LLVM_DEBUG(llvm::dbgs() << "AIRToAIE: Created shared L1 buffer "
+                          << sharedBuffer.getSymName().value_or("unnamed")
+                          << " on tile(" << ownerTile.getCol() << ", "
+                          << ownerTile.getRow() << ") for " << coreOps.size()
+                          << " cores\n");
+
+  // Replace uses in ALL cores with the SAME shared buffer
+  for (auto coreOp : coreOps) {
+    for (unsigned i = 0; i < memref.getDefiningOp()->getNumResults(); i++) {
+      replaceAllUsesInRegionWith(memref.getDefiningOp()->getResult(i),
+                                 sharedBuffer->getResult(0), coreOp.getBody());
+    }
+  }
+
+  // Allocate producer/consumer locks for shared L1 buffer synchronization
+  auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
+  if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer, ownerTile,
+                                         coreOps, memref.getDefiningOp(),
+                                         warn)))
+    return failure();
+  return success();
+}
+
 LogicalResult createAIEModulesAndOutlineCores(
     ModuleOp module,
     std::vector<std::tuple<AIE::DeviceOp, air::HerdOp,
@@ -3046,211 +3411,7 @@ LogicalResult createAIEModulesAndOutlineCores(
         air::herdBufferHasCrossCoreDependence(*herds.begin(), memref);
 
     if (sharedAcrossHerds || sharedAcrossCores) {
-      // SHARED L1 BUFFER: used by multiple cores/herds.
-      // Allocate a single aie.buffer on one "owner" tile and have all cores
-      // reference it. The downstream mlir-aie compiler will validate that
-      // the tiles are adjacent and can share L1 memory.
-
-      // Find a tile that has legal memory affinity with all other cores.
-      // Use AIE target model's isLegalMemAffinity() to validate placement.
-      //
-      // Owner-tile preference: a core may acquire a lock on a neighbor tile
-      // (UseLockOp inside a CoreOp is unconstrained), but a DMA/BD block
-      // (aie.mem) may ONLY acquire a lock on its OWN tile (UseLockOp under a
-      // MemOp must AccessesLocalLocks -- see AIEDialect UseLockOp::verify).
-      // A shared buffer that is read/written by a channel put/get becomes a DMA
-      // BD on the accessing tile, so that tile's aie.mem will use the buffer's
-      // prod/cons locks -- which are placed on the owner tile. Therefore the
-      // owner tile MUST be a DMA-accessor tile, otherwise the DMA references a
-      // cross-tile lock and verification fails. Try DMA-accessor tiles first.
-      llvm::SmallDenseSet<Value> ownerBufferAliases;
-      air::collectBufferAliases(memref, ownerBufferAliases);
-      auto coreHasDmaAccess = [&](AIE::CoreOp coreOp) {
-        return coreOp
-            .walk([&](Operation *op) {
-              if (!isa<air::ChannelPutOp, air::ChannelGetOp>(op) ||
-                  !accessReachableInCore(op))
-                return WalkResult::advance();
-              for (Value operand : op->getOperands())
-                if (ownerBufferAliases.contains(operand))
-                  return WalkResult::interrupt();
-              return WalkResult::advance();
-            })
-            .wasInterrupted();
-      };
-      // Partition once (each core walked a single time): DMA-accessor tiles
-      // first, then the rest, preserving relative order.
-      SmallVector<AIE::CoreOp> orderedCandidates, nonDmaCandidates;
-      for (auto coreOp : coreOps) {
-        if (coreHasDmaAccess(coreOp))
-          orderedCandidates.push_back(coreOp);
-        else
-          nonDmaCandidates.push_back(coreOp);
-      }
-      // Tiles whose DMA accesses the buffer: each would need the buffer's
-      // locks on its own tile, so there can be only one. A cascade channel is
-      // the core's own access, not its DMA's.
-      llvm::SmallDenseSet<Operation *> dmaTiles;
-      for (AIE::CoreOp coreOp : coreOps) {
-        bool viaDma = coreOp
-                          .walk([&](air::ChannelInterface chan) {
-                            if (!accessReachableInCore(chan) ||
-                                !ownerBufferAliases.contains(chan.getMemref()))
-                              return WalkResult::advance();
-                            auto decl =
-                                air::getChannelDeclarationThroughSymbol(chan);
-                            if (decl && decl.getChannelType() == "npu_cascade")
-                              return WalkResult::advance();
-                            return WalkResult::interrupt();
-                          })
-                          .wasInterrupted();
-        if (viaDma)
-          dmaTiles.insert(coreOp.getTileOp());
-      }
-      // Within each group, the cores that only read the buffer first: it
-      // goes in a reader's memory, as a buffer one core writes and its
-      // neighbour reads does, also when the writer reads it too (so the
-      // buffers neighbouring cores each fill, a row-split GEMM's halves,
-      // split between their tiles).
-      auto onlyReads = [&](AIE::CoreOp coreOp) {
-        return !coreOp
-                    .walk([&](Operation *op) {
-                      if (!accessReachableInCore(op))
-                        return WalkResult::advance();
-                      bool reads = false, writes = false;
-                      air::getOpAccess(op, ownerBufferAliases, reads, writes);
-                      return writes ? WalkResult::interrupt()
-                                    : WalkResult::advance();
-                    })
-                    .wasInterrupted();
-      };
-      std::stable_partition(orderedCandidates.begin(), orderedCandidates.end(),
-                            onlyReads);
-      std::stable_partition(nonDmaCandidates.begin(), nonDmaCandidates.end(),
-                            onlyReads);
-      orderedCandidates.append(nonDmaCandidates.begin(),
-                               nonDmaCandidates.end());
-
-      AIE::TileOp ownerTile = nullptr;
-      for (auto coreOp : orderedCandidates) {
-        AIE::TileOp candidateTile = coreOp.getTileOp();
-        auto aie_device = candidateTile->getParentOfType<AIE::DeviceOp>();
-        const auto &targetModel = aie_device.getTargetModel();
-        int memCol = candidateTile.getCol();
-        int memRow = candidateTile.getRow();
-
-        // Check if this tile has legal memory affinity with all other cores
-        bool validForAll = true;
-        for (auto otherCore : coreOps) {
-          AIE::TileOp otherTile = otherCore.getTileOp();
-          int coreCol = otherTile.getCol();
-          int coreRow = otherTile.getRow();
-          if (!targetModel.isLegalMemAffinity(coreCol, coreRow, memCol,
-                                              memRow)) {
-            validForAll = false;
-            break;
-          }
-        }
-        if (validForAll) {
-          ownerTile = candidateTile;
-          break;
-        }
-      }
-
-      if (ownerTile && dmaTiles.size() > 1) {
-        auto diag = memref.getDefiningOp()->emitOpError()
-                    << "L1 buffer is shared by the cores of one herd and "
-                       "accessed by the DMAs of "
-                    << dmaTiles.size()
-                    << " tiles; a tile's DMA can only use locks on its own "
-                       "tile, so it cannot be lowered to a shared L1 buffer. "
-                       "Route the data through a channel instead.";
-        return failure();
-      }
-
-      // No tile has memory affinity with all the cores, so there is no single
-      // shared buffer. Splitting it into copies would change what the cores
-      // see.
-      if (!ownerTile) {
-        auto diag = memref.getDefiningOp()->emitOpError()
-                    << "L1 buffer is shared by " << coreOps.size()
-                    << " cores, but no tile has legal memory affinity with "
-                       "all of them, so it cannot be lowered to a shared L1 "
-                       "buffer. If each core needs its own copy, allocate it "
-                       "inside the herd body; to move data between cores, "
-                       "route it through a channel (tile DMA + stream switch).";
-        AIE::CoreOp firstCore = *coreOps.begin();
-        auto aie_device =
-            firstCore.getTileOp()->getParentOfType<AIE::DeviceOp>();
-        // Whether any core of the device can address a neighbouring core's
-        // memory at all; if none can, no placement helps.
-        auto anyCoreSharesMemory = [](const AIE::AIETargetModel &tm) {
-          for (int c = 0; c < tm.columns(); c++)
-            for (int r = 0; r < tm.rows(); r++) {
-              if (!tm.isCoreTile(c, r))
-                continue;
-              for (auto [dc, dr] : {std::pair{-1, 0}, {1, 0}, {0, -1}, {0, 1}})
-                if (tm.isValidTile({c + dc, r + dr}) &&
-                    tm.isCoreTile(c + dc, r + dr) &&
-                    tm.isLegalMemAffinity(c, r, c + dc, r + dr))
-                  return true;
-            }
-          return false;
-        };
-        if (aie_device && !anyCoreSharesMemory(aie_device.getTargetModel()))
-          diag << " Note: compute tiles on this target have no load/store "
-                  "interface to a neighbouring tile's data memory, so shared "
-                  "L1 between cores is not available at any placement.";
-        // Sorted for a deterministic note.
-        SmallVector<std::pair<int, int>> at;
-        for (AIE::CoreOp c : coreOps)
-          at.push_back({c.getTileOp().getCol(), c.getTileOp().getRow()});
-        llvm::sort(at);
-        diag.attachNote() << "cores at: " << [&] {
-          std::string s;
-          llvm::raw_string_ostream os(s);
-          llvm::interleaveComma(at, os, [&](std::pair<int, int> p) {
-            os << "(" << p.first << ", " << p.second << ")";
-          });
-          return s;
-        }();
-        return failure();
-      }
-
-      // Get the memref type for buffer allocation
-      auto memrefTy = llvm::cast<MemRefType>(memref.getType());
-
-      // Create a single shared buffer on the owner tile
-      OpBuilder bufBuilder(ownerTile);
-      Operation *t = ownerTile.getOperation();
-      while (dyn_cast_or_null<AIE::TileOp>(t->getNextNode()))
-        t = t->getNextNode();
-      bufBuilder.setInsertionPointAfter(t);
-
-      AIE::BufferOp sharedBuffer =
-          allocateBufferOp(sharedBufferId, memrefTy, ownerTile,
-                           bufBuilder.getStringAttr("shared_l1"));
-
-      LLVM_DEBUG(llvm::dbgs()
-                 << "AIRToAIE: Created shared L1 buffer "
-                 << sharedBuffer.getSymName().value_or("unnamed") << " on tile("
-                 << ownerTile.getCol() << ", " << ownerTile.getRow() << ") for "
-                 << coreOps.size() << " cores\n");
-
-      // Replace uses in ALL cores with the SAME shared buffer
-      for (auto coreOp : coreOps) {
-        for (unsigned i = 0; i < memref.getDefiningOp()->getNumResults(); i++) {
-          replaceAllUsesInRegionWith(memref.getDefiningOp()->getResult(i),
-                                     sharedBuffer->getResult(0),
-                                     coreOp.getBody());
-        }
-      }
-
-      // Allocate producer/consumer locks for shared L1 buffer synchronization
-      auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
-      if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer,
-                                             ownerTile, coreOps,
-                                             memref.getDefiningOp())))
+      if (failed(lowerSharedL1Buffer(memref, coreOps, sharedBufferId)))
         return failure();
     } else {
       // LOCAL L1 BUFFER: Single core uses the memref
@@ -5736,28 +5897,9 @@ static int freeTileLockId(AIE::DeviceOp device, AIE::TileOp tile) {
   return -1;
 }
 
-// What an issuing core is given: two control buffers, their locks, the
-// semaphore the host releases once per armed BD, and a control and a reply
-// packet flow per shim tile it starts transfers on.
-struct DeviceIssueCore {
-  AIE::BufferOp out, in;
-  AIE::LockOp outProd, outCons, inProd, inCons, armed;
-  // Released once the runtime sequence has written the core's on-chip
-  // descriptors (memtile, core tile); `started` records that it was taken.
-  AIE::LockOp ready;
-  AIE::BufferOp started;
-  // An L3 transfer the core starts more than once per run (in a loop, or in
-  // unrolled copies of one): whether this run has taken the host's arm, and
-  // the BD's address as armed.
-  llvm::DenseMap<int64_t, std::pair<AIE::BufferOp, AIE::BufferOp>> reused;
-  int mm2s = -1, s2mm = -1;
-  llvm::DenseMap<Value, std::pair<int, int>> targetPackets;
-};
-
 // Set up `core` to send control packets. A core that only patches on-chip
 // descriptors writes and never reads, so it needs no reply channel.
-static FailureOr<DeviceIssueCore> setUpDeviceIssueCore(AIE::CoreOp core,
-                                                       bool onChip) {
+FailureOr<DeviceIssueCore> setUpDeviceIssueCore(AIE::CoreOp core, bool onChip) {
   auto device = core->getParentOfType<AIE::DeviceOp>();
   auto tile = cast<AIE::TileOp>(core.getTile().getDefiningOp());
   DeviceIssueCore ic;
@@ -5901,10 +6043,10 @@ static void eraseIssue(air::ChannelIssueOp issue) {
 
 // Replace `issue` with the core's side of starting BD `bdId` on MM2S
 // `channel` of a shim tile, through packet `ctrlPkt` and reply `replyPkt`.
-static void lowerDeviceIssue(air::ChannelIssueOp issue, DeviceIssueCore &ic,
-                             int channel, uint32_t bdId, uint32_t ctrlPkt,
-                             uint32_t replyPkt, Type elemType, bool reused,
-                             bool token) {
+void lowerDeviceIssue(air::ChannelIssueOp issue, DeviceIssueCore &ic,
+                      int channel, uint32_t bdId, uint32_t ctrlPkt,
+                      uint32_t replyPkt, Type elemType, bool reused,
+                      bool token) {
   auto device = issue->getParentOfType<AIE::DeviceOp>();
   auto tile = cast<AIE::TileOp>(
       issue->getParentOfType<AIE::CoreOp>().getTile().getDefiningOp());
@@ -5986,7 +6128,11 @@ static void lowerDeviceIssue(air::ChannelIssueOp issue, DeviceIssueCore &ic,
     OpBuilder ab = OpBuilder::atBlockBegin(arm.thenBlock());
     AIE::UseLockOp::create(ab, loc, ic.armed,
                            AIE::LockAction::AcquireGreaterEqual, 1);
-    memref::StoreOp::create(ab, loc, i32(1), taken, ValueRange{idx(0)});
+    // Constants made in the branch, so that they dominate the store.
+    memref::StoreOp::create(
+        ab, loc, arith::ConstantOp::create(ab, loc, ab.getI32IntegerAttr(1)),
+        taken,
+        ValueRange{arith::ConstantIndexOp::create(ab, loc, 0).getResult()});
   } else {
     // Wait for the host to arm the BD, then read its address (words 1-2).
     AIE::UseLockOp::create(b, loc, ic.armed,
@@ -6050,10 +6196,10 @@ static void lowerDeviceIssue(air::ChannelIssueOp issue, DeviceIssueCore &ic,
 // a memtile or core tile, of the layout at (col, row). The core writes the
 // word holding the BD's address: `word` with `issue`'s offset added to the
 // address field. The buffer has a fixed address, so nothing is read back.
-static void lowerOnChipIssue(air::ChannelIssueOp issue, DeviceIssueCore &ic,
-                             int col, int row, AIE::DMAChannelDir dir,
-                             int channel, uint32_t bdId, uint32_t ctrlPkt,
-                             uint32_t word, Type elemType) {
+void lowerOnChipIssue(air::ChannelIssueOp issue, DeviceIssueCore &ic, int col,
+                      int row, AIE::DMAChannelDir dir, int channel,
+                      uint32_t bdId, uint32_t ctrlPkt, uint32_t word,
+                      Type elemType) {
   auto device = issue->getParentOfType<AIE::DeviceOp>();
   auto tile = cast<AIE::TileOp>(
       issue->getParentOfType<AIE::CoreOp>().getTile().getDefiningOp());
@@ -11517,139 +11663,9 @@ public:
   }
 
   void createTracePacketFlow(AIE::DeviceOp device) {
-    OpBuilder builder(device);
-    const auto &target_model = device.getTargetModel();
-
-    // Collect existing TileOps
-    DenseMap<AIE::TileID, AIE::TileOp> tiles;
-    for (auto tile : device.getOps<AIE::TileOp>()) {
-      int colIndex = tile.colIndex();
-      int rowIndex = tile.rowIndex();
-      tiles[{colIndex, rowIndex}] = tile;
-    }
-
-    // On AIE2 core tiles the only legal switchbox destinations for the
-    // Trace source bundle are FIFO and South (see AIE2TargetModel::
-    // isLegalTileConnection in mlir-aie's AIETargetModel.cpp). When the
-    // South channels of a compute-tile switchbox are already saturated by
-    // circuit-switched data flows (the tile's own outbound DMA flow plus
-    // any passthrough from tiles above it in the same column), the
-    // pathfinder can't route Trace through South, falls back to the
-    // Trace<->DMA0 hardware mux, and ends up generating an
-    // 'aie.packet_rules source=DMA:0' that collides with the circuit
-    // 'aie.connect source=DMA:0' for the local data flow:
-    //   'aie.packet_rules' op packet switched source DMA0 cannot match
-    //   another connect or masterset operation
-    // (regressed by mlir-aie #3139 centroid-ing the data shim onto the
-    // herd column, which concentrates all data flows on a single column
-    // and saturates every south channel of every compute tile in that
-    // column.)
-    //
-    // Estimate the south-bound circuit pressure on each compute tile and
-    // skip trace emission when the pressure would consume every South
-    // channel. Pressure for tile (col, row) = local outbound circuit
-    // flows that exit south + outbound circuit flows from tiles strictly
-    // above (col, row) in the same column (since the pathfinder routes
-    // them straight down through (col, row)'s switchbox).
-    const int southCapacity = 4; // AIE2 compute tile: South ch 0..3
-    DenseMap<int, SmallVector<int>> colToSouthRows;
-    auto getTileLike = [](Value v) -> AIE::TileLike {
-      return dyn_cast_or_null<AIE::TileLike>(v.getDefiningOp());
-    };
-    for (auto flow : device.getOps<AIE::FlowOp>()) {
-      auto srcT = getTileLike(flow.getSource());
-      auto dstT = getTileLike(flow.getDest());
-      if (!srcT || !dstT)
-        continue;
-      if (!srcT.isCoreTile())
-        continue;
-      auto srcCol = srcT.tryGetCol(), srcRow = srcT.tryGetRow();
-      auto dstCol = dstT.tryGetCol(), dstRow = dstT.tryGetRow();
-      if (!srcCol || !srcRow)
-        continue;
-      // Same-column south-bound flow: dst col matches src col, dst row
-      // strictly less than src row. If dst has unknown coords (logical
-      // memtile awaiting placement), assume it lands on the same column
-      // as its consumer core (the herd column) -- which is the typical
-      // post-#3139 placement and the case that triggers the conflict.
-      bool isSouth = false;
-      if (dstCol && dstRow)
-        isSouth = (*dstCol == *srcCol) && (*dstRow < *srcRow);
-      else if (dstT.isMemTile())
-        isSouth = true; // unplaced memtile assumed south of the herd
-      if (!isSouth)
-        continue;
-      colToSouthRows[*srcCol].push_back(*srcRow);
-    }
-    auto southPressureAt = [&](int col, int row) -> int {
-      int pressure = 0;
-      auto it = colToSouthRows.find(col);
-      if (it == colToSouthRows.end())
-        return 0;
-      for (int r : it->second)
-        if (r >= row)
-          ++pressure;
-      return pressure;
-    };
-
-    std::set<std::pair<int, int>> only;
-    for (StringRef spec : clTraceTiles) {
-      auto [col, row] = spec.split(':');
-      int c, r;
-      if (col.getAsInteger(10, c) || row.getAsInteger(10, r)) {
-        device.emitError("trace-tiles: expected col:row, got '") << spec << "'";
-        signalPassFailure();
-        return;
-      }
-      if (!target_model.isCoreTile(0, r)) {
-        device.emitError("trace-tiles: ") << spec << " is not a core tile";
-        signalPassFailure();
-        return;
-      }
-      only.insert({c, r});
-    }
-    // An unrolled segment's device is merged at this column.
-    int colOffset = 0;
-    if (auto ux = device->getAttrOfType<IntegerAttr>("segment_unroll_x"))
-      colOffset = ux.getInt() * target_model.columns();
-
-    // Create packet flows
-    for (auto srcTile : device.getOps<AIE::TileOp>()) {
-      int srcColIndex = srcTile.colIndex();
-      int srcRowIndex = srcTile.rowIndex();
-      AIE::TileOp destTile;
-      bool listed = only.count({srcColIndex + colOffset, srcRowIndex});
-      if (!only.empty() && !listed)
-        continue;
-
-      if (target_model.isCoreTile(srcColIndex, srcRowIndex) ||
-          target_model.isMemTile(srcColIndex, srcRowIndex)) {
-        if (target_model.isCoreTile(srcColIndex, srcRowIndex) && !listed &&
-            southPressureAt(srcColIndex, srcRowIndex) >= southCapacity)
-          continue;
-        int destColIndex = srcColIndex; // todo: allocation?
-        int destRowIndex = 0;
-        if (!tiles[{destColIndex, destRowIndex}]) {
-          builder.setInsertionPointToStart(device.getBody());
-          destTile = AIE::TileOp::create(builder, builder.getUnknownLoc(),
-                                         destColIndex, destRowIndex);
-          tiles[{destColIndex, destRowIndex}] = destTile;
-        } else {
-          destTile = tiles[{destColIndex, destRowIndex}];
-        }
-        int destChan = 1; // todo: allocation?
-
-        builder.setInsertionPoint(device.getBody()->getTerminator());
-        auto keep_pkt_header = builder.getBoolAttr(true);
-        // Trace packets terminate at shim DMA -> draw from the shim id pool.
-        // assignShimPacketID skips ids already claimed by intra-device flows
-        // placed earlier in this device (latent collision: pre-redesign trace
-        // could reuse an id from the device's intra-device pass).
-        (void)createPacketFlowOp(
-            builder, assignShimPacketID(), srcTile, AIE::WireBundle::Trace, 0,
-            destTile, AIE::WireBundle::DMA, destChan, keep_pkt_header);
-      }
-    }
+    if (failed(air::createTracePacketFlows(
+            device, clTraceTiles, [&]() { return assignShimPacketID(); })))
+      signalPassFailure();
   }
 
   void runTestPatterns() {
@@ -12676,7 +12692,9 @@ public:
       return;
     }
     unsigned shared = 0;
-    module.walk([&](AIE::DeviceOp device) { shareInDevice(device, shared); });
+    module.walk([&](AIE::DeviceOp device) {
+      shareCoreComputeInDevice(device, shared);
+    });
   }
 
   // Packet-flow id tracking.
