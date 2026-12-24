@@ -492,7 +492,7 @@ def weights(w, layer):
     wqkv = by_column(raw("linear_attn.qkv_proj.weight"), NCB_X)
     wz = by_column(raw("self_attn.gate_proj.weight"), NCB_X)
     wo = by_column(raw("linear_attn.ssm_out_proj.weight"), NCB_O)
-    _, _, _, al, be, conv, norm, a, dt = w.gdn(layer)
+    al, be, conv, norm, a, dt = w.gdn_ssm(layer)
     abw = np.concatenate([al, be]).reshape(2, RB, NCB_X, CB).transpose(0, 2, 3, 1)
     adt = np.concatenate([a, dt]).astype(np.float32).view(bfloat16)
     misc = np.zeros(MISC_LEN, bfloat16)

@@ -119,6 +119,14 @@ class Qwen36Q4nx(q35_weights.Q4nx):
             self.mat(layer, la + "qkv_proj.weight", QKV, D),
             self.mat(layer, "self_attn.gate_proj.weight", NVH * DV, D),
             self.mat(layer, la + "ssm_out_proj.weight", D, NVH * DV),
+            *self.gdn_ssm(layer),
+        )
+
+    def gdn_ssm(self, layer):
+        """gdn()'s (alpha, beta, conv, norm, a, dt_bias): without its three
+        projections, whose dequantization dominates a layer's load."""
+        la = "linear_attn."
+        return (
             self.vec(layer, la + "ssm_alpha_proj.weight").T,
             self.vec(layer, la + "ssm_beta_proj.weight").T,
             self.vec(layer, la + "ssm_conv1d.weight").T,
