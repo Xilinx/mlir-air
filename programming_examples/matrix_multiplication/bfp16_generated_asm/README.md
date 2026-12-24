@@ -33,7 +33,8 @@ group of B on the 4 x 8 herd.
   switches to its next column group j * gm / stag passes after block 0, so the memtiles reload B at different
   passes and a reload hides behind the other columns' compute. An offset column's first and last loads of B serve
   fewer passes than the others; AIR gives each load its own lock count.
-- C leaves through the column's memtile, which reorders the core's blocked tile into rows of a `[N / tn][M][tn]` C.
+- C leaves through the column's memtile, which reorders the core's blocked tile into rows and writes them into a row-major
+  `[M][N]` C.
 
 All of it (tile, number of column blocks, each column's loads and C order) is derived from M, K and N.
 

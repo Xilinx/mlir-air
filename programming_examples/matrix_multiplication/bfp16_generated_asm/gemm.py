@@ -10,7 +10,7 @@ A pass computes an (hm * tm) x (hn * tn) block of C: a row group of A times a co
 B-stationary: each column's B slice (all of K, in nch chunks) stays in its memtile for every row group of its column
 group, so B is read from DDR about once and A once per column group. A row y of cores gets its A from memtile y
 (a ring of na K-step buffers), a column x its B from memtile x; C goes out through the column's memtile, which
-reorders the core's blocked tile into rows of a [N / tn][M][tn] C.
+reorders the core's blocked tile into rows and writes them into a row-major C.
 
 Staggered columns: all columns walk the row groups together (A is broadcast along a row), but the columns are split
 into stag blocks and block j switches to its next column group j * gm / stag passes after block 0. So the memtiles
@@ -25,7 +25,7 @@ nearest even) once per pass.
 
 DDR layouts (the host packs them):
   A: [M / tm][K / tk][m2][k1][m1 2][m0 8][k0 8] bfp16    B: [N / tn][K / tk][n2][k1][n1 2][n0 8][k0 8] bfp16
-  C: [N / tn][M][tn] bf16
+  C: [M][N] bf16
 """
 
 import argparse
@@ -126,8 +126,8 @@ def build(c, kernel_o):
         [c.gn, c.hn, c.kt * c.b_tile], i8, name="B"
     )  # [N / tn][K / tk][tile]
     C = air.tensor(
-        [c.gn, c.hn, c.gm, c.hm * c.c_tile * 2], i8, name="C"
-    )  # [N / tn][M][tn] bf16
+        [c.gm, c.hm * c.tm, c.gn, c.hn, c.tn * 2], i8, name="C"
+    )  # [M][N] bf16
     bch = air.channel("Bin", size=[c.hn, 1], broadcast_shape=[c.hn, c.hm])
     ach = air.channel("Ain", size=[1, c.hm], broadcast_shape=[c.hn, c.hm])
     co = air.channel("Cout", size=[c.hn, c.hm])
@@ -228,7 +228,7 @@ def build(c, kernel_o):
                             for g in air.sequential(c.gn):
                                 for i in air.sequential(c.gm):
                                     cl3.get(
-                                        C[g : g + 1, x : x + 1, i : i + 1, :],
+                                        C[i : i + 1, :, g : g + 1, x : x + 1, :],
                                         indices=[x],
                                     )
                             continue
@@ -236,7 +236,8 @@ def build(c, kernel_o):
                             for v in air.sequential(n):
                                 r = r0 + v
                                 cl3.get(
-                                    C[g : g + 1, x : x + 1, r : r + 1, :], indices=[x]
+                                    C[r : r + 1, :, g : g + 1, x : x + 1, :],
+                                    indices=[x],
                                 )
 
                     with air.herd(
@@ -358,9 +359,7 @@ def main():
         .astype(np.float32)
         .astype(bfloat16)
     )
-    ref = (
-        ref.reshape(a.M, a.N // c.tn, c.tn).transpose(1, 0, 2).copy().view(np.int8)
-    )  # [N/tn][M][tn] bf16 bytes
+    ref = ref.view(np.int8)  # [M][N] bf16 bytes
     from air.backend.xrt_runner import XRTRunner
 
     # AIR double-buffers the cores' A and B (L1 ping-pong); the memtile buffers are the design's own (no L2 ping-pong)
@@ -379,7 +378,7 @@ def main():
                 pack_a(c, A).view(np.int8).reshape(c.M // c.tm, c.kt, c.a_strip),
                 pack_b(c, W).view(np.int8).reshape(c.gn, c.hn, c.kt * c.b_tile),
             ],
-            expected_outputs=[ref.reshape(c.gn, c.hn, c.gm, c.hm * c.c_tile * 2)],
+            expected_outputs=[ref.reshape(c.gm, c.hm * c.tm, c.gn, c.hn, c.tn * 2)],
             rtol=0,
             atol=0,
         )
