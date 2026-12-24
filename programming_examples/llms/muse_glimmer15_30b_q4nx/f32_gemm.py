@@ -1,0 +1,242 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+"""The prefill's GEMMs on the f32-accumulating bfp16 GEMM of
+matrix_multiplication/bfp16_generated_asm (an xclbin and its instructions,
+of one shape M x KP x NP: f32 C in L1, bf16 C out row-major). An
+xclbin, not an ELF: its configuration is loaded once, with the hw context,
+where an aircc ELF writes it again on every run (about 0.7 ms of a 1.2 ms
+GEMM). A weight of any K x N runs
+as pieces, K in KP-deep pieces whose bf16 outputs are summed in float32 on
+the host, N in NP-wide ones (zero-padded past N).
+
+The weights are the bundle's Q4_K blocks, dequantized on the host as the
+cores' dq4k_bfp16 does it (kernels/muse_host.c q4k_pack_b, bit for bit by
+value) into the GEMM's bfp16 B layout, a buffer per piece."""
+
+import ctypes
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+
+import numpy as np
+import pyxrt as xrt
+import torch
+
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[2])
+]
+from air_examples.llms.shared.fused_prefill.engine import Ctx  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+GEMM_DIR = HERE.parents[1] / "matrix_multiplication" / "bfp16_generated_asm"
+SRC = HERE / "kernels" / "muse_host.c"
+DEPS = (SRC, HERE.parents[0] / "shared" / "fused_prefill" / "kernels" / "hostops.c")
+TM, TN, TK = 64, 112, 64
+TO = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
+FROM = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
+_p, _i, _l = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
+
+
+def host_lib(out_dir):
+    """kernels/muse_host.c built into out_dir (rebuilt when a source is newer)."""
+    so = Path(out_dir) / "libmusehost.so"
+    if not so.exists() or so.stat().st_mtime < max(p.stat().st_mtime for p in DEPS):
+        subprocess.run(
+            ["gcc", "-O3", "-march=native", "-ffp-contract=off", "-fno-trapping-math",
+             "-fopenmp", "-shared", "-fPIC", str(SRC), "-o", str(so), "-lm"],
+            check=True,
+        )  # fmt: skip
+    lib = ctypes.CDLL(str(so))
+    lib.q4k_pack_b.argtypes = [_p] + [_i] * 6 + [_p]
+    lib.pack_a_f32.argtypes = [_p, _l, _i, _i, _i, _i, _i, _p]
+    lib.pack_a_bf16.argtypes = [_p, _l, _l, _i, _i, _i, _i, _i, _p]
+    return lib
+
+
+def gemm_example():
+    """matrix_multiplication/bfp16_generated_asm/gemm.py, as a module."""
+    spec = importlib.util.spec_from_file_location("bfp16_gemm", GEMM_DIR / "gemm.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def build_gemm(out_dir, M, KP, NP):
+    """The GEMM of shape (M, KP, NP) into out_dir / gemm_m<M>.xclbin and
+    gemm_m<M>.insts.bin: its microkernel generated (gen/g2.py) for the tile
+    the example picks, which must be TM x TN, the layout the host packs and
+    reads."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    G = gemm_example()
+    c = G.Config(M, KP, NP)
+    assert (c.tm, c.tn, c.tk) == (TM, TN, TK), (c.tm, c.tn, c.tk)
+    work = out / f"work_m{M}"
+    work.mkdir(exist_ok=True)
+    peano = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin" / "clang"
+    subprocess.run(
+        [sys.executable, str(GEMM_DIR / "gen" / "g2.py"), "--m", str(TM), "--k",
+         str(TK), "--n", str(TN), "--half", str(TM * TN // 2), "--max-bundles",
+         "3000", "--sim", "--obj-asm", "gemm_stripe.s"],
+        cwd=work, check=True,
+    )  # fmt: skip
+    subprocess.run(
+        [str(peano), "--target=aie2p-none-unknown-elf", "-c", "gemm_stripe.s", "-o",
+         "kernel.o"],
+        cwd=work, check=True,
+    )  # fmt: skip
+    from air.backend.xrt import XRTBackend
+
+    cwd = Path.cwd()
+    try:
+        os.chdir(work)
+        module = G.build(c, str(work / "kernel.o"), crow=True).build(target="npu2")
+        be = XRTBackend(
+            output_format="xclbin",
+            kernel_name="MLIR_AIE",
+            instance_name="gemm",
+            omit_while_true_loop=False,
+            omit_pingpong="L2",
+        )
+        be.compile(module, output_binary_name="gemm", insts="gemm.insts.bin")
+        be.unload()
+    finally:
+        os.chdir(cwd)
+    for ext in ("xclbin", "insts.bin"):
+        shutil.copy(work / f"gemm.{ext}", out / f"gemm_m{M}.{ext}")
+    return out / f"gemm_m{M}.xclbin"
+
+
+def _poll(r):
+    """A run's end, polled: pyxrt's run.wait holds the GIL for the whole wait,
+    which would stop a worker thread's Python between its C calls."""
+    while True:
+        st = str(r.state())
+        if not ("RUNNING" in st or "QUEUED" in st or "NEW" in st):
+            return st
+        time.sleep(2e-5)
+
+
+class F32Gemm:
+    """The GEMM of shape (M, KP, NP) (build_gemm's xclbin, on its own hw
+    context), its buffers and runs."""
+
+    def __init__(self, xclbin, M, KP, NP, lib):
+        self.M, self.KP, self.NP, self.lib = M, KP, NP, lib
+        xclbin = Path(xclbin)
+        self.ctx = Ctx(xrt.device(0), xclbin)
+        words = np.fromfile(xclbin.with_suffix(".insts.bin"), np.uint32)
+        self.insts = self.ctx.insts(words)[0], words.size
+        self.dev_t, self.n_runs = 0.0, 0
+
+    def bo(self, nbytes, arg):
+        """A buffer of nbytes for argument arg (0 A, 1 B, 2 C) and its bytes."""
+        b = self.ctx.bo(nbytes, arg)
+        return b, np.frombuffer(b.map(), np.uint8, count=nbytes)
+
+    # ---- weights ----
+
+    def weight(self, blocks, K, N):
+        """Q4_K blocks [N / 32, K / 256, 4736] -> the pieces' B buffers
+        [ceil(K / KP)][ceil(N / NP)], zero past K and N."""
+        blocks = np.ascontiguousarray(blocks, np.uint8)
+        nrb, ncb = blocks.shape[:2]
+        kps = -(-K // self.KP)
+        nps = -(-N // self.NP)
+        nbytes = self.NP // TN * self.KP // TK * 8064
+        out = []
+        for kp in range(kps):
+            row = []
+            for npc in range(nps):
+                b, m = self.bo(nbytes, 1)
+                self.lib.q4k_pack_b(
+                    blocks.ctypes.data, nrb, ncb, kp * self.KP, self.KP,
+                    npc * self.NP, self.NP, m.ctypes.data,
+                )  # fmt: skip
+                b.sync(TO)
+                row.append(b)
+            out.append(row)
+        return out
+
+    # ---- activations ----
+
+    def a_bufs(self, n):
+        """n A buffers (one per K piece) of M x KP bfp16."""
+        return [self.bo(self.M * self.KP * 9 // 8, 0) for _ in range(n)]
+
+    def c_bufs(self, n):
+        """n C buffers of M x NP bf16."""
+        out = []
+        for _ in range(n):
+            b, m = self.bo(self.M * self.NP * 2, 2)
+            out.append((b, m.view(np.int16).reshape(self.M, self.NP)))
+        return out
+
+    @staticmethod
+    def rows(c, t, w):
+        """C buffer c's first t rows and w columns, float32 [t, w]."""
+        return bf16_t(c)[:t, :w].float()
+
+    def pack_a(self, x, t, a, k0=0):
+        """Rows [0, t) of x (float32 [>= t, K], rows contiguous) columns
+        [k0, k0 + KP) into A buffer a, zero past t and K; synced."""
+        assert x.dtype == np.float32 and x.strides[1] == 4, (x.dtype, x.strides)
+        self.lib.pack_a_f32(
+            x.ctypes.data, x.strides[0] // 4, x.shape[1], t, self.M, k0, self.KP,
+            a[1].ctypes.data,
+        )  # fmt: skip
+        a[0].sync(TO)
+
+    # ---- runs ----
+
+    def start(self, a, b, c):
+        r = xrt.run(self.ctx.kern)
+        for i, v in enumerate((3, *self.insts, a[0], b, c[0])):
+            r.set_arg(i, v)
+        r.start()
+        return (r, c, time.perf_counter())
+
+    def wait(self, run):
+        r, c, t0 = run
+        st = _poll(r)
+        if "COMPLETED" not in st:
+            raise RuntimeError(f"f32 GEMM run ended in {st}")
+        self.dev_t += time.perf_counter() - t0
+        self.n_runs += 1
+        c[0].sync(FROM)
+        return c[1]
+
+
+def bf16_t(c):
+    """A C buffer's int16 view as a torch bfloat16 tensor (no copy)."""
+    return torch.from_numpy(c).view(torch.bfloat16)
+
+
+def matmul(g, A, x, t, W, K, N, out):
+    """out[:t, :N] (float32) = x[:t, :K] @ W with every piece run in turn and
+    the K pieces summed in float32: a reference driver of one projection.
+    A: g.a_bufs(len(W)); one C buffer per N piece is made here."""
+    cs = g.c_bufs(len(W[0]) * len(W))
+    for kp in range(len(W)):
+        g.pack_a(x, t, A[kp], kp * g.KP)
+    runs = [
+        [
+            g.start(A[kp], W[kp][npc], cs[kp * len(W[0]) + npc])
+            for npc in range(len(W[0]))
+        ]
+        for kp in range(len(W))
+    ]
+    o = torch.from_numpy(out)
+    for npc in range(len(W[0])):
+        n0, n1 = npc * g.NP, min(N, (npc + 1) * g.NP)
+        acc = None
+        for kp in range(len(W)):
+            y = g.rows(g.wait(runs[kp][npc]), t, n1 - n0)
+            acc = y if acc is None else acc + y
+        o[:t, n0:n1] = acc
+    return out

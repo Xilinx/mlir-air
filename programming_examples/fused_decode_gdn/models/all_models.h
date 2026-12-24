@@ -20,12 +20,14 @@
 #define QWEN3_CODER_30B_A3B 18
 #define QWEN3_8_27B 19
 #define HY_MEMORY_30B_A3B 20
+#define MUSE_GLIMMER_1_5_30B 21
 
 #ifndef MODEL_TYPE
 #define MODEL_TYPE QWEN3_5_08B
 #endif
 
 #include "hy-memory-30b-a3b.h"
+#include "muse-glimmer-1.5-30b.h"
 #include "qwen3-coder-30b-a3b.h"
 #include "qwen3.5-0.8b.h"
 #include "qwen3.6-35b-a3b.h"

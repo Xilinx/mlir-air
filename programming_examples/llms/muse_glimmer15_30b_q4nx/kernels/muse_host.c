@@ -1,0 +1,158 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// Host side of Muse Glimmer's prefill on the f32-accumulating bfp16 GEMM
+// (tm 64, tn 112, tk 64; A [M/64][K/64][m2 4][k1 8][m1 2][m0 8][k0 8] and B
+// [N/112][K/64][n2 7][k1 8][n1 2][n0 8][k0 8], each 8 x 8 block as 8 bfp16
+// groups of 8 k, 9 bytes each). The weights are the bundle's Q4_K blocks,
+// dequantized here exactly as the cores' dq4k_bfp16 would dequantize them.
+#include "../../shared/fused_prefill/kernels/hostops.c"
+
+// the packers' threads: memory-bound, all the host's cores (hostops' ops use
+// row_threads(), at most NT)
+#define PACK_THREADS 16
+#define GA_TILE 4608L // 64 x 64 bfp16
+#define GB_TILE 8064L // 112 x 64 bfp16
+
+// f32 -> one bfp16 group, as the AIE2P converts an f32 accumulator: the block
+// exponent from the largest |x|, each mantissa rounded to nearest even, the
+// exponent up by one only if a mantissa leaves [-128, 127].
+static inline void bfp_group_f32(const float *x, uint8_t *dst) {
+  int emax = 0;
+  for (int i = 0; i < 8; i++) {
+    uint32_t u;
+    memcpy(&u, x + i, 4);
+    int e = (u >> 23) & 0xFF;
+    emax = e > emax ? e : emax;
+  }
+  for (int pass = 0; pass < 3; pass++) {
+    // in double: 2^(133 - emax) is past float's range for small groups
+    double sc = ldexp(1.0, 133 - emax);
+    double m[8];
+    int out = 0;
+    for (int i = 0; i < 8; i++) {
+      m[i] = rint((double)x[i] * sc);
+      out |= m[i] > 127.f || m[i] < -128.f;
+    }
+    if (!out || pass == 2) {
+      dst[0] = (uint8_t)emax;
+      for (int i = 0; i < 8; i++)
+        dst[1 + i] = (uint8_t)(int8_t)m[i];
+      return;
+    }
+    emax++;
+  }
+}
+
+static inline float bf_f(uint16_t b) {
+  uint32_t u = (uint32_t)b << 16;
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+// Q4_K blocks [nrb][ncb][4736] (32 output columns by 256 k each, the bundle's
+// layout) -> the B of a GEMM piece: K [k0, k0 + kp), N [n0, n0 + npc) (k0, kp
+// multiples of 256, npc of 112), zero past the weight's K and N. Per element
+//   w = fma(128 + q, S s_j, M m_j - 128 S s_j)
+// in f32 with S s_j, M m_j rounded to bf16, as dq4k_bfp16 computes it, then
+// rounded to bfp16 by bfp_group_f32.
+void q4k_pack_b(const uint8_t *blocks, int nrb, int ncb, int k0, int kp, int n0,
+                int npc, uint8_t *dst) {
+  const int kt = kp / 64;
+  memset(dst, 0, (size_t)npc / 112 * kt * GB_TILE);
+  const int rb0 = n0 / 32, rb1 = (n0 + npc + 31) / 32;
+  const int cb0 = k0 / 256;
+  const int cb1 = (k0 + kp) / 256 < ncb ? (k0 + kp) / 256 : ncb;
+#pragma omp parallel for collapse(2) num_threads(PACK_THREADS) schedule(static)
+  for (int rb = rb0; rb < rb1; rb++)
+    for (int cb = cb0; cb < cb1; cb++) {
+      if (rb >= nrb)
+        continue;
+      const uint8_t *s = blocks + ((long)rb * ncb + cb) * 4736;
+      const uint8_t *q = s + 512;
+      const uint16_t *S = (const uint16_t *)(s + 4608), *Mn = S + 32;
+      for (int nn = 0; nn < 32; nn++) {
+        int n = rb * 32 + nn - n0;
+        if (n < 0 || n >= npc)
+          continue;
+        float sf = bf_f(S[nn]), mf = bf_f(Mn[nn]);
+        for (int g = 0; g < 8; g++) { // 32 k per group
+          float ss = bf_f(f2bf((float)s[g * 32 + nn] * sf));
+          float mm = bf_f(f2bf((float)s[256 + g * 32 + nn] * mf));
+          float c0 = mm - 128.f * ss;
+          for (int k8 = 0; k8 < 4; k8++) {
+            float w[8];
+            int kk = g * 32 + k8 * 8;
+            for (int i = 0; i < 8; i++) {
+              int v = q[(kk + i) * 16 + nn / 2] >> (4 * (nn & 1)) & 15;
+              w[i] = fmaf(128.f + (float)v, ss, c0);
+            }
+            int k = cb * 256 + kk - k0; // within the piece
+            long off =
+                ((long)(n / 112) * kt + k / 64) * GB_TILE +
+                ((((n % 112) / 16 * 8 + (k % 64) / 8) * 2 + (n % 16) / 8) * 8 +
+                 n % 8) *
+                    9;
+            bfp_group_f32(w, dst + off);
+          }
+        }
+      }
+    }
+}
+
+// rows [0, t) of x (f32, row stride ldx, kx columns), columns [k0, k0 + kp),
+// rounded to bf16 and then bfp16 as the GEMM's A ([Mp / 64] row tiles; rows
+// past t and columns past kx zero)
+void pack_a_f32(const float *x, long ldx, int kx, int t, int Mp, int k0, int kp,
+                uint8_t *dst) {
+  const int kt = kp / 64;
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < Mp; r++) {
+    long base = (long)(r / 64) * kt * GA_TILE +
+                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
+    for (int s = 0; s < kt; s++) {
+      uint8_t *d = dst + base + s * GA_TILE;
+      if (r >= t || k0 + s * 64 >= kx) {
+        for (int kb = 0; kb < 8; kb++)
+          memset(d + 144L * kb, 0, 9);
+        continue;
+      }
+      const float *xs = x + r * ldx + k0 + s * 64;
+#ifdef __AVX512F__
+      bfp_row_avx512(xs, 8, d, 144);
+#else
+      for (int kb = 0; kb < 8; kb++) {
+        uint16_t b[8];
+        for (int i = 0; i < 8; i++)
+          b[i] = f2bf(xs[kb * 8 + i]);
+        bfp_group(b, 1, d + 144L * kb);
+      }
+#endif
+    }
+  }
+}
+
+// as pack_a_f32 from bf16 (kx a multiple of 64 for pack_a_f32, of 8 here):
+// element (r, k) at src[r * rs + (k / 128) * ks +
+// k % 128] (rows: rs = ld, ks = 128; bf16 tiles [K / 128][TM][128] of a
+// chunk: rs = 128, ks = TM * 128)
+void pack_a_bf16(const uint16_t *src, long rs, long ks, int kx, int t, int Mp,
+                 int k0, int kp, uint8_t *dst) {
+  const int kt = kp / 64;
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < Mp; r++) {
+    long base = (long)(r / 64) * kt * GA_TILE +
+                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
+    for (int s = 0; s < kt; s++)
+      for (int kb = 0; kb < 8; kb++) {
+        uint8_t *d = dst + base + s * GA_TILE + 144L * kb;
+        if (r >= t || k0 + s * 64 + kb * 8 >= kx) {
+          memset(d, 0, 9);
+          continue;
+        }
+        int k = k0 + s * 64 + kb * 8;
+        bfp_group(src + r * rs + (k / 128) * ks + k % 128, 1, d);
+      }
+  }
+}

@@ -21,6 +21,7 @@ from .q4k import _bf, _f, _limbs_mac, _value
 
 ROWS, COLS, GROUPS = 32, 256, 8
 Q_AT = GROUPS * ROWS  # in i16 words
+BLOCK_BYTES = 8704
 BLOCK_DTYPE = i16
 
 

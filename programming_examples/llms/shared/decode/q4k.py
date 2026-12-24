@@ -24,6 +24,7 @@ from air.api.types import bf16, f32, i4, i8, i16
 ROWS, COLS, GROUPS = 32, 256, 8
 QS, S_AT, M_AT = 256, 2304, 2336  # in i16 words
 BLOCK_WORDS = 2368
+BLOCK_BYTES = 2 * BLOCK_WORDS
 BLOCK_DTYPE = i16
 
 
