@@ -1215,24 +1215,34 @@ def _dominates_here(expr):
     connects back to the DSL. Re-materialising there is correct and cheap: the
     arms are constants, so the second switch is pure and identical.
     """
-    from air.ir import InsertionPoint
+    from air.ir import Block, InsertionPoint
 
     leaves = [leaf for leaf in expr.leaves() if leaf.value is not None]
     if not leaves:
         return True
-    here = InsertionPoint.current.block
+    ip = InsertionPoint.current
     for leaf in leaves:
         owner = leaf.value.owner
-        block = owner if hasattr(owner, "operations") else owner.parent
-        if block is None:
-            continue
-        seen, cursor = False, here
-        while cursor is not None:
+        # A block argument's owner is its block; an op result's is the op.
+        if isinstance(owner, Block):
+            block, defn = owner, None
+        else:
+            defn = owner.operation
+            block = defn.block
+        # Walk up from the insertion point. `anchor` is where it sits in
+        # `cursor`: the op it inserts before (None for the block's end), then
+        # each op whose region holds it. The value dominates if its block is
+        # reached and it is defined before the anchor: a region may be filled
+        # after ops that follow its op, as `otherwise()` is.
+        cursor, anchor, seen = ip.block, ip.ref_operation, False
+        while True:
             if cursor == block:
-                seen = True
+                seen = defn is None or anchor is None or defn.is_before_in_block(anchor)
                 break
-            parent = cursor.owner  # the op the block belongs to
-            cursor = parent.parent.block if parent is not None else None
+            op = cursor.owner.operation
+            if op.parent is None:  # top level: nothing above
+                break
+            cursor, anchor = op.block, op
         if not seen:
             return False
     return True
