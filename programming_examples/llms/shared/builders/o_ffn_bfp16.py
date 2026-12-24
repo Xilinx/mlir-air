@@ -57,8 +57,7 @@ class Shapes:
         self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
         # each gate|up GEMM covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64
         self.gu = bg.Config(seq, emb, hidden, tm=64, tn=128, nch=2)
-        # down runs as nd GEMMs over column groups of its N, each at most 16 passes: longer streamed GEMMs hang
-        # on the device (2048 x 8192 x 3072 does, 2048 x 8192 x 2048 does not)
+        # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
         self.dfull = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
         self.nd = next(
             n
