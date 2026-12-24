@@ -48,17 +48,20 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
 
 
 class Shapes:
-    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size H."""
+    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size `hidden`. The kernel runs the FFN
+    at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
+    SiLU(0) * 0 adds nothing."""
 
     def __init__(self, seq, emb, hidden):
-        self.S, self.E, self.H = seq, emb, hidden
-        assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 2048 == 0
+        self.S, self.E, self.hidden = seq, emb, hidden
+        self.H = H = -(-hidden // 2048) * 2048
+        assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 64 == 0
         assert rmsp_supports(emb)
         self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
         # each gate|up GEMM covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64
-        self.gu = bg.Config(seq, emb, hidden, tm=64, tn=128, nch=2)
+        self.gu = bg.Config(seq, emb, H, tm=64, tn=128, nch=2)
         # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
-        self.dfull = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
+        self.dfull = bg.Config(seq, H, emb, tm=128, tn=64, order="s")
         self.nd = next(
             (
                 n
@@ -70,7 +73,7 @@ class Shapes:
         assert (
             self.nd
         ), f"down GEMM: {self.dfull.gm} row groups need more than 16 passes"
-        self.d = bg.Config(seq, hidden, emb // self.nd, tm=128, tn=64, order="s")
+        self.d = bg.Config(seq, H, emb // self.nd, tm=128, tn=64, order="s")
 
 
 def tensors(sh, packed_attn=False):
@@ -234,9 +237,10 @@ def pack_weights(sh, wo, w_gate, w_up, w_down):
     """Host packing, once per layer: wo [E][E], w_gate / w_up [E][H], w_down [H][E] (x @ W orientation) -> the
     GEMMs' packed B operands (int8 views): wo, wgu0, wgu1 (gate and up columns interleaved per 64, half of H each),
     wd."""
-    f32 = lambda w: np.asarray(w, dtype=np.float32)
-    E, H = sh.E, sh.H
-    g, u = f32(w_gate), f32(w_up)
+    E, H, pad = sh.E, sh.H, sh.H - sh.hidden
+    f32 = lambda w: np.asarray(w, dtype=np.float32)  # noqa: E731
+    g = np.pad(f32(w_gate), ((0, 0), (0, pad)))
+    u = np.pad(f32(w_up), ((0, 0), (0, pad)))
     wgu = []
     for h in range(2):
         cols = slice(h * H // 2, (h + 1) * H // 2)
@@ -251,7 +255,7 @@ def pack_weights(sh, wo, w_gate, w_up, w_down):
         bg.pack_b(sh.o, f32(wo)).view(np.int8).reshape(sh.o.gn, sh.o.hn, -1),
         wgu[0],
         wgu[1],
-        bg.pack_b(sh.dfull, f32(w_down))
+        bg.pack_b(sh.dfull, np.pad(f32(w_down), ((0, pad), (0, 0))))
         .view(np.int8)
         .reshape(sh.dfull.gn, sh.dfull.hn, -1),
     )
