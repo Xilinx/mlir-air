@@ -36,9 +36,18 @@ PS = (
 
 
 def rmsp_fits(emb):
-    """Whether emit_rmsp's core buffers fit L1: the norm weights, 8 bf16 rows, their packed bfp16, the f32 sums of
-    squares and the encoding's staging (29 B per column and 1 KB)."""
+    """Whether emit_rmsp keeps a core's 8 rows whole in L1: the norm weights, 8 bf16 rows, their packed bfp16, the
+    f32 sums of squares and the encoding's staging (29 B per column and 1 KB). Otherwise it takes them in chunks.
+    """
     return emb * 2 + emb * 2 + 8 * emb * 2 + emb // 64 * 8 * 72 + 1024 <= bg.L1_BYTES
+
+
+def rmsp_supports(emb):
+    """Whether emit_rmsp handles an embedding of emb: whole rows, or chunks of emb / 4 columns with a memtile holding
+    half a 64-row tile and the whole tile's packed output (_emit_rmsp_chunked)."""
+    if rmsp_fits(emb):
+        return True
+    return emb % 256 == 0 and 32 * emb * 2 + emb // 64 * 4608 <= bg.MEMTILE_BYTES
 
 
 def kernel_objects(emb):
@@ -267,12 +276,30 @@ def emit_pack(A, P, M, K, kc=256, prefix="pk"):
                             fromc.put(t_out, indices=[tx, ty])
 
 
+def _emit_sum_squares(rows, r, sq, ms, K):
+    """ms = the f32 sum of squares of row r of the bf16 rows ([n][K]): the squares of its two halves added into sq,
+    then sq folded in half while each half stays a whole number of vectors and at least 64 wide, then reduced.
+    """
+    lo = ops.cast(rows[r, 0 : K // 2], f32)
+    hi = ops.cast(rows[r, K // 2 : K], f32)
+    sq[:] = lo * lo + hi * hi
+    n = K // 2
+    while n % 32 == 0 and n // 2 >= 64:
+        n //= 2
+        sq[0:n] = sq[0:n] + sq[n : 2 * n]
+    ms[:] = ops.reduce_add(sq[0:n])
+
+
 def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
     """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X: the mean square in f32, then bf16(bf16(x * rstd) * w)
     with rstd = bf16(1 / sqrt(ms + eps)), as the weighted_rms_norm example. Column x takes the 64-row tile j * 8 + x
     in two halves h; core y gets the 8 rows y * 16 + h * 8 .. (its A rows m2 = y, m1 = h) and packs them in [kt][k1]
-    order, and the memtile scatters its 72 B slots into the A layout.
+    order, and the memtile scatters its 72 B slots into the A layout. Rows too wide for a core's L1 go through
+    _emit_rmsp_chunked.
     """
+    if not rmsp_fits(K):
+        assert rmsp_supports(K), f"RMSNorm + pack: no layout for K = {K}"
+        return _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type)
     KT, S = K // 64, 72
     ct = {"channel_type": l3_type} if l3_type else {}
     inl3 = air.channel(prefix + "InL3", size=[8], **ct)
@@ -345,15 +372,7 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
                             toc.get(t_in, indices=[tx, ty])
                             x = t_in.view_as(bf16, [8, K], vector=32)
                             for r in air.sequential(8):
-                                # sum of squares: the two halves of the row, then halving down to 64 partial sums
-                                lo = ops.cast(x[r, 0 : K // 2], f32)
-                                hi = ops.cast(x[r, K // 2 : K], f32)
-                                sq[:] = lo * lo + hi * hi
-                                n = K // 4
-                                while n >= 64:
-                                    sq[0:n] = sq[0:n] + sq[n : 2 * n]
-                                    n //= 2
-                                ms[:] = ops.reduce_add(sq[0:64])
+                                _emit_sum_squares(x, r, sq, ms, K)
                                 rstd[:] = ops.cast(
                                     ops.rsqrt(ms[:] * (1.0 / K) + 1e-5), bf16
                                 )
@@ -367,6 +386,127 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
                                     staging=stage,
                                 )
                             fromc.put(t_out, indices=[tx, ty])
+
+
+def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
+    """emit_rmsp for rows wider than a core's L1: the memtile holds one half (32 rows) of a column's tile and sends
+    each core its 8 rows twice in NC transfers of 8 * K / NC values: first two whole rows each, for the sums of
+    squares (added in emit_rmsp's order), then a K / NC column chunk of all 8 rows each, to scale and pack. A core
+    receives both passes into one buffer in one loop (a core channel's loops over different buffers are not kept in
+    program order)."""
+    NC = 4  # transfers per pass: two rows each in the first
+    KT, S, kc = K // 64, 72, K // NC
+    KTC = kc // 64
+    ct = {"channel_type": l3_type} if l3_type else {}
+    inl3 = air.channel(prefix + "InL3", size=[8], **ct)
+    outl3 = air.channel(prefix + "OutL3", size=[8])
+    wl3 = air.channel(prefix + "WL3", size=[8], **ct)
+    toc, fromc = air.channel(prefix + "ToCore", size=[8, 4]), air.channel(
+        prefix + "FromCore", size=[8, 4]
+    )
+    wtoc = air.channel(prefix + "WToCore", size=[8, 1], broadcast_shape=[8, 4])
+    # rows of a 64-row tile in (h, y, r) order: row y * 16 + h * 8 + r
+    Xv = X.reshape(M // 64, 4, 2, 8, K)
+    with air.segment(name=prefix + "_seg") as seg:
+
+        @seg.body
+        def _():
+            l2in = [
+                air.alloc([32, K], bf16, scope=seg.private(), column=x)
+                for x in range(8)
+            ]
+            l2out = [
+                air.alloc([KT, 4, 8, 2, S], i8, scope=seg.private(), column=x)
+                for x in range(8)
+            ]
+            l2w = [
+                air.alloc([K], bf16, scope=seg.private(), column=x) for x in range(8)
+            ]
+            # DDR side: one transfer per tile and direction; the memtile takes a tile's input as its two halves
+            for x in range(8):
+                wl3.put(W, indices=[x])
+            for j in air.sequential(M // 512):
+                for x in range(8):
+                    t = j * 8 + x
+                    inl3.put(
+                        Xv[t : t + 1, :, :, :, :].transpose(0, 2, 1, 3, 4), indices=[x]
+                    )
+                for x in range(8):
+                    o = (j * 8 + x) * KT * STRIP
+                    outl3.get(P[o : o + KT * STRIP], indices=[x])
+            # memtile side. One loop over the halves: sibling loops of different transfers on one memtile channel
+            # are not kept in program order.
+            for x in range(8):
+                wl3.get(l2w[x], indices=[x])
+                wtoc.put(l2w[x], indices=[x, 0])
+            for j in air.sequential(M // 512):
+                for x in range(8):
+                    for hh in air.sequential(2):
+                        inl3.get(l2in[x], indices=[x])
+                        for y in range(4):
+                            rows = l2in[x][y * 8 : y * 8 + 8, :]
+                            toc.put(rows, indices=[x, y])  # whole rows
+                            for c in air.sequential(NC):
+                                toc.put(
+                                    l2in[x][y * 8 : y * 8 + 8, c * kc : c * kc + kc],
+                                    indices=[x, y],
+                                )
+                        for y in range(4):
+                            for c in air.sequential(NC):
+                                fromc.get(
+                                    l2out[x][
+                                        c * KTC : c * KTC + KTC, y, :, hh : hh + 1, :
+                                    ],
+                                    indices=[x, y],
+                                )
+                    outl3.put(l2out[x], indices=[x])
+            with air.herd(
+                [range(8), range(4)], name=prefix + "_herd", shape=(8, 4)
+            ) as h:
+
+                @h.body
+                def _(tx, ty):
+                    p = h.private()
+                    w1 = air.alloc([K], bf16, scope=p, vector=32)
+                    wtoc.get(w1, indices=[tx, ty])
+                    sq = air.alloc([K // 2], f32, scope=p, vector=16)
+                    ms = air.alloc([1], f32, scope=p)
+                    rstd = air.alloc([8], bf16, scope=p)
+                    stage = air.alloc([8 * 64], bf16, scope=p)
+                    for j in air.sequential(M // 512):
+                        for hh in air.sequential(2):
+                            for it in air.sequential(2 * NC):
+                                t_in = air.alloc([8 * kc * 2], i8, scope=p)
+                                t_out = air.alloc([KTC * 8 * S], i8, scope=p)
+                                toc.get(t_in, indices=[tx, ty])
+                                with ops.branch(it < NC) as first:
+                                    # rows 2 it, 2 it + 1
+                                    two = t_in.view_as(bf16, [2, K], vector=32)
+                                    for rr in air.sequential(2):
+                                        _emit_sum_squares(two, rr, sq, ms, K)
+                                        rstd[it * 2 + rr : it * 2 + rr + 1] = ops.cast(
+                                            ops.rsqrt(ms[:] * (1.0 / K) + 1e-5), bf16
+                                        )
+                                with first.otherwise():
+                                    c = it - NC
+                                    x = t_in.view_as(bf16, [8, kc], vector=32)
+                                    for r in air.sequential(8):
+                                        x[r, :] = (
+                                            x[r, :]
+                                            * rstd[r : r + 1]
+                                            * w1[c * kc : c * kc + kc]
+                                        )
+                                    rows = t_in.view_as(bf16, [8, KTC * 8, 8])
+                                    blocks = t_out.view_as(bfp16ebs8, [KTC * 8])
+                                    for kt in air.sequential(KTC):
+                                        ops.encode_bfp16(
+                                            rows[:, kt * 8 : kt * 8 + 8, :].transpose(
+                                                1, 0, 2
+                                            ),
+                                            blocks[kt * 8 : kt * 8 + 8],
+                                            staging=stage,
+                                        )
+                                    fromc.put(t_out, indices=[tx, ty])
 
 
 def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):

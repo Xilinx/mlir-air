@@ -35,7 +35,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     emit_rmsp,
     emit_rope,
     externs,
-    rmsp_fits,
+    rmsp_supports,
 )
 
 
@@ -46,7 +46,7 @@ class Shapes:
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
         self.N = self.NQ + 2 * self.NKV
-        assert hd == 64 and seq % 512 == 0 and emb % 64 == 0 and rmsp_fits(emb)
+        assert hd == 64 and seq % 512 == 0 and emb % 64 == 0 and rmsp_supports(emb)
         self.g = bg.Config(seq, emb, self.N, tm=64, tn=128, nch=3)
 
 

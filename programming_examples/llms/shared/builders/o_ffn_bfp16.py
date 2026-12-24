@@ -41,7 +41,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     emit_pack,
     emit_rmsp,
     externs,
-    rmsp_fits,
+    rmsp_supports,
     swiglu_epilogue,
     kernel_objects,  # noqa: F401 (the callers build the objects through this module)
 )
@@ -53,7 +53,7 @@ class Shapes:
     def __init__(self, seq, emb, hidden):
         self.S, self.E, self.H = seq, emb, hidden
         assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 2048 == 0
-        assert rmsp_fits(emb)
+        assert rmsp_supports(emb)
         self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
         # each gate|up GEMM covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64
         self.gu = bg.Config(seq, emb, hidden, tm=64, tn=128, nch=2)
