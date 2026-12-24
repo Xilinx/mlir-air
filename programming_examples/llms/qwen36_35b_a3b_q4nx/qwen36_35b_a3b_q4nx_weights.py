@@ -146,8 +146,15 @@ class Qwen36Q4nx(q35_weights.Q4nx):
             self.mat(layer, sa + "k_proj.weight", NKV * DH, D),
             self.mat(layer, sa + "v_proj.weight", NKV * DH, D),
             self.mat(layer, sa + "o_proj.weight", D, NQ * DH),
-            self.vec(layer, sa + "q_norm.weight"),
-            self.vec(layer, sa + "k_norm.weight"),
+            *self.attn_norms(layer),
+        )
+
+    def attn_norms(self, layer):
+        """attn()'s (q_norm, k_norm): without its projections, whose
+        dequantization dominates a layer's load."""
+        sa = "self_attn."
+        return self.vec(layer, sa + "q_norm.weight"), self.vec(
+            layer, sa + "k_norm.weight"
         )
 
     def norms(self, layer):

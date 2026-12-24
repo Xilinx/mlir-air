@@ -979,8 +979,7 @@ class Q4Decoder(DL.Decoder):
             M[i] = misc_row(w, l)
             hcr[i] = hc_records(w, l)
             if W.is_attention(l):
-                attn = w.attn(l)
-                self.qkn.append((attn[5], attn[6]))
+                self.qkn.append(w.attn_norms(l))
                 iqn, ikn = (np.asarray(t, np.float32) for t in w.indexer(l)[2:])
                 self.idx_n.append((iqn, ikn))
             else:
