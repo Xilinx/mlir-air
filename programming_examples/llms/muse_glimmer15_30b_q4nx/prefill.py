@@ -175,7 +175,6 @@ class MusePrefill:
         nq = 2 * DQ + 2 * W.NKV * W.DH
         self.qg = np.zeros((MAX_LEN, nq), bfloat16)
         self.ob = np.zeros((MAX_LEN, W.D), bfloat16)
-        self.y = np.zeros((MAX_LEN, W.I), np.float32)
         self.otile = np.zeros((1, DQ // D.TK, D.M, D.TK), np.uint16)
         self.bufs = {}
 
@@ -336,6 +335,9 @@ class MusePrefill:
         if h == 0:
             self.kv[j] = ([], [])
         t0 = time.perf_counter()
+        # the half's K and V at once, then each chunk's q and attention
+        R0, th = self.rows[h]
+        self._kv_post(j, L, kvb, R0, th, self.qg[R0 : R0 + th])
         att = []
         for c in self.hchunks[h]:
             r0, tc = self.chunks[c]
@@ -351,6 +353,11 @@ class MusePrefill:
             r0, tc = self.chunks[c]
             parts = self.at.attn_wait(att)
             t0 = time.perf_counter()
+            ch = att[1]
+            if "o_all" in ch:
+                # every group's o in one buffer: all heads at once
+                om = ch["o_all"]
+                parts = [dict(om=om, g=parts[0]["g"])]
             self._o_gate(parts, tc, self.qg[r0 : r0 + tc])
             for kp, a in enumerate(Ao):
                 self.lib.pack_a_bf16(
@@ -389,22 +396,23 @@ class MusePrefill:
         runs = self.pend.pop(("gu", h))
         nk, nn = len(self.wt[j]["gu"]), len(self.wt[j]["gu"][0])
         nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
-        yh = self.y[r0 : r0 + t]
         Ai, dn, ready = self.A[h]["i"], {}, 0
+        dsts = (ctypes.c_void_p * len(Ai))(*[a[1].ctypes.data for a in Ai])
         for i in range(nn // 2):
             c0 = i * GN
             w_ = min(GN, W.I - c0)
             u = self._cs(runs, i, range(nk))
             gl = self._cs(runs, i + nn // 2, range(nk))
             t0 = time.perf_counter()
-            self.lib.glu_c(
-                F.ptrs(u), len(u), F.ptrs(gl), len(gl), self.g.NP, t, w_,
-                yh[:, c0:].ctypes.data, W.I,
+            # the GLU straight into the down GEMM's A
+            self.lib.glu_pack(
+                F.ptrs(u), len(u), F.ptrs(gl), len(gl), self.g.NP, t, w_, c0, GK,
+                dsts,
             )  # fmt: skip
             self._t("glu", t0)
             done = c0 + w_
             while ready < nkd and ((ready + 1) * GK <= done or done == W.I):
-                self._pack(Ai[ready : ready + 1], yh[:, ready * GK :], t)
+                Ai[ready][0].sync(F.TO)
                 dn.update(self._start("dn", j, h, Ai, ((ready, n) for n in range(nnd))))
                 ready += 1
         self.pend[("dn", h)] = dn
@@ -437,16 +445,26 @@ class MusePrefill:
 
     def _qk_post(self, j, L, kvb, c, r0, t, qg):
         """q (normed, roped but on a full layer) into chunk c's attention q
-        buffers; K (normed, roped likewise) and V into the layer's records and
-        the kept rows."""
+        buffers."""
         DH, p = W.DH, self.p[j]
         rope = None
         if not W.is_full(L):
             rope = (self.cs[r0 : r0 + t], self.sn[r0 : r0 + t], DH)
         at = self.at
         ch = at.attn_chunk(kvb["op"], c)
+        if "q_all" in ch:
+            # the groups' q in one buffer, heads in order: all heads at once
+            if getattr(self, "q16", None) is None:
+                self.q16 = np.zeros((W.NQ, D.M, DH), bfloat16)
+            H.head_post(
+                qg, t, 0, W.NQ, DH, None, p["qn"], W.EPS, rope, 1.0, self.q16,
+                D.M * DH, DH,
+            )  # fmt: skip
+            if t < D.M:
+                self.q16[:, t:] = 0
+            H.q_bfp(self.q16, ch["parts"][0]["g"].lkp, ch["q_all"])
         h0 = 0
-        for part in ch["parts"]:
+        for part in ch["parts"] if "q_all" not in ch else ():
             hg = part["hg"]
             qm = at.q_stage(part)
             H.head_post(
@@ -457,6 +475,14 @@ class MusePrefill:
                 qm[:, t:] = 0
             at.q_write(part, qm)
             h0 += hg
+
+    def _kv_post(self, j, L, kvb, r0, t, qg):
+        """K (normed, roped but on a full layer) and V of rows [r0, r0 + t)
+        into the layer's records and the kept rows."""
+        DH, p = W.DH, self.p[j]
+        rope = None
+        if not W.is_full(L):
+            rope = (self.cs[r0 : r0 + t], self.sn[r0 : r0 + t], DH)
         # k and v follow q | gate in the GEMM's output
         nkv, k0 = W.NKV * DH, 2 * DQ
         kb = np.empty((t, nkv), bfloat16)
@@ -468,7 +494,7 @@ class MusePrefill:
         self.kv[j][0].append(kb)
         self.kv[j][1].append(vb)
         # each group reads its q heads' KV head (kv_bo(op, KV_HEADS))
-        at.kv_append(kvb, r0, kb.reshape(t, W.NKV, DH), vb.reshape(t, W.NKV, DH))
+        self.at.kv_append(kvb, r0, kb.reshape(t, W.NKV, DH), vb.reshape(t, W.NKV, DH))
 
 
 def main():

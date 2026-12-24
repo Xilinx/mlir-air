@@ -272,3 +272,37 @@ void post_add(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
       xr[j] += y[j] * inv * w[j];
   }
 }
+
+// The GLU of an N piece (columns [c0, c0 + w) of the down GEMM's K; w and c0
+// whole 64-column blocks) packed straight into the down GEMM's A: u silu(g),
+// u and g each the sum of its pieces (glu_c), rounded to bf16 and bfp16 as
+// pack_a_f32 rounds them, into dsts[k / kp] (K pieces kp wide, row tiles of
+// 64). Rows [0, t).
+void glu_pack(const uint16_t *const *u, int nu, const uint16_t *const *g,
+              int ng, long ldc, int t, int w, int c0, int kp,
+              uint8_t *const *dsts) {
+  const int kt = kp / 64;
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++) {
+    float su[w], sg[w], y[w];
+    csum_run(u, nu, (long)r * ldc, w, su);
+    csum_run(g, ng, (long)r * ldc, w, sg);
+    glu_run(su, sg, w, y);
+    long base = (long)(r / 64) * kt * GA_TILE +
+                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
+    for (int b = 0; b < w / 64; b++) {
+      int col = c0 + 64 * b;
+      uint8_t *d = dsts[col / kp] + base + (long)((col % kp) / 64) * GA_TILE;
+#ifdef __AVX512F__
+      bfp_row_avx512(y + 64 * b, 8, d, 144);
+#else
+      for (int kb = 0; kb < 8; kb++) {
+        uint16_t bb[8];
+        for (int q = 0; q < 8; q++)
+          bb[q] = f2bf(y[64 * b + kb * 8 + q]);
+        bfp_group(bb, 1, d + 144L * kb);
+      }
+#endif
+    }
+  }
+}

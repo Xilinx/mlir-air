@@ -588,6 +588,17 @@ class Engine:
             self.chunk_attn[key] = dict(
                 parts=parts, ib=ib, iv=iv, run=fp.run(ib, iv.size, bos), pt=None
             )
+            if shared is not None and self.attn_format != "bf16":
+                # every group's q, heads in order: one q_bfp for the chunk
+                g0 = self.cfg.attn[at["groups"][0]]
+                nh = at["hg"] * len(at["groups"])
+                self.chunk_attn[key]["q_all"] = view(
+                    shared[0], np.uint8, (nh, D.M * g0.dh * 9 // 8)
+                )
+                # and every group's o, heads in order
+                self.chunk_attn[key]["o_all"] = view(
+                    shared[1], bfloat16, (nh, D.M, g0.dh)
+                )
         return self.chunk_attn[key]
 
     def attn_start(self, kv, c, r0, t, nk=None):
