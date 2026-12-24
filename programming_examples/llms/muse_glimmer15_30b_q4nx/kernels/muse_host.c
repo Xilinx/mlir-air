@@ -156,3 +156,57 @@ void pack_a_bf16(const uint16_t *src, long rs, long ks, int kx, int t, int Mp,
       }
   }
 }
+
+// ---- a GEMM's outputs: the K pieces of an N piece, n C buffers (bf16 rows,
+// stride ldc), summed in f32 in piece order, rows [0, t), columns [0, w) ----
+
+static void csum_run(const uint16_t *const *srcs, int n, long off, int w,
+                     float *restrict out) {
+  const uint16_t *restrict s0 = srcs[0] + off;
+  for (int j = 0; j < w; j++)
+    out[j] = bf_f(s0[j]);
+  for (int i = 1; i < n; i++) {
+    const uint16_t *restrict s = srcs[i] + off;
+    for (int j = 0; j < w; j++)
+      out[j] += bf_f(s[j]);
+  }
+}
+
+// dst (f32, row stride ldd) = the sum
+void sum_c_f32(const uint16_t *const *srcs, int n, long ldc, int t, int w,
+               float *dst, long ldd) {
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++)
+    csum_run(srcs, n, (long)r * ldc, w, dst + (long)r * ldd);
+}
+
+// dst (bf16, row stride ldd) = the sum, rounded to nearest even
+void sum_c_bf16(const uint16_t *const *srcs, int n, long ldc, int t, int w,
+                uint16_t *dst, long ldd) {
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++) {
+    float acc[w];
+    csum_run(srcs, n, (long)r * ldc, w, acc);
+    uint16_t *restrict d = dst + (long)r * ldd;
+    for (int j = 0; j < w; j++)
+      d[j] = f2bf(acc[j]);
+  }
+}
+
+static void glu_run(const float *restrict u, const float *restrict g, int w,
+                    float *restrict y) {
+  for (int j = 0; j < w; j++)
+    y[j] = u[j] * (g[j] / (1.f + vexp(-g[j])));
+}
+
+// y (f32, row stride ldy) = u silu(g), u and g each the sum of its pieces
+void glu_c(const uint16_t *const *u, int nu, const uint16_t *const *g, int ng,
+           long ldc, int t, int w, float *y, long ldy) {
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++) {
+    float su[w], sg[w];
+    csum_run(u, nu, (long)r * ldc, w, su);
+    csum_run(g, ng, (long)r * ldc, w, sg);
+    glu_run(su, sg, w, y + (long)r * ldy);
+  }
+}

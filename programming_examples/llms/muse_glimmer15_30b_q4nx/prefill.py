@@ -102,6 +102,8 @@ class MusePrefill:
         self.q = ctypes.CDLL(str(so))
         self.q.o_gate_tile.argtypes = [_p] + [_i] * 9 + [_p, _i, _p, _i]
         self.max_len = MAX_LEN
+        # the host ops on this prefill's threads (the device build's are fewer)
+        H.build(str(build_dir / "attn"), threads)
         self.at = AttnEngine(build_dir / "attn", S.config(MAX_LEN), MAX_LEN)
         self.lib = F.host_lib(build_dir)
         self.gs = {
@@ -208,15 +210,22 @@ class MusePrefill:
             for kp, npc in order
         }
 
-    def _piece(self, runs, npc, kps, t, w):
-        """N piece npc's output, the K pieces kps summed: float32 [t, w]."""
+    def _cs(self, runs, npc, kps):
+        """N piece npc's C buffers, its K pieces kps (their runs waited)."""
         t0 = time.perf_counter()
-        acc = None
-        for kp in kps:
-            y = self.g.rows(self.g.wait(runs.pop((kp, npc))), t, w)
-            acc = y if acc is None else acc.add_(y)
+        cs = [self.g.wait(runs.pop((kp, npc))) for kp in kps]
         self._t("gemm_wait", t0)
-        return acc
+        return cs
+
+    def _piece(self, runs, npc, kps, t, w, dst, ld):
+        """N piece npc's output, the K pieces kps summed in f32, into dst's
+        first t rows and w columns (row stride ld): float32, or bf16
+        (rounded) for a uint16 / bfloat16 dst."""
+        cs = self._cs(runs, npc, kps)
+        t0 = time.perf_counter()
+        f = self.lib.sum_c_f32 if dst.dtype == np.float32 else self.lib.sum_c_bf16
+        f(F.ptrs(cs), len(cs), self.g.NP, t, w, dst.ctypes.data, ld)
+        self._t("csum", t0)
 
     def _t(self, k, t0):
         self.times[k] = self.times.get(k, 0.0) + time.perf_counter() - t0
@@ -289,13 +298,10 @@ class MusePrefill:
         """op's output for half h into dst's rows (bf16), N piece by piece."""
         r0, t = self.rows[h]
         nk, nn = len(self.wt[j][op]), len(self.wt[j][op][0])
-        dt = torch.from_numpy(dst.view(np.int16)).view(torch.bfloat16)
         for npc in range(nn):
             n0 = npc * GN
             w_ = min(GN, width - n0)
-            dt[r0 : r0 + t, n0 : n0 + w_] = self._piece(
-                runs, npc, range(nk), t, w_
-            ).bfloat16()
+            self._piece(runs, npc, range(nk), t, w_, dst[r0:, n0:], dst.shape[1])
 
     def _all(self, op, j):
         nk, nn = len(self.wt[j][op]), len(self.wt[j][op][0])
@@ -369,15 +375,17 @@ class MusePrefill:
         nk, nn = len(self.wt[j]["gu"]), len(self.wt[j]["gu"][0])
         nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
         yh = self.y[r0 : r0 + t]
-        yt = torch.from_numpy(yh)
         Ai, dn, ready = self.A[h]["i"], {}, 0
         for i in range(nn // 2):
             c0 = i * GN
             w_ = min(GN, W.I - c0)
-            u = self._piece(runs, i, range(nk), t, w_)
-            gl = self._piece(runs, i + nn // 2, range(nk), t, w_)
+            u = self._cs(runs, i, range(nk))
+            gl = self._cs(runs, i + nn // 2, range(nk))
             t0 = time.perf_counter()
-            yt[:, c0 : c0 + w_] = u.mul_(torch.nn.functional.silu(gl))
+            self.lib.glu_c(
+                F.ptrs(u), len(u), F.ptrs(gl), len(gl), self.g.NP, t, w_,
+                yh[:, c0:].ctypes.data, W.I,
+            )  # fmt: skip
             self._t("glu", t0)
             done = c0 + w_
             while ready < nkd and ((ready + 1) * GK <= done or done == W.I):
@@ -391,12 +399,13 @@ class MusePrefill:
         r0, t = self.rows[h]
         runs = self.pend.pop(("dn", h))
         nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
-        yd = torch.empty(t, W.D)
+        yn = np.empty((t, W.D), np.float32)
         for npc in range(nnd):
             n0 = npc * GN
             w_ = min(GN, W.D - n0)
-            yd[:, n0 : n0 + w_] = self._piece(runs, npc, range(nkd), t, w_)
+            self._piece(runs, npc, range(nkd), t, w_, yn[:, n0:], W.D)
         t0 = time.perf_counter()
+        yd = torch.from_numpy(yn)
         yd = yd * torch.rsqrt(yd.pow(2).mean(-1, keepdim=True) + W.POST_EPS)
         torch.from_numpy(x)[r0 : r0 + t] += yd * torch.from_numpy(self.p[j]["n_po"])
         self._t("host", t0)

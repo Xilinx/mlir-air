@@ -55,6 +55,9 @@ def host_lib(out_dir):
     lib.q4k_pack_b.argtypes = [_p] + [_i] * 6 + [_p]
     lib.pack_a_f32.argtypes = [_p, _l, _i, _i, _i, _i, _i, _p]
     lib.pack_a_bf16.argtypes = [_p, _l, _l, _i, _i, _i, _i, _i, _p]
+    for f in (lib.sum_c_f32, lib.sum_c_bf16):
+        f.argtypes = [_p, _i, _l, _i, _i, _p, _l]
+    lib.glu_c.argtypes = [_p, _i, _p, _i, _l, _i, _i, _p, _l]
     return lib
 
 
@@ -210,6 +213,11 @@ class F32Gemm:
         self.n_runs += 1
         c[0].sync(FROM)
         return c[1]
+
+
+def ptrs(cs):
+    """C buffers' arrays as a C array of their addresses (sum_c_*, glu_c)."""
+    return (ctypes.c_void_p * len(cs))(*[c.ctypes.data for c in cs])
 
 
 def bf16_t(c):
