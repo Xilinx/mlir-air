@@ -314,7 +314,8 @@ void qkv_post(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
   for (int r = 0; r < M; r++) {
     const int ti = r / tq, rr = r % tq;
-    uint8_t *qd = q_out + 72L * nblk * ti + 72L * (rr / 8) * (dh / 8) + 9 * (rr % 8);
+    uint8_t *qd =
+        q_out + 72L * nblk * ti + 72L * (rr / 8) * (dh / 8) + 9 * (rr % 8);
     if (r >= t) {
       for (int h = 0; h < nq; h++)
         for (int x = 0; x < dh / 8; x++)
@@ -329,13 +330,15 @@ void qkv_post(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
     }
     for (int j = 0; j < w; j++)
       row[j] = f2bf(y[j]);
-    const float *c = cs ? cs + (long)r * hr : 0, *sv = cs ? sn + (long)r * hr : 0;
+    const float *c = cs ? cs + (long)r * hr : 0,
+                *sv = cs ? sn + (long)r * hr : 0;
     int h2 = cs ? hr : 0;
     head_row(row, nq, dh, 0, qn, eps, c, sv, h2, 1.f, qr, dh);
     for (int h = 0; h < nq; h++)
       for (int x = 0; x < dh / 8; x++)
         bfp_group(qr + h * dh + 8 * x, 1, qd + 72L * nblk * nt * h + 72 * x);
-    head_row(row + kc, nkv, dh, 0, kn, eps, c, sv, h2, 1.f, k_out + (long)r * nkv * dh, dh);
+    head_row(row + kc, nkv, dh, 0, kn, eps, c, sv, h2, 1.f,
+             k_out + (long)r * nkv * dh, dh);
     head_row(row + kc + nkv * dh, nkv, dh, 0, 0, eps, 0, 0, 0, 1.f,
              v_out + (long)r * nkv * dh, dh);
   }

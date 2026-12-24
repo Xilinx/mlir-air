@@ -481,6 +481,7 @@ class MusePrefill:
         # each group reads its q heads' KV head (kv_bo(op, KV_HEADS))
         self.at.kv_append(kvb, r0, kb.reshape(t, W.NKV, DH), vb.reshape(t, W.NKV, DH))
 
+
 def main():
     """The prefill of a prompt against the CPU reference: the last position's
     logits, by cosine and next token."""

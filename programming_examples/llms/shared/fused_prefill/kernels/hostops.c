@@ -520,8 +520,9 @@ static inline void head_in(const uint16_t *s, int dh, const float *bias,
 // norm (if given), half-split rotary on the first 2 hr dims (c, sv: the row's
 // cos and sin), * scale, to bf16 d[h * hs + i]
 static void head_row(const uint16_t *row, int nh, int dh, const float *bias,
-              const float *norm, float eps, const float *c, const float *sv,
-              int hr, float scale, uint16_t *d, long hs) {
+                     const float *norm, float eps, const float *c,
+                     const float *sv, int hr, float scale, uint16_t *d,
+                     long hs) {
 #ifdef __AVX512F__
   if (dh % 16 == 0 && dh <= 512 && hr % 16 == 0) {
     float inv[nh + 16];
