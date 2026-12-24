@@ -97,7 +97,6 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        # 4 cores: 8 would need more packet ids than a column has for its flows
         emit_rope(
             t.qkv,
             t.lut_k,
@@ -108,7 +107,6 @@ def bodies(launch, sh, t, k):
             sh.HD,
             sh.NQ,
             "k",
-            herd_x=4,
         )
 
     @launch.body
