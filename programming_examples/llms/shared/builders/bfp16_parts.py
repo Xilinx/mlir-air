@@ -497,7 +497,6 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                         if kind == "q"
                         else None
                     )
-                    stage = air.alloc([64 * 64], bf16, scope=p) if kind == "v" else None
                     for lb in air.sequential(0, spt // 64):
                         if kind != "v":
                             lc.get(c, indices=[tx, ty])
@@ -512,10 +511,7 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                                 o = air.alloc([8, 8, 64], bf16, scope=p, vector=32)
                                 o[:] = x[:]
                                 ops.encode_bfp16(
-                                    x.reshape(64, 8, 8),
-                                    blocks,
-                                    staging=stage,
-                                    transpose=True,
+                                    x.reshape(64, 8, 8), blocks, transpose=True
                                 )
                             else:
                                 x1, x2 = ops.cast(x[:, 0:4, :], f32), ops.cast(

@@ -10,6 +10,8 @@ one, and ops.dot(.., inline=True) contracts it as its a operand.
 
 encode_bfp16 is aievec.encode_bfp16_blocks, which reads tiles of 64 consecutive
 values; tiles made of rows of a wider buffer are gathered into staging first.
+A transposed tile is converted in registers (aievec.to_bfp16 transpose) and
+written through the block-vector store FIFO, without staging.
 dot loads each a block with aievec.load_bfp16 and converts each b block once
 per K step, as [n, k], for aievec.matmul_aie2p_bfp16.
 """
@@ -100,27 +102,71 @@ def no_staging():
 
 def encode_transposed(rows, xq, w, acc):
     # Each tile transposed: a block row is a column of the tile.
-    ops.encode_bfp16(w[0:4096].reshape(64, 8, 8), xq, staging=staging, transpose=True)
+    ops.encode_bfp16(w[0:4096].reshape(64, 8, 8), xq, transpose=True)
 
 
 # CHECK-LABEL: TEST: transpose
 # CHECK: scf.for {{.*}} to %c64
 # CHECK-COUNT-8: vector.transfer_read {{.*}} vector<8xbf16>
-# CHECK: vector.transpose {{.*}} [1, 0] : vector<8x8xbf16> to vector<8x8xbf16>
-# CHECK: vector.transfer_write {{.*}} vector<64xbf16>
-# CHECK: aievec.encode_bfp16_blocks {{.*}} {blocks = 64 : i64}
+# CHECK-NOT: vector.transpose
+# CHECK: aievec.to_bfp16 {{.*}} transpose : vector<8x8xbf16> -> vector<64xi8>, vector<8xi8>
+# CHECK: aievec.fifo_start
+# CHECK: aievec.fifo_st_push_bfp16
+# CHECK-NOT: aievec.encode_bfp16_blocks
 @run
 def transpose():
     print(build(encode_transposed))
 
 
-# CHECK-LABEL: TEST: transpose_no_staging
-# CHECK: ValueError: air.api.ops.encode_bfp16: transpose= gathers the tiles; pass staging= to gather them
+def encode_transposed_f32(rows, xq, w, acc):
+    # f32 tiles: transposed while gathered (aievec.to_bfp16 transposes 16-bit tiles only).
+    wf = air.alloc([16 * 64], f32, scope=scope)
+    ops.encode_bfp16(
+        wf.reshape(16, 8, 8),
+        xq[0:16],
+        staging=air.alloc([16 * 64], f32, scope=scope),
+        transpose=True,
+    )
+
+
+# CHECK-LABEL: TEST: transpose_f32
+# CHECK: vector.transpose {{.*}} [1, 0] : vector<8x8xf32> to vector<8x8xf32>
+# CHECK: aievec.encode_bfp16_blocks {{.*}} {blocks = 16 : i64}
 @run
-def transpose_no_staging():
+def transpose_f32():
+    print(build(encode_transposed_f32))
+
+
+def encode_transposed_in_place(rows, xq, w, acc):
+    # src and dst share a buffer: a block written early would overwrite rows still to be read, so the tiles are
+    # gathered into staging first.
+    raw = air.alloc([4096], i8, scope=scope)
+    ops.encode_bfp16(
+        raw.view_as(bf16, [16, 8, 8]),
+        raw.view_as(bfp16ebs8, [16]),
+        staging=staging,
+        transpose=True,
+    )
+
+
+# CHECK-LABEL: TEST: transpose_in_place
+# CHECK: vector.transpose {{.*}} [1, 0] : vector<8x8xbf16> to vector<8x8xbf16>
+# CHECK-NOT: aievec.fifo_st_push_bfp16
+# CHECK: aievec.encode_bfp16_blocks {{.*}} {blocks = 16 : i64}
+@run
+def transpose_in_place():
+    print(build(encode_transposed_in_place))
+
+
+# CHECK-LABEL: TEST: transpose_f32_no_staging
+# CHECK: ValueError: air.api.ops.encode_bfp16: transpose= of f32 tiles, or of tiles in dst's own buffer, gathers them; pass staging= to gather them
+@run
+def transpose_f32_no_staging():
     build(
         lambda rows, xq, w, acc: ops.encode_bfp16(
-            w[0:4096].reshape(64, 8, 8), xq, transpose=True
+            air.alloc([16 * 64], f32, scope=scope).reshape(16, 8, 8),
+            xq[0:16],
+            transpose=True,
         )
     )
 
@@ -131,9 +177,11 @@ def transpose_no_staging():
 def staging_shares_src():
     def body(rows, xq, w, acc):
         raw = air.alloc([2 * 8192], i8, scope=scope)
-        src = raw.view_as(bf16, [64, 8, 8])
+        src = raw.view_as(bf16, [2, 8, 256])
         ops.encode_bfp16(
-            src, xq, staging=raw.view_as(bf16, [4096], at=8192), transpose=True
+            src.reshape(2, 8, 32, 8).transpose(2, 0, 1, 3),
+            xq.reshape(32, 2),
+            staging=raw.view_as(bf16, [4096], at=8192),
         )
 
     build(body)
