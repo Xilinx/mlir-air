@@ -2410,9 +2410,11 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
     consecutive values. When ``src``'s tiles are not that, give ``staging``,
     an L1 buffer of ``src``'s type and at least 64 values per tile: the rows
     are gathered into it first. With ``transpose``, each tile is transposed
-    before it is converted (a block row is a column of the tile in ``src``):
-    tile by tile in registers (``aievec.to_bfp16 transpose``, written through
-    the block-vector store FIFO), so ``staging`` is not used. Returns a
+    before it is converted (a block row is a column of the tile in ``src``).
+    bf16 tiles in a buffer other than ``dst``'s are transposed in registers
+    (``aievec.to_bfp16 transpose``, written through the block-vector store
+    FIFO) and need no ``staging``; f32 tiles, or tiles in ``dst``'s own
+    buffer, are transposed while gathered into ``staging``. Returns a
     :class:`Token`.
     """
     from air.dialects import arith, vector
@@ -2494,18 +2496,30 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
         return v
 
     contiguous = same(sst[:-1], row_major(grid + rows, 8), grid + rows)
-    if transpose:
+
+    def backing(buf):  # a view_as view's memory is its base buffer's
+        return getattr(buf, "view_of", None) or buf
+
+    # In registers: bf16 tiles (the 16-bit transpose of aievec.to_bfp16) whose blocks do not overwrite rows still
+    # to be read (src and dst in different buffers). Otherwise the tiles are transposed while gathered to staging.
+    if transpose and sbuf.dtype is bf16 and backing(sbuf) is not backing(dbuf):
         _encode_bfp16_transposed(
             sbuf, sbase, sst, grid, rows, dbuf, dbase, const, address, row_major
         )
         return Token()
-    if contiguous:
+    if contiguous and not transpose:
         tmem, tbase = _flat_memref(sbuf), sbase
     else:
         if staging is None:
             raise ValueError(
-                "air.api.ops.encode_bfp16: src's tiles are not 64 consecutive "
-                "values each; pass staging= to gather them"
+                "air.api.ops.encode_bfp16: "
+                + (
+                    "transpose= of f32 tiles, or of tiles in dst's own buffer, "
+                    "gathers them"
+                    if transpose
+                    else "src's tiles are not 64 consecutive values each"
+                )
+                + "; pass staging= to gather them"
             )
         if not isinstance(staging, Buffer) or staging.space != "L1":
             raise TypeError(
@@ -2516,9 +2530,6 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
                     else type(staging).__name__
                 )
             )
-
-        def backing(buf):  # a view_as view's memory is its base buffer's
-            return getattr(buf, "view_of", None) or buf
 
         if backing(staging) is backing(sbuf):
             raise ValueError(

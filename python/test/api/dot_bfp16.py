@@ -118,6 +118,59 @@ def transpose():
     print(build(encode_transposed))
 
 
+def encode_transposed_f32(rows, xq, w, acc):
+    # f32 tiles: transposed while gathered (aievec.to_bfp16 transposes 16-bit tiles only).
+    wf = air.alloc([16 * 64], f32, scope=scope)
+    ops.encode_bfp16(
+        wf.reshape(16, 8, 8),
+        xq[0:16],
+        staging=air.alloc([16 * 64], f32, scope=scope),
+        transpose=True,
+    )
+
+
+# CHECK-LABEL: TEST: transpose_f32
+# CHECK: vector.transpose {{.*}} [1, 0] : vector<8x8xf32> to vector<8x8xf32>
+# CHECK: aievec.encode_bfp16_blocks {{.*}} {blocks = 16 : i64}
+@run
+def transpose_f32():
+    print(build(encode_transposed_f32))
+
+
+def encode_transposed_in_place(rows, xq, w, acc):
+    # src and dst share a buffer: a block written early would overwrite rows still to be read, so the tiles are
+    # gathered into staging first.
+    raw = air.alloc([4096], i8, scope=scope)
+    ops.encode_bfp16(
+        raw.view_as(bf16, [16, 8, 8]),
+        raw.view_as(bfp16ebs8, [16]),
+        staging=staging,
+        transpose=True,
+    )
+
+
+# CHECK-LABEL: TEST: transpose_in_place
+# CHECK: vector.transpose {{.*}} [1, 0] : vector<8x8xbf16> to vector<8x8xbf16>
+# CHECK-NOT: aievec.fifo_st_push_bfp16
+# CHECK: aievec.encode_bfp16_blocks {{.*}} {blocks = 16 : i64}
+@run
+def transpose_in_place():
+    print(build(encode_transposed_in_place))
+
+
+# CHECK-LABEL: TEST: transpose_f32_no_staging
+# CHECK: ValueError: air.api.ops.encode_bfp16: transpose= of f32 tiles, or of tiles in dst's own buffer, gathers them; pass staging= to gather them
+@run
+def transpose_f32_no_staging():
+    build(
+        lambda rows, xq, w, acc: ops.encode_bfp16(
+            air.alloc([16 * 64], f32, scope=scope).reshape(16, 8, 8),
+            xq[0:16],
+            transpose=True,
+        )
+    )
+
+
 # CHECK-LABEL: TEST: staging_shares_src
 # CHECK: ValueError: air.api.ops.encode_bfp16: staging is in src's own buffer; the gather would overwrite rows it has yet to read
 @run
