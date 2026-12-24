@@ -41,7 +41,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     emit_pack,
     emit_rmsp,
     externs,
-    rmsp_fits,
+    rmsp_supports,
     swiglu_epilogue,
     kernel_objects,  # noqa: F401 (the callers build the objects through this module)
 )
@@ -53,11 +53,24 @@ class Shapes:
     def __init__(self, seq, emb, hidden):
         self.S, self.E, self.H = seq, emb, hidden
         assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 2048 == 0
-        assert rmsp_fits(emb)
+        assert rmsp_supports(emb)
         self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
         # each gate|up GEMM covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64
         self.gu = bg.Config(seq, emb, hidden, tm=64, tn=128, nch=2)
-        self.d = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
+        # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
+        self.dfull = bg.Config(seq, hidden, emb, tm=128, tn=64, order="s")
+        self.nd = next(
+            (
+                n
+                for n in range(1, self.dfull.gn + 1)
+                if self.dfull.gn % n == 0 and self.dfull.gm * self.dfull.gn // n <= 16
+            ),
+            None,
+        )
+        assert (
+            self.nd
+        ), f"down GEMM: {self.dfull.gm} row groups need more than 16 passes"
+        self.d = bg.Config(seq, hidden, emb // self.nd, tm=128, tn=64, order="s")
 
 
 def tensors(sh, packed_attn=False):
@@ -77,7 +90,8 @@ def tensors(sh, packed_attn=False):
         air.tensor([gu.gn, gu.hn, gu.kt * gu.b_tile], i8, name=f"wgu{h}")
         for h in range(2)
     ]
-    t.wd = air.tensor([d.gn, d.hn, d.kt * d.b_tile], i8, name="wd")
+    df = sh.dfull
+    t.wd = air.tensor([df.gn, df.hn, df.kt * df.b_tile], i8, name="wd")
     if not packed_attn:
         t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
     t.proj = air.tensor([S, E], bf16, name="proj")
@@ -171,20 +185,33 @@ def bodies(launch, sh, t, k):
     for h in range(2):
         launch.body(gate_up(h))
 
-    @launch.body
-    def _():
-        # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
-        pv = t.ps.reshape(S // 128, 2, H // 64, PS)
-        bg.emit(
-            d,
-            t.ps,
-            t.wd,
-            t.down,
-            k.dn,
-            crow=True,
-            prefix="dn",
-            a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
-        )
+    def down(q):
+        # column groups q * d.gn .. of the down GEMM
+        cv = t.down.reshape(d.gm, d.hm * d.tm, sh.nd * d.gn, d.hn, d.tn)
+
+        def c_pass(g, x, r):
+            c = q * d.gn + g
+            return cv[r : r + 1, :, c : c + 1, x : x + 1, :]
+
+        def body():
+            # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
+            pv = t.ps.reshape(S // 128, 2, H // 64, PS)
+            bg.emit(
+                d,
+                t.ps,
+                t.wd[q * d.gn : (q + 1) * d.gn, :, :],
+                t.down,
+                k.dn,
+                crow=True,
+                prefix=f"dn{q}" if sh.nd > 1 else "dn",
+                a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
+                c_pass=c_pass,
+            )
+
+        return body
+
+    for q in range(sh.nd):
+        launch.body(down(q))
 
     @launch.body
     def _():
@@ -224,5 +251,7 @@ def pack_weights(sh, wo, w_gate, w_up, w_down):
         bg.pack_b(sh.o, f32(wo)).view(np.int8).reshape(sh.o.gn, sh.o.hn, -1),
         wgu[0],
         wgu[1],
-        bg.pack_b(sh.d, f32(w_down)).view(np.int8).reshape(sh.d.gn, sh.d.hn, -1),
+        bg.pack_b(sh.dfull, f32(w_down))
+        .view(np.int8)
+        .reshape(sh.dfull.gn, sh.dfull.hn, -1),
     )

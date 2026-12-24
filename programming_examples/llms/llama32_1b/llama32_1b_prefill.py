@@ -143,6 +143,52 @@ def _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16):
     return _bfp16_layer(config, seq_len, cpu_attn)
 
 
+def _compile_bfp16_offn(cache, config, seq_len):
+    """Compile the bfp16 O + FFN kernel when the model's shapes fit it; whether it did."""
+    sh = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
+    if not sh:
+        return False
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import (
+        build_o_ffn_bfp16,
+        kernel_objects,
+    )
+
+    kernel_objects(config.emb_dim)
+    cache.compile_and_cache(
+        "o_ffn_bfp16",
+        build_o_ffn_bfp16(seq_len, config.emb_dim, config.hidden_dim),
+        {"verbose": cache.verbose, **_o_ffn_run_backend(True)},
+    )
+    return True
+
+
+def _run_bfp16_offn(
+    cache, config, layer_weights, attn_out, x_bf16, layer_idx, arg_cache
+):
+    """O + FFN of one layer on the bfp16 kernel if it was compiled (its output), else None."""
+    sh = _built_bfp16_offn(cache, config, x_bf16.shape[0])
+    if not sh:
+        return None
+    key = f"o_ffn_L{layer_idx}"
+    # the packed weights preload_prefill_weights made, if it ran
+    args = getattr(cache, "_prefill_args", {}).get(key) or arg_cache.get(key)
+    if args is None:
+        args = arg_cache[key] = _bfp16_offn_args(sh, layer_weights)
+    args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.E)
+    args[2] = x_bf16.reshape(sh.S, sh.E).astype(bfloat16, copy=False)
+    results = cache.load_and_run(
+        "o_ffn_bfp16",
+        _o_ffn_run_backend(True),
+        *args,
+        output_indices=[_BFP16_OFFN_OUT],
+        static_input_indices=_BFP16_OFFN_STATIC,
+        intermediate_indices=_BFP16_OFFN_INTER,
+        bo_key=key,
+        shared_nonstatic=True,
+    )
+    return results[_BFP16_OFFN_OUT].reshape(sh.S, sh.E)
+
+
 def _built_bfp16_offn(cache, config, seq_len):
     """The bfp16 O + FFN kernel's shapes if the cache holds it, else None."""
     if "o_ffn_bfp16" not in cache.artifacts:
@@ -429,28 +475,19 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=True):
     # 3. O GEMM + Residual Add + FFN (registry-driven fused-cast GEMMs).
     from air_examples.llms.shared.builders.o_ffn_multi import build_o_ffn_module
 
-    bfp16_offn = _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim)
-    o_ffn_backend = {"verbose": cache.verbose, **_o_ffn_run_backend(bfp16_offn)}
-    if bfp16_offn:
-        from air_examples.llms.shared.builders.o_ffn_bfp16 import (
-            build_o_ffn_bfp16,
-            kernel_objects,
+    if not _compile_bfp16_offn(cache, config, seq_len):
+        cache.compile_and_cache(
+            "o_ffn",
+            build_o_ffn_module(
+                seq_len,
+                emb_dim,
+                hidden_dim,
+                herd_m=gemm_herd_m,
+                residual_multiplier=getattr(config, "residual_multiplier", 1.0),
+                rms_builder=getattr(config, "rms_builder", None),
+            ),
+            {"verbose": cache.verbose, **_o_ffn_run_backend()},
         )
-
-        kernel_objects(emb_dim)
-        _o_ffn_mod = build_o_ffn_bfp16(seq_len, emb_dim, hidden_dim)
-    else:
-        _o_ffn_mod = build_o_ffn_module(
-            seq_len,
-            emb_dim,
-            hidden_dim,
-            herd_m=gemm_herd_m,
-            residual_multiplier=getattr(config, "residual_multiplier", 1.0),
-            rms_builder=getattr(config, "rms_builder", None),
-        )
-    cache.compile_and_cache(
-        "o_ffn_bfp16" if bfp16_offn else "o_ffn", _o_ffn_mod, o_ffn_backend
-    )
 
     # 8. Flash Attention GQA (skip if using CPU attention fallback)
     if not cpu_attn:
@@ -706,26 +743,10 @@ def run_transformer_block(
             f"    Steps 8-15: O+FFN [8-launch ELF] "
             f"(O: {seq_len}x{emb_dim}, FFN: {seq_len}x{emb_dim}x{hidden_dim})"
         )
-    _offn_key = f"o_ffn_L{layer_idx}"
-    bfp16_offn = _built_bfp16_offn(cache, config, seq_len)
-    if bfp16_offn:
-        if _offn_key not in _arg_cache:
-            _arg_cache[_offn_key] = _bfp16_offn_args(bfp16_offn, layer_weights)
-        cached_args = _arg_cache[_offn_key]
-        cached_args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(seq_len, emb_dim)
-        cached_args[2] = x_bf16.reshape(seq_len, emb_dim).astype(bfloat16, copy=False)
-        _out_idx = _BFP16_OFFN_OUT
-        results = cache.load_and_run(
-            "o_ffn_bfp16",
-            _o_ffn_run_backend(True),
-            *cached_args,
-            output_indices=[_out_idx],
-            static_input_indices=_BFP16_OFFN_STATIC,
-            intermediate_indices=_BFP16_OFFN_INTER,
-            bo_key=_offn_key,
-            shared_nonstatic=True,
-        )
-        output_bf16 = results[_out_idx].reshape(seq_len, emb_dim)
+    output_bf16 = _run_bfp16_offn(
+        cache, config, layer_weights, attn_out, x_bf16, layer_idx, _arg_cache
+    )
+    if output_bf16 is not None:
         intermediates["ffn_out"] = output_bf16
         return output_bf16, intermediates
     _offn_key = f"o_ffn_L{layer_idx}"

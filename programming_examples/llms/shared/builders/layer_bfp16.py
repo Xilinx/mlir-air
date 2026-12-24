@@ -54,7 +54,8 @@ def build_layer_bfp16(seq=2048, emb=2048, hidden=8192, n_heads=32, n_kv=8, hd=64
         air.tensor([gu.gn, gu.hn, gu.kt * gu.b_tile], i8, name=f"wgu{h}")
         for h in range(2)
     ]
-    to.wd = air.tensor([d.gn, d.hn, d.kt * d.b_tile], i8, name="wd")
+    df = osh.dfull
+    to.wd = air.tensor([df.gn, df.hn, df.kt * df.b_tile], i8, name="wd")
     to.proj = air.tensor([S, E], bf16, name="proj")
     to.res1 = air.tensor([S, E], bf16, name="res1")
     to.pn = air.tensor([S * E * 9 // 8], i8, name="pn")
