@@ -3384,6 +3384,25 @@ dependencyCanonicalizer::toPositionString(std::vector<unsigned> position) {
   return output;
 }
 
+// Adds every other view of each memref in `memrefs`: the views it was made
+// from, and the views made from those. An op that accesses the buffer through
+// another view (a hierarchy op whose operand is a collapse_shape of it, say)
+// is a use of that view, not of the memref traced. A view is traced whole.
+static void addViewAliases(SmallVector<air::partialMemref, 1> &memrefs) {
+  SmallVector<air::partialMemref, 1> views;
+  for (auto &m : memrefs) {
+    Value root = m.memrefValue;
+    while (auto view = root.getDefiningOp<ViewLikeOpInterface>())
+      root = view.getViewSource();
+    llvm::SmallDenseSet<Value> aliases;
+    air::collectBufferAliases(root, aliases);
+    for (Value alias : aliases)
+      if (alias != m.memrefValue && isa<BaseMemRefType>(alias.getType()))
+        views.push_back(air::partialMemref(alias));
+  }
+  llvm::append_range(memrefs, views);
+}
+
 // Re-trace ops which depend on air.hierarchy
 LogicalResult
 dependencyCanonicalizer::redoDepTraceIfDepOnHier(func::FuncOp func) {
@@ -3421,6 +3440,8 @@ dependencyCanonicalizer::redoDepTraceIfDepOnHier(func::FuncOp func) {
       }
     }
     if (hasDepToHier) {
+      addViewAliases(sink_op_memref_reads);
+      addViewAliases(sink_op_memref_writes);
       // Snapshot before erasing to avoid mutating OperandRange while iterating.
       for (auto dep : llvm::to_vector(dep_list)) {
         if (dep.getDefiningOp() &&
@@ -3480,6 +3501,8 @@ dependencyCanonicalizer::redoDepTraceIfDepOnHier(func::FuncOp func) {
     }
     if (herd_memref_reads.empty())
       continue;
+    addViewAliases(herd_memref_reads);
+    addViewAliases(herd_memref_writes);
 
     // Erase hierarchy deps and re-trace.
     for (auto dep : llvm::to_vector(dep_list)) {
