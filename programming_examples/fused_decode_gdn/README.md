@@ -74,8 +74,8 @@ On an attention wave the herd's chunks pass through untouched.
 ## Build
 
 ```bash
-# llvm-link from LLVM < 23 on PATH (see ../fused_decode/README.md), Peano >= 22
-make compile-decode-elf BUILD=<dir> LBUILD=<capacity>   # kernels + one full ELF
+# Peano >= 22
+make compile-decode-elf BUILD=<dir> LBUILD=<capacity>   # one full ELF
 make -C ../llms/qwen35_0_8b_q4nx compile-decode-fdg BUILD=<dir>   # every capacity
 ```
 
@@ -90,16 +90,11 @@ The compile gate is `llms/qwen35_0_8b_q4nx/run_npu2_compile.lit`.
 | File | Purpose |
 |---|---|
 | `fused_decode_gdn.py` | The builder: `fused_decode.py` with the `qwen3.5-0.8b` entry, the GDN herd, the mixer tiles, the hand-offs |
-| `models/qwen3.5-0.8b.h` | Model constants for the kernels |
 | `gdn_step.py` | Gated DeltaNet herd (chunk interpreter), as air.api ops |
 | `gdn_mix.py`, `gdn_math.py` | Stage, conv and mixer-output tiles, as air.api ops |
 | `proj_pairs.py` | Projection blocks: Q4K and affine, column-pair layout, as air.api ops |
 | `act_n.py` | GLU and GDN conv: FP32-accurate SiLU on bf16 MACs, as air.api ops |
-| `kernels/attn_kv.cc`, `kernels/model_spec.h` | Changed copies of `fused_decode`'s |
-| remaining `kernels/*` | Unchanged copies of `fused_decode`'s |
+| `../fused_decode/decode_attn_ops.py` | Attention herd, as air.api ops: `fused_decode`'s, with e^x and the reciprocals looked up (`lut=True`) |
 
-Why copies rather than including the parent's kernels:
-- A quoted `#include` resolves next to the including file, so a fork header cannot shadow the
-  parent's.
-- The fork therefore carries its own kernel tree.
-- It takes `proj_qmm_pack.py`, `decode_kernels.mk` and `decode_elf.py` from `../fused_decode`.
+The fork has no C++ kernels. It takes `proj_qmm_pack.py` and `decode_elf.py` from
+`../fused_decode`.

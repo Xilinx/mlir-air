@@ -25,30 +25,11 @@ PEANO_FLAGS = [
 ]
 
 
-GDN_ENGINE = EXAMPLE.parents[1] / "fused_decode_gdn"
-
-
-def compile_kernel(name, extra=(), engine=False):
-    """kernels/<name>.cc -> ./<name>.o with Peano. engine=True compiles a
-    kernel of fused_decode_gdn's (attention), or one of ours that
-    includes it, with that engine's flags and headers: -O1 for attention,
-    -O2 for the rest."""
+def compile_kernel(name, extra=()):
+    """kernels/<name>.cc -> ./<name>.o with Peano."""
     peano = os.environ["PEANO_INSTALL_DIR"]
     aie_inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    # an engine kernel, unless this model has its own file of that name
-    local = KERNELS / f"{name}.cc"
-    src = local if local.exists() or not engine else GDN_ENGINE / "kernels" / local.name
-    if engine:
-        extra = [
-            "-O1" if name.startswith("attn") else "-O2",
-            "-Wno-empty-body",
-            "-DMODEL_TYPE=QWEN3_6_35B_A3B",
-            "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-            "-DDECODE_ROUND_NEAREST",
-            f"-I{GDN_ENGINE / 'kernels'}",
-            f"-I{GDN_ENGINE / 'models'}",
-            *extra,
-        ]
+    src = KERNELS / f"{name}.cc"
     cmd = [
         f"{peano}/bin/clang++",
         *PEANO_FLAGS,

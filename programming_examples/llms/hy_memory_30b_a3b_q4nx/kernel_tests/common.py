@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # Shared bits of the Hy-Memory kernel tests: the Peano compile of one kernel.
-# The kernels are Qwen3.6's (and fused_decode_gdn's) at this model's sizes,
+# The kernels are Qwen3.6's at this model's sizes,
 # plus this example's own in kernels/ (the sigmoid router).
 import importlib.util
 import os
@@ -37,16 +37,13 @@ SIZES = [
 ]
 
 
-def compile_kernel(name, extra=(), engine=False):
+def compile_kernel(name, extra=()):
     """kernels/<name>.cc of this example, else Qwen3.6's, -> ./<name>.o at
     this model's sizes."""
     extra = [*SIZES, *extra]
-    if engine:
-        extra.append("-DMODEL_TYPE=HY_MEMORY_30B_A3B")
     own = KERNELS / f"{name}.cc"
     if not own.exists():
-        return q36_common.compile_kernel(name, extra, engine)
-    assert not engine, name
+        return q36_common.compile_kernel(name, extra)
     peano = os.environ["PEANO_INSTALL_DIR"]
     aie_inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
     cmd = [

@@ -40,11 +40,11 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(HERE.parents[1])
 ]
 
-import common  # noqa: E402
 import qwen36_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
@@ -116,12 +116,6 @@ def build_module(L):
     nb = (L + 15) // 16
     slot = L - 1
     step, flush = q4k.step, q4k.flush
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    kv = k_("attn_kv", "attn_kv_blk", [i32, i32])
-    fin = k_("attn_kv", "attn_kv_fin")
 
     arr = MvmArray(
         row_block=RB,
@@ -355,40 +349,36 @@ def build_module(L):
                         s = air.alloc([S_BLK], bf16, scope=seg.shared())
                         qsh = air.alloc([QH * DH], bf16, scope=seg.shared())
 
-                        with air.herd(
-                            [range(1)], name=f"qk{c}", shape=(1,), at=(col, row)
-                        ) as hq:
+                        with AT.herd(f"qk{c}", (col, row)) as hq:
 
                             @hq.body
                             def _(tx):
                                 p = hq.private()
                                 q = air.alloc([QH * DH], bf16, scope=p)
                                 kb = air.alloc([BLK], bf16, scope=p)
-                                mm = air.alloc([16], bf16, scope=p)
-                                cc = air.alloc([8], f32, scope=p)
+                                mm = AT.running_max(p)
+                                sc = AT.scratch(p, DH, QH, QH, "qk")
                                 q[:] = qsh[:]
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
-                                    qk(q, kb, mm, cc, s, b, L)
+                                    AT.qk_blk(q, kb, mm, s, b, L, sc)
 
-                        with air.herd(
-                            [range(1)], name=f"kv{c}", shape=(1,), at=(col, row + 1)
-                        ) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1)) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([BLK], bf16, scope=p)
-                                yy = air.alloc([QH * DH], f32, scope=p)
-                                ll = air.alloc([16], f32, scope=p)
-                                o = air.alloc([QH * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QH, QH, "kv")
+                                yy, ll = AT.kv_state(p, sc)
+                                o = AT.o_buffer(p, sc)
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 q_bc.get(qf, indices=[c])
                                 qsh[:] = qf[c * QH * DH : (c + 1) * QH * DH]
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
-                                    kv(s, vb, yy, ll, b, L)
-                                fin(yy, ll, o)
+                                    AT.kv_blk(s, vb, yy, ll, b, L, sc)
+                                AT.kv_fin(yy, ll, o, sc)
                                 o_cu.put(o, indices=[c])
 
                     for c, (col, row) in enumerate(CU_LOC):
@@ -537,8 +527,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("attn_qk", "attn_kv"):
-        common.compile_kernel(k, engine=True)
 
     from reference import Reference, rmsnorm, t
 
