@@ -38,11 +38,11 @@ def herd(name, at, params=()):
     )
 
 
-def scratch(scope, dh, hg, heads, role, lazy=True, outline=False, **kw):
+def scratch(scope, dh, hg, heads, role, outline=False, **kw):
     """A qk (role "qk") or kv ("kv") core's temporaries and constants: dh the
     head dimension, hg the unit's query heads padded, heads the real ones.
-    lazy skips the rescale of a block that moves no running max; outline
-    shares one kv_blk body among a core's calls; kw as decode_attn_ops.Scratch's."""
+    outline shares one kv_blk body among a core's calls; kw as
+    decode_attn_ops.Scratch's."""
     return ops.Scratch(
         scope,
         dh,
@@ -53,7 +53,6 @@ def scratch(scope, dh, hg, heads, role, lazy=True, outline=False, **kw):
         seeded=True,
         lut=True,
         mask_v=True,
-        lazy=lazy,
         outline=outline,
         role=role,
         **kw,

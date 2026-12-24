@@ -82,7 +82,7 @@ def build_module(nb, L):
                         def _(tx):
                             p = hk.private()
                             vb = air.alloc([BLK], bf16, scope=p)
-                            sc = AT.scratch(p, DH, QH, QREAL, "kv", lazy=False)
+                            sc = AT.scratch(p, DH, QH, QREAL, "kv")
                             y, l = AT.kv_state(p, sc)
                             o = AT.o_buffer(p, sc)
                             for b in air.sequential(0, nb):
