@@ -2804,8 +2804,46 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       }
     }
 
-    for (auto getput : externalChannelOps) {
-      getput->setAttr("loop-carried-dep", StringAttr::get(context, "external"));
+    // External ops of one hierarchy on one buffer, one of which writes it,
+    // are hoisted together, into one loop nest: each is ordered against the
+    // others by the loop they share in the hierarchy. Hoisted one by one,
+    // each would get a loop nest of its own, and those can only wait for
+    // each other whole: a buffer read and written back in every trip of the
+    // hierarchy's loop would deadlock or race.
+    SmallVector<SmallVector<air::ChannelInterface>> hoistGroups;
+    {
+      DenseMap<std::pair<Operation *, Value>, unsigned> groupOf;
+      DenseSet<unsigned> written;
+      for (auto getput : externalChannelOps) {
+        Value buf = getput.getMemref();
+        while (auto view = buf.getDefiningOp<ViewLikeOpInterface>())
+          buf = view.getViewSource();
+        Operation *hier = getput->getParentOfType<air::HierarchyInterface>();
+        auto [it, isNew] = groupOf.try_emplace({hier, buf}, hoistGroups.size());
+        if (isNew)
+          hoistGroups.emplace_back();
+        hoistGroups[it->second].push_back(getput);
+        if (isa<air::ChannelGetOp>(getput.getOperation()))
+          written.insert(it->second);
+      }
+      // Ops on a buffer no op of the hierarchy writes stay apart.
+      SmallVector<SmallVector<air::ChannelInterface>> split;
+      for (auto [i, group] : llvm::enumerate(hoistGroups)) {
+        if (written.contains(i)) {
+          split.push_back(group);
+          continue;
+        }
+        for (auto getput : group)
+          split.push_back({getput});
+      }
+      hoistGroups = std::move(split);
+    }
+
+    for (auto &group : hoistGroups) {
+      for (auto getput : group)
+        getput->setAttr("loop-carried-dep",
+                        StringAttr::get(context, "external"));
+      air::ChannelInterface getput = group.front();
       RewritePatternSet hoistChannelPatterns(context);
       hoistChannelPatterns
           .add<AIRHoistExternalAIRChannelPattern<air::HerdOp>,
