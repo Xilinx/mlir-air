@@ -15,7 +15,7 @@ Measured on NPU2 (AIE2P), `make profile N_TOKENS=32`, 2026-06-28.
 
 | Phase | Measured | Notes |
 |-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **5.45 s wall** | head_dim=128 → host head-first FA seq↔head transpose included in wall; Gate/Up use registry fused-cast high-prec |
+| Prefill / TTFT (2048 tokens) | **~3.08 s** (`make profile-prefill`) | O + FFN on the bfp16 kernel; head_dim=128 attention on the bf16 head-first FA |
 | Decode / TPOT (steady-state) | **3.5 tok/s** | 36 layers, NPU-compute-bound; full decode O+FFN on NPU |
 
 ## Model Config
