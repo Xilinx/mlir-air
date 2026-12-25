@@ -107,6 +107,17 @@ def _bfp16_backend(instance):
     }
 
 
+def _bfp16_attention_fits(config):
+    """Whether flash_attn_bfp16 takes the model's heads: head dim 64 with MHA or GQA 4, or head dim 128 with any
+    GQA ratio (kv heads split over its two segment instances, steps in pairs)."""
+    nh, nkv, hd = config.n_heads, config.n_kv_heads, config.head_dim
+    if hd == 64:
+        return nh in (nkv, 4 * nkv) and nkv % (2 if nh > nkv else 4) == 0
+    return (
+        hd == 128 and nh % nkv == 0 and nkv % 2 == 0 and nkv // 2 * nh // nkv % 2 == 0
+    )
+
+
 def _bfp16_layer(config, seq_len, cpu_attn):
     """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
     flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
@@ -122,8 +133,8 @@ def _bfp16_layer(config, seq_len, cpu_attn):
     if (
         o is None
         or seq_len > 2048
-        or config.n_heads not in (config.n_kv_heads, 4 * config.n_kv_heads)
-        or config.n_kv_heads % (2 if config.n_heads > config.n_kv_heads else 4)
+        or not _bfp16_attention_fits(config)
+        or config.n_heads * config.head_dim != config.emb_dim  # the O GEMM is square
     ):
         return None
     try:
@@ -237,9 +248,9 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         np.repeat(lut, config.n_kv_heads, axis=0).flatten(),
         i8(S * E * 9 // 8),  # px
         bf(S, q.N),  # qkv
-        i8(q.NH * (S // 64) * STRIP),  # qp
+        i8(q.NH * (S // 64) * q.HD // 64 * STRIP),  # qp
         bf(q.NKVH * S * 2 * q.HD),  # kvb
-        i8(q.NKVH * (S // 64) * 2 * STRIP),  # kvp
+        i8(q.NKVH * (S // 64) * 2 * q.HD // 64 * STRIP),  # kvp
         i8(S * E * 9 // 8),  # pa
         wo,
         np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),

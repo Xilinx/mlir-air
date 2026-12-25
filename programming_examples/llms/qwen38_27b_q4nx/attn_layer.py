@@ -357,7 +357,7 @@ def build_module(L):
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([BLK], bf16, scope=p)
-                                sc = AT.scratch(p, DH, QHP, QR, "kv", lazy=False)
+                                sc = AT.scratch(p, DH, QHP, QR, "kv")
                                 yy, ll = zip(*(AT.kv_state(p, sc) for _ in range(KPU)))
                                 o = AT.o_buffer(p, sc)
                                 qf = air.alloc([DQP], bf16, scope=p)

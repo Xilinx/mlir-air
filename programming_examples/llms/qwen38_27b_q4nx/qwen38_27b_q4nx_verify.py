@@ -600,7 +600,6 @@ def build_module(waves, maxl):
                                     QHP,
                                     QR,
                                     "kv",
-                                    lazy=False,
                                     outline=True,
                                     rescale_lanes=256,
                                 )

@@ -105,7 +105,7 @@ def fa_kernel_object():
     (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
     the padded kernel).
     """
-    if Path("fa_bfp16.o").exists():
+    if Path("fa_bfp16.o").exists() and Path("fa_qk128.o").exists():
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
     gen = KERNELS / "fa_gen"
@@ -131,8 +131,14 @@ def fa_kernel_object():
             int(f.split()[0], 16) for f in out.splitlines() if f.endswith(" " + name)
         )
 
-    for name, extra in (("fa2_gemm_impl_z", ["--cz"]), ("fa2_gemm_impl", [])):
-        ga = ["--mode", "pipe", "--m2", "4", "--n2", "4", "--k1", "8", *extra]
+    # (name, k1, C = A B^T): the 64 x 64 x 64 GEMMs, and S = Q K^T over head dim 128 (its own object, so that
+    # head-dim-64 kernels do not carry it)
+    for name, k1, extra in (
+        ("fa2_gemm_impl_z", 8, ["--cz"]),
+        ("fa2_gemm_impl", 8, []),
+        ("fa2_qk128_z", 16, ["--cz"]),
+    ):
+        ga = ["--mode", "pipe", "--m2", "4", "--n2", "4", "--k1", str(k1), *extra]
         py(gen / "gemm_gen.py", *ga, "--pad", "0", "--asm", "pro.s", "--pro-only")
         asm("pro.s", "pro.o")
         pad = -sym("pro.o", "proend") % 16
@@ -167,6 +173,7 @@ def fa_kernel_object():
             "fa_bfp16.o",
         ]
     )
+    os.replace("fa2_qk128_z.o", "fa_qk128.o")
 
 
 def externs(emb=2048):
@@ -193,6 +200,9 @@ def externs(emb=2048):
         ),
         fa=SimpleNamespace(
             qk=fa("fa2_gemm_impl_z"),  # C = A B^T
+            qk128=air.extern(  # S = Q K^T over head dim 128
+                "fa2_qk128_z", link_with="fa_qk128.o", no_lock_acquires=True
+            ),
             pv=fa("fa2_gemm_impl"),  # C += A B^T
             smax=fa("fa2_smax_asm"),
             smp=fa("fa2_smp_asm"),
@@ -534,43 +544,72 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
       "v": no rotation, out = V (kv_part 1), pk = V^T as the B operand of O = P V: block (ri, k1, r1) is the
            columns ri * 16 + r1 * 8 .. + 8 of keys k1 * 8 .. + 8, transposed.
     The DMAs move a block as 8 x 8 tiles in (row block, column block) order, so the core computes and converts
-    whole tiles; x1's tile k1 pairs with x2's tile k1 + 4. The stores put the blocks in the operands' orders.
+    whole tiles; x1's tile k1 pairs with x2's tile k1 + nb / 2. The stores put the blocks in the operands' orders.
+    Head dim 128 (two 64-column halves per operand, k1 to 16 for Q and K) goes through the core in two 32-row
+    steps, whose results the memtile scatters into place: a whole 64 x 128 block does not fit L1.
     """
-    assert hd == 64 and S % (herd_x * 64) == 0 and heads % 2 == 0
+    assert hd in (64, 128) and S % (herd_x * 64) == 0 and heads % 2 == 0
     spt, nblk, X = S // herd_x, S // 64, herd_x
+    nb, HB = hd // 8, hd // 64  # 8-column blocks of a head; its 64-column halves
+    PSZ = HB * STRIP  # one packed 64-row block of a head
     # A DDR read takes the 64-row blocks of a group of hg heads (rows of hg * hd values, not hd); a column holds two
     # groups, so the next one arrives while its core works on this one.
-    hg = math.gcd(heads // 2, 8)
+    hg = math.gcd(heads // 2, 8 // HB)
+    RH = HB  # row steps per block
+    rr = 8 // RH  # 8-row blocks per step
     lut = LUT.reshape(S, heads, hd) if LUT is not None else None
-    pk4 = pk.reshape(heads, nblk, 2 if kind != "q" else 1, STRIP)
+    pk4 = pk.reshape(heads, nblk, 2 if kind != "q" else 1, PSZ)
     out4 = out.reshape(heads, nblk, 2, 64 * hd) if out is not None else None
 
     def tiles(b, j=0, n=1):
-        """Block j of the n [64][64] blocks side by side in the L2 buffer b ([64][n * 64]) as 8 x 8 tiles in (row
+        """Head j of the n [64][hd] blocks side by side in the L2 buffer b ([64][n * hd]) as 8 x 8 tiles in (row
         block, column block) order."""
         if n == 1:
-            return b.reshape(8, 8, 8, 8).transpose(0, 2, 1, 3)
-        v = b.reshape(8, 8, n, 8, 8)[:, :, j : j + 1, :, :]
+            return b.reshape(8, 8, nb, 8).transpose(0, 2, 1, 3)
+        v = b.reshape(8, 8, n, nb, 8)[:, :, j : j + 1, :, :]
         return v.transpose(0, 2, 3, 1, 4)
 
-    def untile(b):  # tiles (row block, column block) read back as the [64][64] rows
-        return b.reshape(8, 8, 8, 8).transpose(0, 2, 1, 3)
+    def untile(b):  # tiles (row block, column block) read back as the [64][hd] rows
+        return b.reshape(8, nb, 8, 8).transpose(0, 2, 1, 3)
 
     if kind == "q":  # tile (R = m1 * 4 + mi, k1) is block (mi, k1, m1)
-        blocks_out = lambda b: b.reshape(2, 4, 8, 72).transpose(
+        blocks_out = lambda b: b.reshape(2, 4, nb, 72).transpose(
             1, 2, 0, 3
         )  # noqa: E731
     elif kind == "k":  # tile (R = ri * 2 + r1, k1) is block (ri, k1, r1)
-        blocks_out = lambda b: b.reshape(4, 2, 8, 72).transpose(
+        blocks_out = lambda b: b.reshape(4, 2, nb, 72).transpose(
             0, 2, 1, 3
         )  # noqa: E731
-    else:  # V's tile (R = k1, K1 = ri * 2 + r1), transposed, is block (ri, k1, r1)
-        blocks_out = lambda b: b.reshape(8, 4, 2, 72).transpose(
+    elif (
+        HB == 1
+    ):  # V's tile (R = k1, K1 = ri * 2 + r1), transposed, is block (ri, k1, r1)
+        blocks_out = lambda b: b.reshape(8, 4, 2, 72).transpose(  # noqa: E731
             1, 0, 2, 3
-        )  # noqa: E731
+        )
+    else:  # V's tile (R = k1, K1 = h * 8 + ri * 2 + r1), transposed, is block (ri, k1, r1) of half h
+        blocks_out = lambda b: b.reshape(8, HB, 4, 2, 72).transpose(  # noqa: E731
+            1, 2, 0, 3, 4
+        )
+
+    def steps_out(b, hr):
+        """Where the core's tiles of row step hr (8-row blocks R = 4 hr .. 4 hr + 3, column blocks cb) go in the
+        packed block b, in the order the core makes them ((R, cb), each 72 B)."""
+        if kind == "q":  # tile (R = m1 * 4 + mi, k1) is block (mi, k1, m1): m1 = hr
+            return b.reshape(4, nb, 2, 72)[:, :, hr : hr + 1, :]
+        if (
+            kind == "k"
+        ):  # tile (R = ri * 2 + r1, k1) is block (ri, k1, r1): ri = 2 hr + R // 2
+            v = b.reshape(4, nb, 2, 72)[2 * hr : 2 * hr + 2, :, :, :]
+            return v.transpose(0, 2, 1, 3)
+        # V's tile (R = k1, cb = h * 8 + ri * 2 + r1), transposed, is block (ri, k1, r1) of half h: k1 = 4 hr + R
+        v = b.reshape(HB, 4, 8, 2, 72)[:, :, 4 * hr : 4 * hr + 4, :, :]
+        return v.transpose(2, 0, 1, 3, 4)
+
     from ml_dtypes import bfloat16
 
-    log2e_8 = float(bfloat16(1.4426950408889634 / 8))  # the scale as a bf16 value
+    log2e_8 = float(
+        bfloat16(1.4426950408889634 / math.sqrt(hd))
+    )  # the scale as a bf16 value
     pre = f"rope{kind}"
     xin, xc = air.channel(pre + "InL3", size=[X]), air.channel(pre + "In", size=[X, 1])
     pin, pc = air.channel(pre + "PkL1", size=[X, 1]), air.channel(
@@ -593,7 +632,7 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                 [air.alloc([64, hg * hd], bf16, scope=sp, column=x) for _ in range(2)]
                 for x in range(X)
             ]
-            l2p = [air.alloc([STRIP], i8, scope=sp, column=x) for x in range(X)]
+            l2p = [air.alloc([PSZ], i8, scope=sp, column=x) for x in range(X)]
             l2l = (
                 [air.alloc([64, hd], bf16, scope=sp, column=x) for x in range(X)]
                 if kind != "v"
@@ -636,13 +675,30 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                         for u in range(2):
                             xin.get(l2x[x][u], indices=[x])
                             for j in range(hg):
-                                xc.put(tiles(l2x[x][u], j, hg), indices=[x, 0])
+                                if RH == 1:
+                                    xc.put(tiles(l2x[x][u], j, hg), indices=[x, 0])
+                                    continue
+                                for hr in range(RH):
+                                    v = l2x[x][u].reshape(8, 8, hg, nb, 8)
+                                    v = v[hr * rr : hr * rr + rr, :, j : j + 1, :, :]
+                                    xc.put(v.transpose(0, 2, 3, 1, 4), indices=[x, 0])
                         for j in air.sequential(2 * hg):
+                            if RH == 1:
+                                if kind != "q":
+                                    oin.get(l2o[x], indices=[x, 0])
+                                    oc.put(untile(l2o[x]), indices=[x])
+                                pin.get(l2p[x], indices=[x, 0])
+                                pc.put(blocks_out(l2p[x]), indices=[x])
+                                continue
+                            for hr in range(RH):  # each step's tiles into their places
+                                if kind != "q":
+                                    o_v = l2o[x].reshape(8, 8, nb, 8)
+                                    o_v = o_v[hr * rr : hr * rr + rr, :, :, :]
+                                    oin.get(o_v.transpose(0, 2, 1, 3), indices=[x, 0])
+                                pin.get(steps_out(l2p[x], hr), indices=[x, 0])
                             if kind != "q":
-                                oin.get(l2o[x], indices=[x, 0])
-                                oc.put(untile(l2o[x]), indices=[x])
-                            pin.get(l2p[x], indices=[x, 0])
-                            pc.put(blocks_out(l2p[x]), indices=[x])
+                                oc.put(l2o[x], indices=[x])
+                            pc.put(l2p[x], indices=[x])
             with air.herd(
                 [range(X), range(1)], name=f"rope{kind}_herd", shape=(X, 1)
             ) as h:
@@ -651,52 +707,60 @@ def emit_rope(QKV, LUT, out, pk, S, heads, hd, col_off, kind, herd_x=8):
                 def _(tx, ty):
                     p = h.private()
                     c = (
-                        air.alloc([8, 8, 64], bf16, scope=p, vector=32)
+                        air.alloc([8, nb, 64], bf16, scope=p, vector=32)
                         if kind != "v"
                         else None
                     )
                     qs = (
-                        air.alloc([8, 8, 64], f32, scope=p, vector=32)
+                        air.alloc([rr, nb, 64], f32, scope=p, vector=32)
                         if kind == "q"
                         else None
                     )
+                    h2 = nb // 2  # x1 is column blocks 0 .. h2, x2 the rest
+
+                    def step(hr):
+                        # rows rr * 8 of a head's 64-row block (all of it at head dim 64)
+                        cr = c[hr * rr : hr * rr + rr, :, :] if c is not None else None
+                        x = air.alloc(
+                            [rr, nb, 64], bf16, scope=p, vector=32
+                        )  # tiles (R, column block)
+                        l1_pk = air.alloc([PSZ // RH], i8, scope=p)
+                        blocks = l1_pk.view_as(bfp16ebs8, [rr * nb])
+                        xc.get(x, indices=[tx, ty])
+                        if kind == "v":
+                            o = air.alloc([rr, nb, 64], bf16, scope=p, vector=32)
+                            o[:] = x[:]
+                            ops.encode_bfp16(
+                                x.reshape(rr * nb, 8, 8), blocks, transpose=True
+                            )
+                        else:
+                            x1, x2 = ops.cast(x[:, 0:h2, :], f32), ops.cast(
+                                x[:, h2:nb, :], f32
+                            )
+                            cs, sn = ops.cast(cr[:, 0:h2, :], f32), ops.cast(
+                                cr[:, h2:nb, :], f32
+                            )
+                            lo, hi = x1 * cs - x2 * sn, x1 * sn + x2 * cs
+                            if kind == "q":
+                                qs[:, 0:h2, :] = (
+                                    ops.cast(ops.cast(lo, bf16), f32) * log2e_8
+                                )
+                                qs[:, h2:nb, :] = (
+                                    ops.cast(ops.cast(hi, bf16), f32) * log2e_8
+                                )
+                                ops.encode_bfp16(qs.reshape(rr * nb, 8, 8), blocks)
+                            else:
+                                o = air.alloc([rr, nb, 64], bf16, scope=p, vector=32)
+                                o[:, 0:h2, :] = ops.cast(lo, bf16)
+                                o[:, h2:nb, :] = ops.cast(hi, bf16)
+                                ops.encode_bfp16(o.reshape(rr * nb, 8, 8), blocks)
+                        if kind != "q":
+                            oin.put(o, indices=[tx, ty])
+                        pin.put(l1_pk, indices=[tx, ty])
+
                     for lb in air.sequential(0, spt // 64):
                         if kind != "v":
                             lc.get(c, indices=[tx, ty])
                         for hh in air.sequential(0, heads):
-                            x = air.alloc(
-                                [8, 8, 64], bf16, scope=p, vector=32
-                            )  # tiles (R, column block)
-                            l1_pk = air.alloc([STRIP], i8, scope=p)
-                            blocks = l1_pk.view_as(bfp16ebs8, [64])
-                            xc.get(x, indices=[tx, ty])
-                            if kind == "v":
-                                o = air.alloc([8, 8, 64], bf16, scope=p, vector=32)
-                                o[:] = x[:]
-                                ops.encode_bfp16(
-                                    x.reshape(64, 8, 8), blocks, transpose=True
-                                )
-                            else:
-                                x1, x2 = ops.cast(x[:, 0:4, :], f32), ops.cast(
-                                    x[:, 4:8, :], f32
-                                )
-                                cs, sn = ops.cast(c[:, 0:4, :], f32), ops.cast(
-                                    c[:, 4:8, :], f32
-                                )
-                                lo, hi = x1 * cs - x2 * sn, x1 * sn + x2 * cs
-                                if kind == "q":
-                                    qs[:, 0:4, :] = (
-                                        ops.cast(ops.cast(lo, bf16), f32) * log2e_8
-                                    )
-                                    qs[:, 4:8, :] = (
-                                        ops.cast(ops.cast(hi, bf16), f32) * log2e_8
-                                    )
-                                    ops.encode_bfp16(qs.reshape(64, 8, 8), blocks)
-                                else:
-                                    o = air.alloc([8, 8, 64], bf16, scope=p, vector=32)
-                                    o[:, 0:4, :] = ops.cast(lo, bf16)
-                                    o[:, 4:8, :] = ops.cast(hi, bf16)
-                                    ops.encode_bfp16(o.reshape(64, 8, 8), blocks)
-                            if kind != "q":
-                                oin.put(o, indices=[tx, ty])
-                            pin.put(l1_pk, indices=[tx, ty])
+                            for hr in range(RH):
+                                step(hr)

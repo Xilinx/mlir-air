@@ -46,7 +46,9 @@ class Shapes:
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
         self.N = self.NQ + 2 * self.NKV
-        assert hd == 64 and seq % 512 == 0 and emb % 64 == 0 and rmsp_supports(emb)
+        assert (
+            hd in (64, 128) and seq % 512 == 0 and emb % 64 == 0 and rmsp_supports(emb)
+        )
         self.g = bg.Config(seq, emb, self.N, tm=64, tn=128, nch=3)
 
 
@@ -63,9 +65,9 @@ def tensors(sh):
         lut_k=air.tensor([S * sh.NKV], bf16, name="lut_k"),
         px=air.tensor([S * E * 9 // 8], i8, name="px"),
         qkv=air.tensor([S, sh.N], bf16, name="qkv"),
-        qp=air.tensor([sh.NH * (S // 64) * STRIP], i8, name="qp"),
+        qp=air.tensor([sh.NH * (S // 64) * sh.HD // 64 * STRIP], i8, name="qp"),
         kvb=air.tensor([sh.NKVH * S * 2 * sh.HD], bf16, name="kvb"),
-        kvp=air.tensor([sh.NKVH * (S // 64) * 2 * STRIP], i8, name="kvp"),
+        kvp=air.tensor([sh.NKVH * (S // 64) * 2 * sh.HD // 64 * STRIP], i8, name="kvp"),
     )
 
 

@@ -1,6 +1,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""B8/B16 attention: eight four-query/head shards and two Q/K relays.
+"""B8/B16/B24 attention: eight four-query/head shards and two Q/K relays.
+
+B24 sends the O projection its rows as bfp16ebs8 blocks.
 
 This file is the selected fused-shards attention graph used by target and drafter builds.
 Keep each query's key-block order and pair grouping unchanged. The full decoder
@@ -29,6 +31,10 @@ class ParallelAttentionGraph:
             for name in ("pk", "pv"):
                 ch = f.Channel(f"{name}{cu}", size=[1, 1], broadcast_shape=[1, 2])
                 ch.operation.attributes["air.shared_resident_ring"] = f.UnitAttr.get()
+        from common import attn_ops
+
+        # one declaration for every shard of the module
+        self.pv_seed = attn_ops.pv_seed_kernel()
 
     # each shard core's stack: the attention arithmetic's frame
     STACK = 6656
@@ -115,11 +121,11 @@ class ParallelAttentionGraph:
                         f.ChannelGet(
                             (
                                 f"inKV_{kind}_group{group}"
-                                if f.BATCH == 16
+                                if f.BATCH >= 16
                                 else f"inKV_{kind}"
                             ),
                             buf,
-                            indices=[] if f.BATCH == 16 else [ix(group)],
+                            indices=[] if f.BATCH >= 16 else [ix(group)],
                         )
                     f.ChannelPut(
                         f"pkcol{group}",
@@ -172,7 +178,11 @@ class ParallelAttentionGraph:
         h = air_api.herd(
             range(1),
             name=f"qk_relay{group}",
-            at=(2 if group == 0 else 5, 4),
+            at=(
+                f.B24_FP["relays"][group]
+                if f.BATCH == 24
+                else (2 if group == 0 else 5, 4)
+            ),
             params=[air_api.rtp(length), air_api.rtp(arm)],
         )
 
@@ -237,10 +247,22 @@ class ParallelAttentionGraph:
             m = self.buffer(h, 64, vector=16)
             c = self.buffer(h, 32, api_types.f32, vector=16)
             den = self.buffer(h, 64, api_types.i32, vector=16)
-            y, y2 = self.buffer(h, 2048, api_types.f32), self.buffer(
-                h, 2048, api_types.f32
-            )
-            sc = attn_ops.Scratch(h.private(), causal)
+            bfp = f.X_BFP16
+            if bfp:
+                # Once a wave's rows are joined in o, y2 is dead: its bytes
+                # and the ones after hold the wave's blocks until the send
+                # completes. y stays a separate buffer, so that the compiler
+                # can tell y's accesses from y2's.
+                blk = api_types.bfp16ebs8.block_bytes
+                y = self.buffer(h, 2048, api_types.f32)
+                acc = self.buffer(h, 128 * blk, api_types.i8)
+                y2 = acc.view_as(api_types.f32, [2048], vector=32)
+                blocks = acc.view_as(api_types.bfp16ebs8, [8, 16])
+            else:
+                y, y2 = self.buffer(h, 2048, api_types.f32), self.buffer(
+                    h, 2048, api_types.f32
+                )
+            sc = attn_ops.Scratch(h.private(), causal, self.pv_seed)
             # The query lives in the output's first half until the output is
             # formed.
             q = o[0:4096]
@@ -308,17 +330,55 @@ class ParallelAttentionGraph:
                             )
                             attn_ops.join_receive(o, r, coerce_index(part))
                             f.yield_([])
-                        f.ChannelPut(
-                            "parallel_attention_output", o.value, indices=[ix(cu)]
-                        )
+                        if bfp:
+                            # o is [row][DH / 8][head][8]; the blocks go in
+                            # column order: head, then DH / 8.
+                            rows = o.reshape(8, 16, 8, 8)
+                            # The joined rows are in o, so r, the join's
+                            # receive buffer, stages eight blocks' rows at a
+                            # time.
+                            for head in air_api.sequential(0, 8):
+                                for d in (0, 8):
+                                    ops.encode_bfp16(
+                                        rows[
+                                            :, d : d + 8, head : head + 1, :
+                                        ].transpose(2, 1, 0, 3),
+                                        blocks[head : head + 1, d : d + 8],
+                                        staging=r,
+                                    )
+                            f.ChannelPut(
+                                "parallel_attention_output",
+                                acc.value,
+                                indices=[ix(cu)],
+                                offsets=[ix(0)],
+                                sizes=[ix(128 * blk)],
+                                strides=[ix(1)],
+                            )
+                        else:
+                            f.ChannelPut(
+                                "parallel_attention_output", o.value, indices=[ix(cu)]
+                            )
                     f.yield_([])
 
             self.gate(A, run)
-            for b in (den, y2, y, c, m, r, s, o, v, k):
+            for b in (den,) + ((acc, y) if bfp else (y2, y)) + (c, m, r, s, o, v, k):
                 air_api.dealloc(b)
 
     def gather(self, slab):
         f = self.f
+        if f.X_BFP16:
+            # Each shard's 128 blocks of a wave, at its 1024 columns.
+            blk = f.api_types.bfp16ebs8.block_bytes
+            for cu in range(4):
+                f.ChannelGet(
+                    "parallel_attention_output",
+                    slab,
+                    indices=[self.ix(cu)],
+                    offsets=[self.ix(0), self.ix(cu * 128 * blk)],
+                    sizes=[self.ix(f.BATCH // 8), self.ix(128 * blk)],
+                    strides=[self.ix(512 * blk), self.ix(1)],
+                )
+            return
         # Two eight-row core sends form one complete producer transaction for
         # B16. Independent shard receivers let every shard drain wave 0 while
         # wave 1 starts; the projection reader waits for all complete receives.
