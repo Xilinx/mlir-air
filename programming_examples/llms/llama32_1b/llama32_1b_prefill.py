@@ -155,7 +155,9 @@ def _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16):
 
 
 def _compile_bfp16_offn(cache, config, seq_len):
-    """Compile the bfp16 O + FFN kernel when the model's shapes fit it; whether it did."""
+    """Compile the bfp16 O + FFN kernel when its shape checks accept the model's shapes; whether it did. A shape
+    they accept that the compiler then cannot place raises: there is no bf16 fallback for that.
+    """
     sh = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
     if not sh:
         return False
@@ -199,8 +201,9 @@ def _run_bfp16_offn(
         bo_key=key,
         shared_nonstatic=True,
     )
-    # the packed weights are now in the layer's device buffers and are not written again: keep only their size
-    for i in _BFP16_OFFN_STATIC:
+    # the packed weights are now in the layer's device buffers and are not written again: keep only their size;
+    # drop this call's activations too (both are set again on the next call)
+    for i in (*_BFP16_OFFN_STATIC, 0, 2):
         a = args[i].reshape(-1)
         args[i] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
     return results[_BFP16_OFFN_OUT].reshape(sh.S, sh.E)
@@ -218,7 +221,8 @@ def _compile_bfp16_layer(cache, config, seq_len):
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
     c = config
-    kernel_objects(c.emb_dim)
+    _, o = _bfp16_layer(config, seq_len, False)
+    kernel_objects(c.emb_dim, o.tiles)
     mod = build_layer_bfp16(
         seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim
     )

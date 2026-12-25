@@ -60,7 +60,8 @@ class Shapes:
         assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0 and hidden % 64 == 0
         assert rmsp_supports(emb)
         # the widest C tile whose 8-column herd row divides E, for O (tm 64) and down (128 x 64 first)
-        o_tn = next(tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0)
+        o_tn = next((tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0), None)
+        assert o_tn, f"O GEMM: no C tile's herd row divides E = {emb}"
         self.o = bg.Config(seq, Q, emb, tm=64, tn=o_tn, nch=3)
         d_tm, d_tn = next(
             (tm, tn)
