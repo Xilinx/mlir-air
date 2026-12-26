@@ -143,6 +143,21 @@ class WeightsTest(unittest.TestCase):
             self.assertEqual(weights.tap_slots, [2, 6, 10, 14, 18, 22, 26, 30, 34])
             self.assertEqual(weights.mask_token_id, 151669)
 
+    def test_rope_theta_under_rope_parameters(self):
+        # transformers 5 writes the RoPE base under rope_parameters
+        for theta, ok in ((1000000, True), (10000, False)):
+            with self.subTest(theta=theta), tempfile.TemporaryDirectory() as d:
+                write_snapshot(
+                    Path(d),
+                    rope_theta=None,
+                    rope_parameters=dict(rope_theta=theta, rope_type="default"),
+                )
+                if ok:
+                    self.assertEqual(DraftWeights(snapshot=d).mask_token_id, 151669)
+                else:
+                    with self.assertRaises(ValueError):
+                        DraftWeights(snapshot=d)
+
     def test_rejects_dflash_geometry(self):
         with tempfile.TemporaryDirectory() as d:
             write_snapshot(Path(d), num_hidden_layers=5)
