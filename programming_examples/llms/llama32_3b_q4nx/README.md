@@ -35,8 +35,8 @@ eps=1e-5, tied embeddings (lm_head = embed_tokens). Q4NX codec: 32×256 blocks,
 
 ## Performance (NPU2, AMD Strix, 28 layers, warm)
 
-- **Prefill** ≈ **824 tok/s** @ 2048 ctx (head_dim=128 head-first FA transpose
-  included in wall).
+- **Prefill** ≈ **0.52 s** @ 2048 ctx (`make profile-prefill`, the per-op prefill: each layer one bfp16
+  kernel).
 - **Decode** ≈ **18.3 tok/s** (54.7 ms/tok) — 28 layers + LM head on-device, one
   dispatch per token. FastFlowLM's own 3B decode measures ~19.6 tok/s on the same
   machine.
