@@ -42,6 +42,7 @@ from air.api import bf16, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.moe.ffn import Moe, MoeShape, router_kernels  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 R = 4
 NCB = g.D_PAD // g.COL_BLOCK  # 23 column blocks
@@ -57,7 +58,6 @@ def build_module():
         n, link_with=o, scalars=list(s)
     )
     mx_flush, mx_step = ex("mxfp4_flush_hdr"), ex("mxfp4_step", [i32])
-    glu = ex("swiglu_slice", (), "swiglu.o")
     arr = MvmArray(row_block=g.ROW_BLOCK, block_bytes=g.BLOCK_BYTES)
     shape = MoeShape(
         n_experts=g.N_EXPERTS,
@@ -116,7 +116,10 @@ def build_module():
                     moe.shared_buffers(seg)
                     moe.master(x_m.get, wr_m)
                     moe.slave(W, 0, SLAVE_DEST, out_ch)
-                    moe.glu(glu, GLU_DEST, glu_out)
+                    # the kernel never set a rounding mode
+                    moe.glu(
+                        MG.swiglu_slice, GLU_DEST, glu_out, rounding_mode="downward"
+                    )
 
                     def phases():
                         yield Phase(g.D_PAD, NRG_GU * NCB // 2, NCB, mx_step, GLU_DEST)
@@ -198,7 +201,6 @@ def main():
         return 0
     common.compile_kernel("mvm", model=True)
     common.compile_kernel("router", moe=True)
-    common.compile_kernel("swiglu")
     w, x, wr, experts = inputs(a.layer, a.token)
     want, ids = moe_ref(w, a.layer, x, experts)
     exact = g.moe(w, a.layer, x[None, : g.D])[0][0]
