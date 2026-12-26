@@ -8,13 +8,17 @@ fixed-up heads (qkf), the rotated K and V the decode cache takes (kvb) and the l
 
 import os
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
 from ml_dtypes import bfloat16
 
-LLMS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(LLMS / "llama32_1b"), str(LLMS.parent)]
+# programming_examples/ is reached as the air_examples package, never put on sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[2])
+]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "llama32_1b"))
 
 import llama32_1b_prefill as P  # noqa: E402
 from llama32_1b_weights import (
