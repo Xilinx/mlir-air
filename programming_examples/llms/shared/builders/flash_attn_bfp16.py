@@ -19,6 +19,7 @@ arithmetic between them is air.api code.
 
 import sys
 import types
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -33,9 +34,24 @@ from air.api.types import bf16, f32, i8  # noqa: E402
 from ml_dtypes import bfloat16  # noqa: E402
 
 M = 8  # tile edge of the GEMM layouts
+
+
+@contextmanager
+def _when(*conds):
+    """Code that runs only where every condition holds (nested ops.branch: air.api's conjunction)."""
+    with ExitStack() as st:
+        for c in conds:
+            st.enter_context(ops.branch(c))
+        yield
+
+
 LOWEST = float(
     np.frombuffer(np.uint16(0xFF7F).tobytes(), bfloat16)[0]
 )  # the most negative bf16, not -inf
+# With a sliding window, the running max starts here: above LOWEST (the masked scores), so a row whose keys in its
+# first block are all masked (the window's edge block, its last row) gets P = exp2(LOWEST - NO_MAX) = 0 there, not
+# exp2(0) = 1; still far below any score, so every other row and stage comes out as from LOWEST
+NO_MAX = -(2.0**120)
 
 
 def _exp_d(a, b, out):
@@ -70,8 +86,32 @@ def merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv):
     rl[:] = rl[:] * inv[:]
 
 
-def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
-    """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs)."""
+def bodies(
+    launch,
+    t,
+    k,
+    seq=2048,
+    n_heads=32,
+    n_kv=8,
+    hd=64,
+    window=None,
+    q0=0,
+    q1=None,
+    rows=None,
+):
+    """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs).
+
+    window: a sliding window of that many keys (a multiple of 64): query q sees key k only if q - k < window. Key
+    blocks wholly before a q pass's window are not relayed, a core skips the blocks before its q block's window,
+    and the block exactly a window behind the q block keeps only its keys after the diagonal (fa2_maskw_asm).
+
+    q0, q1: only the queries of rows [q0, q1) (multiples of 256; q1 None: seq), the other q passes skipped and
+    their rows of pa not written, so that a prompt's attention can run as dispatches over row ranges on the same
+    tensors (causal: rows below q1 read no key at or past q1).
+
+    rows: the rows the tensors are laid out for (tensors(rows, ...); None: seq), of which the kernel takes the first
+    seq: a prompt's first rows can then run on a kernel of their own length on the whole prompt's tensors.
+    """
     lq = lk = seq
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
@@ -105,6 +145,28 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
         NG = G * gqa
     assert NG % 2 == 0  # steps ping-pong in pairs
     NLX = lq // lqp
+    q1 = lq if q1 is None else q1
+    assert q0 % lqp == 0 and q1 % lqp == 0 and 0 <= q0 < q1 <= lq, (q0, q1)
+    LX0, LX1 = q0 // lqp, q1 // lqp  # the q passes run
+    rows = lq if rows is None else rows
+    assert rows % (2 * lqp) == 0 and rows >= lq, rows
+    NLXA, CPSA = (
+        rows // lqp,
+        rows // lkp // NS,
+    )  # the tensors' q passes and chunks per stage
+    # A stage's K|V blocks ping-pong between two memtile buffers, so that a step's load overlaps the previous
+    # step's relays. Past what a memtile holds (head dim 128 at 4096 keys: 2 x 295 KB), or past the buffer
+    # descriptors its channel has (a load and NLX relays per buffer, 24 BDs; 3072 keys), one buffer, reloaded per
+    # step
+    NBUF = (
+        2
+        if 2 * 2 * (lk // lkp // NS) * QW <= 7 * 64 * 1024 and 2 * (LX1 - LX0 + 1) <= 24
+        else 1
+    )
+    assert window is None or (
+        window % lkp == 0 and window // lkp % NS == 0 and NQ == NS
+    )
+    WB = window // lkp if window else None  # the window in key blocks
     CPS = lk // lkp // NS  # K|V blocks per stage
     NB = 2 * CPS  # K and V^T operands per stage
 
@@ -112,6 +174,11 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
         lx,
     ):  # chunks relayed in q pass lx, whole pairs (the K / V L1 buffers alternate in pairs)
         return (lx // 2 + 1) * 2
+
+    def c_lo(lx):
+        """The first chunk relayed in q pass lx: with a window, the pair holding the pass's first block in it
+        (q block lx * NQ less WB; chunks of NS = NQ blocks), else 0."""
+        return max(0, (lx - WB // NS) // 2 * 2) if WB else 0
 
     f = k.fa
 
@@ -139,13 +206,13 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
             for x in range(NQ):
                 if HB == 1:
                     # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
-                    q_u = qp.reshape(NG, H, NJ, NLX, NQ, BW)[
-                        :, u : u + 1, :, :, x : x + 1, :
+                    q_u = qp.reshape(NG, H, NJ, NLXA, NQ, BW)[
+                        :, u : u + 1, :, LX0:LX1, x : x + 1, :
                     ].transpose(0, 1, 3, 2, 4, 5)
                 else:
                     # heads (g*H + u)*gqa + j, q block lx*NQ + x, walked (j, g, lx)
-                    q_u = qp.reshape(G, H, gqa, NLX, NQ, QW)[
-                        :, u : u + 1, :, :, x : x + 1, :
+                    q_u = qp.reshape(G, H, gqa, NLXA, NQ, QW)[
+                        :, u : u + 1, :, LX0:LX1, x : x + 1, :
                     ].transpose(2, 0, 1, 3, 4, 5)
                 qin[x].put(q_u, indices=[u])
             for s in range(NS):
@@ -155,17 +222,17 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                 if HB > 1:  # kv heads g * H + u, once per q head j
                     for _j in range(gqa):
                         kvin[s].put(
-                            kvp.reshape(G, H, CPS, NS, 2, QW)[
-                                :, u : u + 1, :, ss : ss + 1, :, :
+                            kvp.reshape(G, H, CPSA, NS, 2, QW)[
+                                :, u : u + 1, 0:CPS, ss : ss + 1, :, :
                             ],
                             indices=[u],
                         )
                     continue
                 if gqa > 1:  # every kv head
-                    kv_u = kvp.reshape(NG, CPS, NS, 2, BW)[:, :, ss : ss + 1, :, :]
+                    kv_u = kvp.reshape(NG, CPSA, NS, 2, BW)[:, 0:CPS, ss : ss + 1, :, :]
                 else:  # kv heads g * H + u
-                    kv_u = kvp.reshape(NG, H, CPS, NS, 2, BW)[
-                        :, u : u + 1, :, ss : ss + 1, :, :
+                    kv_u = kvp.reshape(NG, H, CPSA, NS, 2, BW)[
+                        :, u : u + 1, 0:CPS, ss : ss + 1, :, :
                     ]
                 kvin[s].put(kv_u, indices=[u])
 
@@ -174,7 +241,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
             @seg.body
             def _(seg_x, seg_y):
                 kv_l2 = [
-                    [air.alloc([NB * QW], i8, scope=seg.private()) for _ in range(2)]
+                    [air.alloc([NB * QW], i8, scope=seg.private()) for _ in range(NBUF)]
                     for _ in range(NS)
                 ]
                 q_l2 = [air.alloc([QW], i8, scope=seg.private()) for _ in range(NQ)]
@@ -196,17 +263,26 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
 
                 # K|V: a kv-head step's blocks of stage s are loaded once and relayed per q pass; steps 2 g2 and
                 # 2 g2 + 1 ping-pong between the two memtile buffers
+                def relay(s, kb):
+                    for lx in range(LX0, LX1):
+                        kv2l1[s].put(
+                            kb[2 * c_lo(lx) * QW : 2 * nch(lx) * QW],
+                            indices=[seg_x, 0, 0],
+                        )
+
                 for s in range(NS):
+                    if NBUF == 1:  # each step's blocks loaded, then relayed
+                        for _g in air.sequential(0, NG):
+                            kvin[s].get(kv_l2[s][0], indices=[seg_x])
+                            relay(s, kv_l2[s][0])
+                        continue
                     for _g2 in air.sequential(0, NG // 2):
                         for kb in kv_l2[s]:
                             kvin[s].get(kb, indices=[seg_x])
-                            for lx in range(NLX):
-                                kv2l1[s].put(
-                                    kb[0 : 2 * nch(lx) * QW], indices=[seg_x, 0, 0]
-                                )
+                            relay(s, kb)
 
                 for x in range(NQ):
-                    for _ in air.sequential(0, NG * NLX * NJ):
+                    for _ in air.sequential(0, NG * (LX1 - LX0) * NJ):
                         qin[x].get(q_l2[x], indices=[seg_x])
                         q2l1.put(q_l2[x], indices=[seg_x, 0, x])
 
@@ -255,12 +331,12 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                     kv2l1[s].get(buf, indices=[seg_x, ty, tx])
 
                         for _g in air.sequential(0, NG):
-                            for lx in air.sequential(0, NLX):
+                            for lx in air.sequential(LX0, LX1):
                                 for j in range(NJ):
                                     for g_h in gp[j]:
                                         f.zero_gp(g_h)
                                     ops.fill(sp[j], 0.0)
-                                    ops.fill(up[j], LOWEST)
+                                    ops.fill(up[j], NO_MAX if WB else LOWEST)
                                 for j in range(NJ):
                                     q2l1.get(qs[j], indices=[seg_x, ty, tx])
 
@@ -275,6 +351,11 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                         for _ in range(NJ)
                                     ]
 
+                                    # the block is in the q block's view: not after its diagonal, not before its window
+                                    seen = [q_block >= kv_block]
+                                    if WB:
+                                        seen.append(kv_block + WB >= q_block)
+
                                     def qk_sm(j):
                                         # S = Q K^T; the online softmax: up = max(up, row max), r = exp2(old up -
                                         # up), P = exp2(S - up) as the PV GEMM's A in ka, sp = sp * r + row sum
@@ -282,6 +363,9 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                         (f.qk if HB == 1 else f.qk128)(qs[j], kbuf, g_t)
                                         with ops.branch(q_block == kv_block):
                                             f.mask(g_t)
+                                        if WB:
+                                            with ops.branch(kv_block + WB == q_block):
+                                                f.maskw(g_t)
                                         f.smax(g_t, mt, up[j], r_tmp[j], rep, cst)
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
 
@@ -291,18 +375,22 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                             f.resc(g_h, g_h, r_tmp[j], mt, rep)
                                             f.pv(ka, v_h, g_h)
 
-                                    with ops.branch(q_block >= kv_block):
+                                    with _when(*seen):
                                         qk_sm(0)
                                     for v_h in vbuf:  # V^T
                                         get_kv(v_h)
-                                    with ops.branch(q_block >= kv_block):
+                                    with _when(*seen):
                                         pv(0)  # P of head 0 is in ka
                                         for j in range(1, NJ):
                                             qk_sm(j)
                                             pv(j)
 
                                 for c2 in air.sequential(0, CPS // 2):
-                                    with ops.branch(c2 * 2 <= lx):
+                                    # the pairs memtile relays in this pass (c_lo, nch)
+                                    rel = [c2 * 2 <= lx]
+                                    if WB:
+                                        rel.append(c2 * 2 + 1 + WB // NS >= lx)
+                                    with _when(*rel):
                                         chunk_body(c2 * 2, kv[0], vb[0])
                                         chunk_body(c2 * 2 + 1, kv[1], vb[1])
 
@@ -391,7 +479,7 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                             cascade_sp.put(sp_c, indices=[tx, ty - 1])
 
                 for x in range(NQ):
-                    for _ in air.sequential(0, NG * NLX):
+                    for _ in air.sequential(0, NG * (LX1 - LX0)):
                         for j in range(NJ * HB):
                             gp2l2.get(gp_l2[x][j : j + 1, :], indices=[x, 0])
                         gpout[x].put(gp_l2[x], indices=[seg_x])
@@ -400,13 +488,13 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
             for x in range(NQ):
                 if HB == 1:
                     # [q block lx*NQ + x][head g*H*NJ + u*NJ + j][4608 B]: (g, lx, NJ x 4608 contiguous)
-                    pa_u = pa.reshape(NLX, NQ, NG, H, NJ * 4608)[
-                        :, x : x + 1, :, u : u + 1, :
+                    pa_u = pa.reshape(NLXA, NQ, NG, H, NJ * 4608)[
+                        LX0:LX1, x : x + 1, :, u : u + 1, :
                     ].transpose(2, 0, 1, 3, 4)
                 else:
                     # [q block lx*NQ + x][head (g*H + u)*gqa + j][half][4608 B]: (j, g, lx)
-                    pa_u = pa.reshape(NLX, NQ, G, H, gqa, HB * 4608)[
-                        :, x : x + 1, :, u : u + 1, :, :
+                    pa_u = pa.reshape(NLXA, NQ, G, H, gqa, HB * 4608)[
+                        LX0:LX1, x : x + 1, :, u : u + 1, :, :
                     ].transpose(4, 2, 0, 1, 3, 5)
                 gpout[x].get(pa_u, indices=[u])
 
@@ -423,12 +511,14 @@ def tensors(seq=2048, n_heads=32, n_kv=8, hd=64):
     )
 
 
-def build_flash_attn_bfp16(seq=2048, n_heads=32, n_kv=8, hd=64):
+def build_flash_attn_bfp16(
+    seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=0, q1=None, rows=None
+):
     """The kernel (an air.api launch) as an MLIR module; objects from bfp16_parts.kernel_objects."""
     from air_examples.llms.shared.builders.bfp16_parts import externs
 
     k = externs()
-    t = tensors(seq, n_heads, n_kv, hd)
+    t = tensors(rows or seq, n_heads, n_kv, hd)
     with air.launch(name="flash_attn") as launch:
-        bodies(launch, t, k, seq, n_heads, n_kv, hd)
+        bodies(launch, t, k, seq, n_heads, n_kv, hd, window, q0, q1, rows)
     return launch.build(target="npu2")

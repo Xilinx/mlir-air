@@ -96,4 +96,10 @@ subprocess.run(
     shell=True,
     check=True,
 )
-print("wrote", f"{O}/sm.s", f"{O}/swiglu.s")
+# the sliding window's mask, in an object of its own: causal-only kernels do not carry it
+subprocess.run(
+    f"{sys.executable} {G}/sm_gen.py --obj-asm {O}/maskw.s --funcs fa2_maskw_asm",
+    shell=True,
+    check=True,
+)
+print("wrote", f"{O}/sm.s", f"{O}/swiglu.s", f"{O}/maskw.s")

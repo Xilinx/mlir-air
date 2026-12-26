@@ -516,93 +516,95 @@ static inline void head_in(const uint16_t *s, int dh, const float *bias,
 }
 #endif
 
+// One row's nh heads of dh at row: + bias (from its first column), rms with
+// norm (if given), half-split rotary on the first 2 hr dims (c, sv: the row's
+// cos and sin), * scale, to bf16 d[h * hs + i]
+static void head_row(const uint16_t *row, int nh, int dh, const float *bias,
+                     const float *norm, float eps, const float *c,
+                     const float *sv, int hr, float scale, uint16_t *d,
+                     long hs) {
+#ifdef __AVX512F__
+  if (dh % 16 == 0 && dh <= 512 && hr % 16 == 0) {
+    float inv[nh + 16];
+    __m512 v[32];
+    if (norm) {
+      // the last 16-head group reads past nh: keep that tail benign
+      for (int h = nh; h < nh + 16; h++)
+        inv[h] = 1.f;
+      // every head's sum of squares, then the factors 16 heads at a time:
+      // one head's reduction, square root and division in a row would
+      // stall on each other
+      for (int h = 0; h < nh; h++) {
+        head_in(row + h * dh, dh, bias ? bias + h * dh : 0, v);
+        __m512 acc = _mm512_setzero_ps();
+        for (int j = 0; j < dh / 16; j++)
+          acc = _mm512_add_ps(acc, _mm512_mul_ps(v[j], v[j]));
+        inv[h] = _mm512_reduce_add_ps(acc);
+      }
+      for (int h = 0; h < nh; h += 16) {
+        __m512 x =
+            _mm512_div_ps(_mm512_loadu_ps(inv + h), _mm512_set1_ps((float)dh));
+        x = _mm512_sqrt_ps(_mm512_add_ps(x, _mm512_set1_ps(eps)));
+        _mm512_storeu_ps(inv + h, _mm512_div_ps(_mm512_set1_ps(1.f), x));
+      }
+    }
+    for (int h = 0; h < nh; h++) {
+      int n = dh / 16, n2 = hr / 16;
+      head_in(row + h * dh, dh, bias ? bias + h * dh : 0, v);
+      if (norm) {
+        __m512 iv = _mm512_set1_ps(inv[h]);
+        for (int j = 0; j < n; j++)
+          v[j] = _mm512_mul_ps(_mm512_mul_ps(v[j], iv),
+                               _mm512_loadu_ps(norm + 16 * j));
+      }
+      for (int j = 0; j < n2; j++) {
+        __m512 a = v[j], b = v[j + n2];
+        __m512 cj = _mm512_loadu_ps(c + 16 * j);
+        __m512 sj = _mm512_loadu_ps(sv + 16 * j);
+        v[j] = _mm512_sub_ps(_mm512_mul_ps(a, cj), _mm512_mul_ps(b, sj));
+        v[j + n2] = _mm512_add_ps(_mm512_mul_ps(b, cj), _mm512_mul_ps(a, sj));
+      }
+      uint16_t *dd = d + h * hs;
+      for (int j = 0; j < n; j++)
+        st_bf16x16(dd + 16 * j, _mm512_mul_ps(v[j], _mm512_set1_ps(scale)));
+    }
+    return;
+  }
+#endif
+  float v[dh];
+  for (int h = 0; h < nh; h++) {
+    const uint16_t *s = row + h * dh;
+    for (int i = 0; i < dh; i++)
+      v[i] = bf2f(s[i]) + (bias ? bias[h * dh + i] : 0.f);
+    if (norm) {
+      float inv = 1.f / sqrtf(sumsq(v, dh) / dh + eps);
+      for (int i = 0; i < dh; i++)
+        v[i] = v[i] * inv * norm[i];
+    }
+    for (int i = 0; i < hr; i++) {
+      float a = v[i], b = v[i + hr];
+      v[i] = a * c[i] - b * sv[i];
+      v[i + hr] = b * c[i] + a * sv[i];
+    }
+    uint16_t *dd = d + h * hs;
+    for (int i = 0; i < dh; i++)
+      dd[i] = f2bf(v[i] * scale);
+  }
+}
+
 // nh heads of dh at column col0 of src bf16 [t, ld]: + bias, rms with norm
 // (if given), half-split rotary on the first rot dims, * scale, to bf16
-// dst[h * hs + r * rs + i]
+// dst[h * hs + r * rs + i] (head_row on each row)
 void head_post(const uint16_t *src, int ld, int t, int col0, int nh, int dh,
                const float *bias, const float *norm, float eps, const float *cs,
                const float *sn, int rot, float scale, uint16_t *dst, long hs,
                long rs) {
   int hr = rot / 2;
-#ifdef __AVX512F__
-  if (dh % 16 == 0 && dh <= 512 && hr % 16 == 0) {
 #pragma omp parallel for num_threads(row_threads()) schedule(static)
-    for (int r = 0; r < t; r++) {
-      const uint16_t *row = src + (long)r * ld + col0;
-      const float *c = hr ? cs + (long)r * hr : 0;
-      const float *sv = hr ? sn + (long)r * hr : 0;
-      float inv[nh + 16];
-      __m512 v[32];
-      if (norm) {
-        // the last 16-head group reads past nh: keep that tail benign
-        for (int h = nh; h < nh + 16; h++)
-          inv[h] = 1.f;
-        // every head's sum of squares, then the factors 16 heads at a time:
-        // one head's reduction, square root and division in a row would
-        // stall on each other
-        for (int h = 0; h < nh; h++) {
-          head_in(row + h * dh, dh, bias ? bias + col0 + h * dh : 0, v);
-          __m512 acc = _mm512_setzero_ps();
-          for (int j = 0; j < dh / 16; j++)
-            acc = _mm512_add_ps(acc, _mm512_mul_ps(v[j], v[j]));
-          inv[h] = _mm512_reduce_add_ps(acc);
-        }
-        for (int h = 0; h < nh; h += 16) {
-          __m512 x = _mm512_div_ps(_mm512_loadu_ps(inv + h),
-                                   _mm512_set1_ps((float)dh));
-          x = _mm512_sqrt_ps(_mm512_add_ps(x, _mm512_set1_ps(eps)));
-          _mm512_storeu_ps(inv + h, _mm512_div_ps(_mm512_set1_ps(1.f), x));
-        }
-      }
-      for (int h = 0; h < nh; h++) {
-        int n = dh / 16, n2 = hr / 16;
-        head_in(row + h * dh, dh, bias ? bias + col0 + h * dh : 0, v);
-        if (norm) {
-          __m512 iv = _mm512_set1_ps(inv[h]);
-          for (int j = 0; j < n; j++)
-            v[j] = _mm512_mul_ps(_mm512_mul_ps(v[j], iv),
-                                 _mm512_loadu_ps(norm + 16 * j));
-        }
-        for (int j = 0; j < n2; j++) {
-          __m512 a = v[j], b = v[j + n2];
-          __m512 cj = _mm512_loadu_ps(c + 16 * j);
-          __m512 sj = _mm512_loadu_ps(sv + 16 * j);
-          v[j] = _mm512_sub_ps(_mm512_mul_ps(a, cj), _mm512_mul_ps(b, sj));
-          v[j + n2] = _mm512_add_ps(_mm512_mul_ps(b, cj), _mm512_mul_ps(a, sj));
-        }
-        uint16_t *d = dst + h * hs + r * rs;
-        for (int j = 0; j < n; j++)
-          st_bf16x16(d + 16 * j, _mm512_mul_ps(v[j], _mm512_set1_ps(scale)));
-      }
-    }
-    return;
-  }
-#endif
-#pragma omp parallel for num_threads(row_threads()) schedule(static)
-  for (int r = 0; r < t; r++) {
-    float v[dh];
-    for (int h = 0; h < nh; h++) {
-      const uint16_t *s = src + (long)r * ld + col0 + h * dh;
-      for (int i = 0; i < dh; i++)
-        v[i] = bf2f(s[i]) + (bias ? bias[col0 + h * dh + i] : 0.f);
-      if (norm) {
-        float inv = 1.f / sqrtf(sumsq(v, dh) / dh + eps);
-        for (int i = 0; i < dh; i++)
-          v[i] = v[i] * inv * norm[i];
-      }
-      if (rot) {
-        const float *c = cs + (long)r * hr, *sv = sn + (long)r * hr;
-        for (int i = 0; i < hr; i++) {
-          float a = v[i], b = v[i + hr];
-          v[i] = a * c[i] - b * sv[i];
-          v[i + hr] = b * c[i] + a * sv[i];
-        }
-      }
-      uint16_t *d = dst + h * hs + r * rs;
-      for (int i = 0; i < dh; i++)
-        d[i] = f2bf(v[i] * scale);
-    }
-  }
+  for (int r = 0; r < t; r++)
+    head_row(src + (long)r * ld + col0, nh, dh, bias ? bias + col0 : 0, norm,
+             eps, hr ? cs + (long)r * hr : 0, hr ? sn + (long)r * hr : 0, hr,
+             scale, dst + r * rs, hs);
 }
 
 // offset of (i, j) in a tile of rows x cols as the attention cores write

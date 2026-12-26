@@ -105,7 +105,7 @@ def fa_kernel_object():
     (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
     the padded kernel).
     """
-    if Path("fa_bfp16.o").exists() and Path("fa_qk128.o").exists():
+    if all(Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "fa_maskw.o")):
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
     gen = KERNELS / "fa_gen"
@@ -162,6 +162,7 @@ def fa_kernel_object():
     py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
     asm("smgen/swiglu.s", "swiglu.o")
+    asm("smgen/maskw.s", "fa_maskw.o")
     subprocess.check_call(
         [
             os.path.join(peano, "ld.lld"),
@@ -213,6 +214,10 @@ def externs(emb=2048):
             casc_get=fa("fa2_cget_asm"),
             init=fa("fa2_init_asm"),
             mask=fa("fa2_mask_asm"),
+            # the sliding window's edge block (its own object, fa_maskw.o)
+            maskw=air.extern(
+                "fa2_maskw_asm", link_with="fa_maskw.o", no_lock_acquires=True
+            ),
             pk=fa("fa2_pk_asm"),
         ),
     )
