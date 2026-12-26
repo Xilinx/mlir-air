@@ -474,6 +474,16 @@ def _o_ffn_scratch_plan(seq_len, emb_dim, hidden_dim):
 #   output_binary_name: base name for output (optional)
 
 
+def prefill_kernel_names(config, seq_len, cpu_attn=False):
+    """The kernels compile_all_kernels builds for these shapes: a cache holding them all needs no compile."""
+    if _bfp16_layer(config, seq_len, cpu_attn):
+        return {"layer_bfp16"}
+    o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
+    return {"rms_gemms_rope", "o_ffn_bfp16" if o else "o_ffn"} | (
+        set() if cpu_attn else {"flash_attn"}
+    )
+
+
 def compile_all_kernels(cache, config, seq_len, cpu_attn=True):
     """Pre-compile all unique kernel configs to cache.
 

@@ -88,7 +88,7 @@ class LlamaQ4nxPrefill:
         self.cache = KernelCache(cache_dir=cache_dir, verbose=verbose)
 
         from llama32_1b_weights import LlamaConfig, generate_rope_lut
-        from llama32_1b_prefill import compile_all_kernels
+        from llama32_1b_prefill import compile_all_kernels, prefill_kernel_names
         from air_examples.llms.shared.infra.backend_presets import LM_GEMV_BACKEND
 
         self.config = LlamaConfig(n_layers=n_layers)
@@ -97,14 +97,14 @@ class LlamaQ4nxPrefill:
         )  # half-split, theta=5e5
         self._lm_backend = dict(LM_GEMV_BACKEND)
 
-        # Compile (or reuse cached) the 4 ELFs: rms_gemms_rope + flash_attn + o_ffn
-        # (the two llama32_1b stitchers + attn) and the 8-partition lm_head GEMV.
+        # Compile (or reuse cached) the ELFs: llama32_1b's prefill kernels (the bfp16
+        # layer kernel where it takes the shapes) and the 8-partition lm_head GEMV.
         # Q4NX_FORCE_COMPILE=1 forces recompile; otherwise a valid manifest is reused.
         force = os.environ.get("Q4NX_FORCE_COMPILE") == "1"
         if not force:
             self.cache.load_manifest()
         cached = set() if force else set(self.cache.artifacts)
-        if not {"rms_gemms_rope", "o_ffn", "flash_attn"}.issubset(cached):
+        if not prefill_kernel_names(self.config, seq_len).issubset(cached):
             compile_all_kernels(self.cache, self.config, seq_len, cpu_attn=False)
         else:
             print(
