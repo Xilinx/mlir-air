@@ -2815,9 +2815,9 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       DenseMap<std::pair<Operation *, Value>, unsigned> groupOf;
       DenseSet<unsigned> written;
       for (auto getput : externalChannelOps) {
-        Value buf = getput.getMemref();
-        while (auto view = buf.getDefiningOp<ViewLikeOpInterface>())
-          buf = view.getViewSource();
+        // Through views and hierarchy arguments: the buffer, however the
+        // hierarchy is given it.
+        Value buf = air::resolveBufferRoot(getput.getMemref());
         Operation *hier = getput->getParentOfType<air::HierarchyInterface>();
         auto [it, isNew] = groupOf.try_emplace({hier, buf}, hoistGroups.size());
         if (isNew)
@@ -2826,10 +2826,25 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         if (isa<air::ChannelGetOp>(getput.getOperation()))
           written.insert(it->second);
       }
-      // Ops on a buffer no op of the hierarchy writes stay apart.
+      // Hoisted together, the ops share one iteration domain: that of the
+      // hierarchy, or of the first op when it is a broadcast. An op under a
+      // guard or in a broadcast has a domain of its own, so a group holding
+      // one is hoisted op by op, as is a group on a buffer no op writes.
+      auto ownDomain = [](air::ChannelInterface getput) {
+        if (getput->hasAttr("broadcast_set") ||
+            air::getChannelDeclarationThroughSymbol(getput)->hasAttr(
+                "broadcast_shape"))
+          return true;
+        for (Operation *p = getput->getParentOp();
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
+          if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(p))
+            return true;
+        return false;
+      };
       SmallVector<SmallVector<air::ChannelInterface>> split;
       for (auto [i, group] : llvm::enumerate(hoistGroups)) {
-        if (written.contains(i)) {
+        if (written.contains(i) && group.size() > 1 &&
+            llvm::none_of(group, ownDomain)) {
           split.push_back(group);
           continue;
         }
