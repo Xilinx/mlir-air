@@ -41,36 +41,60 @@ def padded(n):
     return -(-n // STEP) * STEP
 
 
-def variants(max_len):
-    """(length, window) of every build a prompt of up to max_len rows needs."""
+def runs(n, gm):
+    """The kernels (seq, window, q0, q1, rows) a prompt of n rows takes in
+    halves of gm rows: per half its rows' queries, each half's own dispatch
+    on tensors of the padded prompt's rows. The first half's keys are its
+    own: a kernel of gm rows. The sliding layers take the windowed one where
+    the window can cut (rows past it); [half][windowed]."""
+    seq = padded(n)
+    if n <= gm:
+        return [[(seq, None, 0, seq, seq)] * 2]
+    w = W.WINDOW if seq > W.WINDOW else None
+    return [
+        [(gm, None, 0, gm, seq)] * 2,
+        [(seq, None, gm, seq, seq), (seq, w, gm, seq, seq)],
+    ]
+
+
+def variants(max_len, gms):
+    """Every kernel a prompt of up to max_len rows takes (halves of the
+    smallest gm in gms holding it in two)."""
     out = []
-    for s in range(STEP, padded(max_len) + 1, STEP):
-        out.append((s, None))
-        if s > W.WINDOW:
-            out.append((s, W.WINDOW))
+    for n in range(STEP, padded(max_len) + 1, STEP):
+        gm = next(m for m in gms if 2 * m >= n)
+        for v in (v for half in runs(n, gm) for v in half):
+            if v not in out:
+                out.append(v)
     return out
 
 
-def name(seq, window):
-    return f"fa_s{seq}" + (f"_w{window}" if window else "")
+def name(seq, window, q0, q1, rows):
+    return (
+        f"fa_s{seq}"
+        + (f"_w{window}" if window else "")
+        + (f"_r{q0}-{q1}" if (q0, q1) != (0, seq) else "")
+        + (f"_a{rows}" if rows != seq else "")
+    )
 
 
-def build(out_dir, seq, window):
-    """flash_attn_bfp16 at (seq, window) into out_dir / name.elf (its kernel
-    objects generated in its work directory)."""
+def build(out_dir, seq, window, q0, q1, rows):
+    """flash_attn_bfp16 at (seq, window), the queries of rows [q0, q1), on
+    tensors of `rows` rows, into out_dir / name.elf (its kernel objects
+    generated in its work directory)."""
     from air.backend.xrt import XRTBackend
     from air_examples.llms.shared.builders import bfp16_parts as BP
     from air_examples.llms.shared.builders import flash_attn_bfp16 as FA
 
     out = Path(out_dir).resolve()
-    nm = name(seq, window)
+    nm = name(seq, window, q0, q1, rows)
     work = out / f"work_{nm}"
     work.mkdir(parents=True, exist_ok=True)
     cwd = Path.cwd()
     try:
         os.chdir(work)
         BP.fa_kernel_object()
-        mod = FA.build_flash_attn_bfp16(seq, W.NQ, W.NKV, W.DH, window)
+        mod = FA.build_flash_attn_bfp16(seq, W.NQ, W.NKV, W.DH, window, q0, q1, rows)
         # the bfp16 layer kernels' options (llama32_1b_prefill._bfp16_backend):
         # the kernel double-buffers its memtile buffers itself
         be = XRTBackend(
@@ -110,28 +134,32 @@ class FaAttn:
         self.seq, self.ctx = None, {}
         self.dev_t, self.n_runs = 0.0, 0
 
-    def prepare(self, n):
-        """The contexts and buffers of a prompt of n rows (padded); the
-        padding rows of qp and kvp zeroed."""
+    def prepare(self, n, gm):
+        """The contexts and buffers of a prompt of n rows (padded) in halves of
+        gm; the padding rows of qp and kvp zeroed."""
         seq = padded(n)
-        if seq != self.seq:
+        self.runs = runs(n, gm)
+        if (seq, gm) != self.seq:
             self.ctx = {}
-            for win in (None, W.WINDOW if seq > W.WINDOW else None):
-                if win in self.ctx:
-                    continue
-                path = self.dir / f"{name(seq, win)}.elf"
-                elf = xrt.elf(str(path))
-                hc = xrt.hw_context(self.dev, elf)
+            for v in {v for half in self.runs for v in half}:
+                path = self.dir / f"{name(*v)}.elf"
+                hc = xrt.hw_context(self.dev, xrt.elf(str(path)))
                 kn = path.with_suffix(".kernel").read_text()
-                self.ctx[win] = (hc, xrt.ext.kernel(hc, kn))
-            nb = seq // 64
-            sizes = (W.NQ * nb * OP, W.NKV * nb * 2 * OP, seq * W.NQ * W.DH * 9 // 8)
-            self.bos = [xrt.ext.bo(self.dev, s) for s in sizes]
-            self.qp, self.kvp, self.pa = (
-                np.frombuffer(b.map(), np.uint8, count=s)
-                for b, s in zip(self.bos, sizes)
-            )
-            self.seq, self.nb = seq, nb
+                self.ctx[v] = (hc, xrt.ext.kernel(hc, kn))
+            if self.seq is None or self.seq[0] != seq:
+                nb = seq // 64
+                sizes = (
+                    W.NQ * nb * OP,
+                    W.NKV * nb * 2 * OP,
+                    seq * W.NQ * W.DH * 9 // 8,
+                )
+                self.bos = [xrt.ext.bo(self.dev, s) for s in sizes]
+                self.qp, self.kvp, self.pa = (
+                    np.frombuffer(b.map(), np.uint8, count=s)
+                    for b, s in zip(self.bos, sizes)
+                )
+                self.nb = nb
+            self.seq = (seq, gm)
         # the padding rows' whole 64-row blocks (a partial block's rows are
         # qkv_post_fa's)
         b0 = -(-n // 64)
@@ -141,24 +169,36 @@ class FaAttn:
             self.kvp[(h * self.nb + b0) * 2 * OP : (h + 1) * self.nb * 2 * OP] = 0
         return seq
 
-    def start(self, window):
-        """One layer's attention on qp, kvp (synced here) into pa; window the
-        layer's sliding window (None: causal)."""
-        self.bos[0].sync(TO)
-        self.bos[1].sync(TO)
-        hc, kern = self.ctx[window if window in self.ctx else None]
+    def _sync_rows(self, r0, r1):
+        """qp's and kvp's 64-row blocks of rows [r0, r1) to the device."""
+        b0, b1 = r0 // 64, -(-r1 // 64)
+        for h in range(W.NQ):
+            self.bos[0].sync(TO, (b1 - b0) * OP, (h * self.nb + b0) * OP)
+        for h in range(W.NKV):
+            self.bos[1].sync(TO, (b1 - b0) * 2 * OP, (h * self.nb + b0) * 2 * OP)
+
+    def start(self, half, r0, r1, windowed):
+        """Half `half`'s attention (rows [r0, r1), the qp / kvp rows of which
+        are synced here) into its rows of pa; windowed: a sliding layer."""
+        self._sync_rows(r0, r1)
+        v = self.runs[half][1 if windowed else 0]
+        hc, kern = self.ctx[v]
         r = xrt.run(kern)
         for i, b in enumerate(self.bos):
             r.set_arg(i, b)
         r.start()
-        return r, time.perf_counter()
+        return r, time.perf_counter(), r0, r1
 
     def wait(self, run):
-        r, t0 = run
+        """A start's end; its rows of pa synced back."""
+        r, t0, r0, r1 = run
         st = _poll(r)
         if "COMPLETED" not in st:
             raise RuntimeError(f"flash attention run ended in {st}")
         self.dev_t += time.perf_counter() - t0
         self.n_runs += 1
-        self.bos[2].sync(FROM)
+        # pa is [64-row block][...]: a half's rows are one range
+        blk = W.NQ * W.DH * 64 * 9 // 8
+        b0, b1 = r0 // 64, -(-r1 // 64)
+        self.bos[2].sync(FROM, (b1 - b0) * blk, b0 * blk)
         return self.pa
