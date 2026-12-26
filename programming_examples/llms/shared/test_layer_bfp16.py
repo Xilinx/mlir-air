@@ -1,0 +1,151 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""The whole bfp16 layer kernel (builders/layer_bfp16.py) on the NPU against a float64 reference, element by element,
+with the fix-ups of the QKV heads: Qwen3-1.7B's QK-norm and Qwen2.5-1.5B's QKV bias (GQA 6). The checks cover the
+fixed-up heads (qkf), the rotated K and V the decode cache takes (kvb) and the layer output.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+from ml_dtypes import bfloat16
+
+LLMS = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(LLMS / "llama32_1b"), str(LLMS.parent)]
+
+import llama32_1b_prefill as P  # noqa: E402
+from llama32_1b_weights import (
+    LayerWeights,
+    LlamaConfig,
+    generate_rope_lut,
+)  # noqa: E402
+from air_examples.llms.shared.builders import layer_bfp16 as L  # noqa: E402
+from air_examples.llms.shared.infra.cache import KernelCache  # noqa: E402
+
+S = 512
+CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix)
+    "qwen3_1_7b": (2048, 16, 8, 128, 6144, "norm"),
+    "qwen25_1_5b": (1536, 12, 2, 128, 8960, "bias"),
+}
+
+
+def reference(x, lw, lut, c, fix):
+    """(fixed-up Q | K (| V) heads, rotated K, V, layer output) in float64."""
+    f = lambda a: np.asarray(a, np.float64)  # noqa: E731
+    hd, NH, NKV = c.head_dim, c.n_heads, c.n_kv_heads
+    n = f(x) / np.sqrt((f(x) ** 2).mean(1, keepdims=True) + 1e-5) * f(lw.attn_norm)
+    q, k, v = n @ f(lw.wq), n @ f(lw.wk), n @ f(lw.wv)
+    if fix == "bias":
+        q, k, v = q + f(lw.bq), k + f(lw.bk), v + f(lw.bv)
+    q, k, v = (a.reshape(S, -1, hd) for a in (q, k, v))
+    if fix == "norm":
+        q = q / np.sqrt((q**2).mean(2, keepdims=True) + 1e-6) * f(lw.q_norm)
+        k = k / np.sqrt((k**2).mean(2, keepdims=True) + 1e-6) * f(lw.k_norm)
+    fixed = np.concatenate(
+        [q.reshape(S, -1), k.reshape(S, -1)]
+        + ([v.reshape(S, -1)] if fix == "bias" else []),
+        1,
+    )
+    h = hd // 2
+    cs, sn = f(lut[:S, :h])[:, None, :], f(lut[:S, h:])[:, None, :]
+
+    def rot(a):
+        return np.concatenate(
+            [a[..., :h] * cs - a[..., h:] * sn, a[..., :h] * sn + a[..., h:] * cs], -1
+        )
+
+    q, k = rot(q), rot(k)
+    att = np.empty((S, NH, hd))
+    mask = np.triu(np.full((S, S), -np.inf), 1)
+    for i in range(NH):
+        kh = i // (NH // NKV)
+        sc = q[:, i] @ k[:, kh].T / np.sqrt(hd) + mask
+        p = np.exp(sc - sc.max(1, keepdims=True))
+        att[:, i] = (p / p.sum(1, keepdims=True)) @ v[:, kh]
+    res1 = att.reshape(S, -1) @ f(lw.wo) + f(x)
+    nrm = res1 / np.sqrt((res1**2).mean(1, keepdims=True) + 1e-5) * f(lw.ffn_norm)
+    g, u = nrm @ f(lw.w_gate), nrm @ f(lw.w_up)
+    return fixed, k, v, (g / (1 + np.exp(-g)) * u) @ f(lw.w_down) + res1
+
+
+def err(got, ref):
+    """(max, mean) error relative to the reference's largest value."""
+    e = np.abs(np.asarray(got, np.float64) - ref) / np.abs(ref).max()
+    return e.max(), e.mean()
+
+
+def run(name, emb, n_heads, n_kv, head_dim, hidden, fix):
+    c = LlamaConfig()
+    c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim, c.hidden_dim = (
+        emb,
+        n_heads,
+        n_kv,
+        head_dim,
+        hidden,
+    )
+    QD, KV = n_heads * head_dim, n_kv * head_dim
+    rng = np.random.default_rng(0)
+    w = lambda *s: (rng.standard_normal(s) / np.sqrt(s[0])).astype(
+        bfloat16
+    )  # noqa: E731
+    lw = LayerWeights(
+        attn_norm=(1 + 0.1 * rng.standard_normal(emb)).astype(bfloat16),
+        wq=w(emb, QD),
+        wk=w(emb, KV),
+        wv=w(emb, KV),
+        wo=w(QD, emb),
+        ffn_norm=(1 + 0.1 * rng.standard_normal(emb)).astype(bfloat16),
+        w_gate=w(emb, hidden),
+        w_up=w(emb, hidden),
+        w_down=w(hidden, emb),
+    )
+    if fix == "bias":
+        lw.bq, lw.bk, lw.bv = (
+            rng.standard_normal(n).astype(bfloat16) for n in (QD, KV, KV)
+        )
+    else:  # weights away from 1, so that a skipped norm shows
+        lw.q_norm, lw.k_norm = (
+            (1 + 0.5 * rng.standard_normal(head_dim)).astype(bfloat16) for _ in range(2)
+        )
+    x = rng.standard_normal((S, emb)).astype(bfloat16)
+    shapes = P._bfp16_layer(c, S, False, fix)
+    assert shapes, f"{name}: the bfp16 layer kernel does not take these shapes"
+    cache = KernelCache(cache_dir=os.path.abspath(f"cache_{name}"))
+    P._compile_bfp16_layer(cache, c, S, fix)
+    lut = generate_rope_lut(c, seq_len=S)
+    args = P._bfp16_layer_args(shapes, lw, lut, c)
+    args[0] = x
+    r = cache.load_and_run(
+        "layer_bfp16",
+        P._bfp16_backend("layer"),
+        *args,
+        output_indices=[L.KVB, L.OUT, L.QKF],
+        static_input_indices=L.STATIC | {L.PRM},
+    )
+    fixed, k, v, out = reference(x, lw, lut, c, fix)
+    f32 = lambda a: np.asarray(a).astype(np.float32)  # noqa: E731
+    kb = f32(r[L.KVB]).reshape(n_kv, S // 64, 2, 64, head_dim)
+    got = {
+        "qkf": (f32(r[L.QKF]).reshape(S, -1), fixed),
+        "k": (kb[:, :, 0].reshape(n_kv, S, head_dim).transpose(1, 0, 2), k),
+        "v": (kb[:, :, 1].reshape(n_kv, S, head_dim).transpose(1, 0, 2), v),
+        "out": (f32(r[L.OUT]).reshape(S, emb), out),
+    }
+    ok = True
+    for part, (g_, ref) in got.items():
+        mx, mn = err(g_, ref)
+        good = bool(np.isfinite(g_).all()) and mx < 0.04 and mn < 0.004
+        ok &= good
+        print(
+            f"{name} {part}: max err {mx:.2e} mean err {mn:.2e} {'PASS' if good else 'FAIL'}"
+        )
+    return ok
+
+
+if __name__ == "__main__":
+    results = [run(n, *c) for n, c in CASES.items()]
+    print("PASS!" if all(results) else "FAIL")
+    sys.exit(0 if all(results) else 1)

@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: MIT
 
 """RMSNorm + QKV projection + RoPE with a bfp16 GEMM, writing flash attention's packed operands: one air.api kernel
-of 5 launches.
+of 5 launches (6 with a fix-up of the heads).
 
   1. RMSNorm(x) * attn_norm, packed            -> px, the GEMM's bfp16 A
-  2. GEMM   px x [wq | wk | wv]                 -> qkv [S][NQ + 2 NKV] bf16
+  2. GEMM   px x [wq | wk | wv]                 -> qkv [S][NQ + 2 NKV] bf16 (N rounded up to a GEMM column group)
+     with a fix-up of its heads into qkf: qwen3's QK-norm (Q and K) or qwen2's QKV bias (all), from prm
   3. RoPE Q (x log2e / sqrt(hd))                -> qp  [head][q block][PS], flash attention's packed A
   4. RoPE K                                     -> kvb (bf16 [kv head][block][K | V][64][hd], the decode cache's
                                                    source) and kvp (packed [kv head][block][K | V^T][PS])
   5. V                                          -> kvb, kvp (packed V^T)
 
-Args, in order: x, attn_norm, wqkv, lut_q, lut_k (inputs), px, qkv, qp, kvb, kvp.
+Args, in order: x, attn_norm, wqkv, lut_q, lut_k (inputs), px, qkv, qp, kvb, kvp, then prm (input) and qkf with a
+fix-up.
 """
 
 import sys
@@ -32,6 +34,7 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import (
 )  # noqa: E402
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     STRIP,
+    emit_head_fix,
     emit_rmsp,
     emit_rope,
     externs,
@@ -40,12 +43,19 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
 
 
 class Shapes:
-    """The QKV GEMM of a layer with sequence S, embedding E, n_heads query and n_kv key / value heads of width hd."""
+    """The QKV GEMM of a layer with sequence S, embedding E, n_heads query and n_kv key / value heads of width hd;
+    fix "norm" (QK-norm of the Q and K heads) or "bias" (bias of every head) as emit_head_fix, or None.
+    """
 
-    def __init__(self, seq, emb, n_heads, n_kv, hd):
+    def __init__(self, seq, emb, n_heads, n_kv, hd, fix=None):
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
-        self.N = self.NQ + 2 * self.NKV
+        self.N = -(-(self.NQ + 2 * self.NKV) // 1024) * 1024  # zero columns past V
+        assert fix in (None, "norm", "bias")
+        self.fix = fix
+        self.fix_heads = {None: 0, "norm": n_heads + n_kv, "bias": n_heads + 2 * n_kv}[
+            fix
+        ]
         assert (
             hd in (64, 128) and seq % 512 == 0 and emb % 64 == 0 and rmsp_supports(emb)
         )
@@ -72,7 +82,8 @@ def tensors(sh):
 
 
 def bodies(launch, sh, t, k):
-    """Register the 5 launch bodies on `launch`: tensors t (as `tensors`), kernels k (bfp16_parts.externs)."""
+    """Register the launch bodies on `launch`: tensors t (as `tensors`, plus add_fix_tensors'), kernels k
+    (bfp16_parts.externs)."""
     S, E, g = sh.S, sh.E, sh.g
 
     @launch.body
@@ -93,14 +104,26 @@ def bodies(launch, sh, t, k):
             a_row=lambda r: pxv[r : r + 1, :, :],
         )
 
+    if sh.fix:
+
+        @launch.body
+        def _():
+            emit_head_fix(
+                t.qkv, t.qkf, t.prm, S, sh.fix_heads, sh.HD, sh.fix, prefix="qkf"
+            )
+
+    # the heads RoPE reads: the fixed-up ones from qkf
+    qk = t.qkf if sh.fix else t.qkv
+    v = t.qkf if sh.fix == "bias" else t.qkv
+
     @launch.body
     def _():
-        emit_rope(t.qkv, t.lut_q, None, t.qp, S, sh.NH, sh.HD, 0, "q")
+        emit_rope(qk, t.lut_q, None, t.qp, S, sh.NH, sh.HD, 0, "q")
 
     @launch.body
     def _():
         emit_rope(
-            t.qkv,
+            qk,
             t.lut_k,
             t.kvb,
             t.kvp,
@@ -113,20 +136,43 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rope(t.qkv, None, t.kvb, t.kvp, S, sh.NKVH, sh.HD, sh.NQ + sh.NKV, "v")
+        emit_rope(v, None, t.kvb, t.kvp, S, sh.NKVH, sh.HD, sh.NQ + sh.NKV, "v")
 
 
-def build_qkv_bfp16(seq=2048, emb=2048, n_heads=32, n_kv=8, hd=64):
-    """The kernel (an air.api launch of 5 bodies) as an MLIR module; objects from bfp16_parts.kernel_objects(emb)."""
-    sh = Shapes(seq, emb, n_heads, n_kv, hd)
+def build_qkv_bfp16(seq=2048, emb=2048, n_heads=32, n_kv=8, hd=64, fix=None):
+    """The kernel (an air.api launch) as an MLIR module; objects from bfp16_parts.kernel_objects(emb)."""
+    sh = Shapes(seq, emb, n_heads, n_kv, hd, fix)
     k = externs(emb)
     t = tensors(sh)
+    add_fix_tensors(t, sh)
     with air.launch(name="qkv") as launch:
         bodies(launch, sh, t, k)
     return launch.build(target="npu2")
 
 
+def add_fix_tensors(t, sh):
+    """Declare the fix-up's tensors on t (after the kernel's other tensors): prm, its per-head rows, and qkf, the
+    fixed-up heads; None without a fix-up."""
+    t.prm = t.qkf = None
+    if sh.fix:
+        t.prm = air.tensor([sh.fix_heads, sh.HD], bf16, name="prm")
+        t.qkf = air.tensor([sh.S, sh.fix_heads * sh.HD], bf16, name="qkf")
+
+
+def fix_rows(sh, q_norm=None, k_norm=None, bq=None, bk=None, bv=None):
+    """prm's rows: q_norm for each Q head then k_norm for each K head, or the biases of Q, K and V head by head."""
+    if sh.fix == "norm":
+        rows = [
+            np.tile(np.asarray(w, np.float32).reshape(1, sh.HD), (n, 1))
+            for w, n in ((q_norm, sh.NH), (k_norm, sh.NKVH))
+        ]
+    else:
+        rows = [np.asarray(b, np.float32).reshape(-1, sh.HD) for b in (bq, bk, bv)]
+    return np.concatenate(rows)
+
+
 def pack_weights(sh, wq, wk, wv):
     """Host packing, once per layer: wq [E][NQ], wk / wv [E][NKV] (x @ W orientation) -> the QKV GEMM's packed B."""
     w = np.concatenate([np.asarray(m, dtype=np.float32) for m in (wq, wk, wv)], axis=1)
+    w = np.pad(w, ((0, 0), (0, sh.N - w.shape[1])))
     return bg.pack_b(sh.g, w).view(np.int8).reshape(sh.g.gn, sh.g.hn, -1)
