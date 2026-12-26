@@ -687,3 +687,124 @@ aie.device(npu2) @twice_through_if {
     aie.end
   }
 }
+
+// -----
+
+// A core runs the same kernel call twice, each under an scf.if (no loop, a few
+// ops): the shared func is inlined back, since each out-of-line call would cost
+// more than the body.
+
+// CHECK-LABEL: aie.device(npu2) @twice_small
+// CHECK:     aie.core
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0
+// CHECK-SAME:  attributes {llvm.always_inline, llvm.linkage = #llvm.linkage<internal>}
+// CHECK-NOT:   llvm.no_inline
+aie.device(npu2) @twice_small {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t02) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  func.func private @ext(memref<16xi32, 2 : i32>)
+  %c0 = aie.core(%t02) {
+    %p = arith.constant true
+    scf.if %p {
+      func.call @ext(%a0) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    scf.if %p {
+      func.call @ext(%a1) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// The size limit: a loop-free body of 16 ops (an scf.if over a load, nine addi
+// and a store, with its casts) is inlined though a core runs it twice ...
+
+// CHECK-LABEL: aie.device(npu2) @twice_16_ops
+// CHECK:     func.func private @__air_core_compute_shared_0
+// CHECK-SAME:  attributes {llvm.always_inline, llvm.linkage = #llvm.linkage<internal>}
+aie.device(npu2) @twice_16_ops {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t02) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %c0core = aie.core(%t02) {
+    %p = arith.constant true
+    %c0 = arith.constant 0 : index
+    scf.if %p {
+      %v0 = memref.load %a0[%c0] : memref<16xi32, 2 : i32>
+      %v1 = arith.addi %v0, %v0 : i32
+      %v2 = arith.addi %v1, %v1 : i32
+      %v3 = arith.addi %v2, %v2 : i32
+      %v4 = arith.addi %v3, %v3 : i32
+      %v5 = arith.addi %v4, %v4 : i32
+      %v6 = arith.addi %v5, %v5 : i32
+      %v7 = arith.addi %v6, %v6 : i32
+      %v8 = arith.addi %v7, %v7 : i32
+      %v9 = arith.addi %v8, %v8 : i32
+      memref.store %v9, %a0[%c0] : memref<16xi32, 2 : i32>
+    }
+    scf.if %p {
+      %v0 = memref.load %a1[%c0] : memref<16xi32, 2 : i32>
+      %v1 = arith.addi %v0, %v0 : i32
+      %v2 = arith.addi %v1, %v1 : i32
+      %v3 = arith.addi %v2, %v2 : i32
+      %v4 = arith.addi %v3, %v3 : i32
+      %v5 = arith.addi %v4, %v4 : i32
+      %v6 = arith.addi %v5, %v5 : i32
+      %v7 = arith.addi %v6, %v6 : i32
+      %v8 = arith.addi %v7, %v7 : i32
+      %v9 = arith.addi %v8, %v8 : i32
+      memref.store %v9, %a1[%c0] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
+
+// -----
+
+// ... and one of 17 ops (ten addi) is kept out of line.
+
+// CHECK-LABEL: aie.device(npu2) @twice_17_ops
+// CHECK:     func.func private @__air_core_compute_shared_0
+// CHECK-SAME:  attributes {llvm.linkage = #llvm.linkage<internal>, llvm.no_inline}
+aie.device(npu2) @twice_17_ops {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t02) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  %c0core = aie.core(%t02) {
+    %p = arith.constant true
+    %c0 = arith.constant 0 : index
+    scf.if %p {
+      %v0 = memref.load %a0[%c0] : memref<16xi32, 2 : i32>
+      %v1 = arith.addi %v0, %v0 : i32
+      %v2 = arith.addi %v1, %v1 : i32
+      %v3 = arith.addi %v2, %v2 : i32
+      %v4 = arith.addi %v3, %v3 : i32
+      %v5 = arith.addi %v4, %v4 : i32
+      %v6 = arith.addi %v5, %v5 : i32
+      %v7 = arith.addi %v6, %v6 : i32
+      %v8 = arith.addi %v7, %v7 : i32
+      %v9 = arith.addi %v8, %v8 : i32
+      %v10 = arith.addi %v9, %v9 : i32
+      memref.store %v10, %a0[%c0] : memref<16xi32, 2 : i32>
+    }
+    scf.if %p {
+      %v0 = memref.load %a1[%c0] : memref<16xi32, 2 : i32>
+      %v1 = arith.addi %v0, %v0 : i32
+      %v2 = arith.addi %v1, %v1 : i32
+      %v3 = arith.addi %v2, %v2 : i32
+      %v4 = arith.addi %v3, %v3 : i32
+      %v5 = arith.addi %v4, %v4 : i32
+      %v6 = arith.addi %v5, %v5 : i32
+      %v7 = arith.addi %v6, %v6 : i32
+      %v8 = arith.addi %v7, %v7 : i32
+      %v9 = arith.addi %v8, %v8 : i32
+      %v10 = arith.addi %v9, %v9 : i32
+      memref.store %v10, %a1[%c0] : memref<16xi32, 2 : i32>
+    }
+    aie.end
+  }
+}
