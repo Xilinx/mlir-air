@@ -31,9 +31,10 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 sys.path.insert(0, str(HERE.parent))
 import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
+import hcore as HK  # noqa: E402
 import qwen4_35b_a3b_q4nx_decode as Q  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 
@@ -45,14 +46,8 @@ UNITS = 2 * Q.RG_HD * Q.NU_HD + Q.RG_HU * Q.NU_HU + Q.RG_QKV * Q.NU_X
 
 
 def build_module():
-    k_ = lambda o, n, s=(): air.extern(
-        n, link_with=f"{o}.o", scalars=list(s)
-    )  # noqa: E731
     q8, flush = gemv.q8h_step, gemv.flush
     q8p, q8sig = gemv.q8h_step_p, gemv.q8h_step_sig
-    hc_load, hc_norm = k_("hcore", "hc_load", [i32]), k_("hcore", "hc_norm", [i32])
-    hc_dacc, hc_mix = k_("hcore", "hc_down_acc", [i32]), k_("hcore", "hc_mix", [i32])
-    hc_inj = k_("hcore", "hc_inject", [i32])
     arr = MvmArray(
         row_block=32,
         block_bytes=BB,
@@ -108,7 +103,14 @@ def build_module():
                     arr.gather(seg, NL * (2 * Q.RG_HD + Q.RG_HU + Q.RG_QKV))
                     arr.feed(seg, NL * UNITS)
 
-                    with air.herd([range(1)], name="hc", shape=(1,), at=Q.HC_AT) as h:
+                    with air.herd(
+                        [range(1)],
+                        name="hc",
+                        shape=(1,),
+                        at=Q.HC_AT,
+                        rounding_mode="to_nearest_even",
+                        stack_size=HK.STACK_SIZE,
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -119,25 +121,32 @@ def build_module():
                             ob = air.alloc([Q.DQ], bf16, scope=p)
                             st = air.alloc([16], f32, scope=p)
                             lo = air.alloc([256], f32, scope=p)
+                            sc = HK.Scratch(p)
                             for _j in air.sequential(0, NL):
                                 for s in air.sequential(0, HC):
                                     to_hc.get(rec)
-                                    hc_load(res, rec, s)
+                                    HK.hc_load(res, rec, s, sc)
                                 for pp in air.sequential(0, HC // 2):
                                     for q in range(2):
                                         to_hc.get(rec)
-                                        hc_norm(ob, res, rec, st, pp * 2 + q)
+                                        HK.hc_norm(ob, res, rec, st, pp * 2 + q, sc)
                                     xn_ch.put(ob)
                                 for s in air.sequential(0, HC // 2):
                                     arr.out_y.get(u, indices=[0, HCC])
-                                    hc_dacc(ob, u, lo, s)
+                                    HK.hc_down_acc(ob, u, lo, s, sc)
                                 xn_ch.put(ob)
                                 for r4 in air.sequential(0, H.N_MXR):
                                     to_hc.get(rec)
                                     for q in air.sequential(0, H.MIX_PER_REC):
                                         arr.out_y.get(u, indices=[0, HCC])
-                                        hc_mix(
-                                            ob, u, res, rec, st, r4 * H.MIX_PER_REC + q
+                                        HK.hc_mix(
+                                            ob,
+                                            u,
+                                            res,
+                                            rec,
+                                            st,
+                                            r4 * H.MIX_PER_REC + q,
+                                            sc,
                                         )
                                 xn_ch.put(ob)
                                 xn_ch.put(ob)
@@ -145,7 +154,7 @@ def build_module():
                                 to_hc.get(rec)
                                 for j in air.sequential(0, H.N_INJ):
                                     to_hc.get(rec)
-                                    hc_inj(res, rec, st, j)
+                                    HK.hc_inject(res, rec, st, j, sc)
 
                     with air.herd([range(1)], name="sink", shape=(1,), at=(2, 3)) as h:
 
@@ -174,7 +183,6 @@ def sig(v):
 
 
 if __name__ == "__main__":
-    common.compile_kernel("hcore", ["-DDECODE_ROUND_NEAREST"])
     w = W.Qwen4Q4nx()
     norm, down, up, inject = (t.astype(np.float64) for t in w.mixer(0, "hc_attn"))
     hd, hu = H.mixer_units(w, 0, "hc_attn")
