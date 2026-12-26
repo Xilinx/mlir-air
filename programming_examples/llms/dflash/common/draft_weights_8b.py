@@ -8,6 +8,7 @@ import struct
 
 import numpy as np
 from ml_dtypes import bfloat16
+from common.model import rope_theta
 from model_paths import default_draft_snapshot, default_draft_cache
 import model_spec as model
 
@@ -33,8 +34,9 @@ class DraftWeights:
             block_size=model.CHECKPOINT_BLOCK_SIZE,
         )
         for name, value in expected.items():
-            if self.config[name] != value:
-                raise ValueError((name, self.config[name], value))
+            got = rope_theta(self.config) if name == "rope_theta" else self.config[name]
+            if got != value:
+                raise ValueError((name, got, value))
         taps = self.config["dflash_config"]["target_layer_ids"]
         if taps != list(model.TAP_LAYERS):
             raise ValueError(("target_layer_ids", taps, list(model.TAP_LAYERS)))

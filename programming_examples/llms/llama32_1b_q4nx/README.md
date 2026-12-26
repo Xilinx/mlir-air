@@ -50,8 +50,8 @@ every context length.
 
 ## Performance (NPU2, AMD Strix, 16 layers, warm)
 
-- **Prefill TTFT** @ 2048 ≈ **0.93 s** (`TEMPORAL_CAUSAL_SKIP=1`); ~constant in
-  prompt length (the prefill processes the full padded `seq_len` each call).
+- **Prefill TTFT** @ 2048 ≈ **0.21 s** (`make profile-prefill`, the per-op prefill: each layer one bfp16
+  kernel); ~constant in prompt length (the prefill processes the full padded `seq_len` each call).
 - **Decode**: ~**50 tok/s** end-to-end at turbo (single MAX_L=2048 template).
 
 > Decode streams each proj column's weights on **both** of that column's shim
