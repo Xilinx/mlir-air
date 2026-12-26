@@ -598,3 +598,174 @@ module {
     return
   }
 }
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// Scenario 10: the second herd waits for an scf.if between the herds, which
+// launches work waiting for the first herd. Whether the scf.if's token waits
+// for the first herd is not known, so the herds are not merged.
+//===----------------------------------------------------------------------===//
+
+// CHECK-LABEL: func.func @region_op_between
+// CHECK: air.herd @herd_0
+// CHECK: scf.if
+// CHECK: air.herd @herd_0
+
+module {
+  func.func @region_op_between(%c: i1) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg1, %arg2) in (%arg3=%c1, %arg4=%c1) args(%cc=%c) : i1 {
+      %1 = air.segment @seg async args(%cs=%cc) : i1 {
+        %c1_0 = arith.constant 1 : index
+        %t0, %buf0 = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %t1, %buf1 = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %h0 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf0) : memref<8xi16, 2 : i32> {
+          %cst = arith.constant 7 : i16
+          %e = air.execute {
+            linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+          }
+        }
+        %i = scf.if %cs -> (!air.async.token) {
+          %e = air.execute [%h0] {
+            memref.dealloc %buf0 : memref<8xi16, 2 : i32>
+          }
+          %w = air.wait_all async
+          scf.yield %w : !air.async.token
+        } else {
+          %w = air.wait_all async
+          scf.yield %w : !air.async.token
+        }
+        %h1 = air.herd @herd_0 async [%t1, %i] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf1) : memref<8xi16, 2 : i32> {
+          %cst = arith.constant 3 : i16
+          %e = air.execute {
+            linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+          }
+        }
+        %t4 = air.execute [%h1] {
+          memref.dealloc %buf1 : memref<8xi16, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// Scenario 11: a channel.put after the herds waits for the first herd and
+// sends its buffer to the last herd. Making the put wait for the merged herd
+// would deadlock, so the herds are not merged.
+//===----------------------------------------------------------------------===//
+
+// CHECK-LABEL: func.func @put_after_feeds_last
+// CHECK: air.herd @herd_0
+// CHECK: air.herd @herd_0
+// CHECK: air.channel.put
+
+module {
+  air.channel @chan_c [1, 1]
+  func.func @put_after_feeds_last() {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg1, %arg2) in (%arg3=%c1, %arg4=%c1) {
+      %1 = air.segment @seg async {
+        %c1_0 = arith.constant 1 : index
+        %t0, %src = air.execute -> (memref<8xi16, 1 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 1 : i32>
+          air.execute_terminator %a : memref<8xi16, 1 : i32>
+        }
+        %t1, %dst = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %h0 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%src) : memref<8xi16, 1 : i32> {
+          %cst = arith.constant 7 : i16
+          %e = air.execute {
+            linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 1 : i32>)
+          }
+        }
+        %h1 = air.herd @herd_0 async [%t1] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%dst) : memref<8xi16, 2 : i32> {
+          %g = air.channel.get async @chan_c[%tx, %ty] (%b[] [] []) : (memref<8xi16, 2 : i32>)
+        }
+        %p = air.channel.put async [%h0] @chan_c[] (%src[] [] []) : (memref<8xi16, 1 : i32>)
+        %t3 = air.execute [%p] {
+          memref.dealloc %src : memref<8xi16, 1 : i32>
+        }
+        %t4 = air.execute [%h1] {
+          memref.dealloc %dst : memref<8xi16, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// Scenario 12: a dealloc after the herds waits for the first herd and frees a
+// buffer selected at run time. Which buffer it is is not known, so it may be
+// the first herd's: it waits for the merged herd.
+//===----------------------------------------------------------------------===//
+
+// CHECK-LABEL: func.func @dealloc_of_selected_buffer
+// CHECK: %{{.*}}, %[[SEL:.*]] = air.execute [{{.*}}] ->
+// CHECK-NEXT: arith.select
+// CHECK: %[[H:.*]] = air.herd @herd_0
+// CHECK-NOT: air.herd @herd_0
+// CHECK: air.execute [{{.*}}%[[H]]{{.*}}]
+// CHECK-NEXT: memref.dealloc %[[SEL]]
+
+module {
+  func.func @dealloc_of_selected_buffer(%c: i1) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg1, %arg2) in (%arg3=%c1, %arg4=%c1) args(%cc=%c) : i1 {
+      %1 = air.segment @seg async args(%cs=%cc) : i1 {
+        %c1_0 = arith.constant 1 : index
+        %t0, %buf0 = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %t1, %buf1 = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %t2, %buf2 = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %ts, %sel = air.execute [%t0, %t2] -> (memref<8xi16, 2 : i32>) {
+          %s = arith.select %cs, %buf0, %buf2 : memref<8xi16, 2 : i32>
+          air.execute_terminator %s : memref<8xi16, 2 : i32>
+        }
+        %h0 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf0) : memref<8xi16, 2 : i32> {
+          %cst = arith.constant 7 : i16
+          %e = air.execute {
+            linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+          }
+        }
+        %w0 = air.wait_all async [%h0, %ts]
+        %h1 = air.herd @herd_0 async [%t1] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf1) : memref<8xi16, 2 : i32> {
+          %cst = arith.constant 3 : i16
+          %e = air.execute {
+            linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+          }
+        }
+        %t3 = air.execute [%w0] {
+          memref.dealloc %sel : memref<8xi16, 2 : i32>
+        }
+        %t4 = air.execute [%h1] {
+          memref.dealloc %buf1 : memref<8xi16, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}
