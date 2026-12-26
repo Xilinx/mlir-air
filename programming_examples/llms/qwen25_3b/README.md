@@ -15,7 +15,7 @@ warm median from token IDs to the first token, 2026-12-25.
 
 | Phase | Measured | Notes |
 |-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **~1.77 s** (`make profile-prefill`) | O + FFN on the bfp16 kernel (FFN padded to 12288); head_dim=128 attention on the bf16 head-first FA |
+| Prefill / TTFT (2048 tokens) | **~0.55 s** (`make profile-prefill`) | each layer one bfp16 kernel (QKV bias included) |
 | Decode / TPOT (steady-state) | **3.5 tok/s** | 36 layers, NPU-compute-bound; decode Down GEMV moved onto NPU |
 
 ## Model Config

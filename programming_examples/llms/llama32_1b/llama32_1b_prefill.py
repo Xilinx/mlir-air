@@ -118,10 +118,11 @@ def _bfp16_attention_fits(config):
     )
 
 
-def _bfp16_layer(config, seq_len, cpu_attn):
+def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
     flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
-    (flash_attn_bfp16), O + FFN (o_ffn_bfp16) -- else None (the bf16 kernels, or CPU attention).
+    (flash_attn_bfp16), O + FFN (o_ffn_bfp16) -- else None (the bf16 kernels, or CPU attention). fix: the QKV
+    heads' fix-up, "norm" (QK-norm) or "bias" (QKV bias), as qkv_bfp16.Shapes.
     """
     from air_examples.llms.shared.builders.qkv_bfp16 import Shapes
 
@@ -130,28 +131,28 @@ def _bfp16_layer(config, seq_len, cpu_attn):
         return None
     o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
     # Longer sequences need more BD ids on one memtile channel than it has once control packets share it.
-    if (
-        o is None
-        or seq_len > 2048
-        or not _bfp16_attention_fits(config)
-        or config.n_heads * config.head_dim != config.emb_dim  # the O GEMM is square
-    ):
+    if o is None or seq_len > 2048 or not _bfp16_attention_fits(config):
         return None
     try:
         q = Shapes(
-            seq_len, config.emb_dim, config.n_heads, config.n_kv_heads, config.head_dim
+            seq_len,
+            config.emb_dim,
+            config.n_heads,
+            config.n_kv_heads,
+            config.head_dim,
+            fix,
         )
     except AssertionError:
         return None
     return q, o
 
 
-def _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16):
+def _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16, fix=None):
     """_bfp16_layer's shapes if the cache holds the bfp16 layer kernel and the layers share one RoPE table, else
     None: the kernels that run are the ones compile_all_kernels built."""
     if "layer_bfp16" not in cache.artifacts or np.ndim(rope_lut_bf16) != 2:
         return None
-    return _bfp16_layer(config, seq_len, cpu_attn)
+    return _bfp16_layer(config, seq_len, cpu_attn, fix)
 
 
 def _compile_bfp16_offn(cache, config, seq_len):
@@ -216,15 +217,15 @@ def _built_bfp16_offn(cache, config, seq_len):
     return _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
 
 
-def _compile_bfp16_layer(cache, config, seq_len):
+def _compile_bfp16_layer(cache, config, seq_len, fix=None):
     from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
     c = config
-    _, o = _bfp16_layer(config, seq_len, False)
+    _, o = _bfp16_layer(config, seq_len, False, fix)
     kernel_objects(c.emb_dim, o.tiles)
     mod = build_layer_bfp16(
-        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim
+        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim, fix
     )
     cache.compile_and_cache(
         "layer_bfp16", mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
@@ -237,7 +238,7 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
 
     q, o = shapes
-    S, E, H = o.S, o.E, o.H
+    S, E, H, Q = o.S, o.E, o.H, o.Q
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
     lut = rope_lut_bf16[:S]
@@ -255,7 +256,7 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         i8(q.NH * (S // 64) * q.HD // 64 * STRIP),  # qp
         bf(q.NKVH * S * 2 * q.HD),  # kvb
         i8(q.NKVH * (S // 64) * 2 * q.HD // 64 * STRIP),  # kvp
-        i8(S * E * 9 // 8),  # pa
+        i8(S * Q * 9 // 8),  # pa
         wo,
         np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
         wgu0,
@@ -267,7 +268,23 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         bf(S // 64, H // 64, PS),  # ps
         bf(S, E),  # down
         bf(S * E),  # out
-    ]
+    ] + (
+        [
+            np.asarray(
+                qkv_bfp16.fix_rows(
+                    q,
+                    *(
+                        getattr(lw, n, None)
+                        for n in ("q_norm", "k_norm", "bq", "bk", "bv")
+                    ),
+                ),
+                dtype=bfloat16,
+            ),
+            bf(S, q.fix_heads * q.HD),  # qkf
+        ]
+        if q.fix
+        else []
+    )
 
 
 def _bfp16_layer_call(cache, args, layer_idx):
@@ -282,8 +299,10 @@ def _bfp16_layer_call(cache, args, layer_idx):
         _bfp16_backend("layer"),
         *args,
         output_indices=[L.KVB, L.OUT],
-        static_input_indices=L.STATIC,
-        intermediate_indices=L.INTER | ({0} if layer_idx > 0 else set()),
+        static_input_indices=L.STATIC | ({L.PRM} if len(args) > L.PRM else set()),
+        intermediate_indices=L.INTER
+        | ({0} if layer_idx > 0 else set())
+        | ({L.QKF} if len(args) > L.QKF else set()),
         bo_key=f"layer_bfp16_L{layer_idx}",
         shared_nonstatic=True,
         shared_alias={0: "bfp16_hidden", L.OUT: "bfp16_hidden"},
@@ -309,6 +328,42 @@ def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
     out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out
     return out, intermediates
+
+
+def _bfp16_layer_block(
+    cache, config, x_bf16, layer_weights, rope_lut_bf16, layer_idx, cpu_attn, fix=None
+):
+    """A model's run_transformer_block on the bfp16 layer kernel when compile_all_kernels built it: (output,
+    intermediates as _run_bfp16_layer), else None. fix as _bfp16_layer."""
+    seq_len = x_bf16.shape[0]
+    bfp16 = _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16, fix)
+    if not bfp16:
+        return None
+    args = getattr(cache, "_prefill_args", {})
+    cache._prefill_args = args
+    if f"bfp16_L{layer_idx}" not in args:
+        args[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
+            bfp16, layer_weights, rope_lut_bf16, config
+        )
+    return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, {})
+
+
+def _preload_bfp16_layers(cache, weights, config, seq_len, rope_lut_bf16, fix=None):
+    """A model's preload_prefill_weights on the bfp16 layer kernel: every layer's args made (for _bfp16_layer_block)
+    and its weights written to its device buffers. Whether the kernel was built (else nothing is done).
+    """
+    bfp16 = _built_bfp16_layer(cache, config, seq_len, False, rope_lut_bf16, fix)
+    if not bfp16:
+        return False
+    args = getattr(cache, "_prefill_args", {})
+    cache._prefill_args = args
+    enabled, cache.profiler.enabled = cache.profiler.enabled, False
+    for layer_idx in range(config.n_layers):
+        a = _bfp16_layer_args(bfp16, weights.layers[layer_idx], rope_lut_bf16, config)
+        args[f"bfp16_L{layer_idx}"] = a
+        _bfp16_layer_call(cache, a, layer_idx)
+    cache.profiler.enabled = enabled
+    return True
 
 
 # bfp16 o_ffn args: attn, wo, x, ffn_norm, wgu0, wgu1, wd, then pa, proj, res1, pn, ps, down (intermediates), out

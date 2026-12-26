@@ -53,11 +53,9 @@ for _p in (str(_LLAMA1B), str(_THIS_DIR)):
 from llama32_1b_prefill import (  # noqa: E402,F401
     preload_prefill_weights,
     _bfp16_layer,
-    _bfp16_layer_args,
-    _built_bfp16_layer,
+    _bfp16_layer_block,
     _compile_bfp16_layer,
     _compile_bfp16_offn,
-    _run_bfp16_layer,
     _o_ffn_run_backend,
     _run_bfp16_offn,
     _rms_gemms_rope_run_backend,
@@ -224,15 +222,11 @@ def run_transformer_block(
 
     intermediates = {}
 
-    bfp16 = _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16)
+    bfp16 = _bfp16_layer_block(
+        cache, config, x_bf16, layer_weights, rope_lut_bf16, layer_idx, cpu_attn
+    )
     if bfp16:
-        args = getattr(cache, "_prefill_args", {})
-        cache._prefill_args = args
-        if f"bfp16_L{layer_idx}" not in args:
-            args[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
-                bfp16, layer_weights, rope_lut_bf16, config
-            )
-        return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, intermediates)
+        return bfp16
 
     # A resident speculative pair can stream one layer at a time without
     # retaining every layer's host scratch. Device BO reuse is independent.
