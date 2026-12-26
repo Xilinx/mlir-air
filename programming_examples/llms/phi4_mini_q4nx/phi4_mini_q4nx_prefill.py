@@ -113,6 +113,8 @@ class LlamaQ4nxPrefill:
         cache_dir = cache_dir or str(_HERE / f"_q4nx_cache_seq{seq_len}_{_fa}")
         self.cache = KernelCache(cache_dir=cache_dir, verbose=verbose)
 
+        # the bfp16 layer kernel rotates ROPE_DIM of each head's columns (llama32_1b _bfp16_rope_order)
+        self.config.rope_dim = ROPE_DIM
         self.D = self.config.emb_dim
         self.KV_DIM = self.config.n_kv_heads * self.config.head_dim
         # PARTIAL ROTARY: the rope launch DMAs the LUT row at the same offset and

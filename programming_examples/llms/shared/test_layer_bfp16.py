@@ -3,7 +3,7 @@
 
 """The whole bfp16 layer kernel (builders/layer_bfp16.py) on the NPU against a float64 reference, element by element,
 with the fix-ups of the QKV heads: Qwen3-1.7B's QK-norm, Qwen2.5-1.5B's QKV bias (GQA 6) and Qwen2.5-0.5B's (head dim
-64, GQA 7, run as GQA 4 over padded heads). The checks cover the fixed-up heads (qkf), the rotated K and V the decode
+64, GQA 7, run as GQA 4 over padded heads), and Phi-4-mini's RoPE over 96 of its 128 head dims. The checks cover the fixed-up heads (qkf), the rotated K and V the decode
 cache takes (kvb) and the layer output.
 """
 
@@ -31,10 +31,11 @@ from air_examples.llms.shared.builders import layer_bfp16 as L  # noqa: E402
 from air_examples.llms.shared.infra.cache import KernelCache  # noqa: E402
 
 S = 512
-CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix)
+CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix[, rope_dim])
     "qwen3_1_7b": (2048, 16, 8, 128, 6144, "norm"),
     "qwen25_1_5b": (1536, 12, 2, 128, 8960, "bias"),
     "qwen25_0_5b": (896, 14, 2, 64, 4864, "bias"),
+    "phi4_mini": (3072, 24, 8, 128, 8192, None, 96),
 }
 
 
@@ -55,13 +56,13 @@ def reference(x, lw, lut, c, fix):
         + ([v.reshape(S, -1)] if fix == "bias" else []),
         1,
     )
-    h = hd // 2
-    cs, sn = f(lut[:S, :h])[:, None, :], f(lut[:S, h:])[:, None, :]
+    r = getattr(c, "rope_dim", None) or hd  # columns rotated, the rest pass through
+    h = r // 2
+    cs, sn = f(lut[:S, :h])[:, None, :], f(lut[:S, h:r])[:, None, :]
 
     def rot(a):
-        return np.concatenate(
-            [a[..., :h] * cs - a[..., h:] * sn, a[..., :h] * sn + a[..., h:] * cs], -1
-        )
+        x, y = a[..., :h], a[..., h:r]
+        return np.concatenate([x * cs - y * sn, x * sn + y * cs, a[..., r:]], -1)
 
     q, k = rot(q), rot(k)
     att = np.empty((S, NH, hd))
@@ -83,7 +84,17 @@ def err(got, ref):
     return e.max(), e.mean()
 
 
-def run(name, emb, n_heads, n_kv, head_dim, hidden, fix):
+def rope_table(c, rope_dim):
+    """A partial-rotary table as such models hand it over: [S][head_dim], rope_dim / 2 cos, as many sin, zeros;
+    scaled as LongRoPE scales it."""
+    h = rope_dim // 2
+    ang = np.outer(np.arange(S), c.rope_base ** (-np.arange(h) / h))
+    lut = np.zeros((S, c.head_dim))
+    lut[:, :h], lut[:, h:rope_dim] = 1.19 * np.cos(ang), 1.19 * np.sin(ang)
+    return lut.astype(bfloat16)
+
+
+def run(name, emb, n_heads, n_kv, head_dim, hidden, fix, rope_dim=None):
     c = LlamaConfig()
     c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim, c.hidden_dim = (
         emb,
@@ -112,7 +123,7 @@ def run(name, emb, n_heads, n_kv, head_dim, hidden, fix):
         lw.bq, lw.bk, lw.bv = (
             rng.standard_normal(n).astype(bfloat16) for n in (QD, KV, KV)
         )
-    else:  # weights away from 1, so that a skipped norm shows
+    elif fix == "norm":  # weights away from 1, so that a skipped norm shows
         lw.q_norm, lw.k_norm = (
             (1 + 0.5 * rng.standard_normal(head_dim)).astype(bfloat16) for _ in range(2)
         )
@@ -121,15 +132,17 @@ def run(name, emb, n_heads, n_kv, head_dim, hidden, fix):
     assert shapes, f"{name}: the bfp16 layer kernel does not take these shapes"
     cache = KernelCache(cache_dir=os.path.abspath(f"cache_{name}"))
     P._compile_bfp16_layer(cache, c, S, fix)
-    lut = generate_rope_lut(c, seq_len=S)
+    if rope_dim:
+        c.rope_dim = rope_dim
+    lut = rope_table(c, rope_dim) if rope_dim else generate_rope_lut(c, seq_len=S)
     args = P._bfp16_layer_args(shapes, lw, lut, c)
     args[0] = x
     r = cache.load_and_run(
         "layer_bfp16",
         P._bfp16_backend("layer"),
         *args,
-        output_indices=[L.KVB, L.OUT, L.QKF],
-        static_input_indices=L.STATIC | {L.PRM},
+        output_indices=[L.KVB, L.OUT] + ([L.QKF] if fix else []),
+        static_input_indices=L.STATIC | ({L.PRM} if fix else set()),
     )
     fixed, k, v, out = reference(x, lw, lut, c, fix)
     # the kernel's heads (padded at head dim 64 past GQA 4): the reference's laid out alike, the model's K / V the
@@ -146,12 +159,15 @@ def run(name, emb, n_heads, n_kv, head_dim, hidden, fix):
     f32 = lambda a: np.asarray(a).astype(np.float32)  # noqa: E731
     kb = f32(r[L.KVB]).reshape(kc.n_kv_heads, S // 64, 2, 64, head_dim)
     kb = kb[:: kc.n_kv_heads // n_kv]
+    order = P._bfp16_rope_order(c)  # K's columns back in the model's order
+    kr = kb[:, :, 0] if order is None else kb[:, :, 0][..., np.argsort(order)]
     got = {
-        "qkf": (f32(r[L.QKF]).reshape(S, -1), fixed),
-        "k": (kb[:, :, 0].reshape(n_kv, S, head_dim).transpose(1, 0, 2), k),
+        "k": (kr.reshape(n_kv, S, head_dim).transpose(1, 0, 2), k),
         "v": (kb[:, :, 1].reshape(n_kv, S, head_dim).transpose(1, 0, 2), v),
         "out": (f32(r[L.OUT]).reshape(S, emb), out),
     }
+    if fix:
+        got["qkf"] = (f32(r[L.QKF]).reshape(S, -1), fixed)
     ok = True
     for part, (g_, ref) in got.items():
         mx, mn = err(g_, ref)
