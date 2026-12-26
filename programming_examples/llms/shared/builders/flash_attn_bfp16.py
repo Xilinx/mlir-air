@@ -125,14 +125,20 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, window=None):
         G, NJ = n_kv // H, 1
         NG = G * gqa
     assert NG % 2 == 0  # steps ping-pong in pairs
+    NLX = lq // lqp
     # A stage's K|V blocks ping-pong between two memtile buffers, so that a step's load overlaps the previous
-    # step's relays; past what a memtile holds (head dim 128 at 4096 keys: 2 x 295 KB) one buffer, reloaded per step
-    NBUF = 2 if 2 * 2 * (lk // lkp // NS) * QW <= 7 * 64 * 1024 else 1
+    # step's relays. Past what a memtile holds (head dim 128 at 4096 keys: 2 x 295 KB), or past the buffer
+    # descriptors its channel has (a load and NLX relays per buffer, 24 BDs; 3072 keys), one buffer, reloaded per
+    # step
+    NBUF = (
+        2
+        if 2 * 2 * (lk // lkp // NS) * QW <= 7 * 64 * 1024 and 2 * (NLX + 1) <= 24
+        else 1
+    )
     assert window is None or (
         window % lkp == 0 and window // lkp % NS == 0 and NQ == NS
     )
     WB = window // lkp if window else None  # the window in key blocks
-    NLX = lq // lqp
     CPS = lk // lkp // NS  # K|V blocks per stage
     NB = 2 * CPS  # K and V^T operands per stage
 
