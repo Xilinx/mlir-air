@@ -845,17 +845,27 @@ static bool distinctBuffer(func::CallOp call, unsigned i) {
 }
 
 // A shared func is inlined back into each core, which then compiles as one
-// function -- unless a core calls it more than once, where one body serves
-// every call, as a kernel object's would. Out of line the body no longer sees
-// which buffers its arguments are, so an argument that is a buffer of its own
-// at every call is noalias.
+// function -- unless a core calls it more than once and its body is big
+// enough, where one body serves every call, as a kernel object's would. A body
+// with no loop and a few ops (a kernel call and its casts, under an scf.if)
+// costs less than the argument setup and register saves of each call, so it
+// is inlined however often a core calls it. Out of line the body no longer
+// sees which buffers its arguments are, so an argument that is a buffer of its
+// own at every call is noalias.
 static void setInlining(func::FuncOp rep, ArrayRef<func::CallOp> calls) {
   MLIRContext *ctx = rep.getContext();
   llvm::SmallDenseMap<Operation *, int> perCore;
   bool repeated = false;
   for (func::CallOp call : calls)
     repeated |= ++perCore[call->getParentOfType<AIE::CoreOp>()] > 1;
-  if (!repeated) {
+  unsigned numOps = 0;
+  bool hasLoop = false;
+  rep.getBody().walk([&](Operation *op) {
+    ++numOps;
+    hasLoop |= isa<LoopLikeOpInterface>(op);
+  });
+  constexpr unsigned kMaxInlinedOps = 16;
+  if (!repeated || (!hasLoop && numOps <= kMaxInlinedOps)) {
     rep->setAttr("llvm.always_inline", UnitAttr::get(ctx));
     return;
   }
