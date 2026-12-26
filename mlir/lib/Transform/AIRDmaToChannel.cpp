@@ -16,6 +16,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/SCF/Transforms/Transforms.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IntegerSet.h"
@@ -2632,6 +2633,72 @@ static LogicalResult traceExternalDependencies(func::FuncOp f) {
   return success(ok);
 }
 
+// An scf.parallel in a herd's body around DMAs becomes a nest of scf.fors,
+// its iterations in order. As channels, the DMAs of its iterations would be
+// transfers on one channel with no order between them, paired first come
+// first served (D33); in a fixed order both sides pair them alike. Any order
+// of the iterations is one the parallel loop allows, and a core runs its body
+// in order anyway. An async loop carries its token through the fors: each
+// iteration's first ops wait for the iteration before. The iterations of the
+// parallel loop wait for nothing through it (its initial value only seeds the
+// reduction), so the fors start from a wait_all of their own, and the loop's
+// token is its initial value's and the last iteration's.
+static LogicalResult serializeParallelAroundDmas(scf::ParallelOp par) {
+  IRRewriter rewriter(par.getContext());
+  rewriter.setInsertionPoint(par);
+  if (par.getNumResults() == 0)
+    return failure(failed(scf::parallelForToNestedFors(rewriter, par)));
+  if (par.getNumResults() != 1 ||
+      !isa<air::AsyncTokenType>(par.getResult(0).getType()))
+    return failure();
+  auto reduce = dyn_cast<scf::ReduceOp>(par.getBody()->getTerminator());
+  if (!reduce || reduce.getOperands().size() != 1)
+    return failure();
+  Location loc = par.getLoc();
+  auto tokenTy = air::AsyncTokenType::get(par.getContext());
+  Value carried = air::WaitAllOp::create(rewriter, loc, tokenTy, ValueRange{})
+                      .getAsyncToken();
+  SmallVector<scf::ForOp> fors;
+  for (auto [lb, ub, step] : llvm::zip_equal(
+           par.getLowerBound(), par.getUpperBound(), par.getStep())) {
+    auto f =
+        scf::ForOp::create(rewriter, loc, lb, ub, step, ValueRange{carried});
+    if (!fors.empty())
+      scf::YieldOp::create(rewriter, loc, f.getResults());
+    fors.push_back(f);
+    rewriter.setInsertionPointToStart(f.getBody());
+    // Each loop's initial token is an op's (a wait_all on the enclosing
+    // loop's), as the dependency tracing that later connects a hoisted
+    // transfer to the loops around it needs.
+    carried = air::WaitAllOp::create(rewriter, loc, tokenTy,
+                                     ValueRange{f.getRegionIterArgs()[0]})
+                  .getAsyncToken();
+  }
+  Block *body = fors.back().getBody();
+  Value iterToken = reduce.getOperands()[0];
+  rewriter.eraseOp(reduce);
+  SmallVector<Value> ivs;
+  for (auto f : fors)
+    ivs.push_back(f.getInductionVar());
+  rewriter.inlineBlockBefore(par.getBody(), body, body->end(), ivs);
+  // The iteration starts after the one before it.
+  for (Operation &op : *body)
+    if (auto async = dyn_cast<air::AsyncOpInterface>(&op))
+      if (llvm::none_of(async.getAsyncDependencies(),
+                        [&](Value d) { return d.getParentBlock() == body; }))
+        air::addAsyncDependencyIfNew(&op, carried);
+  rewriter.setInsertionPointToEnd(body);
+  auto done = air::WaitAllOp::create(rewriter, loc, tokenTy,
+                                     ValueRange{carried, iterToken});
+  scf::YieldOp::create(rewriter, loc, done.getAsyncToken());
+  rewriter.setInsertionPointAfter(fors.front());
+  auto result = air::WaitAllOp::create(
+      rewriter, loc, tokenTy,
+      ValueRange{par.getInitVals()[0], fors.front().getResult(0)});
+  rewriter.replaceOp(par, result.getAsyncToken());
+  return success();
+}
+
 struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
 
   DmaToChannelPass() = default;
@@ -2656,6 +2723,22 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       signalPassFailure();
       return;
     }
+
+    // Parallel loops in herds around DMAs run in order (innermost first).
+    SmallVector<scf::ParallelOp> parsAroundDmas;
+    module.walk([&](scf::ParallelOp par) {
+      if (par->getParentOfType<air::HerdOp>() &&
+          par->walk([](air::DmaMemcpyNdOp) { return WalkResult::interrupt(); })
+              .wasInterrupted())
+        parsAroundDmas.push_back(par);
+    });
+    for (auto par : parsAroundDmas)
+      if (failed(serializeParallelAroundDmas(par))) {
+        par->emitOpError("cannot run this parallel loop around DMAs in order "
+                         "to convert the DMAs to channels");
+        signalPassFailure();
+        return;
+      }
 
     // Demote memref alloc pattern
     std::map<air::HierarchyInterface, std::vector<Operation *>> hier_to_allocs;
