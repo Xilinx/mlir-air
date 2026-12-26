@@ -151,6 +151,22 @@ struct FillLockCounts {
 };
 std::optional<FillLockCounts> getFillLockCounts(Value buffer_memref);
 
+// The transfers of an L2 buffer moved by several transfers on both sides, in
+// phases: the transfers in program order, grouped into runs of one direction,
+// each transfer once per pass. A phase is either one transfer of the whole
+// buffer or one transfer per slot, the slots (offset, length) the same in each
+// phase of several. Transfer t of phase p waits for phase p - 1 to be done with
+// its slot (all slots, for a whole transfer) and hands its slot on to phase
+// p + 1; the last phase hands back to the first. A core's slice that comes back
+// into the buffer it was sent from is one such pattern: fill, send the slices,
+// receive them back, drain.
+struct PhasedTransfers {
+  int64_t numPhases = 0, numSlots = 0;
+  // Per transfer: its phase, and its slot or -1 for the whole buffer.
+  llvm::DenseMap<Operation *, std::pair<int64_t, int64_t>> phaseSlot;
+};
+std::optional<PhasedTransfers> getPhasedTransfers(Value buffer_memref);
+
 std::pair<int64_t, int64_t>
 getLockValuePair(const AIE::AIETargetModel &targetModel, Value buffer_memref);
 
