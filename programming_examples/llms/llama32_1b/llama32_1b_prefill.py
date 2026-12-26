@@ -90,7 +90,7 @@ def _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim):
     ):
         return None
     try:
-        return Shapes(seq_len, emb_dim, hidden_dim)
+        return Shapes(seq_len, emb_dim, hidden_dim, config.n_heads * config.head_dim)
     except AssertionError:
         return None
 
@@ -155,7 +155,9 @@ def _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16):
 
 
 def _compile_bfp16_offn(cache, config, seq_len):
-    """Compile the bfp16 O + FFN kernel when the model's shapes fit it; whether it did."""
+    """Compile the bfp16 O + FFN kernel when its shape checks accept the model's shapes; whether it did. A shape
+    they accept that the compiler then cannot place raises: there is no bf16 fallback for that.
+    """
     sh = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
     if not sh:
         return False
@@ -164,10 +166,10 @@ def _compile_bfp16_offn(cache, config, seq_len):
         kernel_objects,
     )
 
-    kernel_objects(config.emb_dim)
+    kernel_objects(config.emb_dim, sh.tiles)
     cache.compile_and_cache(
         "o_ffn_bfp16",
-        build_o_ffn_bfp16(seq_len, config.emb_dim, config.hidden_dim),
+        build_o_ffn_bfp16(seq_len, config.emb_dim, config.hidden_dim, q_dim=sh.Q),
         {"verbose": cache.verbose, **_o_ffn_run_backend(True)},
     )
     return True
@@ -187,7 +189,7 @@ def _run_bfp16_offn(
         key not in cache._cached_bos and args[min(_BFP16_OFFN_STATIC)].strides == (0,)
     ):  # none yet, or released below and the device buffers gone since
         args = arg_cache[key] = _bfp16_offn_args(sh, layer_weights)
-    args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.E)
+    args[0] = np.asarray(attn_out, dtype=bfloat16).reshape(sh.S, sh.Q)
     args[2] = x_bf16.reshape(sh.S, sh.E).astype(bfloat16, copy=False)
     results = cache.load_and_run(
         "o_ffn_bfp16",
@@ -199,8 +201,9 @@ def _run_bfp16_offn(
         bo_key=key,
         shared_nonstatic=True,
     )
-    # the packed weights are now in the layer's device buffers and are not written again: keep only their size
-    for i in _BFP16_OFFN_STATIC:
+    # the packed weights are now in the layer's device buffers and are not written again: keep only their size;
+    # drop this call's activations too (both are set again on the next call)
+    for i in (*_BFP16_OFFN_STATIC, 0, 2):
         a = args[i].reshape(-1)
         args[i] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
     return results[_BFP16_OFFN_OUT].reshape(sh.S, sh.E)
@@ -218,7 +221,8 @@ def _compile_bfp16_layer(cache, config, seq_len):
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
     c = config
-    kernel_objects(c.emb_dim)
+    _, o = _bfp16_layer(config, seq_len, False)
+    kernel_objects(c.emb_dim, o.tiles)
     mod = build_layer_bfp16(
         seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim
     )
@@ -317,18 +321,18 @@ def _bfp16_offn_args(sh, lw):
     """The bfp16 o_ffn kernel's args for one layer: its weights packed once (host), the rest zero-filled."""
     from air_examples.llms.shared.builders.o_ffn_bfp16 import PS, pack_weights
 
-    S, E, H = sh.S, sh.E, sh.H
+    S, E, H, Q = sh.S, sh.E, sh.H, sh.Q
     wo, wgu0, wgu1, wd = pack_weights(sh, lw.wo, lw.w_gate, lw.w_up, lw.w_down)
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     return [
-        bf(S, E),  # attn (dynamic)
+        bf(S, Q),  # attn (dynamic)
         wo,
         bf(S, E),  # x (dynamic)
         np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
         wgu0,
         wgu1,
         wd,
-        np.zeros(S * E * 9 // 8, dtype=np.int8),  # pa
+        np.zeros(S * Q * 9 // 8, dtype=np.int8),  # pa
         bf(S, E),  # proj
         bf(S, E),  # res1
         np.zeros(S * E * 9 // 8, dtype=np.int8),  # pn

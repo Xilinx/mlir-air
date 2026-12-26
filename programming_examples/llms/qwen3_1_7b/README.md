@@ -9,7 +9,8 @@ hidden_dim=6144) and a **square** O-projection (q_dim=emb_dim=2048).
 
 ## Performance
 
-Measured on NPU2 (AIE2P), `make profile N_TOKENS=32`, 2026-06-28.
+Measured on NPU2 (AIE2P). Decode: `make profile N_TOKENS=32`, 2026-06-28. Prefill: `make profile-prefill`, the
+warm median from token IDs to the first token, 2026-12-25.
 
 | Phase | Measured | Notes |
 |-------|----------|-------|

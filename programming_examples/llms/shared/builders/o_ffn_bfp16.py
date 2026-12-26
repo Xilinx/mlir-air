@@ -20,6 +20,7 @@ Args, in order: attn, wo, x, ffn_norm, wgu0, wgu1, wd (inputs), pa, proj, res1, 
 the packed attention output pa first, no attn: pa, wo, x, ffn_norm, wgu0, wgu1, wd, proj, res1, pn, ps, down, out.
 """
 
+import math
 import sys
 import types
 from pathlib import Path
@@ -52,12 +53,21 @@ class Shapes:
     at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
     SiLU(0) * 0 adds nothing."""
 
-    def __init__(self, seq, emb, hidden):
+    def __init__(self, seq, emb, hidden, q_dim=None):
         self.S, self.E, self.hidden = seq, emb, hidden
+        self.Q = Q = q_dim or emb  # the O GEMM's K: the attention output's width
         self.H = H = -(-hidden // 2048) * 2048
-        assert seq % 512 == 0 and emb % 1024 == 0 and hidden % 64 == 0
+        assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0 and hidden % 64 == 0
         assert rmsp_supports(emb)
-        self.o = bg.Config(seq, emb, emb, tm=64, tn=128, nch=3)
+        # the widest C tile whose 8-column herd row divides E, for O (tm 64) and down (128 x 64 first)
+        o_tn = next((tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0), None)
+        assert o_tn, f"O GEMM: no C tile's herd row divides E = {emb}"
+        self.o = bg.Config(seq, Q, emb, tm=64, tn=o_tn, nch=3)
+        d_tm, d_tn = next(
+            (tm, tn)
+            for tm, tn in ((128, 64), (64, 112), (64, 96), (64, 64))
+            if emb % (8 * tn) == 0
+        )
         # each gate|up half covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64; a half
         # runs as the fewest GEMMs (parts) of at most 8 column groups: more need more memtile buffer descriptors
         # than a channel has
@@ -74,7 +84,7 @@ class Shapes:
         # down runs as the fewest column parts of at most 16 passes and at most 5 column groups each: a streamed
         # GEMM with more hangs on the device. 6 column groups (N = 3072) hang even at 6 passes (seq 512); 5
         # (N = 2560) run at 20 passes.
-        self.dfull = bg.Config(seq, H, emb, tm=128, tn=64, order="s")
+        self.dfull = bg.Config(seq, H, emb, tm=d_tm, tn=d_tn, order="s")
         self.nd = next(
             (
                 n
@@ -88,7 +98,9 @@ class Shapes:
         assert (
             self.nd
         ), f"down GEMM: {self.dfull.gm} row groups need more than 16 passes"
-        self.d = bg.Config(seq, H, emb // self.nd, tm=128, tn=64, order="s")
+        self.d = bg.Config(seq, H, emb // self.nd, tm=d_tm, tn=d_tn, order="s")
+        # the C tiles of its GEMMs; down's A is bf16 (O's and gate|up's are i8): a symbol of its own
+        self.tiles = {(64, o_tn), (64, 128), (d_tm, d_tn, "_dn")}
 
 
 def tensors(sh, packed_attn=False):
@@ -98,9 +110,9 @@ def tensors(sh, packed_attn=False):
     S, E, H, o, d = sh.S, sh.E, sh.H, sh.o, sh.d
     t = SimpleNamespace(attn=None)
     if packed_attn:
-        t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+        t.pa = air.tensor([S * sh.Q * 9 // 8], i8, name="pa")
     else:
-        t.attn = air.tensor([S, E], bf16, name="attn")
+        t.attn = air.tensor([S, sh.Q], bf16, name="attn")
     t.wo = air.tensor([o.gn, o.hn, o.kt * o.b_tile], i8, name="wo")
     t.x = air.tensor([S, E], bf16, name="x")
     t.ffn_norm = air.tensor([E], bf16, name="ffn_norm")
@@ -112,7 +124,7 @@ def tensors(sh, packed_attn=False):
     df = sh.dfull
     t.wd = air.tensor([df.gn, df.hn, df.kt * df.b_tile], i8, name="wd")
     if not packed_attn:
-        t.pa = air.tensor([S * E * 9 // 8], i8, name="pa")
+        t.pa = air.tensor([S * sh.Q * 9 // 8], i8, name="pa")
     t.proj = air.tensor([S, E], bf16, name="proj")
     t.res1 = air.tensor([S, E], bf16, name="res1")
     t.pn = air.tensor([S * E * 9 // 8], i8, name="pn")
@@ -154,7 +166,7 @@ def bodies(launch, sh, t, k):
 
         @launch.body
         def _():
-            emit_pack(t.attn, t.pa, S, E)
+            emit_pack(t.attn, t.pa, S, sh.Q, kc=math.gcd(sh.Q, 256))
 
     @launch.body
     def _():
@@ -163,7 +175,7 @@ def bodies(launch, sh, t, k):
             t.pa,
             t.wo,
             t.proj,
-            k.mm,
+            k.mm if o.tn == 128 else k.gemm(o.tm, o.tn),
             crow=True,
             prefix="o",
             a_row=a_rows(t.pa, o),
@@ -216,17 +228,23 @@ def bodies(launch, sh, t, k):
             return cv[r : r + 1, :, c : c + 1, x : x + 1, :]
 
         def body():
-            # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
-            pv = t.ps.reshape(S // 128, 2, H // 64, PS)
+            if d.tm == 128:
+                # a 128-row A strip's K step = the two 64-row strips' K steps of ps back to back
+                pv = t.ps.reshape(S // 128, 2, H // 64, PS)
+                a_row = lambda r: pv[r : r + 1, :, :, :].transpose(  # noqa: E731
+                    0, 2, 1, 3
+                )
+            else:
+                a_row = lambda r: t.ps[r : r + 1, :, :]  # noqa: E731
             bg.emit(
                 d,
                 t.ps,
                 t.wd[q * d.gn : (q + 1) * d.gn, :, :],
                 t.down,
-                k.dn,
+                k.dn if (d.tm, d.tn) == (128, 64) else k.gemm(d.tm, d.tn, "_dn"),
                 crow=True,
                 prefix=f"dn{q}" if sh.nd > 1 else "dn",
-                a_row=lambda r: pv[r : r + 1, :, :, :].transpose(0, 2, 1, 3),
+                a_row=a_row,
                 c_pass=c_pass,
             )
 
@@ -240,11 +258,12 @@ def bodies(launch, sh, t, k):
         add(t.down, t.res1, t.out, False, "fadd")
 
 
-def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False):
-    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from kernel_objects(emb).
-    packed_attn: the attention output arrives packed (flash_attn_bfp16's pa, the first argument); no pack launch.
+def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False, q_dim=None):
+    """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from
+    kernel_objects(emb, Shapes(...).tiles). packed_attn: the attention output arrives packed (flash_attn_bfp16's pa,
+    the first argument); no pack launch. q_dim: the attention output's width (the O GEMM's K), if not emb.
     """
-    sh = Shapes(seq, emb, hidden)
+    sh = Shapes(seq, emb, hidden, q_dim)
     k = externs(emb)
     t = tensors(sh, packed_attn)
     with air.launch(name="o_ffn") as launch:
