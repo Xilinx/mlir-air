@@ -67,6 +67,19 @@ class ReferenceTest(unittest.TestCase):
         rng = np.random.default_rng(1)
         self.taps = bf16(rng.normal(size=(5, TAPS * HIDDEN)) * 4)
 
+    def test_rope_theta_under_rope_parameters(self):
+        # transformers 5 writes the RoPE base under rope_parameters
+        nested = FakeWeights()
+        theta = nested.config.pop("rope_theta")
+        nested.config["rope_parameters"] = dict(rope_theta=theta, rope_type="default")
+        reference = BF16DFlareReference(nested)
+        positions = np.arange(len(self.taps)) + 40
+        for got, want in zip(
+            reference.from_features(reference.features(self.taps), positions),
+            self.reference.from_features(self.reference.features(self.taps), positions),
+        ):
+            np.testing.assert_array_equal(got, want)
+
     def test_coefficients_are_bf16_softmax_rows(self):
         logits = self.weights.tensor("layer_fusion_weights").astype(np.float64)
         expected = np.exp(logits) / np.exp(logits).sum(axis=1, keepdims=True)
