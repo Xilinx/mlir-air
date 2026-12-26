@@ -9523,6 +9523,50 @@ public:
           dmaAlloc.heldLockBuffers.insert(entry.first);
       }
     }
+    // A memtile buffer moved by several transfers on both sides, in phases
+    // (air::getPhasedTransfers): a ring of locks per slot, lock p of a slot
+    // handing it from phase p to phase p + 1. None of the lock pairs below
+    // orders such a buffer's transfers: a pair links one transfer on each side.
+    struct PhasedBuffer {
+      air::PhasedTransfers transfers;
+      SmallVector<SmallVector<AIE::LockOp>> locks; // [phase][slot]
+    };
+    llvm::MapVector<Operation *, PhasedBuffer> phasedBuffers;
+    llvm::DenseMap<Operation *, Operation *> phasedBufferOf;
+    if constexpr (std::is_same_v<dmaAllocatorTy, air::MemTileDMAAllocator>) {
+      if (targetModel.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks)) {
+        auto device = tile->template getParentOfType<AIE::DeviceOp>();
+        for (auto &entry : dma_memcpys) {
+          for (Operation *op : entry.second) {
+            auto memcpyOp = cast<air::MemcpyInterface>(op);
+            auto buf = dmaAlloc.getBuffer(BufferId, nullptr, memcpyOp);
+            if (failed(buf))
+              continue;
+            Operation *bufOp = buf.value().getOperation();
+            if (!phasedBuffers.contains(bufOp)) {
+              Value m = entry.first.first == AIE::DMAChannelDir::MM2S
+                            ? memcpyOp.getSrcMemref()
+                            : memcpyOp.getDstMemref();
+              auto phased = air::getPhasedTransfers(m);
+              if (!phased)
+                continue;
+              PhasedBuffer pb{*phased, {}};
+              // the last phase's locks start free: the first phase goes first
+              for (int64_t p = 0; p < phased->numPhases; p++) {
+                pb.locks.emplace_back();
+                for (int64_t t = 0; t < phased->numSlots; t++)
+                  pb.locks.back().push_back(air::allocateLockOp(
+                      device, tile, p == phased->numPhases - 1 ? 1 : 0));
+              }
+              phasedBuffers.insert({bufOp, std::move(pb)});
+            }
+            if (phasedBuffers[bufOp].transfers.phaseSlot.contains(op))
+              phasedBufferOf[op] = bufOp;
+          }
+        }
+      }
+    }
+
     auto holdsLocks = [&](AIE::DMAChannelDir dir, Operation *op) {
       if (heldLockSide.empty())
         return false;
@@ -9858,6 +9902,11 @@ public:
         if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
           if (infiniteBDLoopMode)
             iterating = foldIteratingChain(bd_ops);
+        // (and so are the transfers of a phased buffer, each with its locks)
+        if (iterating && llvm::any_of(bd_ops, [&](Operation *op) {
+              return phasedBufferOf.contains(op);
+            }))
+          iterating.reset();
         // (fills with counts of their own are BDs of their own)
         if (iterating && llvm::any_of(bd_ops, [](Operation *op) {
               auto mc = cast<air::MemcpyInterface>(op);
@@ -9976,6 +10025,70 @@ public:
           if (failed(bufferOp)) {
             memcpyOp->emitOpError("failed to get buffer.");
             return failure();
+          }
+          if (auto it = phasedBufferOf.find(memcpyOp.getOperation());
+              it != phasedBufferOf.end()) {
+            // Waits for the previous phase to be done with its slot, or with
+            // every slot (a lock-only BD for each other one first), and hands
+            // it on to the next phase likewise.
+            PhasedBuffer &pb = phasedBuffers[it->second];
+            auto [phase, slot] =
+                pb.transfers.phaseSlot.lookup(memcpyOp.getOperation());
+            int64_t k = pb.transfers.numPhases;
+            auto &waitOn = pb.locks[(phase + k - 1) % k];
+            auto &handTo = pb.locks[phase];
+            int64_t own = slot < 0 ? 0 : slot;
+            SmallVector<int64_t> others;
+            if (slot < 0)
+              for (int64_t t = 1; t < pb.transfers.numSlots; t++)
+                others.push_back(t);
+            SmallVector<AIE::DMABDOp> lockOnly;
+            auto lockOnlyBd = [&](AIE::LockOp lock, bool acquire) {
+              OpBuilder lb(bd->getTerminator());
+              auto acq = AIE::UseLockOp::create(
+                  lb, loc, lock, AIE::LockAction::AcquireGreaterEqual, 1);
+              if (!acquire)
+                acq.setAcqEnAttr(lb.getBoolAttr(false));
+              lockOnly.push_back(AIE::DMABDOp::create(lb, loc, bufferOp.value(),
+                                                      /*offset=*/0, /*len=*/0));
+              AIE::UseLockOp::create(lb, loc, lock, AIE::LockAction::Release,
+                                     acquire ? 0 : 1);
+            };
+            auto nextBd = [&]() {
+              auto next = cast<AIE::NextBDOp>(bd->getTerminator());
+              Block *blk = new Block();
+              blk->insertBefore(end_bb);
+              auto nb = OpBuilder::atBlockEnd(blk);
+              AIE::NextBDOp::create(nb, loc, next.getDest());
+              next->setSuccessor(blk, 0);
+              bd = blk;
+            };
+            for (int64_t t : others) {
+              lockOnlyBd(waitOn[t], /*acquire=*/true);
+              nextBd();
+            }
+            // generateDmaBd's (first, second): MM2S acquires first, S2MM
+            // second
+            auto pair = dir == AIE::DMAChannelDir::MM2S
+                            ? std::make_pair(waitOn[own], handTo[own])
+                            : std::make_pair(handTo[own], waitOn[own]);
+            auto newBD = generateDmaBd<bufferOpTy>(
+                loc, dir, pair, tile, targetModel, bd, memcpyOp,
+                bufferOp.value(), chan, lockRaceConditionFixV2,
+                /*lockCount=*/1);
+            if (failed(newBD))
+              return bufferOp.value()->emitOpError(
+                  "failed to generate dma bd.");
+            auto task =
+                IntegerAttr::get(IntegerType::get(b.getContext(), 32), taskId);
+            newBD.value()->setAttr("task_id", task);
+            for (int64_t t : others) {
+              nextBd();
+              lockOnlyBd(handTo[t], /*acquire=*/false);
+            }
+            for (AIE::DMABDOp lockBd : lockOnly)
+              lockBd->setAttr("task_id", task);
+            continue;
           }
           auto locks = dmaAlloc.getLockForDMA(
               memcpyOp, tile, bufferOp.value().getOperation(),
