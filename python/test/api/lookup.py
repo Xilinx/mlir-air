@@ -93,6 +93,21 @@ def by_index():
     print(build(lambda b: ops.lookup(b[:] + 1, TABLE), dtype=i16, out_dtype=bf16))
 
 
+# CHECK-LABEL: TEST: gives_bf16
+# An index with no buffer to type it is a bf16 lookup: into i16, refused.
+# CHECK: TypeError: air.api.ops.lookup reads bf16, got i16
+@run
+def gives_bf16():
+    build(lambda b: ops.lookup(ops.select(b[:] < 0, 1, 2), TABLE), dtype=i16)
+
+
+# CHECK-LABEL: TEST: no_predicate
+# CHECK: TypeError: air.api.ops.lookup got a comparison
+@run
+def no_predicate():
+    build(lambda b: ops.lookup(b[:] < 0, TABLE), dtype=i16, out_dtype=bf16)
+
+
 # CHECK-LABEL: TEST: index_takes_no_fixed_bits
 # CHECK: ValueError: air.api.ops.lookup by an i16 index takes no fixed_bits, got 8
 @run
@@ -100,8 +115,45 @@ def index_takes_no_fixed_bits():
     build(lambda b: ops.lookup(b[:], TABLE, 8), dtype=i16, out_dtype=bf16)
 
 
+def build_reduce(body):
+    x = air.tensor([64], bf16)
+    out = air.tensor([2], bf16)
+
+    with air.launch(name="pr", target="npu2") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), rounding_mode="to_nearest_even") as h:
+
+                @h.body
+                def _(tx):
+                    x_buf = air.alloc([2, 32], bf16, scope=h.private(), vector=32)
+                    o_buf = air.alloc([2], bf16, scope=h.private())
+                    air.ops.load(x_buf, x.reshape(2, 32)[:, :])
+                    o_buf[:] = body(x_buf)
+                    air.ops.store(o_buf, out[:])
+
+    return launch.mlir(target="npu2")
+
+
+# CHECK-LABEL: TEST: reduce_by_index
+# In a reduction too a lookup is 16 lanes, and a same-width bitcast is a
+# region of its own: the bf16 row read as i16 indices.
+# CHECK: %[[X:.*]] = vector.transfer_read {{.*}} vector<16xbf16>
+# CHECK: %[[I:.*]] = vector.bitcast %[[X]] : vector<16xbf16> to vector<16xi16>
+# CHECK: aievec.parallel_lookup %[[I]], {{.*}} : vector<16xi16>, {{.*}} -> vector<16xbf16>
+# CHECK: vector.reduction <maximumf>
+@run
+def reduce_by_index():
+    print(
+        build_reduce(
+            lambda b: ops.reduce_max(ops.lookup(ops.bitcast(b[:], i16), TABLE))
+        )
+    )
+
+
 # CHECK-LABEL: TEST: bf16_only
-# CHECK: TypeError: air.api.ops.lookup reads bf16 or i16, got f32
+# CHECK: TypeError: air.api.ops.lookup reads bf16, got f32
 @run
 def bf16_only():
     build(lambda b: ops.lookup(b[:], TABLE, 8), dtype=f32, vector=16)

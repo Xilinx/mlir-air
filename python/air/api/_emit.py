@@ -1557,6 +1557,8 @@ def _emit_reduce(dst, expr):
     # vector.reduction wider than the npu2 backend allows.
     region_dtypes = _regions_in(operand, dtype, [])
     capped = _cap_by_regions(lanes, region_dtypes, dst.target)
+    if _has_linear_approx(operand):
+        capped = min(capped or lanes, _LINEAR_APPROX_LANES)
     if capped and axis % capped == 0:
         lanes = capped
     minor = _minor(len(src_shape))
@@ -1777,7 +1779,7 @@ def _check_reduce_regions(node, dtype):
     from its destination by construction -- that is what a reduction is -- so
     only the type half applies here.
     """
-    if node.kind == "cast" or _lut_region(node):
+    if node.kind in ("cast", "bitcast") or _lut_region(node):
         _check_reduce_regions(node.args[0], _source_type(node))
         return
     if node.kind == "buffer":
@@ -2001,17 +2003,21 @@ def _check_lookup(node, region, vectorized):
     if target != "npu2":
         raise NotImplementedError(f"{what} is an npu2 lookup; the target is {target}")
     if node.dtype and region.dtype is not node.dtype:
+        how = (
+            "by an i16 index"
+            if node.op == "lookup"
+            else f"with dtype={node.dtype.name}"
+        )
         raise TypeError(
-            f"{what} with dtype={node.dtype.name} gives "
-            f"{node.dtype.name} but is computed in a {region.dtype.name} "
-            f"expression; wrap it in ops.cast to {region.dtype.name}"
+            f"{what} {how} gives {node.dtype.name} but is computed in a "
+            f"{region.dtype.name} expression; wrap it in ops.cast to "
+            f"{region.dtype.name}"
         )
     source = node.args[0].element_dtype() if node.dtype else region.dtype
-    reads = (bf16, i16) if node.op == "lookup" else (bf16,)
-    if source not in (*reads, None):
-        raise TypeError(
-            f"{what} reads {' or '.join(t.name for t in reads)}, got {source.name}"
-        )
+    # a lookup of its own region reads an i16 index; any other, bf16
+    reads = i16 if node.op == "lookup" and node.dtype else bf16
+    if source not in (reads, None):
+        raise TypeError(f"{what} reads {reads.name}, got {source.name}")
     if not vectorized or region.vec_ty.shape[0] != _LINEAR_APPROX_LANES:
         raise NotImplementedError(
             f"{what} computes {_LINEAR_APPROX_LANES} lanes "

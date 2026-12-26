@@ -1647,6 +1647,11 @@ def lookup(x, table, fixed_bits=0):
             f"{type(table).__name__}"
         )
     x = BufferExpr.coerce(x)
+    if x.kind == "compare":
+        raise TypeError(
+            "air.api.ops.lookup got a comparison, which is a predicate (i1) "
+            "rather than an index. Pass it through air.api.ops.select first"
+        )
     expr = _unary("lookup", x)
     expr.scalar = (table, int(fixed_bits))
     if x.element_dtype() is i16:
