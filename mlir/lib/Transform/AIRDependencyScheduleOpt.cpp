@@ -5748,11 +5748,20 @@ public:
               // they are, in program order, and the other end follows it.
               // (Moving a core's transfer after the work that uses it would
               // leave the work waiting for nothing.)
-              bool swap = coreTakesFirst(channelOps[j], channelOps[i]);
+              // A channel another was merged into here, its transfers moved
+              // next to this one's, is not merged into a third: those moved
+              // transfers would not be taken along. It is merged into
+              // instead; where that would move a core's transfer past what
+              // waits for it, mergeChannels refuses.
+              bool swap = coreTakesFirst(channelOps[j], channelOps[i]) &&
+                          !receivedMoves.contains(channelOps[i].getOperation());
               air::ChannelOp into = swap ? channelOps[j] : channelOps[i];
               air::ChannelOp from = swap ? channelOps[i] : channelOps[j];
+              if (receivedMoves.contains(from.getOperation()))
+                continue;
               if (!mergeable || !mergeChannels(rewriter, into, from))
                 continue;
+              receivedMoves.insert(into.getOperation());
               invalidateChannelIndex();
               chan_merge_map[from] = into;
               pinsOf(into) = merged;
@@ -5766,6 +5775,7 @@ public:
           }
         }
       lastMergedAfter.clear();
+      receivedMoves.clear();
       mergedClones.clear();
       movedTokens.clear();
       renameSymbols(channelOps, chan_merge_map);
@@ -7539,15 +7549,10 @@ private:
     return false;
   }
 
-  // When a and b are in one herd with only affine.if ops between them and
-  // the block that holds both, a core that runs both runs them in program
-  // order: 1 if a comes first, -1 if b does. 0 otherwise. With
-  // `bInLoops`, b may also sit in scf.for loops below that block, and a must
-  // come first: each time the core runs the block, it runs a once and then
-  // all of b's runs. 1 if so, 0 otherwise.
   // Whether some core takes transfers of both, and every core takes each of
   // `first`'s before each of `second`'s, in program order (the two under
-  // affine.if guards only, in one block of the core).
+  // affine.if guards only, in one block of the core). Transfers of different
+  // herds (a channel shared by several functions) are not compared.
   bool coreTakesFirst(air::ChannelOp first, air::ChannelOp second) {
     auto coreOps = [&](air::ChannelOp c) {
       SmallVector<Operation *> out;
@@ -7562,7 +7567,9 @@ private:
     bool any = false;
     for (Operation *x : coreOps(first))
       for (Operation *y : coreOps(second)) {
-        if (isa<air::ChannelPutOp>(x) != isa<air::ChannelPutOp>(y))
+        if (isa<air::ChannelPutOp>(x) != isa<air::ChannelPutOp>(y) ||
+            x->getParentOfType<air::HerdOp>() !=
+                y->getParentOfType<air::HerdOp>())
           continue;
         if (programOrderOnOneCore(x, y) != 1)
           return false;
@@ -7571,6 +7578,12 @@ private:
     return any;
   }
 
+  // When a and b are in one herd with only affine.if ops between them and
+  // the block that holds both, a core that runs both runs them in program
+  // order: 1 if a comes first, -1 if b does. 0 otherwise. With
+  // `bInLoops`, b may also sit in scf.for loops below that block, and a must
+  // come first: each time the core runs the block, it runs a once and then
+  // all of b's runs. 1 if so, 0 otherwise.
   static int programOrderOnOneCore(Operation *a, Operation *b,
                                    bool bInLoops = false) {
     auto herd = a->getParentOfType<air::HerdOp>();
@@ -7601,6 +7614,8 @@ private:
 
   // For each merge destination, the last op cloned after it by a merge.
   llvm::DenseMap<Operation *, Operation *> lastMergedAfter;
+  // The channels a merge moved another channel's transfers next to.
+  llvm::SmallPtrSet<Operation *, 8> receivedMoves;
   // Ops cloned next to a merge destination.
   llvm::DenseSet<Operation *> mergedClones;
   // For each op a merge moved, the air.wait_all left in its place, mapped to
@@ -7756,24 +7771,32 @@ private:
     } else if (!remapLoopIntoNestOf(rewriter, remap, a, bOp, dryRun)) {
       return false;
     }
-    if (dryRun) {
-      if (Value t = air::getAsyncTokenFromOp(bOp))
-        dryMovedTokens.insert(t);
-      return true;
-    }
-    // The ops outside b's own loops that wait for b, or for a loop around b
-    // that a is not in: after the move they wait for what holds b's clone in
-    // their block, when it comes before them.
+    // The ops outside b's own loops that wait for b, or for a loop or branch
+    // around b that a is not in: after the move they wait for what holds b's
+    // clone in their block, which goes where a is. When that comes after them,
+    // the move would leave them waiting for nothing: no merge.
     SmallVector<Operation *> waitersOfB;
     for (Operation *p = b.getOperation(); p && !p->isAncestor(a);
          p = p->getParentOp()) {
-      if (!isa<air::ChannelInterface, scf::ForOp, scf::ParallelOp>(p))
+      if (!isa<air::ChannelInterface, scf::ForOp, scf::ParallelOp,
+               affine::AffineIfOp, scf::IfOp>(p))
         break;
       for (Value r : p->getResults())
         if (isa<air::AsyncTokenType>(r.getType()))
           for (Operation *u : r.getUsers())
-            if (!p->isAncestor(u))
+            if (!p->isAncestor(u) && !bOp->isAncestor(u) &&
+                isa<air::AsyncOpInterface, scf::ForOp, scf::ParallelOp>(u))
               waitersOfB.push_back(u);
+    }
+    for (Operation *u : waitersOfB) {
+      Operation *holder = u->getBlock()->findAncestorOpInBlock(*a);
+      if (holder && holder != u && !holder->isBeforeInBlock(u))
+        return false;
+    }
+    if (dryRun) {
+      if (Value t = air::getAsyncTokenFromOp(bOp))
+        dryMovedTokens.insert(t);
+      return true;
     }
     // b's loops pass their tokens on as a's do: a loop of a's then starts
     // when b's would have, too (b waited for b's loop's initial tokens, an
@@ -7792,7 +7815,8 @@ private:
           for (auto [ai, bi] :
                llvm::zip_equal(aFor.getInitArgsMutable(), bFor.getInitArgs())) {
             Value av = ai.get();
-            if (!isa<air::AsyncTokenType>(av.getType()) || av == bi)
+            if (!isa<air::AsyncTokenType>(av.getType()) ||
+                !isa<air::AsyncTokenType>(bi.getType()) || av == bi)
               continue;
             // b's token, or what it waits for when it is a wait_all made
             // after a's loop.
@@ -7849,8 +7873,6 @@ private:
     }
     rewriter.eraseOp(bOp);
     for (Operation *u : waitersOfB) {
-      if (!isa<air::AsyncOpInterface>(u))
-        continue;
       Operation *holder = u->getBlock()->findAncestorOpInBlock(*newB);
       if (!holder || holder == u || !holder->isBeforeInBlock(u))
         continue;
