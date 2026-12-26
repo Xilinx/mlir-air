@@ -71,13 +71,17 @@ class Shapes:
             g: bg.Config(seq, emb, g * 1024, tm=64, tn=128, nch=2)
             for g in set(self.gu_parts)
         }
-        # down runs as the fewest column parts of at most 16 passes each: longer streamed GEMMs hang on the device
+        # down runs as the fewest column parts of at most 16 passes and at most 5 column groups each: a streamed
+        # GEMM with more hangs on the device. 6 column groups (N = 3072) hang even at 6 passes (seq 512); 5
+        # (N = 2560) run at 20 passes.
         self.dfull = bg.Config(seq, H, emb, tm=128, tn=64, order="s")
         self.nd = next(
             (
                 n
                 for n in range(1, self.dfull.gn + 1)
-                if self.dfull.gn % n == 0 and self.dfull.gm * self.dfull.gn // n <= 16
+                if self.dfull.gn % n == 0
+                and self.dfull.gm * self.dfull.gn // n <= 16
+                and self.dfull.gn // n <= 5
             ),
             None,
         )
