@@ -687,3 +687,33 @@ aie.device(npu2) @twice_through_if {
     aie.end
   }
 }
+
+// -----
+
+// A core runs the same kernel call twice, each under an scf.if (no loop, a few
+// ops): the shared func is inlined back, since each out-of-line call would cost
+// more than the body.
+
+// CHECK-LABEL: aie.device(npu2) @twice_small
+// CHECK:     aie.core
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:       func.call @__air_core_compute_shared_0
+// CHECK:     func.func private @__air_core_compute_shared_0
+// CHECK-SAME:  attributes {llvm.always_inline, llvm.linkage = #llvm.linkage<internal>}
+// CHECK-NOT:   llvm.no_inline
+aie.device(npu2) @twice_small {
+  %t02 = aie.tile(0, 2)
+  %a0 = aie.buffer(%t02) {sym_name = "a0"} : memref<16xi32, 2 : i32>
+  %a1 = aie.buffer(%t02) {sym_name = "a1"} : memref<16xi32, 2 : i32>
+  func.func private @ext(memref<16xi32, 2 : i32>)
+  %c0 = aie.core(%t02) {
+    %p = arith.constant true
+    scf.if %p {
+      func.call @ext(%a0) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    scf.if %p {
+      func.call @ext(%a1) : (memref<16xi32, 2 : i32>) -> ()
+    }
+    aie.end
+  }
+}
