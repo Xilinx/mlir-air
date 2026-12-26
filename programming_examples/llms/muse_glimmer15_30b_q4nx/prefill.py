@@ -33,15 +33,11 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 import f32_gemm as F  # noqa: E402
+import fa_attn as FA  # noqa: E402
 import muse_glimmer15_30b_q4nx_weights as W  # noqa: E402
-from air_examples.llms.muse_glimmer15_30b_q4nx import fused_spec as S  # noqa: E402
 from air_examples.llms.qwen38_27b_q4nx import prefill as Q38  # noqa: E402
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
 from air_examples.llms.shared.fused_prefill import hostops as H  # noqa: E402
-from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
-    FROM,
-    Engine,
-)
 
 # Qwen3.8's prefill puts its own directory first on sys.path (its reference.py
 # and kernels share this one's module names): this model's goes back in front
@@ -55,7 +51,8 @@ DQ = W.NQ * W.DH  # q's width
 # the longest prompt; a GEMM's shape (gemm/gemm_m<GM>.xclbin) is a half's
 # rows GM, a K piece, an N piece. A prompt runs in two halves of the
 # smallest GM that holds it.
-MAX_LEN, GK, GN = S.max_len, 3328, 3584
+MAX_LEN, GK, GN = 4096, 3328, 3584  # MAX_LEN: FastFlowLM's max_prefill_len
+CHUNK = 128  # rows the host prepares at a time
 GMS = (1024, 2048)
 # a layer's stages (stage, half, layer offset), by the number of halves; the
 # first layer's stage 0 goes before (MusePrefill._run)
@@ -76,38 +73,17 @@ GLU_KT = W.I // 64
 GEMM_KINDS = [("plain", GK, GN, 0), ("glu", GKF, NG, GLU_KT), ("dn", GK, GN, GLU_KT)]
 
 
-class AttnEngine(Engine):
-    """The attention device (fused_spec.py), its waits polled."""
-
-    def attn_wait(self, pend):
-        run, ch, tag = pend
-        t0 = time.perf_counter()
-        st = _poll(run.r)
-        dt = time.perf_counter() - t0
-        self.dev_t += dt
-        self.by_op[tag] = self.by_op.get(tag, 0.0) + dt
-        if "COMPLETED" not in st:
-            raise RuntimeError(f"fused prefill {tag}: {st}")
-        if ch.get("shared") is not None:
-            # every group's o in one buffer: one sync
-            ch["shared"][1].sync(FROM)
-        else:
-            for p in ch["parts"]:
-                p["o"].sync(FROM)
-        return ch["parts"]
-
-
 class MusePrefill:
     """The GEMMs (BUILD_DIR/gemm/gemm_m<GM>.xclbin, f32_gemm.F32Gemm) and the
-    attention device (BUILD_DIR/attn, self.at), each on its hw context."""
+    flash attention (BUILD_DIR/fa, fa_attn.FaAttn), each on its hw context."""
 
     def __init__(self, build_dir, w, layers=None, threads=HOST_THREADS):
         torch.set_num_threads(threads)
         build_dir = Path(build_dir)
         self.max_len = MAX_LEN
         # the host ops on this prefill's threads (the device build's are fewer)
-        H.build(str(build_dir / "attn"), threads)
-        self.at = AttnEngine(build_dir / "attn", S.config(MAX_LEN), MAX_LEN)
+        H.build(str(build_dir / "host"), threads)
+        self.fa = FA.FaAttn(build_dir / "fa")
         self.lib = F.host_lib(build_dir)
         gd = build_dir / "gemm"
         ctx = {m: F.gemm_ctx(gd / f"gemm_m{m}.xclbin") for m in GMS}
@@ -174,11 +150,6 @@ class MusePrefill:
                     dn=g.weight(raw(m_ + "down_proj.weight", ncb_i), W.I, W.D),
                 )
             )
-        self.at.attn_setup()
-        self.kvb = {
-            j: self.at.kv_bo("f" if W.is_full(L) else "s", W.NKV)
-            for j, L in enumerate(self.layers)
-        }
 
     def _buffers(self):
         """The host's rows, the whole prompt's; the GEMMs' (_gemm_bufs)."""
@@ -252,7 +223,6 @@ class MusePrefill:
 
     def prefill(self, ids):
         """The prompt's hidden states after the last layer, float32 [n, D]."""
-        self.at.resume()
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
         if n > self.max_len:
@@ -260,7 +230,8 @@ class MusePrefill:
         # the embedding's weightless norm
         x = H.rms(np.ascontiguousarray(self.w.embed(ids), np.float32), None, W.EPS)
         x = np.ascontiguousarray(x, np.float32)
-        chunks = self.at.chunk_rows(n)
+        self.fa.prepare(n)
+        chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
         self.kv = {}
         self._run(x, n, chunks)
         self.n = n
@@ -341,9 +312,10 @@ class MusePrefill:
         self.pend[("qgkv", h)] = self._start("qgkv", j, h, A, self._all("qgkv", j))
 
     def _s_attn(self, x, j, h):
-        """Per chunk of the half, the q | gate | k | v GEMM's output into qg,
-        its q, k and v (qkv_post) and the chunk's attention."""
-        L, kvb = self.layers[j], self.kvb[j]
+        """Per chunk of the half, the q | gate | k | v GEMM's output into qg
+        and its q, k and v into the attention's operands (qkv_post_fa); after
+        the last half, the layer's attention."""
+        L = self.layers[j]
         runs = self.pend.pop(("qgkv", h))
         nk, nn = len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0])
         cs = [c for npc in range(nn) for c in self._cs(runs, npc, range(nk))]
@@ -351,39 +323,33 @@ class MusePrefill:
             self.kv[j] = ([], [])
         t0 = time.perf_counter()
         R0 = self.rows[h][0]
-        att = []
         for c in self.hchunks[h]:
             r0, tc = self.chunks[c]
-            self._qkv_post(j, L, kvb, c, cs, r0 - R0, r0, tc)
-            att.append(self.at.attn_start(kvb, c, r0, tc))
+            self._qkv_post(j, L, cs, r0 - R0, r0, tc)
         self._t("attn_pre", t0)
-        self.pend[("att", h)] = att
+        if h == len(self.rows) - 1:
+            # the sliding layers' window, past which they are no longer causal
+            win = None if W.is_full(L) else W.WINDOW
+            self.pend["att"] = self.fa.start(win)
 
     def _s_o(self, x, j, h):
-        """The output gate, a chunk at a time, straight into the o GEMM's A."""
-        Ao, R0 = self.A[h]["o"], self.rows[h][0]
-        dsts = (ctypes.c_void_p * len(Ao))(*[a[1].ctypes.data for a in Ao])
-        for c, att in zip(self.hchunks[h], self.pend.pop(("att", h))):
-            r0, tc = self.chunks[c]
-            parts = self.at.attn_wait(att)
+        """The output gate on the attention's output, straight into the o
+        GEMM's A."""
+        if "att" in self.pend:
             t0 = time.perf_counter()
-            ch = att[1]
-            if "o_all" in ch:
-                # every group's o in one buffer: all heads at once
-                parts = [dict(om=ch["o_all"], g=parts[0]["g"])]
-            qg = self.qg[r0 : r0 + tc]
-            h0 = 0
-            for part in parts:
-                om = part["om"]
-                nh, m, dh = om.shape
-                self.lib.o_gate_pack(
-                    om.ctypes.data, tc, nh, dh, m, part["g"].lkp, h0,
-                    qg[:, DQ:].ctypes.data, qg.shape[1], r0 - R0, GK, dsts,
-                )  # fmt: skip
-                h0 += nh
-            self._t("attn_post", t0)
+            self.fa.wait(self.pend.pop("att"))
+            self._t("attn_wait", t0)
+        Ao, (R0, t) = self.A[h]["o"], self.rows[h]
+        dsts = (ctypes.c_void_p * len(Ao))(*[a[1].ctypes.data for a in Ao])
+        t0 = time.perf_counter()
+        qg = self.qg[R0 : R0 + t]
+        self.lib.fa_o_gate_pack(
+            self.fa.pa.ctypes.data, self.fa.nb, W.NQ, FA.PA_QMAP, R0, t,
+            qg[:, DQ:].ctypes.data, qg.shape[1], 0, GK, len(Ao), dsts,
+        )  # fmt: skip
         for a in Ao:
             a[0].sync(F.TO)
+        self._t("attn_post", t0)
         self.pend[("o", h)] = self._start("o", j, h, Ao, self._all("o", j))
 
     def _s_gu(self, x, j, h):
@@ -453,34 +419,30 @@ class MusePrefill:
             a[0].sync(F.TO)
         self._t("host", t0)
 
-    def _qkv_post(self, j, L, kvb, c, cs, rc, r0, t):
-        """Chunk c's rows [r0, r0 + t) (rows rc on of the half's C buffers cs)
-        of the q | gate | k | v GEMM summed into qg; its q (normed, roped but
-        on a full layer) into the chunk's attention q buffer, its K (likewise)
-        and V into the layer's records and the kept rows."""
+    def _qkv_post(self, j, L, cs, rc, r0, t):
+        """Rows [r0, r0 + t) (rows rc on of the half's C buffers cs) of the q |
+        gate | k | v GEMM summed into qg; their q (normed, roped but on a full
+        layer, scaled to log2 units by log2e / sqrt(dh)) and K (likewise) and
+        V into the attention's operands, K and V also into the layer's kept
+        rows (the decode's history)."""
         DH, p = W.DH, self.p[j]
-        ch = self.at.attn_chunk(kvb["op"], c)
-        # Muse's eight groups share one q buffer: all heads at once
-        assert "q_all" in ch, "Muse's attention groups share their q buffer"
         nkv = W.NKV * DH
         kb = np.empty((t, nkv), bfloat16)
         vb = np.empty((t, nkv), bfloat16)
         full = W.is_full(L)
-        self.lib.qkv_post(
+        fa = self.fa
+        self.lib.qkv_post_fa(
             F.ptrs(cs), len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0]), GN,
-            self.g.NP, rc, t, self.qg.shape[1], W.NQ, W.NKV, DH, 2 * DQ,
+            self.g.NP, rc, r0, t, self.qg.shape[1], W.NQ, W.NKV, 2 * DQ,
             p["qn"].ctypes.data, p["kn"].ctypes.data, W.EPS,
             None if full else self.cs[r0:].ctypes.data,
-            None if full else self.sn[r0:].ctypes.data, DH // 2, D.M,
-            ch["parts"][0]["g"].lkp, ch["q_all"].ctypes.data,
-            self.qg[r0:].ctypes.data, self.qg.shape[1], kb.ctypes.data,
-            vb.ctypes.data,
+            None if full else self.sn[r0:].ctypes.data, DH // 2,
+            float(np.log2(np.e) / np.sqrt(DH)), fa.nb, fa.qp.ctypes.data,
+            fa.kvp.ctypes.data, self.qg[r0:].ctypes.data, self.qg.shape[1],
+            kb.ctypes.data, vb.ctypes.data,
         )  # fmt: skip
         self.kv[j][0].append(kb)
         self.kv[j][1].append(vb)
-        # each group reads its q heads' KV head (kv_bo(op, KV_HEADS))
-        self.at.kv_append(kvb, r0, kb.reshape(t, W.NKV, DH), vb.reshape(t, W.NKV, DH))
-
 
 def main():
     """The prefill of a prompt against the CPU reference: the last position's
@@ -513,13 +475,12 @@ def main():
         print(f"load {time.perf_counter() - t0:.1f} s")
         for _ in range(args.runs):
             pf.times, pf.by_op, pf.dev_t = {}, {}, 0.0
-            pf.at.by_op = {}
+            pf.fa.dev_t = 0.0
             t0 = time.perf_counter()
             x = pf.prefill(ids)
             dt = time.perf_counter() - t0
-            ops = {
-                k: round(v, 3) for k, v in sorted({**pf.by_op, **pf.at.by_op}.items())
-            }
+            ops = {k: round(v, 3) for k, v in sorted(pf.by_op.items())}
+            ops["attn"] = round(pf.fa.dev_t, 3)
             tms = {k: round(v, 3) for k, v in sorted(pf.times.items())}
             print(
                 f"{len(ids)} tokens: {dt:.3f} s ({len(ids) / dt:.1f} tok/s); "

@@ -297,50 +297,114 @@ void post_add(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
   }
 }
 
-// FastFlowLM's rope_store_kv: per row of an attention chunk, the q | gate
-// | k | v GEMM's output (the sum of its K pieces, nn N pieces gn wide of nk
-// each as post_add takes them, rows r0 + r of the C buffers) rounded to bf16
-// into qg (row stride ldq, w columns), then from it the nq q heads (rms with
-// qn, rotary with the row's cos / sin unless cs is null) packed as bfp16 into
-// q_out as hostops' q_bfp packs [nq][M][dh] (tiles of tq rows; rows [t, M)
-// zero), the nkv k heads (rms with kn, rotary) to k_out and the v heads to
-// v_out (bf16 [t, nkv dh]). q at column 0, k at kc, v at kc + nkv dh.
-void qkv_post(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
-              int r0, int t, int w, int nq, int nkv, int dh, int kc,
-              const float *qn, const float *kn, float eps, const float *cs,
-              const float *sn, int hr, int M, int tq, uint8_t *q_out,
-              uint16_t *qg, long ldq, uint16_t *k_out, uint16_t *v_out) {
-  const int nt = M / tq, nblk = (tq / 8) * (dh / 8);
+// flash_attn_bfp16's packed operands of one 64 x 64 bfp16 operand: the byte
+// offset of row r's group of columns k1 * 8.. + 8, with the tiles (i, k1, j)
+// in that order (kn column groups) and rows rowmap(i, j) * 8.. + 8.
+static inline long fa_off(int r, int k1, int kn, int q) {
+  int rb = r / 8, i, j;
+  if (q) { // Q (A of S = Q K^T): rows (m1 * 4 + mi) * 8, tile (mi, k1, m1)
+    j = rb / 4;
+    i = rb % 4;
+  } else { // K, V^T (B): rows ri * 16 + r1 * 8, tile (ri, k1, r1)
+    i = rb / 2;
+    j = rb % 2;
+  }
+  return ((long)(i * kn + k1) * 2 + j) * 72 + (r % 8) * 9;
+}
+
+// qkv_post for flash_attn_bfp16: the chunk's rows (rows r0 + r of the C
+// buffers, rows R + r of the prompt, [0, t); the rest of the chunk's 64-row
+// blocks zero) summed into qg, then q (rms with qn, rotary, * qscale) packed
+// as its qp [nq][nb][9216 B], k (rms with kn, rotary) and v to k_out / v_out
+// (bf16 [t, nkv dh]) and both into its kvp [nkv][nb][K | V^T][9216 B]
+// (dh 128: K one operand of 16 column groups, V^T two of 8 key groups).
+void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn,
+                 long ldc, int r0, int R, int t, int w, int nq, int nkv,
+                 int kc, const float *qn, const float *kn, float eps,
+                 const float *cs, const float *sn, int hr, float qscale,
+                 int nb, uint8_t *qp, uint8_t *kvp, uint16_t *qg, long ldq,
+                 uint16_t *k_out, uint16_t *v_out) {
+  const int dh = 128, nr = (t + 63) / 64 * 64;
+  const long OP = 9216; // one packed 64 x 128 operand
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < M; r++) {
-    const int ti = r / tq, rr = r % tq;
-    uint8_t *qd =
-        q_out + 72L * nblk * ti + 72L * (rr / 8) * (dh / 8) + 9 * (rr % 8);
-    if (r >= t) {
-      for (int h = 0; h < nq; h++)
-        for (int x = 0; x < dh / 8; x++)
-          memset(qd + 72L * nblk * nt * h + 72 * x, 0, 9);
-      continue;
+  for (int r = 0; r < nr; r++) {
+    const int row = R + r, b = row / 64, rr = row % 64;
+    uint16_t qr[nq * dh], kr[nkv * dh];
+    if (r < t) {
+      float y[w];
+      uint16_t *g = qg + (long)r * ldq;
+      for (int npc = 0; npc < nn; npc++) {
+        int c0 = npc * gn, wd = w - c0 < gn ? w - c0 : gn;
+        csum_run(srcs + npc * nk, nk, (long)(r0 + r) * ldc, wd, y + c0);
+      }
+      for (int j = 0; j < w; j++)
+        g[j] = f2bf(y[j]);
+      const float *c = cs ? cs + (long)r * hr : 0,
+                  *sv = cs ? sn + (long)r * hr : 0;
+      int h2 = cs ? hr : 0;
+      head_row(g, nq, dh, 0, qn, eps, c, sv, h2, qscale, qr, dh);
+      head_row(g + kc, nkv, dh, 0, kn, eps, c, sv, h2, 1.f, kr, dh);
+      memcpy(k_out + (long)r * nkv * dh, kr, sizeof kr);
+      head_row(g + kc + nkv * dh, nkv, dh, 0, 0, eps, 0, 0, 0, 1.f,
+               v_out + (long)r * nkv * dh, dh);
+    } else {
+      memset(qr, 0, sizeof qr);
+      memset(kr, 0, sizeof kr);
     }
-    float y[w];
-    uint16_t *row = qg + (long)r * ldq, qr[nq * dh];
-    for (int npc = 0; npc < nn; npc++) {
-      int c0 = npc * gn, wd = w - c0 < gn ? w - c0 : gn;
-      csum_run(srcs + npc * nk, nk, (long)(r0 + r) * ldc, wd, y + c0);
-    }
-    for (int j = 0; j < w; j++)
-      row[j] = f2bf(y[j]);
-    const float *c = cs ? cs + (long)r * hr : 0,
-                *sv = cs ? sn + (long)r * hr : 0;
-    int h2 = cs ? hr : 0;
-    head_row(row, nq, dh, 0, qn, eps, c, sv, h2, 1.f, qr, dh);
     for (int h = 0; h < nq; h++)
-      for (int x = 0; x < dh / 8; x++)
-        bfp_group(qr + h * dh + 8 * x, 1, qd + 72L * nblk * nt * h + 72 * x);
-    head_row(row + kc, nkv, dh, 0, kn, eps, c, sv, h2, 1.f,
-             k_out + (long)r * nkv * dh, dh);
-    head_row(row + kc + nkv * dh, nkv, dh, 0, 0, eps, 0, 0, 0, 1.f,
-             v_out + (long)r * nkv * dh, dh);
+      for (int k1 = 0; k1 < 16; k1++)
+        bfp_group(qr + h * dh + 8 * k1, 1,
+                  qp + (h * (long)nb + b) * OP + fa_off(rr, k1, 16, 1));
+    for (int h = 0; h < nkv; h++)
+      for (int k1 = 0; k1 < 16; k1++)
+        bfp_group(kr + h * dh + 8 * k1, 1,
+                  kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, k1, 16, 0));
+  }
+  // V^T: a group is 8 keys of one column, so 8 rows at a time
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r8 = 0; r8 < nr; r8 += 8) {
+    const int row = R + r8, b = row / 64, k1 = row % 64 / 8;
+    uint16_t z[8] = {0}, col[8];
+    for (int h = 0; h < nkv; h++)
+      for (int d = 0; d < dh; d++) {
+        for (int i = 0; i < 8; i++)
+          col[i] = r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d]
+                              : z[i];
+        bfp_group(col, 1,
+                  kvp + ((h * (long)nb + b) * 2 + 1) * OP + d / 64 * 4608 +
+                      fa_off(d % 64, k1, 8, 0));
+      }
+  }
+}
+
+// The output gate on flash_attn_bfp16's output pa ([nb][nq][2 halves][4608
+// B], the O GEMM's packed A; its rows mapped as Q's if qmap, else as K's):
+// rows R + r, r in [0, t), each gated as o_gate_pack gates (bf16(o
+// bf16(sigmoid(gate)))) and packed into the o GEMM's A (pack_row's, row
+// rd + r of K pieces kp wide); gate bf16 [t, ldg].
+void fa_o_gate_pack(const uint8_t *pa, int nb, int nq, int qmap, int R, int t,
+                    const uint16_t *gate, int ldg, int rd, int kp, int npieces,
+                    uint8_t *const *dsts) {
+  const int dh = 128, n = nq * dh;
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int r = 0; r < t; r++) {
+    const int row = R + r, b = row / 64, rr = row % 64;
+    const uint16_t *g = gate + (long)r * ldg;
+    float y[n];
+    for (int h = 0; h < nq; h++)
+      for (int hh = 0; hh < 2; hh++)
+        for (int k1 = 0; k1 < 8; k1++) {
+          const uint8_t *gp = pa + (((long)b * nq + h) * 2 + hh) * 4608 +
+                              fa_off(rr, k1, 8, qmap);
+          float sc = ldexpf(1.f, (int)gp[0] - 133);
+          for (int i = 0; i < 8; i++) {
+            int c = h * dh + hh * 64 + k1 * 8 + i;
+            float o = (float)(int8_t)gp[1 + i] * sc;
+            float sg = bf_f(f2bf(1.f / (1.f + vexp(-bf_f(g[c])))));
+            y[c] = bf_f(f2bf(o * sg));
+          }
+        }
+    pack_row(y, n, rd + r, kp, npieces, dsts);
   }
 }
 
@@ -378,48 +442,3 @@ void glu_pack(const uint16_t *const *u, int nu, const uint16_t *const *g,
   }
 }
 
-// The attention's output of heads [h0, h0 + nh), gated as q35_host.c's
-// o_gate_tile gates it (bf16(o bf16(sigmoid(gate)))), packed straight into
-// the o GEMM's A: a chunk's rows [0, t) at A row r0, columns h0 dh on (K
-// pieces kp wide, dsts[i]; whole 64-column blocks). o [nh][M / tq] tiles of
-// tq x dh as the attention cores write them, gate bf16 [t, ldg] (its column
-// h0 dh first).
-void o_gate_pack(const uint16_t *o, int t, int nh, int dh, int M, int tq,
-                 int h0, const uint16_t *gate, int ldg, int r0, int kp,
-                 uint8_t *const *dsts) {
-  const int kt = kp / 64, n = nh * dh;
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < t; r++) {
-    float y[n];
-    const uint16_t *g = gate + (long)r * ldg + (long)h0 * dh;
-    for (int h = 0; h < nh; h++) {
-      const uint16_t *b = o + (long)h * M * dh + (long)(r / tq) * tq * dh;
-      for (int i0 = 0; i0 < dh; i0 += 8) {
-        const uint16_t *src = b + t8(r % tq, i0, tq);
-        for (int i = 0; i < 8; i++) {
-          int c = h * dh + i0 + i;
-          float sg = bf_f(f2bf(1.f / (1.f + vexp(-bf_f(g[c])))));
-          y[c] = bf_f(f2bf(bf_f(src[i]) * sg));
-        }
-      }
-    }
-    int row = r0 + r;
-    long base = (long)(row / 64) * kt * GA_TILE +
-                (((row % 64) / 16 * 8) * 2 + (row % 16) / 8) * 72 +
-                (row % 8) * 9;
-    for (int b = 0; b < n / 64; b++) {
-      int col = h0 * dh + 64 * b;
-      uint8_t *d = dsts[col / kp] + base + (long)((col % kp) / 64) * GA_TILE;
-#ifdef __AVX512F__
-      bfp_row_avx512(y + 64 * b, 8, d, 144);
-#else
-      for (int kb = 0; kb < 8; kb++) {
-        uint16_t bb[8];
-        for (int q = 0; q < 8; q++)
-          bb[q] = f2bf(y[64 * b + kb * 8 + q]);
-        bfp_group(bb, 1, d + 144L * kb);
-      }
-#endif
-    }
-  }
-}

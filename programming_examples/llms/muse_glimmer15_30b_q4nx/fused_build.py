@@ -1,30 +1,37 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Build the prefill: python3 fused_build.py BUILD_DIR [-j N] ->
-BUILD_DIR/attn, the attention device (fused_spec.py, shared/fused_prefill),
-and BUILD_DIR/gemm/gemm_m<M>.xclbin (+ .insts.bin), the f32-accumulating GEMM
-(f32_gemm.build_gemm) for each half size the prefill takes (prefill.GMS)."""
+BUILD_DIR/gemm/gemm_m<M>.xclbin (+ instructions), the f32-accumulating GEMMs
+(f32_gemm.build_gemm) for each half size the prefill takes (prefill.GMS), and
+BUILD_DIR/fa/fa_s<S>[_w<W>].xclbin (+ .insts.bin), the flash attention
+(fa_attn.build) for each padded length and window a prompt of up to
+prefill.MAX_LEN rows takes, N builds at a time."""
 
+import argparse
 import sys
-import types
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != HERE]
-sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
-    str(HERE.parents[1])
-]
+sys.path.insert(0, str(HERE))
 
-from air_examples.llms.shared.fused_prefill.build import main  # noqa: E402
+import fa_attn as FA  # noqa: E402
+import f32_gemm as F  # noqa: E402
+import prefill as P  # noqa: E402
 
-PKG = "air_examples.llms.muse_glimmer15_30b_q4nx"
+
+def _build(job):
+    kind, args = job
+    return (FA.build if kind == "fa" else F.build_gemm)(*args)
+
 
 if __name__ == "__main__":
-    out, rest = Path(sys.argv[1]), sys.argv[2:]
-    main(f"{PKG}.fused_spec", [str(out / "attn"), *rest])
-    sys.path.insert(0, str(HERE))
-    import f32_gemm as F
-    import prefill as P
-
-    for m in P.GMS:
-        print("built", F.build_gemm(out / "gemm", m, P.GEMM_KINDS))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("build_dir", type=Path)
+    ap.add_argument("-j", type=int, default=4)
+    a = ap.parse_args()
+    jobs = [("gemm", (a.build_dir / "gemm", m, P.GEMM_KINDS)) for m in P.GMS]
+    jobs += [("fa", (a.build_dir / "fa", s, w)) for s, w in FA.variants(P.MAX_LEN)]
+    with ProcessPoolExecutor(a.j) as ex:
+        for path in ex.map(_build, jobs):
+            print("built", path, flush=True)
