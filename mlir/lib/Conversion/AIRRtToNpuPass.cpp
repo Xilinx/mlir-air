@@ -4141,9 +4141,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (failed(armDeviceIssuedTasks(module)))
       return signalPassFailure();
 
-    // Renumber npu dma ops
-    renumberNpuDmaOps(module.getBody());
-
     // Configure the tile trace units and the shimDMA
     if (clTraceSize > 0)
       if (failed(insertNpuWrite32ForTrace(module, clTraceSize, clTraceOffset)))
@@ -8073,32 +8070,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
-  // Remove npu wait op on inbound dma data movements.
-  // TODO: this is an aggressive optimization which might prove problematic
-  // for some applications. To be revised.
-  void removeNpuWaitOnInboundMemcpy(ModuleOp module) {
-    SmallVector<mlir::func::FuncOp> funcOps;
-    module.walk([&](mlir::func::FuncOp f) { funcOps.push_back(f); });
-    for (auto f : funcOps) {
-      SmallVector<AIEX::NpuDmaWaitOp> waits;
-      f.walk([&](AIEX::NpuDmaWaitOp wait) { waits.push_back(wait); });
-      auto d = f->getParentOfType<AIE::DeviceOp>();
-      if (!d)
-        continue;
-      OpBuilder builder(f);
-      for (auto wait : waits) {
-        auto infoOp =
-            AIE::ShimDMAAllocationOp::getForSymbol(d, wait.getSymbol());
-        if (!infoOp)
-          continue;
-        if (infoOp.getChannelDir() != AIE::DMAChannelDir::MM2S)
-          continue;
-        // Found dma op copying results from host to device
-        wait->erase();
-      }
-    }
-  }
-
   // Each element of 'port' is a {Port_N_Master_Slave, Port_N_ID} pair. They
   // will be read sequentially to select up to 8 stream switch ports to
   // monitor, using the select register at address {col, row, offset}.
@@ -8374,47 +8345,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       makeNpuWrite32Fn(0x34008, 127, zero, zero);
     }
     return success();
-  }
-
-  // Renumber aiex.npu.dma_memcpy_nd ops per column of AIEs.
-  void renumberNpuDmaOps(Block *blk) {
-    std::map<int, int> chanToIdMap;
-    AIE::DeviceOp d = nullptr;
-    blk->walk([&](AIE::DeviceOp op) { d = op; });
-    OpBuilder builder(blk->getParentOp());
-    blk->walk([&](Operation *op) {
-      auto dma = dyn_cast_if_present<AIEX::NpuDmaMemcpyNdOp>(op);
-      auto sync = dyn_cast_if_present<AIEX::NpuSyncOp>(op);
-      auto wait = dyn_cast_if_present<AIEX::NpuDmaWaitOp>(op);
-      if (sync || wait) {
-        chanToIdMap.clear();
-        return;
-      }
-      if (!dma)
-        return;
-      builder.setInsertionPoint(dma);
-      int col = -1;
-      if (d) {
-        if (auto infoOp = AIE::ShimDMAAllocationOp::getForSymbol(
-                d, dma.getMetadata().getRootReference())) {
-          col = getColFromTileValue(infoOp.getTile());
-        } else if (auto objFifoCreateOp =
-                       d.lookupSymbol<AIE::ObjectFifoCreateOp>(
-                           dma.getMetadata().getLeafReference())) {
-          if (isShimTileValue(objFifoCreateOp.getProducerTile()))
-            col = getColFromTileValue(objFifoCreateOp.getProducerTile());
-          for (auto consumerTileOp : objFifoCreateOp.getConsumerTiles()) {
-            if (isShimTileValue(consumerTileOp))
-              col = getColFromTileValue(consumerTileOp);
-          }
-        }
-      }
-      if (!chanToIdMap.count(col))
-        chanToIdMap[col] = 0;
-      dma->setAttr("id", mlir::IntegerAttr::get(
-                             mlir::IntegerType::get(dma->getContext(), 64),
-                             chanToIdMap[col]++));
-    });
   }
 };
 
