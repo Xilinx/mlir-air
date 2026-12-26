@@ -9,8 +9,8 @@ weights (per-block 4-bit affine quantization, `w = q*scale + min`) on NPU2
 (AIE2P). The decoder layer runs **entirely on the AIE array** — attention
 included, over a device-resident KV cache — the same mapping FastFlowLM uses.
 
-- **Prefill** (`llama32_3b_q4nx_prefill.py`) — op-by-op bf16 GEMM / RMSNorm /
-  RoPE / SwiGLU / head-first causal-GQA flash attention on the NPU with resident
+- **Prefill** (`llama32_3b_q4nx_prefill.py`) — each layer one bfp16 kernel on the
+  NPU (RMSNorm + QKV + RoPE, causal-GQA flash attention, O + FFN) with resident
   weight BOs; on-device 8-partition LM-head GEMV. Its per-layer roped-K / raw-V
   seed the decode's device KV cache, so a long prompt is not replayed token-wise.
 - **Autoregressive decode** (`q4nx_decode_3b.py`) — one dispatch per token through
