@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# The HC core's kernels (hcore.py) on one core, through one mixer, a
+# The HC core's kernels (hc_core.py) on one core, through one mixer, a
 # sublayer's combine and the n-gram block, as the decode wave runs them: the
 # streams in; xn two streams to a buffer; the inject dots; the down
 # projection's two rounds summed and its SiLU; the 16 mix rounds (the up projection's gates) with the
@@ -24,7 +24,7 @@ import qwen4_35b_a3b_q4nx_weights as W
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hc_host as H  # noqa: E402
-import hcore as HK  # noqa: E402
+import hc_core as HK  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402

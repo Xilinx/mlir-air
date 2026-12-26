@@ -12,7 +12,7 @@
 #   streams in L1 for the wave, norms them for the mixer's down projection,
 #   takes the SiLU between down and up, mixes the up projection's gates round
 #   by round into the sublayer's input with the inject sums, and combines the
-#   sublayer's output back into the streams (hcore.py). Memtile 5
+#   sublayer's output back into the streams (hc_core.py). Memtile 5
 #   stages its float32 records from the host and its side outputs.
 #   Q8_0 dense weights. Every dense projection, the mixers' included, is Q8_0,
 #   in FastFlowLM's 16-row half-block units (gemv.py), two per 32 x
@@ -69,7 +69,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 import common  # noqa: E402
 import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
-import hcore as HK  # noqa: E402
+import hc_core as HK  # noqa: E402
 import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i8, i32, ui8  # noqa: E402

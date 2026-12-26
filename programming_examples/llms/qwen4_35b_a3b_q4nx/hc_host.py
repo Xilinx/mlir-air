@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The host side of the HC core (hcore.py): its records, the
+"""The host side of the HC core (hc_core.py): its records, the
 hyper-connection weights in the GEMV array's order, the n-gram (PLE) block's
 per-token inputs, and the head mixer.
 
@@ -122,7 +122,7 @@ def mixer_units(w, layer, which):
 
 
 N_INJ = HC * HC  # a mixer's inject records: stream s, target k
-MIX_PER_REC = 4  # mix rounds' norm columns a record (hcore.py)
+MIX_PER_REC = 4  # mix rounds' norm columns a record (hc_core.py)
 N_MXR = ROUNDS // MIX_PER_REC
 N_MIX = HC + N_MXR + 1 + N_INJ  # a mixer's records
 

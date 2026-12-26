@@ -51,7 +51,7 @@ FastFlowLM's 16-row half-block units (`gemv.py`), and the routed
 experts (Q4_K); the cores around it are Qwen3.6's (conv, alpha / beta, the
 recurrence column, gate, router, GLU). Qwen4 adds:
 
-- **the HC core** (2, 2), `hcore.py`: it holds the four float32
+- **the HC core** (2, 2), `hc_core.py`: it holds the four float32
   streams in L1 for the wave, norms them for each mixer's down projection,
   takes the down projection's partials and SiLU, mixes the up projection's
   gates (the array applies their sigmoid, `gemv.q8h_step_sig`) into the
@@ -192,7 +192,7 @@ the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
 | `hc_host.py` | the host's records for the HC core, the n-gram rows, the indexer's pools, RoPE, the head mixer |
 | `lm_head.py` | the Q8 LM head |
 | `gemv.py` | the GEMV array's Q8 / Q4_K / bf16 units, as air.api functions |
-| `hcore.py` | the HC core's steps, as air.api functions |
+| `hc_core.py` | the HC core's steps, as air.api functions |
 | `kernels/` | the host C (`q4_host.c`, `attn_host.c`: the prefill's and the decode's attention) |
 | `check_vs_hf.py` | the reference against HF transformers |
 | `hf_model.py` | transformers' Qwen4-MoE model with the bundle's weights or the bf16 checkpoint's (`check_vs_hf.py`, `make accuracy`, `make tasks`) |

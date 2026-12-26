@@ -31,7 +31,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 sys.path.insert(0, str(HERE.parent))
 import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
-import hcore as HK  # noqa: E402
+import hc_core as HK  # noqa: E402
 import qwen4_35b_a3b_q4nx_decode as Q  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, ui8  # noqa: E402
