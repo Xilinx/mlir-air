@@ -2663,7 +2663,14 @@ int64_t air::getRefeedCount(Operation *op) {
 int64_t air::getRefeedCount(air::ChannelInterface op) {
   if (!op)
     return 1;
-  // Per-emission override on the put/get takes precedence over the
+  // A get's own count is the rounds it receives into one place
+  // (foldForLoopNestAsExtendedSizesAndStrides), not a re-feed: a memtile's
+  // descriptor repeats for them with no count of its own. A get reads its
+  // channel's count.
+  if (isa<air::ChannelGetOp>(op.getOperation()))
+    return getRefeedCount(
+        getChannelDeclarationThroughSymbol(op).getOperation());
+  // Per-emission override on the put takes precedence over the
   // channel-level declaration. An EXPLICIT per-emission integer attribute wins
   // for ANY value (including 1), so a shared channel's re-feed default can be
   // locally disabled on a specific emission (e.g. a value-1 re-broadcast that
@@ -4213,10 +4220,10 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     if (skipZeroStride && ind_var_factor == 0) {
       // Dropping the dimension drops the repeat with it: an N-trip loop whose
       // channel op does not use the induction variable performs N transfers,
-      // and the folded op performs one. That is a silent semantic change, so
-      // say so. A producer re-sending one resident buffer N times should reach
-      // here already collapsed by air-annotate-refeed, which records N as
-      // air.refeed_count instead of losing it.
+      // and the folded op performs one. A get records N below; a put is
+      // warned about. A producer re-sending one resident buffer N times
+      // should reach here already collapsed by air-annotate-refeed, which
+      // records N as air.refeed_count instead of losing it.
       int64_t droppedTrips = -1;
       if (auto afo = dyn_cast_if_present<affine::AffineForOp>(o)) {
         if (auto tc = getStaticAffineForTripCountAsInt(afo))
@@ -4225,7 +4232,18 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
         if (auto tc = getStaticScfForTripCountAsInt(sfo))
           droppedTrips = *tc;
       }
-      if (droppedTrips > 1)
+      // A get keeps the count as its air.refeed_count: it receives that many
+      // rounds into the same place, which the memtile's descriptor does by
+      // repeating. getRefeedCount does not read a get's own count, so the
+      // lowering is the same with it or without it.
+      if (droppedTrips > 1 && isa<air::ChannelGetOp>(channel_op)) {
+        int64_t rounds = droppedTrips;
+        if (auto rc =
+                channel_op->getAttrOfType<IntegerAttr>(air::attrs::RefeedCount))
+          rounds *= rc.getInt();
+        channel_op->setAttr(air::attrs::RefeedCount,
+                            builder.getI32IntegerAttr(rounds));
+      } else if (droppedTrips > 1)
         o->emitWarning("folding this loop into the DMA drops a repeat of ")
             << droppedTrips
             << ": the enclosed transfer does not use the induction variable, "

@@ -1,0 +1,57 @@
+module {
+  air.channel @r [1, 1]
+  air.channel @r_plain [1, 1]
+  // D87 (a): an L2 get with air.refeed_count = 3 receives the core's three rounds into one
+  // buffer. The core's sync puts are buffered (D51), so the herd runs before the get.
+  func.func @l2_rounds(%out: memref<4xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) args(%o=%out) : memref<4xi32> {
+      air.segment @seg args(%so=%o) : memref<4xi32> {
+        %s1 = arith.constant 1 : index
+        %l2 = memref.alloc() : memref<4xi32, 1 : i32>
+        air.herd @h tile (%x, %y) in (%sx=%s1, %sy=%s1) {
+          %c0 = arith.constant 0 : index
+          %c1_0 = arith.constant 1 : index
+          %c3 = arith.constant 3 : index
+          %c7 = arith.constant 7 : i32
+          %buf = memref.alloc() : memref<4xi32, 2 : i32>
+          linalg.fill ins(%c7 : i32) outs(%buf : memref<4xi32, 2 : i32>)
+          scf.for %i = %c0 to %c3 step %c1_0 {
+            air.channel.put @r[%x, %y] (%buf[] [] []) : (memref<4xi32, 2 : i32>)
+          }
+          memref.dealloc %buf : memref<4xi32, 2 : i32>
+        }
+        air.channel.get @r[] (%l2[] [] []) {air.refeed_count = 3 : i32} : (memref<4xi32, 1 : i32>)
+        air.dma_memcpy_nd (%so[] [] [], %l2[] [] []) : (memref<4xi32>, memref<4xi32, 1 : i32>)
+        memref.dealloc %l2 : memref<4xi32, 1 : i32>
+      }
+    }
+    return
+  }
+  // D87 (b): the same without the count: the get takes one round, the next two have no get.
+  func.func @l2_no_count(%out: memref<4xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) args(%o=%out) : memref<4xi32> {
+      air.segment @seg args(%so=%o) : memref<4xi32> {
+        %s1 = arith.constant 1 : index
+        %l2 = memref.alloc() : memref<4xi32, 1 : i32>
+        air.herd @h tile (%x, %y) in (%sx=%s1, %sy=%s1) {
+          %c0 = arith.constant 0 : index
+          %c1_0 = arith.constant 1 : index
+          %c3 = arith.constant 3 : index
+          %c7 = arith.constant 7 : i32
+          %buf = memref.alloc() : memref<4xi32, 2 : i32>
+          linalg.fill ins(%c7 : i32) outs(%buf : memref<4xi32, 2 : i32>)
+          scf.for %i = %c0 to %c3 step %c1_0 {
+            air.channel.put @r_plain[%x, %y] (%buf[] [] []) : (memref<4xi32, 2 : i32>)
+          }
+          memref.dealloc %buf : memref<4xi32, 2 : i32>
+        }
+        air.channel.get @r_plain[] (%l2[] [] []) : (memref<4xi32, 1 : i32>)
+        air.dma_memcpy_nd (%so[] [] [], %l2[] [] []) : (memref<4xi32>, memref<4xi32, 1 : i32>)
+        memref.dealloc %l2 : memref<4xi32, 1 : i32>
+      }
+    }
+    return
+  }
+}

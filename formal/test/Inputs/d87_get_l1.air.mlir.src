@@ -1,0 +1,21 @@
+module {
+  air.channel @g [1, 1]
+  // D87 (c): a count on a get into L1 is refused: the core's lock is taken once whatever it says.
+  func.func @l1_count(%src: memref<4xi32>, %out: memref<4xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) args(%a=%src, %o=%out) : memref<4xi32>, memref<4xi32> {
+      %c0 = arith.constant 0 : index
+      air.channel.put @g[%c0, %c0] (%a[] [] []) : (memref<4xi32>)
+      air.segment @seg args(%so=%o) : memref<4xi32> {
+        %s1 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%s1, %sy=%s1) args(%oo=%so) : memref<4xi32> {
+          %buf = memref.alloc() : memref<4xi32, 2 : i32>
+          air.channel.get @g[%x, %y] (%buf[] [] []) {air.refeed_count = 5 : i32} : (memref<4xi32, 2 : i32>)
+          air.dma_memcpy_nd (%oo[] [] [], %buf[] [] []) : (memref<4xi32>, memref<4xi32, 2 : i32>)
+          memref.dealloc %buf : memref<4xi32, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}

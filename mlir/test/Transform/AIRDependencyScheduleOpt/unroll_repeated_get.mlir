@@ -51,12 +51,13 @@ module {
 // -----
 
 // A memtile's DMA repeats its descriptor however many rounds arrive, so the
-// same loop at L2 still folds into one get.
+// same loop at L2 still folds into one get, which keeps the count of rounds it
+// receives as its air.refeed_count.
 
 // CHECK-LABEL: @repeated_get_l2
 // CHECK:       air.segment
 // CHECK-NOT:   scf.for
-// CHECK:       air.channel.get async {{.*}} @chan_rounds_l2
+// CHECK:       air.channel.get async {{.*}} @chan_rounds_l2{{.*}}air.refeed_count = 3
 // CHECK-NOT:   air.channel.get async {{.*}} @chan_rounds_l2
 
 module {
