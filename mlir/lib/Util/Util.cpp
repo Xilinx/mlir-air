@@ -4176,7 +4176,38 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     }
   }
 
+  // Whether each loop moves the address (any offset depends on its induction
+  // variable); unknown counts as moving. A get keeps the rounds of a loop that
+  // does not, below, only when no loop around it does: folded, an outer
+  // moving loop becomes a dimension inside the repeat, and the order of the
+  // receives would change (A,A,B,B would become A,B,A,B).
+  SmallVector<bool> movesAddress;
   for (auto o : for_loops) {
+    Value iv;
+    if (auto afo = dyn_cast<affine::AffineForOp>(o))
+      iv = afo.getInductionVar();
+    else
+      iv = cast<scf::ForOp>(o).getInductionVar();
+    movesAddress.push_back(llvm::any_of(offsets, [&](Value off) {
+      std::optional<int64_t> c = ivCoefficient(off, iv);
+      return !c || *c != 0;
+    }));
+  }
+  bool countsRounds = false;
+  if (auto get = dyn_cast<air::ChannelGetOp>(channel_op))
+    countsRounds = air::isL2(cast<BaseMemRefType>(get.getMemref().getType()));
+  // A count an inner fold kept, with a loop moving the address now folded
+  // around it: the repeat would reorder the rounds, so the count goes.
+  if (countsRounds && channel_op->hasAttr(air::attrs::RefeedCount) &&
+      llvm::is_contained(movesAddress, true)) {
+    channel_op->emitWarning("folding a loop that moves this get's address "
+                            "around its repeat of ")
+        << air::getRefeedCount(channel_op)
+        << " reorders the rounds; the count is dropped";
+    channel_op->removeAttr(air::attrs::RefeedCount);
+  }
+
+  for (auto [loopIdx, o] : llvm::enumerate(for_loops)) {
     int64_t stepSize = -1;
     int loop_lower_bound = 0;
     Value iv = nullptr;
@@ -4236,19 +4267,31 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
       // rounds into the same place, which the memtile's descriptor does by
       // repeating. getRefeedCount does not read a get's own count, so the
       // lowering is the same with it or without it.
-      if (droppedTrips > 1 && isa<air::ChannelGetOp>(channel_op)) {
-        int64_t rounds = droppedTrips;
-        if (auto rc =
-                channel_op->getAttrOfType<IntegerAttr>(air::attrs::RefeedCount))
-          rounds *= rc.getInt();
+      // Only an L2 get keeps the count (D87): a memtile's descriptor repeats
+      // for the rounds. Elsewhere, under a loop that moves the address, or
+      // past the 32-bit range of the count, the repeat is dropped, with the
+      // warning below.
+      int64_t rounds = droppedTrips;
+      if (auto rc =
+              channel_op->getAttrOfType<IntegerAttr>(air::attrs::RefeedCount))
+        if (llvm::MulOverflow(rounds, rc.getInt(), rounds))
+          rounds = -1;
+      bool outerMoves = llvm::is_contained(
+          ArrayRef<bool>(movesAddress).drop_front(loopIdx + 1), true);
+      if (droppedTrips > 1 && countsRounds && !outerMoves && rounds > 1 &&
+          rounds <= std::numeric_limits<int32_t>::max()) {
         channel_op->setAttr(air::attrs::RefeedCount,
                             builder.getI32IntegerAttr(rounds));
-      } else if (droppedTrips > 1)
+      } else if (droppedTrips > 1) {
+        // A count kept so far would now be wrong.
+        if (countsRounds)
+          channel_op->removeAttr(air::attrs::RefeedCount);
         o->emitWarning("folding this loop into the DMA drops a repeat of ")
             << droppedTrips
             << ": the enclosed transfer does not use the induction variable, "
                "so the fold keeps one transfer where the loop performed "
             << droppedTrips;
+      }
       continue;
     }
     std::optional<int64_t> trip_count;
