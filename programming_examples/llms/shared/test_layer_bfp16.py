@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 """The whole bfp16 layer kernel (builders/layer_bfp16.py) on the NPU against a float64 reference, element by element,
-with the fix-ups of the QKV heads: Qwen3-1.7B's QK-norm and Qwen2.5-1.5B's QKV bias (GQA 6). The checks cover the
-fixed-up heads (qkf), the rotated K and V the decode cache takes (kvb) and the layer output.
+with the fix-ups of the QKV heads: Qwen3-1.7B's QK-norm, Qwen2.5-1.5B's QKV bias (GQA 6) and Qwen2.5-0.5B's (head dim
+64, GQA 7, run as GQA 4 over padded heads). The checks cover the fixed-up heads (qkf), the rotated K and V the decode
+cache takes (kvb) and the layer output.
 """
 
 import os
@@ -33,6 +34,7 @@ S = 512
 CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix)
     "qwen3_1_7b": (2048, 16, 8, 128, 6144, "norm"),
     "qwen25_1_5b": (1536, 12, 2, 128, 8960, "bias"),
+    "qwen25_0_5b": (896, 14, 2, 64, 4864, "bias"),
 }
 
 
@@ -130,8 +132,20 @@ def run(name, emb, n_heads, n_kv, head_dim, hidden, fix):
         static_input_indices=L.STATIC | {L.PRM},
     )
     fixed, k, v, out = reference(x, lw, lut, c, fix)
+    # the kernel's heads (padded at head dim 64 past GQA 4): the reference's laid out alike, the model's K / V the
+    # first copy of each
+    kc = P._bfp16_layer_config(c)
+    fixed = np.concatenate(
+        [P._bfp16_spread_heads(fixed[:, :QD], c, kc, False, 1)]
+        + [
+            P._bfp16_spread_heads(fixed[:, o : o + KV], c, kc, True, 1)
+            for o in range(QD, fixed.shape[1], KV)
+        ],
+        1,
+    )
     f32 = lambda a: np.asarray(a).astype(np.float32)  # noqa: E731
-    kb = f32(r[L.KVB]).reshape(n_kv, S // 64, 2, 64, head_dim)
+    kb = f32(r[L.KVB]).reshape(kc.n_kv_heads, S // 64, 2, 64, head_dim)
+    kb = kb[:: kc.n_kv_heads // n_kv]
     got = {
         "qkf": (f32(r[L.QKF]).reshape(S, -1), fixed),
         "k": (kb[:, :, 0].reshape(n_kv, S, head_dim).transpose(1, 0, 2), k),

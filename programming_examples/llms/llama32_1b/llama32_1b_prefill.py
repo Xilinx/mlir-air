@@ -28,6 +28,7 @@ Usage:
     --profile         # Enable timing instrumentation
 """
 
+import copy
 import os
 import sys
 import time
@@ -118,6 +119,37 @@ def _bfp16_attention_fits(config):
     )
 
 
+def _bfp16_layer_config(config):
+    """config as the bfp16 layer kernel runs it. At head dim 64 flash attention takes GQA 4 only (or MHA): a larger
+    GQA ratio runs as GQA 4 over each kv head repeated r times, its q heads followed by zero heads up to 4 r (GQA 7:
+    two copies of each kv head, eight q heads, the last zero). A zero head's attention output meets zero rows of the
+    O projection. _bfp16_spread_heads lays the weights out to match."""
+    nh, nkv = config.n_heads, config.n_kv_heads
+    if config.head_dim != 64 or _bfp16_attention_fits(config) or nh % nkv:
+        return config
+    r = -(-nh // nkv // 4)
+    c = copy.copy(config)
+    c.n_heads, c.n_kv_heads = 4 * r * nkv, r * nkv
+    return c
+
+
+def _bfp16_spread_heads(m, config, c, kv, axis):
+    """m (heads of config along axis, head_dim each) laid out as c's (_bfp16_layer_config): a q matrix's heads with
+    zero heads after each kv head's, a kv matrix's heads repeated."""
+    nkv, hd = config.n_kv_heads, config.head_dim
+    if c is config:
+        return m
+    a = np.moveaxis(np.asarray(m), axis, -1)
+    lead = a.shape[:-1]
+    if kv:
+        a = np.repeat(a.reshape(*lead, nkv, 1, hd), c.n_kv_heads // nkv, axis=-2)
+    else:
+        a = a.reshape(*lead, nkv, -1, hd)
+        pad = c.n_heads // nkv - a.shape[-2]
+        a = np.pad(a, [(0, 0)] * (a.ndim - 2) + [(0, pad), (0, 0)])
+    return np.moveaxis(a.reshape(*lead, -1), -1, axis)
+
+
 def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
     flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
@@ -129,6 +161,7 @@ def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     # TEMPORAL_CAUSAL_SKIP=1 opts in to the temporal flash attention of the bf16 kernels
     if cpu_attn or os.environ.get("TEMPORAL_CAUSAL_SKIP") == "1":
         return None
+    config = _bfp16_layer_config(config)
     o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
     # Longer sequences need more BD ids on one memtile channel than it has once control packets share it.
     if o is None or seq_len > 2048 or not _bfp16_attention_fits(config):
@@ -221,7 +254,7 @@ def _compile_bfp16_layer(cache, config, seq_len, fix=None):
     from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
-    c = config
+    c = _bfp16_layer_config(config)
     _, o = _bfp16_layer(config, seq_len, False, fix)
     kernel_objects(c.emb_dim, o.tiles)
     mod = build_layer_bfp16(
@@ -242,15 +275,22 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
     lut = rope_lut_bf16[:S]
+    c = _bfp16_layer_config(config)
+
+    def heads(m, kv, axis):  # m's heads as the kernel runs them
+        return None if m is None else _bfp16_spread_heads(m, config, c, kv, axis)
+
     wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
-        o, lw.wo, lw.w_gate, lw.w_up, lw.w_down
+        o, heads(lw.wo, False, 0), lw.w_gate, lw.w_up, lw.w_down
     )
     return [
         bf(S, E),  # x (dynamic)
         np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
-        qkv_bfp16.pack_weights(q, lw.wq, lw.wk, lw.wv),
-        np.repeat(lut, config.n_heads, axis=0).flatten(),
-        np.repeat(lut, config.n_kv_heads, axis=0).flatten(),
+        qkv_bfp16.pack_weights(
+            q, heads(lw.wq, False, 1), heads(lw.wk, True, 1), heads(lw.wv, True, 1)
+        ),
+        np.repeat(lut, c.n_heads, axis=0).flatten(),
+        np.repeat(lut, c.n_kv_heads, axis=0).flatten(),
         i8(S * E * 9 // 8),  # px
         bf(S, q.N),  # qkv
         i8(q.NH * (S // 64) * q.HD // 64 * STRIP),  # qp
@@ -273,9 +313,11 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
             np.asarray(
                 qkv_bfp16.fix_rows(
                     q,
+                    getattr(lw, "q_norm", None),
+                    getattr(lw, "k_norm", None),
                     *(
-                        getattr(lw, n, None)
-                        for n in ("q_norm", "k_norm", "bq", "bk", "bv")
+                        heads(getattr(lw, n, None), n != "bq", 0)
+                        for n in ("bq", "bk", "bv")
                     ),
                 ),
                 dtype=bfloat16,
@@ -310,7 +352,7 @@ def _bfp16_layer_call(cache, args, layer_idx):
     )
 
 
-def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
+def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates, config):
     """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates the
     KV cache is taken from, per head (k_heads / v_heads [n_kv][S][HD], views of the shared K | V buffer).
     """
@@ -323,8 +365,10 @@ def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates):
     r = _bfp16_layer_call(cache, args, layer_idx)
     # K | V blocks of 64 positions per head: per head, the K (V) blocks in order are the cache's [S][HD] rows
     blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
-    intermediates["k_heads"] = blocks[:, :, 0].reshape(q.NKVH, S, q.HD)
-    intermediates["v_heads"] = blocks[:, :, 1].reshape(q.NKVH, S, q.HD)
+    # the model's kv heads: the first of each one's copies (_bfp16_layer_config)
+    blocks = blocks[:: q.NKVH // config.n_kv_heads]
+    intermediates["k_heads"] = blocks[:, :, 0].reshape(-1, S, q.HD)
+    intermediates["v_heads"] = blocks[:, :, 1].reshape(-1, S, q.HD)
     out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out
     return out, intermediates
@@ -345,7 +389,7 @@ def _bfp16_layer_block(
         args[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
             bfp16, layer_weights, rope_lut_bf16, config
         )
-    return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, {})
+    return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, {}, config)
 
 
 def _preload_bfp16_layers(cache, weights, config, seq_len, rope_lut_bf16, fix=None):
@@ -722,7 +766,7 @@ def run_transformer_block(
             _arg_cache[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
                 bfp16, layer_weights, rope_lut_bf16, config
             )
-        return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, intermediates)
+        return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, intermediates, config)
 
     # 1-6. RMSNorm + Q/K/V Projection + RoPE Q+K [6-launch multi-launch ELF]
     kv_dim = n_kv_heads * head_dim  # 512
