@@ -87,9 +87,8 @@ def build_decode_kernels(out, capacity=1024):
             [Path(__file__).resolve().parent / "kernels", src / "kernels"],
             run,
             env,
-            # phi-2's own GLU and attention kernels
+            # phi-2's own GLU
             objects=("glu",),
-            ll_kernels=("attn_qk", "attn_kv"),
         )
     )
     return settings, env, records
