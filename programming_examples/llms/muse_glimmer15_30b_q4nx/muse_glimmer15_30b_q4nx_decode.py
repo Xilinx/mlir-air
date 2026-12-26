@@ -46,6 +46,7 @@ import muse_glimmer15_30b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
@@ -106,9 +107,6 @@ def build_module(waves, maxl, cap=None):
     step, flush = q4k.step, q4k.flush
     z_rd = k_("gate", "z_round", [i32])
     gsig = k_("gate", "gate_sigmoid", [i32])
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    kv = k_("attn_kv", "attn_kv_blk", [i32, i32])
-    fin = k_("attn_kv", "attn_kv_fin")
 
     arr = MvmArray(
         row_block=RB,
@@ -380,7 +378,7 @@ def build_module(waves, maxl, cap=None):
                     ]
 
                     def unit(c, col, row):
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
@@ -390,13 +388,9 @@ def build_module(waves, maxl, cap=None):
                                     for _ in range(PASSES)
                                 ]
                                 kb = air.alloc([BLK], bf16, scope=p)
-                                mm = [
-                                    air.alloc([16], bf16, scope=p)
-                                    for _ in range(PASSES)
-                                ]
-                                cc = [
-                                    air.alloc([8], f32, scope=p) for _ in range(PASSES)
-                                ]
+                                mm = [AT.running_max(p) for _ in range(PASSES)]
+                                # the sliding layers' window in the L word
+                                sc = AT.scratch(p, DH, QR, QR, "qk", window=True)
 
                                 def qk_layer(nblk, b0, word):
                                     for pp in range(PASSES):
@@ -404,34 +398,31 @@ def build_module(waves, maxl, cap=None):
                                     for b in air.sequential(0, nblk):
                                         for pp in range(PASSES):
                                             k_cu.get(kb, indices=[c])
-                                            qk(
+                                            AT.qk_blk(
                                                 q[pp],
                                                 kb,
                                                 mm[pp],
-                                                cc[pp],
                                                 s_blk[c][pp],
                                                 b + b0,
                                                 word,
+                                                sc,
                                             )
 
                                 for _j in wave_loop(pw - 1):
                                     qk_layer(nb_s, 0, s_word())
                                 qk_layer(nb, 0, Lp)
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([BLK], bf16, scope=p)
-                                yy = [
-                                    air.alloc([QR * DH], f32, scope=p)
-                                    for _ in range(PASSES)
-                                ]
-                                ll = [
-                                    air.alloc([16], f32, scope=p) for _ in range(PASSES)
-                                ]
-                                o = air.alloc([QR * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QR, QR, "kv", window=True)
+                                yy, ll = zip(
+                                    *(AT.kv_state(p, sc) for _ in range(PASSES))
+                                )
+                                o = AT.o_buffer(p, sc)
                                 qf = air.alloc([DQ], bf16, scope=p)
 
                                 def kv_layer(nblk, b0, word):
@@ -446,16 +437,17 @@ def build_module(waves, maxl, cap=None):
                                     for b in air.sequential(0, nblk):
                                         for pp in range(PASSES):
                                             v_cu.get(vb, indices=[c])
-                                            kv(
+                                            AT.kv_blk(
                                                 s_blk[c][pp],
                                                 vb,
                                                 yy[pp],
                                                 ll[pp],
                                                 b + b0,
                                                 word,
+                                                sc,
                                             )
                                     for pp in range(PASSES):
-                                        fin(yy[pp], ll[pp], o)
+                                        AT.kv_fin(yy[pp], ll[pp], o, sc)
                                         o_cu.put(o, indices=[c])
 
                                 for _j in wave_loop(pw - 1):
@@ -563,10 +555,7 @@ def layer_weights(w, l):
 
 
 def compile_kernels():
-    for k in ("gate",):
-        common.compile_kernel(k)
-    for k in ("attn_qk", "attn_kv"):
-        common.compile_kernel(k, engine=True)
+    common.compile_kernel("gate")
 
 
 class MuseDecoder(DL.Decoder):

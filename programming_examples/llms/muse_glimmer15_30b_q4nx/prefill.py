@@ -444,6 +444,7 @@ class MusePrefill:
         self.kv[j][0].append(kb)
         self.kv[j][1].append(vb)
 
+
 def main():
     """The prefill of a prompt against the CPU reference: the last position's
     logits, by cosine and next token."""

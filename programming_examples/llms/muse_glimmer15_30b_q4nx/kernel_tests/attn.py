@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # Decode attention for one KV head and 8 of its query heads (one CU, 1x8x1,
-# head dim 128), on fused_decode_gdn's FLM-derived kernels: the qk core scores
+# head dim 128), on llms/shared/decode/attention.py's units: the qk core scores
 # each 16-key block into L1 it shares with the kv core above it, which
 # accumulates the values and normalizes at the end. Muse Glimmer's KV heads
 # serve 16 query heads each, taken 8 at a time. A sliding window rides in the
-# L word (bits 20-30, in 16-key units; attn_window_lo): the keys kept are
+# L word (bits 20-30, in 16-key units; decode_attn_ops.L_BITS): the keys kept are
 # those with query - key < window.
 import argparse
 import os
@@ -19,8 +19,9 @@ from ml_dtypes import bfloat16
 import common
 import muse_glimmer15_30b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32
+from air.api import bf16
 from air.backend.xrt import XRTBackend
+from air_examples.llms.shared.decode import attention as AT
 
 # the element-wise atol, over max |want| (qwen38's: two BFP16 matmuls and a
 # bf16 softmax)
@@ -38,9 +39,6 @@ def rtp(L, window):
 
 
 def build_module(nb, word):
-    qk = air.extern("attn_qk_blk", link_with="attn_qk.o", scalars=[i32, i32])
-    kv = air.extern("attn_kv_blk", link_with="attn_kv.o", scalars=[i32, i32])
-    fin = air.extern("attn_kv_fin", link_with="attn_kv.o")
     Q = air.tensor([QH * DH], bf16)
     K = air.tensor([nb, BLK], bf16)
     V = air.tensor([nb, BLK], bf16)
@@ -62,33 +60,33 @@ def build_module(nb, word):
                 @seg.body
                 def _():
                     s = air.alloc([S_BLK], bf16, scope=seg.shared())
-                    with air.herd([range(1)], name="qk", shape=(1,), at=(3, 2)) as hq:
+                    with AT.herd("qk", (3, 2)) as hq:
 
                         @hq.body
                         def _(tx):
                             p = hq.private()
                             q = air.alloc([QH * DH], bf16, scope=p)
                             kb = air.alloc([BLK], bf16, scope=p)
-                            m = air.alloc([16], bf16, scope=p)
-                            cc = air.alloc([8], f32, scope=p)
+                            m = AT.running_max(p)
+                            sc = AT.scratch(p, DH, QH, QH, "qk", window=True)
                             q_in.get(q)
                             for b in air.sequential(0, nb):
                                 k_in.get(kb)
-                                qk(q, kb, m, cc, s, b, word)
+                                AT.qk_blk(q, kb, m, s, b, word, sc)
 
-                    with air.herd([range(1)], name="kv", shape=(1,), at=(3, 3)) as hk:
+                    with AT.herd("kv", (3, 3)) as hk:
 
                         @hk.body
                         def _(tx):
                             p = hk.private()
                             vb = air.alloc([BLK], bf16, scope=p)
-                            y = air.alloc([QH * DH], f32, scope=p)
-                            l = air.alloc([16], f32, scope=p)
-                            o = air.alloc([QH * DH], bf16, scope=p)
+                            sc = AT.scratch(p, DH, QH, QH, "kv", window=True)
+                            y, l = AT.kv_state(p, sc)
+                            o = AT.o_buffer(p, sc)
                             for b in air.sequential(0, nb):
                                 v_in.get(vb)
-                                kv(s, vb, y, l, b, word)
-                            fin(y, l, o)
+                                AT.kv_blk(s, vb, y, l, b, word, sc)
+                            AT.kv_fin(y, l, o, sc)
                             o_out.put(o)
 
     return launch.build(target="npu2")
@@ -128,8 +126,6 @@ if __name__ == "__main__":
         L, wnd = cases[0]
         print(build_module(-(-L // 16), rtp(L, wnd)))
         raise SystemExit(0)
-    common.compile_kernel("attn_qk", engine=True)
-    common.compile_kernel("attn_kv", engine=True)
     rng = np.random.default_rng(0)
     ok = True
     for L, wnd in cases:
