@@ -6897,6 +6897,10 @@ public:
       auto &[puts, gets] = putsAndGets;
       if (puts.empty() || gets.empty())
         continue; // Skip buffers that only appear in one direction
+      // A phased buffer's transfers are ordered by a ring of locks
+      // (generateDmaBdProgram) and take no dummies.
+      if (air::getPhasedTransfers(memref))
+        continue;
       // A chain-locked buffer orders its channels with its own locks and
       // needs no balancing.
       Operation *def = memref.getDefiningOp();
@@ -9550,20 +9554,41 @@ public:
               auto phased = air::getPhasedTransfers(m);
               if (!phased)
                 continue;
-              PhasedBuffer pb{*phased, {}};
-              // the last phase's locks start free: the first phase goes first
-              for (int64_t p = 0; p < phased->numPhases; p++) {
-                pb.locks.emplace_back();
-                for (int64_t t = 0; t < phased->numSlots; t++)
-                  pb.locks.back().push_back(air::allocateLockOp(
-                      device, tile, p == phased->numPhases - 1 ? 1 : 0));
-              }
-              phasedBuffers.insert({bufOp, std::move(pb)});
+              phasedBuffers.insert({bufOp, PhasedBuffer{*phased, {}}});
             }
             if (phasedBuffers[bufOp].transfers.phaseSlot.contains(op))
               phasedBufferOf[op] = bufOp;
           }
         }
+        // Each transfer a DMA channel of its own: a channel's transfers fold
+        // into repeats of one BD, which cannot keep their phases apart.
+        llvm::DenseSet<Operation *> declined;
+        for (auto &entry : dma_memcpys) {
+          llvm::DenseSet<Operation *> onChannel;
+          for (Operation *op : entry.second)
+            if (auto it = phasedBufferOf.find(op); it != phasedBufferOf.end())
+              if (!onChannel.insert(it->second).second)
+                declined.insert(it->second);
+        }
+        for (auto &[bufOp, pb] : phasedBuffers) {
+          if (declined.contains(bufOp))
+            continue;
+          // the last phase's locks start free: the first phase goes first
+          int64_t k = pb.transfers.numPhases;
+          for (int64_t p = 0; p < k; p++) {
+            pb.locks.emplace_back();
+            for (int64_t t = 0; t < pb.transfers.numSlots; t++)
+              pb.locks.back().push_back(
+                  air::allocateLockOp(device, tile, p == k - 1 ? 1 : 0));
+          }
+        }
+        phasedBuffers.remove_if(
+            [&](auto &entry) { return declined.contains(entry.first); });
+        for (auto it = phasedBufferOf.begin(); it != phasedBufferOf.end();)
+          if (!phasedBuffers.contains(it->second))
+            phasedBufferOf.erase(it++);
+          else
+            ++it;
       }
     }
 

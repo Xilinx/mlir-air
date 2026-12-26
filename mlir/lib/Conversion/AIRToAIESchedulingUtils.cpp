@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "air/Conversion/AIRToAIESchedulingUtils.h"
+#include "air/Util/Dependency.h"
 #include "air/Util/Util.h"
 
 #include "aie/Dialect/AIE/Transforms/AIEPlacer.h"
@@ -1061,14 +1062,16 @@ transferExtent(air::MemcpyInterface mc, Value buffer_memref) {
   auto ty = cast<MemRefType>(buffer_memref.getType());
   if (sizes.empty())
     return std::make_pair(int64_t(0), ty.getNumElements());
+  // one contiguous run: row-major strides over the sizes, innermost 1
+  if (sizes.size() != strides.size())
+    return std::nullopt;
   int64_t len = 1;
-  for (auto [size, stride] : llvm::zip(sizes, strides)) {
-    auto sz = getConstantIntValue(size), st = getConstantIntValue(stride);
-    if (!sz || !st)
+  for (int64_t d = sizes.size() - 1; d >= 0; d--) {
+    auto sz = getConstantIntValue(sizes[d]);
+    auto st = getConstantIntValue(strides[d]);
+    if (!sz || !st || (*st != len && *sz != 1))
       return std::nullopt;
-    // a stride-0 dimension repeats the same data
-    if (*st != 0)
-      len *= *sz;
+    len *= *sz;
   }
   for (OpFoldResult o : offsets)
     if (!getConstantIntValue(o))
@@ -1093,6 +1096,44 @@ air::getPhasedTransfers(Value buffer_memref) {
   }
   if (writers.size() < 2 || readers.size() < 2)
     return std::nullopt;
+  // Transfers through a view of the buffer are not among its users here, and
+  // a re-fed buffer counts its re-sends on its locks: neither is phased.
+  for (Operation *user : buffer_memref.getUsers())
+    if (isa<ViewLikeOpInterface, CastOpInterface>(user))
+      return std::nullopt;
+  Operation *def = buffer_memref.getDefiningOp();
+  if (auto exec = dyn_cast_if_present<air::ExecuteOp>(def))
+    for (auto alloc : exec.getOps<memref::AllocOp>())
+      def = alloc.getOperation();
+  if (def && air::getRefeedCount(def) > 1)
+    return std::nullopt;
+  // Each transfer on an endpoint of its own: transfers on one channel fold
+  // into one BD repeated, which a ring cannot give phases of their own.
+  SmallVector<air::ChannelInterface> chans;
+  for (auto *set : {&writers, &readers})
+    for (Operation *o : *set) {
+      auto ch = dyn_cast<air::ChannelInterface>(o);
+      if (!ch || air::getRefeedCount(ch) > 1)
+        return std::nullopt;
+      chans.push_back(ch);
+    }
+  auto differ = [](air::ChannelInterface x, air::ChannelInterface y) {
+    auto a = air::getChannelEndpointKey(x), b = air::getChannelEndpointKey(y);
+    if (a.name != b.name)
+      return true;
+    if (a.constIndices.size() != b.constIndices.size())
+      return false;
+    for (auto [i, j] : llvm::zip(a.constIndices, b.constIndices))
+      if (i && j && *i != *j)
+        return true;
+    return false;
+  };
+  for (unsigned i = 0; i < chans.size(); i++)
+    for (unsigned j = i + 1; j < chans.size(); j++)
+      if (isa<air::ChannelGetOp>(chans[i]) ==
+              isa<air::ChannelGetOp>(chans[j]) &&
+          !differ(chans[i], chans[j]))
+        return std::nullopt;
   Operation *scope = (*writers.begin())->getParentOp();
   auto holdsAll = [&](Operation *s) {
     for (auto *set : {&writers, &readers})
@@ -1145,8 +1186,10 @@ air::getPhasedTransfers(Value buffer_memref) {
     for (auto &t : phase)
       exts.push_back(t.second);
     llvm::sort(exts);
-    if (std::adjacent_find(exts.begin(), exts.end()) != exts.end())
-      return std::nullopt;
+    // the slots apart: none overlaps the next
+    for (unsigned i = 1; i < exts.size(); i++)
+      if (exts[i - 1].first + exts[i - 1].second > exts[i].first)
+        return std::nullopt;
     if (slots.empty())
       slots = exts;
     else if (slots != exts)
