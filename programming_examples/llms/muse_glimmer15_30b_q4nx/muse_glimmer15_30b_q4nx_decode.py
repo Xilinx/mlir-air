@@ -418,7 +418,11 @@ def build_module(waves, maxl, cap=None):
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([BLK], bf16, scope=p)
-                                sc = AT.scratch(p, DH, QR, QR, "kv", window=True)
+                                # a sliding and a full layer's calls: one body
+                                # (program memory)
+                                sc = AT.scratch(
+                                    p, DH, QR, QR, "kv", window=True, outline=True
+                                )
                                 yy, ll = zip(
                                     *(AT.kv_state(p, sc) for _ in range(PASSES))
                                 )
