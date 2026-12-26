@@ -2646,14 +2646,32 @@ static LogicalResult traceExternalDependencies(func::FuncOp f) {
 static LogicalResult serializeParallelAroundDmas(scf::ParallelOp par) {
   IRRewriter rewriter(par.getContext());
   rewriter.setInsertionPoint(par);
-  if (par.getNumResults() == 0)
+  bool async = par.getNumResults() != 0 ||
+               par.getBody()
+                   ->walk([](air::AsyncOpInterface op) {
+                     return air::isAsyncOp(op) ? WalkResult::interrupt()
+                                               : WalkResult::advance();
+                   })
+                   .wasInterrupted();
+  if (!async)
     return failure(failed(scf::parallelForToNestedFors(rewriter, par)));
-  if (par.getNumResults() != 1 ||
-      !isa<air::AsyncTokenType>(par.getResult(0).getType()))
+  if (par.getNumResults() > 1 ||
+      (par.getNumResults() == 1 &&
+       !isa<air::AsyncTokenType>(par.getResult(0).getType())))
     return failure();
-  auto reduce = dyn_cast<scf::ReduceOp>(par.getBody()->getTerminator());
-  if (!reduce || reduce.getOperands().size() != 1)
-    return failure();
+  auto reduce = cast<scf::ReduceOp>(par.getBody()->getTerminator());
+  // The reduction must join the two tokens and nothing else: the fors keep
+  // that join, not the reducer.
+  if (par.getNumResults() == 1) {
+    if (reduce.getOperands().size() != 1)
+      return failure();
+    Block &red = reduce.getReductions()[0].front();
+    auto join = dyn_cast<air::WaitAllOp>(&red.front());
+    if (!join || join.getAsyncDependencies().size() != 2 ||
+        !llvm::all_of(join.getAsyncDependencies(),
+                      [&](Value v) { return v.getParentBlock() == &red; }))
+      return failure();
+  }
   Location loc = par.getLoc();
   auto tokenTy = air::AsyncTokenType::get(par.getContext());
   Value carried = air::WaitAllOp::create(rewriter, loc, tokenTy, ValueRange{})
@@ -2674,28 +2692,63 @@ static LogicalResult serializeParallelAroundDmas(scf::ParallelOp par) {
                                      ValueRange{f.getRegionIterArgs()[0]})
                   .getAsyncToken();
   }
-  Block *body = fors.back().getBody();
-  Value iterToken = reduce.getOperands()[0];
+  scf::ForOp inner = fors.back();
+  Block *body = inner.getBody();
+  Value iterToken =
+      par.getNumResults() == 1 ? reduce.getOperands()[0] : Value();
   rewriter.eraseOp(reduce);
   SmallVector<Value> ivs;
   for (auto f : fors)
     ivs.push_back(f.getInductionVar());
   rewriter.inlineBlockBefore(par.getBody(), body, body->end(), ivs);
-  // The iteration starts after the one before it.
-  for (Operation &op : *body)
-    if (auto async = dyn_cast<air::AsyncOpInterface>(&op))
-      if (llvm::none_of(async.getAsyncDependencies(),
-                        [&](Value d) { return d.getParentBlock() == body; }))
-        air::addAsyncDependencyIfNew(&op, carried);
+  // The iteration starts after the one before it: every op of it, at any
+  // depth, that waits for nothing the iteration made waits for the token the
+  // iteration before passed on, and so does the initial token of every loop
+  // in it that comes from outside.
+  Operation *carriedOp = carried.getDefiningOp();
+  auto madeOutside = [&](Value v) {
+    return !inner->isAncestor(v.getParentBlock()->getParentOp());
+  };
+  body->walk([&](Operation *op) {
+    if (op == carriedOp)
+      return;
+    if (auto a = dyn_cast<air::AsyncOpInterface>(op)) {
+      if (llvm::all_of(a.getAsyncDependencies(), madeOutside))
+        air::addAsyncDependencyIfNew(op, carried);
+    } else if (auto f = dyn_cast<scf::ForOp>(op)) {
+      for (OpOperand &init : f.getInitArgsMutable())
+        if (isa<air::AsyncTokenType>(init.get().getType()) &&
+            madeOutside(init.get())) {
+          OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPoint(f);
+          init.set(air::WaitAllOp::create(rewriter, loc, tokenTy,
+                                          ValueRange{init.get(), carried})
+                       .getAsyncToken());
+        }
+    }
+  });
+  // Without a result, the iteration is done when every token it makes that
+  // nothing waits for is.
+  SmallVector<Value> done{carried};
+  if (iterToken)
+    done.push_back(iterToken);
+  else
+    for (Operation &op : *body)
+      for (Value r : op.getResults())
+        if (isa<air::AsyncTokenType>(r.getType()) && r.use_empty())
+          done.push_back(r);
   rewriter.setInsertionPointToEnd(body);
-  auto done = air::WaitAllOp::create(rewriter, loc, tokenTy,
-                                     ValueRange{carried, iterToken});
-  scf::YieldOp::create(rewriter, loc, done.getAsyncToken());
+  auto doneOp = air::WaitAllOp::create(rewriter, loc, tokenTy, done);
+  scf::YieldOp::create(rewriter, loc, doneOp.getAsyncToken());
   rewriter.setInsertionPointAfter(fors.front());
-  auto result = air::WaitAllOp::create(
-      rewriter, loc, tokenTy,
-      ValueRange{par.getInitVals()[0], fors.front().getResult(0)});
-  rewriter.replaceOp(par, result.getAsyncToken());
+  if (par.getNumResults() == 1) {
+    auto result = air::WaitAllOp::create(
+        rewriter, loc, tokenTy,
+        ValueRange{par.getInitVals()[0], fors.front().getResult(0)});
+    rewriter.replaceOp(par, result.getAsyncToken());
+  } else {
+    rewriter.eraseOp(par);
+  }
   return success();
 }
 
