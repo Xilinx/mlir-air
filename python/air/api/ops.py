@@ -1628,25 +1628,35 @@ def linear_approx(x, table, dtype=None):
     return expr
 
 
-def lookup(x, table, fixed_bits):
+def lookup(x, table, fixed_bits=0):
     """``table``'s entry for each lane of bf16 ``x``: x scaled by
     ``2^fixed_bits`` to an integer (rounded as the herd's rounding mode),
     its low 16 bits shifted right by the table's ``step_bits``, the index
-    wrapping to the table.
+    wrapping to the table. An i16 ``x`` is that integer itself, with
+    ``fixed_bits`` 0.
 
     Computes ``aie::parallel_lookup<uint16, aie::lut<4, bfloat16,
-    bfloat16>>`` on ``bfloat16_to_int(x, fixed_bits)`` with
-    ``aievec.parallel_lookup``: 16 lanes at a time, npu2 only.
+    bfloat16>>`` on ``bfloat16_to_int(x, fixed_bits)``, or on x's uint16
+    lanes, with ``aievec.parallel_lookup``: 16 lanes at a time, npu2 only.
     """
-    from .types import bf16
+    from .types import bf16, i16
 
     if not isinstance(table, Lut) or table.dtype is not bf16:
         raise TypeError(
             f"air.api.ops.lookup needs an air.api.ops.Lut of bf16 entries, got "
             f"{type(table).__name__}"
         )
-    expr = _unary("lookup", BufferExpr.coerce(x))
+    x = BufferExpr.coerce(x)
+    expr = _unary("lookup", x)
     expr.scalar = (table, int(fixed_bits))
+    if x.element_dtype() is i16:
+        if fixed_bits:
+            raise ValueError(
+                "air.api.ops.lookup by an i16 index takes no fixed_bits, got "
+                f"{fixed_bits}"
+            )
+        # bf16 entries for i16 indices: a region of its own, as a cast's is
+        expr.dtype = bf16
     return expr
 
 

@@ -1329,7 +1329,11 @@ class BufferExpr:
             return self.buffer.dtype
         if self.kind in ("cast", "bitcast"):
             return self.dtype
-        if self.kind == "unary" and self.op == "linear_approx" and self.dtype:
+        if (
+            self.kind == "unary"
+            and self.op in ("linear_approx", "lookup")
+            and self.dtype
+        ):
             return self.dtype
         if self.kind == "scalar":
             return None

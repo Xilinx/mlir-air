@@ -6,7 +6,7 @@
 # RUN: %PYTHON %s | FileCheck %s
 
 """air.api lowers ops.lookup to aievec.parallel_lookup over an ops.Lut of
-bf16 entries.
+bf16 entries, by bf16 value or by i16 index.
 
 The table is two private constant L1 globals, each entry block of 16 stored
 twice; each lookup is 16 lanes.
@@ -14,15 +14,16 @@ twice; each lookup is 16 lanes.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32
+from air.api.types import bf16, f32, i16
 
 TABLE = ops.Lut([float(i) for i in range(32)], step_bits=4, dtype=bf16, name="tab")
 SEGMENTS = ops.Lut([0.0] * 16, step_bits=-2, bias=2, name="seg")
 
 
-def build(body, dtype=bf16, vector=None, target="npu2"):
+def build(body, dtype=bf16, vector=None, target="npu2", out_dtype=None):
+    out_dtype = out_dtype or dtype
     x = air.tensor([2048], dtype)
-    out = air.tensor([2048], dtype)
+    out = air.tensor([2048], out_dtype)
 
     with air.launch(name="pl", target=target) as launch:
 
@@ -34,7 +35,7 @@ def build(body, dtype=bf16, vector=None, target="npu2"):
                 def _(tx):
                     (tn,) = h.tile_sizes
                     x_buf = air.alloc([tn], dtype, scope=h.private(), vector=vector)
-                    o_buf = air.alloc([tn], dtype, scope=h.private(), vector=vector)
+                    o_buf = air.alloc([tn], out_dtype, scope=h.private(), vector=vector)
                     air.ops.load(x_buf, x[tx * tn : tx * tn + tn])
                     o_buf[:] = body(x_buf)
                     air.ops.store(o_buf, out[tx * tn : tx * tn + tn])
@@ -82,8 +83,25 @@ def not_npu1():
     build(lambda b: ops.lookup(b[:], TABLE, 8), target="npu1")
 
 
+# CHECK-LABEL: TEST: by_index
+# An i16 index is read as it is, in a region of its own.
+# CHECK: %[[I:.*]] = vector.transfer_read {{.*}} vector<16xi16>
+# CHECK: %[[S:.*]] = arith.addi %[[I]], {{.*}} : vector<16xi16>
+# CHECK: aievec.parallel_lookup %[[S]], {{.*}} {fixed_bits = 0 : i32, step_bits = 4 : i32} : vector<16xi16>, memref<64xbf16, 2 : i32>, memref<64xbf16, 2 : i32> -> vector<16xbf16>
+@run
+def by_index():
+    print(build(lambda b: ops.lookup(b[:] + 1, TABLE), dtype=i16, out_dtype=bf16))
+
+
+# CHECK-LABEL: TEST: index_takes_no_fixed_bits
+# CHECK: ValueError: air.api.ops.lookup by an i16 index takes no fixed_bits, got 8
+@run
+def index_takes_no_fixed_bits():
+    build(lambda b: ops.lookup(b[:], TABLE, 8), dtype=i16, out_dtype=bf16)
+
+
 # CHECK-LABEL: TEST: bf16_only
-# CHECK: TypeError: air.api.ops.lookup reads bf16, got f32
+# CHECK: TypeError: air.api.ops.lookup reads bf16 or i16, got f32
 @run
 def bf16_only():
     build(lambda b: ops.lookup(b[:], TABLE, 8), dtype=f32, vector=16)

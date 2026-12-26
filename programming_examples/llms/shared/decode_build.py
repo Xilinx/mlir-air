@@ -1,28 +1,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Build model decode kernels with AIR's shared dependency/flag tracking rules."""
+"""Build a model's decode templates, with raw subprocess logs."""
 
 from pathlib import Path
-import shlex
-
-
-def compile_kernels(out, source, flags, source_dirs, run, env, objects=()):
-    """A model's own kernels, as O2 objects."""
-    out, source = Path(out).resolve(), Path(source).resolve()
-    makefile = out / "decode-kernels.mk"
-    makefile.write_text(
-        "# Generated from the model build configuration.\n"
-        f"KERNEL_DIR := {out}\n"
-        f"KERNEL_SRC_DIRS := {' '.join(map(str, source_dirs))}\n"
-        f"KERNEL_FLAGS := {shlex.join(list(map(str, flags)))}\n"
-        f"O2_KERNELS := {' '.join(objects)}\n"
-        f"include {source / 'decode_kernels.mk'}\n"
-    )
-    return run(
-        ["make", "-f", makefile, "decode-kernels"], out, out / "decode-kernels.log", env
-    )
-
-
 import subprocess
 import sys
 import time
