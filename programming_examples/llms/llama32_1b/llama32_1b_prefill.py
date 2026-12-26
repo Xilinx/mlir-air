@@ -279,8 +279,8 @@ def _compile_bfp16_layer(cache, config, seq_len, fix=None):
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
     c = _bfp16_layer_config(config)
-    _, o = _bfp16_layer(config, seq_len, False, fix)
-    kernel_objects(c.emb_dim, o.tiles)
+    q, o = _bfp16_layer(config, seq_len, False, fix)
+    kernel_objects(c.emb_dim, o.tiles | q.tiles)
     mod = build_layer_bfp16(
         seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim, fix
     )
@@ -564,12 +564,16 @@ def _o_ffn_scratch_plan(seq_len, emb_dim, hidden_dim):
 #   output_binary_name: base name for output (optional)
 
 
-def prefill_kernel_names(config, seq_len, cpu_attn=False):
-    """The kernels compile_all_kernels builds for these shapes: a cache holding them all needs no compile."""
-    if _bfp16_layer(config, seq_len, cpu_attn):
+def prefill_kernel_names(
+    config, seq_len, cpu_attn=False, fix=None, qkv="rms_gemms_rope", offn=("o_ffn",)
+):
+    """The kernels compile_all_kernels builds for these shapes: a cache holding them all needs no compile. fix as
+    _bfp16_layer; a model with other bf16 kernels names its QKV stage (qkv) and O + FFN stages (offn).
+    """
+    if _bfp16_layer(config, seq_len, cpu_attn, fix):
         return {"layer_bfp16"}
     o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
-    return {"rms_gemms_rope", "o_ffn_bfp16" if o else "o_ffn"} | (
+    return {qkv, *(("o_ffn_bfp16",) if o else offn)} | (
         set() if cpu_attn else {"flash_attn"}
     )
 

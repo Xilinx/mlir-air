@@ -42,6 +42,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     emit_pack,
     emit_rmsp,
     externs,
+    fitting,
     rmsp_supports,
     swiglu_epilogue,
     kernel_objects,  # noqa: F401 (the callers build the objects through this module)
@@ -59,10 +60,20 @@ class Shapes:
         self.H = H = -(-hidden // 2048) * 2048
         assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0 and hidden % 64 == 0
         assert rmsp_supports(emb)
-        # the widest C tile whose 8-column herd row divides E, for O (tm 64) and down (128 x 64 first)
-        o_tn = next((tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0), None)
-        assert o_tn, f"O GEMM: no C tile's herd row divides E = {emb}"
-        self.o = bg.Config(seq, Q, emb, tm=64, tn=o_tn, nch=3)
+        # the widest C tile whose 8-column herd row divides E and whose B slice the memtile holds at K = Q, for O
+        # (tm 64) and down (128 x 64 first)
+        o_tns = [tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0]
+        assert o_tns, f"O GEMM: no C tile's herd row divides E = {emb}"
+        self.o = fitting(lambda tn: bg.Config(seq, Q, emb, tm=64, tn=tn, nch=3), o_tns)
+        o_tn = self.o.tn
+        # O runs as the fewest GEMMs (parts) of at most 5 column groups: 8 narrow ones (E = 4096 at tn 64) write C in
+        # more pieces than a shim channel has buffer descriptors for
+        n = -(-self.o.gn // 5)
+        self.o_parts = [self.o.gn // n + (q < self.o.gn % n) for q in range(n)]
+        self.op = {
+            p: bg.Config(seq, Q, p * 8 * o_tn, tm=64, tn=o_tn, nch=3)
+            for p in set(self.o_parts)
+        }
         d_tm, d_tn = next(
             (tm, tn)
             for tm, tn in ((128, 64), (64, 112), (64, 96), (64, 64))
@@ -70,17 +81,20 @@ class Shapes:
         )
         # each gate|up half covers half of H: its N = H / 2 gate + H / 2 up columns, interleaved per 64; a half
         # runs as the fewest GEMMs (parts) of at most 8 column groups: more need more memtile buffer descriptors
-        # than a channel has
-        self.gufull = bg.Config(seq, emb, H, tm=64, tn=128, nch=2)
-        n = -(-self.gufull.gn // 8)
+        # than a channel has. Past the K whose B slice the memtile holds, A and B stream ("s"), in parts of at
+        # most 16 passes and 5 column groups (as down)
+        gu = lambda n, order: bg.Config(  # noqa: E731
+            seq, emb, n, tm=64, tn=128, nch=2, order=order
+        )
+        self.gufull = fitting(lambda order: gu(H, order), ("b", "s"))
+        most = 8 if self.gufull.order == "b" else min(5, 16 // self.gufull.gm)
+        assert most, f"gate|up: {self.gufull.gm} row groups need more than 16 passes"
+        n = -(-self.gufull.gn // most)
         # the column groups of each part: as even as they can be, the first ones one larger
         self.gu_parts = [
             self.gufull.gn // n + (q < self.gufull.gn % n) for q in range(n)
         ]
-        self.gu = {
-            g: bg.Config(seq, emb, g * 1024, tm=64, tn=128, nch=2)
-            for g in set(self.gu_parts)
-        }
+        self.gu = {g: gu(g * 1024, self.gufull.order) for g in set(self.gu_parts)}
         # down runs as the fewest column parts of at most 16 passes and at most 5 column groups each: a streamed
         # GEMM with more hangs on the device. 6 column groups (N = 3072) hang even at 6 passes (seq 512); 5
         # (N = 2560) run at 20 passes.
@@ -168,18 +182,30 @@ def bodies(launch, sh, t, k):
         def _():
             emit_pack(t.attn, t.pa, S, sh.Q, kc=math.gcd(sh.Q, 256))
 
-    @launch.body
-    def _():
-        bg.emit(
-            o,
-            t.pa,
-            t.wo,
-            t.proj,
-            k.mm if o.tn == 128 else k.gemm(o.tm, o.tn),
-            crow=True,
-            prefix="o",
-            a_row=a_rows(t.pa, o),
-        )
+    pv = t.proj.reshape(o.gm, o.hm * o.tm, o.gn, o.hn, o.tn)
+
+    def o_gemm(q):
+        # column groups g0 .. of the O GEMM
+        g0, op = sum(sh.o_parts[:q]), sh.op[sh.o_parts[q]]
+
+        def body():
+            bg.emit(
+                op,
+                t.pa,
+                t.wo[g0 : g0 + op.gn, :, :],
+                t.proj,
+                k.mm if o.tn == 128 else k.gemm(o.tm, o.tn),
+                prefix=f"o{q}" if len(sh.o_parts) > 1 else "o",
+                a_row=a_rows(t.pa, o),
+                c_pass=lambda g, x, r: pv[
+                    r : r + 1, :, g0 + g : g0 + g + 1, x : x + 1, :
+                ],
+            )
+
+        return body
+
+    for q in range(len(sh.o_parts)):
+        launch.body(o_gemm(q))
 
     @launch.body
     def _():

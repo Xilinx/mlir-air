@@ -3,8 +3,9 @@
 
 """The whole bfp16 layer kernel (builders/layer_bfp16.py) on the NPU against a float64 reference, element by element,
 with the fix-ups of the QKV heads: Qwen3-1.7B's QK-norm, Qwen2.5-1.5B's QKV bias (GQA 6) and Qwen2.5-0.5B's (head dim
-64, GQA 7, run as GQA 4 over padded heads), and Phi-4-mini's RoPE over 96 of its 128 head dims. The checks cover the fixed-up heads (qkf), the rotated K and V the decode
-cache takes (kvb) and the layer output.
+64, GQA 7, run as GQA 4 over padded heads), Phi-4-mini's RoPE over 96 of its 128 head dims, and the embeddings
+whose GEMM B slices outgrow the memtile (Qwen2.5-7B's 3584, Llama-3.1-8B's 4096). The checks cover the fixed-up
+heads (qkf), the rotated K and V the decode cache takes (kvb) and the layer output.
 """
 
 import os
@@ -36,6 +37,8 @@ CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix[, rope_dim])
     "qwen25_1_5b": (1536, 12, 2, 128, 8960, "bias"),
     "qwen25_0_5b": (896, 14, 2, 64, 4864, "bias"),
     "phi4_mini": (3072, 24, 8, 128, 8192, None, 96),
+    "qwen25_7b": (3584, 28, 4, 128, 18944, "bias"),
+    "llama31_8b": (4096, 32, 8, 128, 14336, None),
 }
 
 

@@ -38,6 +38,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     emit_rmsp,
     emit_rope,
     externs,
+    fitting,
     rmsp_supports,
 )
 
@@ -59,7 +60,16 @@ class Shapes:
         assert (
             hd in (64, 128) and seq % 512 == 0 and emb % 64 == 0 and rmsp_supports(emb)
         )
-        self.g = bg.Config(seq, emb, self.N, tm=64, tn=128, nch=3)
+        # 128 columns per core where the memtile holds a column's B slice at this K, else 64; as the fewest GEMMs
+        # (parts) of at most 8 column groups, as o_ffn_bfp16's gate|up
+        gemm = lambda n, tn: bg.Config(seq, emb, n, tm=64, tn=tn, nch=3)  # noqa: E731
+        self.g = fitting(lambda tn: gemm(self.N, tn), (128, 64))
+        n = -(-self.g.gn // 8)
+        self.parts = [self.g.gn // n + (q < self.g.gn % n) for q in range(n)]
+        self.gp = {
+            p: gemm(p * self.g.hn * self.g.tn, self.g.tn) for p in set(self.parts)
+        }
+        self.tiles = {(64, self.g.tn)}
 
 
 def tensors(sh):
@@ -90,19 +100,31 @@ def bodies(launch, sh, t, k):
     def _():
         emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp")
 
-    @launch.body
-    def _():
-        pxv = t.px.reshape(S // 64, g.kt, g.a_strip)
-        bg.emit(
-            g,
-            t.px,
-            t.wqkv,
-            t.qkv,
-            k.mm,
-            crow=True,
-            prefix="qkv",
-            a_row=lambda r: pxv[r : r + 1, :, :],
-        )
+    pxv = t.px.reshape(S // 64, g.kt, g.a_strip)
+    cv = t.qkv.reshape(g.gm, g.hm * g.tm, g.gn, g.hn, g.tn)
+
+    def qkv(q):
+        # column groups g0 .. of the QKV GEMM
+        g0, gp = sum(sh.parts[:q]), sh.gp[sh.parts[q]]
+
+        def body():
+            bg.emit(
+                gp,
+                t.px,
+                t.wqkv[g0 : g0 + gp.gn, :, :],
+                t.qkv,
+                k.mm if g.tn == 128 else k.gemm(g.tm, g.tn),
+                prefix=f"qkv{q}" if len(sh.parts) > 1 else "qkv",
+                a_row=lambda r: pxv[r : r + 1, :, :],
+                c_pass=lambda gg, x, r: cv[
+                    r : r + 1, :, g0 + gg : g0 + gg + 1, x : x + 1, :
+                ],
+            )
+
+        return body
+
+    for q in range(len(sh.parts)):
+        launch.body(qkv(q))
 
     if sh.fix:
 
