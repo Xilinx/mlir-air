@@ -84,6 +84,7 @@ class MusePrefill:
         # the host ops on this prefill's threads (the device build's are fewer)
         (build_dir / "host").mkdir(exist_ok=True)
         H.build(str(build_dir / "host"), threads)
+        H.load(str(build_dir / "host"))
         self.fa = FA.FaAttn(build_dir / "fa")
         self.lib = F.host_lib(build_dir)
         gd = build_dir / "gemm"
