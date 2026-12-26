@@ -150,6 +150,30 @@ def _bfp16_spread_heads(m, config, c, kv, axis):
     return np.moveaxis(a.reshape(*lead, -1), -1, axis)
 
 
+def _bfp16_rope_order(config):
+    """The order of head-dim columns the bfp16 layer kernel runs q and k heads in, or None (the model's own). Its
+    RoPE pairs column j with j + head_dim / 2 and rotates all of them; a model rotating only its first rope_dim
+    columns (config.rope_dim; pairs j, j + rope_dim / 2) runs with those pairs moved apart to j, j + head_dim / 2
+    and the columns it does not rotate in the gaps, where the table holds cos 1, sin 0. q and k move alike, so the
+    scores do not change."""
+    r, hd = getattr(config, "rope_dim", None), config.head_dim
+    if r in (None, hd):
+        return None
+    h, gap = r // 2, (hd - r) // 2
+    return np.r_[0:h, r : r + gap, h:r, r + gap : hd]
+
+
+def _bfp16_rope_table(lut, config):
+    """lut ([S][head_dim]: rope_dim / 2 cos, then as many sin, then zeros) as the kernel reads it in
+    _bfp16_rope_order's columns: [S][head_dim / 2] cos then sin, unrotated columns cos 1, sin 0.
+    """
+    if _bfp16_rope_order(config) is None:
+        return lut
+    h, H = config.rope_dim // 2, config.head_dim // 2
+    one = np.ones((lut.shape[0], H - h), dtype=lut.dtype)
+    return np.concatenate([lut[:, :h], one, lut[:, h : 2 * h], 0 * one], axis=1)
+
+
 def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
     flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
@@ -274,11 +298,22 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     S, E, H, Q = o.S, o.E, o.H, o.Q
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
-    lut = rope_lut_bf16[:S]
+    lut = _bfp16_rope_table(rope_lut_bf16[:S], config)
     c = _bfp16_layer_config(config)
+    order = _bfp16_rope_order(config)
 
-    def heads(m, kv, axis):  # m's heads as the kernel runs them
-        return None if m is None else _bfp16_spread_heads(m, config, c, kv, axis)
+    def rope_order(m, axis):  # every head's columns along axis in RoPE order
+        if m is None or order is None:
+            return m
+        a = np.moveaxis(np.asarray(m), axis, -1)
+        a = a.reshape(*a.shape[:-1], -1, config.head_dim)[..., order]
+        return np.moveaxis(a.reshape(*a.shape[:-2], -1), -1, axis)
+
+    def heads(m, kv, axis, rope=False):  # m's heads as the kernel runs them
+        if m is None:
+            return None
+        m = _bfp16_spread_heads(m, config, c, kv, axis)
+        return rope_order(m, axis) if rope else m
 
     wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
         o, heads(lw.wo, False, 0), lw.w_gate, lw.w_up, lw.w_down
@@ -287,7 +322,10 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         bf(S, E),  # x (dynamic)
         np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
         qkv_bfp16.pack_weights(
-            q, heads(lw.wq, False, 1), heads(lw.wk, True, 1), heads(lw.wv, True, 1)
+            q,
+            heads(lw.wq, False, 1, True),
+            heads(lw.wk, True, 1, True),
+            heads(lw.wv, True, 1),
         ),
         np.repeat(lut, c.n_heads, axis=0).flatten(),
         np.repeat(lut, c.n_kv_heads, axis=0).flatten(),
@@ -313,10 +351,10 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
             np.asarray(
                 qkv_bfp16.fix_rows(
                     q,
-                    getattr(lw, "q_norm", None),
-                    getattr(lw, "k_norm", None),
+                    rope_order(getattr(lw, "q_norm", None), 0),
+                    rope_order(getattr(lw, "k_norm", None), 0),
                     *(
-                        heads(getattr(lw, n, None), n != "bq", 0)
+                        heads(getattr(lw, n, None), n != "bq", 0, n != "bv")
                         for n in ("bq", "bk", "bv")
                     ),
                 ),
@@ -367,7 +405,15 @@ def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates, config):
     blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
     # the model's kv heads: the first of each one's copies (_bfp16_layer_config)
     blocks = blocks[:: q.NKVH // config.n_kv_heads]
-    intermediates["k_heads"] = blocks[:, :, 0].reshape(-1, S, q.HD)
+    k = blocks[:, :, 0]
+    order = _bfp16_rope_order(config)
+    if order is not None:
+        # back to the model's column order, copied as whole runs of columns: a gather would leave the columns
+        # strided, and the KV cache's copy from them slow
+        inv = np.argsort(order)
+        runs = np.split(inv, np.flatnonzero(np.diff(inv) != 1) + 1)
+        k = np.concatenate([k[..., r[0] : r[-1] + 1] for r in runs], axis=-1)
+    intermediates["k_heads"] = k.reshape(-1, S, q.HD)
     intermediates["v_heads"] = blocks[:, :, 1].reshape(-1, S, q.HD)
     out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out

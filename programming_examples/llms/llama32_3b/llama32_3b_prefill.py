@@ -113,8 +113,10 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=False, rope_dim=None):
     print(f"Compiling prefill kernels (seq_len={seq_len}, Llama-3.2-3B)...")
     print(f"{'='*60}\n")
 
-    # the whole layer as one bfp16 kernel; its RoPE rotates every column (not rope_dim of them)
-    if rope_dim is None and _bfp16_layer(config, seq_len, cpu_attn):
+    # the whole layer as one bfp16 kernel; a model rotating rope_dim columns runs on it when its config says so
+    if rope_dim in (None, getattr(config, "rope_dim", None)) and _bfp16_layer(
+        config, seq_len, cpu_attn
+    ):
         _compile_bfp16_layer(cache, config, seq_len)
         cache._save_manifest()
         return
