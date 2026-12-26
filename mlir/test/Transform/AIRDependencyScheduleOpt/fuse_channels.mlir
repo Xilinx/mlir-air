@@ -228,20 +228,20 @@ module {
 // CHECK: air.channel.get{{.*}}@channel_1
 // AGGRESSIVE-LABEL: func3
 // AGGRESSIVE: air.launch
-// AGGRESSIVE: air.channel.put{{.*}}@channel_1
-// AGGRESSIVE: air.channel.put{{.*}}@channel_1
+// AGGRESSIVE: air.channel.put{{.*}}@channel_0
+// AGGRESSIVE: air.channel.put{{.*}}@channel_0
 // AGGRESSIVE: air.segment @segment_0
 // AGGRESSIVE: air.herd @herd_0
-// AGGRESSIVE: air.channel.get{{.*}}@channel_1
-// AGGRESSIVE: air.channel.get{{.*}}@channel_1
+// AGGRESSIVE: air.channel.get{{.*}}@channel_0
+// AGGRESSIVE: air.channel.get{{.*}}@channel_0
 // AGGL1-LABEL: func3
 // AGGL1: air.launch
-// AGGL1: air.channel.put{{.*}}@channel_1
-// AGGL1: air.channel.put{{.*}}@channel_1
+// AGGL1: air.channel.put{{.*}}@channel_0
+// AGGL1: air.channel.put{{.*}}@channel_0
 // AGGL1: air.segment @segment_0
 // AGGL1: air.herd @herd_0
-// AGGL1: air.channel.get{{.*}}@channel_1
-// AGGL1: air.channel.get{{.*}}@channel_1
+// AGGL1: air.channel.get{{.*}}@channel_0
+// AGGL1: air.channel.get{{.*}}@channel_0
 
 #map = affine_map<()[s0] -> (s0 * 32)>
 module {
