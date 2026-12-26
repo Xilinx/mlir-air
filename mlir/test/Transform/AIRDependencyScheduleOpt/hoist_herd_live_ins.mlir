@@ -151,14 +151,18 @@ func.func @constant_operand(%n: i32) {
 // The loop the herd is hoisted out of computes the herd's operand in an
 // air.execute that waits for an L2 allocation made before the loop. The herd
 // takes that wait over: it starts once the allocation is done, and inside it
-// the execute no longer waits for anything outside.
+// the execute no longer waits for anything outside. The herd body waited for
+// the execute; its first op still does, so the store reads the value.
 
 // CHECK-LABEL: func.func @outside_token
 // CHECK: %[[TOK:.*]], %{{.*}} = air.execute -> (memref<16xi32, 1>)
 // CHECK: air.herd @herd_0 async [%[[TOK]]]
 // CHECK: scf.for
-// CHECK: air.execute -> (i32)
+// CHECK: %[[V:.*]], %[[VAL:.*]] = air.execute -> (i32)
 // CHECK: arith.addi
+// CHECK: %[[L1:.*]], %[[BUF:.*]] = air.execute [%[[V]], %{{.*}}] -> (memref<16xi32, 2>)
+// CHECK: air.execute [%[[L1]]]
+// CHECK-NEXT: memref.store %[[VAL]], %[[BUF]]
 func.func @outside_token(%n: i32) {
   %c1 = arith.constant 1 : index
   %t = air.launch async (%l) in (%ls=%c1) args(%ln=%n) : i32 {
