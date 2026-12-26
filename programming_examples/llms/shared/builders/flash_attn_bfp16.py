@@ -87,7 +87,17 @@ def merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv):
 
 
 def bodies(
-    launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=0, q1=None
+    launch,
+    t,
+    k,
+    seq=2048,
+    n_heads=32,
+    n_kv=8,
+    hd=64,
+    window=None,
+    q0=0,
+    q1=None,
+    rows=None,
 ):
     """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs).
 
@@ -98,6 +108,9 @@ def bodies(
     q0, q1: only the queries of rows [q0, q1) (multiples of 256; q1 None: seq), the other q passes skipped and
     their rows of pa not written, so that a prompt's attention can run as dispatches over row ranges on the same
     tensors (causal: rows below q1 read no key at or past q1).
+
+    rows: the rows the tensors are laid out for (tensors(rows, ...); None: seq), of which the kernel takes the first
+    seq: a prompt's first rows can then run on a kernel of their own length on the whole prompt's tensors.
     """
     lq = lk = seq
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
@@ -135,6 +148,12 @@ def bodies(
     q1 = lq if q1 is None else q1
     assert q0 % lqp == 0 and q1 % lqp == 0 and 0 <= q0 < q1 <= lq, (q0, q1)
     LX0, LX1 = q0 // lqp, q1 // lqp  # the q passes run
+    rows = lq if rows is None else rows
+    assert rows % (2 * lqp) == 0 and rows >= lq, rows
+    NLXA, CPSA = (
+        rows // lqp,
+        rows // lkp // NS,
+    )  # the tensors' q passes and chunks per stage
     # A stage's K|V blocks ping-pong between two memtile buffers, so that a step's load overlaps the previous
     # step's relays. Past what a memtile holds (head dim 128 at 4096 keys: 2 x 295 KB), or past the buffer
     # descriptors its channel has (a load and NLX relays per buffer, 24 BDs; 3072 keys), one buffer, reloaded per
@@ -187,12 +206,12 @@ def bodies(
             for x in range(NQ):
                 if HB == 1:
                     # heads g*H*NJ + u*NJ + j, q block lx*NQ + x, walked (g, lx, j)
-                    q_u = qp.reshape(NG, H, NJ, NLX, NQ, BW)[
+                    q_u = qp.reshape(NG, H, NJ, NLXA, NQ, BW)[
                         :, u : u + 1, :, LX0:LX1, x : x + 1, :
                     ].transpose(0, 1, 3, 2, 4, 5)
                 else:
                     # heads (g*H + u)*gqa + j, q block lx*NQ + x, walked (j, g, lx)
-                    q_u = qp.reshape(G, H, gqa, NLX, NQ, QW)[
+                    q_u = qp.reshape(G, H, gqa, NLXA, NQ, QW)[
                         :, u : u + 1, :, LX0:LX1, x : x + 1, :
                     ].transpose(2, 0, 1, 3, 4, 5)
                 qin[x].put(q_u, indices=[u])
@@ -203,17 +222,17 @@ def bodies(
                 if HB > 1:  # kv heads g * H + u, once per q head j
                     for _j in range(gqa):
                         kvin[s].put(
-                            kvp.reshape(G, H, CPS, NS, 2, QW)[
-                                :, u : u + 1, :, ss : ss + 1, :, :
+                            kvp.reshape(G, H, CPSA, NS, 2, QW)[
+                                :, u : u + 1, 0:CPS, ss : ss + 1, :, :
                             ],
                             indices=[u],
                         )
                     continue
                 if gqa > 1:  # every kv head
-                    kv_u = kvp.reshape(NG, CPS, NS, 2, BW)[:, :, ss : ss + 1, :, :]
+                    kv_u = kvp.reshape(NG, CPSA, NS, 2, BW)[:, 0:CPS, ss : ss + 1, :, :]
                 else:  # kv heads g * H + u
-                    kv_u = kvp.reshape(NG, H, CPS, NS, 2, BW)[
-                        :, u : u + 1, :, ss : ss + 1, :, :
+                    kv_u = kvp.reshape(NG, H, CPSA, NS, 2, BW)[
+                        :, u : u + 1, 0:CPS, ss : ss + 1, :, :
                     ]
                 kvin[s].put(kv_u, indices=[u])
 
@@ -469,12 +488,12 @@ def bodies(
             for x in range(NQ):
                 if HB == 1:
                     # [q block lx*NQ + x][head g*H*NJ + u*NJ + j][4608 B]: (g, lx, NJ x 4608 contiguous)
-                    pa_u = pa.reshape(NLX, NQ, NG, H, NJ * 4608)[
+                    pa_u = pa.reshape(NLXA, NQ, NG, H, NJ * 4608)[
                         LX0:LX1, x : x + 1, :, u : u + 1, :
                     ].transpose(2, 0, 1, 3, 4)
                 else:
                     # [q block lx*NQ + x][head (g*H + u)*gqa + j][half][4608 B]: (j, g, lx)
-                    pa_u = pa.reshape(NLX, NQ, G, H, gqa, HB * 4608)[
+                    pa_u = pa.reshape(NLXA, NQ, G, H, gqa, HB * 4608)[
                         LX0:LX1, x : x + 1, :, u : u + 1, :, :
                     ].transpose(4, 2, 0, 1, 3, 5)
                 gpout[x].get(pa_u, indices=[u])
@@ -493,13 +512,13 @@ def tensors(seq=2048, n_heads=32, n_kv=8, hd=64):
 
 
 def build_flash_attn_bfp16(
-    seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=0, q1=None
+    seq=2048, n_heads=32, n_kv=8, hd=64, window=None, q0=0, q1=None, rows=None
 ):
     """The kernel (an air.api launch) as an MLIR module; objects from bfp16_parts.kernel_objects."""
     from air_examples.llms.shared.builders.bfp16_parts import externs
 
     k = externs()
-    t = tensors(seq, n_heads, n_kv, hd)
+    t = tensors(rows or seq, n_heads, n_kv, hd)
     with air.launch(name="flash_attn") as launch:
-        bodies(launch, t, k, seq, n_heads, n_kv, hd, window, q0, q1)
+        bodies(launch, t, k, seq, n_heads, n_kv, hd, window, q0, q1, rows)
     return launch.build(target="npu2")
