@@ -82,6 +82,7 @@ class MusePrefill:
         build_dir = Path(build_dir)
         self.max_len = MAX_LEN
         # the host ops on this prefill's threads (the device build's are fewer)
+        (build_dir / "host").mkdir(exist_ok=True)
         H.build(str(build_dir / "host"), threads)
         self.fa = FA.FaAttn(build_dir / "fa")
         self.lib = F.host_lib(build_dir)
