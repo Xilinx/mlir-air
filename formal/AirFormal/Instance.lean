@@ -1307,9 +1307,25 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let info : ChanInfo := { chan := chan, isPut := isPut, indices := indices, side := side,
                            padBefore := padBefore, padAfter := padAfter, dest := dest, issueId }
   -- D61: `air.refeed_count = N` on a put is N sends of its pattern, in order, as the loop
-  -- air-annotate-refeed collapsed; a get is unaffected. The count is the put's own, else its
-  -- channel's, or the one on the `memref.alloc` of the buffer it sends (an L2 producer).
-  let refeed ← if !isPut then pure 1 else do
+  -- air-annotate-refeed collapsed. The count is the put's own, else its channel's, or the one on
+  -- the `memref.alloc` of the buffer it sends (an L2 producer).
+  -- D87: on an L2 get, its own count is N receives of its pattern into the same place, in order,
+  -- as the loop air-opt-memtile-dma-bds folded (the memtile's descriptor repeats for them); its
+  -- channel's count does not apply to it. A count on any other get is refused: the lowering does
+  -- not count it.
+  let refeed ← if !isPut then
+      match attrOf "air.refeed_count" with
+      | some n =>
+        if n < 1 then throw s!"{what}: air.refeed_count = {n} (D87: it must be at least 1)"
+        let bufs := (← get).buffers
+        let l2 := match staticBuf st captured[memref]! with
+          | some b => bufs[b]!.type.space == 1
+          | none => false
+        if !l2 then
+          throw s!"{what}: air.refeed_count on a get into a buffer outside L2 (D87: only an L2 get counts the rounds it receives)"
+        pure n.toNat
+      | none => pure 1
+    else do
     let own ← match attrOf "air.refeed_count" with
       | some n => if n < 1 then throw s!"{what}: air.refeed_count = {n} (D61: it must be at least 1)"
                   else pure (some n.toNat)
@@ -1325,9 +1341,9 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
         throw s!"{what}: air.refeed_count {n} on the put differs from {onBuf} on the buffer it sends (D61)"
     pure onBuf
   if refeed > 1 && count > 1 then
-    throw s!"{what}: air.refeed_count and air.device_issue_count on one put are not supported (D61)"
+    throw s!"{what}: air.refeed_count and air.device_issue_count on one {if isPut then "put" else "get"} are not supported (D61, D87)"
   if refeed > 1 then
-    -- N sends, each of the op's own kind (sync stays buffered, D51), each after the one before.
+    -- N transfers, each of the op's own kind (sync stays buffered, D51), each after the one before.
     let mut ids : Array Nat := #[]
     for _ in [0:refeed] do
       let ev : Event := { op := op, kind := kind, operandEvents := deps.toArray ++ ids.back?.toArray,
