@@ -1,0 +1,28 @@
+name = "AirFormal"
+version = "0.1.0"
+defaultTargets = ["air-veir", "AirFormal"]
+testDriver = "AirFormalTest"
+buildType = "release"
+moreLeanArgs = ["--tstack=400000"]
+moreServerArgs = ["--tstack=400000"]
+
+# Upstream VeIR, unmodified: everything AIR needs is in this package.
+[[require]]
+name = "VeIR"
+git = "https://github.com/opencompl/veir.git"
+rev = "efa16d412c08de33f127dcadeb2f67e4b39e28d2"
+
+[[lean_lib]]
+name = "AirFormal"
+
+[[lean_lib]]
+name = "AirFormalTest"
+
+[[lean_exe]]
+name = "air-veir"
+root = "Exe.AirVeir"
+
+[[lean_exe]]
+name = "check-axioms"
+root = "CheckAxioms"
+supportInterpreter = true

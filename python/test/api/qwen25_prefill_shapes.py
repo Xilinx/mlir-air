@@ -54,6 +54,9 @@ for seq in (512, 1024, 2048, 4096):
             "compile_gemm_mm",
             side_effect=lambda **kw: recipes.append(kw),
         ),
+        # the bf16 O + FFN ELFs (o_res_norm, down_add) checked below are the fallback when the bfp16 O + FFN
+        # kernel does not fit; build them here
+        patch.object(prefill, "_compile_bfp16_offn", return_value=False),
     ):
         prefill.compile_all_kernels(cache, config, seq, cpu_attn=True)
 

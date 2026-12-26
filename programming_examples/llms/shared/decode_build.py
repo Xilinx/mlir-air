@@ -6,11 +6,8 @@ from pathlib import Path
 import shlex
 
 
-def compile_kernels(
-    out, source, flags, source_dirs, run, env, objects=(), ll_kernels=()
-):
-    """O2 objects, and O1 LLVM IR merged into the core: the attention of a
-    model with its own kernels for it."""
+def compile_kernels(out, source, flags, source_dirs, run, env, objects=()):
+    """A model's own kernels, as O2 objects."""
     out, source = Path(out).resolve(), Path(source).resolve()
     makefile = out / "decode-kernels.mk"
     makefile.write_text(
@@ -19,8 +16,6 @@ def compile_kernels(
         f"KERNEL_SRC_DIRS := {' '.join(map(str, source_dirs))}\n"
         f"KERNEL_FLAGS := {shlex.join(list(map(str, flags)))}\n"
         f"O2_KERNELS := {' '.join(objects)}\n"
-        f"LL_KERNELS := {' '.join(ll_kernels)}\n"
-        "LL_OPT := O1\n"
         f"include {source / 'decode_kernels.mk'}\n"
     )
     return run(

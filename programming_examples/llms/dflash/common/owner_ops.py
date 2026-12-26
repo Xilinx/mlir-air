@@ -58,6 +58,27 @@ def owner_norm_chunk(tmp, y, xb, w, rows, dim, chunk, width):
             scale_limbs(y, row * width + j, tmp.t_hi, tmp.t_lo, rh, rl, STAGE)
 
 
+def owner_norm_tiles(tmp, y, xb, w, dim, chunk, width):
+    """owner_norm_chunk of eight rows, stored as y's [width / 8][8 rows][8]
+    tiles. Each 32-wide piece of a row stays in registers from the product to
+    the store, so y needs vector=32 for the f32 steps to run 32 lanes wide."""
+    tiles = y.reshape(width // 8, 8, 8)
+    for row in air.sequential(0, 8):
+        rh = ops.cast(tmp.f_hi[row : row + 1], f32)
+        rl = ops.cast(tmp.f_lo[row : row + 1], f32)
+        for j in range(0, width, 32):
+            x_at = row * dim + chunk * width + j
+            w_at = chunk * width + j
+            xw = ops.cast(xb[x_at : x_at + 32], f32) * ops.cast(
+                w[w_at : w_at + 32], f32
+            )
+            hi = ops.cast(ops.cast(xw, bf16), f32)
+            lo = ops.cast(ops.cast(xw - hi, bf16), f32)
+            tiles[j // 8 : j // 8 + 4, row : row + 1, :][...] = ops.cast(
+                ops.fma(hi, rl, ops.fma(lo, rh, hi * rh)), bf16
+            )
+
+
 def owner_accumulate(xb, update, rows, dim, chunk, width):
     """xb[row] += update[row] over the width elements of chunk `chunk`."""
     for row in air.sequential(0, rows):

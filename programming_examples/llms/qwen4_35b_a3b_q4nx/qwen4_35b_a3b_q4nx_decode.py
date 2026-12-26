@@ -472,7 +472,7 @@ def build_module(waves):
                     def router(p):
                         return lambda j, x, blk: to_ab.get(x)
 
-                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), K, router)
+                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), router, k=K)
 
                     # ---- conv (GDN layers)
                     cconst = types.SimpleNamespace(
@@ -485,13 +485,13 @@ def build_module(waves):
                         SLOT=SLOT,
                     )
                     GD.conv_core(
-                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), K, CONV
+                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), CONV, k=K
                     )
 
                     # ---- gate: DeltaNet norm and sigmoid gate, or the
                     # attention's sigmoid gate
                     gtc = types.SimpleNamespace(GATE_AT=GATE_AT, RG_Z=RG_Z, HD=HD)
-                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), GATE, k=K)
 
                     # ---- the attention layer's q, k, v projections, as the
                     # array gives them, to the host (it norms and ropes them)
@@ -892,7 +892,7 @@ def misc_row(w, l):
     weight blocks (Qwen3.6's gdn_layer.weights)."""
     row = np.zeros(MISC_LEN, bfloat16)
     if not W.is_attention(l):
-        _, _, _, al, be, _, norm, a, dt = w.gdn(l)
+        al, be, _, norm, a, dt = w.gdn_ssm(l)
         abw = np.concatenate([al, be]).reshape(2, RB, NCB_X, CB).transpose(0, 2, 3, 1)
         adt = np.concatenate([a, dt]).astype(np.float32).view(bfloat16)
         row[MISC["dnw"][0] : MISC["dnw"][1]] = norm.astype(bfloat16)
@@ -979,12 +979,11 @@ class Q4Decoder(DL.Decoder):
             M[i] = misc_row(w, l)
             hcr[i] = hc_records(w, l)
             if W.is_attention(l):
-                attn = w.attn(l)
-                self.qkn.append((attn[5], attn[6]))
+                self.qkn.append(w.attn_norms(l))
                 iqn, ikn = (np.asarray(t, np.float32) for t in w.indexer(l)[2:])
                 self.idx_n.append((iqn, ikn))
             else:
-                self.conv_w.append(np.asarray(w.gdn(l)[5], np.float32).T)
+                self.conv_w.append(np.asarray(w.gdn_ssm(l)[2], np.float32).T)
         for b in (we_bo, wd_bo):
             b.sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
         ng = len(self.conv_w)

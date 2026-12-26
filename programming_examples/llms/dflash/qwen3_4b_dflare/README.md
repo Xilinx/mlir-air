@@ -22,7 +22,9 @@ DFlare context prepass and the nine-tap prompt states. Modules it does not
 override are imported from `../qwen3_4b`.
 
 B16 is the default, the drafter checkpoint's training block size: one known
-token and fifteen candidates. `BLOCK_SIZE=8` selects the B8 mapping.
+token and fifteen candidates. `BLOCK_SIZE=8` selects the B8 mapping and
+`BLOCK_SIZE=24` the [B24](../qwen3_4b/docs/b24-megakernel.md) mapping, an
+execution configuration beyond the training block size.
 
 ## Get started
 
@@ -39,7 +41,8 @@ make chat           # Load once, then stream responses to independent prompts
 ```
 
 Pass `BLOCK_SIZE=8` to `compile`, `run`, `chat`, `verify`, `profile`,
-`compile-baseline`, `full20`, `full80` and `benchmark` to use B8.
+`compile-baseline`, `full20`, `full80` and `benchmark` to use B8, or
+`BLOCK_SIZE=24` for B24.
 
 ## Models and caches
 
@@ -59,7 +62,7 @@ target-side K/V weights with the standard BFP matrix primitive.
 | Packed target | `~/.cache/mlir-air/dflash/qwen3_4b/target_requant_w2ch.npz`, shared with `../qwen3_4b` | `DFLASH_TARGET_CACHE` |
 | Packed drafter | Same root, `dflare_draft_requant_w2ch.npz` | `DFLARE_DRAFT_CACHE` |
 | Model-specific prompt states | `~/.cache/mlir-air/dflash/qwen3_4b_dflare/benchmark-npu-v1` | Make: `BENCHMARK_BUNDLE` |
-| Compiled programs | `build/` (B16), `build_b8/` (B8) | Make: `BUILD_DIR` |
+| Compiled programs | `build/` (B16), `build_b8/` (B8), `build_b24/` (B24) | Make: `BUILD_DIR` |
 
 `DFLASH_CACHE_DIR` changes the packed-weight root. `DFLARE_DRAFT_SNAPSHOT` can
 point to a local copy of the pinned drafter.

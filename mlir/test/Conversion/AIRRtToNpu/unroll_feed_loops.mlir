@@ -644,3 +644,53 @@ module {
     return
   }
 }
+
+// -----
+
+// The inner loop's count selects on the wave: no feed in the first wave, one
+// in the second. Once the wave loop is unrolled, the first wave's inner loop
+// runs no trip; it goes, and the second wave's feed is the only one.
+
+// CHECK-LABEL: aie.runtime_sequence @none_in_first_wave
+// CHECK-NOT: scf.for
+// CHECK: aie.dma_bd(%arg0 : memref<128xi32> offset = 64 len = 64
+// CHECK-NOT: aie.dma_bd
+
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @none_in_first_wave(%arg0: memref<128xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %feed = arith.constant 4 : i32
+    scf.for %w = %c0 to %c2 step %c1 {
+      %p = airrt.segment_load "seg" : i64
+      %wi = arith.index_cast %w : index to i64
+      %base = arith.muli %wi, %c64_i64 : i64
+      %first = arith.cmpi eq, %w, %c0 : index
+      %n = arith.select %first, %c0, %c1 : index
+      scf.for %k = %c0 to %n step %c1 {
+        %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %base], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<128xi32>) : !airrt.event
+        airrt.wait_all %f
+      }
+      %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+      airrt.wait_all {"air.launch_end"}
+    }
+    return
+  }
+}

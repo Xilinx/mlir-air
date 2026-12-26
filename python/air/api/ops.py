@@ -86,6 +86,7 @@ __all__ = [
     "rsqrt",
     "Lut",
     "linear_approx",
+    "lookup",
     "sigmoid",
     "silu",
     "gelu",
@@ -1215,24 +1216,34 @@ def _dominates_here(expr):
     connects back to the DSL. Re-materialising there is correct and cheap: the
     arms are constants, so the second switch is pure and identical.
     """
-    from air.ir import InsertionPoint
+    from air.ir import Block, InsertionPoint
 
     leaves = [leaf for leaf in expr.leaves() if leaf.value is not None]
     if not leaves:
         return True
-    here = InsertionPoint.current.block
+    ip = InsertionPoint.current
     for leaf in leaves:
         owner = leaf.value.owner
-        block = owner if hasattr(owner, "operations") else owner.parent
-        if block is None:
-            continue
-        seen, cursor = False, here
-        while cursor is not None:
+        # A block argument's owner is its block; an op result's is the op.
+        if isinstance(owner, Block):
+            block, defn = owner, None
+        else:
+            defn = owner.operation
+            block = defn.block
+        # Walk up from the insertion point. `anchor` is where it sits in
+        # `cursor`: the op it inserts before (None for the block's end), then
+        # each op whose region holds it. The value dominates if its block is
+        # reached and it is defined before the anchor: a region may be filled
+        # after ops that follow its op, as `otherwise()` is.
+        cursor, anchor, seen = ip.block, ip.ref_operation, False
+        while True:
             if cursor == block:
-                seen = True
+                seen = defn is None or anchor is None or defn.is_before_in_block(anchor)
                 break
-            parent = cursor.owner  # the op the block belongs to
-            cursor = parent.parent.block if parent is not None else None
+            op = cursor.owner.operation
+            if op.parent is None:  # top level: nothing above
+                break
+            cursor, anchor = op.block, op
         if not seen:
             return False
     return True
@@ -1474,16 +1485,44 @@ def rsqrt(x):
 
 
 class Lut:
-    """A piecewise-linear table for :func:`linear_approx`.
+    """A piecewise-linear table for :func:`linear_approx`, or with
+    ``dtype=bf16`` a table of entries for :func:`lookup`.
 
     ``words`` are the table ``aie::lut<4, float, bfloat16>`` takes, four f32
     words per segment in its parallel-lookup layout; ``step_bits`` is the
-    segment width's exponent and ``bias`` the segment of ``x = 0``. Each core
-    that reads the table holds two copies of it, so that the lookup can read
-    both at once.
+    segment width's exponent and ``bias`` the segment of ``x = 0``. A bf16
+    table's ``words`` are its entries, a power of two of them, and
+    ``step_bits`` the right shift of an index. Each core that reads the table
+    holds two copies of it, so that the lookup can read both at once.
     """
 
-    def __init__(self, words, step_bits, bias, name="lut"):
+    def __init__(self, words, step_bits, bias=0, name="lut", dtype=None):
+        from .types import bf16
+
+        self.dtype = dtype
+        if dtype is bf16:
+            n = len(words)
+            if n < 16 or n & (n - 1):
+                raise ValueError(
+                    f"air.api.ops.Lut of bf16 needs a power of two of entries, "
+                    f"at least 16, got {n}"
+                )
+            if bias:
+                raise ValueError("air.api.ops.Lut of bf16 entries takes no bias")
+            if not 0 <= step_bits < 16:
+                raise ValueError(
+                    f"air.api.ops.Lut step_bits {step_bits} is not a shift of "
+                    f"a 16-bit index"
+                )
+            self.words, self.step_bits, self.bias = tuple(words), int(step_bits), 0
+            self.name = name
+            self._module, self._symbols = None, None
+            return
+        if dtype is not None:
+            raise TypeError(
+                f"air.api.ops.Lut holds f32 segments or bf16 entries, got "
+                f"{dtype.name}"
+            )
         words = tuple(float(w) for w in words)
         if not words or len(words) % 4:
             raise ValueError(
@@ -1517,14 +1556,21 @@ class Lut:
         module = active_trace().module
         if self._module is module:
             return self._symbols
-        f32 = F32Type.get()
-        n = len(self.words)
+        if self.dtype is None:
+            elt, words = F32Type.get(), np.array(self.words, dtype=np.float32)
+        else:
+            from air.ir import BF16Type
+            from ml_dtypes import bfloat16
+
+            # every 16 entries followed by a copy of them, as aie::lut<4>
+            # lays out 16-bit entries
+            e = np.array(self.words, dtype=bfloat16).reshape(-1, 1, 16)
+            elt, words = BF16Type.get(), np.concatenate([e, e], 1).reshape(-1)
+        n = len(words)
         ty = MemRefType.get(
-            [n], f32, memory_space=IntegerAttr.get(IntegerType.get_signless(32), 2)
+            [n], elt, memory_space=IntegerAttr.get(IntegerType.get_signless(32), 2)
         )
-        value = DenseElementsAttr.get(
-            np.array(self.words, dtype=np.float32), type=RankedTensorType.get([n], f32)
-        )
+        value = DenseElementsAttr.get(words, type=RankedTensorType.get([n], elt))
         taken = {
             op.attributes["sym_name"].value
             for op in module.body.operations
@@ -1552,19 +1598,55 @@ class Lut:
         return symbols
 
 
-def linear_approx(x, table):
-    """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16.
+def linear_approx(x, table, dtype=None):
+    """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16,
+    or with ``dtype=f32`` the lookup's f32 result itself.
 
-    Computes ``aie::to_vector<bfloat16>(aie::linear_approx(table).compute(x))``
-    with ``aievec.linear_approx``: 16 lanes at a time, npu2 only.
+    Computes ``aie::to_vector<T>(aie::linear_approx(table).compute(x))`` with
+    ``aievec.linear_approx``: 16 lanes at a time, npu2 only.
     """
+    from .types import bf16, f32
+
     if not isinstance(table, Lut):
         raise TypeError(
             f"air.api.ops.linear_approx needs an air.api.ops.Lut, got "
             f"{type(table).__name__}"
         )
+    if table.dtype is not None:
+        raise TypeError(
+            "air.api.ops.linear_approx needs a table of segments; a bf16 "
+            "ops.Lut is for ops.lookup"
+        )
+    if dtype not in (None, bf16, f32):
+        raise TypeError(
+            f"air.api.ops.linear_approx gives bf16 or f32, got {dtype.name}"
+        )
     expr = _unary("linear_approx", BufferExpr.coerce(x))
     expr.scalar = table
+    # an f32 result is an element type of its own, as a cast's is
+    expr.dtype = dtype if dtype is f32 else None
+    return expr
+
+
+def lookup(x, table, fixed_bits):
+    """``table``'s entry for each lane of bf16 ``x``: x scaled by
+    ``2^fixed_bits`` to an integer (rounded as the herd's rounding mode),
+    its low 16 bits shifted right by the table's ``step_bits``, the index
+    wrapping to the table.
+
+    Computes ``aie::parallel_lookup<uint16, aie::lut<4, bfloat16,
+    bfloat16>>`` on ``bfloat16_to_int(x, fixed_bits)`` with
+    ``aievec.parallel_lookup``: 16 lanes at a time, npu2 only.
+    """
+    from .types import bf16
+
+    if not isinstance(table, Lut) or table.dtype is not bf16:
+        raise TypeError(
+            f"air.api.ops.lookup needs an air.api.ops.Lut of bf16 entries, got "
+            f"{type(table).__name__}"
+        )
+    expr = _unary("lookup", BufferExpr.coerce(x))
+    expr.scalar = (table, int(fixed_bits))
     return expr
 
 
@@ -2410,8 +2492,11 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
     consecutive values. When ``src``'s tiles are not that, give ``staging``,
     an L1 buffer of ``src``'s type and at least 64 values per tile: the rows
     are gathered into it first. With ``transpose``, each tile is transposed
-    before it is converted (a block row is a column of the tile in ``src``);
-    the tiles are then always gathered, so ``staging`` is required. Returns a
+    before it is converted (a block row is a column of the tile in ``src``).
+    bf16 tiles in a buffer other than ``dst``'s are transposed in registers
+    (``aievec.to_bfp16 transpose``, written through the block-vector store
+    FIFO) and need no ``staging``; f32 tiles, or tiles in ``dst``'s own
+    buffer, are transposed while gathered into ``staging``. Returns a
     :class:`Token`.
     """
     from air.dialects import arith, vector
@@ -2493,6 +2578,17 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
         return v
 
     contiguous = same(sst[:-1], row_major(grid + rows, 8), grid + rows)
+
+    def backing(buf):  # a view_as view's memory is its base buffer's
+        return getattr(buf, "view_of", None) or buf
+
+    # aievec.to_bfp16 transposes 16-bit tiles only, and writing blocks before every row is read is safe only when
+    # src and dst are different buffers; anything else is transposed while gathered into staging.
+    if transpose and sbuf.dtype is bf16 and backing(sbuf) is not backing(dbuf):
+        _encode_bfp16_transposed(
+            sbuf, sbase, sst, grid, rows, dbuf, dbase, const, address, row_major
+        )
+        return Token()
     if contiguous and not transpose:
         tmem, tbase = _flat_memref(sbuf), sbase
     else:
@@ -2500,7 +2596,8 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
             raise ValueError(
                 "air.api.ops.encode_bfp16: "
                 + (
-                    "transpose= gathers the tiles"
+                    "transpose= of f32 tiles, or of tiles in dst's own buffer, "
+                    "gathers them"
                     if transpose
                     else "src's tiles are not 64 consecutive values each"
                 )
@@ -2515,9 +2612,6 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
                     else type(staging).__name__
                 )
             )
-
-        def backing(buf):  # a view_as view's memory is its base buffer's
-            return getattr(buf, "view_of", None) or buf
 
         if backing(staging) is backing(sbuf):
             raise ValueError(
@@ -2595,6 +2689,78 @@ def encode_bfp16(src, dst, staging=None, transpose=False):
         attributes={"blocks": IntegerAttr.get(i64, ntiles)},
     )
     return Token()
+
+
+def _encode_bfp16_transposed(
+    sbuf, sbase, sst, grid, rows, dbuf, dbase, const, address, row_major
+):
+    """encode_bfp16(transpose=True): each tile's 8 rows read into registers,
+    converted transposed by aievec.to_bfp16 and written as the next block of
+    a one-block store stream at its place in ``dbuf``."""
+    from air.dialects import arith, vector
+    from air.dialects.scf import ForOp, yield_
+    from air.ir import (
+        AffineMap,
+        InsertionPoint,
+        IntegerType,
+        MemRefType,
+        Operation,
+        Type,
+        VectorType,
+    )
+    from .types import bfp16ebs8
+
+    smem, dmem = _flat_memref(sbuf), _flat_memref(dbuf)
+    ety = MemRefType(smem.type).element_type
+    pad = arith.ConstantOp(ety, 0.0).result
+    flat1 = AffineMap.get_minor_identity(1, 1)
+    row_ty, tile_ty = VectorType.get([8], ety), VectorType.get([8, 8], ety)
+    ptr = Type.parse("!llvm.ptr")
+    state = VectorType.get([32], IntegerType.get_signless(32))
+    i32 = IntegerType.get_signless(32)
+    block_strides = row_major(grid, bfp16ebs8.block_bytes)
+    row_index = [
+        [(r // row_major(rows, 1)[d]) % rows[d] for d in range(len(rows))]
+        for r in range(8)
+    ]
+
+    def walk(level, terms, at):
+        if level < len(grid):
+            loop = ForOp(const(0), const(grid[level]), const(1))
+            with InsertionPoint(loop.body):
+                iv = loop.induction_variable
+                walk(
+                    level + 1,
+                    terms + [(iv, sst[level])],
+                    at + [(iv, block_strides[level])],
+                )
+                yield_([])
+            return
+        tile = vector.broadcast(tile_ty, pad)
+        for r, ri in enumerate(row_index):
+            off = sum(i * st for i, st in zip(ri, sst[len(grid) : -1]))
+            rv = vector.transfer_read(
+                row_ty,
+                smem,
+                [address(sbase, terms + [(const(1), off)])],
+                flat1,
+                pad,
+                [True],
+            )
+            tile = vector.insert(rv, tile, [], [r])
+        mant, exp = _to_bfp16(tile, transpose=True)
+        st = Operation.create(
+            "aievec.fifo_start",
+            results=[ptr, state, i32],
+            operands=[dmem, address(dbase, at)],
+        )
+        Operation.create(
+            "aievec.fifo_st_push_bfp16",
+            results=[ptr, state, i32],
+            operands=[*st.results, mant, exp],
+        )
+
+    walk(0, [], [])
 
 
 class _Shaped:

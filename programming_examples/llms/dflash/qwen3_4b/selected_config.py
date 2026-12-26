@@ -1,12 +1,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The selected B8 and B16 NPU configurations delivered by this example."""
+"""The selected B8, B16 and B24 NPU configurations delivered by this example."""
 
 from __future__ import annotations
 
 from dataclasses import asdict
 
-from target_config import TargetConfig
+from target_config import PROJECTION_SCHEDULES, TargetConfig
 
 CAPACITY = 4096
 BATCH = 8
@@ -20,7 +20,7 @@ def selected_config(role: str, block_size: int = BATCH) -> TargetConfig:
     return TargetConfig(
         role=role,
         batch=block_size,
-        projection_schedule="2x2" if block_size == 16 else "groups",
+        projection_schedule=PROJECTION_SCHEDULES[block_size],
         capacity=CAPACITY,
         layers=TARGET_LAYERS if role == "target" else DRAFT_LAYERS,
         causal=role == "target",

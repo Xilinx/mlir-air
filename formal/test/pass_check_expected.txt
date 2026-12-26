@@ -1,0 +1,229 @@
+# Verdicts of formal/test/pass_check.py; regenerate with --update.
+air-dependency-canonicalize after air-dependency: access_overlap#0 @byte_view: same order
+air-dependency-canonicalize after air-dependency: access_overlap#0 @function_arguments: same order
+air-dependency-canonicalize after air-dependency: access_overlap#0 @pattern_offsets: same order
+air-dependency-canonicalize after air-dependency: access_overlap#0 @redundant_deps: same order
+air-dependency-canonicalize after air-dependency: access_through_view#0 @f: same order
+air-dependency-canonicalize after air-dependency: access_through_view#1 @f: same order
+air-dependency-canonicalize after air-dependency: affine_if#0 @affine_if_1: same order
+air-dependency-canonicalize after air-dependency: air_channel#0: refused: error: @func0: more than 20000 event instances; the program is too large to instantiate
+air-dependency-canonicalize after air-dependency: air_channel#1 @func1: same order
+air-dependency-canonicalize after air-dependency: air_channel#2 @func2: same order
+air-dependency-canonicalize after air-dependency: air_channel#3 @func2: same order
+air-dependency-canonicalize after air-dependency: air_hierarchy#0 @foo: same order
+air-dependency-canonicalize after air-dependency: air_hierarchy#0 @herd_reads_reshaped_arg: same order
+air-dependency-canonicalize after air-dependency: air_hierarchy#0 @herds_with_unused_args: same order
+air-dependency-canonicalize after air-dependency: air_hierarchy#0 @sequential_herds_same_buffer: same order
+air-dependency-canonicalize after air-dependency: air_launch_dma_memcpy_nd#0 @memcpy_nd: same order
+air-dependency-canonicalize after air-dependency: air_partition_dma_memcpy_nd#0 @memcpy_nd: same order
+air-dependency-canonicalize after air-dependency: async_input#0: refused: error: @async_input: 'scf.if' (iteration [0, 0, 0]): the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize after air-dependency: async_input#1 @direct_yield: same order
+air-dependency-canonicalize after air-dependency: async_input#2 @multi_op_execute: same order
+air-dependency-canonicalize after air-dependency: async_input_order#0 @conflicts: same order
+air-dependency-canonicalize after air-dependency: async_input_order#0 @mixed_carried: same order
+air-dependency-canonicalize after air-dependency: async_input_order#0 @mixed_loop: same order
+air-dependency-canonicalize after air-dependency: async_input_order#0 @results: same order
+air-dependency-canonicalize after air-dependency: async_loop_input#0 @f: same order
+air-dependency-canonicalize after air-dependency: branch_incoming_tokens#0: refused: error: @scf_if: 'scf.if': the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize after air-dependency: branch_yields_token_error: air-opt failed
+air-dependency-canonicalize after air-dependency: branch_yields_value#0 @affine_if_value: same order
+air-dependency-canonicalize after air-dependency: branch_yields_value#0 @index_switch_value: same order
+air-dependency-canonicalize after air-dependency: branch_yields_value#0 @scf_if_value: same order
+air-dependency-canonicalize after air-dependency: channel_drain_hierarchy#0 @f: same order
+air-dependency-canonicalize after air-dependency: channel_fifo_after_loop#0 @after_loop: same order
+air-dependency-canonicalize after air-dependency: channel_fifo_after_loop#1 @after_loop_nest: same order
+air-dependency-canonicalize after air-dependency: channel_fifo_order: air-opt failed
+air-dependency-canonicalize after air-dependency: channel_fifo_order_loop#0 @put_before_loop: same order
+air-dependency-canonicalize after air-dependency: channel_fifo_order_one_trip_parallel#0 @one_trip_nests: same order
+air-dependency-canonicalize after air-dependency: channel_transfer_needs_copy: air-opt failed
+air-dependency-canonicalize after air-dependency: channel_transfer_same_buffer#0 @same_place: same order
+air-dependency-canonicalize after air-dependency: channel_transfer_same_buffer#1 @same_place_local: same order
+air-dependency-canonicalize after air-dependency: channel_transfer_same_buffer#2 @same_place_view: same order
+air-dependency-canonicalize after air-dependency: channel_transfer_same_buffer_unplaced: air-opt failed
+air-dependency-canonicalize after air-dependency: channel_unpaired#0 @same_channel_different_depths: same order
+air-dependency-canonicalize after air-dependency: channel_unpaired_launch_folded#0: refused: error: @folded_launch_put: scf.for (iteration [0, 0]): a loop bound is not known (does it depend on an argument? pass --args)
+air-dependency-canonicalize after air-dependency: dma_memcpy_nd#0 @memcpy_nd: same order
+air-dependency-canonicalize after air-dependency: execute_result_in_bare_op#0: refused: error: @device_bound: control flow on values events compute (D59) is supported by races, run and outcome only
+air-dependency-canonicalize after air-dependency: full_buffer_write_subregion_read#0 @full_buffer_write_subregion_read: same order
+air-dependency-canonicalize after air-dependency: func_call#0 @generic: same order
+air-dependency-canonicalize after air-dependency: hierarchy_arg_reshape_view#0 @collapse: same order
+air-dependency-canonicalize after air-dependency: hierarchy_arg_reshape_view#1 @expand: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#0 @f: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @div: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @nest: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @nest_disjoint: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#1 @wrap: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#1: refused: error: @huge: more than 20000 event instances; the program is too large to instantiate
+air-dependency-canonicalize after air-dependency: host_read_after_drain#2 @shapes: same order
+air-dependency-canonicalize after air-dependency: host_read_after_drain#3 @stride_nesting: same order
+air-dependency-canonicalize after air-dependency: linalg_generic#0 @generic: same order
+air-dependency-canonicalize after air-dependency: loop_tokens#0 @nested_loop_offsets: same order
+air-dependency-canonicalize after air-dependency: loop_tokens#0: refused: error: @branch_in_loop: 'scf.if' (iteration [0]): the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize after air-dependency: many_branches_one_buffer#0: refused: error: @f: 'scf.if' (iteration [0, 0]): the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize after air-dependency: matmul_nd#0 @forward: same order
+air-dependency-canonicalize after air-dependency: matmul_parallel#0: refused: error: @forward: more than 20000 event instances; the program is too large to instantiate
+air-dependency-canonicalize after air-dependency: matmul_parallel_with_L2#0: refused: error: @forward: more than 20000 event instances; the program is too large to instantiate
+air-dependency-canonicalize after air-dependency: memref_extract_strided_metadata#0 @extract_strided_metadata: same order
+air-dependency-canonicalize after air-dependency: memref_reshape#0 @forward: same order
+air-dependency-canonicalize after air-dependency: memref_store#0 @memref_store_in_herd: same order
+air-dependency-canonicalize after air-dependency: nested_execute_error: air-opt failed
+air-dependency-canonicalize after air-dependency: overlapping_war_waw#0 @waw_overlapping: same order
+air-dependency-canonicalize after air-dependency: overlapping_war_waw#1 @war_overlapping: same order
+air-dependency-canonicalize after air-dependency: overlapping_war_waw#2 @waw_disjoint: same order
+air-dependency-canonicalize after air-dependency: parallel_herds#0: refused: error: @forward: more than 20000 event instances; the program is too large to instantiate
+air-dependency-canonicalize after air-dependency: partial_memref#0 @partial_memref: same order
+air-dependency-canonicalize after air-dependency: preserve_disable_ping_pong_attr#0 @preserve_disable_ping_pong_scf_for: same order
+air-dependency-canonicalize after air-dependency: preserve_disable_ping_pong_attr#0 @preserve_disable_ping_pong_scf_parallel: same order
+air-dependency-canonicalize after air-dependency: preserve_loop_annotation#0 @preserve_loop_annotation_scf_for: same order
+air-dependency-canonicalize after air-dependency: preserve_loop_annotation#0 @preserve_loop_annotation_scf_parallel: same order
+air-dependency-canonicalize after air-dependency: reshape_dependency#0 @forward: same order
+air-dependency-canonicalize after air-dependency: scf_for#0 @func0: same order
+air-dependency-canonicalize after air-dependency: scf_for#0 @func1: same order
+air-dependency-canonicalize after air-dependency: scf_for#0 @func2: same order
+air-dependency-canonicalize after air-dependency: scf_for_branch_iter_arg#0 @branch_in_loop: same order
+air-dependency-canonicalize after air-dependency: scf_for_branch_iter_arg#0 @loop_in_branch_in_loop: same order
+air-dependency-canonicalize after air-dependency: scf_for_unsigned_and_attrs#0: refused: error: @unsigned_loop: scf.for: a loop bound is not known (does it depend on an argument? pass --args)
+air-dependency-canonicalize after air-dependency: scf_if#0 @scf_if: same order
+air-dependency-canonicalize after air-dependency: scf_if_channel_in_loop#0 @channel_in_scf_if_loop: same order
+air-dependency-canonicalize after air-dependency: scf_if_consumer_order#0: refused: error: @consumer_after_if: 'scf.if' (iteration [0, 0]): the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize after air-dependency: scf_if_no_else#0 @scf_if_no_else: same order
+air-dependency-canonicalize after air-dependency: scf_if_no_else_with_call#0 @scf_if_no_else_with_call: same order
+air-dependency-canonicalize after air-dependency: tensor_linalg_generic#0: refused: error: @tensor_linalg_materialize: 'tensor.empty' (iteration [0, 0]): 'tensor.empty' is not supported in a function body
+air-dependency-canonicalize after air-dependency: two_layer#0 @forward: same order
+air-dependency-canonicalize after air-dependency: unsupported_branch_op: air-opt failed
+air-dependency-canonicalize: affine_if#0 @affine_if_1: same order
+air-dependency-canonicalize: branch_holding_loop#0: refused: error: @loop_in_branch: 'scf.if' (iteration [0, 0]): the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize: branch_loop_guarantee#0: refused: error: @branch_one_region: 'scf.if': the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize: branch_token_position#0: refused: error: @two_tokens: 'scf.if': the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize: broadcast_dma#0: refused: error: @matmul: more than 20000 event instances; the program is too large to instantiate
+air-dependency-canonicalize: core_stream_ends#0: refused: error: @f: 'air.channel.stream_get' (iteration [0, 0, 0, 0]): 'air.channel.stream_get' is not supported in a function body
+air-dependency-canonicalize: fixture_air_execute#0 @air_execute_0: same order
+air-dependency-canonicalize: fixture_air_wait_async#0 @wait: same order
+air-dependency-canonicalize: fixture_prune_redundant_edges: air-opt failed
+air-dependency-canonicalize: herd_dep_retrace#0 @herd_dep_retrace: adds order
+air-dependency-canonicalize: herd_retrace_read_only_arg#0 @herd_retrace_two_buffers: same order
+air-dependency-canonicalize: hierarchy_orderings#0 @func0: same order
+air-dependency-canonicalize: hierarchy_orderings#1 @func1: same order
+air-dependency-canonicalize: hierarchy_orderings#2 @func2: same order
+air-dependency-canonicalize: hierarchy_orderings#3 @func3: same order
+air-dependency-canonicalize: hierarchy_view_retrace#0 @dealloc_after_herd_reading_view: same order
+air-dependency-canonicalize: hierarchy_view_retrace#1 @herd_after_herd_through_views: same order
+air-dependency-canonicalize: hierarchy_view_retrace#2 @sibling_subview_not_followed: same order
+air-dependency-canonicalize: loop_in_execute_vertex#0: refused: error: @execute_then_loop_in_execute: air.execute: 'scf.for' uses a token as a value
+air-dependency-canonicalize: multi_op_execute#0 @two_ops: same order
+air-dependency-canonicalize: multi_op_execute#1 @reads_result: same order
+air-dependency-canonicalize: multi_op_execute#2: refused: error: @loop_in_execute: air.execute: 'scf.for' uses a token as a value
+air-dependency-canonicalize: non_token_operands#0: refused: error: @index_switch_non_token_result: 'scf.index_switch': the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize: non_token_operands#1 @scf_for_non_token_iter_arg: same order
+air-dependency-canonicalize: prune_redundant_edges#0 @foo: same order
+air-dependency-canonicalize: renumber#0 @foo: same order
+air-dependency-canonicalize: scf_if#0 @scf_if_token_elevation: same order
+air-dependency-canonicalize: scf_if_results#0: refused: error: @scf_if_with_results: 'scf.if': the branch condition is not known before running (a branch on a runtime value is not supported)
+air-dependency-canonicalize: scf_index_switch#0 @index_switch_token_elevation: same order
+air-dependency: access_overlap#0 @byte_view: async fragment
+air-dependency: access_overlap#0 @function_arguments: async fragment
+air-dependency: access_overlap#0 @pattern_offsets: async fragment
+air-dependency: access_overlap#0 @redundant_deps: async fragment
+air-dependency: access_through_view#0 @f: fragment
+air-dependency: access_through_view#1 @f: fragment
+air-dependency: affine_if#0 @affine_if_1: ok
+air-dependency: air_channel#0: no function
+air-dependency: air_channel#1 @func1: fragment
+air-dependency: air_channel#2 @func2: async bad
+air-dependency: air_channel#3 @func2: async fragment
+air-dependency: air_hierarchy#0 @foo: ok
+air-dependency: air_hierarchy#0 @herd_reads_reshaped_arg: ok
+air-dependency: air_hierarchy#0 @herds_with_unused_args: ok
+air-dependency: air_hierarchy#0 @sequential_herds_same_buffer: ok
+air-dependency: air_launch_dma_memcpy_nd#0 @memcpy_nd: ok
+air-dependency: air_partition_dma_memcpy_nd#0 @memcpy_nd: ok
+air-dependency: async_input#0 @async_input: async bad
+air-dependency: async_input#1 @direct_yield: async bad
+air-dependency: async_input#2 @multi_op_execute: async fragment
+air-dependency: async_input_order#0 @conflicts: async bad
+air-dependency: async_input_order#0 @mixed_carried: async bad
+air-dependency: async_input_order#0 @mixed_loop: async bad
+air-dependency: async_input_order#0 @results: async bad
+air-dependency: async_loop_input#0 @f: async bad
+air-dependency: branch_incoming_tokens#0 @affine_if: async bad
+air-dependency: branch_incoming_tokens#0 @index_switch: async bad
+air-dependency: branch_incoming_tokens#0 @scf_if: async bad
+air-dependency: branch_yields_token_error: air-opt failed
+air-dependency: branch_yields_value#0 @affine_if_value: inherited
+air-dependency: branch_yields_value#0 @index_switch_value: inherited
+air-dependency: branch_yields_value#0 @scf_if_value: inherited
+air-dependency: channel_drain_hierarchy#0 @f: ok
+air-dependency: channel_fifo_after_loop#0 @after_loop: fragment
+air-dependency: channel_fifo_after_loop#1 @after_loop_nest: fragment
+air-dependency: channel_fifo_order: air-opt failed
+air-dependency: channel_fifo_order_loop#0 @put_before_loop: fragment
+air-dependency: channel_fifo_order_one_trip_parallel#0 @one_trip_nests: fragment
+air-dependency: channel_transfer_needs_copy: air-opt failed
+air-dependency: channel_transfer_same_buffer#0 @same_place: ok
+air-dependency: channel_transfer_same_buffer#1 @same_place_local: ok
+air-dependency: channel_transfer_same_buffer#2 @same_place_view: ok
+air-dependency: channel_transfer_same_buffer_unplaced: air-opt failed
+air-dependency: channel_unpaired#0 @same_channel_different_depths: async bad
+air-dependency: channel_unpaired_launch_folded#0 @folded_launch_put: async bad
+air-dependency: dma_memcpy_nd#0 @memcpy_nd: ok
+air-dependency: execute_result_in_bare_op#0 @device_bound: ok
+air-dependency: execute_result_in_bare_op#0 @device_bound_direct: ok
+air-dependency: execute_result_in_bare_op#0 @device_condition: ok
+air-dependency: full_buffer_write_subregion_read#0 @full_buffer_write_subregion_read: fragment
+air-dependency: func_call#0 @generic: ok
+air-dependency: hierarchy_arg_reshape_view#0 @collapse: ok
+air-dependency: hierarchy_arg_reshape_view#1 @expand: ok
+air-dependency: host_read_after_drain#0 @f: fragment
+air-dependency: host_read_after_drain#1 @div: fragment
+air-dependency: host_read_after_drain#1 @l2: fragment
+air-dependency: host_read_after_drain#1 @nest: fragment
+air-dependency: host_read_after_drain#1 @nest_disjoint: fragment
+air-dependency: host_read_after_drain#1 @runtime: fragment
+air-dependency: host_read_after_drain#1 @wrap: fragment
+air-dependency: host_read_after_drain#2 @shapes: fragment
+air-dependency: host_read_after_drain#3 @stride_nesting: fragment
+air-dependency: linalg_generic#0 @generic: ok
+air-dependency: loop_tokens#0 @branch_in_loop: async fragment
+air-dependency: loop_tokens#0 @input_execute_in_loop: async ok
+air-dependency: loop_tokens#0 @input_loop_init: async bad
+air-dependency: loop_tokens#0 @local_buffer: async fragment
+air-dependency: loop_tokens#0 @nested_loop_offsets: async fragment
+air-dependency: loop_tokens#0 @value_in_loop: async ok
+air-dependency: many_branches_one_buffer#0 @f: fragment
+air-dependency: matmul_nd#0 @forward: ok
+air-dependency: matmul_parallel#0: no function
+air-dependency: matmul_parallel_with_L2#0: no function
+air-dependency: memref_extract_strided_metadata#0 @extract_strided_metadata: ok
+air-dependency: memref_reshape#0 @forward: inherited
+air-dependency: memref_store#0 @memref_store_in_herd: ok
+air-dependency: nested_execute_error: air-opt failed
+air-dependency: overlapping_war_waw#0 @waw_overlapping: ok
+air-dependency: overlapping_war_waw#1 @war_overlapping: ok
+air-dependency: overlapping_war_waw#2 @waw_disjoint: ok
+air-dependency: parallel_herds#0: no function
+air-dependency: partial_memref#0 @partial_memref: ok
+air-dependency: preserve_disable_ping_pong_attr#0 @preserve_disable_ping_pong_scf_for: ok
+air-dependency: preserve_disable_ping_pong_attr#0 @preserve_disable_ping_pong_scf_parallel: ok
+air-dependency: preserve_loop_annotation#0 @preserve_loop_annotation_scf_for: ok
+air-dependency: preserve_loop_annotation#0 @preserve_loop_annotation_scf_parallel: ok
+air-dependency: reshape_dependency#0 @forward: ok
+air-dependency: scf_for#0 @func0: ok
+air-dependency: scf_for#0 @func1: ok
+air-dependency: scf_for#0 @func2: ok
+air-dependency: scf_for_branch_iter_arg#0 @branch_in_loop: ok
+air-dependency: scf_for_branch_iter_arg#0 @loop_in_branch_in_loop: ok
+air-dependency: scf_for_unsigned_and_attrs#0 @signed_loop: ok
+air-dependency: scf_for_unsigned_and_attrs#0 @unsigned_loop: ok
+air-dependency: scf_for_unsigned_and_attrs#0 @unsigned_loop_with_iter_arg: ok
+air-dependency: scf_for_unsigned_and_attrs#0: with 0: REFUSED: error: @unsigned_loop: scf.for: a step of 0 is not supported
+air-dependency: scf_if#0 @scf_if: ok
+air-dependency: scf_if_channel_in_loop#0 @channel_in_scf_if_loop: fragment
+air-dependency: scf_if_consumer_order#0 @consecutive_ifs: ok
+air-dependency: scf_if_consumer_order#0 @consumer_after_if: ok
+air-dependency: scf_if_consumer_order#0 @copy_in_if: ok
+air-dependency: scf_if_consumer_order#0 @nested_if: ok
+air-dependency: scf_if_no_else#0 @scf_if_no_else: ok
+air-dependency: scf_if_no_else_with_call#0 @scf_if_no_else_with_call: ok
+air-dependency: tensor_linalg_generic#0: REFUSED: error: @tensor_linalg_materialize: 'tensor.empty' (iteration [0, 0]): 'tensor.empty' is not supported in a function body
+air-dependency: two_layer#0 @forward: ok
+air-dependency: unsupported_branch_op: air-opt failed

@@ -26,9 +26,6 @@ compare = q36_common.compare
 SIZES = [f"-DMOE_N_EXPERTS={W.N_EXPERTS}", f"-DMOE_I={W.I_EXP}"]
 
 
-def compile_kernel(name, extra=(), engine=False):
+def compile_kernel(name, extra=()):
     """Qwen3.6's kernels/<name>.cc -> ./<name>.o at this model's sizes."""
-    extra = [*SIZES, *extra]
-    if engine:
-        extra.append("-DMODEL_TYPE=QWEN3_CODER_30B_A3B")
-    q36_common.compile_kernel(name, extra, engine)
+    q36_common.compile_kernel(name, [*SIZES, *extra])

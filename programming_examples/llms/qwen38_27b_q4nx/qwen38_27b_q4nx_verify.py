@@ -60,11 +60,14 @@ import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
+from air_examples.llms.shared.gdn import prep as GP  # noqa: E402
 from rms_core import rms_apply, rms_inv  # noqa: E402
 from rope import rope_weights  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
@@ -104,24 +107,6 @@ def build_module(waves, maxl):
     nl, ng = pw * waves, ngw * waves
     assert maxl % 16 == 0
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    conv2 = k_("gdn_prep2", "gdn_conv_cache2", [i32])
-    l2n_t = k_("gdn_prep2", "gdn_l2norm_t", [i32, i32, i32])
-    pack_t = k_("gdn_prep2", "gdn_pack_t", [i32, i32])
-    ab_zero2 = k_("gdn_prep2", "ab_zero2")
-    ab_mvm2 = k_("gdn_prep2", "ab_mvm2", [i32, i32, i32])
-    ab_act2 = k_("gdn_prep2", "ab_activate2")
-    z_rd2 = k_("gate2", "z_round2", [i32, i32])
-    dn = k_("gate2", "dn_norm_rhv")
-    gsilu = k_("gate2", "gate_silu_tz", [i32, i32])
-    gsig = k_("gate2", "gate_sigmoid_tz", [i32, i32])
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    o_nat = k_("attn_kv_q36", "o_natural")
 
     arr = M2.TwoTokenArray(
         q4k.step2,
@@ -340,25 +325,30 @@ def build_module(waves, maxl):
                             out_ch.put(x)
 
                     # ---- alpha / beta, both tokens
-                    with herd("ab", G.AB_AT) as h:
+                    with herd("ab", G.AB_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
                             x = air.alloc([2 * D], bf16, scope=p)
-                            adt = air.alloc([4 * NV], bf16, scope=p)
+                            adt = air.alloc([8 * NV], i8, scope=p, vector=64)
                             blk = air.alloc([CB * RB], bf16, scope=p)
                             ab = air.alloc([4 * NV], f32, scope=p)
+                            xs = air.alloc([16], bf16, scope=p, vector=16)
                             for j in wave_loop(pw):
                                 to_ab.get(x)
                                 ab_w.get(blk)
-                                adt[:] = blk[0 : 4 * NV]
-                                ab_zero2(ab)
+                                GP.adt_bytes(adt, blk)
+                                MR.router_zero(ab)
                                 for rb in air.sequential(0, G.NRB_AB):
                                     for cb in air.sequential(0, NCB_X):
                                         ab_w.get(blk)
-                                        ab_mvm2(blk, x, ab, rb, cb, D)
-                                ab_act2(ab, adt)
+                                        # token 0, then token 1: x [2][D], ab [2][2 NV]
+                                        MR.router_mvm(blk, x, ab, xs, rb, cb)
+                                        MR.router_mvm(
+                                            blk, x, ab, xs, rb + G.NRB_AB, cb + NCB_X
+                                        )
+                                GP.ab_activate(ab, adt)
                                 if dbg_ch is not None:
                                     dbg_ch.put(x)
                                 if dbg_v is not None:
@@ -367,19 +357,21 @@ def build_module(waves, maxl):
                                     ab_sh[:] = ab[:]
 
                     # ---- conv (GDN layers), both tokens
-                    with herd("conv", G.CONV_AT) as h:
+                    with herd("conv", G.CONV_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([rnd], bf16, scope=p)
-                            hx_ = air.alloc([7 * HD], bf16, scope=p)
-                            ho = air.alloc([3 * HD], bf16, scope=p)
-                            cv = air.alloc([2 * QKV_G], bf16, scope=p)
+                            u = air.alloc([rnd], bf16, scope=p, vector=16)
+                            hx_ = air.alloc([7 * HD], bf16, scope=p, vector=16)
+                            ho = air.alloc([3 * HD], bf16, scope=p, vector=16)
+                            cv = air.alloc([2 * QKV_G], bf16, scope=p, vector=16)
                             ab = air.alloc([4 * NV], f32, scope=p)
-                            kq = [
-                                air.alloc([3 * SLOT], bf16, scope=p) for _ in range(2)
-                            ]
+                            sf, a0, a1, st = (
+                                air.alloc([16], f32, scope=p, vector=16)
+                                for _ in range(4)
+                            )
+                            kq = [air.alloc([6 * SLOT], i8, scope=p) for _ in range(2)]
                             for _j in wave_loop(ngw):
                                 for lo, hi, norm in (
                                     (0, G.CONV_Q, 1),
@@ -391,15 +383,22 @@ def build_module(waves, maxl):
                                         for k in range(4):
                                             c = rd * 4 + k
                                             cw_in.get(hx_)
-                                            conv2(hx_, u, cv, ho, c)
+                                            GP.gdn_conv_cache2(hx_, u, cv, ho, sf, c)
                                             cw_out.put(ho)
                                             if norm is not None:
                                                 for t in range(2):
-                                                    l2n_t(cv, c, norm, t)
+                                                    GP.gdn_l2norm(
+                                                        cv,
+                                                        a0,
+                                                        a1,
+                                                        st,
+                                                        c + t * NCH,
+                                                        norm,
+                                                    )
                                 ab[:] = ab_sh[:]
                                 for hh in air.sequential(0, NV):
                                     for t in range(2):
-                                        pack_t(cv, ab, kq[t], hh, t)
+                                        GP.gdn_pack_t(cv, ab, kq[t], hh, t)
                                         kvq_ch.put(kq[t], indices=[0])
 
                     # ---- the recurrence column: token 0 from si into s1, token
@@ -441,20 +440,22 @@ def build_module(waves, maxl):
                         step_core(r)
 
                     # ---- gate: each token's mixer output gated into z
-                    with herd("gate", G.GATE_AT) as h:
+                    with herd("gate", G.GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([rnd], bf16, scope=p)
-                            z = air.alloc([2 * DQ], bf16, scope=p)
-                            wn = air.alloc([HD], bf16, scope=p)
-                            o = air.alloc([DQ], bf16, scope=p)
-                            on = air.alloc([DQ], bf16, scope=p)
+                            u = air.alloc([rnd], bf16, scope=p, vector=16)
+                            z = air.alloc([2 * DQ], bf16, scope=p, vector=16)
+                            wn = air.alloc([HD], bf16, scope=p, vector=16)
+                            o = air.alloc([DQ], bf16, scope=p, vector=16)
+                            on = air.alloc([DQ], bf16, scope=p, vector=16)
+                            acc = air.alloc([16], f32, scope=p, vector=16)
+                            st = air.alloc([16], f32, scope=p, vector=16)
                             for j in wave_loop(pw):
                                 for jj in air.sequential(0, G.RG_Z):
                                     arr.out_y.get(u, indices=[0, GATE])
-                                    z_rd2(z, u, jj, DQ)
+                                    GG.z_round2(z, u, jj)
                                 for t in range(2):
                                     for r in range(R):
                                         o_in.get(o[r * NV * 32 : (r + 1) * NV * 32])
@@ -462,11 +463,11 @@ def build_module(waves, maxl):
                                     # the norm in every layer (unused in an
                                     # attention layer): wn used only in a
                                     # branch would never be handed back
-                                    dn(on, o, wn)
+                                    GG.dn_norm_rhv(on, o, wn, acc, st)
                                     with air.ops.branch(j < ngw):
-                                        gsilu(z, on, DQ, t)
+                                        GG.gate_silu_tz(z, on, t)
                                     with air.ops.branch(j >= ngw):
-                                        gsig(z, o, DQ, t)
+                                        GG.gate_sigmoid_tz(z, o, t)
                                 to_asm.put(z)
                                 if dbg_z is not None:
                                     dbg_z.put(z)
@@ -538,7 +539,7 @@ def build_module(waves, maxl):
                     ]
 
                     def unit(c, col, row):
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
@@ -562,13 +563,10 @@ def build_module(waves, maxl):
                                 ]
                                 kb = air.alloc([A.BLK], bf16, scope=p)
                                 mm = [
-                                    [air.alloc([16], bf16, scope=p) for _ in range(2)]
+                                    [AT.running_max(p) for _ in range(2)]
                                     for _ in range(KPU)
                                 ]
-                                cc = [
-                                    [air.alloc([8], f32, scope=p) for _ in range(2)]
-                                    for _ in range(KPU)
-                                ]
+                                sc = AT.scratch(p, DH, QHP, QR, "qk")
                                 for t in range(2):
                                     for hd in range(NCU * KPU):
                                         mine = hd // KPU == c
@@ -578,35 +576,39 @@ def build_module(waves, maxl):
                                     for kk in range(KPU):
                                         k_cu.get(kb, indices=[c])
                                         for t in range(2):
-                                            qk(
+                                            AT.qk_blk(
                                                 q[kk][t],
                                                 kb,
                                                 mm[kk][t],
-                                                cc[kk][t],
                                                 s_blk[c][kk][t],
                                                 b,
                                                 Lp.as_index() - 1 + t,
+                                                sc,
                                             )
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([A.BLK], bf16, scope=p)
-                                yy = [
-                                    [
-                                        air.alloc([QHP * DH], f32, scope=p)
-                                        for _ in range(2)
-                                    ]
+                                # four calls each: one body for program memory,
+                                # and a smaller rescale copy for L1
+                                sc = AT.scratch(
+                                    p,
+                                    DH,
+                                    QHP,
+                                    QR,
+                                    "kv",
+                                    outline=True,
+                                    rescale_lanes=256,
+                                )
+                                st = [
+                                    [AT.kv_state(p, sc) for _ in range(2)]
                                     for _ in range(KPU)
                                 ]
-                                ll = [
-                                    [air.alloc([16], f32, scope=p) for _ in range(2)]
-                                    for _ in range(KPU)
-                                ]
-                                o = air.alloc([QR * DH], bf16, scope=p)
-                                on = air.alloc([QR * DH], bf16, scope=p)
+                                yy = [[y for y, _ in r] for r in st]
+                                ll = [[l for _, l in r] for r in st]
                                 ou = air.alloc([2 * UO], bf16, scope=p)
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
@@ -615,20 +617,21 @@ def build_module(waves, maxl):
                                         # one key shorter, and its call
                                         # zeroes that key's value in vb
                                         for t in (1, 0):
-                                            kv(
+                                            AT.kv_blk(
                                                 s_blk[c][kk][t],
                                                 vb,
                                                 yy[kk][t],
                                                 ll[kk][t],
                                                 b,
                                                 Lp.as_index() - 1 + t,
+                                                sc,
                                             )
                                 for t in range(2):
                                     for kk in range(KPU):
-                                        fin(yy[kk][t], ll[kk][t], o)
-                                        o_nat(on, o)
                                         o0 = (kk * 2 + t) * QR * DH
-                                        ou[o0 : o0 + QR * DH] = on[:]
+                                        AT.kv_fin_natural(
+                                            yy[kk][t], ll[kk][t], ou, sc, o0
+                                        )
                                 # [KV head][token][QR x DH]: KV head kk on
                                 # og_p[2 c + kk], as a step core's [token][n]
                                 # (one run: a strided put's rows are too long
@@ -745,11 +748,7 @@ def layer_weights2(w, l):
 
 
 def compile_all(maxl):
-    """Kernels and the verify ELF (one wave), here."""
-    for k in ("gdn_prep2", "gate2"):
-        common.compile_kernel(k)
-    for k in ("attn_qk", "attn_kv_q36"):
-        common.compile_kernel(k, engine=True)
+    """The verify ELF (one wave), here."""
     art = XRTBackend(instance_name="verify", output_format="elf").compile(
         build_module(1, maxl)
     )

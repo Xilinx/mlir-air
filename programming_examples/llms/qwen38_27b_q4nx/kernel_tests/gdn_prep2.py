@@ -5,12 +5,15 @@
 # the conv core takes them (qwen38_27b_q4nx_verify.py): the conv of each
 # 128-channel chunk from the cache [x0, x1, x2] and the two tokens' rows of a
 # two-token round, q/k l2-normalized, alpha / beta of both tokens, packed per
-# value head and token. Each token against the float64 reference. alpha /
-# beta come from the host here (the verify pass computes them on another
-# core, with ab_mvm2 / ab_activate2: ab_mvm / ab_activate on each token).
+# value head and token (shared/gdn/prep.py). Each token against the float64
+# reference. alpha / beta come from the host here (the verify pass computes
+# them on another core).
 import argparse
 import os
+import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -21,8 +24,14 @@ from ml_dtypes import bfloat16
 import common
 import qwen38_27b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32
+from air.api import bf16, f32, i8
 from air.backend.xrt import XRTBackend
+
+# llms/ is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.gdn import prep as GP  # noqa: E402
 
 # the element-wise atol, over max |want|, as gdn_prep.py's
 ATOL = 6e-2
@@ -37,9 +46,6 @@ RND = 1024  # a two-token round
 
 
 def build_module():
-    k_ = lambda n, s=(): air.extern(n, link_with="gdn_prep2.o", scalars=list(s))  # noqa
-    conv2, l2n_t = k_("gdn_conv_cache2", [i32]), k_("gdn_l2norm_t", [i32] * 3)
-    pack_t = k_("gdn_pack_t", [i32, i32])
     HX = air.tensor([NCH, 7 * HD], bf16)
     U = air.tensor([NRD, RND], bf16)
     ABT = air.tensor([4 * NV], f32)  # [token][alpha NV | beta NV], activated
@@ -61,19 +67,23 @@ def build_module():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="prep", shape=(1,)) as he:
+                    with air.herd(
+                        [range(1)], name="prep", shape=(1,), rounding_mode="downward"
+                    ) as he:
 
                         @he.body
                         def _(tx):
                             p = he.private()
-                            u = air.alloc([RND], bf16, scope=p)
-                            hx = air.alloc([7 * HD], bf16, scope=p)
-                            ho = air.alloc([3 * HD], bf16, scope=p)
-                            cv = air.alloc([2 * W.QKV], bf16, scope=p)
+                            u = air.alloc([RND], bf16, scope=p, vector=16)
+                            hx = air.alloc([7 * HD], bf16, scope=p, vector=16)
+                            ho = air.alloc([3 * HD], bf16, scope=p, vector=16)
+                            cv = air.alloc([2 * W.QKV], bf16, scope=p, vector=16)
                             ab = air.alloc([4 * NV], f32, scope=p)
-                            kq = [
-                                air.alloc([3 * SLOT], bf16, scope=p) for _ in range(2)
-                            ]
+                            sf, a0, a1, st = (
+                                air.alloc([16], f32, scope=p, vector=16)
+                                for _ in range(4)
+                            )
+                            kq = [air.alloc([6 * SLOT], i8, scope=p) for _ in range(2)]
                             for lo, hi, norm in (
                                 (0, CONV_Q, 1),
                                 (CONV_Q, CONV_K, 0),
@@ -84,15 +94,17 @@ def build_module():
                                     for k in range(4):
                                         c = rd * 4 + k
                                         b_in.get(hx)
-                                        conv2(hx, u, cv, ho, c)
+                                        GP.gdn_conv_cache2(hx, u, cv, ho, sf, c)
                                         ho_out.put(ho)
                                         if norm is not None:
                                             for t in range(2):
-                                                l2n_t(cv, c, norm, t)
+                                                GP.gdn_l2norm(
+                                                    cv, a0, a1, st, c + t * NCH, norm
+                                                )
                             ab_in.get(ab)
                             for h in air.sequential(0, NV):
                                 for t in range(2):
-                                    pack_t(cv, ab, kq[t], h, t)
+                                    GP.gdn_pack_t(cv, ab, kq[t], h, t)
                                     kvq_out.put(kq[t])
 
     return launch.build(target="npu2")
@@ -110,7 +122,6 @@ if __name__ == "__main__":
     ap.add_argument("--layer", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    common.compile_kernel("gdn_prep2")
     w = W.Qwen38Q4nx()
     rng = np.random.default_rng(a.seed)
     # five tokens' normed inputs: three earlier (the cache), then the two

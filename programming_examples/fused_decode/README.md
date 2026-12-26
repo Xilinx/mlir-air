@@ -41,6 +41,7 @@ device, and both are built by `make compile-decode`:
 | `proj_qmm_pack.py` | numpy Q4NX block packer + dequant reference |
 | `proj_core.py` | The projection cores' Q4 block GEMV, inline on their cores |
 | `decode_attn_ops.py` | The decode attention, inline on its cores |
+| `attn_natural.py` | The decode attention of OLMo2 and Phi-2 (K and V as [key][head][dim]) |
 | `kernels/` | model spec and kernel headers; `proj_qmm.cc` for the GPT-OSS MVM cores |
 | `models/` | model spec headers |
 | `q4_0_codec.py` | HF safetensors reader, Q4_0 quantizer and vectorized cascade packer, shared by the Q4_0 models |

@@ -9,6 +9,7 @@ Flash attention:
   fa2_resc_asm    O = O * r per row, in place
   fa2_merge_asm   O = O * fc + Op * fl per row (two partial results of a cascade), in place
   fa2_mask_asm    the causal mask of a diagonal score block
+  fa2_maskw_asm   the sliding window's mask of a score block a window behind the diagonal
   fa2_pk_asm      the finished O as the O GEMM's packed bfp16 A
   fa2_zero8k_asm  8 KB of zeros
   fa2_init_asm    the row-sum table
@@ -1646,10 +1647,14 @@ def sim_init(bundles):
     )
 
 
-def mask_ops():
+def mask_ops(window=False):
     """fa2_mask_asm(s): the diagonal score block masked for causal attention, in place: s is [qb][cb] 8 x 8 bf16
     tiles; the tiles past the diagonal (cb > qb) and the values past the diagonal of each diagonal tile become
     LOWEST, the most negative bf16, which exp2 turns into 0. p0 walks the diagonal tiles' loads, p1 the stores.
+
+    With window (fa2_maskw_asm): the block of keys exactly a window behind the queries' block, where query r keeps
+    key c only if c > r: the tiles before the diagonal (cb < qb) and the values on and before the diagonal of each
+    diagonal tile become LOWEST -- the complement of the causal mask.
     """
 
     def signed(v):
@@ -1672,28 +1677,37 @@ def mask_ops():
             v -= d
         return out
 
+    # vsel lane bits (1: LOWEST) of a diagonal tile's rows 0-3 and 4-7: causal masks c > r, the window c <= r
+    m_lo, m_hi = 0xF0F8FCFE, 0x0080C0E0
+    if window:
+        m_lo, m_hi = ~m_lo & 0xFFFFFFFF, ~m_hi & 0xFFFFFFFF
     low = "x0"
     ops = [
         movxm("r0", 0xFF7F),
         vbcst16(low, "r0"),
-        movxm("r16", signed(0xF0F8FCFE)),
-        movxm("r17", 0x0080C0E0),
+        movxm("r16", signed(m_lo)),
+        movxm("r17", signed(m_hi)),
     ]
     for qb in range(8):
         lo, hi = ("x2", "x3") if qb % 2 == 0 else ("x4", "x5")
         mlo, mhi = ("x6", "x7") if qb % 2 == 0 else ("x8", "x9")
+        if window:
+            for _ in range(qb):  # the tiles before the diagonal
+                ops += [vst_x(low, "p1"), vst_x(low, "p1")]
         ops += [vldb_x(lo, "p0"), vldb_x(hi, "p0")]
         ops += [vsel16(mlo, lo, low, "r16"), vsel16(mhi, hi, low, "r17")]
         ops += [vst_x(mlo, "p1"), vst_x(mhi, "p1")]
-        for _ in range(qb + 1, 8):
-            ops += [vst_x(low, "p1"), vst_x(low, "p1")]
+        if not window:
+            for _ in range(qb + 1, 8):
+                ops += [vst_x(low, "p1"), vst_x(low, "p1")]
         if qb < 7:
             ops += step("p0", 8 * 128)  # to the next diagonal tile: 9 tiles on, 1 read
-            ops += step("p1", (qb + 1) * 128)  # 8 - qb tiles written
+            # to the next row's first written tile: causal wrote 8 - qb tiles, the window qb + 1 of 8
+            ops += step("p1", (qb + 1) * 128 if not window else (7 - qb) * 128)
     return ops
 
 
-def sim_mask(bundles, seed=0):
+def sim_mask(bundles, seed=0, window=False):
     rng = np.random.default_rng(seed)
     S = bf16_round(rng.standard_normal(4096).astype(np.float32))
     mem = np.zeros(1 << 16, np.uint8)
@@ -1702,9 +1716,14 @@ def sim_mask(bundles, seed=0):
     sim.run2(bundles)
     want = S.reshape(8, 8, 8, 8).copy()  # [qb][cb][r][c]
     low = bytes_bf16(np.frombuffer(np.uint16(0xFF7F).tobytes(), np.uint8))[0]
+    above = np.arange(8)[None, :] > np.arange(8)[:, None]  # c > r
     for qb in range(8):
-        want[qb, qb + 1 :] = low
-        want[qb, qb][np.arange(8)[None, :] > np.arange(8)[:, None]] = low
+        if window:
+            want[qb, :qb] = low
+            want[qb, qb][~above] = low
+        else:
+            want[qb, qb + 1 :] = low
+            want[qb, qb][above] = low
     got = bytes_bf16(mem[0x1000 : 0x1000 + 8192])
     return (
         []
@@ -1919,6 +1938,7 @@ def kernels():
     # the 64 x 64 tile's SwiGLU: 4 k1 blocks, flat (as simulated: no hardware loop)
     out["swiglu64"] = (schedule(swiglu_ops(4)), None)
     out["mask"] = (schedule(mask_ops()), None)
+    out["maskw"] = (schedule(mask_ops(window=True)), None)
     return out
 
 
@@ -1969,6 +1989,7 @@ def main():
             ("casc", sim_casc(K["cput"][0], K["cget"][0])),
             ("init", sim_init(K["init"][0])),
             ("mask", sim_mask(K["mask"][0])),
+            ("maskw", sim_mask(K["maskw"][0], window=True)),
             ("swiglu", sim_swiglu(K["swiglu"][0])),
             ("swiglu64", sim_swiglu(K["swiglu64"][0], k1n=4)),
             ("pk", sim_pk(K["pk"][0])),
@@ -2126,6 +2147,7 @@ ARGS = {
         ],
     ),
     "fa2_mask_asm": (1, ["mov p1, p0"]),
+    "fa2_maskw_asm": (1, ["mov p1, p0"]),
     "fa2_smax_asm": (
         6,
         [
@@ -2166,6 +2188,7 @@ OBJ_KEYS = {
     "fa2_cget_asm": "cget",
     "fa2_init_asm": "init",
     "fa2_mask_asm": "mask",
+    "fa2_maskw_asm": "maskw",
     "swiglu_asm": "swiglu",
     "swiglu64_asm": "swiglu64",
     "fa2_pk_asm": "pk",
@@ -2183,6 +2206,7 @@ def asm_funcs(K, lines):
         ("fa2_cget_asm", 1, K["cget"][0], lines["cget"]),
         ("fa2_init_asm", 1, K["init"][0], lines["init"]),
         ("fa2_mask_asm", 2, K["mask"][0], lines["mask"]),
+        ("fa2_maskw_asm", 2, K["maskw"][0], lines["maskw"]),
         ("swiglu_asm", 5, K["swiglu"][0], lines["swiglu"]),
         ("swiglu64_asm", 5, K["swiglu64"][0], lines["swiglu64"]),
         ("fa2_pk_asm", 3, K["pk"][0], lines["pk"]),

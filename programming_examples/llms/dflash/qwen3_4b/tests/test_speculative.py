@@ -14,7 +14,7 @@ from common.speculative import accept_greedy
 
 class AcceptGreedyTests(unittest.TestCase):
     def test_every_rejection_point_remaining_budget_and_eos(self):
-        for batch in (8, 16):
+        for batch in (8, 16, 24):
             for accepted in range(batch):
                 # block[0] is the committed token; the target agrees with the
                 # drafts up to the first 99.

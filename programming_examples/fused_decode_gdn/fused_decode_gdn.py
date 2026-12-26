@@ -95,7 +95,6 @@ from ml_dtypes import bfloat16
 
 from air.ir import (
     BF16Type,
-    F32Type,
     IndexType,
     InsertionPoint,
     IntegerType,
@@ -181,7 +180,9 @@ _sys.path.insert(
 )
 
 import act_n
+import decode_attn_ops
 import gdn_mix
+import gdn_step
 import proj_pairs
 from proj_qmm_pack import (
     ROW_BLOCK,  # 32
@@ -1243,6 +1244,23 @@ COALESCE = 1
 # Core stack. At K=4096 (qwen3-8b) the seven K-wide L1 activation buffers leave
 # under 8 KiB, so that geometry lowers it; every other model keeps 10240.
 STACK_SIZE = MODEL["DECODE_STACK"]
+# The attention herd's inline code spills more than the kernels' deepest frame,
+# and its cores' L1 has room for it.
+ATTN_STACK_SIZE = max(STACK_SIZE, 10240)
+# The attention herd's arithmetic (decode_attn_ops), as the engine's kernels
+# had it: one kv head per CU, each block's product accumulated onto y,
+# scalar denominators in groups of four, e^x and the reciprocals looked up,
+# and o gated on a full-attention wave.
+ATTN_OPS = dict(
+    dh=DH,
+    kv=MODEL["KV_PER_CU"],
+    hg=Q_HEADS_PER_GROUP_PADDED,
+    heads=Q_HEADS_PER_GROUP,
+    scale=float(bfloat16(DH**-0.5)),
+    seeded=MODEL["KV_PER_CU"] == 1,
+    scalar_l=MODEL["KV_PER_CU"] == 1 and _GSEG == 4,
+    lut=True,
+)
 # The attention K and V memtile rings are decoupled (the reference mem_3_1:
 # separate k_mem_buffer / v_mem_buffer, filled by SEPARATE S2MM = inKV_K /
 # inKV_V), so the qk core's K supply is not lock-chained to the kv core's V
@@ -1688,7 +1706,7 @@ CONV_ST_BASE = KV_GROUP * KV_LAYER if HYBRID_MIXER else 0
 # of GDN_W words in DDR, the output the same layout:
 #   [reset | (X, 8 state units) x 4 heads | NOP]
 # X  = [q k v (384) | z (128) | b a (hi, lo) | . | hist (3 x 384) | taps |
-#       -exp(A_log), dt_bias | . | norm w]   (kernels/gdn_step.cc)
+#       -exp(A_log), dt_bias | . | norm w]   (gdn_step.py)
 # The token's output buffer is the next token's input buffer (the host swaps
 # the gdn_a / gdn_b arguments), so hist and the state stay device-resident.
 GDN_W = 4096
@@ -1841,7 +1859,6 @@ def build_module():
     @_lch.body
     def _build(_wave):
         bf16 = BF16Type.get()
-        f32 = F32Type.get()
         i32 = IntegerType.get_signless(32)
         idx_t = IndexType.get()
         l1 = IntegerAttr.get(T.i32(), MemorySpace.L1)
@@ -1876,31 +1893,9 @@ def build_module():
         convland_l1 = MemRefType.get(
             [CONV_LAND if CONV_MIXER else 1], bf16, memory_space=l1
         )
-        convo_l1 = MemRefType.get(
-            [CONV_DIM if CONV_MIXER else 1], bf16, memory_space=l1
-        )
-        # GDN: the conv tile's [GDN rows | sigmoid(gate)] and the herd's chunks
+        # GDN: the conv tile's [GDN rows | sigmoid(gate)]
         gdnxo_l1 = MemRefType.get([GDN_IN + CONV_DIM], bf16, memory_space=l1)
-        gchunk_l1 = MemRefType.get([GDN_W], bf16, memory_space=l1)
         gdnx_l1 = MemRefType.get([GDN_IN], bf16, memory_space=l1)
-        gdnx4_l1 = MemRefType.get([GDN_HPC * GDN_X_ROWS], bf16, memory_space=l1)
-        gdno_l1 = MemRefType.get([GDN_HPC * 128], bf16, memory_space=l1)
-        gctx_l1 = MemRefType.get([1024], bf16, memory_space=l1)
-        gfs_l1 = MemRefType.get([16], f32, memory_space=l1)
-        gst_l1 = MemRefType.get([16], i32, memory_space=l1)
-        # ATTN S3a flash-attn (1 CU; attn_iso proven shapes). DH=64, 8 Q heads,
-        # 2 KV heads per CU -> DQ=OSZ=512, DK=128, k/v block 16x128, scores 192.
-        aq_l1 = MemRefType.get([DQ_PADDED_PER_CU], bf16, memory_space=l1)  # q per CU
-        ak_l1 = MemRefType.get(
-            [16 * KVPC_DH], bf16, memory_space=l1
-        )  # k block 16xKVPC_DH
-        av_l1 = MemRefType.get(
-            [16 * KVPC_DH], bf16, memory_space=l1
-        )  # v block 16xKVPC_DH
-        as_l1 = MemRefType.get([SSZ_BLK], bf16, memory_space=l1)  # shared scores
-        ao_l1 = MemRefType.get([DQ_PADDED_PER_CU], bf16, memory_space=l1)  # o per CU
-        # HYBRID: this CU's slice of the ShortConv mixer output, landing in the kv
-        # core so it can take the place of the attention result on a conv layer.
         # KV block cache (attn_stream proven): SEPARATE K and V natural block
         # buffers [key16, kvh2, dh64] = 2048 each; memtile reorder -> pack_k/pack_v.
         ak_l2 = MemRefType.get([16 * KVPC_DH], bf16, memory_space=l2)
@@ -1956,18 +1951,10 @@ def build_module():
         # emit_c_interface=False: these are AIE core calls, not host entry
         # points, and the wrapper llvm.emit_c_interface asks for is dead weight
         # in the core ELF. The raw declarations never carried it.
-        def _kernel(name, sig, obj, merge=False):
+        def _kernel(name, sig, obj):
             return air_api.extern(
-                name,
-                signature=sig,
-                link_with=obj,
-                link_with_mode="merge" if merge else None,
-                emit_c_interface=False,
+                name, signature=sig, link_with=obj, emit_c_interface=False
             )
-
-        def _attn_kernel(name, sig, base):
-            """An attention kernel, merge-linked from LLVM IR into the core."""
-            return _kernel(name, sig, base + ".ll", merge=True)
 
         # The projection cores' block GEMV.
         def _acc_block(a_x, a_w, a_acc, scope, sums=None, at=0):
@@ -1986,41 +1973,6 @@ def build_module():
         # phi-2's GLU: glu_aie(hid, x, arm, slice), its own glu.o
         if MODEL.get("PARALLEL_RESIDUAL"):
             glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
-        if GDN:
-            # Qwen3.5's GDN herd (kernels/gdn_step.cc). OPERAND ORDER: the last
-            # memref of a call is the one AIR treats as written.
-            gdn_step = _kernel(
-                "gdn_step",
-                [gchunk_l1, gdnx4_l1, gdno_l1, gctx_l1, gfs_l1, gst_l1, gchunk_l1, i32],
-                "gdn_step.o",
-            )
-        # Multi-block (ATTN_L>1) flash-attention: reproducer model A. The block
-        # COMPUTE (attn_qk_blk/attn_kv_blk/attn_kv_fin) is proven (attn_iso PASS
-        # L=16..128); online-softmax state lives in L1 and persists across the
-        # in-core block loop (reset on blk==0 inside the kernels).
-        #   qk: m_state(16 bf16 running max) + c_state(8 f32)
-        #   kv: y_state(512 f32 accumulator) + l_state(16 f32 denominator)
-        m_l1 = MemRefType.get([16], bf16, memory_space=l1)
-        c_l1 = MemRefType.get([8], f32, memory_space=l1)
-        y_l1 = MemRefType.get([DQ_PADDED_PER_CU], f32, memory_space=l1)
-        lden_l1 = MemRefType.get([16], f32, memory_space=l1)
-        attn_qk_blk = _attn_kernel(
-            "attn_qk_blk", [aq_l1, ak_l1, m_l1, c_l1, as_l1, i32, i32], "attn_qk"
-        )
-        attn_kv_blk = _attn_kernel(
-            "attn_kv_blk", [as_l1, av_l1, y_l1, lden_l1, i32, i32], "attn_kv"
-        )
-        attn_kv_fin = _attn_kernel("attn_kv_fin", [y_l1, lden_l1, ao_l1], "attn_kv")
-        if MIX_TO_CU:
-            # Hybrid only: overwrite this CU's o with its slice of the ShortConv
-            # mixer output when the wave's arm says ShortConv. The pick has to
-            # happen in a CORE, not at the o-gather memtile: a memtile is segment
-            # scope and cannot see the arm, so it cannot select between two
-            # sources per wave.
-            conv_o_pass = _attn_kernel(
-                "conv_o_pass", [convo_l1, ao_l1, i32, i32], "attn_kv"
-            )
-
         # ---- channels ----
         # Declared eagerly: every endpoint here is still a raw air.channel.put /
         # .get naming the symbol by string, which air.api cannot see, so a
@@ -3974,7 +3926,7 @@ def build_module():
                         )
 
                     # ===== Gated DeltaNet herd: column 3, 4 cores =====
-                    # a chunk interpreter (kernels/gdn_step.cc): one get, one
+                    # a chunk interpreter (gdn_step.py): one get, one
                     # call, one put per chunk, two buffers in turn. GDN_CH
                     # chunks per decode wave; idle on the lm-head waves (no
                     # traffic is issued for them).
@@ -3982,8 +3934,8 @@ def build_module():
                         [range(1), range(4)],
                         name="gdn",
                         at=(GDN_PCOL, 2),
-                        link_with="gdn_step.o",
                         params=[air_api.rtp(_core_arm)],
+                        rounding_mode="to_nearest_even",
                     )
 
                     @_gdn_h.body
@@ -3995,44 +3947,30 @@ def build_module():
                         def _dec():
                             # two input and two output chunk buffers, used in
                             # turn
-                            g_in = [
-                                air_api.alloc([GDN_W], api_types.bf16, scope=_gp)
-                                for _ in range(2)
-                            ]
-                            g_out = [
-                                air_api.alloc([GDN_W], api_types.bf16, scope=_gp)
-                                for _ in range(2)
-                            ]
-                            g_ctx = air_api.alloc([1024], api_types.bf16, scope=_gp)
-                            g_fs = air_api.alloc([16], api_types.f32, scope=_gp)
-                            g_st = air_api.alloc([16], api_types.i32, scope=_gp)
-                            g_x = air_api.alloc(
-                                [GDN_HPC * GDN_X_ROWS], api_types.bf16, scope=_gp
-                            )
-                            g_o = air_api.alloc(
-                                [GDN_HPC * 128], api_types.bf16, scope=_gp
-                            )
-                            _core = arith.index_cast(i32, ty)
+                            def _buf(n, dtype, lanes):
+                                return air_api.alloc(
+                                    [n], dtype, scope=_gp, vector=lanes
+                                )
+
+                            g_in = [_buf(GDN_W, api_types.bf16, 32) for _ in range(2)]
+                            g_out = [_buf(GDN_W, api_types.bf16, 32) for _ in range(2)]
+                            g_ctx = gdn_step.ctx_alloc(_gp)
+                            g_fs = _buf(16, api_types.f32, 16)
+                            g_st = _buf(16, api_types.i32, 16)
+                            g_x = _buf(GDN_HPC * GDN_X_ROWS, api_types.bf16, 32)
+                            g_o = _buf(GDN_HPC * 128, api_types.bf16, 32)
+                            g_sc = gdn_step.Scratch(_gp)
                             _CH["gdnX2"].get(
                                 g_x[0 : GDN_HPC * GDN_X_ROWS], indices=[0, ty]
                             )
-                            # the core index and the wave's arm (the kernel
-                            # skips the delta rule on an attention wave, whose
-                            # chunks still move: the herd's dataflow is the
-                            # same on every decode wave)
-                            _carg = arith.addi(
-                                _core,
-                                arith.muli(
-                                    _arm,
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(i32, 16), None
-                                    ).result,
-                                ),
-                            )
+                            # the wave's arm (the step skips the delta rule on
+                            # an attention wave, whose chunks still move: the
+                            # herd's dataflow is the same on every decode wave)
+                            _wave = _cidx(arith.index_cast(idx_t, _arm))
                             for _it in air_api.sequential(GDN_CH // 2):
                                 for _p in range(2):
                                     _CH["gdnIn"].get(g_in[_p], indices=[0, ty])
-                                    gdn_step(
+                                    gdn_step.gdn_step(
                                         g_in[_p],
                                         g_x,
                                         g_o,
@@ -4040,12 +3978,15 @@ def build_module():
                                         g_fs,
                                         g_st,
                                         g_out[_p],
-                                        _carg,
+                                        _wave,
+                                        g_sc,
                                     )
                                     _CH["gdnOut"].put(g_out[_p], indices=[0, ty])
                             # the core's 4 heads' gated outputs, once per wave
                             _CH["gdnO"].put(g_o[0 : GDN_HPC * 128], indices=[ty])
                             for _b in g_in + g_out + [g_ctx, g_fs, g_st, g_x, g_o]:
+                                air_api.dealloc(_b)
+                            for _b in gdn_step.buffers(g_sc):
                                 air_api.dealloc(_b)
                             yield_([])
 
@@ -4145,9 +4086,9 @@ def build_module():
                         # ===== reproducer model A: online-softmax block loop
                         # over ATTN_ROUNDS=(L+15)/16 KV blocks. Per-CU state
                         # m/c (qk) and y/l (kv) persists across blocks (reset
-                        # on blk==0 in-kernel); attn_kv_fin normalizes after
-                        # the last block. Lh = RTP_L herd operand (kernel masks
-                        # the last partial block). Compute proven in attn_iso.
+                        # on the first block); kv_fin normalizes after the last
+                        # block. Lh = RTP_L herd operand (the last partial
+                        # block is masked).
                         L_c = (
                             _seg_L
                             if DYNSEQ_RTP
@@ -4306,8 +4247,17 @@ def build_module():
                                 [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
                             )
                             _CH["toAttnQ"].get(a_q, indices=[_c])
-                            a_m = air_api.alloc([16], api_types.bf16, scope=_ac)
-                            a_cc = air_api.alloc([8], api_types.f32, scope=_ac)
+                            # the running max
+                            a_m = air_api.alloc(
+                                [16], api_types.bf16, scope=_ac, vector=16
+                            )
+                            sc = decode_attn_ops.Scratch(
+                                _ac,
+                                **ATTN_OPS,
+                                window=_seg_win_rt is not None,
+                                role="qk",
+                            )
+                            rtp = _cidx(arith.index_cast(idx_t, Lh))
                             # RUNTIME-L block count = ceil(Lh/16) from the RTP-L herd
                             # block-arg (opaque region arg -> not const-folded -> stays a
                             # runtime scf.for bound; the AIE core loops per the RTP-L the
@@ -4324,22 +4274,34 @@ def build_module():
                                     [16 * KVPC_DH], api_types.bf16, scope=_ac
                                 )
                                 _CH["toK"].get(a_k, indices=[_c])
-                                blk_c = arith.index_cast(i32, _blk.materialize())
-                                attn_qk_blk(a_q, a_k, a_m, a_cc, sh, blk_c, Lh)
+                                decode_attn_ops.qk_blk(a_q, a_k, a_m, sh, _blk, rtp, sc)
                                 air_api.dealloc(a_k)
                             air_api.dealloc(a_q)
                             air_api.dealloc(a_m)
-                            air_api.dealloc(a_cc)
 
                         def _kv_body(sh, Lh, _c, _arm=None):
                             _ac = _attn_h.private()
                             a_y = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac
+                                [DQ_PADDED_PER_CU], api_types.f32, scope=_ac, vector=32
                             )
-                            a_l = air_api.alloc([16], api_types.f32, scope=_ac)
+                            # the denominator, [rows][8]
+                            a_l = air_api.alloc(
+                                [8 * Q_HEADS_PADDED_PER_CU],
+                                api_types.f32,
+                                scope=_ac,
+                                vector=32,
+                            )
                             a_o = air_api.alloc(
-                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac
+                                [DQ_PADDED_PER_CU], api_types.bf16, scope=_ac, vector=32
                             )
+                            sc = decode_attn_ops.Scratch(
+                                _ac,
+                                **ATTN_OPS,
+                                window=_seg_win_rt is not None,
+                                role="kv",
+                                gate=MIX_TO_CU,
+                            )
+                            rtp = _cidx(arith.index_cast(idx_t, Lh))
                             # RUNTIME-L block count = ceil(Lh/16) (see _qk_body). Core
                             # loops per RTP-L; matched by the shim readback push count.
                             _nblk_kv = _core_rounds(Lh)
@@ -4351,18 +4313,17 @@ def build_module():
                                     [16 * KVPC_DH], api_types.bf16, scope=_ac
                                 )
                                 _CH["toV"].get(a_v, indices=[_c])
-                                blk_c = arith.index_cast(i32, _blk.materialize())
-                                attn_kv_blk(sh, a_v, a_y, a_l, blk_c, Lh)
+                                decode_attn_ops.kv_blk(sh, a_v, a_y, a_l, _blk, rtp, sc)
                                 air_api.dealloc(a_v)
-                            attn_kv_fin(a_y, a_l, a_o)
+                            decode_attn_ops.kv_fin(a_y, a_l, a_o, sc)
                             if MIX_TO_CU:
                                 # Take the mixer's broadcast and, on a
-                                # ShortConv wave, overwrite o with this
-                                # CU's slice. The get is UNGATED to match
-                                # the mixer's ungated put; the pick is the
-                                # kernel's `arm != 1` early-out, which is
-                                # the reference's IS_ATTN and the only
-                                # layer-type branch left in a core.
+                                # Gated DeltaNet wave, overwrite o with this
+                                # CU's slice, or on an attention wave gate
+                                # o by it. The get is UNGATED to match the
+                                # mixer's ungated put; the pick is the arm,
+                                # which is the reference's IS_ATTN and the
+                                # only layer-type branch left in a core.
                                 a_mix = air_api.alloc(
                                     [CONV_DIM if CONV_MIXER else 1],
                                     api_types.bf16,
@@ -4374,13 +4335,12 @@ def build_module():
                                 # what makes air-to-aie keep all four
                                 # destinations on the one flow.
                                 _CH["mixToCU"].get(a_mix[0:CONV_DIM], indices=[0, _c])
-                                conv_o_pass(
+                                decode_attn_ops.conv_o(
                                     a_mix,
                                     a_o,
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(i32, _c), None
-                                    ).result,
-                                    _arm,
+                                    _c,
+                                    _cidx(arith.index_cast(idx_t, _arm)),
+                                    sc,
                                 )
                                 air_api.dealloc(a_mix)
 
@@ -4427,12 +4387,9 @@ def build_module():
                     # (cu2 rows2,3; cu3 rows4,5). Column by tx==0, pair by ty<2, role
                     # (qk=even/kv=odd) by exact ty==const -- every selector is a direct
                     # tile-IV guard so it folds per-tile at clone. Each CU's score buffer
-                    # is shared only across its 2 vertically-adjacent cores (qk writes via
-                    # attn_qk_blk, kv reads via attn_kv_blk; Gate-1 strict-subset infers
-                    # the cross-core RAW from the opaque calls). Per-core link files derive
-                    # from the kernel func each core calls (attn_qk.ll on qk rows,
-                    # attn_kv.ll on kv rows) -- no herd link_with. gate-off index_switch on
-                    # the per-wave arm keeps vocab idle. This is the attn floor: cols 3,4
+                    # is shared only across its 2 vertically-adjacent cores (qk writes
+                    # it, kv reads it). gate-off index_switch on the per-wave arm keeps
+                    # vocab idle. This is the attn floor: cols 3,4
                     # are one contiguous block, so 8 -> 1.
                     _sh = [t[0] for t in _cus]
                     _Lc = _cus[0][3]
@@ -4501,6 +4458,8 @@ def build_module():
                             at=(ATTN_CU_LOC[0][0], 2),
                             params=[air_api.rtp(_Lc), air_api.rtp(_core_arm)]
                             + _win_params,
+                            rounding_mode="to_nearest_even",
+                            stack_size=ATTN_STACK_SIZE,
                         )
 
                         @_attn_h.body
@@ -4566,6 +4525,8 @@ def build_module():
                             name="attn_blk",
                             at=(ATTN_CU_LOC[0][0], 2),
                             params=[air_api.rtp(_Lc)] + _win_params,
+                            rounding_mode="to_nearest_even",
+                            stack_size=ATTN_STACK_SIZE,
                         )
 
                         @_attn_h.body

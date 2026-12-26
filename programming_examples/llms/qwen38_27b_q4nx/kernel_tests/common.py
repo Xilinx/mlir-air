@@ -29,29 +29,10 @@ from air_examples.llms.shared.kernel_check import (  # noqa: E402,F401
     compile_kernel as _compile,
 )
 
-GDN_ENGINE = EXAMPLE.parents[1] / "fused_decode_gdn"
 
-
-def compile_kernel(name, extra=(), engine=False):
-    """kernels/<name>.cc -> ./<name>.o with Peano. engine=True compiles a
-    kernel of fused_decode_gdn's (attention), or one of ours that
-    includes it, with that engine's flags and headers: -O1 for attention,
-    -O2 for the rest."""
-    # an engine kernel, unless this model has its own file of that name
-    local = KERNELS / f"{name}.cc"
-    if not local.exists() and (Q36_KERNELS / local.name).exists():
-        local = Q36_KERNELS / local.name
-    src = local if local.exists() or not engine else GDN_ENGINE / "kernels" / local.name
-    opt = "-O2"
-    if engine:
-        opt = "-O1" if name.startswith("attn") else "-O2"
-        extra = [
-            "-Wno-empty-body",
-            "-DMODEL_TYPE=QWEN3_8_27B",
-            "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
-            "-DDECODE_ROUND_NEAREST",
-            f"-I{GDN_ENGINE / 'kernels'}",
-            f"-I{GDN_ENGINE / 'models'}",
-            *extra,
-        ]
-    _compile(src, f"{name}.o", [*MODEL_FLAGS, *extra], [KERNELS, Q36_KERNELS], opt)
+def compile_kernel(name, extra=()):
+    """kernels/<name>.cc, else Qwen3.6's, -> ./<name>.o with Peano."""
+    src = KERNELS / f"{name}.cc"
+    if not src.exists():
+        src = Q36_KERNELS / src.name
+    _compile(src, f"{name}.o", [*MODEL_FLAGS, *extra], [KERNELS, Q36_KERNELS], "-O2")

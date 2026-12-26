@@ -7,7 +7,7 @@ with the mmul; B2 has too few tokens for that and takes a gemv."""
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32, i4, i16
+from air.api.types import bf16, bfp16ebs8, f32, i4, i16
 
 ROWS, COLS = 32, 256
 
@@ -52,12 +52,19 @@ def dequant(blk, s):
 
 
 def contract(x, s, acc, batch):
-    """acc += x @ block^T, x as [k/8][token][8]: four accumulator blocks per
-    K loop, so B16 takes the row tiles two at a time."""
+    """acc += x @ block^T, x as [k/8][token][8], or as bfp16ebs8 blocks
+    [k/8][token group]. A K loop keeps at most four accumulator blocks live:
+    B16 takes the row tiles two at a time, B24 one at a time."""
     groups = batch // 8
-    loops = groups  # each K loop: 4 // groups row tiles x groups token groups
+    loops = groups if (ROWS // 8) % groups == 0 else ROWS // 8
+    if x.dtype == bfp16ebs8:
+        a = x.reshape(COLS // 8, groups).broadcast_to(loops, COLS // 8, groups)
+    else:
+        a = x.reshape(COLS // 8, groups, 8, 8).broadcast_to(
+            loops, COLS // 8, groups, 8, 8
+        )
     ops.dot(
-        x.reshape(COLS // 8, groups, 8, 8).broadcast_to(loops, COLS // 8, groups, 8, 8),
+        a,
         s.w.reshape(loops, 4 // loops, COLS // 8, 8, 8),
         acc=acc.reshape(loops, 4 // loops, groups, 8, 8),
         inline=True,

@@ -48,13 +48,13 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 import attn_layer as A  # noqa: E402
-import common  # noqa: E402
 import gdn_layer as G  # noqa: E402
 import moe_block  # noqa: E402
 import qwen36_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
 from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
@@ -88,35 +88,7 @@ def build_module(waves, maxl):
     nl, ng = pw * waves, ngw * waves
     assert maxl % 16 == 0
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     step, flush = q4k.step, q4k.flush
-    conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
-    l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
-    pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
-    ab_act = k_("gdn_prep", "ab_activate")
-    z_rd = k_("gate", "z_round", [i32])
-    dn = k_("gate", "dn_norm_rhv")
-    gsilu = k_("gate", "gate_silu", [i32])
-    gsig = k_("gate", "gate_sigmoid", [i32])
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    o_nat = k_("attn_kv_q36", "o_natural")
-    K = types.SimpleNamespace(
-        ab_zero=ab_zero,
-        ab_mvm=ab_mvm,
-        ab_act=ab_act,
-        conv_k=conv_k,
-        l2n=l2n,
-        pack=pack,
-        z_rd=z_rd,
-        dn=dn,
-        gsilu=gsilu,
-        gsig=gsig,
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -273,10 +245,10 @@ def build_module(waves, maxl):
                             x, blk, lg, logits, to_ab, ab_w, xs, G.NRB_R, NCB_X
                         )
 
-                    GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w), K, router)
+                    GD.ab_core(pw, ngw, G, ab_sh, (to_ab, ab_w), router)
 
                     # ---- conv (GDN layers)
-                    GD.conv_core(arr, ngw, G, ab_sh, (cw_in, cw_out, kvq_ch), K, CONV)
+                    GD.conv_core(arr, ngw, G, ab_sh, (cw_in, cw_out, kvq_ch), CONV)
 
                     # ---- the recurrence column (GDN layers); outputs passed
                     # down the column through shared L1
@@ -324,7 +296,7 @@ def build_module(waves, maxl):
                         step_core(r)
 
                     # ---- gate: DeltaNet norm and SiLU gate, or sigmoid gate
-                    GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, G, DQ, (o_in, to_asm), GATE)
 
                     # ---- RoPE (attention layers)
                     with herd("rope", ROPE_AT, rounding_mode="to_nearest_even") as h:
@@ -388,40 +360,38 @@ def build_module(waves, maxl):
                     o_q1 = air.alloc([QH * DH], bf16, scope=seg.shared())  # qk1 -> kv0
 
                     def unit(c, col, row):
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
                                 p = hq.private()
                                 q = air.alloc([QH * DH], bf16, scope=p)
                                 kb = air.alloc([A.BLK], bf16, scope=p)
-                                mm = air.alloc([16], bf16, scope=p)
-                                cc = air.alloc([8], f32, scope=p)
+                                mm = AT.running_max(p)
+                                sc = AT.scratch(p, DH, QH, QH, "qk")
                                 q[:] = qsh[c][:]
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
-                                    qk(q, kb, mm, cc, s_blk[c], b, Lp)
+                                    AT.qk_blk(q, kb, mm, s_blk[c], b, Lp, sc)
                                 if c == 1:
                                     o_q1[:] = o_k1[:]
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([A.BLK], bf16, scope=p)
-                                yy = air.alloc([QH * DH], f32, scope=p)
-                                ll = air.alloc([16], f32, scope=p)
-                                o = air.alloc([QH * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QH, QH, "kv")
+                                yy, ll = AT.kv_state(p, sc)
                                 on = air.alloc([QH * DH], bf16, scope=p)
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 q_bc.get(qf, indices=[c])
                                 qsh[c][:] = qf[c * QH * DH : (c + 1) * QH * DH]
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
-                                    kv(s_blk[c], vb, yy, ll, b, Lp)
-                                fin(yy, ll, o)
-                                o_nat(on, o)
+                                    AT.kv_blk(s_blk[c], vb, yy, ll, b, Lp, sc)
+                                AT.kv_fin_natural(yy, ll, on, sc)
                                 if c == 1:
                                     o_k1[:] = on[:]
                                 else:
@@ -654,14 +624,9 @@ class Q36Decoder(DL.Decoder):
 
 
 def compile_all(waves, maxl):
-    """Kernels, the layers' ELF here and the LM head's in lm/."""
+    """The layers' ELF here and the LM head's in lm/."""
     import lm_head as LM
 
-    for k in ("gate", "gdn_prep"):
-        common.compile_kernel(k)
-    common.compile_kernel("attn_qk", engine=True)
-    # skip the rescale of a block that moves no running max
-    common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
     art = XRTBackend(instance_name="decode", output_format="elf").compile(
         build_module(waves, maxl)
     )

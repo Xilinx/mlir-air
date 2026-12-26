@@ -1,0 +1,5 @@
+# formal/ has no C or C++. lake-manifest.json is written by Lake, not formatted by hand.
+---
+Language: Json
+DisableFormat: true
+...

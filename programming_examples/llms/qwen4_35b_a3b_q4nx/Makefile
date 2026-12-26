@@ -55,8 +55,10 @@ KERNEL_TESTS := \
 	"mvm.py --tensor lm_head --rows 4096" "mvm.py --tensor gate_exps --rows 1024" \
 	"mvm.py --tensor idx_q" "mvm.py --tensor idx_k" "mvm.py --tensor ple_key" \
 	"mvm.py --tensor ple_value" \
-	"q36_reuse.py gdn_prep --layer 0" "q36_reuse.py gdn_prep --layer 37" \
-	"q36_reuse.py gdn_decode" "q36_reuse.py gate" "q36_reuse.py router --layer 0" \
+	"q36_reuse.py gdn_prep --layer 0 --cc=-DDECODE_F32_ACT" \
+	"q36_reuse.py gdn_prep --layer 37 --cc=-DDECODE_F32_ACT" \
+	"q36_reuse.py gdn_decode" "q36_reuse.py gate --cc=-DDECODE_F32_ACT" \
+	"q36_reuse.py router --layer 0" \
 	"q36_reuse.py router --layer 21" \
 	"hcore.py" "hcore.py --layer 38 --mixer hc_ffn" \
 	"host_attn.py" "host_attn.py --L 1025" \

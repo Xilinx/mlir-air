@@ -52,7 +52,14 @@ for _p in (str(_LLAMA1B), str(_THIS_DIR)):
 # are forked below to swap seq-first FA -> head-first FA.
 from llama32_1b_prefill import (  # noqa: E402,F401
     preload_prefill_weights,
+    _bfp16_layer,
+    _bfp16_layer_args,
+    _built_bfp16_layer,
+    _compile_bfp16_layer,
+    _compile_bfp16_offn,
+    _run_bfp16_layer,
     _o_ffn_run_backend,
+    _run_bfp16_offn,
     _rms_gemms_rope_run_backend,
     _rms_scratch_specs,
 )
@@ -107,6 +114,12 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=False, rope_dim=None):
     print(f"Compiling prefill kernels (seq_len={seq_len}, Llama-3.2-3B)...")
     print(f"{'='*60}\n")
 
+    # the whole layer as one bfp16 kernel; its RoPE rotates every column (not rope_dim of them)
+    if rope_dim is None and _bfp16_layer(config, seq_len, cpu_attn):
+        _compile_bfp16_layer(cache, config, seq_len)
+        cache._save_manifest()
+        return
+
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_gemms_rope_multi import (
         rms_gemms_rope_gemm_specs,
@@ -149,9 +162,10 @@ def compile_all_kernels(cache, config, seq_len, cpu_attn=False, rope_dim=None):
         "instance_name": "o_ffn",
         "runtime_loop_tiling_sizes": [2, 2],
     }
-    cache.compile_and_cache(
-        "o_ffn", build_o_ffn_module(seq_len, emb_dim, hidden_dim), o_ffn_backend
-    )
+    if not _compile_bfp16_offn(cache, config, seq_len):
+        cache.compile_and_cache(
+            "o_ffn", build_o_ffn_module(seq_len, emb_dim, hidden_dim), o_ffn_backend
+        )
 
     # 3. Flash Attention (head_dim=128). Skip if using CPU fallback.
     if not cpu_attn:
@@ -209,6 +223,16 @@ def run_transformer_block(
     kv_dim = n_kv_heads * head_dim
 
     intermediates = {}
+
+    bfp16 = _built_bfp16_layer(cache, config, seq_len, cpu_attn, rope_lut_bf16)
+    if bfp16:
+        args = getattr(cache, "_prefill_args", {})
+        cache._prefill_args = args
+        if f"bfp16_L{layer_idx}" not in args:
+            args[f"bfp16_L{layer_idx}"] = _bfp16_layer_args(
+                bfp16, layer_weights, rope_lut_bf16, config
+            )
+        return _run_bfp16_layer(cache, bfp16, x_bf16, layer_idx, intermediates)
 
     # A resident speculative pair can stream one layer at a time without
     # retaining every layer's host scratch. Device BO reuse is independent.
@@ -296,6 +320,12 @@ def run_transformer_block(
     intermediates["attn_out"] = attn_out
 
     # 8-15. O GEMM + Residual Add + FFN [8-launch multi-launch ELF]
+    output_bf16 = _run_bfp16_offn(
+        cache, config, layer_weights, attn_out, x_bf16, layer_idx, _arg_cache
+    )
+    if output_bf16 is not None:
+        intermediates["ffn_out"] = output_bf16
+        return output_bf16, intermediates
     _offn_key = f"o_ffn_L{layer_idx}"
     if _offn_key not in _arg_cache:
         offn_args = [

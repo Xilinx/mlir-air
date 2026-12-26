@@ -1,0 +1,145 @@
+module {
+  // Each iteration writes buf[0] after the previous one: the token chain orders them,
+  // for every %n.
+  func.func @chain(%buf: memref<16xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %t0 = air.wait_all async
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %t1 = air.execute [%t] {
+        %v = arith.constant 7 : i32
+        memref.store %v, %buf[%c0] : memref<16xi32>
+      }
+      scf.yield %t1 : !air.async.token
+    }
+    return
+  }
+  // Every iteration waits only for %t0 and writes buf[0]: iterations are not ordered.
+  func.func @unordered(%buf: memref<16xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %t0 = air.wait_all async
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %t1 = air.execute [%t0] {
+        %v = arith.constant 7 : i32
+        memref.store %v, %buf[%c0] : memref<16xi32>
+      }
+      scf.yield %t : !air.async.token
+    }
+    return
+  }
+  // Iteration %i of a parallel loop writes out[%i]: disjoint for every %n.
+  func.func @tiles(%out: memref<64xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    scf.parallel (%i) = (%c0) to (%n) step (%c1) {
+      %v = arith.index_cast %i : index to i32
+      memref.store %v, %out[%i] : memref<64xi32>
+      scf.reduce
+    }
+    return
+  }
+  // Every iteration of a parallel loop writes out[0].
+  func.func @tiles_same(%out: memref<64xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    scf.parallel (%i) = (%c0) to (%n) step (%c1) {
+      %v = arith.index_cast %i : index to i32
+      memref.store %v, %out[%c0] : memref<64xi32>
+      scf.reduce
+    }
+    return
+  }
+  // A known trip count too large to instantiate: the same chain.
+  func.func @big(%buf: memref<16xi32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %big = arith.constant 100000 : index
+    %t0 = air.wait_all async
+    %r = scf.for %i = %c0 to %big step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %t1 = air.execute [%t] {
+        %v = arith.constant 7 : i32
+        memref.store %v, %buf[%c0] : memref<16xi32>
+      }
+      scf.yield %t1 : !air.async.token
+    }
+    return
+  }
+  // Nested loops: the outer loop's token runs through the inner one, so each inner loop starts
+  // after the previous outer iteration's last inner iteration (`Rel.wrap`); every copy is
+  // ordered.
+  func.func @nest_wrap(%a: memref<64xi32>, %b: memref<64xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %t0 = air.wait_all async
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %r2 = scf.for %j = %c0 to %n step %c1 iter_args(%u = %t) -> (!air.async.token) {
+        %d = air.dma_memcpy_nd async [%u] (%b[%c0] [%c8] [%c1], %a[%c0] [%c8] [%c1]) : (memref<64xi32>, memref<64xi32>)
+        scf.yield %d : !air.async.token
+      }
+      scf.yield %r2 : !air.async.token
+    }
+    return
+  }
+  // The same, but each outer iteration starts its inner loop from the loop's first token: the
+  // outer iterations are not ordered, and they write the same region.
+  func.func @nest_unordered(%a: memref<64xi32>, %b: memref<64xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %t0 = air.wait_all async
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %r2 = scf.for %j = %c0 to %n step %c1 iter_args(%u = %t0) -> (!air.async.token) {
+        %d = air.dma_memcpy_nd async [%u] (%b[%c0] [%c8] [%c1], %a[%c0] [%c8] [%c1]) : (memref<64xi32>, memref<64xi32>)
+        scf.yield %d : !air.async.token
+      }
+      scf.yield %r2 : !air.async.token
+    }
+    return
+  }
+  // A parallel loop's tokens reduced in iteration order (each step in its iteration, D27).
+  // Each iteration reads %a into its own buffer; the copy into %a waits for the reduction.
+  func.func @reduce_then_copy(%a: memref<64x64xi32>, %b: memref<64x64xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c64 = arith.constant 64 : index
+    %t0 = air.wait_all async
+    %r = scf.parallel (%i, %j) = (%c0, %c0) to (%n, %n) step (%c1, %c1) init (%t0) -> !air.async.token {
+      %ta, %buf = air.execute -> (memref<1x1xi32, 2>) {
+        %x = memref.alloc() : memref<1x1xi32, 2>
+        air.execute_terminator %x : memref<1x1xi32, 2>
+      }
+      %d = air.dma_memcpy_nd async [%t0, %ta] (%buf[] [] [], %a[%i, %j] [%c1, %c1] [%c64, %c1]) : (memref<1x1xi32, 2>, memref<64x64xi32>)
+      scf.reduce(%d : !air.async.token) {
+      ^bb0(%x: !air.async.token, %y: !air.async.token):
+        %w = air.wait_all async [%x, %y]
+        scf.reduce.return %w : !air.async.token
+      }
+    }
+    %e = air.dma_memcpy_nd async [%r] (%a[%c0, %c0] [%c64, %c64] [%c64, %c1], %b[%c0, %c0] [%c64, %c64] [%c64, %c1]) : (memref<64x64xi32>, memref<64x64xi32>)
+    return
+  }
+  // The same, but the copy into %a waits only for the loop's initial token: it races with the
+  // iterations' reads.
+  func.func @copy_beside_reduce(%a: memref<64x64xi32>, %b: memref<64x64xi32>, %n: index) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c64 = arith.constant 64 : index
+    %t0 = air.wait_all async
+    %r = scf.parallel (%i, %j) = (%c0, %c0) to (%n, %n) step (%c1, %c1) init (%t0) -> !air.async.token {
+      %ta, %buf = air.execute -> (memref<1x1xi32, 2>) {
+        %x = memref.alloc() : memref<1x1xi32, 2>
+        air.execute_terminator %x : memref<1x1xi32, 2>
+      }
+      %d = air.dma_memcpy_nd async [%t0, %ta] (%buf[] [] [], %a[%i, %j] [%c1, %c1] [%c64, %c1]) : (memref<1x1xi32, 2>, memref<64x64xi32>)
+      scf.reduce(%d : !air.async.token) {
+      ^bb0(%x: !air.async.token, %y: !air.async.token):
+        %w = air.wait_all async [%x, %y]
+        scf.reduce.return %w : !air.async.token
+      }
+    }
+    %e = air.dma_memcpy_nd async [%t0] (%a[%c0, %c0] [%c64, %c64] [%c64, %c1], %b[%c0, %c0] [%c64, %c64] [%c64, %c1]) : (memref<64x64xi32>, memref<64x64xi32>)
+    return
+  }
+}

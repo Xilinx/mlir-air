@@ -7,7 +7,7 @@
 // the AIE2P exp2 instruction, softplus through FLM's linear-approximation
 // table, sigmoid through tanh.
 //
-//   gdn_conv     the causal depthwise conv4 of 128 channels, then SiLU
+//   gdn_conv_cache  the causal depthwise conv4 of 128 channels, then SiLU
 //   gdn_l2norm   a head's q or k l2-normalized (q also scaled by 1/sqrt(128))
 //   ab_*         alpha / beta: the [64, 2048] projection (32 x 256 column-major
 //                blocks), then alpha = exp(A softplus(a + dt)), beta =
@@ -109,40 +109,7 @@ aie::vector<float, N> sigmoid(aie::vector<float, N> x) {
 
 extern "C" {
 
-// y[128 c ..] = SiLU(sum_t w_t * x_t), wx = [x0, w0, x1, w1, x2, w2, x3, w3],
-// each 128 channels, x0 the oldest input.
-void gdn_conv(bf16 *__restrict wx, bf16 *__restrict y, int c) {
-  y += c * HD;
-  constexpr int V = 16;
-  AIE_PREPARE_FOR_PIPELINING
-  AIE_LOOP_RANGE(HD / V, HD / V)
-  for (int i = 0; i < HD; i += V) {
-    aie::accum<accfloat, V> acc =
-        aie::mul(aie::load_v<V>(wx + i), aie::load_v<V>(wx + HD + i));
-    AIE_LOOP_UNROLL_FULL
-    for (int t = 1; t < 4; t++)
-      acc = aie::mac(acc, aie::load_v<V>(wx + 2 * t * HD + i),
-                     aie::load_v<V>(wx + (2 * t + 1) * HD + i));
-    aie::vector<float, V> yf = acc.template to_vector<float>();
-    aie::vector<bf16, V> yb = acc.template to_vector<bf16>();
-    // SiLU(y) = y / (1 + 2^(-y log2 e))
-#ifdef DECODE_F32_ACT
-    (void)yb;
-    aie::accum<accfloat, V> s = aie::mul(f32_math::sigmoid_f32(yf), yf);
-#else
-    aie::vector<float, V> ys =
-        aie::mul(yb, aie::broadcast<bf16, V>(-(bf16)LOG2_E));
-    aie::accum<accfloat, V> den;
-    den.from_vector(aie::exp2<bf16>(ys));
-    den = aie::add(den, aie::broadcast<bf16, V>((bf16)1.0f));
-    aie::vector<float, V> inv = aie::inv(den.template to_vector<float>());
-    aie::accum<accfloat, V> s = aie::mul(inv, yf);
-#endif
-    aie::store_v(y + i, s.template to_vector<bf16>());
-  }
-}
-
-// The same conv as the layer runs it: hx = [x0, x1, x2, w0, w1, w2, w3] from
+// The conv as the layer runs it: hx = [x0, x1, x2, w0, w1, w2, w3] from
 // the cache, x3 the chunk's new input (chunk c % 4 of a 512-row round); the
 // cache's next inputs ho = [x1, x2, x3].
 void gdn_conv_cache(bf16 *__restrict hx, bf16 *__restrict rnd,

@@ -61,6 +61,8 @@ from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
+from air_examples.llms.shared.gdn import prep as GP  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 import moe_block  # noqa: E402
 
@@ -112,17 +114,6 @@ MISC_LEN = _at
 
 def build_module():
     step, flush = q4k.step, q4k.flush
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
-    l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
-    pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
-    ab_act = k_("gdn_prep", "ab_activate")
-    dn = k_("gate", "dn_norm_rhv")
-    z_rd, gsilu = k_("gate", "z_round", [i32]), k_("gate", "gate_silu", [i32])
-
     arr = MvmArray(
         row_block=RB,
         block_bytes=BB,
@@ -301,25 +292,25 @@ def build_module():
                             moe_residual_add(y, x, moe, D)
                             xs_ch.put(y)
 
-                    with air.herd([range(1)], name="ab", shape=(1,), at=AB_AT) as h:
+                    with DL.herd("ab", AB_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
                             x = air.alloc([D], bf16, scope=p, vector=16)
-                            adt = air.alloc([4 * NV], bf16, scope=p)
+                            adt = air.alloc([8 * NV], i8, scope=p, vector=64)
                             blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
                             ab = air.alloc([2 * NV], f32, scope=p)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             to_ab.get(x)
                             ab_w.get(blk)
-                            adt[:] = blk[0 : 4 * NV]
-                            ab_zero(ab)
+                            GP.adt_bytes(adt, blk)
+                            MR.router_zero(ab)
                             for rb in air.sequential(0, 2):
                                 for cb in air.sequential(0, NCB_X):
                                     ab_w.get(blk)
-                                    ab_mvm(blk, x, ab, rb, cb)
-                            ab_act(ab, adt)
+                                    MR.router_mvm(blk, x, ab, xs, rb, cb)
+                            GP.ab_activate(ab, adt)
                             ab_sh[:] = ab[:]
                             lg = air.alloc([E], f32, scope=p, vector=16)
                             to_ab.get(x)
@@ -330,17 +321,21 @@ def build_module():
                                     MR.router_mvm(blk, x, lg, xs, rb, cb)
                             logits[:] = lg[:]
 
-                    with air.herd([range(1)], name="conv", shape=(1,), at=CONV_AT) as h:
+                    with DL.herd("conv", CONV_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            hx = air.alloc([7 * HD], bf16, scope=p)
-                            ho = air.alloc([3 * HD], bf16, scope=p)
-                            cv = air.alloc([QKV], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            hx = air.alloc([7 * HD], bf16, scope=p, vector=16)
+                            ho = air.alloc([3 * HD], bf16, scope=p, vector=16)
+                            cv = air.alloc([QKV], bf16, scope=p, vector=16)
                             ab = air.alloc([2 * NV], f32, scope=p)
-                            kvq = air.alloc([3 * SLOT], bf16, scope=p)
+                            kvq = air.alloc([6 * SLOT], i8, scope=p)
+                            sf, a0, a1, st = (
+                                air.alloc([16], f32, scope=p, vector=16)
+                                for _ in range(4)
+                            )
                             # q chunks (normed, scaled), k (normed), then v
                             for lo, hi, norm in ((0, 4, 1), (4, 8, 0), (8, 16, None)):
                                 for rd in air.sequential(lo, hi):
@@ -348,13 +343,13 @@ def build_module():
                                     for k in range(4):
                                         c = rd * 4 + k
                                         cw_in.get(hx)
-                                        conv_k(hx, u, cv, ho, c)
+                                        GP.gdn_conv_cache(hx, u, cv, ho, sf, c)
                                         cw_out.put(ho)
                                         if norm is not None:
-                                            l2n(cv, c, norm)
+                                            GP.gdn_l2norm(cv, a0, a1, st, c, norm)
                             ab[:] = ab_sh[:]
                             for hh in air.sequential(0, NV):
-                                pack(cv, ab, kvq, hh)
+                                GP.gdn_pack(cv, ab, kvq, hh)
                                 kvq_ch.put(kvq)
 
                     with air.herd(
@@ -380,32 +375,34 @@ def build_module():
                                 s_out.put(so, indices=[tx, ty])
                             o_ch.put(o, indices=[tx, ty])
 
-                    with air.herd([range(1)], name="dn", shape=(1,), at=DN_AT) as h:
+                    with DL.herd("dn", DN_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            w = air.alloc([HD], bf16, scope=p)
-                            o = air.alloc([R * NV * 32], bf16, scope=p)
-                            y = air.alloc([DV], bf16, scope=p)
+                            w = air.alloc([HD], bf16, scope=p, vector=16)
+                            o = air.alloc([R * NV * 32], bf16, scope=p, vector=16)
+                            y = air.alloc([DV], bf16, scope=p, vector=16)
+                            acc = air.alloc([16], f32, scope=p, vector=16)
+                            st = air.alloc([16], f32, scope=p, vector=16)
                             to_dn.get(w)
                             to_dn.get(o)
-                            dn(y, o, w)
+                            GG.dn_norm_rhv(y, o, w, acc, st)
                             dn_ch.put(y)
 
-                    with air.herd([range(1)], name="gate", shape=(1,), at=GATE_AT) as h:
+                    with DL.herd("gate", GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            z = air.alloc([DV], bf16, scope=p)
-                            on = air.alloc([DV], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            z = air.alloc([DV], bf16, scope=p, vector=16)
+                            on = air.alloc([DV], bf16, scope=p, vector=16)
                             for j in air.sequential(0, RG_Z):
                                 arr.out_y.get(u, indices=[0, GATE])
-                                z_rd(z, u, j)
+                                GG.z_round(z, u, j)
                             dn_ch.get(on)
-                            gsilu(on, z, on, DV)
+                            GG.gate_silu(on, z, on)
                             to_asm.put(on)
 
                     with DL.herd("router", ROUTER_AT, rounding_mode="downward") as h:
@@ -492,7 +489,7 @@ def weights(w, layer):
     wqkv = by_column(raw("linear_attn.qkv_proj.weight"), NCB_X)
     wz = by_column(raw("self_attn.gate_proj.weight"), NCB_X)
     wo = by_column(raw("linear_attn.ssm_out_proj.weight"), NCB_O)
-    _, _, _, al, be, conv, norm, a, dt = w.gdn(layer)
+    al, be, conv, norm, a, dt = w.gdn_ssm(layer)
     abw = np.concatenate([al, be]).reshape(2, RB, NCB_X, CB).transpose(0, 2, 3, 1)
     adt = np.concatenate([a, dt]).astype(np.float32).view(bfloat16)
     misc = np.zeros(MISC_LEN, bfloat16)
@@ -572,8 +569,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    for k in ("gdn_prep", "gate"):
-        common.compile_kernel(k)
 
     from reference import Reference, rmsnorm, t
 
