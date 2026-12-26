@@ -44,7 +44,7 @@ module {
 // CHECK-LABEL: func.func @parallel_writer
 // CHECK: %[[PAR:.*]] = scf.parallel
 // CHECK: air.channel.get async {{.*}}@Drain
-// CHECK: air.channel.put async [{{.*}}%[[PAR]],{{.*}}] @FaIn
+// CHECK: air.channel.put async [{{.*}}%[[PAR]]{{[],]}}{{.*}}@FaIn
 
 module {
   air.channel @Drain [1]

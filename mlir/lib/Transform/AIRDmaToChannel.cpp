@@ -2804,8 +2804,61 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       }
     }
 
-    for (auto getput : externalChannelOps) {
-      getput->setAttr("loop-carried-dep", StringAttr::get(context, "external"));
+    // External ops of one hierarchy on one buffer, one of which writes it,
+    // are hoisted together, into one loop nest: each is ordered against the
+    // others by the loop they share in the hierarchy. Hoisted one by one,
+    // each would get a loop nest of its own, and those can only wait for
+    // each other whole: a buffer read and written back in every trip of the
+    // hierarchy's loop would deadlock or race.
+    SmallVector<SmallVector<air::ChannelInterface>> hoistGroups;
+    {
+      DenseMap<std::pair<Operation *, Value>, unsigned> groupOf;
+      DenseSet<unsigned> written;
+      for (auto getput : externalChannelOps) {
+        // Through views and hierarchy arguments: the buffer, however the
+        // hierarchy is given it.
+        Value buf = air::resolveBufferRoot(getput.getMemref());
+        Operation *hier = getput->getParentOfType<air::HierarchyInterface>();
+        auto [it, isNew] = groupOf.try_emplace({hier, buf}, hoistGroups.size());
+        if (isNew)
+          hoistGroups.emplace_back();
+        hoistGroups[it->second].push_back(getput);
+        if (isa<air::ChannelGetOp>(getput.getOperation()))
+          written.insert(it->second);
+      }
+      // Hoisted together, the ops share one iteration domain: that of the
+      // hierarchy, or of the first op when it is a broadcast. An op under a
+      // guard or in a broadcast has a domain of its own, so a group holding
+      // one is hoisted op by op, as is a group on a buffer no op writes.
+      auto ownDomain = [](air::ChannelInterface getput) {
+        if (getput->hasAttr("broadcast_set") ||
+            air::getChannelDeclarationThroughSymbol(getput)->hasAttr(
+                "broadcast_shape"))
+          return true;
+        for (Operation *p = getput->getParentOp();
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
+          if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(p))
+            return true;
+        return false;
+      };
+      SmallVector<SmallVector<air::ChannelInterface>> split;
+      for (auto [i, group] : llvm::enumerate(hoistGroups)) {
+        if (written.contains(i) && group.size() > 1 &&
+            llvm::none_of(group, ownDomain)) {
+          split.push_back(group);
+          continue;
+        }
+        for (auto getput : group)
+          split.push_back({getput});
+      }
+      hoistGroups = std::move(split);
+    }
+
+    for (auto &group : hoistGroups) {
+      for (auto getput : group)
+        getput->setAttr("loop-carried-dep",
+                        StringAttr::get(context, "external"));
+      air::ChannelInterface getput = group.front();
       RewritePatternSet hoistChannelPatterns(context);
       hoistChannelPatterns
           .add<AIRHoistExternalAIRChannelPattern<air::HerdOp>,
