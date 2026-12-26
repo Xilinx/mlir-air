@@ -117,7 +117,7 @@ from air.backend.xrt import XRTBackend
 # coming out byte-identical -- see ~/air_tools/decode_ir_gate.py.
 from air import api as air_api
 from air.api import types as api_types
-from air.api._index import coerce_index as _cidx, materialize_index
+from air.api._index import coerce_index as _cidx
 
 # An AIE2/AIE2P lock counter is 6 bits (AIETargetModel getMaxLockValue() == 0x3F),
 # and the refeed count below becomes a lock init that nothing range-checks -- a
@@ -181,6 +181,7 @@ _sys.path.insert(
 
 import act_n
 import decode_attn_ops
+import glu_core
 import gdn_mix
 import gdn_step
 import proj_pairs
@@ -1870,8 +1871,6 @@ def build_module():
         # keeps <=4 packet ids per S2MM port (1 arbiter x 4 msels). lo/hi kernels
         # slice it. Only used when N_NORMS>=4.
         rms_w2k_l1 = MemRefType.get([2 * K], bf16, memory_space=l1)
-        glu_x_l1 = MemRefType.get([GLU_SLICE], bf16, memory_space=l1)  # 1024 [up|gate]
-        glu_hid_l1 = MemRefType.get([GLU_HID], bf16, memory_space=l1)  # 512 silu*up
         # ATTN S1 rope (reference rope_compute): qkv(3072 QKV out)+lut(64) -> q(2048),
         # k(512), v(512) roped. tile_2_3.
         qkv_l1 = MemRefType.get([M if ATTN_SUBSYS else CONV_IN], bf16, memory_space=l1)
@@ -1945,17 +1944,6 @@ def build_module():
         RELAY_COLS = ([3, 5, 4] + [3] * NDEST)[:NDEST]
 
         # ---- kernels ----
-        # air.extern(signature=...) declares eagerly, in source order, and places
-        # the private func.func at module scope ahead of the channels -- the same
-        # layout the raw FuncOp calls produced.
-        # emit_c_interface=False: these are AIE core calls, not host entry
-        # points, and the wrapper llvm.emit_c_interface asks for is dead weight
-        # in the core ELF. The raw declarations never carried it.
-        def _kernel(name, sig, obj):
-            return air_api.extern(
-                name, signature=sig, link_with=obj, emit_c_interface=False
-            )
-
         # The projection cores' block GEMV.
         def _acc_block(a_x, a_w, a_acc, scope, sums=None, at=0):
             """a_acc += the block a_w times a_x, with the x group sums cached
@@ -1970,9 +1958,6 @@ def build_module():
             at = PAY_AT + row * ROW_BLOCK
             yb[at : at + ROW_BLOCK] = air_api.ops.cast(a_acc[:], api_types.bf16)
 
-        # phi-2's GLU: glu_aie(hid, x, arm, slice), its own glu.o
-        if MODEL.get("PARALLEL_RESIDUAL"):
-            glu_aie = _kernel("glu_aie", [glu_hid_l1, glu_x_l1, i32, i32], "glu.o")
         # ---- channels ----
         # Declared eagerly: every endpoint here is still a raw air.channel.put /
         # .get naming the symbol by string, which air.api cannot see, so a
@@ -4672,12 +4657,14 @@ def build_module():
                     # stalling on gate-up (id8) never produced in vocab mode.
                     _arm_glu = _seg_arm
 
-                    # phi-2's GLU is its own kernel; the others' are inline,
-                    # rounding to nearest even as the kernel did
-                    _glu_kind = (
-                        dict(link_with="glu.o")
-                        if MODEL.get("PARALLEL_RESIDUAL")
-                        else dict(rounding_mode="to_nearest_even")
+                    # rounding as the kernels did: phi-2's never set one,
+                    # the others' to nearest even
+                    _glu_kind = dict(
+                        rounding_mode=(
+                            "downward"
+                            if MODEL.get("PARALLEL_RESIDUAL")
+                            else "to_nearest_even"
+                        )
                     )
                     _glu_h = air_api.herd(
                         range(1),
@@ -4717,14 +4704,7 @@ def build_module():
                                     vector=act_n.LANES,
                                 )
                                 if MODEL.get("PARALLEL_RESIDUAL"):
-                                    glu_aie(
-                                        gh,
-                                        gx,
-                                        _arm,
-                                        arith.index_cast(
-                                            i32, materialize_index(slice_id)
-                                        ),
-                                    )
+                                    glu_core.phi_glu(gh, gx, slice_id, _glu_h.private())
                                 else:
                                     act_n.silu_glu(gh, gx, GLU_HID, scs)
                                 _CH["gluOut"].put(gh[0:GLU_HID])
