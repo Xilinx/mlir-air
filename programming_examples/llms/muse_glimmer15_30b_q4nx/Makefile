@@ -5,12 +5,13 @@
 # one dispatch and the Q4_K LM head in a second, FastFlowLM's layout. The
 # prefill: the projections on the f32-accumulating bfp16 GEMM of
 # matrix_multiplication/bfp16_generated_asm, the attention on the shared fused
-# prefill's attention device, the rest on the host (prefill.py). Weights come
+# prefill's flash attention (shared/builders, one dispatch per layer), the
+# rest on the host (prefill.py). Weights come
 # from FastFlowLM's model.q4nx bundle (FastFlowLM/Muse-Glimmer-1.5-30B-NPU2;
 # MUSE_FLM_DIR names a local copy).
 #
 #   make compile         Build the decode and LM head ELFs
-#   make compile-fused-prefill  Build the prefill (GEMMs and attention device)
+#   make compile-fused-prefill  Build the prefill (GEMMs and flash attention)
 #                        into FUSED_DIR (prompts up to 4096 tokens)
 #   make run             Greedy decode of PROMPT, checked against the CPU
 #                        reference's tokens
@@ -43,9 +44,8 @@ FUSED_PREFILL_DIR ?= $(FUSED_DIR)
 # absolute, as the recipes run in their build directories; empty opts out
 override FUSED_PREFILL_DIR := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR)))
 export FUSED_PREFILL_DIR
-# the prefill build's last file: fused_build.py writes the attention device, then
-# the GEMMs, the 2048-row one last
-FUSED_DONE := gemm/gemm_m2048.insts.bin
+# fused_build.py's stamp, written once every build of the prefill is done
+FUSED_DONE := fused_build.done
 FUSED_DEP := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR))/$(FUSED_DONE))
 
 .PHONY: compile compile-fused-prefill run prefill-fused verify profile \

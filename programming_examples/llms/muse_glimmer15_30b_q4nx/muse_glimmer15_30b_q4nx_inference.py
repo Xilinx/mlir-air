@@ -75,9 +75,9 @@ def main():
     if fused:
         import prefill as P
 
-        # the GEMMs in gemm/, the attention device in attn/
+        # the GEMMs in gemm/, the flash attention in fa/
         if not any((a.fused_dir / "gemm").glob("gemm_m*.xclbin")):
-            sys.exit(f"{a.fused_dir}: no prefill build (gemm/gemm_m*.xclbin, attn/)")
+            sys.exit(f"{a.fused_dir}: no prefill build (gemm/gemm_m*.xclbin, fa/)")
         fused = len(ids) <= P.MAX_LEN
     arts = compile_all(waves, a.maxl)
 

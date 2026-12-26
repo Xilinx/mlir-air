@@ -5,7 +5,7 @@ BUILD_DIR/gemm/gemm_m<M>.xclbin (+ instructions), the f32-accumulating GEMMs
 (f32_gemm.build_gemm) for each half size the prefill takes (prefill.GMS), and
 BUILD_DIR/fa/fa_s<S>[_w<W>].xclbin (+ .insts.bin), the flash attention
 (fa_attn.build) for each padded length and window a prompt of up to
-prefill.MAX_LEN rows takes, N builds at a time."""
+prefill.MAX_LEN rows takes, N builds at a time; then BUILD_DIR/fused_build.done."""
 
 import argparse
 import sys
@@ -35,3 +35,5 @@ if __name__ == "__main__":
     with ProcessPoolExecutor(a.j) as ex:
         for path in ex.map(_build, jobs):
             print("built", path, flush=True)
+    # the Makefile's stamp: every build is there
+    (a.build_dir / "fused_build.done").write_text("\n".join(str(j[1]) for j in jobs))
