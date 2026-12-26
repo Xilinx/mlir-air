@@ -78,7 +78,17 @@ from air_examples.llms.shared.builders.o_ffn_multi import build_named_add
 _LLAMA1B = Path(__file__).resolve().parents[1] / "llama32_1b"
 if str(_LLAMA1B) not in sys.path:
     sys.path.insert(0, str(_LLAMA1B))
-from llama32_1b_prefill import _compile_bfp16_offn, _run_bfp16_offn  # noqa: E402
+from llama32_1b_prefill import (  # noqa: E402
+    _bfp16_layer,
+    _bfp16_layer_block,
+    _compile_bfp16_layer,
+    _compile_bfp16_offn,
+    _preload_bfp16_layers,
+    _run_bfp16_offn,
+)
+
+# the bfp16 layer kernel's fix-up of the QKV heads for this model: its QK-norm
+_BFP16_FIX = "norm"
 
 from qwen3_4b_cpu_helpers import attention_reference
 
@@ -641,6 +651,12 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         f"\n{'='*60}\nCompiling Qwen3-4B prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
+    # the whole layer as one bfp16 kernel when it takes the model's shapes
+    if _bfp16_layer(config, seq_len, cpu_attn, _BFP16_FIX):
+        _compile_bfp16_layer(cache, config, seq_len, _BFP16_FIX)
+        cache._save_manifest()
+        return
+
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_qknorm_rope_multi import (
         rms_qkv_qknorm_rope_gemm_specs,
@@ -772,6 +788,11 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
     The warmup call layout MUST match run_transformer_block_qwen3 exactly.
     """
     if hasattr(weights, "_prefill_weights_preloaded"):
+        return
+    if _preload_bfp16_layers(
+        cache, weights, config, seq_len, rope_lut_bf16, _BFP16_FIX
+    ):
+        weights._prefill_weights_preloaded = True
         return
 
     emb_dim = config.emb_dim
@@ -963,6 +984,18 @@ def run_transformer_block_qwen3(
     verbose=False,
 ):
     """Run one Qwen3-4B transformer block on NPU (kernels pre-compiled)."""
+    bfp16 = _bfp16_layer_block(
+        cache,
+        config,
+        x_bf16,
+        layer_weights,
+        rope_lut_bf16,
+        layer_idx,
+        cpu_attn,
+        _BFP16_FIX,
+    )
+    if bfp16:
+        return bfp16
     seq_len = x_bf16.shape[0]
     emb_dim = config.emb_dim
     n_heads = config.n_heads

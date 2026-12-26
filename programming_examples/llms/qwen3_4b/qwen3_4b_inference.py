@@ -454,6 +454,11 @@ def run_npu_prefill(
             verbose=profile,
         )
         with prefill_cache.profiler.time_cpu("kv_cache_extract"):
+            if "k_heads" in inter:  # already per head (the bfp16 layer)
+                k_cache[layer_idx, :, :seq_len, :] = inter["k_heads"]
+                v_cache[layer_idx, :, :seq_len, :] = inter["v_heads"]
+                prefill_cache.profiler.end_layer(layer_idx, t0)
+                continue
             k_roped = inter["k_roped"]
             v_biased = inter["v"]
             k_cache[layer_idx, :, :seq_len, :] = (
