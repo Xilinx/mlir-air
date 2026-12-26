@@ -60,6 +60,7 @@ from llama32_1b_prefill import (  # noqa: E402,F401
     _run_bfp16_offn,
     _rms_gemms_rope_run_backend,
     _rms_scratch_specs,
+    prefill_kernel_names,
 )
 from llama32_1b_cpu_helpers import attention_reference  # noqa: E402
 
