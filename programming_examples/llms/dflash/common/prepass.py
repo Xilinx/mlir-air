@@ -11,6 +11,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from .context_reference import ContextPrepass, rmsnorm, rope
+from .model import rope_theta
 from .prepass_runtime import NPUContextPrepass
 
 
@@ -24,7 +25,7 @@ class BF16ContextReference(ContextPrepass):
     def __init__(self, weights):
         self.weights = weights
         self.eps = float(self.weights.config["rms_norm_eps"])
-        self.theta = float(self.weights.config["rope_theta"])
+        self.theta = rope_theta(self.weights.config)
         self.fc = self.weights.tensor("fc.weight").astype(np.float32)
         self.hidden_norm = self.weights.tensor("hidden_norm.weight").astype(np.float32)
         self.k_norm = [
@@ -164,7 +165,7 @@ class BF16DFlareReference(ContextPrepass):
     def __init__(self, weights):
         self.weights = weights
         self.eps = float(weights.config["rms_norm_eps"])
-        self.theta = float(weights.config["rope_theta"])
+        self.theta = rope_theta(weights.config)
         self.layers = int(weights.config["num_hidden_layers"])
         self.hidden_size = int(weights.config["hidden_size"])
         logits = weights.tensor("layer_fusion_weights").astype(np.float32)
