@@ -98,7 +98,7 @@ class Qwen3Q4nxPrefill:
         self.current_context_length = 0
         from qwen3_4b_q4nx_weights import qwen3_4b_q4nx_config
         from qwen3_4b_weights import generate_rope_lut
-        from qwen3_4b_prefill import compile_all_kernels
+        from qwen3_4b_prefill import _BFP16_FIX, _bfp16_layer, compile_all_kernels
         from air_examples.llms.shared.infra.backend_presets import LM_GEMV_BACKEND
 
         self.config = qwen3_4b_q4nx_config(n_layers=n_layers)
@@ -131,6 +131,8 @@ class Qwen3Q4nxPrefill:
         need = {"rms_qkv_qknorm_rope", "o_res_norm", "gate", "up", "swiglu", "down_add"}
         if not self.cpu_attn:
             need.add("flash_attn")
+        if _bfp16_layer(self.config, seq_len, self.cpu_attn, _BFP16_FIX):
+            need = {"layer_bfp16"}  # the whole layer as one bfp16 kernel
         if not need.issubset(cached):
             compile_all_kernels(
                 self.cache, self.config, seq_len, cpu_attn=self.cpu_attn
@@ -251,8 +253,15 @@ class Qwen3Q4nxPrefill:
             False,
             tag="layer",
         )
-        self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16)[:N]
-        self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16)[:N]
+        if "k_heads" in inter:  # per head [n_kv][S][hd] (the bfp16 layer)
+            for dst, src in (
+                (self.kv_k[k], inter["k_heads"]),
+                (self.kv_v[k], inter["v_heads"]),
+            ):
+                dst[:N] = src[:, :N].transpose(1, 0, 2).reshape(N, -1)
+        else:
+            self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16)[:N]
+            self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16)[:N]
         return out
 
     def prefill(self, ids, payload=None):
