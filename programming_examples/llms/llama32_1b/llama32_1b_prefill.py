@@ -405,10 +405,15 @@ def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates, config):
     blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
     # the model's kv heads: the first of each one's copies (_bfp16_layer_config)
     blocks = blocks[:: q.NKVH // config.n_kv_heads]
-    intermediates["k_heads"] = blocks[:, :, 0].reshape(-1, S, q.HD)
+    k = blocks[:, :, 0]
     order = _bfp16_rope_order(config)
-    if order is not None:  # back to the model's column order
-        intermediates["k_heads"] = intermediates["k_heads"][..., np.argsort(order)]
+    if order is not None:
+        # back to the model's column order, copied as whole runs of columns: a gather would leave the columns
+        # strided, and the KV cache's copy from them slow
+        inv = np.argsort(order)
+        runs = np.split(inv, np.flatnonzero(np.diff(inv) != 1) + 1)
+        k = np.concatenate([k[..., r[0] : r[-1] + 1] for r in runs], axis=-1)
+    intermediates["k_heads"] = k.reshape(-1, S, q.HD)
     intermediates["v_heads"] = blocks[:, :, 1].reshape(-1, S, q.HD)
     out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out
