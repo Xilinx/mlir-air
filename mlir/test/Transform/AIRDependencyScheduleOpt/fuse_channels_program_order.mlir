@@ -101,16 +101,19 @@ module {
 
 // -----
 
-// The same with the core taking chan_b's buffer first. The memtile side is
-// merged chan_a first, so the core's gets are merged the same way: chan_a's
-// buffer first.
+// The same with the core taking chan_b's buffer first: chan_a is merged into
+// chan_b, the memtile side sends chan_b's buffer first, and the core's gets
+// stay where they are, each before the work on its buffer. (Merged chan_a
+// first, chan_b's get would move after the work on chan_b's buffer.)
 // CHECK-LABEL: @reversed_program_order
-// CHECK: air.channel.put {{.*}}@chan_a{{.*}}(%[[L2A:[a-z_0-9]+]][]
-// CHECK-NEXT: air.channel.put {{.*}}@chan_a{{.*}}(%[[L2B:[a-z_0-9]+]][]
+// CHECK: air.channel.put {{.*}}@chan_b{{.*}}(%[[L2B:[a-z_0-9]+]][]
+// CHECK-NEXT: air.channel.put {{.*}}@chan_b{{.*}}(%[[L2A:[a-z_0-9]+]][]
 // CHECK: air.herd
-// CHECK: air.channel.get {{.*}}@chan_a{{.*}}(%[[A:[a-z_0-9]+]][]
-// CHECK-NEXT: air.channel.get {{.*}}@chan_a{{.*}}(%[[B:[a-z_0-9]+]][]
+// CHECK: air.channel.get {{.*}}@chan_b{{.*}}(%[[B:[a-z_0-9]+]][]
+// CHECK: func.call @work(%[[B]])
+// CHECK: air.channel.get {{.*}}@chan_b{{.*}}(%[[A:[a-z_0-9]+]][]
 // CHECK: func.call @work(%[[A]])
+// CHECK-NOT: @chan_a
 #col0 = affine_set<()[s0, s1] : (s0 == 0, s1 >= 0, -s1 + 1 >= 0)>
 module {
   air.channel @chan_a [1, 1] {broadcast_shape = [1, 2]}

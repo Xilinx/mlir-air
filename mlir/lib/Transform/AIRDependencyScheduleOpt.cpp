@@ -5742,9 +5742,23 @@ public:
             if (arms == ArmsRelation::None) {
               if (steps && project())
                 continue;
-              if (!mergeable ||
-                  !mergeChannels(rewriter, channelOps[i], channelOps[j]))
+              // The merged channel takes the transfers of the one merged into
+              // first, on every end. Where a core takes the other's first, it
+              // is merged into that one instead: the core's ops stay where
+              // they are, in program order, and the other end follows it.
+              // (Moving a core's transfer after the work that uses it would
+              // leave the work waiting for nothing.)
+              bool swap = coreTakesFirst(channelOps[j], channelOps[i]);
+              air::ChannelOp into = swap ? channelOps[j] : channelOps[i];
+              air::ChannelOp from = swap ? channelOps[i] : channelOps[j];
+              if (!mergeable || !mergeChannels(rewriter, into, from))
                 continue;
+              invalidateChannelIndex();
+              chan_merge_map[from] = into;
+              pinsOf(into) = merged;
+              if (swap)
+                break;
+              continue;
             }
             invalidateChannelIndex();
             chan_merge_map[channelOps[j]] = channelOps[i];
@@ -7531,6 +7545,32 @@ private:
   // `bInLoops`, b may also sit in scf.for loops below that block, and a must
   // come first: each time the core runs the block, it runs a once and then
   // all of b's runs. 1 if so, 0 otherwise.
+  // Whether some core takes transfers of both, and every core takes each of
+  // `first`'s before each of `second`'s, in program order (the two under
+  // affine.if guards only, in one block of the core).
+  bool coreTakesFirst(air::ChannelOp first, air::ChannelOp second) {
+    auto coreOps = [&](air::ChannelOp c) {
+      SmallVector<Operation *> out;
+      for (auto p : getChannelPutOpThroughSymbol(c))
+        if (p->getParentOfType<air::HerdOp>())
+          out.push_back(p);
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        if (g->getParentOfType<air::HerdOp>())
+          out.push_back(g);
+      return out;
+    };
+    bool any = false;
+    for (Operation *x : coreOps(first))
+      for (Operation *y : coreOps(second)) {
+        if (isa<air::ChannelPutOp>(x) != isa<air::ChannelPutOp>(y))
+          continue;
+        if (programOrderOnOneCore(x, y) != 1)
+          return false;
+        any = true;
+      }
+    return any;
+  }
+
   static int programOrderOnOneCore(Operation *a, Operation *b,
                                    bool bInLoops = false) {
     auto herd = a->getParentOfType<air::HerdOp>();
@@ -7721,6 +7761,63 @@ private:
         dryMovedTokens.insert(t);
       return true;
     }
+    // The ops outside b's own loops that wait for b, or for a loop around b
+    // that a is not in: after the move they wait for what holds b's clone in
+    // their block, when it comes before them.
+    SmallVector<Operation *> waitersOfB;
+    for (Operation *p = b.getOperation(); p && !p->isAncestor(a);
+         p = p->getParentOp()) {
+      if (!isa<air::ChannelInterface, scf::ForOp, scf::ParallelOp>(p))
+        break;
+      for (Value r : p->getResults())
+        if (isa<air::AsyncTokenType>(r.getType()))
+          for (Operation *u : r.getUsers())
+            if (!p->isAncestor(u))
+              waitersOfB.push_back(u);
+    }
+    // b's loops pass their tokens on as a's do: a loop of a's then starts
+    // when b's would have, too (b waited for b's loop's initial tokens, an
+    // allocation of b's buffer, say).
+    if (bOp == b.getOperation()) {
+      DominanceInfo dom(a->getParentOfType<func::FuncOp>());
+      auto aNestLoops = getParentLoopNest(a);
+      auto bNestLoops = getParentLoopNest(b.getOperation());
+      if (aNestLoops.size() == bNestLoops.size())
+        for (auto [aBlk, bBlk] : llvm::zip_equal(aNestLoops, bNestLoops)) {
+          auto aFor = dyn_cast_if_present<scf::ForOp>(aBlk->getParentOp());
+          auto bFor = dyn_cast_if_present<scf::ForOp>(bBlk->getParentOp());
+          if (!aFor || !bFor || aFor == bFor ||
+              aFor.getInitArgs().size() != bFor.getInitArgs().size())
+            continue;
+          for (auto [ai, bi] :
+               llvm::zip_equal(aFor.getInitArgsMutable(), bFor.getInitArgs())) {
+            Value av = ai.get();
+            if (!isa<air::AsyncTokenType>(av.getType()) || av == bi)
+              continue;
+            // b's token, or what it waits for when it is a wait_all made
+            // after a's loop.
+            SmallVector<Value> bTokens{bi};
+            if (!dom.properlyDominates(bi, aFor)) {
+              auto wa = bi.getDefiningOp<air::WaitAllOp>();
+              if (!wa)
+                continue;
+              bTokens.assign(wa.getAsyncDependencies().begin(),
+                             wa.getAsyncDependencies().end());
+              if (!llvm::all_of(bTokens, [&](Value t) {
+                    return dom.properlyDominates(t, aFor);
+                  }))
+                continue;
+            }
+            SmallVector<Value> both{av};
+            llvm::append_range(both, bTokens);
+            OpBuilder::InsertionGuard g(rewriter);
+            rewriter.setInsertionPoint(aFor);
+            ai.set(air::WaitAllOp::create(rewriter, aFor.getLoc(), av.getType(),
+                                          both)
+                       .getAsyncToken());
+          }
+        }
+    }
     Operation *newB = bOp == b.getOperation()
                           ? air::cloneOpAndOperands(rewriter, remap, b)
                           : rewriter.clone(*bOp, remap);
@@ -7751,6 +7848,15 @@ private:
         movedTokens[waitAll.getAsyncToken()] = newToken;
     }
     rewriter.eraseOp(bOp);
+    for (Operation *u : waitersOfB) {
+      if (!isa<air::AsyncOpInterface>(u))
+        continue;
+      Operation *holder = u->getBlock()->findAncestorOpInBlock(*newB);
+      if (!holder || holder == u || !holder->isBeforeInBlock(u))
+        continue;
+      if (Value t = air::getAsyncTokenFromOp(holder))
+        air::addAsyncDependencyIfNew(u, t);
+    }
     return true;
   }
 

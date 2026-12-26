@@ -62,11 +62,22 @@ module {
 // memtile has no channel to spare): the channels to its column's L2 buffers
 // are multiplexed in L2 as well, and the two share one.
 
+// The loop the gets share starts once both buffers are allocated, and the
+// second buffer's dealloc waits for that loop, its gets now in it.
+
 // CHECK-LABEL: func.func @mux
 // CHECK: air.channel.put {{.*}}@ia
 // CHECK: air.channel.put {{.*}}@ia
-// CHECK: air.channel.get {{.*}}@ia
-// CHECK: air.channel.get {{.*}}@ia
+// CHECK: %[[TA:.*]], %[[LA:.*]] = air.execute
+// CHECK: %[[TB:.*]], %[[LB:.*]] = air.execute
+// CHECK: %[[START:.*]] = air.wait_all async [%[[TA]], %[[TB]]]
+// CHECK: %[[LOOP:.*]] = scf.for {{.*}} iter_args(%{{.*}} = %[[START]])
+// CHECK: air.channel.get {{.*}}@ia{{.*}}(%[[LA]][]
+// CHECK: air.channel.get {{.*}}@ia{{.*}}(%[[LB]][]
+// CHECK: air.execute [{{.*}}%[[LOOP]]{{.*}}] {
+// CHECK-NEXT: memref.dealloc %[[LA]]
+// CHECK: air.execute [{{.*}}%[[LOOP]]{{.*}}] {
+// CHECK-NEXT: memref.dealloc %[[LB]]
 // CHECK-NOT: @ib[
 
 module {
