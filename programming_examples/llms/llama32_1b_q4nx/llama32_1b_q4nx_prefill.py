@@ -85,6 +85,9 @@ class LlamaQ4nxPrefill:
         # let a shorter-context build (e.g. 256) be silently reused for a 2048 request -> the
         # prefill then returns all-zero logits for N beyond the built length. Isolate by seq_len.
         cache_dir = cache_dir or str(_HERE / f"_q4nx_cache_seq{seq_len}")
+        # the flash attention TEMPORAL_CAUSAL_SKIP=1 selects is another kernel under the same name: a cache of its own
+        if os.environ.get("TEMPORAL_CAUSAL_SKIP") == "1":
+            cache_dir += "_tfa"
         self.cache = KernelCache(cache_dir=cache_dir, verbose=verbose)
 
         from llama32_1b_weights import LlamaConfig, generate_rope_lut

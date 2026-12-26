@@ -99,6 +99,7 @@ class Qwen3Q4nxPrefill:
         from qwen3_4b_q4nx_weights import qwen3_4b_q4nx_config
         from qwen3_4b_weights import generate_rope_lut
         from qwen3_4b_prefill import _BFP16_FIX, _bfp16_layer, compile_all_kernels
+        from llama32_1b_prefill import _bfp16_offn_shapes
         from air_examples.llms.shared.infra.backend_presets import LM_GEMV_BACKEND
 
         self.config = qwen3_4b_q4nx_config(n_layers=n_layers)
@@ -128,11 +129,24 @@ class Qwen3Q4nxPrefill:
         if not force:
             self.cache.load_manifest()
         cached = set() if force else set(self.cache.artifacts)
-        need = {"rms_qkv_qknorm_rope", "o_res_norm", "gate", "up", "swiglu", "down_add"}
-        if not self.cpu_attn:
+        # the kernels compile_all_kernels builds: the whole layer as one bfp16 kernel, else the QKV stage, O + FFN
+        # (one bfp16 kernel, or five bf16 stages) and flash attention
+        c = self.config
+        if _bfp16_layer(c, seq_len, self.cpu_attn, _BFP16_FIX):
+            need = {"layer_bfp16"}
+        elif _bfp16_offn_shapes(c, seq_len, c.emb_dim, c.hidden_dim):
+            need = {"rms_qkv_qknorm_rope", "o_ffn_bfp16"}
+        else:
+            need = {
+                "rms_qkv_qknorm_rope",
+                "o_res_norm",
+                "gate",
+                "up",
+                "swiglu",
+                "down_add",
+            }
+        if "layer_bfp16" not in need and not self.cpu_attn:
             need.add("flash_attn")
-        if _bfp16_layer(self.config, seq_len, self.cpu_attn, _BFP16_FIX):
-            need = {"layer_bfp16"}  # the whole layer as one bfp16 kernel
         if not need.issubset(cached):
             compile_all_kernels(
                 self.cache, self.config, seq_len, cpu_attn=self.cpu_attn
