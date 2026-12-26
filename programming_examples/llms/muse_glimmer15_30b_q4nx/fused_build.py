@@ -31,7 +31,7 @@ if __name__ == "__main__":
     ap.add_argument("-j", type=int, default=4)
     a = ap.parse_args()
     jobs = [("gemm", (a.build_dir / "gemm", m, P.GEMM_KINDS)) for m in P.GMS]
-    jobs += [("fa", (a.build_dir / "fa", s, w)) for s, w in FA.variants(P.MAX_LEN)]
+    jobs += [("fa", (a.build_dir / "fa", *v)) for v in FA.variants(P.MAX_LEN, P.GMS)]
     with ProcessPoolExecutor(a.j) as ex:
         for path in ex.map(_build, jobs):
             print("built", path, flush=True)

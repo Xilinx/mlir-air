@@ -318,12 +318,12 @@ static inline long fa_off(int r, int k1, int kn, int q) {
 // as its qp [nq][nb][9216 B], k (rms with kn, rotary) and v to k_out / v_out
 // (bf16 [t, nkv dh]) and both into its kvp [nkv][nb][K | V^T][9216 B]
 // (dh 128: K one operand of 16 column groups, V^T two of 8 key groups).
-void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn,
-                 long ldc, int r0, int R, int t, int w, int nq, int nkv,
-                 int kc, const float *qn, const float *kn, float eps,
-                 const float *cs, const float *sn, int hr, float qscale,
-                 int nb, uint8_t *qp, uint8_t *kvp, uint16_t *qg, long ldq,
-                 uint16_t *k_out, uint16_t *v_out) {
+void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
+                 int r0, int R, int t, int w, int nq, int nkv, int kc,
+                 const float *qn, const float *kn, float eps, const float *cs,
+                 const float *sn, int hr, float qscale, int nb, uint8_t *qp,
+                 uint8_t *kvp, uint16_t *qg, long ldq, uint16_t *k_out,
+                 uint16_t *v_out) {
   const int dh = 128, nr = (t + 63) / 64 * 64;
   const long OP = 9216; // one packed 64 x 128 operand
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
@@ -368,8 +368,8 @@ void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn,
     for (int h = 0; h < nkv; h++)
       for (int d = 0; d < dh; d++) {
         for (int i = 0; i < 8; i++)
-          col[i] = r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d]
-                              : z[i];
+          col[i] =
+              r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d] : z[i];
         bfp_group(col, 1,
                   kvp + ((h * (long)nb + b) * 2 + 1) * OP + d / 64 * 4608 +
                       fa_off(d % 64, k1, 8, 0));
@@ -382,6 +382,36 @@ void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn,
 // rows R + r, r in [0, t), each gated as o_gate_pack gates (bf16(o
 // bf16(sigmoid(gate)))) and packed into the o GEMM's A (pack_row's, row
 // rd + r of K pieces kp wide); gate bf16 [t, ldg].
+#ifdef __AVX512F__
+// hostops' vexp on 16 lanes, the same operations in the same order (no FMA)
+static inline __m512 vexp16(__m512 x) {
+  x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-87.f)),
+                    _mm512_set1_ps(88.f));
+  __m512 n =
+      _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)),
+                           _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m512 r = _mm512_sub_ps(x, _mm512_mul_ps(n, _mm512_set1_ps(0.693145752f)));
+  r = _mm512_sub_ps(r, _mm512_mul_ps(n, _mm512_set1_ps(1.42860677e-6f)));
+  const float c[] = {1.f / 120, 1.f / 24, 1.f / 6, 0.5f, 1.f, 1.f};
+  __m512 p = _mm512_set1_ps(1.f / 720);
+  for (int i = 0; i < 6; i++)
+    p = _mm512_add_ps(_mm512_mul_ps(p, r), _mm512_set1_ps(c[i]));
+  __m512i e = _mm512_slli_epi32(
+      _mm512_add_epi32(_mm512_cvtps_epi32(n), _mm512_set1_epi32(127)), 23);
+  return _mm512_mul_ps(p, _mm512_castsi512_ps(e));
+}
+
+// f2bf then bf_f on 16 lanes: v rounded to bf16 (nearest even)
+static inline __m512 bf_round16(__m512 v) {
+  __m512i u = _mm512_castps_si512(v);
+  __m512i odd =
+      _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+  u = _mm512_add_epi32(u, _mm512_add_epi32(odd, _mm512_set1_epi32(0x7FFF)));
+  return _mm512_castsi512_ps(
+      _mm512_and_si512(u, _mm512_set1_epi32((int)0xFFFF0000u)));
+}
+#endif
+
 void fa_o_gate_pack(const uint8_t *pa, int nb, int nq, int qmap, int R, int t,
                     const uint16_t *gate, int ldg, int rd, int kp, int npieces,
                     uint8_t *const *dsts) {
@@ -390,20 +420,54 @@ void fa_o_gate_pack(const uint8_t *pa, int nb, int nq, int qmap, int R, int t,
   for (int r = 0; r < t; r++) {
     const int row = R + r, b = row / 64, rr = row % 64;
     const uint16_t *g = gate + (long)r * ldg;
+    long off[8]; // the row's group of each 8 columns of a half
+    for (int k1 = 0; k1 < 8; k1++)
+      off[k1] = fa_off(rr, k1, 8, qmap);
     float y[n];
     for (int h = 0; h < nq; h++)
-      for (int hh = 0; hh < 2; hh++)
+      for (int hh = 0; hh < 2; hh++) {
+        const uint8_t *op = pa + (((long)b * nq + h) * 2 + hh) * 4608;
+        float *yc = y + h * dh + hh * 64;
+        const uint16_t *gc = g + (yc - y);
+        // 2^(e - 133), a group's scale, from its bits (e > 6; below, every
+        // value of the group is far under bf16's normal range)
+        float sc[8];
         for (int k1 = 0; k1 < 8; k1++) {
-          const uint8_t *gp = pa + (((long)b * nq + h) * 2 + hh) * 4608 +
-                              fa_off(rr, k1, 8, qmap);
-          float sc = ldexpf(1.f, (int)gp[0] - 133);
+          uint32_t e = op[off[k1]];
+          uint32_t sb = e > 6 ? (e - 6) << 23 : 0;
+          memcpy(sc + k1, &sb, 4);
+        }
+#ifdef __AVX512F__
+        for (int k1 = 0; k1 < 8; k1 += 2) {
+          // two groups' mantissas, 16 values of the row
+          __m128i m = _mm_unpacklo_epi64(
+              _mm_loadl_epi64((const __m128i *)(op + off[k1] + 1)),
+              _mm_loadl_epi64((const __m128i *)(op + off[k1 + 1] + 1)));
+          __m512 s = _mm512_insertf32x8(_mm512_set1_ps(sc[k1]),
+                                        _mm256_set1_ps(sc[k1 + 1]), 1);
+          __m512 o =
+              _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(m)), s);
+          __m512 gv = _mm512_castsi512_ps(
+              _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                    (const __m256i *)(gc + k1 * 8))),
+                                16));
+          __m512 one = _mm512_set1_ps(1.f);
+          __m512 sg = bf_round16(_mm512_div_ps(
+              one, _mm512_add_ps(
+                       one, vexp16(_mm512_sub_ps(_mm512_setzero_ps(), gv)))));
+          _mm512_storeu_ps(yc + k1 * 8, bf_round16(_mm512_mul_ps(o, sg)));
+        }
+#else
+        for (int k1 = 0; k1 < 8; k1++) {
+          const uint8_t *gp = op + off[k1];
           for (int i = 0; i < 8; i++) {
-            int c = h * dh + hh * 64 + k1 * 8 + i;
-            float o = (float)(int8_t)gp[1 + i] * sc;
-            float sg = bf_f(f2bf(1.f / (1.f + vexp(-bf_f(g[c])))));
-            y[c] = bf_f(f2bf(o * sg));
+            float o = (float)(int8_t)gp[1 + i] * sc[k1];
+            float sg = bf_f(f2bf(1.f / (1.f + vexp(-bf_f(gc[k1 * 8 + i])))));
+            yc[k1 * 8 + i] = bf_f(f2bf(o * sg));
           }
         }
+#endif
+      }
     pack_row(y, n, rd + r, kp, npieces, dsts);
   }
 }
@@ -441,4 +505,3 @@ void glu_pack(const uint16_t *const *u, int nu, const uint16_t *const *g,
     }
   }
 }
-

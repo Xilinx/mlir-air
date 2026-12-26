@@ -232,7 +232,6 @@ class MusePrefill:
         # the embedding's weightless norm
         x = H.rms(np.ascontiguousarray(self.w.embed(ids), np.float32), None, W.EPS)
         x = np.ascontiguousarray(x, np.float32)
-        self.fa.prepare(n)
         chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
         self.kv = {}
         self._run(x, n, chunks)
@@ -255,6 +254,7 @@ class MusePrefill:
         hw context reloads the array, 2-4 ms), and the next layer's first
         half starts before this one's second half ends."""
         gm = next(m for m in GMS if 2 * m >= n)
+        self.fa.prepare(n, gm)
         self.g, self.gl, self.gd = self.gs[gm], self.gglu[gm], self.gdn[gm]
         self.A, self.C, self.U = self._gemm_bufs(gm)
         self.packed = {}
@@ -315,8 +315,9 @@ class MusePrefill:
 
     def _s_attn(self, x, j, h):
         """Per chunk of the half, the q | gate | k | v GEMM's output into qg
-        and its q, k and v into the attention's operands (qkv_post_fa); after
-        the last half, the layer's attention."""
+        and its q, k and v into the attention's operands (qkv_post_fa); then
+        the half's attention (its rows' queries: the first half's keys are its
+        own, so it runs while the host takes the second)."""
         L = self.layers[j]
         runs = self.pend.pop(("qgkv", h))
         nk, nn = len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0])
@@ -329,18 +330,15 @@ class MusePrefill:
             r0, tc = self.chunks[c]
             self._qkv_post(j, L, cs, r0 - R0, r0, tc)
         self._t("attn_pre", t0)
-        if h == len(self.rows) - 1:
-            # the sliding layers' window, past which they are no longer causal
-            win = None if W.is_full(L) else W.WINDOW
-            self.pend["att"] = self.fa.start(win)
+        t = self.rows[h][1]
+        self.pend[("att", h)] = self.fa.start(h, R0, R0 + t, not W.is_full(L))
 
     def _s_o(self, x, j, h):
         """The output gate on the attention's output, straight into the o
         GEMM's A."""
-        if "att" in self.pend:
-            t0 = time.perf_counter()
-            self.fa.wait(self.pend.pop("att"))
-            self._t("attn_wait", t0)
+        t0 = time.perf_counter()
+        self.fa.wait(self.pend.pop(("att", h)))
+        self._t("attn_wait", t0)
         Ao, (R0, t) = self.A[h]["o"], self.rows[h]
         dsts = (ctypes.c_void_p * len(Ao))(*[a[1].ctypes.data for a in Ao])
         t0 = time.perf_counter()
