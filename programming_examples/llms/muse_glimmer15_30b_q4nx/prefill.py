@@ -1,16 +1,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Muse Glimmer 1.5 30B prefill: the projections on the f32-accumulating
-bfp16 GEMM (f32_gemm.py, the whole prompt as one M), the attention on the
-shared fused prefill's attention device (fused_spec.py, its own hw
-context), the rest on the host.
+bfp16 GEMM (f32_gemm.py), the attention on the bfp16 flash attention
+(fa_attn.py), each on its own hw context, the rest on the host.
 
-A layer: the q | gate | k | v GEMM; q / k norm and RoPE (none on a full
-layer) and the attention, a 128-token chunk at a time; the output gate; the
-o GEMM; the sandwich norms (post norms eps 1e-8); the up | gate GEMM; the
-GLU; the down GEMM. Every GEMM runs as K pieces whose outputs the host sums
-in float32, and N pieces; the host works on each piece's output while the
-device runs the rest.
+A layer, the prompt in one or two halves: the q | gate | k | v GEMM; the
+K pieces' sum, q / k norms and RoPE (none on a full layer) into the
+attention's packed operands (qkv_post_fa), a 128-row chunk at a time; the
+half's attention; the output gate into the o GEMM's A; the o GEMM; the
+post-attention norm, the residual and the pre-MLP norm in one pass
+(post_add); the up | gate GEMM, whose epilogue writes SiLU(gate) * up into
+the down GEMM's A; the down GEMM; the post-MLP norm, the residual and the
+next layer's input norm. The host works on one half while the device runs
+the other's.
 
 prefill(ids) keeps what the decode takes: each layer's K and V.
 """

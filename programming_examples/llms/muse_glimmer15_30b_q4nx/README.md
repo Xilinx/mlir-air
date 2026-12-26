@@ -45,36 +45,42 @@ LM head gives the first token from the prompt's last row.
 ## Prefill
 
 `prefill.py` runs the whole prompt (up to 4096 tokens) through a layer at a
-time:
+time, in two halves of 1024 or 2048 rows once it is longer than 1024:
 
-- **the projections** (q | gate | k | v, o, up | gate, down) on the GEMM of
-  `matrix_multiplication/bfp16_generated_asm`, built by `f32_gemm.py` as an
-  xclbin and its instructions for two shapes (1024 and 2048 rows by K 3328 by
-  N 3584). C accumulates in **f32** in the cores' L1 across a piece's K and
-  is written once as bf16; a weight runs as K pieces, whose outputs the host
-  sums in f32, and N pieces. The weights are the bundle's Q4_K blocks,
-  dequantized on the host into the GEMM's bfp16 layout as the cores would
-  (`kernels/muse_host.c`). A prompt of more than 1024 tokens runs in two
-  halves whose stages interleave, so that while the host works on one half
-  the device has the other half's GEMMs queued.
-- **the attention** on the shared fused prefill's attention device
-  (`fused_spec.py`, [`shared/fused_prefill`](../shared/fused_prefill)),
-  128-token chunks, on its own hardware context.
-- **the norms, RoPE, the output gate and the GLU** on the host.
+- **the projections** on the GEMM of
+  `matrix_multiplication/bfp16_generated_asm`, built by `f32_gemm.py` into one
+  xclbin per half size with a kernel per array configuration (a change of
+  configuration reloads the array, 2-4 ms, so q | gate | k | v, o and down
+  share one): C accumulates in **f32** in the cores' L1. q | gate | k | v, o
+  and down run as K pieces of 3328 whose bf16 outputs the host sums in f32;
+  up | gate runs all of K (6656) on 64 x 64 tiles and its epilogue (`sm_gen.py`
+  `swiglu64_asm`) writes SiLU(gate) * up straight into down's packed A. The
+  weights are the bundle's Q4_K blocks, dequantized on the host into the
+  GEMM's bfp16 layout as the cores would (`kernels/muse_host.c`).
+- **the attention** on the bfp16 flash attention of
+  [`shared/builders/flash_attn_bfp16.py`](../shared/builders/flash_attn_bfp16.py)
+  (`fa_attn.py`): 32 cores, the sliding layers with its 2048-key window, one
+  dispatch per half -- the first half's queries on a kernel of its own rows
+  while the host prepares the second's.
+- **the host** (`kernels/muse_host.c`) folds each step into one pass over the
+  rows, as FastFlowLM's host does: the K pieces' sum, the q / k norms, RoPE and
+  the attention's packed operands (`qkv_post_fa`); the output gate into o's A
+  (`fa_o_gate_pack`); the residual add, the next norm and its A
+  (`post_add`).
 
 ## Results
 
-NPU2 (Strix Halo), mlir-aie 1.5.1.dev79, llvm-aie 22.0.0.2026120701; greedy
+NPU2 (Strix Halo), mlir-aie 1.5.1.dev91, llvm-aie 22.0.0.2026120701; greedy
 output equal to the CPU reference's.
 
 | | this example | FastFlowLM 1.0.17 |
 |---|---|---|
-| decode at 1k context | 275 ms/token (3.63 tok/s) | 3.55 tok/s |
-| prefill, 1022 tokens | 2.68-2.71 s | 2.71 s |
-| prefill, 2036 tokens | 4.58-4.68 s | 4.89 s |
-| prefill, 4066 tokens | 9.11-9.31 s | 9.5 s |
+| decode | 277 ms/token (3.61 tok/s) | 3.55 tok/s |
+| prefill, 1022 tokens | 2.39-2.45 s | 2.71 s |
+| prefill, 2036 tokens | 4.13-4.15 s | 4.89 s |
+| prefill, 4066 tokens | 6.91-6.95 s | 9.5 s |
 
-Prefill times are warm runs (the first of a process is about 0.3-2 s slower).
+Prefill times are warm runs (the first of a process is about 0.2 s slower).
 
 ## Usage
 

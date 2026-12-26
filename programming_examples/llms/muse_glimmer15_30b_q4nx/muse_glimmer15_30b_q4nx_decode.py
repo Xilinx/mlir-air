@@ -44,6 +44,7 @@ import attn_layer as A  # noqa: E402
 import common  # noqa: E402
 import muse_glimmer15_30b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
+from air.api import ops  # noqa: E402
 from air.api import bf16, f32, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import attention as AT  # noqa: E402
@@ -196,6 +197,19 @@ def build_module(waves, maxl, cap=None):
             def s_word():
                 """(evaluated in the herd that takes it)"""
                 return (WB * 16 if windowed else Lp.as_index()) + WINDOW_WORD
+
+            def layer_reads(j, rd, wd):
+                """Wave layer j's (blocks, first block, L word), through the
+                core's words rd and wd: a sliding layer's, or on the wave's
+                last (full) layer the whole context's. One call site a core,
+                so that its attention body is in its program once (program
+                memory)."""
+                rd[:] = nb_s
+                wd[:] = s_word()
+                with ops.branch(j == pw - 1):
+                    rd[:] = nb
+                    wd[:] = Lp.as_index()
+                return rd[0].as_index(), 0, wd[0].as_index()
 
             with air.segment(name="seg", params=[lbase, Lp]) as seg:
 
@@ -408,9 +422,9 @@ def build_module(waves, maxl, cap=None):
                                                 sc,
                                             )
 
-                                for _j in wave_loop(pw - 1):
-                                    qk_layer(nb_s, 0, s_word())
-                                qk_layer(nb, 0, Lp)
+                                rd, wd = (air.alloc([16], i32, scope=p) for _ in "rw")
+                                for j in wave_loop(pw):
+                                    qk_layer(*layer_reads(j, rd, wd))
 
                         with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
@@ -454,9 +468,9 @@ def build_module(waves, maxl, cap=None):
                                         AT.kv_fin(yy[pp], ll[pp], o, sc)
                                         o_cu.put(o, indices=[c])
 
-                                for _j in wave_loop(pw - 1):
-                                    kv_layer(nb_s, 0, s_word())
-                                kv_layer(nb, 0, Lp)
+                                rd, wd = (air.alloc([16], i32, scope=p) for _ in "rw")
+                                for j in wave_loop(pw):
+                                    kv_layer(*layer_reads(j, rd, wd))
 
                     for c, (col, row) in enumerate(A.CU_LOC):
                         unit(c, col, row)

@@ -133,13 +133,11 @@ class Engine:
                     "group's dh into 8-column blocks"
                 )
         self.max_len = max_len
-        # kernel BO arguments: the GEMM's first three, then per attention
-        # group its (q, KV, o) (device.attn_slots: its own, or with
-        # device.attn_shared one q and one o for all groups, each its slice)
+        # first kernel BO argument of each group: the GEMM's, then the
+        # attention groups' in config order
         self.slot = {"g": 0}
-        self.aslot = D.attn_slots(cfg)
-        self.shared = D.attn_shared(cfg)
-        self.nargs = 1 + max([2] + [max(v) for v in self.aslot.values()])
+        self.slot.update({a: 3 + 3 * i for i, a in enumerate(cfg.attn)})
+        self.nargs = 3 + 3 * len(cfg.attn)
         H.load(str(self.dir))
         self.dev = xrt.device(0)
         self.fp = Ctx(self.dev, self.dir / "fused_prefill.xclbin")
@@ -508,27 +506,18 @@ class Engine:
                 hg=self.man["heads"] // len(groups),
             )
 
-    def _attn_part(self, a, hg, bos, shared=None, i=0):
-        """Group a's q and o buffers for hg heads: its own, or with shared
-        (the chunk's (q, o) BOs for every group) sub-buffers of its slice i."""
-        g = self.cfg.attn[a]
-        sq, skv, so = self.aslot[a]
+    def _attn_part(self, g, hg, s, bos):
+        """One group's q and o buffers for hg heads."""
         n = hg * D.M * g.dh
-        qb = n * 2 if self.attn_format == "bf16" else n * 9 // 8
-        if shared is None:
-            q, o = self.fp.bo(qb, sq), self.fp.bo(n * 2, so)
-        else:
-            q = xrt.bo(shared[0], qb, i * qb)
-            o = xrt.bo(shared[1], n * 2, i * n * 2)
         if self.attn_format == "bf16":
+            q = self.fp.bo(n * 2, s)
             qm = view(q, bfloat16, (hg, D.M, g.dh))
         else:
+            q = self.fp.bo(n * 9 // 8, s)
             qm = view(q, np.uint8, (hg, D.M * g.dh * 9 // 8))
+        o = self.fp.bo(n * 2, s + 2)
         qm[:] = 0
-        if shared is None:
-            bos[sq], bos[skv], bos[so] = q, self.dummy[skv], o
-        else:
-            bos[sq], bos[skv], bos[so] = shared[0], self.dummy[skv], shared[1]
+        bos[s : s + 3] = [q, self.dummy[s + 1], o]
         om = view(o, bfloat16, (hg, D.M, g.dh))
         return dict(q=q, qm=qm, o=o, om=om, hg=hg, g=g)
 
@@ -566,21 +555,10 @@ class Engine:
         if key not in self.chunk_attn:
             at = self.attn[op]
             fp, bos, parts = self.fp, list(self.dummy), []
-            shared = None
-            if self.shared:
-                # one q and one o BO for the chunk, a slice per group
-                g0 = self.cfg.attn[at["groups"][0]]
-                n = at["hg"] * D.M * g0.dh
-                qb = n * 2 if self.attn_format == "bf16" else n * 9 // 8
-                a0 = at["groups"][0]
-                ng = len(self.aslot)
-                shared = (
-                    fp.bo(ng * qb, self.aslot[a0][0]),
-                    fp.bo(ng * n * 2, self.aslot[a0][2]),
+            for a in at["groups"]:
+                parts.append(
+                    self._attn_part(self.cfg.attn[a], at["hg"], self.slot[a], bos)
                 )
-            for i, a in enumerate(at["groups"]):
-                j = list(self.aslot).index(a)
-                parts.append(self._attn_part(a, at["hg"], bos, shared, j))
             # the stream's length does not depend on (nkv, q0, k0[, nk])
             g = self.cfg.attn[at["groups"][0]]
             nk = (g.lkp,) if g.noncausal else ()
@@ -588,19 +566,6 @@ class Engine:
             self.chunk_attn[key] = dict(
                 parts=parts, ib=ib, iv=iv, run=fp.run(ib, iv.size, bos), pt=None
             )
-            if shared is not None:
-                self.chunk_attn[key]["shared"] = shared
-            if shared is not None and self.attn_format != "bf16":
-                # every group's q, heads in order: one q_bfp for the chunk
-                g0 = self.cfg.attn[at["groups"][0]]
-                nh = at["hg"] * len(at["groups"])
-                self.chunk_attn[key]["q_all"] = view(
-                    shared[0], np.uint8, (nh, D.M * g0.dh * 9 // 8)
-                )
-                # and every group's o, heads in order
-                self.chunk_attn[key]["o_all"] = view(
-                    shared[1], bfloat16, (nh, D.M, g0.dh)
-                )
         return self.chunk_attn[key]
 
     def attn_start(self, kv, c, r0, t, nk=None):
@@ -618,19 +583,14 @@ class Engine:
         if g.noncausal:
             nend = -(-nk // g.lkp)
         rec = self.kv_rec(g) * 2
-        shared = ch.get("shared")
-        if shared is not None:
-            # every group's q in one buffer: one sync
-            shared[0].sync(TO)
         for a, p, kp in zip(at["groups"], ch["parts"], kv["parts"]):
-            if shared is None:
-                p["q"].sync(TO)
+            p["q"].sync(TO)
             sk = (id(kp["bo"]), k0)
             sub = kp.setdefault("subs", {}).get(sk)
             if sub is None:
                 sub = xrt.bo(kp["bo"], kp["bo"].size() - k0 * rec, k0 * rec)
                 kp["subs"][sk] = sub
-            ch["run"].set_arg(3 + self.aslot[a][1], sub)
+            ch["run"].set_arg(3 + self.slot[a] + 1, sub)
             p["o"].sync(TO, 64, 0)
         pt = (self._nkv(g, nend - k0), q0, k0) + ((nk,) if g.noncausal else ())
         if ch["pt"] != pt:
@@ -649,11 +609,8 @@ class Engine:
         self.by_op[tag] = self.by_op.get(tag, 0.0) + dt
         if "COMPLETED" not in str(st):
             raise RuntimeError(f"fused prefill {tag}: {st}")
-        if ch.get("shared") is not None:
-            ch["shared"][1].sync(FROM)
-        else:
-            for p in ch["parts"]:
-                p["o"].sync(FROM)
+        for p in ch["parts"]:
+            p["o"].sync(FROM)
         return ch["parts"]
 
     def kv_rec(self, g):
@@ -684,7 +641,7 @@ class Engine:
             h0 = i * kv_heads // len(groups) if kv_heads else None
             key = (h0, g._replace(col=0)) if kv_heads else a
             if key not in made:
-                bo = self.fp.bo(int(np.prod(shape)) * 2, self.aslot[a][1])
+                bo = self.fp.bo(int(np.prod(shape)) * 2, self.slot[a] + 1)
                 made[key] = (bo, view(bo, bfloat16, shape))
             bo, m = made[key]
             parts.append(dict(bo=bo, m=m, a=a))
