@@ -351,6 +351,22 @@ void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
       memset(qr, 0, sizeof qr);
       memset(kr, 0, sizeof kr);
     }
+#ifdef __AVX512F__
+    // a row's 16 groups of a head are 144 bytes apart (fa_off): one row of
+    // bfp_row_avx512 each, as bf16 values in f32
+    float qf[nq * dh], kf[nkv * dh];
+    for (int i = 0; i < nq * dh; i++)
+      qf[i] = bf_f(qr[i]);
+    for (int i = 0; i < nkv * dh; i++)
+      kf[i] = bf_f(kr[i]);
+    for (int h = 0; h < nq; h++)
+      bfp_row_avx512(qf + h * dh, 16,
+                     qp + (h * (long)nb + b) * OP + fa_off(rr, 0, 16, 1), 144);
+    for (int h = 0; h < nkv; h++)
+      bfp_row_avx512(kf + h * dh, 16,
+                     kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, 0, 16, 0),
+                     144);
+#else
     for (int h = 0; h < nq; h++)
       for (int k1 = 0; k1 < 16; k1++)
         bfp_group(qr + h * dh + 8 * k1, 1,
@@ -359,21 +375,38 @@ void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
       for (int k1 = 0; k1 < 16; k1++)
         bfp_group(kr + h * dh + 8 * k1, 1,
                   kvp + (h * (long)nb + b) * 2 * OP + fa_off(rr, k1, 16, 0));
+#endif
   }
   // V^T: a group is 8 keys of one column, so 8 rows at a time
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
   for (int r8 = 0; r8 < nr; r8 += 8) {
     const int row = R + r8, b = row / 64, k1 = row % 64 / 8;
-    uint16_t z[8] = {0}, col[8];
-    for (int h = 0; h < nkv; h++)
+    for (int h = 0; h < nkv; h++) {
+      uint8_t *vd = kvp + ((h * (long)nb + b) * 2 + 1) * OP;
+#ifdef __AVX512F__
+      // 8 columns' groups (8 keys each) are one 72-byte tile: the 8 rows
+      // transposed, then bfp_row_avx512 over the 8 groups, 9 bytes apart
+      for (int d0 = 0; d0 < dh; d0 += 8) {
+        float blk[64];
+        for (int c = 0; c < 8; c++)
+          for (int i = 0; i < 8; i++)
+            blk[c * 8 + i] =
+                r8 + i < t
+                    ? bf_f(v_out[(long)(r8 + i) * nkv * dh + h * dh + d0 + c])
+                    : 0.f;
+        bfp_row_avx512(blk, 8, vd + d0 / 64 * 4608 + fa_off(d0 % 64, k1, 8, 0),
+                       9);
+      }
+#else
       for (int d = 0; d < dh; d++) {
+        uint16_t col[8];
         for (int i = 0; i < 8; i++)
           col[i] =
-              r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d] : z[i];
-        bfp_group(col, 1,
-                  kvp + ((h * (long)nb + b) * 2 + 1) * OP + d / 64 * 4608 +
-                      fa_off(d % 64, k1, 8, 0));
+              r8 + i < t ? v_out[(long)(r8 + i) * nkv * dh + h * dh + d] : 0;
+        bfp_group(col, 1, vd + d / 64 * 4608 + fa_off(d % 64, k1, 8, 0));
       }
+#endif
+    }
   }
 }
 
