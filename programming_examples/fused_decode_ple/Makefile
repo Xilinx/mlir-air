@@ -15,7 +15,7 @@
 #   diff /tmp/a.mlir /tmp/b.mlir
 #
 # Quick start:
-#   make compile-decode            Gemma4 kernels + one decode template (ATTN_MAXL=16)
+#   make compile-decode            One decode template (ATTN_MAXL=16)
 #   make compile-decode LBUILD=2048   Production-sized template
 #
 # Consumed by the gemma4_e2b_q4nx LLM example (llms/gemma4_e2b_q4nx).
@@ -25,24 +25,11 @@ srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 
 DECODE_DRIVER := $(srcdir)/fused_decode_ple.py
-DEC           := $(srcdir)/../fused_decode
-AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
-
-PLE_KERNELS := ple   # object .o, -O2, this dir's kernels/
 
 # Gemma4-E2B is the only model this fork exists for; the others build here only
-# because the fork stays faithful to its parent. Set BEFORE PEANO_KBASE, which is
-# `:=` and would otherwise bake in an empty -DMODEL_TYPE= and fail deep inside
-# model_spec.h with "use of undeclared identifier 'DH'".
+# because the fork stays faithful to its parent.
 DECODE_MODEL   ?= gemma4-e2b
-MODEL_TYPE     ?= GEMMA4_E2B
 VOCAB_CHUNK_I2 ?= 27
-
-PEANO_KBASE := -std=c++20 --target=aie2p-none-unknown-elf \
-  -Wno-parentheses -Wno-attributes -Wno-macro-redefined -Wno-empty-body -Wno-deprecated-declarations \
-  -DNDEBUG -DMODEL_TYPE=$(MODEL_TYPE) -D__AIE_API_AIE_ADF_HPP__ \
-  -I $(AIEOPT_DIR)/include -I $(DEC)/kernels -I $(DEC)/models \
-  -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
 
 # ATTN_MAXL to build for. 16 is the layer gate's size (llms/gemma4_e2b_q4nx
 # scores one token at position 0); production is 2048.
@@ -65,23 +52,16 @@ DECODE_ENV := DECODE_MODEL=$(DECODE_MODEL) VOCAB_CHUNK_I2=$(VOCAB_CHUNK_I2) \
 # What the decode build adds to DECODE_ENV; compile-decode-elf sets it.
 BUILD_ENV =
 
-KERNEL_DIR      := $(srcdir)
-KERNEL_SRC_DIRS := $(srcdir)/kernels
-KERNEL_FLAGS     = $(PEANO_KBASE)
-O2_KERNELS      := $(PLE_KERNELS)
-include $(DEC)/decode_kernels.mk
-
-.PHONY: help compile-decode compile-decode-elf kernels preflight-peano clean
+.PHONY: help compile-decode compile-decode-elf preflight-peano clean
 
 help:
 	@echo "============================================================"
 	@echo " Fused superkernel decode + per-layer embeddings (Gemma4-E2B)"
 	@echo "============================================================"
 	@echo ""
-	@echo "  make compile-decode   Build the Peano kernels + one decode template"
+	@echo "  make compile-decode   Build one decode template"
 	@echo "  make compile-decode-elf  One full ELF for every L (L via the scratchpad)"
-	@echo "  make kernels          Kernels only"
-	@echo "  make clean            Remove kernels + template"
+	@echo "  make clean            Remove the template"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  LBUILD=$(LBUILD)              ATTN_MAXL to build for (2048 = production)"
@@ -110,12 +90,7 @@ preflight-peano:
 	    exit 1; \
 	  fi
 
-## Peano kernels: this fork's own ple.cc.
-kernels: preflight-peano
-	@echo ">>> decode kernels"
-	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile decode-kernels
-
-## Kernels + one decode template into this dir (decode.xclbin + decode.insts.bin).
+## One decode template into this dir (decode.xclbin + decode.insts.bin).
 ## Weight-free: weights are runtime BOs, so no bundle is read at build time.
 ##
 ## Not idempotent, unlike ../fused_decode's compile-decode. The template here is
@@ -132,7 +107,7 @@ kernels: preflight-peano
 ## Testing existence rather than the exit status is deliberate (the driver can
 ## exit non-zero after writing good artifacts), so the staleness has to be
 ## removed instead.
-compile-decode: kernels
+compile-decode: preflight-peano
 	@echo ">>> decode template (ATTN_MAXL=$(LBUILD), UNI_DEC=$(UNI_DEC)$(if $(KV_SRC), KV_SRC=$(KV_SRC),)$(if $(LAYERS), LAYERS=$(LAYERS),))"
 	@rm -f $(srcdir)/decode.xclbin $(srcdir)/decode.insts.bin
 	@cd $(srcdir) && $(DECODE_ENV) $(PYTHON) $(DECODE_DRIVER) >/tmp/ple_decode_L$(LBUILD).log 2>&1; \
@@ -146,7 +121,7 @@ compile-decode: kernels
 ## Full-ELF decode: one artifact for every L up to ATTN_MAXL, with L written to
 ## the scratchpad per dispatch. Not idempotent, like compile-decode.
 compile-decode-elf: BUILD_ENV = DECODE_DYNSEQ=1 DECODE_OUTPUT_FORMAT=elf DECODE_RT_ROUNDS=1 DECODE_RT_WINDOW=1
-compile-decode-elf: kernels
+compile-decode-elf: preflight-peano
 	@echo ">>> full-ELF decode (ATTN_MAXL=$(LBUILD), UNI_DEC=$(UNI_DEC)$(if $(KV_SRC), KV_SRC=$(KV_SRC),)$(if $(LAYERS), LAYERS=$(LAYERS),), L via the scratchpad)"
 	@rm -f $(srcdir)/decode.elf $(srcdir)/params.txt $(srcdir)/decode.args $(srcdir)/decode_scratchpad.*
 	@cd $(srcdir) && $(DECODE_ENV) $(BUILD_ENV) \
@@ -163,9 +138,8 @@ compile-decode-elf: kernels
 	  fi
 
 clean:
-	rm -f $(DECODE_KERNEL_CLEAN) 2>/dev/null || true
 	rm -f $(srcdir)/*.o $(srcdir)/*.ll $(srcdir)/decode.xclbin $(srcdir)/decode.insts.bin $(srcdir)/decode.rt_pair 2>/dev/null || true
 	rm -f $(srcdir)/decode.elf $(srcdir)/params.txt $(srcdir)/decode.args $(srcdir)/decode_scratchpad.* 2>/dev/null || true
 	rm -rf $(srcdir)/air_project $(srcdir)/__pycache__ 2>/dev/null || true
 	rm -f $(srcdir)/air.mlir 2>/dev/null || true
-	@echo "PLE decode kernels, template and build dir removed."
+	@echo "PLE decode template and build dir removed."
