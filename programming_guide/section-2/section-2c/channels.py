@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Section 2c: channels. Computes C[i] = A[i] + B[i % TILE] on four cores.
+"""Section 2c: channels. Computes C[i] = A[i] + B[i % TILE] on CORES cores.
 
 A is distributed over a channel bundle, one channel per core, and each core
 consumes its quarter of A as a stream of tiles. B is broadcast: one put,

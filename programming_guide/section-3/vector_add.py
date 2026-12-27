@@ -3,7 +3,7 @@
 """Section 3: a complete design. Computes C = A + B on bf16 vectors.
 
 The launch iterates over CHUNK-element chunks. Each iteration stages one chunk
-of A and B into L2, four cores add one TILE each, and the sum is staged back
+of A and B into L2, CORES cores add one TILE each, and the sum is staged back
 through L2 to C.
 """
 
@@ -123,7 +123,7 @@ def run_backend(launch, target, output_format):
     print("instructions:", artifact.insts)
     a, b = inputs()
     c = np.zeros(N, dtype=bfloat16)
-    # Serialize NPU use with the other host interfaces, which take this lock.
+    # Hold the shared NPU lock while the device is in use.
     with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
         invoke = backend.load(artifact)
         results = invoke(a, b, c)

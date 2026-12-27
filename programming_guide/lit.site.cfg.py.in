@@ -69,5 +69,5 @@ except KeyError:
 import lit.llvm
 lit.llvm.initialize(lit_config, config)
 
-# Let the main config do the real work.
+# Load the guide's lit configuration.
 lit_config.load_config(config, "@CMAKE_CURRENT_SOURCE_DIR@/lit.cfg.py")

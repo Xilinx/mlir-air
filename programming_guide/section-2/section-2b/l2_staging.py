@@ -26,7 +26,7 @@ def build():
 
                 @seg.body
                 def _():
-                    # L2 buffers: allocated in the segment, held in memtiles.
+                    # L2 buffers: allocated in the segment, held in mem tiles.
                     a_l2 = air.alloc([N], i32, scope=seg.private())
                     c_l2 = air.alloc([N], i32, scope=seg.private())
 

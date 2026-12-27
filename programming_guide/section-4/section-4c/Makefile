@@ -14,7 +14,7 @@ TARGET ?= auto
 NPU := $(shell $(PYTHON) -c "from air.api import resolve_target; print(resolve_target('$(TARGET)'))")
 AIE_TARGET = $(if $(filter npu1%,$(NPU)),aie2,aie2p)
 
-# Bytes reserved for trace packets, appended after the first output.
+# Trace buffer size in bytes, divided evenly among the device's columns.
 TRACE_SIZE ?= 65536
 
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))

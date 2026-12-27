@@ -1,8 +1,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Added from programming_examples/CMakeLists.txt, whose configuration (XRT,
-# Vitis, lit arguments) the lit site configuration below reads.
+# Must be added from programming_examples/CMakeLists.txt: the lit site
+# configuration below reads the XRT, Vitis and lit settings made there.
 
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
