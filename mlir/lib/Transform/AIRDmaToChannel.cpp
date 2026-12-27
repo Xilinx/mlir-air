@@ -13,6 +13,7 @@
 #include "mlir/Analysis/FlatLinearValueConstraints.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/Utils.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -344,6 +345,13 @@ struct UnguardedCloneScope {
   UnguardedCloneScope() { ++unguardedCloneDepth; }
   ~UnguardedCloneScope() { --unguardedCloneDepth; }
 };
+// Within it, an affine.if is cloned with its guard, not flattened: ops hoisted
+// together over the hierarchy's whole domain, some of them under a guard.
+static thread_local unsigned keepGuardsDepth = 0;
+struct KeepGuardsScope {
+  KeepGuardsScope() { ++keepGuardsDepth; }
+  ~KeepGuardsScope() { --keepGuardsDepth; }
+};
 } // namespace
 
 static SmallVector<Operation *>
@@ -481,9 +489,88 @@ SmallVector<Operation *> air::cloneOpsInBlock(Block *blk, OpBuilder &builder,
 SmallVector<Operation *>
 air::cloneAffineIfUsingRemap(OpBuilder builder, IRMapping &remap,
                              affine::AffineIfOp aif_op) {
-  // Clone the affine if op body instead of the if op, flattening both
-  // then/else blocks into the parent scope.
   SmallVector<Operation *> clonedOps;
+  // Ops hoisted together over the hierarchy's whole domain keep their guard:
+  // an scf.if testing the affine.if's set on the cloned induction variables
+  // (no affine symbols in an scf.parallel), each branch yielding the tokens of
+  // what it cloned.
+  if (keepGuardsDepth > 0) {
+    Location loc = aif_op.getLoc();
+    SmallVector<Value> operands =
+        llvm::map_to_vector(aif_op.getOperands(),
+                            [&](Value v) { return remap.lookupOrDefault(v); });
+    IntegerSet set = aif_op.getIntegerSet();
+    // The ops computing the condition are kept by the cleanup of the hoisted
+    // loop, as the scf.if is.
+    Block *blk = builder.getInsertionBlock();
+    Block::iterator ip = builder.getInsertionPoint();
+    Operation *before = ip == blk->begin() ? nullptr : &*std::prev(ip);
+    auto markCondOps = [&]() {
+      for (Operation *o = before ? before->getNextNode() : &blk->front();
+           o && (ip == blk->end() || o != &*ip); o = o->getNextNode())
+        o->setAttr("hoist", StringAttr::get(builder.getContext(), "dep"));
+    };
+    ValueRange dims = ValueRange(operands).take_front(set.getNumDims());
+    ValueRange syms = ValueRange(operands).drop_front(set.getNumDims());
+    Value cond = arith::ConstantIntOp::create(builder, loc, 1, 1);
+    for (unsigned i = 0; i < set.getNumConstraints(); i++) {
+      Value e = affine::expandAffineExpr(builder, loc, set.getConstraint(i),
+                                         dims, syms);
+      Value zero = arith::ConstantIndexOp::create(builder, loc, 0);
+      Value c = arith::CmpIOp::create(builder, loc,
+                                      set.isEq(i) ? arith::CmpIPredicate::eq
+                                                  : arith::CmpIPredicate::sge,
+                                      e, zero);
+      cond = arith::AndIOp::create(builder, loc, cond, c);
+    }
+    markCondOps();
+    bool hasElse = aif_op.hasElse() || aif_op.getNumResults() > 0;
+    auto newIf = scf::IfOp::create(builder, loc, aif_op.getResultTypes(), cond,
+                                   /*withElseRegion=*/hasElse);
+    newIf->setAttr("hoist", StringAttr::get(builder.getContext(), "dep"));
+    clonedOps.push_back(newIf);
+    auto cloneBranch = [&](Block *from, Block *to) {
+      OpBuilder::InsertionGuard guard(builder);
+      if (to->mightHaveTerminator())
+        builder.setInsertionPoint(to->getTerminator());
+      else
+        builder.setInsertionPointToEnd(to);
+      SmallVector<Operation *> cloned;
+      if (from)
+        cloned = cloneOpsInBlock(from, builder, remap);
+      for (auto *op : cloned)
+        if (isa<air::ChannelInterface>(op))
+          clonedOps.push_back(op);
+      if (newIf.getNumResults() == 0)
+        return;
+      SmallVector<Value> tokens = visibleTokens(cloned, to);
+      SmallVector<Value> yielded;
+      for (unsigned i = 0; i < newIf.getNumResults(); i++) {
+        SmallVector<Value> deps(tokens);
+        if (from) {
+          Value v = from->getTerminator()->getOperand(i);
+          if (remap.contains(v) && !llvm::is_contained(deps, remap.lookup(v)))
+            deps.push_back(remap.lookup(v));
+        }
+        auto wa = air::WaitAllOp::create(
+            builder, aif_op.getLoc(),
+            air::AsyncTokenType::get(builder.getContext()), deps);
+        wa->setAttr("hoist", StringAttr::get(builder.getContext(), "dep"));
+        yielded.push_back(wa.getAsyncToken());
+      }
+      scf::YieldOp::create(builder, aif_op.getLoc(), yielded);
+    };
+    cloneBranch(aif_op.getThenBlock(), newIf.thenBlock());
+    if (hasElse)
+      cloneBranch(aif_op.hasElse() ? aif_op.getElseBlock() : nullptr,
+                  newIf.elseBlock());
+    for (auto [oldRes, newRes] :
+         llvm::zip(aif_op.getResults(), newIf.getResults()))
+      remap.map(oldRes, newRes);
+    return clonedOps;
+  }
+  // Otherwise clone the affine if op body instead of the if op, flattening
+  // both then/else blocks into the parent scope.
   UnguardedCloneScope unguarded;
   auto clonedThenOps = cloneOpsInBlock(aif_op.getThenBlock(), builder, remap);
   clonedOps.insert(clonedOps.end(), clonedThenOps.begin(), clonedThenOps.end());
@@ -835,14 +922,21 @@ hoistAIRHierToScfParallel(OpBuilder builder, Location loc, MLIRContext *ctx,
 
   // Infer the scf.parallel shape through any affine.if nest around the target
   // ops, until it reaches a parent spatial loop (e.g. scf.parallel or
-  // air.hierarchy).
-  std::vector<Operation *> affine_if_nest;
-  Operation *spatial_loop = nullptr;
-  (void)air::getAffineIfNestAndSpatialLoopFromOp(targetOpsToHoist.front(),
-                                                 affine_if_nest, spatial_loop);
-  SmallVector<std::pair<int, int>> conditionBounds =
-      air::getRectangularConditionBoundsThroughAffineIfs(
-          targetOpsToHoist.front(), spatial_loop, affine_if_nest);
+  // air.hierarchy). Ops hoisted together with their guards kept take the
+  // hierarchy's whole domain.
+  SmallVector<std::pair<int, int>> conditionBounds;
+  if (keepGuardsDepth > 0) {
+    for (Value size : hierOp.getSizeOperands())
+      conditionBounds.push_back(
+          {0, static_cast<int>(*getConstantIntValue(size)) - 1});
+  } else {
+    std::vector<Operation *> affine_if_nest;
+    Operation *spatial_loop = nullptr;
+    (void)air::getAffineIfNestAndSpatialLoopFromOp(
+        targetOpsToHoist.front(), affine_if_nest, spatial_loop);
+    conditionBounds = air::getRectangularConditionBoundsThroughAffineIfs(
+        targetOpsToHoist.front(), spatial_loop, affine_if_nest);
+  }
   for (auto [lbs_int, ubs_int] : conditionBounds) {
     lbs.push_back(arith::ConstantIndexOp::create(builder, loc, lbs_int));
     ubs.push_back(arith::ConstantIndexOp::create(builder, loc, ubs_int + 1));
@@ -1335,6 +1429,18 @@ class AIRHoistExternalAIRChannelPattern : public OpRewritePattern<AIRHierOpTy> {
         });
     if (externalGetPuts.empty())
       return failure();
+    // Ops hoisted together, some of them under an affine.if guard, are hoisted
+    // over the hierarchy's whole domain, each keeping its guard.
+    std::optional<KeepGuardsScope> keepGuards;
+    if (externalGetPuts.size() > 1 &&
+        llvm::any_of(externalGetPuts, [&](air::ChannelInterface getput) {
+          for (Operation *p = getput->getParentOp();
+               p && p != hier_op.getOperation(); p = p->getParentOp())
+            if (isa<affine::AffineIfOp>(p))
+              return true;
+          return false;
+        }))
+      keepGuards.emplace();
 
     // Get backward slices to the target "external" side channel ops, to be
     // hoisted together.
@@ -2628,6 +2734,38 @@ static LogicalResult traceExternalDependencies(func::FuncOp f) {
         sink_op_memref_reads, sink_op_memref_writes, sink_op_scalar_ins,
         sink_op_scalar_outs,
         dyn_cast_if_present<air::AsyncOpInterface>(memcpy_op.getOperation()));
+    // The tracing does not look into an scf.if before the op in its block (a
+    // guard kept by the hoist), nor out of an scf.if the op is in: an
+    // scf.if or a transfer before the op, in its block or in that of an
+    // scf.if around it, holding a transfer on the op's buffer, one of the two
+    // writing it, is waited for as well.
+    if (auto chan = dyn_cast<air::ChannelInterface>(memcpy_op.getOperation())) {
+      Value buf = air::resolveBufferRoot(chan.getMemref());
+      bool writes = isa<air::ChannelGetOp>(chan.getOperation());
+      auto conflicts = [&](air::ChannelInterface other) {
+        return air::resolveBufferRoot(other.getMemref()) == buf &&
+               (writes || isa<air::ChannelGetOp>(other.getOperation()));
+      };
+      for (Operation *at = memcpy_op.getOperation(); at;
+           at = dyn_cast_if_present<scf::IfOp>(at->getParentOp())) {
+        for (Operation *o = &at->getBlock()->front(); o != at;
+             o = o->getNextNode()) {
+          auto other = dyn_cast<air::ChannelInterface>(o);
+          bool waited =
+              other ? at != memcpy_op.getOperation() && conflicts(other)
+                    : isa<scf::IfOp>(o) &&
+                          o->walk([&](air::ChannelInterface t) {
+                             return conflicts(t) ? WalkResult::interrupt()
+                                                 : WalkResult::advance();
+                           }).wasInterrupted();
+          if (!waited)
+            continue;
+          for (Value r : o->getResults())
+            if (isa<air::AsyncTokenType>(r.getType()))
+              air::addAsyncDependencyIfNew(memcpy_op, r);
+        }
+      }
+    }
     return WalkResult::advance();
   });
   return success(ok);
@@ -2981,19 +3119,62 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
           written.insert(it->second);
       }
       // Hoisted together, the ops share one iteration domain: that of the
-      // hierarchy, or of the first op when it is a broadcast. An op under a
-      // guard or in a broadcast has a domain of its own, so a group holding
-      // one is hoisted op by op, as is a group on a buffer no op writes.
+      // hierarchy, or of the first op when it is a broadcast. An op under an
+      // affine.if guard keeps the guard (on the hierarchy's induction
+      // variables, as cloned), when the guard yields tokens only and the
+      // hierarchy's sizes are constants. An op in a
+      // broadcast, or under another guard, has a domain of its own, so a
+      // group holding one is hoisted op by op, as is a group on a buffer no
+      // op writes.
       auto ownDomain = [](air::ChannelInterface getput) {
         if (getput->hasAttr("broadcast_set") ||
             air::getChannelDeclarationThroughSymbol(getput)->hasAttr(
                 "broadcast_shape"))
           return true;
         for (Operation *p = getput->getParentOp();
-             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
-          if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(p))
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp()) {
+          if (isa<scf::IfOp, scf::IndexSwitchOp>(p))
             return true;
+          if (isa<affine::AffineIfOp>(p) &&
+              !llvm::all_of(
+                  getput->getParentOfType<air::HierarchyInterface>()
+                      .getSizeOperands(),
+                  [](Value v) { return getConstantIntValue(v).has_value(); }))
+            return true;
+        }
         return false;
+      };
+      // A group with an op under an affine.if is hoisted with every affine.if
+      // of its hierarchy cloned as an scf.if, its condition computed outside
+      // the hierarchy and each branch yielding the tokens of what it holds.
+      // So each affine.if must yield tokens, and only tokens (one computing a
+      // transfer's offset would need its values kept under the condition), and
+      // read only values the host can compute.
+      auto guardsKeepable = [](ArrayRef<air::ChannelInterface> group) {
+        Operation *hier =
+            group.front()->getParentOfType<air::HierarchyInterface>();
+        if (llvm::none_of(group, [](air::ChannelInterface getput) {
+              return getput->getParentOfType<affine::AffineIfOp>() != nullptr;
+            }))
+          return true;
+        return !hier->walk<WalkOrder::PreOrder>([&](Operation *o) {
+                      if (o != hier && isa<air::HierarchyInterface>(o))
+                        return WalkResult::skip();
+                      auto aif = dyn_cast<affine::AffineIfOp>(o);
+                      if (!aif)
+                        return WalkResult::advance();
+                      if (aif.getNumResults() == 0 ||
+                          !llvm::all_of(aif.getResultTypes(),
+                                        [](Type t) {
+                                          return isa<air::AsyncTokenType>(t);
+                                        }) ||
+                          !llvm::all_of(aif.getOperands(), [&](Value v) {
+                            return air::isHostComputable(v, hier);
+                          }))
+                        return WalkResult::interrupt();
+                      return WalkResult::advance();
+                    })
+                    .wasInterrupted();
       };
       // A group is hoisted when its first op's turn comes, so its other ops
       // move ahead of the external ops between them and the first. One on a
@@ -3035,7 +3216,8 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       SmallVector<SmallVector<air::ChannelInterface>> split;
       for (auto [i, group] : llvm::enumerate(hoistGroups)) {
         if (written.contains(i) && group.size() > 1 &&
-            llvm::none_of(group, ownDomain) && !passesChannelOp(group)) {
+            llvm::none_of(group, ownDomain) && guardsKeepable(group) &&
+            !passesChannelOp(group)) {
           split.push_back(group);
           continue;
         }

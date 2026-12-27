@@ -44,6 +44,9 @@
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_same_space.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_with_padding.mlir#0 @pad_test: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/external_ops_keep_channel_order.mlir#0 @order_on_one_channel: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir#0 @offset_from_guard: introduced
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir#1 @guard_on_core_data: introduced
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir#2 @resultless_guard: introduced
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/hoisted_loop_multi_result_raw_dependency.mlir#0 @f: fragment
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/hoisted_loop_multi_result_raw_dependency.mlir#1 @parallel_writer: inherited
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/nested_parallel_in_herd_async.mlir: air-opt failed
@@ -121,9 +124,10 @@
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/host_readback_after_loop.mlir#0 @readback: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#0 @accumulate_in_l3: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#1 @same_buffer_twice: ok
--air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#2 @guarded_read: introduced
--air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#3 @read_before_loop: ok
--air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#4 @bundle_slots: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#2 @guarded_read: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#3 @write_back_then_guarded_read: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#4 @read_before_loop: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#5 @bundle_slots: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/view_of_channel_buffer.mlir#0 @view_of_channel_buffer: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_exclusive_arms.mlir#0 @classes: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplex_l2.mlir#0 @plain: ok
