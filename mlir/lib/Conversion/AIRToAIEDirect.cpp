@@ -1421,9 +1421,11 @@ BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend,
         return nullptr;
       int64_t k = l ? *l : *r;
       Value x = l ? d->getOperand(1) : d->getOperand(0);
+      // v is scale * (this op's result) + addend, with x the operand not
+      // known here.
       if (isa<arith::MulIOp>(d)) {
+        // scale * (x * k) + addend: the addend stays.
         scale *= k;
-        addend *= k;
       } else if (isa<arith::AddIOp>(d) || r) {
         // (x + k) or (x - k)
         addend += isa<arith::AddIOp>(d) ? scale * k : -scale * k;

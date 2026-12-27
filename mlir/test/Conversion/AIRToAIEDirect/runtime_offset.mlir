@@ -1,17 +1,17 @@
 // RUN: air-opt %s -air-to-aie-direct='device=npu2' | FileCheck %s
 // RUN: air-opt %s -air-to-aie-direct='device=npu2 output-elf=true' | FileCheck %s --check-prefix=ELF
 
-// A host transfer at an offset known only at run time (here twice a function
-// argument): the sequence computes the BD's offset; in ELF output, which
-// holds no such value, a scratchpad parameter the host sets per run does.
+// A host transfer at an offset known only at run time ((n - 1) * 2 + 4, a
+// function argument scaled and offset as a KV row is): the sequence computes
+// the BD's offset; in ELF output, which holds no such value, a scratchpad
+// parameter the host sets per run does, 2 * n, the BD keeping the 2 the rest
+// adds (a multiply scales only what is inside it).
 
-// CHECK: aie.runtime_sequence @f(%{{.*}}: memref<128xi32>, %{{.*}}: memref<64xi32>, %[[N:.*]]: index)
-// CHECK: %[[M:.*]] = arith.muli %[[N]], %{{.*}} : index
-// CHECK: %[[O:.*]] = arith.index_cast %{{.*}} : index to i32
-// CHECK: aie.dma_bd(%arg0 : memref<128xi32> offset = %[[O]] len = 64
+// CHECK: aie.runtime_sequence @f(
+// CHECK: aie.dma_bd(%arg0 : memref<128xi32> offset = %{{.*}} len = 64
 
 // ELF: aiex.scratchpad_parameter @__air_param_argoff_2_x2_p0 : i32
-// ELF: aie.dma_bd(%arg0 : memref<128xi32> offset = 0 len = 64 {{.*}}offset_parameter = @__air_param_argoff_2_x2_p0
+// ELF: aie.dma_bd(%arg0 : memref<128xi32> offset = 2 len = 64 {{.*}}offset_parameter = @__air_param_argoff_2_x2_p0
 
 module {
   air.channel @In [1]
@@ -26,7 +26,10 @@ module {
       %c1_1 = arith.constant 1 : index
       %c64 = arith.constant 64 : index
       %c2 = arith.constant 2 : index
-      %o = arith.muli %ln, %c2 : index
+      %c4 = arith.constant 4 : index
+      %ln1 = arith.subi %ln, %c1_1 : index
+      %o2 = arith.muli %ln1, %c2 : index
+      %o = arith.addi %o2, %c4 : index
       %1 = air.channel.put async @In[%c0] (%x[%o] [%c64] [%c1_1]) {id = 1 : i32} : (memref<128xi32>)
       %2 = air.channel.get async @Out[%c0] (%y[] [] []) {id = 2 : i32} : (memref<64xi32>)
       %3 = air.segment @seg async attributes {id = 2 : i32, x_loc = 0 : i64, x_size = 8 : i64, y_loc = 2 : i64, y_size = 6 : i64} {
