@@ -46,6 +46,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -920,7 +921,19 @@ FailureOr<air::HerdOp> hoistAIRHerdInForImpl(air::HerdOp herdOp,
   scf::ForOp innerMostLoop = for_loop_nest.front();
   auto &bb = innerMostLoop.getBody()->getOperations();
   auto &body = herdOp.getBody().front().getOperations();
+  SmallVector<Operation *> splicedRoots;
+  for (auto &o : herdOp.getBody().front().without_terminator())
+    if (air::getAsyncDependenciesFromOp(&o).empty())
+      splicedRoots.push_back(&o);
   bb.splice(herdOp->getIterator(), body, body.begin(), --body.end());
+
+  // The herd body started after the herd's dependencies in the nest (an
+  // air.execute computing one of its operands, say); its ops that waited for
+  // nothing else wait for them now.
+  for (Value dep : herdOp.getAsyncDependencies())
+    if (outerMostLoop.getRegion().isAncestor(dep.getParentRegion()))
+      for (Operation *o : splicedRoots)
+        addAsyncDependencyIfNew(o, dep);
 
   // Connect spliced body ops with the inner-most loop's loop-carried token, to
   // synchronize the herd body operations with the inner-most loop's
@@ -1095,12 +1108,176 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
     SmallVector<Value> mergedExternalDeps;
     llvm::SetVector<Value> seenDeps;
     llvm::DenseMap<unsigned, SmallVector<unsigned>> interHerdDeps;
+    // The tokens an op, or an op nested in it, waits for from outside it.
+    auto tokensWaitedFor = [](Operation *op) {
+      SmallVector<Value> tokens;
+      op->walk([&](Operation *o) {
+        for (Value v : o->getOperands())
+          if (isa<air::AsyncTokenType>(v.getType()) &&
+              !op->isAncestor(v.getParentRegion()->getParentOp()))
+            tokens.push_back(v);
+      });
+      return tokens;
+    };
+    // Each herd but the last moves to where the last is, after the ops
+    // between them. An op there that waits for one of them and uses a buffer
+    // or channel it uses would then run before it: do not merge then. Such
+    // an op after the last herd must wait for the merged herd instead, which
+    // is done (below) only for an air.execute that frees memory and nothing
+    // waiting for which uses a channel: waiting for the whole merged herd
+    // could otherwise deadlock (the op feeding the last herd's body, say).
+    // `waitsFor`: the herds but the last that a token may wait for; nested
+    // ops count, so it over-approximates for an op with regions.
+    unsigned lastIdx = herdsWithSameName.size() - 1;
+    Operation *lastHerd = herdsWithSameName[lastIdx];
+    DenseMap<Value, llvm::SmallBitVector> waitsFor;
+    auto waitedFor = [&](Operation *op) {
+      llvm::SmallBitVector herds(lastIdx);
+      for (Value v : tokensWaitedFor(op)) {
+        auto it = waitsFor.find(v);
+        if (it != waitsFor.end())
+          herds |= it->second;
+      }
+      return herds;
+    };
+    // The allocation or function argument a memref is a view of; null if not
+    // known (an scf.if result, say), which counts as any buffer.
+    auto bufferOf = [](Value v) -> Value {
+      Value root = air::resolveBufferRoot(v);
+      if (auto arg = dyn_cast<BlockArgument>(root))
+        return isa<FunctionOpInterface>(arg.getOwner()->getParentOp())
+                   ? root
+                   : Value();
+      if (auto def = root.getDefiningOp<MemoryEffectOpInterface>())
+        if (def.getEffectOnValue<MemoryEffects::Allocate>(root))
+          return root;
+      return Value();
+    };
+    SmallVector<DenseSet<Value>> herdBuffers(lastIdx);
+    SmallVector<llvm::StringSet<>> herdChannels(lastIdx);
+    for (unsigned i = 0; i < lastIdx; i++) {
+      auto h = herdsWithSameName[i];
+      for (Value v : h.getKernelOperands())
+        if (isa<MemRefType>(v.getType()))
+          herdBuffers[i].insert(bufferOf(v));
+      h.walk([&](air::ChannelInterface c) {
+        herdChannels[i].insert(c.getChanName());
+      });
+    }
+    // Whether `op` uses a buffer or channel of one of `herds`.
+    auto conflicts = [&](Operation *op, const llvm::SmallBitVector &herds) {
+      return op
+          ->walk([&](Operation *o) {
+            for (unsigned i : herds.set_bits()) {
+              if (auto c = dyn_cast<air::ChannelInterface>(o))
+                if (herdChannels[i].contains(c.getChanName()))
+                  return WalkResult::interrupt();
+              for (Value v : o->getOperands()) {
+                if (!isa<MemRefType>(v.getType()))
+                  continue;
+                Value buf = bufferOf(v);
+                if (!buf || herdBuffers[i].contains(buf) ||
+                    herdBuffers[i].contains(Value()))
+                  return WalkResult::interrupt();
+              }
+            }
+            return WalkResult::advance();
+          })
+          .wasInterrupted();
+    };
+    // Whether an op after `op`, waiting for it, uses a channel.
+    auto feedsChannel = [&](Operation *op) {
+      SmallVector<Operation *> work = {op};
+      DenseSet<Operation *> seen;
+      while (!work.empty()) {
+        Operation *o = work.pop_back_val();
+        if (!seen.insert(o).second)
+          continue;
+        if (o != op && o->walk([](air::ChannelInterface) {
+                          return WalkResult::interrupt();
+                        }).wasInterrupted())
+          return true;
+        for (Value r : o->getResults())
+          for (Operation *user : r.getUsers()) {
+            Operation *top = region->findAncestorOpInRegion(*user);
+            if (!top)
+              return true; // Used outside the herds' region.
+            work.push_back(top);
+          }
+      }
+      return false;
+    };
+    SmallVector<air::ExecuteOp> waitAfter;
+    bool pastLast = false;
+    for (Operation *o = herdsWithSameName.front(); o; o = o->getNextNode()) {
+      if (o == lastHerd) {
+        pastLast = true;
+        continue;
+      }
+      llvm::SmallBitVector herds = waitedFor(o);
+      auto it = llvm::find(herdsWithSameName, dyn_cast<air::HerdOp>(o));
+      if (it != herdsWithSameName.end()) {
+        herds.set(std::distance(herdsWithSameName.begin(), it));
+      } else if (herds.none()) {
+        continue;
+      } else if (conflicts(o, herds)) {
+        auto exec = dyn_cast<air::ExecuteOp>(o);
+        if (!pastLast || !exec || !isFreeOnlyOp(exec) || feedsChannel(exec))
+          return failure();
+        waitAfter.push_back(exec);
+        continue;
+      }
+      for (Value r : o->getResults())
+        if (isa<air::AsyncTokenType>(r.getType()))
+          waitsFor[r] = herds;
+    }
+    if (!pastLast)
+      return failure(); // The herds are not in one block.
+
+    // The herds to merge that `dep` waits for, through the ops between them
+    // (a wait_all on a herd's token, say); each is ordered before the herd
+    // waiting for `dep`. Through an op with regions, which of its nested
+    // tokens its result waits for is not known: do not merge then.
+    auto herdsReached = [&](Value dep) -> FailureOr<SmallVector<unsigned>> {
+      SmallVector<unsigned> found;
+      SmallVector<Value> work = {dep};
+      DenseSet<Value> seen;
+      while (!work.empty()) {
+        Value v = work.pop_back_val();
+        if (!seen.insert(v).second)
+          continue;
+        auto it = tokenToHerdIdx.find(v);
+        if (it != tokenToHerdIdx.end()) {
+          found.push_back(it->second);
+          continue;
+        }
+        Operation *def = v.getDefiningOp();
+        if (!def || def->getParentRegion() != region)
+          continue;
+        auto wf = waitsFor.find(v);
+        if (wf == waitsFor.end() || wf->second.none())
+          continue;
+        auto asyncOp = dyn_cast<air::AsyncOpInterface>(def);
+        // An air.execute or a hierarchy op waits for its dependencies only.
+        if (!asyncOp || (def->getNumRegions() &&
+                         !isa<air::ExecuteOp, air::HierarchyInterface>(def)))
+          return failure();
+        llvm::append_range(work, asyncOp.getAsyncDependencies());
+      }
+      return found;
+    };
     for (unsigned i = 0; i < herdsWithSameName.size(); i++) {
       for (auto dep : herdsWithSameName[i].getAsyncDependencies()) {
         auto it = tokenToHerdIdx.find(dep);
-        if (it != tokenToHerdIdx.end())
+        if (it != tokenToHerdIdx.end()) {
           interHerdDeps[i].push_back(it->second);
-        else if (seenDeps.insert(dep))
+          continue;
+        }
+        auto reached = herdsReached(dep);
+        if (failed(reached))
+          return failure();
+        llvm::append_range(interHerdDeps[i], *reached);
+        if (seenDeps.insert(dep))
           mergedExternalDeps.push_back(dep);
       }
     }
@@ -1134,15 +1311,15 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
       // barrier that collects the predecessor's last async tokens.
       Value barrierToken;
       if (interHerdDeps.count(herdIdx)) {
-        SmallVector<Value> barrierDeps;
+        llvm::SetVector<Value> barrierDeps;
         for (unsigned predIdx : interHerdDeps[herdIdx]) {
           if (lastAsyncTokenPerHerd[predIdx])
-            barrierDeps.push_back(lastAsyncTokenPerHerd[predIdx]);
+            barrierDeps.insert(lastAsyncTokenPerHerd[predIdx]);
         }
         if (!barrierDeps.empty()) {
           auto barrierWaitAll = xilinx::air::WaitAllOp::create(
               rewriter, h->getLoc(), air::AsyncTokenType::get(h->getContext()),
-              barrierDeps);
+              barrierDeps.getArrayRef());
           barrierToken = barrierWaitAll.getAsyncToken();
         }
       }
@@ -1210,6 +1387,13 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
       }
       lastAsyncTokenPerHerd[herdIdx] = lastToken;
     }
+
+    // An op that waits for the last herd waits for the merged herd already.
+    if (newMergedHerd.getAsyncToken())
+      for (air::ExecuteOp exec : waitAfter)
+        if (!llvm::is_contained(exec.getAsyncDependencies(),
+                                herdsWithSameName.back().getAsyncToken()))
+          exec.addAsyncDependency(newMergedHerd.getAsyncToken());
 
     // Erase the original herds and replace their async tokens. Each herd but
     // the last becomes a wait_all on its own dependencies, which are outside
@@ -5742,9 +5926,32 @@ public:
             if (arms == ArmsRelation::None) {
               if (steps && project())
                 continue;
-              if (!mergeable ||
-                  !mergeChannels(rewriter, channelOps[i], channelOps[j]))
+              // The merged channel takes the transfers of the one merged into
+              // first, on every end. Where a core takes the other's first, it
+              // is merged into that one instead: the core's ops stay where
+              // they are, in program order, and the other end follows it.
+              // (Moving a core's transfer after the work that uses it would
+              // leave the work waiting for nothing.)
+              // A channel another was merged into here, its transfers moved
+              // next to this one's, is not merged into a third: those moved
+              // transfers would not be taken along. It is merged into
+              // instead; where that would move a core's transfer past what
+              // waits for it, mergeChannels refuses.
+              bool swap = coreTakesFirst(channelOps[j], channelOps[i]) &&
+                          !receivedMoves.contains(channelOps[i].getOperation());
+              air::ChannelOp into = swap ? channelOps[j] : channelOps[i];
+              air::ChannelOp from = swap ? channelOps[i] : channelOps[j];
+              if (receivedMoves.contains(from.getOperation()))
                 continue;
+              if (!mergeable || !mergeChannels(rewriter, into, from))
+                continue;
+              receivedMoves.insert(into.getOperation());
+              invalidateChannelIndex();
+              chan_merge_map[from] = into;
+              pinsOf(into) = merged;
+              if (swap)
+                break;
+              continue;
             }
             invalidateChannelIndex();
             chan_merge_map[channelOps[j]] = channelOps[i];
@@ -5752,6 +5959,7 @@ public:
           }
         }
       lastMergedAfter.clear();
+      receivedMoves.clear();
       mergedClones.clear();
       movedTokens.clear();
       renameSymbols(channelOps, chan_merge_map);
@@ -7525,6 +7733,35 @@ private:
     return false;
   }
 
+  // Whether some core takes transfers of both, and every core takes each of
+  // `first`'s before each of `second`'s, in program order (the two under
+  // affine.if guards only, in one block of the core). Transfers of different
+  // herds (a channel shared by several functions) are not compared.
+  bool coreTakesFirst(air::ChannelOp first, air::ChannelOp second) {
+    auto coreOps = [&](air::ChannelOp c) {
+      SmallVector<Operation *> out;
+      for (auto p : getChannelPutOpThroughSymbol(c))
+        if (p->getParentOfType<air::HerdOp>())
+          out.push_back(p);
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        if (g->getParentOfType<air::HerdOp>())
+          out.push_back(g);
+      return out;
+    };
+    bool any = false;
+    for (Operation *x : coreOps(first))
+      for (Operation *y : coreOps(second)) {
+        if (isa<air::ChannelPutOp>(x) != isa<air::ChannelPutOp>(y) ||
+            x->getParentOfType<air::HerdOp>() !=
+                y->getParentOfType<air::HerdOp>())
+          continue;
+        if (programOrderOnOneCore(x, y) != 1)
+          return false;
+        any = true;
+      }
+    return any;
+  }
+
   // When a and b are in one herd with only affine.if ops between them and
   // the block that holds both, a core that runs both runs them in program
   // order: 1 if a comes first, -1 if b does. 0 otherwise. With
@@ -7561,6 +7798,8 @@ private:
 
   // For each merge destination, the last op cloned after it by a merge.
   llvm::DenseMap<Operation *, Operation *> lastMergedAfter;
+  // The channels a merge moved another channel's transfers next to.
+  llvm::SmallPtrSet<Operation *, 8> receivedMoves;
   // Ops cloned next to a merge destination.
   llvm::DenseSet<Operation *> mergedClones;
   // For each op a merge moved, the air.wait_all left in its place, mapped to
@@ -7716,10 +7955,76 @@ private:
     } else if (!remapLoopIntoNestOf(rewriter, remap, a, bOp, dryRun)) {
       return false;
     }
+    // The ops outside b's own loops that wait for b, or for a loop or branch
+    // around b that a is not in: after the move they wait for what holds b's
+    // clone in their block, which goes where a is. When that comes after them,
+    // the move would leave them waiting for nothing: no merge.
+    SmallVector<Operation *> waitersOfB;
+    for (Operation *p = b.getOperation(); p && !p->isAncestor(a);
+         p = p->getParentOp()) {
+      if (!isa<air::ChannelInterface, scf::ForOp, scf::ParallelOp,
+               affine::AffineIfOp, scf::IfOp>(p))
+        break;
+      for (Value r : p->getResults())
+        if (isa<air::AsyncTokenType>(r.getType()))
+          for (Operation *u : r.getUsers())
+            if (!p->isAncestor(u) && !bOp->isAncestor(u) &&
+                isa<air::AsyncOpInterface, scf::ForOp, scf::ParallelOp>(u))
+              waitersOfB.push_back(u);
+    }
+    for (Operation *u : waitersOfB) {
+      Operation *holder = u->getBlock()->findAncestorOpInBlock(*a);
+      if (holder && holder != u && !holder->isBeforeInBlock(u))
+        return false;
+    }
     if (dryRun) {
       if (Value t = air::getAsyncTokenFromOp(bOp))
         dryMovedTokens.insert(t);
       return true;
+    }
+    // b's loops pass their tokens on as a's do: a loop of a's then starts
+    // when b's would have, too (b waited for b's loop's initial tokens, an
+    // allocation of b's buffer, say).
+    if (bOp == b.getOperation()) {
+      DominanceInfo dom(a->getParentOfType<func::FuncOp>());
+      auto aNestLoops = getParentLoopNest(a);
+      auto bNestLoops = getParentLoopNest(b.getOperation());
+      if (aNestLoops.size() == bNestLoops.size())
+        for (auto [aBlk, bBlk] : llvm::zip_equal(aNestLoops, bNestLoops)) {
+          auto aFor = dyn_cast_if_present<scf::ForOp>(aBlk->getParentOp());
+          auto bFor = dyn_cast_if_present<scf::ForOp>(bBlk->getParentOp());
+          if (!aFor || !bFor || aFor == bFor ||
+              aFor.getInitArgs().size() != bFor.getInitArgs().size())
+            continue;
+          for (auto [ai, bi] :
+               llvm::zip_equal(aFor.getInitArgsMutable(), bFor.getInitArgs())) {
+            Value av = ai.get();
+            if (!isa<air::AsyncTokenType>(av.getType()) ||
+                !isa<air::AsyncTokenType>(bi.getType()) || av == bi)
+              continue;
+            // b's token, or what it waits for when it is a wait_all made
+            // after a's loop.
+            SmallVector<Value> bTokens{bi};
+            if (!dom.properlyDominates(bi, aFor)) {
+              auto wa = bi.getDefiningOp<air::WaitAllOp>();
+              if (!wa)
+                continue;
+              bTokens.assign(wa.getAsyncDependencies().begin(),
+                             wa.getAsyncDependencies().end());
+              if (!llvm::all_of(bTokens, [&](Value t) {
+                    return dom.properlyDominates(t, aFor);
+                  }))
+                continue;
+            }
+            SmallVector<Value> both{av};
+            llvm::append_range(both, bTokens);
+            OpBuilder::InsertionGuard g(rewriter);
+            rewriter.setInsertionPoint(aFor);
+            ai.set(air::WaitAllOp::create(rewriter, aFor.getLoc(), av.getType(),
+                                          both)
+                       .getAsyncToken());
+          }
+        }
     }
     Operation *newB = bOp == b.getOperation()
                           ? air::cloneOpAndOperands(rewriter, remap, b)
@@ -7751,6 +8056,13 @@ private:
         movedTokens[waitAll.getAsyncToken()] = newToken;
     }
     rewriter.eraseOp(bOp);
+    for (Operation *u : waitersOfB) {
+      Operation *holder = u->getBlock()->findAncestorOpInBlock(*newB);
+      if (!holder || holder == u || !holder->isBeforeInBlock(u))
+        continue;
+      if (Value t = air::getAsyncTokenFromOp(holder))
+        air::addAsyncDependencyIfNew(u, t);
+    }
     return true;
   }
 
