@@ -87,8 +87,6 @@ FOLLOWED_BY = {"-air-fuse-channels": ["-air-enforce-channel-fifo-order"]}
 KNOWN = {
     "AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_subview_loop.mlir": "what a shrunk "
     "buffer outside a herd means is not decided (formal/docs/SEMANTICS.md D46)",
-    "AIRDmaToChannel/read_write_back_in_loop.mlir#2": "a guarded read-modify-write of L3 is "
-    "hoisted op by op (#2768)",
     "AIRDmaToChannel/broadcast_set_lower_bound.mlir#0": "the input's affine.if constants and "
     "broadcast_set disagree",
 }

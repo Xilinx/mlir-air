@@ -102,15 +102,23 @@ func.func @same_buffer_twice(%c: memref<64xi32>) {
 // -----
 
 // The read is guarded: only tile (0, 0) takes it, while both tiles write back.
-// Hoisted together the two would share the read's domain and tile (1, 0)'s
-// write-back would have no get, so they are hoisted one by one, each over its
-// own domain.
+// They are hoisted together over the herd's whole domain, the read keeping its
+// guard as an scf.if on the hoisted induction variables, and the write-back
+// waits for the guard: trip by trip, as in the herd. (Hoisted one by one, the
+// loop of write-backs would wait for the whole loop of reads: a deadlock.)
 
 // CHECK-LABEL: func.func @guarded_read
-// CHECK: scf.parallel {{.*}} to (%c1{{.*}}, %c1{{.*}})
-// CHECK: air.channel.put async
-// CHECK: scf.parallel {{.*}} to (%c2{{.*}}, %c1{{.*}})
-// CHECK: air.channel.get async
+// CHECK: scf.parallel (%[[X:.*]], %[[Y:.*]]) = {{.*}} to (%c2{{.*}}, %c1{{.*}})
+// CHECK: scf.for {{.*}} iter_args(%[[CARRY:.*]] = %{{.*}})
+// CHECK: %[[IN0:.*]] = arith.cmpi eq, %[[X]],
+// CHECK: %[[IN1:.*]] = arith.cmpi eq, %[[Y]],
+// CHECK: %[[IN:.*]] = arith.andi %[[IN0]], %[[IN1]]
+// CHECK: %[[GUARD:.*]] = scf.if %[[IN]] -> (!air.async.token)
+// CHECK: air.channel.put async [%[[CARRY]]]
+// CHECK: } else {
+// CHECK: air.channel.get async [%[[GUARD]], %[[CARRY]]]
+// CHECK-NOT: scf.parallel
+// CHECK: air.segment
 
 #set = affine_set<()[s0, s1] : (s0 == 0, s1 == 0)>
 func.func @guarded_read(%c: memref<64xi32>) {
