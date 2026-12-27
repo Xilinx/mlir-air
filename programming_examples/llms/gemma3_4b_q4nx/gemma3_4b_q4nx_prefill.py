@@ -15,9 +15,10 @@
 # The five Gemma deltas vs Llama, and where each lands:
 #   1. FOUR norms/layer. Gemma norms the attention and MLP outputs as well as
 #      their inputs (o_proj -> post_attn_norm -> +residual, and
-#      down_proj -> post_ffn_norm -> +residual), so the O and Down tails carry an
-#      extra weighted_rms_norm slice vs the Llama/Qwen shape. eps=1e-6.
-#   2. GELU-tanh GLU instead of SwiGLU -> the gelu_and_mul ELF.
+#      down_proj -> post_ffn_norm -> +residual). eps=1e-6.
+#   2. GELU-tanh GLU instead of SwiGLU. Both land in the bfp16 O + FFN kernel
+#      (o_ffn_bfp16: post norms, GELU epilogue) where its tiles divide the
+#      padded length; else in o_norm_res_norm / gelu_and_mul / down_norm_add.
 #   3. Per-head QK-norm -> the shared rms_qkv_qknorm_rope 8-launch ELF.
 #   4. Dual-theta RoPE + a 1024 sliding window on 5 of every 6 layers -> two
 #      RoPE LUTs and two flash-attention ELFs, selected per layer by
