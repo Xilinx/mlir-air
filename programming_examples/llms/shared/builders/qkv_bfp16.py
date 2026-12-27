@@ -49,10 +49,20 @@ class Shapes:
     """
 
     def __init__(
-        self, seq, emb, n_heads, n_kv, hd, fix=None, eps=1e-5, layer_norm=False
+        self,
+        seq,
+        emb,
+        n_heads,
+        n_kv,
+        hd,
+        fix=None,
+        eps=1e-5,
+        layer_norm=False,
+        qk_eps=1e-6,
     ):
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
         self.eps = eps  # the norm's
+        self.qk_eps = qk_eps  # the QK-norm's (fix "norm")
         self.layer_norm = (
             layer_norm  # LayerNorm (attn_norm its weight then bias) instead of RMSNorm
         )
@@ -146,7 +156,15 @@ def bodies(launch, sh, t, k):
         @launch.body
         def _():
             emit_head_fix(
-                t.qkv, t.qkf, t.prm, S, sh.fix_heads, sh.HD, sh.fix, prefix="qkf"
+                t.qkv,
+                t.qkf,
+                t.prm,
+                S,
+                sh.fix_heads,
+                sh.HD,
+                sh.fix,
+                eps=sh.qk_eps,
+                prefix="qkf",
             )
 
     # the heads RoPE reads: the fixed-up ones from qkf

@@ -94,6 +94,13 @@ void rms(const float *x, int rows, int n, const float *w, float eps, float *y) {
   }
 }
 
+// x [n] f32 -> dst [n] bf16 (rounded to nearest even)
+void f32_to_bf16(const float *x, long n, uint16_t *dst) {
+#pragma omp parallel for num_threads(row_threads()) schedule(static)
+  for (long i = 0; i < n; i++)
+    dst[i] = f2bf(x[i]);
+}
+
 // x rounded to bf16 in place, kept as f32
 void round_bf16(float *x, long n) {
 #pragma omp parallel for num_threads(row_threads()) schedule(static)

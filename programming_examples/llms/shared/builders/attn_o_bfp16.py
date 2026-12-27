@@ -32,7 +32,7 @@ from air_examples.llms.shared.builders.bfp16_parts import externs  # noqa: E402
 ARGS = ("x attn_norm wqkv lut_q lut_k px qkv qp kvb kvp pa wo proj prm qkf").split()
 # argument indices (see the module docstring)
 STATIC = {1, 2, 3, 4, 11}  # weights, norm, RoPE tables
-INTER = {5, 6, 7, 8, 9, 10}
+INTER = {5, 6, 7, 8, 9, 10, 12}  # written by the kernel (kvb and proj read back)
 KVB, PROJ, PRM, QKF = 8, 12, 13, 14
 
 
@@ -40,8 +40,8 @@ def build_attn_o_bfp16(
     seq=2048, emb=2048, n_heads=32, n_kv=8, hd=64, fix=None, eps=1e-5
 ):
     """The kernel as an MLIR module; its objects come from bfp16_parts.kernel_objects(emb, the tiles of
-    qkv_bfp16.Shapes and o_ffn_bfp16.OShapes). eps: the RMSNorm's."""
-    qsh = qkv_bfp16.Shapes(seq, emb, n_heads, n_kv, hd, fix, eps)
+    qkv_bfp16.Shapes and o_ffn_bfp16.OShapes). eps: the RMSNorm's and the QK-norm's."""
+    qsh = qkv_bfp16.Shapes(seq, emb, n_heads, n_kv, hd, fix, eps, qk_eps=eps)
     osh = o_ffn_bfp16.OShapes(seq, emb, q_dim=n_heads * hd)
     S, o = seq, osh.o
     k = externs(emb)

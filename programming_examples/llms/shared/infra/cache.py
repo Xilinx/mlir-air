@@ -3,10 +3,12 @@
 
 """Kernel compilation cache, profiling, and air_project utilities."""
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import weakref
 from collections import OrderedDict
@@ -55,32 +57,72 @@ def _wait_for_run(run, xrt, poll_s=50e-6):
 NPU_LOCK = "/tmp/npu.lock"
 
 
+# this process's threads, one at a time on the device (npu_lock)
+_thread_lock = threading.RLock()
+# the descriptor of NPU_LOCK this process was last found to hold it through
+_held_fd = None
+
+
 def _held_here(path):
-    """Whether this process holds a flock on `path` (as /proc/locks reports it)."""
-    try:
-        ino = os.stat(path).st_ino
-        with open("/proc/locks") as f:
-            for line in f:
-                p = line.split()
-                if "FLOCK" in p and str(os.getpid()) in p:
-                    if p[p.index("FLOCK") + 4].rsplit(":", 1)[-1] == str(ino):
-                        return True
-    except (OSError, ValueError, IndexError):
-        pass
-    return False
+    """Whether this process holds a flock on `path`: one of its descriptors of the file shows the lock in its
+    fdinfo (the last one found is checked first)."""
+    global _held_fd
+
+    def holds(fd):
+        try:
+            if os.readlink(f"/proc/self/fd/{fd}") != path:
+                return False
+            with open(f"/proc/self/fdinfo/{fd}") as f:
+                return any(" FLOCK " in line for line in f if line.startswith("lock:"))
+        except OSError:
+            return False
+
+    if _held_fd is not None and holds(_held_fd):
+        return True
+    _held_fd = next((fd for fd in os.listdir("/proc/self/fd") if holds(fd)), None)
+    return _held_fd is not None
 
 
+@contextlib.contextmanager
 def npu_lock():
-    """The device lock (NPU_LOCK), or a no-op where this process holds it already: many examples hold it from
-    their first context to their last dispatch, and a second lock of the file in the same process would wait for
-    the first (flock locks belong to the open file, not to the process)."""
-    import contextlib
-
+    """The device lock (NPU_LOCK), unless this process holds it already: many examples hold it from their first
+    context to their last dispatch, and a second lock of the file in the same process would wait for the first
+    (flock locks belong to the open file, not to the process)."""
     import filelock
 
-    if _held_here(NPU_LOCK):
-        return contextlib.nullcontext()
-    return filelock.FileLock(NPU_LOCK)
+    with (
+        _thread_lock
+    ):  # the threads of this process one at a time, whoever holds the file
+        lock = filelock.FileLock(NPU_LOCK)
+        try:
+            lock.acquire(timeout=0)
+        except filelock.Timeout:
+            if _held_here(NPU_LOCK):
+                yield
+                return
+            lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
+
+def bfp16_sources_digest():
+    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16 and the
+    bfp16 GEMM generator)."""
+    from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
+
+    llms = Path(__file__).resolve().parents[2]
+    h = hashlib.sha256()
+    for d in (
+        llms / "shared/builders",
+        llms / "shared/kernels_bfp16",
+        Path(bg.__file__).parent,
+    ):
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.suffix in (".py", ".cc", ".h", ".s"):
+                h.update(p.name.encode() + p.read_bytes())
+    return h.hexdigest()
 
 
 def prepare_air_project():
@@ -440,6 +482,11 @@ class KernelCache:
         """Release this cache's buffers and contexts, retaining compiled artifacts."""
         self._cached_bos.clear()
         self._shared_bos.clear()
+        self.unload()
+
+    def unload(self):
+        """Release this cache's hardware contexts; its buffers stay, and its next call of a kernel reloads it
+        without rewriting the kernel's static inputs."""
         for name, backend in list(self._loaded.items()):
             backend.unload()
             KernelCache._contexts.pop((self._uid, name), None)
@@ -505,6 +552,12 @@ class KernelCache:
             digest.update(f.name.encode())
             digest.update(f.read_bytes())
         ids["kernel_registry"] = digest.hexdigest()[:16]
+        # The bfp16 kernels' builders and generator lay out the args the host packs (flash attention's q head
+        # order, for one): an ELF of other sources takes them in another layout without failing.
+        try:
+            ids["bfp16_sources"] = bfp16_sources_digest()[:16]
+        except Exception as e:
+            ids["bfp16_sources"] = f"?({type(e).__name__})"
         return ids
 
     def _save_manifest(self):
