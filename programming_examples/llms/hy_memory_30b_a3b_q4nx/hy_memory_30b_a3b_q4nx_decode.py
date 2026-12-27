@@ -46,9 +46,10 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 import attn_layer as A  # noqa: E402
 import moe_block as MB  # noqa: E402
+import router_sig as RS  # noqa: E402
 import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
@@ -92,16 +93,7 @@ def build_module(waves, maxl, cap=None):
     cap = cap or maxl
     assert maxl % 16 == 0 and maxl <= cap
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     step, flush = q4k.step, q4k.flush
-    r_bias = k_("router_hy", "router_bias")
-    r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
-    K = types.SimpleNamespace(
-        r_bias=r_bias,
-        r_topk=r_topk,
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -354,17 +346,19 @@ def build_module(waves, maxl, cap=None):
                         def _(tx):
                             p = h.private()
                             x = air.alloc([D], bf16, scope=p, vector=16)
-                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            # i8: the bias block's float32 are read through a view
+                            raw = air.alloc([2 * CB * RB], i8, scope=p)
+                            blk = raw.view_as(bf16, [CB * RB], vector=16)
                             lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 to_ab.get(x)
-                                ab_w.get(blk)
-                                r_bias(blk, lg)
+                                ab_w.get(raw)
+                                RS.bias(raw, lg)
                                 MR.router_zero(lg, E)
                                 for rb in air.sequential(0, A.NRB_R):
                                     for cb in air.sequential(0, NCB_X):
-                                        ab_w.get(blk)
+                                        ab_w.get(raw)
                                         MR.router_mvm(blk, x, lg, xs, rb, cb)
                                 logits[:] = lg[:]
 
@@ -382,7 +376,8 @@ def build_module(waves, maxl, cap=None):
                         WD,
                         WE,
                         l1,
-                        topk=K.r_topk,
+                        topk=RS.picker,
+                        stack_size=RS.STACK_SIZE,
                     )
 
                     # ---- GLU
@@ -548,7 +543,6 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    A.compile_kernels()
     here = os.getcwd()
     decs = []
     for read in sorted({*reads, maxl}):
