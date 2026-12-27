@@ -475,7 +475,7 @@ def load(name, build_dir, model=None, context=None):
         cls = DensePrefill
     pf = cls(build_dir, desc, context)
     pf.load_weights(model)
-    if desc.family == "affine":
+    if desc.family in ("affine", "openelm"):
         from .layer import LayerPrefill, supports
 
         # prompts up to 2048 tokens on the bfp16 layer kernel, when it computes the model's layers

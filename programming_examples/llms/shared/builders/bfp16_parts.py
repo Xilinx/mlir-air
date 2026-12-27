@@ -440,6 +440,81 @@ def emit_head_fix(X, Y, PRM, M, heads, hd, op, eps=1e-6, prefix="hf"):
                             fromc.put(t, indices=[tx, ty])
 
 
+def emit_row_norm(X, Y, W, M, c0, w, eps=1e-6, prefix="rn"):
+    """Y[:, c0 : c0 + w] (bf16) = RMSNorm over the w columns X[:, c0 : c0 + w] of every row of the bf16 [M][*] X,
+    with weight W[c0 : c0 + w] (as emit_rmsp, bf16(bf16(x * rstd) * w) with rstd = bf16(1 / sqrt(ms + eps))): a norm
+    over a whole row segment, where emit_head_fix's is per head (OLMo2's QK-norm over all heads, its post-norms).
+    Column x takes the 16-row tile j * 8 + x; core y gets 4 rows of it.
+    """
+    R = 16
+    assert M % (8 * R) == 0 and w % 64 == 0
+    inl3, outl3 = air.channel(prefix + "InL3", size=[8]), air.channel(
+        prefix + "OutL3", size=[8]
+    )
+    pl3 = air.channel(prefix + "PL3", size=[8])
+    toc = air.channel(prefix + "ToCore", size=[8, 4])
+    fromc = air.channel(prefix + "FromCore", size=[8, 4])
+    ptoc = air.channel(prefix + "PToCore", size=[8, 1], broadcast_shape=[8, 4])
+    with air.segment(name=prefix + "_seg") as seg:
+
+        @seg.body
+        def _():
+            # the cores' results land in a buffer of their own (as emit_head_fix's)
+            l2, l2o = (
+                [
+                    air.alloc([R, w], bf16, scope=seg.private(), column=x)
+                    for x in range(8)
+                ]
+                for _ in range(2)
+            )
+            l2p = [
+                air.alloc([w], bf16, scope=seg.private(), column=x) for x in range(8)
+            ]
+            # DDR side
+            for x in range(8):
+                pl3.put(W[c0 : c0 + w], indices=[x])
+            for j in air.sequential(M // (8 * R)):
+                for x in range(8):
+                    r = (j * 8 + x) * R
+                    inl3.put(X[r : r + R, c0 : c0 + w], indices=[x])
+                for x in range(8):
+                    r = (j * 8 + x) * R
+                    outl3.get(Y[r : r + R, c0 : c0 + w], indices=[x])
+            # memtile side
+            for x in range(8):
+                pl3.get(l2p[x], indices=[x])
+                ptoc.put(l2p[x], indices=[x, 0])
+            for j in air.sequential(M // (8 * R)):
+                for x in range(8):
+                    inl3.get(l2[x], indices=[x])
+                    for y in range(4):
+                        toc.put(l2[x][y * 4 : (y + 1) * 4, :], indices=[x, y])
+                    for y in range(4):
+                        fromc.get(l2o[x][y * 4 : (y + 1) * 4, :], indices=[x, y])
+                    outl3.put(l2o[x], indices=[x])
+            with air.herd(
+                [range(8), range(4)], name=prefix + "_herd", shape=(8, 4)
+            ) as h:
+
+                @h.body
+                def _(tx, ty):
+                    p = h.private()
+                    wt = air.alloc([1, w], bf16, scope=p, vector=32)
+                    ptoc.get(wt, indices=[tx, ty])
+                    sq = air.alloc([w // 2], f32, scope=p, vector=16)
+                    ms = air.alloc([1], f32, scope=p)
+                    rstd = air.alloc([1], bf16, scope=p)
+                    for j in air.sequential(M // (8 * R)):
+                        t = air.alloc([4 * w * 2], i8, scope=p)
+                        toc.get(t, indices=[tx, ty])
+                        x = t.view_as(bf16, [4, w], vector=32)
+                        for r in air.sequential(4):
+                            _emit_sum_squares(x, r, sq, ms, w)
+                            rstd[:] = ops.cast(ops.rsqrt(ms[:] * (1.0 / w) + eps), bf16)
+                            x[r, :] = x[r, :] * rstd[:] * wt[0, :]
+                        fromc.put(t, indices=[tx, ty])
+
+
 def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5, layer_norm=False):
     """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X: the mean square in f32, then bf16(bf16(x * rstd) * w)
     with rstd = bf16(1 / sqrt(ms + eps)), as the weighted_rms_norm example. Column x takes the 64-row tile j * 8 + x

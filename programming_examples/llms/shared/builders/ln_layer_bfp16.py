@@ -72,7 +72,9 @@ class Shapes:
         # head dim 64 only: at 128 flash attention holds the q heads in its own order (flash_attn_bfp16.q_order),
         # which pack_weights does not lay Q and O out in
         assert hd == 64, f"ln_layer_bfp16 takes head dim 64, got {hd}"
-        self.q = qkv_bfp16.Shapes(seq, emb, n_heads, n_heads, hd, "bias", eps, True)
+        self.q = qkv_bfp16.Shapes(
+            seq, emb, n_heads, n_heads, hd, "bias", eps, layer_norm=True
+        )
         self.o = o_ffn_bfp16.OShapes(seq, emb, n_heads * hd)
         assert ffn % 1024 == 0
         gemm = lambda k, n, tn, nch: bg.Config(  # noqa: E731

@@ -91,7 +91,13 @@ def _bfp16_offn_shapes(config, seq_len, emb_dim, hidden_dim):
     ):
         return None
     try:
-        return Shapes(seq_len, emb_dim, hidden_dim, config.n_heads * config.head_dim)
+        return Shapes(
+            seq_len,
+            emb_dim,
+            hidden_dim,
+            config.n_heads * config.head_dim,
+            post_norm=getattr(config, "post_norm", False),
+        )
     except AssertionError:
         return None
 
@@ -187,7 +193,8 @@ def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
     flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
     (flash_attn_bfp16), O + FFN (o_ffn_bfp16) -- else None (the bf16 kernels, or CPU attention). fix: the QKV
-    heads' fix-up, "norm" (QK-norm) or "bias" (QKV bias), as qkv_bfp16.Shapes. A config without a dense FFN
+    heads' fix-up, "norm" (QK-norm per head), "rows" (over all heads) or "bias" (QKV bias), as qkv_bfp16.Shapes;
+    config.post_norm, if set, puts the norms after the sublayers (o_ffn_bfp16.Shapes). A config without a dense FFN
     (hidden_dim None, a MoE) gets the O projection's shapes (o_ffn_bfp16.OShapes) for attn_o_bfp16 instead.
     """
     from air_examples.llms.shared.builders.qkv_bfp16 import Shapes
@@ -195,8 +202,15 @@ def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     # TEMPORAL_CAUSAL_SKIP=1 opts in to the temporal flash attention of the bf16 kernels
     if cpu_attn or os.environ.get("TEMPORAL_CAUSAL_SKIP") == "1":
         return None
-    config = _bfp16_layer_config(config)
+    post_norm = getattr(config, "post_norm", False)
+    c = _bfp16_layer_config(config)
+    # a norm over all heads' columns would take in the heads a padded layout adds
+    if fix == "rows" and c is not config:
+        return None
+    config = c
     if config.hidden_dim is None:  # no dense FFN: the attention half (attn_o_bfp16)
+        if post_norm:
+            return None
         from air_examples.llms.shared.builders.o_ffn_bfp16 import OShapes
 
         try:
@@ -216,6 +230,7 @@ def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
             config.n_kv_heads,
             config.head_dim,
             fix,
+            post_norm=post_norm,
         )
     except AssertionError:
         return None
@@ -306,7 +321,9 @@ def _compile_bfp16_layer(
     kernel_objects(c.emb_dim, o.tiles | q.tiles)
     heads = (c.n_heads, c.n_kv_heads, c.head_dim, fix, eps)
     if _bfp16_kernel(shapes) is layer_bfp16:
-        mod = layer_bfp16.build_layer_bfp16(seq_len, c.emb_dim, c.hidden_dim, *heads)
+        mod = layer_bfp16.build_layer_bfp16(
+            seq_len, c.emb_dim, c.hidden_dim, *heads, post_norm=q.post_norm
+        )
     else:
         mod = build_attn_o_bfp16(seq_len, c.emb_dim, *heads)
     cache.compile_and_cache(
@@ -405,12 +422,17 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         a["ffn_norm"] = np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E)
     else:
         a["wo"] = o_ffn_bfp16.pack_o(o, wo)
+    if q.fix == "rows":  # norms of all heads' columns, laid out as the heads
+        qn, kn = heads(lw.q_norm, False, 0, True), heads(lw.k_norm, True, 0, True)
+    else:
+        qn = rope_order(getattr(lw, "q_norm", None), 0)
+        kn = rope_order(getattr(lw, "k_norm", None), 0)
     if q.fix:
         a["prm"] = np.asarray(
             qkv_bfp16.fix_rows(
                 q,
-                rope_order(getattr(lw, "q_norm", None), 0),
-                rope_order(getattr(lw, "k_norm", None), 0),
+                qn,
+                kn,
                 *(
                     heads(getattr(lw, n, None), n != "bq", 0, n != "bv")
                     for n in ("bq", "bk", "bv")

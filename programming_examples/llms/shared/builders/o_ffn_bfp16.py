@@ -12,6 +12,9 @@
   7. down GEMM ps x wd                        -> down [S][E] bf16
   8. add       down + res1                    -> out [S * E]
 
+In a post-norm layer (OLMo2's) 3-4 are RMSNorm(proj) * attn_norm (the layer kernel's, layer_bfp16) + x -> res1 and
+res1 packed as it is -> pn, and 8 is RMSNorm(down) * ffn_norm + res1.
+
 The GEMMs are matrix_multiplication/bfp16_generated_asm's design (A and B in bfp16ebs8, f32 accumulation in L1,
 generated AIE2P assembly microkernels); O and gate|up keep B in the memtiles with staggered columns, down streams A
 and B (its B slice of all K does not fit a memtile). Weights are packed on the host once (pack_weights).
@@ -41,6 +44,7 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     PS,
     emit_pack,
     emit_rmsp,
+    emit_row_norm,
     externs,
     fitting,
     rmsp_supports,
@@ -78,10 +82,12 @@ class Shapes(OShapes):
     at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
     SiLU(0) * 0 adds nothing."""
 
-    def __init__(self, seq, emb, hidden, q_dim=None, eps=1e-5):
+    def __init__(self, seq, emb, hidden, q_dim=None, eps=1e-5, post_norm=False):
         super().__init__(seq, emb, q_dim)
         self.hidden = hidden
-        self.eps = eps  # the FFN RMSNorm's
+        self.eps = eps  # the FFN RMSNorm's (the post-norms')
+        # norms after the sublayers (OLMo2): RMSNorm(O) + x and RMSNorm(down) + res1, the FFN's input unnormed
+        self.post_norm = post_norm
         self.H = H = -(-hidden // 2048) * 2048
         assert hidden % 64 == 0 and rmsp_supports(emb)
         # down's C tile: 128 x 64 first
@@ -241,13 +247,19 @@ def bodies(launch, sh, t, k):
 
     o_bodies(launch, sh, t, k)
 
-    @launch.body
-    def _():
-        add(t.proj, t.x, t.res1, True, "radd")
-
-    @launch.body
-    def _():
-        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp", eps=sh.eps)
+    if sh.post_norm:  # RMSNorm(proj) * attn_norm into down, free until the down GEMM
+        launch.body(
+            lambda: emit_row_norm(t.proj, t.down, t.attn_norm, S, 0, E, sh.eps, "pan")
+        )
+        launch.body(lambda: add(t.down, t.x, t.res1, True, "radd"))
+        launch.body(
+            lambda: emit_pack(t.res1, t.pn, S, E, kc=math.gcd(E, 256), prefix="fpk")
+        )
+    else:
+        launch.body(lambda: add(t.proj, t.x, t.res1, True, "radd"))
+        launch.body(
+            lambda: emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp", eps=sh.eps)
+        )
 
     def gate_up(h, q):
         # N tile (g, x) of part q of half h (column groups g0 ..) is SwiGLU column tile h * H / 128 +
@@ -313,9 +325,13 @@ def bodies(launch, sh, t, k):
     for q in range(sh.nd):
         launch.body(down(q))
 
-    @launch.body
-    def _():
-        add(t.down, t.res1, t.out, False, "fadd")
+    if sh.post_norm:  # RMSNorm(down) * ffn_norm into proj, done with
+        launch.body(
+            lambda: emit_row_norm(t.down, t.proj, t.ffn_norm, S, 0, E, sh.eps, "fan")
+        )
+        launch.body(lambda: add(t.proj, t.res1, t.out, False, "fadd"))
+    else:
+        launch.body(lambda: add(t.down, t.res1, t.out, False, "fadd"))
 
 
 def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False, q_dim=None):
