@@ -51,12 +51,13 @@ module {
 // -----
 
 // A memtile's DMA repeats its descriptor however many rounds arrive, so the
-// same loop at L2 still folds into one get.
+// same loop at L2 still folds into one get, which keeps the count of rounds it
+// receives as its air.refeed_count.
 
 // CHECK-LABEL: @repeated_get_l2
 // CHECK:       air.segment
 // CHECK-NOT:   scf.for
-// CHECK:       air.channel.get async {{.*}} @chan_rounds_l2
+// CHECK:       air.channel.get async {{.*}} @chan_rounds_l2{{.*}}air.refeed_count = 3
 // CHECK-NOT:   air.channel.get async {{.*}} @chan_rounds_l2
 
 module {
@@ -82,6 +83,120 @@ module {
         }
         %t1 = air.execute [%t] {
           memref.dealloc %buf : memref<512xbf16, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// The loop the get does not depend on is inside one that moves its
+// destination: rounds land in slot 0, 0, 0, then 1, 1, 1. Folded, the moving
+// loop becomes a dimension and a repeat around it would land them in 0, 1, 0,
+// 1, ...: no count is kept, and the repeat is dropped with a warning.
+
+// CHECK-LABEL: @repeat_inside_moving_loop
+// CHECK:       air.channel.get async {{.*}} @chan_moving
+// CHECK-NOT:   air.refeed_count
+// CHECK:       return
+
+module {
+  air.channel @chan_moving [1]
+  func.func @repeat_inside_moving_loop(%arg0: memref<3072xbf16>) {
+    %0 = air.launch async () in () args(%a = %arg0) : memref<3072xbf16> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c512 = arith.constant 512 : index
+      %c6 = arith.constant 6 : index
+      %p = air.channel.put async @chan_moving[] (%a[%c0, %c0] [%c6, %c512] [%c512, %c1]) {id = 1 : i32} : (memref<3072xbf16>)
+      %1 = air.segment @seg async {
+        %c0_0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c2_0 = arith.constant 2 : index
+        %c3_0 = arith.constant 3 : index
+        %c512_0 = arith.constant 512 : index
+        %t0, %buf = air.execute -> (memref<1024xbf16, 1 : i32>) {
+          %alloc = memref.alloc() : memref<1024xbf16, 1 : i32>
+          air.execute_terminator %alloc : memref<1024xbf16, 1 : i32>
+        }
+        %t = scf.for %slot = %c0_0 to %c2_0 step %c1_0 iter_args(%arg = %t0) -> (!air.async.token) {
+          %off = arith.muli %slot, %c512_0 : index
+          %t2 = scf.for %r = %c0_0 to %c3_0 step %c1_0 iter_args(%arg2 = %arg) -> (!air.async.token) {
+            %g = air.channel.get async [%arg2] @chan_moving[] (%buf[%off] [%c512_0] [%c1_0]) {id = 2 : i32} : (memref<1024xbf16, 1 : i32>)
+            scf.yield %g : !air.async.token
+          }
+          scf.yield %t2 : !air.async.token
+        }
+        %t1 = air.execute [%t] {
+          memref.dealloc %buf : memref<1024xbf16, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// Two loops of 65536 rounds each: 2^32 rounds do not fit the 32-bit count, so
+// no count is kept, and the repeat is dropped with a warning.
+
+// CHECK-LABEL: @count_past_32_bits
+// CHECK:       air.channel.get async {{.*}} @chan_many
+// CHECK-NOT:   air.refeed_count
+// CHECK:       return
+
+module {
+  air.channel @chan_many [1]
+  func.func @count_past_32_bits() {
+    %0 = air.launch async () in () {
+      %1 = air.segment @seg async {
+        %c0_0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c65536 = arith.constant 65536 : index
+        %t0, %buf = air.execute -> (memref<16xbf16, 1 : i32>) {
+          %alloc = memref.alloc() : memref<16xbf16, 1 : i32>
+          air.execute_terminator %alloc : memref<16xbf16, 1 : i32>
+        }
+        %t = scf.for %i = %c0_0 to %c65536 step %c1_0 iter_args(%arg = %t0) -> (!air.async.token) {
+          %t2 = scf.for %j = %c0_0 to %c65536 step %c1_0 iter_args(%arg2 = %arg) -> (!air.async.token) {
+            %g = air.channel.get async [%arg2] @chan_many[] (%buf[] [] []) {id = 2 : i32} : (memref<16xbf16, 1 : i32>)
+            scf.yield %g : !air.async.token
+          }
+          scf.yield %t2 : !air.async.token
+        }
+        %t1 = air.execute [%t] {
+          memref.dealloc %buf : memref<16xbf16, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A get into an L3 buffer: not a memtile's descriptor, so no count is kept.
+
+// CHECK-LABEL: @l3_get
+// CHECK:       air.channel.get async {{.*}} @chan_l3
+// CHECK-NOT:   air.refeed_count
+// CHECK:       return
+
+module {
+  air.channel @chan_l3 [1]
+  func.func @l3_get(%arg0: memref<512xbf16>) {
+    %0 = air.launch async () in () args(%a = %arg0) : memref<512xbf16> {
+      %1 = air.segment @seg async args(%sa = %a) : memref<512xbf16> {
+        %c0_0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c3_0 = arith.constant 3 : index
+        %t0 = air.wait_all async
+        %t = scf.for %iv = %c0_0 to %c3_0 step %c1_0 iter_args(%arg = %t0) -> (!air.async.token) {
+          %g = air.channel.get async [%arg] @chan_l3[] (%sa[] [] []) {id = 2 : i32} : (memref<512xbf16>)
+          scf.yield %g : !air.async.token
         }
       }
     }
