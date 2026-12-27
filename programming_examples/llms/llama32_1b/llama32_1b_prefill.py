@@ -274,7 +274,8 @@ def _built_bfp16_offn(cache, config, seq_len):
     return _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
 
 
-def _compile_bfp16_layer(cache, config, seq_len, fix=None):
+def _compile_bfp16_layer(cache, config, seq_len, fix=None, name="layer_bfp16"):
+    """Compile the bfp16 layer kernel for these shapes into cache as `name`."""
     from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
@@ -285,7 +286,7 @@ def _compile_bfp16_layer(cache, config, seq_len, fix=None):
         seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim, fix
     )
     cache.compile_and_cache(
-        "layer_bfp16", mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
+        name, mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
     )
 
 
@@ -367,15 +368,16 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     )
 
 
-def _bfp16_layer_call(cache, args, layer_idx):
-    """Dispatch layer_bfp16 for layer `layer_idx` (the first call per layer allocates its BOs and writes its weights).
-    x and out are one device buffer: a layer's output stays there as the next layer's input (the layer reads x
-    before its last launch writes out); only layer 0's embeddings come from the host, and out's placeholder is never
-    written (resident_alias), or it would clobber them."""
+def _bfp16_layer_call(cache, args, layer_idx, name="layer_bfp16"):
+    """Dispatch the layer kernel `name` for layer `layer_idx` (the first call per layer allocates its BOs and writes
+    its weights; kernels of other lengths share them, bo_key being the layer's). x and out are one device buffer: a
+    layer's output stays there as the next layer's input (the layer reads x before its last launch writes out); only
+    layer 0's embeddings come from the host, and out's placeholder is never written (resident_alias), or it would
+    clobber them."""
     from air_examples.llms.shared.builders import layer_bfp16 as L
 
     return cache.load_and_run(
-        "layer_bfp16",
+        name,
         _bfp16_backend("layer"),
         *args,
         output_indices=[L.KVB, L.OUT],

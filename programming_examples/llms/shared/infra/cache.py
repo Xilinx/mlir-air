@@ -835,7 +835,14 @@ class KernelCache:
             self._cached_bos[_bo_key] = bos
             self._log(f"Allocated {len(bos)} BOs for {_bo_key}")
 
-        bos = self._cached_bos[_bo_key]
+        # The shared buffers follow this call's sizes, so kernels of different lengths can share a bo_key (its
+        # static buffers) while drawing their activations from pools of their own sizes.
+        bos = list(self._cached_bos[_bo_key])
+        for i in shared_idx:
+            sk = _pool_key(i, sizes_in_bytes[i])
+            if sk not in self._shared_bos:
+                self._shared_bos[sk] = _alloc_bo(i, sizes_in_bytes[i])
+            bos[i] = self._shared_bos[sk]
 
         # Write input data to cached BOs.
         # Static inputs (e.g. weights) are written on first call only,
