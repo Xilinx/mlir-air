@@ -909,9 +909,10 @@ class GemmaQ4nxPrefill:
             bo_key=f"o_ffn_bfp16_L{k}",
             shared_nonstatic=True,
         )
-        # the packed weights now live in the layer's device buffers: keep their sizes only
-        for i in static:
-            args[i] = np.broadcast_to(np.zeros(1, args[i].dtype), args[i].shape)
+        # the packed weights now live in the layer's device buffers, the intermediates are never written from the
+        # host and the activations are set again on the next call: keep every arg's size only
+        for i, a in enumerate(args):
+            args[i] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
         return res[_BFP16_OFFN_OUT].reshape(sh.S, sh.E)
 
     def _preload(self):
