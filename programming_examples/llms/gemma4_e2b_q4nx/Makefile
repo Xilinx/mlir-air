@@ -477,8 +477,7 @@ sublayer-ref:
 		--layers 7,8,9 --out sublayer_ref.npz
 
 ## Remove build artifacts and caches, here and in the decode engine this example
-## drives -- the engine's kernels are compiled with -DMODEL_TYPE=GEMMA4_E2B, and
-## leaving them there makes a later build of another model link Gemma4 objects.
+## drives.
 clean:
 	@$(MAKE) --no-print-directory -C $(DEC) clean
 	rm -rf $(srcdir)/__pycache__ $(srcdir)/build_peano $(srcdir)/build_chess 2>/dev/null || true
