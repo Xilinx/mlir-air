@@ -199,7 +199,7 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("mvm", model=True)
+    common.compile_kernel("mvm")
     w, x, wr, experts = inputs(a.layer, a.token)
     want, ids = moe_ref(w, a.layer, x, experts)
     exact = g.moe(w, a.layer, x[None, : g.D])[0][0]
