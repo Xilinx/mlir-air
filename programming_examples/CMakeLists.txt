@@ -260,3 +260,7 @@ add_lit_testsuite(check-programming-examples-llms-full80
 set_target_properties(check-programming-examples-llms-full80 PROPERTIES FOLDER "Tests")
 
 add_dependencies(check-all check-programming-examples)
+
+# The programming guide's designs are tested under this configuration.
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../programming_guide
+  ${CMAKE_BINARY_DIR}/programming_guide)
