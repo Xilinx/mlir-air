@@ -979,3 +979,51 @@ module {
     return
   }
 }
+
+// -----
+
+//===----------------------------------------------------------------------===//
+// Scenario 16: the last herd takes an index an air.execute computes after the
+// first herd. The execute touches no buffer, but the merged herd reads its
+// result, so it still waits for it.
+//===----------------------------------------------------------------------===//
+
+// CHECK-LABEL: func.func @herd_operand_from_execute
+// CHECK: %[[E:.*]], %{{.*}} = air.execute [%{{.*}}] -> (index)
+// CHECK: air.herd @herd_0 async [{{.*}}%[[E]]{{.*}}]
+// CHECK-NOT: air.herd @herd_0
+
+module {
+  func.func @herd_operand_from_execute(%n: index) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg1, %arg2) in (%arg3=%c1, %arg4=%c1) args(%nn=%n) : index {
+      %1 = air.segment @seg async args(%ns=%nn) : index {
+        %c1_0 = arith.constant 1 : index
+        %t0, %buf0 = air.execute -> (memref<8xi16, 2 : i32>) {
+          %a = memref.alloc() : memref<8xi16, 2 : i32>
+          air.execute_terminator %a : memref<8xi16, 2 : i32>
+        }
+        %h0 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf0) : memref<8xi16, 2 : i32> {
+          %cst = arith.constant 7 : i16
+          %e = air.execute {
+            linalg.fill ins(%cst : i16) outs(%b : memref<8xi16, 2 : i32>)
+          }
+        }
+        %te, %idx = air.execute [%h0] -> (index) {
+          %i = arith.addi %ns, %c1_0 : index
+          air.execute_terminator %i : index
+        }
+        %h1 = air.herd @herd_0 async [%h0, %te] tile (%tx, %ty) in (%sx=%c1_0, %sy=%c1_0) args(%b=%buf0, %i=%idx) : memref<8xi16, 2 : i32>, index {
+          %cst = arith.constant 3 : i16
+          %e = air.execute {
+            memref.store %cst, %b[%i] : memref<8xi16, 2 : i32>
+          }
+        }
+        %t3 = air.execute [%h1] {
+          memref.dealloc %buf0 : memref<8xi16, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}
