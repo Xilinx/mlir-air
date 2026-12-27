@@ -2961,7 +2961,7 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         return loop;
       };
       DenseMap<std::tuple<Operation *, Value, Operation *>, unsigned> groupOf;
-      DenseSet<unsigned> written;
+      DenseSet<unsigned> written, read;
       for (auto getput : externalChannelOps) {
         // Through views and hierarchy arguments: the buffer, however the
         // hierarchy is given it.
@@ -2979,11 +2979,16 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         hoistGroups[it->second].push_back(getput);
         if (isa<air::ChannelGetOp>(getput.getOperation()))
           written.insert(it->second);
+        else
+          read.insert(it->second);
       }
       // Hoisted together, the ops share one iteration domain: that of the
       // hierarchy, or of the first op when it is a broadcast. An op under a
       // guard or in a broadcast has a domain of its own, so a group holding
-      // one is hoisted op by op, as is a group on a buffer no op writes.
+      // one is hoisted op by op, as is a group on a buffer no op writes,
+      // and one that only writes it: several writes of a buffer (tiles from
+      // several channels) have no read to keep in step with, and hoisted
+      // together they would take turns, each waiting for the others' tiles.
       auto ownDomain = [](air::ChannelInterface getput) {
         if (getput->hasAttr("broadcast_set") ||
             air::getChannelDeclarationThroughSymbol(getput)->hasAttr(
@@ -3034,7 +3039,7 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       };
       SmallVector<SmallVector<air::ChannelInterface>> split;
       for (auto [i, group] : llvm::enumerate(hoistGroups)) {
-        if (written.contains(i) && group.size() > 1 &&
+        if (written.contains(i) && read.contains(i) && group.size() > 1 &&
             llvm::none_of(group, ownDomain) && !passesChannelOp(group)) {
           split.push_back(group);
           continue;
