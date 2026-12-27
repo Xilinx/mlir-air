@@ -17,17 +17,15 @@ Expert rank i runs on array column i, so top_k equals the array's columns.
 An expert's weights are ``[row group, col block, row block, bytes]``: the
 gate/up row groups (interleaved), then the down ones.
 
-The router kernels take -DMOE_N_EXPERTS and -DMOE_TOP_K; the GLU kernel is
-the model's.
+The router is GPT-OSS's (router_gptoss); the GLU kernel is the model's.
 """
 
 from dataclasses import dataclass
-from pathlib import Path
 
 from air import api as air
 from air.api import bf16, f32, i32
 
-KERNEL_DIR = Path(__file__).resolve().parent / "kernels"
+from . import router_gptoss as R
 
 
 @dataclass
@@ -45,21 +43,6 @@ class MoeShape:
         return self.rg_gu + self.rg_dn
 
 
-def router_kernels(obj="router.o"):
-    """The router kernels, by name."""
-    return {
-        n: air.extern(n, link_with=obj, scalars=s)
-        for n, s in (
-            ("router_bias_init", []),
-            ("router_mvm", [i32]),
-            ("router_flush", []),
-            ("router_sort", [i32]),
-            ("router_softmax", []),
-            ("moe_combine", []),
-        )
-    }
-
-
 def _herd(name, at, params=(), rounding_mode=None):
     return air.herd(
         [range(1)],
@@ -72,9 +55,10 @@ def _herd(name, at, params=(), rounding_mode=None):
 
 
 class Moe:
-    def __init__(self, shape, array, kernels, router_col=6):
+    def __init__(self, shape, array, router_col=6):
         assert shape.top_k == array.cols, "expert rank i runs on array column i"
-        self.s, self.a, self.k = shape, array, kernels
+        assert (shape.n_experts, shape.top_k) == (R.E, R.TOP_K)
+        self.s, self.a = shape, array
         self.col = router_col
 
     def shared_buffers(self, seg):
@@ -86,57 +70,62 @@ class Moe:
     def master(self, x_get, wr):
         """Router GEMV: ``x_get(x)`` receives the normed input, ``wr`` brings
         the bias block, then the weight blocks."""
-        s, k = self.s, self.k
-        with _herd("router_master", (self.col, 4)) as h:
+        s = self.s
+        # the kernels never set a rounding mode
+        with _herd("router_master", (self.col, 4), rounding_mode="downward") as h:
 
             @h.body
             def _(tx):
                 p = h.private()
                 x = air.alloc([s.d_pad], bf16, scope=p)
                 w = air.alloc([s.n_experts * 64], bf16, scope=p)
-                acc = air.alloc([s.n_experts], f32, scope=p)
+                acc = air.alloc([s.n_experts], f32, scope=p, vector=16)
+                sc = R.Scratch(p, "master")
                 x_get(x)
                 wr.get(w)
-                k["router_bias_init"](w, acc)
+                R.bias_init(w, acc)
                 for j in air.sequential(0, s.router_blocks):
                     wr.get(w)
-                    k["router_mvm"](w, x, acc, j)
-                k["router_flush"](acc, self.logits)
+                    R.mvm(w, x, acc, j, sc)
+                R.flush(acc, self.logits)
 
     def slave(self, W, ebase, dest, out):
         """Top-k, the experts' transfers, and the combine of the ``dest``
         rounds into ``out``. ``ebase`` offsets the expert ids into W's
         leading dimension (e.g. a layer's first expert): an int, or a run-time
         value the herd takes as a parameter."""
-        s, k, a = self.s, self.k, self.a
+        s, a = self.s, self.a
 
         def fetch(rg0, rg1, idx):
             a.put_weights(lambda i, h: [W[idx[i], rg0:rg1, :, 2 * h : 2 * h + 2, :]])
 
         params = [] if isinstance(ebase, int) else [ebase]
-        with _herd("router_slave", (self.col, 3), params=params) as h:
+        with _herd(
+            "router_slave", (self.col, 3), params=params, rounding_mode="downward"
+        ) as h:
 
             @h.body
             def _(tx):
                 p = h.private()
                 idx = air.alloc([s.n_experts], i32, scope=p)
-                topw = air.alloc([16], bf16, scope=p)
+                topw = air.alloc([16], bf16, scope=p, vector=16)
                 srt = air.alloc([s.n_experts], bf16, scope=p)
                 tok = air.alloc([32], bf16, scope=p)
                 d = air.alloc([a.round], bf16, scope=p)
                 o = air.alloc([s.col_block], bf16, scope=p)
+                sc = R.Scratch(p, "slave")
                 # a single read of each shared buffer
                 srt[:] = self.logits[:]
-                k["router_sort"](srt, idx, ebase)
+                R.select(srt, idx, ebase, sc)
                 # FLM issues the gate/up fetches before the softmax
                 fetch(0, s.rg_gu, idx)
-                k["router_softmax"](srt, topw)
+                R.softmax(topw, sc)
                 # and the down fetches once the GLU core is done
                 tok[:] = self.glu_done[:]
                 fetch(s.rg_gu, s.rg, idx)
                 for rg in air.sequential(0, s.rg_dn):
                     a.out_y.get(d, indices=[0, dest])
-                    k["moe_combine"](d, topw, o)
+                    R.combine(d, topw, o)
                     out.put(o)
 
     def glu(self, glu_kernel, dest, out, params=(), tail=None, rounding_mode=None):

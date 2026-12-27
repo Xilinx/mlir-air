@@ -59,7 +59,7 @@ from kv_bos import kv_groups  # noqa: E402
 from rms_core import residual_add, rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
-from air_examples.llms.shared.moe.ffn import Moe, MoeShape, router_kernels  # noqa: E402
+from air_examples.llms.shared.moe.ffn import Moe, MoeShape  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 DH = g.DH
@@ -161,9 +161,8 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
     qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn_qk.o")
     kv = ex("gpt_attn_kv_blk", [i32], "attn.o")
     fin = ex("gpt_attn_kv_fin", (), "attn.o")
-    rk = router_kernels()
     arr = ARRAY
-    moe = Moe(SHAPE, arr, rk)
+    moe = Moe(SHAPE, arr)
 
     X = air.tensor([g.D], bf16, inout=True)
     WD = air.tensor([NL * WD_LAYER], ui8)
@@ -577,7 +576,6 @@ def compile_decode(maxl, n_layers, out_dir, lm=True, lm_rounds=NRD_LM):
     out_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(out_dir)
     common.compile_kernel("mvm", model=True)
-    common.compile_kernel("router", moe=True)
     for k in ("attn", "attn_qk"):
         common.compile_kernel(k)
     backend = XRTBackend(output_format="elf", instance_name="decode", **BACKEND)
