@@ -48,10 +48,21 @@ def rmsp_supports(emb):
     (_emit_rmsp_chunked)."""
     if rmsp_fits(emb):
         return True
-    # a column's memtile: half a tile of rows, the tile's packed output and the norm weights
+    # a column's memtile: half a tile of rows, their packed output and the norm weights
     return (
-        emb % 256 == 0 and 32 * emb * 2 + emb // 64 * 4608 + emb * 2 <= bg.MEMTILE_BYTES
+        emb % 256 == 0
+        and 32 * emb * 2 + emb // 64 * 4608 // 2 + emb * 2 <= bg.MEMTILE_BYTES
     )
+
+
+def fitting(config, options):
+    """config(o) for the first of options it accepts (a bg.Config that fits L1 and the memtile)."""
+    for o in options:
+        try:
+            return config(o)
+        except AssertionError:
+            continue
+    raise AssertionError(f"no GEMM configuration of {options} fits")
 
 
 def kernel_objects(emb, tiles=((64, 128), (128, 64))):
@@ -506,7 +517,8 @@ def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
     each core its 8 rows twice in NC transfers of 8 * K / NC values: first two whole rows each, for the sums of
     squares (added in emit_rmsp's order), then a K / NC column chunk of all 8 rows each, to scale and pack. A core
     receives both passes into one buffer in one loop (a core channel's loops over different buffers are not kept in
-    program order)."""
+    program order). A half's packed rows go out before the next half comes in: they are its m1 slot of the A
+    layout's [kt][m2][k1][m1] blocks, every other 72 B."""
     NC = 4  # transfers per pass: two rows each in the first
     KT, S, kc = K // 64, 72, K // NC
     KTC = kc // 64
@@ -529,13 +541,14 @@ def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
                 for x in range(8)
             ]
             l2out = [
-                air.alloc([KT, 4, 8, 2, S], i8, scope=seg.private(), column=x)
+                air.alloc([KT, 4, 8, 1, S], i8, scope=seg.private(), column=x)
                 for x in range(8)
             ]
             l2w = [
                 air.alloc([K], bf16, scope=seg.private(), column=x) for x in range(8)
             ]
-            # DDR side: one transfer per tile and direction; the memtile takes a tile's input as its two halves
+            # DDR side: one transfer in per tile, one out per half; the memtile takes a tile's input as its halves
+            Pv = P.reshape(M // 64, KT, 32, 2, S)
             for x in range(8):
                 wl3.put(W, indices=[x])
             for j in air.sequential(M // 512):
@@ -545,8 +558,9 @@ def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
                         Xv[t : t + 1, :, :, :, :].transpose(0, 2, 1, 3, 4), indices=[x]
                     )
                 for x in range(8):
-                    o = (j * 8 + x) * KT * STRIP
-                    outl3.get(P[o : o + KT * STRIP], indices=[x])
+                    t = j * 8 + x
+                    for hh in air.sequential(2):
+                        outl3.get(Pv[t : t + 1, :, :, hh : hh + 1, :], indices=[x])
             # memtile side. One loop over the halves: sibling loops of different transfers on one memtile channel
             # are not kept in program order.
             for x in range(8):
@@ -567,12 +581,10 @@ def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
                         for y in range(4):
                             for c in air.sequential(NC):
                                 fromc.get(
-                                    l2out[x][
-                                        c * KTC : c * KTC + KTC, y, :, hh : hh + 1, :
-                                    ],
+                                    l2out[x][c * KTC : c * KTC + KTC, y, :, :, :],
                                     indices=[x, y],
                                 )
-                    outl3.put(l2out[x], indices=[x])
+                        outl3.put(l2out[x], indices=[x])
             with air.herd(
                 [range(8), range(4)], name=prefix + "_herd", shape=(8, 4)
             ) as h:

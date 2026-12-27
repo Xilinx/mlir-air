@@ -113,7 +113,11 @@ class LlamaQ4nxPrefill:
         self.current_context_length = 0
         self.cache_host_args = cache_host_args
         from llama31_8b_q4nx_weights import llama31_8b_config, generate_rope_lut
-        from llama32_3b_prefill import compile_all_kernels, use_temporal_fa
+        from llama32_3b_prefill import (
+            compile_all_kernels,
+            prefill_kernel_names,
+            use_temporal_fa,
+        )
         from air_examples.llms.shared.infra.backend_presets import LM_GEMV_BACKEND
 
         self.config = llama31_8b_config()
@@ -148,14 +152,14 @@ class LlamaQ4nxPrefill:
         )  # half-split, theta=5e5
         self._lm_backend = dict(LM_GEMV_BACKEND)
 
-        # Compile (or reuse cached) the ELFs: the two llama32_3b stitchers
-        # (rms_gemms_rope + o_ffn) plus flash_attn, and the 8-partition lm_head GEMV.
+        # Compile (or reuse cached) the ELFs: llama32_3b's prefill kernels (the bfp16
+        # layer kernel where it takes the shapes) and the 8-partition lm_head GEMV.
         # Q4NX_FORCE_COMPILE=1 forces recompile; otherwise a valid manifest is reused.
         force = os.environ.get("Q4NX_FORCE_COMPILE") == "1"
         if not force:
             self.cache.load_manifest()
         cached = set() if force else set(self.cache.artifacts)
-        if not {"rms_gemms_rope", "o_ffn", "flash_attn"}.issubset(cached):
+        if not prefill_kernel_names(self.config, seq_len).issubset(cached):
             compile_all_kernels(self.cache, self.config, seq_len, cpu_attn=False)
         else:
             print(
@@ -274,8 +278,15 @@ class LlamaQ4nxPrefill:
             tag="layer",
             cache_host_args=self.cache_host_args,
         )
-        self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16)[:N]
-        self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16)[:N]
+        if "k_heads" in inter:  # per head [n_kv][S][hd] (the bfp16 layer)
+            for dst, src in (
+                (self.kv_k[k], inter["k_heads"]),
+                (self.kv_v[k], inter["v_heads"]),
+            ):
+                dst[:N] = src[:, :N].transpose(1, 0, 2).reshape(N, -1)
+        else:
+            self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16)[:N]
+            self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16)[:N]
         return out
 
     def prefill(self, ids, payload=None):
