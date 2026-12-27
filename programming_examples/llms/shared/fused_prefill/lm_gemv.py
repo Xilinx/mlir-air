@@ -5,7 +5,7 @@
   y[V] = W[V, K] x[K], V = 262144, K = 1536, Q4NX weights (w = q * scale + min)
 
 Each of the 32 cores owns V/32 contiguous rows, processed as 64-row tiles of
-six 256-wide K packets (gemv_q4.cc). Weights differ per core, so each column's
+six 256-wide K packets (gemv_core). Weights differ per core, so each column's
 shim stream interleaves its four cores' packets and the memtile splits them.
 x reaches every core once per dispatch on the cores' second S2MM channel, and
 the logits come back 1024 rows at a time through a column gather. The memtile
@@ -15,7 +15,9 @@ RTP.
 
 import numpy as np
 from air import api as air
-from air.api.types import bf16, f32, i8, i32
+from air.api.types import bf16, f32, i8
+
+from . import gemv_core as C
 
 V, K = 262144, 1536
 NC, NR = 8, 4
@@ -25,18 +27,12 @@ PKT = GN * GK // 2 + 2 * 2 * (GK // 32) * GN  # bytes per packet
 ROWS = V // (NC * NR)  # per core
 TILES = ROWS // GN
 FLUSH = 16  # row tiles per output flush
-OBJ = "gemv_q4.o"
 
 
 def build():
     W = air.tensor([NC, TILES * KC * NR * PKT], i8)
     X = air.tensor([K], bf16)
     Y = air.tensor([NC, TILES // FLUSH * NR * FLUSH * GN], bf16)
-
-    expand = air.extern("gv_expand", link_with=OBJ)
-    zero = air.extern("gv_zero", link_with=OBJ)
-    acc_k = air.extern("gv_acc", link_with=OBJ, scalars=[i32])
-    flush = air.extern("gv_flush", link_with=OBJ, scalars=[i32])
 
     w_in = air.channel("WIn", size=[NC])
     x_in = air.channel("XIn", size=[1])
@@ -98,30 +94,34 @@ def build():
                         [range(NC), range(NR)],
                         name="gemv",
                         shape=(NC, NR),
-                        link_with=OBJ,
                         params=[go],
+                        rounding_mode="to_nearest_even",
+                        stack_size=C.STACK_SIZE,
                     ) as hd:
 
                         @hd.body
                         def _(tx, ty):
                             xb = air.alloc([K], bf16, scope=hd.private())
-                            xe = air.alloc([K * 8], bf16, scope=hd.private())
+                            xe = air.alloc([K * 8], bf16, scope=hd.private(), vector=64)
                             wb = [
                                 air.alloc([PKT], i8, scope=hd.private())
                                 for _ in range(2)
                             ]
-                            acc = air.alloc([GN * 8], f32, scope=hd.private())
+                            acc = air.alloc(
+                                [GN * 8], f32, scope=hd.private(), vector=64
+                            )
                             ob = air.alloc([FLUSH * GN], bf16, scope=hd.private())
+                            sc = C.Scratch(hd.private())
                             for _g in air.sequential(go):
                                 x2l1.get(xb, indices=[tx, ty])
-                                expand(xb, xe)
+                                C.expand(xb, xe, K)
                                 for _f in air.sequential(0, TILES // FLUSH):
                                     for j in air.sequential(0, FLUSH):
-                                        zero(acc)
+                                        acc[:] = 0.0
                                         for kc in range(KC):
                                             w2l1.get(wb[kc % 2], indices=[tx, ty])
-                                            acc_k(wb[kc % 2], xe, acc, kc)
-                                        flush(acc, ob, j)
+                                            C.accumulate(wb[kc % 2], xe, acc, kc, sc)
+                                        C.flush(acc, ob, j, sc)
                                     o2l2.put(ob, indices=[tx, ty])
 
     return lch

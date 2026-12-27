@@ -55,9 +55,31 @@ def check(a, model: DFlashModel, target_weights):
     try:
         print(json.dumps(dict(phase="load", artifact=str(a.artifact))), flush=True)
         m = decoder(model, target_weights, a.artifact, a.role)
-        assert m.batch in (8, 16)
+        assert m.batch in (8, 16, 24)
         r["block_size"] = m.batch
         state = np.frombuffer(m.bo["kv"].map(), np.uint16).reshape(m.kv_shape)
+        # Seeds and state hashes use the two-group layout (regions of 512),
+        # whatever the device layout, so that layouts compare bit for bit.
+        _, regions, capacity, width = m.kv_shape
+        assert (regions // 2) * width == 1024
+        split = 512 // width  # device regions per canonical one
+
+        def canonical(kv):
+            if split == 1:
+                return kv
+            lead = kv.shape[:-3]
+            x = kv.reshape(*lead, 2, 2, split, kv.shape[-2], width)
+            x = np.moveaxis(x, -3, -2)  # [kv, group, position, part, width]
+            return x.reshape(*lead, 4, kv.shape[-2], split * width)
+
+        def native(slab):
+            if split == 1:
+                return slab
+            x = slab.reshape(2, 2, capacity, split, width)
+            return np.ascontiguousarray(np.moveaxis(x, 3, 2)).reshape(
+                regions, capacity, width
+            )
+
         ids = np.array(
             [
                 47,
@@ -76,6 +98,14 @@ def check(a, model: DFlashModel, target_weights):
                 147,
                 812,
                 29,
+                576,
+                3555,
+                11,
+                1246,
+                279,
+                1879,
+                2924,
+                77,
             ]
         )[: m.batch]
         for p in a.prefixes or [0, 7, 16, 64, 1024, m.capacity - m.batch]:
@@ -87,7 +117,7 @@ def check(a, model: DFlashModel, target_weights):
 
             def seed(future=4):
                 rng = np.random.default_rng(941 + p)
-                slab = np.empty(m.kv_shape[1:], np.uint16)
+                slab = np.empty((4, capacity, 512), np.uint16)
                 for layer in range(m.layers):
                     slab.fill(np.asarray(future, bfloat16).view(np.uint16))
                     slab[:, :p] = (
@@ -96,7 +126,7 @@ def check(a, model: DFlashModel, target_weights):
                         .view(np.uint16)
                     )
                     m.bo["kv"].write(
-                        slab.reshape(-1).view(np.int16), layer * slab.nbytes
+                        native(slab).reshape(-1).view(np.int16), layer * slab.nbytes
                     )
                 m.bo["kv"].sync(m.TO)
 
@@ -124,7 +154,7 @@ def check(a, model: DFlashModel, target_weights):
                 checks[kind + "_tail_unchanged"] = (
                     digest(state[:, :, p + m.batch :]) == tail_before
                 )
-                hashes = [digest(v.logits), digest(hidden), digest(state)]
+                hashes = [digest(v.logits), digest(hidden), digest(canonical(state))]
                 row["call_hashes"][kind] = hashes
                 return v.logits, hidden, hashes, digest(state[:, :, : p + m.batch])
 
@@ -154,6 +184,17 @@ def check(a, model: DFlashModel, target_weights):
                     ) and np.array_equal(boundary[1][:, :8], ref[1][:, :8])
                     checks["second_wave_input_observed"] = not np.array_equal(
                         boundary[1][1, 8], ref[1][1, 8]
+                    )
+                # B24 attention runs four-row query tiles in turn.
+                for edge in range(4, m.batch, 4) if m.batch == 24 else ():
+                    changed = ids.copy()
+                    changed[edge] = 13
+                    boundary = call(changed, f"tile_boundary{edge}")
+                    checks[f"causal_rows_before{edge}_exact"] = np.array_equal(
+                        boundary[0][:edge], ref[0][:edge]
+                    ) and np.array_equal(boundary[1][:, :edge], ref[1][:, :edge])
+                    checks[f"row{edge}_input_observed"] = not np.array_equal(
+                        boundary[1][1, edge], ref[1][1, edge]
                     )
             else:
                 checks[f"row0_sees_row{m.batch - 1}"] = not np.array_equal(

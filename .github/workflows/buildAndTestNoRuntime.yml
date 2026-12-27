@@ -142,3 +142,26 @@ jobs:
           popd
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/aienginev2/install/lib
+
+      # Check the dependency passes against the AIR model in formal/ (see
+      # formal/test/pass_check.py), with the air-opt just built.
+      - name: Install elan
+        if: matrix.build_type == 'Release'
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lake build (VeIR and formal/)
+        if: matrix.build_type == 'Release'
+        uses: actions/cache@v4
+        with:
+          path: formal/.lake
+          key: formal-lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-${{ github.sha }}
+          restore-keys: |
+            formal-lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-
+
+      - name: Check dependency passes against the model
+        if: matrix.build_type == 'Release'
+        run: |
+          utils/build-air-veir.sh
+          formal/test/pass_check.py --air-opt build_release/bin/air-opt

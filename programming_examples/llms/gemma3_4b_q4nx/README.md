@@ -43,7 +43,7 @@ Divergences from Llama are parametric, host-side, or compile flags — see
 
 | | |
 |---|---|
-| prefill (TTFT) | **4.5 s** at CTX=2048 (452 tok/s); 4.50 s on-device, 29 ms host |
+| prefill (TTFT) | **1.94 s** at CTX=2048 (1057 tok/s) |
 | decode | **12.5 tok/s** (80 ms/token), ATTN_MAXL=2048, 64 tokens |
 
 > Decode streams each proj column's weights on **both** of that column's shim
@@ -53,32 +53,24 @@ Divergences from Llama are parametric, host-side, or compile flags — see
 
 Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant
 in prompt length rather than proportional to it. Measure it with
-`make profile-prefill`. Per-op on-device split at CTX=2048:
+`make profile-prefill`. Per-op on-device split at CTX=2048 (34 layers):
 
-| attn | gate | up | down | rms_qkv | o_norm | gelu | lm_head |
-|---|---|---|---|---|---|---|---|
-| 1154 ms | 659 | 656 | 645 | 609 | 397 | 332 | 45 |
+| o_ffn | attn | rms_qkv | lm_head |
+|---|---|---|---|
+| 800 ms | 687 | 389 | 34 |
 
-Of the 4.50 s on device, 3.80 s is kernel time, 142 ms host->device and 69 ms
-back; the rest is host-side marshalling (the flash-attention layout transposes
-are ~4 ms/layer of it).
+`o_ffn` is everything after attention — O, the post-attention norm and residual,
+the pre-FFN norm, gate|up with the GELU-tanh gate, down, the post-FFN norm and
+residual — as one bfp16 kernel
+([`shared/builders/o_ffn_bfp16.py`](../shared/builders/o_ffn_bfp16.py),
+23.6 ms/layer). It replaced five bf16 ELFs (`o_norm_res_norm`, `gate`, `up`,
+`gelu_mul`, `down_norm_add`), which took 1.69 s of a 2.89 s TTFT on the same
+node (2.867 / 2.892 / 2.964 s against 1.938 / 1.937 / 1.936 s, interleaved, every
+run producing " Paris"). Those ELFs are still built for a padded length the
+bfp16 kernel's tiles do not divide (a multiple of 512 is needed).
 
-For reference, FastFlowLM's own Gemma3-4B prefill measures **3.21 s** (637
-tok/s) at the same context on this machine, producing the same first token —
-i.e. this example is currently **1.4x slower** than the implementation it
-reproduces. (Contrast the Llama-3.2-1B sibling, where the AIR prefill is at
-parity.)
-
-What remains is spread across the FFN GEMMs, and it is a **compute** limit
-rather than a data-movement one. `gate` (2048x2560x10240) and `down`
-(2048x10240x2560) have identical FLOPs but 1.9x different DDR traffic, yet run
-within 5% of each other — so the fused-cast method's f32 scratch round trip,
-which costs `gate` an extra 84 MB out and 84 MB back per layer, is hidden
-behind the multiply. All four Gemma GEMM shapes have now been swept over
-method, `tile_k_l2`, `tile_k_l1` and `tile_n` and sit at their best available
-tiling (`gate`/`up` moved from `tile_k_l2=64` to 128 for ~7%; the other three
-were already optimal). At ~5 TFLOP/s the remaining headroom is in the
-`mm_aie2p.cc` microkernel, not in this model's plumbing.
+FastFlowLM's own Gemma3-4B prefill measured **3.21 s** (637 tok/s) at the same
+context on an earlier toolchain.
 
 Attention still *streams* every out-of-window K block and masks it; only the
 arithmetic is skipped. Skipping the streaming as well needs the per-round
@@ -183,7 +175,7 @@ on its own, and `make run` prints a `*** PARIS ***` verdict against a recorded
 
 ### Prefill
 
-Eight ELFs, each driven through `KernelCache.load_and_run` with per-layer
+Five ELFs, each driven through `KernelCache.load_and_run` with per-layer
 resident weight BOs (weights written once, skipped on every later call):
 
 | ELF | contents |
@@ -191,18 +183,20 @@ resident weight BOs (weights written once, skipped on every later call):
 | `rms_qkv_qknorm_rope` | input norm + Q/K/V GEMMs + per-head QK-norm + RoPE (8 launches) |
 | `flash_attn_global` | GQA flash attention, plain causal — the global layers |
 | `flash_attn_local` | same kernel with the 1024 sliding-window mask — the local layers |
-| `o_norm_res_norm` | O proj + post-attention norm + residual + pre-FFN norm |
-| `gate`, `up` | the two FFN projections (2560 -> 10240) |
-| `gelu_mul` | GELU-tanh GLU: `gelu(gate) * up` |
-| `down_norm_add` | Down proj + post-FFN norm + residual |
+| `o_ffn_bfp16` | O + post-attention norm + residual + pre-FFN norm + gate\|up with the GELU-tanh epilogue + down + post-FFN norm + residual, bfp16 GEMMs (weights packed once on the host) |
 | `lm_head_gemv` | tied LM head, 17 partitions of 16384 (vocab 262208) |
+
+At a padded length that is not a multiple of 512, `o_ffn_bfp16` is replaced by
+the bf16 ELFs `o_norm_res_norm` (O + post-attention norm + residual + pre-FFN
+norm), `gate`, `up`, `gelu_mul` and `down_norm_add` (down + post-FFN norm +
+residual).
 
 Two structural notes:
 
 - **Gemma norms the sublayer *output*, before the residual add** (`O -> norm ->
-  +residual`, `down -> norm -> +residual`), unlike the Llama/Qwen shape. That is
-  why the O and Down tails carry an extra `weighted_rms_norm` slice. All Gemma
-  norms use eps 1e-6.
+  +residual`, `down -> norm -> +residual`), unlike the Llama/Qwen shape: the
+  bfp16 kernel norms its O and down outputs in place before each residual add.
+  All Gemma norms use eps 1e-6.
 - **Attention alternates.** Five of every six layers use a 1024-token sliding
   window; the sixth is global. Both come from the same flash-attention kernel —
   the window is a compile-time mask (`apply_window_mask` in `attn_npu2.cc`,

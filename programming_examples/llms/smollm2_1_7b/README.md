@@ -17,9 +17,9 @@ make profile                  # per-phase + per-kernel breakdown
 
 | Metric | Value |
 |---|---|
-| TTFT (prefill + LM head) | ~2.0 s |
+| TTFT (prefill + LM head) | ~0.42 s (`make profile-prefill`) |
 | Decode | ~124 ms/token (8.1 tokens/sec) |
-| Prefill kernel | ~1.70 s (rms_gemms_rope 11.5 + flash_attn 22.0 + o_ffn 37.2 ms/layer) |
+| Prefill kernel | one bfp16 layer kernel per layer (RMSNorm + QKV + RoPE, flash attention, O + FFN), ~14.5 ms/layer |
 
 ## Correctness
 

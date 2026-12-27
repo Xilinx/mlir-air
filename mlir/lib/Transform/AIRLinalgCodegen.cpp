@@ -2672,8 +2672,39 @@ struct WriteAnalysis {
 /// Unified analysis function that examines writes between allocation and copy
 /// This replaces the redundant logic in hasWritesBetween() and
 /// findSingleFillBetween()
+// Whether `view` is a slice of its own for each trip of `loop`: a subview
+// made in the loop of a buffer made outside it, at the induction variable in
+// one dimension with a unit stride and a size no larger than the step, and
+// the same elsewhere in every trip. Trips then touch disjoint elements.
+static bool isPerTripSlice(Value view, scf::ForOp loop) {
+  auto subview = view.getDefiningOp<memref::SubViewOp>();
+  if (!subview || !loop->isAncestor(subview) ||
+      loop->isAncestor(subview.getSource().getParentBlock()->getParentOp()))
+    return false;
+  std::optional<int64_t> step = getConstantIntValue(loop.getStep());
+  if (!step)
+    return false;
+  bool sliced = false;
+  for (auto [offset, size, stride] :
+       llvm::zip(subview.getMixedOffsets(), subview.getMixedSizes(),
+                 subview.getMixedStrides())) {
+    std::optional<int64_t> staticSize = getConstantIntValue(size);
+    if (!staticSize || getConstantIntValue(stride) != 1)
+      return false;
+    if (auto v = dyn_cast<Value>(offset)) {
+      if (v == loop.getInductionVar() && *staticSize <= *step) {
+        sliced = true;
+        continue;
+      }
+      if (loop->isAncestor(v.getParentBlock()->getParentOp()))
+        return false;
+    }
+  }
+  return sliced;
+}
+
 static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
-                                          Operation *beforeOp) {
+                                          Operation *beforeOp, Value copied) {
   Value allocResult = allocOp.getResult();
 
   // Get the function containing both operations
@@ -2726,16 +2757,37 @@ static WriteAnalysis analyzeWritesBetween(memref::AllocOp allocOp,
   // allocation outside the loop, reaches the copy in the next trip: a value
   // carried in the buffer from one trip to the next. The iterations of a
   // parallel loop (scf.forall, scf.parallel) do not pass values to each other
-  // through memory.
+  // through memory. Nor does a write to only the copied slice when each trip
+  // copies a slice of its own (see isPerTripSlice).
   for (Operation *loop = beforeOp->getParentOp();
        writeCount <= 1 && loop && !loop->isAncestor(allocOp);
        loop = loop->getParentOp()) {
     if (!isa<scf::ForOp, scf::WhileOp, affine::AffineForOp>(loop))
       continue;
+    // (only for a copy in the loop's body itself, so that a write after it
+    // in the body can reach only later trips)
+    auto forOp = dyn_cast<scf::ForOp>(loop);
+    bool perTrip = forOp && beforeOp->getParentOp() == loop &&
+                   isPerTripSlice(copied, forOp);
+    // Whether `op` writes only to the copied slice, after the copy in the
+    // trip: ops whose writes stay in the operand they are given.
+    auto writesSliceAfterCopy = [&](Operation *op) {
+      if (!isa<memref::CopyOp, linalg::LinalgOp, vector::TransferWriteOp,
+               memref::StoreOp>(op))
+        return false;
+      Operation *inBody = forOp.getBody()->findAncestorOpInBlock(*op);
+      return inBody && beforeOp->isBeforeInBlock(inBody) &&
+             llvm::all_of(op->getOperands(), [&](Value operand) {
+               return operand == copied || traceToAlloc(operand) != allocOp;
+             });
+    };
     loop->walk([&](Operation *op) {
-      if (op != loop && writesToAlloc(op) &&
-          !xilinx::air::opOrAncestorIsDominantOver(op, beforeOp))
-        writeCount = 2;
+      if (op == loop || !writesToAlloc(op) ||
+          xilinx::air::opOrAncestorIsDominantOver(op, beforeOp))
+        return;
+      if (perTrip && writesSliceAfterCopy(op))
+        return;
+      writeCount = 2;
     });
   }
 
@@ -2768,7 +2820,7 @@ struct OptimizeCopyOpPattern : public OpRewritePattern<CopyOpType> {
     }
 
     // Perform unified write analysis
-    WriteAnalysis analysis = analyzeWritesBetween(allocOp, copyOp);
+    WriteAnalysis analysis = analyzeWritesBetween(allocOp, copyOp, source);
 
     switch (analysis.pattern) {
     case WritePattern::NoWrites:

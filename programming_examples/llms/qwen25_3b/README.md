@@ -10,11 +10,12 @@ decode block runners.
 
 ## Performance
 
-Measured on NPU2 (AIE2P), `make profile N_TOKENS=32`, 2026-06-28.
+Measured on NPU2 (AIE2P). Decode: `make profile N_TOKENS=32`, 2026-06-28. Prefill: `make profile-prefill`, the
+warm median from token IDs to the first token, 2026-12-25.
 
 | Phase | Measured | Notes |
 |-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **4.24 s wall** | head_dim=128 → host head-first FA seq↔head transpose included in wall; NPU-kernel time ~3.46 s |
+| Prefill / TTFT (2048 tokens) | **~0.55 s** (`make profile-prefill`) | each layer one bfp16 kernel (QKV bias included) |
 | Decode / TPOT (steady-state) | **3.5 tok/s** | 36 layers, NPU-compute-bound; decode Down GEMV moved onto NPU |
 
 ## Model Config

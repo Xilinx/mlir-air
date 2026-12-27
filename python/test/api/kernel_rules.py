@@ -12,7 +12,7 @@ flags, its source, a header the source includes or the compiler changed, and
 never recompiles an unforced object that already exists. Each flag reaches the
 compiler as one unchanged argument.
 
-fused_decode/decode_kernels.mk builds .o and .ll kernels with their own flags,
+fused_decode/decode_kernels.mk builds .o kernels with their own flags,
 takes each source from the first directory that has it, rebuilds only the
 kernels whose flags changed, expands KERNEL_FLAGS once per make run and leaves
 the including Makefile's default goal alone.
@@ -170,7 +170,7 @@ except RuntimeError as e:
 # decode_kernels.mk, included the way the decode Makefiles include it.
 for k in ("MAKEFLAGS", "MAKELEVEL"):
     del os.environ[k]
-for d, names in (("base", "abc"), ("over", "a")):
+for d, names in (("base", "ab"), ("over", "a")):
     (work / d).mkdir()
     for n in names:
         (work / d / f"{n}.cc").write_text(f'#include "{n}.h"\n')
@@ -185,7 +185,6 @@ KERNEL_DIR := {dec}
 KERNEL_SRC_DIRS := {work / "over"} {work / "base"}
 KERNEL_FLAGS = $(shell echo query >> {queries}; echo -DALL)
 O2_KERNELS := a b
-LL_KERNELS := c
 b_FLAGS = -DB=$(BV)
 include {SRC / "programming_examples" / "fused_decode" / "decode_kernels.mk"}
 """)
@@ -210,22 +209,19 @@ print(decode("no goal").strip())
 # CHECK: no goal: rc=0 built=[] queries=0
 # CHECK-NEXT: default goal
 decode("all", "decode-kernels", "BV=1")
-# CHECK: all: rc=0 built=['a.o', 'b.o', 'c.ll'] queries=1
-for n in ("a.o", "b.o", "c.ll"):
+# CHECK: all: rc=0 built=['a.o', 'b.o'] queries=1
+for n in ("a.o", "b.o"):
     print(f"{n} = {(dec / n).read_text()}")
 # CHECK: a.o = over/a.cc: <-DALL> <-O2>
 # CHECK: b.o = base/b.cc: <-DALL> <-DB=1> <-O2>
-# CHECK: c.ll = base/c.cc: <-DALL> <-O1> <-DDECODE_INLINE_ATTN>
 decode("again", "decode-kernels", "BV=1")
 # CHECK: again: rc=0 built=[] queries=1
 decode("one kernel's flags", "decode-kernels", "BV=2")
 # CHECK: one kernel's flags: rc=0 built=['b.o'] queries=1
-decode("ll opt", "decode-kernels", "BV=2", "LL_OPT=O2")
-# CHECK: ll opt: rc=0 built=['c.ll'] queries=1
 decode_inputs = [p for p in work.glob("*/*") if p.suffix in (".cc", ".h", ".o")]
 decode_inputs += list(dec.glob("*")) + [cxx]
 date_before_now(decode_inputs, work / "over" / "a.h")
-decode("header", "decode-kernels", "BV=2", "LL_OPT=O2")
+decode("header", "decode-kernels", "BV=2")
 # CHECK: header: rc=0 built=['a.o'] queries=1
-decode("header unchanged", "decode-kernels", "BV=2", "LL_OPT=O2")
+decode("header unchanged", "decode-kernels", "BV=2")
 # CHECK: header unchanged: rc=0 built=[] queries=1

@@ -77,6 +77,7 @@ buffer lifetimes and placement are controlled by the Python builders above.
 | [owner_ops.py](../../common/owner_ops.py) | `owner_factors()`, `owner_norm_chunk()` and `owner_accumulate()` implement independent row factors, normalized chunks and residual updates as air.api vector ops. `owner_copy()` replays cached normalized chunks bit-for-bit for projection refeed; the AIR `norm_cache` herd owns the full cached slab. |
 | [glu_core.py](../../../../fused_decode/glu_core.py) | The GLU core's gate activation and gate/up product as air.api ops. |
 | [attn_ops.py](../../common/attn_ops.py) | The attention shard as air.api ops: `qk_tile()` (scores, masked online-softmax state), `pv_tile()` (P/V with shared V operands on a fully visible key block, per-query V masking before BFP conversion at a partial one), `fin_tile()`, and the relay, query copy and output-join helpers. |
+| [pv_gen.py](../../common/pv_gen.py) | Generates `pv_seed_asm`, the AIE2P assembler function `pv_tile()` calls for a fully visible key block whose corrections are all 1: the block product accumulated onto the stored sums. Builds write `pv_seed.o` into the compile directory; `tests/test_pv_gen.py` checks the schedule in the generators' cycle simulator. |
 
 ## NPU context preparation and arithmetic references
 
@@ -144,3 +145,10 @@ profile. `b16_owners.py` owns B16's two residual/cache pairs. Shared
 The runtime loads block size from the saved manifest. `Makefile` separates
 artifacts, tests, and performance filenames through `BLOCK_SIZE`. See
 [b16-megakernel.md](b16-megakernel.md) for ownership and reproduction commands.
+
+## B24 extension
+
+B24 adds the `3x1` projection schedule, `bfp16ebs8` projection inputs
+(`X_BFP16` in `target_config.py`, `encode_bfp16` in every producer), the
+three-owner cascade chain in `b16_owners.py`, the split RoPE cores and the
+`B24_FP` placements. See [b24-megakernel.md](b24-megakernel.md).

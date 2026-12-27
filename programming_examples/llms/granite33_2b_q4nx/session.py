@@ -179,7 +179,7 @@ class GraniteSession(FusedPrefillSession):
         return {
             "model": "granite-3.3-2b",
             "blocks": 40,
-            "prefill": "shared fused prefill, 128-row chunks, one hardware context",
+            "prefill": self.prefill_description(),
             "prefill_max_input": self.max_prompt,
             "native_input_length": self.prefill_length,
             "kv_capacity": self.capacity,
@@ -194,8 +194,12 @@ class GraniteSession(FusedPrefillSession):
             "observed_decode_submissions": self.decode.submissions,
             "cpu": [
                 "embedding lookup and multiplier",
-                "prefill RMSNorm, RoPE, scaled residual adds and SwiGLU",
-                "prefill q / KV / A layouts",
+                *self.prefill_cpu(
+                    [
+                        "prefill RMSNorm, RoPE, scaled residual adds and SwiGLU",
+                        "prefill q / KV / A layouts",
+                    ]
+                ),
                 "KV handoff",
                 "dispatch",
                 "logits divide by 8",

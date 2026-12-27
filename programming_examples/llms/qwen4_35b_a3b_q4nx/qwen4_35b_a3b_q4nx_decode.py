@@ -12,7 +12,7 @@
 #   streams in L1 for the wave, norms them for the mixer's down projection,
 #   takes the SiLU between down and up, mixes the up projection's gates round
 #   by round into the sublayer's input with the inject sums, and combines the
-#   sublayer's output back into the streams (kernels/hcore.cc). Memtile 5
+#   sublayer's output back into the streams (hc_core.py). Memtile 5
 #   stages its float32 records from the host and its side outputs.
 #   Q8_0 dense weights. Every dense projection, the mixers' included, is Q8_0,
 #   in FastFlowLM's 16-row half-block units (gemv.py), two per 32 x
@@ -69,9 +69,10 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 import common  # noqa: E402
 import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
+import hc_core as HK  # noqa: E402
 import qwen4_35b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.gdn import decode as GD  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
@@ -79,6 +80,7 @@ from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from air_examples.llms.shared.decode import sigmoid as SIG  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
+from air_examples.llms.shared.gdn import step as GS  # noqa: E402
 
 # ---- sizes and the tile map (Qwen3.6's, gdn_layer.py / attn_layer.py)
 R, RB, CB, BB = 4, 32, 256, W.UNIT
@@ -188,15 +190,6 @@ def build_module(waves):
     q8s, q4s = gemv.q8h_step, gemv.q4k_step  # on x buffer 1, at an offset
     q8p = gemv.q8h_step_p  # a mixer's down: a stream a column
     flush = gemv.flush
-    hc_load = k_("hcore", "hc_load", [i32])
-    hc_norm = k_("hcore", "hc_norm", [i32])
-    hc_dacc = k_("hcore", "hc_down_acc", [i32])
-    hc_sgate = k_("hcore", "hc_sgate")
-    hc_mix = k_("hcore", "hc_mix", [i32])
-    hc_inj = k_("hcore", "hc_inject", [i32])
-    hc_comb = k_("hcore", "hc_combine", [i32, i32])
-    hc_comb_exp = k_("hcore", "hc_combine_experts", [i32])
-    ple_step = k_("hcore", "ple_step", [i32])
     conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
     l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
     pack = k_("gdn_prep", "gdn_pack", [i32])
@@ -207,7 +200,6 @@ def build_module(waves):
     q8sig = gemv.q8h_step_sig
     bf16u = gemv.bf16_step  # the indexer's projections
     assert NU_HU == 2
-    gstep = k_("gdn_decode", "gdn_step_h", [i32, i32])
     z_rd = k_("gate", "z_round", [i32])
     dn = k_("gate", "dn_norm_rhv")
     gsig = k_("gate", "gate_sigmoid", [i32])
@@ -389,7 +381,12 @@ def build_module(waves):
                     # records but in wave 0's PLE layer), then each of the two
                     # mixers and its sublayer's output. It sends everything to
                     # the assemble memtile in ob.
-                    with herd("hc", HC_AT) as h:
+                    with herd(
+                        "hc",
+                        HC_AT,
+                        rounding_mode="to_nearest_even",
+                        stack_size=HK.STACK_SIZE,
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -400,43 +397,50 @@ def build_module(waves):
                             ob = air.alloc([DQ], bf16, scope=p)
                             lo = air.alloc([256], f32, scope=p)
                             st = air.alloc([16], f32, scope=p)
+                            sc = HK.Scratch(p)
                             for s in air.sequential(0, HC):
                                 to_hc.get(rec)
-                                hc_load(res, rec, s)
+                                HK.hc_load(res, rec, s, sc)
 
                             def mixer():
                                 for pp in air.sequential(0, HC // 2):
                                     for q in range(2):
                                         to_hc.get(rec)
-                                        hc_norm(ob, res, rec, st, pp * 2 + q)
+                                        HK.hc_norm(ob, res, rec, st, pp * 2 + q, sc)
                                     xn_ch.put(ob)
                                 for s in air.sequential(0, HC // 2):
                                     arr.out_y.get(u, indices=[0, HCC])
-                                    hc_dacc(ob, u, lo, s)
+                                    HK.hc_down_acc(ob, u, lo, s, sc)
                                 xn_ch.put(ob)
                                 # a record of norm columns per MIX_PER_REC rounds
                                 for r4 in air.sequential(0, H.N_MXR):
                                     to_hc.get(rec)
                                     for q in air.sequential(0, H.MIX_PER_REC):
                                         arr.out_y.get(u, indices=[0, HCC])
-                                        hc_mix(
-                                            ob, u, res, rec, st, r4 * H.MIX_PER_REC + q
+                                        HK.hc_mix(
+                                            ob,
+                                            u,
+                                            res,
+                                            rec,
+                                            st,
+                                            r4 * H.MIX_PER_REC + q,
+                                            sc,
                                         )
                                 xn_ch.put(ob)  # to the array
                                 xn_ch.put(ob)  # to the alpha / beta, router core
                                 to_hc.get(rec)
-                                hc_sgate(ob, rec)
+                                HK.hc_sgate(ob, rec, sc)
                                 xn_ch.put(ob)  # the logit, to the GLU core
                                 # the inject dots (only the combine needs them)
                                 # while the array runs the sublayer
                                 for j in air.sequential(0, H.N_INJ):
                                     to_hc.get(rec)
-                                    hc_inj(res, rec, st, j)
+                                    HK.hc_inject(res, rec, st, j, sc)
 
                             def rounds(n):
                                 for r in air.sequential(0, n):
                                     arr.out_y.get(u, indices=[0, HCC])
-                                    hc_comb(res, u, st, r, 512)
+                                    HK.hc_combine(res, u, st, r, sc)
 
                             # one copy of the mixer's code (program memory): the
                             # first's output projection and the shared expert's
@@ -452,13 +456,13 @@ def build_module(waves):
                                     for _b in air.sequential(0, 2 - _j):
                                         for i in air.sequential(0, H.N_PLE):
                                             to_hc.get(rec)
-                                            ple_step(res, rec, st, i)
+                                            HK.ple_step(res, rec, st, i, sc)
                                 for m in air.sequential(0, 2):
                                     mixer()
                                     rounds(RG_O)
                                     for rg in air.sequential(0, m * (TURNS * RG_DN)):
                                         arr.out_y.get(u, indices=[0, HCC])
-                                        hc_comb_exp(res, u, st, rg)
+                                        HK.hc_combine_experts(res, u, st, rg, sc)
                                 xs_ch.put(res)
 
                     # ---- alpha / beta (GDN layers) and the router GEMV
@@ -472,7 +476,7 @@ def build_module(waves):
                     def router(p):
                         return lambda j, x, blk: to_ab.get(x)
 
-                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), K, router)
+                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), router, k=K)
 
                     # ---- conv (GDN layers)
                     cconst = types.SimpleNamespace(
@@ -485,13 +489,13 @@ def build_module(waves):
                         SLOT=SLOT,
                     )
                     GD.conv_core(
-                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), K, CONV
+                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), CONV, k=K
                     )
 
                     # ---- gate: DeltaNet norm and sigmoid gate, or the
                     # attention's sigmoid gate
                     gtc = types.SimpleNamespace(GATE_AT=GATE_AT, RG_Z=RG_Z, HD=HD)
-                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), K, GATE)
+                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), GATE, k=K)
 
                     # ---- the attention layer's q, k, v projections, as the
                     # array gives them, to the host (it norms and ropes them)
@@ -675,14 +679,17 @@ def build_module(waves):
                     ]
 
                     def step_core(r):
-                        with herd(f"step{r}", (STEP_COL, 2 + r)) as hs:
+                        with herd(
+                            f"step{r}", (STEP_COL, 2 + r), rounding_mode="downward"
+                        ) as hs:
 
                             @hs.body
                             def _(tx):
                                 p = hs.private()
-                                kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                                si = air.alloc([HD * 32], f32, scope=p)
-                                so = air.alloc([HD * 32], f32, scope=p)
+                                kvq = air.alloc([6 * SLOT], i8, scope=p)
+                                si = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                so = air.alloc([HD * 32], f32, scope=p, vector=32)
+                                gs = GS.Scratch(p)
                                 o = air.alloc([NV * 32], bf16, scope=p)
                                 n = NV * 32
                                 if r < R - 1:
@@ -691,7 +698,7 @@ def build_module(waves):
                                     for hh_ in air.sequential(0, NV):
                                         kvq_ch.get(kvq, indices=[r])
                                         s_in.get(si, indices=[r])
-                                        gstep(si, so, kvq, o, r, hh_)
+                                        GS.gdn_step_h(si, so, kvq, o, r, hh_, gs)
                                         s_out.put(so, indices=[r])
                                     if r == R - 1:
                                         relay[r - 1][:] = o[:]
@@ -889,7 +896,7 @@ def misc_row(w, l):
     weight blocks (Qwen3.6's gdn_layer.weights)."""
     row = np.zeros(MISC_LEN, bfloat16)
     if not W.is_attention(l):
-        _, _, _, al, be, _, norm, a, dt = w.gdn(l)
+        al, be, _, norm, a, dt = w.gdn_ssm(l)
         abw = np.concatenate([al, be]).reshape(2, RB, NCB_X, CB).transpose(0, 2, 3, 1)
         adt = np.concatenate([a, dt]).astype(np.float32).view(bfloat16)
         row[MISC["dnw"][0] : MISC["dnw"][1]] = norm.astype(bfloat16)
@@ -976,12 +983,11 @@ class Q4Decoder(DL.Decoder):
             M[i] = misc_row(w, l)
             hcr[i] = hc_records(w, l)
             if W.is_attention(l):
-                attn = w.attn(l)
-                self.qkn.append((attn[5], attn[6]))
+                self.qkn.append(w.attn_norms(l))
                 iqn, ikn = (np.asarray(t, np.float32) for t in w.indexer(l)[2:])
                 self.idx_n.append((iqn, ikn))
             else:
-                self.conv_w.append(np.asarray(w.gdn(l)[5], np.float32).T)
+                self.conv_w.append(np.asarray(w.gdn_ssm(l)[2], np.float32).T)
         for b in (we_bo, wd_bo):
             b.sync(xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
         ng = len(self.conv_w)
@@ -1248,9 +1254,7 @@ def compile_kernels():
     act = lambda k: (
         ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep") else []
     )  # noqa: E731
-    # the HC core's object for size: its program memory holds both mixers
-    common.compile_kernel("hcore", ["-Os"])
-    for k in ("gate", "gdn_prep", "gdn_decode"):
+    for k in ("gate", "gdn_prep"):
         common.compile_kernel(k, act(k))
 
 

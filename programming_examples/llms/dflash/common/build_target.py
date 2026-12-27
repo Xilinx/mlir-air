@@ -17,6 +17,7 @@ import shutil
 import subprocess
 from types import ModuleType
 
+from common import pv_gen
 from common.build_identity import build_identity, check_existing
 
 COMMON = Path(__file__).resolve().parent
@@ -51,7 +52,7 @@ def main(
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--role", choices=("target", "drafter"), default="target")
     ap.add_argument("--capacity", type=int, default=4096)
-    ap.add_argument("--block-size", type=int, choices=(8, 16), default=8)
+    ap.add_argument("--block-size", type=int, choices=(8, 16, 24), default=8)
     ap.add_argument(
         "--layers", type=int, help="Reduced layer count for focused validation"
     )
@@ -76,6 +77,7 @@ def main(
         + list((FUSED / "kernels").glob("*"))
         + list((FUSED / "models").glob("*"))
         + [EXAMPLES / "rope_halfsplit/rope_halfsplit.py"]
+        + list((EXAMPLES / "llms/shared/kernels_bfp16/fa_gen").glob("*.py"))
     )
     manifest = {
         "build_identity": identity,
@@ -137,6 +139,8 @@ def main(
         old = Path.cwd()
         try:
             os.chdir(work)
+            # the attention shard's generated assembler function
+            pv_gen.kernel_object(".")
             backend = XRTBackend(
                 omit_while_true_loop=False,
                 output_format="xclbin",
@@ -144,7 +148,7 @@ def main(
                 stack_size=cfg.stack_bytes,
                 omit_pingpong="" if cfg.l2_pingpong else "L2",
                 use_lock_race_condition_fix_v2=cfg.batch == 8,
-                use_lock_race_condition_fix_auto=True if cfg.batch == 16 else None,
+                use_lock_race_condition_fix_auto=True if cfg.batch >= 16 else None,
                 coalesce_shim_dma=bool(fd.COALESCE),
                 emit_txn_cpp=cfg.dynamic_context,
                 target_device="npu2",

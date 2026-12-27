@@ -1123,7 +1123,7 @@ if PLE:
     # Blocks per projection = (out/32) * (in/256), consumed out-tile-major.
     # The bundle already stores these matrices in exactly that order, so the
     # builder streams its raw bytes with no repacking (verified at cos
-    # 1.00000000 -- see kernels/ple.cc).
+    # 1.00000000 -- see ple_core).
     PLE_NBLK_DOWN = (PLI_D // PLE_M_BLK) * (K // PLE_K_BLK)  # 1536->256: 48
     PLE_NBLK_UP = (K // PLE_M_BLK) * (PLI_D // PLE_K_BLK)  # 256->1536: 48
     # Three projections per layer: inp_gate and per_layer_model_proj are both
@@ -1138,7 +1138,7 @@ if PLE:
     #   [inp_gate 48 blk][model_proj 48 blk][per_layer_projection 48 blk]
     #   [emb PLI_D][proj_norm_w PLI_D][post_ple_norm_w K][scale PLE_SCALE_PAD]
     # The three weight regions are the bundle's RAW bytes -- the bundle already
-    # stores them out-tile-major in the block order kernels/ple.cc walks
+    # stores them out-tile-major in the block order ple_core walks
     # (verified at cos 1.00000000), so the packer must NOT de-tile them.
     #
     # Module scope, not inside build_module: the weight packer imports this
@@ -1810,6 +1810,7 @@ from rope_core import rope_compute, spread_swa_heads
 import act_lut
 import decode_attn_ops
 import glu_core
+import ple_core
 import proj_core
 
 # How the GLU, attention and projection herds round: as the model's kernels
@@ -1998,34 +1999,9 @@ def build_module():
 
         # ---- L1 buffers ----
         if PLE:
-            # PLE L1. The bf16 weight block is streamed one at a time (8192 bf16
-            # = 16 KB); two of these plus the accumulators is what bounds these
-            # cores, which is why the PLE gets its own tiles rather than folding
-            # into rms.
-            pleblk_l1 = MemRefType.get([PLE_BLK], bf16, memory_space=l1)
-            plev_l1 = MemRefType.get([PLI_D], bf16, memory_space=l1)  # 256 vector
-            pleacc_l1 = MemRefType.get([PLE_M_BLK], f32, memory_space=l1)  # 32 acc
-            plex_l1 = MemRefType.get([K], bf16, memory_space=l1)  # 1536 vector
-            # 32 wide, not 1: a shim BD's transfer length must be a multiple
-            # of 4 bytes and a lone bf16 is 2. The kernel reads element 0; the
-            # rest of the slot is padding, which is why the DDR layout reserves
-            # PLE_SCALE_PAD for it.
-            plescale_l1 = MemRefType.get([PLE_SCALE_PAD], bf16, memory_space=l1)
-            # gate core egress: [residual(K) ++ gelu'd gate(PLI_D)], one packet
-            # so the up core gets both halves in a single get.
-            plegate_l1 = MemRefType.get([K + PLI_D], bf16, memory_space=l1)
             # [residual(K) | gate(PLI_D) | up_norm_w(K) | scale(32)]. The gate
             # core assembles it, the up core's tail reads all four out of it.
             PLE_PK = 2 * K + PLI_D + PLE_SCALE_PAD
-            plepk_l1 = MemRefType.get([PLE_PK], bf16, memory_space=l1)
-            # [up_norm_w(K) | scale(32)], the pair the proj core relays to the
-            # gate. Its own buffer: staging it in a_x0 would make one buffer
-            # both a @pleX target and a @pliOut source, and a dispatch in eight
-            # then read it mid-refill.
-            plefw_l1 = MemRefType.get([K + PLE_SCALE_PAD], bf16, memory_space=l1)
-            plepf_l1 = MemRefType.get(
-                [PLI_D + K + PLE_SCALE_PAD], bf16, memory_space=l1
-            )
         glu_x_l1 = MemRefType.get([GLU_SLICE], bf16, memory_space=l1)  # 1024 [up|gate]
         glu_hid_l1 = MemRefType.get([GLU_HID], bf16, memory_space=l1)  # 512 silu*up
         # ATTN S3a flash-attn (1 CU; attn_iso proven shapes). DH=64, 8 Q heads,
@@ -2128,53 +2104,6 @@ def build_module():
             at = PAY_AT + row * ROW_BLOCK
             yb[at : at + ROW_BLOCK] = air_api.ops.cast(a_acc[:], api_types.bf16)
 
-        if PLE:
-            # kernels/ple.cc. Block-streamed bf16 mvm (zero/mac/flush, the
-            # proj_qmm split) plus one tail per stage.
-            def _ple_fn(name, sig):
-                return _kernel(name, sig, "ple.o")
-
-            ple_zero = _ple_fn("ple_zero", [pleacc_l1])
-            # AIR hands an external call whole buffers, so the block index is an
-            # operand rather than a sliced memref. "down" contracts K -> PLI_D
-            # (x is K wide, j picks the input block); "up" contracts
-            # PLI_D -> K, and PLI_D == PLE_K_BLK so there is exactly one input
-            # block and no index.
-            ple_mac_down = _ple_fn(
-                "ple_mac_down", [pleacc_l1, pleblk_l1, plepk_l1, i32]
-            )
-            ple_mac_up_at = _ple_fn("ple_mac_up_at", [pleacc_l1, pleblk_l1, plepk_l1])
-            ple_flush_down = _ple_fn("ple_flush_down", [plev_l1, pleacc_l1, i32])
-            ple_flush_up = _ple_fn("ple_flush_up", [plex_l1, pleacc_l1, i32])
-            ple_proj_tail = _ple_fn("ple_proj_tail", [plev_l1, plev_l1, plev_l1])
-            ple_gate_act = _ple_fn("ple_gate_act", [plev_l1, i32])
-            # The gate core emits ONE packet, [residual(K) ++ gate(PLI_D)], so
-            # the up core takes both halves in a single get rather than racing
-            # two channels. The "_at" entry points index into that packing.
-            ple_pack_gate = _ple_fn("ple_pack_gate", [plegate_l1, plex_l1, plev_l1])
-            ple_gate_into = _ple_fn("ple_gate_into", [plepk_l1, plev_l1])
-            ple_up_tail_pk = _ple_fn("ple_up_tail_pk", [plex_l1, plepk_l1, i32])
-            ple_up_tail_at = _ple_fn(
-                "ple_up_tail_at", [plex_l1, plegate_l1, plex_l1, plescale_l1, i32]
-            )
-            if PLE_SHARED_RES:
-                # The two halves of the shared-L1 residual hand-off. OPERAND
-                # ORDER IS LOAD-BEARING: AIR reads the LAST memref of an
-                # external call as the written one, and that is the only thing
-                # that tells it which core is the shared buffer's producer and
-                # which its consumer
-                # (allocateSharedL1BufferLocks). Put the shared buffer last on
-                # the rms side and first on the gate side, or the prod/cons locks
-                # come out backwards and the pair deadlocks.
-                #
-                # Also: exactly ONE call per side per wave. AIR wraps each
-                # external call in its own acquire/release on a shared buffer, so
-                # N calls on one side against 1 on the other is a cadence
-                # mismatch and hangs.
-                ple_res_in = _ple_fn("ple_res_in", [plex_l1, plepk_l1])
-                if PLE_FUSED_GATE:
-                    ple_pf_out = _ple_fn("ple_pf_out", [plev_l1, plefw_l1, plepf_l1])
-                    ple_pf_in = _ple_fn("ple_pf_in", [plepf_l1, plepk_l1])
         # The attention is inline (decode_attn_ops). Online-softmax state lives
         # in L1 and persists across the in-core block loop.
 
@@ -5151,24 +5080,33 @@ def build_module():
                     def _ple_buf(n, dtype=api_types.bf16):
                         return air_api.alloc([n], dtype, scope=_ple_cur[0].private())
 
+                    def _ple_acc():
+                        """A projection's 32 f32 accumulators, one vector."""
+                        return air_api.alloc(
+                            [PLE_M_BLK],
+                            api_types.f32,
+                            scope=_ple_cur[0].private(),
+                            vector=PLE_M_BLK,
+                        )
+
                     def _ple_proj_down(acc, y, w_dest, x, _nout):
                         """K -> PLI_D projection, block-streamed.
 
                         Out-tile-major over PLE_NBLK_DOWN blocks, which is
                         the order the bundle already stores them in, so the
-                        feed is a flat sequential read (kernels/ple.cc).
+                        feed is a flat sequential read (ple_core).
                         """
                         for _i in air_api.sequential(_nout):
-                            ple_zero(acc)
+                            ple_core.ple_zero(acc)
                             for _j in air_api.sequential(K // PLE_K_BLK):
                                 wb = _ple_buf(PLE_BLK)
                                 if _w_fed(
                                     "gate" if w_dest == PLE_DEST_GATE else "proj"
                                 ):
                                     _CH["pleW"].get(wb, indices=[0, w_dest])
-                                ple_mac_down(acc, wb, x, _j)
+                                ple_core.ple_mac(acc, wb, x, _j * PLE_K_BLK)
                                 air_api.dealloc(wb)
-                            ple_flush_down(y, acc, _i)
+                            ple_core.ple_flush(y, acc, _i)
 
                     def _ple_gate_2ch(acc, y, x, wbufs):
                         """The gate projection with its weights on both of
@@ -5176,12 +5114,11 @@ def build_module():
                         from @pleWg, block by block, so each stream fills
                         while the core works on the other's block."""
                         half = PLI_D // PLE_M_BLK // 2
-                        acc2 = _ple_buf(PLE_M_BLK, api_types.f32)
+                        acc2 = _ple_acc()
                         for _i in air_api.sequential(half):
-                            ple_zero(acc)
-                            ple_zero(acc2)
+                            ple_core.ple_zero(acc)
+                            ple_core.ple_zero(acc2)
                             for _j in air_api.sequential(K // PLE_K_BLK):
-                                _jc = arith.index_cast(T.i32(), _j.materialize())
                                 for _k, (_a, _get) in enumerate(
                                     (
                                         (
@@ -5198,21 +5135,11 @@ def build_module():
                                 ):
                                     wb = wbufs[_k]
                                     _get(wb)
-                                    ple_mac_down(_a, wb, x, _jc)
+                                    ple_core.ple_mac(_a, wb, x, _j * PLE_K_BLK)
                                     if not wbufs:
                                         air_api.dealloc(wb)
-                            _ic = arith.index_cast(T.i32(), _i.materialize())
-                            ple_flush_down(y, acc, _ic)
-                            ple_flush_down(
-                                y,
-                                acc2,
-                                arith.addi(
-                                    _ic,
-                                    arith.ConstantOp(
-                                        IntegerAttr.get(T.i32(), half), None
-                                    ).result,
-                                ),
-                            )
+                            ple_core.ple_flush(y, acc, _i)
+                            ple_core.ple_flush(y, acc2, _i + half)
                         air_api.dealloc(acc2)
 
                     def _ple_up_2ch(acc, y, x, wbufs):
@@ -5220,7 +5147,6 @@ def build_module():
                         streams, tiles i and i + half."""
                         half = PLE_NBLK_UP // 2
                         for _i in air_api.sequential(half):
-                            _ic = arith.index_cast(T.i32(), _i.materialize())
                             for _k, (_get, _o) in enumerate(
                                 (
                                     (
@@ -5236,23 +5162,9 @@ def build_module():
                                 )
                             ):
                                 _get(wbufs[_k])
-                                ple_zero(acc)
-                                ple_mac_up_at(acc, wbufs[_k], x)
-                                ple_flush_up(
-                                    y,
-                                    acc,
-                                    (
-                                        arith.addi(
-                                            _ic,
-                                            arith.ConstantOp(
-                                                IntegerAttr.get(T.i32(), _o),
-                                                None,
-                                            ).result,
-                                        )
-                                        if _o
-                                        else _ic
-                                    ),
-                                )
+                                ple_core.ple_zero(acc)
+                                ple_core.ple_mac(acc, wbufs[_k], x, K)
+                                ple_core.ple_flush(y, acc, _i + _o)
 
                     _pk_len = PLE_PK if PLE_SHARED_RES else K + PLI_D
 
@@ -5261,7 +5173,7 @@ def build_module():
                         range(1),
                         name="plegate",
                         at=PLE_GATE_LOC,
-                        link_with="ple.o",
+                        rounding_mode=KERNEL_ROUNDING,
                         params=[air_api.rtp(_arm_ple)],
                     )
 
@@ -5281,14 +5193,14 @@ def build_module():
                                 # the gate->up->shim chain" from "the @pleW
                                 # feed and the projections".
                                 a_b = _ple_buf(_pk_len)
-                                ple_res_in(_pleres, a_b)
+                                a_b[0:K] = _pleres[0:K]
                                 _CH["gateOut"].put(a_b[0:_pk_len])
                                 air_api.dealloc(a_b)
                                 yield_([])
                                 return
                             # [residual | pli | up_norm_w | scale] assembled
                             # here; the last two are passed straight through
-                            # for the up core (see ple_up_tail_pk).
+                            # for the up core (see ple_core.ple_up_tail_pk).
                             a_x = _ple_buf(_pk_len)
 
                             def _get_pli():
@@ -5298,11 +5210,9 @@ def build_module():
 
                             if PLE_SHARED_RES:
                                 # The residual is copied out of the rms
-                                # core's shared buffer into the head. ONE
-                                # call, and the shared buffer is NOT the last
-                                # memref operand -- that is what marks this
-                                # core the consumer (see the ple_res_in decl).
-                                ple_res_in(_pleres, a_x)
+                                # core's shared buffer into the head, in ONE
+                                # statement: each access is a hand-off.
+                                a_x[0:K] = _pleres[0:K]
                                 # @pliOut lands in the TAIL, and the tail is
                                 # not read until ple_gate_into below -- so
                                 # this get is deferred past the projection.
@@ -5312,8 +5222,12 @@ def build_module():
                                 # Merged by the relay memtile so this core
                                 # needs only two S2MM (this and @pleW).
                                 _CH["toPle"].get(a_x, indices=[0])
-                            a_g = _ple_buf(PLI_D)
-                            acc = _ple_buf(PLE_M_BLK, api_types.f32)
+                            # the gate, and once it is applied the up
+                            # tail's scratch
+                            a_gs = _ple_buf(2 * PLI_D, api_types.i8)
+                            a_g = a_gs.view_as(api_types.bf16, [PLI_D])
+                            sc = ple_core.Scratch(raw=a_gs)
+                            acc = _ple_acc()
                             if PLE_FUSED_GATE:
                                 # One weight buffer per stream, shared by
                                 # both projections' gets: each stream then
@@ -5321,7 +5235,8 @@ def build_module():
                                 # its BD ring cannot fall out of step.
                                 _wbs = [_ple_buf(PLE_BLK) for _ in "ab"]
                                 _ple_gate_2ch(acc, a_g, a_x, _wbs)
-                                ple_pf_in(_plepf, a_x)
+                                _pf = PLI_D + K + PLE_SCALE_PAD
+                                a_x[K : K + _pf] = _plepf[0:_pf]
                             else:
                                 _ple_proj_down(
                                     acc,
@@ -5330,7 +5245,7 @@ def build_module():
                                     a_x,
                                     PLI_D // PLE_M_BLK,
                                 )
-                            ple_gate_act(a_g, _arm)
+                            ple_core.ple_gate_act(a_g)
                             if PLE_SHARED_RES and not PLE_FUSED_GATE:
                                 # DEFERRED TO HERE, and it is load-bearing.
                                 #
@@ -5350,7 +5265,7 @@ def build_module():
                             # Apply the gate here, in place, so the up core
                             # receives [residual ++ pli*gate] and needs no
                             # third input.
-                            ple_gate_into(a_x, a_g)
+                            ple_core.ple_gate_into(a_x, K, a_g)
                             if (
                                 PLE_SHARED_RES
                                 and not PLE_NO_PLIOUT
@@ -5373,7 +5288,7 @@ def build_module():
                             if PLE_FUSED_GATE:
                                 a_y = _ple_buf(K)
                                 _ple_up_2ch(acc, a_y, a_x, _wbs)
-                                ple_up_tail_pk(a_y, a_x, _arm)
+                                ple_core.ple_up_tail_pk(a_y, a_x, sc)
                                 _CH["pleOut"].put(a_y[0:K])
                                 air_api.dealloc(a_y)
                                 for _b in _wbs:
@@ -5381,7 +5296,7 @@ def build_module():
                             else:
                                 _CH["gateOut"].put(a_x[0:_pk_len])
                             air_api.dealloc(a_x)
-                            air_api.dealloc(a_g)
+                            air_api.dealloc(a_gs)
                             air_api.dealloc(acc)
                             yield_([])
 
@@ -5398,7 +5313,7 @@ def build_module():
                         range(1),
                         name="pleproj",
                         at=PLE_PROJ_LOC,
-                        link_with="ple.o",
+                        rounding_mode=KERNEL_ROUNDING,
                         params=[air_api.rtp(_arm_ple)],
                     )
 
@@ -5417,13 +5332,13 @@ def build_module():
                             # cos 0.79 (0.30 on this block alone); it is
                             # nearly invisible because early layers barely
                             # differ from their embedding.
-                            # The gate core's bundle length: ple_mac_down
-                            # takes that type and this core shares the entry
-                            # point. Only the K-wide head is ever read here.
+                            # The gate core's bundle length, so that both
+                            # cores call one ple_mvm. Only the K-wide head is
+                            # ever read here.
                             a_x0 = _ple_buf(_pk_len)
                             _CH["pleX"].get(a_x0[0:K], indices=[0])
                             a_p = _ple_buf(PLI_D)
-                            acc = _ple_buf(PLE_M_BLK, api_types.f32)
+                            acc = _ple_acc()
                             _ple_proj_down(
                                 acc, a_p, PLE_DEST_PROJ, a_x0, PLI_D // PLE_M_BLK
                             )
@@ -5435,9 +5350,11 @@ def build_module():
                             if PLE_SHARED_RES:
                                 a_fw = _ple_buf(K + PLE_SCALE_PAD)
                                 _CH["pleX"].get(a_fw, indices=[0])
-                            ple_proj_tail(a_p, a_e, a_nw)
+                            sc = ple_core.Scratch(_pleproj_h.private())
+                            ple_core.ple_proj_tail(a_p, a_e, a_nw, K, sc)
+                            air_api.dealloc(sc.raw)
                             if PLE_FUSED_GATE:
-                                ple_pf_out(a_p, a_fw, _plepf)
+                                ple_core.ple_pf_out(a_p, a_fw, _plepf)
                             elif not PLE_NO_PLIOUT:
                                 _CH["pliOut"].put(a_p[0:PLI_D])
                                 if PLE_SHARED_RES:
@@ -5466,7 +5383,7 @@ def build_module():
                             range(1),
                             name="pleup",
                             at=PLE_UP_LOC,
-                            link_with="ple.o",
+                            rounding_mode=KERNEL_ROUNDING,
                             params=[air_api.rtp(_arm_ple)],
                         )
 
@@ -5529,25 +5446,29 @@ def build_module():
                                     _CH["gateOut"].get(a_rg, indices=[0])
                                 a_y = air_api.alloc([K], api_types.bf16, scope=_uc)
                                 acc = air_api.alloc(
-                                    [PLE_M_BLK], api_types.f32, scope=_uc
+                                    [PLE_M_BLK],
+                                    api_types.f32,
+                                    scope=_uc,
+                                    vector=PLE_M_BLK,
                                 )
+                                sc = ple_core.Scratch(_uc)
                                 # PLI_D == PLE_K_BLK, so one input block per
                                 # output tile and no j loop.
                                 for _i in air_api.sequential(K // PLE_M_BLK):
-                                    ple_zero(acc)
+                                    ple_core.ple_zero(acc)
                                     wb = air_api.alloc(
                                         [PLE_BLK], api_types.bf16, scope=_uc
                                     )
                                     _upw(wb)
-                                    ple_mac_up_at(acc, wb, a_rg)
+                                    ple_core.ple_mac(acc, wb, a_rg, K)
                                     air_api.dealloc(wb)
-                                    ple_flush_up(a_y, acc, _i)
+                                    ple_core.ple_flush(a_y, acc, _i)
                                 if PLE_SHARED_RES:
                                     if PLE_UP_W_FIRST:
                                         _CH["gateOut"].get(a_rg, indices=[0])
                                     # residual, norm weight and scale all come
                                     # out of the one bundle.
-                                    ple_up_tail_pk(a_y, a_rg, _arm)
+                                    ple_core.ple_up_tail_pk(a_y, a_rg, sc)
                                     a_nw = a_sc = None
                                 else:
                                     a_nw = air_api.alloc([K], api_types.bf16, scope=_uc)
@@ -5559,7 +5480,7 @@ def build_module():
                                     if PLE_UP_W_FIRST:
                                         _CH["gateOut"].get(a_rg, indices=[0])
                                     # residual = the K-wide head of @gateOut.
-                                    ple_up_tail_at(a_y, a_rg, a_nw, a_sc, _arm)
+                                    ple_core.ple_up_tail(a_y, a_rg, a_nw, a_sc, sc)
                                 if PLE_OUT_CHUNKS > 1:
                                     _cn = K // PLE_OUT_CHUNKS
                                     for _c in range(PLE_OUT_CHUNKS):
@@ -5571,6 +5492,7 @@ def build_module():
                                 air_api.dealloc(a_rg)
                                 air_api.dealloc(a_y)
                                 air_api.dealloc(acc)
+                                air_api.dealloc(sc.raw)
                                 if a_nw is not None:
                                     air_api.dealloc(a_nw)
                                     air_api.dealloc(a_sc)

@@ -58,8 +58,10 @@ from attn_block import ROPE  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import residual_add, rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
+import mvm_core  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
-from air_examples.llms.shared.moe.ffn import Moe, MoeShape, router_kernels  # noqa: E402
+from air_examples.llms.shared.moe.ffn import Moe, MoeShape  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 DH = g.DH
 R = 4
@@ -79,7 +81,15 @@ UNIT_Q = 16 * DH + QH  # one attention unit's q, then its sinks
 NRD_LM = 394
 LM_RG = 4 * NRD_LM
 LM_ROWS = LM_RG * COLY
-ARRAY = MvmArray(row_block=g.ROW_BLOCK, block_bytes=g.BLOCK_BYTES)
+# the Q4 steps are air.api ops; the cores round toward -inf, the default
+# mode the MXFP4 kernel restores after its nearest-even group partials
+ARRAY = MvmArray(
+    row_block=g.ROW_BLOCK,
+    block_bytes=g.BLOCK_BYTES,
+    block_dtype=mvm_core.BLOCK_DTYPE,
+    rounding_mode="downward",
+    block_scratch=mvm_core.Scratch,
+)
 SHAPE = MoeShape(
     n_experts=g.N_EXPERTS,
     top_k=g.TOP_K,
@@ -113,6 +123,25 @@ WD_LAYER = WD_QKV + WD_O
 ARGS = ("X", "WD", "WL", "WE", "M", "RP", "KV", "LG", "L")
 
 
+@air.function(name="pack_q_sinks")
+def pack_q_sinks(q, rw, out):
+    """Each attention unit's q, [16 heads][DH] -> [2][DH / 8][8 heads][8],
+    then its 16 sinks from the tail of rw."""
+    sinks = DH + QKV
+    for c in air.sequential(0, NCU):
+        for hh in air.sequential(0, 2):
+            src = (c * 16 + hh * 8) * DH
+            dst = c * UNIT_Q + hh * 8 * DH
+            for dc in range(DH // 8):
+                o = dst + dc * 64
+                out[o : o + 64].reshape(8, 8)[...] = q[src : src + 8 * DH].reshape(
+                    8, DH
+                )[:, dc * 8 : dc * 8 + 8]
+        out[c * UNIT_Q + 16 * DH : (c + 1) * UNIT_Q] = rw[
+            sinks + c * QH : sinks + (c + 1) * QH
+        ]
+
+
 def kv_layout(maxl, n_layers=g.N_LAYERS):
     """KV buffers at `maxl`, as fused_decode.kv_layout: (elements per layer,
     layers per buffer, elements per buffer, buffer-arg index per buffer).
@@ -137,15 +166,12 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
         n, link_with=o, scalars=list(s)
     )  # noqa: E731
     mx_flush = ex("mxfp4_flush_hdr")
-    q_step, mx_step = ex("proj_qmm_step", [i32]), ex("mxfp4_step", [i32])
-    pack_q = ex("pack_q_sinks", (), "rope_q.o")
+    mx_step = ex("mxfp4_step", [i32])
     qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn_qk.o")
     kv = ex("gpt_attn_kv_blk", [i32], "attn.o")
     fin = ex("gpt_attn_kv_fin", (), "attn.o")
-    rk = router_kernels()
-    glu = ex("swiglu_slice", (), "swiglu.o")
     arr = ARRAY
-    moe = Moe(SHAPE, arr, rk)
+    moe = Moe(SHAPE, arr)
 
     X = air.tensor([g.D], bf16, inout=True)
     WD = air.tensor([NL * WD_LAYER], ui8)
@@ -436,7 +462,7 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                                     indices=[0, ROPE_DEST],
                                 )
                             rope_compute(q, k, v, qkv, rw, p, **ROPE)
-                            pack_q(q, rw, qp)
+                            pack_q_sinks(q, rw, qp)
                             q_out.put(qp)
                             k_out.put(k)
                             v_out.put(v)
@@ -493,13 +519,21 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                             lg[:] = u[:]
                             lg_out.put(lg)
 
-                    moe.glu(glu, GLU_DEST, glu_out, params=[last], tail=lm_forward)
+                    # the kernel never set a rounding mode
+                    moe.glu(
+                        MG.swiglu_slice,
+                        GLU_DEST,
+                        glu_out,
+                        params=[last],
+                        tail=lm_forward,
+                        rounding_mode="downward",
+                    )
 
                     # ---- MVM cores: qkv, o, gate/up, down, LM head
-                    def q4(x, wb, yacc, cb):
-                        q_step(x, cb, wb, yacc)
+                    def q4(x, wb, yacc, cb, scratch):
+                        mvm_core.q4_step(x, wb, yacc, cb, scratch)
 
-                    def mx(x, wb, yacc, cb):
+                    def mx(x, wb, yacc, cb, scratch):
                         mx_step(x, wb, yacc, cb)
 
                     def phases():
@@ -550,10 +584,8 @@ def compile_decode(maxl, n_layers, out_dir, lm=True, lm_rounds=NRD_LM):
     """Build the kernels and the full ELF in out_dir; returns (elf, kernel)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(out_dir)
-    common.compile_kernel("mvm", model=True)
-    common.compile_kernel("rope_q", model=True)
-    common.compile_kernel("router", moe=True)
-    for k in ("swiglu", "attn", "attn_qk"):
+    common.compile_kernel("mvm")
+    for k in ("attn", "attn_qk"):
         common.compile_kernel(k)
     backend = XRTBackend(output_format="elf", instance_name="decode", **BACKEND)
     art = backend.compile(build_module(maxl, n_layers, lm, lm_rounds))

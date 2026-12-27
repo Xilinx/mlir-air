@@ -46,10 +46,12 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 import attn_layer as A  # noqa: E402
 import moe_block as MB  # noqa: E402
+import router_sig as RS  # noqa: E402
 import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
@@ -91,19 +93,7 @@ def build_module(waves, maxl, cap=None):
     cap = cap or maxl
     assert maxl % 16 == 0 and maxl <= cap
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     step, flush = q4k.step, q4k.flush
-    r_bias = k_("router_hy", "router_bias")
-    r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    K = types.SimpleNamespace(
-        r_bias=r_bias,
-        r_topk=r_topk,
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -311,38 +301,38 @@ def build_module(waves, maxl, cap=None):
                         s = air.alloc([A.S_BLK], bf16, scope=seg.shared())
                         qsh = air.alloc([QH * DH], bf16, scope=seg.shared())
 
-                        with herd(f"qk{c}", (col, row), params=[Lp]) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
                                 p = hq.private()
                                 q = air.alloc([QH * DH], bf16, scope=p)
                                 kb = air.alloc([A.BLK], bf16, scope=p)
-                                mm = air.alloc([16], bf16, scope=p)
-                                cc = air.alloc([8], f32, scope=p)
+                                mm = AT.running_max(p)
+                                sc = AT.scratch(p, DH, QH, QH, "qk")
                                 for _j in wave_loop(pw):
                                     q[:] = qsh[:]
                                     for b in air.sequential(0, nb):
                                         k_cu.get(kb, indices=[c])
-                                        qk(q, kb, mm, cc, s, b, Lp)
+                                        AT.qk_blk(q, kb, mm, s, b, Lp, sc)
 
-                        with herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([A.BLK], bf16, scope=p)
-                                yy = air.alloc([QH * DH], f32, scope=p)
-                                ll = air.alloc([16], f32, scope=p)
-                                o = air.alloc([QH * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QH, QH, "kv")
+                                yy, ll = AT.kv_state(p, sc)
+                                o = AT.o_buffer(p, sc)
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 for _j in wave_loop(pw):
                                     q_bc.get(qf, indices=[c])
                                     qsh[:] = qf[c * QH * DH : (c + 1) * QH * DH]
                                     for b in air.sequential(0, nb):
                                         v_cu.get(vb, indices=[c])
-                                        kv(s, vb, yy, ll, b, Lp)
-                                    fin(yy, ll, o)
+                                        AT.kv_blk(s, vb, yy, ll, b, Lp, sc)
+                                    AT.kv_fin(yy, ll, o, sc)
                                     o_cu.put(o, indices=[c])
 
                     for c, (col, row) in enumerate(CU_LOC):
@@ -356,17 +346,19 @@ def build_module(waves, maxl, cap=None):
                         def _(tx):
                             p = h.private()
                             x = air.alloc([D], bf16, scope=p, vector=16)
-                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            # i8: the bias block's float32 are read through a view
+                            raw = air.alloc([2 * CB * RB], i8, scope=p)
+                            blk = raw.view_as(bf16, [CB * RB], vector=16)
                             lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             for _j in wave_loop(pw):
                                 to_ab.get(x)
-                                ab_w.get(blk)
-                                r_bias(blk, lg)
+                                ab_w.get(raw)
+                                RS.bias(raw, lg)
                                 MR.router_zero(lg, E)
                                 for rb in air.sequential(0, A.NRB_R):
                                     for cb in air.sequential(0, NCB_X):
-                                        ab_w.get(blk)
+                                        ab_w.get(raw)
                                         MR.router_mvm(blk, x, lg, xs, rb, cb)
                                 logits[:] = lg[:]
 
@@ -384,7 +376,8 @@ def build_module(waves, maxl, cap=None):
                         WD,
                         WE,
                         l1,
-                        topk=K.r_topk,
+                        topk=RS.picker,
+                        stack_size=RS.STACK_SIZE,
                     )
 
                     # ---- GLU
@@ -550,7 +543,6 @@ def compile_all(waves, maxl, reads=()):
     ELF artifact, params.txt)], the LM head's artifact)."""
     import lm_head as LM
 
-    A.compile_kernels()
     here = os.getcwd()
     decs = []
     for read in sorted({*reads, maxl}):

@@ -9,8 +9,8 @@ weights (per-block 4-bit affine quantization, `w = q*scale + min`) on NPU2
 (AIE2P). The decoder layer runs **entirely on the AIE array** — attention
 included, over a device-resident KV cache — the same mapping FastFlowLM uses.
 
-- **Prefill** (`llama32_3b_q4nx_prefill.py`) — op-by-op bf16 GEMM / RMSNorm /
-  RoPE / SwiGLU / head-first causal-GQA flash attention on the NPU with resident
+- **Prefill** (`llama32_3b_q4nx_prefill.py`) — each layer one bfp16 kernel on the
+  NPU (RMSNorm + QKV + RoPE, causal-GQA flash attention, O + FFN) with resident
   weight BOs; on-device 8-partition LM-head GEMV. Its per-layer roped-K / raw-V
   seed the decode's device KV cache, so a long prompt is not replayed token-wise.
 - **Autoregressive decode** (`q4nx_decode_3b.py`) — one dispatch per token through
@@ -35,8 +35,8 @@ eps=1e-5, tied embeddings (lm_head = embed_tokens). Q4NX codec: 32×256 blocks,
 
 ## Performance (NPU2, AMD Strix, 28 layers, warm)
 
-- **Prefill** ≈ **824 tok/s** @ 2048 ctx (head_dim=128 head-first FA transpose
-  included in wall).
+- **Prefill** ≈ **0.52 s** @ 2048 ctx (`make profile-prefill`, the per-op prefill: each layer one bfp16
+  kernel).
 - **Decode** ≈ **18.3 tok/s** (54.7 ms/tok) — 28 layers + LM head on-device, one
   dispatch per token. FastFlowLM's own 3B decode measures ~19.6 tok/s on the same
   machine.

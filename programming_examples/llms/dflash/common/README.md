@@ -12,6 +12,7 @@ with its own weights and physical layout.
 | [buffers.py](buffers.py) | Bounded physical ABI and logical tensor views | 8B's grouped weights and state layout |
 | [weight_io.py](weight_io.py), [q4nx_blocks.py](q4nx_blocks.py) | Packed upload and raw Q4NX block helpers | Each model's packing policy |
 | [attn_ops.py](attn_ops.py) | The attention shard's arithmetic, relays and output join | Fixed: DH 128, two KV heads of four query heads per shard, scale bf16(1/sqrt(128)); causality and P/V reuse from the configuration |
+| [pv_gen.py](pv_gen.py) | Generator of `pv_seed_asm`, the shard's P/V block product for a key block whose corrections are all 1, as an AIE2P assembler function | Fixed to `attn_ops`' layouts; uses `llms/shared/kernels_bfp16/fa_gen` |
 | [fused_attention_graph.py](fused_attention_graph.py) | Query/KV supply, attention shards and output gathering | Layout, placement and selected attention options |
 | [build_prepass.py](build_prepass.py), [prepass.py](prepass.py), [prepass_runtime.py](prepass_runtime.py) | Standalone NPU context preparation | Hidden/feature widths and learned FC/KV weights |
 | [context_reference.py](context_reference.py), [prefill_reference.py](prefill_reference.py) | CPU arithmetic references and tapped prefill | Model weights and semantic parameters |

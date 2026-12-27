@@ -1,23 +1,32 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Clamped SwiGLU slices (gate[512] ++ up[512] -> 512) against the HF formula.
+# Clamped SwiGLU slices (gate[512] ++ up[512] -> 512, shared.moe.glu's
+# swiglu_slice) against the HF formula.
 import argparse
+import sys
+import types
+from pathlib import Path
 
 import torch
 from ml_dtypes import bfloat16
 
 import common  # noqa: F401  (sets sys.path)
 import gpt_oss_20b_q4nx_weights as g
-from air import api as air
-from air.api import bf16
-from air.backend.xrt_runner import XRTRunner
+
+# llms/shared is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air import api as air  # noqa: E402
+from air.api import bf16  # noqa: E402
+from air.backend.xrt_runner import XRTRunner  # noqa: E402
+from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 N = 23  # slices, one MoE layer's worth per expert column
 
 
 def build_module():
-    glu = air.extern("swiglu_slice", link_with="swiglu.o")
     X = air.tensor([N, 1024], bf16)
     Y = air.tensor([N, 512], bf16)
     with air.launch(name="swiglu") as launch:
@@ -28,7 +37,9 @@ def build_module():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="glu", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)], name="glu", shape=(1,), rounding_mode="downward"
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -36,7 +47,7 @@ def build_module():
                             y = air.alloc([512], bf16, scope=h.private())
                             for i in air.sequential(0, N):
                                 air.ops.load(x, X[i, :])
-                                glu(x, y)
+                                MG.swiglu_slice(x, y)
                                 air.ops.store(y, Y[i, :])
 
     return launch.build(target="npu2")
@@ -51,7 +62,6 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("swiglu")
     # wide enough that both clamps engage
     x = 4 * torch.randn(N, 2, 512, generator=torch.Generator().manual_seed(a.seed))
     x = x.to(torch.bfloat16).float()

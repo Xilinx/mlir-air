@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# The HC core's kernels (kernels/hcore.cc) on one core, through one mixer, a
+# The HC core's kernels (hc_core.py) on one core, through one mixer, a
 # sublayer's combine and the n-gram block, as the decode wave runs them: the
 # streams in; xn two streams to a buffer; the inject dots; the down
 # projection's two rounds summed and its SiLU; the 16 mix rounds (the up projection's gates) with the
@@ -24,8 +24,9 @@ import qwen4_35b_a3b_q4nx_weights as W
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hc_host as H  # noqa: E402
+import hc_core as HK  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32  # noqa: E402
+from air.api import bf16, f32  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 
 D, HC, REC, DQ = W.D, W.HC, H.REC, 2 * W.D
@@ -35,14 +36,6 @@ N_BREC = 2 + H.ROUNDS + 4 + N_EXP_RG  # down's two, the gates, a dense output, e
 
 
 def build_module():
-    k = lambda n, s=(): air.extern(
-        n, link_with="hcore.o", scalars=list(s)
-    )  # noqa: E731
-    load, norm, mix = k("hc_load", [i32]), k("hc_norm", [i32]), k("hc_mix", [i32])
-    dacc, sgate = k("hc_down_acc", [i32]), k("hc_sgate")
-    inj = k("hc_inject", [i32])
-    comb, comb_e = k("hc_combine", [i32, i32]), k("hc_combine_experts", [i32])
-    ple = k("ple_step", [i32])
     FI = air.tensor([N_FREC * REC], f32)
     BI = air.tensor([N_BREC * 512], bf16)
     BO = air.tensor([5 * DQ], bf16)  # xn x 2, the SiLU, x, the logit
@@ -61,7 +54,13 @@ def build_module():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="hc", shape=(1,)) as he:
+                    with air.herd(
+                        [range(1)],
+                        name="hc",
+                        shape=(1,),
+                        rounding_mode="to_nearest_even",
+                        stack_size=HK.STACK_SIZE,
+                    ) as he:
 
                         @he.body
                         def _(tx):
@@ -72,40 +71,43 @@ def build_module():
                             ob = air.alloc([DQ], bf16, scope=p)
                             lo = air.alloc([256], f32, scope=p)
                             st = air.alloc([16], f32, scope=p)
+                            sc = HK.Scratch(p)
                             for s in air.sequential(0, HC):
                                 f_in.get(rec)
-                                load(res, rec, s)
+                                HK.hc_load(res, rec, s, sc)
                             for pp in air.sequential(0, HC // 2):
                                 for q in range(2):
                                     f_in.get(rec)
-                                    norm(ob, res, rec, st, pp * 2 + q)
+                                    HK.hc_norm(ob, res, rec, st, pp * 2 + q, sc)
                                 b_out.put(ob)
                             for s in air.sequential(0, HC // 2):
                                 b_in.get(u)
-                                dacc(ob, u, lo, s)
+                                HK.hc_down_acc(ob, u, lo, s, sc)
                             b_out.put(ob)
                             for r4 in air.sequential(0, H.N_MXR):
                                 f_in.get(rec)
                                 for q in air.sequential(0, H.MIX_PER_REC):
                                     b_in.get(u)
-                                    mix(ob, u, res, rec, st, r4 * H.MIX_PER_REC + q)
+                                    HK.hc_mix(
+                                        ob, u, res, rec, st, r4 * H.MIX_PER_REC + q, sc
+                                    )
                             b_out.put(ob)
                             f_in.get(rec)
-                            sgate(ob, rec)
+                            HK.hc_sgate(ob, rec, sc)
                             b_out.put(ob)
                             for j in air.sequential(0, H.N_INJ):
                                 f_in.get(rec)
-                                inj(res, rec, st, j)
+                                HK.hc_inject(res, rec, st, j, sc)
                             for r in air.sequential(0, 4):
                                 b_in.get(u)
-                                comb(res, u, st, r, 512)
+                                HK.hc_combine(res, u, st, r, sc)
                             for rg in air.sequential(0, N_EXP_RG):
                                 b_in.get(u)
-                                comb_e(res, u, st, rg)
+                                HK.hc_combine_experts(res, u, st, rg, sc)
                             f_out.put(res)
                             for i in air.sequential(0, H.N_PLE):
                                 f_in.get(rec)
-                                ple(res, rec, st, i)
+                                HK.ple_step(res, rec, st, i, sc)
                             f_out.put(res)
 
     return launch.build(target="npu2")
@@ -121,7 +123,6 @@ if __name__ == "__main__":
     ap.add_argument("--mixer", default="hc_ffn", choices=["hc_attn", "hc_ffn"])
     ap.add_argument("--pos", type=int, default=20)
     a = ap.parse_args()
-    common.compile_kernel("hcore", ["-Os"])
     w = W.Qwen4Q4nx()
     norm, down, up, inject = (t.astype(np.float64) for t in w.mixer(a.layer, a.mixer))
     wsg = w.router(a.layer)[1].astype(np.float64)

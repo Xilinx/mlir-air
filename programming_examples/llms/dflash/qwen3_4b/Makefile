@@ -5,11 +5,11 @@ PYTHON ?= python3
 export OMP_NUM_THREADS ?= 8
 export OPENBLAS_NUM_THREADS ?= 8
 BLOCK_SIZE ?= 8
-ifeq ($(filter $(BLOCK_SIZE),8 16),)
-$(error BLOCK_SIZE must be 8 or 16)
+ifeq ($(filter $(BLOCK_SIZE),8 16 24),)
+$(error BLOCK_SIZE must be 8, 16 or 24)
 endif
-BUILD_DIR ?= $(srcdir)/build$(if $(filter 16,$(BLOCK_SIZE)),_b16,)
-LAST_PREFIX = $(if $(filter 16,$(BLOCK_SIZE)),4080,4088)
+BUILD_DIR ?= $(srcdir)/build$(if $(filter 8,$(BLOCK_SIZE)),,_b$(BLOCK_SIZE))
+LAST_PREFIX = $(if $(filter 24,$(BLOCK_SIZE)),4072,$(if $(filter 16,$(BLOCK_SIZE)),4080,4088))
 override BUILD_DIR := $(abspath $(BUILD_DIR))
 N_TOKENS ?= 128
 PROMPT ?= Explain how speculative decoding speeds up language models.

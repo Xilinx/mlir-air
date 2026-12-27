@@ -15,10 +15,16 @@ HEADS of each kv head are real. Layouts:
 Every block product is a bfp16 one, but native's q k."""
 
 import contextlib
+import copy
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32, i16, i32
+from air.api.types import bf16, f32, i8, i16, i32
+
+if __package__:
+    from . import act_lut
+else:
+    import act_lut
 
 KEYS = 16
 # the RTP word: the context length below bit 20, a sliding window in units of
@@ -32,6 +38,8 @@ EXP_CONSTANTS = (1.4453125, -0.00262451171875, -0.66796875, 0.2255859375, 1.4375
 # seeded, the dh tiles each block product takes; otherwise every tile's
 # product is taken in one straight run
 SEEDED_TILES = 2
+# with lut, the lanes of y rescaled at once
+YC_LANES = 512
 
 
 def o_rows(kv, hg, heads):
@@ -49,7 +57,14 @@ class Scratch:
     product onto y, rather than adding it to y after; scalar_l updates the
     denominator one row at a time, in scalar arithmetic. split keeps the
     scores as bf16 pairs; native takes q k in bf16 products rather than
-    bfp16 ones."""
+    bfp16 ones. lut takes e^x and the reciprocals from lut_based_ops.h's
+    tables, as getExpBf16 and getInvBf16, and hands the corrections over in
+    f32. gate multiplies o by the mixer's output on a full-attention wave,
+    see conv_o. mask_v zeroes the values of a block's keys out of reach.
+    outline makes kv_blk and
+    kv_fin_natural one function body each however many times the core calls
+    them. rescale_lanes is how much of y a rescale copies at once, rounded
+    down to whole dh tiles."""
 
     def __init__(
         self,
@@ -67,6 +82,11 @@ class Scratch:
         window=False,
         parts=1,
         role="both",
+        lut=False,
+        gate=False,
+        mask_v=False,
+        outline=False,
+        rescale_lanes=YC_LANES,
     ):
         self.dh, self.kv, self.hg, self.heads = dh, kv, hg, heads
         self.rows = rows = kv * hg
@@ -74,23 +94,40 @@ class Scratch:
         self.scale, self.seeded, self.scalar_l = scale, seeded, scalar_l
         self.split, self.native, self.reduce_l = split, native, reduce_l
         self.window, self.parts = window, parts > 1
+        self.lut, self.gate, self.mask_v = lut, gate, mask_v
+        self.outline = outline
+        # the dh tiles of y a rescale copies at once: whole tiles, a divisor
+        # of dh / 8
+        self.rescale_tiles = max(rescale_lanes // (8 * rows), 1)
+        if (dh // 8) % self.rescale_tiles:
+            raise ValueError(
+                f"rescale_lanes {rescale_lanes} is {self.rescale_tiles} tiles of "
+                f"{8 * rows}, which does not divide dh / 8 = {dh // 8}"
+            )
+        if lut and self.parts:
+            raise NotImplementedError("the context split's merge has no lut form")
         # the real rows
         self.real = [g * hg + h for g in range(kv) for h in range(heads)]
         self.o_rows = o_rows(kv, hg, heads)
         # s's size: the scores and corrections, and with parts the running max,
         # in whole 64-lane runs
         self.ssz = (sn + 16 + 63) // 64 * 64
+        # with lut the corrections are 16 f32 behind the scores
+        assert not lut or sn + 32 <= self.ssz, rows
 
         def buf(n, dtype, width):
             return air.alloc([n], dtype, scope=scope, vector=width)
 
-        if role in ("qk", "both"):
+        if role in ("qk", "both") and lut:
+            self.ecf = buf(16, f32, 16)
+        elif role in ("qk", "both"):
             # exp_hw's constants and exp2 results, 32 lanes wide and 16
             self.k = {w: buf(len(EXP_CONSTANTS) * w, bf16, w) for w in (16, 32)}
             for w, kb in self.k.items():
                 for i, v in enumerate(EXP_CONSTANTS):
                     kb[i * w : i * w + w] = v
             self.eb = {32: buf(sn, bf16, 32), 16: buf(16, bf16, 16)}
+        if role in ("qk", "both"):
             keys = buf(16, bf16, 16)
             keys[0:1] = 1.0
             for n in (1, 2, 4, 8):
@@ -155,13 +192,29 @@ class Scratch:
             )
             self.w0b, self.w1b = (buf(8 * rows, bf16, 32) for _ in range(2))
         if role in ("kv", "both"):
-            # s as read
-            self.sl = buf(self.ssz, bf16, 32)
+            # s as read, with lut its corrections in f32
+            if lut:
+                self.slraw = air.alloc([2 * self.ssz], i8, scope=scope)
+                self._views()
+            else:
+                self.sl = buf(self.ssz, bf16, 32)
             self.ones = buf(128, bf16, 32)
             ops.fill(self.ones, 1.0)
             self.sums = buf(8 * rows, f32, 32)
-            self.c2 = buf(16, f32, 16)
-            self.corrb = buf(8 * rows, bf16, 32)
+            if lut:
+                self.corrf = buf(8 * rows, f32, 32)
+                # y's tiles before a rescale
+                self.yc = buf(self.rescale_tiles * 8 * rows, f32, 32)
+                # getInvBf16's operands and steps
+                self.lf = buf(16, f32, 16)
+                ops.fill(self.lf, 1.0)
+                self.ib = buf(16, i32, 16)
+                self.im = buf(16, bf16, 16)
+                # a dh tile of o, for kv_fin_natural
+                self.ot = buf(8 * rows, bf16, 32)
+            else:
+                self.c2 = buf(16, f32, 16)
+                self.corrb = buf(8 * rows, bf16, 32)
             if not seeded:
                 self.t = buf(8 * rows * kv, f32, 32)
             if reduce_l:
@@ -178,6 +231,32 @@ class Scratch:
             self.invb = buf(8 * rows, bf16, 32)
             if self.o_rows < rows:
                 self.op = buf(dh * rows, bf16, 32)
+            if gate:
+                # the gate, permuted to o's layout
+                self.gp = buf(dh * len(self.real), bf16, 32)
+            if mask_v:
+                # per lane of a value block's [8 keys][8] runs: the key + 1
+                keys = buf(16, bf16, 16)
+                keys[0:1] = 1.0
+                for n in (1, 2, 4, 8):
+                    keys[n : 2 * n] = keys[0:n] + float(n)
+                self.vkey = buf(128, bf16, 32)
+                self.vkey.reshape(KEYS, 8)[...] = keys.reshape(KEYS, 1).broadcast_to(
+                    KEYS, 8
+                )
+                self.vi = buf(32, i16, 32)
+                self.valid = buf(32, bf16, 32)
+                if window:
+                    self.valid_lo = buf(32, bf16, 32)
+
+
+def _views(sc):
+    """With lut, s as read and its f32 corrections: views of sc.slraw."""
+    sc.sl = sc.slraw.view_as(bf16, [sc.ssz], vector=32)
+    sc.c2 = sc.slraw.view_as(f32, [16], at=2 * sc.sn, vector=16)
+
+
+Scratch._views = _views
 
 
 def exp_hw(dst, x, sc, n):
@@ -206,6 +285,27 @@ def exp_hw(dst, x, sc, n):
         )
 
 
+def exp_lut(x):
+    """e^x as getExpBf16: e^i times e^f for x's integer part i and fraction
+    f in 8.8 fixed point, each looked up, in f32."""
+    return ops.cast(ops.lookup(x, act_lut.EXP_INT, 8), f32) * ops.cast(
+        ops.lookup(x, act_lut.EXP_FRAC, 8), f32
+    )
+
+
+def inv_lut(dst, x, sc):
+    """dst = getInvBf16(x) over 16 lanes of f32 x: x rounded half up to
+    bf16, its exponent negated and its mantissa's reciprocal looked up."""
+    sc.ib[:] = ops.bitcast(x[:], i32) + 0x8000
+    sc.im[:] = ops.cast((sc.ib[:] >> 16) & 0x7F, bf16)
+    sc.ib[:] = (
+        (ops.select(ops.equal(sc.im[:], 0.0), 254, 253) - ((sc.ib[:] >> 23) & 0xFF))
+        << 7
+    ) + ops.cast(ops.lookup(sc.im[:], act_lut.INV_MANT, 0), i32)
+    # the bits as a float's top half: its cast to bf16 is exact
+    dst[:] = ops.cast(ops.bitcast(sc.ib[:] << 16, f32), bf16)
+
+
 def _in_reach(sc, ch, x, other):
     """x on the 32 score lanes at ch whose key is in reach, other elsewhere."""
     pos = sc.pos[ch : ch + 32]
@@ -213,6 +313,20 @@ def _in_reach(sc, ch, x, other):
     if sc.window:
         x = ops.select(pos > sc.valid_lo[:], x, other)
     return x
+
+
+def _reach(sc, blk, length, lo):
+    """The keys of block blk in reach: key + 1 at most sc.valid, and with a
+    window above sc.valid_lo."""
+    sc.vi[:] = KEYS
+    with ops.switch(length - blk * KEYS < KEYS):
+        sc.vi[:] = length - blk * KEYS
+    sc.valid[:] = ops.cast(sc.vi[:], bf16)
+    if lo is not None:
+        sc.vi[:] = 0
+        with ops.switch(lo - blk * KEYS > 0):
+            sc.vi[:] = lo - blk * KEYS
+        sc.valid_lo[:] = ops.cast(sc.vi[:], bf16)
 
 
 def qk_reset(m, sc):
@@ -304,17 +418,7 @@ def qk_blk(q, k, m, s, blk, rtp, sc):
         qk_reset(m, sc)
 
     with _block(sc, blk, rtp, None if sc.parts else first) as (length, lo):
-        # the keys in reach: key + 1 at most valid, and with a window above
-        # valid_lo
-        sc.vi[:] = KEYS
-        with ops.switch(length - blk * KEYS < KEYS):
-            sc.vi[:] = length - blk * KEYS
-        sc.valid[:] = ops.cast(sc.vi[:], bf16)
-        if lo is not None:
-            sc.vi[:] = 0
-            with ops.switch(lo - blk * KEYS > 0):
-                sc.vi[:] = lo - blk * KEYS
-            sc.valid_lo[:] = ops.cast(sc.vi[:], bf16)
+        _reach(sc, blk, length, lo)
         for g in range(kv):
             # S = Q K^T, [key half][row][key], for every row; a row keeps its
             # own kv head's
@@ -415,11 +519,19 @@ def qk_blk(q, k, m, s, blk, rtp, sc):
                 sc.e[ch : ch + 32] = ops.maximum(
                     _sub(sc.sv[ch : ch + 32], sc.vmb[ch % half : ch % half + 32]), -87.0
                 )
-        exp_hw(sc.e, sc.e, sc, sn)
+        if sc.lut:
+            for ch in range(0, sn, 32):
+                sc.e[ch : ch + 32] = ops.cast(exp_lut(sc.e[ch : ch + 32]), bf16)
+        else:
+            exp_hw(sc.e, sc.e, sc, sn)
         for ch in range(0, sn, 32):
             sc.simg[ch : ch + 32] = _in_reach(sc, ch, sc.e[ch : ch + 32], 0.0)
-        exp_hw(sc.ec, sc.ec, sc, 16)
-        sc.simg[sn : sn + 16] = sc.ec[:]
+        if sc.lut:
+            sc.ecf[:] = exp_lut(sc.ec[:])
+            sc.simg[sn : sn + 32] = ops.bitcast(ops.bitcast(sc.ecf[0:16], i16), bf16)
+        else:
+            exp_hw(sc.ec, sc.ec, sc, 16)
+            sc.simg[sn : sn + 16] = sc.ec[:]
         if sc.parts:
             # the running max rides behind: the merge needs each part's
             sc.simg[sn + 16 : sn + 32] = m[0:16]
@@ -428,11 +540,48 @@ def qk_blk(q, k, m, s, blk, rtp, sc):
         s[0 : sc.ssz] = sc.simg[0 : sc.ssz]
 
 
+# kv_blk's and kv_fin_natural's functions, by the scratch's configuration
+_FUNCTIONS = {}
+
+
+def _outlined(name, fn, sc, *args):
+    """fn(*args, sc') through an air.function over sc's buffers, sc' being sc
+    on them, emitted once per configuration of sc."""
+    names = [
+        n
+        for n, b in sorted(vars(sc).items())
+        if isinstance(b, air.Buffer) and n not in ("sl", "c2")
+    ]
+    key = tuple(
+        (n, repr(v))
+        for n, v in sorted(vars(sc).items())
+        if not isinstance(v, (air.Buffer, dict))
+    )
+    key = (name, len(args), key)
+    if key not in _FUNCTIONS:
+        template, n_args = sc, len(args)
+
+        def body(*values):
+            c = copy.copy(template)
+            for n, b in zip(names, values[n_args:]):
+                setattr(c, n, b)
+            c.outline = False
+            c._views()
+            fn(*values[:n_args], c)
+
+        _FUNCTIONS[key] = air.function(name=f"attn_{name}_{len(_FUNCTIONS)}")(body)
+    _FUNCTIONS[key](*args, *(getattr(sc, n) for n in names))
+
+
 def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
     """l = l c + the rows' score sums and y = c y + S V for block blk. The
     rescale is rounded first; the product is then added to it, or with
     seeded accumulated onto it. A block whose corrections are all exactly 1
     skips the rescale. A block past the context is skipped."""
+    if sc.outline:
+        assert m_last is None and sc.lut
+        _outlined("kv_blk", kv_blk, sc, s, v, y, l, blk, rtp)
+        return
     dh, kv, rows, sn = sc.dh, sc.kv, sc.rows, sc.sn
     tile = rows * 8
 
@@ -440,7 +589,9 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
         ops.fill(y, 0.0)
         ops.fill(l, 0.0)
 
-    with _block(sc, blk, rtp, None if sc.parts else first):
+    with _block(sc, blk, rtp, None if sc.parts else first) as (length, lo):
+        if sc.mask_v:
+            _mask_v(sc, v, blk, length, lo)
         # s in one copy, as its writer made it
         sc.sl[0 : sc.ssz] = s[0 : sc.ssz]
         s = sc.sl
@@ -457,8 +608,19 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
                 acc=sc.sums.reshape(1, 1, rows, 8),
                 inline=True,
             )
-        sc.c2[:] = ops.cast(s[sn : sn + 16], f32)
-        sc.corrb[:] = s[sn : sn + rows].reshape(rows, 1).broadcast_to(rows, 8)
+        if sc.lut:
+            sc.corrf[:] = sc.c2[0:rows].reshape(rows, 1).broadcast_to(rows, 8)
+
+            def corr(ch):
+                return sc.corrf[ch : ch + 32]
+
+        else:
+            sc.c2[:] = ops.cast(s[sn : sn + 16], f32)
+            sc.corrb[:] = s[sn : sn + rows].reshape(rows, 1).broadcast_to(rows, 8)
+
+            def corr(ch):
+                return ops.cast(sc.corrb[ch : ch + 32], f32)
+
         # l is [rows][8], every lane of a row its value
         if sc.reduce_l:
             # each row's sum over its keys as the kernel's reduce_add of 16:
@@ -482,21 +644,31 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
                 )
         else:
             for ch in range(0, tile, 32):
-                l[ch : ch + 32] = (
-                    l[ch : ch + 32] * ops.cast(sc.corrb[ch : ch + 32], f32)
-                    + sc.sums[ch : ch + 32]
-                )
+                l[ch : ch + 32] = l[ch : ch + 32] * corr(ch) + sc.sums[ch : ch + 32]
+
+        def rescale():
+            if not sc.lut:
+                for d in air.sequential(0, dh // 8):
+                    for ch in range(0, tile, 32):
+                        at = d * tile + ch
+                        y[at : at + 32] = corr(ch) * y[at : at + 32]
+                return
+            # an f32 product is a long chain: y is rescaled from a copy, a few
+            # tiles at a time, so that its reads and writes can overlap
+            n = sc.rescale_tiles
+            for d in air.sequential(0, dh // 8, n):
+                sc.yc[:] = y[d * tile : (d + n) * tile]
+                for ch in range(0, n * tile, 32):
+                    y[d * tile + ch : d * tile + ch + 32] = (
+                        corr(ch % tile) * sc.yc[ch : ch + 32]
+                    )
+
         sc.off[:] = ops.select(
             ops.not_equal(ops.bitcast(sc.c2[:], i32), 0x3F800000), 1, 0
         )
         sc.moved[0:1] = ops.reduce_max(sc.off[:])
         with ops.branch(sc.moved[0] > 0):
-            for d in air.sequential(0, dh // 8):
-                for ch in range(0, tile, 32):
-                    y[d * tile + ch : d * tile + ch + 32] = (
-                        ops.cast(sc.corrb[ch : ch + 32], f32)
-                        * y[d * tile + ch : d * tile + ch + 32]
-                    )
+            rescale()
         vg = v.reshape(2, kv, dh // 8 * 64)
         # [K half][1][row][key]
         a = s[0:sn].reshape(2, 1, rows, 8)
@@ -537,24 +709,70 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
                 product(d)
 
 
+def _mask_v(sc, v, blk, length, lo):
+    """A block's values of the keys out of reach zeroed: their probability is
+    0, but a bfp16 block's shared exponent sees their value."""
+    dh = sc.dh
+
+    def zero():
+        _reach(sc, blk, length, lo)
+        for d in air.sequential(0, dh // 8):
+            for half in range(2):
+                for g in range(sc.kv):
+                    at = ((half * sc.kv + g) * (dh // 8) + d) * 64
+                    for ch in (0, 32):
+                        key = sc.vkey[half * 64 + ch : half * 64 + ch + 32]
+                        x = ops.select(
+                            key <= sc.valid[:], v[at + ch : at + ch + 32], 0.0
+                        )
+                        if lo is not None:
+                            x = ops.select(key > sc.valid_lo[:], x, 0.0)
+                        v[at + ch : at + ch + 32] = x
+
+    # only a block that the length or the window cuts
+    with ops.switch(length - blk * KEYS < KEYS) as tail:
+        zero()
+    if lo is not None:
+        with tail.otherwise():
+            with ops.switch(lo - blk * KEYS > 0):
+                zero()
+
+
+def _inverses(l, sc):
+    """sc.invb: each row's reciprocal of its denominator, on its 8 lanes."""
+    rows = sc.rows
+    if sc.lut:
+        for row in sc.real:
+            sc.lf[row : row + 1] = l[row * 8 : row * 8 + 1]
+        inv_lut(sc.inv, sc.lf, sc)
+    else:
+        for row in sc.real:
+            sc.inv[row : row + 1] = ops.cast(1.0 / l[row * 8 : row * 8 + 1], bf16)
+    sc.invb[:] = sc.inv[0:rows].reshape(rows, 1).broadcast_to(rows, 8)
+
+
+def _normed(y, at, ch, sc):
+    """The 32 lanes of o at ch of the dh tile of y at at."""
+    return ops.cast(
+        ops.cast(ops.cast(y[at + ch : at + ch + 32], bf16), f32)
+        * ops.cast(sc.invb[ch : ch + 32], f32),
+        bf16,
+    )
+
+
 def kv_fin(y, l, o, sc):
     """o = bf16(bf16(y) * bf16(inv(l))) per row, one reciprocal per row from
-    the core's inverse unit, as [DH / 8][sc.o_rows][8]: every row, or with
-    more than one kv head and padding, the real heads packed."""
+    the core's inverse unit or with lut getInvBf16's table, as
+    [DH / 8][sc.o_rows][8]: every row, or with more than one kv head and
+    padding, the real heads packed."""
     rows, tile = sc.rows, sc.rows * 8
-    for row in sc.real:
-        sc.inv[row : row + 1] = ops.cast(1.0 / l[row * 8 : row * 8 + 1], bf16)
-    sc.invb[:] = sc.inv[0:rows].reshape(rows, 1).broadcast_to(rows, 8)
+    _inverses(l, sc)
     padded = sc.o_rows < rows
     out = sc.op if padded else o
     for d in air.sequential(0, sc.dh // 8):
         for ch in range(0, tile, 32):
             at = d * tile + ch
-            out[at : at + 32] = ops.cast(
-                ops.cast(ops.cast(y[at : at + 32], bf16), f32)
-                * ops.cast(sc.invb[ch : ch + 32], f32),
-                bf16,
-            )
+            out[at : at + 32] = _normed(y, d * tile, ch, sc)
     if padded:
         packed = len(sc.real) * 8
         for d in air.sequential(0, sc.dh // 8):
@@ -565,7 +783,9 @@ def kv_fin(y, l, o, sc):
 
 def conv_o(mix, o, cu, arm, sc):
     """On a ShortConv wave (arm 1), o is CU cu's slice of the mixer's output
-    instead, permuted to o's [DH / 8][head][8] from its natural [head][DH]."""
+    instead, permuted to o's [DH / 8][head][8] from its natural [head][DH].
+    With sc.gate, on a full-attention wave (arm 2) o is multiplied by that
+    slice: Qwen3.5's output gate, which its mixer core computed."""
     qh, dh = len(sc.real), sc.dh
     with ops.switch(arm > 0):
         with ops.switch(arm < 2):
@@ -573,6 +793,35 @@ def conv_o(mix, o, cu, arm, sc):
             o[0 : qh * dh].reshape(dh // 8, qh, 8)[...] = src.reshape(
                 qh, dh // 8, 8
             ).transpose(1, 0, 2)
+    if sc.gate:
+        n = qh * dh
+        with ops.switch(arm > 1):
+            with ops.switch(arm < 3):
+                src = mix[cu * n : (cu + 1) * n]
+                sc.gp[0:n].reshape(dh // 8, qh, 8)[...] = src.reshape(
+                    qh, dh // 8, 8
+                ).transpose(1, 0, 2)
+                o[0:n] = ops.cast(
+                    ops.cast(o[0:n], f32) * ops.cast(sc.gp[0:n], f32), bf16
+                )
+
+
+def kv_fin_natural(y, l, on, sc, at=0):
+    """kv_fin's o, its real rows in their natural layout [head][DH], into on
+    from element at."""
+    if sc.outline:
+        _outlined(
+            "kv_fin", lambda *a: kv_fin_natural(*a[:3], a[4], a[3]), sc, y, l, on, at
+        )
+        return
+    tile = sc.rows * 8
+    _inverses(l, sc)
+    for d in air.sequential(0, sc.dh // 8):
+        for ch in range(0, tile, 32):
+            sc.ot[ch : ch + 32] = _normed(y, d * tile, ch, sc)
+        for i, r in enumerate(sc.real):
+            to = at + i * sc.dh + d * 8
+            on[to : to + 8] = sc.ot[r * 8 : r * 8 + 8]
 
 
 def kv_reset(y, l, m_last, sc):

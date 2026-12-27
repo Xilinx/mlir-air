@@ -5,7 +5,7 @@
 
 Reproduces FastFlowLM's Gemma3-4B mechanism end to end on the NPU:
 
-  prefill: the batched AIR prefill (gemma3_4b_q4nx_prefill.GemmaQ4nxPrefill) -- 8 ELFs
+  prefill: the batched AIR prefill (gemma3_4b_q4nx_prefill.GemmaQ4nxPrefill) -- 4 ELFs
     per layer-pass with resident weight BOs, alternating sliding-window / global
     flash attention, GELU-tanh GLU, on-device tied LM head. Produces the per-layer
     roped-K / raw-V KV seed and the greedy first token.

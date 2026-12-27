@@ -84,8 +84,7 @@ Where Qwen3.6's design needed changing at this size:
   transfer per shim channel, a descriptor per layer of a wave.
 
 Kernels shared with Qwen3.6 take this model's sizes as macros
-(`kernel_tests/common.py`: `GDN_NV`, `LM_DIM`; `fused_decode_gdn/models/qwen3.8-27b.h`
-for attention and RoPE).
+(`kernel_tests/common.py`: `GDN_NV`, `LM_DIM`).
 
 ## Correctness
 
@@ -179,8 +178,8 @@ apart than the links hold.
 
 The tokens are the plain decode's, bit for bit (`make spec` checks it): the
 two-token pass computes each token exactly as the decode does.
-`attn_kv_blk_z` (`../qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc`) makes that
-so. The attention's probabilities x V runs in BFP16, whose blocks of 8 keys
+The attention's kv core zeroing a block's masked values
+(`../shared/decode/attention.py`, `mask_v`) makes that so. The attention's probabilities x V runs in BFP16, whose blocks of 8 keys
 share an exponent, so a masked key's value still changed the others'
 rounding: the verify's token 0 depended on the draft, and every decode on its
 cache's stale rows. The masked values are now zeroed first. On the prompt the head runs over the last 128 rows only, its

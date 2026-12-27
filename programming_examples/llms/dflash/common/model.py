@@ -43,3 +43,12 @@ class DFlashModel:
     npu_prefill: Callable[[], type]
     # Identifies the sources and tools a measurement ran with.
     runtime_identity: Callable[[], dict]
+
+
+def rope_theta(config):
+    """The RoPE base of a Hugging Face config: a top-level ``rope_theta``, or
+    under ``rope_parameters`` where transformers 5 writes it."""
+    theta = config.get("rope_theta")
+    if theta is None:
+        theta = config["rope_parameters"]["rope_theta"]
+    return float(theta)

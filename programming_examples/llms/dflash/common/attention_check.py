@@ -21,6 +21,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 COMMON = Path(__file__).resolve().parent
+from common import pv_gen
 from common.fused_attention_graph import ParallelAttentionGraph
 
 
@@ -35,6 +36,7 @@ def write(p, j):
 def module(cfg, load_layout):
     f = load_layout(cfg)
     f.BATCH = 8
+    f.X_BFP16 = False
     f.CAUSAL = cfg.causal
     f.DYNSEQ_TRIP = True
     f.EARLY_KEY_RELEASE = cfg.attention_early_key_release
@@ -128,6 +130,7 @@ def build(a, config_type, load_layout):
         old = Path.cwd()
         try:
             os.chdir(out)
+            pv_gen.kernel_object(".")
             art = XRTBackend(
                 omit_while_true_loop=False,
                 kernel_name="MLIR_AIE",

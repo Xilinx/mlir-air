@@ -40,9 +40,6 @@ export Q4NX_MODEL_SOURCE := $(MODEL_SOURCE)
 CTX ?= 2048
 export Q4NX_SEQ_LEN   := $(CTX)
 export Q4NX_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/q4nx_kernel_cache_$(CTX)
-# Tuned temporal+causal-skip prefill FlashAttention (falls back to seqfirst when
-# CTX % 512 != 0). This is the headline ~0.93s TTFT prefill path.
-export TEMPORAL_CAUSAL_SKIP := 1
 
 # Unified prefill+decode inference driver (run/profile/chat/gen/ask/compile).
 DRIVER := $(srcdir)/llama32_1b_q4nx_inference.py

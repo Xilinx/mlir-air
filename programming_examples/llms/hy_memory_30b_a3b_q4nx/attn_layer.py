@@ -38,10 +38,12 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 import common  # noqa: E402
 import moe_block as MB  # noqa: E402
+import router_sig as RS  # noqa: E402
 import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
@@ -100,14 +102,6 @@ def build_module(L):
     nb = (L + 15) // 16
     slot = L - 1
     step, flush = q4k.step, q4k.flush
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    kv = k_("attn_kv_q36", "attn_kv_blk", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    r_bias = k_("router_hy", "router_bias")
-    r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -333,40 +327,36 @@ def build_module(L):
                         s = air.alloc([S_BLK], bf16, scope=seg.shared())
                         qsh = air.alloc([QH * DH], bf16, scope=seg.shared())
 
-                        with air.herd(
-                            [range(1)], name=f"qk{c}", shape=(1,), at=(col, row)
-                        ) as hq:
+                        with AT.herd(f"qk{c}", (col, row)) as hq:
 
                             @hq.body
                             def _(tx):
                                 p = hq.private()
                                 q = air.alloc([QH * DH], bf16, scope=p)
                                 kb = air.alloc([BLK], bf16, scope=p)
-                                mm = air.alloc([16], bf16, scope=p)
-                                cc = air.alloc([8], f32, scope=p)
+                                mm = AT.running_max(p)
+                                sc = AT.scratch(p, DH, QH, QH, "qk")
                                 q[:] = qsh[:]
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
-                                    qk(q, kb, mm, cc, s, b, L)
+                                    AT.qk_blk(q, kb, mm, s, b, L, sc)
 
-                        with air.herd(
-                            [range(1)], name=f"kv{c}", shape=(1,), at=(col, row + 1)
-                        ) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1)) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([BLK], bf16, scope=p)
-                                yy = air.alloc([QH * DH], f32, scope=p)
-                                ll = air.alloc([16], f32, scope=p)
-                                o = air.alloc([QH * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QH, QH, "kv")
+                                yy, ll = AT.kv_state(p, sc)
+                                o = AT.o_buffer(p, sc)
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 q_bc.get(qf, indices=[c])
                                 qsh[:] = qf[c * QH * DH : (c + 1) * QH * DH]
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
-                                    kv(s, vb, yy, ll, b, L)
-                                fin(yy, ll, o)
+                                    AT.kv_blk(s, vb, yy, ll, b, L, sc)
+                                AT.kv_fin(yy, ll, o, sc)
                                 o_cu.put(o, indices=[c])
 
                     for c, (col, row) in enumerate(CU_LOC):
@@ -380,21 +370,28 @@ def build_module(L):
                         def _(tx):
                             p = h.private()
                             x = air.alloc([D], bf16, scope=p, vector=16)
-                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            # i8: the bias block's float32 are read through a view
+                            raw = air.alloc([2 * CB * RB], i8, scope=p)
+                            blk = raw.view_as(bf16, [CB * RB], vector=16)
                             lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             to_ab.get(x)
-                            ab_w.get(blk)
-                            r_bias(blk, lg)
+                            ab_w.get(raw)
+                            RS.bias(raw, lg)
                             MR.router_zero(lg, E)
                             for rb in air.sequential(0, NRB_R):
                                 for cb in air.sequential(0, NCB_X):
-                                    ab_w.get(blk)
+                                    ab_w.get(raw)
                                     MR.router_mvm(blk, x, lg, xs, rb, cb)
                             logits[:] = lg[:]
 
                     with air.herd(
-                        [range(1)], name="router", shape=(1,), at=ROUTER_AT
+                        [range(1)],
+                        name="router",
+                        shape=(1,),
+                        at=ROUTER_AT,
+                        rounding_mode="downward",
+                        stack_size=RS.STACK_SIZE,
                     ) as h:
 
                         @h.body
@@ -405,7 +402,7 @@ def build_module(L):
                             sc = air.alloc([16], f32, scope=p)
                             go = air.alloc([16], f32, scope=p)
                             lg[:] = logits[:]
-                            r_topk(lg, idx, sc, 0, 0)
+                            RS.topk(lg, idx, sc, RS.Scratch(p), 0, 0)
                             scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
@@ -506,13 +503,6 @@ def rope_weights(pos, qn, kn):
     return rw.astype(bfloat16)
 
 
-def compile_kernels():
-    common.compile_kernel("router_hy")
-    common.compile_kernel("attn_qk", engine=True)
-    # skip the rescale of a block that moves no running max
-    common.compile_kernel("attn_kv_q36", ["-DATTN_LAZY_RESCALE=1"], engine=True)
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--print-module-only", action="store_true")
@@ -530,8 +520,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    compile_kernels()
-
     from reference import Reference, rmsnorm, t
 
     w = W.HyMemoryQ4nx()

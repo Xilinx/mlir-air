@@ -14,6 +14,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from paths import HERE
+from common.model import rope_theta
 from model_paths import default_draft_snapshot, draft_snapshot
 import model_spec
 
@@ -80,9 +81,8 @@ class DraftWeights:
                 "hidden_size",
                 "head_dim",
                 "num_key_value_heads",
-                "rope_theta",
             )
-        )
+        ) + (rope_theta(cfg),)
         if geometry != (LAYERS, D, DH, NKV, THETA):
             raise ValueError(f"{self.snapshot} is not the drafter this build is for")
         taps = cfg["dflash_config"]["target_layer_ids"]

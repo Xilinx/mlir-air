@@ -1,0 +1,154 @@
+module {
+  air.channel @A [2, 1]
+  air.channel @B [2, 1]
+  // D72: each core gets its own block of %in into the whole of %s, then copies %s out. Each
+  // core writes all of %s before reading it: one copy per core.
+  func.func @per_core_tile(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
+      air.segment @seg args(%sa=%a, %so=%o) : memref<8xi32>, memref<8xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k4] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k4] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @h tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s, %ho=%so) : memref<4xi32, 2>, memref<8xi32> {
+          %u = arith.constant 1 : index
+          %f = arith.constant 4 : index
+          air.channel.get @A[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+          %off = arith.muli %x, %f : index
+          air.dma_memcpy_nd (%ho[%off] [%f] [%u], %hs[] [] []) : (memref<8xi32>, memref<4xi32, 2>)
+        }
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
+  // A core copies %s out before it writes it: %s is one buffer the cores share.
+  func.func @read_before_write(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
+      air.segment @seg args(%sa=%a, %so=%o) : memref<8xi32>, memref<8xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k4] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k4] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @h tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s, %ho=%so) : memref<4xi32, 2>, memref<8xi32> {
+          %u = arith.constant 1 : index
+          %f = arith.constant 4 : index
+          %off = arith.muli %x, %f : index
+          air.dma_memcpy_nd (%ho[%off] [%f] [%u], %hs[] [] []) : (memref<8xi32>, memref<4xi32, 2>)
+          air.channel.get @A[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+        }
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
+  // One herd writes a half of %s per core, the next reads it: the second herd reads what it
+  // does not write, so %s is shared, and the herds communicate through it.
+  func.func @herd_to_herd(%in: memref<8xi32>, %out: memref<4xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<4xi32> {
+      air.segment @seg args(%sa=%a, %so=%o) : memref<8xi32>, memref<4xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k2] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k2] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @w tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s) : memref<4xi32, 2> {
+          %u = arith.constant 1 : index
+          %t = arith.constant 2 : index
+          %off = arith.muli %x, %t : index
+          air.channel.get @A[%x, %y] (%hs[%off] [%t] [%u]) : (memref<4xi32, 2>)
+        }
+        air.herd @r tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s, %ho=%so) : memref<4xi32, 2>, memref<4xi32> {
+          %u = arith.constant 1 : index
+          %t = arith.constant 2 : index
+          %off = arith.muli %x, %t : index
+          air.dma_memcpy_nd (%ho[%off] [%t] [%u], %hs[%off] [%t] [%u]) : (memref<4xi32>, memref<4xi32, 2>)
+        }
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
+  // The cores put and get one channel (@B): they may wait for each other, so %s is shared.
+  func.func @cores_synchronise(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
+      air.segment @seg args(%sa=%a, %so=%o) : memref<8xi32>, memref<8xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k4] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k4] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @h tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s, %ho=%so) : memref<4xi32, 2>, memref<8xi32> {
+          %u = arith.constant 1 : index
+          %f = arith.constant 4 : index
+          %t = memref.alloc() : memref<4xi32, 2>
+          air.channel.get @A[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+          %p = air.channel.put async @B[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+          air.channel.get @B[%x, %y] (%t[] [] []) : (memref<4xi32, 2>)
+          air.wait_all [%p]
+          %off = arith.muli %x, %f : index
+          air.dma_memcpy_nd (%ho[%off] [%f] [%u], %t[] [] []) : (memref<8xi32>, memref<4xi32, 2>)
+          memref.dealloc %t : memref<4xi32, 2>
+        }
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
+  // After the herd, the segment copies %s out: %s is shared.
+  func.func @read_after_herd(%in: memref<8xi32>, %out: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
+      air.segment @seg args(%sa=%a, %so=%o) : memref<8xi32>, memref<8xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k4] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k4] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @h tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s) : memref<4xi32, 2> {
+          air.channel.get @A[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+        }
+        air.dma_memcpy_nd (%so[%k0] [%k4] [%k1], %s[] [] []) : (memref<8xi32>, memref<4xi32, 2>)
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
+  // The cores only write %s: whatever reads it next would see what they left, so it is not
+  // scratch, and %s is shared.
+  func.func @write_only(%in: memref<8xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%i) in (%si=%c1) args(%a=%in) : memref<8xi32> {
+      air.segment @seg args(%sa=%a) : memref<8xi32> {
+        %k0 = arith.constant 0 : index
+        %k1 = arith.constant 1 : index
+        %k2 = arith.constant 2 : index
+        %k4 = arith.constant 4 : index
+        air.channel.put @A[%k0, %k0] (%sa[%k0] [%k4] [%k1]) : (memref<8xi32>)
+        air.channel.put @A[%k1, %k0] (%sa[%k4] [%k4] [%k1]) : (memref<8xi32>)
+        %s = memref.alloc() : memref<4xi32, 2>
+        air.herd @h tile (%x, %y) in (%sx=%k2, %sy=%k1) args(%hs=%s) : memref<4xi32, 2> {
+          air.channel.get @A[%x, %y] (%hs[] [] []) : (memref<4xi32, 2>)
+        }
+        memref.dealloc %s : memref<4xi32, 2>
+      }
+    }
+    return
+  }
+}

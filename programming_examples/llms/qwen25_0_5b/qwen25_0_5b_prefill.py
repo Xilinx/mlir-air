@@ -55,6 +55,23 @@ from air_examples.llms.shared.builders.o_ffn_multi import (
     build_named_add,
     build_padded_add,
 )
+
+# llama32_1b's bfp16 O + FFN kernel selection, shared with this model
+_LLAMA1B = Path(__file__).resolve().parents[1] / "llama32_1b"
+if str(_LLAMA1B) not in sys.path:
+    sys.path.insert(0, str(_LLAMA1B))
+from llama32_1b_prefill import (  # noqa: E402
+    _bfp16_layer,
+    _bfp16_layer_block,
+    _compile_bfp16_layer,
+    _compile_bfp16_offn,
+    _preload_bfp16_layers,
+    _run_bfp16_offn,
+)
+
+# the bfp16 layer kernel's fix-up of the QKV heads for this model: its QKV bias
+_BFP16_FIX = "bias"
+
 from qwen25_0_5b_cpu_helpers import attention_reference
 
 import types
@@ -672,6 +689,12 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=True):
         f"\n{'='*60}\nCompiling Qwen2.5 prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
+    # the whole layer as one bfp16 kernel when it takes the model's shapes
+    if _bfp16_layer(config, seq_len, cpu_attn, _BFP16_FIX):
+        _compile_bfp16_layer(cache, config, seq_len, _BFP16_FIX)
+        cache._save_manifest()
+        return
+
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_bias_rope_multi import (
         rms_qkv_bias_rope_gemm_specs,
@@ -695,15 +718,17 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=True):
         "rms_qkv_bias_rope", fused_mod, _rms_qkv_bias_rope_backend(verbose)
     )
 
-    print("\n--- o_ffn_head (O proj + Residual + RMSNorm + Gate + Up + SwiGLU) ---")
-    head_mod, head_scratch = build_o_ffn_head_module(seq_len, emb_dim, hidden_dim)
-    _HEAD_SCRATCH_FOR = head_scratch
-    cache.compile_and_cache("o_ffn_head", head_mod, _o_ffn_head_backend(verbose))
+    # O + FFN: the bfp16 kernel if the shapes fit, else the bf16 ELFs
+    if not _compile_bfp16_offn(cache, config, seq_len):
+        print("\n--- o_ffn_head (O proj + Residual + RMSNorm + Gate + Up + SwiGLU) ---")
+        head_mod, head_scratch = build_o_ffn_head_module(seq_len, emb_dim, hidden_dim)
+        _HEAD_SCRATCH_FOR = head_scratch
+        cache.compile_and_cache("o_ffn_head", head_mod, _o_ffn_head_backend(verbose))
 
-    print("\n--- down_add (Down GEMM [launch 0] + FFN Add) ---")
-    down_mod, down_scratch = build_down_add_module(seq_len, emb_dim, hidden_dim)
-    _DOWN_SCRATCH_FOR = down_scratch
-    cache.compile_and_cache("down_add", down_mod, _down_add_backend(verbose))
+        print("\n--- down_add (Down GEMM [launch 0] + FFN Add) ---")
+        down_mod, down_scratch = build_down_add_module(seq_len, emb_dim, hidden_dim)
+        _DOWN_SCRATCH_FOR = down_scratch
+        cache.compile_and_cache("down_add", down_mod, _down_add_backend(verbose))
 
     # Flash Attention GQA (seq-first NPU FA). head_dim=64 → seq-first works
     # directly, no FA-hang risk. Skipped when cpu_attn=True (CPU fallback).
@@ -841,6 +866,11 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
     """
     if hasattr(weights, "_prefill_weights_preloaded"):
         return
+    if _preload_bfp16_layers(
+        cache, weights, config, seq_len, rope_lut_bf16, _BFP16_FIX
+    ):
+        weights._prefill_weights_preloaded = True
+        return
 
     emb_dim = config.emb_dim
     n_heads = config.n_heads
@@ -882,6 +912,16 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
             layer_idx,
             np.zeros((seq_len, emb_dim), dtype=bfloat16),
         )
+
+        # O + FFN on the bfp16 kernel: one warmup call per layer packs and writes its weights
+        cache._prefill_args = getattr(cache, "_prefill_args", {})
+        zq = np.zeros((seq_len, config.n_heads * config.head_dim), dtype=bfloat16)
+        zx = np.zeros((seq_len, config.emb_dim), dtype=bfloat16)
+        if (
+            _run_bfp16_offn(cache, config, lw, zq, zx, layer_idx, cache._prefill_args)
+            is not None
+        ):
+            continue
 
         # o_ffn_head (O GEMM N padded): static {1,5,7,9}.
         wo_pad = np.zeros((emb_dim, n_pad), dtype=bfloat16)
@@ -967,6 +1007,18 @@ def run_transformer_block_qwen25(
     verbose=False,
 ):
     """Run one Qwen2.5 transformer block on NPU (kernels pre-compiled in cache)."""
+    bfp16 = _bfp16_layer_block(
+        cache,
+        config,
+        x_bf16,
+        layer_weights,
+        rope_lut_bf16,
+        layer_idx,
+        cpu_attn,
+        _BFP16_FIX,
+    )
+    if bfp16:
+        return bfp16
     seq_len = x_bf16.shape[0]
     emb_dim = config.emb_dim
     n_heads = config.n_heads
@@ -1042,6 +1094,19 @@ def run_transformer_block_qwen25(
     inter["attn_out"] = attn_out
 
     # ---- Stage E: O proj + Residual + FFN ----
+    cache._prefill_args = getattr(cache, "_prefill_args", {})
+    out = _run_bfp16_offn(
+        cache,
+        config,
+        layer_weights,
+        attn_out,
+        np.asarray(x_bf16, dtype=bfloat16).reshape(seq_len, config.emb_dim),
+        layer_idx,
+        cache._prefill_args,
+    )
+    if out is not None:
+        inter["ffn_out"] = out
+        return out, inter
     head_scratch = _HEAD_SCRATCH_FOR
     down_scratch = _DOWN_SCRATCH_FOR
     if head_scratch is None or down_scratch is None:

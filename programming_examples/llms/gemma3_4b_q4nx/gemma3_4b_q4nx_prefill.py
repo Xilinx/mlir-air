@@ -15,9 +15,10 @@
 # The five Gemma deltas vs Llama, and where each lands:
 #   1. FOUR norms/layer. Gemma norms the attention and MLP outputs as well as
 #      their inputs (o_proj -> post_attn_norm -> +residual, and
-#      down_proj -> post_ffn_norm -> +residual), so the O and Down tails carry an
-#      extra weighted_rms_norm slice vs the Llama/Qwen shape. eps=1e-6.
-#   2. GELU-tanh GLU instead of SwiGLU -> the gelu_and_mul ELF.
+#      down_proj -> post_ffn_norm -> +residual). eps=1e-6.
+#   2. GELU-tanh GLU instead of SwiGLU. Both land in the bfp16 O + FFN kernel
+#      (o_ffn_bfp16: post norms, GELU epilogue) where its tiles divide the
+#      padded length; else in o_norm_res_norm / gelu_and_mul / down_norm_add.
 #   3. Per-head QK-norm -> the shared rms_qkv_qknorm_rope 8-launch ELF.
 #   4. Dual-theta RoPE + a 1024 sliding window on 5 of every 6 layers -> two
 #      RoPE LUTs and two flash-attention ELFs, selected per layer by
@@ -70,6 +71,10 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(Path(__file__).resolve().parents[2])
 ]
 
+# the bfp16 O + FFN kernel's argument helpers (llama32_1b_prefill)
+if str(_HERE.parent / "llama32_1b") not in sys.path:
+    sys.path.insert(0, str(_HERE.parent / "llama32_1b"))
+
 MODEL_DEFAULT = os.environ.get("Q4NX_MODEL_SOURCE", "FastFlowLM/Gemma3-4B-NPU2")
 
 # <bos> + "The capital of France is" (Gemma3 tokenizer) -> 9079 " Paris".
@@ -102,6 +107,14 @@ _ONORM_BACKEND = _elf_backend("o_norm_res_norm")
 _GATE_BACKEND = _elf_backend("gate")
 _UP_BACKEND = _elf_backend("up")
 _DOWN_BACKEND = _elf_backend("down_norm_add")
+# the bfp16 O + FFN kernel double-buffers its cores' A and B through AIR's L1 ping-pong; its memtile buffers are its own
+_OFFN_BACKEND = {
+    "omit_while_true_loop": False,
+    "output_format": "elf",
+    "instance_name": "o_ffn",
+    "runtime_loop_tiling_sizes": [2, 2],
+    "omit_pingpong": "L2",
+}
 # The GELU ELF's instance name must match the top func name in build_module_2d.
 _GELU_BACKEND = {
     "verbose": False,
@@ -442,7 +455,8 @@ def rope_luts(seq_len):
 
 
 def compile_all_kernels(cache, seq_len, verbose=False):
-    """Compile the 8 prefill ELFs. Returns the scratch-index map."""
+    """Compile the prefill ELFs (the bfp16 O + FFN kernel where offn_shapes takes the length, else the five bf16
+    ones it replaces). Returns the scratch-index map."""
     print(
         f"\n{'='*60}\nCompiling Gemma3-4B prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
@@ -454,9 +468,16 @@ def compile_all_kernels(cache, seq_len, verbose=False):
 
     # External microkernels, compiled FIRST so prepare_air_project copies them
     # into air_project/ for every ELF that links them. One mm.o per GEMM spec.
+    sh = offn_shapes(seq_len)
     compile_gemm_objects(
         rms_qkv_qknorm_rope_gemm_specs(seq_len, D, DQ, DK)
-        + [gemm_spec(seq_len, k, n) for k, n in ((DQ, D), (D, INTER), (INTER, D))]
+        + (
+            []
+            if sh
+            else [
+                gemm_spec(seq_len, k, n) for k, n in ((DQ, D), (D, INTER), (INTER, D))
+            ]
+        )
     )
 
     scratch = {}
@@ -464,6 +485,30 @@ def compile_all_kernels(cache, seq_len, verbose=False):
     print("\n--- rms_qkv_qknorm_rope (RMSNorm + QKV + QK-norm + RoPE, 8 launches) ---")
     mod, scratch["rms_qkv"] = build_rms_qkv_qknorm_rope(seq_len)
     cache.compile_and_cache("rms_qkv_qknorm_rope", mod, _RMS_QKV_BACKEND)
+
+    if sh:
+        _compile_offn(cache, sh)
+    else:
+        _compile_bf16_ffn(cache, seq_len, scratch)
+    _compile_attention_and_head(cache, seq_len, verbose)
+    return scratch
+
+
+def _compile_offn(cache, sh):
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import (
+        build_o_ffn_bfp16,
+        kernel_objects,
+    )
+
+    print("\n--- o_ffn_bfp16 (O + norms + residuals + GELU FFN, bfp16 GEMMs) ---")
+    kernel_objects(D, sh.tiles)
+    mod = build_o_ffn_bfp16(
+        sh.S, D, INTER, q_dim=DQ, eps=RMS_EPS, act="gelu", sandwich=True
+    )
+    cache.compile_and_cache("o_ffn_bfp16", mod, _OFFN_BACKEND)
+
+
+def _compile_bf16_ffn(cache, seq_len, scratch):
 
     print("\n--- o_norm_res_norm (O + post-attn norm + residual + pre-FFN norm) ---")
     mod, scratch["o_norm"] = build_o_norm_res_norm_module(seq_len)
@@ -486,6 +531,8 @@ def compile_all_kernels(cache, seq_len, verbose=False):
     mod, scratch["down"] = build_down_norm_add_module(seq_len)
     cache.compile_and_cache("down_norm_add", mod, _DOWN_BACKEND)
 
+
+def _compile_attention_and_head(cache, seq_len, verbose):
     # Two attention ELFs: Gemma alternates 5 sliding-window layers to 1 global.
     from air_examples.llms.shared.infra.fa_headfirst import compile_headfirst_fa
 
@@ -529,7 +576,6 @@ def compile_all_kernels(cache, seq_len, verbose=False):
 
     cache._save_manifest()
     print(f"\nAll {len(cache.artifacts)} kernels compiled to {cache.cache_dir}/")
-    return scratch
 
 
 # Device-resident handoffs down the FFN chain. Each name is one buffer that a
@@ -542,6 +588,19 @@ _A_RES1 = "ffn_res1"  # o_norm -> down
 _A_GATE = "ffn_gate"  # gate -> gelu_mul
 _A_UP = "ffn_up"  # up -> gelu_mul
 _A_ACT = "ffn_act"  # gelu_mul -> down
+
+
+def offn_shapes(seq_len):
+    """The shapes of the bfp16 O + FFN kernel (shared/builders/o_ffn_bfp16.py: O, the post-attention norm and
+    residual, the pre-FFN norm, gate|up with the GELU epilogue, down, the post-FFN norm and residual in one
+    dispatch) at this padded length, or None where its tiles do not divide it (then the bf16 kernels run).
+    """
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import Shapes
+
+    try:
+        return Shapes(seq_len, D, INTER, DQ, RMS_EPS, act="gelu", sandwich=True)
+    except AssertionError:
+        return None
 
 
 def resolve_scratch(seq_len):
@@ -604,17 +663,13 @@ class GemmaQ4nxPrefill:
         if not force:
             self.cache.load_manifest()
         cached = set() if force else set(self.cache.artifacts)
-        needed = {
-            "rms_qkv_qknorm_rope",
-            "o_norm_res_norm",
-            "gate",
-            "up",
-            "gelu_mul",
-            "down_norm_add",
-            _FA_GLOBAL,
-            _FA_LOCAL,
-            "lm_head_gemv",
-        }
+        self.offn = offn_shapes(seq_len)
+        ffn = (
+            {"o_ffn_bfp16"}
+            if self.offn
+            else {"o_norm_res_norm", "gate", "up", "gelu_mul", "down_norm_add"}
+        )
+        needed = {"rms_qkv_qknorm_rope", _FA_GLOBAL, _FA_LOCAL, "lm_head_gemv"} | ffn
         if not needed.issubset(cached):
             self.scratch = compile_all_kernels(self.cache, seq_len, verbose)
         else:
@@ -638,6 +693,7 @@ class GemmaQ4nxPrefill:
         self._lm_head = None
         self._dev_t = 0.0
         self._op_t = {}
+        self._offn_args = {}  # layer -> the bfp16 O + FFN kernel's args
 
     def _dev(self, fn, *a, tag="?"):
         import time
@@ -814,6 +870,51 @@ class GemmaQ4nxPrefill:
             shared_alias={0: _A_ACT, 5: _A_RES1},
         )
 
+    def _call_offn(self, k, attn_out, x_resid):
+        """The bfp16 O + FFN kernel for layer k: the layer's output [seq, D]. Its first call writes the layer's
+        packed weights to their device buffers; later calls pass placeholders of their sizes.
+        """
+        from llama32_1b_prefill import (
+            _BFP16_OFFN_INTER,
+            _BFP16_OFFN_OUT,
+            _BFP16_OFFN_POST,
+            _BFP16_OFFN_STATIC,
+            _bfp16_offn_args,
+        )
+
+        sh = self.offn
+        static = _BFP16_OFFN_STATIC | _BFP16_OFFN_POST
+        if k not in self._offn_args:
+            Wt, (_n_in, n_pa, n_pf, n_pf2) = self._w[k], self._rms[k]
+            lw = types.SimpleNamespace(
+                wo=Wt["o"],
+                w_gate=Wt["gate"],
+                w_up=Wt["up"],
+                w_down=Wt["down"],
+                ffn_norm=n_pf,
+                post_attn_norm=n_pa,
+                post_ffn_norm=n_pf2,
+            )
+            self._offn_args[k] = _bfp16_offn_args(sh, lw)
+        args = self._offn_args[k]
+        args[0] = np.asarray(attn_out, bfloat16).reshape(sh.S, sh.Q)
+        args[2] = np.asarray(x_resid, bfloat16).reshape(sh.S, sh.E)
+        res = self.cache.load_and_run(
+            "o_ffn_bfp16",
+            _OFFN_BACKEND,
+            *args,
+            output_indices=[_BFP16_OFFN_OUT],
+            static_input_indices=static,
+            intermediate_indices=_BFP16_OFFN_INTER,
+            bo_key=f"o_ffn_bfp16_L{k}",
+            shared_nonstatic=True,
+        )
+        # the packed weights now live in the layer's device buffers, the intermediates are never written from the
+        # host and the activations are set again on the next call: keep every arg's size only
+        for i, a in enumerate(args):
+            args[i] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
+        return res[_BFP16_OFFN_OUT].reshape(sh.S, sh.E)
+
     def _preload(self):
         """Write every layer's weights into per-layer resident BOs once, using
         the SAME arg layouts the prefill uses (static_input_indices then skips
@@ -829,6 +930,16 @@ class GemmaQ4nxPrefill:
         z_q = np.zeros((seq, DQ), bfloat16)
         for k in range(self.n_layers):
             self._call_rms_qkv(k, z_d)
+            if self.offn:
+                self._call_offn(k, z_q, z_d)
+                for n in (
+                    "o",
+                    "gate",
+                    "up",
+                    "down",
+                ):  # packed in the device buffers now
+                    del self._w[k][n]
+                continue
             self._call_o_norm(k, z_q, z_d)
             self._call_ffn_gemm("gate", _GATE_BACKEND, k, "gate", z_d, _A_GATE)
             self._call_ffn_gemm("up", _UP_BACKEND, k, "up", z_d, _A_UP)
@@ -908,6 +1019,9 @@ class GemmaQ4nxPrefill:
             fa_name,
             tag="attn",
         )
+
+        if self.offn:
+            return self._dev(self._call_offn, k, attn_out, x, tag="o_ffn")
 
         ores = self._dev(self._call_o_norm, k, attn_out, x, tag="o_norm")
         res1 = ores[6].reshape(seq, D)

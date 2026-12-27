@@ -14,7 +14,7 @@ GEMV array's rounds of 512 rows (4 columns x 128) and
     (moe_acc_round),
 
 then the RMS core gates the shared expert (shared_gate_dot, _apply) and the
-GLU core adds the routed sum (moe_out).
+GLU core adds the routed sum (moe_out). GPT-OSS's GLU is swiglu_slice.
 
 SiLU(g) = g sigmoid(g). The sigmoid is 0.5 (tanh(g / 2) + 1), each step
 rounded to bf16 as the herd's rounding mode rounds; given a
@@ -26,6 +26,7 @@ from air.api import ops
 from air.api.types import bf16, f32
 
 from ..decode import sigmoid as native
+from ....fused_decode import act_lut
 
 SL = 128  # a column's rows of a round
 NC = 4  # columns
@@ -236,3 +237,18 @@ def glu2_round(h, rnd, j):
                 _glu(
                     h, t * half + 2 * SL * j + SL * s + TB * r, rnd, g, rnd, u, TB, None
                 )
+
+
+MLP_LIMIT = 7.0  # GPT-OSS's clamp of gate and up
+
+
+@air.function(name="swiglu_slice")
+def swiglu_slice(x, y):
+    """GPT-OSS's clamped SwiGLU of a slice x = [gate | up] into y: s = SiLU(
+    min(gate, 7)) by getCustomSILU's table, y = s + s clamp(up, -7, 7)."""
+    n = y.shape[0]
+    for i in air.sequential(0, n, 16):
+        g = ops.minimum(x[i : i + 16], MLP_LIMIT)
+        u = ops.maximum(ops.minimum(x[n + i : n + i + 16], MLP_LIMIT), -MLP_LIMIT)
+        sv = _f(ops.linear_approx(g, act_lut.CUSTOM_SILU))
+        y[i : i + 16] = _bf(ops.fma(_f(u), sv, sv))

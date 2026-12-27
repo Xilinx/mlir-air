@@ -16,6 +16,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/SCF/Transforms/Transforms.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IntegerSet.h"
@@ -2632,6 +2633,125 @@ static LogicalResult traceExternalDependencies(func::FuncOp f) {
   return success(ok);
 }
 
+// An scf.parallel in a herd's body around DMAs becomes a nest of scf.fors,
+// its iterations in order. As channels, the DMAs of its iterations would be
+// transfers on one channel with no order between them, paired first come
+// first served (D33); in a fixed order both sides pair them alike. Any order
+// of the iterations is one the parallel loop allows, and a core runs its body
+// in order anyway. An async loop carries its token through the fors: each
+// iteration's first ops wait for the iteration before. The iterations of the
+// parallel loop wait for nothing through it (its initial value only seeds the
+// reduction), so the fors start from a wait_all of their own, and the loop's
+// token is its initial value's and the last iteration's.
+static LogicalResult serializeParallelAroundDmas(scf::ParallelOp par) {
+  IRRewriter rewriter(par.getContext());
+  rewriter.setInsertionPoint(par);
+  bool async = par.getNumResults() != 0 ||
+               par.getBody()
+                   ->walk([](air::AsyncOpInterface op) {
+                     return air::isAsyncOp(op) ? WalkResult::interrupt()
+                                               : WalkResult::advance();
+                   })
+                   .wasInterrupted();
+  if (!async)
+    return failure(failed(scf::parallelForToNestedFors(rewriter, par)));
+  if (par.getNumResults() > 1 ||
+      (par.getNumResults() == 1 &&
+       !isa<air::AsyncTokenType>(par.getResult(0).getType())))
+    return failure();
+  auto reduce = cast<scf::ReduceOp>(par.getBody()->getTerminator());
+  // The reduction must join the two tokens and nothing else: the fors keep
+  // that join, not the reducer.
+  if (par.getNumResults() == 1) {
+    if (reduce.getOperands().size() != 1)
+      return failure();
+    Block &red = reduce.getReductions()[0].front();
+    auto join = dyn_cast<air::WaitAllOp>(&red.front());
+    if (!join || join.getAsyncDependencies().size() != 2 ||
+        !llvm::all_of(join.getAsyncDependencies(),
+                      [&](Value v) { return v.getParentBlock() == &red; }))
+      return failure();
+  }
+  Location loc = par.getLoc();
+  auto tokenTy = air::AsyncTokenType::get(par.getContext());
+  Value carried = air::WaitAllOp::create(rewriter, loc, tokenTy, ValueRange{})
+                      .getAsyncToken();
+  SmallVector<scf::ForOp> fors;
+  for (auto [lb, ub, step] : llvm::zip_equal(
+           par.getLowerBound(), par.getUpperBound(), par.getStep())) {
+    auto f =
+        scf::ForOp::create(rewriter, loc, lb, ub, step, ValueRange{carried});
+    if (!fors.empty())
+      scf::YieldOp::create(rewriter, loc, f.getResults());
+    fors.push_back(f);
+    rewriter.setInsertionPointToStart(f.getBody());
+    // Each loop's initial token is an op's (a wait_all on the enclosing
+    // loop's), as the dependency tracing that later connects a hoisted
+    // transfer to the loops around it needs.
+    carried = air::WaitAllOp::create(rewriter, loc, tokenTy,
+                                     ValueRange{f.getRegionIterArgs()[0]})
+                  .getAsyncToken();
+  }
+  scf::ForOp inner = fors.back();
+  Block *body = inner.getBody();
+  Value iterToken =
+      par.getNumResults() == 1 ? reduce.getOperands()[0] : Value();
+  rewriter.eraseOp(reduce);
+  SmallVector<Value> ivs;
+  for (auto f : fors)
+    ivs.push_back(f.getInductionVar());
+  rewriter.inlineBlockBefore(par.getBody(), body, body->end(), ivs);
+  // The iteration starts after the one before it: every op of it, at any
+  // depth, that waits for nothing the iteration made waits for the token the
+  // iteration before passed on, and so does the initial token of every loop
+  // in it that comes from outside.
+  Operation *carriedOp = carried.getDefiningOp();
+  auto madeOutside = [&](Value v) {
+    return !inner->isAncestor(v.getParentBlock()->getParentOp());
+  };
+  body->walk([&](Operation *op) {
+    if (op == carriedOp)
+      return;
+    if (auto a = dyn_cast<air::AsyncOpInterface>(op)) {
+      if (llvm::all_of(a.getAsyncDependencies(), madeOutside))
+        air::addAsyncDependencyIfNew(op, carried);
+    } else if (auto f = dyn_cast<scf::ForOp>(op)) {
+      for (OpOperand &init : f.getInitArgsMutable())
+        if (isa<air::AsyncTokenType>(init.get().getType()) &&
+            madeOutside(init.get())) {
+          OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPoint(f);
+          init.set(air::WaitAllOp::create(rewriter, loc, tokenTy,
+                                          ValueRange{init.get(), carried})
+                       .getAsyncToken());
+        }
+    }
+  });
+  // Without a result, the iteration is done when every token it makes that
+  // nothing waits for is.
+  SmallVector<Value> done{carried};
+  if (iterToken)
+    done.push_back(iterToken);
+  else
+    for (Operation &op : *body)
+      for (Value r : op.getResults())
+        if (isa<air::AsyncTokenType>(r.getType()) && r.use_empty())
+          done.push_back(r);
+  rewriter.setInsertionPointToEnd(body);
+  auto doneOp = air::WaitAllOp::create(rewriter, loc, tokenTy, done);
+  scf::YieldOp::create(rewriter, loc, doneOp.getAsyncToken());
+  rewriter.setInsertionPointAfter(fors.front());
+  if (par.getNumResults() == 1) {
+    auto result = air::WaitAllOp::create(
+        rewriter, loc, tokenTy,
+        ValueRange{par.getInitVals()[0], fors.front().getResult(0)});
+    rewriter.replaceOp(par, result.getAsyncToken());
+  } else {
+    rewriter.eraseOp(par);
+  }
+  return success();
+}
+
 struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
 
   DmaToChannelPass() = default;
@@ -2656,6 +2776,22 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       signalPassFailure();
       return;
     }
+
+    // Parallel loops in herds around DMAs run in order (innermost first).
+    SmallVector<scf::ParallelOp> parsAroundDmas;
+    module.walk([&](scf::ParallelOp par) {
+      if (par->getParentOfType<air::HerdOp>() &&
+          par->walk([](air::DmaMemcpyNdOp) { return WalkResult::interrupt(); })
+              .wasInterrupted())
+        parsAroundDmas.push_back(par);
+    });
+    for (auto par : parsAroundDmas)
+      if (failed(serializeParallelAroundDmas(par))) {
+        par->emitOpError("cannot run this parallel loop around DMAs in order "
+                         "to convert the DMAs to channels");
+        signalPassFailure();
+        return;
+      }
 
     // Demote memref alloc pattern
     std::map<air::HierarchyInterface, std::vector<Operation *>> hier_to_allocs;
@@ -2804,8 +2940,121 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       }
     }
 
-    for (auto getput : externalChannelOps) {
-      getput->setAttr("loop-carried-dep", StringAttr::get(context, "external"));
+    // External ops of one hierarchy on one buffer, one of which writes it,
+    // are hoisted together, into one loop nest: each is ordered against the
+    // others by the loop they share in the hierarchy. Hoisted one by one,
+    // each would get a loop nest of its own, and those can only wait for
+    // each other whole: a buffer read and written back in every trip of the
+    // hierarchy's loop would deadlock or race.
+    SmallVector<SmallVector<air::ChannelInterface>> hoistGroups;
+    {
+      // Only ops in one loop of the hierarchy need it: elsewhere, hoisted one
+      // by one they keep their order. So the ops are grouped by the outermost
+      // loop around them in the hierarchy too, and those in none are not
+      // grouped.
+      auto outermostLoop = [](Operation *op) -> Operation * {
+        Operation *loop = nullptr;
+        for (Operation *p = op->getParentOp();
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
+          if (isa<LoopLikeOpInterface>(p))
+            loop = p;
+        return loop;
+      };
+      DenseMap<std::tuple<Operation *, Value, Operation *>, unsigned> groupOf;
+      DenseSet<unsigned> written;
+      for (auto getput : externalChannelOps) {
+        // Through views and hierarchy arguments: the buffer, however the
+        // hierarchy is given it.
+        Value buf = air::resolveBufferRoot(getput.getMemref());
+        Operation *hier = getput->getParentOfType<air::HierarchyInterface>();
+        Operation *loop = outermostLoop(getput);
+        if (!loop) {
+          hoistGroups.push_back({getput});
+          continue;
+        }
+        auto [it, isNew] =
+            groupOf.try_emplace({hier, buf, loop}, hoistGroups.size());
+        if (isNew)
+          hoistGroups.emplace_back();
+        hoistGroups[it->second].push_back(getput);
+        if (isa<air::ChannelGetOp>(getput.getOperation()))
+          written.insert(it->second);
+      }
+      // Hoisted together, the ops share one iteration domain: that of the
+      // hierarchy, or of the first op when it is a broadcast. An op under a
+      // guard or in a broadcast has a domain of its own, so a group holding
+      // one is hoisted op by op, as is a group on a buffer no op writes.
+      auto ownDomain = [](air::ChannelInterface getput) {
+        if (getput->hasAttr("broadcast_set") ||
+            air::getChannelDeclarationThroughSymbol(getput)->hasAttr(
+                "broadcast_shape"))
+          return true;
+        for (Operation *p = getput->getParentOp();
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
+          if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(p))
+            return true;
+        return false;
+      };
+      // A group is hoisted when its first op's turn comes, so its other ops
+      // move ahead of the external ops between them and the first. One on a
+      // channel such an op uses would then come before it on the channel,
+      // and the channel pairs its transfers in order: the data would go to
+      // the wrong side. Such a group is hoisted op by op too.
+      DenseMap<Operation *, unsigned> position;
+      for (auto [k, getput] : llvm::enumerate(externalChannelOps))
+        position[getput] = k;
+      // Two ops are ordered on one FIFO when both put, or both get, on one
+      // channel at indices that may be equal (two constant indices that
+      // differ name distinct slots of a bundle).
+      auto sameFifo = [](air::ChannelInterface a, air::ChannelInterface b) {
+        if (a.getChanName() != b.getChanName() ||
+            isa<air::ChannelPutOp>(a.getOperation()) !=
+                isa<air::ChannelPutOp>(b.getOperation()))
+          return false;
+        for (auto [x, y] : llvm::zip(a.getIndices(), b.getIndices())) {
+          std::optional<int64_t> cx = getConstantIntValue(x);
+          std::optional<int64_t> cy = getConstantIntValue(y);
+          if (cx && cy && *cx != *cy)
+            return false;
+        }
+        return true;
+      };
+      auto passesChannelOp = [&](ArrayRef<air::ChannelInterface> group) {
+        DenseSet<Operation *> members;
+        for (auto getput : group)
+          members.insert(getput);
+        unsigned first = position[group.front()];
+        for (auto getput : group)
+          for (unsigned k = first + 1; k < position[getput]; k++) {
+            air::ChannelInterface other = externalChannelOps[k];
+            if (!members.contains(other) && sameFifo(other, getput))
+              return true;
+          }
+        return false;
+      };
+      SmallVector<SmallVector<air::ChannelInterface>> split;
+      for (auto [i, group] : llvm::enumerate(hoistGroups)) {
+        if (written.contains(i) && group.size() > 1 &&
+            llvm::none_of(group, ownDomain) && !passesChannelOp(group)) {
+          split.push_back(group);
+          continue;
+        }
+        for (auto getput : group)
+          split.push_back({getput});
+      }
+      // In program order, by each group's first op: the order each op is
+      // hoisted in is its order on its channel.
+      llvm::stable_sort(split, [&](const auto &a, const auto &b) {
+        return position[a.front()] < position[b.front()];
+      });
+      hoistGroups = std::move(split);
+    }
+
+    for (auto &group : hoistGroups) {
+      for (auto getput : group)
+        getput->setAttr("loop-carried-dep",
+                        StringAttr::get(context, "external"));
+      air::ChannelInterface getput = group.front();
       RewritePatternSet hoistChannelPatterns(context);
       hoistChannelPatterns
           .add<AIRHoistExternalAIRChannelPattern<air::HerdOp>,

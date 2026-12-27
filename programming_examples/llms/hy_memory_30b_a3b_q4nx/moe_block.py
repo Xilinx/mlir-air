@@ -11,7 +11,7 @@
 #   (5, 3)        the router GEMV into float32 logits; the layer's bias block
 #                 (its first router transfer) puts the bias next to them
 #   (5, 4)        router: sigmoid, the top 8 of 128 by sigmoid + bias, the
-#                 experts' weight transfers (router_hy.cc)
+#                 experts' weight transfers (router_sig.py)
 #   (5, 5)        GLU: the shared and routed GLUs, the score-weighted sum of
 #                 the experts' down rows plus the shared expert's
 #   (2, 2)        RMS: the shared expert's down rows, on to the GLU core

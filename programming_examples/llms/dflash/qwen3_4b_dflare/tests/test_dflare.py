@@ -67,6 +67,19 @@ class ReferenceTest(unittest.TestCase):
         rng = np.random.default_rng(1)
         self.taps = bf16(rng.normal(size=(5, TAPS * HIDDEN)) * 4)
 
+    def test_rope_theta_under_rope_parameters(self):
+        # transformers 5 writes the RoPE base under rope_parameters
+        nested = FakeWeights()
+        theta = nested.config.pop("rope_theta")
+        nested.config["rope_parameters"] = dict(rope_theta=theta, rope_type="default")
+        reference = BF16DFlareReference(nested)
+        positions = np.arange(len(self.taps)) + 40
+        for got, want in zip(
+            reference.from_features(reference.features(self.taps), positions),
+            self.reference.from_features(self.reference.features(self.taps), positions),
+        ):
+            np.testing.assert_array_equal(got, want)
+
     def test_coefficients_are_bf16_softmax_rows(self):
         logits = self.weights.tensor("layer_fusion_weights").astype(np.float64)
         expected = np.exp(logits) / np.exp(logits).sum(axis=1, keepdims=True)
@@ -158,8 +171,16 @@ class WeightsTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
+    def test_capacity_holds_a_block(self):
+        from dataclasses import replace
+
+        config = selected_config("target", 24)
+        with self.assertRaisesRegex(ValueError, "at least one block"):
+            replace(config, capacity=16)
+        self.assertEqual(replace(config, capacity=32).build_length, 9)
+
     def test_selected_drafter_has_seven_layers(self):
-        for block in (8, 16):
+        for block in (8, 16, 24):
             self.assertEqual(selected_config("drafter", block).layers, 7)
             self.assertEqual(selected_config("target", block).layers, 36)
 

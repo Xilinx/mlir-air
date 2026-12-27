@@ -44,12 +44,14 @@ import gdn_layer as G  # noqa: E402
 import mlp_block  # noqa: E402
 import qwen38_27b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from rms_core import moe_rms_norm, residual_add  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 
@@ -78,16 +80,7 @@ def build_module(maxl):
     positions."""
     assert maxl % 16 == 0
     nb = maxl // 16
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     step, flush = q4k.step, q4k.flush
-    qk = k_("attn_qk", "attn_qk_blk", [i32, i32])
-    # the masked keys' values zeroed first (qwen36_35b_a3b_q4nx/kernels/attn_kv_q36.cc)
-    kv = k_("attn_kv_q36", "attn_kv_blk_z", [i32, i32])
-    fin = k_("attn_kv_q36", "attn_kv_fin")
-    o_nat = k_("attn_kv_q36", "o_natural")
-    z_rd, gsig = k_("gate", "z_round", [i32]), k_("gate", "gate_sigmoid", [i32])
 
     arr = MvmArray(
         row_block=G.RB,
@@ -283,13 +276,7 @@ def build_module(maxl):
                     ]
 
                     def unit(c, col, row):
-                        with air.herd(
-                            [range(1)],
-                            name=f"qk{c}",
-                            shape=(1,),
-                            at=(col, row),
-                            params=[Lp],
-                        ) as hq:
+                        with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
                             @hq.body
                             def _(tx):
@@ -300,10 +287,8 @@ def build_module(maxl):
                                     for _ in range(KPU)
                                 ]
                                 kb = air.alloc([A.BLK], bf16, scope=p)
-                                mm = [
-                                    air.alloc([16], bf16, scope=p) for _ in range(KPU)
-                                ]
-                                cc = [air.alloc([8], f32, scope=p) for _ in range(KPU)]
+                                mm = [AT.running_max(p) for _ in range(KPU)]
+                                sc = AT.scratch(p, DH, QHP, QR, "qk")
                                 for hd in range(W.NKV):
                                     qh = qf[hd * A.QHP * DH : (hd + 1) * A.QHP * DH]
                                     q_bc.get(qh, indices=[c])
@@ -313,64 +298,47 @@ def build_module(maxl):
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         k_cu.get(kb, indices=[c])
-                                        qk(
-                                            q[kk],
-                                            kb,
-                                            mm[kk],
-                                            cc[kk],
-                                            s_blk[c][kk],
-                                            b,
-                                            Lp,
+                                        AT.qk_blk(
+                                            q[kk], kb, mm[kk], s_blk[c][kk], b, Lp, sc
                                         )
 
-                        with air.herd(
-                            [range(1)],
-                            name=f"kv{c}",
-                            shape=(1,),
-                            at=(col, row + 1),
-                            params=[Lp],
-                        ) as hk:
+                        with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
                             @hk.body
                             def _(tx):
                                 p = hk.private()
                                 vb = air.alloc([A.BLK], bf16, scope=p)
-                                yy = [
-                                    air.alloc([QHP * DH], f32, scope=p)
-                                    for _ in range(KPU)
-                                ]
-                                ll = [air.alloc([16], f32, scope=p) for _ in range(KPU)]
-                                o = air.alloc([QR * DH], bf16, scope=p)
-                                on = air.alloc([QR * DH], bf16, scope=p)
+                                sc = AT.scratch(p, DH, QHP, QR, "kv")
+                                yy, ll = zip(*(AT.kv_state(p, sc) for _ in range(KPU)))
                                 ou = air.alloc([UO], bf16, scope=p)
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         v_cu.get(vb, indices=[c])
-                                        kv(s_blk[c][kk], vb, yy[kk], ll[kk], b, Lp)
+                                        AT.kv_blk(
+                                            s_blk[c][kk], vb, yy[kk], ll[kk], b, Lp, sc
+                                        )
                                 for kk in range(KPU):
-                                    fin(yy[kk], ll[kk], o)
-                                    o_nat(on, o)
-                                    ou[kk * QR * DH : (kk + 1) * QR * DH] = on[:]
+                                    AT.kv_fin_natural(
+                                        yy[kk], ll[kk], ou, sc, kk * QR * DH
+                                    )
                                 o_cu.put(ou, indices=[c])
 
                     for c, (col, row) in enumerate(A.CU_LOC):
                         unit(c, col, row)
 
-                    with air.herd(
-                        [range(1)], name="gate", shape=(1,), at=G.GATE_AT
-                    ) as h:
+                    with DL.herd("gate", G.GATE_AT, rounding_mode="downward") as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            u = air.alloc([arr.round], bf16, scope=p)
-                            z = air.alloc([DQ], bf16, scope=p)
-                            on = air.alloc([DQ], bf16, scope=p)
+                            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+                            z = air.alloc([DQ], bf16, scope=p, vector=16)
+                            on = air.alloc([DQ], bf16, scope=p, vector=16)
                             for j in air.sequential(0, A.RG_G):
                                 arr.out_y.get(u, indices=[0, GATE])
-                                z_rd(z, u, j)
+                                GG.z_round(z, u, j)
                             o_gate.get(on)
-                            gsig(on, z, on, DQ)
+                            GG.gate_sigmoid(on, z, on)
                             to_asm.put(on)
 
                     with DL.herd("glu", G.GLU_AT, rounding_mode="downward") as h:
@@ -432,11 +400,7 @@ def fc_input(w, h, tok, norms):
 
 
 def compile_mtp(maxl):
-    """Kernels and the head's ELF, built in cwd; (artifact, params.txt)."""
-    for k in ("gate",):
-        common.compile_kernel(k)
-    for k in ("attn_qk", "attn_kv_q36"):
-        common.compile_kernel(k, engine=True)
+    """The head's ELF, built in cwd; (artifact, params.txt)."""
     art = XRTBackend(instance_name="mtp", output_format="elf").compile(
         build_module(maxl)
     )

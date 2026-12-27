@@ -42,6 +42,7 @@ def rope_compute(
     x_off=0,
     w_off=0,
     kv_off=0,
+    parts="qkv",
 ):
     """q, k, v = RoPE(q), RoPE(k), v of one token's qkv = [q | k | v].
 
@@ -53,7 +54,12 @@ def rope_compute(
     without a weight.
     eps is the q/k norms'. The norms and the bias are applied to qkv in place.
     qkv, rope_w and k, v are read and written from x_off, w_off and kv_off.
+    parts "q" or "kv" computes only q, or only k and v, so two cores can
+    share one token: every head's norm is its own, so each part's results
+    equal the whole computation's.
     """
+    assert parts in ("qkv", "q", "kv")
+    do_q, do_kv = parts != "kv", parts != "q"
     dq = kv_heads * q_per_group * dh
     dk = kv_heads * dh
     if qkv_bias:
@@ -77,13 +83,20 @@ def rope_compute(
         )
     elif qk_norm == "head_batched":
         assert not weight_last
-        _qk_norm_batched(qkv, rope_w, dq + dk, dq, dh, eps, scope, x_off, w_off)
+        if parts == "qkv":
+            _qk_norm_batched(qkv, rope_w, dq + dk, dq, dh, eps, scope, x_off, w_off)
+        elif parts == "q":
+            _qk_norm_batched(qkv, rope_w, dq, dq, dh, eps, scope, x_off, w_off)
+        else:
+            _qk_norm_batched(qkv, rope_w, dk, 0, dh, eps, scope, x_off + dq, w_off)
     elif qk_norm == "full":
         rms_norm(qkv, qkv, rope_w, dq, w_off=w_off + dh, off=x_off, **norm)
         rms_norm(qkv, qkv, rope_w, dk, w_off=w_off + dh + dq, off=x_off + dq, **norm)
 
+    if parts != "qkv":
+        assert qk_norm == "head_batched" and not qkv_bias
     group = (q_per_group + q_pad) * dh
-    for h in air.sequential(0, kv_heads):
+    for h in air.sequential(0, kv_heads if do_q else 0):
         for g in air.sequential(0, q_per_group):
             rope_rotate(
                 qkv,
@@ -97,6 +110,8 @@ def rope_compute(
             )
         for i in air.sequential(q_per_group * dh, group, LANES):
             q[h * group + i : h * group + i + LANES] = 0.0
+    if not do_kv:
+        return
     for h in air.sequential(0, kv_heads):
         rope_rotate(
             qkv,

@@ -17,7 +17,7 @@ make run P=512 N_TOKENS=32
 
 `make compile` builds the shared fused prefill once (into `BUILD_DIR/fused_prefill`, reused while its sources and toolchain are unchanged), the P/C configuration's decode and, for OpenELM and Phi-2, the decode's LM head. That prefill takes any input up to the model's longest native input (4096 tokens, 2048 for OLMo2, OpenELM and Phi-2); `INPUT_IDS` may hold fewer than P tokens, as long as the decode capacity C leaves room for the outputs.
 
-Without `CHECKPOINT`, weight preparation downloads the pinned HF revision. `Q4_DIR=/path/to/canonical-q4` reuses already-prepared logical Q4 tensors. Packing preserves their codes, scale and minimum values. Builds and packed weights go into `BUILD_DIR` (default `build/`); a separate directory may be selected. `make compile-kernels` compiles only the C++/LLVM kernels. `compile-decode`, `compile-prefill` (the fused prefill) and `compile-head` (the fused prefill and, for OpenELM and Phi-2, the decode's LM head) build individual components.
+Without `CHECKPOINT`, weight preparation downloads the pinned HF revision. `Q4_DIR=/path/to/canonical-q4` reuses already-prepared logical Q4 tensors. Packing preserves their codes, scale and minimum values. Builds and packed weights go into `BUILD_DIR` (default `build/`); a separate directory may be selected. `make compile-kernels` compiles only the C++ kernels. `compile-decode`, `compile-prefill` (the fused prefill) and `compile-head` (the fused prefill and, for OpenELM and Phi-2, the decode's LM head) build individual components.
 
 `make compile-all` builds the decode of every native P/C configuration; the fused prefill and the LM head are shared.
 

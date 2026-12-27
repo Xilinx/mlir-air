@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "air/Conversion/AIRToAIESchedulingUtils.h"
+#include "air/Util/Dependency.h"
 #include "air/Util/Util.h"
 
 #include "aie/Dialect/AIE/Transforms/AIEPlacer.h"
@@ -1044,6 +1045,169 @@ std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
       return std::nullopt;
   }
   out.writeLockInit = fills.back().second;
+  return out;
+}
+
+// The memtile-side (offset, length) in elements a transfer moves of its
+// buffer, or nullopt if not constant.
+static std::optional<std::pair<int64_t, int64_t>>
+transferExtent(air::MemcpyInterface mc, Value buffer_memref) {
+  bool isSrc = mc.getSrcMemref() == buffer_memref;
+  SmallVector<OpFoldResult> offsets =
+      isSrc ? mc.getMixedSrcOffsets() : mc.getMixedDstOffsets();
+  SmallVector<OpFoldResult> sizes =
+      isSrc ? mc.getMixedSrcSizes() : mc.getMixedDstSizes();
+  SmallVector<OpFoldResult> strides =
+      isSrc ? mc.getMixedSrcStrides() : mc.getMixedDstStrides();
+  auto ty = cast<MemRefType>(buffer_memref.getType());
+  if (sizes.empty())
+    return std::make_pair(int64_t(0), ty.getNumElements());
+  // one contiguous run: row-major strides over the sizes, innermost 1
+  if (sizes.size() != strides.size())
+    return std::nullopt;
+  int64_t len = 1;
+  for (int64_t d = sizes.size() - 1; d >= 0; d--) {
+    auto sz = getConstantIntValue(sizes[d]);
+    auto st = getConstantIntValue(strides[d]);
+    if (!sz || !st || (*st != len && *sz != 1))
+      return std::nullopt;
+    len *= *sz;
+  }
+  for (OpFoldResult o : offsets)
+    if (!getConstantIntValue(o))
+      return std::nullopt;
+  return std::make_pair(air::get1DOffset(offsets, strides), len);
+}
+
+std::optional<air::PhasedTransfers>
+air::getPhasedTransfers(Value buffer_memref) {
+  auto ty = dyn_cast<MemRefType>(buffer_memref.getType());
+  if (!ty || !air::isL2(ty) || !ty.hasStaticShape())
+    return std::nullopt;
+  llvm::DenseSet<Operation *> writers, readers;
+  for (Operation *user : buffer_memref.getUsers()) {
+    auto mc = dyn_cast<air::MemcpyInterface>(user);
+    if (!mc)
+      continue;
+    if (mc.getDstMemref() == buffer_memref)
+      writers.insert(user);
+    else if (mc.getSrcMemref() == buffer_memref)
+      readers.insert(user);
+  }
+  if (writers.size() < 2 || readers.size() < 2)
+    return std::nullopt;
+  // Transfers through a view of the buffer are not among its users here, and
+  // a re-fed buffer counts its re-sends on its locks: neither is phased.
+  for (Operation *user : buffer_memref.getUsers())
+    if (isa<ViewLikeOpInterface, CastOpInterface>(user))
+      return std::nullopt;
+  Operation *def = buffer_memref.getDefiningOp();
+  if (auto exec = dyn_cast_if_present<air::ExecuteOp>(def))
+    for (auto alloc : exec.getOps<memref::AllocOp>())
+      def = alloc.getOperation();
+  if (def && air::getRefeedCount(def) > 1)
+    return std::nullopt;
+  // Each transfer on an endpoint of its own: transfers on one channel fold
+  // into one BD repeated, which a ring cannot give phases of their own.
+  SmallVector<air::ChannelInterface> chans;
+  for (auto *set : {&writers, &readers})
+    for (Operation *o : *set) {
+      auto ch = dyn_cast<air::ChannelInterface>(o);
+      if (!ch || air::getRefeedCount(ch) > 1)
+        return std::nullopt;
+      chans.push_back(ch);
+    }
+  auto differ = [](air::ChannelInterface x, air::ChannelInterface y) {
+    auto a = air::getChannelEndpointKey(x), b = air::getChannelEndpointKey(y);
+    if (a.name != b.name)
+      return true;
+    if (a.constIndices.size() != b.constIndices.size())
+      return false;
+    for (auto [i, j] : llvm::zip(a.constIndices, b.constIndices))
+      if (i && j && *i != *j)
+        return true;
+    return false;
+  };
+  for (unsigned i = 0; i < chans.size(); i++)
+    for (unsigned j = i + 1; j < chans.size(); j++)
+      if (isa<air::ChannelGetOp>(chans[i]) ==
+              isa<air::ChannelGetOp>(chans[j]) &&
+          !differ(chans[i], chans[j]))
+        return std::nullopt;
+  Operation *scope = (*writers.begin())->getParentOp();
+  auto holdsAll = [&](Operation *s) {
+    for (auto *set : {&writers, &readers})
+      for (Operation *o : *set)
+        if (!s->isProperAncestor(o))
+          return false;
+    return true;
+  };
+  while (scope && !holdsAll(scope))
+    scope = scope->getParentOp();
+  if (!scope || scope->getNumRegions() != 1 ||
+      !scope->getRegion(0).hasOneBlock())
+    return std::nullopt;
+  SmallVector<FillItem> seq;
+  if (failed(
+          linearizeFills(scope->getRegion(0).front(), writers, readers, seq)))
+    return std::nullopt;
+  if (seq.size() != writers.size() + readers.size() ||
+      llvm::any_of(seq, [](const FillItem &i) { return i.times != 1; }))
+    return std::nullopt;
+  // Runs of one direction, each transfer with its extent.
+  SmallVector<SmallVector<std::pair<Operation *, std::pair<int64_t, int64_t>>>>
+      phases;
+  bool lastWrites = false;
+  for (FillItem i : seq) {
+    auto ext = transferExtent(cast<air::MemcpyInterface>(i.op), buffer_memref);
+    if (!ext)
+      return std::nullopt;
+    bool w = writers.contains(i.op);
+    if (phases.empty() || w != lastWrites)
+      phases.emplace_back();
+    phases.back().push_back({i.op, *ext});
+    lastWrites = w;
+  }
+  // The first and the last phase are one if they move in one direction (the
+  // pass is a ring).
+  if (phases.size() > 1 &&
+      writers.contains(phases.front().front().first) == lastWrites) {
+    phases.front().append(phases.back().begin(), phases.back().end());
+    phases.pop_back();
+  }
+  if (phases.size() < 3)
+    return std::nullopt;
+  // The slots: the extents of each phase of several transfers, all the same.
+  SmallVector<std::pair<int64_t, int64_t>> slots;
+  for (auto &phase : phases) {
+    if (phase.size() == 1)
+      continue;
+    SmallVector<std::pair<int64_t, int64_t>> exts;
+    for (auto &t : phase)
+      exts.push_back(t.second);
+    llvm::sort(exts);
+    // the slots apart: none overlaps the next
+    for (unsigned i = 1; i < exts.size(); i++)
+      if (exts[i - 1].first + exts[i - 1].second > exts[i].first)
+        return std::nullopt;
+    if (slots.empty())
+      slots = exts;
+    else if (slots != exts)
+      return std::nullopt;
+  }
+  PhasedTransfers out;
+  out.numPhases = phases.size();
+  out.numSlots = slots.empty() ? 1 : slots.size();
+  for (auto [p, phase] : llvm::enumerate(phases)) {
+    for (auto &[op, ext] : phase) {
+      int64_t slot = -1;
+      if (phase.size() > 1)
+        slot = llvm::find(slots, ext) - slots.begin();
+      else if (ext != std::make_pair(int64_t(0), ty.getNumElements()))
+        return std::nullopt; // one transfer of part of the buffer
+      out.phaseSlot[op] = {static_cast<int64_t>(p), slot};
+    }
+  }
   return out;
 }
 

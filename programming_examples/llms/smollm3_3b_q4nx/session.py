@@ -186,7 +186,7 @@ class SmolLM3Session(FusedPrefillSession):
             "model": "smollm3-3b",
             "revision": REVISION,
             "blocks": 36,
-            "prefill": "shared fused prefill, 128-row chunks, one hardware context",
+            "prefill": self.prefill_description(),
             "prefill_max_input": self.max_prompt,
             "native_input_length": self.prefill_length,
             "kv_capacity": self.capacity,
@@ -201,8 +201,12 @@ class SmolLM3Session(FusedPrefillSession):
             "observed_decode_submissions": self.decode.submissions,
             "cpu": [
                 "embedding lookup",
-                "prefill RMSNorm, RoPE (not on the no-rope layers), residual adds and SwiGLU",
-                "prefill q / KV / A layouts",
+                *self.prefill_cpu(
+                    [
+                        "prefill RMSNorm, RoPE (not on the no-rope layers), residual adds and SwiGLU",
+                        "prefill q / KV / A layouts",
+                    ]
+                ),
                 "KV handoff",
                 "dispatch",
                 "sampling",

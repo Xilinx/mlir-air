@@ -79,6 +79,69 @@ range_ = for_
 # ---------------------------------------------------------------------------
 
 
+def _emit_add(
+    A,
+    B,
+    OUT,
+    n,
+    tile_n,
+    chunk_size,
+    dtype,
+    vector_size,
+    herd_x,
+    herd_y,
+    out_2d,
+    seg_name="add_seg",
+    herd_name="add_herd",
+    scaled_add=None,
+    residual_multiplier=1.0,
+    b_row=False,
+):
+    """The eltwise add's segment, OUT = A + B over n elements, in the current launch body (so that it can be one
+    body of a multi-launch kernel as well as a launch of its own). b_row: B is one [tile_n] row, added to every
+    tile_n run of A (a bias)."""
+    with air.segment(name=seg_name) as seg:
+
+        @seg.body
+        def _():
+            with air.herd(
+                [range(herd_x), range(herd_y)],
+                name=herd_name,
+                shape=(herd_x, herd_y),
+            ) as h:
+
+                @h.body
+                def _(tx, ty):
+                    l1_a = air.alloc(
+                        [tile_n], dtype, scope=h.private(), vector=vector_size
+                    )
+                    l1_b = air.alloc(
+                        [tile_n], dtype, scope=h.private(), vector=vector_size
+                    )
+                    l1_out = air.alloc(
+                        [tile_n], dtype, scope=h.private(), vector=vector_size
+                    )
+
+                    a_flat = A.reshape(n)
+                    b_flat = None if b_row else B.reshape(n)
+                    out_flat = OUT.reshape(n) if out_2d else OUT
+
+                    for iv in air.sequential(0, chunk_size, tile_n):
+                        off = iv + (tx * herd_y + ty) * chunk_size
+                        ops.load(l1_a, a_flat[off : off + tile_n])
+                        if b_row:
+                            ops.load(l1_b, B[0:tile_n])
+                        else:
+                            ops.load(l1_b, b_flat[off : off + tile_n])
+                        if residual_multiplier == 1.0:
+                            l1_out[:] = l1_a[:] + l1_b[:]
+                        else:
+                            # C++ implements FP32 scalar multiplication
+                            # followed by BF16 rounding and BF16 add.
+                            scaled_add(l1_out, l1_a, l1_b, tile_n, residual_multiplier)
+                        ops.store(l1_out, out_flat[off : off + tile_n])
+
+
 def _build_add(
     rows,
     cols,
@@ -138,45 +201,23 @@ def _build_add(
 
         @launch.body
         def _():
-            with air.segment(name=seg_name) as seg:
-
-                @seg.body
-                def _():
-                    with air.herd(
-                        [range(herd_x), range(herd_y)],
-                        name=herd_name,
-                        shape=(herd_x, herd_y),
-                    ) as h:
-
-                        @h.body
-                        def _(tx, ty):
-                            l1_a = air.alloc(
-                                [tile_n], dtype, scope=h.private(), vector=vector_size
-                            )
-                            l1_b = air.alloc(
-                                [tile_n], dtype, scope=h.private(), vector=vector_size
-                            )
-                            l1_out = air.alloc(
-                                [tile_n], dtype, scope=h.private(), vector=vector_size
-                            )
-
-                            a_flat = A.reshape(n)
-                            b_flat = B.reshape(n)
-                            out_flat = OUT.reshape(n) if out_2d else OUT
-
-                            for iv in air.sequential(0, chunk_size, tile_n):
-                                off = iv + (tx * herd_y + ty) * chunk_size
-                                ops.load(l1_a, a_flat[off : off + tile_n])
-                                ops.load(l1_b, b_flat[off : off + tile_n])
-                                if residual_multiplier == 1.0:
-                                    l1_out[:] = l1_a[:] + l1_b[:]
-                                else:
-                                    # C++ implements FP32 scalar multiplication
-                                    # followed by BF16 rounding and BF16 add.
-                                    scaled_add(
-                                        l1_out, l1_a, l1_b, tile_n, residual_multiplier
-                                    )
-                                ops.store(l1_out, out_flat[off : off + tile_n])
+            _emit_add(
+                A,
+                B,
+                OUT,
+                n,
+                tile_n,
+                chunk_size,
+                dtype,
+                vector_size,
+                herd_x,
+                herd_y,
+                out_2d,
+                seg_name,
+                herd_name,
+                scaled_add,
+                residual_multiplier,
+            )
 
     return launch.build(target=target)
 

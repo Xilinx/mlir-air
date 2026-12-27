@@ -33,6 +33,7 @@
 
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringSet.h"
@@ -4420,9 +4421,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (failed(armDeviceIssuedTasks(module)))
       return signalPassFailure();
 
-    // Renumber npu dma ops
-    renumberNpuDmaOps(module.getBody());
-
     // Configure the tile trace units and the shimDMA
     if (clTraceSize > 0)
       if (failed(insertNpuWrite32ForTrace(module, clTraceSize, clTraceOffset)))
@@ -6025,8 +6023,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
   // Unrolled loops whose trips hold more descriptors at once than a shim tile
   // has are left rolled: the sequence is protected on a copy, and if a task
-  // takes a tile past its descriptors there, the outermost loop it was
-  // unrolled from stays a loop in the next attempt.
+  // takes a tile past its descriptors there, the innermost loop it was
+  // unrolled from stays a loop in the next attempt (then the next one out,
+  // if that is not enough).
   void protectLoopFeedDescriptors(ModuleOp module) {
     SmallVector<AIE::RuntimeSequenceOp> seqs;
     module.walk([&](AIE::RuntimeSequenceOp seq) { seqs.push_back(seq); });
@@ -6058,14 +6057,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   }
 
   // protectLoopFeedDescriptors on one sequence, leaving the loops named in
-  // `rolled` as loops. Returns the name of the outermost loop unrolled into
-  // the first task that takes a shim tile past its descriptors, if any.
+  // `rolled` as loops. Returns the name of the innermost loop not yet kept
+  // rolled that was unrolled into the first task that takes a shim tile past
+  // its descriptors, if any.
   std::optional<int64_t>
   protectSequence(AIE::RuntimeSequenceOp seq,
                   const llvm::DenseSet<int64_t> &rolled) {
     constexpr int64_t maxUnrolledTrips = 256;
-    // The loop name of each unrolled loop's trip tag.
-    llvm::DenseMap<int64_t, int64_t> nameOf;
     // Mark the frees in loops: their clones keep the mark.
     seq.walk([&](AIEX::DMAFreeTaskOp free) {
       if (free->getParentOfType<LoopLikeOpInterface>())
@@ -6078,6 +6076,17 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       seq.walk([&](scf::ForOp f) { loops.push_back(f); }); // innermost first
       for (auto f : loops) {
         auto trips = f.getStaticTripCount();
+        // A loop whose count folded to zero (once an outer loop is unrolled:
+        // a causal attention's blocks before the diagonal, in its first
+        // program) runs no trip: its results are its initial values.
+        // (loopUnrollFull leaves such a loop in place, and it would be found
+        // again on every round.)
+        if (trips && trips->isZero()) {
+          f.replaceAllUsesWith(f.getInitArgs());
+          f.erase();
+          changed = true;
+          break;
+        }
         auto name = f->getAttrOfType<IntegerAttr>("air.feed_loop");
         if (!trips || trips->getSExtValue() > maxUnrolledTrips ||
             !freesUnawaited(f) || (name && rolled.contains(name.getInt())))
@@ -6088,10 +6097,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // after an outer one (its trip count a select on the outer index,
         // folded only then) is inside a trip already: its ops keep it.
         int64_t loopId = nextLoopId++;
-        if (name)
-          nameOf[loopId] = name.getInt();
         bool inTrip = f->hasAttr("air.unrolled_trip");
         auto annotate = [&](unsigned t, Operation *op, OpBuilder b) {
+          // The names of the loops each op was unrolled from, innermost
+          // first: the names are in post-order, so of the loops around an op
+          // an inner one has the smaller name, whatever order they unroll in.
+          if (name)
+            op->walk([&](Operation *o) {
+              SmallVector<Attribute> loops;
+              if (auto a = o->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
+                loops.assign(a.begin(), a.end());
+              loops.push_back(name);
+              llvm::sort(loops, [](Attribute x, Attribute y) {
+                return cast<IntegerAttr>(x).getInt() <
+                       cast<IntegerAttr>(y).getInt();
+              });
+              o->setAttr("air.unrolled_loops", b.getArrayAttr(loops));
+            });
           if (inTrip)
             return;
           op->walk([&](Operation *o) {
@@ -6185,12 +6207,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       OpBuilder b(free);
       AIEX::DMAAwaitTaskOp::create(b, free.getLoc(), cfg.getResult());
     });
+    // The innermost loop the task was unrolled from that is not kept rolled
+    // already: an outer loop left rolled would leave the loops inside it,
+    // whose counts may depend on its index (a causal attention's key blocks
+    // before the diagonal, per program), with run-time counts, which a
+    // static instruction stream cannot hold.
     std::optional<int64_t> keep;
     if (auto past = firstTaskPastShimBDs(seq))
-      if (auto tr = past->getAttrOfType<IntegerAttr>("air.unrolled_trip"))
-        if (auto it = nameOf.find(tr.getInt() >> 20); it != nameOf.end())
-          keep = it->second;
-    seq.walk([](Operation *o) { o->removeAttr("air.unrolled_trip"); });
+      if (auto loops = past->getAttrOfType<ArrayAttr>("air.unrolled_loops"))
+        for (Attribute a : loops)
+          if (!rolled.contains(cast<IntegerAttr>(a).getInt())) {
+            keep = cast<IntegerAttr>(a).getInt();
+            break;
+          }
+    seq.walk([](Operation *o) {
+      o->removeAttr("air.unrolled_trip");
+      o->removeAttr("air.unrolled_loops");
+    });
     return keep;
   }
 
@@ -6455,23 +6488,106 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             return {*hw, StringRef()};
           return {-1, cfg.getAlloc().getLeafReference().getValue()};
         };
+        // A task of this block awaited or freed in some arms of a branch: the
+        // branch, and which arms await it and which free it.
+        struct InArms {
+          Operation *branch;
+          llvm::SmallBitVector awaited, freed;
+        };
+        llvm::DenseMap<Operation *, InArms> inArms;
+        // A release of such a task after the branch may repeat, on the paths
+        // through some arms, what they did: a second free of a descriptor, or
+        // an await of a token already consumed or of a freed task. Keep it
+        // where it is but only on the other paths: under a copy of the branch
+        // (same condition, same cases) holding it in each arm where it does
+        // not repeat, so that every path releases the task once and nothing
+        // between the branch and the release is reordered. A free after arms
+        // that only awaited is the usual pair, and stays.
+        auto releaseInArms = [&](Operation *release,
+                                 AIEX::DMAConfigureTaskForOp cfg) {
+          auto it = inArms.find(cfg);
+          if (it == inArms.end() || !it->second.branch)
+            return false;
+          InArms &arms = it->second;
+          bool isAwait = isa<AIEX::DMAAwaitTaskOp>(release);
+          auto repeats = [&](unsigned i) {
+            return arms.freed[i] || (isAwait && arms.awaited[i]);
+          };
+          unsigned n = arms.branch->getNumRegions();
+          if (llvm::none_of(llvm::seq(0u, n), repeats))
+            return false;
+          OpBuilder b(release);
+          Location loc = release->getLoc();
+          Operation *guard;
+          if (auto ifOp = dyn_cast<scf::IfOp>(arms.branch)) {
+            guard = scf::IfOp::create(b, loc, TypeRange{}, ifOp.getCondition(),
+                                      /*withElseRegion=*/true);
+          } else {
+            auto sw = cast<scf::IndexSwitchOp>(arms.branch);
+            guard =
+                scf::IndexSwitchOp::create(b, loc, TypeRange{}, sw.getArg(),
+                                           sw.getCases(), sw.getCases().size());
+            for (Region &r : guard->getRegions()) {
+              OpBuilder rb(r.getContext());
+              rb.setInsertionPointToStart(&r.emplaceBlock());
+              scf::YieldOp::create(rb, loc);
+            }
+          }
+          for (auto [i, r] : llvm::enumerate(guard->getRegions())) {
+            if (repeats(i))
+              continue;
+            OpBuilder rb(r.front().getTerminator());
+            rb.clone(*release);
+            (isAwait ? arms.awaited : arms.freed).set(i);
+          }
+          stale.push_back(release);
+          return true;
+        };
         for (Operation &o : llvm::make_early_inc_range(*blk)) {
           // A task of this block awaited or freed in a nested region, on
           // some path only, can neither be counted as open here nor be
-          // awaited again: its token may be gone. Stop tracking it.
+          // awaited again: its token may be gone. Stop tracking it, and
+          // remember in which arms of a branch it was released.
           if (o.getNumRegions()) {
-            o.walk([&](Operation *n) {
-              Value task;
-              if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
-                task = aw.getTask();
-              else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(n))
-                task = fr.getTask();
-              auto cfg = task
-                             ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
-                             : AIEX::DMAConfigureTaskForOp();
-              if (cfg && cfg->getBlock() == blk)
+            bool branch = isa<scf::IfOp, scf::IndexSwitchOp>(o);
+            for (auto [idx, region] : llvm::enumerate(o.getRegions())) {
+              // named copies: a lambda cannot capture structured bindings
+              unsigned i = idx;
+              Region &r = region;
+              r.walk([&](Operation *n) {
+                Value task;
+                if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
+                  task = aw.getTask();
+                else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(n))
+                  task = fr.getTask();
+                auto cfg =
+                    task ? task.getDefiningOp<AIEX::DMAConfigureTaskForOp>()
+                         : AIEX::DMAConfigureTaskForOp();
+                if (!cfg || cfg->getBlock() != blk)
+                  return;
+                // Released before the branch, on every path to it.
+                if (released.contains(cfg)) {
+                  stale.push_back(n);
+                  return;
+                }
                 llvm::erase(open[channelOf(cfg)], cfg);
-            });
+                unsigned arms = o.getNumRegions();
+                auto [it, fresh] =
+                    inArms.try_emplace(cfg, InArms{branch ? &o : nullptr,
+                                                   llvm::SmallBitVector(arms),
+                                                   llvm::SmallBitVector(arms)});
+                // Released in a loop, in two branches, or deeper in an arm
+                // than its own block (so not on every path through it):
+                // leave it.
+                if ((!fresh && it->second.branch != &o) ||
+                    n->getParentRegion() != &r)
+                  it->second.branch = nullptr;
+                if (it->second.branch)
+                  (isa<AIEX::DMAAwaitTaskOp>(n) ? it->second.awaited
+                                                : it->second.freed)
+                      .set(i);
+              });
+            }
             continue;
           }
           if (auto start = dyn_cast<AIEX::DMAStartTaskOp>(&o)) {
@@ -6495,7 +6611,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (auto free = dyn_cast<AIEX::DMAFreeTaskOp>(&o)) {
             auto cfg =
                 free.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
-            if (!cfg)
+            if (!cfg || releaseInArms(free, cfg))
               continue;
             if (released.contains(cfg)) {
               stale.push_back(free);
@@ -6511,7 +6627,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             continue;
           auto cfg =
               await.getTask().getDefiningOp<AIEX::DMAConfigureTaskForOp>();
-          if (!cfg)
+          if (!cfg || releaseInArms(await, cfg))
             continue;
           if (released.contains(cfg)) {
             // Already awaited, or freed, in order further up.
@@ -8234,76 +8350,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
-  // Remove npu wait op on inbound dma data movements.
-  // TODO: this is an aggressive optimization which might prove problematic
-  // for some applications. To be revised.
-  void removeNpuWaitOnInboundMemcpy(ModuleOp module) {
-    SmallVector<mlir::func::FuncOp> funcOps;
-    module.walk([&](mlir::func::FuncOp f) { funcOps.push_back(f); });
-    for (auto f : funcOps) {
-      SmallVector<AIEX::NpuDmaWaitOp> waits;
-      f.walk([&](AIEX::NpuDmaWaitOp wait) { waits.push_back(wait); });
-      auto d = f->getParentOfType<AIE::DeviceOp>();
-      if (!d)
-        continue;
-      OpBuilder builder(f);
-      for (auto wait : waits) {
-        auto infoOp =
-            AIE::ShimDMAAllocationOp::getForSymbol(d, wait.getSymbol());
-        if (!infoOp)
-          continue;
-        if (infoOp.getChannelDir() != AIE::DMAChannelDir::MM2S)
-          continue;
-        // Found dma op copying results from host to device
-        wait->erase();
-      }
-    }
-  }
-
   LogicalResult insertNpuWrite32ForTrace(ModuleOp module, int64_t trace_size,
                                          int64_t trace_offset) {
     return air::insertTraceConfig(module, trace_size, trace_offset);
-  }
-
-  // Renumber aiex.npu.dma_memcpy_nd ops per column of AIEs.
-  void renumberNpuDmaOps(Block *blk) {
-    std::map<int, int> chanToIdMap;
-    AIE::DeviceOp d = nullptr;
-    blk->walk([&](AIE::DeviceOp op) { d = op; });
-    OpBuilder builder(blk->getParentOp());
-    blk->walk([&](Operation *op) {
-      auto dma = dyn_cast_if_present<AIEX::NpuDmaMemcpyNdOp>(op);
-      auto sync = dyn_cast_if_present<AIEX::NpuSyncOp>(op);
-      auto wait = dyn_cast_if_present<AIEX::NpuDmaWaitOp>(op);
-      if (sync || wait) {
-        chanToIdMap.clear();
-        return;
-      }
-      if (!dma)
-        return;
-      builder.setInsertionPoint(dma);
-      int col = -1;
-      if (d) {
-        if (auto infoOp = AIE::ShimDMAAllocationOp::getForSymbol(
-                d, dma.getMetadata().getRootReference())) {
-          col = getColFromTileValue(infoOp.getTile());
-        } else if (auto objFifoCreateOp =
-                       d.lookupSymbol<AIE::ObjectFifoCreateOp>(
-                           dma.getMetadata().getLeafReference())) {
-          if (isShimTileValue(objFifoCreateOp.getProducerTile()))
-            col = getColFromTileValue(objFifoCreateOp.getProducerTile());
-          for (auto consumerTileOp : objFifoCreateOp.getConsumerTiles()) {
-            if (isShimTileValue(consumerTileOp))
-              col = getColFromTileValue(consumerTileOp);
-          }
-        }
-      }
-      if (!chanToIdMap.count(col))
-        chanToIdMap[col] = 0;
-      dma->setAttr("id", mlir::IntegerAttr::get(
-                             mlir::IntegerType::get(dma->getContext(), 64),
-                             chanToIdMap[col]++));
-    });
   }
 };
 
