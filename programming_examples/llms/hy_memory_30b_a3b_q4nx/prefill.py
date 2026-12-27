@@ -14,6 +14,12 @@ The GEMMs read the bundle's Q4_K blocks: the dense ones from this engine's
 copy, the experts from a buffer laid out as the decode's WE, plus the shared
 slot.
 
+A prompt of at most 2048 tokens runs each layer's attention half (input
+norm, q | k | v, q / k norm, RoPE, attention, o) over the whole prompt in one
+dispatch of the bfp16 kernel instead (shared/fused_prefill/attn_o.py; its
+weights dequantized and packed on the first prompt), the MoE on this device
+as above.
+
 prefill(ids) keeps each layer's K and V for the decode.
 """
 
