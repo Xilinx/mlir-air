@@ -912,6 +912,68 @@ struct ShimTask {
               std::numeric_limits<int64_t>::max()};
     return {lo, hi};
   }
+  /// The element runs [begin, end) the task touches, sorted and merged; false
+  /// when they are not known at compile time or number more than `cap`.
+  bool runs(SmallVectorImpl<std::pair<int64_t, int64_t>> &out,
+            int64_t cap) const {
+    if (dynLen || dynRep || !dynOff.empty() || offArg >= 0)
+      return false;
+    SmallVector<Dim> ds(bdDims);
+    if (iteration)
+      ds.push_back(*iteration);
+    // The largest unit-stride dim is the run; the others give its starts.
+    int64_t len = 1;
+    auto unit = llvm::find_if(ds, [](Dim d) { return d.stride == 1; });
+    for (auto it = unit; it != ds.end(); ++it)
+      if (it->stride == 1 && it->size > unit->size)
+        unit = it;
+    if (unit != ds.end()) {
+      len = unit->size;
+      ds.erase(unit);
+    }
+    int64_t n = 1;
+    for (Dim d : ds)
+      if (d.size > 1 && (n *= d.size) > cap)
+        return false;
+    out.clear();
+    out.push_back({offset, offset + len});
+    for (Dim d : ds) {
+      size_t m = out.size();
+      for (int64_t i = 1; i < d.size; ++i)
+        for (size_t j = 0; j < m; ++j)
+          out.push_back({out[j].first + i * d.stride,
+                         out[j].second + i * d.stride});
+    }
+    llvm::sort(out);
+    size_t k = 0;
+    for (auto r : out) {
+      if (k && r.first <= out[k - 1].second)
+        out[k - 1].second = std::max(out[k - 1].second, r.second);
+      else
+        out[k++] = r;
+    }
+    out.resize(k);
+    return true;
+  }
+  /// Whether the two tasks may touch a common element.
+  bool mayOverlap(const ShimTask &o) const {
+    auto [lo, hi] = extent();
+    auto [olo, ohi] = o.extent();
+    if (hi < olo || ohi < lo)
+      return false;
+    // Interleaved patterns (rows of one matrix each, say) share an extent
+    // without sharing an element.
+    constexpr int64_t cap = 1 << 16;
+    SmallVector<std::pair<int64_t, int64_t>> a, b;
+    if (!runs(a, cap) || !o.runs(b, cap))
+      return true;
+    for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+      if (a[i].first < b[j].second && b[j].first < a[i].second)
+        return true;
+      (a[i].second <= b[j].second ? i : j)++;
+    }
+    return false;
+  }
 };
 
 /// A memtile buffer and the ops on it, in program order.
@@ -4409,7 +4471,6 @@ std::optional<std::string> Lowering::analyzeShim() {
         if (isa<air::AsyncTokenType>(v.getType()))
           work.push_back(v);
     }
-    auto [plo, phi] = p.extent();
     for (Operation *d : seen) {
       if (d == p.op || !tasksOf.count(d))
         continue;
@@ -4419,8 +4480,7 @@ std::optional<std::string> Lowering::analyzeShim() {
           continue;
         if (g.issueId >= 0 || p.issueId >= 0)
           return std::string("host transfer ordered with a core-issued one");
-        auto [glo, ghi] = g.extent();
-        if (g.argIndex != p.argIndex || ghi < plo || phi < glo)
+        if (g.argIndex != p.argIndex || !g.mayOverlap(p))
           continue;
         // Tasks spanning loop or launch iterations cannot wait per
         // iteration. A receive into memory an earlier send read (the
