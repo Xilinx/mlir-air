@@ -94,12 +94,14 @@ module {
 
 // The loop the get does not depend on is inside one that moves its
 // destination: rounds land in slot 0, 0, 0, then 1, 1, 1. Folded, the moving
-// loop becomes a dimension and a repeat around it would land them in 0, 1, 0,
-// 1, ...: no count is kept, and the repeat is dropped with a warning.
+// loop would become a dimension and a repeat around it would land them in 0,
+// 1, 0, 1, ...: the moving loop is not folded but unrolled, and each get
+// keeps its 3 rounds.
 
 // CHECK-LABEL: @repeat_inside_moving_loop
-// CHECK:       air.channel.get async {{.*}} @chan_moving
-// CHECK-NOT:   air.refeed_count
+// CHECK:       air.channel.get async {{.*}} @chan_moving[] (%{{.*}}[%[[C0:.*]]] [%[[C512:.*]]] [%{{.*}}]) {air.refeed_count = 3 : i32
+// CHECK:       air.channel.get async {{.*}} @chan_moving[] (%{{.*}}[%[[C512]]] [%[[C512]]] [%{{.*}}]) {air.refeed_count = 3 : i32
+// CHECK-NOT:   air.channel.get
 // CHECK:       return
 
 module {
@@ -141,11 +143,11 @@ module {
 // -----
 
 // Two loops of 65536 rounds each: 2^32 rounds do not fit the 32-bit count, so
-// no count is kept, and the repeat is dropped with a warning.
+// the outer loop is not folded, and the get keeps the inner loop's rounds.
 
 // CHECK-LABEL: @count_past_32_bits
-// CHECK:       air.channel.get async {{.*}} @chan_many
-// CHECK-NOT:   air.refeed_count
+// CHECK:       scf.for
+// CHECK:       air.channel.get async {{.*}} @chan_many{{.*}}air.refeed_count = 65536 : i32
 // CHECK:       return
 
 module {
