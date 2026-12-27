@@ -81,8 +81,9 @@ air.herd @herd_0 ... attributes {link_with = "scaled_add.o"} {
 ## Compiling the kernel
 
 ```make
-TARGET ?= $(shell $(PYTHON) -c "from air.api import resolve_target; print(resolve_target('auto'))")
-AIE_TARGET = $(if $(filter npu1%,$(TARGET)),aie2,aie2p)
+TARGET ?= auto
+NPU := $(shell $(PYTHON) -c "from air.api import resolve_target; print(resolve_target('$(TARGET)'))")
+AIE_TARGET = $(if $(filter npu1%,$(NPU)),aie2,aie2p)
 KERNEL_FLAGS = -O2 -std=c++20 --target=$(AIE_TARGET)-none-unknown-elf -DNDEBUG \
 	-I $(AIEOPT_DIR)/include -D__AIE_API_AIE_ADF_HPP__ ...
 

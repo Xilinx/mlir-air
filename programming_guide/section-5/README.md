@@ -100,7 +100,7 @@ The pass determines, for each transfer in a herd, which cores access the same da
 
 ## DMA-to-channel conversion: `air-dma-to-channel`
 
-The pass replaces each `air.dma_memcpy_nd` that crosses a region boundary with a channel: a put on the side of the outer region and a get on the side of the inner one. Broadcast sets become broadcast channels:
+The pass replaces each `air.dma_memcpy_nd` that crosses a region boundary with a channel: the endpoint on the outer buffer moves to the outer region and the endpoint on the inner buffer stays in the inner one, the put on the side the data comes from and the get on the side it goes to. For the loads of `A` and `B` the put is in the outer region; for the store of `c` to `C` the put is in the herd and the get at segment scope. Broadcast sets become broadcast channels:
 
 ```mlir
 air.channel @channel_0 [1, 1] {broadcast_shape = [4, 1]}

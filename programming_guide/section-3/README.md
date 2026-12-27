@@ -144,7 +144,7 @@ The xclbin and instruction file can be run by any XRT host program, in C++ or Py
 
 3. Set `omit_while_true_loop=True` in `run_runner` and run `make run-runner`. Explain the result.
     <details><summary>Answer</summary>
-    The run does not complete and XRT reports a timeout. Each core executes its program once and stops, so only the first launch iteration is computed; the runtime sequence then waits for transfers of later iterations that no core will serve.
+    The run does not complete: after about a minute XRT reports a timeout (<code>ERT_CMD_STATE_TIMEOUT</code>). Each core executes its program once and stops, so only the first launch iteration is computed; the runtime sequence then waits for transfers of later iterations that no core will serve.
     </details>
 
 4. Change `CHUNK` to 16384. Which levels of the tiling change, and what is the new number of launch iterations and cores?

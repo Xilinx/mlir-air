@@ -8,6 +8,10 @@ through L2 to C.
 """
 
 import argparse
+import os
+import tempfile
+
+import filelock
 
 import numpy as np
 from ml_dtypes import bfloat16
@@ -117,11 +121,13 @@ def run_backend(launch, target, output_format):
     artifact = backend.compile(module)
     print("binary:", artifact.output_binary)
     print("instructions:", artifact.insts)
-    invoke = backend.load(artifact)
     a, b = inputs()
     c = np.zeros(N, dtype=bfloat16)
-    results = invoke(a, b, c)
-    backend.unload()
+    # Serialize NPU use with the other host interfaces, which take this lock.
+    with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
+        invoke = backend.load(artifact)
+        results = invoke(a, b, c)
+        backend.unload()
     ok = np.allclose(
         results[2].astype(np.float32),
         reference(a, b).astype(np.float32),

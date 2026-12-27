@@ -10,8 +10,9 @@ PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 BUILD_DIR ?= build
 DESIGN_DIR := $(srcdir)/../section-4b
 
-TARGET ?= $(shell $(PYTHON) -c "from air.api import resolve_target; print(resolve_target('auto'))")
-AIE_TARGET = $(if $(filter npu1%,$(TARGET)),aie2,aie2p)
+TARGET ?= auto
+NPU := $(shell $(PYTHON) -c "from air.api import resolve_target; print(resolve_target('$(TARGET)'))")
+AIE_TARGET = $(if $(filter npu1%,$(NPU)),aie2,aie2p)
 
 # Bytes reserved for trace packets, appended after the first output.
 TRACE_SIZE ?= 65536
@@ -30,7 +31,7 @@ $(BUILD_DIR)/scaled_add.o: $(DESIGN_DIR)/scaled_add.cc
 	$(PEANO_INSTALL_DIR)/bin/clang++ $(KERNEL_FLAGS) -c $< -o $@
 
 trace: $(BUILD_DIR)/scaled_add.o
-	cd $(BUILD_DIR) && $(powershell) $(PYTHON) $(DESIGN_DIR)/scaled_add.py --target $(TARGET) --trace-size $(TRACE_SIZE)
+	cd $(BUILD_DIR) && $(powershell) $(PYTHON) $(DESIGN_DIR)/scaled_add.py --target $(NPU) --trace-size $(TRACE_SIZE)
 	cd $(BUILD_DIR) && $(PYTHON) -m aie.utils.trace.parse --input trace_data.txt --mlir air_project/npu.air.mlir --output trace.json
 	cd $(BUILD_DIR) && $(PYTHON) -m aie.utils.trace.get_trace_summary --input trace.json
 

@@ -62,6 +62,9 @@ At 2 cycles per iteration, four cores process the 65536 elements in about 2048 c
 ## <u>Exercises</u>
 
 1. Run `make trace`. Open `build/trace.json` in Perfetto and locate the `INSTR_EVENT_0` and `INSTR_EVENT_1` events of one core. How do the intervals between consecutive kernel calls compare with the duration of a call?
+    <details><summary>Answer</summary>
+    On the system used for this guide, consecutive calls start 800 to 1400 cycles apart, while a call lasts 267 cycles. Each core is idle for most of the run, waiting for the next tile to arrive: the design is limited by data movement, as Section 4a found from the latency measurements.
+    </details>
 
 2. Remove `AIE_LOOP_MIN_ITERATION_COUNT(8)` from `section-4b/scaled_add.cc` and run `make clean trace`. Compare the cycle count with the table above.
 

@@ -45,7 +45,7 @@ with air.herd([range(CORES)], name="consumer", shape=(CORES,)) as q:
 
 * `ChanMid` connects the two herds. Both endpoints are L1 buffers in different herds.
 * Neither herd refers to a buffer of the other. In the emitted IR neither herd has an `args` list: everything a herd exchanges with the rest of the design goes through channels, which are referred to by name.
-* The two herds are written one after the other, but they execute concurrently. Their only dependency is the data flowing through `ChanMid`: each get waits for the matching put, and each put waits until the receiver has space. Producer and consumer therefore advance together, at the rate of the slower stage. When the compiler double-buffers the L1 buffers of the two loops (Section 5), the producer can compute tile `k + 1` while tile `k` is in transit, so the stages may be up to one tile apart.
+* The two herds are written one after the other, and that is what the program means: `producer` runs, then `consumer`. The order is valid because a put completes when its data is handed to the channel, without waiting for a receiver. Because no put waits, the compiler may run the two herds concurrently: on the hardware each get waits for the matching put and each put waits until the receiver has space, so producer and consumer advance together, at the rate of the slower stage. Written in the other order, the program would deadlock: `consumer`'s first get would wait for a put that runs only after `consumer` finishes. When the compiler double-buffers the L1 buffers of the two loops (Section 5), the producer can compute tile `k + 1` while tile `k` is in transit, so the stages may be up to one tile apart.
 
 ## The emitted IR
 
