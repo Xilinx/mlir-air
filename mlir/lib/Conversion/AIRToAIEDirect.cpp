@@ -941,8 +941,8 @@ struct ShimTask {
       size_t m = out.size();
       for (int64_t i = 1; i < d.size; ++i)
         for (size_t j = 0; j < m; ++j)
-          out.push_back({out[j].first + i * d.stride,
-                         out[j].second + i * d.stride});
+          out.push_back(
+              {out[j].first + i * d.stride, out[j].second + i * d.stride});
     }
     llvm::sort(out);
     size_t k = 0;
@@ -2430,6 +2430,46 @@ std::optional<std::string> Lowering::analyzeL2() {
     if (auto l = lv.find(k); l != lv.end() && l->second != Level::L2)
       return "@" + k.str() + " one end at two levels";
     lv[k] = Level::L2;
+  }
+  // n fills of the whole of one pattern, then n drains, a round: each fill
+  // but the last would be overwritten unread, so, as air-to-aie pairs them,
+  // the i-th drain sends the i-th fill. The buffer goes round n times, a
+  // fill and a drain each.
+  for (auto [b, seq] : llvm::enumerate(useSeq)) {
+    size_t n = seq.find('d');
+    if (n == std::string::npos || n < 2 || seq.size() % (2 * n) ||
+        air::getRefeedCount(m.l2bufs[b].alloc.getOperation()) > 1)
+      continue;
+    std::string block = std::string(n, 'f') + std::string(n, 'd');
+    bool paired = true;
+    for (size_t i = 0; paired && i < seq.size(); ++i)
+      paired = seq[i] == block[i % block.size()];
+    // The fills of a round, by their place in it: one pattern each round.
+    SmallVector<std::optional<Pattern>> fillPat(seq.size() / block.size());
+    for (auto &[ek, ops] : seqs)
+      for (L2Op &o : ops) {
+        if (!paired || o.first != b || seq[o.pos] != 'f')
+          continue;
+        auto &p = fillPat[o.pos / block.size()];
+        if (p && !(*p == o.second))
+          paired = false;
+        p = o.second;
+      }
+    if (!paired)
+      continue;
+    for (auto &[ek, ops] : seqs)
+      for (L2Op &o : ops) {
+        if (o.first != b)
+          continue;
+        int64_t at = o.pos / block.size() * block.size(),
+                r = o.pos % block.size();
+        o.pos = at + (r < (int64_t)n ? 2 * r : 2 * (r - n) + 1);
+        o.k = 0;
+      }
+    std::string fd;
+    for (size_t i = 0; i < seq.size() / 2; ++i)
+      fd += "fd";
+    useSeq[b] = fd;
   }
   // A buffer is used in rounds: f fills, then d drains, repeated.
   for (auto [b, seq] : llvm::enumerate(useSeq)) {
