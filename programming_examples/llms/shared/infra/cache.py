@@ -52,6 +52,37 @@ def _wait_for_run(run, xrt, poll_s=50e-6):
         raise RuntimeError(f"NPU kernel run did not complete: {state}")
 
 
+NPU_LOCK = "/tmp/npu.lock"
+
+
+def _held_here(path):
+    """Whether this process holds a flock on `path` (as /proc/locks reports it)."""
+    try:
+        ino = os.stat(path).st_ino
+        with open("/proc/locks") as f:
+            for line in f:
+                p = line.split()
+                if "FLOCK" in p and str(os.getpid()) in p:
+                    if p[p.index("FLOCK") + 4].rsplit(":", 1)[-1] == str(ino):
+                        return True
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def npu_lock():
+    """The device lock (NPU_LOCK), or a no-op where this process holds it already: many examples hold it from
+    their first context to their last dispatch, and a second lock of the file in the same process would wait for
+    the first (flock locks belong to the open file, not to the process)."""
+    import contextlib
+
+    import filelock
+
+    if _held_here(NPU_LOCK):
+        return contextlib.nullcontext()
+    return filelock.FileLock(NPU_LOCK)
+
+
 def prepare_air_project():
     """Clean and prepare the air_project/ directory for a fresh compilation.
 
@@ -604,7 +635,6 @@ class KernelCache:
 
     def _load_backend(self, name, backend_kwargs):
         """Open a hardware context for `name`, evicting others if need be."""
-        import filelock
         import pyxrt as xrt
         from air.backend.xrt import XRTBackend, get_shared_device
 
@@ -624,7 +654,7 @@ class KernelCache:
                 # same inode the inner Python lock would self-deadlock against
                 # an outer `flock /tmp/mlir-air-npu.lock make run`. Keep them
                 # on separate files so the layers compose cleanly.
-                with filelock.FileLock("/tmp/npu.lock"):
+                with npu_lock():
                     backend.load(artifact)
                     # Synced per context, not per bo_key: a reload builds a
                     # fresh instruction BO. None in ELF mode.
@@ -749,7 +779,6 @@ class KernelCache:
             the non-static entries are views into shared BOs — see the footgun
             note above; copy them if you need to keep them past the next call.
         """
-        import filelock
         import pyxrt as xrt
 
         if name not in self.artifacts:
@@ -848,7 +877,7 @@ class KernelCache:
         # Static inputs (e.g. weights) are written on first call only,
         # then skipped on subsequent calls since BO data is unchanged.
         t0 = time.time()
-        with filelock.FileLock("/tmp/npu.lock"):
+        with npu_lock():
             # Phase 1: Write inputs using bo.map() (zero-copy into BO memory)
             t_write = time.perf_counter()
             n_written = 0

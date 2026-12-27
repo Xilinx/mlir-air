@@ -27,11 +27,9 @@ OUTPUTS += ("decode_scratchpad.args", "decode_scratchpad.maxl")
 
 def identity():
     """The shared baseline identity (fused_decode sources, tools), extended
-    with fused_decode_ple's build and the kernel makefile it includes."""
+    with fused_decode_ple's build."""
     ident = build_identity("baseline", HERE)
-    extra = [PLE / "Makefile", PLE / "fused_decode_ple.py"]
-    extra += sorted((PLE / "kernels").glob("*"))
-    extra += sorted((EXAMPLES / "fused_decode").glob("*.mk"))
+    extra = [PLE / "Makefile", PLE / "fused_decode_ple.py", PLE / "ple_core.py"]
     ident["sources"].update(
         {str(p.relative_to(EXAMPLES)): digest(p) for p in extra if p.is_file()}
     )
@@ -59,7 +57,6 @@ def main():
         str(PLE),
         "compile-decode-elf",
         "DECODE_MODEL=gemma4-e4b",
-        "MODEL_TYPE=GEMMA4_E4B",
         "VOCAB_CHUNK_I2=30",
         f"LBUILD={CAPACITY}",
         f"UNI_DEC={gw.NUM_LAYERS}",
