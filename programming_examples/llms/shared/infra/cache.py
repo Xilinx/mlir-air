@@ -57,9 +57,10 @@ def _wait_for_run(run, xrt, poll_s=50e-6):
 NPU_LOCK = "/tmp/npu.lock"
 
 
-_held_fd = (
-    None  # the descriptor of NPU_LOCK this process was last found to hold it through
-)
+# this process's threads, one at a time on the device (npu_lock)
+_thread_lock = threading.RLock()
+# the descriptor of NPU_LOCK this process was last found to hold it through
+_held_fd = None
 
 
 def _held_here(path):
