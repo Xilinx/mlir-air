@@ -101,7 +101,9 @@ class EncoderLayers:
             lut_k=np.repeat(lut, q.NKVH, axis=0).ravel(),
         )
         self.weights = weights
-        self.static = {}  # layer -> its packed weights, until the first run writes them
+        self.static = (
+            {}
+        )  # layer -> its packed weights, placeholders of their sizes once on the device
         for layer in range(LAYERS):
             self.static[layer] = self._pack(layer, qkv_bfp16)
         self.written = set()
@@ -148,17 +150,13 @@ class EncoderLayers:
         )
 
     def _args(self, layer, x):
-        named = dict(self.scratch)
+        named = dict(self.scratch) | self.static[layer]
         if (
             layer in self.written
         ):  # in the layer's device buffers: placeholders of their sizes
-            for n, a in self.static[layer].items():
-                named[n] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
             for n in ("lut_q", "lut_k"):
                 a = named[n]
                 named[n] = np.broadcast_to(np.zeros(1, a.dtype), a.shape)
-        else:
-            named |= self.static[layer]
         named["x"] = x
         return [named[n] for n in self.L.ARGS]
 
@@ -180,5 +178,12 @@ class EncoderLayers:
                 shared_alias={0: "enc_hidden", L.OUT: "enc_hidden"},
                 resident_alias=True,
             )
-            self.written.add(layer)
+            if (
+                layer not in self.written
+            ):  # its weights are on the device now: keep their sizes only
+                self.static[layer] = {
+                    n: np.broadcast_to(np.zeros(1, a.dtype), a.shape)
+                    for n, a in self.static[layer].items()
+                }
+                self.written.add(layer)
         return np.asarray(r[L.OUT], np.float32).reshape(ROWS, D)

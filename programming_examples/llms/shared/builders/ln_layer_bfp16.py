@@ -69,6 +69,9 @@ class Shapes:
     def __init__(self, seq, emb, n_heads, hd, ffn, keys=None, eps=1e-5):
         self.S, self.E, self.F, self.eps = seq, emb, ffn, eps
         self.keys = seq if keys is None else keys
+        # head dim 64 only: at 128 flash attention holds the q heads in its own order (flash_attn_bfp16.q_order),
+        # which pack_weights does not lay Q and O out in
+        assert hd == 64, f"ln_layer_bfp16 takes head dim 64, got {hd}"
         self.q = qkv_bfp16.Shapes(seq, emb, n_heads, n_heads, hd, "bias", eps, True)
         self.o = o_ffn_bfp16.OShapes(seq, emb, n_heads * hd)
         assert ffn % 1024 == 0
