@@ -2217,8 +2217,8 @@ def unreadOutputs (ctx : IRContext OpCode) (inner : OperationPtr) : Array ValueP
     if !used.contains args[nIns.toNat + k]! && !ins.contains o then out := out.push o
   return out
 
-/-- The buffers an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target, and
-otherwise every memref it touches (D22). -/
+/-- The buffers an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target, none
+for `vector.transfer_read` (D88), and otherwise every memref it touches (D22). -/
 def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : ValuePtr → Option Nat) :
     Array Nat :=
   let name := opName ctx inner
@@ -2229,6 +2229,8 @@ def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : Valu
     match denseInts (findProp (unregProps ctx inner) "operandSegmentSizes") with
     | some #[nIns, nOuts] => (operands.extract nIns.toNat (nIns.toNat + nOuts.toNat)).filterMap bufOf
     | _ => (memrefOperands ctx inner).filterMap bufOf
+  -- D88: upstream `vector.transfer_read` only reads its memref.
+  else if name == "vector.transfer_read" then #[]
   else (memrefOperands ctx inner).filterMap bufOf
 
 /-- What an `air.execute` (or synchronous op) body computes as it runs: the values of its ops,

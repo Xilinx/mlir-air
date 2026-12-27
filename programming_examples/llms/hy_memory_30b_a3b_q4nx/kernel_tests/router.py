@@ -6,7 +6,7 @@
 #   --real   a layer's router weights against x, its bias block through
 #            router_bias, then the top 8 by sigmoid + bias and their weights
 #            (the decode's path), against the float32 host computation
-#   default  router_topk_sig_at alone on random logits and biases scaled like
+#   default  router_sig.topk alone on random logits and biases scaled like
 #            the model's, many trials, plus a dense layer's flag: the picks
 #            must equal the float64 ones wherever the 8th and 9th selection
 #            scores are apart by more than float32 noise, and the weights
@@ -25,7 +25,7 @@ from ml_dtypes import bfloat16
 import common
 import hy_memory_30b_a3b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i32
+from air.api import bf16, f32, i8, i32
 from air.backend.xrt import XRTBackend
 
 # llms/ is imported as the air_examples package, not through sys.path
@@ -33,6 +33,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(Path(__file__).resolve().parents[3])
 ]
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
+import router_sig as RS  # noqa: E402
 
 E, D, RB, CB, K = W.N_EXPERTS, W.D, 32, 256, W.TOP_K
 NRB, NCB = E // RB, D // CB
@@ -49,8 +50,7 @@ def bias_block(bias, dense=False):
 
 
 def build_topk(n):
-    """n trials of router_topk_sig_at on host-given [logits | bias | flag]."""
-    topk = air.extern("router_topk_sig_at", link_with="router_hy.o", scalars=[i32, i32])
+    """n trials of router_sig.topk on host-given [logits | bias | flag]."""
     LG = air.tensor([n, NL], f32)
     IDX = air.tensor([n, 16], i32)
     SC = air.tensor([n, 16], f32)
@@ -66,7 +66,13 @@ def build_topk(n):
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="router", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)],
+                        name="router",
+                        shape=(1,),
+                        rounding_mode="downward",
+                        stack_size=RS.STACK_SIZE,
+                    ) as h:
 
                         @h.body
                         def _(tx):
@@ -74,9 +80,10 @@ def build_topk(n):
                             lg = air.alloc([NL], f32, scope=p)
                             idx = air.alloc([16], i32, scope=p)
                             sc = air.alloc([16], f32, scope=p)
+                            scr = RS.Scratch(p)
                             for _t in air.sequential(0, n):
                                 l_in.get(lg)
-                                topk(lg, idx, sc, 0, 0)
+                                RS.topk(lg, idx, sc, scr, 0, 0)
                                 i_out.put(idx)
                                 s_out.put(sc)
 
@@ -84,8 +91,6 @@ def build_topk(n):
 
 
 def build_real():
-    rbias = air.extern("router_bias", link_with="router_hy.o")
-    topk = air.extern("router_topk_sig_at", link_with="router_hy.o", scalars=[i32, i32])
     Wt = air.tensor([NRB * NCB + 1, CB * RB], bf16)  # bias block, then router
     X = air.tensor([D], bf16)
     IDX = air.tensor([16], i32)
@@ -104,26 +109,33 @@ def build_real():
 
                 @seg.body
                 def _():
-                    with air.herd([range(1)], name="router", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)],
+                        name="router",
+                        shape=(1,),
+                        rounding_mode="downward",
+                        stack_size=RS.STACK_SIZE,
+                    ) as h:
 
                         @h.body
                         def _(tx):
                             p = h.private()
-                            w = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            raw = air.alloc([2 * CB * RB], i8, scope=p)
+                            w = raw.view_as(bf16, [CB * RB], vector=16)
                             x = air.alloc([D], bf16, scope=p, vector=16)
                             lg = air.alloc([NL], f32, scope=p, vector=16)
                             idx = air.alloc([16], i32, scope=p)
                             sc = air.alloc([16], f32, scope=p)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             x_in.get(x)
-                            w_in.get(w)
-                            rbias(w, lg)
+                            w_in.get(raw)
+                            RS.bias(raw, lg)
                             MR.router_zero(lg, E)
                             for rb in air.sequential(0, NRB):
                                 for cb in air.sequential(0, NCB):
-                                    w_in.get(w)
+                                    w_in.get(raw)
                                     MR.router_mvm(w, x, lg, xs, rb, cb)
-                            topk(lg, idx, sc, 0, 0)
+                            RS.topk(lg, idx, sc, RS.Scratch(p), 0, 0)
                             i_out.put(idx)
                             s_out.put(sc)
 
@@ -175,7 +187,6 @@ def main():
     ap.add_argument("--layer", type=int, default=1)
     ap.add_argument("--trials", type=int, default=64)
     a = ap.parse_args()
-    common.compile_kernel("router_hy")
     rng = np.random.default_rng(0)
     if a.real:
         w = W.HyMemoryQ4nx()
