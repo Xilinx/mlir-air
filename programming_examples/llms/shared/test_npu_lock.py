@@ -3,7 +3,7 @@
 
 """KernelCache's device lock (infra/cache.py npu_lock) inside a script that holds the lock itself, as many examples
 do from their first context to their last dispatch: it must not wait for the script's own lock. Without the outer
-lock it is the file lock. No NPU needed.
+lock it takes the file and releases it. No NPU needed.
 """
 
 import sys
@@ -40,9 +40,13 @@ def main():
         print(f"outer lock held: seen {held}, inner lock taken {inner}")
         ok &= held and inner
     free = not C._held_here(C.NPU_LOCK)
-    plain = isinstance(C.npu_lock(), filelock.BaseFileLock)
-    print(f"outer lock released: seen free {free}, npu_lock is the file lock {plain}")
-    ok &= free and plain
+    with C.npu_lock():
+        taken = C._held_here(C.NPU_LOCK)
+    released = not C._held_here(C.NPU_LOCK)
+    print(
+        f"outer lock released: seen free {free}, npu_lock takes the file {taken} and releases it {released}"
+    )
+    ok &= free and taken and released
     print("PASS!" if ok else "FAIL")
     return 0 if ok else 1
 

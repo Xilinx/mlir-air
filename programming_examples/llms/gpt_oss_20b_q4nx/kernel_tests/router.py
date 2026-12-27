@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: MIT
 #
 # Router GEMV (bundle's decode-layout weights), top-4 selection + softmax, and
-# the weighted combine of four experts' down projections, chained on one core.
+# the weighted combine of four experts' down projections (shared/moe
+# router_gptoss), chained on one core.
 import argparse
 import os
+import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -18,33 +22,22 @@ from air import api as air
 from air.api import bf16, f32, i32
 from air.backend.xrt import XRTBackend
 
+# llms/shared is imported as the air_examples package, not through sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.moe import router_gptoss as R  # noqa: E402
+
 NB = g.D // 64  # 45 router blocks of 32x64
 NCH = g.D_PAD // 128  # 23 combine chunks
 
 
 def build_module():
-    k = {
-        n: air.extern(n, link_with="router.o", scalars=s)
-        for n, s in (
-            ("router_bias_init", []),
-            ("router_mvm", [i32]),
-            ("router_flush", []),
-            ("router_sort", [i32]),
-            ("router_softmax", []),
-            ("moe_combine", []),
-        )
-    }
-    # FLM feeds the router bias as the first block of its weight stream
-    # FLM feeds the router bias as the first block of its weight stream
-    skip = os.environ.get("ROUTER_SKIP", "").split(",")
-    for n in skip:
-        if n in k:
-            k[n] = lambda *a: None
     WR = air.tensor([NB + 1, 32 * 64], bf16)
     X = air.tensor([g.D], bf16)
     DOWN = air.tensor([NCH, g.TOP_K * 128], bf16)
-    OUTB = air.tensor([32 + 32 + 16 + NCH * 128], bf16)  # logits, sorted, topw, out
-    IDX = air.tensor([32], i32)
+    OUTB = air.tensor([32 + 16 + 16 + NCH * 128], bf16)  # logits, top, topw, out
+    IDX = air.tensor([16], i32)
     w_in = air.channel("WIn")
     a_in = air.channel("AIn")  # x, then the down chunks
     b_out = air.channel("BOut")
@@ -64,43 +57,51 @@ def build_module():
                     # one get per core put: each put ends its packet
                     b_out.get(OUTB[0:32])
                     for c in air.sequential(0, NCH):
-                        b_out.get(OUTB[80 + c * 128 : 208 + c * 128])
-                    b_out.get(OUTB[32:64])
-                    b_out.get(OUTB[64:80])
+                        b_out.get(OUTB[64 + c * 128 : 192 + c * 128])
+                    b_out.get(OUTB[32:48])
+                    b_out.get(OUTB[48:64])
                     i_out.get(IDX)
 
-                    with air.herd([range(1)], name="router", shape=(1,)) as h:
+                    with air.herd(
+                        [range(1)], name="router", shape=(1,), rounding_mode="downward"
+                    ) as h:
 
                         @h.body
                         def _(tx):
-                            x = air.alloc([g.D], bf16, scope=h.private())
-                            w = air.alloc([32 * 64], bf16, scope=h.private())
-                            acc = air.alloc([32], f32, scope=h.private())
-                            logits = air.alloc([32], bf16, scope=h.private())
-                            sorted_ = air.alloc([32], bf16, scope=h.private())
-                            topw = air.alloc([16], bf16, scope=h.private())
-                            idx = air.alloc([32], i32, scope=h.private())
-                            dn = air.alloc([g.TOP_K * 128], bf16, scope=h.private())
-                            o = air.alloc([128], bf16, scope=h.private())
+                            p = h.private()
+                            x = air.alloc([g.D], bf16, scope=p)
+                            w = air.alloc([32 * 64], bf16, scope=p)
+                            acc = air.alloc([32], f32, scope=p, vector=16)
+                            logits = air.alloc([32], bf16, scope=p, vector=16)
+                            srt = air.alloc([32], bf16, scope=p, vector=16)
+                            top = air.alloc([16], bf16, scope=p, vector=16)
+                            topw = air.alloc([16], bf16, scope=p, vector=16)
+                            idx = air.alloc([16], i32, scope=p, vector=16)
+                            dn = air.alloc([g.TOP_K * 128], bf16, scope=p)
+                            o = air.alloc([128], bf16, scope=p)
+                            scm, scs = R.Scratch(p, "master"), R.Scratch(p, "slave")
+                            # FLM feeds the router bias as the first block of
+                            # its weight stream
                             w_in.get(w)
-                            k["router_bias_init"](w, acc)
+                            R.bias_init(w, acc)
                             a_in.get(x)
                             for j in air.sequential(0, NB):
                                 w_in.get(w)
-                                k["router_mvm"](w, x, acc, j)
-                            k["router_flush"](acc, logits)
+                                R.mvm(w, x, acc, j, scm)
+                            R.flush(acc, logits)
                             b_out.put(logits)
-                            k["router_flush"](acc, sorted_)
-                            k["router_sort"](sorted_, idx, 0)
-                            k["router_softmax"](sorted_, topw)
+                            srt[:] = logits[:]
+                            R.select(srt, idx, 0, scs)
+                            top[:] = scs.top[:]
+                            R.softmax(topw, scs)
                             for c in air.sequential(0, NCH):
                                 a_in.get(dn)
-                                k["moe_combine"](dn, topw, o)
+                                R.combine(dn, topw, o)
                                 b_out.put(o)
                             # after the loop: AIR holds a put buffer's lock until
                             # its last read, so putting topw earlier deadlocks
                             # behind the o chunks on the same channel
-                            b_out.put(sorted_)
+                            b_out.put(top)
                             b_out.put(topw)
                             i_out.put(idx)
 
@@ -138,15 +139,15 @@ def inputs(layer, token, seed):
 def run(module, d):
     backend = XRTBackend()
     art = backend.compile(module)
-    outs = [np.zeros(32 + 32 + 16 + NCH * 128, bfloat16), np.zeros(32, np.int32)]
+    outs = [np.zeros(32 + 16 + 16 + NCH * 128, bfloat16), np.zeros(16, np.int32)]
     with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
         f = backend.load(art)
         res = f(d["wr"], d["x"], d["down"], *outs)
     ob, idx = res[3].view(bfloat16), res[4].view(np.int32)
-    return ob[:32], ob[32:64], idx, ob[64:80], ob[80:].reshape(NCH, 128)
+    return ob[:32], ob[32:48], idx, ob[48:64], ob[64:].reshape(NCH, 128)
 
 
-def check(d, logits, sorted_, idx, topw, out):
+def check(d, logits, top, idx, topw, out):
     ok = True
     lg = logits.astype(np.float32)
     ref = d["ref_logits"].numpy()
@@ -154,10 +155,10 @@ def check(d, logits, sorted_, idx, topw, out):
     ulp = np.abs(ref) * 2.0**-7
     print(f"logits: max |err| {err.max():.4f}, worst in ulps {(err / ulp).max():.2f}")
     ok &= bool((err <= 2 * ulp + 1e-3).all())
-    # bubble sort is stable descending on the device's own logits
+    # FLM's bubble sort: stable descending on the device's own logits
     want = np.argsort(-lg, kind="stable")
-    ok &= np.array_equal(idx, want) and np.array_equal(
-        sorted_.astype(np.float32), lg[want]
+    ok &= np.array_equal(idx[:4], want[:4]) and np.array_equal(
+        top[:4].astype(np.float32), lg[want[:4]]
     )
     print(
         f"top4 ids {idx[:4].tolist()} (reference {np.argsort(-ref, kind='stable')[:4].tolist()})"
@@ -185,6 +186,5 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("router", moe=True)
     d = inputs(a.layer, a.token, a.seed)
     raise SystemExit(0 if check(d, *run(module, d)) else 1)

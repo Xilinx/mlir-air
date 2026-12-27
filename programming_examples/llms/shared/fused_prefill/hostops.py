@@ -88,6 +88,7 @@ def load(build_dir):
     _lib.tiles_bfp.argtypes = [_p, _i, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.bfp_rows.argtypes = [_p, ctypes.c_long, _p]
     _lib.round_bf16.argtypes = [_p, ctypes.c_long]
+    _lib.f32_to_bf16.argtypes = [_p, ctypes.c_long, _p]
     _lib.q4k_prefill.argtypes = [_p, ctypes.c_long, _p]
     _lib.tile_a_rows.argtypes = [_p, _i, _p, _i, _i, _i, _i, _p, _l, _l]
     _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
@@ -331,6 +332,13 @@ def bf16_to_f32(src, rows, n):
     out = np.empty((rows, n), np.float32)
     _lib.bf16_to_f32(src.ctypes.data, rows, src.shape[1], n, out.ctypes.data)
     return out
+
+
+def f32_to_bf16(x, dst):
+    """x float32 -> dst (bf16, as many elements, C order), rounded to nearest even."""
+    assert x.dtype == np.float32 and x.flags.c_contiguous and dst.flags.c_contiguous
+    assert dst.size == x.size and dst.itemsize == 2
+    _lib.f32_to_bf16(x.ctypes.data, x.size, dst.ctypes.data)
 
 
 def _c(a):

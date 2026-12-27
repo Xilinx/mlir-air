@@ -53,10 +53,20 @@ class Shapes:
     """
 
     def __init__(
-        self, seq, emb, n_heads, n_kv, hd, fix=None, eps=1e-5, post_norm=False
+        self,
+        seq,
+        emb,
+        n_heads,
+        n_kv,
+        hd,
+        fix=None,
+        eps=1e-5,
+        post_norm=False,
+        qk_eps=1e-6,
     ):
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
         self.eps = eps  # the RMSNorm's (and a "rows" fix-up's)
+        self.qk_eps = qk_eps  # the QK-norm's (fix "norm")
         self.post_norm = post_norm  # no RMSNorm before the QKV GEMM: x packed as it is
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
         self.N = -(-(self.NQ + 2 * self.NKV) // 1024) * 1024  # zero columns past V
@@ -152,7 +162,15 @@ def bodies(launch, sh, t, k):
         @launch.body
         def _():
             emit_head_fix(
-                t.qkv, t.qkf, t.prm, S, sh.fix_heads, sh.HD, sh.fix, prefix="qkf"
+                t.qkv,
+                t.qkf,
+                t.prm,
+                S,
+                sh.fix_heads,
+                sh.HD,
+                sh.fix,
+                eps=sh.qk_eps,
+                prefix="qkf",
             )
 
     # the heads RoPE reads: the fixed-up ones from qkf
