@@ -725,7 +725,7 @@
 -air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/LinearizeVectors/transposed_broadcast_payload.mlir#0 @per_row: outcome differs in opaque values
 -air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/LinearizeVectors/transposed_broadcast_payload.mlir#0 @row_shuffle: outcome differs in opaque values
 -air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/LinearizeVectors/transposed_broadcast_payload.mlir#0 @second_operand: outcome differs in opaque values
--air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/MergeAdjacentReads/air_transform_payload.mlir#0 @halves: outcome differs in opaque values
+-air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/MergeAdjacentReads/air_transform_payload.mlir#0 @halves: ok
 -air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/MergeAdjacentReads/air_transform_payload.mlir#0 @herd_args: ok
 -air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/MergeAdjacentReads/air_transform_payload.mlir#0 @not_adjacent: ok
 -air-transform=filename=%S/Inputs/air_transform.mlir: AIRTransform/MergeAdjacentReads/air_transform_payload.mlir#0 @too_wide: ok
@@ -805,16 +805,16 @@
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateCascadeMemcpy/air_transform_payload.mlir#7 @test_offset_between_copies: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateCascadeMemcpy/air_transform_payload.mlir#7 @test_padded_first_copy: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateCascadeMemcpy/air_transform_payload.mlir#7 @test_padded_second_copy: ok
--air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_2d_vector_reads: outcome differs in opaque values
--air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_in_loop_pattern: outcome differs in opaque values
--air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_multiple_redundant_reads: outcome differs in opaque values
--air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_simple_redundant_read: outcome differs in opaque values
--air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_with_affine_indices: outcome differs in opaque values
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_2d_vector_reads: ok
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_in_loop_pattern: ok
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_multiple_redundant_reads: ok
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_simple_redundant_read: ok
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @eliminate_with_affine_indices: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @keep_all_unique_reads: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @keep_different_indices: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @keep_different_types: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @keep_read_after_write: ok
--air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @mixed_redundant_and_unique: outcome differs in opaque values
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/AIREliminateRedundantVectorTransfers/air_transform_payload.mlir#0 @mixed_redundant_and_unique: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIRFlattenForIterArgs/air_transform_payload.mlir#0 @already_flat_vector: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIRFlattenForIterArgs/air_transform_payload.mlir#0 @flatten_different_vector_types: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIRFlattenForIterArgs/air_transform_payload.mlir#0 @flatten_keeps_loop_attrs: ok
@@ -892,7 +892,7 @@
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/AIRVectorTypeCast/air_transform_payload.mlir#0 @vector_sequence_f32_to_f16: output refused
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_arith_ops: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_block_arguments: ok
--air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_computation_chain: outcome differs in opaque values
+-air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_computation_chain: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_constants: ok
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_extract_broadcast_elim: outcome differs in opaque values
 -air-transform=filename=%S/air_transform.mlir: AIRTransform/ConvertSize1VectorToScalar/air_transform_payload.mlir#0 @test_integer_types: ok
@@ -982,7 +982,7 @@
 -transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#0 @different_mask: ok
 -transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#0 @different_padding: ok
 -transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#0 @different_permutation_map: ok
--transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#0 @equal_padding_constants: outcome differs in opaque values
+-transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#0 @equal_padding_constants: ok
 -transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#1 @indices_from_loads: ok
 -transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#1 @write_through_alias: ok
 -transform-interpreter: AIRTransform/AIREliminateRedundantVectorTransfers/distinct_reads.mlir#1 @write_to_other_alloc: ok
