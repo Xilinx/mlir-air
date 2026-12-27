@@ -1323,7 +1323,9 @@ static LogicalResult runAieCompilation() {
     // Preserve air.channel FIFO order across temporally-reused channels. Runs
     // after fusion+canonicalize so it adds direct op-to-op deps (which survive)
     // rather than loop-carried ordering deps (which canonicalize strips). No
-    // canonicalize runs after this point in the pipeline.
+    // canonicalize runs after this point in the pipeline. Host nests run
+    // trip by trip first, so that the order it keeps is the final one.
+    os << ",air-interleave-host-trips";
     os << ",air-enforce-channel-fifo-order";
     os << ",func.func(air-renumber-dma)";
     os << ")";
