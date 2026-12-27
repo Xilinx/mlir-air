@@ -1,24 +1,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Whisper large-v3-turbo with the bundle's affine Q4 weights: every GEMM on
-the shared fused prefill device (whisper_spec.py), the encoder's attention on
-its own FlashAttention ELF (whisper_attn.py).
+"""Whisper large-v3-turbo with the bundle's affine Q4 weights: the encoder's
+layers on the bfp16 encoder layer kernel (whisper_encoder.py), every other
+GEMM on the shared fused prefill device (whisper_spec.py).
 
 The host computes the log-mel input. The conv front end (conv1 -> gelu ->
 conv2 stride 2 -> gelu, + positions) runs both convs as GEMMs on the device,
-a row of A being 3 frames of the conv's input (front). Each of the
-32 encoder layers is then, over the 1500 frames (12 chunks of 128 rows, the
-last 36 rows padding):
-
-  h = ln1(x);  q | k | v = h Wqkv                     (qkv GEMM, chunk pairs)
-  q += bq;  a = attention(q, k, v) over keys [0, 1500)  (one ELF call)
-  x += a Wo + (bo + Wo bv)                            (o GEMM)
-  x += gelu(ln2(x) W1 + b1) W2 + b2                    (fc1, fc2 GEMMs)
-
-with the residual x in float32 on the host and the LayerNorms, biases and the
-erf GELU (hostops) feeding each GEMM's A. V's bias is folded into o's: the
-attention's weights in a row sum to 1. The qkv GEMMs write into the buffer
-the attention reads. The final LayerNorm's output feeds one GEMM for all four
+a row of A being 3 frames of the conv's input (front). The 32 encoder layers
+then run over the 1500 frames padded to 1536 rows, one dispatch each
+(whisper_encoder.py: LayerNorms, biases, attention over the 1500 keys and GELU
+all on the device). The final LayerNorm's output feeds one GEMM for all four
 decoder layers' cross-attention K and V, which become each layer's cross KV
 records.
 
@@ -31,12 +22,10 @@ output feeds the bundle's Q4 lm_head (a copy of the tied embedding) in pieces.
 
 import sys
 import types
-from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
-import pyxrt as xrt
 from ml_dtypes import bfloat16
 
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
@@ -44,20 +33,13 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
 from air_examples.llms.shared.fused_prefill import hostops as H  # noqa: E402
-from air_examples.llms.shared.fused_prefill import packing as P  # noqa: E402
-from air_examples.llms.shared.fused_prefill.engine import (
-    FROM,
-    TO,
-    Engine,
-    view,
-)  # noqa: E402
+from air_examples.llms.shared.fused_prefill.engine import TO, Engine  # noqa: E402
 
 from . import whisper_spec as S  # noqa: E402
-from .whisper_attn import EncoderAttention  # noqa: E402
+from .whisper_encoder import EncoderLayers  # noqa: E402
 from .whisper_weights import (
     D as DM,
     DEC_LAYERS,
-    ENC_LAYERS,
     FF,
     H as HEADS,
     DH,
@@ -94,27 +76,6 @@ class WhisperNpu(Engine):
             return bf(n + ".weight"), bf(n + ".bias")
 
         zero = np.zeros(DM, np.float32)
-        self.enc = []
-        for L in range(ENC_LAYERS):
-            p = f"model.encoder.layers.{L}."
-            a = p + "self_attn."
-            q4cat(f"{L}.qkv", [a + f"{n}_proj.weight" for n in "qkv"], DM, DM)
-            q4(f"{L}.o", a + "out_proj.weight", DM, DM)
-            q4(f"{L}.fc1", p + "fc1.weight", FF, DM)
-            q4(f"{L}.fc2", p + "fc2.weight", DM, FF)
-            # The attention's rows of weights sum to 1, so V's bias passes
-            # through it unchanged: it goes into o's bias as Wo bv.
-            wo = weights.dequant(a + "out_proj.weight", DM, DM)
-            self.enc.append(
-                dict(
-                    ln1=ln(p + "self_attn_layer_norm"),
-                    ln2=ln(p + "final_layer_norm"),
-                    q=bf(a + "q_proj.bias"),
-                    o=bf(a + "out_proj.bias") + wo @ bf(a + "v_proj.bias"),
-                    fc1=bf(p + "fc1.bias"),
-                    fc2=bf(p + "fc2.bias"),
-                )
-            )
         self.ln_post = ln("model.encoder.layer_norm")
         # The conv front end as GEMMs (front): column j * C_in + c of weight
         # row o is tap j of input channel c.
@@ -175,28 +136,14 @@ class WhisperNpu(Engine):
             )
 
         self.attn_setup()
-        # The encoder's q | k | v, bf16 [ROWS, 3 DM]: each chunk pair's qkv
-        # GEMM writes its rows here and the attention reads them in place.
-        self.qkv_bo = self.fp.bo(ROWS * 3 * DM * 2, 2)
-        self.qkv = view(self.qkv_bo, bfloat16, (ROWS, 3 * DM))
-        npd = 3 * DM
-        assert P.n_pad(npd) == npd
-        pair = 2 * D.M * npd * 2
-        for g in range(ROWS // (2 * D.M)):
-            sub = xrt.bo(self.qkv_bo, pair, g * pair)
-            self.chunk_bufs[("c", "qkv", npd, g, 1)] = (
-                sub,
-                view(sub, bfloat16, (2, D.M, npd)),
-            )
-        self.enc_attn = EncoderAttention(build_dir, self.dev)
-        self.attn_out = view(self.enc_attn.out, bfloat16, (ROWS, DM))
+        self.encoder = EncoderLayers(build_dir, weights)
         self.xkv_f = np.zeros((ROWS, XKV), np.float32)
         self.xkvb = [self.kv_bo("a") for _ in range(DEC_LAYERS)]
         self.skvb = [self.kv_bo("a") for _ in range(DEC_LAYERS)]
         # host copies of the decoder's self K | V, whose last KV block the
         # device's records are rewritten from at every token
         self.skv = np.zeros((DEC_LAYERS, MAX_TOKENS, 2, HEADS, DH), bfloat16)
-        self.warm("0.fc1")
+        self.warm("d0.fc1")
 
     # ---- shared pieces ----
 
@@ -291,78 +238,18 @@ class WhisperNpu(Engine):
                 self.kv_write(k, v, (i * g.kv_heads + h) * DH, t, g, p["m"][h, b0])
                 p["bo"].sync(TO, nb * rec, (h * nblk + b0) * rec)
 
-    def _pair_start(self, site, u):
-        """site's GEMM on the chunk pair u (chunks 2u, 2u + 1), one dispatch."""
-        return [self.gemm_start(site, c) for c in (2 * u, 2 * u + 1)]
-
-    def _enc_layer(self, L, x, last):
-        """Layer L from its q | k | v in self.qkv, then the next layer's qkv
-        GEMM (or, after the last, the cross K/V GEMM) on each chunk pair as
-        soon as its rows are done.
-
-        The q bias is added on the host and the attention runs once over all
-        rows. The device runs the GEMMs in the order they are queued, so the
-        host waits on the oldest, does the work it enables and queues what
-        follows: one pair's host work overlaps the other pairs' GEMMs."""
-        ly, chunks = self.enc[L], self.chunks
-        qkv = self.qkv
-        self.qkv_bo.sync(FROM)
-        H.head_post(
-            qkv, ROWS, 0, HEADS, DH, ly["q"], None, EPS, None, 1.0, qkv, DH, 3 * DM
-        )
-        self.qkv_bo.sync(TO)
-        self.enc_attn.start(self.qkv_bo)
-        self.enc_attn.wait()
-        fifo = deque()
-        for u in range(len(chunks) // 2):
-            for c in (2 * u, 2 * u + 1):
-                r0, t = chunks[c]
-                a = self.a_chunk(DM, c)
-                H.tile_a(H.bf16_to_f32(self.attn_out[r0:], t, DM), a[1], D.TM, D.TK)
-            a[0].sync(TO)
-            fifo.append(("o", u, self._pair_start(f"{L}.o", u)))
-        while fifo:
-            op, u, pend = fifo.popleft()
-            for i, p in enumerate(pend):
-                c = 2 * u + i
-                r0, t = chunks[c]
-                rows = x[r0 : r0 + t]
-                if op == "o":
-                    self._add(rows, p, t, ly["o"])
-                    self._ln(rows, ly["ln2"], DM, c)
-                elif op == "fc1":
-                    self._gelu(p, t, ly["fc1"], c)
-                elif op == "fc2":
-                    self._add(rows, p, t, ly["fc2"])
-                    ln = self.ln_post if last else self.enc[L + 1]["ln1"]
-                    self._ln(rows, ln, DM, c)
-                elif op == "qkv":
-                    self.gemm_wait(p, t)
-                else:
-                    out = self.gemm_wait(p, t)
-                    self.xkv_f[r0 : r0 + t] = H.bf16_to_f32(out, t, XKV)
-            follow = {
-                "o": ("fc1", f"{L}.fc1"),
-                "fc1": ("fc2", f"{L}.fc2"),
-                "fc2": ("xkv", "xkv") if last else ("qkv", f"{L + 1}.qkv"),
-            }.get(op)
-            if follow:
-                fifo.append((follow[0], u, self._pair_start(follow[1], u)))
-
     def encode(self, x0):
         """x0 float32 [1500, 1280] (front) through the encoder, into the
         decoder's cross KV records."""
-        self.chunks = self.chunk_rows(ROWS)
-        x = np.zeros((ROWS, DM), np.float32)
-        x[:N_CTX] = x0
+        x = self.encoder.run(x0)
+        chunks = self.chunk_rows(ROWS)
         pend = []
-        for c, (r0, t) in enumerate(self.chunks):
-            self._ln(x[r0 : r0 + t], self.enc[0]["ln1"], DM, c)
-            pend.append(self.gemm_start("0.qkv", c))  # pairs start with their second
-        for c, (r0, t) in enumerate(self.chunks):
-            self.gemm_wait(pend[c], t)
-        for L in range(ENC_LAYERS):
-            self._enc_layer(L, x, L == ENC_LAYERS - 1)
+        for c, (r0, t) in enumerate(chunks):
+            self._ln(x[r0 : r0 + t], self.ln_post, DM, c)
+            pend.append(self.gemm_start("xkv", c))
+        for c, (r0, t) in enumerate(chunks):
+            out = self.gemm_wait(pend[c], t)
+            self.xkv_f[r0 : r0 + t] = H.bf16_to_f32(out, t, XKV)
         xkv = (self.xkv_f[:N_CTX] + self.xkv_bias).astype(bfloat16)
         self.xkv = xkv.reshape(N_CTX, DEC_LAYERS, 2, DM)
         for L in range(DEC_LAYERS):

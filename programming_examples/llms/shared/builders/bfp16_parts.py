@@ -36,11 +36,13 @@ PS = (
 )  # the same as 16-bit slots (operands written by kernels through bf16 buffers)
 
 
-def rmsp_fits(emb):
-    """Whether emit_rmsp keeps a core's 8 rows whole in L1: the norm weights, 8 bf16 rows, their packed bfp16, the
-    f32 sums of squares and the encoding's staging (29 B per column and 1 KB). Otherwise it takes them in chunks.
+def rmsp_fits(emb, layer_norm=False):
+    """Whether emit_rmsp keeps a core's 8 rows whole in L1: the norm weights (and a LayerNorm's bias), 8 bf16 rows,
+    their packed bfp16, the f32 sums of squares and the encoding's staging (29 B per column and 1 KB). Otherwise it
+    takes them in chunks.
     """
-    return emb * 2 + emb * 2 + 8 * emb * 2 + emb // 64 * 8 * 72 + 1024 <= bg.L1_BYTES
+    w = emb * 2 * (1 + layer_norm)
+    return w + emb * 2 + 8 * emb * 2 + emb // 64 * 8 * 72 + 1024 <= bg.L1_BYTES
 
 
 def rmsp_supports(emb):
@@ -241,9 +243,10 @@ def swiglu_epilogue(swiglu):
     return epi
 
 
-def emit_pack(A, P, M, K, kc=256, prefix="pk"):
+def emit_pack(A, P, M, K, kc=256, prefix="pk", bias=None, gelu=False):
     """P = packed bfp16 A of the bf16 [M][K] A (the GEMM's [M/64][K/64][4 x 1152 B] layout). Column x takes the
-    64-row tile j * 8 + x, kc columns at a time; core y packs its 16 rows into 1152 B per K tile.
+    64-row tile j * 8 + x, kc columns at a time; core y packs its 16 rows into 1152 B per K tile. bias (bf16 [K]) is
+    added to every row first, then with gelu the tanh-approximate GELU (air.api ops.gelu) applied.
     """
     assert M % 512 == 0 and K % kc == 0 and kc % 64 == 0
     KT, nkt, S = K // 64, kc // 64, 1152
@@ -252,6 +255,9 @@ def emit_pack(A, P, M, K, kc=256, prefix="pk"):
     )
     toc = air.channel(prefix + "ToCore", size=[8, 4])
     fromc = air.channel(prefix + "FromCore", size=[8, 4])
+    if bias is not None:
+        bl3 = air.channel(prefix + "BL3", size=[8])
+        btoc = air.channel(prefix + "BToCore", size=[8, 1], broadcast_shape=[8, 4])
     with air.segment(name=prefix + "_seg") as seg:
 
         @seg.body
@@ -260,6 +266,16 @@ def emit_pack(A, P, M, K, kc=256, prefix="pk"):
                 air.alloc([64, kc], bf16, scope=seg.private(), column=x)
                 for x in range(8)
             ]
+            if bias is not None:
+                l2b = [
+                    air.alloc([K], bf16, scope=seg.private(), column=x)
+                    for x in range(8)
+                ]
+                for x in range(8):
+                    bl3.put(bias, indices=[x])
+                for x in range(8):
+                    bl3.get(l2b[x], indices=[x])
+                    btoc.put(l2b[x], indices=[x, 0])
             l2out = [
                 air.alloc([nkt, 4, S], i8, scope=seg.private(), column=x)
                 for x in range(8)
@@ -291,11 +307,20 @@ def emit_pack(A, P, M, K, kc=256, prefix="pk"):
                 def _(tx, ty):
                     p = h.private()
                     stage = air.alloc([16 * 64], bf16, scope=p)
+                    if bias is not None:
+                        b1 = air.alloc([K], bf16, scope=p, vector=32)
+                        btoc.get(b1, indices=[tx, ty])
                     for j in air.sequential(M // 512):
                         for c in air.sequential(K // kc):
-                            t_in = air.alloc([16, kc], bf16, scope=p)
+                            t_in = air.alloc([16, kc], bf16, scope=p, vector=32)
                             t_out = air.alloc([nkt * S], i8, scope=p)
                             toc.get(t_in, indices=[tx, ty])
+                            if bias is not None or gelu:
+                                for r in air.sequential(16):
+                                    v = t_in[r, :]
+                                    if bias is not None:
+                                        v = v + b1[c * kc : c * kc + kc]
+                                    t_in[r, :] = ops.gelu(v) if gelu else v
                             # tiles in [kt][k1][m1] order, a tile's rows m0 and columns k0 from row m1 * 8 + m0
                             tiles = t_in.reshape(2, 8, nkt, 8, 8).transpose(
                                 2, 3, 0, 1, 4
@@ -310,13 +335,14 @@ def emit_pack(A, P, M, K, kc=256, prefix="pk"):
                             fromc.put(t_out, indices=[tx, ty])
 
 
-def _emit_sum_squares(rows, r, sq, ms, K):
-    """ms = the f32 sum of squares of row r of the bf16 rows ([n][K]): the squares of its two halves added into sq,
-    then sq folded in half while each half stays a whole number of vectors and at least 64 wide, then reduced.
+def _emit_sum_squares(rows, r, sq, ms, K, square=True):
+    """ms = the f32 sum of squares of row r of the bf16 rows ([n][K]) (with square False, the sum): the squares of
+    its two halves added into sq, then sq folded in half while each half stays a whole number of vectors and at
+    least 64 wide, then reduced.
     """
     lo = ops.cast(rows[r, 0 : K // 2], f32)
     hi = ops.cast(rows[r, K // 2 : K], f32)
-    sq[:] = lo * lo + hi * hi
+    sq[:] = lo * lo + hi * hi if square else lo + hi
     n = K // 2
     while n % 32 == 0 and n // 2 >= 64:
         n //= 2
@@ -414,16 +440,20 @@ def emit_head_fix(X, Y, PRM, M, heads, hd, op, eps=1e-6, prefix="hf"):
                             fromc.put(t, indices=[tx, ty])
 
 
-def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5):
+def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5, layer_norm=False):
     """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X: the mean square in f32, then bf16(bf16(x * rstd) * w)
     with rstd = bf16(1 / sqrt(ms + eps)), as the weighted_rms_norm example. Column x takes the 64-row tile j * 8 + x
     in two halves h; core y gets the 8 rows y * 16 + h * 8 .. (its A rows m2 = y, m1 = h) and packs them in [kt][k1]
     order, and the memtile scatters its 72 B slots into the A layout. Rows too wide for a core's L1 go through
-    _emit_rmsp_chunked.
+    _emit_rmsp_chunked. layer_norm: LayerNorm instead, W [2 K] its weight then its bias: x = bf16(x - mean) (the
+    mean in f32), then bf16(bf16(x * rstd) * w) + b.
     """
-    if not rmsp_fits(K):
-        assert rmsp_supports(K), f"RMSNorm + pack: no layout for K = {K}"
+    if not rmsp_fits(K, layer_norm):
+        assert (
+            rmsp_supports(K) and not layer_norm
+        ), f"RMSNorm + pack: no layout for K = {K}"
         return _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type, eps)
+    KW = 2 * K if layer_norm else K
     KT, S = K // 64, 72
     ct = {"channel_type": l3_type} if l3_type else {}
     inl3 = air.channel(prefix + "InL3", size=[8], **ct)
@@ -448,7 +478,7 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5):
                 for x in range(8)
             ]
             l2w = [
-                air.alloc([K], bf16, scope=seg.private(), column=x) for x in range(8)
+                air.alloc([KW], bf16, scope=seg.private(), column=x) for x in range(8)
             ]
             # DDR side (one transfer per tile and direction)
             for x in range(8):
@@ -483,7 +513,7 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5):
                 @h.body
                 def _(tx, ty):
                     p = h.private()
-                    w1 = air.alloc([K], bf16, scope=p, vector=32)
+                    w1 = air.alloc([KW], bf16, scope=p, vector=32)
                     wtoc.get(w1, indices=[tx, ty])
                     sq = air.alloc([K // 2], f32, scope=p, vector=16)
                     ms = air.alloc([1], f32, scope=p)
@@ -496,11 +526,21 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5):
                             toc.get(t_in, indices=[tx, ty])
                             x = t_in.view_as(bf16, [8, K], vector=32)
                             for r in air.sequential(8):
+                                if layer_norm:
+                                    _emit_sum_squares(x, r, sq, ms, K, square=False)
+                                    x[r, :] = ops.cast(
+                                        ops.cast(x[r, :], f32) - ms[:] * (1.0 / K), bf16
+                                    )
                                 _emit_sum_squares(x, r, sq, ms, K)
                                 rstd[:] = ops.cast(
                                     ops.rsqrt(ms[:] * (1.0 / K) + eps), bf16
                                 )
-                                x[r, :] = x[r, :] * rstd[:] * w1[:]
+                                if layer_norm:
+                                    x[r, :] = (
+                                        x[r, :] * rstd[:] * w1[0:K] + w1[K : 2 * K]
+                                    )
+                                else:
+                                    x[r, :] = x[r, :] * rstd[:] * w1[:]
                             rows = t_in.view_as(bf16, [8, KT * 8, 8])
                             blocks = t_out.view_as(bfp16ebs8, [KT * 8])
                             for kt in air.sequential(KT):

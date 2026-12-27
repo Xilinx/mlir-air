@@ -4,7 +4,7 @@
 """RMSNorm + QKV projection + RoPE with a bfp16 GEMM, writing flash attention's packed operands: one air.api kernel
 of 5 launches (6 with a fix-up of the heads).
 
-  1. RMSNorm(x) * attn_norm, packed            -> px, the GEMM's bfp16 A
+  1. RMSNorm(x) * attn_norm (or LayerNorm), packed -> px, the GEMM's bfp16 A
   2. GEMM   px x [wq | wk | wv]                 -> qkv [S][NQ + 2 NKV] bf16 (N rounded up to a GEMM column group)
      with a fix-up of its heads into qkf: qwen3's QK-norm (Q and K) or qwen2's QKV bias (all), from prm
   3. RoPE Q (x log2e / sqrt(hd))                -> qp  [head][q block][PS], flash attention's packed A
@@ -48,9 +48,14 @@ class Shapes:
     fix "norm" (QK-norm of the Q and K heads) or "bias" (bias of every head) as emit_head_fix, or None.
     """
 
-    def __init__(self, seq, emb, n_heads, n_kv, hd, fix=None, eps=1e-5):
+    def __init__(
+        self, seq, emb, n_heads, n_kv, hd, fix=None, eps=1e-5, layer_norm=False
+    ):
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
-        self.eps = eps  # the RMSNorm's
+        self.eps = eps  # the norm's
+        self.layer_norm = (
+            layer_norm  # LayerNorm (attn_norm its weight then bias) instead of RMSNorm
+        )
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
         self.N = -(-(self.NQ + 2 * self.NKV) // 1024) * 1024  # zero columns past V
         assert fix in (None, "norm", "bias")
@@ -80,7 +85,7 @@ def tensors(sh):
     S, E, g = sh.S, sh.E, sh.g
     return SimpleNamespace(
         x=air.tensor([S, E], bf16, name="x"),
-        attn_norm=air.tensor([E], bf16, name="attn_norm"),
+        attn_norm=air.tensor([E * (1 + sh.layer_norm)], bf16, name="attn_norm"),
         wqkv=air.tensor([g.gn, g.hn, g.kt * g.b_tile], i8, name="wqkv"),
         lut_q=air.tensor([S * sh.NQ], bf16, name="lut_q"),
         lut_k=air.tensor([S * sh.NKV], bf16, name="lut_k"),
@@ -99,7 +104,16 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp", eps=sh.eps)
+        emit_rmsp(
+            t.x,
+            t.attn_norm,
+            t.px,
+            S,
+            E,
+            prefix="arp",
+            eps=sh.eps,
+            layer_norm=sh.layer_norm,
+        )
 
     pxv = t.px.reshape(S // 64, g.kt, g.a_strip)
     cv = t.qkv.reshape(g.gm, g.hm * g.tm, g.gn, g.hn, g.tn)

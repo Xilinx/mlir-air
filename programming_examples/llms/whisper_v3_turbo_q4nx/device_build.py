@@ -1,6 +1,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Build the fused prefill device and the encoder's attention ELF:
+"""Build the fused prefill device and the encoder layer kernel:
 python3 device_build.py BUILD_DIR [-j N]."""
 
 import sys
@@ -16,7 +16,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 from air_examples.llms.shared.fused_prefill.build import main  # noqa: E402
 
 if __name__ == "__main__":
-    from air_examples.llms.whisper_v3_turbo_q4nx import whisper_attn
+    from air_examples.llms.whisper_v3_turbo_q4nx import whisper_encoder
 
     main("air_examples.llms.whisper_v3_turbo_q4nx.whisper_spec", sys.argv[1:])
-    whisper_attn.build(sys.argv[1])
+    whisper_encoder.build(sys.argv[1])
