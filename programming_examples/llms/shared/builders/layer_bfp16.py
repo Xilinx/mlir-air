@@ -30,6 +30,9 @@ from air_examples.llms.shared.builders import (  # noqa: E402
 )
 from air_examples.llms.shared.builders.bfp16_parts import PS, externs  # noqa: E402
 
+ARGS = (
+    "x attn_norm wqkv lut_q lut_k px qkv qp kvb kvp pa wo ffn_norm wgu0 wgu1 wd proj res1 pn ps down out prm qkf"
+).split()
 # argument indices (see the module docstring)
 STATIC = {1, 2, 3, 4, 11, 12, 13, 14, 15}  # weights, norms, RoPE tables
 INTER = {5, 6, 7, 8, 9, 10, 16, 17, 18, 19, 20, 21}

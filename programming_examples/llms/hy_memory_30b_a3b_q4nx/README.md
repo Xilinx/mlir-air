@@ -128,6 +128,15 @@ NPU2 (Strix Halo), NPU otherwise idle.
 Decode: `make profile` (20 tokens at a fixed context). Prefill: `make
 profile-prefill`, the experts resident.
 
+Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
+q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
+over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the fused
+prefill device. `prefill.py --resident` (the prefill alone), Strix Halo,
+interleaved: 2048 tokens 2.48 s against 2.98 s with the 128-row chunks, 1536
+tokens 2.17 s against 2.32 s. Shorter prompts keep the chunks: the per-layer
+switches between the two hardware contexts cost more than the kernel saves
+there.
+
 ## Prerequisites
 
 - NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install

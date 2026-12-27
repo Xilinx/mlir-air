@@ -70,6 +70,20 @@ def merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv):
     rl[:] = rl[:] * inv[:]
 
 
+def q_order(n_heads, n_kv, hd):
+    """The q heads in the order qp and pa hold them: at head dim 128 each segment instance u's heads together (head
+    (u*G + g)*gqa + j of qp is q head (g*H + u)*gqa + j, of kv head g*H + u), so that its reads of qp stride by gqa
+    heads, not H*gqa (at 2048 rows and GQA 8 that stride is past a shim buffer descriptor's); None (the heads in
+    order) at head dim 64."""
+    if hd == 64:
+        return None
+    H, gqa = 2, n_heads // n_kv
+    G = n_kv // H
+    return [
+        (g * H + u) * gqa + j for u in range(H) for g in range(G) for j in range(gqa)
+    ]
+
+
 def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs)."""
     lq = lk = seq
@@ -91,7 +105,8 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
     #   head dim 64, GQA 4: both instances see every kv head, heads g * H * NJ + u * NJ + j (two each);
     #   head dim 64, MHA: the instances split the kv heads (kv head g * H + u), one q head each;
     #   head dim 128 (any GQA): the instances split the kv heads and a core computes one q head per step: step
-    #   j * G + g is q head (g * H + u) * gqa + j of kv head g * H + u (G = n_kv / H), its K|V read once per step.
+    #   j * G + g is q head (g * H + u) * gqa + j of kv head g * H + u (G = n_kv / H), its K|V read once per step;
+    #   qp and pa hold the q heads in q_order.
     if HB == 1:
         assert n_heads in (n_kv, 2 * H * n_kv), (
             f"flash attention supports MHA and GQA {2 * H}, got {n_heads} q heads "
@@ -143,10 +158,10 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                         :, u : u + 1, :, :, x : x + 1, :
                     ].transpose(0, 1, 3, 2, 4, 5)
                 else:
-                    # heads (g*H + u)*gqa + j, q block lx*NQ + x, walked (j, g, lx)
-                    q_u = qp.reshape(G, H, gqa, NLX, NQ, QW)[
-                        :, u : u + 1, :, :, x : x + 1, :
-                    ].transpose(2, 0, 1, 3, 4, 5)
+                    # instance u's heads (q_order), q block lx*NQ + x, walked (j, g, lx)
+                    q_u = qp.reshape(H, G, gqa, NLX, NQ, QW)[
+                        u : u + 1, :, :, :, x : x + 1, :
+                    ].transpose(2, 1, 0, 3, 4, 5)
                 qin[x].put(q_u, indices=[u])
             for s in range(NS):
                 ss = (
@@ -404,10 +419,10 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                         :, x : x + 1, :, u : u + 1, :
                     ].transpose(2, 0, 1, 3, 4)
                 else:
-                    # [q block lx*NQ + x][head (g*H + u)*gqa + j][half][4608 B]: (j, g, lx)
-                    pa_u = pa.reshape(NLX, NQ, G, H, gqa, HB * 4608)[
-                        :, x : x + 1, :, u : u + 1, :, :
-                    ].transpose(4, 2, 0, 1, 3, 5)
+                    # [q block lx*NQ + x][head (u*G + g)*gqa + j (q_order)][half][4608 B]: (j, g, lx)
+                    pa_u = pa.reshape(NLX, NQ, H, G, gqa, HB * 4608)[
+                        :, x : x + 1, u : u + 1, :, :, :
+                    ].transpose(4, 3, 0, 1, 2, 5)
                 gpout[x].get(pa_u, indices=[u])
 
 

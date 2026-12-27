@@ -14,6 +14,12 @@ The GEMMs read the bundle's Q4_K blocks: the dense ones from this engine's
 copy, the experts from a buffer laid out as the decode's WE, plus the shared
 slot.
 
+A prompt of 1025 to 2048 tokens runs each layer's attention half (input
+norm, q | k | v, q / k norm, RoPE, attention, o) over the whole prompt in one
+dispatch of the bfp16 kernel instead (shared/fused_prefill/attn_o.py; its
+weights dequantized and packed on the first such prompt), the MoE on this
+device as above.
+
 prefill(ids) keeps each layer's K and V for the decode.
 """
 
@@ -96,6 +102,23 @@ class HyPrefill(Engine):
         self.sn = np.ascontiguousarray(np.sin(ang), np.float32)
         self.times = {}
         self._load(we)
+        from air_examples.llms.shared.fused_prefill.attn_o import AttnO
+
+        self.attn_o = AttnO(
+            Path(build_dir) / "attn_o_bfp16",
+            S.D_MODEL,
+            W.NQ,
+            W.NKV,
+            W.DH,
+            W.EPS,
+            W.THETA,
+            lambda j: (w.norms(self.layers[j])[0], *w.attn(self.layers[j])),
+        )
+
+    def suspend(self):
+        """The engine's contexts and the attention kernel's released (weights stay on the device)."""
+        super().suspend()
+        self.attn_o.suspend()
 
     # ---- weights ----
 
@@ -187,9 +210,16 @@ class HyPrefill(Engine):
         x = np.ascontiguousarray(self.w.embed(ids), np.float32)
         chunks = self.chunk_rows(n)
         self.kv = {}
+        whole = self.attn_o.bucket(n) is not None
         for j in range(len(self.layers)):
-            pend = self._attn_all(j, x, chunks)
-            self._moe(j, x, pend, chunks)
+            if whole:  # the attention half over the whole prompt in one dispatch
+                t0 = time.perf_counter()
+                x += self.attn_o.run(j, x)
+                self.kv[j] = None  # attn_o.kv(j)
+                self._t("attn_o", t0)
+                self._moe(j, x, None, chunks)
+            else:
+                self._moe(j, x, self._attn_all(j, x, chunks), chunks)
         self.n = n
         return x
 
@@ -197,7 +227,10 @@ class HyPrefill(Engine):
         """Per layer (K, V) [n, NKV * DH]: K normed and roped, V raw; one
         layer's rows joined at a time."""
         for j in range(len(self.layers)):
-            yield np.concatenate(self.kv[j][0]), np.concatenate(self.kv[j][1])
+            if self.kv[j] is None:
+                yield self.attn_o.kv(j)
+            else:
+                yield np.concatenate(self.kv[j][0]), np.concatenate(self.kv[j][1])
 
     def _attn_all(self, j, x, chunks):
         kvb = self.kvb[j]
@@ -275,8 +308,8 @@ class HyPrefill(Engine):
     # ---- MoE ----
 
     def _moe(self, j, x, pend, chunks):
-        """The attention's residual add, then the MoE, in place on x."""
-        for c, (r0, t) in enumerate(chunks):
+        """The attention's residual add (of pend's o GEMMs; none when it is done), then the MoE, in place on x."""
+        for c, (r0, t) in enumerate(chunks if pend else []):
             o = self.gemm_wait(pend[c], t)
             t0 = time.perf_counter()
             H.add_rms_tile(x[r0 : r0 + t], o, t, None, W.EPS, None, None, D.TM, D.TK)

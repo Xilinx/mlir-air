@@ -49,20 +49,15 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
 )
 
 
-class Shapes:
-    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size `hidden`. The kernel runs the FFN
-    at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
-    SiLU(0) * 0 adds nothing."""
+class OShapes:
+    """The O GEMM of a layer with sequence S and embedding E: its A the attention output of width q_dim (E if
+    None), its C [S][E]."""
 
-    def __init__(self, seq, emb, hidden, q_dim=None, eps=1e-5):
-        self.S, self.E, self.hidden = seq, emb, hidden
-        self.eps = eps  # the FFN RMSNorm's
+    def __init__(self, seq, emb, q_dim=None):
+        self.S, self.E = seq, emb
         self.Q = Q = q_dim or emb  # the O GEMM's K: the attention output's width
-        self.H = H = -(-hidden // 2048) * 2048
-        assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0 and hidden % 64 == 0
-        assert rmsp_supports(emb)
-        # the widest C tile whose 8-column herd row divides E and whose B slice the memtile holds at K = Q, for O
-        # (tm 64) and down (128 x 64 first)
+        assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0
+        # the widest C tile whose 8-column herd row divides E and whose B slice the memtile holds at K = Q (tm 64)
         o_tns = [tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0]
         assert o_tns, f"O GEMM: no C tile's herd row divides E = {emb}"
         self.o = fitting(lambda tn: bg.Config(seq, Q, emb, tm=64, tn=tn, nch=3), o_tns)
@@ -75,6 +70,21 @@ class Shapes:
             p: bg.Config(seq, Q, p * 8 * o_tn, tm=64, tn=o_tn, nch=3)
             for p in set(self.o_parts)
         }
+        self.tiles = {(64, o_tn)}
+
+
+class Shapes(OShapes):
+    """The four GEMMs of a layer with sequence S, embedding E and FFN hidden size `hidden`. The kernel runs the FFN
+    at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
+    SiLU(0) * 0 adds nothing."""
+
+    def __init__(self, seq, emb, hidden, q_dim=None, eps=1e-5):
+        super().__init__(seq, emb, q_dim)
+        self.hidden = hidden
+        self.eps = eps  # the FFN RMSNorm's
+        self.H = H = -(-hidden // 2048) * 2048
+        assert hidden % 64 == 0 and rmsp_supports(emb)
+        # down's C tile: 128 x 64 first
         d_tm, d_tn = next(
             (tm, tn)
             for tm, tn in ((128, 64), (64, 112), (64, 96), (64, 64))
@@ -115,7 +125,7 @@ class Shapes:
         ), f"down GEMM: {self.dfull.gm} row groups need more than 16 passes"
         self.d = bg.Config(seq, H, emb // self.nd, tm=d_tm, tn=d_tn, order="s")
         # the C tiles of its GEMMs; down's A is bf16 (O's and gate|up's are i8): a symbol of its own
-        self.tiles = {(64, o_tn), (64, 128), (d_tm, d_tn, "_dn")}
+        self.tiles |= {(64, 128), (d_tm, d_tn, "_dn")}
 
 
 def tensors(sh, packed_attn=False):
@@ -149,34 +159,16 @@ def tensors(sh, packed_attn=False):
     return t
 
 
-def bodies(launch, sh, t, k):
-    """Register the launch bodies on `launch`: tensors t (as `tensors`; the pack launch only when t.attn is set),
-    kernels k (bfp16_parts.externs)."""
-    S, E, H = sh.S, sh.E, sh.H
-    o, d = sh.o, sh.d
+def _a_rows(P, cfg):
+    Pv = P.reshape(cfg.M // cfg.tm, cfg.kt, cfg.a_strip)
+    return lambda r: Pv[r : r + 1, :, :]
 
-    def a_rows(P, cfg):
-        Pv = P.reshape(cfg.M // cfg.tm, cfg.kt, cfg.a_strip)
-        return lambda r: Pv[r : r + 1, :, :]
 
-    def add(a, b, dst, out_2d, name):
-        n = S * E
-        _emit_add(
-            a,
-            b,
-            dst,
-            n,
-            E,
-            n // 8,
-            bf16,
-            16,
-            8,
-            1,
-            out_2d,
-            name + "_seg",
-            name + "_herd",
-        )
-
+def o_bodies(launch, sh, t, k):
+    """Register the O projection's launch bodies on `launch` (the pack launch only when t.attn is set): tensors t
+    (attn, pa, wo, proj as `tensors`), kernels k (bfp16_parts.externs); sh an OShapes.
+    """
+    S, o = sh.S, sh.o
     if t.attn is not None:
 
         @launch.body
@@ -197,7 +189,7 @@ def bodies(launch, sh, t, k):
                 t.proj,
                 k.mm if o.tn == 128 else k.gemm(o.tm, o.tn),
                 prefix=f"o{q}" if len(sh.o_parts) > 1 else "o",
-                a_row=a_rows(t.pa, o),
+                a_row=_a_rows(t.pa, o),
                 c_pass=lambda g, x, r: pv[
                     r : r + 1, :, g0 + g : g0 + g + 1, x : x + 1, :
                 ],
@@ -207,6 +199,33 @@ def bodies(launch, sh, t, k):
 
     for q in range(len(sh.o_parts)):
         launch.body(o_gemm(q))
+
+
+def bodies(launch, sh, t, k):
+    """Register the launch bodies on `launch`: tensors t (as `tensors`; the pack launch only when t.attn is set),
+    kernels k (bfp16_parts.externs)."""
+    S, E, H = sh.S, sh.E, sh.H
+    d = sh.d
+
+    def add(a, b, dst, out_2d, name):
+        n = S * E
+        _emit_add(
+            a,
+            b,
+            dst,
+            n,
+            E,
+            n // 8,
+            bf16,
+            16,
+            8,
+            1,
+            out_2d,
+            name + "_seg",
+            name + "_herd",
+        )
+
+    o_bodies(launch, sh, t, k)
 
     @launch.body
     def _():
@@ -234,7 +253,7 @@ def bodies(launch, sh, t, k):
                 t.ps,
                 k.mm,
                 prefix=f"gu{h}{q}" if len(sh.gu_parts) > 1 else f"gu{h}",
-                a_row=a_rows(t.pn, gu),
+                a_row=_a_rows(t.pn, gu),
                 c_pass=c_pass,
                 epi=swiglu_epilogue(k.swiglu),
                 c_out=PS,
@@ -298,6 +317,12 @@ def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False, q_dim=
     return launch.build(target="npu2")
 
 
+def pack_o(sh, wo):
+    """wo [Q][E] (x @ W orientation) -> the O GEMM's packed B operand (an int8 view); sh an OShapes."""
+    w = bg.pack_b(sh.o, np.asarray(wo, dtype=np.float32))
+    return w.view(np.int8).reshape(sh.o.gn, sh.o.hn, -1)
+
+
 def pack_weights(sh, wo, w_gate, w_up, w_down):
     """Host packing, once per layer: wo [E][E], w_gate / w_up [E][H], w_down [H][E] (x @ W orientation) -> the
     GEMMs' packed B operands (int8 views): wo, wgu0, wgu1 (gate and up columns interleaved per 64, half of H each),
@@ -317,7 +342,7 @@ def pack_weights(sh, wo, w_gate, w_up, w_down):
             .reshape(sh.gufull.gn, sh.gufull.hn, -1)
         )
     return (
-        bg.pack_b(sh.o, f32(wo)).view(np.int8).reshape(sh.o.gn, sh.o.hn, -1),
+        pack_o(sh, wo),
         wgu[0],
         wgu[1],
         bg.pack_b(sh.dfull, np.pad(f32(w_down), ((0, pad), (0, 0))))
