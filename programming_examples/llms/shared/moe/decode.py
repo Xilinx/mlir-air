@@ -168,6 +168,7 @@ def router_core(
     turn_loop=False,
     topk=None,
     minsize=False,
+    stack_size=None,
 ):
     """Each layer's dense weights, then its turns of experts, on the array's
     shim channels. The logits come from the router GEMV core's shared L1, or
@@ -177,14 +178,20 @@ def router_core(
     the layers j of the wave that read the slice (under runtime loops), or
     None for always: a layer kind with fewer units skips the slice its phases
     do not read. `turn_loop`: the turns as one runtime loop (one copy of
-    their DMA issue code, for a core short of program memory). `topk(lg, idx,
-    sc, a, b)` picks the experts; by default router.router_topk_at, rounding
-    downward, built for size with `minsize`."""
+    their DMA issue code, for a core short of program memory). `topk(p)`
+    returns the picker `pick(lg, idx, sc, a, b)` on scratch it allocates in
+    p; by default router.router_topk_at, built for size with `minsize`. The
+    core rounds downward; `stack_size` as air.herd's."""
     # the GLU core signals once between turns; the looped turns wait t times
     assert not turn_loop or turns <= 2, "turn_loop takes at most two turns"
     logits, scores, turn_go = l1
-    rounding = None if topk else "downward"
-    with herd("router", at, params=[ebase, lbase], rounding_mode=rounding) as h:
+    with herd(
+        "router",
+        at,
+        params=[ebase, lbase],
+        rounding_mode="downward",
+        stack_size=stack_size,
+    ) as h:
 
         @h.body
         def _(tx):
@@ -200,7 +207,7 @@ def router_core(
                     R.router_topk_at(lg, idx, sc, scratch, a, b, minsize)
 
             else:
-                pick = topk
+                pick = topk(p)
             fill = logit_src(p) if logit_src else None
             for j in wave_loop(pw):
                 R.router_slot(idx, 8, lbase, j)
