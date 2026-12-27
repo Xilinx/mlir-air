@@ -11,12 +11,17 @@ of test_layer_bfp16.py.
 import importlib.util
 import os
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
 from ml_dtypes import bfloat16
 
-# test_layer_bfp16 registers air_examples and puts llama32_1b on sys.path
+# programming_examples/ is reached as the air_examples package, never put on sys.path
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[2])
+]
+# the reference and helpers of test_layer_bfp16 (which puts llama32_1b on sys.path)
 _spec = importlib.util.spec_from_file_location(
     "test_layer_bfp16", Path(__file__).resolve().parent / "test_layer_bfp16.py"
 )
