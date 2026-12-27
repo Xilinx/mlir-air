@@ -112,9 +112,13 @@ class HyPrefill(Engine):
             W.DH,
             W.EPS,
             W.THETA,
-            self.max_len,
             lambda j: (w.norms(self.layers[j])[0], *w.attn(self.layers[j])),
         )
+
+    def suspend(self):
+        """The engine's contexts and the attention kernel's released (weights stay on the device)."""
+        super().suspend()
+        self.attn_o.suspend()
 
     # ---- weights ----
 

@@ -20,7 +20,8 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from . import hostops as H
-from .layer import _cwd, _sources_digest
+from ..infra.cache import bfp16_sources_digest
+from .layer import _cwd
 
 ROWS, FROM = 2048, 1024
 
@@ -32,10 +33,10 @@ if str(_LLMS / "llama32_1b") not in sys.path:
 class AttnO:
     """The attention half of the layers of a model with d-wide rows, `heads` query and `kv_heads` key / value heads
     of width dh (QK-norm, RoPE over the whole head at base theta, norms of epsilon eps), for prompts of at most
-    ROWS (and max_len) tokens. weights(L) gives layer L's (input norm, q [heads * dh][d], k, v, o
+    ROWS tokens. weights(L) gives layer L's (input norm, q [heads * dh][d], k, v, o
     [d][heads * dh], q_norm, k_norm) as the model stores them (y = W x)."""
 
-    def __init__(self, cache_dir, d, heads, kv_heads, dh, eps, theta, max_len, weights):
+    def __init__(self, cache_dir, d, heads, kv_heads, dh, eps, theta, weights):
         from air_examples.llms.shared.infra.cache import KernelCache
         from llama32_1b_prefill import _bfp16_layer, _compile_bfp16_layer
         from llama32_1b_weights import LlamaConfig
@@ -45,15 +46,22 @@ class AttnO:
         c.hidden_dim = None  # no dense FFN: attn_o_bfp16
         self.theta, self.weights = theta, weights
         self.buckets = {}  # rows -> (kernel name, shapes)
-        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        cache_dir = Path(cache_dir).resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache = KernelCache(cache_dir=str(cache_dir))
         self.cache.load_manifest()
         key = repr((d, heads, kv_heads, dh, eps))
-        digest = hashlib.sha256((key + _sources_digest()).encode()).hexdigest()[:16]
-        with _cwd(cache_dir):  # the compiler's objects and scratch go beside the cache
+        digest = hashlib.sha256((key + bfp16_sources_digest()).encode()).hexdigest()[
+            :16
+        ]
+        # the compiler's objects and scratch go beside the cache, apart for each digest: an object of other
+        # sources is never linked
+        build = cache_dir / f"build_{digest}"
+        build.mkdir(exist_ok=True)
+        with _cwd(build):
             S = ROWS
             shapes = _bfp16_layer(c, S, False, "norm")
-            if shapes and S <= max_len:
+            if shapes:
                 name = f"attn_o_bfp16_s{S}_{digest}"
                 if name not in self.cache.artifacts:
                     _compile_bfp16_layer(self.cache, c, S, "norm", name, eps)
@@ -66,6 +74,11 @@ class AttnO:
         self.x = {}
         # layer -> (its K | V blocks, rows, prompt length) of the last run
         self.kvb = {}
+
+    def suspend(self):
+        """Release the kernel's hardware context (its weights stay on the device): the decode runs faster with
+        no other context open. The next run reloads it."""
+        self.cache.unload()
 
     def bucket(self, n):
         """The rows of the kernel that runs an n-token prompt, or None (the fused prefill runs it)."""

@@ -23,6 +23,7 @@ from ml_dtypes import bfloat16
 
 from . import device as D
 from .dense import DensePrefill
+from ..infra.cache import bfp16_sources_digest as _sources_digest
 
 _LLMS = Path(__file__).resolve().parents[2]
 if str(_LLMS / "llama32_1b") not in sys.path:
@@ -68,22 +69,6 @@ def _dequant(t):
     return np.ascontiguousarray(w.T)
 
 
-def _sources_digest():
-    """A digest of the sources the layer kernel is built from (its builders, kernels and GEMM generator)."""
-    from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
-
-    h = hashlib.sha256()
-    for d in (
-        _LLMS / "shared/builders",
-        _LLMS / "shared/kernels_bfp16",
-        Path(bg.__file__).parent,
-    ):
-        for p in sorted(d.rglob("*")):
-            if p.is_file() and p.suffix in (".py", ".cc", ".h", ".s"):
-                h.update(p.name.encode() + p.read_bytes())
-    return h.hexdigest()
-
-
 @contextlib.contextmanager
 def _cwd(d):
     old = os.getcwd()
@@ -107,7 +92,8 @@ class LayerPrefill:
         e = pf.desc
         self.fix, self.config = _fix(e), _config(pf)
         self.buckets = {}  # rows -> (kernel name, shapes)
-        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        cache_dir = Path(cache_dir).resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache = KernelCache(cache_dir=str(cache_dir))
         self.cache.load_manifest()
         c = self.config
@@ -115,7 +101,11 @@ class LayerPrefill:
             (e.d, e.dh, e.heads, e.kv_heads, e.inter, self.fix, pf.eps, c.rope_dim)
         )
         digest = hashlib.sha256((key + _sources_digest()).encode()).hexdigest()[:16]
-        with _cwd(cache_dir):  # the compiler's objects and scratch go beside the cache
+        # the compiler's objects and scratch go beside the cache, apart for each digest: an object of other
+        # sources is never linked
+        build = Path(cache_dir) / f"build_{digest}"
+        build.mkdir(exist_ok=True)
+        with _cwd(build):
             for S in BUCKETS:
                 shapes = _bfp16_layer(c, S, False, self.fix)
                 if not shapes or S > pf.max_len:
