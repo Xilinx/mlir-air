@@ -486,9 +486,10 @@
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#9: refused: error: @refed_equal_trip_siblings_rolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 4 and is sent by more than one put; the c
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#0 @repeated_get: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#1 @repeated_get_l2: ok
--air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: introduced
--air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#3 @count_past_32_bits: not decided
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: ok
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#3: no function
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#4 @l3_get: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#5 @count_one_in_moving_loop: fragment
 -air-opt-shim-dma-bds=device=npu1 shim-dma-tile-sizes=0: AIRDependencyScheduleOpt/opt_shim_dma_bds_per_launch_wait_all.mlir#0: refused: error: @sentinel_two_launches: air.channel.put (iteration [0, 0]): no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_shim_dma_bds.mlir#0: refused: error: @func0: air.channel.put (iteration [0, 0, 0, 0]): no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_shim_dma_bds_outer_wrap.mlir#0 @rebalance: fragment
