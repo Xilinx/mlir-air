@@ -28,24 +28,22 @@ PEANO_FLAGS = [
 
 
 FUSED_DECODE = EXAMPLE.parents[1] / "fused_decode"
+# mvm_core builds on fused_decode's proj_core
+sys.path.insert(0, str(FUSED_DECODE))
 MOE_KERNELS = EXAMPLE.parent / "shared" / "moe" / "kernels"
 # the shared MoE kernels, for this model's experts
 MOE_FLAGS = ["-DMOE_N_EXPERTS=32", "-DMOE_TOP_K=4"]
 
 
-def compile_kernel(name, extra=(), shared=False, model=False, moe=False):
-    """kernels/<name>.cc -> ./<name>.o with Peano. shared=True builds the dense
-    kernel fused_decode/kernels/<name>.cc that the other LLMs use, for the
-    gpt-oss-20b model header; model=True builds one of ours against that
-    header; moe=True builds shared/moe/kernels/<name>.cc."""
+def compile_kernel(name, extra=(), moe=False):
+    """kernels/<name>.cc -> ./<name>.o with Peano; moe=True builds
+    shared/moe/kernels/<name>.cc."""
     peano = os.environ["PEANO_INSTALL_DIR"]
     aie_inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
     fused = FUSED_DECODE / "kernels"
-    src = (fused if shared else MOE_KERNELS if moe else KERNELS) / f"{name}.cc"
+    src = (MOE_KERNELS if moe else KERNELS) / f"{name}.cc"
     if moe:
         extra = [*MOE_FLAGS, *extra]
-    if shared or model:
-        extra = ["-DMODEL_TYPE=GPT_OSS_20B", f"-I{FUSED_DECODE / 'models'}", *extra]
     cmd = [
         f"{peano}/bin/clang++",
         *PEANO_FLAGS,

@@ -58,6 +58,7 @@ from attn_block import ROPE  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
 from rms_core import residual_add, rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
+import mvm_core  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.moe.ffn import Moe, MoeShape  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
@@ -80,7 +81,15 @@ UNIT_Q = 16 * DH + QH  # one attention unit's q, then its sinks
 NRD_LM = 394
 LM_RG = 4 * NRD_LM
 LM_ROWS = LM_RG * COLY
-ARRAY = MvmArray(row_block=g.ROW_BLOCK, block_bytes=g.BLOCK_BYTES)
+# the Q4 steps are air.api ops rounding toward -inf, as the MXFP4 kernel
+# (which never sets a mode) does
+ARRAY = MvmArray(
+    row_block=g.ROW_BLOCK,
+    block_bytes=g.BLOCK_BYTES,
+    block_dtype=mvm_core.BLOCK_DTYPE,
+    rounding_mode="downward",
+    block_scratch=mvm_core.Scratch,
+)
 SHAPE = MoeShape(
     n_experts=g.N_EXPERTS,
     top_k=g.TOP_K,
@@ -157,7 +166,7 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
         n, link_with=o, scalars=list(s)
     )  # noqa: E731
     mx_flush = ex("mxfp4_flush_hdr")
-    q_step, mx_step = ex("proj_qmm_step", [i32]), ex("mxfp4_step", [i32])
+    mx_step = ex("mxfp4_step", [i32])
     qk = ex("gpt_attn_qk_blk", [i32, i32, i32], "attn_qk.o")
     kv = ex("gpt_attn_kv_blk", [i32], "attn.o")
     fin = ex("gpt_attn_kv_fin", (), "attn.o")
@@ -521,10 +530,10 @@ def build_module(maxl, n_layers=g.N_LAYERS, lm=True, lm_rounds=NRD_LM):
                     )
 
                     # ---- MVM cores: qkv, o, gate/up, down, LM head
-                    def q4(x, wb, yacc, cb):
-                        q_step(x, cb, wb, yacc)
+                    def q4(x, wb, yacc, cb, scratch):
+                        mvm_core.q4_step(x, wb, yacc, cb, scratch)
 
-                    def mx(x, wb, yacc, cb):
+                    def mx(x, wb, yacc, cb, scratch):
                         mx_step(x, wb, yacc, cb)
 
                     def phases():
@@ -575,7 +584,7 @@ def compile_decode(maxl, n_layers, out_dir, lm=True, lm_rounds=NRD_LM):
     """Build the kernels and the full ELF in out_dir; returns (elf, kernel)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(out_dir)
-    common.compile_kernel("mvm", model=True)
+    common.compile_kernel("mvm")
     for k in ("attn", "attn_qk"):
         common.compile_kernel(k)
     backend = XRTBackend(output_format="elf", instance_name="decode", **BACKEND)
