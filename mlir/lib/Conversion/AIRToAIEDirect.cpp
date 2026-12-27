@@ -6785,6 +6785,21 @@ std::string Lowering::emit() {
             b, loc, r,
             arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1)));
     }
+    // Cores whose herd lock waits for their batch's arm; released by it.
+    SmallVector<unsigned> heldCores;
+    auto releaseHeld = [&](Value tileOfArm) {
+      for (auto it = heldCores.begin(); it != heldCores.end();) {
+        auto l = cast<AIE::LockOp>(rtpLock[*it].getDefiningOp());
+        if (tileOfArm && l.getTile() != tileOfArm) {
+          ++it;
+          continue;
+        }
+        AIEX::SetLockOp::create(
+            b, loc, rtpLock[*it],
+            arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1)));
+        it = heldCores.erase(it);
+      }
+    };
     // Run-time herd arguments first, then the locks that release the cores.
     {
       // A core that reruns: wait until it has read its previous arguments.
@@ -6830,13 +6845,25 @@ std::string Lowering::emit() {
           AIEX::NpuWriteRTPOp::create(b, loc, rtpName[ci], i, v);
         }
       }
-      Value one;
+      // A core that starts transfers waits until its batch is armed: the
+      // arm lock may hold what the core did not use of the last batch, and
+      // the core would start those on descriptors the host has not yet
+      // rewritten (as air-to-aie's, its herd lock follows the arm).
+      llvm::DenseSet<Value> issuing;
+      for (ShimTask &t : m.tasks)
+        if (t.issueId >= 0 && !t.hostIssued && issueArm.count(t.issueId))
+          issuing.insert(issueArm[t.issueId].getTile());
       for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
         if (!rtpBuf[ci])
           continue;
-        if (!one)
-          one = arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1));
-        AIEX::SetLockOp::create(b, loc, rtpLock[ci], one);
+        if (issuing.contains(
+                cast<AIE::LockOp>(rtpLock[ci].getDefiningOp()).getTile())) {
+          heldCores.push_back(ci);
+          continue;
+        }
+        AIEX::SetLockOp::create(
+            b, loc, rtpLock[ci],
+            arith::ConstantOp::create(b, loc, b.getI32IntegerAttr(1)));
       }
     }
     // The shim task queue depth: tasks in flight per channel.
@@ -6907,6 +6934,7 @@ std::string Lowering::emit() {
                                          c(0x1F00), nullptr, nullptr, nullptr);
         }
         AIEX::SetLockOp::create(b, loc, lock->getResult(0), c(ts.size()));
+        releaseHeld(cast<AIE::LockOp>(lock).getTile());
         outstanding[lock] = std::move(ts);
         ts.clear();
       }
@@ -7235,6 +7263,7 @@ std::string Lowering::emit() {
     }
     // Drains finish before the sequence ends; every task is freed.
     flush();
+    releaseHeld(Value());
     for (ShimTask &t : m.tasks) {
       auto &q = inFlight[channelOf(t)];
       while (!q.empty()) {
