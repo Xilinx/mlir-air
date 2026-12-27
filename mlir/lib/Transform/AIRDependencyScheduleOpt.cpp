@@ -1297,6 +1297,140 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
           return failure();
     }
 
+    // The merged herd starts after the dependencies it keeps, before any
+    // body runs. A dependency of a later herd (an L2 put loop feeding an
+    // earlier herd, say) would then delay the earlier bodies too, which may
+    // be what it waits for. So a dependency is kept only if a herd waiting
+    // for it uses one of its buffers or channels, or one of the ops it waits
+    // for does (up to another kept dependency or a herd to merge); one kept
+    // may then not move data through a channel of a herd that did not wait
+    // for it. The others only carry order to the herds' consumers after the
+    // last herd, which wait for them instead.
+    unsigned numHerds = herdsWithSameName.size();
+    SmallVector<DenseSet<Value>> buffersOf(numHerds);
+    SmallVector<llvm::StringSet<>> channelsOf(numHerds);
+    for (auto [i, h] : llvm::enumerate(herdsWithSameName)) {
+      for (Value v : h.getKernelOperands())
+        if (isa<MemRefType>(v.getType()))
+          buffersOf[i].insert(bufferOf(v));
+      h.walk([&](air::ChannelInterface c) {
+        channelsOf[i].insert(c.getChanName());
+      });
+    }
+    // Whether `op` uses a buffer of a herd in `herds`, or a channel of one
+    // in `herds` (`channelsOnly`: only channels count).
+    auto usesResourceOf = [&](Operation *op, const llvm::SmallBitVector &herds,
+                              bool channelsOnly) {
+      return op
+          ->walk([&](Operation *o) {
+            for (unsigned i : herds.set_bits()) {
+              if (auto c = dyn_cast<air::ChannelInterface>(o))
+                if (channelsOf[i].contains(c.getChanName()))
+                  return WalkResult::interrupt();
+              if (channelsOnly)
+                continue;
+              for (Value v : o->getOperands()) {
+                if (!isa<MemRefType>(v.getType()))
+                  continue;
+                Value buf = bufferOf(v);
+                if (!buf || buffersOf[i].contains(buf) ||
+                    buffersOf[i].contains(Value()))
+                  return WalkResult::interrupt();
+              }
+            }
+            return WalkResult::advance();
+          })
+          .wasInterrupted();
+    };
+    llvm::DenseMap<Value, llvm::SmallBitVector> waiters;
+    for (auto [i, h] : llvm::enumerate(herdsWithSameName))
+      for (Value dep : h.getAsyncDependencies())
+        if (!tokenToHerdIdx.count(dep)) {
+          auto [it, fresh] =
+              waiters.try_emplace(dep, llvm::SmallBitVector(numHerds));
+          it->second.set(i);
+        }
+    DenseSet<Value> kept;
+    for (Value dep : mergedExternalDeps)
+      if (Operation *def = dep.getDefiningOp())
+        if (usesResourceOf(def, waiters[dep], /*channelsOnly=*/false))
+          kept.insert(dep);
+    // The ops `dep` waits for in the herds' region, itself included, up to
+    // the kept dependencies and the herds to merge.
+    auto opsBehind = [&](Value dep) {
+      SmallVector<Operation *> ops;
+      SmallVector<Value> work = {dep};
+      DenseSet<Value> seen;
+      while (!work.empty()) {
+        Value v = work.pop_back_val();
+        if (!seen.insert(v).second || tokenToHerdIdx.count(v) ||
+            (v != dep && kept.contains(v)))
+          continue;
+        Operation *def = v.getDefiningOp();
+        if (!def || def->getParentRegion() != region)
+          continue;
+        ops.push_back(def);
+        llvm::append_range(work, tokensWaitedFor(def));
+      }
+      return ops;
+    };
+    SmallVector<Value> moved;
+    for (Value dep : mergedExternalDeps) {
+      SmallVector<Operation *> behind = opsBehind(dep);
+      if (!kept.contains(dep) && llvm::any_of(behind, [&](Operation *o) {
+            return usesResourceOf(o, waiters[dep], /*channelsOnly=*/false);
+          }))
+        kept.insert(dep);
+      if (!kept.contains(dep)) {
+        // Wait_alls on the herds only order them, which the merged body
+        // does.
+        if (!llvm::all_of(behind, llvm::IsaPred<air::WaitAllOp>))
+          moved.push_back(dep);
+        continue;
+      }
+      llvm::SmallBitVector others = waiters[dep];
+      others.flip();
+      if (llvm::any_of(behind, [&](Operation *o) {
+            return usesResourceOf(o, others, /*channelsOnly=*/true);
+          }))
+        return failure();
+    }
+    // The consumers of the herds waiting for a moved dependency, after the
+    // last herd: they wait for it instead of the merged herd doing so.
+    SmallVector<std::pair<air::AsyncOpInterface, Value>> waitMoved;
+    for (Value dep : moved) {
+      SmallVector<Value> work;
+      for (unsigned i : waiters[dep].set_bits())
+        if (Value t = herdsWithSameName[i].getAsyncToken())
+          work.push_back(t);
+      DenseSet<Operation *> seen;
+      while (!work.empty()) {
+        Value v = work.pop_back_val();
+        for (Operation *user : v.getUsers()) {
+          Operation *top = region->findAncestorOpInRegion(*user);
+          if (!top)
+            return failure(); // Used outside the herds' region.
+          if (!seen.insert(top).second)
+            continue;
+          if (lastHerd->isBeforeInBlock(top)) {
+            auto async = dyn_cast<air::AsyncOpInterface>(top);
+            if (!async || (top->getNumRegions() &&
+                           !isa<air::ExecuteOp, air::HierarchyInterface>(top)))
+              return failure(); // No dependency list to add it to.
+            waitMoved.push_back({async, dep});
+          }
+          for (Value r : top->getResults())
+            if (isa<air::AsyncTokenType>(r.getType()))
+              work.push_back(r);
+        }
+      }
+    }
+    llvm::erase_if(mergedExternalDeps,
+                   [&](Value dep) { return !kept.contains(dep); });
+    for (auto [op, dep] : waitMoved)
+      if (!llvm::is_contained(op.getAsyncDependencies(), dep))
+        rewriter.modifyOpInPlace(op, [&] { op.addAsyncDependency(dep); });
+
     rewriter.setInsertionPointAfter(herdsWithSameName.back());
     auto newMergedHerd = air::HerdOp::create(
         rewriter, herdOp->getLoc(), mergedExternalDeps,
@@ -1408,7 +1542,9 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
       for (air::ExecuteOp exec : waitAfter)
         if (!llvm::is_contained(exec.getAsyncDependencies(),
                                 herdsWithSameName.back().getAsyncToken()))
-          exec.addAsyncDependency(newMergedHerd.getAsyncToken());
+          rewriter.modifyOpInPlace(exec, [&] {
+            exec.addAsyncDependency(newMergedHerd.getAsyncToken());
+          });
 
     // Erase the original herds and replace their async tokens. Each herd but
     // the last becomes a wait_all on its own dependencies, which are outside
