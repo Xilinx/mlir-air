@@ -95,13 +95,14 @@ module {
 // The loop the get does not depend on is inside one that moves its
 // destination: rounds land in slot 0, 0, 0, then 1, 1, 1. Folded, the moving
 // loop would become a dimension and a repeat around it would land them in 0,
-// 1, 0, 1, ...: the moving loop is not folded but unrolled, and each get
-// keeps its 3 rounds.
+// 1, 0, 1, ...; unrolled, two gets with a count each would form one
+// descriptor chain, which the memtile runs as 0, 1, 0, 1, ... too. So no count
+// is kept: both loops are unrolled, one get per round, in order.
 
 // CHECK-LABEL: @repeat_inside_moving_loop
-// CHECK:       air.channel.get async {{.*}} @chan_moving[] (%{{.*}}[%[[C0:.*]]] [%[[C512:.*]]] [%{{.*}}]) {air.refeed_count = 3 : i32
-// CHECK:       air.channel.get async {{.*}} @chan_moving[] (%{{.*}}[%[[C512]]] [%[[C512]]] [%{{.*}}]) {air.refeed_count = 3 : i32
-// CHECK-NOT:   air.channel.get
+// CHECK-COUNT-3: air.channel.get async {{.*}} @chan_moving[] (%{{.*}}[%c0{{.*}}] [%c512{{.*}}]
+// CHECK-COUNT-3: air.channel.get async {{.*}} @chan_moving[] (%{{.*}}[%c512{{.*}}] [%c512{{.*}}]
+// CHECK-NOT:   air.refeed_count
 // CHECK:       return
 
 module {
@@ -199,6 +200,44 @@ module {
         %t = scf.for %iv = %c0_0 to %c3_0 step %c1_0 iter_args(%arg = %t0) -> (!air.async.token) {
           %g = air.channel.get async [%arg] @chan_l3[] (%sa[] [] []) {id = 2 : i32} : (memref<512xbf16>)
           scf.yield %g : !air.async.token
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A get that already counts one round, in a loop that moves its destination:
+// one round cannot be reordered, so the loop folds into a dimension as usual.
+
+// CHECK-LABEL: @count_one_in_moving_loop
+// CHECK-NOT:   scf.for
+// CHECK:       air.channel.get async {{.*}} @chan_one
+// CHECK-NOT:   air.channel.get
+// CHECK:       return
+
+module {
+  air.channel @chan_one [1]
+  func.func @count_one_in_moving_loop() {
+    %0 = air.launch async () in () {
+      %1 = air.segment @seg async {
+        %c0_0 = arith.constant 0 : index
+        %c1_0 = arith.constant 1 : index
+        %c2_0 = arith.constant 2 : index
+        %c512_0 = arith.constant 512 : index
+        %t0, %buf = air.execute -> (memref<1024xbf16, 1 : i32>) {
+          %alloc = memref.alloc() : memref<1024xbf16, 1 : i32>
+          air.execute_terminator %alloc : memref<1024xbf16, 1 : i32>
+        }
+        %t = scf.for %i = %c0_0 to %c2_0 step %c1_0 iter_args(%arg = %t0) -> (!air.async.token) {
+          %off = arith.muli %i, %c512_0 : index
+          %g = air.channel.get async [%arg] @chan_one[] (%buf[%off] [%c512_0] [%c1_0]) {id = 2 : i32, air.refeed_count = 1 : i32} : (memref<1024xbf16, 1 : i32>)
+          scf.yield %g : !air.async.token
+        }
+        %t1 = air.execute [%t] {
+          memref.dealloc %buf : memref<1024xbf16, 1 : i32>
         }
       }
     }

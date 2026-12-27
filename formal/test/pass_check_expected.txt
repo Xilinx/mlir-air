@@ -484,6 +484,7 @@
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#3: no function
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#4 @l3_get: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#5 @count_one_in_moving_loop: fragment
 -air-opt-shim-dma-bds=device=npu1 shim-dma-tile-sizes=0: AIRDependencyScheduleOpt/opt_shim_dma_bds_per_launch_wait_all.mlir#0: refused: error: @sentinel_two_launches: air.channel.put (iteration [0, 0]): no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_shim_dma_bds.mlir#0: refused: error: @func0: air.channel.put (iteration [0, 0, 0, 0]): no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_shim_dma_bds_outer_wrap.mlir#0 @rebalance: fragment

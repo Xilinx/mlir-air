@@ -4157,6 +4157,31 @@ std::optional<int64_t> air::getInductionVarCoefficient(Value v, Value iv) {
   return ivCoefficient(v, iv);
 }
 
+// Whether another get in `get`'s segment (or function) receives from its
+// channel at indices that may be equal (two constant indices that differ name
+// distinct slots of a bundle).
+static bool hasOtherGetOnFifo(air::ChannelGetOp get) {
+  Operation *scope = get->getParentOfType<air::SegmentOp>();
+  if (!scope)
+    scope = get->getParentOfType<FunctionOpInterface>();
+  if (!scope)
+    return true;
+  bool found = false;
+  scope->walk([&](air::ChannelGetOp other) {
+    if (other == get || other.getChanName() != get.getChanName())
+      return WalkResult::advance();
+    for (auto [x, y] : llvm::zip(other.getIndices(), get.getIndices())) {
+      std::optional<int64_t> cx = getConstantIntValue(x);
+      std::optional<int64_t> cy = getConstantIntValue(y);
+      if (cx && cy && *cx != *cy)
+        return WalkResult::advance();
+    }
+    found = true;
+    return WalkResult::interrupt();
+  });
+  return found;
+}
+
 LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     OpBuilder builder, Operation *for_op, Operation *channel_op,
     SmallVector<Value> &offsets, SmallVector<Value> &wraps,
@@ -4204,11 +4229,13 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
   // A loop that does not move the address leaves no dimension (with
   // skipZeroStride), and an L2 get keeps its rounds as its count (D87), when
   // no loop around it moves the address (the repeat would reorder the rounds:
-  // A,A,B,B would become A,B,A,B) and the count fits. An L2 get whose rounds
-  // cannot be kept so is not folded: the caller unrolls the loop instead, and
-  // no receive is lost. A count an inner fold kept goes the same way once a
-  // loop moving the address is folded around it. (Other ops' repeats are
-  // dropped below, with a warning.)
+  // A,A,B,B would become A,B,A,B), the count fits, and no other get receives
+  // from the channel: the memtile repeats the get's one descriptor for its
+  // rounds, and another get's descriptor in the chain would come between
+  // them. An L2 get whose rounds cannot be kept so is not folded: the caller
+  // unrolls the loop instead, and no receive is lost. A count an inner fold
+  // kept goes the same way once a loop moving the address is folded around
+  // it. (Other ops' repeats are dropped below, with a warning.)
   if (skipZeroStride && countsRounds) {
     // Whether each loop leaves no dimension: the address advance per trip,
     // as the fold below computes it, is zero. One the fold cannot compute
@@ -4244,9 +4271,9 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     int64_t rounds = 1;
     if (auto rc =
             channel_op->getAttrOfType<IntegerAttr>(air::attrs::RefeedCount)) {
-      if (countsRounds && llvm::is_contained(movesAddress, true))
-        return failure();
       rounds = rc.getInt();
+      if (rounds > 1 && llvm::is_contained(movesAddress, true))
+        return failure();
     }
     for (auto [loopIdx, o] : llvm::enumerate(for_loops)) {
       if (!leavesNoDim[loopIdx])
@@ -4259,6 +4286,29 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
       if (!trips || outerMoves || llvm::MulOverflow(rounds, *trips, rounds) ||
           rounds > std::numeric_limits<int32_t>::max())
         return failure();
+    }
+    if (rounds > 1) {
+      if (hasOtherGetOnFifo(cast<air::ChannelGetOp>(channel_op)))
+        return failure();
+      // A loop around the nest that moves the address will be folded as a
+      // dimension or unrolled into several gets later: the count would be
+      // repeated per address in the first case and copied to each get in the
+      // second, neither of which keeps the rounds in order.
+      for (Operation *p = for_op->getParentOp();
+           p && !isa<air::HierarchyInterface>(p); p = p->getParentOp()) {
+        Value outerIv;
+        if (auto afo = dyn_cast<affine::AffineForOp>(p))
+          outerIv = afo.getInductionVar();
+        else if (auto sfo = dyn_cast<scf::ForOp>(p))
+          outerIv = sfo.getInductionVar();
+        else
+          continue;
+        if (llvm::any_of(offsets, [&](Value off) {
+              std::optional<int64_t> c = ivCoefficient(off, outerIv);
+              return !c || *c != 0;
+            }))
+          return failure();
+      }
     }
   }
 
