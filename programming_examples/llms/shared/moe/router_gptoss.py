@@ -7,8 +7,8 @@ slave}.cc and mvm_bf16.hpp).
 A router block is 32 experts x 64 inputs, two tiles of 16 experts, each
 column-major; the first block of the stream holds the bias. The experts are
 ranked as FLM's bubble sort ranks them, largest logit first and equal logits
-in expert order, and the softmax over the top TOP_K divides by the square of
-the fast inverse square root of their sum. The cores round toward -inf."""
+in expert order, and the softmax over the top TOP_K multiplies by the
+square of the fast inverse square root of their sum. The cores round toward -inf."""
 
 from air import api as air
 from air.api import ops
