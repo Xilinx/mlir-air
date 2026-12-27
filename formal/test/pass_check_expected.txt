@@ -332,7 +332,9 @@
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#10: unchanged
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#11 @dealloc_of_selected_buffer: not decided
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#12 @loop_between_ordered_herds: ok
--air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#13 @region_op_unordered_herd: inherited
+-air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#13 @region_op_unordered_herd: ok
+-air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#14 @loop_feeding_middle_herd: ok
+-air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#15 @herd_operand_from_execute: ok
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#2 @multi_predecessor: ok
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#3 @fanout_join: ok
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/herd_merge_dep_propagation.mlir#4 @free_only_container: not decided
