@@ -41,14 +41,15 @@ import tempfile
 
 AIR_VEIR = ".lake/build/bin/air-veir"
 GENERIC = ["--mlir-print-op-generic", "--mlir-print-local-scope"]
-RANK = ["introduced", "output only", "inherited", "fragment", "ok"]
-ASYNC_RANK = ["async bad", "async fragment", "async ok"]
+RANK = ["introduced", "output only", "not decided", "inherited", "fragment", "ok"]
+ASYNC_RANK = ["async bad", "async fragment", "async not decided", "async ok"]
 
 
 def analyse(path, value):
-    """{function: [deadlock, races, errors, fragment, branches]}, or a refusal string. `branches`
-    is a list of (name, regions, taken regions). `value` is one integer for every scalar argument,
-    or a tuple of them in order."""
+    """{function: [deadlock, races, errors, fragment, branches, not decided]}, or a refusal
+    string. `branches` is a list of (name, regions, taken regions). `not decided`: air-veir left
+    part of the function unchecked (`not covered: ...`), so no problem found is not a verdict.
+    `value` is one integer for every scalar argument, or a tuple of them in order."""
     vec = list(value) if isinstance(value, tuple) else [value]
     args = ["--args=" + ",".join(str(x) for x in (vec + [vec[-1]] * 16)[:16])]
     try:
@@ -69,7 +70,11 @@ def analyse(path, value):
         if m:
             cur = m.group(1)
             # Problems inside single events (an out-of-bounds DMA, ...) are errors too.
-            out[cur] = [False, int(m.group(2)), int(m.group(3) or 0), False, []]
+            out[cur] = [False, int(m.group(2)), int(m.group(3) or 0), False, [], False]
+        elif re.match(r"^@(\w+): \d+ template event", line):
+            # Checked as a loop template, for every trip count.
+            cur = re.match(r"^@(\w+):", line).group(1)
+            out[cur] = [False, 0, 0, False, [], "not established" in line]
         elif cur and line.startswith("  branches reached"):
             out[cur][4] = [
                 (n, int(k), [int(x) for x in rs.split(",") if x.strip()])
@@ -77,6 +82,8 @@ def analyse(path, value):
                     r"#\d+ (\S+) took \[([\d, ]*)\] of (\d+)", line
                 )
             ]
+        elif cur and "not established" in line:
+            out[cur][5] = True
         elif cur and "DEADLOCK" in line:
             out[cur][0] = True
         elif cur and (
@@ -87,8 +94,13 @@ def analyse(path, value):
             # Elements nothing takes, or a get nothing feeds: a fragment of a program.
             out[cur][3] = True
             out[cur][2] += line.startswith("  error")
+        elif cur and line.startswith("  error: not covered"):
+            # Not decided, not a fault (an order of parallel iterations no try reached, ...).
+            out[cur][5] = True
         elif cur and line.startswith("  error"):
             out[cur][2] += 1
+        elif cur and line.startswith("  not covered"):
+            out[cur][5] = True
     if not out and v.returncode not in (0, 1):
         return f"air-veir exited with {v.returncode} and no output"
     return out
@@ -103,6 +115,29 @@ def chunks(air_opt, f, passes):
     if r.returncode:
         return None
     return r.stdout.split("// -----")
+
+
+def classify(ti, t):
+    """The verdict on a function from its analysis before (`ti`, None if the input has no such
+    function) and after (`t`)."""
+    if ti is None:
+        return "output only" if bad(t) else ("not decided" if t[5] else "ok")
+    if bad(t) and ti[3]:
+        return "fragment"
+    if bad(t) and not bad(ti):
+        # A problem the input may have too, in the part air-veir did not check.
+        return "not decided" if ti[5] else "introduced"
+    if bad(ti):
+        return "inherited"
+    return "not decided" if t[5] or ti[5] else "ok"
+
+
+def classify_async(t):
+    if t[3]:
+        return "async fragment"
+    if bad(t):
+        return "async bad"
+    return "async not decided" if t[5] else "async ok"
 
 
 def bad(t):
@@ -132,7 +167,9 @@ def scalar_values(chunk):
 
 
 def show(t):
-    return f"deadlock={t[0]} races={t[1]} errors={t[2]}"
+    return f"deadlock={t[0]} races={t[1]} errors={t[2]}" + (
+        " not decided" if t[5] else ""
+    )
 
 
 def worst(verdicts, rank):
@@ -174,11 +211,7 @@ def main():
                                 break
                             continue
                         for fn, t in i.items():
-                            v = (
-                                "async fragment"
-                                if t[3]
-                                else ("async bad" if bad(t) else "async ok")
-                            )
+                            v = classify_async(t)
                             per.setdefault(fn, []).append((val, v, show(t)))
                             cov.setdefault(fn, []).append(t[4])
                         continue
@@ -191,18 +224,9 @@ def main():
                     i = analyse(pi, val) if same else "input not split alike"
                     for fn, t in o.items():
                         why = ""
-                        if isinstance(i, str) or fn not in i:
-                            v = "output only" if bad(t) else "ok"
-                            if isinstance(i, str) and v == "output only":
-                                why = f" (input refused: {i[:90]})"
-                        elif bad(t) and i[fn][3]:
-                            v = "fragment"
-                        elif bad(t) and not bad(i[fn]):
-                            v = "introduced"
-                        elif bad(i[fn]):
-                            v = "inherited"
-                        else:
-                            v = "ok"
+                        v = classify(None if isinstance(i, str) else i.get(fn), t)
+                        if isinstance(i, str) and v == "output only":
+                            why = f" (input refused: {i[:90]})"
                         per.setdefault(fn, []).append((val, v, show(t) + why))
                         cov.setdefault(fn, []).append(
                             i[fn][4] if not isinstance(i, str) and fn in i else t[4]
@@ -241,11 +265,7 @@ def main():
                             if fn in cov:
                                 cov[fn].append(t[4])
                                 if is_async:
-                                    v = (
-                                        "async fragment"
-                                        if t[3]
-                                        else ("async bad" if bad(t) else "async ok")
-                                    )
+                                    v = classify_async(t)
                                     per[fn].append((vec, v, show(t)))
                         if not is_async:
                             o = analyse(po, vec)
@@ -254,15 +274,7 @@ def main():
                             for fn, t in o.items():
                                 if fn not in per or fn not in t_in:
                                     continue
-                                i_t = t_in[fn]
-                                if bad(t) and i_t[3]:
-                                    v = "fragment"
-                                elif bad(t) and not bad(i_t):
-                                    v = "introduced"
-                                elif bad(i_t):
-                                    v = "inherited"
-                                else:
-                                    v = "ok"
+                                v = classify(t_in[fn], t)
                                 per[fn].append((vec, v, show(t)))
                 if not per and not refusals:
                     print(f"{tag}: no function")
