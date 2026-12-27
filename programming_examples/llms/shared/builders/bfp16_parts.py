@@ -116,7 +116,7 @@ def fa_kernel_object():
     (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
     the padded kernel).
     """
-    if Path("fa_bfp16.o").exists() and Path("fa_qk128.o").exists():
+    if all(Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "geglu.o")):
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
     gen = KERNELS / "fa_gen"
@@ -173,6 +173,7 @@ def fa_kernel_object():
     py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
     asm("smgen/swiglu.s", "swiglu.o")
+    asm("smgen/geglu.s", "geglu.o")
     subprocess.check_call(
         [
             os.path.join(peano, "ld.lld"),
@@ -200,6 +201,9 @@ def externs(emb=2048):
     return SimpleNamespace(
         swiglu=air.extern(
             "swiglu_asm", link_with="swiglu.o", scalars=[i32], no_lock_acquires=True
+        ),
+        geglu=air.extern(
+            "geglu_asm", link_with="geglu.o", scalars=[i32], no_lock_acquires=True
         ),
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
@@ -231,8 +235,8 @@ def externs(emb=2048):
 
 def swiglu_epilogue(swiglu):
     """The gate|up GEMM's epilogue on its core's f32 C tile (64 x 128 as bytes; columns 0..63 gate, 64..127 up):
-    SiLU(gate) * up as the down GEMM's packed bfp16 A strip at the start of the tile, by the generated swiglu
-    (sm_gen.py), one row group at a time."""
+    act(gate) * up as the down GEMM's packed bfp16 A strip at the start of the tile, by the generated swiglu (SiLU)
+    or geglu (GELU, tanh form; sm_gen.py) passed in, one row group at a time."""
 
     def epi(acc):
         for m2 in air.sequential(4):
@@ -411,6 +415,84 @@ def emit_head_fix(X, Y, PRM, M, heads, hd, op, eps=1e-6, prefix="hf"):
                                         ops.rsqrt(ms[:] * (1.0 / hd) + eps), bf16
                                     )
                                     x[i, :] = x[i, :] * rstd[:] * prm[c * hg + g, :]
+                            fromc.put(t, indices=[tx, ty])
+
+
+def emit_rms(X, W, Y, M, K, prefix="rn", eps=1e-5):
+    """Y = RMSNorm(X) * W for a bf16 [M][K] X, in bf16 (Y may be X): as emit_rmsp's norm, bf16(bf16(x * rstd) * w),
+    unpacked. Column x takes the 16-row tile j * 8 + x; core y gets rows y * 4 .. y * 4 + 3, one at a time.
+    """
+    assert M % 128 == 0 and K % 64 == 0
+    inl3, outl3 = air.channel(prefix + "InL3", size=[8]), air.channel(
+        prefix + "OutL3", size=[8]
+    )
+    wl3 = air.channel(prefix + "WL3", size=[8])
+    toc, fromc = air.channel(prefix + "ToCore", size=[8, 4]), air.channel(
+        prefix + "FromCore", size=[8, 4]
+    )
+    wtoc = air.channel(prefix + "WToCore", size=[8, 1], broadcast_shape=[8, 4])
+    Xv, Yv = X.reshape(M, K), Y.reshape(M, K)
+    with air.segment(name=prefix + "_seg") as seg:
+
+        @seg.body
+        def _():
+            # the cores' results land in a buffer of their own (as emit_head_fix's)
+            l2i, l2o = (
+                [
+                    air.alloc([16, K], bf16, scope=seg.private(), column=x)
+                    for x in range(8)
+                ]
+                for _ in range(2)
+            )
+            l2w = [
+                air.alloc([K], bf16, scope=seg.private(), column=x) for x in range(8)
+            ]
+            # DDR side
+            for x in range(8):
+                wl3.put(W, indices=[x])
+            for j in air.sequential(M // 128):
+                for x in range(8):
+                    r = (j * 8 + x) * 16
+                    inl3.put(Xv[r : r + 16, :], indices=[x])
+                for x in range(8):
+                    r = (j * 8 + x) * 16
+                    outl3.get(Yv[r : r + 16, :], indices=[x])
+            # memtile side
+            for x in range(8):
+                wl3.get(l2w[x], indices=[x])
+                wtoc.put(l2w[x], indices=[x, 0])
+            for j in air.sequential(M // 128):
+                for x in range(8):
+                    inl3.get(l2i[x], indices=[x])
+                    for y in range(4):
+                        for r in air.sequential(4):
+                            q = y * 4 + r
+                            toc.put(l2i[x][q : q + 1, :], indices=[x, y])
+                    for y in range(4):
+                        for r in air.sequential(4):
+                            q = y * 4 + r
+                            fromc.get(l2o[x][q : q + 1, :], indices=[x, y])
+                    outl3.put(l2o[x], indices=[x])
+            with air.herd(
+                [range(8), range(4)], name=prefix + "_herd", shape=(8, 4)
+            ) as h:
+
+                @h.body
+                def _(tx, ty):
+                    p = h.private()
+                    w1 = air.alloc([K], bf16, scope=p, vector=32)
+                    wtoc.get(w1, indices=[tx, ty])
+                    sq = air.alloc([K // 2], f32, scope=p, vector=16)
+                    ms = air.alloc([1], f32, scope=p)
+                    rstd = air.alloc([1], bf16, scope=p)
+                    for j in air.sequential(M // 128):
+                        for r in air.sequential(4):
+                            t = air.alloc([K * 2], i8, scope=p)
+                            toc.get(t, indices=[tx, ty])
+                            x = t.view_as(bf16, [1, K], vector=32)
+                            _emit_sum_squares(x, 0, sq, ms, K)
+                            rstd[:] = ops.cast(ops.rsqrt(ms[:] * (1.0 / K) + eps), bf16)
+                            x[0, :] = x[0, :] * rstd[:] * w1[:]
                             fromc.put(t, indices=[tx, ty])
 
 

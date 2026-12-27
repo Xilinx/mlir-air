@@ -3,7 +3,8 @@
 
 """The bfp16 O + FFN kernel (builders/o_ffn_bfp16.py) on the NPU against a float64 reference, element by element,
 for shapes that take its less common paths: a rectangular O GEMM (Qwen3-0.6B: attention width 2048, embedding
-1024) and a 64-row down tile with a padded FFN (Qwen2.5-0.5B: embedding 896, FFN 4864). The inputs are scaled
+1024), a 64-row down tile with a padded FFN (Qwen2.5-0.5B: embedding 896, FFN 4864), and Gemma3-4B's GELU gate and
+post norms (at 512 and 2048 rows). The inputs are scaled
 per row and per column so that a row, column or packed-strip mix-up shows."""
 
 import os
@@ -23,16 +24,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "llama32_1b"))
 import llama32_1b_prefill as P  # noqa: E402
 from llama32_1b_weights import LayerWeights, LlamaConfig  # noqa: E402
 from air_examples.llms.shared.builders.o_ffn_bfp16 import (  # noqa: E402
+    Shapes,
     build_o_ffn_bfp16,
     kernel_objects,
 )
 from air_examples.llms.shared.infra.cache import KernelCache  # noqa: E402
 
-S = 512
-CASES = {  # name: (emb, n_heads, head_dim, hidden)
+S_DEFAULT = 512  # the sequence of every case but those in SEQ
+CASES = {  # name: (emb, n_heads, head_dim, hidden[, act, post norms, eps])
     "qwen3_0_6b": (1024, 16, 128, 3072),
     "qwen25_0_5b": (896, 14, 64, 4864),
+    # Gemma3-4B: GELU (tanh form) gate, the O and down outputs RMS-normed before their residual adds
+    "gemma3_4b": (2560, 8, 256, 10240, "gelu", True, 1e-6),
+    "gemma3_4b_s2048": (2560, 8, 256, 10240, "gelu", True, 1e-6),
 }
+SEQ = {"gemma3_4b_s2048": 2048}
 
 
 def scaled(rng, rows, cols):
@@ -42,7 +48,12 @@ def scaled(rng, rows, cols):
     return rng.standard_normal((rows, cols)) * r * c
 
 
-def run(name, emb, n_heads, head_dim, hidden):
+def rms(a, w, eps):
+    return a / np.sqrt((a**2).mean(1, keepdims=True) + eps) * w
+
+
+def run(name, emb, n_heads, head_dim, hidden, act="silu", post_norms=False, eps=1e-5):
+    S = SEQ.get(name, S_DEFAULT)
     c = LlamaConfig()
     c.emb_dim, c.n_heads, c.head_dim, c.hidden_dim = emb, n_heads, head_dim, hidden
     Q = n_heads * head_dim
@@ -59,13 +70,20 @@ def run(name, emb, n_heads, head_dim, hidden):
         w_up=w(emb, hidden),
         w_down=w(hidden, emb),
     )
-    sh = P._bfp16_offn_shapes(c, S, emb, hidden)
-    assert sh, f"{name}: the bfp16 O + FFN kernel does not take these shapes"
+    if post_norms:
+        lw.post_attn_norm, lw.post_ffn_norm = (
+            (1 + 0.1 * rng.standard_normal(emb)).astype(bfloat16) for _ in range(2)
+        )
+    sh = Shapes(S, emb, hidden, Q, eps, act, post_norms)
     cache = KernelCache(cache_dir=os.path.abspath(f"cache_{name}"))
     be = P._o_ffn_run_backend(True)
     kernel_objects(emb, sh.tiles)
     cache.compile_and_cache(
-        "o_ffn_bfp16", build_o_ffn_bfp16(S, emb, hidden, q_dim=Q), be
+        "o_ffn_bfp16",
+        build_o_ffn_bfp16(
+            S, emb, hidden, q_dim=Q, eps=eps, act=act, post_norms=post_norms
+        ),
+        be,
     )
     args = P._bfp16_offn_args(sh, lw)
     args[0] = scaled(rng, S, Q).astype(bfloat16)
@@ -76,13 +94,23 @@ def run(name, emb, n_heads, head_dim, hidden):
         be,
         *args,
         output_indices=[out],
-        static_input_indices=P._BFP16_OFFN_STATIC,
+        static_input_indices=P._BFP16_OFFN_STATIC
+        | (P._BFP16_OFFN_POST if post_norms else set()),
     )
     f = lambda a: np.asarray(a, np.float64)  # noqa: E731
-    res1 = f(args[0]) @ f(lw.wo) + f(args[2])
-    nrm = res1 / np.sqrt((res1**2).mean(1, keepdims=True) + 1e-5) * f(lw.ffn_norm)
-    g, u = nrm @ f(lw.w_gate), nrm @ f(lw.w_up)
-    ref = (g / (1 + np.exp(-g)) * u) @ f(lw.w_down) + res1
+    proj = f(args[0]) @ f(lw.wo)
+    if post_norms:
+        proj = rms(proj, f(lw.post_attn_norm), eps)
+    res1 = proj + f(args[2])
+    g, u = (rms(res1, f(lw.ffn_norm), eps) @ f(w) for w in (lw.w_gate, lw.w_up))
+    if act == "gelu":
+        a = 0.5 * g * (1 + np.tanh(np.sqrt(2 / np.pi) * (g + 0.044715 * g**3)))
+    else:
+        a = g / (1 + np.exp(-g))
+    down = (a * u) @ f(lw.w_down)
+    if post_norms:
+        down = rms(down, f(lw.post_ffn_norm), eps)
+    ref = down + res1
     got = f(np.asarray(r[out]).astype(np.float32)).reshape(ref.shape)
     # error per element relative to its row's largest value: rows differ in scale by design. bfp16 shares one
     # exponent per 8 values, so with columns 16x apart the small ones keep few bits: a few percent at worst,

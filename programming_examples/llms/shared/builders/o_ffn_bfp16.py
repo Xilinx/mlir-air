@@ -8,16 +8,20 @@
   3. add       proj + x                       -> res1
   4. norm      RMSNorm(res1) * ffn_norm, packed -> pn (the normed activations are not written)
   5-6. gate|up two GEMMs pn x [gate | up] (weights interleaved per 64 columns), each with an epilogue that writes
-               SiLU(gate) * up straight into ps, the down GEMM's packed bfp16 A (half of its K tiles each)
+               act(gate) * up (SiLU, or GELU in its tanh form) straight into ps, the down GEMM's packed bfp16 A
+               (half of its K tiles each)
   7. down GEMM ps x wd                        -> down [S][E] bf16
   8. add       down + res1                    -> out [S * E]
+With post norms (Gemma's), proj and down are RMS-normed in place (* post_attn_norm, * post_ffn_norm) before the adds
+of steps 3 and 8.
 
 The GEMMs are matrix_multiplication/bfp16_generated_asm's design (A and B in bfp16ebs8, f32 accumulation in L1,
 generated AIE2P assembly microkernels); O and gate|up keep B in the memtiles with staggered columns, down streams A
 and B (its B slice of all K does not fit a memtile). Weights are packed on the host once (pack_weights).
 
-Args, in order: attn, wo, x, ffn_norm, wgu0, wgu1, wd (inputs), pa, proj, res1, pn, ps, down, out; with packed_attn
-the packed attention output pa first, no attn: pa, wo, x, ffn_norm, wgu0, wgu1, wd, proj, res1, pn, ps, down, out.
+Args, in order: attn, wo, x, ffn_norm, wgu0, wgu1, wd (inputs), pa, proj, res1, pn, ps, down, out, then with post
+norms post_attn_norm, post_ffn_norm (inputs); with packed_attn the packed attention output pa first, no attn: pa, wo,
+x, ffn_norm, wgu0, wgu1, wd, proj, res1, pn, ps, down, out.
 """
 
 import math
@@ -39,6 +43,7 @@ from air_examples.llms.shared.builders.o_ffn_multi import _emit_add
 
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     PS,
+    emit_rms,
     emit_pack,
     emit_rmsp,
     externs,
@@ -78,10 +83,16 @@ class Shapes(OShapes):
     at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
     SiLU(0) * 0 adds nothing."""
 
-    def __init__(self, seq, emb, hidden, q_dim=None, eps=1e-5):
+    def __init__(
+        self, seq, emb, hidden, q_dim=None, eps=1e-5, act="silu", post_norms=False
+    ):
         super().__init__(seq, emb, q_dim)
         self.hidden = hidden
-        self.eps = eps  # the FFN RMSNorm's
+        self.eps = eps  # the FFN RMSNorm's (and the post norms')
+        assert act in ("silu", "gelu")
+        # act: the FFN's gate activation (SiLU, or GELU in its tanh form); post_norms: the O projection's and the
+        # down projection's outputs are RMS-normed before their residual adds (Gemma's sandwich norms)
+        self.act, self.post_norms = act, post_norms
         self.H = H = -(-hidden // 2048) * 2048
         assert hidden % 64 == 0 and rmsp_supports(emb)
         # down's C tile: 128 x 64 first
@@ -156,6 +167,9 @@ def tensors(sh, packed_attn=False):
     t.ps = air.tensor([S // 64, H // 64, PS], bf16, name="ps")
     t.down = air.tensor([S, E], bf16, name="down")
     t.out = air.tensor([S * E], bf16, name="out")
+    if sh.post_norms:
+        t.post_attn_norm = air.tensor([E], bf16, name="post_attn_norm")
+        t.post_ffn_norm = air.tensor([E], bf16, name="post_ffn_norm")
     return t
 
 
@@ -227,6 +241,12 @@ def bodies(launch, sh, t, k):
 
     o_bodies(launch, sh, t, k)
 
+    if sh.post_norms:  # proj normed in place before the residual add
+
+        @launch.body
+        def _():
+            emit_rms(t.proj, t.post_attn_norm, t.proj, S, E, prefix="pan", eps=sh.eps)
+
     @launch.body
     def _():
         add(t.proj, t.x, t.res1, True, "radd")
@@ -255,7 +275,7 @@ def bodies(launch, sh, t, k):
                 prefix=f"gu{h}{q}" if len(sh.gu_parts) > 1 else f"gu{h}",
                 a_row=_a_rows(t.pn, gu),
                 c_pass=c_pass,
-                epi=swiglu_epilogue(k.swiglu),
+                epi=swiglu_epilogue(k.geglu if sh.act == "gelu" else k.swiglu),
                 c_out=PS,
             )
 
@@ -299,17 +319,33 @@ def bodies(launch, sh, t, k):
     for q in range(sh.nd):
         launch.body(down(q))
 
+    if sh.post_norms:  # down normed in place before the residual add
+
+        @launch.body
+        def _():
+            emit_rms(t.down, t.post_ffn_norm, t.down, S, E, prefix="pfn", eps=sh.eps)
+
     @launch.body
     def _():
         add(t.down, t.res1, t.out, False, "fadd")
 
 
-def build_o_ffn_bfp16(seq=2048, emb=2048, hidden=8192, packed_attn=False, q_dim=None):
+def build_o_ffn_bfp16(
+    seq=2048,
+    emb=2048,
+    hidden=8192,
+    packed_attn=False,
+    q_dim=None,
+    eps=1e-5,
+    act="silu",
+    post_norms=False,
+):
     """The kernel (an air.api launch of 8 bodies) as an MLIR module; its objects come from
     kernel_objects(emb, Shapes(...).tiles). packed_attn: the attention output arrives packed (flash_attn_bfp16's pa,
-    the first argument); no pack launch. q_dim: the attention output's width (the O GEMM's K), if not emb.
+    the first argument); no pack launch. q_dim: the attention output's width (the O GEMM's K), if not emb. eps, act,
+    post_norms: as Shapes'.
     """
-    sh = Shapes(seq, emb, hidden, q_dim)
+    sh = Shapes(seq, emb, hidden, q_dim, eps, act, post_norms)
     k = externs(emb)
     t = tensors(sh, packed_attn)
     with air.launch(name="o_ffn") as launch:
