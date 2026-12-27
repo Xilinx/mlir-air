@@ -227,7 +227,9 @@ class LayerPrefill:
                 L not in self.static
             ):  # now in the layer's device buffers: keep their sizes only
                 self.static[L] = {i: (a[i].shape, a[i].dtype) for i in static}
-            for i in static:
+            # every arg but x is in the layer's device buffers now (weights) or written there by the kernel:
+            # keep their sizes only, not the host arrays
+            for i in range(1, len(a)):
                 a[i] = np.broadcast_to(np.zeros(1, a[i].dtype), a[i].shape)
             k, v = _bfp16_kv_heads(shapes, r[LB.KVB], self.config)
             self.kv.append(

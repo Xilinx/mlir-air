@@ -144,7 +144,9 @@ class AttnO:
             L not in self.static
         ):  # now in the layer's device buffers: keep their sizes only
             self.static[L] = {i: (a[i].shape, a[i].dtype) for i in static}
-        for i in static:
+        # every arg but x is in the layer's device buffers now (weights) or written there by the kernel: keep
+        # their sizes only, not 50-odd MB of host arrays per layer
+        for i in range(1, len(a)):
             a[i] = np.broadcast_to(np.zeros(1, a[i].dtype), a[i].shape)
         # the K | V blocks as they are (the buffer is the next layer's): kv() lays them out
         self.kvb[L] = (np.array(r[A.KVB]), S, n)
