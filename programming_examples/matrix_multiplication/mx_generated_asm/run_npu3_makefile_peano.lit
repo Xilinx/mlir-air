@@ -1,0 +1,21 @@
+// (c) Copyright 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// REQUIRES: ryzen_ai_npu3, peano
+//
+// RUN: mkdir -p test_npu3_peano
+// RUN: cd test_npu3_peano
+// RUN: make -f %S/Makefile clean
+// RUN: make -f %S/Makefile run FMT=mxf PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s --check-prefix=MXF
+// RUN: make -f %S/Makefile run FMT=mxf COLS=3 ROWS=4 M=1024 N=1536 PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s --check-prefix=MXF12
+// RUN: make -f %S/Makefile clean
+// RUN: make -f %S/Makefile run FMT=mxi COLS=3 ROWS=4 M=512 N=1536 K=256 PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s --check-prefix=MXI12
+// RUN: make -f %S/Makefile clean
+// RUN: make -f %S/Makefile run FMT=mxf COLS=3 ROWS=4 M=1024 N=1536 K=1024 PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s --check-prefix=SEG12
+// MXF: gemm_mx mxf 64x512x64: {{.*}} 0 errors
+// MXF: PASS!
+// MXF12: PASS!
+// MXI12: gemm_mx mxi 64x256x64: {{.*}} 0 errors
+// MXI12: PASS!
+// SEG12: gemm_mx mxf 64x1024x64: {{.*}} 0 errors
+// SEG12: PASS!
