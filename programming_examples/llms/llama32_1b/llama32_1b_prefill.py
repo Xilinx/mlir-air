@@ -135,18 +135,27 @@ def _bfp16_layer_config(config):
 
 def _bfp16_spread_heads(m, config, c, kv, axis):
     """m (heads of config along axis, head_dim each) laid out as c's (_bfp16_layer_config): a q matrix's heads with
-    zero heads after each kv head's, a kv matrix's heads repeated."""
+    zero heads after each kv head's, in the order flash attention holds them (flash_attn_bfp16.q_order), a kv
+    matrix's heads repeated."""
+    from air_examples.llms.shared.builders.flash_attn_bfp16 import q_order
+
     nkv, hd = config.n_kv_heads, config.head_dim
-    if c is config:
+    order = None if kv else q_order(c.n_heads, c.n_kv_heads, hd)
+    if c is config and order is None:
         return m
     a = np.moveaxis(np.asarray(m), axis, -1)
     lead = a.shape[:-1]
-    if kv:
+    if c is config:
+        a = a.reshape(*lead, -1, hd)
+    elif kv:
         a = np.repeat(a.reshape(*lead, nkv, 1, hd), c.n_kv_heads // nkv, axis=-2)
     else:
         a = a.reshape(*lead, nkv, -1, hd)
         pad = c.n_heads // nkv - a.shape[-2]
         a = np.pad(a, [(0, 0)] * (a.ndim - 2) + [(0, pad), (0, 0)])
+        a = a.reshape(*lead, -1, hd)
+    if order is not None:
+        a = a.reshape(*lead, -1, hd)[..., order, :]
     return np.moveaxis(a.reshape(*lead, -1), -1, axis)
 
 
@@ -178,7 +187,8 @@ def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     """(qkv shapes, o_ffn shapes) when the whole layer runs on the bfp16 kernels -- RMSNorm + QKV + RoPE writing
     flash attention's packed operands (qkv_bfp16), flash attention writing the O GEMM's packed A
     (flash_attn_bfp16), O + FFN (o_ffn_bfp16) -- else None (the bf16 kernels, or CPU attention). fix: the QKV
-    heads' fix-up, "norm" (QK-norm) or "bias" (QKV bias), as qkv_bfp16.Shapes.
+    heads' fix-up, "norm" (QK-norm) or "bias" (QKV bias), as qkv_bfp16.Shapes. A config without a dense FFN
+    (hidden_dim None, a MoE) gets the O projection's shapes (o_ffn_bfp16.OShapes) for attn_o_bfp16 instead.
     """
     from air_examples.llms.shared.builders.qkv_bfp16 import Shapes
 
@@ -186,7 +196,15 @@ def _bfp16_layer(config, seq_len, cpu_attn, fix=None):
     if cpu_attn or os.environ.get("TEMPORAL_CAUSAL_SKIP") == "1":
         return None
     config = _bfp16_layer_config(config)
-    o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
+    if config.hidden_dim is None:  # no dense FFN: the attention half (attn_o_bfp16)
+        from air_examples.llms.shared.builders.o_ffn_bfp16 import OShapes
+
+        try:
+            o = OShapes(seq_len, config.emb_dim, config.n_heads * config.head_dim)
+        except AssertionError:
+            o = None
+    else:
+        o = _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
     # Longer sequences need more BD ids on one memtile channel than it has once control packets share it.
     if o is None or seq_len > 2048 or not _bfp16_attention_fits(config):
         return None
@@ -277,53 +295,78 @@ def _built_bfp16_offn(cache, config, seq_len):
 def _compile_bfp16_layer(
     cache, config, seq_len, fix=None, name="layer_bfp16", eps=1e-5
 ):
-    """Compile the bfp16 layer kernel for these shapes into cache as `name`; eps: its RMSNorms'."""
+    """Compile the bfp16 layer kernel for these shapes (attn_o_bfp16 for a config without a dense FFN) into cache
+    as `name`; eps: its RMSNorms'."""
+    from air_examples.llms.shared.builders import layer_bfp16
+    from air_examples.llms.shared.builders.attn_o_bfp16 import build_attn_o_bfp16
     from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
-    from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
     c = _bfp16_layer_config(config)
-    q, o = _bfp16_layer(config, seq_len, False, fix)
+    q, o = shapes = _bfp16_layer(config, seq_len, False, fix)
     kernel_objects(c.emb_dim, o.tiles | q.tiles)
-    mod = build_layer_bfp16(
-        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim, fix, eps
-    )
+    heads = (c.n_heads, c.n_kv_heads, c.head_dim, fix, eps)
+    if _bfp16_kernel(shapes) is layer_bfp16:
+        mod = layer_bfp16.build_layer_bfp16(seq_len, c.emb_dim, c.hidden_dim, *heads)
+    else:
+        mod = build_attn_o_bfp16(seq_len, c.emb_dim, *heads)
     cache.compile_and_cache(
         name, mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
     )
 
 
+def _bfp16_kernel(shapes):
+    """The builder module of the kernel of these shapes: layer_bfp16 (o_ffn_bfp16.Shapes), or attn_o_bfp16 (an
+    OShapes: the FFN runs elsewhere)."""
+    from air_examples.llms.shared.builders import attn_o_bfp16, layer_bfp16
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import Shapes
+
+    return layer_bfp16 if isinstance(shapes[1], Shapes) else attn_o_bfp16
+
+
+def _bfp16_by_index(shapes, named):
+    """named (arg name -> array) by the index of each name among the args of the kernel of these shapes."""
+    names = _bfp16_kernel(shapes).ARGS
+    return {names.index(n): a for n, a in named.items()}
+
+
 def _bfp16_layer_scratch(shapes):
-    """layer_bfp16's args the kernel does not read from the host, by index (see its docstring): zeros."""
+    """The args of the kernel of these shapes (layer_bfp16 or attn_o_bfp16) it does not read from the host, by
+    index (see its docstring): zeros."""
     from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
+    from air_examples.llms.shared.builders.o_ffn_bfp16 import Shapes
 
     q, o = shapes
-    S, E, H, Q = o.S, o.E, o.H, o.Q
+    S, E, Q = o.S, o.E, o.Q
     bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
     i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
-    a = {
-        0: bf(S, E),  # x (dynamic)
-        5: i8(S * E * 9 // 8),  # px
-        6: bf(S, q.N),  # qkv
-        7: i8(q.NH * (S // 64) * q.HD // 64 * STRIP),  # qp
-        8: bf(q.NKVH * S * 2 * q.HD),  # kvb
-        9: i8(q.NKVH * (S // 64) * 2 * q.HD // 64 * STRIP),  # kvp
-        10: i8(S * Q * 9 // 8),  # pa
-        16: bf(S, E),  # proj
-        17: bf(S, E),  # res1
-        18: i8(S * E * 9 // 8),  # pn
-        19: bf(S // 64, H // 64, PS),  # ps
-        20: bf(S, E),  # down
-        21: bf(S * E),  # out
-    }
+    a = dict(
+        x=bf(S, E),  # dynamic
+        px=i8(S * E * 9 // 8),
+        qkv=bf(S, q.N),
+        qp=i8(q.NH * (S // 64) * q.HD // 64 * STRIP),
+        kvb=bf(q.NKVH * S * 2 * q.HD),
+        kvp=i8(q.NKVH * (S // 64) * 2 * q.HD // 64 * STRIP),
+        pa=i8(S * Q * 9 // 8),
+        proj=bf(S, E),
+    )
+    if isinstance(o, Shapes):
+        H = o.H
+        a |= dict(
+            res1=bf(S, E),
+            pn=i8(S * E * 9 // 8),
+            ps=bf(S // 64, H // 64, PS),
+            down=bf(S, E),
+            out=bf(S * E),
+        )
     if q.fix:
-        a[23] = bf(S, q.fix_heads * q.HD)  # qkf
-    return a
+        a["qkf"] = bf(S, q.fix_heads * q.HD)
+    return _bfp16_by_index(shapes, a)
 
 
 def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
-    """layer_bfp16's args for one layer (see its docstring): weights packed once on the host, the rest zeros."""
+    """The args of the kernel of these shapes (layer_bfp16, or attn_o_bfp16 without lw's FFN) for one layer (see
+    its docstring): weights packed once on the host, the rest zeros."""
     from air_examples.llms.shared.builders import o_ffn_bfp16, qkv_bfp16
-    from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
 
     q, o = shapes
     S, E = o.S, o.E
@@ -344,28 +387,26 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
         m = _bfp16_spread_heads(m, config, c, kv, axis)
         return rope_order(m, axis) if rope else m
 
-    wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
-        o, heads(lw.wo, False, 0), lw.w_gate, lw.w_up, lw.w_down
-    )
-    a = _bfp16_layer_scratch(shapes)
-    a |= {
-        1: np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
-        2: qkv_bfp16.pack_weights(
+    wo = heads(lw.wo, False, 0)
+    a = dict(
+        attn_norm=np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
+        wqkv=qkv_bfp16.pack_weights(
             q,
             heads(lw.wq, False, 1, True),
             heads(lw.wk, True, 1, True),
             heads(lw.wv, True, 1),
         ),
-        3: np.repeat(lut, c.n_heads, axis=0).flatten(),
-        4: np.repeat(lut, c.n_kv_heads, axis=0).flatten(),
-        11: wo,
-        12: np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
-        13: wgu0,
-        14: wgu1,
-        15: wd,
-    }
+        lut_q=np.repeat(lut, c.n_heads, axis=0).flatten(),
+        lut_k=np.repeat(lut, c.n_kv_heads, axis=0).flatten(),
+    )
+    if isinstance(o, o_ffn_bfp16.Shapes):
+        w = o_ffn_bfp16.pack_weights(o, wo, lw.w_gate, lw.w_up, lw.w_down)
+        a |= dict(zip(("wo", "wgu0", "wgu1", "wd"), w))
+        a["ffn_norm"] = np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E)
+    else:
+        a["wo"] = o_ffn_bfp16.pack_o(o, wo)
     if q.fix:
-        a[22] = np.asarray(
+        a["prm"] = np.asarray(
             qkv_bfp16.fix_rows(
                 q,
                 rope_order(getattr(lw, "q_norm", None), 0),
@@ -377,6 +418,7 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
             ),
             dtype=bfloat16,
         )
+    a = _bfp16_layer_scratch(shapes) | _bfp16_by_index(shapes, a)
     return [a[i] for i in range(len(a))]
 
 
@@ -401,6 +443,24 @@ def _bfp16_layer_call(cache, args, layer_idx, name="layer_bfp16"):
         shared_nonstatic=True,
         shared_alias={0: "bfp16_hidden", L.OUT: "bfp16_hidden"},
         resident_alias=True,
+    )
+
+
+def _bfp16_attn_call(cache, args, layer_idx, name):
+    """Dispatch attn_o_bfp16 `name` for layer `layer_idx`; returns its outputs (K | V, O projection). The first call
+    per layer allocates its BOs and writes its weights; kernels of other lengths share them (bo_key the layer's).
+    """
+    from air_examples.llms.shared.builders import attn_o_bfp16 as A
+
+    return cache.load_and_run(
+        name,
+        _bfp16_backend("layer"),
+        *args,
+        output_indices=[A.KVB, A.PROJ],
+        static_input_indices=A.STATIC | ({A.PRM} if len(args) > A.PRM else set()),
+        intermediate_indices=A.INTER | ({A.QKF} if len(args) > A.QKF else set()),
+        bo_key=f"attn_o_bfp16_L{layer_idx}",
+        shared_nonstatic=True,
     )
 
 

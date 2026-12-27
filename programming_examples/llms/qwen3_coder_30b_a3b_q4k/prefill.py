@@ -90,6 +90,19 @@ class Q3CPrefill(Engine):
         self.sn = np.ascontiguousarray(np.sin(ang), np.float32)
         self.times = {}
         self._load(we)
+        from air_examples.llms.shared.fused_prefill.attn_o import AttnO
+
+        self.attn_o = AttnO(
+            Path(build_dir) / "attn_o_bfp16",
+            S.D_MODEL,
+            W.NQ,
+            W.NKV,
+            W.DH,
+            W.EPS,
+            W.THETA,
+            self.max_len,
+            lambda j: (w.norms(self.layers[j])[0], *w.attn(self.layers[j])),
+        )
 
     # ---- weights ----
 
@@ -177,9 +190,17 @@ class Q3CPrefill(Engine):
         x = np.ascontiguousarray(self.w.embed(ids), np.float32)
         chunks = self.chunk_rows(n)
         self.kv = {}
+        whole = self.attn_o.bucket(n) is not None
         for j in range(len(self.layers)):
-            pend = self._attn_all(j, x, chunks)
-            self._moe(j, x, pend, chunks)
+            if whole:  # the attention half over the whole prompt in one dispatch
+                t0 = time.perf_counter()
+                o, kb, vb = self.attn_o.run(j, x)
+                self.kv[j] = ([kb], [vb])
+                x += o
+                self._t("attn_o", t0)
+                self._moe(j, x, None, chunks)
+            else:
+                self._moe(j, x, self._attn_all(j, x, chunks), chunks)
         self.n = n
         return x
 
@@ -265,8 +286,8 @@ class Q3CPrefill(Engine):
     # ---- MoE ----
 
     def _moe(self, j, x, pend, chunks):
-        """The attention's residual add, then the MoE, in place on x."""
-        for c, (r0, t) in enumerate(chunks):
+        """The attention's residual add (of pend's o GEMMs; none when it is done), then the MoE, in place on x."""
+        for c, (r0, t) in enumerate(chunks if pend else []):
             o = self.gemm_wait(pend[c], t)
             t0 = time.perf_counter()
             H.add_rms_tile(x[r0 : r0 + t], o, t, None, W.EPS, None, None, D.TM, D.TK)
