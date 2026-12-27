@@ -2,7 +2,8 @@
 """Check MLIR-AIR's passes against the model, on mlir-air's own lit inputs.
 
   formal/test/pass_check.py --air-opt BUILD/bin/air-opt [--update] [-j N]
-  formal/test/pass_check.py --air-opt BUILD/bin/air-opt --files LIT... (print verdicts only)
+  formal/test/pass_check.py --air-opt BUILD/bin/air-opt --files LIT... (print verdicts only, with
+  the same passes as the check)
 
 Uses the air-veir of this checkout (build it first: utils/build-air-veir.sh). Two passes by name:
 
@@ -73,6 +74,7 @@ SLOW = (
     "AIRMiscPasses/air_split_l2_memref_no_split.mlir",
     "AIRMiscPasses/air_split_l2_memref_strip_mined_loop.mlir",
     "AIRMiscPasses/air_specialize_dma_broadcast.mlir",
+    "AIRTransform/air_transform_payload.mlir",
 )
 # What aircc runs with a pass, which its lit tests leave out: a pass that expects the
 # dependencies air-dependency adds gets them first when its input has none, and
@@ -344,7 +346,7 @@ def check_transform(air_opt, f, passes, tag_base, before=()):
             for val in sweep.scalar_values(ci):
                 i, o = sweep.analyse(pi, val), sweep.analyse(po, val)
                 if isinstance(i, str):
-                    why = why or f"refused: {i}"
+                    why = why or f"refused: {refusal(i)}"
                     continue
                 if isinstance(o, str):
                     # Too large to check is not a verdict on the output.
@@ -353,7 +355,7 @@ def check_transform(air_opt, f, passes, tag_base, before=()):
                         per.setdefault(fn, []).append(
                             "not decided" if size else "output refused"
                         )
-                    why = why or f"output: {o}"
+                    why = why or f"output: {refusal(o)}"
                     continue
                 oi, oo = outcome(pi, val), outcome(po, val)
                 for fn, t in o.items():
@@ -365,8 +367,9 @@ def check_transform(air_opt, f, passes, tag_base, before=()):
                         # Both race-free and complete: compare what they leave in host memory.
                         a = None if isinstance(oi, str) else oi.get(fn)
                         b = None if isinstance(oo, str) else oo.get(fn)
-                        if a is None or not a.startswith("%"):
-                            # No outcome of the input (not covered, a fault, ...).
+                        if a is None or not (a == "" or a.startswith("%")):
+                            # No outcome of the input (not covered, a fault, ...). An empty
+                            # one is that of a function without host memory.
                             v = "not decided"
                         elif b is None or b.startswith("not covered"):
                             v = "output refused"
@@ -420,26 +423,13 @@ def jobs(air_opt):
                 lambda f=f: check_canonicalize(air_opt, f, [], name(f)),
             )
         )
-    for f in sorted(glob.glob(os.path.join(TRANSFORM, "*", "*.mlir"))):
+    for f in sorted(glob.glob(os.path.join(TRANSFORM, "**", "*.mlir"), recursive=True)):
         rel = os.path.relpath(f, TRANSFORM)
         if rel.split(os.sep)[0] in BY_PASS or rel in SLOW:
             continue
-        passes = run_args(f)
-        if not passes:
-            continue
-        tokens = any(p.split("=")[0] in NEEDS_TOKENS for p in passes) and (
-            "-air-dependency" not in passes
-        )
-        after = [a for p in passes for a in FOLLOWED_BY.get(p.split("=")[0], [])]
-        label = " ".join(passes + after)
-        out.append(
-            (
-                ("(-air-dependency where synchronous) " if tokens else "") + label,
-                lambda f=f, p=passes + after, t=tokens, r=rel: check_transform(
-                    air_opt, with_tokens(air_opt, f) if t else f, p, r
-                ),
-            )
-        )
+        job = transform_job(air_opt, f)
+        if job:
+            out.append(job)
     return out
 
 
@@ -468,6 +458,32 @@ def with_tokens(air_opt, f):
     return out
 
 
+def transform_job(air_opt, f):
+    """(label, function computing the verdict lines) for a lit file's own RUN-line passes, with
+    what aircc runs with them; None if it has no such RUN line. The label keeps the RUN line's
+    `%s` and `%S`, so it does not depend on where the checkout is."""
+    passes = run_args(f)
+    if not passes:
+        return None
+    rel = os.path.relpath(f, TRANSFORM)
+    tokens = any(p.split("=")[0] in NEEDS_TOKENS for p in passes) and (
+        "-air-dependency" not in passes
+    )
+    after = [a for p in passes for a in FOLLOWED_BY.get(p.split("=")[0], [])]
+    label = ("(-air-dependency where synchronous) " if tokens else "") + " ".join(
+        passes + after
+    )
+    expanded = [
+        p.replace("%S", os.path.dirname(f)).replace("%s", f) for p in passes + after
+    ]
+    return (
+        label,
+        lambda: check_transform(
+            air_opt, with_tokens(air_opt, f) if tokens else f, expanded, rel
+        ),
+    )
+
+
 def known(line):
     """Why an `introduced` verdict line is expected, or None."""
     m = re.search(r": (\S+?)(#\d+)?( @\w+)?: introduced$", line)
@@ -494,18 +510,7 @@ def main():
         sys.exit(f"{AIR_VEIR} not found: run utils/build-air-veir.sh first")
 
     if a.files:
-        todo = []
-        for f in a.files:
-            passes = run_args(f)
-            if passes:
-                todo.append(
-                    (
-                        " ".join(passes),
-                        lambda f=f, p=passes: check_transform(
-                            air_opt, f, p, os.path.relpath(f, TRANSFORM)
-                        ),
-                    )
-                )
+        todo = [j for j in (transform_job(air_opt, f) for f in a.files) if j]
         with concurrent.futures.ThreadPoolExecutor(a.j) as ex:
             for r in ex.map(lambda j: [f"{j[0]}: {l}" for l in j[1]()], todo):
                 print("\n".join(r), flush=True)
