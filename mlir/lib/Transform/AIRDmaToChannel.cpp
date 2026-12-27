@@ -2948,14 +2948,32 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
     // hierarchy's loop would deadlock or race.
     SmallVector<SmallVector<air::ChannelInterface>> hoistGroups;
     {
-      DenseMap<std::pair<Operation *, Value>, unsigned> groupOf;
+      // Only ops in one loop of the hierarchy need it: elsewhere, hoisted one
+      // by one they keep their order. So the ops are grouped by the outermost
+      // loop around them in the hierarchy too, and those in none are not
+      // grouped.
+      auto outermostLoop = [](Operation *op) -> Operation * {
+        Operation *loop = nullptr;
+        for (Operation *p = op->getParentOp();
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
+          if (isa<LoopLikeOpInterface>(p))
+            loop = p;
+        return loop;
+      };
+      DenseMap<std::tuple<Operation *, Value, Operation *>, unsigned> groupOf;
       DenseSet<unsigned> written;
       for (auto getput : externalChannelOps) {
         // Through views and hierarchy arguments: the buffer, however the
         // hierarchy is given it.
         Value buf = air::resolveBufferRoot(getput.getMemref());
         Operation *hier = getput->getParentOfType<air::HierarchyInterface>();
-        auto [it, isNew] = groupOf.try_emplace({hier, buf}, hoistGroups.size());
+        Operation *loop = outermostLoop(getput);
+        if (!loop) {
+          hoistGroups.push_back({getput});
+          continue;
+        }
+        auto [it, isNew] =
+            groupOf.try_emplace({hier, buf, loop}, hoistGroups.size());
         if (isNew)
           hoistGroups.emplace_back();
         hoistGroups[it->second].push_back(getput);
@@ -2985,6 +3003,22 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       DenseMap<Operation *, unsigned> position;
       for (auto [k, getput] : llvm::enumerate(externalChannelOps))
         position[getput] = k;
+      // Two ops are ordered on one FIFO when both put, or both get, on one
+      // channel at indices that may be equal (two constant indices that
+      // differ name distinct slots of a bundle).
+      auto sameFifo = [](air::ChannelInterface a, air::ChannelInterface b) {
+        if (a.getChanName() != b.getChanName() ||
+            isa<air::ChannelPutOp>(a.getOperation()) !=
+                isa<air::ChannelPutOp>(b.getOperation()))
+          return false;
+        for (auto [x, y] : llvm::zip(a.getIndices(), b.getIndices())) {
+          std::optional<int64_t> cx = getConstantIntValue(x);
+          std::optional<int64_t> cy = getConstantIntValue(y);
+          if (cx && cy && *cx != *cy)
+            return false;
+        }
+        return true;
+      };
       auto passesChannelOp = [&](ArrayRef<air::ChannelInterface> group) {
         DenseSet<Operation *> members;
         for (auto getput : group)
@@ -2993,29 +3027,15 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         for (auto getput : group)
           for (unsigned k = first + 1; k < position[getput]; k++) {
             air::ChannelInterface other = externalChannelOps[k];
-            if (!members.contains(other) &&
-                other.getChanName() == getput.getChanName())
+            if (!members.contains(other) && sameFifo(other, getput))
               return true;
           }
-        return false;
-      };
-      // Only ops in a loop of the hierarchy need it: elsewhere, hoisted one by
-      // one they keep their order.
-      auto shareLoop = [](ArrayRef<air::ChannelInterface> group) {
-        for (Operation *p = group.front()->getParentOp();
-             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
-          if (isa<LoopLikeOpInterface>(p) &&
-              llvm::all_of(group, [&](air::ChannelInterface getput) {
-                return p->isProperAncestor(getput);
-              }))
-            return true;
         return false;
       };
       SmallVector<SmallVector<air::ChannelInterface>> split;
       for (auto [i, group] : llvm::enumerate(hoistGroups)) {
         if (written.contains(i) && group.size() > 1 &&
-            llvm::none_of(group, ownDomain) && shareLoop(group) &&
-            !passesChannelOp(group)) {
+            llvm::none_of(group, ownDomain) && !passesChannelOp(group)) {
           split.push_back(group);
           continue;
         }

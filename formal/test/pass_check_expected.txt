@@ -122,6 +122,8 @@
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#0 @accumulate_in_l3: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#1 @same_buffer_twice: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#2 @guarded_read: introduced
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#3 @read_before_loop: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#4 @bundle_slots: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/view_of_channel_buffer.mlir#0 @view_of_channel_buffer: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_exclusive_arms.mlir#0 @classes: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplex_l2.mlir#0 @plain: ok
