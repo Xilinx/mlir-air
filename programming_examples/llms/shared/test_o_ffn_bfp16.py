@@ -52,7 +52,7 @@ def rms(a, w, eps):
     return a / np.sqrt((a**2).mean(1, keepdims=True) + eps) * w
 
 
-def run(name, emb, n_heads, head_dim, hidden, act="silu", post_norms=False, eps=1e-5):
+def run(name, emb, n_heads, head_dim, hidden, act="silu", sandwich=False, eps=1e-5):
     S = SEQ.get(name, S_DEFAULT)
     c = LlamaConfig()
     c.emb_dim, c.n_heads, c.head_dim, c.hidden_dim = emb, n_heads, head_dim, hidden
@@ -70,19 +70,17 @@ def run(name, emb, n_heads, head_dim, hidden, act="silu", post_norms=False, eps=
         w_up=w(emb, hidden),
         w_down=w(hidden, emb),
     )
-    if post_norms:
+    if sandwich:
         lw.post_attn_norm, lw.post_ffn_norm = (
             (1 + 0.1 * rng.standard_normal(emb)).astype(bfloat16) for _ in range(2)
         )
-    sh = Shapes(S, emb, hidden, Q, eps, act, post_norms)
+    sh = Shapes(S, emb, hidden, Q, eps, act=act, sandwich=sandwich)
     cache = KernelCache(cache_dir=os.path.abspath(f"cache_{name}"))
     be = P._o_ffn_run_backend(True)
     kernel_objects(emb, sh.tiles)
     cache.compile_and_cache(
         "o_ffn_bfp16",
-        build_o_ffn_bfp16(
-            S, emb, hidden, q_dim=Q, eps=eps, act=act, post_norms=post_norms
-        ),
+        build_o_ffn_bfp16(S, emb, hidden, q_dim=Q, eps=eps, act=act, sandwich=sandwich),
         be,
     )
     args = P._bfp16_offn_args(sh, lw)
@@ -95,11 +93,11 @@ def run(name, emb, n_heads, head_dim, hidden, act="silu", post_norms=False, eps=
         *args,
         output_indices=[out],
         static_input_indices=P._BFP16_OFFN_STATIC
-        | (P._BFP16_OFFN_POST if post_norms else set()),
+        | (P._BFP16_OFFN_POST if sandwich else set()),
     )
     f = lambda a: np.asarray(a, np.float64)  # noqa: E731
     proj = f(args[0]) @ f(lw.wo)
-    if post_norms:
+    if sandwich:
         proj = rms(proj, f(lw.post_attn_norm), eps)
     res1 = proj + f(args[2])
     g, u = (rms(res1, f(lw.ffn_norm), eps) @ f(w) for w in (lw.w_gate, lw.w_up))
@@ -108,7 +106,7 @@ def run(name, emb, n_heads, head_dim, hidden, act="silu", post_norms=False, eps=
     else:
         a = g / (1 + np.exp(-g))
     down = (a * u) @ f(lw.w_down)
-    if post_norms:
+    if sandwich:
         down = rms(down, f(lw.post_ffn_norm), eps)
     ref = down + res1
     got = f(np.asarray(r[out]).astype(np.float32)).reshape(ref.shape)

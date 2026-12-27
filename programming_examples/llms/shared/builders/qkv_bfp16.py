@@ -4,9 +4,10 @@
 """RMSNorm + QKV projection + RoPE with a bfp16 GEMM, writing flash attention's packed operands: one air.api kernel
 of 5 launches (6 with a fix-up of the heads).
 
-  1. RMSNorm(x) * attn_norm, packed            -> px, the GEMM's bfp16 A
+  1. RMSNorm(x) * attn_norm, packed            -> px, the GEMM's bfp16 A (x packed as it is in a post-norm layer)
   2. GEMM   px x [wq | wk | wv]                 -> qkv [S][NQ + 2 NKV] bf16 (N rounded up to a GEMM column group)
-     with a fix-up of its heads into qkf: qwen3's QK-norm (Q and K) or qwen2's QKV bias (all), from prm
+     with a fix-up of its heads into qkf: qwen3's QK-norm (Q and K, per head), OLMo2's ("rows": over all of Q's
+     columns and all of K's) or qwen2's QKV bias (all), from prm
   3. RoPE Q (x log2e / sqrt(hd))                -> qp  [head][q block][PS], flash attention's packed A
   4. RoPE K                                     -> kvb (bf16 [kv head][block][K | V][64][hd], the decode cache's
                                                    source) and kvp (packed [kv head][block][K | V^T][PS])
@@ -16,6 +17,7 @@ Args, in order: x, attn_norm, wqkv, lut_q, lut_k (inputs), px, qkv, qp, kvb, kvp
 fix-up.
 """
 
+import math
 import sys
 import types
 from pathlib import Path
@@ -35,7 +37,9 @@ from air_examples.matrix_multiplication.bfp16_generated_asm import (
 from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     STRIP,
     emit_head_fix,
+    emit_pack,
     emit_rmsp,
+    emit_row_norm,
     emit_rope,
     externs,
     fitting,
@@ -48,17 +52,32 @@ class Shapes:
     fix "norm" (QK-norm of the Q and K heads) or "bias" (bias of every head) as emit_head_fix, or None.
     """
 
-    def __init__(self, seq, emb, n_heads, n_kv, hd, fix=None, eps=1e-5, qk_eps=1e-6):
+    def __init__(
+        self,
+        seq,
+        emb,
+        n_heads,
+        n_kv,
+        hd,
+        fix=None,
+        eps=1e-5,
+        post_norm=False,
+        qk_eps=1e-6,
+    ):
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
-        self.eps = eps  # the RMSNorm's
+        self.eps = eps  # the RMSNorm's (and a "rows" fix-up's)
         self.qk_eps = qk_eps  # the QK-norm's (fix "norm")
+        self.post_norm = post_norm  # no RMSNorm before the QKV GEMM: x packed as it is
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
         self.N = -(-(self.NQ + 2 * self.NKV) // 1024) * 1024  # zero columns past V
-        assert fix in (None, "norm", "bias")
+        assert fix in (None, "norm", "rows", "bias")
         self.fix = fix
-        self.fix_heads = {None: 0, "norm": n_heads + n_kv, "bias": n_heads + 2 * n_kv}[
-            fix
-        ]
+        self.fix_heads = {
+            None: 0,
+            "norm": n_heads + n_kv,
+            "rows": n_heads + n_kv,
+            "bias": n_heads + 2 * n_kv,
+        }[fix]
         assert (
             hd in (64, 128) and seq % 512 == 0 and emb % 64 == 0 and rmsp_supports(emb)
         )
@@ -100,7 +119,10 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp", eps=sh.eps)
+        if sh.post_norm:
+            emit_pack(t.x, t.px, S, E, kc=math.gcd(E, 256), prefix="apk")
+        else:
+            emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp", eps=sh.eps)
 
     pxv = t.px.reshape(S // 64, g.kt, g.a_strip)
     cv = t.qkv.reshape(g.gm, g.hm * g.tm, g.gn, g.hn, g.tn)
@@ -128,7 +150,14 @@ def bodies(launch, sh, t, k):
     for q in range(len(sh.parts)):
         launch.body(qkv(q))
 
-    if sh.fix:
+    if sh.fix == "rows":  # one RMSNorm over all of Q's columns, one over K's
+
+        def row_norm(c0, w, pre):
+            return lambda: emit_row_norm(t.qkv, t.qkf, t.prm, S, c0, w, sh.eps, pre)
+
+        launch.body(row_norm(0, sh.NQ, "rnq"))
+        launch.body(row_norm(sh.NQ, sh.NKV, "rnk"))
+    elif sh.fix:
 
         @launch.body
         def _():
@@ -186,13 +215,19 @@ def add_fix_tensors(t, sh):
     """Declare the fix-up's tensors on t (after the kernel's other tensors): prm, its per-head rows, and qkf, the
     fixed-up heads; None without a fix-up."""
     t.prm = t.qkf = None
-    if sh.fix:
-        t.prm = air.tensor([sh.fix_heads, sh.HD], bf16, name="prm")
+    if sh.fix:  # one row of all heads' norm weights for "rows"
+        shape = [sh.fix_heads * sh.HD] if sh.fix == "rows" else [sh.fix_heads, sh.HD]
+        t.prm = air.tensor(shape, bf16, name="prm")
         t.qkf = air.tensor([sh.S, sh.fix_heads * sh.HD], bf16, name="qkf")
 
 
 def fix_rows(sh, q_norm=None, k_norm=None, bq=None, bk=None, bv=None):
-    """prm's rows: q_norm for each Q head then k_norm for each K head, or the biases of Q, K and V head by head."""
+    """prm's rows: q_norm for each Q head then k_norm for each K head, or the biases of Q, K and V head by head; with
+    the "rows" fix-up the Q and K norms' weights over all heads (prm is one row)."""
+    if sh.fix == "rows":
+        return np.concatenate(
+            [np.asarray(w, np.float32).reshape(-1) for w in (q_norm, k_norm)]
+        )
     if sh.fix == "norm":
         rows = [
             np.tile(np.asarray(w, np.float32).reshape(1, sh.HD), (n, 1))

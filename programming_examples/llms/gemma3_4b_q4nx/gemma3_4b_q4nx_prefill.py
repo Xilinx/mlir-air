@@ -503,7 +503,7 @@ def _compile_offn(cache, sh):
     print("\n--- o_ffn_bfp16 (O + norms + residuals + GELU FFN, bfp16 GEMMs) ---")
     kernel_objects(D, sh.tiles)
     mod = build_o_ffn_bfp16(
-        sh.S, D, INTER, q_dim=DQ, eps=RMS_EPS, act="gelu", post_norms=True
+        sh.S, D, INTER, q_dim=DQ, eps=RMS_EPS, act="gelu", sandwich=True
     )
     cache.compile_and_cache("o_ffn_bfp16", mod, _OFFN_BACKEND)
 
@@ -598,7 +598,7 @@ def offn_shapes(seq_len):
     from air_examples.llms.shared.builders.o_ffn_bfp16 import Shapes
 
     try:
-        return Shapes(seq_len, D, INTER, DQ, RMS_EPS, "gelu", True)
+        return Shapes(seq_len, D, INTER, DQ, RMS_EPS, act="gelu", sandwich=True)
     except AssertionError:
         return None
 
