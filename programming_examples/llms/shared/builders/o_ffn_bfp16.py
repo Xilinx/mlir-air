@@ -61,15 +61,15 @@ class OShapes:
         self.S, self.E = seq, emb
         self.Q = Q = q_dim or emb  # the O GEMM's K: the attention output's width
         assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0
-        # the widest C tile whose 8-column herd row divides E and whose B slice the memtile holds at K = Q (tm 64)
-        o_tns = [tn for tn in (128, 112, 96, 64) if emb % (8 * tn) == 0]
+        # the widest C tile whose 8-column herd row divides E and whose B slice the memtile holds at K = Q (tm 64);
+        # tn 80 for E = 1280
+        o_tns = [tn for tn in (128, 112, 96, 80, 64) if emb % (8 * tn) == 0]
         assert o_tns, f"O GEMM: no C tile's herd row divides E = {emb}"
         self.o = fitting(lambda tn: bg.Config(seq, Q, emb, tm=64, tn=tn, nch=3), o_tns)
         o_tn = self.o.tn
         # O runs as the fewest GEMMs (parts) of at most 5 column groups: 8 narrow ones (E = 4096 at tn 64) write C in
         # more pieces than a shim channel has buffer descriptors for
-        n = -(-self.o.gn // 5)
-        self.o_parts = [self.o.gn // n + (q < self.o.gn % n) for q in range(n)]
+        self.o_parts = column_parts(self.o)
         self.op = {
             p: bg.Config(seq, Q, p * 8 * o_tn, tm=64, tn=o_tn, nch=3)
             for p in set(self.o_parts)
@@ -181,30 +181,44 @@ def o_bodies(launch, sh, t, k):
         def _():
             emit_pack(t.attn, t.pa, S, sh.Q, kc=math.gcd(sh.Q, 256))
 
-    pv = t.proj.reshape(o.gm, o.hm * o.tm, o.gn, o.hn, o.tn)
+    gemm_parts(launch, o, sh.o_parts, sh.op, t.pa, t.wo, t.proj, k, "o")
 
-    def o_gemm(q):
-        # column groups g0 .. of the O GEMM
-        g0, op = sum(sh.o_parts[:q]), sh.op[sh.o_parts[q]]
+
+def column_parts(cfg, most=5):
+    """The column groups of each part of cfg's GEMM run as the fewest GEMMs of at most `most` column groups (more
+    write C in more pieces than a shim channel has buffer descriptors for), as even as they can be.
+    """
+    n = -(-cfg.gn // most)
+    return [cfg.gn // n + (q < cfg.gn % n) for q in range(n)]
+
+
+def gemm_parts(launch, cfg, parts, pcfg, A, B, C, k, prefix):
+    """Register the launch bodies of the GEMM C [M][N] bf16 = A (packed bfp16, cfg's A strips) x B (packed, by
+    column group) as `parts` (column groups per part), each part's configuration pcfg[groups].
+    """
+    cv = C.reshape(cfg.gm, cfg.hm * cfg.tm, cfg.gn, cfg.hn, cfg.tn)
+
+    def part(q):
+        g0, pc = sum(parts[:q]), pcfg[parts[q]]
 
         def body():
             bg.emit(
-                op,
-                t.pa,
-                t.wo[g0 : g0 + op.gn, :, :],
-                t.proj,
-                k.mm if o.tn == 128 else k.gemm(o.tm, o.tn),
-                prefix=f"o{q}" if len(sh.o_parts) > 1 else "o",
-                a_row=_a_rows(t.pa, o),
-                c_pass=lambda g, x, r: pv[
+                pc,
+                A,
+                B[g0 : g0 + pc.gn, :, :],
+                C,
+                k.mm if (cfg.tm, cfg.tn) == (64, 128) else k.gemm(cfg.tm, cfg.tn),
+                prefix=f"{prefix}{q}" if len(parts) > 1 else prefix,
+                a_row=_a_rows(A, cfg),
+                c_pass=lambda g, x, r: cv[
                     r : r + 1, :, g0 + g : g0 + g + 1, x : x + 1, :
                 ],
             )
 
         return body
 
-    for q in range(len(sh.o_parts)):
-        launch.body(o_gemm(q))
+    for q in range(len(parts)):
+        launch.body(part(q))
 
 
 def bodies(launch, sh, t, k):

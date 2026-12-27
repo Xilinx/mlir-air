@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 #
 # Whisper large-v3-turbo (speech to text) with FastFlowLM's Q4NX weights on
-# NPU2: every GEMM on the shared fused_prefill device (whisper_spec.py), the
-# encoder's attention on its own FlashAttention ELF (whisper_attn.py).
+# NPU2: the encoder's layers on the bfp16 encoder layer kernel
+# (whisper_encoder.py), every other GEMM on the shared fused_prefill device
+# (whisper_spec.py).
 #
-#   make compile      the device and the attention ELF
+#   make compile      the device and the encoder layer kernel
 #   make run          transcribe AUDIO (16 kHz, at most 30 s)
 #   make verify       top-5 token gate against HF BF16 on the first N_VERIFY clips
 #   make verify-full  the gate on every clip

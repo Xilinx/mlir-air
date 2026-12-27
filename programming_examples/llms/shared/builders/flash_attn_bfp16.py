@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Causal GQA flash attention on packed bfp16 operands (head dim 64 or 128), writing the O projection's packed A.
+"""Causal (or full, with a key count) GQA flash attention on packed bfp16 operands (head dim 64 or 128), writing the O projection's packed A.
 
 Inputs (qkv_bfp16): qp = Q x log2e / sqrt(hd) as the generated GEMM's packed A, [head][q block][hd / 64 x 4608 B];
 kvp = K and V^T as its packed B, [kv head][block][K | V^T][hd / 64 x 4608 B]. Output: pa, the O GEMM's packed A,
@@ -84,9 +84,13 @@ def q_order(n_heads, n_kv, hd):
     ]
 
 
-def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
-    """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs)."""
+def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, causal=True, keys=None):
+    """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs). causal
+    False: every query attends to every key, or with keys < seq to the first `keys` (the rest of the last key block,
+    fewer than 64, is masked)."""
     lq = lk = seq
+    keys = seq if keys is None else keys
+    assert causal and keys == seq or not causal and 0 <= seq - keys < 64
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
     # K|V chunks are relayed in pairs (seq a multiple of 512) and steps ping-pong in pairs between two memtile
@@ -125,8 +129,8 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
 
     def nch(
         lx,
-    ):  # chunks relayed in q pass lx, whole pairs (the K / V L1 buffers alternate in pairs)
-        return (lx // 2 + 1) * 2
+    ):  # chunks relayed in q pass lx, whole pairs (the K / V L1 buffers alternate in pairs); all without causality
+        return (lx // 2 + 1) * 2 if causal else CPS
 
     f = k.fa
 
@@ -263,6 +267,21 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                             air.alloc([tq], bf16, scope=p, vector=32) for _ in range(7)
                         )
                         f.init(cst)
+                        if keys < seq:
+                            # added to the last key block's scores ([qb][cb][r][c] 8 x 8 tiles): -1e30 past the
+                            # last key, which exp2 turns into 0
+                            # (row t = qb * 8 + cb of km [64][64] is tile (qb, cb))
+                            km = air.alloc([tq, lkp], bf16, scope=p)
+                            ops.fill(km, 0.0)
+                            kc = keys % lkp
+                            for qb in air.sequential(0, tq // 8):
+                                for cb in range(-(-kc // 8), lkp // 8):  # whole tiles
+                                    km[qb * 8 + cb, :] = -1e30
+                                # the tile the last key is in: its rows' ends
+                                t8, c8 = qb * 8 + kc // 8, kc % 8
+                                if c8:
+                                    for r in air.sequential(0, 8):
+                                        km[t8, r * 8 + c8 : r * 8 + 8] = -1e30
 
                         def get_kv(buf):
                             for s in range(NS):
@@ -295,8 +314,12 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                         # up), P = exp2(S - up) as the PV GEMM's A in ka, sp = sp * r + row sum
                                         # of P (r and its copy in cst)
                                         (f.qk if HB == 1 else f.qk128)(qs[j], kbuf, g_t)
-                                        with ops.branch(q_block == kv_block):
-                                            f.mask(g_t)
+                                        if causal:
+                                            with ops.branch(q_block == kv_block):
+                                                f.mask(g_t)
+                                        elif keys < seq:
+                                            with ops.branch(kv_block == lk // lkp - 1):
+                                                g_t[:] = g_t[:] + km[:]
                                         f.smax(g_t, mt, up[j], r_tmp[j], rep, cst)
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
 
@@ -306,18 +329,31 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64):
                                             f.resc(g_h, g_h, r_tmp[j], mt, rep)
                                             f.pv(ka, v_h, g_h)
 
-                                    with ops.branch(q_block >= kv_block):
-                                        qk_sm(0)
-                                    for v_h in vbuf:  # V^T
-                                        get_kv(v_h)
-                                    with ops.branch(q_block >= kv_block):
+                                    def heads():
                                         pv(0)  # P of head 0 is in ka
                                         for j in range(1, NJ):
                                             qk_sm(j)
                                             pv(j)
 
+                                    if causal:
+                                        with ops.branch(q_block >= kv_block):
+                                            qk_sm(0)
+                                    else:
+                                        qk_sm(0)
+                                    for v_h in vbuf:  # V^T
+                                        get_kv(v_h)
+                                    if causal:
+                                        with ops.branch(q_block >= kv_block):
+                                            heads()
+                                    else:
+                                        heads()
+
                                 for c2 in air.sequential(0, CPS // 2):
-                                    with ops.branch(c2 * 2 <= lx):
+                                    if causal:
+                                        with ops.branch(c2 * 2 <= lx):
+                                            chunk_body(c2 * 2, kv[0], vb[0])
+                                            chunk_body(c2 * 2 + 1, kv[1], vb[1])
+                                    else:
                                         chunk_body(c2 * 2, kv[0], vb[0])
                                         chunk_body(c2 * 2 + 1, kv[1], vb[1])
 
