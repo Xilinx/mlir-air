@@ -54,8 +54,9 @@ class Shapes:
     at H, hidden rounded up to a multiple of 2048: the added gate and up columns and down rows are zeros, so
     SiLU(0) * 0 adds nothing."""
 
-    def __init__(self, seq, emb, hidden, q_dim=None):
+    def __init__(self, seq, emb, hidden, q_dim=None, eps=1e-5):
         self.S, self.E, self.hidden = seq, emb, hidden
+        self.eps = eps  # the FFN RMSNorm's
         self.Q = Q = q_dim or emb  # the O GEMM's K: the attention output's width
         self.H = H = -(-hidden // 2048) * 2048
         assert seq % 512 == 0 and emb % 64 == 0 and Q % 64 == 0 and hidden % 64 == 0
@@ -213,7 +214,7 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp")
+        emit_rmsp(t.res1, t.ffn_norm, t.pn, S, E, prefix="frp", eps=sh.eps)
 
     def gate_up(h, q):
         # N tile (g, x) of part q of half h (column groups g0 ..) is SwiGLU column tile h * H / 128 +

@@ -48,8 +48,9 @@ class Shapes:
     fix "norm" (QK-norm of the Q and K heads) or "bias" (bias of every head) as emit_head_fix, or None.
     """
 
-    def __init__(self, seq, emb, n_heads, n_kv, hd, fix=None):
+    def __init__(self, seq, emb, n_heads, n_kv, hd, fix=None, eps=1e-5):
         self.S, self.E, self.NH, self.NKVH, self.HD = seq, emb, n_heads, n_kv, hd
+        self.eps = eps  # the RMSNorm's
         self.NQ, self.NKV = n_heads * hd, n_kv * hd
         self.N = -(-(self.NQ + 2 * self.NKV) // 1024) * 1024  # zero columns past V
         assert fix in (None, "norm", "bias")
@@ -98,7 +99,7 @@ def bodies(launch, sh, t, k):
 
     @launch.body
     def _():
-        emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp")
+        emit_rmsp(t.x, t.attn_norm, t.px, S, E, prefix="arp", eps=sh.eps)
 
     pxv = t.px.reshape(S // 64, g.kt, g.a_strip)
     cv = t.qkv.reshape(g.gm, g.hm * g.tm, g.gn, g.hn, g.tn)

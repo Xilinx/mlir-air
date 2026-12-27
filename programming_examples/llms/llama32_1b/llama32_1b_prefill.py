@@ -274,7 +274,10 @@ def _built_bfp16_offn(cache, config, seq_len):
     return _bfp16_offn_shapes(config, seq_len, config.emb_dim, config.hidden_dim)
 
 
-def _compile_bfp16_layer(cache, config, seq_len, fix=None):
+def _compile_bfp16_layer(
+    cache, config, seq_len, fix=None, name="layer_bfp16", eps=1e-5
+):
+    """Compile the bfp16 layer kernel for these shapes into cache as `name`; eps: its RMSNorms'."""
     from air_examples.llms.shared.builders.bfp16_parts import kernel_objects
     from air_examples.llms.shared.builders.layer_bfp16 import build_layer_bfp16
 
@@ -282,11 +285,39 @@ def _compile_bfp16_layer(cache, config, seq_len, fix=None):
     q, o = _bfp16_layer(config, seq_len, False, fix)
     kernel_objects(c.emb_dim, o.tiles | q.tiles)
     mod = build_layer_bfp16(
-        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim, fix
+        seq_len, c.emb_dim, c.hidden_dim, c.n_heads, c.n_kv_heads, c.head_dim, fix, eps
     )
     cache.compile_and_cache(
-        "layer_bfp16", mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
+        name, mod, {"verbose": cache.verbose, **_bfp16_backend("layer")}
     )
+
+
+def _bfp16_layer_scratch(shapes):
+    """layer_bfp16's args the kernel does not read from the host, by index (see its docstring): zeros."""
+    from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
+
+    q, o = shapes
+    S, E, H, Q = o.S, o.E, o.H, o.Q
+    bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
+    i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
+    a = {
+        0: bf(S, E),  # x (dynamic)
+        5: i8(S * E * 9 // 8),  # px
+        6: bf(S, q.N),  # qkv
+        7: i8(q.NH * (S // 64) * q.HD // 64 * STRIP),  # qp
+        8: bf(q.NKVH * S * 2 * q.HD),  # kvb
+        9: i8(q.NKVH * (S // 64) * 2 * q.HD // 64 * STRIP),  # kvp
+        10: i8(S * Q * 9 // 8),  # pa
+        16: bf(S, E),  # proj
+        17: bf(S, E),  # res1
+        18: i8(S * E * 9 // 8),  # pn
+        19: bf(S // 64, H // 64, PS),  # ps
+        20: bf(S, E),  # down
+        21: bf(S * E),  # out
+    }
+    if q.fix:
+        a[23] = bf(S, q.fix_heads * q.HD)  # qkf
+    return a
 
 
 def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
@@ -295,9 +326,7 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     from air_examples.llms.shared.builders.bfp16_parts import PS, STRIP
 
     q, o = shapes
-    S, E, H, Q = o.S, o.E, o.H, o.Q
-    bf = lambda *shape: np.zeros(shape, dtype=bfloat16)  # noqa: E731
-    i8 = lambda n: np.zeros(n, dtype=np.int8)  # noqa: E731
+    S, E = o.S, o.E
     lut = _bfp16_rope_table(rope_lut_bf16[:S], config)
     c = _bfp16_layer_config(config)
     order = _bfp16_rope_order(config)
@@ -318,64 +347,49 @@ def _bfp16_layer_args(shapes, lw, rope_lut_bf16, config):
     wo, wgu0, wgu1, wd = o_ffn_bfp16.pack_weights(
         o, heads(lw.wo, False, 0), lw.w_gate, lw.w_up, lw.w_down
     )
-    return [
-        bf(S, E),  # x (dynamic)
-        np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
-        qkv_bfp16.pack_weights(
+    a = _bfp16_layer_scratch(shapes)
+    a |= {
+        1: np.asarray(lw.attn_norm, dtype=bfloat16).reshape(E),
+        2: qkv_bfp16.pack_weights(
             q,
             heads(lw.wq, False, 1, True),
             heads(lw.wk, True, 1, True),
             heads(lw.wv, True, 1),
         ),
-        np.repeat(lut, c.n_heads, axis=0).flatten(),
-        np.repeat(lut, c.n_kv_heads, axis=0).flatten(),
-        i8(S * E * 9 // 8),  # px
-        bf(S, q.N),  # qkv
-        i8(q.NH * (S // 64) * q.HD // 64 * STRIP),  # qp
-        bf(q.NKVH * S * 2 * q.HD),  # kvb
-        i8(q.NKVH * (S // 64) * 2 * q.HD // 64 * STRIP),  # kvp
-        i8(S * Q * 9 // 8),  # pa
-        wo,
-        np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
-        wgu0,
-        wgu1,
-        wd,
-        bf(S, E),  # proj
-        bf(S, E),  # res1
-        i8(S * E * 9 // 8),  # pn
-        bf(S // 64, H // 64, PS),  # ps
-        bf(S, E),  # down
-        bf(S * E),  # out
-    ] + (
-        [
-            np.asarray(
-                qkv_bfp16.fix_rows(
-                    q,
-                    rope_order(getattr(lw, "q_norm", None), 0),
-                    rope_order(getattr(lw, "k_norm", None), 0),
-                    *(
-                        heads(getattr(lw, n, None), n != "bq", 0, n != "bv")
-                        for n in ("bq", "bk", "bv")
-                    ),
+        3: np.repeat(lut, c.n_heads, axis=0).flatten(),
+        4: np.repeat(lut, c.n_kv_heads, axis=0).flatten(),
+        11: wo,
+        12: np.asarray(lw.ffn_norm, dtype=bfloat16).reshape(E),
+        13: wgu0,
+        14: wgu1,
+        15: wd,
+    }
+    if q.fix:
+        a[22] = np.asarray(
+            qkv_bfp16.fix_rows(
+                q,
+                rope_order(getattr(lw, "q_norm", None), 0),
+                rope_order(getattr(lw, "k_norm", None), 0),
+                *(
+                    heads(getattr(lw, n, None), n != "bq", 0, n != "bv")
+                    for n in ("bq", "bk", "bv")
                 ),
-                dtype=bfloat16,
             ),
-            bf(S, q.fix_heads * q.HD),  # qkf
-        ]
-        if q.fix
-        else []
-    )
+            dtype=bfloat16,
+        )
+    return [a[i] for i in range(len(a))]
 
 
-def _bfp16_layer_call(cache, args, layer_idx):
-    """Dispatch layer_bfp16 for layer `layer_idx` (the first call per layer allocates its BOs and writes its weights).
-    x and out are one device buffer: a layer's output stays there as the next layer's input (the layer reads x
-    before its last launch writes out); only layer 0's embeddings come from the host, and out's placeholder is never
-    written (resident_alias), or it would clobber them."""
+def _bfp16_layer_call(cache, args, layer_idx, name="layer_bfp16"):
+    """Dispatch the layer kernel `name` for layer `layer_idx` (the first call per layer allocates its BOs and writes
+    its weights; kernels of other lengths share them, bo_key being the layer's). x and out are one device buffer: a
+    layer's output stays there as the next layer's input (the layer reads x before its last launch writes out); only
+    layer 0's embeddings come from the host, and out's placeholder is never written (resident_alias), or it would
+    clobber them."""
     from air_examples.llms.shared.builders import layer_bfp16 as L
 
     return cache.load_and_run(
-        "layer_bfp16",
+        name,
         _bfp16_backend("layer"),
         *args,
         output_indices=[L.KVB, L.OUT],
@@ -390,31 +404,40 @@ def _bfp16_layer_call(cache, args, layer_idx):
     )
 
 
+def _bfp16_kv_heads(shapes, kvb, config):
+    """(K, V) [n_kv][S][HD] of the model's kv heads from the layer kernel's K | V output: the first of each head's
+    copies (_bfp16_layer_config), K back in the model's column order (_bfp16_rope_order).
+    """
+    q, o = shapes
+    S = o.S
+    # K | V blocks of 64 positions per head: per head, the K (V) blocks in order are the cache's [S][HD] rows
+    blocks = np.asarray(kvb).reshape(q.NKVH, S // 64, 2, 64, q.HD)
+    blocks = blocks[:: q.NKVH // config.n_kv_heads]
+    k = blocks[:, :, 0]
+    order = _bfp16_rope_order(config)
+    if order is not None:
+        # copied as whole runs of columns: a gather would leave the columns strided, and the KV cache's copy from
+        # them slow
+        inv = np.argsort(order)
+        runs = np.split(inv, np.flatnonzero(np.diff(inv) != 1) + 1)
+        k = np.concatenate([k[..., r[0] : r[-1] + 1] for r in runs], axis=-1)
+    return k.reshape(-1, S, q.HD), blocks[:, :, 1].reshape(-1, S, q.HD)
+
+
 def _run_bfp16_layer(cache, shapes, x_bf16, layer_idx, intermediates, config):
     """One layer on the bfp16 layer kernel (one dispatch); returns its output and fills the K / V intermediates the
     KV cache is taken from, per head (k_heads / v_heads [n_kv][S][HD], views of the shared K | V buffer).
     """
     from air_examples.llms.shared.builders import layer_bfp16 as L
 
-    q, o = shapes
-    S = o.S
+    S = shapes[1].S
+    o = shapes[1]
     args = cache._prefill_args[f"bfp16_L{layer_idx}"]
     args[0] = np.asarray(x_bf16, dtype=bfloat16).reshape(S, o.E)
     r = _bfp16_layer_call(cache, args, layer_idx)
-    # K | V blocks of 64 positions per head: per head, the K (V) blocks in order are the cache's [S][HD] rows
-    blocks = np.asarray(r[L.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
-    # the model's kv heads: the first of each one's copies (_bfp16_layer_config)
-    blocks = blocks[:: q.NKVH // config.n_kv_heads]
-    k = blocks[:, :, 0]
-    order = _bfp16_rope_order(config)
-    if order is not None:
-        # back to the model's column order, copied as whole runs of columns: a gather would leave the columns
-        # strided, and the KV cache's copy from them slow
-        inv = np.argsort(order)
-        runs = np.split(inv, np.flatnonzero(np.diff(inv) != 1) + 1)
-        k = np.concatenate([k[..., r[0] : r[-1] + 1] for r in runs], axis=-1)
-    intermediates["k_heads"] = k.reshape(-1, S, q.HD)
-    intermediates["v_heads"] = blocks[:, :, 1].reshape(-1, S, q.HD)
+    intermediates["k_heads"], intermediates["v_heads"] = _bfp16_kv_heads(
+        shapes, r[L.KVB], config
+    )
     out = r[L.OUT].reshape(S, o.E)
     intermediates["ffn_out"] = out
     return out, intermediates
