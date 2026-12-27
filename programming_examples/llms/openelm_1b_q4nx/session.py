@@ -210,7 +210,7 @@ class OpenELMSession(FusedPrefillSession):
             "model": "apple/OpenELM-1_1B-Instruct",
             "revision": REVISION,
             "blocks": 28,
-            "prefill": "shared fused prefill, 128-row chunks, one hardware context",
+            "prefill": self.prefill_description(),
             "prefill_max_input": self.max_prompt,
             "native_input_length": self.prefill_length,
             "kv_capacity": self.capacity,
@@ -228,8 +228,12 @@ class OpenELMSession(FusedPrefillSession):
             "observed_head_submissions": self.head_submissions,
             "cpu": [
                 "embedding lookup",
-                "prefill RMSNorm, q/k RMSNorm per head, RoPE, residual adds and SwiGLU",
-                "prefill q / KV / A layouts",
+                *self.prefill_cpu(
+                    [
+                        "prefill RMSNorm, q/k RMSNorm per head, RoPE, residual adds and SwiGLU",
+                        "prefill q / KV / A layouts",
+                    ]
+                ),
                 "KV handoff",
                 "dispatch",
                 "sampling",
