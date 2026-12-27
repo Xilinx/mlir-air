@@ -9044,8 +9044,11 @@ public:
   /// pairs of their own and are not part of the ring. Returns null, for the
   /// usual release after the get's last use, unless the core's gets on this
   /// DMA channel are one channel, in one block or in blocks that each take the
-  /// channel's buffers whole and in order. Fails, with an error, when the
-  /// lock's credits let the DMA refill a buffer before its last use.
+  /// channel's buffers whole and in order. Within a block, an op that contains
+  /// another block's gets (e.g. an inner loop) splits the block's gets into
+  /// separate groups, each of which must take the buffers whole. Fails, with an
+  /// error, when the lock's credits let the DMA refill a buffer before its last
+  /// use.
   FailureOr<Operation *> findRingReleasePoint(air::MemcpyInterface get,
                                               ArrayRef<Operation *> ringOps,
                                               int64_t slots) {
@@ -9075,18 +9078,55 @@ public:
       llvm::sort(gets, [](air::ChannelGetOp a, air::ChannelGetOp b) {
         return a->isBeforeInBlock(b);
       });
-    SmallVector<air::ChannelGetOp> ring = byBlock.lookup(block);
+    // Split a block's gets at the ops that contain another block's gets on
+    // this channel. Each group starts with the DMA at the head of the chain and
+    // all lock credits returned, so its releases are placed independently. A
+    // release whose fill belongs to the next group only has to follow the
+    // buffer's last use before `end`, the op that starts that next group.
+    struct Group {
+      SmallVector<air::ChannelGetOp> gets;
+      Operation *end = nullptr;
+    };
+    auto groupsOf = [&](Block *b) {
+      SmallVector<Operation *> holders;
+      for (Block *o : llvm::make_first_range(byBlock))
+        if (o != b)
+          if (Operation *h = b->findAncestorOpInBlock(*o->getParentOp()))
+            holders.push_back(h);
+      SmallVector<Group> groups;
+      for (auto g : byBlock.lookup(b)) {
+        if (groups.empty() || llvm::any_of(holders, [&](Operation *h) {
+              return groups.back().gets.back()->isBeforeInBlock(h) &&
+                     h->isBeforeInBlock(g);
+            }))
+          groups.emplace_back();
+        groups.back().gets.push_back(g);
+      }
+      for (Group &grp : groups)
+        for (Operation *h : holders)
+          if (grp.gets.back()->isBeforeInBlock(h) &&
+              (!grp.end || h->isBeforeInBlock(grp.end)))
+            grp.end = h;
+      return groups;
+    };
+    SmallVector<air::ChannelGetOp> ring;
+    Operation *groupEnd = nullptr;
+    for (Group &grp : groupsOf(block))
+      if (llvm::is_contained(grp.gets, self)) {
+        ring = grp.gets;
+        groupEnd = grp.end;
+      }
     int64_t n = ring.size();
     if (n < 2 || slots < 1)
       return nullptr;
-    // Gets in several blocks: each block must take the BD chain whole, in
-    // order, so the DMA is at the chain's start whenever a block begins, and
-    // no block may hold another, whose gets would run in the middle of it.
+    // Gets in several blocks: each group of gets must take the BD chain
+    // whole, in order, so the DMA is at the chain's start whenever a group
+    // begins.
     if (byBlock.size() > 1) {
+      SmallVector<SmallVector<air::ChannelGetOp>> allGroups;
       for (Block *b : llvm::make_first_range(byBlock))
-        for (Block *o : llvm::make_first_range(byBlock))
-          if (b != o && b->findAncestorOpInBlock(*o->getParentOp()))
-            return nullptr;
+        for (Group &grp : groupsOf(b))
+          allGroups.push_back(grp.gets);
       SmallVector<Value> roots, chain;
       for (auto g : ring)
         roots.push_back(air::resolveBufferRoot(g.getMemref()));
@@ -9096,8 +9136,7 @@ public:
         chain.push_back(r);
       }
       auto takesWhole = [&](ArrayRef<Value> unit) {
-        return llvm::all_of(byBlock, [&](auto &entry) {
-          auto &gets = entry.second;
+        return llvm::all_of(allGroups, [&](auto &gets) {
           return gets.size() % unit.size() == 0 &&
                  llvm::all_of(llvm::enumerate(gets), [&](auto ig) {
                    return air::resolveBufferRoot(ig.value().getMemref()) ==
@@ -9180,6 +9219,31 @@ public:
       return last;
     };
 
+    // Whether `holder` touches `buf` before it gets into `buf` from this
+    // channel again, i.e. still reads the contents of this group's get.
+    auto usedBeforeRefill = [&](Operation *holder, Value buf) {
+      const SetVector<Value> &pointers = pointersInto[buf];
+      bool used = false;
+      holder->walk<WalkOrder::PreOrder>([&](Operation *o) {
+        if (auto g = dyn_cast<air::ChannelGetOp>(o))
+          if (g.getChanName() == chan &&
+              air::resolveBufferRoot(g.getMemref()) == buf)
+            return WalkResult::interrupt();
+        if (o == holder || isa<memref::DeallocOp>(o) || air::isPure(o))
+          return WalkResult::advance();
+        if (llvm::any_of(o->getOperands(), [&](Value v) {
+              return (isa<BaseMemRefType>(v.getType()) &&
+                      air::resolveBufferRoot(v) == buf) ||
+                     pointers.contains(v);
+            })) {
+          used = true;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      return used;
+    };
+
     Operation *pos = ring.front();
     for (int64_t k = 0; k <= idx; k++) {
       int64_t m = slots + k;
@@ -9189,7 +9253,11 @@ public:
           continue;
         if (q >= n)
           return unsafe(); // more credits than buffers in the ring
-        Operation *next = m < n ? ring[m].getOperation() : nullptr;
+        Operation *next = m < n ? ring[m].getOperation() : groupEnd;
+        // The refill comes inside the op that ends the group; if that op
+        // still uses the buffer before refilling it, keep the usual release.
+        if (m >= n && groupEnd && usedBeforeRefill(groupEnd, buf))
+          return nullptr;
         Operation *use = lastUse(ring[q], next, buf);
         Operation *bound = use ? use : ring[q].getOperation();
         if (pos->isBeforeInBlock(bound))
