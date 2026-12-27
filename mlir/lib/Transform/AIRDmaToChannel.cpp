@@ -2735,25 +2735,35 @@ static LogicalResult traceExternalDependencies(func::FuncOp f) {
         sink_op_scalar_outs,
         dyn_cast_if_present<air::AsyncOpInterface>(memcpy_op.getOperation()));
     // The tracing does not look into an scf.if before the op in its block (a
-    // guard kept by the hoist): one holding a transfer on the op's buffer, one
-    // of the two writing it, is waited for as well.
+    // guard kept by the hoist), nor out of an scf.if the op is in: an
+    // scf.if or a transfer before the op, in its block or in that of an
+    // scf.if around it, holding a transfer on the op's buffer, one of the two
+    // writing it, is waited for as well.
     if (auto chan = dyn_cast<air::ChannelInterface>(memcpy_op.getOperation())) {
       Value buf = air::resolveBufferRoot(chan.getMemref());
       bool writes = isa<air::ChannelGetOp>(chan.getOperation());
-      for (Operation *o = &memcpy_op->getBlock()->front();
-           o != memcpy_op.getOperation(); o = o->getNextNode()) {
-        if (!isa<scf::IfOp>(o) ||
-            !o->walk([&](air::ChannelInterface other) {
-                return air::resolveBufferRoot(other.getMemref()) == buf &&
-                               (writes ||
-                                isa<air::ChannelGetOp>(other.getOperation()))
-                           ? WalkResult::interrupt()
-                           : WalkResult::advance();
-              }).wasInterrupted())
-          continue;
-        for (Value r : o->getResults())
-          if (isa<air::AsyncTokenType>(r.getType()))
-            air::addAsyncDependencyIfNew(memcpy_op, r);
+      auto conflicts = [&](air::ChannelInterface other) {
+        return air::resolveBufferRoot(other.getMemref()) == buf &&
+               (writes || isa<air::ChannelGetOp>(other.getOperation()));
+      };
+      for (Operation *at = memcpy_op.getOperation(); at;
+           at = dyn_cast_if_present<scf::IfOp>(at->getParentOp())) {
+        for (Operation *o = &at->getBlock()->front(); o != at;
+             o = o->getNextNode()) {
+          auto other = dyn_cast<air::ChannelInterface>(o);
+          bool waited =
+              other ? at != memcpy_op.getOperation() && conflicts(other)
+                    : isa<scf::IfOp>(o) &&
+                          o->walk([&](air::ChannelInterface t) {
+                             return conflicts(t) ? WalkResult::interrupt()
+                                                 : WalkResult::advance();
+                           }).wasInterrupted();
+          if (!waited)
+            continue;
+          for (Value r : o->getResults())
+            if (isa<air::AsyncTokenType>(r.getType()))
+              air::addAsyncDependencyIfNew(memcpy_op, r);
+        }
       }
     }
     return WalkResult::advance();
@@ -3126,16 +3136,45 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
           if (isa<scf::IfOp, scf::IndexSwitchOp>(p))
             return true;
           if (isa<affine::AffineIfOp>(p) &&
-              (!llvm::all_of(
-                   p->getResultTypes(),
-                   [](Type t) { return isa<air::AsyncTokenType>(t); }) ||
-               !llvm::all_of(
-                   getput->getParentOfType<air::HierarchyInterface>()
-                       .getSizeOperands(),
-                   [](Value v) { return getConstantIntValue(v).has_value(); })))
+              !llvm::all_of(
+                  getput->getParentOfType<air::HierarchyInterface>()
+                      .getSizeOperands(),
+                  [](Value v) { return getConstantIntValue(v).has_value(); }))
             return true;
         }
         return false;
+      };
+      // A group with an op under an affine.if is hoisted with every affine.if
+      // of its hierarchy cloned as an scf.if, its condition computed outside
+      // the hierarchy and each branch yielding the tokens of what it holds.
+      // So each affine.if must yield tokens, and only tokens (one computing a
+      // transfer's offset would need its values kept under the condition), and
+      // read only values the host can compute.
+      auto guardsKeepable = [](ArrayRef<air::ChannelInterface> group) {
+        Operation *hier =
+            group.front()->getParentOfType<air::HierarchyInterface>();
+        if (llvm::none_of(group, [](air::ChannelInterface getput) {
+              return getput->getParentOfType<affine::AffineIfOp>() != nullptr;
+            }))
+          return true;
+        return !hier->walk<WalkOrder::PreOrder>([&](Operation *o) {
+                      if (o != hier && isa<air::HierarchyInterface>(o))
+                        return WalkResult::skip();
+                      auto aif = dyn_cast<affine::AffineIfOp>(o);
+                      if (!aif)
+                        return WalkResult::advance();
+                      if (aif.getNumResults() == 0 ||
+                          !llvm::all_of(aif.getResultTypes(),
+                                        [](Type t) {
+                                          return isa<air::AsyncTokenType>(t);
+                                        }) ||
+                          !llvm::all_of(aif.getOperands(), [&](Value v) {
+                            return air::isHostComputable(v, hier);
+                          }))
+                        return WalkResult::interrupt();
+                      return WalkResult::advance();
+                    })
+                    .wasInterrupted();
       };
       // A group is hoisted when its first op's turn comes, so its other ops
       // move ahead of the external ops between them and the first. One on a
@@ -3177,7 +3216,8 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
       SmallVector<SmallVector<air::ChannelInterface>> split;
       for (auto [i, group] : llvm::enumerate(hoistGroups)) {
         if (written.contains(i) && group.size() > 1 &&
-            llvm::none_of(group, ownDomain) && !passesChannelOp(group)) {
+            llvm::none_of(group, ownDomain) && guardsKeepable(group) &&
+            !passesChannelOp(group)) {
           split.push_back(group);
           continue;
         }

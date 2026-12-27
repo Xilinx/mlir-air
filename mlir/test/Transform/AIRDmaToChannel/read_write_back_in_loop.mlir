@@ -158,6 +158,56 @@ func.func @guarded_read(%c: memref<64xi32>) {
 
 // -----
 
+// The write-back comes first and the read is guarded: the read, under the
+// cloned guard, waits for the write-back before it, outside the guard.
+
+// CHECK-LABEL: func.func @write_back_then_guarded_read
+// CHECK: scf.parallel
+// CHECK: scf.for {{.*}} iter_args(%[[CARRY:.*]] = %{{.*}})
+// CHECK: %[[WB:.*]] = air.channel.get async [%[[CARRY]]]
+// CHECK: scf.if
+// CHECK: air.channel.put async [%[[WB]], %[[CARRY]]]
+// CHECK: air.segment
+
+#set = affine_set<()[s0, s1] : (s0 == 0, s1 == 0)>
+func.func @write_back_then_guarded_read(%c: memref<64xi32>) {
+  %c1 = arith.constant 1 : index
+  air.launch (%lx) in (%sx = %c1) args(%lc = %c) : memref<64xi32> {
+    air.segment @seg args(%sc = %lc) : memref<64xi32> {
+      %c2 = arith.constant 2 : index
+      %c1_0 = arith.constant 1 : index
+      air.herd @herd tile (%tx, %ty) in (%nx = %c2, %ny = %c1_0) args(%hc = %sc) : memref<64xi32> {
+        %c0 = arith.constant 0 : index
+        %c1_1 = arith.constant 1 : index
+        %c2_1 = arith.constant 2 : index
+        %c16 = arith.constant 16 : index
+        %c32 = arith.constant 32 : index
+        %one = arith.constant 1 : i32
+        scf.for %k = %c0 to %c2_1 step %c1_1 {
+          %base = arith.muli %tx, %c32 : index
+          %kk = arith.muli %k, %c16 : index
+          %off = arith.addi %base, %kk : index
+          %buf = memref.alloc() : memref<16xi32, 2>
+          linalg.fill ins(%one : i32) outs(%buf : memref<16xi32, 2>)
+          air.dma_memcpy_nd (%hc[%off] [%c16] [%c1_1], %buf[] [] []) : (memref<64xi32>, memref<16xi32, 2>)
+          affine.if #set()[%tx, %ty] {
+            air.dma_memcpy_nd (%buf[] [] [], %hc[%off] [%c16] [%c1_1]) : (memref<16xi32, 2>, memref<64xi32>)
+          }
+          linalg.generic {indexing_maps = [affine_map<(d0) -> (d0)>], iterator_types = ["parallel"]} outs(%buf : memref<16xi32, 2>) {
+          ^bb0(%x: i32):
+            %y = arith.addi %x, %one : i32
+            linalg.yield %y : i32
+          }
+          memref.dealloc %buf : memref<16xi32, 2>
+        }
+      }
+    }
+  }
+  return
+}
+
+// -----
+
 // As @accumulate_in_l3, with a read of the buffer before the loop. The read
 // outside the loop is hoisted on its own, and the loop's read and write-back
 // stay together.

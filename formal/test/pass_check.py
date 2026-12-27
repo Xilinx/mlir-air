@@ -89,6 +89,8 @@ KNOWN = {
     "buffer outside a herd means is not decided (formal/docs/SEMANTICS.md D46)",
     "AIRDmaToChannel/broadcast_set_lower_bound.mlir#0": "the input's affine.if constants and "
     "broadcast_set disagree",
+    "AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir": "a guard the hoist cannot keep: "
+    "the read and its write-back are hoisted one by one, and deadlock",
 }
 
 sys.path.insert(0, HERE)
