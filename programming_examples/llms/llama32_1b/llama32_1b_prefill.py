@@ -561,14 +561,17 @@ def _preload_bfp16_layers(cache, weights, config, seq_len, rope_lut_bf16, fix=No
     return True
 
 
-# bfp16 o_ffn args: attn, wo, x, ffn_norm, wgu0, wgu1, wd, then pa, proj, res1, pn, ps, down (intermediates), out
+# bfp16 o_ffn args: attn, wo, x, ffn_norm, wgu0, wgu1, wd, then pa, proj, res1, pn, ps, down (intermediates), out,
+# then with post norms post_attn_norm, post_ffn_norm (_BFP16_OFFN_POST, static as well)
 _BFP16_OFFN_STATIC = {1, 3, 4, 5, 6}
+_BFP16_OFFN_POST = {14, 15}
 _BFP16_OFFN_INTER = {7, 8, 9, 10, 11, 12, 13}
 _BFP16_OFFN_OUT = 13
 
 
 def _bfp16_offn_args(sh, lw):
-    """The bfp16 o_ffn kernel's args for one layer: its weights packed once (host), the rest zero-filled."""
+    """The bfp16 o_ffn kernel's args for one layer: its weights packed once (host), the rest zero-filled; with post
+    norms (sh.sandwich) lw's post_attn_norm and post_ffn_norm last."""
     from air_examples.llms.shared.builders.o_ffn_bfp16 import PS, pack_weights
 
     S, E, H, Q = sh.S, sh.E, sh.H, sh.Q
@@ -589,6 +592,10 @@ def _bfp16_offn_args(sh, lw):
         bf(S // 64, H // 64, PS),  # ps
         bf(S, E),  # down
         bf(S * E),  # out
+    ] + [
+        np.asarray(getattr(lw, n), dtype=bfloat16).reshape(E)
+        for n in ("post_attn_norm", "post_ffn_norm")
+        if sh.sandwich
     ]
 
 

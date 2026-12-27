@@ -118,7 +118,7 @@ def fa_kernel_object():
     (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
     the padded kernel).
     """
-    if Path("fa_bfp16.o").exists() and Path("fa_qk128.o").exists():
+    if all(Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "geglu.o")):
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
     gen = KERNELS / "fa_gen"
@@ -175,6 +175,7 @@ def fa_kernel_object():
     py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
     asm("smgen/swiglu.s", "swiglu.o")
+    asm("smgen/geglu.s", "geglu.o")
     subprocess.check_call(
         [
             os.path.join(peano, "ld.lld"),
@@ -202,6 +203,9 @@ def externs(emb=2048):
     return SimpleNamespace(
         swiglu=air.extern(
             "swiglu_asm", link_with="swiglu.o", scalars=[i32], no_lock_acquires=True
+        ),
+        geglu=air.extern(
+            "geglu_asm", link_with="geglu.o", scalars=[i32], no_lock_acquires=True
         ),
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
@@ -233,8 +237,8 @@ def externs(emb=2048):
 
 def swiglu_epilogue(swiglu):
     """The gate|up GEMM's epilogue on its core's f32 C tile (64 x 128 as bytes; columns 0..63 gate, 64..127 up):
-    SiLU(gate) * up as the down GEMM's packed bfp16 A strip at the start of the tile, by the generated swiglu
-    (sm_gen.py), one row group at a time."""
+    act(gate) * up as the down GEMM's packed bfp16 A strip at the start of the tile, by the generated swiglu (SiLU)
+    or geglu (GELU, tanh form; sm_gen.py) passed in, one row group at a time."""
 
     def epi(acc):
         for m2 in air.sequential(4):

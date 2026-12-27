@@ -15,6 +15,7 @@ Flash attention:
   fa2_cput_asm, fa2_cget_asm  an 8 KB tile out / in over the cascade
 The gate|up GEMM's epilogue:
   swiglu_asm      SiLU(gate) * up as the down GEMM's packed bfp16 A
+  geglu_asm       GELU(gate) * up (tanh form), likewise
 
 Ops are listed in program order with fixed registers; a list scheduler places each at the earliest cycle that
 satisfies the timing of itin.py (an op issued at T reads an operand of cycle u at T+u-1; a def of cycle d is visible
@@ -1713,14 +1714,28 @@ def sim_mask(bundles, seed=0):
     )
 
 
-def swiglu_ops():
-    """swiglu_asm(c, m2): the gate|up GEMM's epilogue for row group m2 of its core's f32 C tile c (64 x 128, the
-    generated kernel's layout [m1 2][m2 4][n2 8][n1 2][m0 8][n0 8]: columns 0..63 gate, 64..127 up): SiLU(gate) * up
-    as blocks (m2, k1 0..7, m1 0..1) of the down GEMM's packed bfp16 A, pushed from c + m2 * 1152 B on. Per block of
-    64 values, as llms/ silu_and_mul in bf16: g = bf16(gate), t = tanh(g / 2), h = bf16((t + 1) / 2) (one vmac:
-    t * 0.5 + 0.5, exact in f32), s = bf16(g * h), then s * bf16(up) in f32 -> bfp16 (= SiLU(g) * up, the halving
-    moved off up). Pointers (from c and m2): p0 / p1 the gate tiles of m1 = 0 / 1, p3 / p4 the up tiles, p2 the
-    stream."""
+# GELU (tanh form): gelu(g) = g * (tanh(u) + 1) / 2, u = g * (C1 + C2 g^2) as bf16 constants
+GELU_C1, GELU_C2 = 0.7978845608028654, 0.7978845608028654 * 0.044715
+
+
+def bf16_bits(v):
+    """the bf16 bits of v (round to nearest even)"""
+    return int(bf16_round(np.array([v], np.float32)).view(np.uint32)[0]) >> 16
+
+
+def glu_ops(act="silu"):
+    """swiglu_asm / geglu_asm (c, m2): the gate|up GEMM's epilogue for row group m2 of its core's f32 C tile c (64 x
+    128, the generated kernel's layout [m1 2][m2 4][n2 8][n1 2][m0 8][n0 8]: columns 0..63 gate, 64..127 up):
+    act(gate) * up as blocks (m2, k1 0..7, m1 0..1) of the down GEMM's packed bfp16 A, pushed from c + m2 * 1152 B
+    on. Per block of 64 values, g = bf16(gate), then
+      act "silu" (as llms/ silu_and_mul in bf16): t = tanh(g / 2);
+      act "gelu" (tanh form): q = bf16(g * g), a = bf16(C1 + q * C2), t = tanh(g * a);
+    h = bf16((t + 1) / 2) (one vmac: t * 0.5 + 0.5, exact in f32), s = bf16(g * h), then s * bf16(up) in f32 ->
+    bfp16 (= act(g) * up, the halving moved off up). Pointers (from c and m2): p0 / p1 the gate tiles of m1 = 0 / 1,
+    p3 / p4 the up tiles, p2 the stream. y5 and dm4 hold 0.5; for gelu dm3 holds C1 and y4 C2.
+    """
+    assert act in ("silu", "gelu")
+    gelu = act == "gelu"
     ops = [
         movxm(CFG_BF, 828, True),
         movxm("r26", 0),
@@ -1730,14 +1745,34 @@ def swiglu_ops():
         vconv_toacc("cml4", "x10"),
         vconv_toacc("cmh4", "x11"),
     ]
+    if gelu:
+        ops += [
+            movxm("r6", bf16_bits(GELU_C1)),
+            vbcst16("x6", "r6"),
+            vconv_toacc("cml3", "x6"),
+            vconv_toacc("cmh3", "x6"),
+            movxm("r7", bf16_bits(GELU_C2)),
+            vbcst16("x8", "r7"),
+            vbcst16("x9", "r7"),
+        ]
+    s_lo, s_hi = ("x4", "x5") if gelu else ("x8", "x9")  # s; y4 holds C2 for gelu
+    s_y = "y2" if gelu else "y4"
     for k1 in range(8):
         for m1 in range(2):
             pg, pu = ("p0", "p3") if m1 == 0 else ("p1", "p4")
             ops += [vlda_bm("bmll0", pg), vlda_bm("bmlh0", pg), vconv_tox("x0", "cml0")]
             ops += [vlda_bm("bmhl0", pg), vlda_bm("bmhh0", pg), vconv_tox("x1", "cmh0")]
-            ops += [vmul_yy("dm1", "y0", "y5", CFG_BF)]  # g / 2
+            if gelu:
+                ops += [vmul_yy("dm1", "y0", "y0", CFG_BF)]  # g * g
+            else:
+                ops += [vmul_yy("dm1", "y0", "y5", CFG_BF)]  # g / 2
             ops += [vlda_bm("bmll0", pu), vlda_bm("bmlh0", pu), vconv_tox("x2", "cml0")]
             ops += [vlda_bm("bmhl0", pu), vlda_bm("bmhh0", pu), vconv_tox("x3", "cmh0")]
+            if gelu:
+                ops += [vconv_tox("x4", "cml1"), vconv_tox("x5", "cmh1")]  # q
+                ops += [vmac_yy("dm1", "dm3", "y2", "y4", CFG_BF)]  # C1 + q * C2
+                ops += [vconv_tox("x4", "cml1"), vconv_tox("x5", "cmh1")]  # a
+                ops += [vmul_yy("dm1", "y0", "y2", CFG_BF)]  # u = g * a
             ops += [
                 vtanh("wl4", "bmll1"),
                 vtanh("wh4", "bmlh1"),
@@ -1748,11 +1783,11 @@ def swiglu_ops():
             ops += [vconv_tox("x6", "cml2"), vconv_tox("x7", "cmh2")]
             ops += [
                 vmul_yy("dm1", "y0", "y3", CFG_BF),
-                vconv_tox("x8", "cml1"),
-                vconv_tox("x9", "cmh1"),
+                vconv_tox(s_lo, "cml1"),
+                vconv_tox(s_hi, "cmh1"),
             ]
             ops += [
-                vmul_yy("dm2", "y4", "y1", CFG_BF),
+                vmul_yy("dm2", s_y, "y1", CFG_BF),
                 vconv_bfp("ex6", "dm2"),
                 push("ex6"),
                 flush(),
@@ -1760,7 +1795,15 @@ def swiglu_ops():
     return ops
 
 
-def sim_swiglu(bundles, seed=0):
+def swiglu_ops():
+    return glu_ops("silu")
+
+
+def geglu_ops():
+    return glu_ops("gelu")
+
+
+def sim_glu(bundles, act="silu", seed=0):
     rng = np.random.default_rng(seed)
     C = (rng.standard_normal(8192) * 3).astype(
         np.float32
@@ -1786,9 +1829,14 @@ def sim_swiglu(bundles, seed=0):
         for m1 in range(2):
             g = bf16_round(c[m1, m2, k1 // 2, k1 % 2])
             u = bf16_round(c[m1, m2, 4 + k1 // 2, k1 % 2])
-            t = bf16_round(
-                np.tanh((g * np.float32(0.5)).astype(np.float64)).astype(np.float32)
-            )
+            if act == "gelu":
+                q = bf16_round(g * g)
+                c1, c2 = bf16_round(np.array([GELU_C1, GELU_C2], np.float32))
+                a = bf16_round(c1 + q * c2)
+                arg = g * a
+            else:
+                arg = g * np.float32(0.5)
+            t = bf16_round(np.tanh(arg.astype(np.float64)).astype(np.float32))
             h = bf16_round(t * np.float32(0.5) + np.float32(0.5))
             s = bf16_round(g * h)
             e, m = bfp16_blocks(s * u)
@@ -1886,6 +1934,9 @@ def sim_pk(bundles, seed=0):
     )
 
 
+GEGLU_PER = 88  # two blocks (m1 0, 1) per period
+
+
 def kernels():
     """flat schedules of the kernels, with the hardware-loop setup (ls, le, lc) at the start"""
     out = {}
@@ -1898,6 +1949,7 @@ def kernels():
         ("cput", cput_ops, 8),
         ("cget", cget_ops, 8),
         ("swiglu", swiglu_ops, 48),
+        ("geglu", geglu_ops, GEGLU_PER),
         ("pk", pk_ops, 48),
     ):
         setup = lambda n: [
@@ -1964,7 +2016,8 @@ def main():
             ("casc", sim_casc(K["cput"][0], K["cget"][0])),
             ("init", sim_init(K["init"][0])),
             ("mask", sim_mask(K["mask"][0])),
-            ("swiglu", sim_swiglu(K["swiglu"][0])),
+            ("swiglu", sim_glu(K["swiglu"][0])),
+            ("geglu", sim_glu(K["geglu"][0], "gelu")),
             ("pk", sim_pk(K["pk"][0])),
         ):
             print("sim", nm, "OK" if not errs else errs)
@@ -1982,6 +2035,7 @@ def main():
                 "cput",
                 "cget",
                 "swiglu",
+                "geglu",
                 "pk",
             ):
                 f.write(
@@ -2122,6 +2176,8 @@ ARGS = {
     ),
 }
 
+ARGS["geglu_asm"] = ARGS["swiglu_asm"]  # the same arguments and pointers
+
 OBJ_KEYS = {
     "fa2_smax_asm": "smax",
     "fa2_smp_asm": "smp",
@@ -2133,6 +2189,7 @@ OBJ_KEYS = {
     "fa2_init_asm": "init",
     "fa2_mask_asm": "mask",
     "swiglu_asm": "swiglu",
+    "geglu_asm": "geglu",
     "fa2_pk_asm": "pk",
 }
 
@@ -2149,6 +2206,7 @@ def asm_funcs(K, lines):
         ("fa2_init_asm", 1, K["init"][0], lines["init"]),
         ("fa2_mask_asm", 2, K["mask"][0], lines["mask"]),
         ("swiglu_asm", 5, K["swiglu"][0], lines["swiglu"]),
+        ("geglu_asm", 5, K["geglu"][0], lines["geglu"]),
         ("fa2_pk_asm", 3, K["pk"][0], lines["pk"]),
     ]
 
