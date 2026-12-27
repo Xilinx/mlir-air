@@ -28,7 +28,7 @@ handing the residual to the RMS core over shared L1.
 
 ```bash
 export PEANO_INSTALL_DIR=/path/to/llvm-aie   # must be >= 22.0.0, see below
-make compile-decode                          # kernels + one template, ATTN_MAXL=16
+make compile-decode                          # one template, ATTN_MAXL=16
 make compile-decode LBUILD=2048              # production-sized
 ```
 

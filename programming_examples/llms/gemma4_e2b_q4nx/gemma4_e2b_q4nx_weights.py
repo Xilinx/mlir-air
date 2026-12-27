@@ -66,10 +66,9 @@ VARIANTS = {
         FULL_PERIOD=5,
         DOUBLE_WIDE_MLP=True,
         REPO="FastFlowLM/Gemma4-E2B-IT-NPU2",
-        # fused_decode_ple: _MODELS key, kernel MODEL_TYPE, and the LM-head
-        # chunk the entry's UNI_LM assumes
+        # fused_decode_ple: _MODELS key and the LM-head chunk the entry's
+        # UNI_LM assumes
         DECODE_MODEL="gemma4-e2b",
-        MODEL_TYPE="GEMMA4_E2B",
         VOCAB_CHUNK_I2=27,
     ),
     "e4b": dict(
@@ -82,7 +81,6 @@ VARIANTS = {
         DOUBLE_WIDE_MLP=False,
         REPO="FastFlowLM/Gemma4-E4B-IT-NPU2",
         DECODE_MODEL="gemma4-e4b",
-        MODEL_TYPE="GEMMA4_E4B",
         VOCAB_CHUNK_I2=30,
     ),
 }
