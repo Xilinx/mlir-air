@@ -7098,10 +7098,16 @@ std::string Lowering::emit() {
         }
         if (t.offArg >= 0) {
           // The host writes the parameter per run; firmware adds it to the
-          // BD's offset.
+          // BD's offset. A negative constant part (the row before a
+          // position) goes into the parameter: the BD's offset is an address
+          // the ELF assembler takes unsigned.
+          int64_t addend = std::min<int64_t>(t.offset, 0);
+          if (addend)
+            bd.setStaticOffsetAttr(b.getI32IntegerAttr(t.offset - addend));
           std::string name = "__air_param_argoff_" + std::to_string(t.offArg);
-          if (t.offScale != 1)
-            name += "_x" + std::to_string(t.offScale) + "_p0";
+          if (t.offScale != 1 || addend)
+            name += "_x" + std::to_string(t.offScale) +
+                    (addend ? "_m" + std::to_string(-addend) : "_p0");
           if (!module.lookupSymbol(name)) {
             OpBuilder mb = OpBuilder::atBlockBegin(module.getBody());
             AIEX::ScratchpadParameterOp::create(
