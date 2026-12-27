@@ -5340,12 +5340,18 @@ struct HostTripNest {
   scf::ForOp trips;
 };
 
+// Whether `op` is an air.wait_all that waits on nothing: a token to start
+// from.
+static bool isFreshToken(Operation *op) {
+  auto w = dyn_cast_if_present<air::WaitAllOp>(op);
+  return w && w.getAsyncDependencies().empty();
+}
+
 static std::optional<HostTripNest> getHostTripNest(scf::ParallelOp par) {
   if (par.getInitVals().size() != 1 || par.getNumResults() != 1 ||
       !isa<air::AsyncTokenType>(par.getResult(0).getType()))
     return std::nullopt;
-  auto init = par.getInitVals()[0].getDefiningOp<air::WaitAllOp>();
-  if (!init || !init.getAsyncDependencies().empty())
+  if (!isFreshToken(par.getInitVals()[0].getDefiningOp()))
     return std::nullopt;
   auto constant = [](Value v) { return getConstantIntValue(v).has_value(); };
   if (!llvm::all_of(par.getLowerBound(), constant) ||
@@ -5360,16 +5366,21 @@ static std::optional<HostTripNest> getHostTripNest(scf::ParallelOp par) {
       continue;
     }
     // Before the trip loop, only its offsets and the token it starts from.
-    if (trips || !(isMemoryEffectFree(&op) || isa<air::WaitAllOp>(op)))
+    if (trips || !(isMemoryEffectFree(&op) || isFreshToken(&op)))
       return std::nullopt;
   }
-  auto reduce = dyn_cast<scf::ReduceOp>(body.getTerminator());
-  if (!trips || !reduce || reduce->getNumOperands() != 1 ||
-      reduce->getOperand(0) != trips.getResult(0))
-    return std::nullopt;
-  if (trips.getNumRegionIterArgs() != 1 ||
+  if (!trips || trips.getNumResults() != 1 ||
+      trips.getNumRegionIterArgs() != 1 ||
       !isa<air::AsyncTokenType>(trips.getRegionIterArgs()[0].getType()) ||
       !constant(trips.getLowerBound()) || !constant(trips.getStep()))
+    return std::nullopt;
+  // The first trip waits on nothing: running it after another nest's trip
+  // drops no dependency.
+  if (!isFreshToken(trips.getInitArgs()[0].getDefiningOp()))
+    return std::nullopt;
+  auto reduce = dyn_cast<scf::ReduceOp>(body.getTerminator());
+  if (!reduce || reduce->getNumOperands() != 1 ||
+      reduce->getOperand(0) != trips.getResult(0))
     return std::nullopt;
   std::optional<APInt> n = trips.getStaticTripCount();
   if (!n || n->getSExtValue() < 2)
@@ -5446,9 +5457,10 @@ static Value cloneOneTrip(OpBuilder &b, HostTripNest nest, Value iv,
                     .getAsyncToken();
   Block *body = trips.getBody();
   auto yield = cast<scf::YieldOp>(body->getTerminator());
-  Value done = yield.getOperand(0);
   trips.getInductionVar().replaceAllUsesWith(iv);
   trips.getRegionIterArgs()[0].replaceAllUsesWith(after);
+  // (after the replacement: a trip may yield the token it was given)
+  Value done = yield.getOperand(0);
   Value init = trips.getInitArgs()[0];
   trips->getBlock()->getOperations().splice(
       trips->getIterator(), body->getOperations(), body->begin(),
@@ -5494,15 +5506,18 @@ static void interleaveHostTrips(air::LaunchOp launch) {
         return usesOnlyValuesBefore(n.par, first);
       }))
     return;
-  // Nothing else transfers between them: only the group's order changes.
+  // Between them, nothing with an effect the later nests would move ahead
+  // of, waits on tokens aside (the nests wait on none of theirs, see
+  // usesOnlyValuesBefore): only the group's order changes.
   for (Operation *op = first; op != group.back().par; op = op->getNextNode()) {
     if (llvm::any_of(group, [&](HostTripNest n) { return n.par == op; }))
       continue;
     if (op->walk([](Operation *o) {
-            return isa<air::ChannelInterface, air::DmaMemcpyNdOp,
-                       air::HierarchyInterface>(o)
-                       ? WalkResult::interrupt()
-                       : WalkResult::advance();
+            return isa<air::WaitAllOp>(o) ||
+                           o->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+                           isMemoryEffectFree(o)
+                       ? WalkResult::advance()
+                       : WalkResult::interrupt();
           }).wasInterrupted())
       return;
   }

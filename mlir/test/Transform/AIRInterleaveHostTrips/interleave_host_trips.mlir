@@ -74,6 +74,52 @@
 // CHECK: scf.parallel
 // CHECK: air.channel.get{{.*}}@out
 
+// The first trip's feed waits on a transfer: run after the previous trip of
+// another nest, it would no longer wait on it.
+// CHECK-LABEL: func.func @first_trip_waits
+// CHECK: air.channel.put{{.*}}@mid
+// CHECK: scf.parallel
+// CHECK: scf.for
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: scf.parallel
+// CHECK: scf.for
+// CHECK: air.channel.get{{.*}}@out
+
+// A drain whose trip yields the token it was given: still interleaved, the
+// parallel reducing that token.
+// CHECK-LABEL: func.func @yields_given_token
+// CHECK: scf.for {{.*}} -> (!air.async.token, !air.async.token)
+// CHECK: scf.parallel
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: scf.parallel {{.*}} init (%[[B:[^)]*]])
+// CHECK: %[[W:.*]] = air.wait_all async [%[[B]]]
+// CHECK: air.channel.get async [%[[W]]]
+// CHECK: scf.reduce(%[[W]] : !air.async.token)
+
+// A store between the nests: moving the drain ahead of it is not left to
+// this pass.
+// CHECK-LABEL: func.func @store_between
+// CHECK: scf.parallel
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: memref.store
+// CHECK: scf.parallel
+// CHECK: air.channel.get{{.*}}@out
+
+// A trip loop carrying no token: left alone.
+// CHECK-LABEL: func.func @no_token_carried
+// CHECK: scf.parallel
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: scf.parallel
+// CHECK: scf.for
+// CHECK: air.channel.get{{.*}}@out
+
+// Only waits between the nests (an scf.parallel of them, as aircc leaves):
+// interleaved.
+// CHECK-LABEL: func.func @waits_between
+// CHECK: scf.for {{.*}} -> (!air.async.token, !air.async.token)
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: air.channel.get{{.*}}@out
+
 module {
   air.channel @in [4, 1]
   air.channel @out [4, 1]
@@ -331,6 +377,242 @@ module {
         }
       }
       %between = air.channel.put async @mid[] (%A[%c0] [%c64] [%c1]) : (memref<*xbf16>)
+      %z_Cget = air.wait_all async
+      %p_Cget = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Cget) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.get async [%a] @out[%c, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+    }
+    return
+  }
+
+  func.func @first_trip_waits(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %c2_i32 = arith.constant 2 : i32
+      %ready = air.channel.put async @mid[] (%A[%c0] [%c64] [%c1]) : (memref<*xbf16>)
+      %z_Aput = air.wait_all async
+      %p_Aput = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Aput) -> !air.async.token {
+        %w = air.wait_all async [%ready]
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.put async [%a] @in[%c, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+      %z_Cget = air.wait_all async
+      %p_Cget = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Cget) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.get async [%a] @out[%c, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+    }
+    return
+  }
+
+  func.func @yields_given_token(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %c2_i32 = arith.constant 2 : i32
+      %z_Aput = air.wait_all async
+      %p_Aput = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Aput) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.put async [%a] @in[%c, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+      %z_Cget = air.wait_all async
+      %p_Cget = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Cget) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.get async [%a] @out[%c, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %a : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+    }
+    return
+  }
+
+  func.func @store_between(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %c2_i32 = arith.constant 2 : i32
+      %z_Aput = air.wait_all async
+      %p_Aput = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Aput) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.put async [%a] @in[%c, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+      %buf = memref.alloc() : memref<4xi32>
+      memref.store %c0_i32, %buf[%c0] : memref<4xi32>
+      %z_Cget = air.wait_all async
+      %p_Cget = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Cget) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.get async [%a] @out[%c, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+    }
+    return
+  }
+
+  func.func @no_token_carried(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %c2_i32 = arith.constant 2 : i32
+      %z_Aput = air.wait_all async
+      %p_Aput = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Aput) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.put async [%a] @in[%c, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+      %z_Cget = air.wait_all async
+      %p_Cget = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Cget) -> !air.async.token {
+        %w = air.wait_all async
+        scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.get async [%w] @out[%c, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        }
+        scf.reduce(%w : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+    }
+    return
+  }
+
+  func.func @waits_between(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %c2_i32 = arith.constant 2 : i32
+      %z_Aput = air.wait_all async
+      %p_Aput = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Aput) -> !air.async.token {
+        %w = air.wait_all async
+        %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %w) -> (!air.async.token) : i32 {
+          %ii = arith.index_cast %i : i32 to index
+          %o = arith.addi %ii, %c : index
+          %t = air.channel.put async [%a] @in[%c, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+          scf.yield %t : !air.async.token
+        }
+        scf.reduce(%r : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
+      %z_e = air.wait_all async
+      %p_e = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_e) -> !air.async.token {
+        %e = air.wait_all async
+        scf.reduce(%e : !air.async.token) {
+        ^bb0(%x: !air.async.token, %y: !air.async.token):
+          %j = air.wait_all async [%x, %y]
+          scf.reduce.return %j : !air.async.token
+        }
+      }
       %z_Cget = air.wait_all async
       %p_Cget = scf.parallel (%c) = (%c0) to (%c4) step (%c1) init (%z_Cget) -> !air.async.token {
         %w = air.wait_all async
