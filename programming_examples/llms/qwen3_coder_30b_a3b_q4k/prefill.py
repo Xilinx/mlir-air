@@ -11,11 +11,11 @@ the host and its down GEMM. The GEMMs read the bundle's Q4_K blocks: the dense
 ones from this engine's copy, the experts from a WE buffer laid out as the
 decode's.
 
-A prompt of at most 2048 tokens runs each layer's attention half (input
+A prompt of 1025 to 2048 tokens runs each layer's attention half (input
 norm, q | k | v, q / k norm, RoPE, attention, o) over the whole prompt in one
 dispatch of the bfp16 kernel instead (shared/fused_prefill/attn_o.py; its
-weights dequantized and packed on the first prompt), the MoE on this device
-as above.
+weights dequantized and packed on the first such prompt), the MoE on this
+device as above.
 
 prefill(ids) keeps each layer's K and V for the decode.
 """
@@ -200,9 +200,8 @@ class Q3CPrefill(Engine):
         for j in range(len(self.layers)):
             if whole:  # the attention half over the whole prompt in one dispatch
                 t0 = time.perf_counter()
-                o, kb, vb = self.attn_o.run(j, x)
-                self.kv[j] = ([kb], [vb])
-                x += o
+                x += self.attn_o.run(j, x)
+                self.kv[j] = None  # attn_o.kv(j)
                 self._t("attn_o", t0)
                 self._moe(j, x, None, chunks)
             else:
@@ -214,7 +213,10 @@ class Q3CPrefill(Engine):
         """Per layer (K, V) [n, NKV * DH]: K normed and roped, V raw; one
         layer's rows joined at a time."""
         for j in range(len(self.layers)):
-            yield np.concatenate(self.kv[j][0]), np.concatenate(self.kv[j][1])
+            if self.kv[j] is None:
+                yield self.attn_o.kv(j)
+            else:
+                yield np.concatenate(self.kv[j][0]), np.concatenate(self.kv[j][1])
 
     def _attn_all(self, j, x, chunks):
         kvb = self.kvb[j]

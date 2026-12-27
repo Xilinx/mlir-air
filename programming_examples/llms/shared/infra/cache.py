@@ -3,6 +3,7 @@
 
 """Kernel compilation cache, profiling, and air_project utilities."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -55,32 +56,50 @@ def _wait_for_run(run, xrt, poll_s=50e-6):
 NPU_LOCK = "/tmp/npu.lock"
 
 
+_held_fd = (
+    None  # the descriptor of NPU_LOCK this process was last found to hold it through
+)
+
+
 def _held_here(path):
-    """Whether this process holds a flock on `path` (as /proc/locks reports it)."""
-    try:
-        ino = os.stat(path).st_ino
-        with open("/proc/locks") as f:
-            for line in f:
-                p = line.split()
-                if "FLOCK" in p and str(os.getpid()) in p:
-                    if p[p.index("FLOCK") + 4].rsplit(":", 1)[-1] == str(ino):
-                        return True
-    except (OSError, ValueError, IndexError):
-        pass
-    return False
+    """Whether this process holds a flock on `path`: one of its descriptors of the file shows the lock in its
+    fdinfo (the last one found is checked first)."""
+    global _held_fd
+
+    def holds(fd):
+        try:
+            if os.readlink(f"/proc/self/fd/{fd}") != path:
+                return False
+            with open(f"/proc/self/fdinfo/{fd}") as f:
+                return any(" FLOCK " in line for line in f if line.startswith("lock:"))
+        except OSError:
+            return False
+
+    if _held_fd is not None and holds(_held_fd):
+        return True
+    _held_fd = next((fd for fd in os.listdir("/proc/self/fd") if holds(fd)), None)
+    return _held_fd is not None
 
 
+@contextlib.contextmanager
 def npu_lock():
-    """The device lock (NPU_LOCK), or a no-op where this process holds it already: many examples hold it from
-    their first context to their last dispatch, and a second lock of the file in the same process would wait for
-    the first (flock locks belong to the open file, not to the process)."""
-    import contextlib
-
+    """The device lock (NPU_LOCK), unless this process holds it already: many examples hold it from their first
+    context to their last dispatch, and a second lock of the file in the same process would wait for the first
+    (flock locks belong to the open file, not to the process)."""
     import filelock
 
-    if _held_here(NPU_LOCK):
-        return contextlib.nullcontext()
-    return filelock.FileLock(NPU_LOCK)
+    lock = filelock.FileLock(NPU_LOCK)
+    try:
+        lock.acquire(timeout=0)
+    except filelock.Timeout:
+        if _held_here(NPU_LOCK):
+            yield
+            return
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def prepare_air_project():
