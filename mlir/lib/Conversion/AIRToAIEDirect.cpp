@@ -5252,6 +5252,21 @@ std::optional<std::string> Lowering::place() {
         return std::make_pair(a->isPut, a->sub) <
                std::make_pair(b->isPut, b->sub);
       });
+    // Packet streams into one receiver: the channel of the first sender. On
+    // two channels their packets would interleave at the receiver in any
+    // order, and one stream filling it while the other is what drains the
+    // core can deadlock (air-to-aie sends them on one channel, in order).
+    llvm::StringMap<Port> toReceiver;
+    // A receiver's DMA channel (several subchannels may share one), else
+    // the subchannel itself.
+    auto receiverKey = [&](StringRef r) -> std::string {
+      auto it = m.dst.find(r);
+      if (it == m.dst.end() || it->second.core)
+        return r.str();
+      return std::to_string(it->second.col) + "," +
+             std::to_string(it->second.row) + "," +
+             std::to_string(it->second.ch);
+    };
     for (int pass = 0; pass < 2; ++pass)
       for (ShimTask *tp : order) {
         ShimTask &t = *tp;
@@ -5261,6 +5276,18 @@ std::optional<std::string> Lowering::place() {
         auto &ports = t.isPut ? m.src : m.dst;
         if (ports.count(t.sub))
           continue;
+        if (packet) {
+          Port q;
+          for (StringRef r : m.streams.lookup(t.sub))
+            if (auto it = toReceiver.find(receiverKey(r));
+                it != toReceiver.end())
+              q = it->second;
+          if (q.valid()) {
+            ports[t.sub] = q;
+            m.shimAlloc[t.sub] = "air_" + t.sub;
+            continue;
+          }
+        }
         int pref = 0;
         for (StringRef o : partners[((t.isPut ? "s:" : "r:") + t.sub)]) {
           auto &other = t.isPut ? m.dst : m.src;
@@ -5293,6 +5320,9 @@ std::optional<std::string> Lowering::place() {
           return false;
         ports[t.sub] = p;
         m.shimAlloc[t.sub] = "air_" + t.sub;
+        if (packet)
+          for (StringRef r : m.streams.lookup(t.sub))
+            toReceiver.try_emplace(receiverKey(r), p);
       }
     return true;
   };
