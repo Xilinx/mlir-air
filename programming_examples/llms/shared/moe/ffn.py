@@ -60,8 +60,15 @@ def router_kernels(obj="router.o"):
     }
 
 
-def _herd(name, at, params=()):
-    return air.herd([range(1)], name=name, shape=(1,), at=at, params=list(params))
+def _herd(name, at, params=(), rounding_mode=None):
+    return air.herd(
+        [range(1)],
+        name=name,
+        shape=(1,),
+        at=at,
+        params=list(params),
+        rounding_mode=rounding_mode,
+    )
 
 
 class Moe:
@@ -132,12 +139,14 @@ class Moe:
                     k["moe_combine"](d, topw, o)
                     out.put(o)
 
-    def glu(self, glu_kernel, dest, out, params=(), tail=None):
+    def glu(self, glu_kernel, dest, out, params=(), tail=None, rounding_mode=None):
         """Gate/up rounds (two per slice) through ``glu_kernel`` to ``out``.
         ``tail(u)`` runs after, on the same core (e.g. forwarding the LM
         head's rounds)."""
         a = self.a
-        with _herd("glu", (self.col, 2), params=params) as h:
+        with _herd(
+            "glu", (self.col, 2), params=params, rounding_mode=rounding_mode
+        ) as h:
 
             @h.body
             def _(tx):
