@@ -2977,16 +2977,56 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
             return true;
         return false;
       };
+      // A group is hoisted when its first op's turn comes, so its other ops
+      // move ahead of the external ops between them and the first. One on a
+      // channel such an op uses would then come before it on the channel,
+      // and the channel pairs its transfers in order: the data would go to
+      // the wrong side. Such a group is hoisted op by op too.
+      DenseMap<Operation *, unsigned> position;
+      for (auto [k, getput] : llvm::enumerate(externalChannelOps))
+        position[getput] = k;
+      auto passesChannelOp = [&](ArrayRef<air::ChannelInterface> group) {
+        DenseSet<Operation *> members;
+        for (auto getput : group)
+          members.insert(getput);
+        unsigned first = position[group.front()];
+        for (auto getput : group)
+          for (unsigned k = first + 1; k < position[getput]; k++) {
+            air::ChannelInterface other = externalChannelOps[k];
+            if (!members.contains(other) &&
+                other.getChanName() == getput.getChanName())
+              return true;
+          }
+        return false;
+      };
+      // Only ops in a loop of the hierarchy need it: elsewhere, hoisted one by
+      // one they keep their order.
+      auto shareLoop = [](ArrayRef<air::ChannelInterface> group) {
+        for (Operation *p = group.front()->getParentOp();
+             p && !isa<air::HierarchyInterface>(p); p = p->getParentOp())
+          if (isa<LoopLikeOpInterface>(p) &&
+              llvm::all_of(group, [&](air::ChannelInterface getput) {
+                return p->isProperAncestor(getput);
+              }))
+            return true;
+        return false;
+      };
       SmallVector<SmallVector<air::ChannelInterface>> split;
       for (auto [i, group] : llvm::enumerate(hoistGroups)) {
         if (written.contains(i) && group.size() > 1 &&
-            llvm::none_of(group, ownDomain)) {
+            llvm::none_of(group, ownDomain) && shareLoop(group) &&
+            !passesChannelOp(group)) {
           split.push_back(group);
           continue;
         }
         for (auto getput : group)
           split.push_back({getput});
       }
+      // In program order, by each group's first op: the order each op is
+      // hoisted in is its order on its channel.
+      llvm::stable_sort(split, [&](const auto &a, const auto &b) {
+        return position[a.front()] < position[b.front()];
+      });
       hoistGroups = std::move(split);
     }
 
