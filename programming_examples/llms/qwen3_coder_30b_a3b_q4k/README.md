@@ -112,6 +112,15 @@ measured with `llama-bench`.
 | prefill, 2048-token prompt | 3.06 s | 4.11 s |
 | prefill, 4096-token prompt | 6.71 s | 10.2 s |
 
+Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
+q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
+over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the fused
+prefill device. `prefill.py --resident` (the prefill alone), Strix Halo,
+interleaved: 2048 tokens 2.09-2.11 s against 2.58-2.61 s with the 128-row
+chunks, 1536 tokens 1.82-1.85 s against 1.96-1.97 s. Shorter prompts keep the
+chunks: the per-layer switches between the two hardware contexts cost more
+than the kernel saves there.
+
 Decode streams about 1.9 GB of weights a token; the NPU's DDR reads top out
 near 58 GB/s, so its floor is above llama.cpp's on the integrated GPU.
 
