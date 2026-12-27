@@ -8,7 +8,8 @@ A layer's weights are dequantized and packed on its first prompt, written to its
 host: the kernels of every bucket share each layer's weight buffers (one bo_key per layer); their RoPE tables are
 the largest bucket's, of which a shorter kernel reads the leading rows. Scalar multipliers fold into the weights:
 the attention's q scale into the Q projection (RoPE is linear), the residual scale into the O and down projections.
-A layer without RoPE takes the table of cos 1, sin 0. The kernels are compiled when the prefill loads, in the
+A layer without RoPE takes the table of cos 1, sin 0. With the norms after the sublayers (OLMo2) the kernel's
+attn_norm and ffn_norm hold the post-attention and post-FFN norms. The kernels are compiled when the prefill loads, in the
 directory of their cache, under names that hash their shapes, norm eps and the sources they are built from.
 """
 
@@ -41,21 +42,28 @@ def _config(pf):
     c.emb_dim, c.head_dim, c.n_heads, c.n_kv_heads = e.d, e.dh, e.heads, e.kv_heads
     c.hidden_dim, c.n_layers, c.vocab_size = e.inter, e.layers, e.vocab
     c.rope_dim = pf.rot if pf.rot != e.dh else None
+    c.post_norm = e.post_norm
     return c
 
 
 def _fix(desc):
-    return "norm" if desc.qk_norm else "bias" if desc.qkv_bias else None
+    if desc.qk_norm:
+        return "rows" if desc.qk_norm_rows else "norm"
+    return "bias" if desc.qkv_bias else None
 
 
 def supports(pf):
-    """Whether the layer kernel computes pf's layers: an affine-Q4 decoder with pre-norm sublayers, SwiGLU, full
-    attention, one RoPE table and per-head QK-norm if any, at shapes the kernel takes for some bucket.
+    """Whether the layer kernel computes pf's layers: an affine-Q4 decoder (OpenELM's layers zero-padded to its
+    widest, as pf runs them) with RMSNorms before the sublayers or after them (OLMo2's, without a residual
+    multiplier, which a norm after the sublayer would undo), SwiGLU, full attention, one RoPE table and QK-norm per
+    head or over all heads if any, at shapes the kernel takes for some bucket.
     """
     from llama32_1b_prefill import _bfp16_layer
 
     e = pf.desc
-    if e.family != "affine" or e.gemma or e.post_norm or e.qk_norm_rows:
+    if e.family not in ("affine", "openelm") or e.gemma:
+        return False
+    if e.post_norm and pf.res_scale != 1.0:
         return False
     if e.window or e.attn_dh or len(getattr(pf, "inv_freq", {})) != 1:
         return False
@@ -98,7 +106,17 @@ class LayerPrefill:
         self.cache.load_manifest()
         c = self.config
         key = repr(
-            (e.d, e.dh, e.heads, e.kv_heads, e.inter, self.fix, pf.eps, c.rope_dim)
+            (
+                e.d,
+                e.dh,
+                e.heads,
+                e.kv_heads,
+                e.inter,
+                self.fix,
+                pf.eps,
+                c.rope_dim,
+                e.post_norm,
+            )
         )
         digest = hashlib.sha256((key + _sources_digest()).encode()).hexdigest()[:16]
         # the compiler's objects and scratch go beside the cache, apart for each digest: an object of other
@@ -138,13 +156,16 @@ class LayerPrefill:
         o *= pf.res_scale
         down *= pf.res_scale
         bf = lambda a: np.asarray(a, np.float32).astype(bfloat16)  # noqa: E731
+        nm = w["norms"]
+        # after the sublayers: the attention's norm in attn_norm, the FFN's in ffn_norm (o_ffn_bfp16)
+        pre, post = ("post_attn", "post_ffn") if e.post_norm else ("input", "post_attn")
         lw = LayerWeights(
-            attn_norm=bf(w["norms"]["input"]),
+            attn_norm=bf(nm[pre]),
             wq=bf(q),
             wk=bf(k),
             wv=bf(v),
             wo=bf(o),
-            ffn_norm=bf(w["norms"]["post_attn"]),
+            ffn_norm=bf(nm[post]),
             w_gate=bf(gate),
             w_up=bf(up),
             w_down=bf(down),

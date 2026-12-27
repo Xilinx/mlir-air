@@ -27,6 +27,20 @@ The reference is the checkpoint's own Python implementation, which these tools
 run in the Transformers 4.39.3 environment `AIR_OPENELM_REFERENCE_PYTHON` names
 (`shared/setup_reference_envs.py`).
 
+## Prompts of up to 2048 tokens on the bfp16 layer kernel
+
+A prompt of up to 2048 tokens runs each layer as one bfp16 kernel
+([fused_prefill/layer.py](../shared/fused_prefill/layer.py)), compiled for 512, 1024 or 2048 rows,
+whichever is the smallest that holds it. It uses the fused prefill's embedding and LM head. Longer prompts take
+the fused prefill below. It runs every layer at the widest layer's shape, zero-padded as the fused prefill pads it. Prefill time from `make profile-fused-prefill FUSED_LENGTHS=512,1024,2048`
+(NPU2, Strix Halo, three alternating runs each, 2026-12-27):
+
+| Input length | fused prefill (ms) | bfp16 layer kernel (ms) |
+| --- | ---: | ---: |
+| 512 | 191–194 | 135–148 |
+| 1024 | 389–390 | 199–201 |
+| 2048 | 934–938 | 356–360 |
+
 ## Prefill on the fused prefill
 
 The host runs the embedding lookup, the RMSNorms, the per-head q/k RMSNorms,
