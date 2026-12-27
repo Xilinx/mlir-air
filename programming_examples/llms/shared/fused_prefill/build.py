@@ -200,7 +200,6 @@ def build_kernels(out, cfg):
             *(["-DGEMM_MXFP4"] if cfg.mxfp4 else []),
             *(["-DGEMM_Q4K"] if cfg.q4k else []),
         ],
-        [cc, *f, "-c", kern / "gemv_q4.cc", "-o", out / "gemv_q4.o"],
     ]
     if cfg.rs:
         jobs.append(
