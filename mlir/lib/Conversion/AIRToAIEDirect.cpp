@@ -849,6 +849,57 @@ std::string census(ModuleOp module) {
 // ---------------------------------------------------------------------------
 
 /// A shim task: a BD over host memory and how many times it runs.
+/// The element runs [begin, end) a pattern of `dims` from `offset` touches,
+/// sorted and merged; false when they number more than `cap`.
+static bool elementRuns(int64_t offset, ArrayRef<Dim> dims, int64_t cap,
+                        SmallVectorImpl<std::pair<int64_t, int64_t>> &out) {
+  SmallVector<Dim> ds(dims);
+  // The largest unit-stride dim is the run; the others give its starts.
+  int64_t len = 1;
+  auto unit = llvm::find_if(ds, [](Dim d) { return d.stride == 1; });
+  for (auto it = unit; it != ds.end(); ++it)
+    if (it->stride == 1 && it->size > unit->size)
+      unit = it;
+  if (unit != ds.end()) {
+    len = unit->size;
+    ds.erase(unit);
+  }
+  int64_t n = 1;
+  for (Dim d : ds)
+    if (d.size > 1 && (n *= d.size) > cap)
+      return false;
+  out.clear();
+  out.push_back({offset, offset + len});
+  for (Dim d : ds) {
+    size_t m = out.size();
+    for (int64_t i = 1; i < d.size; ++i)
+      for (size_t j = 0; j < m; ++j)
+        out.push_back(
+            {out[j].first + i * d.stride, out[j].second + i * d.stride});
+  }
+  llvm::sort(out);
+  size_t k = 0;
+  for (auto r : out) {
+    if (k && r.first <= out[k - 1].second)
+      out[k - 1].second = std::max(out[k - 1].second, r.second);
+    else
+      out[k++] = r;
+  }
+  out.resize(k);
+  return true;
+}
+
+/// Whether two sorted, merged lists of runs share an element.
+static bool runsMeet(ArrayRef<std::pair<int64_t, int64_t>> a,
+                     ArrayRef<std::pair<int64_t, int64_t>> b) {
+  for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+    if (a[i].first < b[j].second && b[j].first < a[i].second)
+      return true;
+    (a[i].second <= b[j].second ? i : j)++;
+  }
+  return false;
+}
+
 struct ShimTask {
   std::string sub;
   bool isPut; // the host sends (MM2S)
@@ -913,66 +964,36 @@ struct ShimTask {
     return {lo, hi};
   }
   /// The element runs [begin, end) the task touches, sorted and merged; false
-  /// when they are not known at compile time or number more than `cap`.
-  bool runs(SmallVectorImpl<std::pair<int64_t, int64_t>> &out,
-            int64_t cap) const {
-    if (dynLen || dynRep || !dynOff.empty() || offArg >= 0)
+  /// when they are not known at compile time or number more than `cap`. With
+  /// `lessOffArg`, the runs less the run-time offset the host sets.
+  bool runs(SmallVectorImpl<std::pair<int64_t, int64_t>> &out, int64_t cap,
+            bool lessOffArg = false) const {
+    if (dynLen || dynRep || !dynOff.empty() || (offArg >= 0 && !lessOffArg))
       return false;
     SmallVector<Dim> ds(bdDims);
     if (iteration)
       ds.push_back(*iteration);
-    // The largest unit-stride dim is the run; the others give its starts.
-    int64_t len = 1;
-    auto unit = llvm::find_if(ds, [](Dim d) { return d.stride == 1; });
-    for (auto it = unit; it != ds.end(); ++it)
-      if (it->stride == 1 && it->size > unit->size)
-        unit = it;
-    if (unit != ds.end()) {
-      len = unit->size;
-      ds.erase(unit);
-    }
-    int64_t n = 1;
-    for (Dim d : ds)
-      if (d.size > 1 && (n *= d.size) > cap)
-        return false;
-    out.clear();
-    out.push_back({offset, offset + len});
-    for (Dim d : ds) {
-      size_t m = out.size();
-      for (int64_t i = 1; i < d.size; ++i)
-        for (size_t j = 0; j < m; ++j)
-          out.push_back(
-              {out[j].first + i * d.stride, out[j].second + i * d.stride});
-    }
-    llvm::sort(out);
-    size_t k = 0;
-    for (auto r : out) {
-      if (k && r.first <= out[k - 1].second)
-        out[k - 1].second = std::max(out[k - 1].second, r.second);
-      else
-        out[k++] = r;
-    }
-    out.resize(k);
-    return true;
+    return elementRuns(offset, ds, cap, out);
   }
   /// Whether the two tasks may touch a common element.
   bool mayOverlap(const ShimTask &o) const {
-    auto [lo, hi] = extent();
-    auto [olo, ohi] = o.extent();
-    if (hi < olo || ohi < lo)
-      return false;
+    // Both offset by the same run-time parameter (the K and the V row of one
+    // position, say): that part cancels.
+    bool sameOffArg =
+        offArg >= 0 && offArg == o.offArg && offScale == o.offScale;
+    if (!sameOffArg) {
+      auto [lo, hi] = extent();
+      auto [olo, ohi] = o.extent();
+      if (hi < olo || ohi < lo)
+        return false;
+    }
     // Interleaved patterns (rows of one matrix each, say) share an extent
     // without sharing an element.
     constexpr int64_t cap = 1 << 16;
     SmallVector<std::pair<int64_t, int64_t>> a, b;
-    if (!runs(a, cap) || !o.runs(b, cap))
+    if (!runs(a, cap, sameOffArg) || !o.runs(b, cap, sameOffArg))
       return true;
-    for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
-      if (a[i].first < b[j].second && b[j].first < a[i].second)
-        return true;
-      (a[i].second <= b[j].second ? i : j)++;
-    }
-    return false;
+    return runsMeet(a, b);
   }
 };
 
@@ -1002,6 +1023,10 @@ struct L2Buf {
   /// the fill passing the buffer to send 0, send k to send k + 1 and the
   /// last back to the fill. One BD each, the sends in turn.
   bool drainChain = false;
+  /// A fill and a send a round, the rounds taking turns on several channels
+  /// over parts of the buffer no other round of a turn touches: per place in
+  /// the turn, a lock pair of its own (as air-to-aie's). Their number.
+  unsigned turns = 0;
   /// Filled and never sent (a sink): each filling subchannel runs on a lock
   /// of its own that its BD takes and gives back; their number.
   bool sink = false;
@@ -2471,8 +2496,77 @@ std::optional<std::string> Lowering::analyzeL2() {
       fd += "fd";
     useSeq[b] = fd;
   }
+  // A fill and a drain a round, where the rounds take turns on n channels
+  // of one side (rows of one buffer, each filled and sent to its own core):
+  // one counting lock pair would let one channel take another's turn. When
+  // the n rounds of a turn touch parts of the buffer no other round of the
+  // turn does, each place in the turn gets a lock pair of its own, as
+  // air-to-aie's: the k-th fill hands its part to the k-th drain only.
+  for (auto [b, seq] : llvm::enumerate(useSeq)) {
+    size_t rounds = seq.size() / 2;
+    if (rounds < 2 || seq.size() % 2 ||
+        air::getRefeedCount(m.l2bufs[b].alloc.getOperation()) > 1)
+      continue;
+    bool alternate = true;
+    for (size_t i = 0; alternate && i < seq.size(); ++i)
+      alternate = seq[i] == (i % 2 ? 'd' : 'f');
+    if (!alternate)
+      continue;
+    // Each use by its place: the op and its subchannel.
+    SmallVector<std::pair<L2Op *, StringRef>> at(seq.size());
+    for (auto &[ek, ops] : seqs)
+      for (L2Op &o : ops)
+        if (o.first == b)
+          at[o.pos] = {&o, m.l2ends[ek].sub};
+    if (llvm::any_of(at, [](auto &x) { return !x.first; }))
+      continue;
+    // The turn: the shortest period of the rounds' subchannels.
+    auto subs = [&](size_t r) {
+      return std::make_pair(at[2 * r].second, at[2 * r + 1].second);
+    };
+    size_t n = 1;
+    while (n < rounds) {
+      bool period = rounds % n == 0;
+      for (size_t r = n; period && r < rounds; ++r)
+        period = subs(r) == subs(r % n);
+      if (period)
+        break;
+      ++n;
+    }
+    if (n < 2 || n > (size_t)tm.getMaxLockValue())
+      continue;
+    // Each round of a turn touches what no other round of it does.
+    constexpr int64_t cap = 1 << 16;
+    auto runsOf = [&](const Pattern &p,
+                      SmallVectorImpl<std::pair<int64_t, int64_t>> &out) {
+      SmallVector<Dim> ds(p.dims);
+      if (ds.empty())
+        ds.push_back(Dim{p.len, 1});
+      return elementRuns(p.offset, ds, cap, out);
+    };
+    bool apart = true;
+    for (size_t t = 0; apart && t < rounds; t += n) {
+      SmallVector<SmallVector<std::pair<int64_t, int64_t>>> fill(n), drain(n);
+      for (size_t i = 0; apart && i < n; ++i)
+        apart = runsOf(at[2 * (t + i)].first->second, fill[i]) &&
+                runsOf(at[2 * (t + i) + 1].first->second, drain[i]);
+      for (size_t i = 0; apart && i < n; ++i)
+        for (size_t j = 0; apart && j < n; ++j)
+          if (i != j)
+            apart = !runsMeet(fill[i], fill[j]) && !runsMeet(drain[i], fill[j]);
+    }
+    if (!apart)
+      continue;
+    m.l2bufs[b].turns = n;
+    for (size_t r = 0; r < rounds; ++r)
+      at[2 * r].first->k = at[2 * r + 1].first->k = r % n;
+  }
   // A buffer is used in rounds: f fills, then d drains, repeated.
   for (auto [b, seq] : llvm::enumerate(useSeq)) {
+    if (m.l2bufs[b].turns) {
+      m.l2bufs[b].fills = m.l2bufs[b].drains = 1;
+      continue;
+    }
     size_t f = seq.find('d');
     // Only filled: the data goes nowhere, as with air-to-aie.
     if (f == std::string::npos) {
@@ -2593,8 +2687,8 @@ std::optional<std::string> Lowering::analyzeL2() {
   // them alike)
   auto same = [&](const L2Op &x, const L2Op &y) {
     if (x.first != y.first ||
-        (x.k != y.k &&
-         (m.l2bufs[x.first].chain || !m.l2bufs[x.first].phases.empty())) ||
+        (x.k != y.k && (m.l2bufs[x.first].chain || m.l2bufs[x.first].turns ||
+                        !m.l2bufs[x.first].phases.empty())) ||
         x.second.offset != y.second.offset || x.second.len != y.second.len ||
         x.second.dims.size() != y.second.dims.size())
       return false;
@@ -5021,6 +5115,7 @@ std::optional<std::string> Lowering::place() {
           u.locks +=
               lb.sink              ? lb.sinkSubs
               : !lb.phases.empty() ? lb.phases.size()
+              : lb.turns           ? 2 * lb.turns
               : lb.chain           ? lb.fills + 1
               : lb.drainChain
                   ? lb.drains + 1
@@ -5423,6 +5518,14 @@ std::string Lowering::emit() {
       l2.push_back(bp);
       continue;
     }
+    if (lb.turns) {
+      for (unsigned i = 0; i < lb.turns; ++i) {
+        bp.prod.push_back(lock(t, 1));
+        bp.cons.push_back(lock(t, 0));
+      }
+      l2.push_back(bp);
+      continue;
+    }
     if (lb.chain) {
       for (int i = 0; i <= lb.fills; ++i)
         bp.prod.push_back(lock(t, i ? 0 : lb.drains));
@@ -5489,6 +5592,8 @@ std::string Lowering::emit() {
         int rel = next / std::gcd(cur, next);
         c.bds.push_back(
             {bp.prod[p], acq, bp.buf, bp.prod[(p + 1) % n], rel, o.second});
+      } else if (lb.turns) {
+        c.bds.push_back({mine[o.k], 1, bp.buf, theirs[o.k], 1, o.second});
       } else if (lb.chain) {
         int f = lb.fills, d = lb.drains;
         if (e.fill)
