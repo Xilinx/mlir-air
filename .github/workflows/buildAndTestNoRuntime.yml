@@ -143,7 +143,7 @@ jobs:
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/aienginev2/install/lib
 
-      # Check the dependency passes against the AIR model in formal/ (see
+      # Check the passes against the AIR model in formal/ (see
       # formal/test/pass_check.py), with the air-opt just built.
       - name: Install elan
         if: matrix.build_type == 'Release'
@@ -160,7 +160,7 @@ jobs:
           restore-keys: |
             formal-lake-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain', 'formal/lake-manifest.json') }}-
 
-      - name: Check dependency passes against the model
+      - name: Check passes against the model
         if: matrix.build_type == 'Release'
         run: |
           utils/build-air-veir.sh
