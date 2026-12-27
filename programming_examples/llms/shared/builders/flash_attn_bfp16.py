@@ -277,9 +277,11 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, causal=True, keys=
                             for qb in air.sequential(0, tq // 8):
                                 for cb in range(-(-kc // 8), lkp // 8):  # whole tiles
                                     km[qb * 8 + cb, :] = -1e30
-                                if kc % 8:  # the tile the last key is in: its rows' ends
+                                # the tile the last key is in: its rows' ends
+                                t8, c8 = qb * 8 + kc // 8, kc % 8
+                                if c8:
                                     for r in air.sequential(0, 8):
-                                        km[qb * 8 + kc // 8, r * 8 + kc % 8 : r * 8 + 8] = -1e30
+                                        km[t8, r * 8 + c8 : r * 8 + 8] = -1e30
 
                         def get_kv(buf):
                             for s in range(NS):

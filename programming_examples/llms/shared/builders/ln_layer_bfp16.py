@@ -56,7 +56,8 @@ ARGS = (
     "x ln1 wqkv lut_q lut_k px qkv qp kvb kvp pa wo bo proj res1 ln2 w1 b1 pn h ps w2 b2 down out prm qkf"
 ).split()
 STATIC = {1, 2, 3, 4, 11, 12, 15, 16, 17, 21, 22, 25}  # weights, norms, biases, tables
-INTER = {5, 6, 7, 8, 9, 10, 13, 14, 18, 19, 20, 23, 24, 26}  # out too: the kernel writes all of it
+# intermediates, and out: the kernel writes all of it
+INTER = {5, 6, 7, 8, 9, 10, 13, 14, 18, 19, 20, 23, 24, 26}
 KVB, RES1, OUT, PRM = 8, 14, 24, 25
 
 
