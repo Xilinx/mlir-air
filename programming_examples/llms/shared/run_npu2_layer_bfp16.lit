@@ -15,4 +15,6 @@
 // CHECK: phi4_mini out: {{.*}} PASS
 // CHECK: qwen25_7b out: {{.*}} PASS
 // CHECK: llama31_8b out: {{.*}} PASS
+// CHECK: qwen25_7b_s2048 out: {{.*}} PASS
+// CHECK: llama31_8b_s2048 out: {{.*}} PASS
 // CHECK: PASS!

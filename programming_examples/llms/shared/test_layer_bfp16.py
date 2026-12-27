@@ -4,8 +4,8 @@
 """The whole bfp16 layer kernel (builders/layer_bfp16.py) on the NPU against a float64 reference, element by element,
 with the fix-ups of the QKV heads: Qwen3-1.7B's QK-norm, Qwen2.5-1.5B's QKV bias (GQA 6) and Qwen2.5-0.5B's (head dim
 64, GQA 7, run as GQA 4 over padded heads), Phi-4-mini's RoPE over 96 of its 128 head dims, and the embeddings
-whose GEMM B slices outgrow the memtile (Qwen2.5-7B's 3584, Llama-3.1-8B's 4096). The checks cover the fixed-up
-heads (qkf), the rotated K and V the decode cache takes (kvb) and the layer output.
+whose GEMM B slices outgrow the memtile (Qwen2.5-7B's 3584, Llama-3.1-8B's 4096; at 512 and 2048 tokens). The
+checks cover the fixed-up heads (qkf), the rotated K and V the decode cache takes (kvb) and the layer output.
 """
 
 import os
@@ -31,7 +31,7 @@ from llama32_1b_weights import (
 from air_examples.llms.shared.builders import layer_bfp16 as L  # noqa: E402
 from air_examples.llms.shared.infra.cache import KernelCache  # noqa: E402
 
-S = 512
+S_DEFAULT = 512  # the sequence of every case but those in SEQ
 CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix[, rope_dim])
     "qwen3_1_7b": (2048, 16, 8, 128, 6144, "norm"),
     "qwen25_1_5b": (1536, 12, 2, 128, 8960, "bias"),
@@ -39,11 +39,16 @@ CASES = {  # name: (emb, n_heads, n_kv, head_dim, hidden, fix[, rope_dim])
     "phi4_mini": (3072, 24, 8, 128, 8192, None, 96),
     "qwen25_7b": (3584, 28, 4, 128, 18944, "bias"),
     "llama31_8b": (4096, 32, 8, 128, 14336, None),
+    "qwen25_7b_s2048": (3584, 28, 4, 128, 18944, "bias"),
+    "llama31_8b_s2048": (4096, 32, 8, 128, 14336, None),
 }
+# production length for the wide embeddings: their gate|up parts, O parts and RMSNorm tile loop differ from S = 512's
+SEQ = {"qwen25_7b_s2048": 2048, "llama31_8b_s2048": 2048}
 
 
 def reference(x, lw, lut, c, fix):
     """(fixed-up Q | K (| V) heads, rotated K, V, layer output) in float64."""
+    S = x.shape[0]
     f = lambda a: np.asarray(a, np.float64)  # noqa: E731
     hd, NH, NKV = c.head_dim, c.n_heads, c.n_kv_heads
     n = f(x) / np.sqrt((f(x) ** 2).mean(1, keepdims=True) + 1e-5) * f(lw.attn_norm)
@@ -87,7 +92,7 @@ def err(got, ref):
     return e.max(), e.mean()
 
 
-def rope_table(c, rope_dim):
+def rope_table(c, rope_dim, S):
     """A partial-rotary table as such models hand it over: [S][head_dim], rope_dim / 2 cos, as many sin, zeros;
     scaled as LongRoPE scales it."""
     h = rope_dim // 2
@@ -98,6 +103,7 @@ def rope_table(c, rope_dim):
 
 
 def run(name, emb, n_heads, n_kv, head_dim, hidden, fix, rope_dim=None):
+    S = SEQ.get(name, S_DEFAULT)
     c = LlamaConfig()
     c.emb_dim, c.n_heads, c.n_kv_heads, c.head_dim, c.hidden_dim = (
         emb,
@@ -137,7 +143,7 @@ def run(name, emb, n_heads, n_kv, head_dim, hidden, fix, rope_dim=None):
     P._compile_bfp16_layer(cache, c, S, fix)
     if rope_dim:
         c.rope_dim = rope_dim
-    lut = rope_table(c, rope_dim) if rope_dim else generate_rope_lut(c, seq_len=S)
+    lut = rope_table(c, rope_dim, S) if rope_dim else generate_rope_lut(c, seq_len=S)
     args = P._bfp16_layer_args(shapes, lw, lut, c)
     args[0] = x
     r = cache.load_and_run(
