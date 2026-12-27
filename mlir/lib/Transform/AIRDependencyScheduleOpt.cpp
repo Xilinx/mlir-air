@@ -1237,8 +1237,9 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
     // The herds to merge that `dep` waits for, through the ops between them
     // (a wait_all on a herd's token, say); each is ordered before the herd
     // waiting for `dep`. Through an op with regions, which of its nested
-    // tokens its result waits for is not known: do not merge then.
-    auto herdsReached = [&](Value dep) -> FailureOr<SmallVector<unsigned>> {
+    // tokens its result waits for is not known: the herds it may wait for
+    // are returned in `unsure`.
+    auto herdsReached = [&](Value dep, llvm::SmallBitVector &unsure) {
       SmallVector<unsigned> found;
       SmallVector<Value> work = {dep};
       DenseSet<Value> seen;
@@ -1260,26 +1261,40 @@ struct MergeAIRHerdsPattern : public OpRewritePattern<air::HerdOp> {
         auto asyncOp = dyn_cast<air::AsyncOpInterface>(def);
         // An air.execute or a hierarchy op waits for its dependencies only.
         if (!asyncOp || (def->getNumRegions() &&
-                         !isa<air::ExecuteOp, air::HierarchyInterface>(def)))
-          return failure();
+                         !isa<air::ExecuteOp, air::HierarchyInterface>(def))) {
+          unsure |= wf->second;
+          continue;
+        }
         llvm::append_range(work, asyncOp.getAsyncDependencies());
       }
       return found;
     };
+    // `before[i]`: the herds herd i is ordered after, directly or through
+    // the herds it waits for. A herd that may wait for another through an op
+    // with regions needs no barrier for it when it is ordered after it
+    // anyway; otherwise do not merge.
+    SmallVector<llvm::SmallBitVector> before(
+        herdsWithSameName.size(),
+        llvm::SmallBitVector(herdsWithSameName.size()));
     for (unsigned i = 0; i < herdsWithSameName.size(); i++) {
+      llvm::SmallBitVector unsure(lastIdx);
       for (auto dep : herdsWithSameName[i].getAsyncDependencies()) {
         auto it = tokenToHerdIdx.find(dep);
         if (it != tokenToHerdIdx.end()) {
           interHerdDeps[i].push_back(it->second);
           continue;
         }
-        auto reached = herdsReached(dep);
-        if (failed(reached))
-          return failure();
-        llvm::append_range(interHerdDeps[i], *reached);
+        llvm::append_range(interHerdDeps[i], herdsReached(dep, unsure));
         if (seenDeps.insert(dep))
           mergedExternalDeps.push_back(dep);
       }
+      for (unsigned j : interHerdDeps[i]) {
+        before[i].set(j);
+        before[i] |= before[j];
+      }
+      for (unsigned j : unsure.set_bits())
+        if (!before[i].test(j))
+          return failure();
     }
 
     rewriter.setInsertionPointAfter(herdsWithSameName.back());
