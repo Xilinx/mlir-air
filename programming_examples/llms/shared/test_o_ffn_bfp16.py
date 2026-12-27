@@ -4,7 +4,7 @@
 """The bfp16 O + FFN kernel (builders/o_ffn_bfp16.py) on the NPU against a float64 reference, element by element,
 for shapes that take its less common paths: a rectangular O GEMM (Qwen3-0.6B: attention width 2048, embedding
 1024), a 64-row down tile with a padded FFN (Qwen2.5-0.5B: embedding 896, FFN 4864), and Gemma3-4B's GELU gate and
-post norms (at 512 and 2048 rows). The inputs are scaled
+post norms (at 512 and 2048 rows), and Qwen3-4B's down GEMM at 1024 rows. The inputs are scaled
 per row and per column so that a row, column or packed-strip mix-up shows."""
 
 import os
@@ -37,8 +37,10 @@ CASES = {  # name: (emb, n_heads, head_dim, hidden[, act, post norms, eps])
     # Gemma3-4B: GELU (tanh form) gate, the O and down outputs RMS-normed before their residual adds
     "gemma3_4b": (2560, 8, 256, 10240, "gelu", True, 1e-6),
     "gemma3_4b_s2048": (2560, 8, 256, 10240, "gelu", True, 1e-6),
+    # Qwen3-4B at 1024 rows: a down GEMM of 2 row groups and 5 column groups, more than a shim channel's queue
+    "qwen3_4b_s1024": (2560, 32, 128, 9728),
 }
-SEQ = {"gemma3_4b_s2048": 2048}
+SEQ = {"gemma3_4b_s2048": 2048, "qwen3_4b_s1024": 1024}
 
 
 def scaled(rng, rows, cols):
