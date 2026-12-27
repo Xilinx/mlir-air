@@ -23,6 +23,20 @@ See [build, run, verification and profiling commands](../shared/AFFINE_Q4_DEPLOY
 `make verify`, `make accuracy` and `make tasks` run the shared [verify subsystem](../verify/README.md)
 through `verify_adapter.py`; the fixed-input gate is `make verify-native`.
 
+## Prompts of up to 2048 tokens on the bfp16 layer kernel
+
+A prompt of up to 2048 tokens runs each layer as one bfp16 kernel
+([fused_prefill/layer.py](../shared/fused_prefill/layer.py)), compiled for 512, 1024 or 2048 rows,
+whichever is the smallest that holds it. It uses the fused prefill's embedding and LM head. Longer prompts take
+the fused prefill below. Prefill time from `make profile-fused-prefill FUSED_LENGTHS=512,1024,2048`
+(NPU2, Strix Halo, three alternating runs each, 2026-12-26):
+
+| Input length | fused prefill (ms) | bfp16 layer kernel (ms) |
+| --- | ---: | ---: |
+| 512 | 555–558 | 451–452 |
+| 1024 | 1157–1173 | 805–807 |
+| 2048 | 2584 | 1555–1556 |
+
 ## Prefill on the fused prefill
 
 The host runs the embedding lookup, RMSNorm, RoPE, residual adds, SwiGLU and the
