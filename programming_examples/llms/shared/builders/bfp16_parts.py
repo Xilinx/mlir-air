@@ -414,7 +414,7 @@ def emit_head_fix(X, Y, PRM, M, heads, hd, op, eps=1e-6, prefix="hf"):
                             fromc.put(t, indices=[tx, ty])
 
 
-def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
+def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None, eps=1e-5):
     """P = packed bfp16 of RMSNorm(X) * W for a bf16 [M][K] X: the mean square in f32, then bf16(bf16(x * rstd) * w)
     with rstd = bf16(1 / sqrt(ms + eps)), as the weighted_rms_norm example. Column x takes the 64-row tile j * 8 + x
     in two halves h; core y gets the 8 rows y * 16 + h * 8 .. (its A rows m2 = y, m1 = h) and packs them in [kt][k1]
@@ -423,7 +423,7 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
     """
     if not rmsp_fits(K):
         assert rmsp_supports(K), f"RMSNorm + pack: no layout for K = {K}"
-        return _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type)
+        return _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type, eps)
     KT, S = K // 64, 72
     ct = {"channel_type": l3_type} if l3_type else {}
     inl3 = air.channel(prefix + "InL3", size=[8], **ct)
@@ -498,7 +498,7 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
                             for r in air.sequential(8):
                                 _emit_sum_squares(x, r, sq, ms, K)
                                 rstd[:] = ops.cast(
-                                    ops.rsqrt(ms[:] * (1.0 / K) + 1e-5), bf16
+                                    ops.rsqrt(ms[:] * (1.0 / K) + eps), bf16
                                 )
                                 x[r, :] = x[r, :] * rstd[:] * w1[:]
                             rows = t_in.view_as(bf16, [8, KT * 8, 8])
@@ -512,7 +512,7 @@ def emit_rmsp(X, W, P, M, K, prefix="rp", l3_type=None):
                             fromc.put(t_out, indices=[tx, ty])
 
 
-def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
+def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type, eps):
     """emit_rmsp for rows wider than a core's L1: the memtile holds one half (32 rows) of a column's tile and sends
     each core its 8 rows twice in NC transfers of 8 * K / NC values: first two whole rows each, for the sums of
     squares (added in emit_rmsp's order), then a K / NC column chunk of all 8 rows each, to scale and pack. A core
@@ -610,7 +610,7 @@ def _emit_rmsp_chunked(X, W, P, M, K, prefix, l3_type):
                                     for rr in air.sequential(2):
                                         _emit_sum_squares(two, rr, sq, ms, K)
                                         rstd[it * 2 + rr : it * 2 + rr + 1] = ops.cast(
-                                            ops.rsqrt(ms[:] * (1.0 / K) + 1e-5), bf16
+                                            ops.rsqrt(ms[:] * (1.0 / K) + eps), bf16
                                         )
                                 with first.otherwise():
                                     c = it - NC

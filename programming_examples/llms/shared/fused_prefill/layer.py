@@ -1,16 +1,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """A fused prefill's prompts on the bfp16 layer kernel (llama32_1b_prefill's _bfp16_layer*): one kernel per layer,
-compiled for the smallest of BUCKETS rows that holds the prompt. LayerPrefill wraps a loaded fused prefill: its
-weights are dequantized to bf16 once and packed for the kernel, while its embedding and its LM head stay in use,
-as does the fused prefill itself for prompts longer than the largest bucket.
+compiled for the smallest of BUCKETS rows that holds the prompt. LayerPrefill wraps a loaded fused prefill, whose
+embedding and LM head stay in use, as does the fused prefill itself for prompts longer than the largest bucket.
 
-The kernels of the buckets share each layer's weight buffers (one bo_key per layer, written by the first call);
-their RoPE tables are the largest bucket's, of which a shorter kernel reads the leading rows. Scalar multipliers fold into the weights: the
-attention's q scale into the Q projection (RoPE is linear), the residual scale into the O and down projections. A
-layer without RoPE takes the table of cos 1, sin 0.
+A layer's weights are dequantized and packed on its first prompt, written to its device buffers and dropped from the
+host: the kernels of every bucket share each layer's weight buffers (one bo_key per layer); their RoPE tables are
+the largest bucket's, of which a shorter kernel reads the leading rows. Scalar multipliers fold into the weights:
+the attention's q scale into the Q projection (RoPE is linear), the residual scale into the O and down projections.
+A layer without RoPE takes the table of cos 1, sin 0. The kernels are compiled when the prefill loads, in the
+directory of their cache, under names that hash their shapes, norm eps and the sources they are built from.
 """
 
+import contextlib
+import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -20,25 +24,22 @@ from ml_dtypes import bfloat16
 from . import device as D
 from .dense import DensePrefill
 
-_LLAMA1B = Path(__file__).resolve().parents[2] / "llama32_1b"
-if str(_LLAMA1B) not in sys.path:
-    sys.path.insert(0, str(_LLAMA1B))
+_LLMS = Path(__file__).resolve().parents[2]
+if str(_LLMS / "llama32_1b") not in sys.path:
+    sys.path.insert(0, str(_LLMS / "llama32_1b"))
 
 BUCKETS = (512, 1024, 2048)
+FUSED = "shared fused prefill, 128-row chunks, one hardware context"  # last_path after the fused prefill
 
 
-def _config(desc):
-    """The llama32_1b config of desc's shapes."""
+def _config(pf):
+    """The llama32_1b config of pf's shapes (rope_dim set when RoPE covers part of a head)."""
     from llama32_1b_weights import LlamaConfig
 
-    c = LlamaConfig()
-    c.emb_dim, c.head_dim, c.n_heads, c.n_kv_heads = (
-        desc.d,
-        desc.dh,
-        desc.heads,
-        desc.kv_heads,
-    )
-    c.hidden_dim, c.n_layers, c.vocab_size = desc.inter, desc.layers, desc.vocab
+    e, c = pf.desc, LlamaConfig()
+    c.emb_dim, c.head_dim, c.n_heads, c.n_kv_heads = e.d, e.dh, e.heads, e.kv_heads
+    c.hidden_dim, c.n_layers, c.vocab_size = e.inter, e.layers, e.vocab
+    c.rope_dim = pf.rot if pf.rot != e.dh else None
     return c
 
 
@@ -48,7 +49,7 @@ def _fix(desc):
 
 def supports(pf):
     """Whether the layer kernel computes pf's layers: an affine-Q4 decoder with pre-norm sublayers, SwiGLU, full
-    attention and per-head QK-norm if any, at shapes the kernel takes for some bucket.
+    attention, one RoPE table and per-head QK-norm if any, at shapes the kernel takes for some bucket.
     """
     from llama32_1b_prefill import _bfp16_layer
 
@@ -57,9 +58,7 @@ def supports(pf):
         return False
     if e.window or e.attn_dh or len(getattr(pf, "inv_freq", {})) != 1:
         return False
-    c = _config(e)
-    c.rope_dim = pf.rot if pf.rot != e.dh else None
-    return any(_bfp16_layer(c, S, False, _fix(e)) for S in BUCKETS)
+    return any(_bfp16_layer(_config(pf), S, False, _fix(e)) for S in BUCKETS)
 
 
 def _dequant(t):
@@ -69,27 +68,70 @@ def _dequant(t):
     return np.ascontiguousarray(w.T)
 
 
+def _sources_digest():
+    """A digest of the sources the layer kernel is built from (its builders, kernels and GEMM generator)."""
+    from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
+
+    h = hashlib.sha256()
+    for d in (
+        _LLMS / "shared/builders",
+        _LLMS / "shared/kernels_bfp16",
+        Path(bg.__file__).parent,
+    ):
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.suffix in (".py", ".cc", ".h", ".s"):
+                h.update(p.name.encode() + p.read_bytes())
+    return h.hexdigest()
+
+
+@contextlib.contextmanager
+def _cwd(d):
+    old = os.getcwd()
+    os.chdir(d)
+    try:
+        yield
+    finally:
+        os.chdir(old)
+
+
 class LayerPrefill:
-    """pf's prefill (prefill, prefill with logits_from, kv) with prompts of at most BUCKETS[-1] tokens on the bfp16
-    layer kernel; everything else is pf's."""
+    """pf's prefill (prefill, with logits_from too, and its KV) for prompts of at most BUCKETS[-1] tokens on the
+    bfp16 layer kernel; everything else is pf's. last_path says what ran the last prefill.
+    """
 
     def __init__(self, pf, cache_dir):
         from air_examples.llms.shared.infra.cache import KernelCache
-        from llama32_1b_prefill import _bfp16_layer
+        from llama32_1b_prefill import _bfp16_layer, _compile_bfp16_layer
 
         self.pf = pf
         e = pf.desc
-        self.fix = _fix(e)
-        self.config = c = _config(e)
-        c.rope_dim = pf.rot if pf.rot != e.dh else None
-        self.buckets = [S for S in BUCKETS if _bfp16_layer(c, S, False, self.fix)]
+        self.fix, self.config = _fix(e), _config(pf)
+        self.buckets = {}  # rows -> (kernel name, shapes)
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
         self.cache = KernelCache(cache_dir=str(cache_dir))
         self.cache.load_manifest()
-        self.layers = [self._layer(L) for L in range(e.layers)]
-        self.luts = [self._lut(L) for L in range(e.layers)]
-        self.args = {}  # (bucket, layer) -> the kernel's args
+        c = self.config
+        key = repr(
+            (e.d, e.dh, e.heads, e.kv_heads, e.inter, self.fix, pf.eps, c.rope_dim)
+        )
+        digest = hashlib.sha256((key + _sources_digest()).encode()).hexdigest()[:16]
+        with _cwd(cache_dir):  # the compiler's objects and scratch go beside the cache
+            for S in BUCKETS:
+                shapes = _bfp16_layer(c, S, False, self.fix)
+                if not shapes or S > pf.max_len:
+                    continue
+                name = f"layer_bfp16_s{S}_{digest}"
+                if name not in self.cache.artifacts:
+                    _compile_bfp16_layer(self.cache, c, S, self.fix, name, pf.eps)
+                    self.cache._save_manifest()
+                self.buckets[S] = (name, shapes)
+        self.static = (
+            {}
+        )  # layer -> {index: (shape, dtype)} of its args written to its device buffers
+        self.args = {}  # (rows, layer) -> the kernel's args
         self.kv = []
         self.current_context_length = 0
+        self.last_path = None
 
     def __getattr__(self, name):
         return getattr(self.pf, name)
@@ -122,18 +164,15 @@ class LayerPrefill:
         if e.qkv_bias:
             dq, dk = e.heads * e.dh, e.kv_heads * e.dh
             b = np.asarray(w["bias"], np.float32)
-            lw.bq, lw.bk, lw.bv = (
-                bf(b[:dq] * pf.q_scale),
-                bf(b[dq : dq + dk]),
-                bf(b[dq + dk :]),
-            )
+            lw.bq = bf(b[:dq] * pf.q_scale)
+            lw.bk, lw.bv = bf(b[dq : dq + dk]), bf(b[dq + dk :])
         return lw
 
     def _lut(self, L):
         """Layer L's RoPE table at the largest bucket, [rows][head_dim] cos | sin (rot / 2 of each), scaled as pf
         scales it; cos 1, sin 0 for a layer without RoPE."""
         pf, e = self.pf, self.pf.desc
-        S, h = self.buckets[-1], pf.rot // 2
+        S, h = max(self.buckets), pf.rot // 2
         lut = np.zeros((S, e.dh), np.float32)
         if pf.rope_layers is None or pf.rope_layers[L]:
             ang = np.arange(S)[:, None] * next(iter(pf.inv_freq.values()))[None, :]
@@ -143,74 +182,78 @@ class LayerPrefill:
             lut[:, :h] = 1.0
         return lut.astype(bfloat16)
 
-    def _kernel(self, S):
-        """The layer kernel for S rows (compiled on first use) and its shapes."""
-        from llama32_1b_prefill import _bfp16_layer, _compile_bfp16_layer
-
-        name = f"layer_bfp16_s{S}"
-        if name not in self.cache.artifacts:
-            _compile_bfp16_layer(self.cache, self.config, S, self.fix, name)
-            self.cache._save_manifest()
-        return name, _bfp16_layer(self.config, S, False, self.fix)
-
-    def _args(self, S, shapes, L):
-        """The args of layer L at bucket S, its RoPE tables the largest bucket's."""
+    def _args(self, S, L):
+        """The args of layer L at S rows. A layer's first call packs its weights (and the largest bucket's RoPE
+        tables); later calls, at any length, pass placeholders of their sizes for its resident buffers.
+        """
         from llama32_1b_prefill import (
             _bfp16_layer_args,
             _bfp16_layer_config,
+            _bfp16_layer_scratch,
             _bfp16_rope_table,
         )
 
-        if (S, L) not in self.args:
-            a = _bfp16_layer_args(shapes, self.layers[L], self.luts[L], self.config)
-            c, lut = _bfp16_layer_config(self.config), _bfp16_rope_table(
-                self.luts[L], self.config
-            )
-            a[3] = np.repeat(lut, c.n_heads, axis=0).ravel()
-            a[4] = np.repeat(lut, c.n_kv_heads, axis=0).ravel()
-            self.args[(S, L)] = a
-        return self.args[(S, L)]
+        if (S, L) in self.args:
+            return self.args[(S, L)]
+        shapes = self.buckets[S][1]
+        if L in self.static:
+            a = _bfp16_layer_scratch(shapes)
+            for i, (shape, dt) in self.static[L].items():
+                a[i] = np.broadcast_to(np.zeros(1, dt), shape)
+            a = [a[i] for i in range(len(a))]
+        else:
+            lut = self._lut(L)
+            a = _bfp16_layer_args(shapes, self._layer(L), lut, self.config)
+            c, t = _bfp16_layer_config(self.config), _bfp16_rope_table(lut, self.config)
+            a[3] = np.repeat(t, c.n_heads, axis=0).ravel()
+            a[4] = np.repeat(t, c.n_kv_heads, axis=0).ravel()
+        self.args[(S, L)] = a
+        return a
 
     def prefill(self, ids, logits_from=None):
         """As pf.prefill: the last token's logits, or with logits_from the logits of every row from there on."""
-        from llama32_1b_prefill import _bfp16_layer_call
+        from llama32_1b_prefill import _bfp16_kv_heads, _bfp16_layer_call
         from air_examples.llms.shared.builders import layer_bfp16 as LB
 
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
-        S = next((S for S in self.buckets if S >= n), None)
+        if n > self.pf.max_len:
+            raise ValueError(f"prompt of {n} tokens exceeds max_len {self.pf.max_len}")
+        S = min((S for S in self.buckets if S >= n), default=None)
         if S is None:
             z = self.pf.prefill(ids, logits_from)
-            self.kv, self.current_context_length = self.pf.kv, n
+            self.kv, self.current_context_length, self.last_path = self.pf.kv, n, FUSED
             return z
-        name, shapes = self._kernel(S)
-        q = shapes[0]
+        name, shapes = self.buckets[S]
+        static = LB.STATIC | ({LB.PRM} if self.fix else set())
         x = np.zeros((S, self.desc.d), bfloat16)
         x[:n] = np.asarray(self.pf._embed(ids), np.float32).astype(bfloat16)
         self.kv = []
         for L in range(self.desc.layers):
-            a = self._args(S, shapes, L)
+            a = self._args(S, L)
             a[0] = x
             r = _bfp16_layer_call(self.cache, a, L, name)
-            # the layer's weights are in its device buffers (bo_key per layer, every bucket's): keep their sizes only
-            for i in LB.STATIC | ({LB.PRM} if len(a) > LB.PRM else set()):
+            if (
+                L not in self.static
+            ):  # now in the layer's device buffers: keep their sizes only
+                self.static[L] = {i: (a[i].shape, a[i].dtype) for i in static}
+            for i in static:
                 a[i] = np.broadcast_to(np.zeros(1, a[i].dtype), a[i].shape)
-            blocks = np.asarray(r[LB.KVB]).reshape(q.NKVH, S // 64, 2, 64, q.HD)
-            k, v = (
-                blocks[:, :, i].reshape(q.NKVH, S, q.HD)[:, :n].transpose(1, 0, 2)
-                for i in range(2)
-            )
+            k, v = _bfp16_kv_heads(shapes, r[LB.KVB], self.config)
             self.kv.append(
-                (
-                    [k.reshape(n, -1).astype(bfloat16)],
-                    [v.reshape(n, -1).astype(bfloat16)],
+                tuple(
+                    [h[:, :n].transpose(1, 0, 2).reshape(n, -1).astype(bfloat16)]
+                    for h in (k, v)
                 )
             )
             x = r[LB.OUT].reshape(S, self.desc.d)
         self.current_context_length = n
-        rows = np.asarray(
-            x[n - 1 : n] if logits_from is None else x[logits_from:n], np.float32
-        )
+        self.last_path = f"bfp16 layer kernel, one per layer, {S} rows (fused prefill's embedding and LM head)"
+        if logits_from is None:
+            rows = x[n - 1 : n]
+        else:
+            rows = x[:n][logits_from:]
+        rows = np.asarray(rows, np.float32)
         self.pf.resume()
         z = np.concatenate(
             [self.pf._logits(rows[r : r + D.M]) for r in range(0, len(rows), D.M)]
@@ -220,6 +263,8 @@ class LayerPrefill:
 
     kv_view = DensePrefill.kv_view
     kv_stack = DensePrefill.kv_stack
+    get_k_cache = DensePrefill.get_k_cache
+    get_v_cache = DensePrefill.get_v_cache
 
     def kv_bf16(self):
         return tuple(

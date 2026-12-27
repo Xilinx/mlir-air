@@ -37,12 +37,12 @@ KVB, OUT, PRM, QKF = 8, 21, 22, 23
 
 
 def build_layer_bfp16(
-    seq=2048, emb=2048, hidden=8192, n_heads=32, n_kv=8, hd=64, fix=None
+    seq=2048, emb=2048, hidden=8192, n_heads=32, n_kv=8, hd=64, fix=None, eps=1e-5
 ):
     """The kernel as an MLIR module; its objects come from bfp16_parts.kernel_objects(emb, o_ffn_bfp16.Shapes'
-    tiles)."""
-    qsh = qkv_bfp16.Shapes(seq, emb, n_heads, n_kv, hd, fix)
-    osh = o_ffn_bfp16.Shapes(seq, emb, hidden, q_dim=n_heads * hd)
+    tiles). eps: the two RMSNorms'."""
+    qsh = qkv_bfp16.Shapes(seq, emb, n_heads, n_kv, hd, fix, eps)
+    osh = o_ffn_bfp16.Shapes(seq, emb, hidden, q_dim=n_heads * hd, eps=eps)
     S, E, H, o, d = seq, emb, osh.H, osh.o, osh.d
     k = externs(emb)
     tq = qkv_bfp16.tensors(qsh)
