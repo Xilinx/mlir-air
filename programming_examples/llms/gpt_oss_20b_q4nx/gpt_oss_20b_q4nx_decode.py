@@ -81,8 +81,8 @@ UNIT_Q = 16 * DH + QH  # one attention unit's q, then its sinks
 NRD_LM = 394
 LM_RG = 4 * NRD_LM
 LM_ROWS = LM_RG * COLY
-# the Q4 steps are air.api ops rounding toward -inf, as the MXFP4 kernel
-# (which never sets a mode) does
+# the Q4 steps are air.api ops; the cores round toward -inf, the default
+# mode the MXFP4 kernel restores after its nearest-even group partials
 ARRAY = MvmArray(
     row_block=g.ROW_BLOCK,
     block_bytes=g.BLOCK_BYTES,
