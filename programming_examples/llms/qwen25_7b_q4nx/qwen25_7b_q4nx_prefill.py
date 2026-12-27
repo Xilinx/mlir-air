@@ -104,7 +104,7 @@ class Qwen25Q4nxPrefill:
         self.D = D
 
         from qwen25_3b_weights import generate_rope_lut
-        from qwen25_3b_prefill import compile_all_kernels
+        from qwen25_3b_prefill import compile_all_kernels, prefill_kernel_names
         from air_examples.llms.shared.infra.backend_presets import LM_GEMV_BACKEND
 
         self.config = qwen25_7b_config(n_layers=n_layers)
@@ -129,16 +129,7 @@ class Qwen25Q4nxPrefill:
         if not force:
             self.cache.load_manifest()
         cached = set() if force else set(self.cache.artifacts)
-        need = {
-            "rms_qkv_bias_rope",
-            "o_res_norm",
-            "gate",
-            "up",
-            "swiglu",
-            "down_add",
-        }
-        if not self.cpu_attn:
-            need.add("flash_attn")
+        need = prefill_kernel_names(self.config, seq_len, self.cpu_attn)
         if not need.issubset(cached):
             compile_all_kernels(
                 self.cache, self.config, seq_len, cpu_attn=self.cpu_attn
@@ -252,8 +243,16 @@ class Qwen25Q4nxPrefill:
             False,  # verbose
             tag="layer",
         )
-        self.kv_k[k][:N] = np.asarray(inter["k_roped"], bfloat16).reshape(-1, DK)[:N]
-        self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16).reshape(-1, DV)[:N]
+        if "k_heads" in inter:  # per head [n_kv][S][hd] (the bfp16 layer)
+            for dst, src in (
+                (self.kv_k[k], inter["k_heads"]),
+                (self.kv_v[k], inter["v_heads"]),
+            ):
+                dst[:N] = src[:, :N].transpose(1, 0, 2).reshape(N, -1)
+        else:
+            kr = np.asarray(inter["k_roped"], bfloat16).reshape(-1, DK)
+            self.kv_k[k][:N] = kr[:N]
+            self.kv_v[k][:N] = np.asarray(inter["v"], bfloat16).reshape(-1, DV)[:N]
         return out
 
     def prefill(self, ids, payload=None):

@@ -38,7 +38,7 @@ Verified against FastFlowLM's `Qwen3-8B-NPU2` packaging and the HF config:
 
 | | |
 |---|---|
-| prefill (TTFT) | **7.72 s** at CTX=2048 (265 tok/s); 7.70 s on-device, 20 ms host |
+| prefill (TTFT) | **1.58 s** at CTX=2048 (`make profile-prefill`): each layer one bfp16 kernel |
 | decode | **10.22 tok/s** (97.8 ms/token), ATTN_MAXL=2048, 64 tokens |
 
 FastFlowLM publishes **11.9 tok/s** for this model at 1k context, so decode is
@@ -46,15 +46,7 @@ at **0.86x** of the implementation it reproduces.
 
 Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant
 in prompt length rather than proportional to it. Measure it with
-`make profile-prefill`. On-device time per op at CTX=2048 (sum over 36 layers):
-
-| flash_attn | up | gate | down_add | rms_qkv_qknorm_rope | o_res_norm | swiglu | lm_head_gemv |
-|---|---|---|---|---|---|---|---|
-| 1649 ms | 1243 | 1218 | 807 | 684 | 392 | 235 | 35 (x1) |
-
-Of the 6.84 s of measured XRT time, 89% is NPU execution, 8% host→DDR writes of
-the dynamic inputs and 2% readback. Attention is the single largest term and the
-main open lever, as in the Gemma3-4B sibling.
+`make profile-prefill`.
 
 Separately, loading the model — Q4NX host dequant of ~6 GB of weights plus the
 one-time write into resident BOs — takes ~80 s per process. That is a startup

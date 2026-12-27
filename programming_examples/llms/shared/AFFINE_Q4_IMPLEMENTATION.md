@@ -3,7 +3,8 @@
 These examples extend AIR's existing LLM building blocks to six architectures.
 They use the shared fused-decode engine and BFP16 prefill GEMMs. Each model keeps
 its normalization, position encoding, residual structure and head semantics.
-All six prefill on the shared [fused prefill](fused_prefill/affine.py).
+All six prefill on the shared [fused prefill](fused_prefill/affine.py); Granite, SmolLM3 and Mistral run prompts
+of up to 2048 tokens on the bfp16 layer kernel instead ([fused_prefill/layer.py](fused_prefill/layer.py)).
 The [command guide](AFFINE_Q4_DEPLOYMENTS.md) covers checkpoint preparation,
 building, verification and profiling.
 

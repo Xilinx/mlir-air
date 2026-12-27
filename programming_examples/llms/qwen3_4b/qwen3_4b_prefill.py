@@ -85,10 +85,24 @@ from llama32_1b_prefill import (  # noqa: E402
     _compile_bfp16_offn,
     _preload_bfp16_layers,
     _run_bfp16_offn,
+    prefill_kernel_names as _prefill_kernel_names,
 )
 
 # the bfp16 layer kernel's fix-up of the QKV heads for this model: its QK-norm
 _BFP16_FIX = "norm"
+
+
+def prefill_kernel_names(config, seq_len, cpu_attn=False):
+    """The kernels compile_all_kernels builds for these shapes (llama32_1b's prefill_kernel_names)."""
+    return _prefill_kernel_names(
+        config,
+        seq_len,
+        cpu_attn,
+        _BFP16_FIX,
+        "rms_qkv_qknorm_rope",
+        ("o_res_norm", "gate", "up", "swiglu", "down_add"),
+    )
+
 
 from qwen3_4b_cpu_helpers import attention_reference
 

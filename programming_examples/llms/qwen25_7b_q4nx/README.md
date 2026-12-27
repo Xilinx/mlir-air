@@ -64,34 +64,22 @@ Verified against the HF `config.json` and FastFlowLM's own
 
 ## Performance (NPU2, 28 layers, warm)
 
-Measured on an **AMD Ryzen AI 9 HX 370** (Strix Point, XDNA2 / NPU2), 96 GB,
-Ubuntu 25.04, XRT 2.23.0 (engine built, weights resident). Every prefill figure
-below is from a single `make profile-prefill` run, so they reconcile:
+Measured on NPU2 (Strix Halo). Prefill: `make profile-prefill`, the warm wall time from token IDs to the first
+token, 2026-12-26. Decode: an AMD Ryzen AI 9 HX 370 (Strix Point), XRT 2.23.0, engine built, weights resident:
 
 | | |
 |---|---|
-| prefill (TTFT) | **9.59 s** at CTX=2048 (214 tok/s); 9.58 s on-device, 8 ms host |
+| prefill (TTFT) | **1.54 s** at CTX=2048: each layer one bfp16 kernel, ~54 ms x 28, plus the LM head |
 | decode | **11.46 tok/s** (87.2 ms/token), ATTN_MAXL=2048, 64 tokens |
 
 FastFlowLM publishes no Qwen2.5-7B bundle, so there is no vendor decode number to
 compare against here — unlike the Qwen3-8B and Gemma3-4B siblings.
 
 Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant in
-prompt length rather than proportional to it. On-device time per op at CTX=2048
-(NPU-execution only, summed over 28 layers):
-
-| up | gate | flash_attn | down_add | rms_qkv_bias_rope | o_res_norm | swiglu | lm_head_gemv |
-|---|---|---|---|---|---|---|---|
-| 2368 ms | 2358 | 1135 | 837 | 451 | 311 | 286 | 31 (x1) |
-
-Those sum to 7776 ms. The three prefill totals are different scopes, which is why
-they differ: **7.78 s** of NPU execution, **8.50 s** of instrumented XRT call time
-(adds 577 ms of host→DDR writes of the dynamic inputs and 142 ms of readback), and
-**9.59 s** of wall TTFT (adds ~1.1 s of host-side Python between dispatches).
-
-Unlike the Gemma3-4B sibling the lever here is not attention: `up` + `gate` alone
-are 61% of NPU time, because `INTERMEDIATE_SIZE=18944` is 5.3x hidden (2.7-4.0x
-for every other model in `llms/`).
+prompt length rather than proportional to it. The FFN dominates the layer: its
+`INTERMEDIATE_SIZE=18944` is 5.3x hidden (2.7-4.0x for every other model in
+`llms/`), and at hidden 3584 the gate/up GEMMs stream A and B in K steps, as the
+memtile cannot hold their B slices.
 
 Separately, loading the model — the HF bf16 read, the Q4NX host dequant, and the
 write into resident BOs — takes ~130 s per process with a warm HF cache and peaks
