@@ -88,7 +88,10 @@ def load(build_dir):
     _lib.tiles_bfp.argtypes = [_p, _i, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.bfp_rows.argtypes = [_p, ctypes.c_long, _p]
     _lib.round_bf16.argtypes = [_p, ctypes.c_long]
-    _lib.f32_to_bf16.argtypes = [_p, ctypes.c_long, _p]
+    # a library built before f32_to_bf16 existed (a device build's own, which load does not rebuild) lacks it;
+    # only the callers that build the library first (attn_o's) use it
+    if hasattr(_lib, "f32_to_bf16"):
+        _lib.f32_to_bf16.argtypes = [_p, ctypes.c_long, _p]
     _lib.q4k_prefill.argtypes = [_p, ctypes.c_long, _p]
     _lib.tile_a_rows.argtypes = [_p, _i, _p, _i, _i, _i, _i, _p, _l, _l]
     _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
