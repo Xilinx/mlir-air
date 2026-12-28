@@ -8349,6 +8349,8 @@ private:
       if (bOp != b.getOperation() &&
           aBlk->getNumArguments() != bBlk->getNumArguments())
         return false;
+    if (!loopArgsAlike(a, bNestOp))
+      return false;
     IRMapping remap;
     remapAllParentLoopArgs(remap, a, bNestOp);
     OpBuilder::InsertionGuard guard(rewriter);
@@ -9892,6 +9894,50 @@ private:
         !b_gets[0]->getParentOfType<air::HerdOp>())
       mergeChannelOpsTemporally(a_gets[0], b_gets[0], mergeByLBOrUB);
   }
+  // Whether each scf.for around `b` carries, in each iter_arg that is not a
+  // token and that its body reads, what the loop around `a` at the same depth
+  // carries in that position: the same initial value, and a yielded value
+  // computed alike from it. remapAllParentLoopArgs makes b's clone read a's
+  // iter_args in place of its own: two offsets stepping by different amounts
+  // (a block of A's columns, a block of B's rows) are not one.
+  bool loopArgsAlike(Operation *a, Operation *b) {
+    auto aNest = getParentLoopNest(a);
+    auto bNest = getParentLoopNest(b);
+    if (aNest.size() != bNest.size())
+      return true;
+    for (auto [aBlk, bBlk] : llvm::zip_equal(aNest, bNest)) {
+      auto aFor = dyn_cast_if_present<scf::ForOp>(aBlk->getParentOp());
+      auto bFor = dyn_cast_if_present<scf::ForOp>(bBlk->getParentOp());
+      if (!aFor || !bFor || aFor == bFor)
+        continue;
+      Operation *aYield = aFor.getBody()->getTerminator();
+      Operation *bYield = bFor.getBody()->getTerminator();
+      for (auto [j, bArg] : llvm::enumerate(bFor.getRegionIterArgs())) {
+        if (isa<air::AsyncTokenType>(bArg.getType()) || bArg.use_empty())
+          continue;
+        if (j >= aFor.getNumRegionIterArgs())
+          return false;
+        Value aArg = aFor.getRegionIterArgs()[j];
+        if (aArg.getType() != bArg.getType() ||
+            !sameValue(aFor.getInitArgs()[j], bFor.getInitArgs()[j]))
+          return false;
+        Value ay = aYield->getOperand(j), by = bYield->getOperand(j);
+        if (ay == aArg && by == bArg)
+          continue;
+        Operation *ao = ay.getDefiningOp(), *bo = by.getDefiningOp();
+        if (!ao || !bo || ao->getName() != bo->getName() ||
+            ao->getAttrDictionary() != bo->getAttrDictionary() ||
+            ao->getNumOperands() != bo->getNumOperands() ||
+            ao->getNumRegions() || !air::isPure(ao))
+          return false;
+        for (auto [x, y] : llvm::zip_equal(ao->getOperands(), bo->getOperands()))
+          if (!(x == aArg && y == bArg) && !sameValue(x, y))
+            return false;
+      }
+    }
+    return true;
+  }
+
   void remapAllParentLoopArgs(IRMapping &remap, Operation *a, Operation *b) {
     auto a_loop_nest = getParentLoopNest(a);
     auto b_loop_nest = getParentLoopNest(b);
