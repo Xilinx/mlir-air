@@ -153,14 +153,16 @@ def build_module(M, K, m=8, k=512, n_cores=8, target="npu2"):
                         @h.body
                         def _(tx, ty):
                             p = h.private()
-                            s = air.alloc([16], f32, scope=p, vector=16)
-                            sb = air.alloc([16], bf16, scope=p, vector=16)
                             # Pull R once and reuse across all outer iters.
                             l1_r = air.alloc([M], bf16, scope=p)
                             in_r.get(l1_r, indices=[tx, ty])
                             for outer in air.sequential(0, M_div_m_per_core):
                                 l1_part = air.alloc([CASCADE_WIDTH], bf16, scope=p)
                                 l1_d = air.alloc([m], bf16, scope=p)
+                                s = air.alloc([CASCADE_WIDTH], f32, scope=p, vector=16)
+                                sb = air.alloc(
+                                    [CASCADE_WIDTH], bf16, scope=p, vector=16
+                                )
                                 partial_cas.get(l1_part, indices=[tx])
                                 at = tx * M_per_core + outer * m
                                 s[0:m] = ops.cast(l1_part[0:m], f32) + ops.cast(
