@@ -12378,6 +12378,265 @@ static void dropGuardsOfUnfoldedLoops(ArrayRef<scf::IfOp> guards) {
   }
 }
 
+// An offset as a linear form of loop induction variables: one coefficient per
+// variable that occurs, and a constant. std::nullopt if it is not linear in
+// them, or depends on anything else.
+struct LinearOffset {
+  llvm::SmallDenseMap<Value, int64_t, 2> coefficients;
+  int64_t constant = 0;
+};
+static std::optional<LinearOffset>
+getLinearOffset(OpFoldResult offset, ArrayRef<scf::ForOp> loops) {
+  LinearOffset form;
+  if (auto c = getConstantIntValue(offset)) {
+    form.constant = *c;
+    return form;
+  }
+  Value v = cast<Value>(offset);
+  auto isIv = [&](Value x) {
+    return llvm::any_of(
+        loops, [&](scf::ForOp l) { return l.getInductionVar() == x; });
+  };
+  AffineMap map;
+  ValueDimList operands;
+  auto stop = [&](Value x, std::optional<int64_t>, ValueBoundsConstraintSet &) {
+    return isIv(x);
+  };
+  if (failed(ValueBoundsConstraintSet::computeBound(
+          map, operands, presburger::BoundType::EQ,
+          ValueBoundsConstraintSet::Variable(v), stop)))
+    return std::nullopt;
+  std::vector<SmallVector<int64_t, 8>> flat;
+  if (map.getNumResults() != 1 || failed(getFlattenedAffineExprs(map, &flat)) ||
+      flat[0].size() != map.getNumInputs() + 1)
+    return std::nullopt;
+  for (auto [pos, operand] : llvm::enumerate(operands)) {
+    if (!isIv(operand.first))
+      return std::nullopt;
+    if (flat[0][pos])
+      form.coefficients[operand.first] += flat[0][pos];
+  }
+  form.constant = flat[0].back();
+  return form;
+}
+
+// Whether the channel ops `ops`, in one loop body, touch pairwise disjoint
+// elements of their buffers over all the iterations of `loops`. Proven only
+// for the simplest case: ops on one buffer have the same static sizes and
+// strides, the same offset in every dimension but one, and in that one
+// offsets `a * iv + b_k` with one `a` and `iv` for all of them, whose blocks
+// [b_k, b_k + size) are disjoint and together span no more than one step of
+// `a * iv`, so that no trip's block of one op meets another trip's block of
+// another (the tiles of a GEMM's C written one from each of several channels,
+// say).
+static bool channelOpsTouchDisjointElements(ArrayRef<air::ChannelInterface> ops,
+                                            ArrayRef<scf::ForOp> loops) {
+  for (unsigned i = 0; i < ops.size(); i++) {
+    air::ChannelInterface a = ops[i];
+    for (unsigned j = i + 1; j < ops.size(); j++) {
+      air::ChannelInterface b = ops[j];
+      // Two buffers are disjoint only as two allocations: arguments may be
+      // one buffer passed twice.
+      Value ra = air::resolveBufferRoot(a.getMemref());
+      Value rb = air::resolveBufferRoot(b.getMemref());
+      if (ra != rb) {
+        if (!ra.getDefiningOp<memref::AllocOp>() ||
+            !rb.getDefiningOp<memref::AllocOp>())
+          return false;
+        continue;
+      }
+      if (a.getMemref() != b.getMemref())
+        return false;
+      auto sizesA = getConstantIntValues(a.getMixedSizes());
+      auto sizesB = getConstantIntValues(b.getMixedSizes());
+      auto stridesA = getConstantIntValues(a.getMixedStrides());
+      auto stridesB = getConstantIntValues(b.getMixedStrides());
+      if (!sizesA || !sizesB || !stridesA || !stridesB || *sizesA != *sizesB ||
+          *stridesA != *stridesB || sizesA->empty())
+        return false;
+      SmallVector<OpFoldResult> offA = a.getMixedOffsets();
+      SmallVector<OpFoldResult> offB = b.getMixedOffsets();
+      if (offA.size() != sizesA->size() || offB.size() != offA.size())
+        return false;
+      // The one dimension whose offsets differ.
+      std::optional<unsigned> differ;
+      for (unsigned d = 0; d < offA.size(); d++) {
+        if (offA[d] == offB[d])
+          continue;
+        auto ca = getConstantIntValue(offA[d]), cb = getConstantIntValue(offB[d]);
+        if (ca && cb && *ca == *cb)
+          continue;
+        if (differ)
+          return false;
+        differ = d;
+      }
+      if (!differ)
+        return false;
+      unsigned d = *differ;
+      int64_t size = (*sizesA)[d];
+      auto fa = getLinearOffset(offA[d], loops);
+      auto fb = getLinearOffset(offB[d], loops);
+      if (!fa || !fb || fa->coefficients != fb->coefficients ||
+          fa->coefficients.size() > 1)
+        return false;
+      // The blocks of the two ops in one trip, and the span of every op's
+      // block in that dimension, against the step of the shared offset.
+      if (std::abs(fa->constant - fb->constant) < size)
+        return false;
+      if (fa->coefficients.empty())
+        continue;
+      auto [iv, coefficient] = *fa->coefficients.begin();
+      int64_t lo = std::numeric_limits<int64_t>::max();
+      int64_t hi = std::numeric_limits<int64_t>::min();
+      for (air::ChannelInterface c : ops) {
+        if (c.getMemref() != a.getMemref())
+          continue;
+        auto fc = getLinearOffset(c.getMixedOffsets()[d], loops);
+        if (!fc || fc->coefficients != fa->coefficients)
+          return false;
+        lo = std::min(lo, fc->constant);
+        hi = std::max(hi, fc->constant + size);
+      }
+      scf::ForOp loop = *llvm::find_if(
+          loops, [&](scf::ForOp l) { return l.getInductionVar() == iv; });
+      auto step = getConstantIntValue(loop.getStep());
+      if (!step || hi - lo > std::abs(coefficient * *step))
+        return false;
+    }
+  }
+  return true;
+}
+
+// Splits a loop nest of the host that only moves data through a chain of
+// channel ops on distinct channels, touching disjoint elements, into one nest
+// per op, all started from the nest's start token and joined at its end.
+// Hoisted together (air-dma-to-channel keeps a hierarchy's transfers on one
+// buffer in one nest), each trip of the nest takes one transfer of each
+// channel in turn, which a shim BD cannot express: the nest is unrolled into a
+// task per transfer, and past a channel's queue depth the control program must
+// wait on them one by one, in an order that has to match the producer's.
+// Nothing orders transfers on distinct channels and elements but the chain,
+// so each op gets a nest of its own that folds into BDs, and the channels
+// run concurrently as they do in hardware. Ops that touch a common element (a
+// read and its write-back) stay chained.
+static void splitDisjointChannelChains(func::FuncOp func) {
+  SmallVector<scf::ForOp> roots;
+  func.walk([&](scf::ForOp forOp) {
+    if (isa<air::LaunchOp, func::FuncOp>(forOp->getParentOp()))
+      roots.push_back(forOp);
+  });
+  for (scf::ForOp root : roots) {
+    SmallVector<scf::ForOp> loops;
+    getPerfectlyNestedLoops(loops, root);
+    // Every loop carries one async token and yields the one of the loop
+    // inside it; the innermost yields the chain's last token.
+    bool tokenNest = llvm::all_of(loops, [](scf::ForOp l) {
+      return l.getNumRegionIterArgs() == 1 && l->getNumResults() == 1 &&
+             isa<air::AsyncTokenType>(l->getResult(0).getType());
+    });
+    if (!tokenNest)
+      continue;
+    scf::ForOp inner = loops.back();
+    SmallVector<air::ChannelInterface> chain;
+    bool onlyChain = true;
+    Value prev = inner.getRegionIterArgs().front();
+    // Besides the token before it in the chain, an op may wait for the
+    // nest's loop-carried tokens and for tokens from before the nest: those
+    // each op keeps when the nest is split.
+    auto isEntryToken = [&](Value t) {
+      if (llvm::any_of(loops, [&](scf::ForOp l) {
+            return l.getRegionIterArgs().front() == t;
+          }))
+        return true;
+      Operation *def = t.getDefiningOp();
+      return def ? !root->isAncestor(def)
+                 : !root->isAncestor(
+                       cast<BlockArgument>(t).getOwner()->getParentOp());
+    };
+    for (Operation &op : inner.getBody()->without_terminator()) {
+      if (auto ch = dyn_cast<air::ChannelInterface>(&op)) {
+        auto async = dyn_cast<air::AsyncOpInterface>(&op);
+        if (!async || !async.getAsyncToken() ||
+            !async.getAsyncToken().hasOneUse() ||
+            !llvm::is_contained(async.getAsyncDependencies(), prev) ||
+            !llvm::all_of(async.getAsyncDependencies(), [&](Value t) {
+              return t == prev || isEntryToken(t);
+            })) {
+          onlyChain = false;
+          break;
+        }
+        chain.push_back(ch);
+        prev = async.getAsyncToken();
+        continue;
+      }
+      if (!mlir::isPure(&op)) {
+        onlyChain = false;
+        break;
+      }
+    }
+    auto yield = cast<scf::YieldOp>(inner.getBody()->getTerminator());
+    if (!onlyChain || chain.size() < 2 || yield.getOperands().size() != 1 ||
+        yield.getOperand(0) != prev)
+      continue;
+    // Distinct channels, and disjoint elements.
+    llvm::SmallSet<std::pair<StringRef, SmallVector<int64_t>>, 4> channels;
+    bool distinct = true;
+    for (air::ChannelInterface ch : chain) {
+      SmallVector<int64_t> indices;
+      for (Value idx : ch.getIndices()) {
+        auto c = getConstantIntValue(idx);
+        if (!c) {
+          distinct = false;
+          break;
+        }
+        indices.push_back(*c);
+      }
+      if (!distinct ||
+          !channels.insert({ch.getChanName(), indices}).second) {
+        distinct = false;
+        break;
+      }
+    }
+    if (!distinct || !channelOpsTouchDisjointElements(chain, loops))
+      continue;
+
+    // One clone of the nest per op, keeping only that op.
+    OpBuilder b(root);
+    SmallVector<Value> ends;
+    for (unsigned k = 0; k < chain.size(); k++) {
+      auto clone = cast<scf::ForOp>(b.clone(*root));
+      SmallVector<scf::ForOp> cloneLoops;
+      getPerfectlyNestedLoops(cloneLoops, clone);
+      scf::ForOp cloneInner = cloneLoops.back();
+      SmallVector<Operation *> ops;
+      for (Operation &op : cloneInner.getBody()->without_terminator())
+        if (isa<air::ChannelInterface>(op))
+          ops.push_back(&op);
+      Operation *keep = ops[k];
+      // Drop the tokens of the other ops of the chain; keep the entry tokens.
+      SmallVector<Value> deps;
+      for (Value t : cast<air::AsyncOpInterface>(keep).getAsyncDependencies())
+        if (!llvm::is_contained(ops, t.getDefiningOp()))
+          deps.push_back(t);
+      air::clearAsyncDependenciesOfAsyncOp(keep);
+      for (Value t : deps)
+        air::addAsyncDependencyIfNew(keep, t);
+      air::addAsyncDependencyIfNew(keep,
+                                   cloneInner.getRegionIterArgs().front());
+      cloneInner.getBody()->getTerminator()->setOperand(
+          0, cast<air::AsyncOpInterface>(keep).getAsyncToken());
+      for (Operation *op : llvm::reverse(ops))
+        if (op != keep)
+          op->erase();
+      ends.push_back(clone->getResult(0));
+    }
+    auto join = air::WaitAllOp::create(
+        b, root.getLoc(), air::AsyncTokenType::get(root.getContext()), ends);
+    root->getResult(0).replaceAllUsesWith(join.getAsyncToken());
+    root->erase();
+  }
+}
+
 // A pass which performs a series of scf.for loop splitting, fusion and
 // specialization, with the goal of generating efficient shim dma block
 // descriptors (BD).
@@ -12465,6 +12724,10 @@ public:
           fresh.insert(rebuilt->getResult(rebuilt->getNumResults() - 1));
       }
     }
+
+    // A nest of transfers on distinct channels and elements, chained only by
+    // its tokens, becomes one nest per transfer, so each folds into BDs.
+    splitDisjointChannelChains(func);
 
     // Convert air.launch to scf.for.
     RewritePatternSet patterns(ctx);
