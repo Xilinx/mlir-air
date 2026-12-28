@@ -11017,6 +11017,10 @@ private:
     }
     if (!herd)
       return {};
+    // The herd does not free it itself.
+    if (llvm::any_of(herd.getTiedKernelArgument(memref).getUsers(),
+                     [](Operation *u) { return isa<memref::DeallocOp>(u); }))
+      return {};
     // A dealloc frees it after the herd, in the same block.
     for (Operation *user : memref.getUsers()) {
       if (user == herd.getOperation())
@@ -11098,27 +11102,34 @@ private:
     BlockArgument arg = herd.getKernelArgument(idx);
     for (OpOperand &use : llvm::make_early_inc_range(arg.getUses()))
       use.set(newMemref);
+    // An async op of the body using the buffer waits for the alloc; an op
+    // that cannot take the wait (one running in line, or a loop or if
+    // carrying tokens) starts after a blocking wait for it. The dealloc
+    // waits for every token the body's ops produce.
     SmallVector<Value> bodyTokens;
-    bool syncUser = false;
+    bool waitInLine = false;
     for (Operation &op : body.without_terminator()) {
       if (&op == newExec.getOperation())
         continue;
-      auto async = dyn_cast<air::AsyncOpInterface>(op);
-      if (!async || !async.getAsyncToken()) {
-        // An op that runs in line, using the buffer.
-        syncUser |= op.walk([&](Operation *o) {
-                        return llvm::is_contained(o->getOperands(), newMemref)
-                                   ? WalkResult::interrupt()
-                                   : WalkResult::advance();
-                      }).wasInterrupted();
+      for (Value r : op.getResults())
+        if (isa<air::AsyncTokenType>(r.getType()))
+          bodyTokens.push_back(r);
+      if (!newExec)
         continue;
-      }
-      if (newExec && async.getAsyncDependencies().empty())
+      bool uses = op.walk([&](Operation *o) {
+                      return llvm::is_contained(o->getOperands(), newMemref)
+                                 ? WalkResult::interrupt()
+                                 : WalkResult::advance();
+                    }).wasInterrupted();
+      if (!uses)
+        continue;
+      auto async = dyn_cast<air::AsyncOpInterface>(op);
+      if (async && async.getAsyncToken())
         air::addAsyncDependencyIfNew(&op, newExec.getAsyncToken());
-      bodyTokens.push_back(async.getAsyncToken());
+      else
+        waitInLine = true;
     }
-    // Ops that run in line start after a wait for the alloc.
-    if (newExec && syncUser) {
+    if (waitInLine) {
       rewriter.setInsertionPointAfter(newExec);
       air::WaitAllOp::create(rewriter, loc, Type(),
                              ValueRange{newExec.getAsyncToken()});
@@ -11134,6 +11145,8 @@ private:
       memref::DeallocOp::create(rewriter, loc, newMemref);
       air::ExecuteTerminatorOp::create(rewriter, loc);
     } else {
+      if (!bodyTokens.empty())
+        air::WaitAllOp::create(rewriter, loc, Type(), bodyTokens);
       memref::DeallocOp::create(rewriter, loc, newMemref);
     }
 
@@ -11156,9 +11169,11 @@ private:
       rewriter.eraseOp(op);
     };
     for (Operation *user : llvm::make_early_inc_range(memref.getUsers())) {
-      auto top =
-          isa<air::ExecuteOp>(user->getParentOp()) ? user->getParentOp() : user;
-      eraseWaitingFor(top);
+      auto wrapper = dyn_cast<air::ExecuteOp>(user->getParentOp());
+      rewriter.eraseOp(user);
+      if (wrapper && wrapper->getNumResults() == 1 &&
+          llvm::hasSingleElement(wrapper.getChildOps()))
+        eraseWaitingFor(wrapper);
     }
     eraseWaitingFor(exec ? exec.getOperation() : alloc.getOperation());
   }

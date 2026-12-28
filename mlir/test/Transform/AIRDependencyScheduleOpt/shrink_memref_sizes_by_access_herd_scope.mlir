@@ -144,3 +144,199 @@ module {
     return
   }
 }
+
+// -----
+
+// The herd frees the buffer itself: the alloc is not moved into it (the
+// herd would free it twice); it is shrunk where it is.
+
+// CHECK-LABEL: func.func @herd_frees_it
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<1x16xi32, 2>
+// CHECK: air.herd @herd_0 {{.*}} args(%{{.*}}=%{{.*}}) : memref<1x16xi32, 2>
+module {
+  func.func @herd_frees_it() {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) {
+      air.segment @segment_0 {
+        %c2 = arith.constant 2 : index
+        %c1_0 = arith.constant 1 : index
+        %t0, %alloc = air.execute -> (memref<2x16xi32, 2>) {
+          %a = memref.alloc() : memref<2x16xi32, 2>
+          air.execute_terminator %a : memref<2x16xi32, 2>
+        }
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c1_0) args(%buf=%alloc) : memref<2x16xi32, 2> {
+          %c0_i32 = arith.constant 0 : i32
+          %f = air.execute  {
+            %sv = memref.subview %buf[%tx, 0] [1, 16] [1, 1] : memref<2x16xi32, 2> to memref<1x16xi32, strided<[16, 1], offset: ?>, 2>
+            linalg.fill ins(%c0_i32 : i32) outs(%sv : memref<1x16xi32, strided<[16, 1], offset: ?>, 2>)
+          }
+          %d = air.execute [%f] {
+            memref.dealloc %buf : memref<2x16xi32, 2>
+          }
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A loop carries the token of an access: the loop starts after a blocking
+// wait for the alloc, and the dealloc waits for the loop.
+
+// CHECK-LABEL: func.func @loop_carries_token
+// CHECK: air.herd
+// CHECK: %[[T:.*]], %[[BUF:.*]] = air.execute -> (memref<1x16xi32, 2>)
+// CHECK: air.wait_all [%[[T]]]
+// CHECK: %[[LOOP:.*]] = scf.for
+// CHECK: air.execute [{{.*}}%[[LOOP]]{{.*}}] {
+// CHECK-NEXT: memref.dealloc %[[BUF]]
+module {
+  func.func @loop_carries_token() {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) {
+      air.segment @segment_0 {
+        %c2 = arith.constant 2 : index
+        %c1_0 = arith.constant 1 : index
+        %t0, %alloc = air.execute -> (memref<2x16xi32, 2>) {
+          %a = memref.alloc() : memref<2x16xi32, 2>
+          air.execute_terminator %a : memref<2x16xi32, 2>
+        }
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c1_0) args(%buf=%alloc) : memref<2x16xi32, 2> {
+          %c0_i32 = arith.constant 0 : i32
+          %c0 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %c4 = arith.constant 4 : index
+          %w = air.wait_all async
+          %lp = scf.for %i = %c0 to %c4 step %c1_1 iter_args(%tk = %w) -> (!air.async.token) {
+            %f = air.execute [%tk] {
+              %sv = memref.subview %buf[%tx, 0] [1, 16] [1, 1] : memref<2x16xi32, 2> to memref<1x16xi32, strided<[16, 1], offset: ?>, 2>
+              linalg.fill ins(%c0_i32 : i32) outs(%sv : memref<1x16xi32, strided<[16, 1], offset: ?>, 2>)
+            }
+            scf.yield %f : !air.async.token
+          }
+        }
+        %t2 = air.execute [%t1] {
+          memref.dealloc %alloc : memref<2x16xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// An access already waits for something: it waits for the alloc too.
+
+// CHECK-LABEL: func.func @access_with_deps
+// CHECK: air.herd
+// CHECK: %[[T:.*]], %[[BUF:.*]] = air.execute -> (memref<1x16xi32, 2>)
+// CHECK: %[[W:.*]] = air.wait_all async
+// CHECK: air.execute [%[[T]], %[[W]]] {
+// CHECK-NEXT: linalg.fill {{.*}} outs(%[[BUF]]
+module {
+  func.func @access_with_deps() {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) {
+      air.segment @segment_0 {
+        %c2 = arith.constant 2 : index
+        %c1_0 = arith.constant 1 : index
+        %t0, %alloc = air.execute -> (memref<2x16xi32, 2>) {
+          %a = memref.alloc() : memref<2x16xi32, 2>
+          air.execute_terminator %a : memref<2x16xi32, 2>
+        }
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c1_0) args(%buf=%alloc) : memref<2x16xi32, 2> {
+          %c0_i32 = arith.constant 0 : i32
+          %w = air.wait_all async
+          %f = air.execute [%w] {
+            %sv = memref.subview %buf[%tx, 0] [1, 16] [1, 1] : memref<2x16xi32, 2> to memref<1x16xi32, strided<[16, 1], offset: ?>, 2>
+            linalg.fill ins(%c0_i32 : i32) outs(%sv : memref<1x16xi32, strided<[16, 1], offset: ?>, 2>)
+          }
+        }
+        %t2 = air.execute [%t1] {
+          memref.dealloc %alloc : memref<2x16xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// An alloc not in an air.execute: the dealloc in the herd follows a wait for
+// the herd's async ops.
+
+// CHECK-LABEL: func.func @plain_alloc
+// CHECK: air.herd
+// CHECK: %[[BUF:.*]] = memref.alloc() {air.shrinkage = true} : memref<1x16xi32, 2>
+// CHECK: %[[F:.*]] = air.execute {
+// CHECK: air.wait_all [%[[F]]]
+// CHECK-NEXT: memref.dealloc %[[BUF]]
+module {
+  func.func @plain_alloc() {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) {
+      air.segment @segment_0 {
+        %c2 = arith.constant 2 : index
+        %c1_0 = arith.constant 1 : index
+        %alloc = memref.alloc() : memref<2x16xi32, 2>
+        %t1 = air.herd @herd_0 async tile (%tx, %ty) in (%sx=%c2, %sy=%c1_0) args(%buf=%alloc) : memref<2x16xi32, 2> {
+          %c0_i32 = arith.constant 0 : i32
+          %f = air.execute  {
+            %sv = memref.subview %buf[%tx, 0] [1, 16] [1, 1] : memref<2x16xi32, 2> to memref<1x16xi32, strided<[16, 1], offset: ?>, 2>
+            linalg.fill ins(%c0_i32 : i32) outs(%sv : memref<1x16xi32, strided<[16, 1], offset: ?>, 2>)
+          }
+        }
+        air.wait_all [%t1]
+        memref.dealloc %alloc : memref<2x16xi32, 2>
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// The outside dealloc shares an air.execute with another: only it is
+// removed.
+
+// CHECK-LABEL: func.func @shared_dealloc_execute
+// CHECK: %{{.*}}, %[[OTHER:.*]] = air.execute -> (memref<16xi32, 2>)
+// CHECK: %[[HERD:.*]] = air.herd
+// CHECK: air.execute [%[[HERD]], %{{.*}}] {
+// CHECK-NEXT: memref.dealloc %[[OTHER]] : memref<16xi32, 2>
+// CHECK-NEXT: }
+module {
+  func.func @shared_dealloc_execute() {
+    %c1 = arith.constant 1 : index
+    air.launch (%l) in (%ls=%c1) {
+      air.segment @segment_0 {
+        %c2 = arith.constant 2 : index
+        %c1_0 = arith.constant 1 : index
+        %t0, %alloc = air.execute -> (memref<2x16xi32, 2>) {
+          %a = memref.alloc() : memref<2x16xi32, 2>
+          air.execute_terminator %a : memref<2x16xi32, 2>
+        }
+        %t9, %other = air.execute -> (memref<16xi32, 2>) {
+          %o = memref.alloc() : memref<16xi32, 2>
+          air.execute_terminator %o : memref<16xi32, 2>
+        }
+        %t1 = air.herd @herd_0 async [%t0] tile (%tx, %ty) in (%sx=%c2, %sy=%c1_0) args(%buf=%alloc) : memref<2x16xi32, 2> {
+          %c0_i32 = arith.constant 0 : i32
+          %f = air.execute  {
+            %sv = memref.subview %buf[%tx, 0] [1, 16] [1, 1] : memref<2x16xi32, 2> to memref<1x16xi32, strided<[16, 1], offset: ?>, 2>
+            linalg.fill ins(%c0_i32 : i32) outs(%sv : memref<1x16xi32, strided<[16, 1], offset: ?>, 2>)
+          }
+        }
+        %t2 = air.execute [%t1, %t9] {
+          memref.dealloc %alloc : memref<2x16xi32, 2>
+          memref.dealloc %other : memref<16xi32, 2>
+        }
+      }
+    }
+    return
+  }
+}

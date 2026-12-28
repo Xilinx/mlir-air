@@ -630,6 +630,11 @@
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#0 @one_herd: ok
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#1 @herd_in_loop: ok
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#2: unchanged
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#3 @herd_frees_it: inherited
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#4 @loop_carries_token: ok
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#5 @access_with_deps: ok
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#6 @plain_alloc: ok
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#7 @shared_dealloc_execute: ok
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#1 @loop_within: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#2 @herd_loop_then_vector_read: fragment
