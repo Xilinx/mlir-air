@@ -2610,6 +2610,13 @@ struct LabelScfForLoopForPingPongPattern : public OpRewritePattern<scf::ForOp> {
                                   SmallVectorImpl<Operation *> *allocsOut) {
     if (forOp->hasAttr("unroll"))
       return false;
+    // The ping-pong transform takes a loop carrying async tokens only: on one
+    // also carrying a value (an offset stepped each trip), its walk of the
+    // tokens recursed without end.
+    if (llvm::any_of(forOp.getRegionIterArgs(), [](Value v) {
+          return !isa<air::AsyncTokenType>(v.getType());
+        }))
+      return false;
     // Unroll-by-2 rotates the producer through 2 buffers, but an odd trip count
     // peels a remainder that allocates a third. AIRToAIE chains one BD per
     // static put site, so the consumer round-robins 3 slots against a producer
