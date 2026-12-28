@@ -9932,12 +9932,16 @@ private:
         if (ay == aArg && by == bArg)
           continue;
         Operation *ao = ay.getDefiningOp(), *bo = by.getDefiningOp();
-        if (!ao || !bo || ao->getName() != bo->getName() ||
+        if (!ao || !bo ||
+            cast<OpResult>(ay).getResultNumber() !=
+                cast<OpResult>(by).getResultNumber() ||
+            ao->getName() != bo->getName() ||
             ao->getAttrDictionary() != bo->getAttrDictionary() ||
             ao->getNumOperands() != bo->getNumOperands() ||
             ao->getNumRegions() || !air::isPure(ao))
           return false;
-        for (auto [x, y] : llvm::zip_equal(ao->getOperands(), bo->getOperands()))
+        for (auto [x, y] :
+             llvm::zip_equal(ao->getOperands(), bo->getOperands()))
           if (!(x == aArg && y == bArg) && !sameValue(x, y))
             return false;
       }
