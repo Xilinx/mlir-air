@@ -189,6 +189,58 @@ module attributes {transform.with_named_sequence} {
 
 // -----
 
+// Two loops, each filling an A block and then a B block from its own
+// matrices, with `across_sources`: A's buffers are shared, and B's, each
+// fill with the same fill of the other loop (the first, the second). The
+// second loop's B buffer is allocated before its A buffer; still it does not
+// take the first loop's A buffer, which another channel fills.
+
+// CHECK-LABEL: func.func @two_streams_two_loops
+// CHECK: air.herd
+// CHECK: %[[A:.*]] = memref.alloc() : memref<16xf32, 2 : i32>
+// CHECK: %[[B:.*]] = memref.alloc() : memref<16xf32, 2 : i32>
+// CHECK-NOT: memref.alloc()
+// CHECK: air.dma_memcpy_nd (%[[A]][] [] []
+// CHECK: air.dma_memcpy_nd (%[[B]][] [] []
+// CHECK: air.dma_memcpy_nd (%[[A]][] [] []
+// CHECK: air.dma_memcpy_nd (%[[B]][] [] []
+func.func @two_streams_two_loops(%a0: memref<64xf32>, %b0: memref<64xf32>, %a1: memref<64xf32>, %b1: memref<64xf32>) {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) args(%ia0=%a0, %ib0=%b0, %ia1=%a1, %ib1=%b1) : memref<64xf32>, memref<64xf32>, memref<64xf32>, memref<64xf32> {
+    %c0 = arith.constant 0 : index
+    %c1_h = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c16 = arith.constant 16 : index
+    %pa0 = memref.alloc() : memref<16xf32, 2 : i32>
+    %pb0 = memref.alloc() : memref<16xf32, 2 : i32>
+    scf.for %k = %c0 to %c2 step %c1_h {
+      air.dma_memcpy_nd (%pa0[] [] [], %ia0[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+      air.dma_memcpy_nd (%pb0[] [] [], %ib0[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+      %v = memref.load %pa0[%c0] : memref<16xf32, 2 : i32>
+      memref.store %v, %pb0[%c0] : memref<16xf32, 2 : i32>
+    }
+    %pb1 = memref.alloc() : memref<16xf32, 2 : i32>
+    %pa1 = memref.alloc() : memref<16xf32, 2 : i32>
+    scf.for %k = %c0 to %c2 step %c1_h {
+      air.dma_memcpy_nd (%pa1[] [] [], %ia1[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+      air.dma_memcpy_nd (%pb1[] [] [], %ib1[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+      %v = memref.load %pa1[%c0] : memref<16xf32, 2 : i32>
+      memref.store %v, %pb1[%c0] : memref<16xf32, 2 : i32>
+    }
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %h = transform.structured.match ops{["air.herd"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.reuse_herd_allocs %h across_sources : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
 // Two views of the same argument, passed as separate herd operands, count as
 // two sources, so the buffers they fill are not shared.
 
