@@ -4865,17 +4865,31 @@ std::optional<std::string> Lowering::analyzeStreams() {
       return autoId;
     };
     m.packetEnds.insert(k);
+    // Destination i of a broadcast, whose id is pinned[i], is the receiver
+    // at index i of the broadcast shape, in row-major order: the kernel
+    // writes that id into the header, whatever order the receives are met in.
+    auto destIndex = [&](unsigned i, StringRef r) -> unsigned {
+      ArrayAttr shape = decl.getBroadcastShape();
+      const Sub &sr = subs[r];
+      if (!shape || sr.idx.size() != shape.size())
+        return i;
+      int64_t at = 0;
+      for (auto [d, x] : llvm::zip_equal(shape, sr.idx))
+        at = at * cast<IntegerAttr>(d).getInt() + x;
+      return at;
+    };
     for (auto [i, r] : llvm::enumerate(rs)) {
       m.packetEnds.insert(r);
       SmallVector<int> &ids = m.flowIds[r];
+      unsigned at = destIndex(i, r);
       if (pinned.empty())
         ids = {shared()};
       else if (pinned.size() == 1)
         ids = {pinned[0]};
       else if (rs.size() == 1)
         ids = pinned;
-      else if (i < pinned.size())
-        ids = {pinned[i]};
+      else if (at < pinned.size())
+        ids = {pinned[at]};
       else
         ids = {shared()};
       // Only the receive that writes from the start keeps the header.
