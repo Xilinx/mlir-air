@@ -7,14 +7,16 @@ the norms, RoPE and router run on the host.
 A layer is its attention over the prompt's 128-token chunks, then the MoE over
 every row: the q | k | v GEMM, q / k norm and RoPE on the host, attention, the
 o GEMM; the router on the host (sigmoid, the top 8 by sigmoid + bias), then
-the routed experts on the Q4_K experts kernel (shared/fused_prefill/
-moe_experts.py: each expert's rows in jobs of 256, its up | gate GEMM, SiLU
-GLU and down GEMM in one dispatch of up to 16 jobs). The shared expert is one
-more expert, slot N_EXPERTS, every row's with weight 1; layer 0's dense FFN
-is its chunks in slots 0-7 and N_EXPERTS, all weight 1. The GEMMs read the
-bundle's Q4_K blocks: the dense ones from this engine's copy, the experts
-from a buffer laid out as the decode's WE, plus the shared slot, which the
-experts kernel reads in place.
+the routed experts on the shared experts device (shared/fused_prefill/
+experts.py, the row-split GEMM on all 32 cores: a layer's experts in one
+up | gate run whose SiLU GLU drain writes the down's input, then one down
+run). The shared
+expert is one more expert, slot N_EXPERTS, every row's with weight 1; layer
+0's dense FFN is its chunks in slots 0-7 and N_EXPERTS, all weight 1. The
+GEMMs read the bundle's Q4_K blocks: the dense ones from this engine's copy,
+the experts from the experts device's buffer, laid out as the decode's WE
+with the up | gate row groups as the GLU drain takes them (Experts.pack),
+plus the shared slot.
 
 A prompt of 1025 to 2048 tokens runs each layer's attention half (input
 norm, q | k | v, q / k norm, RoPE, attention, o) over the whole prompt in one
@@ -24,6 +26,7 @@ weights dequantized and packed on the first such prompt), the MoE as above.
 prefill(ids) keeps each layer's K and V for the decode.
 """
 
+import os
 import sys
 import time
 import types
@@ -44,6 +47,7 @@ import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
 from air_examples.llms.hy_memory_30b_a3b_q4nx import fused_spec as S  # noqa: E402
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
 from air_examples.llms.shared.fused_prefill import hostops as H  # noqa: E402
+from air_examples.llms.shared.fused_prefill.experts import Experts  # noqa: E402
 from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
     TO,
     Engine,
@@ -52,14 +56,7 @@ from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
 
 HOST_THREADS = 16
 BB = D.Q4K_BYTES
-GROUP = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group, laid out
-E_GROUPS = MB.RG_GU * MB.NCB_X + MB.RG_DN * MB.NCB_H  # an expert's, in WE
 NCB_O = S.DQ // D.Q4K_COLS  # column blocks of the o projection
-# WE needs this much past its last expert: the down GEMM's padded panels, and
-# the device's K rounded up past the expert width
-WE_SLACK = (S.npad(S.D_MODEL) - S.D_MODEL) // 128 * MB.NCB_H * GROUP + (
-    D.k_pad(S.I) - S.I
-) // D.Q4K_COLS * GROUP
 
 
 def row_groups(blocks):
@@ -90,6 +87,8 @@ class HyPrefill(Engine):
         H.build(build_dir, HOST_THREADS)
         max_len = built_max_len(build_dir, S.max_len)
         super().__init__(build_dir, S.config(max_len), max_len)
+        # the routed experts' device, built into build_dir/experts by fused_build.py
+        self.xeng = Experts(Path(build_dir) / "experts", S.D_MODEL, S.I, HOST_THREADS)
         self.w = w
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
         inv = 1.0 / W.THETA ** (np.arange(0, W.DH, 2) / W.DH)
@@ -110,17 +109,16 @@ class HyPrefill(Engine):
             W.THETA,
             lambda j: (w.norms(self.layers[j])[0], *w.attn(self.layers[j])),
         )
-        from air_examples.llms.shared.fused_prefill.moe_experts import ExpertsQ4K
-
-        self.q4x = ExpertsQ4K(
-            Path(build_dir) / "experts_q4k", self.dev, S.D_MODEL, S.I, S.SLOTS, E_GROUPS
-        )
 
     def suspend(self):
-        """The engine's contexts and the attention and experts kernels' released (weights stay on the device)."""
+        """The engines' contexts and the attention kernel's released (weights stay on the device)."""
         super().suspend()
+        self.xeng.suspend()
         self.attn_o.suspend()
-        self.q4x.suspend()
+
+    def resume(self):
+        super().resume()
+        self.xeng.resume()
 
     # ---- weights ----
 
@@ -133,18 +131,12 @@ class HyPrefill(Engine):
     def _load(self, we):
         w = self.w
         self.p = []
-        lb = S.SLOTS * E_GROUPS * GROUP
+        lb = S.SLOTS * self.xeng.expert_bytes
         self.stream = we == "stream"
         if we not in (None, "stream"):
             raise ValueError(f"we is None or 'stream', not {we!r}")
-        import pyxrt as xrt
-
         held = 1 if self.stream else len(self.layers)
-        bo = xrt.ext.bo(self.dev, held * lb + WE_SLACK)
-        m = np.frombuffer(bo.map(), np.uint8)
-        m[held * lb :] = 0
-        self.we_bo, self.we_off, self.we_map = bo, 0, m
-        self.wsub = {}
+        m = self.we_map = self.xeng.hold(held, S.SLOTS)
         sa = "self_attn."
         for j, L in enumerate(self.layers):
             raw = lambda part, n: self._raw(L, part, n)  # noqa: E731
@@ -173,23 +165,12 @@ class HyPrefill(Engine):
                 )
             )
             if not self.stream:
-                H.q4k_prefill(experts_we(w, L), out=m[j * lb : (j + 1) * lb])
+                self.xeng.pack(experts_we(w, L), m[j * lb : (j + 1) * lb])
         if not self.stream:
-            self.we_bo.sync(TO)
+            self.xeng.we_bo.sync(TO)
         self.attn_setup()
         self.kvb = {j: self.kv_bo("a") for j in range(len(self.layers))}
         self.warm("0.qkv")
-
-    def _we_layer(self, j):
-        """The sub-buffer of WE that holds layer j's experts (the experts kernel's we)."""
-        j = 0 if self.stream else j
-        key = ("q4x", j)
-        if key not in self.wsub:
-            import pyxrt as xrt
-
-            lb = S.SLOTS * E_GROUPS * GROUP
-            self.wsub[key] = xrt.bo(self.we_bo, lb, self.we_off + j * lb)
-        return self.wsub[key]
 
     # ---- a prompt ----
 
@@ -312,9 +293,9 @@ class HyPrefill(Engine):
             self._t("host", t0)
         t0 = time.perf_counter()
         if self.stream:
-            lb = S.SLOTS * E_GROUPS * GROUP
-            H.q4k_prefill(experts_we(self.w, self.layers[j]), out=self.we_map[:lb])
-            self.we_bo.sync(TO, lb, 0)
+            lb = S.SLOTS * self.xeng.expert_bytes
+            self.xeng.pack(experts_we(self.w, self.layers[j]), self.we_map[:lb])
+            self.xeng.we_bo.sync(TO, lb, 0)
         self._t("stream", t0)
         t0 = time.perf_counter()
         p = self.p[j]
@@ -338,11 +319,47 @@ class HyPrefill(Engine):
         x += self._experts(j, h, top_i, top_v)
 
     def _experts(self, j, h, top_i, top_v):
-        """The routed experts' weighted sum of h [n, D], on the experts kernel."""
+        """The routed experts' weighted sum of h [n, D], on the experts device."""
         t0 = time.perf_counter()
-        out = self.q4x.run(self._we_layer(j), h, top_i, top_v)
+        out = self.xeng.run(h, top_i, top_v, 0 if self.stream else j)
         self._t("experts", t0)
         return out
+
+
+def _ref_logits(build_dir, w, ids, layers, fn, head):
+    """The CPU reference's last-position logits for ids, kept in build_dir/ref_cache under a key of the bundle
+    (path, size, modification time), the sources the logits come from (the reference module and the modules it
+    imports, the modules of the weights' class and its bases), the layers and the ids: the reference runs float32
+    over every layer (minutes at 2048 tokens) and gives the same logits every time.
+    """
+    import hashlib
+    import inspect
+
+    import reference as R
+
+    mods = {R, *(sys.modules[c.__module__] for c in type(w).__mro__)}
+    mods |= {m for m in vars(R).values() if inspect.ismodule(m)}
+    mods |= {
+        sys.modules[v.__module__]
+        for v in vars(R).values()
+        if hasattr(v, "__module__") and v.__module__ in sys.modules
+    }
+    srcs = sorted({m.__file__ for m in mods if getattr(m, "__file__", None)})
+    st = os.stat(w.path)
+    h = hashlib.sha256(repr((str(w.path), st.st_size, st.st_mtime_ns, layers)).encode())
+    for src in srcs:
+        h.update(Path(src).read_bytes())
+    h.update(np.asarray(ids, np.int64).tobytes())
+    path = Path(build_dir) / "ref_cache" / f"{h.hexdigest()[:24]}.npy"
+    if path.exists():
+        return np.load(path)
+    ref = R.Reference(w, layers)
+    want = (R.rmsnorm(ref.forward(ids, lm=False)[-1], fn) @ head.T).numpy()
+    path.parent.mkdir(exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp.npy")
+    np.save(tmp, want)
+    os.replace(tmp, path)
+    return want
 
 
 def main():
@@ -350,7 +367,6 @@ def main():
     logits, by cosine and next token. The experts are streamed in a layer at a
     time unless --resident."""
     import argparse
-    import os
     import tempfile
 
     import filelock
@@ -378,10 +394,13 @@ def main():
         print(f"load {time.perf_counter() - t0:.1f} s")
         for _ in range(args.runs):
             pf.times, pf.by_op, pf.dev_t = {}, {}, 0.0
+            pf.xeng.by_op, pf.xeng.dev_t = {}, 0.0
             t0 = time.perf_counter()
             x = pf.prefill(ids)
             dt = time.perf_counter() - t0
-            ops = {k: round(v, 3) for k, v in sorted(pf.by_op.items())}
+            ops = {
+                k: round(v, 3) for k, v in sorted({**pf.by_op, **pf.xeng.by_op}.items())
+            }
             tms = {k: round(v, 3) for k, v in sorted(pf.times.items())}
             print(f"{len(ids)} tokens: {dt:.3f} s; device {ops}; host {tms}")
         del pf
@@ -390,8 +409,7 @@ def main():
     fn = torch.from_numpy(np.asarray(w.final_norm(), np.float32))
     head = torch.from_numpy(w.lm_head)
     got = R.rmsnorm(torch.from_numpy(x[-1]), fn) @ head.T
-    ref = R.Reference(w, layers)
-    want = R.rmsnorm(ref.forward(ids, lm=False)[-1], fn) @ head.T
+    want = torch.from_numpy(_ref_logits(args.build_dir, w, ids, layers, fn, head))
     cos = torch.nn.functional.cosine_similarity(got, want, dim=0)
     a, b = int(got.argmax()), int(want.argmax())
     print(f"{len(ids)} tokens: logits cos {cos:.5f}; next token {a} vs ref {b}")
