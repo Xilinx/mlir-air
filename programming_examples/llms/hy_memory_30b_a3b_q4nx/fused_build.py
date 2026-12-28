@@ -18,14 +18,9 @@ from air_examples.llms.hy_memory_30b_a3b_q4nx import fused_spec as S  # noqa: E4
 from air_examples.llms.shared.fused_prefill.build import main  # noqa: E402
 
 if __name__ == "__main__":
-    argv = sys.argv[1:]
-    main("air_examples.llms.hy_memory_30b_a3b_q4nx.fused_spec", argv)
-    out = next(
-        a
-        for i, a in enumerate(argv)
-        if not a.startswith("-") and (i == 0 or not argv[i - 1].startswith("-"))
-    )
+    a = main("air_examples.llms.hy_memory_30b_a3b_q4nx.fused_spec", sys.argv[1:])
     main(
         f"experts:{S.D_MODEL}:{S.I}",
-        [str(Path(out) / "experts") if a == out else a for a in argv],
+        [str(Path(a.out) / "experts"), "-j", str(a.j)]
+        + (["--max-len", str(a.max_len)] if a.max_len else []),
     )

@@ -313,7 +313,7 @@ def _compile(args):
 
 def main(spec_name, argv=None):
     """python3 build.py BUILD_DIR [-j N] [--max-len N], for the spec spec_name
-    (load_spec)."""
+    (load_spec). Returns the parsed arguments."""
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("-j", type=int, default=4)
@@ -347,3 +347,4 @@ def main(spec_name, argv=None):
     nops = len(manifest["gemm"]) + len(manifest["experts"]) + len(manifest["rs"])
     nops += len(manifest["attn"]) + bool(manifest["lm"])
     print(f"built {nops} ops into {out}")
+    return a

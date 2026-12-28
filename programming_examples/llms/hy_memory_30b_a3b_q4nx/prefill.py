@@ -328,16 +328,26 @@ class HyPrefill(Engine):
 
 def _ref_logits(build_dir, w, ids, layers, fn, head):
     """The CPU reference's last-position logits for ids, kept in build_dir/ref_cache under a key of the bundle
-    (path, size, modification time), the reference's and the weights module's sources, the layers and the ids: the
-    reference runs float32 over every layer (minutes at 2048 tokens) and gives the same logits every time.
+    (path, size, modification time), the sources the logits come from (the reference module and the modules it
+    imports, the modules of the weights' class and its bases), the layers and the ids: the reference runs float32
+    over every layer (minutes at 2048 tokens) and gives the same logits every time.
     """
     import hashlib
+    import inspect
 
     import reference as R
 
+    mods = {R, *(sys.modules[c.__module__] for c in type(w).__mro__)}
+    mods |= {m for m in vars(R).values() if inspect.ismodule(m)}
+    mods |= {
+        sys.modules[v.__module__]
+        for v in vars(R).values()
+        if hasattr(v, "__module__") and v.__module__ in sys.modules
+    }
+    srcs = sorted({m.__file__ for m in mods if getattr(m, "__file__", None)})
     st = os.stat(w.path)
     h = hashlib.sha256(repr((str(w.path), st.st_size, st.st_mtime_ns, layers)).encode())
-    for src in (R.__file__, W.__file__):
+    for src in srcs:
         h.update(Path(src).read_bytes())
     h.update(np.asarray(ids, np.int64).tobytes())
     path = Path(build_dir) / "ref_cache" / f"{h.hexdigest()[:24]}.npy"

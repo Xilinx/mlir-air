@@ -135,7 +135,8 @@ def main(build_dir, n_experts=8):
     tv = rng.uniform(0.05, 0.3, ti.shape).astype(np.float32)
     case(f"top-8 routing of 300 rows over {n_experts} experts", ti, tv, 4)
     print("PASS!" if ok else "FAIL")
+    return ok
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    sys.exit(0 if main(sys.argv[1]) else 1)
