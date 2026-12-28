@@ -1035,6 +1035,15 @@ struct L2Buf {
   /// then fills again ...): per phase, its transfers. Each phase waits on a
   /// lock the one before it releases; the last releases the first's.
   SmallVector<int> phases;
+  /// Filled once a round and sent a different number of times each round,
+  /// on one channel each way (as air-to-aie's air::getFillLockCounts): the
+  /// (previous fill's sends, own sends) of each fill, distinct pairs once;
+  /// a fill's op has its pair's index (fillPairOf, per fill in program
+  /// order). A fill takes the previous fill's sends from the producer lock
+  /// and gives its own to the consumer lock; a send takes one and gives one
+  /// back.
+  std::vector<std::pair<int, int>> fillReads;
+  std::vector<int> fillPairOf;
   int mem = -1; // memtile column
 };
 
@@ -2615,6 +2624,33 @@ std::optional<std::string> Lowering::analyzeL2() {
       even = seq[i] == seq[i % round];
     L2Buf &lb = m.l2bufs[b];
     if (!even) {
+      // One fill a round, sent a different number of times: the fills carry
+      // the counts, and the sends run as one ring.
+      SmallVector<int> reads;
+      bool oneFill = seq.back() == 'd' && subsOf[b].first.size() == 1 &&
+                     subsOf[b].second.size() == 1 &&
+                     air::getRefeedCount(lb.alloc.getOperation()) <= 1;
+      for (size_t i = 0; oneFill && i < seq.size(); ++i) {
+        if (seq[i] == 'f') {
+          oneFill = i + 1 < seq.size() && seq[i + 1] == 'd';
+          reads.push_back(0);
+        } else {
+          ++reads.back();
+          oneFill = reads.back() <= (int)tm.getMaxLockValue();
+        }
+      }
+      if (oneFill) {
+        llvm::DenseMap<std::pair<int, int>, int> pairIdx;
+        for (size_t i = 0; i < reads.size(); ++i) {
+          std::pair<int, int> pr{reads[(i + reads.size() - 1) % reads.size()],
+                                 reads[i]};
+          auto [it, fresh] = pairIdx.try_emplace(pr, lb.fillReads.size());
+          if (fresh)
+            lb.fillReads.push_back(pr);
+          lb.fillPairOf.push_back(it->second);
+        }
+        continue;
+      }
       // Phases: the runs of fills and of drains, a run ending in drains.
       if (seq.back() != 'd' || air::getRefeedCount(lb.alloc.getOperation()) > 1)
         return std::string("memtile buffer used in uneven rounds");
@@ -2670,10 +2706,19 @@ std::optional<std::string> Lowering::analyzeL2() {
         lb.pairs.push_back({e.sub, n / std::max(rounds, 1)});
     }
   }
-  // A phased buffer's op: its phase.
+  // A phased buffer's op: its phase. A fill of a buffer sent a different
+  // number of times each round: its counts.
   for (auto &[ek, seq] : seqs)
     for (L2Op &o : seq) {
       L2Buf &lb = m.l2bufs[o.first];
+      if (!lb.fillReads.empty()) {
+        // (the sends all alike)
+        o.k = m.l2ends[ek].fill
+                  ? lb.fillPairOf[llvm::count(
+                        StringRef(useSeq[o.first]).take_front(o.pos), 'f')]
+                  : 0;
+        continue;
+      }
       if (lb.phases.empty())
         continue;
       int at = 0, ph = 0;
@@ -2710,7 +2755,8 @@ std::optional<std::string> Lowering::analyzeL2() {
   auto same = [&](const L2Op &x, const L2Op &y) {
     if (x.first != y.first ||
         (x.k != y.k && (m.l2bufs[x.first].chain || m.l2bufs[x.first].turns ||
-                        !m.l2bufs[x.first].phases.empty())) ||
+                        !m.l2bufs[x.first].phases.empty() ||
+                        !m.l2bufs[x.first].fillReads.empty())) ||
         x.second.offset != y.second.offset || x.second.len != y.second.len ||
         x.second.dims.size() != y.second.dims.size())
       return false;
@@ -5569,6 +5615,13 @@ std::string Lowering::emit() {
       l2.push_back(bp);
       continue;
     }
+    if (!lb.fillReads.empty()) {
+      // (the first fill waits for the sends of the last)
+      bp.prod.push_back(lock(t, lb.fillReads[lb.fillPairOf[0]].first));
+      bp.cons.push_back(lock(t, 0));
+      l2.push_back(bp);
+      continue;
+    }
     if (!lb.phases.empty()) {
       // (the first phase's lock holds what the last releases into it)
       int n = lb.phases.size(), last = lb.phases.back(), first = lb.phases[0];
@@ -5642,6 +5695,14 @@ std::string Lowering::emit() {
         if (!l)
           l = lock(tile(lb.mem, memRow), 1);
         c.bds.push_back({l, 1, bp.buf, l, 1, o.second});
+      } else if (!lb.fillReads.empty()) {
+        if (e.fill) {
+          auto [prev, own] = lb.fillReads[o.k];
+          c.bds.push_back(
+              {bp.prod[0], prev, bp.buf, bp.cons[0], own, o.second});
+        } else {
+          c.bds.push_back({bp.cons[0], 1, bp.buf, bp.prod[0], 1, o.second});
+        }
       } else if (!lb.phases.empty()) {
         // Phase p takes, per transfer, its share of what phase p - 1
         // released, and releases its share of what phase p + 1 takes.
