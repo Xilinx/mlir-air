@@ -27,6 +27,13 @@ scratch vector included, so working buffers are passed in like the rest.
 ``@air.function(minsize=True)`` builds the body for size, for a core short
 of program memory: never inlined, since inlined it would take the calling
 core's optimization.
+
+``@air.function(rounding_mode=...)`` runs the body in its own rounding mode,
+as a kernel that calls ``aie::swap_rounding`` does: the core's mode is saved
+and set on entry, and restored on return. Its ops carry no mode of their own,
+so they leave the herd's to the rest of the core. Never inlined: the backend
+keeps a mode set at a call boundary, but not one set and restored inside a
+loop.
 """
 
 from ._index import coerce_index, materialize_index
@@ -39,10 +46,13 @@ class Function:
     """A private ``func.func`` traced from a Python function, callable from a
     herd."""
 
-    def __init__(self, body, name, minsize=False):
+    def __init__(self, body, name, minsize=False, rounding_mode=None):
+        from ._trace import _parse_rounding_mode
+
         self.body = body
         self.name = name
         self.minsize = minsize
+        self.rounding_mode = _parse_rounding_mode(rounding_mode, name)
         # per trace: the declarations made so far, by argument types, and
         # each one's call sites per herd
         self._trace = None
@@ -99,7 +109,9 @@ class Function:
 
         sites = self._sites.setdefault(key, {})
         sites[id(herd)] = sites.get(id(herd), 0) + 1
-        repeated = self.minsize or max(sites.values()) > 1
+        repeated = (
+            self.minsize or self.rounding_mode is not None or max(sites.values()) > 1
+        )
         for attr in ("llvm.always_inline", "llvm.no_inline"):
             if attr in decl.attributes:
                 del decl.attributes[attr]
@@ -168,9 +180,15 @@ class Function:
                 )
             )
         outer, herd._in_function = getattr(herd, "_in_function", None), self.name
+        herd_mode = herd.rounding_mode
+        if self.rounding_mode is not None:
+            herd.rounding_mode = None
         try:
             with InsertionPoint(entry):
+                restore = self._enter_mode(trace, herd)
                 self.body(*params)
+                if restore is not None:
+                    restore()
                 ReturnOp([])
         except BaseException:
             # a half-traced body is no function at all
@@ -178,14 +196,56 @@ class Function:
             raise
         finally:
             herd._in_function = outer
+            herd.rounding_mode = herd_mode
         return func
 
+    def _enter_mode(self, trace, herd):
+        """Save the core's rounding mode and set this function's; returns
+        what restores it, or None without a mode of its own."""
+        if self.rounding_mode is None:
+            return None
+        from air.dialects import arith
+        from air.dialects.func import CallOp, FuncOp
+        from air.ir import InsertionPoint, IntegerAttr, IntegerType
 
-def function(body=None, *, name=None, minsize=False):
+        from ._trace import _AIE_ROUNDING
+
+        # crRnd's index, per generation
+        prefix, reg = {"npu1": ("llvm.aie2", 6), "npu2": ("llvm.aie2p", 1)}.get(
+            herd.target, (None, None)
+        )
+        if prefix is None:
+            raise NotImplementedError(
+                f"{self.name}: rounding_mode= has no lowering for {herd.target}"
+            )
+        i32 = IntegerType.get_signless(32)
+
+        def decl(name, inputs, results):
+            for op in trace.module.body.operations:
+                if "sym_name" in op.attributes and (
+                    str(op.attributes["sym_name"]).strip('"') == name
+                ):
+                    return op
+            with InsertionPoint.at_block_begin(trace.module.body):
+                return FuncOp(name, (inputs, results), visibility="private")
+
+        get = decl(f"{prefix}.get.ctrl.reg", [i32], [i32])
+        set_ = decl(f"{prefix}.set.ctrl.reg", [i32, i32], [])
+
+        def const(v):
+            return arith.ConstantOp(i32, IntegerAttr.get(i32, v)).result
+
+        saved = CallOp(get, [const(reg)]).result
+        CallOp(set_, [const(reg), const(_AIE_ROUNDING[self.rounding_mode])])
+        return lambda: CallOp(set_, [const(reg), saved])
+
+
+def function(body=None, *, name=None, minsize=False, rounding_mode=None):
     """Decorate a Python function as an air.api function; ``name`` is its
-    symbol, the Python name by default; ``minsize`` builds it for size."""
+    symbol, the Python name by default; ``minsize`` builds it for size;
+    ``rounding_mode`` (air.herd's names) is the mode its body runs in."""
 
     def wrap(fn):
-        return Function(fn, name or fn.__name__, minsize)
+        return Function(fn, name or fn.__name__, minsize, rounding_mode)
 
     return wrap(body) if body is not None else wrap

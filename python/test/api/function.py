@@ -15,7 +15,7 @@ call it there is one body.
 
 from air import api as air
 from air.api import ops
-from air.api.types import f32
+from air.api.types import bf16, f32
 
 
 def run(f):
@@ -133,6 +133,48 @@ def minsize_stays_out_of_line():
                     ops.store(b, D)
 
     print(launch.mlir())
+
+
+@air.function(rounding_mode="to_nearest_even")
+def to_bf16(src, dst):
+    dst[:] = ops.cast(src[0:32], bf16)
+
+
+# CHECK-LABEL: TEST: a_rounding_mode_of_its_own
+# The herd rounds toward -inf; the function saves crRnd (index 1 on npu2), sets
+# conv_even (12), and puts the saved mode back before it returns. Its cast
+# carries no mode, the herd's does.
+# CHECK: arith.truncf {{.*}} downward
+# CHECK: func.func private @to_bf16(
+# CHECK-SAME: llvm.no_inline
+# CHECK: %[[R:.*]] = arith.constant 1 : i32
+# CHECK: %[[S:.*]] = call @llvm.aie2p.get.ctrl.reg(%[[R]])
+# CHECK: %[[M:.*]] = arith.constant 12 : i32
+# CHECK: call @llvm.aie2p.set.ctrl.reg(%{{.*}}, %[[M]])
+# CHECK: arith.truncf %{{.*}} : vector<16xf32> to vector<16xbf16>
+# CHECK: call @llvm.aie2p.set.ctrl.reg(%{{.*}}, %[[S]])
+# CHECK-NEXT: return
+@run
+def a_rounding_mode_of_its_own():
+    S = air.tensor([128], f32)
+    D = air.tensor([32], bf16)
+    with air.launch(name="fn7") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,), rounding_mode="downward") as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    a = air.alloc([128], f32, scope=p, vector=16)
+                    b = air.alloc([32], bf16, scope=p, vector=16)
+                    ops.load(a, S)
+                    b[:] = ops.cast(a[32:64], bf16)
+                    to_bf16(a, b)
+                    ops.store(b, D)
+
+    print(launch.mlir(target="npu2"))
 
 
 @air.function
