@@ -7324,6 +7324,17 @@ std::string Lowering::emit() {
     // on their channel still to start. Starting them cannot block, and a
     // sequence that waits first can deadlock: e.g. on its input queue while
     // the cores wait on an output the host has not yet asked for.
+    // Each channel's tasks, in order: a task starts after those before it on
+    // its channel.
+    SmallVector<SmallVector<unsigned>> chTasks(chName.size());
+    for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti)
+      chTasks[chOf[ti]].push_back(ti);
+    auto nextOn = [&](unsigned c) -> int {
+      for (unsigned j : chTasks[c])
+        if (!issued[j])
+          return j;
+      return -1;
+    };
     startAhead = [&](unsigned ti) {
       // (once every channel is held, no later task can go)
       llvm::BitVector held(chName.size());
@@ -7334,14 +7345,67 @@ std::string Lowering::emit() {
           continue;
         StringRef uc = chName[chOf[j]];
         if (u.issueId >= 0 || !u.after.empty() || held.test(chOf[j]) ||
-            inFlight[uc].size() == queueDepth || busy(uc)) {
+            nextOn(chOf[j]) != (int)j || inFlight[uc].size() == queueDepth ||
+            busy(uc)) {
           held.set(chOf[j]);
           continue;
         }
         emitHost(j);
       }
     };
-    for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti) {
+    // The order the tasks go in: the channels in turn, a task each, as
+    // air-to-aie weaves them. In program order, a channel of more tasks than
+    // it queues would have the sequence wait on each of its tasks in turn
+    // while the other channels' queues ran dry: e.g. a GEMM's output
+    // columns, each column's cores held up by the next column's, through
+    // the inputs they share. A task that follows drains goes after all the
+    // tasks before it, and a drain after the earlier sends of host memory it
+    // writes.
+    SmallVector<unsigned> order;
+    {
+      unsigned n = m.tasks.size();
+      llvm::BitVector placed(n);
+      SmallVector<unsigned> at(chName.size(), 0);
+      auto ready = [&](unsigned t) {
+        // (a task that follows drains waits on them where it goes: after
+        // every task before it, as in program order, those drains' inputs
+        // among them)
+        if (!m.tasks[t].after.empty())
+          for (unsigned j = 0; j < t; ++j)
+            if (!placed[j])
+              return false;
+        if (!m.tasks[t].isPut)
+          for (unsigned j = 0; j < t; ++j)
+            if (!placed[j] && m.tasks[j].isPut &&
+                m.tasks[j].argIndex == m.tasks[t].argIndex)
+              return false;
+        return true;
+      };
+      auto place = [&](unsigned t) {
+        placed.set(t);
+        order.push_back(t);
+        ++at[chOf[t]];
+      };
+      unsigned lowest = 0;
+      while (order.size() < n) {
+        bool any = false;
+        for (unsigned c = 0; c < chName.size(); ++c) {
+          if (at[c] == chTasks[c].size())
+            continue;
+          unsigned t = chTasks[c][at[c]];
+          if (ready(t)) {
+            place(t);
+            any = true;
+          }
+        }
+        if (!any) {
+          while (placed[lowest])
+            ++lowest;
+          place(lowest);
+        }
+      }
+    }
+    for (unsigned ti : order) {
       if (issued[ti])
         continue;
       ShimTask &t = m.tasks[ti];
