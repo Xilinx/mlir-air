@@ -5333,12 +5333,33 @@ public:
 
 // A host loop nest of a launch: an scf.parallel over a herd's tiles, async,
 // whose body computes indices and then runs one scf.for over the herd's trips,
-// carrying one token, whose result the parallel reduces. Its trips feed or
-// drain the cores' channels. `trips` is that scf.for.
+// carrying one token, whose result the parallel reduces; or, for a herd of
+// one core, that scf.for alone. Its trips feed or drain the cores' channels.
+// `trips` is that scf.for, `outer` the parallel or, without one, `trips`.
 struct HostTripNest {
+  Operation *outer;
   scf::ParallelOp par;
   scf::ForOp trips;
 };
+
+// The token `n` starts from.
+static Value startOf(HostTripNest n) {
+  return n.par ? n.par.getInitVals()[0] : n.trips.getInitArgs()[0];
+}
+
+// Whether a trip loop's body only moves data to or from the host, and
+// computes the offsets it moves.
+static bool onlyHostTransfers(scf::ForOp trips) {
+  bool hostOnly = true;
+  trips.getBody()->walk([&](Operation *op) {
+    if (isa<air::ChannelInterface, air::WaitAllOp, scf::ForOp, scf::YieldOp>(
+            op) ||
+        isMemoryEffectFree(op))
+      return;
+    hostOnly = false;
+  });
+  return hostOnly;
+}
 
 // Whether `op` is an air.wait_all that waits on nothing: a token to start
 // from.
@@ -5386,17 +5407,24 @@ static std::optional<HostTripNest> getHostTripNest(scf::ParallelOp par) {
   if (!n || n->getSExtValue() < 2)
     return std::nullopt;
   // Only host transfers and what computes their offsets.
-  bool hostOnly = true;
-  trips.getBody()->walk([&](Operation *op) {
-    if (isa<air::ChannelInterface, air::WaitAllOp, scf::ForOp, scf::YieldOp>(
-            op) ||
-        isMemoryEffectFree(op))
-      return;
-    hostOnly = false;
-  });
-  if (!hostOnly)
+  if (!onlyHostTransfers(trips))
     return std::nullopt;
-  return HostTripNest{par, trips};
+  return HostTripNest{par, par, trips};
+}
+
+// The nest of a herd of one core: its trip loop alone in the launch,
+// carrying one token, the token it starts from any (it keeps waiting for
+// it).
+static std::optional<HostTripNest> getHostTripNest(scf::ForOp trips) {
+  if (trips.getNumResults() != 1 || trips.getNumRegionIterArgs() != 1 ||
+      !isa<air::AsyncTokenType>(trips.getRegionIterArgs()[0].getType()) ||
+      !getConstantIntValue(trips.getLowerBound()) ||
+      !getConstantIntValue(trips.getStep()))
+    return std::nullopt;
+  std::optional<APInt> n = trips.getStaticTripCount();
+  if (!n || n->getSExtValue() < 2 || !onlyHostTransfers(trips))
+    return std::nullopt;
+  return HostTripNest{trips, scf::ParallelOp(), trips};
 }
 
 // Whether `a` and `b` run the same cores over the same trips.
@@ -5407,9 +5435,11 @@ static bool sameTrips(HostTripNest a, HostTripNest b) {
                     getConstantIntValue(std::get<1>(p));
            });
   };
-  return same(a.par.getLowerBound(), b.par.getLowerBound()) &&
-         same(a.par.getUpperBound(), b.par.getUpperBound()) &&
-         same(a.par.getStep(), b.par.getStep()) &&
+  if (!a.par != !b.par)
+    return false;
+  return (!a.par || (same(a.par.getLowerBound(), b.par.getLowerBound()) &&
+                     same(a.par.getUpperBound(), b.par.getUpperBound()) &&
+                     same(a.par.getStep(), b.par.getStep()))) &&
          a.trips.getInductionVar().getType() ==
              b.trips.getInductionVar().getType() &&
          *a.trips.getStaticTripCount() == *b.trips.getStaticTripCount() &&
@@ -5421,11 +5451,12 @@ static bool sameTrips(HostTripNest a, HostTripNest b) {
 
 // Whether every value `nest` uses from outside it, besides the token it
 // starts from, is defined before `at`.
-static bool usesOnlyValuesBefore(scf::ParallelOp nest, Operation *at) {
+static bool usesOnlyValuesBefore(HostTripNest n, Operation *at) {
   bool ok = true;
+  Operation *nest = n.outer;
   nest->walk([&](Operation *op) {
     for (Value v : op->getOperands()) {
-      if (v == nest.getInitVals()[0])
+      if (v == startOf(n))
         continue;
       Operation *def = v.getDefiningOp();
       Operation *owner =
@@ -5443,6 +5474,15 @@ static bool usesOnlyValuesBefore(scf::ParallelOp nest, Operation *at) {
 // `b`, the trip loop replaced by its body. Returns the clone's token.
 static Value cloneOneTrip(OpBuilder &b, HostTripNest nest, Value iv,
                           Value prev) {
+  if (!nest.par) {
+    IRMapping map;
+    map.map(nest.trips.getInductionVar(), iv);
+    map.map(nest.trips.getRegionIterArgs()[0], prev);
+    Block *body = nest.trips.getBody();
+    for (Operation &op : body->without_terminator())
+      b.clone(op, map);
+    return map.lookupOrDefault(body->getTerminator()->getOperand(0));
+  }
   auto par = cast<scf::ParallelOp>(b.clone(*nest.par));
   par.getInitValsMutable()[0].set(prev);
   scf::ForOp trips;
@@ -5479,20 +5519,38 @@ static Value cloneOneTrip(OpBuilder &b, HostTripNest nest, Value iv,
 // nests' order. One nest after another, a core waiting to drain a trip holds
 // up the feeds of its next trip, which the host only issues after that core
 // takes them: a deadlock.
+static void interleaveHostTrips(ArrayRef<HostTripNest> group);
+
 static void interleaveHostTrips(air::LaunchOp launch) {
   if (!launch->hasAttr(air::attrs::PreserveShimDmaOrder))
     return;
-  SmallVector<HostTripNest> nests;
-  for (Operation &op : launch.getBody().front())
-    if (auto par = dyn_cast<scf::ParallelOp>(op))
-      if (auto nest = getHostTripNest(par))
+  // Each set of nests over the same trips in turn (a herd's loops run one
+  // after another, each its own), looked for again after each rewrite.
+  llvm::SmallPtrSet<Operation *, 8> tried;
+  while (true) {
+    SmallVector<HostTripNest> nests;
+    for (Operation &op : launch.getBody().front()) {
+      std::optional<HostTripNest> nest;
+      if (auto par = dyn_cast<scf::ParallelOp>(op))
+        nest = getHostTripNest(par);
+      else if (auto f = dyn_cast<scf::ForOp>(op))
+        nest = getHostTripNest(f);
+      if (nest && !tried.contains(nest->outer))
         nests.push_back(*nest);
-  if (nests.empty())
-    return;
-  SmallVector<HostTripNest> group;
-  for (auto &nest : nests)
-    if (sameTrips(nest, nests.front()))
-      group.push_back(nest);
+    }
+    if (nests.empty())
+      return;
+    SmallVector<HostTripNest> group;
+    for (auto &nest : nests)
+      if (sameTrips(nest, nests.front()))
+        group.push_back(nest);
+    for (auto &nest : group)
+      tried.insert(nest.outer);
+    interleaveHostTrips(group);
+  }
+}
+
+static void interleaveHostTrips(ArrayRef<HostTripNest> group) {
   auto drains = [](HostTripNest n) {
     bool found = false;
     n.trips.walk([&](air::ChannelGetOp) { found = true; });
@@ -5501,10 +5559,10 @@ static void interleaveHostTrips(air::LaunchOp launch) {
   if (group.size() < 2 || !llvm::any_of(group, drains) ||
       llvm::all_of(group, drains))
     return;
-  Operation *first = group.front().par;
+  Operation *first = group.front().outer;
   // A value a later nest computes from values before the first (an index
   // from the launch's), computed before the first instead.
-  for (Operation *op = first->getNextNode(); op && op != group.back().par;) {
+  for (Operation *op = first->getNextNode(); op && op != group.back().outer;) {
     Operation *next = op->getNextNode();
     if (op->getNumRegions() == 0 && isMemoryEffectFree(op) &&
         llvm::all_of(op->getOperands(), [&](Value v) {
@@ -5516,14 +5574,27 @@ static void interleaveHostTrips(air::LaunchOp launch) {
     op = next;
   }
   if (!llvm::all_of(group, [&](HostTripNest n) {
-        return usesOnlyValuesBefore(n.par, first);
+        return usesOnlyValuesBefore(n, first);
       }))
     return;
+  // A nest of one core's starts from its token, as before: a fresh one, or
+  // one defined before the first nest (the loop run before it).
+  auto freshStart = [](HostTripNest n) {
+    return isFreshToken(startOf(n).getDefiningOp());
+  };
+  for (const HostTripNest &n : group) {
+    Operation *def = startOf(n).getDefiningOp();
+    if (!n.par && !freshStart(n) &&
+        (!def || (def->getBlock() == first->getBlock() &&
+                  !def->isBeforeInBlock(first))))
+      return;
+  }
   // Between them, nothing with an effect the later nests would move ahead
   // of, waits on tokens aside (the nests wait on none of theirs, see
   // usesOnlyValuesBefore): only the group's order changes.
-  for (Operation *op = first; op != group.back().par; op = op->getNextNode()) {
-    if (llvm::any_of(group, [&](HostTripNest n) { return n.par == op; }))
+  for (Operation *op = first; op != group.back().outer;
+       op = op->getNextNode()) {
+    if (llvm::any_of(group, [&](HostTripNest n) { return n.outer == op; }))
       continue;
     if (op->walk([](Operation *o) {
             return isa<air::WaitAllOp>(o) ||
@@ -5546,9 +5617,12 @@ static void interleaveHostTrips(air::LaunchOp launch) {
         .getResult();
   };
   SmallVector<Value> inits;
-  for (unsigned i = 0; i < group.size(); i++)
+  for (const HostTripNest &n : group)
     inits.push_back(
-        air::WaitAllOp::create(b, loc, tokenTy, ValueRange{}).getAsyncToken());
+        n.par || freshStart(n)
+            ? air::WaitAllOp::create(b, loc, tokenTy, ValueRange{})
+                  .getAsyncToken()
+            : startOf(n));
   Value lb = cst(model.getLowerBound());
   Value step = cst(model.getStep());
   int64_t ub = *getConstantIntValue(model.getLowerBound()) +
@@ -5565,10 +5639,10 @@ static void interleaveHostTrips(air::LaunchOp launch) {
         scf::YieldOp::create(nb, loc, done);
       });
   for (auto [i, nest] : llvm::enumerate(group)) {
-    nest.par.getResult(0).replaceAllUsesWith(loop.getResult(i));
-    Operation *init = nest.par.getInitVals()[0].getDefiningOp();
-    nest.par->erase();
-    if (init->use_empty())
+    nest.outer->getResult(0).replaceAllUsesWith(loop.getResult(i));
+    Operation *init = startOf(nest).getDefiningOp();
+    nest.outer->erase();
+    if (init && isFreshToken(init) && init->use_empty())
       init->erase();
   }
 }
