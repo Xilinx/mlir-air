@@ -8934,12 +8934,25 @@ public:
             return true;
       return false;
     };
+    // The gets of one buffer take turns on its locks in program order only if
+    // one DMA channel serves them all, in its BD order; so do the puts.
+    std::optional<AIE::DMAChannel> getChannel, putChannel;
     for (Operation *e : ends) {
-      if (isa<air::ChannelPutOp>(e) &&
-          air::getRefeedCount(cast<air::ChannelInterface>(e)) > 1)
+      bool isPut = isa<air::ChannelPutOp>(e);
+      if (isPut && air::getRefeedCount(cast<air::ChannelInterface>(e)) > 1)
         return std::nullopt;
       if (!onTileDma(e))
         return std::nullopt;
+      auto memcpy = cast<air::MemcpyInterface>(e);
+      auto alloc = tileDmaAlloc.lookupDMAAllocation(tile, memcpy);
+      if (failed(alloc))
+        return std::nullopt;
+      std::optional<AIE::DMAChannel> &seen = isPut ? putChannel : getChannel;
+      AIE::DMAChannel channel = alloc->dma_channel;
+      if (seen && (seen->direction != channel.direction ||
+                   seen->channel != channel.channel))
+        return std::nullopt;
+      seen = channel;
     }
     if (wholeChannels) {
       auto core = op->getParentOfType<AIE::CoreOp>();

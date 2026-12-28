@@ -404,3 +404,42 @@ module {
     return
   }
 }
+
+// -----
+
+// The buffer is got from two channels in turn, and the tile serves them on two
+// S2MM channels. Nothing orders the two DMAs, so the gets could take the
+// buffer's locks out of program order: the buffer is not a relay.
+// CHECK-LABEL: aie.device(npu2) @seg_two_channels {
+// CHECK-NOT: _send_lock
+// CHECK: aie.dma_start(S2MM, 0
+// CHECK-NOT: _send_lock
+// CHECK: aie.dma_start(S2MM, 1
+// CHECK-NOT: _send_lock
+// CHECK: air.herd_name = "h"
+
+module {
+  air.channel @In0 [1, 1]
+  air.channel @In1 [1, 1]
+  air.channel @Out [1, 1]
+  func.func @two_channels(%arg0: memref<64xi32>, %arg1: memref<64xi32>, %arg2: memref<64xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%ls=%c1) args(%in0=%arg0, %in1=%arg1, %out=%arg2) : memref<64xi32>, memref<64xi32>, memref<64xi32> {
+      air.channel.put @In0[] (%in0[] [] []) : (memref<64xi32>)
+      air.channel.put @In1[] (%in1[] [] []) : (memref<64xi32>)
+      air.segment @seg_two_channels {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) {
+          %a = memref.alloc() : memref<16xi32, 2>
+          air.channel.get @In0[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.get @In1[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          memref.dealloc %a : memref<16xi32, 2>
+        }
+      }
+      air.channel.get @Out[] (%out[] [] []) : (memref<64xi32>)
+    }
+    return
+  }
+}
