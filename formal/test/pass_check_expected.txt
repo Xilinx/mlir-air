@@ -629,7 +629,7 @@
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_offset.mlir#4 @iv_plus_const_direct: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#0 @one_herd: ok
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#1 @herd_in_loop: ok
--air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#2 @two_herds: ok
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#2: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#1 @loop_within: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#2 @herd_loop_then_vector_read: fragment
