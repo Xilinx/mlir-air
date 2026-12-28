@@ -3874,6 +3874,31 @@ static std::string issueLockOfRelease(Operation *set) {
   return ("__air_device_issue_lock_" + herd).str();
 }
 
+// The ops of `anchor`'s block after it that the values `op` (and its
+// regions) use are computed by, and those that theirs are, in block order:
+// `defs`. False when one of them is not memory-effect free.
+static bool pureDefsAfter(Operation *op, Operation *anchor,
+                          SmallVectorImpl<Operation *> &defs) {
+  Block *blk = anchor->getBlock();
+  llvm::SetVector<Operation *> found;
+  SmallVector<Value> todo;
+  op->walk([&](Operation *o) { llvm::append_range(todo, o->getOperands()); });
+  while (!todo.empty()) {
+    Operation *d = todo.pop_back_val().getDefiningOp();
+    if (!d || d->getBlock() != blk || d->isBeforeInBlock(anchor) ||
+        d == anchor || found.contains(d) || op->isAncestor(d))
+      continue;
+    if (d->getNumRegions() || !isMemoryEffectFree(d))
+      return false;
+    found.insert(d);
+    llvm::append_range(todo, d->getOperands());
+  }
+  defs.assign(found.begin(), found.end());
+  llvm::sort(defs,
+             [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+  return true;
+}
+
 struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // Tasks in flight per shim feed channel: the shim DMA task queue depth,
   // which a channel holds regardless of how large its tasks are.
@@ -4533,8 +4558,16 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (it == waveInputAnchor.end())
             continue;
           Operation *anchor = it->second;
-          if (!cfg->isBeforeInBlock(anchor))
+          if (!cfg->isBeforeInBlock(anchor)) {
+            // What the configure reads from after the anchor (its offsets),
+            // computed ahead of it too; left in place when that is not pure.
+            SmallVector<Operation *> defs;
+            if (!pureDefsAfter(cfg, anchor, defs))
+              continue;
+            for (Operation *d : defs)
+              d->moveBefore(anchor);
             cfg->moveBefore(anchor);
+          }
           // its single start task moves with it, staying right after the cfg.
           for (auto *u : cfg.getResult().getUsers())
             if (isa<AIEX::DMAStartTaskOp>(u) && !u->isBeforeInBlock(anchor))
