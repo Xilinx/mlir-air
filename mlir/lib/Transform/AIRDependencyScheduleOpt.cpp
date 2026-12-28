@@ -5502,6 +5502,19 @@ static void interleaveHostTrips(air::LaunchOp launch) {
       llvm::all_of(group, drains))
     return;
   Operation *first = group.front().par;
+  // A value a later nest computes from values before the first (an index
+  // from the launch's), computed before the first instead.
+  for (Operation *op = first->getNextNode(); op && op != group.back().par;) {
+    Operation *next = op->getNextNode();
+    if (op->getNumRegions() == 0 && isMemoryEffectFree(op) &&
+        llvm::all_of(op->getOperands(), [&](Value v) {
+          Operation *def = v.getDefiningOp();
+          return !def || def->getBlock() != first->getBlock() ||
+                 def->isBeforeInBlock(first);
+        }))
+      op->moveBefore(first);
+    op = next;
+  }
   if (!llvm::all_of(group, [&](HostTripNest n) {
         return usesOnlyValuesBefore(n.par, first);
       }))
