@@ -7796,11 +7796,14 @@ private:
     // when x and y move the same buffer: lone transfers of different buffers
     // are more likely two streams (A and B) than two phases of one stream.
     // Returns 1 if x's phase comes first, -1 if y's does, and 0 otherwise.
-    auto loopsOrder = [&](Operation *x, Operation *y) {
+    // `streams`: both channels move the same buffers in turn, more than one
+    // (each multiplexes the same streams, A's blocks and B's), so a lone
+    // transfer of one buffer is ordered against the other's of another.
+    auto loopsOrder = [&](Operation *x, Operation *y, bool streams) {
       auto [ax, ay] = phases(x, y);
       if (!ax || !ay || ax == ay || ax->getBlock() != ay->getBlock())
         return 0;
-      if (single(x, y) &&
+      if (single(x, y) && !streams &&
           bufferOf(cast<air::ChannelInterface>(x).getMemref()) !=
               bufferOf(cast<air::ChannelInterface>(y).getMemref()))
         return 0;
@@ -7859,10 +7862,18 @@ private:
         wy.insert(where(y));
       if (wx != wy)
         return 0;
+      auto buffers = [&](auto &ops) {
+        std::set<void *> set;
+        for (auto op : ops)
+          set.insert(bufferOf(op.getMemref()).getAsOpaquePointer());
+        return set;
+      };
+      auto bx = buffers(xs);
+      bool streams = bx.size() > 1 && bx == buffers(ys);
       int order = 0;
       for (auto x : xs)
         for (auto y : ys) {
-          int o = loopsOrder(x, y);
+          int o = loopsOrder(x, y, streams);
           if (!o || (order && o != order))
             return 0;
           order = o;
