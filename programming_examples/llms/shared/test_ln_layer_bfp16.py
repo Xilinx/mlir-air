@@ -3,9 +3,9 @@
 
 """The bfp16 encoder layer kernel (builders/ln_layer_bfp16.py) on the NPU against a float64 reference, element by
 element: whisper-large-v3-turbo's encoder layer (1280 wide, 20 heads of 64, FFN 5120) over 1536 rows, attention
-over the first 1500 keys; 512 rows over every key; and 1024 rows over the first 700 keys, whose later key blocks
-flash attention skips. The checks cover the K and V the layer writes (kvb), the residual after attention (res1) and
-the layer output.
+over the first 1500 keys; 512 rows over every key; 1024 rows over the first 700 keys, whose later key blocks
+flash attention skips; and 512 rows over 64 keys (one whole key block). The checks cover the K and V the layer
+writes (kvb), the residual after attention (res1) and the layer output.
 """
 
 import os
@@ -33,6 +33,8 @@ CASES = {  # name: (seq, emb, n_heads, head_dim, ffn, keys)
     "enc_s512": (512, 1280, 20, 64, 5120, 512),
     # keys well short of the rows: the key blocks past the last key are skipped, not masked
     "enc_k700": (1024, 1280, 20, 64, 5120, 700),
+    # one whole key block: no tail mask, and three of the four cascade stages skip every block they hold
+    "enc_k64": (512, 1280, 20, 64, 5120, 64),
 }
 
 
