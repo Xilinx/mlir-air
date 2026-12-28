@@ -4001,6 +4001,42 @@ static bool readsRefedL2Buffer(air::ChannelPutOp put) {
   return alloc && air::getRefeedCount(alloc) > 1;
 }
 
+// True if `for_op` fills a memtile (L2) buffer that is also filled and sent
+// outside the loop. The buffer's fills then need not all be sent the same
+// number of times (one filled once and re-sent several times, the others sent
+// once each, say), and air-to-aie can only count that per fill if each fill is
+// a transfer of its own (air::getFillLockCounts): left as a loop, the trips
+// share one transfer and the buffer falls back to one lock count for every
+// fill.
+static bool fillsL2BufferUsedOutside(scf::ForOp for_op) {
+  llvm::SmallDenseSet<Value> roots;
+  for_op.getBody()->walk([&](air::ChannelGetOp get) {
+    auto ty = dyn_cast<BaseMemRefType>(get.getMemref().getType());
+    if (ty && air::isL2(ty))
+      roots.insert(air::resolveBufferRoot(get.getMemref()));
+  });
+  if (roots.empty())
+    return false;
+  Operation *top = for_op->getParentOfType<air::SegmentOp>();
+  if (!top)
+    top = for_op->getParentOfType<func::FuncOp>();
+  if (!top)
+    return false;
+  llvm::SmallDenseSet<Value> filledOutside, sentOutside;
+  top->walk([&](air::ChannelInterface chan) {
+    if (for_op->isAncestor(chan))
+      return;
+    Value root = air::resolveBufferRoot(chan.getMemref());
+    if (!roots.contains(root))
+      return;
+    (isa<air::ChannelGetOp>(chan.getOperation()) ? filledOutside : sentOutside)
+        .insert(root);
+  });
+  return llvm::any_of(roots, [&](Value r) {
+    return filledOutside.contains(r) && sentOutside.contains(r);
+  });
+}
+
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
   // Loops at or above `scope` are not counted in the compound trip count. For a
   // rolled tile body these are the inter-tile loops, which are not part of the
@@ -4126,8 +4162,11 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
     // The guard is for a buffer refilled every iteration. A buffer filled once
     // per launch iteration and re-sent every iteration (a B-stationary GEMM
     // tile) needs the unroll: its lock must count the re-sends.
+    // Nor when the loop fills a buffer that is also filled and sent outside it:
+    // as a loop, all of its trips would take that buffer's one lock count.
     if (!someIVInOffsets && compoundTrip >= kRedundantUnrollLockLimit &&
-        !isFilledOncePerLaunchIteration(for_op))
+        !isFilledOncePerLaunchIteration(for_op) &&
+        !fillsL2BufferUsedOutside(for_op))
       return failure();
 
     // Unroll loop; preserve async tokens after unroll.
