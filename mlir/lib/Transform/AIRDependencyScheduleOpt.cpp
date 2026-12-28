@@ -12385,8 +12385,8 @@ struct LinearOffset {
   llvm::SmallDenseMap<Value, int64_t, 2> coefficients;
   int64_t constant = 0;
 };
-static std::optional<LinearOffset>
-getLinearOffset(OpFoldResult offset, ArrayRef<scf::ForOp> loops) {
+static std::optional<LinearOffset> getLinearOffset(OpFoldResult offset,
+                                                   ArrayRef<scf::ForOp> loops) {
   LinearOffset form;
   if (auto c = getConstantIntValue(offset)) {
     form.constant = *c;
@@ -12394,8 +12394,8 @@ getLinearOffset(OpFoldResult offset, ArrayRef<scf::ForOp> loops) {
   }
   Value v = cast<Value>(offset);
   auto isIv = [&](Value x) {
-    return llvm::any_of(
-        loops, [&](scf::ForOp l) { return l.getInductionVar() == x; });
+    return llvm::any_of(loops,
+                        [&](scf::ForOp l) { return l.getInductionVar() == x; });
   };
   AffineMap map;
   ValueDimList operands;
@@ -12463,7 +12463,8 @@ static bool channelOpsTouchDisjointElements(ArrayRef<air::ChannelInterface> ops,
       for (unsigned d = 0; d < offA.size(); d++) {
         if (offA[d] == offB[d])
           continue;
-        auto ca = getConstantIntValue(offA[d]), cb = getConstantIntValue(offB[d]);
+        auto ca = getConstantIntValue(offA[d]),
+             cb = getConstantIntValue(offB[d]);
         if (ca && cb && *ca == *cb)
           continue;
         if (differ)
@@ -12591,8 +12592,7 @@ static void splitDisjointChannelChains(func::FuncOp func) {
         }
         indices.push_back(*c);
       }
-      if (!distinct ||
-          !channels.insert({ch.getChanName(), indices}).second) {
+      if (!distinct || !channels.insert({ch.getChanName(), indices}).second) {
         distinct = false;
         break;
       }
