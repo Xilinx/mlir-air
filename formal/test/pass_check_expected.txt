@@ -284,6 +284,7 @@
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#15 @peeled_last_step: ok
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#16 @partial_last_fill: ok
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#17: unchanged
+-air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#18 @loop_then_tail_streams: inherited
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#1: unchanged
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#2 @unrolled_rotation: inherited
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#3: unchanged
