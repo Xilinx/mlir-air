@@ -10,12 +10,12 @@ add.
   1-6. qkv_bfp16 (LayerNorm)                 -> qp, kvp (kvb: K | V blocks), qkf (the biased heads)
   7.   flash attention                        -> pa
   8.   O GEMM                                 -> proj
-  9-10. adds                proj + x, + bo    -> res1
-  11.  LayerNorm(res1), packed                -> pn
+  9-10. adds                proj + x, + bo    -> res1, proj (no add writes the tensor it reads)
+  11.  LayerNorm(proj), packed                -> pn
   12.  fc1 GEMM            pn x w1            -> h [S][F] bf16
   13.  pack               GELU(h + b1)        -> ps, fc2's packed A
   14.  fc2 GEMM            ps x w2            -> down
-  15-16. adds          down + res1, + b2      -> out
+  15-16. adds          down + proj, + b2      -> res1, out
 
 Args, in order: x, ln1 (weight | bias), wqkv, lut_q, lut_k (inputs), px, qkv, qp, kvb, kvp, pa (intermediates), wo,
 bo (inputs), proj, res1 (intermediates), ln2, w1, b1 (inputs), pn, h, ps (intermediates), w2, b2 (inputs), down
@@ -58,7 +58,9 @@ ARGS = (
 STATIC = {1, 2, 3, 4, 11, 12, 15, 16, 17, 21, 22, 25}  # weights, norms, biases, tables
 # intermediates, and out: the kernel writes all of it
 INTER = {5, 6, 7, 8, 9, 10, 13, 14, 18, 19, 20, 23, 24, 26}
-KVB, RES1, OUT, PRM = 8, 14, 24, 25
+# RES1: the residual after attention (+ bo), which the layer leaves in proj (13); the res1 tensor (14) ends holding
+# the FFN's residual sum before its bias
+KVB, RES1, OUT, PRM = 8, 13, 24, 25
 
 
 class Shapes:
@@ -149,11 +151,13 @@ def build_ln_layer_bfp16(seq, emb, n_heads, hd, ffn, keys=None, eps=1e-5):
         o_ffn_bfp16.gemm_parts(
             launch, o, sh.o.o_parts, sh.o.op, tf.pa, wo, proj, k, "o"
         )
+        # each bias add writes a tensor other than the one it reads (proj is free once the residual add has read it,
+        # res1 once the next residual add has): an add in place cost ~6 ms of a ~17 ms layer at 2560 x 768
         launch.body(lambda: add(proj, tq.x, res1, True, "radd"))
-        launch.body(lambda: add(res1, bo, res1, True, "rbias", b_row=True))
+        launch.body(lambda: add(res1, bo, proj, True, "rbias", b_row=True))
         launch.body(
             lambda: emit_rmsp(
-                res1, ln2, pn, S, E, prefix="frp", eps=eps, layer_norm=True
+                proj, ln2, pn, S, E, prefix="frp", eps=eps, layer_norm=True
             )
         )
         parts, pc = sh.parts["f1"]
@@ -161,8 +165,8 @@ def build_ln_layer_bfp16(seq, emb, n_heads, hd, ffn, keys=None, eps=1e-5):
         launch.body(lambda: emit_pack(h, ps, S, F, prefix="gk", bias=b1, gelu=True))
         parts, pc = sh.parts["f2"]
         o_ffn_bfp16.gemm_parts(launch, f2, parts, pc, ps, w2, down, k, "fc2")
-        launch.body(lambda: add(down, res1, out, False, "fadd"))
-        launch.body(lambda: add(out, b2, out, False, "fbias", b_row=True))
+        launch.body(lambda: add(down, proj, res1, True, "fadd"))
+        launch.body(lambda: add(res1, b2, out, False, "fbias", b_row=True))
     return launch.build(target="npu2")
 
 
