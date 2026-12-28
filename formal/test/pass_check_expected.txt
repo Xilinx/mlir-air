@@ -44,9 +44,14 @@
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_same_space.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_with_padding.mlir#0 @pad_test: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/external_ops_keep_channel_order.mlir#0 @order_on_one_channel: ok
-(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir#0 @offset_from_guard: introduced
-(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir#1 @guard_on_core_data: introduced
-(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_unsupported_guards.mlir#2 @resultless_guard: introduced
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_core_data_guard.mlir: air-opt failed
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#0 @offset_from_guard: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#1 @resultless_guard: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#2 @offset_choice: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#3 @offset_with_token: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#4 @else_computes_offset: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#5 @else_computes_offset_alone: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#6 @guard_yields_offset: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/hoisted_loop_multi_result_raw_dependency.mlir#0 @f: fragment
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/hoisted_loop_multi_result_raw_dependency.mlir#1 @parallel_writer: inherited
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/nested_parallel_in_herd_async.mlir: air-opt failed
