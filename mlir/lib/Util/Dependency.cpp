@@ -3821,7 +3821,9 @@ void dependencyTracer::reconnectLoopCarriedDependencyFromOp(Operation *op) {
 
   // Under an scf.if or scf.index_switch that yields tokens, the op's token
   // leaves through every token the branch yields, and the loop waits on the
-  // branch op's results.
+  // branch op's token results. (Values it yields too, such as an offset, are
+  // not tokens to wait on.)
+  auto isToken = [](Value v) { return isa<air::AsyncTokenType>(v.getType()); };
   SmallVector<Value> opTokens;
   if (Value t = getAsyncTokenFromOp(op))
     opTokens.push_back(t);
@@ -3829,12 +3831,10 @@ void dependencyTracer::reconnectLoopCarriedDependencyFromOp(Operation *op) {
   Operation *child = op;
   while (isa_and_present<scf::IfOp, scf::IndexSwitchOp>(parent)) {
     Operation *ifOp = parent;
-    if (ifOp->getNumResults() == 0 ||
-        !llvm::all_of(ifOp->getResultTypes(),
-                      [](Type t) { return isa<air::AsyncTokenType>(t); }))
+    if (llvm::none_of(ifOp->getResults(), isToken))
       return;
     auto yield = cast<scf::YieldOp>(child->getBlock()->getTerminator());
-    for (Value y : yield.getOperands()) {
+    for (Value y : llvm::make_filter_range(yield.getOperands(), isToken)) {
       auto yieldWaitAll =
           dyn_cast_if_present<air::WaitAllOp>(y.getDefiningOp());
       if (!yieldWaitAll)
@@ -3842,7 +3842,9 @@ void dependencyTracer::reconnectLoopCarriedDependencyFromOp(Operation *op) {
       for (Value t : opTokens)
         addAsyncDependencyIfNew(yieldWaitAll, t);
     }
-    opTokens.assign(ifOp->getResults().begin(), ifOp->getResults().end());
+    opTokens.assign(
+        llvm::make_filter_range(ifOp->getResults(), isToken).begin(),
+        llvm::make_filter_range(ifOp->getResults(), isToken).end());
     child = ifOp;
     parent = ifOp->getParentOp();
   }

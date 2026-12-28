@@ -2776,18 +2776,28 @@ AIE::DeviceOp createMainDeviceWrapper(
     const SmallVector<DeviceSequenceInfo> &deviceSequences) {
 
   OpBuilder builder(module.getContext());
-  builder.setInsertionPointToEnd(module.getBody());
 
-  // Create main device with the specified device type
-  auto mainDevice = AIE::DeviceOp::create(builder, loc, deviceType, "main",
-                                          /*overlay=*/FlatSymbolRefAttr());
-
-  // Add a body block to the main device
-  Block *mainDeviceBody = new Block;
-  mainDevice.getRegion().push_back(mainDeviceBody);
+  // The main device of an earlier func takes this one's runtime_sequence too:
+  // the ELF has one main device, with a sequence per func.
+  AIE::DeviceOp mainDevice = nullptr;
+  for (auto d : module.getOps<AIE::DeviceOp>())
+    if (d.getSymName() == "main")
+      mainDevice = d;
+  bool created = !mainDevice;
+  Block *mainDeviceBody = nullptr;
+  if (created) {
+    builder.setInsertionPointToEnd(module.getBody());
+    mainDevice = AIE::DeviceOp::create(builder, loc, deviceType, "main",
+                                       /*overlay=*/FlatSymbolRefAttr());
+    mainDeviceBody = new Block;
+    mainDevice.getRegion().push_back(mainDeviceBody);
+    builder.setInsertionPointToStart(mainDeviceBody);
+  } else {
+    mainDeviceBody = &mainDevice.getRegion().front();
+    builder.setInsertionPoint(mainDeviceBody->getTerminator());
+  }
 
   // Create runtime_sequence inside main device
-  builder.setInsertionPointToStart(mainDeviceBody);
   auto mainSeq = AIE::RuntimeSequenceOp::create(
       builder, loc, builder.getStringAttr(mainSeqName.str()),
       /*emit_parameter_sync_preamble=*/nullptr, /*trace_buffer=*/nullptr,
@@ -2833,9 +2843,11 @@ AIE::DeviceOp createMainDeviceWrapper(
     builder.setInsertionPointAfter(configureOp);
   }
 
-  // Add aie.end terminator to the main device body
-  builder.setInsertionPointToEnd(mainDeviceBody);
-  AIE::EndOp::create(builder, loc);
+  // Add aie.end terminator to a new main device's body
+  if (created) {
+    builder.setInsertionPointToEnd(mainDeviceBody);
+    AIE::EndOp::create(builder, loc);
+  }
 
   return mainDevice;
 }
@@ -3869,7 +3881,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
   // Track pending main device creation - stores info needed to create main
   // device AFTER all argument-modifying patterns have run
-  std::optional<PendingMainDevice> pendingMainDevice;
+  // One per func.func split into devices: each becomes a runtime_sequence of
+  // the one main device, named after its func.
+  SmallVector<PendingMainDevice> pendingMainDevices;
 
   // Devices whose finite tile DMA tasks are re-armed at the head of each
   // runtime sequence (see rearmTileDmaTasks), decided with the reset.
@@ -4160,7 +4174,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
     // Generate main device wrapper if needed. This handles two mutually
     // exclusive cases:
-    // 1. Multi-device: pendingMainDevice was set by moveFuncOpToEndOfDeviceOp
+    // 1. Multi-device: pendingMainDevices were set by moveFuncOpToEndOfDeviceOp
     // 2. Single device fallback: XRTRunner path with emit-main-device flag
     // This MUST run at the very end after ALL patterns that modify
     // runtime_sequence arguments.
@@ -6491,15 +6505,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
       // Record pending main device creation - will be done at the end of the
       // pass after all argument-modifying patterns have run
-      pendingMainDevice = PendingMainDevice{};
-      pendingMainDevice->loc = funcOp.getLoc();
-      pendingMainDevice->deviceType = deviceType;
-      pendingMainDevice->mainSeqName = funcOp.getName().str();
+      PendingMainDevice pending;
+      pending.loc = funcOp.getLoc();
+      pending.deviceType = deviceType;
+      pending.mainSeqName = funcOp.getName().str();
       for (auto &region : regions) {
-        pendingMainDevice->deviceNames.push_back(region.deviceName.str());
-        pendingMainDevice->sequenceNames.push_back(region.deviceName.str() +
-                                                   "_sequence");
+        pending.deviceNames.push_back(region.deviceName.str());
+        pending.sequenceNames.push_back(region.deviceName.str() + "_sequence");
       }
+      pendingMainDevices.push_back(std::move(pending));
 
       // Erase the original function
       funcOp.erase();
@@ -6516,9 +6530,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (!clOutputElf)
       return;
 
-    // If pendingMainDevice is set, createDeferredMainDeviceWrapper will
-    // handle main device creation instead
-    if (pendingMainDevice)
+    // If funcs are pending, createDeferredMainDeviceWrapper will handle main
+    // device creation instead
+    if (!pendingMainDevices.empty())
       return;
 
     // Check if a "main" device already exists (created by
@@ -6589,14 +6603,14 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // 2. Single device fallback: XRTRunner path with emit-main-device flag
   void generateMainDeviceIfNeeded(ModuleOp module) {
     // Early exit if no main device generation is needed
-    if (!clOutputElf && !pendingMainDevice) {
+    if (!clOutputElf && pendingMainDevices.empty()) {
       LLVM_DEBUG(llvm::dbgs()
                  << "Skipping main device generation: not requested\n");
       return;
     }
 
     // Two mutually exclusive paths based on how the IR was processed
-    if (pendingMainDevice) {
+    if (!pendingMainDevices.empty()) {
       LLVM_DEBUG(llvm::dbgs()
                  << "Creating main device for multi-device func.func\n");
       createDeferredMainDeviceWrapperImpl(module);
@@ -6612,78 +6626,80 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // list from the runtime_sequences after all patterns (including
   // buffer-to-funcargs) have run.
   void createDeferredMainDeviceWrapperImpl(ModuleOp module) {
-    if (!pendingMainDevice)
+    if (pendingMainDevices.empty())
       return;
 
-    // A single AIE4 device is not wrapped either (see
+    // A single AIE4 device of a single func is not wrapped either (see
     // wrapExistingDevicesWithMainIfNeeded). Several devices still need the
     // wrapper to name them all, as on npu1 and npu2.
-    if (isa<AIE::BaseNPU3TargetModel>(
-            AIE::getTargetModel(pendingMainDevice->deviceType)) &&
-        pendingMainDevice->deviceNames.size() == 1) {
+    const PendingMainDevice &first = pendingMainDevices.front();
+    if (pendingMainDevices.size() == 1 &&
+        isa<AIE::BaseNPU3TargetModel>(AIE::getTargetModel(first.deviceType)) &&
+        first.deviceNames.size() == 1) {
       if (AIE::DeviceOp device =
-              getDeviceByName(module, pendingMainDevice->deviceNames[0])) {
+              getDeviceByName(module, first.deviceNames[0])) {
         OpBuilder b(module.getContext());
         device->setAttr(SymbolTable::getSymbolAttrName(),
                         b.getStringAttr("main"));
-        StringRef seqName = pendingMainDevice->sequenceNames[0];
+        StringRef seqName = first.sequenceNames[0];
         device.walk([&](AIE::RuntimeSequenceOp s) {
           if (s.getSymName() == seqName)
             s->setAttr(SymbolTable::getSymbolAttrName(),
-                       b.getStringAttr(pendingMainDevice->mainSeqName));
+                       b.getStringAttr(first.mainSeqName));
         });
       }
-      pendingMainDevice = std::nullopt;
+      pendingMainDevices.clear();
       return;
     }
 
-    // Build DeviceSequenceInfo by reading the FINAL argument list from each
-    // device's runtime_sequence. This is done AFTER ControlFuncConversion
-    // has converted func.func to runtime_sequence AND after
-    // buffer-to-funcargs has added output memrefs to the argument list.
-    SmallVector<DeviceSequenceInfo> deviceSequences;
+    // One runtime_sequence of the main device per func, named after it: the
+    // ELF's kernel "main" has an instance per func, dispatched on its own in
+    // one hw_context.
+    for (const PendingMainDevice &pending : pendingMainDevices) {
+      // Build DeviceSequenceInfo by reading the FINAL argument list from each
+      // device's runtime_sequence. This is done AFTER ControlFuncConversion
+      // has converted func.func to runtime_sequence AND after
+      // buffer-to-funcargs has added output memrefs to the argument list.
+      SmallVector<DeviceSequenceInfo> deviceSequences;
 
-    for (unsigned i = 0; i < pendingMainDevice->deviceNames.size(); ++i) {
-      StringRef deviceName = pendingMainDevice->deviceNames[i];
-      StringRef sequenceName = pendingMainDevice->sequenceNames[i];
+      for (unsigned i = 0; i < pending.deviceNames.size(); ++i) {
+        StringRef deviceName = pending.deviceNames[i];
+        StringRef sequenceName = pending.sequenceNames[i];
 
-      AIE::DeviceOp device = getDeviceByName(module, deviceName);
-      if (!device)
-        continue;
+        AIE::DeviceOp device = getDeviceByName(module, deviceName);
+        if (!device)
+          continue;
 
-      // Find the runtime_sequence with the expected name
-      AIE::RuntimeSequenceOp seq = nullptr;
-      device.walk([&](AIE::RuntimeSequenceOp s) {
-        if (s.getSymName() == sequenceName)
-          seq = s;
-      });
+        // Find the runtime_sequence with the expected name
+        AIE::RuntimeSequenceOp seq = nullptr;
+        device.walk([&](AIE::RuntimeSequenceOp s) {
+          if (s.getSymName() == sequenceName)
+            seq = s;
+        });
 
-      if (!seq)
-        continue;
+        if (!seq)
+          continue;
 
-      DeviceSequenceInfo devInfo;
-      devInfo.deviceName = deviceName.str();
-      devInfo.sequenceName = sequenceName.str();
+        DeviceSequenceInfo devInfo;
+        devInfo.deviceName = deviceName.str();
+        devInfo.sequenceName = sequenceName.str();
 
-      // Read the FINAL argument list from the runtime_sequence
-      for (auto arg : seq.getBody().getArguments()) {
-        devInfo.argTypes.push_back(arg.getType());
-        devInfo.argLocs.push_back(arg.getLoc());
+        // Read the FINAL argument list from the runtime_sequence
+        for (auto arg : seq.getBody().getArguments()) {
+          devInfo.argTypes.push_back(arg.getType());
+          devInfo.argLocs.push_back(arg.getLoc());
+        }
+
+        deviceSequences.push_back(devInfo);
       }
 
-      deviceSequences.push_back(devInfo);
+      if (deviceSequences.empty())
+        continue;
+
+      createMainDeviceWrapper(module, pending.loc, pending.deviceType,
+                              pending.mainSeqName, deviceSequences);
     }
-
-    if (deviceSequences.empty())
-      return;
-
-    // Create the main device wrapper with the correct (final) argument types
-    createMainDeviceWrapper(module, pendingMainDevice->loc,
-                            pendingMainDevice->deviceType,
-                            pendingMainDevice->mainSeqName, deviceSequences);
-
-    // Clear the pending request
-    pendingMainDevice = std::nullopt;
+    pendingMainDevices.clear();
   }
 
   // Clone each device that is reset after a launch, without its runtime

@@ -70,9 +70,9 @@ An access pattern is lowered to one or more buffer descriptors (BDs) of the DMA 
     It does not pass. Each block is copied without transposition to the mirrored block position, so <code>b</code> holds the four blocks of <code>a</code> with the two off-diagonal blocks exchanged, each block in its original orientation.
     </details>
 
-3. The design uses a 2×2 herd. Change `shape=(2, 2)` to `shape=(2, 1)`, print the IR and run the design. How are the four blocks handled?
+3. The design uses a 2×2 herd. Change `shape=(2, 2)` to `shape=(1, 1)`, print the IR and run the design. How are the four blocks handled?
     <details><summary>Answer</summary>
-    The herd is 2×1, and its body is enclosed in an <code>scf.for</code> loop of two iterations: the second dimension of the logical grid is strip-mined onto the cores. Each core transposes two blocks in sequence, and the DMA offsets are computed from the core coordinate and the loop index.
+    The herd is 1×1, and its body is enclosed in two nested <code>scf.for</code> loops of two iterations each: the 2×2 logical grid is strip-mined onto one core, which transposes the four blocks in sequence. The DMA offsets are computed from the loop indices.
     </details>
 
 -----

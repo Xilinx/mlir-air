@@ -108,6 +108,10 @@ class NpuPrefill(Qwen3Q4nxPrefill):
         """
         if not getattr(self._weights, "_prefill_weights_preloaded", False):
             raise ValueError("Prefill weights must be uploaded before sharing")
+        # On the whole-layer bfp16 kernel the layer packs its weights into its
+        # own buffers: there are no per-projection BOs to share.
+        if "gate_L0" not in self.cache._cached_bos:
+            return
         for layer, weights in enumerate(self._weights.layers):
             for kernel, field in (
                 ("gate", "w_gate"),
