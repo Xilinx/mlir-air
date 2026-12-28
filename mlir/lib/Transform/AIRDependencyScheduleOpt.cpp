@@ -12486,7 +12486,8 @@ static bool channelOpsTouchDisjointElements(ArrayRef<air::ChannelInterface> ops,
         return false;
       if (fa->coefficients.empty())
         continue;
-      auto [iv, coefficient] = *fa->coefficients.begin();
+      Value iv = fa->coefficients.begin()->first;
+      int64_t coefficient = fa->coefficients.begin()->second;
       int64_t lo = std::numeric_limits<int64_t>::max();
       int64_t hi = std::numeric_limits<int64_t>::min();
       for (air::ChannelInterface c : ops) {
