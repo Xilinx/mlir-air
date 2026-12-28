@@ -4596,8 +4596,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // A loop body cloned whole must be in order: a use the hoists above put
     // ahead of its definition would keep the first trip's value.
     repairDominance(module);
-    if (clUnrollFeedLoops)
+    if (clUnrollFeedLoops) {
       protectLoopFeedDescriptors(module);
+      awaitBeforeLoops(module);
+    }
     if (clMergeContiguousFeeds)
       mergeContiguousFeeds(module);
     releaseAwaitedTasks(module);
@@ -6218,6 +6220,98 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       }
       OpBuilder after(await->getBlock(), std::next(await->getIterator()));
       AIEX::DMAFreeTaskOp::create(after, await.getLoc(), task);
+    });
+  }
+
+  // A loop left rolled among unrolled trips (protectLoopFeedDescriptors)
+  // awaits its own tasks on a channel, taking that channel's tokens in turn:
+  // a task of the same block started before it on that channel, with a
+  // token, not awaited by then, has its token taken by the loop's first
+  // await, and the loop frees and reconfigures a descriptor still moving
+  // data. Such a task is awaited before the loop. (Unrolled, a trip's last
+  // tasks come right before the next trip's loop, after the ordering above
+  // has run.)
+  void awaitBeforeLoops(ModuleOp module) {
+    module.walk([&](AIE::RuntimeSequenceOp seq) {
+      SmallVector<Block *> blocks;
+      seq.getBody().walk([&](Block *b) { blocks.push_back(b); });
+      for (Block *blk : blocks) {
+        using ChannelKey = std::pair<int64_t, StringRef>;
+        auto channelOf = [](AIEX::DMAConfigureTaskForOp cfg) -> ChannelKey {
+          if (auto hw = shimChannelOf(cfg))
+            return {*hw, StringRef()};
+          return {-1, cfg.getAlloc().getLeafReference().getValue()};
+        };
+        auto cfgOf = [](Value task) {
+          return task.getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+        };
+        llvm::MapVector<ChannelKey, SmallVector<AIEX::DMAConfigureTaskForOp>>
+            open;
+        auto close = [&](AIEX::DMAConfigureTaskForOp cfg) {
+          if (cfg)
+            llvm::erase(open[channelOf(cfg)], cfg);
+        };
+        // (by hand: the awaits erased below come after the current op)
+        for (Operation *op = blk->empty() ? nullptr : &blk->front(); op;
+             op = op->getNextNode()) {
+          Operation &o = *op;
+          if (auto start = dyn_cast<AIEX::DMAStartTaskOp>(&o)) {
+            auto cfg = cfgOf(start.getTask());
+            if (cfg && cfg->getBlock() == blk && cfg.getIssueToken())
+              open[channelOf(cfg)].push_back(cfg);
+            continue;
+          }
+          if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(&o)) {
+            close(cfgOf(aw.getTask()));
+            continue;
+          }
+          if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(&o)) {
+            close(cfgOf(fr.getTask()));
+            continue;
+          }
+          // (a task released in a branch, on any path, is taken as released:
+          // awaiting it again before a loop could wait on a token taken)
+          auto closeInside = [&](Operation &region) {
+            region.walk([&](Operation *n) {
+              if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
+                close(cfgOf(aw.getTask()));
+              else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(n))
+                close(cfgOf(fr.getTask()));
+            });
+          };
+          if (!isa<scf::ForOp>(o)) {
+            if (o.getNumRegions())
+              closeInside(o);
+            continue;
+          }
+          // The channels the loop awaits tasks of its own on.
+          llvm::SmallSetVector<ChannelKey, 4> awaited;
+          o.walk([&](AIEX::DMAAwaitTaskOp aw) {
+            auto cfg = cfgOf(aw.getTask());
+            if (cfg && o.isAncestor(cfg))
+              awaited.insert(channelOf(cfg));
+          });
+          OpBuilder before(&o);
+          for (const ChannelKey &ch : awaited) {
+            for (auto older : open[ch]) {
+              AIEX::DMAAwaitTaskOp::create(before, o.getLoc(),
+                                           older.getResult());
+              // (its later awaits, now second ones, go: in this block or in
+              // an op of it from the loop on)
+              for (Operation *u :
+                   llvm::make_early_inc_range(older.getResult().getUsers())) {
+                Operation *at = blk->findAncestorOpInBlock(*u);
+                if (isa<AIEX::DMAAwaitTaskOp>(u) && at &&
+                    (at == &o || o.isBeforeInBlock(at)))
+                  u->erase();
+              }
+            }
+            open[ch].clear();
+          }
+          // (tasks of this block released inside the loop: no longer open)
+          closeInside(o);
+        }
+      }
     });
   }
 
