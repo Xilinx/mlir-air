@@ -8839,15 +8839,17 @@ public:
     return false;
   }
 
-  /// If `op` is the get or the put of an L1 buffer the core relays, the two
-  /// ops: the buffer is a whole allocation filled by one channel get and sent
-  /// once by one channel put later in the same block, both through this tile's
-  /// DMA. Between the two the core may read and write it: every other use,
-  /// besides its dealloc, lies between them in that block, as do the uses of
-  /// the views and pointers made from it. Every other buffer the core moves on
-  /// either channel must be such a relay too, as a channel's buffers may share
-  /// one counting lock pair.
-  std::optional<std::pair<Operation *, Operation *>>
+  /// If `op` is a get or a put of an L1 buffer the core relays, the buffer's
+  /// gets and puts in program order. The buffer is a whole allocation that the
+  /// core fills by a channel get and sends by a channel put later in the same
+  /// block, both through this tile's DMA, one or more times: in that block its
+  /// gets and puts alternate, starting with a get and ending with a put. Each
+  /// get-put pair is one hold of the buffer, in which the core may read and
+  /// write it: every other use, besides its dealloc, lies inside a hold, as do
+  /// the uses of the views and pointers made from it. Every other buffer the
+  /// core moves on the same channels must be such a relay too, as a channel's
+  /// buffers may share one counting lock pair.
+  std::optional<SmallVector<Operation *>>
   findL1Relay(Operation *op, air::TileDMAAllocator &tileDmaAlloc,
               AIE::TileOp tile, bool wholeChannels = true) {
     if (!isa<air::ChannelGetOp, air::ChannelPutOp>(op))
@@ -8855,33 +8857,37 @@ public:
     Value buf = cast<air::ChannelInterface>(op).getMemref();
     if (!isa_and_present<memref::AllocOp, AIE::BufferOp>(buf.getDefiningOp()))
       return std::nullopt;
-    air::ChannelGetOp get;
-    air::ChannelPutOp put;
+    SmallVector<Operation *> ends;
     for (Operation *user : buf.getUsers()) {
       if (isa<memref::DeallocOp>(user))
         continue;
-      if (auto g = dyn_cast<air::ChannelGetOp>(user);
-          g && !get && g.getMemref() == buf) {
-        get = g;
-        continue;
-      }
-      if (auto p = dyn_cast<air::ChannelPutOp>(user);
-          p && !put && p.getMemref() == buf) {
-        put = p;
+      if (isa<air::ChannelGetOp, air::ChannelPutOp>(user) &&
+          cast<air::ChannelInterface>(user).getMemref() == buf) {
+        if (!llvm::is_contained(ends, user))
+          ends.push_back(user);
         continue;
       }
       if (isa<air::MemcpyInterface>(user))
         return std::nullopt;
     }
-    if (!get || !put || get->getBlock() != put->getBlock() ||
-        !get->isBeforeInBlock(put))
+    if (ends.empty())
       return std::nullopt;
+    Block *block = ends.front()->getBlock();
+    if (llvm::any_of(ends,
+                     [&](Operation *e) { return e->getBlock() != block; }))
+      return std::nullopt;
+    llvm::sort(
+        ends, [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+    if (ends.size() % 2)
+      return std::nullopt;
+    for (auto [i, e] : llvm::enumerate(ends))
+      if (isa<air::ChannelGetOp>(e) != (i % 2 == 0))
+        return std::nullopt;
     // The core's own accesses, and anything made from the buffer, stay within
-    // the hold the relay's locks give it: from the get to the put. The views
-    // of the buffer and the pointers into it are followed; one that leaves
-    // them (stored, made an integer, put in an aggregate, forwarded through
-    // a region) cannot be, and the buffer is then not a relay.
-    Block *block = get->getBlock();
+    // the holds the relay's locks give it: from a get to the following put.
+    // The views of the buffer and the pointers into it are followed; one that
+    // leaves them (stored, made an integer, put in an aggregate, forwarded
+    // through a region) cannot be, and the buffer is then not a relay.
     SetVector<Value> views;
     views.insert(buf);
     for (unsigned i = 0; i < views.size(); i++)
@@ -8900,25 +8906,26 @@ public:
     BufferPointers pointers = collectBufferPointers(views.getArrayRef());
     if (pointers.escapes)
       return std::nullopt;
-    auto inWindow = [&](Operation *user) {
-      if (user == get.getOperation() || user == put.getOperation() ||
-          isa<memref::DeallocOp>(user))
+    auto inHold = [&](Operation *user) {
+      if (llvm::is_contained(ends, user) || isa<memref::DeallocOp>(user))
         return true;
       Operation *at = block->findAncestorOpInBlock(*user);
-      return at && get->isBeforeInBlock(at) && at->isBeforeInBlock(put);
+      if (!at)
+        return false;
+      for (unsigned i = 0; i < ends.size(); i += 2)
+        if (ends[i]->isBeforeInBlock(at) && at->isBeforeInBlock(ends[i + 1]))
+          return true;
+      return false;
     };
     SmallVector<Value> followed(views.begin(), views.end());
     llvm::append_range(followed, pointers.pointers);
     for (Value v : followed)
       for (Operation *user : v.getUsers()) {
-        if (isa<air::MemcpyInterface>(user) && user != get.getOperation() &&
-            user != put.getOperation())
+        if (isa<air::MemcpyInterface>(user) && !llvm::is_contained(ends, user))
           return std::nullopt;
-        if (!inWindow(user))
+        if (!inHold(user))
           return std::nullopt;
       }
-    if (air::getRefeedCount(cast<air::ChannelInterface>(*put)) > 1)
-      return std::nullopt;
     auto onTileDma = [&](Operation *o) {
       for (auto *allocs :
            {&tileDmaAlloc.mm2s_allocs, &tileDmaAlloc.s2mm_allocs})
@@ -8927,19 +8934,39 @@ public:
             return true;
       return false;
     };
-    if (!onTileDma(get) || !onTileDma(put))
-      return std::nullopt;
+    // The gets of one buffer take turns on its locks in program order only if
+    // one DMA channel serves them all, in its BD order; so do the puts.
+    std::optional<AIE::DMAChannel> getChannel, putChannel;
+    for (Operation *e : ends) {
+      bool isPut = isa<air::ChannelPutOp>(e);
+      if (isPut && air::getRefeedCount(cast<air::ChannelInterface>(e)) > 1)
+        return std::nullopt;
+      if (!onTileDma(e))
+        return std::nullopt;
+      auto memcpy = cast<air::MemcpyInterface>(e);
+      auto alloc = tileDmaAlloc.lookupDMAAllocation(tile, memcpy);
+      if (failed(alloc))
+        return std::nullopt;
+      std::optional<AIE::DMAChannel> &seen = isPut ? putChannel : getChannel;
+      AIE::DMAChannel channel = alloc->dma_channel;
+      if (seen && (seen->direction != channel.direction ||
+                   seen->channel != channel.channel))
+        return std::nullopt;
+      seen = channel;
+    }
     if (wholeChannels) {
       auto core = op->getParentOfType<AIE::CoreOp>();
       if (!core)
         return std::nullopt;
+      llvm::SmallSet<StringRef, 2> channels;
+      for (Operation *e : ends)
+        channels.insert(cast<air::ChannelInterface>(e).getChanName());
       bool allRelays = true;
       core->walk([&](Operation *other) {
         auto chan = dyn_cast<air::ChannelInterface>(other);
         if (!chan || !isa<air::ChannelGetOp, air::ChannelPutOp>(other))
           return;
-        if (chan.getChanName() != get.getChanName() &&
-            chan.getChanName() != put.getChanName())
+        if (!channels.contains(chan.getChanName()))
           return;
         if (!findL1Relay(other, tileDmaAlloc, tile, /*wholeChannels=*/false))
           allRelays = false;
@@ -8947,7 +8974,7 @@ public:
       if (!allRelays)
         return std::nullopt;
     }
-    return std::make_pair(get.getOperation(), put.getOperation());
+    return ends;
   }
 
   /// Whether `op` is a channel get and every get on its channel in the same
@@ -9225,9 +9252,10 @@ public:
     // getLockForDMA in generateDmaBdProgram.
     //
     // An L1 buffer the core only relays (a get fills it, a later put sends
-    // it, nothing else here touches it) is chained through three locks: the
-    // S2MM takes "empty" and gives "full", the core takes "full" at the get
-    // and gives "ready" at the put, the MM2S takes "ready" and gives "empty".
+    // it, nothing else here touches it; possibly several times in a row) is
+    // chained through three locks: the S2MM takes "empty" and gives "full",
+    // the core takes "full" at a get and gives "ready" at the following put,
+    // the MM2S takes "ready" and gives "empty".
     // So the S2MM refills the buffer only after the MM2S has sent it. With a
     // lock pair per direction, the core would give the S2MM's lock back at
     // the put, before the MM2S has read the buffer. The DMA BDs pick up the
@@ -9239,22 +9267,22 @@ public:
       std::string name = bufferOp->getSymName()->str();
       std::string empty = name + "_prod_lock", full = name + "_cons_lock",
                   ready = name + "_send_lock";
-      if (!relay->first->hasAttr("air.shared_prod_lock")) {
+      if (!relay->front()->hasAttr("air.shared_prod_lock")) {
         air::allocateLockOp(device, tile, /*init=*/1, -1,
                             StringAttr::get(ctx, empty));
         air::allocateLockOp(device, tile, /*init=*/0, -1,
                             StringAttr::get(ctx, full));
         air::allocateLockOp(device, tile, /*init=*/0, -1,
                             StringAttr::get(ctx, ready));
-        for (auto [op, cons] : {std::make_pair(relay->first, full),
-                                std::make_pair(relay->second, ready)}) {
+        for (Operation *op : *relay) {
           op->setAttr("air.shared_prod_lock",
                       FlatSymbolRefAttr::get(ctx, empty));
           op->setAttr("air.shared_cons_lock",
-                      FlatSymbolRefAttr::get(ctx, cons));
+                      FlatSymbolRefAttr::get(
+                          ctx, isa<air::ChannelGetOp>(op) ? full : ready));
         }
       }
-      bool isGet = memcpyOpIf.getOperation() == relay->first;
+      bool isGet = isa<air::ChannelGetOp>(memcpyOpIf.getOperation());
       auto lock =
           air::lookupBySymName<AIE::LockOp>(device, isGet ? full : ready);
       if (isGet)
