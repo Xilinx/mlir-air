@@ -254,6 +254,11 @@ jobs:
           printf '{\n  "llvm-version": "%s",\n  "mlir-aie-version": "%s"\n}\n' \
             "$LLVM_VER" "$AIE_VER" > docs/build_info.json
 
+      # docs/programming_guide is a gitignored symlink to the repo-root
+      # programming_guide/, whose pages the nav in mkdocs.yml lists.
+      - name: Link programming_guide into docs tree
+        run: ln -s ../programming_guide docs/programming_guide
+
       - name: Install MkDocs
         run: pip install -r docs/requirements-mkdocs.txt
 

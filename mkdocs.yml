@@ -30,6 +30,14 @@ exclude_docs: |
   /building.md
   /running.md
   /testing.md
+  # programming_guide/ is linked in as docs/programming_guide; only its
+  # README.md pages are published, not its designs, kernels and build files.
+  /programming_guide/**/*.py
+  /programming_guide/**/*.cc
+  /programming_guide/**/*.lit
+  /programming_guide/**/*.in
+  /programming_guide/**/Makefile
+  /programming_guide/**/CMakeLists.txt
 
 # Source links (to repo files) and generated pages are handled at build time;
 # don't fail the build on links MkDocs can't resolve statically.
@@ -84,6 +92,11 @@ extra:
 plugins:
   - search
 
+# Rewrites the links of the programming guide's pages for the site; see the
+# file for the rules.
+hooks:
+  - utils/mkdocs_programming_guide.py
+
 markdown_extensions:
   - admonition
   - pymdownx.details
@@ -110,11 +123,30 @@ nav:
     - Ryzen AI (Linux): buildingRyzenLin.md
     - Ryzen AI (Windows): buildingRyzenWin.md
     - GPU (Linux): buildingGPU.md
+  # Each guide page opens with a license comment, which stops MkDocs taking the
+  # page title from its first heading, so every entry is labelled.
   - Programming Guide:
-    - programming_guide.md
-    - Compute Model: AIRComputeModel.md
-    - Async Concurrency: AIRAsyncConcurrency.md
-    - GEMM Case Study: GEMMCaseStudy.md
+    - Overview: programming_guide/README.md
+    - "Section 0 - Getting Set Up": programming_guide/section-0/README.md
+    - "Section 1 - The AIR Hierarchy": programming_guide/section-1/README.md
+    - "Section 2 - Data Movement":
+      - "Section 2 - Data Movement": programming_guide/section-2/README.md
+      - "2a - DMA Transfers and Access Patterns": programming_guide/section-2/section-2a/README.md
+      - "2b - Staging through L2": programming_guide/section-2/section-2b/README.md
+      - "2c - Channels": programming_guide/section-2/section-2c/README.md
+      - "2d - Dataflow between Herds": programming_guide/section-2/section-2d/README.md
+    - "Section 3 - A Complete Design": programming_guide/section-3/README.md
+    - "Section 4 - Performance":
+      - "Section 4 - Performance": programming_guide/section-4/README.md
+      - "4a - Measuring Latency and Vectorizing": programming_guide/section-4/section-4a/README.md
+      - "4b - External C++ Kernels": programming_guide/section-4/section-4b/README.md
+      - "4c - Hardware Traces": programming_guide/section-4/section-4c/README.md
+    - "Section 5 - The Compilation Pipeline": programming_guide/section-5/README.md
+    - "Section 6 - Example Designs": programming_guide/section-6/README.md
+    - Reference:
+      - Compute Model: AIRComputeModel.md
+      - Async Concurrency: AIRAsyncConcurrency.md
+      - GEMM Case Study: GEMMCaseStudy.md
   - Programming Examples: programming_examples/index.md
   - LLMs on NPU:
     # Labelled, like every other entry here. generate_readme.py leads the page

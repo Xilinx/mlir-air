@@ -39,6 +39,12 @@ substantially more accessible.
 <span class="air-card-desc">Build from source and run designs on Ryzen AI or Versal.</span>
 </a>
 
+<a class="air-card" href="programming_guide/">
+<span class="air-card-icon">📘</span>
+<span class="air-card-title">Programming Guide</span>
+<span class="air-card-desc">A step-by-step introduction, with designs that run on the NPU.</span>
+</a>
+
 <a class="air-card" href="programming_examples/">
 <span class="air-card-icon">📊</span>
 <span class="air-card-title">Operator Dashboard</span>
