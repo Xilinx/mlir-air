@@ -142,7 +142,7 @@ switches between the two hardware contexts cost more than the kernel saves
 there.
 
 The routed experts on the experts device against the Q4_K experts kernel
-(`shared/fused_prefill/moe_experts.py`, 256-row jobs) they replaced,
+(#2829: 256-row jobs on one air.api kernel) they replaced,
 `prefill.py --resident`, Strix Halo, interleaved, 2 rounds: 300 tokens
 0.737-0.740 s against 0.877-0.883 s, 1024 tokens 1.306-1.309 s against
 1.365-1.373 s, 2048 tokens 1.611-1.632 s against 1.656-1.659 s.
