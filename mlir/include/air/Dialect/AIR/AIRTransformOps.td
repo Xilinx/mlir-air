@@ -712,6 +712,13 @@ def ReuseHerdAllocsOp : Op<Transform_Dialect, "air.reuse_herd_allocs",
     overwritten by one channel while data from the other is still in use.
     Allocations used by channel ops are not changed.
 
+    With `across_sources`, buffers filled from different sources are
+    grouped too. This is for a caller that has every fill of the shared
+    buffer go through one channel in program order (as aircc's
+    `--fuse-sequential-loops` does for loops one after another, each
+    filling its own buffer from its own source): one channel cannot
+    overwrite what another filled.
+
     Allocations that carry the attribute named by `keep` are not changed.
     This is for buffers whose contents persist from one execution of the
     herd body to the next, which the uses within one execution do not show.
@@ -720,9 +727,11 @@ def ReuseHerdAllocsOp : Op<Transform_Dialect, "air.reuse_herd_allocs",
   }];
 
   let arguments = (ins TransformHandleTypeInterface:$target,
-                   OptionalAttr<StrAttr>:$keep);
+                   OptionalAttr<StrAttr>:$keep,
+                   UnitAttr:$across_sources);
   let results = (outs TransformHandleTypeInterface:$result);
-  let assemblyFormat = "$target (`keep` `=` $keep^)? attr-dict `:` "
+  let assemblyFormat = "$target (`keep` `=` $keep^)? "
+                       "(`across_sources` $across_sources^)? attr-dict `:` "
                        "functional-type(operands, results)";
 }
 

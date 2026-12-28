@@ -4286,7 +4286,7 @@ static bool eraseDeallocs(RewriterBase &rewriter, memref::AllocOp alloc) {
 static LogicalResult reuseHerdAllocs(RewriterBase &rewriter,
                                      xilinx::air::HerdOp herd,
                                      std::optional<StringRef> keep,
-                                     std::string &why) {
+                                     bool acrossSources, std::string &why) {
   SmallVector<HerdAlloc> allocs;
   herd.walk([&](memref::AllocOp alloc) {
     MemRefType t = alloc.getType();
@@ -4298,7 +4298,10 @@ static LogicalResult reuseHerdAllocs(RewriterBase &rewriter,
     if (std::optional<HerdAlloc> h = herdAlloc(alloc, herd))
       allocs.push_back(*h);
   });
-  auto sameSources = [](ArrayRef<Value> a, ArrayRef<Value> b) {
+  auto sameSources = [&](ArrayRef<Value> a, ArrayRef<Value> b) {
+    // (filled through one channel in program order: any sources)
+    if (acrossSources)
+      return a.empty() == b.empty();
     return a.size() == b.size() &&
            llvm::all_of(a, [&](Value v) { return llvm::is_contained(b, v); });
   };
@@ -4368,7 +4371,7 @@ transform::ReuseHerdAllocsOp::apply(transform::TransformRewriter &rewriter,
     if (!herd)
       return emitDefiniteFailure() << "target must be an air.herd";
     std::string why;
-    if (failed(reuseHerdAllocs(rewriter, herd, keep, why)))
+    if (failed(reuseHerdAllocs(rewriter, herd, keep, getAcrossSources(), why)))
       return emitDefiniteFailure() << why;
     targets.push_back(op);
   }

@@ -141,6 +141,54 @@ module attributes {transform.with_named_sequence} {
 
 // -----
 
+// The same buffers with `across_sources`: the one filled from %i1 is shared
+// with those filled from %i0 (the caller has each buffer filled through one
+// channel in program order). The sent and the kept buffers are still not.
+
+// CHECK-LABEL: func.func @dma_across_sources
+// CHECK: air.herd
+// CHECK-COUNT-3: memref.alloc()
+// CHECK-NOT: memref.alloc()
+func.func @dma_across_sources(%in0: memref<64xf32>, %in1: memref<64xf32>, %out: memref<64xf32>) {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) args(%i0=%in0, %i1=%in1, %o=%out) : memref<64xf32>, memref<64xf32>, memref<64xf32> {
+    %c0 = arith.constant 0 : index
+    %c1_h = arith.constant 1 : index
+    %c16 = arith.constant 16 : index
+    %f = arith.constant 1.0 : f32
+    %a = memref.alloc() : memref<16xf32, 2 : i32>
+    air.dma_memcpy_nd (%a[] [] [], %i0[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+    scf.for %i = %c0 to %c16 step %c1_h {
+      %v = memref.load %a[%i] : memref<16xf32, 2 : i32>
+    }
+    %c = memref.alloc() : memref<16xf32, 2 : i32>
+    air.dma_memcpy_nd (%c[] [] [], %i1[%c0] [%c16] [%c1_h]) : (memref<16xf32, 2 : i32>, memref<64xf32>)
+    scf.for %i = %c0 to %c16 step %c1_h {
+      %v = memref.load %c[%i] : memref<16xf32, 2 : i32>
+    }
+    %d = memref.alloc() : memref<16xf32, 2 : i32>
+    scf.for %i = %c0 to %c16 step %c1_h {
+      memref.store %f, %d[%i] : memref<16xf32, 2 : i32>
+    }
+    air.dma_memcpy_nd (%o[%c0] [%c16] [%c1_h], %d[] [] []) : (memref<64xf32>, memref<16xf32, 2 : i32>)
+    %e = memref.alloc() {state} : memref<16xf32, 2 : i32>
+    scf.for %i = %c0 to %c16 step %c1_h {
+      memref.store %f, %e[%i] : memref<16xf32, 2 : i32>
+    }
+  }
+  return
+}
+
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op {transform.readonly}) {
+    %h = transform.structured.match ops{["air.herd"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    %r = transform.air.reuse_herd_allocs %h keep = "state" across_sources : (!transform.any_op) -> !transform.any_op
+    transform.yield
+  }
+}
+
+// -----
+
 // Two views of the same argument, passed as separate herd operands, count as
 // two sources, so the buffers they fill are not shared.
 
