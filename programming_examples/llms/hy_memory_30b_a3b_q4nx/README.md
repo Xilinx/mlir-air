@@ -12,8 +12,11 @@ example (whose attention and expert shapes this model shares) with the
 router kernel of its own.
 
 - **prefill**: the prompt in 128-row chunks on the shared fused prefill
-  device. Every projection and expert GEMM and the attention are ops of one
-  xclbin; the router, GLU, norms and RoPE run on the host.
+  device (the projections and the attention are ops of one xclbin), the
+  routed experts on the Q4_K experts kernel
+  (`shared/fused_prefill/moe_experts.py`: up | gate, SiLU GLU and down per
+  job of 256 rows of an expert, read in place from the prefill's copy of the
+  experts); the router, norms and RoPE run on the host.
 - **decode**: **one NPU dispatch per token for the 48 layers**, the router
   choosing and fetching each layer's experts on device, then a second dispatch
   for the Q8 LM head. The KV cache stays on the device across tokens.

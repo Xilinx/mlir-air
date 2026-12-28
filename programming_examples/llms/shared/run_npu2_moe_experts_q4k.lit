@@ -1,0 +1,15 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// The Q4_K MoE experts kernel against a float64 reference: 16 jobs of 256 rows at Hy-Memory-30B-A3B's /
+// Qwen3-Coder-30B-A3B's expert shapes, the experts laid out by hostops.q4k_prefill, two expert orders
+// (test_moe_experts_q4k.py).
+//
+// REQUIRES: ryzen_ai_npu2, peano
+//
+// RUN: mkdir -p test_moe_experts_q4k
+// RUN: cd test_moe_experts_q4k
+// RUN: %run_on_npu2% %PYTHON %S/test_moe_experts_q4k.py 0 16 | FileCheck %s
+// CHECK: experts {{.*}}: PASS
+// CHECK: experts {{.*}}: PASS
+// CHECK: PASS!

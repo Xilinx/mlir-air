@@ -70,19 +70,19 @@ Prefill (`prefill.py`, device spec `fused_spec.py`):
 
 | Computation | Where | Implementation |
 | --- | --- | --- |
-| q \| k \| v and o, experts' up \| gate and down | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`) |
+| q \| k \| v and o | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`) |
+| routed experts: up \| gate, SiLU GLU, down | NPU | the Q4_K experts kernel (`shared/fused_prefill/moe_experts.py`, `shared/builders/moe_experts_q4k.py`) |
 | causal attention, head dim 128 | NPU | `attn_bfp16`: query heads 0-15 with KV heads 0-1 on column 0, 16-31 with 2-3 on column 7 |
 | norms, residual adds, q/k norm, RoPE, K/V records | host | `hostops` (shared) |
-| router, expert GLU, the experts' weighted sum | host | torch, the Qwen3.6 example's `exp_glu_tile` |
+| router, the experts' weighted sum | host | torch, `hostops` |
 
-An expert's rows run in blocks of up to 256, the busiest experts first. A
-layer's blocks go in `MOE_GROUPS` (8) groups, each one up | gate dispatch, the
-GLU on the host and one down dispatch: the dispatch is the GEMM's "x" op
-(`shared/fused_prefill/device.py`), a launch repeated once per block, whose
-block count, blocks and experts are run-time arguments of the op's C++ TXN
-builder; each wave reads its block's A and C and its expert's part of the
-prefill's copy of the experts. The host's GLU of a group
-overlaps the device's up | gate of the next. After prefill the host writes the prompt's
+An expert's rows run in jobs of up to 256, the busiest experts first, 16 jobs
+per dispatch of the experts kernel; the expert of each job is a run-time
+argument. Its cores dequantize the prefill's copy of the experts (Q4_K blocks
+in the decode's WE order) on-core and run the bfp16 generated-assembly GEMM,
+the up | gate GEMM's epilogue writing SiLU(gate) * up straight into the down
+GEMM's A. The host gathers each job's rows into the kernel's bfp16 A and adds
+the weighted outputs back while the next dispatch runs. After prefill the host writes the prompt's
 K / V rows into the decode's cache, and the LM head takes the last row for the
 first token.
 

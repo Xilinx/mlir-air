@@ -249,6 +249,12 @@ void dq4k_bfp16(uint8_t *__restrict b0, uint8_t *__restrict b1,
   dq4k_pair<0>(b1, os);
   dq4k_pair<1>(b1, os);
 }
+
+// dq4k_bfp16 of a K step whose two packets are one buffer (b1 = b0 + 2560),
+// for a caller that receives them in one transfer
+void dq4k2_bfp16(uint8_t *__restrict b, uint8_t *__restrict out) {
+  dq4k_bfp16(b, b + 2560, out);
+}
 #endif
 
 } // extern "C"
