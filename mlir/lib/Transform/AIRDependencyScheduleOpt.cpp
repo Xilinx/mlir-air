@@ -9047,6 +9047,16 @@ private:
       for (air::ChannelInterface y : coreOps(chan_b)) {
         auto lx = x->getParentOfType<scf::ForOp>();
         auto ly = y->getParentOfType<scf::ForOp>();
+        // A lone transfer of a buffer and a loop's of the same buffer, one
+        // after the other in the herd's body (a block's output stored once,
+        // then each trip's of the next loop): phases of one buffer too.
+        if ((!lx || !ly) && (lx || ly) && x.getMemref() == y.getMemref()) {
+          Block *body = &x->getParentOfType<air::HerdOp>().getBody().front();
+          Operation *px = body->findAncestorOpInBlock(*x);
+          Operation *py = body->findAncestorOpInBlock(*y);
+          if (px && py && px != py)
+            return true;
+        }
         if (!lx || !ly || lx == ly)
           continue;
         if (lx->isAncestor(ly) || ly->isAncestor(lx))
