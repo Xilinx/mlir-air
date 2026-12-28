@@ -37,6 +37,18 @@ mlir::func::FuncOp declareExternalCallee(AIE::DeviceOp device, AIE::CoreOp core,
 mlir::func::CallOp matchCallToCallee(mlir::func::CallOp call,
                                      mlir::func::FuncOp fn);
 
+/// A DMA that sends a shared L1 buffer, the put not being in the cores' code
+/// (as air-to-aie-direct lowers a core's put): the cores that write the
+/// buffer hand it to the DMA as to a reader core, each taking `prod` before
+/// its writes and giving `cons` after them, and each of the DMA's BDs takes
+/// `count` of `cons` and gives as many of `prod`. `locked` is set when the
+/// cores' accesses take locks; `prod` and `cons` when they are these.
+struct SharedL1Dma {
+  bool locked = false;
+  AIE::LockOp prod, cons;
+  int64_t count = 0;
+};
+
 /// An L1 buffer, defined outside the cores `coreOps` and used in them, made
 /// one aie.buffer on a tile whose memory every one of them reaches; their
 /// accesses are ordered with locks on that tile. Fails, with an error on the
@@ -44,11 +56,12 @@ mlir::func::CallOp matchCallToCallee(mlir::func::CallOp call,
 /// the buffers made. With `owner`, the buffer goes on that tile (the cores'
 /// own, whose DMA moves it) or nowhere; `created` is set to the buffer.
 /// Without `warn`, a buffer only written or only read is not warned of.
-mlir::LogicalResult
-lowerSharedL1Buffer(mlir::Value memref,
-                    const llvm::SmallSet<AIE::CoreOp, 2> &coreOps, uint64_t &id,
-                    AIE::TileOp owner = nullptr,
-                    AIE::BufferOp *created = nullptr, bool warn = true);
+/// With `dma`, the owner's DMA moves the buffer though the cores' code does
+/// not say so (see SharedL1Dma).
+mlir::LogicalResult lowerSharedL1Buffer(
+    mlir::Value memref, const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
+    uint64_t &id, AIE::TileOp owner = nullptr, AIE::BufferOp *created = nullptr,
+    bool warn = true, SharedL1Dma *dma = nullptr);
 
 /// Clones `orig`, a function the module defines and `core` calls, into
 /// `device`, with the functions and globals it refers to.

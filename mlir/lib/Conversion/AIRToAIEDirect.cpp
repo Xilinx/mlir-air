@@ -6356,6 +6356,15 @@ std::string Lowering::emit() {
       return success();
     });
     uint64_t id = 0;
+    // (with its value, if nothing else uses it)
+    auto eraseUseLock = [](AIE::UseLockOp ul) {
+      Operation *v = ul.getValue().getDefiningOp();
+      ul.erase();
+      if (v && v->use_empty() && mlir::isPure(v))
+        v->erase();
+    };
+    // The locks of the rings whose BDs now take a shared buffer's.
+    llvm::SetVector<Value> ringLocksDropped;
     for (auto &[opnd, standIn] : sharedL1) {
       llvm::SmallSet<AIE::CoreOp, 2> users;
       for (Operation *u : standIn.getUsers())
@@ -6365,6 +6374,7 @@ std::string Lowering::emit() {
         continue;
       // (on the tile of the core whose DMA moves it, if one does)
       AIE::TileOp owner;
+      bool sends = false, fills = false;
       if (auto it = m.sharedDma.find(opnd); it != m.sharedDma.end()) {
         owner = tile(m.cores[it->second].col, m.cores[it->second].row);
         // (its core shares it, through its DMA if not in its code)
@@ -6372,16 +6382,70 @@ std::string Lowering::emit() {
           if (core.getTile() == owner.getResult())
             users.insert(core);
         });
+        for (Ring &r : m.rings)
+          if (r.core == it->second && llvm::is_contained(r.bufs, allocOf(opnd)))
+            (r.fill ? fills : sends) = true;
       }
       AIE::BufferOp made;
+      air::SharedL1Dma dma;
       if (failed(air::lowerSharedL1Buffer(standIn, users, id, owner, &made,
-                                          !quiet))) {
+                                          !quiet, sends ? &dma : nullptr))) {
         emitFailure = "shared L1 buffer: " + err;
         break;
       }
       // The DMA's BDs.
       if (owner)
         standIn.replaceAllUsesWith(made.getResult());
+      // A buffer the cores read or write that the owner's DMA moves: the
+      // cores' locks order their accesses among themselves only, so the DMA
+      // has to take part in them. One the cores write and the DMA sends, it
+      // reads as their reader would, all the writers' at a time; its ring's
+      // locks, which the owner's core takes only around its own writes, go.
+      if (fills && dma.locked) {
+        emitFailure = "shared L1 buffer the cores access that a core's DMA "
+                      "fills";
+        break;
+      }
+      if (sends && dma.locked) {
+        if (fills || !dma.prod) {
+          emitFailure = "shared L1 buffer a core's DMA sends that the cores "
+                        "do not only write";
+          break;
+        }
+        for (Operation *u : llvm::to_vector(made->getUsers())) {
+          if (!isa<AIE::DMABDOp>(u))
+            continue;
+          for (auto ul :
+               llvm::to_vector(u->getBlock()->getOps<AIE::UseLockOp>())) {
+            ringLocksDropped.insert(ul.getLock());
+            OpBuilder lb(ul);
+            bool acq = ul.getAction() != AIE::LockAction::Release;
+            AIE::UseLockOp::create(lb, ul.getLoc(), acq ? dma.cons : dma.prod,
+                                   ul.getAction(), dma.count);
+            eraseUseLock(ul);
+          }
+        }
+      }
+    }
+    // (only if no other BD takes them: a ring of the buffer and others)
+    for (Value l : ringLocksDropped) {
+      if (emitFailure)
+        break;
+      SmallVector<Operation *> coreUses;
+      for (Operation *u : l.getUsers()) {
+        if (!u->getParentOfType<AIE::CoreOp>()) {
+          emitFailure = "shared L1 buffer a core's DMA sends in turn with "
+                        "other buffers";
+          break;
+        }
+        coreUses.push_back(u);
+      }
+      if (emitFailure)
+        break;
+      for (Operation *u : coreUses)
+        eraseUseLock(cast<AIE::UseLockOp>(u));
+      if (l.use_empty())
+        l.getDefiningOp()->erase();
     }
     for (auto &[opnd, standIn] : sharedL1)
       if (standIn.use_empty())
