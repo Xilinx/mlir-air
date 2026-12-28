@@ -297,6 +297,7 @@
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @feed_then_drain: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @feeds_only: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @first_trip_waits: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @index_between: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @no_token_carried: inherited
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @not_in_order: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @other_trips: fragment
