@@ -121,10 +121,11 @@ def main():
             xf = np.asarray(x[j], np.float64)
             g, u = xf @ gw, xf @ uw
             ref = (g / (1 + np.exp(-g)) * u) @ dw
-            err = np.abs(got[j] - ref) / np.abs(ref).max()
+            # per row, against the row's largest output (bfp16 blocks share an exponent), as test_o_ffn_bfp16
+            err = np.abs(got[j] - ref) / np.abs(ref).max(axis=1, keepdims=True)
             good = (
                 bool(np.isfinite(got[j]).all())
-                and err.max() < 0.06
+                and err.max() < 0.1
                 and err.mean() < 0.006
             )
             ok &= good

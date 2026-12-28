@@ -101,8 +101,10 @@ class ExpertsQ4K:
         import pyxrt as xrt
         from air.backend.xrt import _check_run_state
 
-        if self.backend.kernel is None:  # suspended
-            self.backend.load(self.art)
+        # suspended: reload, in the build directory (the artifact's paths are relative to it)
+        if self.backend.kernel is None:
+            with _cwd(self.dir):
+                self.backend.load(self.art)
         TO = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
         FROM = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
         zero = np.zeros(self.d, np.float32)
