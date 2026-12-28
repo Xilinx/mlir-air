@@ -257,9 +257,9 @@ func.func @func2() {
 // Vector transfer_read/write access to memref, L1 memref allocated globally.
 
 // CHECK-LABEL: func.func @func3
-// CHECK: memref.alloc() : memref<1x1x16x16x4x4xbf16, 2 : i32>
 // CHECK: air.herd @herd_0
 // CHECK: %[[CST0:.*]] = arith.constant 0 : index
+// CHECK: memref.alloc() : memref<1x1x16x16x4x4xbf16, 2 : i32>
 // CHECK: scf.for
 // CHECK: scf.for
 // CHECK: scf.for
@@ -335,11 +335,11 @@ func.func @func3() {
 // Vector transfer_read/write access to memref, L1 memref allocated globally. Alternative memref layout.
 
 // CHECK-LABEL: func.func @func4
-// CHECK: memref.alloc() : memref<1x1x16x16x4x4xf32, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x16x8x8x4xbf16, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x8x16x4x8xbf16, 2 : i32>
 // CHECK: air.herd @herd_0
 // CHECK: %[[CST0:.*]] = arith.constant 0 : index
+// CHECK: memref.alloc() : memref<1x1x16x16x4x4xf32, 2 : i32>
 // CHECK: scf.for
 // CHECK: scf.for
 // CHECK: scf.for
@@ -509,12 +509,12 @@ func.func @func5() {
 // Vectorization with linalg.generic.
 
 // CHECK-LABEL: func.func @func6
-// CHECK: memref.alloc() : memref<1x1x8x8x4x4xi32, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x8x4x8x4xi32, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x4x8x4x8xi32, 2 : i32>
 // CHECK: air.herd @herd_0
 // CHECK-DAG: %[[CST0:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[CSTINT0:.*]] = arith.constant 0 : i32
+// CHECK: memref.alloc() : memref<1x1x8x8x4x4xi32, 2 : i32>
 // CHECK: linalg.fill ins(%[[CSTINT0]] : i32) outs(%{{.*}} : memref<1x1x8x8x4x4xi32, 2 : i32>)
 // CHECK: scf.for
 // CHECK: scf.for

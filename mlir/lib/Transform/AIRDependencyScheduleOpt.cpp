@@ -10767,6 +10767,22 @@ struct ShrinkMemrefSizesByAccessPattern
         }))
       return failure();
 
+    // An L1 buffer allocated outside a herd is one buffer the herd's cores
+    // share. Shrunk to one core's accesses, it is a buffer per core: the
+    // alloc moves into the herd, which allocates one for each core, when the
+    // herd is its only user and runs once in its lifetime. Used by the same
+    // cores over time (a herd in a loop, or herds of one name and shape: the
+    // phases of one herd), each core keeps its own part in its own L1, so it
+    // is shrunk in place. Herds of other names would share it only through
+    // adjacent tiles' memory; it is left alone.
+    air::HerdOp sinkInto;
+    auto memrefTy = llvm::cast<BaseMemRefType>(memref.getType());
+    if (air::isL1(memrefTy) && !alloc->getParentOfType<air::HerdOp>()) {
+      sinkInto = getHerdToSinkInto(memref);
+      if (!sinkInto && !usedBySameCoresOnly(memref))
+        return failure();
+    }
+
     // Analyze data access pattern.
     SmallVector<int64_t> overall_access_bounds =
         air::getDataAccessShapeFromMemcpyOp(memref, users);
@@ -10842,6 +10858,10 @@ struct ShrinkMemrefSizesByAccessPattern
           llvm::cast<BaseMemRefType>(memref.getType()).getMemorySpace();
       auto newMemrefType = MemRefType::get(overall_access_bounds, elemType,
                                            nullptr, memorySpace);
+      if (sinkInto) {
+        sinkAllocIntoHerd(alloc, memref, sinkInto, newMemrefType, rewriter);
+        return success();
+      }
       if (auto execOp =
               dyn_cast_if_present<air::ExecuteOp>(alloc->getParentOp())) {
         rewriter.setInsertionPoint(execOp);
@@ -10974,6 +10994,173 @@ private:
         });
     }
     return false;
+  }
+
+  // The herd an L1 `memref` allocated outside it can move into: its only
+  // user, but for deallocs, in the block of the alloc (no loop between them,
+  // so the herd runs once while the buffer lives), and passed to it once.
+  static air::HerdOp getHerdToSinkInto(Value memref) {
+    Operation *allocOp = memref.getDefiningOp();
+    air::HerdOp herd;
+    for (OpOperand &use : memref.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<memref::DeallocOp>(user))
+        continue;
+      if (auto exec = dyn_cast<air::ExecuteOp>(user->getParentOp());
+          exec && isa<memref::DeallocOp>(user))
+        continue;
+      auto h = dyn_cast<air::HerdOp>(user);
+      if (!h || herd || h->getBlock() != allocOp->getBlock() ||
+          llvm::count(h.getKernelOperands(), memref) != 1)
+        return {};
+      herd = h;
+    }
+    if (!herd)
+      return {};
+    // A dealloc frees it after the herd, in the same block.
+    for (Operation *user : memref.getUsers()) {
+      if (user == herd.getOperation())
+        continue;
+      Operation *top =
+          isa<air::ExecuteOp>(user->getParentOp()) ? user->getParentOp() : user;
+      if (top->getBlock() != herd->getBlock() || !herd->isBeforeInBlock(top))
+        return {};
+    }
+    return herd;
+  }
+
+  // Whether the users of `memref`, but for deallocs, are herds that run on
+  // the same cores: one herd, or herds of one name and of equal constant
+  // sizes.
+  static bool usedBySameCoresOnly(Value memref) {
+    SmallVector<air::HerdOp> herds;
+    for (Operation *user : memref.getUsers()) {
+      if (isa<memref::DeallocOp>(user))
+        continue;
+      auto herd = dyn_cast<air::HerdOp>(user);
+      if (!herd)
+        return false;
+      herds.push_back(herd);
+    }
+    if (herds.empty())
+      return false;
+    auto sizes = [](air::HerdOp h) {
+      SmallVector<std::optional<int64_t>> v;
+      for (Value s : h.getSizeOperands())
+        v.push_back(getConstantIntValue(s));
+      return v;
+    };
+    auto first = herds.front();
+    return llvm::all_of(herds, [&](air::HerdOp h) {
+      if (h == first)
+        return true;
+      auto a = sizes(first), b = sizes(h);
+      return first.getSymName() && h.getSymName() &&
+             *first.getSymName() == *h.getSymName() && a == b &&
+             llvm::all_of(a, [](auto x) { return x.has_value(); });
+    });
+  }
+
+  // Moves the alloc of `memref` into `herd` as an alloc of `type`, which the
+  // herd's cores each get one of, and drops it from the herd's operands. The
+  // herd waits for what the alloc waited for instead; the dealloc goes to the
+  // end of the herd's body, after every op there.
+  static void sinkAllocIntoHerd(memref::AllocOp alloc, Value memref,
+                                air::HerdOp herd, MemRefType type,
+                                PatternRewriter &rewriter) {
+    auto exec = dyn_cast<air::ExecuteOp>(alloc->getParentOp());
+    Block &body = herd.getBody().front();
+    Location loc = alloc->getLoc();
+    auto tokenTy = air::AsyncTokenType::get(rewriter.getContext());
+
+    // The new alloc, at the start of the body.
+    rewriter.setInsertionPointToStart(&body);
+    Value newMemref;
+    air::ExecuteOp newExec;
+    if (exec) {
+      newExec =
+          air::ExecuteOp::create(rewriter, loc, tokenTy, type, ValueRange{});
+      Block *b = rewriter.createBlock(&newExec.getRegion());
+      rewriter.setInsertionPointToStart(b);
+      auto newAlloc = memref::AllocOp::create(rewriter, loc, type);
+      newAlloc->setAttr("air.shrinkage", rewriter.getBoolAttr(true));
+      air::ExecuteTerminatorOp::create(rewriter, loc, newAlloc.getResult());
+      newMemref = newExec->getResult(1);
+    } else {
+      auto newAlloc = memref::AllocOp::create(rewriter, loc, type);
+      newAlloc->setAttr("air.shrinkage", rewriter.getBoolAttr(true));
+      newMemref = newAlloc.getResult();
+    }
+
+    // The body's ops use it, and those that wait for nothing wait for it.
+    unsigned idx = llvm::find(herd.getKernelOperands(), memref) -
+                   herd.getKernelOperands().begin();
+    BlockArgument arg = herd.getKernelArgument(idx);
+    for (OpOperand &use : llvm::make_early_inc_range(arg.getUses()))
+      use.set(newMemref);
+    SmallVector<Value> bodyTokens;
+    bool syncUser = false;
+    for (Operation &op : body.without_terminator()) {
+      if (&op == newExec.getOperation())
+        continue;
+      auto async = dyn_cast<air::AsyncOpInterface>(op);
+      if (!async || !async.getAsyncToken()) {
+        // An op that runs in line, using the buffer.
+        syncUser |= op.walk([&](Operation *o) {
+                        return llvm::is_contained(o->getOperands(), newMemref)
+                                   ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+                      }).wasInterrupted();
+        continue;
+      }
+      if (newExec && async.getAsyncDependencies().empty())
+        air::addAsyncDependencyIfNew(&op, newExec.getAsyncToken());
+      bodyTokens.push_back(async.getAsyncToken());
+    }
+    // Ops that run in line start after a wait for the alloc.
+    if (newExec && syncUser) {
+      rewriter.setInsertionPointAfter(newExec);
+      air::WaitAllOp::create(rewriter, loc, Type(),
+                             ValueRange{newExec.getAsyncToken()});
+    }
+
+    // The dealloc, at the end of the body, after everything in it.
+    rewriter.setInsertionPoint(body.getTerminator());
+    if (newExec) {
+      auto deallocExec =
+          air::ExecuteOp::create(rewriter, loc, tokenTy, bodyTokens);
+      Block *b = rewriter.createBlock(&deallocExec.getRegion());
+      rewriter.setInsertionPointToStart(b);
+      memref::DeallocOp::create(rewriter, loc, newMemref);
+      air::ExecuteTerminatorOp::create(rewriter, loc);
+    } else {
+      memref::DeallocOp::create(rewriter, loc, newMemref);
+    }
+
+    // The herd no longer takes the outside buffer.
+    rewriter.modifyOpInPlace(herd, [&]() {
+      herd.getHerdOperandsMutable().erase(idx);
+      body.eraseArgument(arg.getArgNumber());
+    });
+
+    // The outside alloc and its deallocs go: what waited for them waits for
+    // what they waited for.
+    auto eraseWaitingFor = [&](Operation *op) {
+      auto async = dyn_cast<air::AsyncOpInterface>(op);
+      if (async && async.getAsyncToken()) {
+        rewriter.setInsertionPoint(op);
+        auto wa = air::WaitAllOp::create(rewriter, op->getLoc(), tokenTy,
+                                         async.getAsyncDependencies());
+        rewriter.replaceAllUsesWith(async.getAsyncToken(), wa.getAsyncToken());
+      }
+      rewriter.eraseOp(op);
+    };
+    for (Operation *user : llvm::make_early_inc_range(memref.getUsers())) {
+      auto top =
+          isa<air::ExecuteOp>(user->getParentOp()) ? user->getParentOp() : user;
+      eraseWaitingFor(top);
+    }
+    eraseWaitingFor(exec ? exec.getOperation() : alloc.getOperation());
   }
 
   LogicalResult getAllChanUsers(Value memref, SmallVector<Operation *> &users,

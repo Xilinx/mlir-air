@@ -85,8 +85,6 @@ FOLLOWED_BY = {"-air-fuse-channels": ["-air-enforce-channel-fifo-order"]}
 # Known `introduced` verdicts, by input: they are expected (and fail if they go away, as any
 # verdict does) instead of always failing. Each names why it is not fixed.
 KNOWN = {
-    "AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_subview_loop.mlir": "what a shrunk "
-    "buffer outside a herd means is not decided (formal/docs/SEMANTICS.md D46)",
     "AIRDmaToChannel/broadcast_set_lower_bound.mlir#0": "the input's affine.if constants and "
     "broadcast_set disagree",
 }

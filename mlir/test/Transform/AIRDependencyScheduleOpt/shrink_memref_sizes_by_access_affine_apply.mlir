@@ -18,8 +18,8 @@
 // of 8x8 tiles, and the tile term is dropped from the rewritten indices.
 
 // CHECK-LABEL: func.func @apply_coef1
-// CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
 // CHECK: air.herd
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
 // CHECK: %[[N:.*]] = affine.apply #{{.*}}()[%{{.*}}, %c0]
 // CHECK: %[[M:.*]] = affine.apply #{{.*}}()[%{{.*}}, %c0]
 // CHECK: vector.transfer_write %{{.*}}, %{{.*}}[%[[N]], %[[M]], %c0{{.*}}, %c0{{.*}}] {{.*}} : vector<1x1x8x8xf32>, memref<2x2x8x8xf32, 2>
@@ -62,6 +62,7 @@ module {
 // sized the same way as the write.
 
 // CHECK-LABEL: func.func @apply_read_write
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
 // CHECK: vector.transfer_read {{.*}} : memref<2x2x8x8xf32, 2>, vector<1x1x8x8xf32>
 // CHECK: vector.transfer_write {{.*}} : vector<1x1x8x8xf32>, memref<2x2x8x8xf32, 2>
@@ -106,6 +107,7 @@ module {
 // Coefficient 2 on the IV: each tile writes rows 0 and 2, so 3 rows.
 
 // CHECK-LABEL: func.func @apply_coef2
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<3x1x8x8xf32, 2>
 #map = affine_map<()[s0, s1] -> (s0 * 2 + s1 * 4)>
 module {
@@ -143,6 +145,7 @@ module {
 // The same index computed inside an air.execute.
 
 // CHECK-LABEL: func.func @execute_apply_coef2
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<3x1x8x8xf32, 2>
 #map = affine_map<()[s0, s1] -> (s0 * 2 + s1 * 4)>
 module {
@@ -185,6 +188,7 @@ module {
 // constant-indexed dimension shrinks too.
 
 // CHECK-LABEL: func.func @iv_floordiv
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<9x1x8x8xf32, 2>
 #map = affine_map<()[s0, s1] -> (s0 + s0 floordiv 4 + s1 * 10)>
 module {
@@ -224,6 +228,7 @@ module {
 // tile once the tile term is removed.
 
 // CHECK-LABEL: func.func @two_ivs
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<32x1x8x8xf32, 2>
 // CHECK: affine.apply #{{.*}}()[%{{.*}}, %{{.*}}, %c0]
 #map = affine_map<()[s0, s1, s2] -> (s0 + s1 * 4 + s2 * 32)>
@@ -312,6 +317,7 @@ module {
 // its body reads, so the index becomes the IV and the buffer shrinks.
 
 // CHECK-LABEL: func.func @execute_arith_index
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
 // CHECK: air.execute -> (index) {
 // CHECK-NEXT: air.execute_terminator %{{.*}} : index
@@ -361,6 +367,7 @@ module {
 // that dimension keeps its full size; the inner one still shrinks.
 
 // CHECK-LABEL: func.func @dynamic_trip_count
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4x2x8x8xf32, 2>
 #map = affine_map<()[s0, s1] -> (s0 + s1 * 2)>
 module {
@@ -403,8 +410,8 @@ module {
 // range: two rows and both halves per tile.
 
 // CHECK-LABEL: func.func @apply_floordiv_mod
-// CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
 // CHECK: air.herd
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
 // CHECK: %[[N:.*]] = affine.apply #{{.*}}()[%{{.*}}, %c0]
 // CHECK: vector.transfer_write %{{.*}}, %{{.*}}[%[[N]], %{{.*}}, %c0{{.*}}, %c0{{.*}}] {{.*}} : vector<1x1x8x8xf32>, memref<2x2x8x8xf32, 2>
 #map = affine_map<()[s0, s1] -> (s0 floordiv 2 + s1 * 2)>
@@ -446,6 +453,7 @@ module {
 // bounds: that dimension keeps its full size.
 
 // CHECK-LABEL: func.func @apply_floordiv_unbounded
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<8x1x8x8xf32, 2>
 #map = affine_map<()[s0, s1] -> (s0 floordiv 2 + s1 * 2)>
 module {
@@ -486,6 +494,7 @@ module {
 // which the row reaches 2: the dimension keeps its full size.
 
 // CHECK-LABEL: func.func @apply_floordiv_in_execute
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4x1x8x8xf32, 2>
 #map = affine_map<()[s0] -> (s0 + 1)>
 #map1 = affine_map<()[s0] -> (s0 * 2)>

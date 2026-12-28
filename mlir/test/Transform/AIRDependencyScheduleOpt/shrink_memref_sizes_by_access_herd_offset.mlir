@@ -72,6 +72,7 @@ func.func @iv_through_cast() {
 // buffer.
 
 // CHECK-LABEL: func.func @iv_only
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4xi32, 2 : i32>
 // CHECK: air.channel.get {{.*}}[0] [%{{.*}}] [1]
 air.channel @C [2, 1]
@@ -135,6 +136,7 @@ func.func @iv_in_branch() {
 // to 0, so the tile's two elements fit the shrunk buffer.
 
 // CHECK-LABEL: func.func @iv_plus_const_direct
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<2xi32, 2 : i32>
 // CHECK: air.channel.get {{.*}}[0] [%{{.*}}] [1]
 air.channel @C [2, 1]
