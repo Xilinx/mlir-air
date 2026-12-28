@@ -42,18 +42,34 @@ from air.api.types import i8, i16, i32
 # C tiles (tm x tn) the generated kernel is scheduled for, in order of preference
 TILES = [(64, 112), (80, 96), (64, 128), (64, 64)]
 L1_BYTES = 63 * 1024  # a core's 64 KB data memory less its stack
+Q4K_PACKET = 2560  # a Q4_K packet of dq4k_bfp16: 32 columns x 128 K (nibbles, bf16 scales and mins)
 MEMTILE_BYTES = 512 * 1024
 
 
 class Config:
     def __init__(
-        self, M, K, N, tm=None, tn=None, tk=64, hm=4, hn=8, na=2, nch=3, order="b", nb=2
+        self,
+        M,
+        K,
+        N,
+        tm=None,
+        tn=None,
+        tk=64,
+        hm=4,
+        hn=8,
+        na=2,
+        nch=3,
+        order="b",
+        nb=2,
+        q4k=False,
     ):
         if tm is None:
             # the first tile that divides the problem and fits L1 and the memtile
             for t in TILES:
                 try:
-                    self.__init__(M, K, N, t[0], t[1], tk, hm, hn, na, nch, order, nb)
+                    self.__init__(
+                        M, K, N, t[0], t[1], tk, hm, hn, na, nch, order, nb, q4k
+                    )
                     return
                 except AssertionError:
                     continue
@@ -76,6 +92,13 @@ class Config:
         self.order, self.nb = order, nb
         self.a_strip = tm * tk * 9 // 8  # bfp16: 9 bytes per 8 values
         self.b_tile = tn * tk * 9 // 8
+        # q4k: B arrives as Q4_K packets (fused_prefill's dq4k_bfp16: two of 32 columns x 128 K, 2560 B each, per
+        # K step), which the core dequantizes into its bfp16 B tile
+        self.q4k = q4k
+        assert not q4k or (tn == 64 and tk == 128)
+        self.b_in = (
+            2 * Q4K_PACKET if q4k else self.b_tile
+        )  # B bytes per K step, as DDR and the memtile hold it
         self.c_tile = tm * tn
         self.m2, self.n2, self.k1 = tm // 16, tn // 16, tk // 8
         self.kt = K // tk
@@ -87,9 +110,9 @@ class Config:
         self.stag = math.gcd(self.gm, hn) if order == "b" else 1  # column blocks
         # K steps per held B chunk; with kt % nch != 0 the first chunks take one more
         self.chks = [self.kt // nch + (q < self.kt % nch) for q in range(nch)]
-        l1 = 2 * self.a_strip + 2 * self.b_tile + 4 * self.c_tile
+        l1 = 2 * self.a_strip + 2 * self.b_in + q4k * self.b_tile + 4 * self.c_tile
         assert l1 <= L1_BYTES, f"L1: {l1} B"
-        held = self.kt * self.b_tile if order == "b" else nb * self.b_tile
+        held = self.kt * self.b_in if order == "b" else nb * self.b_in
         l2 = held + na * self.a_strip + hm * self.c_tile * 2
         assert l2 <= MEMTILE_BYTES, f"memtile: {l2} B (K too large for a held B slice)"
         assert order == "b" or self.kt % nb == 0
@@ -146,7 +169,7 @@ def tensors(c, crow=False, names=("A", "B", "C")):
     """A [M / tm][K / tk][strip] and B [N / tn][K / tk][tile] packed bfp16 (as i8); C bf16 (as i16), [N / tn][M][tn]
     or, with crow, row-major [M][N]."""
     A = air.tensor([c.M // c.tm, c.kt, c.a_strip], i8, name=names[0])
-    B = air.tensor([c.gn, c.hn, c.kt * c.b_tile], i8, name=names[1])
+    B = air.tensor([c.gn, c.hn, c.kt * c.b_in], i8, name=names[1])
     C = air.tensor(
         [c.M, c.N] if crow else [c.gn, c.hn, c.gm, c.hm * c.c_tile], i16, name=names[2]
     )
@@ -165,6 +188,9 @@ def emit(
     c_pass=None,
     epi=None,
     c_out=None,
+    jobs=None,
+    dq=None,
+    b_cols=None,
 ):
     """The GEMM as one segment of the current launch body: C = A B with the tensors of `tensors` (C row-major
     [M][N] with crow), k = kernels(...) (the microkernel and the cast). `prefix` names its channels, segment and herd, so
@@ -178,7 +204,18 @@ def emit(
                 bytes) into the first c_out 16-bit C elements of the buffer, already in their final order (no memtile
                 reorder).
     With c.order "s" A and B both stream in K steps (no held B slice: K is not limited by the memtile).
+      jobs      several GEMMs of these shapes one after the other in the one segment, a list of (a_row, B,
+                c_pass) per GEMM (A, B and C's regions of each); the cores and memtiles loop over them, the
+                DDR side takes each one's regions in turn. B may be a callable that builds the region inside the
+                segment, for an offset that is a kernel argument (the segment is IsolatedFromAbove).
+      dq        with c.q4k: dq(b, bt) emits the call that dequantizes a K step's two Q4_K packets (b, b_in bytes)
+                into the bfp16 B tile bt (fused_prefill's dq4k2_bfp16: the first packet the tile's columns 0..31, the
+                second 32..63).
+      b_cols    b_cols(B, g, x): column x's region of a job's B for column group g (its K steps in order, kt * b_in
+                bytes), for a B not laid out as `tensors` lays it out (default B[g, x]); streamed B only.
     """
+    assert (dq is not None) == c.q4k
+    assert b_cols is None or c.order == "s"
     stripe, cast = k
     bch = air.channel(prefix + "Bin", size=[c.hn, 1], broadcast_shape=[c.hn, c.hm])
     ach = air.channel(prefix + "Ain", size=[1, c.hm], broadcast_shape=[c.hn, c.hm])
@@ -187,6 +224,8 @@ def emit(
     bl2 = air.channel(prefix + "BinL2", size=[c.hn])
     cl3 = air.channel(prefix + "CoutL3", size=[c.hn])
     passes = c.gn * c.gm
+    jobs = jobs or [(None, B, None)]
+    nj = len(jobs)
     streamed = c.order == "s"
     a_dt = A.dtype
     a_len = c.a_strip // np.dtype(a_dt.np_dtype).itemsize  # A elements per K step
@@ -202,6 +241,7 @@ def emit(
                 return Cv[r : r + 1, :, g : g + 1, x : x + 1, :]
             return Cv[g : g + 1, x : x + 1, r : r + 1, :]
 
+    jobs = [(ar or a_row, b, cp or c_pass) for ar, b, cp in jobs]
     with air.segment(name=prefix + "seg") as seg:
 
         @seg.body
@@ -216,7 +256,7 @@ def emit(
             if streamed:
                 l2_b = [
                     [
-                        air.alloc([c.b_tile], i8, scope=seg.private(), column=x)
+                        air.alloc([c.b_in], i8, scope=seg.private(), column=x)
                         for _ in range(c.nb)
                     ]
                     for x in range(c.hn)
@@ -225,7 +265,7 @@ def emit(
                 l2_b = [
                     [
                         air.alloc(
-                            [c.chks[q], c.b_tile], i8, scope=seg.private(), column=x
+                            [c.chks[q], c.b_in], i8, scope=seg.private(), column=x
                         )
                         for q in range(c.nch)
                     ]
@@ -238,7 +278,7 @@ def emit(
 
             # Memtile side. C: the core's tile is [m1][m2][n2 n1 m0 n0]; the memtile writes it as
             # [m2][m1][n2 n1 m0 n0] and reads it out row-major. An epilogue's output is already in order.
-            for p in air.sequential(passes):
+            for p in air.sequential(passes * nj):
                 for x in range(c.hn):
                     for y in range(c.hm):
                         if epi is not None:
@@ -262,7 +302,7 @@ def emit(
                     )
             if streamed:
                 # B: streamed in K steps through a ring of nb buffers
-                for p in air.sequential(passes):
+                for p in air.sequential(passes * nj):
                     for kk in air.sequential(0, c.kt, c.nb):
                         for u in range(c.nb):
                             for x in range(c.hn):
@@ -270,52 +310,66 @@ def emit(
                                 bch.put(l2_b[x][u], indices=[x, 0])
             else:
                 # B: columns with the same offset load together; each load is sent once per pass it serves
-                for off in sorted({c.col_offset(x) for x in range(c.hn)}):
-                    cols = [x for x in range(c.hn) if c.col_offset(x) == off]
-                    for _, _, n in c.col_loads(cols[0]):
-                        for x in cols:
-                            for q in range(c.nch):
-                                bl2.get(l2_b[x][q], indices=[x])
-                        for i in air.sequential(n):
+                for _j in air.sequential(nj):
+                    for off in sorted({c.col_offset(x) for x in range(c.hn)}):
+                        cols = [x for x in range(c.hn) if c.col_offset(x) == off]
+                        for _, _, n in c.col_loads(cols[0]):
                             for x in cols:
                                 for q in range(c.nch):
-                                    bch.put(l2_b[x][q], indices=[x, 0])
+                                    bl2.get(l2_b[x][q], indices=[x])
+                            for i in air.sequential(n):
+                                for x in cols:
+                                    for q in range(c.nch):
+                                        bch.put(l2_b[x][q], indices=[x, 0])
             # A: streamed in K steps through a ring of na buffers
-            for p in air.sequential(passes):
+            for p in air.sequential(passes * nj):
                 for kk in air.sequential(0, c.kt, c.na):
                     for u in range(c.na):
                         for y in range(c.hm):
                             al2.get(l2_a[y][u], indices=[y])
                             ach.put(l2_a[y][u], indices=[0, y])
 
-            # DDR side, in the order the cores need the data. B: a column's slices in its load order.
-            if not streamed:
+            # DDR side, in the order the cores need the data, a GEMM (job) at a time. B: a column's slices in its
+            # load order.
+            for a_row, B, c_pass in jobs:
+                B = (
+                    B() if callable(B) else B
+                )  # a job's B region, built here: its offset may be a kernel argument
+                if not streamed:
+                    for x in range(c.hn):
+                        loads = c.col_loads(x)
+                        bl2.put(B[:, x : x + 1, :], indices=[x])
+                        if (
+                            len(loads) > c.gn
+                        ):  # an offset column ends on part of group 0 again
+                            bl2.put(B[0:1, x : x + 1, :], indices=[x])
+                # b_cols takes a column group as a Python int
+                for p in range(c.gn) if b_cols is not None else air.sequential(c.gn):
+                    for i in air.sequential(c.gm):
+                        for y in range(c.hm):
+                            al2.put(a_row(i * c.hm + y), indices=[y])
+                        if streamed:
+                            for x in range(c.hn):
+                                bl2.put(
+                                    (
+                                        b_cols(B, p, x)
+                                        if b_cols is not None
+                                        else B[p : p + 1, x : x + 1, :]
+                                    ),
+                                    indices=[x],
+                                )
+                # C: one get per pass, as the memtile sends it. A column without offset is one loop nest; an offset
+                # column's runs of row groups are a site each.
                 for x in range(c.hn):
-                    loads = c.col_loads(x)
-                    bl2.put(B[:, x : x + 1, :], indices=[x])
-                    if (
-                        len(loads) > c.gn
-                    ):  # an offset column ends on part of group 0 again
-                        bl2.put(B[0:1, x : x + 1, :], indices=[x])
-            for p in air.sequential(c.gn):
-                for i in air.sequential(c.gm):
-                    for y in range(c.hm):
-                        al2.put(a_row(i * c.hm + y), indices=[y])
-                    if streamed:
-                        for x in range(c.hn):
-                            bl2.put(B[p : p + 1, x : x + 1, :], indices=[x])
-            # C: one get per pass, as the memtile sends it. A column without offset is one loop nest; an offset
-            # column's runs of row groups are a site each.
-            for x in range(c.hn):
-                runs = c.c_runs(x)
-                if len(runs) == c.gn:
-                    for g in air.sequential(c.gn):
-                        for i in air.sequential(c.gm):
-                            cl3.get(c_pass(g, x, i), indices=[x])
-                    continue
-                for g, r0, n in runs:
-                    for v in air.sequential(n):
-                        cl3.get(c_pass(g, x, r0 + v), indices=[x])
+                    runs = c.c_runs(x)
+                    if len(runs) == c.gn:
+                        for g in air.sequential(c.gn):
+                            for i in air.sequential(c.gm):
+                                cl3.get(c_pass(g, x, i), indices=[x])
+                        continue
+                    for g, r0, n in runs:
+                        for v in air.sequential(n):
+                            cl3.get(c_pass(g, x, r0 + v), indices=[x])
 
             with air.herd(
                 [range(c.hn), range(c.hm)],
@@ -328,16 +382,20 @@ def emit(
                     # the f32 C tile: written by the first K step, cast to bf16 in place (its first half) once per
                     # pass
                     acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
-                    for p in air.sequential(passes):
+                    if c.q4k:  # the dequantized B tile
+                        bt = air.alloc([c.b_tile], i8, scope=h.private())
+                    for p in air.sequential(passes * nj):
                         for kk in air.sequential(c.kt):
                             # one A and one B buffer per K step: AIR's ping-pong transform doubles them
-                            b1 = air.alloc([c.b_tile], i8, scope=h.private())
+                            b1 = air.alloc([c.b_in], i8, scope=h.private())
                             a1 = air.alloc([a_len], a_dt, scope=h.private())
                             bch.get(b1, indices=[tx, ty])
+                            if c.q4k:
+                                dq(b1, bt)
                             ach.get(a1, indices=[tx, ty])
                             stripe(
                                 a1,
-                                b1,
+                                bt if c.q4k else b1,
                                 acc,
                                 0,
                                 c.m2 * c.n2 * 128,

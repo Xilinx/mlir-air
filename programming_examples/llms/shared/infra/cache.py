@@ -108,8 +108,9 @@ def npu_lock():
 
 
 def bfp16_sources_digest():
-    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16 and the
-    bfp16 GEMM generator)."""
+    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16, the
+    bfp16 GEMM generator and fused_prefill's gemm_bfp16.cc, whose Q4_K dequantization the experts kernel links).
+    """
     from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 
     llms = Path(__file__).resolve().parents[2]
@@ -122,6 +123,8 @@ def bfp16_sources_digest():
         for p in sorted(d.rglob("*")):
             if p.is_file() and p.suffix in (".py", ".cc", ".h", ".s"):
                 h.update(p.name.encode() + p.read_bytes())
+    dq = llms / "shared/fused_prefill/kernels/gemm_bfp16.cc"
+    h.update(dq.name.encode() + dq.read_bytes())
     return h.hexdigest()
 
 
