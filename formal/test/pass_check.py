@@ -85,10 +85,6 @@ FOLLOWED_BY = {"-air-fuse-channels": ["-air-enforce-channel-fifo-order"]}
 # Known `introduced` verdicts, by input: they are expected (and fail if they go away, as any
 # verdict does) instead of always failing. Each names why it is not fixed.
 KNOWN = {
-    "AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_herd_scope.mlir#1": "a buffer the same "
-    "cores use over time is shrunk in place, its tile indices dropped: the cores then use the same "
-    "elements of one buffer (D46, D47), which only air-to-aie's copy per core makes work; to be "
-    "removed when lowering gives each tile its slice of a partitioned buffer",
     "AIRDmaToChannel/broadcast_set_lower_bound.mlir#0": "the input's affine.if constants and "
     "broadcast_set disagree",
 }
