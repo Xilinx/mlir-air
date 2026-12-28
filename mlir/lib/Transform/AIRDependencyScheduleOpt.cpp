@@ -6299,6 +6299,7 @@ public:
               continue;
             auto project = [&] {
               if (!projectable ||
+                  crossesOrderedHostTransfers(channelOps[i], channelOps[j]) ||
                   !projectChannelsOnCoreSteps(rewriter, channelOps[i],
                                               channelOps[j], pad))
                 return false;
@@ -8328,6 +8329,69 @@ private:
       getUsedValuesDefinedAbove(r, used);
     return llvm::all_of(used, mapValue);
   }
+  // Whether cloning host transfer `b` next to host transfer `a` moves it past
+  // a transfer of another channel, in a launch whose host issues its
+  // transfers in program order (air.preserve_shim_dma_order). A core can need
+  // the one passed first: the drain of a loop it runs before the loop `b`
+  // feeds. The host then waits for `b`'s feed to finish before it issues that
+  // drain, which the core waits for before it takes the feed.
+  static bool movesPastOrderedHostTransfer(air::ChannelInterface a,
+                                           air::ChannelInterface b) {
+    if (a->getParentOfType<air::HerdOp>() ||
+        b->getParentOfType<air::HerdOp>())
+      return false;
+    auto launch = a->getParentOfType<air::LaunchOp>();
+    if (!launch || !launch->hasAttr(air::attrs::PreserveShimDmaOrder))
+      return false;
+    Region *common = a->getParentRegion();
+    while (common && !common->isAncestor(b->getParentRegion()))
+      common = common->getParentOp() ? common->getParentOp()->getParentRegion()
+                                     : nullptr;
+    if (!common)
+      return false;
+    Operation *ax = common->findAncestorOpInRegion(*a.getOperation());
+    Operation *bx = common->findAncestorOpInRegion(*b.getOperation());
+    if (!ax || !bx || ax == bx || ax->getBlock() != bx->getBlock())
+      return false;
+    Operation *first = ax->isBeforeInBlock(bx) ? ax : bx;
+    Operation *last = first == ax ? bx : ax;
+    StringRef aName = a.getChanName(), bName = b.getChanName();
+    for (Operation *op = first->getNextNode(); op != last;
+         op = op->getNextNode()) {
+      WalkResult r = op->walk([&](air::ChannelInterface c) {
+        if (c.getChanName() != aName && c.getChanName() != bName)
+          return WalkResult::interrupt();
+        return WalkResult::advance();
+      });
+      if (r.wasInterrupted())
+        return true;
+    }
+    return false;
+  }
+
+  // Whether merging channels `a` and `b` by moving transfers (as a projection
+  // on a core's steps does, its host end rebuilt in one place) could move a
+  // host transfer of one past another channel's: see
+  // movesPastOrderedHostTransfer.
+  bool crossesOrderedHostTransfers(air::ChannelOp a, air::ChannelOp b) {
+    SmallVector<air::ChannelInterface> as, bs;
+    auto host = [&](air::ChannelOp c, SmallVector<air::ChannelInterface> &out) {
+      for (auto p : getChannelPutOpThroughSymbol(c))
+        if (!p->getParentOfType<air::HerdOp>())
+          out.push_back(p);
+      for (auto g : getChannelGetOpThroughSymbol(c))
+        if (!g->getParentOfType<air::HerdOp>())
+          out.push_back(g);
+    };
+    host(a, as);
+    host(b, bs);
+    for (auto x : as)
+      for (auto y : bs)
+        if (movesPastOrderedHostTransfer(x, y))
+          return true;
+    return false;
+  }
+
   // With `dryRun`, only reports whether the merge is possible.
   bool mergeChannelOps(RewriterBase &rewriter, air::ChannelInterface a,
                        air::ChannelInterface b, bool dryRun = false) {
@@ -8335,6 +8399,8 @@ private:
     // loop nests
     if (a->getParentRegion() == b->getParentRegion())
       return true;
+    if (movesPastOrderedHostTransfer(a, b))
+      return false;
     // b, or the loops around b that a's nest has no counterpart for, is
     // cloned next to a.
     Operation *bOp = opToMergeWith(a, b);
