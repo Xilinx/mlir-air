@@ -3619,9 +3619,19 @@ air::DmaBdLimits air::getDmaBdLimits(const AIE::AIETargetModel &tm,
   if (space == MemorySpace::L3)
     limits.dims = std::min(limits.dims, 3);
   limits.maxWrap = (int64_t(1) << tm.getDmaBdWrapBits(tile)) - 1;
+  limits.coreMaxWrap =
+      (int64_t(1) << tm.getDmaBdWrapBits(AIE::AIETileType::CoreTile)) - 1;
   if (tm.hasProperty(AIE::AIETargetModel::UsesBDIteration))
     limits.maxIterWrap = (int64_t(1) << tm.getDmaBdIterBits(tile)) - 1;
 #endif
+  return limits;
+}
+
+air::DmaBdLimits air::DmaBdLimits::on(BaseMemRefType type) const {
+  DmaBdLimits limits = *this;
+  // (a wrap limit of -1 is none, left so)
+  if (type && isL1(type) && coreMaxWrap > 0 && maxWrap > coreMaxWrap)
+    limits.maxWrap = coreMaxWrap;
   return limits;
 }
 
