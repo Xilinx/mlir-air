@@ -4137,6 +4137,10 @@ struct HerdAlloc {
   SmallVector<UseChain> uses;
   SmallVector<Value> sources;
   bool sent = false;
+  // Where, among the L1 buffers DMAs fill in the op of the herd body that
+  // holds its first fill, this buffer's first fill comes (in program order);
+  // -1 when no DMA fills it.
+  int fillOrdinal = -1;
 };
 
 // A buffer shared by one or more allocations: the allocations, the use
@@ -4147,6 +4151,7 @@ struct SharedSlot {
   SmallVector<SmallVector<UseChain>> members;
   SmallVector<Value> sources;
   bool sent;
+  int fillOrdinal;
 };
 } // namespace
 
@@ -4226,7 +4231,7 @@ static std::optional<HerdAlloc> herdAlloc(memref::AllocOp alloc,
   for (Operation *p = alloc->getParentOp(); p != herd; p = p->getParentOp())
     if (isa<scf::ParallelOp, scf::ForallOp>(p))
       return std::nullopt;
-  HerdAlloc h{alloc, {}, {}, false};
+  HerdAlloc h{alloc, {}, {}, false, -1};
   SmallVector<Value> views{alloc.getResult()};
   DenseSet<Value> viewSet{alloc.getResult()};
   for (size_t i = 0; i < views.size(); i++) {
@@ -4298,19 +4303,49 @@ static LogicalResult reuseHerdAllocs(RewriterBase &rewriter,
     if (std::optional<HerdAlloc> h = herdAlloc(alloc, herd))
       allocs.push_back(*h);
   });
+  // The order of each buffer's first DMA fill among the fills of L1
+  // buffers in the op of the herd body holding it (a loop the herd runs, say).
+  {
+    DenseMap<Operation *, int> next;
+    DenseMap<Operation *, int> ordinalOf;
+    Block &top = herd.getBody().front();
+    herd.walk<WalkOrder::PreOrder>([&](xilinx::air::MemcpyInterface copy) {
+      Value dst = copy.getDstMemref();
+      if (!dst)
+        return;
+      while (auto view = dst.getDefiningOp<ViewLikeOpInterface>())
+        dst = view.getViewSource();
+      auto alloc = dst.getDefiningOp<memref::AllocOp>();
+      if (!alloc || ordinalOf.count(alloc))
+        return;
+      Operation *phase = top.findAncestorOpInBlock(*copy.getOperation());
+      ordinalOf[alloc] = next[phase]++;
+    });
+    for (HerdAlloc &h : allocs)
+      if (auto it = ordinalOf.find(h.alloc); it != ordinalOf.end())
+        h.fillOrdinal = it->second;
+  }
   auto sameSources = [&](ArrayRef<Value> a, ArrayRef<Value> b) {
-    // (filled through one channel in program order: any sources)
-    if (acrossSources)
-      return a.empty() == b.empty();
     return a.size() == b.size() &&
            llvm::all_of(a, [&](Value v) { return llvm::is_contained(b, v); });
+  };
+  // With acrossSources, buffers filled from different sources too, when each
+  // is the same fill of its own loop (the first, A's block; the second, B's):
+  // the caller has those fills, one loop after another, go through one
+  // channel in program order. Two fills of one loop (A's and B's) are on two
+  // channels, which would each write the buffer when their own locks let
+  // them.
+  auto shareable = [&](const SharedSlot &s, const HerdAlloc &h) {
+    if (sameSources(s.sources, h.sources))
+      return true;
+    return acrossSources && !s.sources.empty() && !h.sources.empty() &&
+           s.fillOrdinal == h.fillOrdinal;
   };
   SmallVector<SharedSlot> slots;
   for (HerdAlloc &h : allocs) {
     SharedSlot *slot = nullptr;
     for (SharedSlot &s : slots) {
-      if (s.type != h.alloc.getType() || s.sent != h.sent ||
-          !sameSources(s.sources, h.sources))
+      if (s.type != h.alloc.getType() || s.sent != h.sent || !shareable(s, h))
         continue;
       bool apart = llvm::all_of(s.members, [&](ArrayRef<UseChain> member) {
         SmallVector<UseChain> both(member);
@@ -4328,8 +4363,12 @@ static LogicalResult reuseHerdAllocs(RewriterBase &rewriter,
       }
     }
     if (!slot) {
-      slots.push_back(
-          {h.alloc.getType(), {h.alloc}, {h.uses}, h.sources, h.sent});
+      slots.push_back({h.alloc.getType(),
+                       {h.alloc},
+                       {h.uses},
+                       h.sources,
+                       h.sent,
+                       h.fillOrdinal});
       continue;
     }
     slot->allocs.push_back(h.alloc);

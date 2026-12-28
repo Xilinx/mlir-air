@@ -713,11 +713,14 @@ def ReuseHerdAllocsOp : Op<Transform_Dialect, "air.reuse_herd_allocs",
     Allocations used by channel ops are not changed.
 
     With `across_sources`, buffers filled from different sources are
-    grouped too. This is for a caller that has every fill of the shared
-    buffer go through one channel in program order (as aircc's
-    `--fuse-sequential-loops` does for loops one after another, each
-    filling its own buffer from its own source): one channel cannot
-    overwrite what another filled.
+    grouped too, when each is the same fill of the op of the herd body it is
+    filled in (in program order: the first buffer a loop fills with a DMA,
+    say, with the first another loop fills). This is for a caller that has
+    those fills go through one channel in program order, as aircc's channel
+    fusion does for loops one after another, each filling its own buffer
+    from its own source (a grouped GEMM's groups): one channel cannot
+    overwrite what another filled. Buffers two DMAs of one loop fill (A's
+    block and B's) stay apart.
 
     Allocations that carry the attribute named by `keep` are not changed.
     This is for buffers whose contents persist from one execution of the
