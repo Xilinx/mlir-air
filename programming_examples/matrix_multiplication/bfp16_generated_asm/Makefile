@@ -6,8 +6,8 @@ PYTHON ?= python3
 BUILD_DIR ?= build_peano
 
 # Problem size: M a multiple of 4 * tm, N of 8 * tn, K of 64 (K * tn * 9 / 8 bytes of B must fit a memtile). gemm.py
-# picks the C tile tm x tn (64 x 112, 80 x 96, 64 x 128 or 64 x 64); the microkernel is generated for it, with the
-# two f32 C halves tm * tn / 2 values apart.
+# picks the C tile tm x tn (64 x 112, 80 x 96, 64 x 128, 64 x 64 or 64 x 96); the microkernel is generated for it,
+# with the two f32 C halves tm * tn / 2 values apart.
 M ?= 2048
 K ?= 2048
 N ?= 1792

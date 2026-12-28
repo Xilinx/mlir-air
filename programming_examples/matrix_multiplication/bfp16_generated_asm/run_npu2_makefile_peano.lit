@@ -9,3 +9,11 @@
 // RUN: make -f %S/Makefile run PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s
 // CHECK: sim gemm_stripe 64x64x112: {{.*}} errors=0
 // CHECK: PASS!
+//
+// A shape only the 64 x 96 tile divides (M = 2304 = 9 x 4 x 64, N = 768 = 8 x 96), as EmbeddingGemma 2's vision tower
+// has:
+// RUN: mkdir -p test_npu2_peano_64x96
+// RUN: cd test_npu2_peano_64x96
+// RUN: make -f %S/Makefile run M=2304 K=768 N=768 PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck --check-prefix=T96 %s
+// T96: sim gemm_stripe 64x64x96: {{.*}} errors=0
+// T96: PASS!
