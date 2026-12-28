@@ -83,7 +83,7 @@ def main():
     lock = filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock"))
     with lock:
         t0 = time.time()
-        npu = load(w, a.maxl, a.waves, P.WE_SLACK if fused else 0, reads)
+        npu = load(w, a.maxl, a.waves, reads=reads)
         print(f"compiled and loaded in {time.time() - t0:.0f}s")
 
         def embed(t):

@@ -71,18 +71,18 @@ Prefill (`prefill.py`, device spec `fused_spec.py`):
 | Computation | Where | Implementation |
 | --- | --- | --- |
 | q \| k \| v and o | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`) |
-| routed experts: up \| gate, SiLU GLU, down | NPU | the Q4_K experts kernel (`shared/fused_prefill/moe_experts.py`, `shared/builders/moe_experts_q4k.py`) |
+| routed experts: up \| gate, SiLU GLU, down | NPU | the shared experts device (`shared/fused_prefill/experts.py`, a second xclbin, built into `BUILD_DIR/experts`) |
 | causal attention, head dim 128 | NPU | `attn_bfp16`: query heads 0-15 with KV heads 0-1 on column 0, 16-31 with 2-3 on column 7 |
 | norms, residual adds, q/k norm, RoPE, K/V records | host | `hostops` (shared) |
 | router, the experts' weighted sum | host | torch, `hostops` |
 
-An expert's rows run in jobs of up to 256, the busiest experts first, 16 jobs
-per dispatch of the experts kernel; the expert of each job is a run-time
-argument. Its cores dequantize the prefill's copy of the experts (Q4_K blocks
-in the decode's WE order) on-core and run the bfp16 generated-assembly GEMM,
-the up | gate GEMM's epilogue writing SiLU(gate) * up straight into the down
-GEMM's A. The host gathers each job's rows into the kernel's bfp16 A and adds
-the weighted outputs back while the next dispatch runs. After prefill the host writes the prompt's
+The experts device is the row-split GEMM on all 32 cores: each Q4_K block of
+the prefill's copy of the experts is dequantized once per core pair and
+shared through neighbour memory, an expert's rows go in blocks of 16-row
+groups, and a layer's experts are one up | gate run, whose SiLU GLU drain
+writes the down GEMM's A, and one down run (`Experts.run`). The host gathers
+each block's rows and adds the weighted outputs back while the device runs
+the next part. After prefill the host writes the prompt's
 K / V rows into the decode's cache, and the LM head takes the last row for the
 first token.
 

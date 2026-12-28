@@ -1,0 +1,18 @@
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+//
+// The row-split fused prefill device's routed experts (RSEngine.experts, batched by txn_batch) against a float64
+// reference at Hy-Memory-30B-A3B's / Qwen3-Coder-30B-A3B's expert shapes, where the gate | up op's GLU drain is three
+// C tasks per shim channel (test_rs_experts.py): several jobs per run, then a top-8 routing.
+//
+// REQUIRES: ryzen_ai_npu2, peano
+//
+// RUN: mkdir -p test_rs_experts
+// RUN: cd test_rs_experts
+// RUN: %run_on_npu2% %PYTHON %S/test_rs_experts.py build | FileCheck %s
+// CHECK: 2 experts x 100 rows, one part: {{.*}} PASS
+// CHECK: 3 experts x 64 rows, one part: {{.*}} PASS
+// CHECK: 2 experts x 300 rows, one part: {{.*}} PASS
+// CHECK: 2 experts x 512 rows, one part: {{.*}} PASS
+// CHECK: top-8 routing of 300 rows over 8 experts: {{.*}} PASS
+// CHECK: PASS!

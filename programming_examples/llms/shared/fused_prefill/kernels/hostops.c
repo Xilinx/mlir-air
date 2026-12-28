@@ -1162,33 +1162,6 @@ void rs_scatter_n(float *out, int ldo, int nout, int n, const uint16_t *c,
   free(fill);
 }
 
-// The jobs of one group of a batched row-split sequence (txn_batch.build):
-// job i's tasks (tasks + (i % 2) L, BD set i % 2) with off[3 i + a] added to
-// the 64-bit arg_plus at each word plus[k] of argument parg[k], and after
-// the tasks of job i > 0 the waits for job i - 1's C; the last job's waits
-// at the end. nj (L + Lw) words into dst.
-void txn_jobs(uint32_t *dst, const uint32_t *tasks, int L,
-              const uint32_t *waits, int Lw, const int64_t *plus,
-              const int32_t *parg, int np, const int64_t *off, int nj) {
-  for (int i = 0; i < nj; i++) {
-    uint32_t *d = dst + (long)i * (L + Lw) - (i ? Lw : 0);
-    if (i) {
-      memcpy(d, tasks + (i % 2) * (long)L, 4L * L);
-      memcpy(d + L, waits, 4L * Lw);
-    } else {
-      memcpy(d, tasks, 4L * L);
-    }
-    for (int k = 0; k < np; k++) {
-      uint32_t *w = d + plus[k];
-      uint64_t v =
-          ((uint64_t)w[1] << 32 | w[0]) + (uint64_t)off[3 * i + parg[k]];
-      w[0] = (uint32_t)v;
-      w[1] = (uint32_t)(v >> 32);
-    }
-  }
-  memcpy(dst + (long)nj * (L + Lw) - Lw, waits, 4L * Lw);
-}
-
 // rs_untile into float32 rows
 void rs_untile_f32(const uint16_t *c, int gnc, int rounds, int mg, int hr,
                    int ty0, int nty, int t, int n, float *dst, int ldd) {

@@ -71,20 +71,6 @@ GROUP = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group, laid out
 GU, DN = "gu", "down"
 
 
-def glu_units(units):
-    """expert_units with the gate | up row groups laid out for the device's
-    GLU drain (gemm_rs.cc rs_glu): each 64-row panel (two 32-row Q4_K
-    blocks, a core pair's halves) is 32 channels' up then their gate, panel p
-    channels 32 p .. 32 p + 31. Up / gate group pairs (2 s, 2 s + 1) hold
-    blocks u_s[0..3], g_s[0..3]; they become [u0 g0 u1 g1], [u2 g2 u3 g3]."""
-    units = np.array(units)
-    E, nb = units.shape[0], RG_GU * NCB_X
-    gu = units[:, :nb].reshape(E, RG_GU // 2, 2, NCB_X, 2, 2, *units.shape[2:][1:])
-    # [e, s, up/gate, column block, h, i, unit] -> [e, s, h, column block, i, up/gate]
-    units[:, :nb] = gu.transpose(0, 1, 4, 3, 5, 2, 6).reshape(units[:, :nb].shape)
-    return units
-
-
 class Qwen4Prefill(Reference):
     def __init__(self, build_dir, w, layers=None):
         super().__init__(w, layers)
@@ -113,7 +99,10 @@ class Qwen4Prefill(Reference):
         lb = W.N_EXPERTS * G_EXP * GROUP
         for j, l in enumerate(self.layers):
             self._load(l)
-            HO.q4k_prefill(glu_units(expert_units(w, l)), out=we[j * lb : (j + 1) * lb])
+            HO.q4k_prefill(
+                PK.rs_glu_units(expert_units(w, l), RG_GU, NCB_X),
+                out=we[j * lb : (j + 1) * lb],
+            )
         self.eng.we_bo.sync(TO)
         self.j = {l: j for j, l in enumerate(self.layers)}
         self.load_s = time.time() - t0
