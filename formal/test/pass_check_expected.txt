@@ -284,6 +284,7 @@
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#15 @peeled_last_step: ok
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#16 @partial_last_fill: ok
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#17: unchanged
+-air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#18 @loop_then_tail_streams: inherited
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#1: unchanged
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#2 @unrolled_rotation: inherited
 -air-fuse-channels=sequential-loops=true -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_sequential_loops.mlir#3: unchanged
@@ -302,6 +303,18 @@
 -air-hoist-ops-not-using-ping-pong: AIRDependencyScheduleOpt/hoist_non_pingpong_ops.mlir#0 @hoist_ops: fragment
 -air-hoist-ops-not-using-ping-pong: AIRDependencyScheduleOpt/hoist_preserves_disable_ping_pong_attr.mlir#0 @hoist_preserves_disable_ping_pong_attr: fragment
 -air-hoist-ops-not-using-ping-pong: AIRDependencyScheduleOpt/hoist_preserves_loop_annotation.mlir#0 @hoist_preserves_loop_annotation: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @carried_integer: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @feed_then_drain: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @feeds_only: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @first_trip_waits: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @index_between: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @no_token_carried: inherited
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @not_in_order: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @other_trips: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @store_between: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @transfer_between: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @waits_between: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @yields_given_token: inherited
 -air-isolate-async-dma-loop-nests: AIRDependencyScheduleOpt/hoist_herd_int_iter_arg.mlir#0 @int_iter_arg: ok
 -air-isolate-async-dma-loop-nests: AIRDependencyScheduleOpt/hoist_herd_live_ins.mlir#0 @operand_from_loop: ok
 -air-isolate-async-dma-loop-nests: AIRDependencyScheduleOpt/hoist_herd_live_ins.mlir#1 @operand_from_outer_loop: ok
@@ -456,6 +469,8 @@
 -air-opt-memtile-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_memtile_dma_bds.mlir#5 @unroll_small_redundant_admitted: fragment
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/fold_fill_once_resend.mlir#0 @fold_fill_once_resend: fragment
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/fold_fill_once_resend.mlir#1 @fold_refill_per_iter: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_core_wraps.mlir#0 @partial_tile: ok
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_core_wraps.mlir#1 @prime_extent: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_device_issue.mlir#0 @device_issue_l2: inherited
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_put_chains.mlir#0 @lattice_2d: inherited
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_memtile_dma_bds_put_chains.mlir#1 @lattice_1d: fragment

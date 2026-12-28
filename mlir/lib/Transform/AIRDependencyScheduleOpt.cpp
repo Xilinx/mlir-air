@@ -3621,8 +3621,8 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
         memrefTy ? air::getDmaInnerElementAlignment(memrefTy, channel_op) : 1;
     (void)canonicalizeWrapAndStrideList(
         b, offsets, wraps, strides,
-        air::getTensorVolume(channel_op.getMemref().getType()), limits,
-        innerAlignment);
+        air::getTensorVolume(channel_op.getMemref().getType()),
+        limits.on(memrefTy), innerAlignment);
 
     // If empty offsets/sizes/strides, then populate the lists with default
     // values.
@@ -3722,8 +3722,8 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
 
     (void)canonicalizeWrapAndStrideList(
         rewriter, offsets, wraps, strides,
-        air::getTensorVolume(channel_op.getMemref().getType()), limits,
-        innerAlignment);
+        air::getTensorVolume(channel_op.getMemref().getType()),
+        limits.on(memrefTy), innerAlignment);
 
     // Post-fold legality: reject when canonicalize did not bring the active
     // dim count back within maxNumDims. The rejection falls through to
@@ -4398,8 +4398,8 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
           memrefTy ? air::getDmaInnerElementAlignment(memrefTy, op) : 1;
       if (failed(canonicalizeWrapAndStrideList(
               rewriter, offsets, sizes, strides,
-              air::getTensorVolume(op.getMemref().getType()), limits,
-              innerAlignment)))
+              air::getTensorVolume(op.getMemref().getType()),
+              limits.on(memrefTy), innerAlignment)))
         return decline();
 
       // When highest-dimension repeat is active, pad offsets/sizes/strides to
@@ -5328,6 +5328,262 @@ public:
 
   void runOnOperation() override {
     air::enforceChannelFifoOrder(getOperation());
+  }
+};
+
+// A host loop nest of a launch: an scf.parallel over a herd's tiles, async,
+// whose body computes indices and then runs one scf.for over the herd's trips,
+// carrying one token, whose result the parallel reduces. Its trips feed or
+// drain the cores' channels. `trips` is that scf.for.
+struct HostTripNest {
+  scf::ParallelOp par;
+  scf::ForOp trips;
+};
+
+// Whether `op` is an air.wait_all that waits on nothing: a token to start
+// from.
+static bool isFreshToken(Operation *op) {
+  auto w = dyn_cast_if_present<air::WaitAllOp>(op);
+  return w && w.getAsyncDependencies().empty();
+}
+
+static std::optional<HostTripNest> getHostTripNest(scf::ParallelOp par) {
+  if (par.getInitVals().size() != 1 || par.getNumResults() != 1 ||
+      !isa<air::AsyncTokenType>(par.getResult(0).getType()))
+    return std::nullopt;
+  if (!isFreshToken(par.getInitVals()[0].getDefiningOp()))
+    return std::nullopt;
+  auto constant = [](Value v) { return getConstantIntValue(v).has_value(); };
+  if (!llvm::all_of(par.getLowerBound(), constant) ||
+      !llvm::all_of(par.getUpperBound(), constant) ||
+      !llvm::all_of(par.getStep(), constant))
+    return std::nullopt;
+  Block &body = par.getRegion().front();
+  scf::ForOp trips;
+  for (Operation &op : body.without_terminator()) {
+    if (auto f = dyn_cast<scf::ForOp>(op); f && !trips) {
+      trips = f;
+      continue;
+    }
+    // Before the trip loop, only its offsets and the token it starts from.
+    if (trips || !(isMemoryEffectFree(&op) || isFreshToken(&op)))
+      return std::nullopt;
+  }
+  if (!trips || trips.getNumResults() != 1 ||
+      trips.getNumRegionIterArgs() != 1 ||
+      !isa<air::AsyncTokenType>(trips.getRegionIterArgs()[0].getType()) ||
+      !constant(trips.getLowerBound()) || !constant(trips.getStep()))
+    return std::nullopt;
+  // The first trip waits on nothing: running it after another nest's trip
+  // drops no dependency.
+  if (!isFreshToken(trips.getInitArgs()[0].getDefiningOp()))
+    return std::nullopt;
+  auto reduce = dyn_cast<scf::ReduceOp>(body.getTerminator());
+  if (!reduce || reduce->getNumOperands() != 1 ||
+      reduce->getOperand(0) != trips.getResult(0))
+    return std::nullopt;
+  std::optional<APInt> n = trips.getStaticTripCount();
+  if (!n || n->getSExtValue() < 2)
+    return std::nullopt;
+  // Only host transfers and what computes their offsets.
+  bool hostOnly = true;
+  trips.getBody()->walk([&](Operation *op) {
+    if (isa<air::ChannelInterface, air::WaitAllOp, scf::ForOp, scf::YieldOp>(
+            op) ||
+        isMemoryEffectFree(op))
+      return;
+    hostOnly = false;
+  });
+  if (!hostOnly)
+    return std::nullopt;
+  return HostTripNest{par, trips};
+}
+
+// Whether `a` and `b` run the same cores over the same trips.
+static bool sameTrips(HostTripNest a, HostTripNest b) {
+  auto same = [](ValueRange x, ValueRange y) {
+    return x.size() == y.size() && llvm::all_of(llvm::zip(x, y), [](auto p) {
+             return getConstantIntValue(std::get<0>(p)) ==
+                    getConstantIntValue(std::get<1>(p));
+           });
+  };
+  return same(a.par.getLowerBound(), b.par.getLowerBound()) &&
+         same(a.par.getUpperBound(), b.par.getUpperBound()) &&
+         same(a.par.getStep(), b.par.getStep()) &&
+         a.trips.getInductionVar().getType() ==
+             b.trips.getInductionVar().getType() &&
+         *a.trips.getStaticTripCount() == *b.trips.getStaticTripCount() &&
+         getConstantIntValue(a.trips.getLowerBound()) ==
+             getConstantIntValue(b.trips.getLowerBound()) &&
+         getConstantIntValue(a.trips.getStep()) ==
+             getConstantIntValue(b.trips.getStep());
+}
+
+// Whether every value `nest` uses from outside it, besides the token it
+// starts from, is defined before `at`.
+static bool usesOnlyValuesBefore(scf::ParallelOp nest, Operation *at) {
+  bool ok = true;
+  nest->walk([&](Operation *op) {
+    for (Value v : op->getOperands()) {
+      if (v == nest.getInitVals()[0])
+        continue;
+      Operation *def = v.getDefiningOp();
+      Operation *owner =
+          def ? def : cast<BlockArgument>(v).getOwner()->getParentOp();
+      if (nest->isAncestor(owner))
+        continue;
+      if (def && def->getBlock() == at->getBlock() && !def->isBeforeInBlock(at))
+        ok = false;
+    }
+  });
+  return ok;
+}
+
+// Runs one trip of `nest`, trip `iv`, after `prev`: its parallel cloned at
+// `b`, the trip loop replaced by its body. Returns the clone's token.
+static Value cloneOneTrip(OpBuilder &b, HostTripNest nest, Value iv,
+                          Value prev) {
+  auto par = cast<scf::ParallelOp>(b.clone(*nest.par));
+  par.getInitValsMutable()[0].set(prev);
+  scf::ForOp trips;
+  par.getRegion().walk([&](scf::ForOp f) {
+    if (f->getParentOp() == par)
+      trips = f;
+  });
+  OpBuilder inner(trips);
+  Value after = air::WaitAllOp::create(inner, trips.getLoc(),
+                                       air::AsyncTokenType::get(b.getContext()),
+                                       ValueRange{prev})
+                    .getAsyncToken();
+  Block *body = trips.getBody();
+  auto yield = cast<scf::YieldOp>(body->getTerminator());
+  trips.getInductionVar().replaceAllUsesWith(iv);
+  trips.getRegionIterArgs()[0].replaceAllUsesWith(after);
+  // (after the replacement: a trip may yield the token it was given)
+  Value done = yield.getOperand(0);
+  Value init = trips.getInitArgs()[0];
+  trips->getBlock()->getOperations().splice(
+      trips->getIterator(), body->getOperations(), body->begin(),
+      yield->getIterator());
+  trips.getResult(0).replaceAllUsesWith(done);
+  trips->erase();
+  if (auto w = init.getDefiningOp<air::WaitAllOp>(); w && w->use_empty())
+    w->erase();
+  return par.getResult(0);
+}
+
+// In a launch whose host transfers keep their order
+// (air.preserve_shim_dma_order), the cores' trips drained by a host loop
+// nest (gets) and fed by others (puts) over the same cores and trips are run
+// trip by trip: for each trip, each nest's transfers of that trip, in the
+// nests' order. One nest after another, a core waiting to drain a trip holds
+// up the feeds of its next trip, which the host only issues after that core
+// takes them: a deadlock.
+static void interleaveHostTrips(air::LaunchOp launch) {
+  if (!launch->hasAttr(air::attrs::PreserveShimDmaOrder))
+    return;
+  SmallVector<HostTripNest> nests;
+  for (Operation &op : launch.getBody().front())
+    if (auto par = dyn_cast<scf::ParallelOp>(op))
+      if (auto nest = getHostTripNest(par))
+        nests.push_back(*nest);
+  if (nests.empty())
+    return;
+  SmallVector<HostTripNest> group;
+  for (auto &nest : nests)
+    if (sameTrips(nest, nests.front()))
+      group.push_back(nest);
+  auto drains = [](HostTripNest n) {
+    bool found = false;
+    n.trips.walk([&](air::ChannelGetOp) { found = true; });
+    return found;
+  };
+  if (group.size() < 2 || !llvm::any_of(group, drains) ||
+      llvm::all_of(group, drains))
+    return;
+  Operation *first = group.front().par;
+  // A value a later nest computes from values before the first (an index
+  // from the launch's), computed before the first instead.
+  for (Operation *op = first->getNextNode(); op && op != group.back().par;) {
+    Operation *next = op->getNextNode();
+    if (op->getNumRegions() == 0 && isMemoryEffectFree(op) &&
+        llvm::all_of(op->getOperands(), [&](Value v) {
+          Operation *def = v.getDefiningOp();
+          return !def || def->getBlock() != first->getBlock() ||
+                 def->isBeforeInBlock(first);
+        }))
+      op->moveBefore(first);
+    op = next;
+  }
+  if (!llvm::all_of(group, [&](HostTripNest n) {
+        return usesOnlyValuesBefore(n.par, first);
+      }))
+    return;
+  // Between them, nothing with an effect the later nests would move ahead
+  // of, waits on tokens aside (the nests wait on none of theirs, see
+  // usesOnlyValuesBefore): only the group's order changes.
+  for (Operation *op = first; op != group.back().par; op = op->getNextNode()) {
+    if (llvm::any_of(group, [&](HostTripNest n) { return n.par == op; }))
+      continue;
+    if (op->walk([](Operation *o) {
+            return isa<air::WaitAllOp>(o) ||
+                           o->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+                           isMemoryEffectFree(o)
+                       ? WalkResult::advance()
+                       : WalkResult::interrupt();
+          }).wasInterrupted())
+      return;
+  }
+
+  OpBuilder b(first);
+  Location loc = first->getLoc();
+  auto tokenTy = air::AsyncTokenType::get(b.getContext());
+  scf::ForOp model = group.front().trips;
+  Type ivTy = model.getInductionVar().getType();
+  auto cst = [&](Value v) {
+    return arith::ConstantOp::create(
+               b, loc, b.getIntegerAttr(ivTy, *getConstantIntValue(v)))
+        .getResult();
+  };
+  SmallVector<Value> inits;
+  for (unsigned i = 0; i < group.size(); i++)
+    inits.push_back(
+        air::WaitAllOp::create(b, loc, tokenTy, ValueRange{}).getAsyncToken());
+  Value lb = cst(model.getLowerBound());
+  Value step = cst(model.getStep());
+  int64_t ub = *getConstantIntValue(model.getLowerBound()) +
+               model.getStaticTripCount()->getSExtValue() *
+                   *getConstantIntValue(model.getStep());
+  Value ubv =
+      arith::ConstantOp::create(b, loc, b.getIntegerAttr(ivTy, ub)).getResult();
+  auto loop = scf::ForOp::create(
+      b, loc, lb, ubv, step, inits,
+      [&](OpBuilder &nb, Location, Value iv, ValueRange prev) {
+        SmallVector<Value> done;
+        for (auto [i, nest] : llvm::enumerate(group))
+          done.push_back(cloneOneTrip(nb, nest, iv, prev[i]));
+        scf::YieldOp::create(nb, loc, done);
+      });
+  for (auto [i, nest] : llvm::enumerate(group)) {
+    nest.par.getResult(0).replaceAllUsesWith(loop.getResult(i));
+    Operation *init = nest.par.getInitVals()[0].getDefiningOp();
+    nest.par->erase();
+    if (init->use_empty())
+      init->erase();
+  }
+}
+
+class AIRInterleaveHostTrips
+    : public xilinx::air::impl::AIRInterleaveHostTripsBase<
+          AIRInterleaveHostTrips> {
+public:
+  AIRInterleaveHostTrips() = default;
+
+  void runOnOperation() override {
+    SmallVector<air::LaunchOp> launches;
+    getOperation().walk([&](air::LaunchOp l) { launches.push_back(l); });
+    for (auto l : launches)
+      interleaveHostTrips(l);
   }
 };
 
@@ -7796,11 +8052,14 @@ private:
     // when x and y move the same buffer: lone transfers of different buffers
     // are more likely two streams (A and B) than two phases of one stream.
     // Returns 1 if x's phase comes first, -1 if y's does, and 0 otherwise.
-    auto loopsOrder = [&](Operation *x, Operation *y) {
+    // `streams`: both channels move the same buffers in turn, more than one
+    // (each multiplexes the same streams, A's blocks and B's), so a lone
+    // transfer of one buffer is ordered against the other's of another.
+    auto loopsOrder = [&](Operation *x, Operation *y, bool streams) {
       auto [ax, ay] = phases(x, y);
       if (!ax || !ay || ax == ay || ax->getBlock() != ay->getBlock())
         return 0;
-      if (single(x, y) &&
+      if (single(x, y) && !streams &&
           bufferOf(cast<air::ChannelInterface>(x).getMemref()) !=
               bufferOf(cast<air::ChannelInterface>(y).getMemref()))
         return 0;
@@ -7859,10 +8118,18 @@ private:
         wy.insert(where(y));
       if (wx != wy)
         return 0;
+      auto buffers = [&](auto &ops) {
+        std::set<void *> set;
+        for (auto op : ops)
+          set.insert(bufferOf(op.getMemref()).getAsOpaquePointer());
+        return set;
+      };
+      auto bx = buffers(xs);
+      bool streams = bx.size() > 1 && bx == buffers(ys);
       int order = 0;
       for (auto x : xs)
         for (auto y : ys) {
-          int o = loopsOrder(x, y);
+          int o = loopsOrder(x, y, streams);
           if (!o || (order && o != order))
             return 0;
           order = o;
@@ -15126,6 +15393,10 @@ std::unique_ptr<Pass> createAIRSpecializeChannelWrapAndStridePattern() {
 
 std::unique_ptr<Pass> createAIREnforceChannelFifoOrder() {
   return std::make_unique<AIREnforceChannelFifoOrder>();
+}
+
+std::unique_ptr<Pass> createAIRInterleaveHostTrips() {
+  return std::make_unique<AIRInterleaveHostTrips>();
 }
 
 std::unique_ptr<Pass> createAIRVerifyChannelFifoOrder() {

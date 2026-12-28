@@ -2754,6 +2754,123 @@ static bool repeatsBody(air::SegmentOp body, air::SegmentOp seg) {
   return true;
 }
 
+// An L1 buffer allocated outside a herd, which each core of the herd uses
+// through subviews at constant offsets in its leading dimensions, size 1 there:
+// the core's slice of a buffer partitioned by tile index. Gives the core's copy
+// `buf` (the result of `alloc`, a memref.alloc or the air.execute around one)
+// only that slice, the leading dimensions at size 1 and the subviews' offsets
+// there at 0. The rest of the buffer is never touched by the core, so its copy
+// need not hold it. Leaves the copy whole when any use is not such a subview,
+// or a subview's user could not take the subview's new layout.
+static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
+                                  Value buf) {
+  auto type = dyn_cast<MemRefType>(buf.getType());
+  if (!type || !type.hasStaticShape() || !type.getLayout().isIdentity())
+    return;
+  // The alloc of `buf`: the op itself, or the one the air.execute yields as
+  // `buf`, used by nothing else there.
+  memref::AllocOp inner = dyn_cast<memref::AllocOp>(alloc);
+  if (auto exec = dyn_cast<air::ExecuteOp>(alloc)) {
+    unsigned i = cast<OpResult>(buf).getResultNumber();
+    if (i == 0)
+      return;
+    Value yielded = exec.getRegion().front().getTerminator()->getOperand(i - 1);
+    inner = yielded.getDefiningOp<memref::AllocOp>();
+    if (!inner || !yielded.hasOneUse())
+      return;
+  }
+  if (!inner || inner.getType() != type)
+    return;
+
+  SmallVector<memref::SubViewOp> subviews;
+  for (OpOperand &use : buf.getUses()) {
+    auto sv = dyn_cast<memref::SubViewOp>(use.getOwner());
+    if (!sv || !core->isProperAncestor(sv))
+      return;
+    subviews.push_back(sv);
+  }
+  if (subviews.empty())
+    return;
+
+  // The leading dimensions every subview fixes to one constant index, the same
+  // in all of them.
+  int64_t rank = type.getRank();
+  SmallVector<int64_t> slice;
+  for (int64_t d = 0; d < rank; d++) {
+    std::optional<int64_t> at;
+    bool fixed = true;
+    for (auto sv : subviews) {
+      auto off = getConstantIntValue(sv.getMixedOffsets()[d]);
+      auto size = getConstantIntValue(sv.getMixedSizes()[d]);
+      if (!off || !size || *size != 1 || (at && *at != *off)) {
+        fixed = false;
+        break;
+      }
+      at = off;
+    }
+    if (!fixed)
+      break;
+    slice.push_back(*at);
+  }
+  int64_t k = slice.size();
+  if (llvm::all_of(type.getShape().take_front(k),
+                   [](int64_t n) { return n == 1; }))
+    return;
+
+  SmallVector<int64_t> shape(type.getShape());
+  for (int64_t d = 0; d < k; d++)
+    shape[d] = 1;
+  auto sliceType =
+      MemRefType::get(shape, type.getElementType(), MemRefLayoutAttrInterface{},
+                      type.getMemorySpace());
+
+  // The subviews' new result types, and whether their users can take them.
+  SmallVector<MemRefType> newTypes;
+  for (auto sv : subviews) {
+    SmallVector<OpFoldResult> offsets = sv.getMixedOffsets();
+    OpBuilder b(sv);
+    for (int64_t d = 0; d < k; d++)
+      offsets[d] = b.getIndexAttr(0);
+    auto newType = memref::SubViewOp::inferRankReducedResultType(
+        sv.getType().getShape(), sliceType, offsets, sv.getMixedSizes(),
+        sv.getMixedStrides());
+    // Users that access the memory through the value, whatever its offset.
+    auto accesses = [](Operation *user) {
+      return isa<memref::LoadOp, memref::StoreOp, vector::TransferReadOp,
+                 vector::TransferWriteOp, linalg::LinalgOp, func::CallOp,
+                 air::ChannelInterface, air::DmaMemcpyNdOp>(user);
+    };
+    for (Operation *user : sv->getUsers()) {
+      // A cast's result keeps its type: what uses it must not rely on the
+      // offset either (a further cast could require the old one).
+      if (auto cast = dyn_cast<memref::CastOp>(user)) {
+        if (!memref::CastOp::areCastCompatible(newType, cast.getType()) ||
+            !llvm::all_of(cast->getUsers(), accesses))
+          return;
+        continue;
+      }
+      if (isa<func::CallOp>(user) || !accesses(user))
+        return;
+    }
+    newTypes.push_back(newType);
+  }
+
+  // The core's copy holds its slice only.
+  buf.setType(sliceType);
+  inner.getResult().setType(sliceType);
+  for (auto [sv, newType] : llvm::zip(subviews, newTypes)) {
+    OpBuilder b(sv);
+    SmallVector<OpFoldResult> offsets = sv.getMixedOffsets();
+    for (int64_t d = 0; d < k; d++)
+      offsets[d] = b.getIndexAttr(0);
+    auto narrowed =
+        memref::SubViewOp::create(b, sv.getLoc(), newType, buf, offsets,
+                                  sv.getMixedSizes(), sv.getMixedStrides());
+    sv.getResult().replaceAllUsesWith(narrowed.getResult());
+    sv->erase();
+  }
+}
+
 LogicalResult createAIEModulesAndOutlineCores(
     ModuleOp module,
     std::vector<std::tuple<AIE::DeviceOp, air::HerdOp,
@@ -3273,6 +3390,11 @@ LogicalResult createAIEModulesAndOutlineCores(
           replaceAllUsesInRegionWith(memref.getDefiningOp()->getResult(i),
                                      outlinedL1Alloc->getResult(i),
                                      coreOp.getBody());
+        // A buffer partitioned by tile index: the core's copy holds its
+        // slice only.
+        narrowCoreCopyToSlice(coreOp, outlinedL1Alloc,
+                              outlinedL1Alloc->getResult(
+                                  cast<OpResult>(memref).getResultNumber()));
       }
     }
   }
@@ -5037,14 +5159,14 @@ private:
                        padBeforeAttr.asArrayRef().end());
       padAfter.assign(padAfterAttr.asArrayRef().begin(),
                       padAfterAttr.asArrayRef().end());
-      padded = succeeded(canonicalizePaddedPattern(builder, ci, offsets, wraps,
-                                                   strides, padBefore, padAfter,
-                                                   limits.maxWrap));
+      padded = succeeded(canonicalizePaddedPattern(
+          builder, ci, offsets, wraps, strides, padBefore, padAfter,
+          limits.on(memrefTy).maxWrap));
     }
     if (!padded)
       (void)air::canonicalizeWrapAndStrideList(
           builder, offsets, wraps, strides,
-          air::getTensorVolume(ci.getMemref().getType()), limits,
+          air::getTensorVolume(ci.getMemref().getType()), limits.on(memrefTy),
           innerAlignment);
     air::ChannelInterface new_ci = nullptr;
     if (isa<air::ChannelPutOp>(ci))
