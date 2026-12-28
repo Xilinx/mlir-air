@@ -2767,11 +2767,18 @@ static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
   auto type = dyn_cast<MemRefType>(buf.getType());
   if (!type || !type.hasStaticShape() || !type.getLayout().isIdentity())
     return;
+  // The alloc of `buf`: the op itself, or the one the air.execute yields as
+  // `buf`, used by nothing else there.
   memref::AllocOp inner = dyn_cast<memref::AllocOp>(alloc);
-  if (auto exec = dyn_cast<air::ExecuteOp>(alloc))
-    for (Operation &o : exec.getChildOps())
-      if (auto a = dyn_cast<memref::AllocOp>(o))
-        inner = a;
+  if (auto exec = dyn_cast<air::ExecuteOp>(alloc)) {
+    unsigned i = cast<OpResult>(buf).getResultNumber();
+    if (i == 0)
+      return;
+    Value yielded = exec.getRegion().front().getTerminator()->getOperand(i - 1);
+    inner = yielded.getDefiningOp<memref::AllocOp>();
+    if (!inner || !yielded.hasOneUse())
+      return;
+  }
   if (!inner || inner.getType() != type)
     return;
 
@@ -2827,15 +2834,22 @@ static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
     auto newType = memref::SubViewOp::inferRankReducedResultType(
         sv.getType().getShape(), sliceType, offsets, sv.getMixedSizes(),
         sv.getMixedStrides());
+    // Users that access the memory through the value, whatever its offset.
+    auto accesses = [](Operation *user) {
+      return isa<memref::LoadOp, memref::StoreOp, vector::TransferReadOp,
+                 vector::TransferWriteOp, linalg::LinalgOp, func::CallOp,
+                 air::ChannelInterface, air::DmaMemcpyNdOp>(user);
+    };
     for (Operation *user : sv->getUsers()) {
+      // A cast's result keeps its type: what uses it must not rely on the
+      // offset either (a further cast could require the old one).
       if (auto cast = dyn_cast<memref::CastOp>(user)) {
-        if (!memref::CastOp::areCastCompatible(newType, cast.getType()))
+        if (!memref::CastOp::areCastCompatible(newType, cast.getType()) ||
+            !llvm::all_of(cast->getUsers(), accesses))
           return;
         continue;
       }
-      if (!isa<memref::LoadOp, memref::StoreOp, vector::TransferReadOp,
-               vector::TransferWriteOp, linalg::LinalgOp, air::ChannelInterface,
-               air::DmaMemcpyNdOp>(user))
+      if (isa<func::CallOp>(user) || !accesses(user))
         return;
     }
     newTypes.push_back(newType);
