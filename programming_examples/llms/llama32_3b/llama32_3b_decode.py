@@ -113,7 +113,7 @@ def _gemv_backend(verbose=False, name="gemv", omit_pingpong=False):
     return bk
 
 
-def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv", link_with="mv.o"):
+def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv"):
     """Standalone GEMV ELF: C[m] = A[m,k] @ B[k]. 3-arg func (mirrors qwen25_3b).
 
     Func args: %arg0 A (m,k)  %arg1 B (k,)  %arg2 C (m,). Stitched through
@@ -130,24 +130,13 @@ def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv", link_with="m
         FuncArg,
     )
 
-    gemv_ir = str(
-        build_gemv(
-            m, k, tile_m, m_input, herd_m, bfloat16, bfloat16, link_with=link_with
-        )
-    )
+    gemv_ir = str(build_gemv(m, k, tile_m, m_input, herd_m, bfloat16, bfloat16))
     base_args = [
         FuncArg("%arg0", f"memref<{m}x{k}xbf16>"),
         FuncArg("%arg1", f"memref<{k}xbf16>"),
         FuncArg("%arg2", f"memref<{m}xbf16>"),
     ]
-    slices = [
-        KernelSlice(
-            gemv_ir,
-            "g",
-            {0: 0, 1: 1, 2: 2},
-            extern_syms={"@matvec_vectorized_bf16_bf16", "@linalg_fill_bf16"},
-        )
-    ]
+    slices = [KernelSlice(gemv_ir, "g", {0: 0, 1: 1, 2: 2})]
     return stitch_elf(name, base_args, slices)
 
 
@@ -198,11 +187,7 @@ def compile_decode_kernels(cache, config):
     q_dim = n_heads * head_dim
     hidden_dim = config.hidden_dim
 
-    # O proj GEMV (M=emb=3072, K=q_dim=3072). tile_m=8 -> shared mv.o
-    # (DIM_M_OUTPUT=8) works; no dedicated .o needed.
-    from air_examples.llms.shared.infra.external_kernels import compile_mv
-
-    compile_mv()  # ensure shared mv.o is DIM_M_OUTPUT=8
+    # O proj GEMV (M=emb=3072, K=q_dim=3072).
     print(f"\n--- o_gemv (O proj GEMV, {emb_dim}x{q_dim}) ---")
     o_tm, o_mi, o_hm = _GEMV_O
     cache.compile_and_cache(
@@ -224,14 +209,8 @@ def compile_decode_kernels(cache, config):
         _gemv_backend(cache.verbose, "up_gemv"),
     )
 
-    # Standalone Down GEMV (M=emb=3072, K=hidden=8192). Needs its own mv.o
-    # with DIM_M_OUTPUT=tile_m (the shared mv.o uses 8); link down_mv.o.
-    import shutil as _shutil
-
+    # Standalone Down GEMV (M=emb=3072, K=hidden=8192).
     d_tm, d_mi, d_hm = _GEMV_DOWN
-    compile_mv(tile_m=d_tm)
-    _shutil.copy2("mv.o", "down_mv.o")
-    compile_mv()  # restore mv.o (DIM_M_OUTPUT=8) for the other external kernels
     print(f"\n--- down_gemv (Down proj GEMV, {emb_dim}x{hidden_dim}) ---")
     cache.compile_and_cache(
         "down_gemv",
@@ -242,7 +221,6 @@ def compile_decode_kernels(cache, config):
             d_mi,
             d_hm,
             name="down_gemv",
-            link_with="down_mv.o",
         ),
         _gemv_backend(cache.verbose, "down_gemv", omit_pingpong=True),
     )

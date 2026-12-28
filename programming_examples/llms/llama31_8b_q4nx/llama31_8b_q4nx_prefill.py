@@ -83,8 +83,7 @@ _LM_N_PARTITIONS = 8
 # sibling: the L2 A stage needs herd_m*tile_m*(K+1)*2 <= 512 KiB (so
 # herd_m*tile_m <= 63, vs the default 64 -- it overflows by 128 B), and m_input=4
 # puts the ping-pong L1 A tiles at 2*32 KiB = all of L1. herd_m must stay 8 (4
-# builds but hangs the dispatch), so tile_m halves instead, which means mv.o has
-# to be rebuilt at DIM_M_OUTPUT=tile_m.
+# builds but hangs the dispatch), so tile_m halves instead.
 _LM_HERD_M = 8
 _LM_TILE_M = 4
 _LM_M_INPUT = 2
@@ -170,9 +169,7 @@ class LlamaQ4nxPrefill:
             from air_examples.llms.shared.builders.lm_head_gemv_multi import (
                 build_lm_head_gemv_module,
             )
-            from air_examples.llms.shared.infra.external_kernels import compile_mv
 
-            compile_mv(tile_m=_LM_TILE_M)  # mv.o, the GEMV micro-kernel linked below
             self.cache.compile_and_cache(
                 "lm_head_gemv",
                 build_lm_head_gemv_module(
