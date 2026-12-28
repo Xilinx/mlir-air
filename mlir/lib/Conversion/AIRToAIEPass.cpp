@@ -1973,7 +1973,7 @@ static LogicalResult
 allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
                             AIE::BufferOp sharedBuffer, AIE::TileOp ownerTile,
                             const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
-                            Operation *alloc, bool warn) {
+                            Operation *alloc, bool warn, SharedL1Dma *dma) {
 
   const auto &targetModel = aie_device.getTargetModel();
   bool usesSemaphoreLocks =
@@ -2057,6 +2057,10 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
     });
   }
 
+  // (a DMA the cores' code does not show: it sends the buffer)
+  if (dma)
+    hasDmaReader = true;
+
   // The buffer's only writer may read it as it pleases: no other core or DMA
   // writes it, and its next write waits on the producer lock until the
   // readers have taken the last one. Its reads take no locks; the locks order
@@ -2130,6 +2134,8 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
 
   if (strategy == LockStrategy::Skip)
     return success();
+  if (dma)
+    dma->locked = true;
 
   // A core that both writes and reads the buffer acquires the consumer lock
   // once per producer core before its accesses, but each producer releases
@@ -2178,6 +2184,11 @@ allocateSharedL1BufferLocks(AIE::DeviceOp aie_device,
     // 3-way share with no error). The per-side token count N is the prod
     // lock's init; the DMA side reads it back via LockOp::getInit(), so no
     // separate count attribute is carried.
+    if (isThreeWay && dma && coreOneSidedProducer) {
+      dma->prod = prodLock;
+      dma->cons = consLock;
+      dma->count = prodLockInit;
+    }
     if (isThreeWay) {
       auto *ctx = aie_device.getContext();
       auto prodRef = FlatSymbolRefAttr::get(ctx, prodLock.getSymName().value());
@@ -2907,7 +2918,8 @@ LogicalResult createTracePacketFlows(AIE::DeviceOp device,
 LogicalResult lowerSharedL1Buffer(Value memref,
                                   const llvm::SmallSet<AIE::CoreOp, 2> &coreOps,
                                   uint64_t &sharedBufferId, AIE::TileOp owner,
-                                  AIE::BufferOp *created, bool warn) {
+                                  AIE::BufferOp *created, bool warn,
+                                  SharedL1Dma *dma) {
   // SHARED L1 BUFFER: used by multiple cores/herds.
   // Allocate a single aie.buffer on one "owner" tile and have all cores
   // reference it. The downstream mlir-aie compiler will validate that
@@ -3113,8 +3125,8 @@ LogicalResult lowerSharedL1Buffer(Value memref,
   // Allocate producer/consumer locks for shared L1 buffer synchronization
   auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
   if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer, ownerTile,
-                                         coreOps, memref.getDefiningOp(),
-                                         warn)))
+                                         coreOps, memref.getDefiningOp(), warn,
+                                         dma)))
     return failure();
   return success();
 }

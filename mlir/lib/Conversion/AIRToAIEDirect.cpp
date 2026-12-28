@@ -1274,11 +1274,31 @@ Level levelOf(Operation *op) {
 
 memref::AllocOp allocOf(Value v) {
   if (auto res = dyn_cast<OpResult>(v))
-    if (auto e = dyn_cast<air::ExecuteOp>(res.getOwner()))
+    if (auto e = dyn_cast<air::ExecuteOp>(res.getOwner())) {
+      // (an execute may yield several buffers: the one this result is)
+      if (res.getResultNumber() > 0)
+        return e.getBody()
+            .getTerminator()
+            ->getOperand(res.getResultNumber() - 1)
+            .getDefiningOp<memref::AllocOp>();
       for (Operation &in : e.getBody())
         if (auto a = dyn_cast<memref::AllocOp>(in))
           return a;
+    }
   return v.getDefiningOp<memref::AllocOp>();
+}
+
+/// The values that are buffer `a`: the alloc's, and the result of the
+/// air.execute that yields it, if any -- not the execute's token, which ops
+/// wait on without touching the buffer, nor the other buffers it yields.
+SmallVector<Value> valuesOf(memref::AllocOp a) {
+  SmallVector<Value> vs{a.getResult()};
+  if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
+    for (auto [i, y] :
+         llvm::enumerate(e.getBody().getTerminator()->getOperands()))
+      if (y == a.getResult())
+        vs.push_back(e->getResult(i + 1));
+  return vs;
 }
 
 /// The ops of `blk` as tile `env` runs them: an affine.if is replaced by the
@@ -3361,10 +3381,7 @@ std::optional<std::string> Lowering::analyzeCores() {
                     // ring using them: one buffer serves both, as only one
                     // block runs.
                     auto ringOnly = [&](memref::AllocOp a) {
-                      SmallVector<Value> vs{a.getResult()};
-                      if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
-                        vs.append(e->result_begin(), e->result_end());
-                      for (Value v : vs)
+                      for (Value v : valuesOf(a))
                         for (Operation *u : v.getUsers())
                           if (isa<air::ChannelInterface>(u) && !idxOf.count(u))
                             return false;
@@ -3376,11 +3393,8 @@ std::optional<std::string> Lowering::analyzeCores() {
                     SmallVector<std::pair<Operation *, Operation *>> aliases;
                     auto freedBefore = [&](memref::AllocOp x,
                                            memref::AllocOp y) {
-                      SmallVector<Value> vs{x.getResult()};
-                      if (auto e = dyn_cast<air::ExecuteOp>(x->getParentOp()))
-                        vs.append(e->result_begin(), e->result_end());
                       Operation *d = nullptr;
-                      for (Value v : vs)
+                      for (Value v : valuesOf(x))
                         for (Operation *u : v.getUsers())
                           if (isa<memref::DeallocOp>(u))
                             d = u;
@@ -4865,17 +4879,31 @@ std::optional<std::string> Lowering::analyzeStreams() {
       return autoId;
     };
     m.packetEnds.insert(k);
+    // Destination i of a broadcast, whose id is pinned[i], is the receiver
+    // at index i of the broadcast shape, in row-major order: the kernel
+    // writes that id into the header, whatever order the receives are met in.
+    auto destIndex = [&](unsigned i, StringRef r) -> unsigned {
+      ArrayAttr shape = decl.getBroadcastShape();
+      const Sub &sr = subs[r];
+      if (!shape || sr.idx.size() != shape.size())
+        return i;
+      int64_t at = 0;
+      for (auto [d, x] : llvm::zip_equal(shape, sr.idx))
+        at = at * cast<IntegerAttr>(d).getInt() + x;
+      return at;
+    };
     for (auto [i, r] : llvm::enumerate(rs)) {
       m.packetEnds.insert(r);
       SmallVector<int> &ids = m.flowIds[r];
+      unsigned at = destIndex(i, r);
       if (pinned.empty())
         ids = {shared()};
       else if (pinned.size() == 1)
         ids = {pinned[0]};
       else if (rs.size() == 1)
         ids = pinned;
-      else if (i < pinned.size())
-        ids = {pinned[i]};
+      else if (at < pinned.size())
+        ids = {pinned[at]};
       else
         ids = {shared()};
       // Only the receive that writes from the start keeps the header.
@@ -6356,6 +6384,15 @@ std::string Lowering::emit() {
       return success();
     });
     uint64_t id = 0;
+    // (with its value, if nothing else uses it)
+    auto eraseUseLock = [](AIE::UseLockOp ul) {
+      Operation *v = ul.getValue().getDefiningOp();
+      ul.erase();
+      if (v && v->use_empty() && mlir::isPure(v))
+        v->erase();
+    };
+    // The locks of the rings whose BDs now take a shared buffer's.
+    llvm::SetVector<Value> ringLocksDropped;
     for (auto &[opnd, standIn] : sharedL1) {
       llvm::SmallSet<AIE::CoreOp, 2> users;
       for (Operation *u : standIn.getUsers())
@@ -6365,6 +6402,7 @@ std::string Lowering::emit() {
         continue;
       // (on the tile of the core whose DMA moves it, if one does)
       AIE::TileOp owner;
+      bool sends = false, fills = false;
       if (auto it = m.sharedDma.find(opnd); it != m.sharedDma.end()) {
         owner = tile(m.cores[it->second].col, m.cores[it->second].row);
         // (its core shares it, through its DMA if not in its code)
@@ -6372,16 +6410,70 @@ std::string Lowering::emit() {
           if (core.getTile() == owner.getResult())
             users.insert(core);
         });
+        for (Ring &r : m.rings)
+          if (r.core == it->second && llvm::is_contained(r.bufs, allocOf(opnd)))
+            (r.fill ? fills : sends) = true;
       }
       AIE::BufferOp made;
+      air::SharedL1Dma dma;
       if (failed(air::lowerSharedL1Buffer(standIn, users, id, owner, &made,
-                                          !quiet))) {
+                                          !quiet, sends ? &dma : nullptr))) {
         emitFailure = "shared L1 buffer: " + err;
         break;
       }
       // The DMA's BDs.
       if (owner)
         standIn.replaceAllUsesWith(made.getResult());
+      // A buffer the cores read or write that the owner's DMA moves: the
+      // cores' locks order their accesses among themselves only, so the DMA
+      // has to take part in them. One the cores write and the DMA sends, it
+      // reads as their reader would, all the writers' at a time; its ring's
+      // locks, which the owner's core takes only around its own writes, go.
+      if (fills && dma.locked) {
+        emitFailure = "shared L1 buffer the cores access that a core's DMA "
+                      "fills";
+        break;
+      }
+      if (sends && dma.locked) {
+        if (fills || !dma.prod) {
+          emitFailure = "shared L1 buffer a core's DMA sends that the cores "
+                        "do not only write";
+          break;
+        }
+        for (Operation *u : llvm::to_vector(made->getUsers())) {
+          if (!isa<AIE::DMABDOp>(u))
+            continue;
+          for (auto ul :
+               llvm::to_vector(u->getBlock()->getOps<AIE::UseLockOp>())) {
+            ringLocksDropped.insert(ul.getLock());
+            OpBuilder lb(ul);
+            bool acq = ul.getAction() != AIE::LockAction::Release;
+            AIE::UseLockOp::create(lb, ul.getLoc(), acq ? dma.cons : dma.prod,
+                                   ul.getAction(), dma.count);
+            eraseUseLock(ul);
+          }
+        }
+      }
+    }
+    // (only if no other BD takes them: a ring of the buffer and others)
+    for (Value l : ringLocksDropped) {
+      if (emitFailure)
+        break;
+      SmallVector<Operation *> coreUses;
+      for (Operation *u : l.getUsers()) {
+        if (!u->getParentOfType<AIE::CoreOp>()) {
+          emitFailure = "shared L1 buffer a core's DMA sends in turn with "
+                        "other buffers";
+          break;
+        }
+        coreUses.push_back(u);
+      }
+      if (emitFailure)
+        break;
+      for (Operation *u : coreUses)
+        eraseUseLock(cast<AIE::UseLockOp>(u));
+      if (l.use_empty())
+        l.getDefiningOp()->erase();
     }
     for (auto &[opnd, standIn] : sharedL1)
       if (standIn.use_empty())
