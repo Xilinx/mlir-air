@@ -16,6 +16,7 @@ drain (packing.rs_glu_units) on the way in.
 """
 
 import types
+from pathlib import Path
 
 from . import device as D
 from . import hostops as H
@@ -56,6 +57,19 @@ def spec(d_model, inter, max_len=4096):
         # the build reads a head count; the device has no attention op
         ATTN_POINTS=attn_points(1),
         rs_shapes=rs_shapes,
+    )
+
+
+def build(spec_name, d_model, inter, argv=None):
+    """python3 fused_build.py BUILD_DIR [-j N] [--max-len N] of a MoE model: its fused prefill device (spec_name,
+    build.load_spec) into BUILD_DIR, its experts device into BUILD_DIR/experts."""
+    from .build import main
+
+    a = main(spec_name, argv)
+    main(
+        f"experts:{d_model}:{inter}",
+        [str(Path(a.out) / "experts"), "-j", str(a.j)]
+        + (["--max-len", str(a.max_len)] if a.max_len else []),
     )
 
 

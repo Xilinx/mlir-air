@@ -15,12 +15,12 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 from air_examples.llms.hy_memory_30b_a3b_q4nx import fused_spec as S  # noqa: E402
-from air_examples.llms.shared.fused_prefill.build import main  # noqa: E402
+from air_examples.llms.shared.fused_prefill.experts import build  # noqa: E402
 
 if __name__ == "__main__":
-    a = main("air_examples.llms.hy_memory_30b_a3b_q4nx.fused_spec", sys.argv[1:])
-    main(
-        f"experts:{S.D_MODEL}:{S.I}",
-        [str(Path(a.out) / "experts"), "-j", str(a.j)]
-        + (["--max-len", str(a.max_len)] if a.max_len else []),
+    build(
+        "air_examples.llms.hy_memory_30b_a3b_q4nx.fused_spec",
+        S.D_MODEL,
+        S.I,
+        sys.argv[1:],
     )
