@@ -4469,6 +4469,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // RTP hoist just placed). The output drain (dma_await_task) stays at the
     // wave boundary (emitted for the launch end's wait). Gated to fused
     // multi-iteration launches so single-dispatch sequences are byte-identical.
+    bool armFailed = false;
     module.walk([&](AIE::RuntimeSequenceOp seq) {
       if (seq.getBody().empty())
         return;
@@ -4560,10 +4561,18 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           Operation *anchor = it->second;
           if (!cfg->isBeforeInBlock(anchor)) {
             // What the configure reads from after the anchor (its offsets),
-            // computed ahead of it too; left in place when that is not pure.
+            // computed ahead of it too. Left after the feeds, the output
+            // would be armed too late: a core could hold its output while
+            // the host waits on a feed it takes after.
             SmallVector<Operation *> defs;
-            if (!pureDefsAfter(cfg, anchor, defs))
+            if (!pureDefsAfter(cfg, anchor, defs)) {
+              cfg->emitOpError("output transfer cannot be armed ahead of "
+                               "its wave's first input feed: its descriptor "
+                               "reads a value computed after that feed by an "
+                               "op that cannot move ahead of it");
+              armFailed = true;
               continue;
+            }
             for (Operation *d : defs)
               d->moveBefore(anchor);
             cfg->moveBefore(anchor);
@@ -4575,6 +4584,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         }
       }
     });
+    if (armFailed)
+      return signalPassFailure();
 
     // Bound how far one shim feed channel may run ahead of its siblings.
     if (failed(boundShimFeedBursts(module))) {

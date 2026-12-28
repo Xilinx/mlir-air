@@ -15,10 +15,14 @@
 // before it.
 
 // CHECK-LABEL: aie.runtime_sequence @ctrl
+// CHECK-NOT: @feedIn
 // CHECK: %[[OFF:.*]] = arith.trunci %{{.*}} : i64 to i32
-// CHECK: aiex.dma_configure_task_for @outBack
+// CHECK-NOT: @feedIn
+// CHECK: %[[OUT:.*]] = aiex.dma_configure_task_for @outBack
 // CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<64xi32> offset = %[[OFF]]
-// CHECK: aiex.dma_configure_task_for @feedIn
+// CHECK-NOT: @feedIn
+// CHECK: aiex.dma_start_task(%[[OUT]])
+// CHECK-NEXT: aiex.dma_configure_task_for @feedIn
 
 module {
   aie.device(npu2) @seg {
