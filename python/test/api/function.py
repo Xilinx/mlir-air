@@ -178,6 +178,47 @@ def a_rounding_mode_of_its_own():
 
 
 @air.function
+def plain_cast(src, dst):
+    dst[:] = ops.cast(src[0:32], bf16)
+
+
+@air.function(rounding_mode="to_nearest_even")
+def calls_plain(src, dst):
+    plain_cast(src, dst)
+
+
+# CHECK-LABEL: TEST: a_body_per_caller_mode
+# A function without a mode of its own takes its caller's: called inside one
+# with a mode and directly from a downward herd, it is two bodies, the second's
+# cast rounding downward.
+# CHECK: func.func private @plain_cast(
+# CHECK: arith.truncf %{{.*}} : vector<16xf32>
+# CHECK: func.func private @plain_cast_1(
+# CHECK: arith.truncf {{.*}} downward
+@run
+def a_body_per_caller_mode():
+    S = air.tensor([128], f32)
+    D = air.tensor([32], bf16)
+    with air.launch(name="fn8") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,), rounding_mode="downward") as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    a = air.alloc([128], f32, scope=p, vector=16)
+                    b = air.alloc([32], bf16, scope=p, vector=16)
+                    ops.load(a, S)
+                    calls_plain(a, b)
+                    plain_cast(a, b)
+                    ops.store(b, D)
+
+    print(launch.mlir(target="npu2"))
+
+
+@air.function
 def double(t):
     t[:] = t[:] * 2.0
 

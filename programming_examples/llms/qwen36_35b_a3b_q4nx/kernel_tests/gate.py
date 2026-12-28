@@ -3,8 +3,8 @@
 #
 # The mixer output's gate on one core: sigmoid(gate) * o for a full-attention
 # layer, RMSNorm(o) * w * SiLU(z) per value head for a Gated DeltaNet layer
-# (shared/gdn/gate.py; with --f32-act the float32 sigmoid and norm product
-# Qwen4 runs).
+# (shared/gdn/gate.py; with --f32-act the float32 sigmoid and norm product,
+# and the GDN gate sigmoid(z), as Qwen4 runs them).
 import argparse
 import os
 import sys
@@ -38,10 +38,12 @@ N = W.NVH * W.DV  # = NQ * DH
 
 
 def build_module(f32_act=False):
-    """With f32_act, gate.py's float32 sigmoid gate and norm."""
+    """With f32_act, gate.py's float32 sigmoid gate and norm, and Qwen4's GDN
+    gate sigmoid(z): the norm in the core's mode, as a dispatch's first, then
+    in round to nearest even, as the rest."""
     IN = air.tensor([4, N], bf16)
     WN = air.tensor([W.DV], bf16)
-    OUT = air.tensor([2, N], bf16)
+    OUT = air.tensor([3 if f32_act else 2, N], bf16)
     x_in, w_in, y_out = (air.channel(n) for n in ("XIn", "WIn", "YOut"))
 
     with air.launch(name="gate") as launch:
@@ -92,11 +94,14 @@ def build_module(f32_act=False):
                             x_in.get(a)
                             x_in.get(b)
                             if f32_act:
-                                GG.dn_norm_rhv_f32(yn, b, w, acc, st, *lb)
+                                for dn in (GG.dn_norm_rhv_f32, GG.dn_norm_rhv_f32_even):
+                                    dn(yn, b, w, acc, st, *lb)
+                                    GG.gate_sigmoid_f32(y, a, yn, *ss)
+                                    y_out.put(y)
                             else:
                                 GG.dn_norm_rhv(yn, b, w, acc, st)
-                            GG.gate_silu(y, a, yn)
-                            y_out.put(y)
+                                GG.gate_silu(y, a, yn)
+                                y_out.put(y)
 
     return launch.build(target="npu2")
 
@@ -106,7 +111,7 @@ if __name__ == "__main__":
     ap.add_argument(
         "--f32-act",
         action="store_true",
-        help="the float32 sigmoid gate and norm, as Qwen4 runs them",
+        help="the float32 sigmoid gates and norm, as Qwen4 runs them",
     )
     a = ap.parse_args()
     w = W.Qwen36Q4nx()
@@ -120,15 +125,20 @@ if __name__ == "__main__":
     art = be.compile(build_module(a.f32_act))
     with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
         run = be.load(art)
-        out = run(xr, nw, np.zeros((2, N), bfloat16))[2].reshape(2, N)
+        rows = 3 if a.f32_act else 2
+        out = run(xr, nw, np.zeros((rows, N), bfloat16))[2].reshape(rows, N)
         be.unload()
     t = torch.from_numpy(x.astype(np.float32))
     want_a = torch.sigmoid(t[0]) * t[1]
     o = t[3].view(-1, W.DV)
     normed = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + W.EPS)
-    want_g = (normed * torch.from_numpy(nw.astype(np.float32))).flatten() * F.silu(t[2])
+    gate = torch.sigmoid(t[2]) if a.f32_act else F.silu(t[2])
+    want_g = (normed * torch.from_numpy(nw.astype(np.float32))).flatten() * gate
+    checks = [("attention", out[0], want_a), ("gdn", out[1], want_g)]
+    if a.f32_act:
+        checks.append(("gdn, later norm", out[2], want_g))
     ok = True
-    for n, g, wnt in (("attention", out[0], want_a), ("gdn", out[1], want_g)):
+    for n, g, wnt in checks:
         c, l2, e = common.compare(g, wnt.double().numpy())
         good = c > 0.999 and l2 < TOL
         ok &= good

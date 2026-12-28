@@ -20,8 +20,8 @@ grows a body of its own. A function's arguments are not folded into it.
 
 Buffer arguments are whole L1 buffers, passed as memrefs (a shared buffer as
 the calling core's slab); every other argument is an ``index``, a Python int
-included. The function is emitted once per distinct list of argument types,
-at its first call with them. Its body allocates nothing, a reduction's
+included. The function is emitted once per distinct list of argument types
+and rounding mode of the caller, at its first call with them. Its body allocates nothing, a reduction's
 scratch vector included, so working buffers are passed in like the rest.
 
 ``@air.function(minsize=True)`` builds the body for size, for a core short
@@ -94,7 +94,9 @@ class Function:
             values.append(index)
             buffers.append(None)
 
-        key = tuple(str(v.type) for v in values)
+        # the body's ops take the caller's rounding mode, so a caller in
+        # another mode gets a body of its own
+        key = (*(str(v.type) for v in values), herd.rounding_mode)
         decl = self._specs.get(key)
         if decl is None:
             decl = self._specs[key] = self._define(trace, values, buffers)
