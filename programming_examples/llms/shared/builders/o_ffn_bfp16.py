@@ -54,6 +54,10 @@ from air_examples.llms.shared.builders.bfp16_parts import (  # noqa: E402
     kernel_objects,  # noqa: F401 (the callers build the objects through this module)
 )
 
+# Tasks a shim channel's queue holds; the control program waits for the oldest before starting more (AIRRtToNpu's
+# kShimFeedsInFlight)
+SHIM_QUEUE = 4
+
 
 class OShapes:
     """The O GEMM of a layer with sequence S and embedding E: its A the attention output of width q_dim (E if
@@ -132,6 +136,11 @@ class Shapes(OShapes):
         # down runs as the fewest column parts of at most 16 passes and at most 5 column groups each: a streamed
         # GEMM with more hangs on the device. 6 column groups (N = 3072) hang even at 6 passes (seq 512); 5
         # (N = 2560) run at 20 passes.
+        # A part of more than one row group also has at most SHIM_QUEUE column groups. Its B channels take one
+        # shim task per column group, each sent once per row group. With more tasks than a shim channel's queue
+        # holds, the control program waits for a channel's first B task before it sends the A of that column
+        # group's later row groups, which that task needs: the device hangs (Qwen3-4B at seq 1024: 2 row groups,
+        # 5 column groups).
         self.dfull = bg.Config(seq, H, emb, tm=d_tm, tn=d_tn, order="s")
         self.nd = next(
             (
@@ -139,7 +148,7 @@ class Shapes(OShapes):
                 for n in range(1, self.dfull.gn + 1)
                 if self.dfull.gn % n == 0
                 and self.dfull.gm * self.dfull.gn // n <= 16
-                and self.dfull.gn // n <= 5
+                and self.dfull.gn // n <= (5 if self.dfull.gm == 1 else SHIM_QUEUE)
             ),
             None,
         )
