@@ -5037,14 +5037,14 @@ private:
                        padBeforeAttr.asArrayRef().end());
       padAfter.assign(padAfterAttr.asArrayRef().begin(),
                       padAfterAttr.asArrayRef().end());
-      padded = succeeded(canonicalizePaddedPattern(builder, ci, offsets, wraps,
-                                                   strides, padBefore, padAfter,
-                                                   limits.maxWrap));
+      padded = succeeded(canonicalizePaddedPattern(
+          builder, ci, offsets, wraps, strides, padBefore, padAfter,
+          limits.on(memrefTy).maxWrap));
     }
     if (!padded)
       (void)air::canonicalizeWrapAndStrideList(
           builder, offsets, wraps, strides,
-          air::getTensorVolume(ci.getMemref().getType()), limits,
+          air::getTensorVolume(ci.getMemref().getType()), limits.on(memrefTy),
           innerAlignment);
     air::ChannelInterface new_ci = nullptr;
     if (isa<air::ChannelPutOp>(ci))

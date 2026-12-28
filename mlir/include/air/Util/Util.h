@@ -51,6 +51,8 @@ struct DmaBdLimits {
   // BDs on the tile.
   int numBDs = -1;
   unsigned granuleBits = 8;
+  // Largest wrap of a core tile's BD; -1 when not known.
+  int64_t coreMaxWrap = -1;
 
   // Entries of a wrap-and-stride list that one BD holds: the addressing
   // dimensions, plus the iteration dimension outermost.
@@ -68,6 +70,9 @@ struct DmaBdLimits {
   int64_t bytesToGranules(int64_t bytes) const {
     return llvm::divideCeilSigned(bytes * 8, (int64_t)granuleBits);
   }
+  // These limits for the side of a transfer on a buffer of `type`: on an L1
+  // buffer that side is a core tile's BD, whose wraps can be narrower.
+  DmaBdLimits on(BaseMemRefType type) const;
 };
 
 // Limits of a BD on the tile that serves `space`, read from `tm`.

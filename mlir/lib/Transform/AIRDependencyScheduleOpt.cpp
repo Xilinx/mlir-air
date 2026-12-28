@@ -3621,8 +3621,8 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
         memrefTy ? air::getDmaInnerElementAlignment(memrefTy, channel_op) : 1;
     (void)canonicalizeWrapAndStrideList(
         b, offsets, wraps, strides,
-        air::getTensorVolume(channel_op.getMemref().getType()), limits,
-        innerAlignment);
+        air::getTensorVolume(channel_op.getMemref().getType()),
+        limits.on(memrefTy), innerAlignment);
 
     // If empty offsets/sizes/strides, then populate the lists with default
     // values.
@@ -3722,8 +3722,8 @@ struct AIRSpecializeChannelWrapAndStrideInScfFor
 
     (void)canonicalizeWrapAndStrideList(
         rewriter, offsets, wraps, strides,
-        air::getTensorVolume(channel_op.getMemref().getType()), limits,
-        innerAlignment);
+        air::getTensorVolume(channel_op.getMemref().getType()),
+        limits.on(memrefTy), innerAlignment);
 
     // Post-fold legality: reject when canonicalize did not bring the active
     // dim count back within maxNumDims. The rejection falls through to
@@ -4398,8 +4398,8 @@ struct AIRCanonicalizeChannelPutGetOpWrapAndStrideList
           memrefTy ? air::getDmaInnerElementAlignment(memrefTy, op) : 1;
       if (failed(canonicalizeWrapAndStrideList(
               rewriter, offsets, sizes, strides,
-              air::getTensorVolume(op.getMemref().getType()), limits,
-              innerAlignment)))
+              air::getTensorVolume(op.getMemref().getType()),
+              limits.on(memrefTy), innerAlignment)))
         return decline();
 
       // When highest-dimension repeat is active, pad offsets/sizes/strides to
