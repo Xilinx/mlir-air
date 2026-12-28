@@ -3874,6 +3874,31 @@ static std::string issueLockOfRelease(Operation *set) {
   return ("__air_device_issue_lock_" + herd).str();
 }
 
+// The ops of `anchor`'s block after it that the values `op` (and its
+// regions) use are computed by, and those that theirs are, in block order:
+// `defs`. False when one of them is not memory-effect free.
+static bool pureDefsAfter(Operation *op, Operation *anchor,
+                          SmallVectorImpl<Operation *> &defs) {
+  Block *blk = anchor->getBlock();
+  llvm::SetVector<Operation *> found;
+  SmallVector<Value> todo;
+  op->walk([&](Operation *o) { llvm::append_range(todo, o->getOperands()); });
+  while (!todo.empty()) {
+    Operation *d = todo.pop_back_val().getDefiningOp();
+    if (!d || d->getBlock() != blk || d->isBeforeInBlock(anchor) ||
+        d == anchor || found.contains(d) || op->isAncestor(d))
+      continue;
+    if (d->getNumRegions() || !isMemoryEffectFree(d))
+      return false;
+    found.insert(d);
+    llvm::append_range(todo, d->getOperands());
+  }
+  defs.assign(found.begin(), found.end());
+  llvm::sort(defs,
+             [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+  return true;
+}
+
 struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // Tasks in flight per shim feed channel: the shim DMA task queue depth,
   // which a channel holds regardless of how large its tasks are.
@@ -4444,6 +4469,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // RTP hoist just placed). The output drain (dma_await_task) stays at the
     // wave boundary (emitted for the launch end's wait). Gated to fused
     // multi-iteration launches so single-dispatch sequences are byte-identical.
+    bool armFailed = false;
     module.walk([&](AIE::RuntimeSequenceOp seq) {
       if (seq.getBody().empty())
         return;
@@ -4533,8 +4559,24 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (it == waveInputAnchor.end())
             continue;
           Operation *anchor = it->second;
-          if (!cfg->isBeforeInBlock(anchor))
+          if (!cfg->isBeforeInBlock(anchor)) {
+            // What the configure reads from after the anchor (its offsets),
+            // computed ahead of it too. Left after the feeds, the output
+            // would be armed too late: a core could hold its output while
+            // the host waits on a feed it takes after.
+            SmallVector<Operation *> defs;
+            if (!pureDefsAfter(cfg, anchor, defs)) {
+              cfg->emitOpError("output transfer cannot be armed ahead of "
+                               "its wave's first input feed: its descriptor "
+                               "reads a value computed after that feed by an "
+                               "op that cannot move ahead of it");
+              armFailed = true;
+              continue;
+            }
+            for (Operation *d : defs)
+              d->moveBefore(anchor);
             cfg->moveBefore(anchor);
+          }
           // its single start task moves with it, staying right after the cfg.
           for (auto *u : cfg.getResult().getUsers())
             if (isa<AIEX::DMAStartTaskOp>(u) && !u->isBeforeInBlock(anchor))
@@ -4542,6 +4584,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         }
       }
     });
+    if (armFailed)
+      return signalPassFailure();
 
     // Bound how far one shim feed channel may run ahead of its siblings.
     if (failed(boundShimFeedBursts(module))) {
