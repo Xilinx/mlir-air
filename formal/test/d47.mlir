@@ -1,6 +1,7 @@
-// Decision D47: an L1 buffer allocated outside a herd that more than one core uses at the same
-// elements is invalid IR: it is one buffer (D46), and the cores race on it. (D72, which gave each
-// core a copy of such a buffer, is withdrawn.) The cases are in Inputs/d47_scratch.air.mlir.src.
+// Decision D47: an L1 buffer allocated outside a herd is one buffer (D46). Cores that touch a common
+// element of it, one of them writing, unordered by tokens (D82), race: the program is invalid. (D72,
+// which gave each core a copy of such a buffer, is withdrawn.) Which cores can share an L1 at all is
+// the device's part of D47, not checked here. The cases are in Inputs/d47_scratch.air.mlir.src.
 
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d47_scratch.mlir 2>/dev/null | filecheck %s
 // RUN: air-veir run --allow-unregistered-dialect %S/Inputs/d47_scratch.mlir --mem=0:10,11,12,13,14,15,16,17 2>/dev/null | filecheck %s --check-prefix=INTERP
