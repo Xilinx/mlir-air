@@ -5037,9 +5037,9 @@ private:
                        padBeforeAttr.asArrayRef().end());
       padAfter.assign(padAfterAttr.asArrayRef().begin(),
                       padAfterAttr.asArrayRef().end());
-      padded = succeeded(canonicalizePaddedPattern(builder, ci, offsets, wraps,
-                                                   strides, padBefore, padAfter,
-                                                   limits.maxWrap));
+      padded = succeeded(canonicalizePaddedPattern(
+          builder, ci, offsets, wraps, strides, padBefore, padAfter,
+          limits.on(memrefTy).maxWrap));
     }
     if (!padded)
       (void)air::canonicalizeWrapAndStrideList(

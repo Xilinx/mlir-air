@@ -3992,10 +3992,11 @@ LogicalResult air::canonicalizeWrapAndStrideList(
         (const_stride == 1)
             ? findLargestAlignedFactor(const_wrap, maxSize, innerAlignment)
             : findLargestFactor(const_wrap, maxSize);
-    // No aligned factor exists. Leave the dim oversized and let the
-    // downstream shim lowering (tileIllegalWrapDim in AIRRtToNpuPass) emit
-    // the diagnostic with full op context.
-    if (a_wrap == 0)
+    // No aligned factor exists, or none but 1 (a prime extent): leave the
+    // dim oversized and let the downstream lowering emit the diagnostic with
+    // full op context. (A factor of 1 would split the extent into itself and
+    // 1, and the dim would be visited again, forever.)
+    if (a_wrap <= 1)
       continue;
     int b_wrap = llvm::divideCeilSigned(const_wrap, a_wrap);
     int new_a_stride = const_stride * a_wrap;
