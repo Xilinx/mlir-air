@@ -196,18 +196,20 @@ static scf::ForOp getLoopCarryingValue(Value v, unsigned &index) {
   return loop;
 }
 
-// The value a flattened scf.if or affine.if gives its non-token result `v`:
-// the one its then branch yields.
-static Value getThenYieldedValue(OpResult v) {
+// The values the branches of an scf.if or affine.if yield for its non-token
+// result `v`: a clone keeping the if, or a flattened one, takes them from
+// there.
+static SmallVector<Value> getYieldedValues(OpResult v) {
+  SmallVector<Value> yielded;
   Operation *ifOp = v.getOwner();
-  Block *then = nullptr;
-  if (auto scfIf = dyn_cast<scf::IfOp>(ifOp))
-    then = scfIf.thenBlock();
-  else if (auto affineIf = dyn_cast<affine::AffineIfOp>(ifOp))
-    then = affineIf.getThenBlock();
-  if (!then || isa<air::AsyncTokenType>(v.getType()))
-    return nullptr;
-  return then->getTerminator()->getOperand(v.getResultNumber());
+  if (!isa<scf::IfOp, affine::AffineIfOp>(ifOp) ||
+      isa<air::AsyncTokenType>(v.getType()))
+    return yielded;
+  for (Region &r : ifOp->getRegions())
+    if (!r.empty())
+      yielded.push_back(
+          r.front().getTerminator()->getOperand(v.getResultNumber()));
+  return yielded;
 }
 
 // Whether hoisting `loop` carries its iter_arg `index`: an op marked "hoist"
@@ -293,8 +295,7 @@ static void keepUsedOpsAndCarriedValues(SetVector<Operation *> &slice,
     }
     if (used.insert(def).second)
       ops.push_back(def);
-    if (Value yielded = getThenYieldedValue(cast<OpResult>(v)))
-      values.push_back(yielded);
+    llvm::append_range(values, getYieldedValues(cast<OpResult>(v)));
   };
   auto useOperands = [&](Operation *op) {
     // An effect-free region op is cloned whole, so what its regions use from
@@ -494,13 +495,13 @@ air::cloneAffineIfUsingRemap(OpBuilder builder, IRMapping &remap,
   // an scf.if testing the affine.if's set on the cloned induction variables
   // (no affine symbols in an scf.parallel), each branch yielding the tokens of
   // what it cloned, and the values it yields. A guard without results yields
-  // one token, for the ops after it to wait for. An affine.if only choosing
-  // values (an offset) is kept as an scf.if everywhere: flattened, it would
-  // take its then-branch's values at every point.
-  bool choosesValues =
-      aif_op.getNumResults() != 0 && air::isEffectFree(aif_op) &&
-      llvm::none_of(aif_op.getResultTypes(),
-                    [](Type t) { return isa<air::AsyncTokenType>(t); });
+  // one token, for the ops after it to wait for. An affine.if choosing values
+  // (an offset), and moving no data, is kept as an scf.if everywhere:
+  // flattened, it would take its then-branch's values at every point.
+  bool choosesValues = air::isEffectFree(aif_op) &&
+                       llvm::any_of(aif_op.getResultTypes(), [](Type t) {
+                         return !isa<air::AsyncTokenType>(t);
+                       });
   if (keepGuardsDepth > 0 || choosesValues) {
     Location loc = aif_op.getLoc();
     SmallVector<Value> operands =
@@ -661,6 +662,9 @@ SmallVector<Operation *> air::cloneScfIfUsingRemap(OpBuilder builder,
     if (remap.contains(v))
       return true;
     Operation *owner = v.getParentRegion()->getParentOp();
+    // Defined in a branch: cloned with it.
+    if (scf_if_op->isAncestor(owner))
+      return true;
     return !hier ||
            (owner != hier.getOperation() && !hier->isProperAncestor(owner));
   };
@@ -2167,9 +2171,11 @@ static bool isHostComputable(Value v, Operation *herd) {
 
 // Whether `v` depends on data the core reads from memory, which the host
 // cannot know. Index arithmetic the host can replay, loop-carried or wrapped
-// in air.execute, does not count.
+// in air.execute, does not count. Any other op that is not pure counts too,
+// unless `onlyLoads`: then only loads, and ops with memory effects, do.
 static bool readsCoreData(Value v, Operation *herd,
-                          llvm::SmallPtrSetImpl<Value> &seen) {
+                          llvm::SmallPtrSetImpl<Value> &seen,
+                          bool onlyLoads = false) {
   if (!seen.insert(v).second)
     return false;
   if (auto arg = dyn_cast<BlockArgument>(v)) {
@@ -2177,8 +2183,8 @@ static bool readsCoreData(Value v, Operation *herd,
     if (!loop || arg.getArgNumber() == 0)
       return false;
     unsigned i = arg.getArgNumber() - 1;
-    return readsCoreData(loop.getInitArgs()[i], herd, seen) ||
-           readsCoreData(loop.getYieldedValues()[i], herd, seen);
+    return readsCoreData(loop.getInitArgs()[i], herd, seen, onlyLoads) ||
+           readsCoreData(loop.getYieldedValues()[i], herd, seen, onlyLoads);
   }
   Operation *def = v.getDefiningOp();
   if (!herd->isProperAncestor(def))
@@ -2189,20 +2195,38 @@ static bool readsCoreData(Value v, Operation *herd,
       return false;
     return readsCoreData(exec.getRegion().front().getTerminator()->getOperand(
                              result.getResultNumber() - 1),
-                         herd, seen);
+                         herd, seen, onlyLoads);
   }
   unsigned n = isa<OpResult>(v) ? cast<OpResult>(v).getResultNumber() : 0;
   if (auto loop = dyn_cast<scf::ForOp>(def))
-    return readsCoreData(loop.getInitArgs()[n], herd, seen) ||
-           readsCoreData(loop.getYieldedValues()[n], herd, seen);
+    return readsCoreData(loop.getInitArgs()[n], herd, seen, onlyLoads) ||
+           readsCoreData(loop.getYieldedValues()[n], herd, seen, onlyLoads);
   if (auto ifOp = dyn_cast<scf::IfOp>(def))
-    return readsCoreData(ifOp.getCondition(), herd, seen) ||
-           readsCoreData(ifOp.thenYield().getOperand(n), herd, seen) ||
-           readsCoreData(ifOp.elseYield().getOperand(n), herd, seen);
-  if (isa<memref::LoadOp, affine::AffineLoadOp>(def) || !mlir::isPure(def))
+    return readsCoreData(ifOp.getCondition(), herd, seen, onlyLoads) ||
+           readsCoreData(ifOp.thenYield().getOperand(n), herd, seen,
+                         onlyLoads) ||
+           readsCoreData(ifOp.elseYield().getOperand(n), herd, seen, onlyLoads);
+  if (auto aif = dyn_cast<affine::AffineIfOp>(def))
+    return llvm::any_of(aif.getOperands(),
+                        [&](Value o) {
+                          return readsCoreData(o, herd, seen, onlyLoads);
+                        }) ||
+           llvm::any_of(getYieldedValues(cast<OpResult>(v)), [&](Value y) {
+             return readsCoreData(y, herd, seen, onlyLoads);
+           });
+  if (isa<memref::LoadOp, affine::AffineLoadOp>(def) ||
+      (onlyLoads ? !air::isEffectFree(def) : !mlir::isPure(def)))
     return true;
+  // An effect-free region op (a switch choosing a value): what it yields too.
+  if (onlyLoads && isa<OpResult>(v))
+    for (Region &r : def->getRegions())
+      if (!r.empty() && r.front().mightHaveTerminator() &&
+          n < r.front().getTerminator()->getNumOperands() &&
+          readsCoreData(r.front().getTerminator()->getOperand(n), herd, seen,
+                        onlyLoads))
+        return true;
   return llvm::any_of(def->getOperands(), [&](Value operand) {
-    return readsCoreData(operand, herd, seen);
+    return readsCoreData(operand, herd, seen, onlyLoads);
   });
 }
 
@@ -3113,21 +3137,40 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
     // each would get a loop nest of its own, and those can only wait for
     // each other whole: a buffer read and written back in every trip of the
     // hierarchy's loop would deadlock or race.
-    // A transfer under a guard on data the core reads from memory: the host,
-    // which starts the transfer once hoisted, cannot tell whether to.
+    // A transfer the host starts once hoisted, under a guard on data the core
+    // reads from memory, or addressed by such data: the host cannot tell
+    // whether to start it, or where. (A descriptor the core starts itself,
+    // air.device_issue, takes such an offset.)
     for (auto getput : externalChannelOps) {
+      if (getput->hasAttr("air.device_issue"))
+        continue;
       Operation *hier = getput->getParentOfType<air::HierarchyInterface>();
+      llvm::SmallPtrSet<Value, 16> seen;
+      auto coreData = [&](Value v) {
+        return readsCoreData(v, hier, seen, /*onlyLoads=*/true);
+      };
       for (Operation *p = getput->getParentOp(); p && p != hier;
            p = p->getParentOp()) {
-        auto aif = dyn_cast<affine::AffineIfOp>(p);
-        llvm::SmallPtrSet<Value, 16> seen;
-        if (!aif || llvm::none_of(aif.getOperands(), [&](Value v) {
-              return readsCoreData(v, hier, seen);
-            }))
+        bool guarded = false;
+        if (auto aif = dyn_cast<affine::AffineIfOp>(p))
+          guarded = llvm::any_of(aif.getOperands(), coreData);
+        else if (auto ifOp = dyn_cast<scf::IfOp>(p))
+          guarded = coreData(ifOp.getCondition());
+        if (!guarded)
           continue;
         getput->emitOpError(
             "is under a condition on data the core reads from memory; the "
             "host, which starts the transfer, cannot evaluate it");
+        signalPassFailure();
+        return;
+      }
+      if (llvm::any_of(llvm::concat<Value>(air::getOffsetsAsValues(getput),
+                                           air::getSizesAsValues(getput),
+                                           air::getStridesAsValues(getput)),
+                       coreData)) {
+        getput->emitOpError(
+            "is addressed by data the core reads from memory; the host, "
+            "which starts the transfer, cannot compute it");
         signalPassFailure();
         return;
       }
@@ -3209,12 +3252,15 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
                       auto aif = dyn_cast<affine::AffineIfOp>(o);
                       if (!aif)
                         return WalkResult::advance();
-                      if (!llvm::all_of(aif.getResults(),
-                                        [&](Value r) {
-                                          return isa<air::AsyncTokenType>(
-                                                     r.getType()) ||
-                                                 air::isHostComputable(r, hier);
-                                        }) ||
+                      if (!llvm::all_of(
+                              aif.getResults(),
+                              [&](Value r) {
+                                return llvm::all_of(
+                                    getYieldedValues(cast<OpResult>(r)),
+                                    [&](Value y) {
+                                      return air::isHostComputable(y, hier);
+                                    });
+                              }) ||
                           !llvm::all_of(aif.getOperands(), [&](Value v) {
                             return air::isHostComputable(v, hier);
                           }))
