@@ -10767,18 +10767,19 @@ struct ShrinkMemrefSizesByAccessPattern
         }))
       return failure();
 
-    // An L1 buffer allocated outside a herd is one buffer, always (D46).
-    // Shrunk to one core's accesses, it is a buffer per core: the alloc moves
-    // into the herd, which allocates one for each core, when the herd is its
-    // only user and runs once in its lifetime. Otherwise (a herd in a loop,
-    // the phases of one herd, herds of other names) it stays one buffer, each
-    // core's part taken by tile index, and is not shrunk: shrunk in place,
-    // every core would use the same elements of one buffer.
+    // An L1 buffer allocated outside a herd is one buffer the herd's cores
+    // share. Shrunk to one core's accesses, it is a buffer per core: the
+    // alloc moves into the herd, which allocates one for each core, when the
+    // herd is its only user and runs once in its lifetime. Used by the same
+    // cores over time (a herd in a loop, or herds of one name and shape: the
+    // phases of one herd), each core keeps its own part in its own L1, so it
+    // is shrunk in place. Herds of other names would share it only through
+    // adjacent tiles' memory; it is left alone.
     air::HerdOp sinkInto;
     auto memrefTy = llvm::cast<BaseMemRefType>(memref.getType());
     if (air::isL1(memrefTy) && !alloc->getParentOfType<air::HerdOp>()) {
       sinkInto = getHerdToSinkInto(memref);
-      if (!sinkInto)
+      if (!sinkInto && !usedBySameCoresOnly(memref))
         return failure();
     }
 
@@ -11030,6 +11031,38 @@ private:
         return {};
     }
     return herd;
+  }
+
+  // Whether the users of `memref`, but for deallocs, are herds that run on
+  // the same cores: one herd, or herds of one name and of equal constant
+  // sizes.
+  static bool usedBySameCoresOnly(Value memref) {
+    SmallVector<air::HerdOp> herds;
+    for (Operation *user : memref.getUsers()) {
+      if (isa<memref::DeallocOp>(user))
+        continue;
+      auto herd = dyn_cast<air::HerdOp>(user);
+      if (!herd)
+        return false;
+      herds.push_back(herd);
+    }
+    if (herds.empty())
+      return false;
+    auto sizes = [](air::HerdOp h) {
+      SmallVector<std::optional<int64_t>> v;
+      for (Value s : h.getSizeOperands())
+        v.push_back(getConstantIntValue(s));
+      return v;
+    };
+    auto first = herds.front();
+    return llvm::all_of(herds, [&](air::HerdOp h) {
+      if (h == first)
+        return true;
+      auto a = sizes(first), b = sizes(h);
+      return first.getSymName() && h.getSymName() &&
+             *first.getSymName() == *h.getSymName() && a == b &&
+             llvm::all_of(a, [](auto x) { return x.has_value(); });
+    });
   }
 
   // Moves the alloc of `memref` into `herd` as an alloc of `type`, which the

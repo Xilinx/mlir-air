@@ -54,15 +54,13 @@ module {
 
 // -----
 
-// The herd runs in a loop: the alloc cannot move into it, which would end the
-// buffer at each trip. It stays one buffer, each core's row taken by tile
-// index, and is not shrunk.
+// The herd runs in a loop: the same cores use the buffer over its trips, each
+// in its own L1, so the buffer is shrunk where it is.
 
 // CHECK-LABEL: func.func @herd_in_loop
-// CHECK: memref.alloc() : memref<2x16xi32, 2>
-// CHECK-NOT: air.shrinkage
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<1x16xi32, 2>
 // CHECK: scf.for
-// CHECK: air.herd @herd_0 {{.*}} args(%{{.*}}=%{{.*}}) : memref<2x16xi32, 2>
+// CHECK: air.herd @herd_0 {{.*}} args(%{{.*}}=%{{.*}}) : memref<1x16xi32, 2>
 module {
   func.func @herd_in_loop() {
     %c1 = arith.constant 1 : index
@@ -150,12 +148,11 @@ module {
 // -----
 
 // The herd frees the buffer itself: the alloc is not moved into it (the
-// herd would free it twice), and the buffer is not shrunk.
+// herd would free it twice); it is shrunk where it is.
 
 // CHECK-LABEL: func.func @herd_frees_it
-// CHECK: memref.alloc() : memref<2x16xi32, 2>
-// CHECK-NOT: air.shrinkage
-// CHECK: air.herd @herd_0 {{.*}} args(%{{.*}}=%{{.*}}) : memref<2x16xi32, 2>
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<1x16xi32, 2>
+// CHECK: air.herd @herd_0 {{.*}} args(%{{.*}}=%{{.*}}) : memref<1x16xi32, 2>
 module {
   func.func @herd_frees_it() {
     %c1 = arith.constant 1 : index
