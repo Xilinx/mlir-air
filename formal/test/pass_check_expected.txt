@@ -44,6 +44,14 @@
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_same_space.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_with_padding.mlir#0 @pad_test: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/external_ops_keep_channel_order.mlir#0 @order_on_one_channel: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_core_data_guard.mlir: air-opt failed
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#0 @offset_from_guard: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#1 @resultless_guard: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#2 @offset_choice: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#3 @offset_with_token: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#4 @else_computes_offset: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#5 @else_computes_offset_alone: ok
+(-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/guarded_hoist_shapes.mlir#6 @guard_yields_offset: ok
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/hoisted_loop_multi_result_raw_dependency.mlir#0 @f: fragment
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/hoisted_loop_multi_result_raw_dependency.mlir#1 @parallel_writer: inherited
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/nested_parallel_in_herd_async.mlir: air-opt failed
@@ -121,9 +129,10 @@
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/host_readback_after_loop.mlir#0 @readback: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#0 @accumulate_in_l3: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#1 @same_buffer_twice: ok
--air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#2 @guarded_read: introduced
--air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#3 @read_before_loop: ok
--air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#4 @bundle_slots: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#2 @guarded_read: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#3 @write_back_then_guarded_read: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#4 @read_before_loop: ok
+-air-dependency -air-dma-to-channel: AIRDmaToChannel/read_write_back_in_loop.mlir#5 @bundle_slots: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/view_of_channel_buffer.mlir#0 @view_of_channel_buffer: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_exclusive_arms.mlir#0 @classes: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplex_l2.mlir#0 @plain: ok
@@ -486,9 +495,10 @@
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#9: refused: error: @refed_equal_trip_siblings_rolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 4 and is sent by more than one put; the c
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#0 @repeated_get: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#1 @repeated_get_l2: ok
--air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: introduced
--air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#3 @count_past_32_bits: not decided
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: ok
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#3: no function
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#4 @l3_get: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#5 @count_one_in_moving_loop: fragment
 -air-opt-shim-dma-bds=device=npu1 shim-dma-tile-sizes=0: AIRDependencyScheduleOpt/opt_shim_dma_bds_per_launch_wait_all.mlir#0: refused: error: @sentinel_two_launches: air.channel.put (iteration [0, 0]): no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_shim_dma_bds.mlir#0: refused: error: @func0: air.channel.put (iteration [0, 0, 0, 0]): no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu1: AIRDependencyScheduleOpt/opt_shim_dma_bds_outer_wrap.mlir#0 @rebalance: fragment
