@@ -1,58 +1,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Shared bits of the Qwen4 kernel tests: the Peano compile of one kernel,
-# and the element-wise gate every test passes or fails on.
-#
-# A kernel comes from this example's kernels/ when it has one there, else from
-# Qwen3.6-35B-A3B's (the same layer kinds), built for this model's sizes.
-import os
-import subprocess
+# Shared bits of the Qwen4 kernel tests: the element-wise gate every test
+# passes or fails on.
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 EXAMPLE = HERE.parent
-KERNELS = EXAMPLE / "kernels"
-Q36_KERNELS = EXAMPLE.parent / "qwen36_35b_a3b_q4nx" / "kernels"
-# this model's sizes for the kernels shared with Qwen3.6
-MODEL_FLAGS = []  # Qwen4 has Qwen3.6's GDN, attention and LM head sizes
 sys.path.insert(0, str(EXAMPLE))
-
-PEANO_FLAGS = [
-    "-O2",
-    "-std=c++20",
-    "--target=aie2p-none-unknown-elf",
-    "-Wno-parentheses",
-    "-Wno-attributes",
-    "-Wno-macro-redefined",
-    "-Wno-deprecated-declarations",
-    "-DNDEBUG",
-    "-D__AIE_API_AIE_ADF_HPP__",
-]
-
-
-def compile_kernel(name, extra=()):
-    """kernels/<name>.cc, else Qwen3.6's, -> ./<name>.o with Peano."""
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    aie_inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    src = KERNELS / f"{name}.cc"
-    if not src.exists():
-        src = Q36_KERNELS / src.name
-    cmd = [
-        f"{peano}/bin/clang++",
-        *PEANO_FLAGS,
-        *MODEL_FLAGS,
-        *extra,
-        f"-I{aie_inc}",
-        f"-I{KERNELS}",
-        f"-I{Q36_KERNELS}",
-        "-c",
-        str(src),
-        "-o",
-        f"{name}.o",
-    ]
-    subprocess.run(cmd, check=True)
 
 
 def compare(got, want):
