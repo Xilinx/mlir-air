@@ -3501,8 +3501,7 @@ enclosing <code>air.rank</code> scope. When present, the corresponding memref is
 interpreted as living on rank R's symmetric heap rather than on the local
 process. These attributes are only valid for <code>air.symmetric</code>-tagged memref
 allocations and require an enclosing <code>air.rank</code>. Lowering for these
-attributes will be added by a future GPU pass (planned: <code>air-cross-rank-
-dma-to-mgpu</code>); this PR introduces only the IR surface and verifier rules.</p>
+attributes will be added by a future GPU pass (planned: <code>air-cross-rank- dma-to-mgpu</code>); this PR introduces only the IR surface and verifier rules.</p>
 <p>Traits: <code>AttrSizedOperandSegments</code></p>
 <p>Interfaces: <code>air_AsyncOpInterface</code>, <code>air_MemcpyInterface</code></p>
 <p><strong>Attributes:</strong></p>
@@ -3915,7 +3914,7 @@ terminator takes no operands.</p>
 pointer references the corresponding allocation on <code>$to_rank</code>. The
 <code>$source</code> memref is assumed to live on <code>$from_rank</code>'s symmetric heap.
 The translation is the pointer rebase</p>
-<div class="highlight"><pre><span></span><code>peer_va = bases[to_rank] + (source_ptr - bases[from_rank])
+<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>peer_va = bases[to_rank] + (source_ptr - bases[from_rank])
 </code></pre></div>
 <p>where <code>$heap_bases</code> is a 1-D memref of <code>index</code>-typed pointer values
 (per-rank symmetric-heap base addresses) obtained from the
