@@ -5513,51 +5513,63 @@ static Value cloneOneTrip(OpBuilder &b, HostTripNest nest, Value iv,
 }
 
 // In a launch whose host transfers keep their order
-// (air.preserve_shim_dma_order), the cores' trips drained by a host loop
-// nest (gets) and fed by others (puts) over the same cores and trips are run
-// trip by trip: for each trip, each nest's transfers of that trip, in the
-// nests' order. One nest after another, a core waiting to drain a trip holds
-// up the feeds of its next trip, which the host only issues after that core
-// takes them: a deadlock.
+// (air.preserve_shim_dma_order), host loop nests one after another over the
+// same cores and trips are run trip by trip: for each trip, each nest's
+// transfers of that trip, in the nests' order. One nest after another, a
+// core waiting to drain a trip holds up the feeds of its next trip, which the
+// host only issues after that core takes them; and a core taking one nest's
+// feeds a trip at a time holds up another nest's, when the host waits for the
+// first nest's transfers to finish (to reuse their descriptors) before it
+// issues the second's: deadlocks.
 static void interleaveHostTrips(ArrayRef<HostTripNest> group);
 
 static void interleaveHostTrips(air::LaunchOp launch) {
   if (!launch->hasAttr(air::attrs::PreserveShimDmaOrder))
     return;
-  // Each set of nests over the same trips in turn (a herd's loops run one
-  // after another, each its own), looked for again after each rewrite.
+  // Each run of nests over the same trips, with nothing but waits and pure
+  // ops between them (the loops a herd runs one after another each have
+  // theirs), looked for again after each rewrite.
   llvm::SmallPtrSet<Operation *, 8> tried;
+  auto nestAt = [](Operation &op) -> std::optional<HostTripNest> {
+    if (auto par = dyn_cast<scf::ParallelOp>(op))
+      return getHostTripNest(par);
+    if (auto f = dyn_cast<scf::ForOp>(op))
+      return getHostTripNest(f);
+    return std::nullopt;
+  };
+  // (what interleaveHostTrips lets the nests move ahead of)
+  auto quiet = [](Operation &op) {
+    return !op.walk([](Operation *o) {
+                return isa<air::WaitAllOp>(o) ||
+                               o->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+                               isMemoryEffectFree(o)
+                           ? WalkResult::advance()
+                           : WalkResult::interrupt();
+              })
+                .wasInterrupted();
+  };
   while (true) {
-    SmallVector<HostTripNest> nests;
+    SmallVector<HostTripNest> run;
     for (Operation &op : launch.getBody().front()) {
-      std::optional<HostTripNest> nest;
-      if (auto par = dyn_cast<scf::ParallelOp>(op))
-        nest = getHostTripNest(par);
-      else if (auto f = dyn_cast<scf::ForOp>(op))
-        nest = getHostTripNest(f);
-      if (nest && !tried.contains(nest->outer))
-        nests.push_back(*nest);
+      std::optional<HostTripNest> nest = nestAt(op);
+      if (nest && !tried.contains(nest->outer) &&
+          (run.empty() || sameTrips(*nest, run.front()))) {
+        run.push_back(*nest);
+        continue;
+      }
+      if (!run.empty() && (nest || !quiet(op)))
+        break;
     }
-    if (nests.empty())
+    if (run.empty())
       return;
-    SmallVector<HostTripNest> group;
-    for (auto &nest : nests)
-      if (sameTrips(nest, nests.front()))
-        group.push_back(nest);
-    for (auto &nest : group)
+    for (auto &nest : run)
       tried.insert(nest.outer);
-    interleaveHostTrips(group);
+    interleaveHostTrips(run);
   }
 }
 
 static void interleaveHostTrips(ArrayRef<HostTripNest> group) {
-  auto drains = [](HostTripNest n) {
-    bool found = false;
-    n.trips.walk([&](air::ChannelGetOp) { found = true; });
-    return found;
-  };
-  if (group.size() < 2 || !llvm::any_of(group, drains) ||
-      llvm::all_of(group, drains))
+  if (group.size() < 2)
     return;
   Operation *first = group.front().outer;
   // A value a later nest computes from values before the first (an index

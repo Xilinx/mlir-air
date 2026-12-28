@@ -37,14 +37,15 @@
 // CHECK: scf.for
 // CHECK: air.channel.get
 
-// Feeds only: no core waits on a drain.
+// Feeds only, of two channels: a core takes a trip of each in turn, and the
+// host, waiting for one channel's transfers to reuse their descriptors,
+// would not get to the other's. Interleaved too.
 // CHECK-LABEL: func.func @feeds_only
+// CHECK: scf.for {{.*}} -> (!air.async.token, !air.async.token)
 // CHECK: scf.parallel
-// CHECK: scf.for
-// CHECK: air.channel.put
+// CHECK: air.channel.put{{.*}}@in
 // CHECK: scf.parallel
-// CHECK: scf.for
-// CHECK: air.channel.put
+// CHECK: air.channel.put{{.*}}@out
 
 // Trips that differ in count: no trip of one nest is a trip of the other.
 // CHECK-LABEL: func.func @other_trips
@@ -129,10 +130,24 @@
 // CHECK: arith.addi %{{.*}}, %[[L]] : i32
 // CHECK: air.channel.get{{.*}}@out
 
+// One core (no scf.parallel): its trip loops alone. Two runs of nests, one
+// for each loop the core runs one after another, a lone drain between them:
+// each run interleaved on its own, the drain staying between. The second
+// run's feed starts from the first run's token, which its loop starts from.
+// CHECK-LABEL: func.func @one_core_runs
+// CHECK: %[[R1:.*]]:2 = scf.for {{.*}} -> (!air.async.token, !air.async.token)
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: air.channel.put{{.*}}@mid
+// CHECK: air.channel.get{{.*}}@last
+// CHECK: scf.for {{.*}} iter_args(%{{.*}} = %[[R1]]#0, %{{.*}} = %{{.*}}) -> (!air.async.token, !air.async.token)
+// CHECK: air.channel.put{{.*}}@in
+// CHECK: air.channel.get{{.*}}@out
+
 module {
   air.channel @in [4, 1]
   air.channel @out [4, 1]
   air.channel @mid [1, 1]
+  air.channel @last [1, 1]
   func.func @feed_then_drain(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
     %one = arith.constant 1 : index
     %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
@@ -688,4 +703,41 @@ module {
     return
   }
 
+  func.func @one_core_runs(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c2_i32 = arith.constant 2 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %z0 = air.wait_all async
+      %f0 = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %z0) -> (!air.async.token) : i32 {
+        %o = arith.index_cast %i : i32 to index
+        %t = air.channel.put async [%a] @in[%c0, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        scf.yield %t : !air.async.token
+      }
+      %z1 = air.wait_all async
+      %f1 = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %z1) -> (!air.async.token) : i32 {
+        %o = arith.index_cast %i : i32 to index
+        %t = air.channel.put async [%a] @mid[%c0, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        scf.yield %t : !air.async.token
+      }
+      %g0 = air.channel.get async @last[%c0, %c0] (%C[%c0] [%c64] [%c1]) : (memref<*xbf16>)
+      %f2 = scf.for %i = %c0_i32 to %c2_i32 step %c1_i32 iter_args(%a = %f0) -> (!air.async.token) : i32 {
+        %o = arith.index_cast %i : i32 to index
+        %t = air.channel.put async [%a] @in[%c0, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        scf.yield %t : !air.async.token
+      }
+      %z3 = air.wait_all async
+      %d2 = scf.for %i = %c0_i32 to %c2_i32 step %c1_i32 iter_args(%a = %z3) -> (!air.async.token) : i32 {
+        %o = arith.index_cast %i : i32 to index
+        %t = air.channel.get async [%a] @out[%c0, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        scf.yield %t : !air.async.token
+      }
+    }
+    return
+  }
 }
