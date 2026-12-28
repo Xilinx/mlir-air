@@ -1274,11 +1274,31 @@ Level levelOf(Operation *op) {
 
 memref::AllocOp allocOf(Value v) {
   if (auto res = dyn_cast<OpResult>(v))
-    if (auto e = dyn_cast<air::ExecuteOp>(res.getOwner()))
+    if (auto e = dyn_cast<air::ExecuteOp>(res.getOwner())) {
+      // (an execute may yield several buffers: the one this result is)
+      if (res.getResultNumber() > 0)
+        return e.getBody()
+            .getTerminator()
+            ->getOperand(res.getResultNumber() - 1)
+            .getDefiningOp<memref::AllocOp>();
       for (Operation &in : e.getBody())
         if (auto a = dyn_cast<memref::AllocOp>(in))
           return a;
+    }
   return v.getDefiningOp<memref::AllocOp>();
+}
+
+/// The values that are buffer `a`: the alloc's, and the result of the
+/// air.execute that yields it, if any -- not the execute's token, which ops
+/// wait on without touching the buffer, nor the other buffers it yields.
+SmallVector<Value> valuesOf(memref::AllocOp a) {
+  SmallVector<Value> vs{a.getResult()};
+  if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
+    for (auto [i, y] :
+         llvm::enumerate(e.getBody().getTerminator()->getOperands()))
+      if (y == a.getResult())
+        vs.push_back(e->getResult(i + 1));
+  return vs;
 }
 
 /// The ops of `blk` as tile `env` runs them: an affine.if is replaced by the
@@ -3361,10 +3381,7 @@ std::optional<std::string> Lowering::analyzeCores() {
                     // ring using them: one buffer serves both, as only one
                     // block runs.
                     auto ringOnly = [&](memref::AllocOp a) {
-                      SmallVector<Value> vs{a.getResult()};
-                      if (auto e = dyn_cast<air::ExecuteOp>(a->getParentOp()))
-                        vs.append(e->result_begin(), e->result_end());
-                      for (Value v : vs)
+                      for (Value v : valuesOf(a))
                         for (Operation *u : v.getUsers())
                           if (isa<air::ChannelInterface>(u) && !idxOf.count(u))
                             return false;
@@ -3376,11 +3393,8 @@ std::optional<std::string> Lowering::analyzeCores() {
                     SmallVector<std::pair<Operation *, Operation *>> aliases;
                     auto freedBefore = [&](memref::AllocOp x,
                                            memref::AllocOp y) {
-                      SmallVector<Value> vs{x.getResult()};
-                      if (auto e = dyn_cast<air::ExecuteOp>(x->getParentOp()))
-                        vs.append(e->result_begin(), e->result_end());
                       Operation *d = nullptr;
-                      for (Value v : vs)
+                      for (Value v : valuesOf(x))
                         for (Operation *u : v.getUsers())
                           if (isa<memref::DeallocOp>(u))
                             d = u;
