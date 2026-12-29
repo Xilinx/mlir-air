@@ -258,3 +258,84 @@ module {
     return
   }
 }
+
+// -----
+
+// As @move_after, in a launch that keeps its host transfers in order
+// (air.preserve_shim_dma_order). The memtile also takes the cores' output, C,
+// between S's put and A's. Moving S's put after A's would pass C's get, so
+// the channels are not merged.
+
+// CHECK-LABEL: @ordered_no_move
+// CHECK: scf.for
+// CHECK: air.channel.put async{{.*}} @s_l1[] {{.*}} : (memref<16xi32, 1>)
+// CHECK: air.channel.get async{{.*}} @c_l1[] {{.*}} : (memref<8xi32, 1>)
+// CHECK: air.channel.put async{{.*}} @a_l1[] {{.*}} : (memref<32xi32, 1>)
+// CHECK: air.herd
+// CHECK: air.channel.get async{{.*}} @a_l1[{{.*}}] {{.*}} : (memref<32xi32, 2>)
+// CHECK: air.channel.get async{{.*}} @s_l1[{{.*}}] {{.*}} : (memref<16xi32, 2>)
+module {
+  air.channel @s_l1 [1, 1]
+  air.channel @c_l1 [1, 1]
+  air.channel @a_l1 [1, 1]
+  func.func @ordered_no_move() {
+    %c1 = arith.constant 1 : index
+    %l = air.launch async (%lx) in (%ls=%c1) attributes {air.preserve_shim_dma_order} {
+    %0 = air.segment @seg async {
+      %c0 = arith.constant 0 : index
+      %c1_s = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %ts2, %l2s = air.execute -> (memref<16xi32, 1>) {
+        %x = memref.alloc() : memref<16xi32, 1>
+        air.execute_terminator %x : memref<16xi32, 1>
+      }
+      %ta2, %l2a = air.execute -> (memref<32xi32, 1>) {
+        %x = memref.alloc() : memref<32xi32, 1>
+        air.execute_terminator %x : memref<32xi32, 1>
+      }
+      %tc2, %l2c = air.execute -> (memref<8xi32, 1>) {
+        %x = memref.alloc() : memref<8xi32, 1>
+        air.execute_terminator %x : memref<8xi32, 1>
+      }
+      %w = air.wait_all async [%ts2, %ta2, %tc2]
+      %l = scf.for %i = %c0 to %c4 step %c1_s iter_args(%t = %w) -> (!air.async.token) {
+        %ps = air.channel.put async [%t] @s_l1[] (%l2s[] [] []) : (memref<16xi32, 1>)
+        %gc = air.channel.get async [%t] @c_l1[] (%l2c[] [] []) : (memref<8xi32, 1>)
+        %pa = air.channel.put async [%t] @a_l1[] (%l2a[] [] []) : (memref<32xi32, 1>)
+        %y = air.wait_all async [%ps, %gc, %pa]
+        scf.yield %y : !air.async.token
+      }
+      %h = air.herd @herd_0 async tile (%tx, %ty) in (%sx=%c1_s, %sy=%c1_s) {
+        %c0_h = arith.constant 0 : index
+        %c1_h = arith.constant 1 : index
+        %c4_h = arith.constant 4 : index
+        %ta, %bufa = air.execute -> (memref<32xi32, 2>) {
+          %x = memref.alloc() : memref<32xi32, 2>
+          air.execute_terminator %x : memref<32xi32, 2>
+        }
+        %ts, %bufs = air.execute -> (memref<16xi32, 2>) {
+          %x = memref.alloc() : memref<16xi32, 2>
+          air.execute_terminator %x : memref<16xi32, 2>
+        }
+        %tc, %bufc = air.execute -> (memref<8xi32, 2>) {
+          %x = memref.alloc() : memref<8xi32, 2>
+          air.execute_terminator %x : memref<8xi32, 2>
+        }
+        %wh = air.wait_all async [%ta, %ts, %tc]
+        %g = scf.for %i = %c0_h to %c4_h step %c1_h iter_args(%t = %wh) -> (!air.async.token) {
+          %ga = air.channel.get async [%t] @a_l1[%tx, %ty] (%bufa[] [] []) : (memref<32xi32, 2>)
+          %gs = air.channel.get async [%ga] @s_l1[%tx, %ty] (%bufs[] [] []) : (memref<16xi32, 2>)
+          %pc = air.channel.put async [%gs] @c_l1[%tx, %ty] (%bufc[] [] []) : (memref<8xi32, 2>)
+          scf.yield %pc : !air.async.token
+        }
+        %d = air.execute [%g] {
+          memref.dealloc %bufa : memref<32xi32, 2>
+          memref.dealloc %bufs : memref<16xi32, 2>
+          memref.dealloc %bufc : memref<8xi32, 2>
+        }
+      }
+    }
+    }
+    return
+  }
+}

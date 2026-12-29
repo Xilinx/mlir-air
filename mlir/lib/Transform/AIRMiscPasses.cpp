@@ -1468,12 +1468,34 @@ private:
                                        SmallVector<int> memrefShape);
 };
 
+// Whether two channel ops are known to be on the same channel instance, or
+// known to be on different ones. Indices that are neither the same value nor
+// constants leave both unknown.
+static bool sameChannelInstance(air::ChannelInterface x,
+                                air::ChannelInterface y) {
+  return llvm::equal(x.getIndices(), y.getIndices(), [](Value a, Value b) {
+    auto ca = getConstantIntValue(a), cb = getConstantIntValue(b);
+    return a == b || (ca && cb && *ca == *cb);
+  });
+}
+static bool otherChannelInstance(air::ChannelInterface x,
+                                 air::ChannelInterface y) {
+  if (x.getIndices().size() != y.getIndices().size())
+    return false;
+  return llvm::any_of(llvm::zip_equal(x.getIndices(), y.getIndices()),
+                      [](auto pair) {
+                        auto ca = getConstantIntValue(std::get<0>(pair));
+                        auto cb = getConstantIntValue(std::get<1>(pair));
+                        return ca && cb && *ca != *cb;
+                      });
+}
+
 // Returns the ops in `others` (the other side of `op`'s channel) that carry
 // the data `op` moves, ignoring ops in `erased`. Normally that is all of
-// them. When this side has one transfer per buffer, and as many transfers as
-// the other side, the channel is time-multiplexed: the k-th transfer on one
-// side pairs with the k-th on the other, so only `op`'s counterpart is
-// returned.
+// them. When, on `op`'s channel instance, this side has one transfer per
+// buffer and as many transfers as the other side, the instance is
+// time-multiplexed: the k-th transfer on one side pairs with the k-th on the
+// other, so only `op`'s counterpart is returned.
 static std::vector<air::ChannelInterface>
 multiplexedCounterpart(air::ChannelInterface op,
                        std::vector<air::ChannelInterface> others,
@@ -1495,17 +1517,35 @@ multiplexedCounterpart(air::ChannelInterface op,
       if (!erased.contains(get.getOperation()))
         sameSide.push_back(get);
   }
-  if (sameSide.size() < 2 || sameSide.size() != others.size())
+  if (sameSide.size() < 2)
+    return others;
+  // Keep the ops on op's instance; give up if any op's instance is unknown.
+  std::vector<air::ChannelInterface> mine, theirs;
+  auto onOpInstance = [&](air::ChannelInterface c,
+                          std::vector<air::ChannelInterface> &out) {
+    if (sameChannelInstance(op, c))
+      out.push_back(c);
+    else if (!otherChannelInstance(op, c))
+      return false;
+    return true;
+  };
+  for (auto c : sameSide)
+    if (!onOpInstance(c, mine))
+      return others;
+  for (auto c : others)
+    if (!onOpInstance(c, theirs))
+      return others;
+  if (mine.size() != theirs.size())
     return others;
   llvm::SmallPtrSet<Value, 4> memrefs;
-  for (auto c : sameSide)
+  for (auto c : mine)
     memrefs.insert(c.getMemref());
-  if (memrefs.size() != sameSide.size())
+  if (memrefs.size() != mine.size())
     return others;
-  auto it = llvm::find(sameSide, op);
-  if (it == sameSide.end())
+  auto it = llvm::find(mine, op);
+  if (it == mine.end())
     return others;
-  return {others[std::distance(sameSide.begin(), it)]};
+  return {theirs[std::distance(mine.begin(), it)]};
 }
 
 // Tile air.channel put/get wrt a memref.
@@ -2047,6 +2087,8 @@ void AIRSplitL2MemrefForBufferConstraintPass::partitionMemref(
 std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
     SetVector<air::ChannelInterface> putgets, SmallVector<int> memrefShape) {
   std::optional<int> memrefDim = std::nullopt;
+  // The transfer whose offsets memrefDim indexes.
+  air::ChannelInterface dimSource;
   if (putgets.size() < 2)
     return std::nullopt;
   for (unsigned i = 0; i < putgets.size() - 1; i++) {
@@ -2059,11 +2101,7 @@ std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
       // Two transfers on the same channel instance go to the same consumer,
       // so the parts of the buffer they read do not mark a split; only
       // transfers on different instances do.
-      if (ci.getChanName() == cj.getChanName() &&
-          llvm::equal(ci.getIndices(), cj.getIndices(), [](Value a, Value b) {
-            auto ca = getConstantIntValue(a), cb = getConstantIntValue(b);
-            return a == b || (ca && cb && *ca == *cb);
-          }))
+      if (ci.getChanName() == cj.getChanName() && sameChannelInstance(ci, cj))
         continue;
       auto offsetZip = llvm::zip_equal(air::getOffsetsAsValues(ci),
                                        air::getOffsetsAsValues(cj));
@@ -2083,8 +2121,10 @@ std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
                        /*markEquivalent=*/nullptr,
                        OperationEquivalence::IgnoreLocations);
           });
-      if (d != offsetZip.end())
+      if (d != offsetZip.end()) {
         memrefDim = std::distance(offsetZip.begin(), d);
+        dimSource = ci;
+      }
     }
   }
   // No two transfers differ by a constant offset. One op can still cover
@@ -2100,6 +2140,7 @@ std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
                 iv.getOwner()->getParentOp()) &&
             llvm::is_contained(indices, offset)) {
           memrefDim = dim;
+          dimSource = c;
           break;
         }
       }
@@ -2110,10 +2151,9 @@ std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
   // Match offset dims with memref dims.
   if (!memrefDim)
     return std::nullopt;
-  air::ChannelInterface c0 = putgets[0];
-  return air::getMemrefDimFromOffsetDim(*memrefDim, air::getOffsetsAsValues(c0),
-                                        air::getStridesAsValues(c0),
-                                        memrefShape);
+  return air::getMemrefDimFromOffsetDim(
+      *memrefDim, air::getOffsetsAsValues(dimSource),
+      air::getStridesAsValues(dimSource), memrefShape);
 }
 
 // Get a vector of allocs whose memrefs require splitting; label the single

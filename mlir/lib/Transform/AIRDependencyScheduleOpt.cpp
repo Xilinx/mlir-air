@@ -8790,11 +8790,17 @@ private:
     // typically because an earlier merge placed it there. The other ends of
     // the merged channel handle a's transfer first, so b has to move after a
     // here too. If something between b and its new position uses b's
-    // result, the channels are not merged.
+    // result, or the move would pass another channel's transfer in a launch
+    // that keeps its host transfers in order, the channels are not merged.
     if (Operation *bAnchor = a->getParentRegion()->findAncestorOpInRegion(*b))
       if (bAnchor != a && bAnchor->getBlock() == a->getBlock() &&
-          bAnchor->isBeforeInBlock(a))
+          bAnchor->isBeforeInBlock(a)) {
+        auto aChan = dyn_cast<air::ChannelInterface>(a);
+        auto bChan = dyn_cast<air::ChannelInterface>(b);
+        if (aChan && bChan && movesPastOrderedHostTransfer(aChan, bChan))
+          return false;
         return moveAfterMerged(bAnchor, a, dryRun);
+      }
     // b in loops a has no counterpart for would need moving after a.
     bool bDeeper = getParentLoopNest(b).size() > getParentLoopNest(a).size();
     if (!a->getParentOfType<LoopLikeOpInterface>())
