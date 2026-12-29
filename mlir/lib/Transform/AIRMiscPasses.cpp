@@ -4546,7 +4546,7 @@ private:
     // The yielded token must stand for every transfer of the trip and depend
     // on nothing from outside the trip but the previous trip's token: the
     // queues' tails replace it.
-    llvm::SmallPtrSet<Operation *, 64> closure;
+    llvm::SmallPtrSet<Operation *, 32> closure;
     SmallVector<Value> work{yield.getOperand(0)};
     while (!work.empty()) {
       Value v = work.pop_back_val();
