@@ -615,6 +615,80 @@ def air_WaitAllOp: air_Op<"wait_all", [air_AsyncOpInterface]> {
   let hasCanonicalizer = 1;
 }
 
+// AIR counting tokens (formal/docs/SEMANTICS.md, D90)
+
+def air_TokenAllocOp : air_Op<"token.alloc", [MemoryEffects<[MemAlloc<DefaultResource>]>]> {
+  let summary = "Create a counting token bound to a buffer";
+  let description = [{
+    A counter bound to the buffer `memref`, starting at `init`. Cores that
+    hand that buffer to each other in turn acquire and release the token
+    (`air.token.acquire`, `air.token.release`). It is created outside the
+    herds that use it and passed to them through `args`, so every core uses
+    the same counter. On the NPU it is a lock of the buffer's tile, and every
+    core and DMA using it must be next to that tile.
+
+    ```mlir
+    %full  = air.token.alloc %buf : memref<192xbf16, 2 : i32>
+    %empty = air.token.alloc %buf init(1) : memref<192xbf16, 2 : i32>
+    ```
+  }];
+  let arguments = (ins AnyMemRef:$memref,
+                   DefaultValuedAttr<I64Attr, "0">:$init);
+  let results = (outs air_Token:$token);
+  let assemblyFormat = [{
+    $memref (`init` `(` $init^ `)`)? attr-dict `:` type($memref)
+  }];
+  let hasVerifier = 1;
+}
+
+def air_TokenAcquireOp : air_Op<"token.acquire", [air_AsyncOpInterface]> {
+  let summary = "Wait until a counting token holds an amount, and take it";
+  let description = [{
+    Waits until the count of `token` is at least `amount` (default 1), then
+    subtracts it. Everything ordered before the release that lets it through
+    is ordered before everything ordered after it. Without a result it
+    blocks; with one, the result fires once the amount is taken.
+
+    ```mlir
+    air.token.acquire %empty
+    %t = air.token.acquire async [%dep] %full amount(2)
+    ```
+  }];
+  let arguments = (ins Variadic<air_AsyncToken>:$async_dependencies,
+                   air_Token:$token,
+                   DefaultValuedAttr<I64Attr, "1">:$amount);
+  let results = (outs Optional<air_AsyncToken>:$async_token);
+  let assemblyFormat = [{
+    custom<AsyncDependencies>(type($async_token), $async_dependencies)
+    $token (`amount` `(` $amount^ `)`)? attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
+def air_TokenReleaseOp : air_Op<"token.release", [air_AsyncOpInterface]> {
+  let summary = "Add an amount to a counting token";
+  let description = [{
+    Adds `amount` (default 1) to the count of `token`, which may let a
+    waiting `air.token.acquire` through. Without a result it blocks until its
+    dependencies are done; with one, the result fires once the amount is
+    added.
+
+    ```mlir
+    air.token.release %full
+    %t = air.token.release async [%dep] %empty amount(2)
+    ```
+  }];
+  let arguments = (ins Variadic<air_AsyncToken>:$async_dependencies,
+                   air_Token:$token,
+                   DefaultValuedAttr<I64Attr, "1">:$amount);
+  let results = (outs Optional<air_AsyncToken>:$async_token);
+  let assemblyFormat = [{
+    custom<AsyncDependencies>(type($async_token), $async_dependencies)
+    $token (`amount` `(` $amount^ `)`)? attr-dict
+  }];
+  let hasVerifier = 1;
+}
+
 // AIR channel
 
 def air_ChannelOp : air_Op<"channel",
