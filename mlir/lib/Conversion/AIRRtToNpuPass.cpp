@@ -4673,6 +4673,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (failed(dropCarriedReleasesOfReleasedTasks(module)))
       return signalPassFailure();
     hoistEarlyReleases(module);
+    // Last: the host chains' later segments, among the sequence's DDR
+    // transfers and waits in their final order.
+    if (failed(placeHostChainSegments(module)))
+      return signalPassFailure();
 
     // Strip the internal per-op wave index now that all per-wave ordering
     // (paced segmentation, RTP/set_lock hoist, output-S2MM hoist) has consumed
@@ -7067,6 +7071,142 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     return withResult->getResult(0);
   }
 
+  // A host chain's segments (see lowerHostChains): chain, index, runs per
+  // dispatch, count.
+  static constexpr StringLiteral kSegmentTag = "air.host_chain_seg";
+  int64_t hostChainCount = 0;
+
+  // Run the later segments of the host chains cut into segments, in the
+  // sequence's final order of DDR transfers and waits. A chain runs R times a
+  // dispatch; a DDR channel with a multiple of R transfers gives each run its
+  // share, in order, and one without gives its transfers to every run (they
+  // start before the first run, and finish after the last). Run r's later
+  // segments go right before the first wait for a transfer of run r or later
+  // (as late as that, so the host queues what it can first), and no earlier
+  // than run r - 1's; every transfer of runs up to r must have started by
+  // then. Each step awaits the
+  // chain's segment before (its BDs free), then starts the next, a segment of
+  // every chain per step: the chains feed cores that work together (a row of
+  // cores waits for the others' operands), so no chain may run ahead; that
+  // keeps them in pace only if their segments are alike.
+  LogicalResult placeHostChainSegments(ModuleOp module) {
+    llvm::MapVector<Block *, SmallVector<AIEX::DMAConfigureTaskOp>> byBlock;
+    module.walk([&](AIEX::DMAConfigureTaskOp t) {
+      if (t->hasAttr(kSegmentTag))
+        byBlock[t->getBlock()].push_back(t);
+    });
+    for (auto &[block, tagged] : byBlock) {
+      struct Chain {
+        SmallVector<AIEX::DMAConfigureTaskOp> segs;
+        int64_t runs = 0;
+      };
+      llvm::MapVector<int64_t, Chain> chains;
+      for (AIEX::DMAConfigureTaskOp t : tagged) {
+        auto tag = t->getAttrOfType<DenseI64ArrayAttr>(kSegmentTag);
+        Chain &c = chains[tag[0]];
+        c.runs = tag[2];
+        c.segs.resize(tag[3]);
+        c.segs[tag[1]] = t;
+      }
+      Operation *any = tagged.front();
+      int64_t runs = chains.front().second.runs;
+      auto shape = [](AIEX::DMAConfigureTaskOp t) {
+        SmallVector<int64_t> out;
+        t.walk([&](Operation *op) {
+          if (isa<AIE::DMABDOp>(op))
+            out.push_back(-1);
+          else if (auto use = dyn_cast<AIE::UseLockOp>(op))
+            if (auto v = use.getConstantValue(); succeeded(v))
+              out.push_back(*v * 4 + static_cast<int64_t>(use.getAction()));
+        });
+        return out;
+      };
+      auto &c0 = chains.front().second;
+      for (auto &[id, c] : chains) {
+        bool alike = c.runs == runs && c.segs.size() == c0.segs.size();
+        for (size_t k = 0; alike && k < c.segs.size(); k++)
+          alike = c.segs[k] && shape(c.segs[k]) == shape(c0.segs[k]);
+        if (!alike)
+          return c.segs.front()->emitOpError(
+              "is a host chain cut into segments unlike another chain's of "
+              "its dispatch; the segments of the dispatch's chains run in "
+              "steps, one of each, which keeps the cores they feed together "
+              "only for chains in segments alike");
+      }
+      // The block's DDR tasks per channel, in order, and the runs each one
+      // serves (first and last).
+      llvm::DenseMap<Operation *, int64_t> index;
+      for (auto [i, op] : llvm::enumerate(*block))
+        index[&op] = i;
+      llvm::StringMap<SmallVector<AIEX::DMAConfigureTaskForOp>> ddr;
+      for (Operation &op : *block)
+        if (auto t = dyn_cast<AIEX::DMAConfigureTaskForOp>(op))
+          ddr[t.getAlloc().getRootReference().getValue()].push_back(t);
+      int64_t end = static_cast<int64_t>(block->getOperations().size()) - 1;
+      SmallVector<int64_t> at(runs, end);    // per run: where its segments go
+      SmallVector<int64_t> needs(runs, -1);  // per run: its last task start
+      for (auto &[name, tasks] : ddr) {
+        int64_t n = tasks.size();
+        bool shared = n % runs != 0;
+        for (auto [j, t] : llvm::enumerate(tasks)) {
+          int64_t first = shared ? 0 : int64_t(j) / (n / runs);
+          int64_t last = shared ? runs - 1 : first;
+          for (Operation *u : t->getUsers()) {
+            if (!index.count(u))
+              continue;
+            int64_t pos = index[u];
+            if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u))
+              for (int64_t r = 0; r <= last; r++)
+                at[r] = std::min(at[r], pos);
+            if (isa<AIEX::DMAStartTaskOp>(u))
+              for (int64_t r = first; r < runs; r++)
+                needs[r] = std::max(needs[r], pos);
+          }
+        }
+      }
+      for (int64_t r = 1; r < runs; r++)
+        at[r] = std::max(at[r], at[r - 1]);
+      for (int64_t r = 0; r < runs; r++)
+        if (needs[r] >= at[r])
+          return any->emitOpError(
+                     "is a host chain cut into segments whose run ")
+                 << r
+                 << " needs a DDR transfer the sequence starts after a wait "
+                    "that needs the run's later segments";
+      SmallVector<Operation *> anchors;
+      SmallVector<Operation *> ops;
+      for (Operation &op : *block)
+        ops.push_back(&op);
+      for (int64_t r = 0; r < runs; r++)
+        anchors.push_back(ops[at[r]]);
+      Location loc = any->getLoc();
+      SmallVector<Value> prev;
+      for (auto &[id, c] : chains)
+        prev.push_back(c.segs.front().getResult());
+      for (int64_t r = 0; r < runs; r++) {
+        OpBuilder q(anchors[r]);
+        for (size_t k = r ? 0 : 1; k < c0.segs.size(); k++)
+          for (auto [ci, entry] : llvm::enumerate(chains)) {
+            AIEX::DMAAwaitTaskOp::create(q, loc, prev[ci]);
+            auto next =
+                cast<AIEX::DMAConfigureTaskOp>(q.clone(*entry.second.segs[k]));
+            next->removeAttr(kSegmentTag);
+            AIEX::DMAStartTaskOp::create(q, loc, next.getResult());
+            prev[ci] = next.getResult();
+          }
+      }
+      OpBuilder e(block->getTerminator());
+      for (Value v : prev)
+        AIEX::DMAAwaitTaskOp::create(e, loc, v);
+      for (auto &[id, c] : chains) {
+        c.segs.front()->removeAttr(kSegmentTag);
+        for (size_t k = 1; k < c.segs.size(); k++)
+          c.segs[k]->erase();
+      }
+    }
+    return success();
+  }
+
   // Host chains (air.host_chain, see air-to-aie): a memtile channel's chain the
   // host writes and starts in every dispatch. Where the issues of a chain's
   // transfers stand (hoisted to the start of their segment), the sequence
@@ -7138,17 +7278,6 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           return failure();
       return b.clone(*def, m)->getResult(cast<OpResult>(v).getResultNumber());
     };
-    // Chains cut into segments, per dispatch (see below), and where in it
-    // their later segments start: after its last DDR transfer.
-    struct SegmentedChain {
-      SmallVector<AIEX::DMAConfigureTaskOp> made;
-      int64_t runs;
-    };
-    struct SegmentedChains {
-      Operation *at = nullptr;
-      SmallVector<SegmentedChain> chains;
-    };
-    llvm::MapVector<Operation *, SegmentedChains> segmented;
     for (auto &entry : groups) {
       auto func = cast<func::FuncOp>(entry.first.first);
       auto tmpl = cast<AIEX::DMAConfigureTaskOp>(entry.first.second);
@@ -7367,15 +7496,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       }
       b.setInsertionPointAfter(made.back());
       AIEX::DMAStartTaskOp::create(b, loc, made.front().getResult());
-      // The later segments go right after the dispatch's last DDR transfer is
-      // issued, which needs: no transfer in a loop (a loop of one trip -- the
-      // launch's, say -- is no loop) or under a condition, and no channel with
-      // more transfers than its task queue holds (the host would wait for
-      // room on the way, for a transfer that may need a later segment).
-      const auto &tm = AIE::getTargetModel(tmpl->getParentOfType<AIE::DeviceOp>());
-      int64_t depth = tm.getDmaTaskQueueDepth();
-      Operation *lastFeed = nullptr;
-      llvm::DenseMap<Attribute, int64_t> perChannel;
+      // The other segments wait, configured and tagged, for the end of the
+      // pass (placeHostChainSegments), when the sequence's DDR transfers and
+      // waits are in their final order. Their DDR transfers may not be in a
+      // loop (a loop of one trip -- the launch's, say -- is no loop) or under
+      // a condition.
       std::string why;
       func.walk([&](airrt::DmaMemcpyNdOp dma) {
         for (Operation *p = dma->getParentOp(); p != func;
@@ -7396,94 +7521,20 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             return WalkResult::interrupt();
           }
         }
-        if (auto md = dma->getAttr("metadata"))
-          if (depth && ++perChannel[md] > depth) {
-            why = "more on one channel than its task queue holds";
-            return WalkResult::interrupt();
-          }
-        lastFeed = dma; // (the walk goes in program order)
         return WalkResult::advance();
       });
       if (!why.empty())
         return tmpl->emitOpError(
-                   "is a host chain cut into segments; its later segments run "
-                   "after the dispatch's last DDR transfer is issued, but the "
-                   "dispatch issues its DDR transfers ")
+                   "is a host chain cut into segments; the host places its "
+                   "later segments among the dispatch's DDR transfers, but it "
+                   "issues them ")
                << why;
-      // (right after it, before the waits that follow it in its block)
-      if (!segmented.count(func.getOperation()))
-        segmented[func.getOperation()].at = lastFeed;
-      segmented[func.getOperation()].chains.push_back({made, runs});
-    }
-    // The segments of a dispatch's chains run in turn, chain after chain, a
-    // segment of each per step: the chains feed cores that work together (a
-    // row of cores waits for the others' operands), so one chain cannot run
-    // ahead of the others' segments.
-    // (the steps keep the chains in pace only if their segments are alike:
-    // as many, with the same BDs' lock counts)
-    auto shape = [](AIEX::DMAConfigureTaskOp t) {
-      SmallVector<int64_t> out;
-      t.walk([&](Operation *op) {
-        if (isa<AIE::DMABDOp>(op))
-          out.push_back(-1);
-        else if (auto use = dyn_cast<AIE::UseLockOp>(op))
-          if (auto v = use.getConstantValue(); succeeded(v))
-            out.push_back(*v * 4 + static_cast<int64_t>(use.getAction()));
-      });
-      return out;
-    };
-    for (auto &[funcOp, s] : segmented) {
-      auto func = cast<func::FuncOp>(funcOp);
-      Location loc = func.getLoc();
-      for (auto &c : s.chains) {
-        auto &c0 = s.chains.front();
-        bool alike = c.runs == c0.runs && c.made.size() == c0.made.size();
-        for (size_t k = 0; alike && k < c.made.size(); k++)
-          alike = shape(c.made[k]) == shape(c0.made[k]);
-        if (!alike)
-          return c.made.front()->emitOpError(
-              "is a host chain cut into segments unlike another chain's of "
-              "its dispatch; the segments of the dispatch's chains run in "
-              "steps, one of each, which keeps the cores they feed together "
-              "only for chains in segments alike");
-      }
-      OpBuilder q =
-          s.at ? OpBuilder(s.at->getBlock(), std::next(Block::iterator(s.at)))
-               : OpBuilder::atBlockBegin(&func.getBody().front());
-      if (!s.at) {
-        // (no DDR transfer: after the chains' first segments)
-        Operation *last = nullptr;
-        for (auto &c : s.chains)
-          for (Operation *u : c.made.front()->getUsers())
-            if (!last || last->isBeforeInBlock(u))
-              last = u;
-        if (last)
-          q.setInsertionPointAfter(last);
-      }
-      SmallVector<Value> prev;
-      for (auto &c : s.chains)
-        prev.push_back(c.made.front().getResult());
-      int64_t steps = 0;
-      for (auto &c : s.chains)
-        steps = std::max<int64_t>(steps,
-                                  c.runs * static_cast<int64_t>(c.made.size()));
-      for (int64_t i = 1; i < steps; i++)
-        for (auto [ci, c] : llvm::enumerate(s.chains)) {
-          int64_t n = c.runs * static_cast<int64_t>(c.made.size());
-          if (i >= n)
-            continue;
-          AIEX::DMAAwaitTaskOp::create(q, loc, prev[ci]);
-          auto next = cast<AIEX::DMAConfigureTaskOp>(
-              q.clone(*c.made[i % c.made.size()]));
-          AIEX::DMAStartTaskOp::create(q, loc, next.getResult());
-          prev[ci] = next.getResult();
-        }
-      OpBuilder e(func.getBody().back().getTerminator());
-      for (Value v : prev)
-        AIEX::DMAAwaitTaskOp::create(e, loc, v);
-      for (auto &c : s.chains)
-        for (size_t k = 1; k < c.made.size(); k++)
-          c.made[k]->erase();
+      OpBuilder ab(made.front());
+      for (auto [k, t] : llvm::enumerate(made))
+        t->setAttr(kSegmentTag,
+                   ab.getDenseI64ArrayAttr({hostChainCount, int64_t(k), runs,
+                                            int64_t(made.size())}));
+      hostChainCount++;
     }
     for (air::ChannelIssueOp issue : issues)
       issue.erase();

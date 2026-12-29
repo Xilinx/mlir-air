@@ -8,4 +8,5 @@
 // RUN: %python %S/run.py | FileCheck %s
 // CHECK: segments: ok
 // CHECK: copies: ok
+// CHECK: per_trip: ok
 // CHECK: PASS!

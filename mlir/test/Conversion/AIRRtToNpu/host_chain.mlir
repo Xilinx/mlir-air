@@ -118,8 +118,9 @@ module {
 
 // A host chain cut into segments (air.host_chain_segment, see air-to-aie): the
 // first segment starts with the other chains at the head of the sequence; the
-// others after the last DDR transfer is issued, each once the one before it
-// is done; the last is awaited at the end.
+// others, each once the one before it is done, right before the sequence's
+// first wait for a DDR transfer (the one transfer of each channel serves every
+// run); the last is awaited at the end.
 
 // CHECK-LABEL: aie.runtime_sequence @segments
 // CHECK: %[[S0:.*]] = aiex.dma_configure_task(%{{.*}}, S2MM, 0)

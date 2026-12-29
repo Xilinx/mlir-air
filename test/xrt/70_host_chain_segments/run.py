@@ -11,7 +11,10 @@
 # channels are host chains. The fills of a trip read different numbers of times
 # are one BD each: G * NQ + 2 of them. Past 24 the chain is cut into segments
 # the host runs in turn; a send chain that runs more than 256 times holds copies
-# of its BDs and runs in one push.
+# of its BDs and runs in one push. In the third case every trip puts its own
+# input and gets its own output (per-trip DDR transfers, more than a shim
+# channel's task queue holds): the host runs each trip's later segments among
+# them, before the first wait that needs the trip.
 
 import argparse
 import os
@@ -29,7 +32,7 @@ NS = 4  # strips of a buffer
 NH = 2  # buffers
 
 
-def build_module(layers, R, G, NQ):
+def build_module(layers, R, G, NQ, per_trip=False):
     n_in = NH * NS * S + G * NQ * NS * S
     n_out = R * NH * NS * S + G * NQ * NS * S
     A = air.tensor([layers * n_in], i8, name="A")
@@ -52,7 +55,8 @@ def build_module(layers, R, G, NQ):
                         air.alloc([NS, S], i8, scope=seg.private()) for _ in range(NH)
                     ]
                     ext = {"extent": n.as_index()}
-                    for _l in air.sequential(layers):
+
+                    def trip():
                         for u in range(NH):
                             l3l2.get(buf[u], **ext)
                         for _r in air.sequential(R):
@@ -63,7 +67,17 @@ def build_module(layers, R, G, NQ):
                                 for u in range(NH):
                                     l3l2.get(buf[u], **ext)
                                     l2l1.put(buf[u], **ext)
-                    l3l2.put(A)
+
+                    if per_trip:
+                        for l in range(layers):
+                            l3l2.put(A[l * n_in : (l + 1) * n_in])
+                            out.get(B[l * n_out : (l + 1) * n_out])
+                            trip()
+                    else:
+                        for _l in air.sequential(layers):
+                            trip()
+                    if not per_trip:
+                        l3l2.put(A)
                     with air.herd([range(1)], name="h", shape=(1,)) as h:
 
                         @h.body
@@ -75,7 +89,8 @@ def build_module(layers, R, G, NQ):
                                 tout[:] = tin[:]
                                 out.put(tout)
 
-                    out.get(B)
+                    if not per_trip:
+                        out.get(B)
 
     return launch.build(target="npu2"), n_in, n_out
 
@@ -89,9 +104,14 @@ def expected(A, layers, R, n_in):
     return np.concatenate(parts)
 
 
-# (name, layers, R, G, NQ): 26 fills a trip (segments); a send chain of
-# 6 * (40 + 4) = 264 runs (copies)
-CASES = [("segments", 2, 3, 4, 6), ("copies", 6, 40, 2, 4)]
+# (name, layers, R, G, NQ, per-trip DDR transfers): 26 fills a trip
+# (segments); a send chain of 6 * (40 + 4) = 264 runs (copies); 26 fills a
+# trip with each trip's own DDR transfers, 6 trips
+CASES = [
+    ("segments", 2, 3, 4, 6, False),
+    ("copies", 6, 40, 2, 4, False),
+    ("per_trip", 6, 3, 4, 6, True),
+]
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="run.py")
@@ -100,8 +120,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     ok = True
-    for name, layers, R, G, NQ in CASES:
-        module, n_in, n_out = build_module(layers, R, G, NQ)
+    for name, layers, R, G, NQ, per_trip in CASES:
+        module, n_in, n_out = build_module(layers, R, G, NQ, per_trip)
         if args.print_module_only:
             print(module)
             continue
