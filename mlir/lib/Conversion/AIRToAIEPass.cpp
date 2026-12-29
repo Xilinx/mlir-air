@@ -1944,6 +1944,8 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
   return true;
 }
 
+static std::optional<bool> evalConstBoolCond(Value cond);
+
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
 /// This enables safe inter-core communication via shared L1 memory.
 ///
@@ -2469,10 +2471,14 @@ static LogicalResult allocateSharedL1BufferLocks(
 
   // Cores that run one kernel (alike), each handing the buffer over with
   // calls (a call takes or gives the whole buffer once), in runs at the same
-  // places in every core (the k-th run of each in the same block): each run
-  // is bracketed on its own, wherever it is, even when a core has several in
-  // different loops (a kind of pass each, say). The cores reach their k-th
-  // runs alike, so each handover on one side meets one on the other. Held
+  // places in every core (the k-th run of each in the same block, under
+  // branches whose conditions are the same where they are constants): each
+  // run is bracketed on its own, wherever it is, even when a core has several
+  // in different loops (a kind of pass each, say). The cores reach their k-th
+  // runs alike, so each handover on one side meets one on the other: alike
+  // bodies have loops of the same static trip counts, and a run-time trip
+  // count is trusted to be the same on every core, as it already is for the
+  // loop each run's bracket sits in when it is the only run. Held
   // instead from the first run to the last, in the loop around them all,
   // each core of a pair handing buffers both ways would hold its own buffer
   // for the whole iteration and wait on its partner's, released only at the
@@ -2505,6 +2511,14 @@ static LogicalResult allocateSharedL1BufferLocks(
             std::make_tuple(index.lookup_or(parent, -1), r->getRegionNumber(),
                             static_cast<long>(std::distance(
                                 r->begin(), op->getBlock()->getIterator()))));
+        // the constant conditions of the branches around it (alikeBodies
+        // compares no condition), -1 for a run-time one
+        for (Operation *p = parent; p && p != u->coreOp.getOperation();
+             p = p->getParentOp())
+          if (auto ifOp = dyn_cast<scf::IfOp>(p)) {
+            std::optional<bool> c = evalConstBoolCond(ifOp.getCondition());
+            where.push_back(std::make_tuple(c ? int(*c) : -1, 0u, -2L));
+          }
       }
       if (i == 0)
         where0 = where;
