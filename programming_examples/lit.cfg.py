@@ -35,7 +35,43 @@ config.name = "AIR_PROGRAMMING_EXAMPLES"
 # in this repo was a bare `VAR=value` command prefix, which bash treats as an
 # environment assignment and lit's internal shell treats as a command name; see
 # the %ld_lib_path substitution in mlir/test/lit.cfg.py.
-config.test_format = lit.formats.ShTest()
+
+# bf16 decoders off the nightly LLM suites: plain bf16 GEMVs and host attention
+# make their numbers say little, and they took over an hour a night. The Q4NX
+# models import their code, so llama32_1b (which nearly every decoder builds on)
+# and qwen3_4b (the Qwen3 Q4NX models and DFlash) keep their verify. Only the
+# walk of a directory skips these files: lit on the file itself still runs it.
+# The LLM page does not publish these models either
+# (generate_readme.LLM_UNPUBLISHED).
+_PERF = {"run_npu2_profile.lit", "run_npu2_sweep.lit", "run_npu2_prefill_sweep.lit"}
+OFF_NIGHTLY = {
+    **{f"llms/{m}": _PERF for m in ("llama32_1b", "qwen3_4b")},
+    **{
+        f"llms/{m}": _PERF | {"run_npu2_verify.lit"}
+        for m in (
+            "llama32_3b",
+            "qwen25_0_5b",
+            "qwen25_1_5b",
+            "qwen25_3b",
+            "qwen3_0_6b",
+            "qwen3_1_7b",
+            "smollm2_1_7b",
+        )
+    },
+}
+
+
+class _ShTest(lit.formats.ShTest):
+    def getTestsInDirectory(self, suite, path_in_suite, lit_config, local_config):
+        off = OFF_NIGHTLY.get("/".join(path_in_suite), ())
+        for test in super().getTestsInDirectory(
+            suite, path_in_suite, lit_config, local_config
+        ):
+            if test.path_in_suite[-1] not in off:
+                yield test
+
+
+config.test_format = _ShTest()
 config.environment["PYTHONPATH"] = os.pathsep.join(
     [
         os.path.join(config.air_obj_root, "python"),
