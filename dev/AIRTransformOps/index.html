@@ -5884,7 +5884,7 @@ from the destination.</p>
 <h3 id="transformairreuse_herd_allocs-transformreuseherdallocsop"><code>transform.air.reuse_herd_allocs</code> (transform::ReuseHerdAllocsOp)<a class="headerlink" href="#transformairreuse_herd_allocs-transformreuseherdallocsop" title="Permanent link">&para;</a></h3>
 <p><em>Share one L1 buffer among herd allocations that are never live together</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-80-1" name="__codelineno-80-1" href="#__codelineno-80-1"></a>operation ::= `transform.air.reuse_herd_allocs` $target (`keep` `=` $keep^)? attr-dict `:` functional-type(operands, results)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-80-1" name="__codelineno-80-1" href="#__codelineno-80-1"></a>operation ::= `transform.air.reuse_herd_allocs` $target (`keep` `=` $keep^)? (`across_sources` $across_sources^)? attr-dict `:` functional-type(operands, results)
 </code></pre></div>
 <p>In each target <code>air.herd</code>, every statically shaped <code>memref.alloc</code> in L1
 memory becomes a separate buffer on the core, so the temporaries of a
@@ -5911,6 +5911,15 @@ buffer that DMAs copy into is only shared with buffers filled from the
 same source buffers, since a buffer filled through two channels could be
 overwritten by one channel while data from the other is still in use.
 Allocations used by channel ops are not changed.</p>
+<p>With <code>across_sources</code>, buffers filled from different sources are
+grouped too, when each is the same fill of the op of the herd body it is
+filled in (in program order: the first buffer a loop fills with a DMA,
+say, with the first another loop fills). This is for a caller that has
+those fills go through one channel in program order, as aircc's channel
+fusion does for loops one after another, each filling its own buffer
+from its own source (a grouped GEMM's groups): one channel cannot
+overwrite what another filled. Buffers two DMAs of one loop fill (A's
+block and B's) stay apart.</p>
 <p>Allocations that carry the attribute named by <code>keep</code> are not changed.
 This is for buffers whose contents persist from one execution of the
 herd body to the next, which the uses within one execution do not show.</p>
@@ -5921,6 +5930,7 @@ herd body to the next, which the uses within one execution do not show.</p>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>keep</code></td><td>::mlir::StringAttr</td><td>string attribute</td></tr>
+<tr><td><code>across_sources</code></td><td>::mlir::UnitAttr</td><td>unit attribute</td></tr>
 </table>
 
 <p><strong>Operands:</strong></p>
