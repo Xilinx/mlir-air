@@ -7,8 +7,8 @@ the norms, RoPE and router run on the host.
 A layer is its attention over the prompt's 128-token chunks, then the MoE over
 every row: the q | k | v GEMM, q / k norm and RoPE on the host, attention, the
 o GEMM; the router on the host (sigmoid, the top 8 by sigmoid + bias), then
-the routed experts on the shared experts device (shared/fused_prefill/
-experts.py, the row-split GEMM on all 32 cores: a layer's experts in one
+the routed experts on the shared experts device (shared/moe/experts.py,
+the row-split GEMM on all 32 cores: a layer's experts in one
 up | gate run whose SiLU GLU drain writes the down's input, then one down
 run). The shared
 expert is one more expert, slot N_EXPERTS, every row's with weight 1; layer
@@ -47,7 +47,7 @@ import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
 from air_examples.llms.hy_memory_30b_a3b_q4nx import fused_spec as S  # noqa: E402
 from air_examples.llms.shared.fused_prefill import device as D  # noqa: E402
 from air_examples.llms.shared.fused_prefill import hostops as H  # noqa: E402
-from air_examples.llms.shared.fused_prefill.experts import Experts  # noqa: E402
+from air_examples.llms.shared.moe.experts import Experts  # noqa: E402
 from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
     TO,
     Engine,

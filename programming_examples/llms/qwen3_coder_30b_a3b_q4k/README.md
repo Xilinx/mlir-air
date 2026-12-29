@@ -71,7 +71,7 @@ Prefill (`prefill.py`, device spec `fused_spec.py`):
 | Computation | Where | Implementation |
 | --- | --- | --- |
 | q \| k \| v and o | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`) |
-| routed experts: up \| gate, SiLU GLU, down | NPU | the shared experts device (`shared/fused_prefill/experts.py`, a second xclbin, built into `BUILD_DIR/experts`) |
+| routed experts: up \| gate, SiLU GLU, down | NPU | the shared experts device (`shared/moe/experts.py`, a second xclbin, built into `BUILD_DIR/experts`) |
 | causal attention, head dim 128 | NPU | `attn_bfp16`: query heads 0-15 with KV heads 0-1 on column 0, 16-31 with 2-3 on column 7 |
 | norms, residual adds, q/k norm, RoPE, K/V records | host | `hostops` (shared) |
 | router, the experts' weighted sum | host | torch, `hostops` |
