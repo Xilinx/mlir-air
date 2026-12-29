@@ -7067,9 +7067,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           return failure();
       return b.clone(*def, m)->getResult(cast<OpResult>(v).getResultNumber());
     };
-    for (auto &[key, group] : groups) {
-      auto func = cast<func::FuncOp>(key.first);
-      auto tmpl = cast<AIEX::DMAConfigureTaskOp>(key.second);
+    for (auto &entry : groups) {
+      auto func = cast<func::FuncOp>(entry.first.first);
+      auto tmpl = cast<AIEX::DMAConfigureTaskOp>(entry.first.second);
+      // (a reference, not a structured binding: lambdas below capture it)
+      SmallVector<air::ChannelIssueOp> &group = entry.second;
       air::ChannelIssueOp first = group.front();
       for (air::ChannelIssueOp i : group)
         for (Operation *p = i->getParentOp(); p != func; p = p->getParentOp()) {
