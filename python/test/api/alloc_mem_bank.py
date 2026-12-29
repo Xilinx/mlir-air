@@ -65,13 +65,14 @@ except ValueError as e:
     print("L2:", "only to L1 buffers" in str(e))
 # CHECK: L2: True
 
-for bad in (-1, 1.5, True, "2"):
+for bad in (-1, 2**31, 1.5, True, "2"):
     try:
         build(l1_bank=bad)
         print("accepted", repr(bad))
     except TypeError:
         print("refused", repr(bad))
 # CHECK: refused -1
+# CHECK: refused 2147483648
 # CHECK: refused 1.5
 # CHECK: refused True
 # CHECK: refused '2'

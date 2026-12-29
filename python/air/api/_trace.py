@@ -2446,9 +2446,14 @@ def alloc(
                 f"with scope=<herd>.private(); this is an {space} allocation "
                 f"in a {scope.kind} scope"
             )
-        if isinstance(mem_bank, bool) or not isinstance(mem_bank, int) or mem_bank < 0:
+        if (
+            isinstance(mem_bank, bool)
+            or not isinstance(mem_bank, int)
+            or not 0 <= mem_bank < 2**31
+        ):
             raise TypeError(
-                f"air.alloc(mem_bank=...) takes a bank index, got {mem_bank!r}"
+                "air.alloc(mem_bank=...) takes a non-negative i32 bank index, "
+                f"got {mem_bank!r}"
             )
         op.operation.attributes["aie.mem_bank"] = IntegerAttr.get(T2.i32(), mem_bank)
 
