@@ -160,20 +160,20 @@ module {
 
 // -----
 
-// As above, but A's put waits for S's, so S's put cannot move after it. The
-// channels are not merged.
+// As above, but A's put waits for S's. S's put still moves after A's, which
+// then waits for what S's put waited for.
 
-// CHECK-LABEL: @no_move_no_merge
-// CHECK: scf.for
-// CHECK: air.channel.put async{{.*}} @s_l1[] {{.*}} : (memref<16xi32, 1>)
-// CHECK: air.channel.put async{{.*}} @a_l1[] {{.*}} : (memref<32xi32, 1>)
+// CHECK-LABEL: @move_after_waiter
+// CHECK: scf.for {{.*}} iter_args(%[[T:.*]] = %{{.*}})
+// CHECK: air.channel.put async [%[[T]]] @[[CH:[a-z_0-9]+]][] {{.*}} : (memref<32xi32, 1>)
+// CHECK: air.channel.put async [%[[T]]] @[[CH]][] {{.*}} : (memref<16xi32, 1>)
 // CHECK: air.herd
-// CHECK: air.channel.get async{{.*}} @a_l1[{{.*}}] {{.*}} : (memref<32xi32, 2>)
-// CHECK: air.channel.get async{{.*}} @s_l1[{{.*}}] {{.*}} : (memref<16xi32, 2>)
+// CHECK: air.channel.get async{{.*}} @[[CH]][{{.*}}] {{.*}} : (memref<32xi32, 2>)
+// CHECK: air.channel.get async{{.*}} @[[CH]][{{.*}}] {{.*}} : (memref<16xi32, 2>)
 module {
   air.channel @s_l1 [1, 1]
   air.channel @a_l1 [1, 1]
-  func.func @no_move_no_merge() {
+  func.func @move_after_waiter() {
     %c1 = arith.constant 1 : index
     %0 = air.segment @seg async {
       %c0 = arith.constant 0 : index

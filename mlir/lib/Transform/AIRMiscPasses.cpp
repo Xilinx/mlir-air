@@ -1474,8 +1474,7 @@ private:
 static bool sameChannelInstance(air::ChannelInterface x,
                                 air::ChannelInterface y) {
   return llvm::equal(x.getIndices(), y.getIndices(), [](Value a, Value b) {
-    auto ca = getConstantIntValue(a), cb = getConstantIntValue(b);
-    return a == b || (ca && cb && *ca == *cb);
+    return isEqualConstantIntOrValue(a, b);
   });
 }
 static bool otherChannelInstance(air::ChannelInterface x,
@@ -2134,11 +2133,9 @@ std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
     for (air::ChannelInterface c : putgets) {
       SmallVector<Value> indices(c.getIndices());
       for (auto [dim, offset] : llvm::enumerate(air::getOffsetsAsValues(c))) {
-        auto iv = dyn_cast<BlockArgument>(offset);
-        if (iv &&
-            isa_and_present<scf::ParallelOp, scf::ForOp>(
-                iv.getOwner()->getParentOp()) &&
-            llvm::is_contained(indices, offset)) {
+        bool isIV = scf::getForInductionVarOwner(offset) ||
+                    scf::getParallelForInductionVarOwner(offset);
+        if (isIV && llvm::is_contained(indices, offset)) {
           memrefDim = dim;
           dimSource = c;
           break;

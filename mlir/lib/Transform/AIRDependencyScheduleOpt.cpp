@@ -8583,8 +8583,9 @@ private:
   bool mergeChannelOps(RewriterBase &rewriter, air::ChannelInterface a,
                        air::ChannelInterface b, bool dryRun = false) {
     // fuse a and b under the same loop nest, if a and b are under different
-    // loop nests
-    if (a->getParentRegion() == b->getParentRegion())
+    // loop nests. In one block, b only moves if it comes before a.
+    if (a->getParentRegion() == b->getParentRegion() &&
+        (a->getBlock() != b->getBlock() || !b->isBeforeInBlock(a)))
       return true;
     if (movesPastOrderedHostTransfer(a, b))
       return false;
@@ -8788,19 +8789,13 @@ private:
         return true;
     // b (or the loop around it) is already in a's block but before a,
     // typically because an earlier merge placed it there. The other ends of
-    // the merged channel handle a's transfer first, so b has to move after a
-    // here too. If something between b and its new position uses b's
-    // result, or the move would pass another channel's transfer in a launch
-    // that keeps its host transfers in order, the channels are not merged.
+    // the merged channel handle a's transfer first, so b is merged after a
+    // here too.
     if (Operation *bAnchor = a->getParentRegion()->findAncestorOpInRegion(*b))
       if (bAnchor != a && bAnchor->getBlock() == a->getBlock() &&
-          bAnchor->isBeforeInBlock(a)) {
-        auto aChan = dyn_cast<air::ChannelInterface>(a);
-        auto bChan = dyn_cast<air::ChannelInterface>(b);
-        if (aChan && bChan && movesPastOrderedHostTransfer(aChan, bChan))
-          return false;
-        return moveAfterMerged(bAnchor, a, dryRun);
-      }
+          bAnchor->isBeforeInBlock(a))
+        return mergeChannelOps(rewriter, cast<air::ChannelInterface>(a),
+                               cast<air::ChannelInterface>(b), dryRun);
     // b in loops a has no counterpart for would need moving after a.
     bool bDeeper = getParentLoopNest(b).size() > getParentLoopNest(a).size();
     if (!a->getParentOfType<LoopLikeOpInterface>())
@@ -8837,27 +8832,6 @@ private:
     for (auto [aOtherOp, bOtherOp] : llvm::zip_equal(aChanOps, bChanOps))
       if (!mergeChannelOps(rewriter, aOtherOp, bOtherOp, dryRun))
         return false;
-    return true;
-  }
-  // Moves `op` to just after `a`, or after the last op an earlier merge
-  // placed after `a`. Returns false without moving anything if an op in
-  // between uses a result of `op`. With `dryRun`, only checks.
-  bool moveAfterMerged(Operation *op, Operation *a, bool dryRun) {
-    Operation *last = lastMergedAfter.lookup(a);
-    if (!last || last->getBlock() != a->getBlock())
-      last = a;
-    for (Operation *it = op->getNextNode(); it; it = it->getNextNode()) {
-      for (Value result : op->getResults())
-        for (Operation *user : result.getUsers())
-          if (it->isAncestor(user))
-            return false;
-      if (it == last)
-        break;
-    }
-    if (dryRun)
-      return true;
-    op->moveAfter(last);
-    lastMergedAfter[a] = op;
     return true;
   }
   // Whether `a` and `b` sit under affine.if guards, up to `aRoot` and `bRoot`,

@@ -280,7 +280,7 @@
 -air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_stream.mlir#0: unchanged
 -air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#0 @order_after_earlier_merge: fragment
 -air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#1 @move_after: ok
--air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#2 @no_move_no_merge: inherited
+-air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#2 @move_after_waiter: inherited
 -air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#3 @same_order_kept: ok
 -air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#4: unchanged
 -air-fuse-channels=aggressive-mode=L2 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_pinned_memtiles_shared.mlir#0: unchanged
