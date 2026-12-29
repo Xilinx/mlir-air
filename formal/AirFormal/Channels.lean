@@ -303,6 +303,10 @@ def IProgram.analyzeChannels (ip : IProgram) : Except String ChanAnalysis := do
       if !(issues.all fun i => (ip.issues[i]?.map (·.hostChain)) == some true) ||
          !(tagged.all fun t => ((ip.chans[t]?).map (·.hostChain)) == some true) then
         throw s!"issue_id {id}: a host chain's issue and air.device_issue mixed (D89)"
+      -- A loop template runs a few trips of a loop whose trip count is not known (or large): a
+      -- count checked against those trips says nothing of the others.
+      if !ip.sample.symLoops.isEmpty then
+        throw s!"issue_id {id}: a host chain in a loop template (D89: its count is checked against the trips that run; pass --args)"
       let [i] := issues
         | throw s!"issue_id {id}: {issues.length} air.channel.issue(s) of a host chain in one launch instance (D89: one)"
       if let some cv := (ip.issues[i]?).bind (·.count) then
