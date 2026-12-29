@@ -1100,9 +1100,11 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   // that buffer is shared between cores is decided from the cores' accesses
   // to it before these lowerings run, and they can drop an access.
   air::HerdOp tmpl = h;
+  // So does a herd given a counting token (D90): its acquires and releases
+  // become locks once the shared buffer has a tile.
   bool takesL1Buffer = llvm::any_of(h.getKernelOperands(), [](Value v) {
     auto ty = dyn_cast<MemRefType>(v.getType());
-    return ty && air::isL1(ty);
+    return (ty && air::isL1(ty)) || isa<air::TokenType>(v.getType());
   });
   if (!takesL1Buffer) {
     OpBuilder templateBuilder(aie_device.getBody()->getTerminator());
@@ -1450,6 +1452,13 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           else
             h.emitWarning("Unsupported runtime parameter int or float type");
           rtp_slot++;
+        }
+
+        // A counting token (D90) stays the token.alloc's until it becomes a
+        // lock of the shared buffer's tile.
+        if (isa<air::TokenType>(karg.getType())) {
+          remap.map(karg, koperand);
+          continue;
         }
 
         auto memrefTy = llvm::dyn_cast_if_present<MemRefType>(karg.getType());
@@ -1945,6 +1954,58 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
 }
 
 static std::optional<bool> evalConstBoolCond(Value cond);
+
+/// The counting tokens (D90) bound to a shared L1 buffer: a lock each on the
+/// buffer's tile, starting at the token's init; in every core, an acquire
+/// becomes a lock acquire of its amount and a release a lock release, in
+/// place (a core runs in program order). An async one's token becomes an
+/// air.wait_all on its dependencies, which the core's token lowering drops.
+static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
+                                         AIE::BufferOp sharedBuffer,
+                                         AIE::TileOp ownerTile,
+                                         ArrayRef<air::TokenAllocOp> tokens) {
+  bool semaphore = aie_device.getTargetModel().hasProperty(
+      AIE::AIETargetModel::UsesSemaphoreLocks);
+  if (!semaphore)
+    return tokens.front()->emitOpError(
+        "needs counting locks (AIE2 and later) for its acquires and releases");
+  std::string bufName = sharedBuffer.getSymName().value_or("shared_l1").str();
+  OpBuilder lockBuilder(ownerTile);
+  for (auto [k, constToken] : llvm::enumerate(tokens)) {
+    air::TokenAllocOp token = constToken;
+    AIE::LockOp lock = air::allocateLockOp(
+        aie_device, ownerTile, token.getInitAttr().getInt(), -1,
+        lockBuilder.getStringAttr(bufName + "_token" + std::to_string(k)));
+    SmallVector<Operation *> uses;
+    aie_device.walk([&](Operation *op) {
+      if (!isa<air::TokenAcquireOp, air::TokenReleaseOp>(op))
+        return;
+      if (op->getParentOfType<AIE::CoreOp>() &&
+          op->getOperand(op->getNumOperands() - 1) == token.getResult())
+        uses.push_back(op);
+    });
+    for (Operation *op : uses) {
+      OpBuilder b(op);
+      bool acquire = isa<air::TokenAcquireOp>(op);
+      int64_t amount =
+          acquire ? cast<air::TokenAcquireOp>(op).getAmountAttr().getInt()
+                  : cast<air::TokenReleaseOp>(op).getAmountAttr().getInt();
+      AIE::UseLockOp::create(b, op->getLoc(), lock,
+                             acquire ? AIE::LockAction::AcquireGreaterEqual
+                                     : AIE::LockAction::Release,
+                             amount);
+      auto async = cast<air::AsyncOpInterface>(op);
+      if (Value t = async.getAsyncToken()) {
+        auto wait = air::WaitAllOp::create(
+            b, op->getLoc(), air::AsyncTokenType::get(op->getContext()),
+            async.getAsyncDependencies());
+        t.replaceAllUsesWith(wait.getAsyncToken());
+      }
+      op->erase();
+    }
+  }
+  return success();
+}
 
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
 /// This enables safe inter-core communication via shared L1 memory.
@@ -3230,9 +3291,16 @@ LogicalResult createAIEModulesAndOutlineCores(
     // latter is inferred purely from the IR's per-core access pattern; no
     // annotation is required.
     bool sharedAcrossHerds = herds.size() > 1;
+    // A buffer with counting tokens (D90) is handed between cores: shared,
+    // with the locks the program states.
+    SmallVector<air::TokenAllocOp> tokens;
+    for (Operation *user : memref.getUsers())
+      if (auto t = dyn_cast<air::TokenAllocOp>(user))
+        tokens.push_back(t);
     bool sharedAcrossCores =
         !sharedAcrossHerds && herds.size() == 1 &&
-        air::herdBufferHasCrossCoreDependence(*herds.begin(), memref);
+        (!tokens.empty() ||
+         air::herdBufferHasCrossCoreDependence(*herds.begin(), memref));
 
     if (sharedAcrossHerds || sharedAcrossCores) {
       // SHARED L1 BUFFER: used by multiple cores/herds.
@@ -3435,8 +3503,16 @@ LogicalResult createAIEModulesAndOutlineCores(
         }
       }
 
-      // Allocate producer/consumer locks for shared L1 buffer synchronization
       auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
+      if (!tokens.empty()) {
+        // The program's counting tokens (D90): a lock each, on the buffer's
+        // tile, in place of the locks inferred below.
+        if (failed(lowerCountingTokens(aie_device, sharedBuffer, ownerTile,
+                                       tokens)))
+          return failure();
+        continue;
+      }
+      // Allocate producer/consumer locks for shared L1 buffer synchronization
       if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer,
                                              ownerTile, coreOps,
                                              memref.getDefiningOp())))
@@ -3900,6 +3976,15 @@ private:
 // wrap-and-stride canonicalization lowerAirExecute applies, since the tile
 // indices are constants there.
 void lowerAirExecuteAndScfTokens(AIE::DeviceOp d) {
+  // The counting tokens the segment's copy brought into the device: their
+  // acquires and releases are locks now (lowerCountingTokens).
+  SmallVector<Operation *> tokens;
+  d.walk([&](air::TokenAllocOp t) {
+    if (t->use_empty())
+      tokens.push_back(t);
+  });
+  for (Operation *t : tokens)
+    t->erase();
   SmallVector<AIE::CoreOp> lowered;
   {
     ParkedCoreBodies parked(d);

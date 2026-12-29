@@ -181,6 +181,46 @@ public:
   }
 };
 
+// The host's side of counting tokens (D90): the acquires and releases in
+// the herds' bodies, the herds' token operands, and the tokens themselves.
+// air-to-aie lowered them in the cores.
+static void dropCountingTokens(ModuleOp module) {
+  SmallVector<Operation *> uses;
+  module.walk([&](Operation *op) {
+    if (isa<air::TokenAcquireOp, air::TokenReleaseOp>(op))
+      uses.push_back(op);
+  });
+  for (Operation *op : uses) {
+    auto async = cast<air::AsyncOpInterface>(op);
+    if (Value t = async.getAsyncToken()) {
+      OpBuilder b(op);
+      auto wait = air::WaitAllOp::create(b, op->getLoc(), t.getType(),
+                                         async.getAsyncDependencies());
+      t.replaceAllUsesWith(wait.getAsyncToken());
+    }
+    op->erase();
+  }
+  module.walk([&](air::HerdOp herd) {
+    for (int i = herd.getNumKernelOperands() - 1; i >= 0; i--) {
+      if (!isa<air::TokenType>(herd.getKernelOperand(i).getType()))
+        continue;
+      BlockArgument arg = herd.getKernelArgument(i);
+      if (!arg.use_empty())
+        continue;
+      unsigned argNumber = arg.getArgNumber();
+      herd.getHerdOperandsMutable().erase(i);
+      herd.getBody().front().eraseArgument(argNumber);
+    }
+  });
+  SmallVector<Operation *> tokens;
+  module.walk([&](air::TokenAllocOp t) {
+    if (t->use_empty())
+      tokens.push_back(t);
+  });
+  for (Operation *t : tokens)
+    t->erase();
+}
+
 class AIRSegmentConversion : public ConversionPattern {
 public:
   explicit AIRSegmentConversion(MLIRContext *context)
@@ -1672,6 +1712,10 @@ public:
         affine::AffineDialect, scf::SCFDialect, linalg::LinalgDialect,
         memref::MemRefDialect, bufferization::BufferizationDialect,
         airrt::AIRRtDialect>();
+
+    // The counting tokens (D90): air-to-aie made their acquires and releases
+    // locks of the cores. The host's copy of a herd keeps none of them.
+    dropCountingTokens(module);
 
     // AIR ExecuteOp conversion
     if (failed(lowerAirExecute(module))) {
