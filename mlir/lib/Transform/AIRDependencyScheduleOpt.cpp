@@ -11477,6 +11477,8 @@ struct ShrinkMemrefSizesByAccessPattern
         rewriter.setInsertionPointToStart(async_exec_bb);
         auto newAlloc =
             memref::AllocOp::create(rewriter, alloc->getLoc(), newMemrefType);
+        // Keep the original alloc's attributes, e.g. air.memtile_col.
+        newAlloc->setDiscardableAttrs(alloc->getDiscardableAttrDictionary());
         newAlloc->setAttr("air.shrinkage", rewriter.getBoolAttr(true));
         air::ExecuteTerminatorOp::create(rewriter, rewriter.getUnknownLoc(),
                                          newAlloc.getResult());
@@ -11496,6 +11498,8 @@ struct ShrinkMemrefSizesByAccessPattern
         rewriter.setInsertionPoint(alloc);
         auto newAlloc =
             memref::AllocOp::create(rewriter, alloc->getLoc(), newMemrefType);
+        // Keep the original alloc's attributes, e.g. air.memtile_col.
+        newAlloc->setDiscardableAttrs(alloc->getDiscardableAttrDictionary());
         newAlloc->setAttr("air.shrinkage", rewriter.getBoolAttr(true));
         alloc.getResult().replaceAllUsesWith(newAlloc.getResult());
         rewriter.eraseOp(alloc);

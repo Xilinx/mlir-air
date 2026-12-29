@@ -4703,6 +4703,21 @@ air::getEffectiveMemrefSizeFromAccessPattern(ArrayRef<int> memref_shape,
       access_bounds[j] = std::max(access_bounds[j], bound);
     }
   }
+  // When an inner extent is larger than an outer stride, consecutive slots
+  // overlap and the last one ends past stride * size. Bound dim 0 by the last
+  // element the pattern touches.
+  if (!memref_shape.empty() && llvm::all_of(sizes, [](OpFoldResult s) {
+        return *getConstantIntValue(s) > 0;
+      })) {
+    int64_t last = 0;
+    for (auto [size, stride] : llvm::zip(sizes, strides))
+      last += (*getConstantIntValue(size) - 1) * *getConstantIntValue(stride);
+    int64_t inner = 1;
+    for (unsigned j = 1; j < memref_shape.size(); j++)
+      inner *= memref_shape[j];
+    access_bounds[0] =
+        std::max(access_bounds[0], llvm::divideCeilSigned(last + 1, inner));
+  }
   return access_bounds;
 }
 
