@@ -119,6 +119,7 @@
 -air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#5 @live_result: ok
 -air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#6 @dead_result: inherited
 -air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#7 @inner_loop_update: ok
+-air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#8 @two_carried_offsets: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch.mlir#0 @branch_in_case: inherited
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch.mlir#0 @computed_selectors: inherited
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch.mlir#0 @pick_buffer: inherited
@@ -209,6 +210,8 @@
 -air-fuse-channels -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unpeel.mlir#7 @two_at_next: ok
 -air-fuse-channels -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unpeel.mlir#8 @two_next: ok
 -air-fuse-channels -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unpeel.mlir#9: unchanged
+-air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_carried_values.mlir#0: unchanged
+-air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_carried_values.mlir#1 @two_results: ok
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_steps.mlir#0 @four_passes: inherited
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_steps.mlir#1 @four_passes_computing: inherited
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_steps.mlir#2 @four_passes_rerun: inherited
@@ -407,6 +410,8 @@
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring.mlir#0 @shared_ring: fragment
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring_diff_channel.mlir#0 @diff_channel: fragment
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring_mixed.mlir#0 @mixed_marked_unmarked: fragment
+-air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_carried_value.mlir#0 @carries_offset: fragment
+-air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_carried_value.mlir#0 @carries_token: fragment
 -air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_disable_opt_out.mlir#0 @no_opt_out_labels: inherited
 -air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_disable_opt_out.mlir#0 @opt_out_on_nested_for_rejects_outer: inherited
 -air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_disable_opt_out.mlir#0 @opt_out_rejects: inherited

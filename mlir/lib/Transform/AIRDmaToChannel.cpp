@@ -212,10 +212,24 @@ static SmallVector<Value> getYieldedValues(OpResult v) {
   return yielded;
 }
 
+// Whether cloneOpsInBlock clones `op`, marked "hoist", with its operands. A
+// DMA not being hoisted, or a channel op that stays (the internal half of a
+// DMA, or one the user wrote), becomes a wait on its tokens instead: the
+// values it reads are not needed where it is hoisted to.
+static bool isClonedWithOperands(Operation *op) {
+  auto dep = op->getAttrOfType<StringAttr>("loop-carried-dep");
+  if (isa<air::DmaMemcpyNdOp>(op))
+    return dep != nullptr;
+  if (isa<air::ChannelInterface>(op))
+    return dep && dep.getValue() != "internalGetPut";
+  return true;
+}
+
 // Whether hoisting `loop` carries its iter_arg `index`: an op marked "hoist"
-// reads the iter_arg or the loop's result, or passes it on to such an op as a
-// loop's yielded or initial value, or as a value an if yields. An op in an
-// air.execute counts if the execute is marked and cloned whole, being pure.
+// and cloned with its operands reads the iter_arg or the loop's result, or
+// passes it on to such an op as a loop's yielded or initial value, or as a
+// value an if yields. An op in an air.execute counts if the execute is marked
+// and cloned whole, being pure.
 static bool isCarriedForHoistedOps(scf::ForOp loop, unsigned index) {
   SmallVector<Value> work{loop.getRegionIterArgs()[index],
                           loop.getResult(index)};
@@ -244,7 +258,7 @@ static bool isCarriedForHoistedOps(scf::ForOp loop, unsigned index) {
       } else if (auto exec = user->getParentOfType<air::ExecuteOp>()) {
         if (exec->hasAttr("hoist") && air::isPure(exec))
           return true;
-      } else if (user->hasAttr("hoist")) {
+      } else if (user->hasAttr("hoist") && isClonedWithOperands(user)) {
         return true;
       }
     }
