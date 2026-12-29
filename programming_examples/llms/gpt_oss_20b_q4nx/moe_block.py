@@ -37,8 +37,9 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 import common  # noqa: E402
 import gpt_oss_20b_q4nx_weights as g  # noqa: E402
+import mvm_core  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, i32, ui8  # noqa: E402
+from air.api import bf16, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.moe.ffn import Moe, MoeShape  # noqa: E402
@@ -54,11 +55,13 @@ GLU_DEST, SLAVE_DEST = range(2)
 
 def build_module():
     """Router, gate/up, GLU, down, combine -> MLP out, in one dispatch."""
-    ex = lambda n, s=(), o="mvm.o": air.extern(  # noqa: E731
-        n, link_with=o, scalars=list(s)
+    arr = MvmArray(
+        row_block=g.ROW_BLOCK,
+        block_bytes=g.BLOCK_BYTES,
+        block_dtype=mvm_core.BLOCK_DTYPE,
+        rounding_mode="downward",
+        block_scratch=mvm_core.Scratch,
     )
-    mx_flush, mx_step = ex("mxfp4_flush_hdr"), ex("mxfp4_step", [i32])
-    arr = MvmArray(row_block=g.ROW_BLOCK, block_bytes=g.BLOCK_BYTES)
     shape = MoeShape(
         n_experts=g.N_EXPERTS,
         top_k=g.TOP_K,
@@ -122,14 +125,20 @@ def build_module():
                     )
 
                     def phases():
-                        yield Phase(g.D_PAD, NRG_GU * NCB // 2, NCB, mx_step, GLU_DEST)
+                        yield Phase(
+                            g.D_PAD, NRG_GU * NCB // 2, NCB, mvm_core.mx_step, GLU_DEST
+                        )
                         # the down phase's odd block count, plus the one filler
                         # block the host sends after it
                         yield Phase(
-                            g.D_PAD, (NRG_DN * NCB + 1) // 2, NCB, mx_step, SLAVE_DEST
+                            g.D_PAD,
+                            (NRG_DN * NCB + 1) // 2,
+                            NCB,
+                            mvm_core.mx_step,
+                            SLAVE_DEST,
                         )
 
-                    arr.herd(g.D_PAD, mx_flush, phases)
+                    arr.herd(g.D_PAD, mvm_core.flush, phases)
 
             # one filler block per core after the experts, which keeps the down
             # phase's block count even for the cores' two weight buffers
@@ -199,7 +208,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("mvm")
     w, x, wr, experts = inputs(a.layer, a.token)
     want, ids = moe_ref(w, a.layer, x, experts)
     exact = g.moe(w, a.layer, x[None, : g.D])[0][0]
