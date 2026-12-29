@@ -10280,6 +10280,24 @@ struct IsolateAsyncDmaLoopNestInSCFForPattern
     if (readsBack)
       return failure();
 
+    // A loop of a run-time trip count stays a loop in the control program:
+    // nothing unrolls it or folds it into a descriptor. Split by channel, each
+    // channel's loop would issue all its trips before the next channel's
+    // first, while the cores need every channel's data of a trip together; the
+    // shim task queues, a few entries deep, then wait for data that comes in a
+    // later loop. Kept whole, each trip issues every channel's transfers of
+    // that trip (and the queue cap applies trip by trip). Only a loop of the
+    // host's transfers (L3) is at stake: the control program issues those.
+    if (!air::getStaticScfForTripCountAsInt(for_op) &&
+        for_op
+            .walk([](air::ChannelInterface ch) {
+              return air::isL3(cast<BaseMemRefType>(ch.getMemref().getType()))
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
+            .wasInterrupted())
+      return failure();
+
     // Identify target child ops for hoisting.
     SmallVector<llvm::SetVector<Operation *>> target_ops_sets;
 

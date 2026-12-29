@@ -1589,10 +1589,14 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
         } else if (!anchor) {
           anchor = op;
         }
+        // (drains nested in an input -- a loop's, issued trip by trip --
+        // stay where they are, so a drain of their channel may not pass them)
         if (anchor)
           op->walk([&](airrt::DmaMemcpyNdOp in) {
             if (in->getNumResults() && !isDrain(in))
               readSinceAnchor.push_back(in);
+            else if (in.getOperation() != op && isDrain(in))
+              stayedSinceAnchor.push_back(in);
           });
       }
       // In program order, not as hoisted: a drain moved above an input that
