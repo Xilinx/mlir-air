@@ -94,7 +94,6 @@ def load(build_dir):
         _lib.f32_to_bf16.argtypes = [_p, ctypes.c_long, _p]
     _lib.q4k_prefill.argtypes = [_p, ctypes.c_long, _p]
     _lib.tile_a_rows.argtypes = [_p, _i, _p, _i, _i, _i, _i, _p, _l, _l]
-    _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.tile_a_rows_n.argtypes = [_p, _i, _i, _i, _i, _i, _p, _p, _p, _p, _p, _p]
     _lib.glu_tile_a_n.argtypes = [_i, _i, _i, _i, _i, _p, _p, _p, _p, _p]
     _lib.rs_scatter_n.argtypes = [_p, _i, _i, _i, _p, _i, _i, _i, _i] + [_p] * 6
@@ -281,16 +280,6 @@ def rs_scatter_n(out, c, gnc, rounds, jobs, n):
         rounds, D.HR, len(jobs), coff.ctypes.data, mg.ctypes.data,
         t.ctypes.data, r0.ctypes.data, rows.ctypes.data, w.ctypes.data,
     )  # fmt: skip
-
-
-def glu_tile_a(c, t, n, dst, tm, tk):
-    """bf16(u * SiLU(g)) of c's first t rows into dst, the GEMM's A: c bf16
-    [*, ld] holds u and g in turns of tk columns, n of each."""
-    if dst.ndim == 4:
-        raise NotImplementedError("glu_tile_a writes a bfp16 A only")
-    _lib.glu_tile_a(
-        c.ctypes.data, c.shape[1], t, n, tm, tk, dst.ctypes.data, *_tile_strides(dst)
-    )
 
 
 def bfp_rows(src):

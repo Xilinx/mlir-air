@@ -346,7 +346,7 @@ class Engine:
         self.wait(pend, t * pend[3] * 2, pend[5])
         return pend[2]
 
-    # ---- routed experts (Qwen3.6's grouped dispatch) ----
+    # ---- routed experts ----
 
     def hold_experts(self, layers, experts, expert_bytes, dn):
         """WE: `layers` layers' `experts` routed experts of expert_bytes each,
@@ -360,140 +360,6 @@ class Engine:
         self.we_map[layers * lb :] = 0
         self.we_experts, self.we_bytes, self.wsub = experts, expert_bytes, {}
         return self.we_map
-
-    def expert_wbo(self, j, e, part, k, n, offset=0):
-        """The sub-buffer of WE that layer j's expert e's GEMM `part` (depth k,
-        width n), `offset` bytes into the expert, reads."""
-        key = (j, e, part)
-        if key not in self.wsub:
-            group = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group
-            groups = -(-n // D.NR) * D.NR // 128 * (k // D.Q4K_COLS)
-            off = (j * self.we_experts + e) * self.we_bytes + offset
-            self.wsub[key] = xrt.bo(self.we_bo, groups * group, off)
-        return self.wsub[key]
-
-    def expert_slot(self, part, k, n, i, pair, wq=3):
-        """Dispatch slot i of the expert GEMM `part` (depth k, width n, weight
-        format wq) on one chunk of rows or (pair) two: its A and C buffers and
-        run. The weights are the run's argument 4, set per dispatch."""
-        key = (part, i, pair)
-        if key not in self.expert_slots:
-            npd = -(-n // D.NR) * D.NR
-            ins = self._insts(f"g_{k}_{npd}_0_{wq}_{pair}")
-            ib, _ = self.fp.insts(ins)
-            a, am = self._a_buf(k, 1 + pair)
-            c = self.fp.bo((1 + pair) * D.M * npd * 2, 2)
-            cm = view(c, bfloat16, ((1 + pair) * D.M, npd))
-            bos = list(self.dummy)
-            bos[0:3] = [a, self.dummy[1], c]
-            run = self.fp.run(ib, len(ins), bos)
-            steps = k // D.TK
-            self.expert_slots[key] = dict(
-                a=a,
-                am=[am[:, :steps, h] for h in range(1 + pair)],
-                c=c,
-                cm=cm,
-                run=run,
-                npd=npd,
-                tag=part,
-            )
-        return self.expert_slots[key]
-
-    def expert_start(self, st, wbo):
-        st["run"].set_arg(4, wbo)
-        # flush each chunk's first output line: unflushed, it can read back
-        # with the previous dispatch's bytes
-        chunk = D.M * st["npd"] * 2
-        for c in range(len(st["am"])):
-            st["c"].sync(TO, 64, c * chunk)
-        st["t0"] = time.perf_counter()
-        st["run"].r.start()
-
-    def expert_wait(self, st, t):
-        r = st["run"].r.wait()
-        dt = time.perf_counter() - st["t0"]
-        self.dev_t += dt
-        self.by_op[st["tag"]] = self.by_op.get(st["tag"], 0.0) + dt
-        if "COMPLETED" not in str(r):
-            raise RuntimeError(f"fused prefill {st['tag']}: {r}")
-        st["c"].sync(FROM, t * st["npd"] * 2, 0)
-        return st["cm"]
-
-    def experts(self, h, top_i, top_v, wbo, gu, dn, score=None, times=None):
-        """The routed experts' weighted sum over h [n, k] (float32, already
-        rounded to bf16), float32 [n, dn width]. Per expert, busiest first, its
-        rows in blocks of up to two chunks: the interleaved up | gate GEMM
-        `gu` = (k, n), the GLU on the host, the down GEMM `dn` = (k, n), its
-        rows scattered into the output by their weights (top_v [n, top k]
-        against top_i). wbo(e, part) is expert e's weights for part "gu" or
-        "down". With `score` [n] the shared expert, wbo(None, part), is one
-        more block over every row, times its score. The next block's up | gate
-        runs while the host takes the previous one's down. `times` (a dict)
-        gets the host's share under "experts_host"."""
-        n, M = h.shape[0], D.M
-        out = np.zeros((n, dn[1]), np.float32)
-        zero = np.zeros(dn[1], np.float32)
-        blocks = []
-        counts = np.bincount(top_i.ravel(), minlength=int(top_i.max()) + 1)
-        for e in np.argsort(-counts, kind="stable"):
-            if counts[e] == 0:
-                break
-            rows, slot = np.nonzero(top_i == e)
-            wt = top_v[rows, slot]
-            for r0 in range(0, len(rows), 2 * M):
-                blocks.append((int(e), rows[r0 : r0 + 2 * M], wt[r0 : r0 + 2 * M]))
-        if score is not None:
-            rows = np.arange(n)
-            for r0 in range(0, n, 2 * M):
-                blocks.append((None, rows[r0 : r0 + 2 * M], score[r0 : r0 + 2 * M]))
-
-        def host(t0):
-            if times is not None:
-                times["experts_host"] = (
-                    times.get("experts_host", 0.0) + time.perf_counter() - t0
-                )
-
-        def start_gu(i):
-            e, rows, _ = blocks[i]
-            pair = int(len(rows) > M)
-            st = self.expert_slot("gu", *gu, i % 2, pair)
-            for hh in range(1 + pair):
-                H.tile_a_rows(h, rows[hh * M : (hh + 1) * M], st["am"][hh], D.TM, D.TK)
-            st["a"].sync(TO)
-            self.expert_start(st, wbo(e, "gu"))
-            return st
-
-        def finish_dn(i, st):
-            e, rows, wt = blocks[i]
-            y = self.expert_wait(st, len(rows))
-            t0 = time.perf_counter()
-            H.scatter_add_rows(out, y, rows, wt, zero, dn[1])
-            host(t0)
-
-        gus = {0: start_gu(0)} if blocks else {}
-        prev = None
-        for i, (e, rows, wt) in enumerate(blocks):
-            if i + 1 < len(blocks):
-                gus[i + 1] = start_gu(i + 1)
-            t = len(rows)
-            pair = int(t > M)
-            g = self.expert_wait(gus.pop(i), t)
-            t0 = time.perf_counter()
-            st = self.expert_slot("down", *dn, i % 2, pair)
-            for hh in range(1 + pair):
-                r = slice(hh * M, min(t, (hh + 1) * M))
-                H.glu_tile_a(
-                    g[r], r.stop - r.start, gu[1] // 2, st["am"][hh], D.TM, D.TK
-                )
-            st["a"].sync(TO)
-            host(t0)
-            self.expert_start(st, wbo(e, "down"))
-            if prev is not None:
-                finish_dn(*prev)
-            prev = (i, st)
-        if prev is not None:
-            finish_dn(*prev)
-        return out
 
     # ---- attention ----
 

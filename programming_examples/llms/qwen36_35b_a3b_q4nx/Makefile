@@ -7,7 +7,7 @@
 # bundle (FastFlowLM/Qwen3.6-35B-A3B-NPU2; QWEN36_FLM_DIR names a local copy).
 #
 #   make compile         Build the decode and LM head ELFs
-#   make compile-fused-prefill  Build the fused prefill device into FUSED_DIR
+#   make compile-fused-prefill  Build the fused prefill devices into FUSED_DIR
 #                       (prompts up to FUSED_MAX_LEN tokens, default 4096)
 #   make run             Greedy decode of PROMPT, checked against the CPU reference
 #   make prefill-fused   The fused prefill of PROMPT repeated to LONG_LEN tokens

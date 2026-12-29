@@ -10,10 +10,15 @@ every row. Gated DeltaNet: the q | k | v | z GEMM, alpha / beta on the host,
 the conv, the delta rule on an FP32 state and the gated norm on the host
 (kernels/q36_host.c), the out GEMM. Full attention: the q | gate | k | v GEMM,
 q / k norm and RoPE on the host, attention, the output gate on the host, the
-o GEMM. MoE: the router on the host, then per expert its up | gate GEMM, the
-GLU on the host and its down GEMM, the shared expert one more of them. The
-GEMMs read the bundle's Q4_K blocks: the dense ones from this engine's copy,
-the routed experts from a WE buffer laid out as the decode's.
+o GEMM. MoE: the router on the host, then the experts on the shared experts
+device (shared/moe/experts.py, the row-split GEMM on all 32 cores: a layer's
+experts in one up | gate run whose SiLU GLU drain writes the down's input,
+then one down run). The shared expert is one more expert, slot N_EXPERTS,
+every row's with its shared-expert gate's score as the weight. The GEMMs read
+the bundle's Q4_K blocks: the dense ones from this engine's copy, the experts
+from the experts device's buffer, laid out as the decode's WE with the up |
+gate row groups as the GLU drain takes them (Experts.pack), plus the shared
+slot.
 
 prefill(ids) keeps what the decode takes: per attention layer K and V, per
 Gated DeltaNet layer the conv history and the state.
@@ -44,8 +49,8 @@ from air_examples.llms.shared.fused_prefill.engine import (  # noqa: E402
     TO,
     Engine,
     built_max_len,
-    expert_slack,
 )
+from air_examples.llms.shared.moe.experts import Experts  # noqa: E402
 
 HOST_C = HERE / "kernels" / "q36_host.c"
 Q35_HOST_C = (
@@ -53,12 +58,7 @@ Q35_HOST_C = (
 )  # HOST_C's body
 HOST_THREADS = 16
 BB = D.Q4K_BYTES
-GROUP = 4 * D.Q4K_PF_BYTES  # one column block of a 128-row group, laid out
-E_GROUPS = MB.RG_GU * MB.NCB_X + MB.RG_DN * MB.NCB_H  # an expert's, in WE
-GU, DN = "gu", "down"
 NCB_O = S.DQ // D.Q4K_COLS  # column blocks of an o / out projection
-# WE needs this much past its last expert: the down GEMM's padded panels
-WE_SLACK = expert_slack(S.SHAPES[DN])
 _p, _i = ctypes.c_void_p, ctypes.c_int
 
 
@@ -71,17 +71,27 @@ def row_groups(blocks):
 
 
 def experts_we(w, layer):
-    """A layer's experts as the decode's WE holds them, [E, groups, 4, BB]."""
-    wgu, wdn, *_ = MB.weights(w, layer)
+    """A layer's expert slots as the decode's WE holds experts, [SLOTS, groups,
+    4, BB]: the routed experts, then the shared one."""
+    m = lambda n: np.asarray(w.raw(w.name(layer, f"mlp.{n}.weight")))  # noqa: E731
+    gu = np.concatenate(
+        [
+            MB.interleave(m("up_exps_proj"), m("gate_exps_proj"), MB.E),
+            MB.interleave(m("share_up_exps_proj"), m("share_gate_exps_proj"), 1),
+        ]
+    )
+    d = np.concatenate(
+        [MB.down(m("down_exps_proj"), MB.E), MB.down(m("share_down_exps_proj"), 1)]
+    )
     return np.concatenate(
-        [wgu.reshape(MB.E, -1, 4, BB), wdn.reshape(MB.E, -1, 4, BB)], axis=1
+        [gu.reshape(S.SLOTS, -1, 4, BB), d.reshape(S.SLOTS, -1, 4, BB)], axis=1
     )
 
 
 class Qwen36Prefill(Engine):
-    """The engine holds the experts in the device's layout of their blocks
-    (hostops.q4k_prefill), apart from the decode's WE: every layer's, or with
-    `we` "stream" one layer's, laid out before the layer's MoE."""
+    """The experts device holds the experts in its layout of their blocks
+    (Experts.pack), apart from the decode's WE: every layer's, or with `we`
+    "stream" one layer's, laid out before the layer's MoE."""
 
     def __init__(self, build_dir, w, layers=None, we=None, threads=HOST_THREADS):
         H.build(build_dir, HOST_THREADS)
@@ -89,6 +99,8 @@ class Qwen36Prefill(Engine):
         H.build_lib(HOST_C, so, HOST_THREADS, [Q35_HOST_C])
         max_len = built_max_len(build_dir, S.max_len)
         super().__init__(build_dir, S.config(max_len), max_len)
+        # the experts' device, built into build_dir/experts by fused_build.py
+        self.xeng = Experts(Path(build_dir) / "experts", S.D_MODEL, S.I, HOST_THREADS)
         self.w = w
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
         self.q = ctypes.CDLL(str(so))
@@ -102,6 +114,15 @@ class Qwen36Prefill(Engine):
         self.times = {}
         self._load(we)
 
+    def suspend(self):
+        """The engines' contexts released (weights stay on the device)."""
+        super().suspend()
+        self.xeng.suspend()
+
+    def resume(self):
+        super().resume()
+        self.xeng.resume()
+
     # ---- weights ----
 
     def _site(self, name, blocks, k, n):
@@ -113,12 +134,12 @@ class Qwen36Prefill(Engine):
     def _load(self, we):
         w, ncb_x = self.w, MB.NCB_X
         self.p = []
-        lb = MB.E * E_GROUPS * GROUP
+        lb = S.SLOTS * self.xeng.expert_bytes
         self.stream = we == "stream"
         if we not in (None, "stream"):
             raise ValueError(f"we is None or 'stream', not {we!r}")
         held = 1 if self.stream else len(self.layers)
-        m = self.hold_experts(held, MB.E, E_GROUPS * GROUP, S.SHAPES[DN])
+        m = self.we_map = self.xeng.hold(held, S.SLOTS)
         for j, L in enumerate(self.layers):
             raw = lambda part, n: self._raw(L, part, n)  # noqa: E731
             vec = lambda part: np.ascontiguousarray(  # noqa: E731
@@ -163,30 +184,16 @@ class Qwen36Prefill(Engine):
                     dtb=vec(la + "ssm_dt.bias").reshape(-1),
                     norm=vec(la + "ssm_norm.weight").reshape(-1),
                 )
-            m_ = "mlp."
-            sgu = MB.interleave(
-                raw(m_ + "share_up_exps_proj.weight", ncb_x),
-                raw(m_ + "share_gate_exps_proj.weight", ncb_x),
-                1,
-            )
-            sdn = MB.down(raw(m_ + "share_down_exps_proj.weight", MB.NCB_H), 1)
-            self.gemm_site(f"{j}.sgu", *S.SHAPES[GU], sgu.reshape(-1, 4, BB), 3)
-            self.gemm_site(f"{j}.sdn", *S.SHAPES[DN], sdn.reshape(-1, 4, BB), 3)
             self.p.append(p)
             if not self.stream:
-                H.q4k_prefill(experts_we(w, L), out=m[j * lb : (j + 1) * lb])
+                self.xeng.pack(experts_we(w, L), m[j * lb : (j + 1) * lb])
         if not self.stream:
-            self.we_bo.sync(TO)
+            self.xeng.we_bo.sync(TO)
         self.attn_setup()
         self.kvb = {
             j: self.kv_bo("a") for j, L in enumerate(self.layers) if W.is_attention(L)
         }
-        self.warm("0.sgu")
-
-    def _wbo(self, j, e, part):
-        """The sub-buffer of WE that expert e of layer j's part reads."""
-        off = MB.RG_GU * MB.NCB_X * GROUP if part == DN else 0
-        return self.expert_wbo(0 if self.stream else j, e, part, *S.SHAPES[part], off)
+        self.warm("0.qgkv" if W.is_attention(self.layers[0]) else "0.lin_in")
 
     # ---- a prompt ----
 
@@ -372,9 +379,9 @@ class Qwen36Prefill(Engine):
             self._t("host", t0)
         t0 = time.perf_counter()
         if self.stream:
-            lb = MB.E * E_GROUPS * GROUP
-            H.q4k_prefill(experts_we(self.w, self.layers[j]), out=self.we_map[:lb])
-            self.we_bo.sync(TO, lb, 0)
+            lb = S.SLOTS * self.xeng.expert_bytes
+            self.xeng.pack(experts_we(self.w, self.layers[j]), self.we_map[:lb])
+            self.xeng.we_bo.sync(TO, lb, 0)
         self._t("stream", t0)
         t0 = time.perf_counter()
         p = self.p[j]
@@ -383,24 +390,24 @@ class Qwen36Prefill(Engine):
         # FLM's router: softmax over every expert, the top k renormalized,
         # their weights bf16
         probs = (ht @ p["router"]).softmax(-1)
-        top_v, top_i = probs.topk(W.TOP_K, -1)
-        top_v = (top_v / top_v.sum(-1, keepdim=True)).to(torch.bfloat16).float()
-        score = torch.sigmoid(ht @ p["sg"]).numpy()
+        tv, ti = probs.topk(W.TOP_K, -1)
+        tv = (tv / tv.sum(-1, keepdim=True)).to(torch.bfloat16).float()
+        n = h.shape[0]
+        top_i = np.empty((n, S.ROW_SLOTS), np.int64)
+        top_v = np.empty((n, S.ROW_SLOTS), np.float32)
+        top_i[:, : W.TOP_K], top_v[:, : W.TOP_K] = ti.numpy(), tv.numpy()
+        # every row's last slot: the shared expert, times its gate's score
+        top_i[:, W.TOP_K] = MB.E
+        top_v[:, W.TOP_K] = torch.sigmoid(ht @ p["sg"]).numpy().reshape(n)
         self._t("router", t0)
-        x += self._experts(j, h, top_i.numpy(), top_v.numpy(), score)
+        x += self._experts(j, h, top_i, top_v)
 
-    def _experts(self, j, h, top_i, top_v, score):
-        """The routed experts' weighted sum, and the shared expert's times
-        its score, of h [n, D] (Engine.experts)."""
-
-        def wbo(e, part):
-            if e is None:
-                return self.sites[f"{j}.{'sgu' if part == GU else 'sdn'}"]["w"]
-            return self._wbo(j, e, part)
-
-        return self.experts(
-            h, top_i, top_v, wbo, S.SHAPES[GU], S.SHAPES[DN], score, self.times
-        )
+    def _experts(self, j, h, top_i, top_v):
+        """The experts' weighted sum of h [n, D], on the experts device."""
+        t0 = time.perf_counter()
+        out = self.xeng.run(h, top_i, top_v, 0 if self.stream else j)
+        self._t("experts", t0)
+        return out
 
 
 def main():
@@ -438,10 +445,13 @@ def main():
         print(f"load {time.perf_counter() - t0:.1f} s")
         for _ in range(args.runs):
             pf.times, pf.by_op, pf.dev_t = {}, {}, 0.0
+            pf.xeng.by_op, pf.xeng.dev_t = {}, 0.0
             t0 = time.perf_counter()
             x = pf.prefill(ids)
             dt = time.perf_counter() - t0
-            ops = {k: round(v, 3) for k, v in sorted(pf.by_op.items())}
+            ops = {
+                k: round(v, 3) for k, v in sorted({**pf.by_op, **pf.xeng.by_op}.items())
+            }
             tms = {k: round(v, 3) for k, v in sorted(pf.times.items())}
             print(f"{len(ids)} tokens: {dt:.3f} s; device {ops}; host {tms}")
         del pf

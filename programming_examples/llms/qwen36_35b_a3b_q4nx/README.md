@@ -16,9 +16,13 @@ The logical quantized values are used as supplied; only their device layout
 changes. The vision tower is out of scope.
 
 - **prefill**: the prompt in 128-row chunks on the shared fused prefill
-  device. Every projection and expert GEMM and the full-attention layers'
-  attention are ops of one xclbin; the router, GLU, norms, RoPE and the Gated
-  DeltaNet recurrence run on the host, as in FastFlowLM.
+  device (every projection GEMM and the full-attention layers' attention are
+  ops of one xclbin), the experts on the shared experts device
+  (`shared/moe/experts.py`, a second xclbin: the row-split GEMM on all 32
+  cores, each Q4_K block dequantized once per core pair, a layer's experts one
+  up | gate run whose SiLU GLU drain writes the down's input and one down
+  run); the router, norms, RoPE and the Gated DeltaNet recurrence run on the
+  host, as in FastFlowLM.
 - **decode**: **one NPU dispatch per token for the 40 layers**, the router
   choosing and fetching each layer's experts on device, then a second dispatch
   for the Q8 LM head. The KV cache, the conv caches and the Gated DeltaNet
@@ -52,8 +56,9 @@ How each side takes them:
 - **Prefill**: the same blocks in the fused prefill device's layout of them
   (`hostops.q4k_prefill`: the nibbles in the order its dequant reads them,
   each group's scale and min products precomputed), 5120 bytes a block. The
-  prefill holds its own copy of the dense projections and of the routed
-  experts (the experts about 20.1 GB), apart from the decode's `WE`.
+  prefill holds its own copy of the dense projections and, on the experts
+  device, of the experts, the shared one included (about 20.1 GB), apart from
+  the decode's `WE`.
 
 ## Placement
 
@@ -75,16 +80,15 @@ Prefill (`prefill.py`, device spec `fused_spec.py`):
 
 | Computation | Where | Implementation |
 | --- | --- | --- |
-| projection GEMMs (DeltaNet q \| k \| v \| z and out; attention q \| gate \| k \| v and o), routed and shared experts' up \| gate and down | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`), dequantized by the cores to BFP16 |
+| projection GEMMs (DeltaNet q \| k \| v \| z and out; attention q \| gate \| k \| v and o) | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`), dequantized by the cores to BFP16 |
+| routed and shared experts: up \| gate, SiLU GLU, down | NPU | the shared experts device (`shared/moe/experts.py`, a second xclbin, built into `BUILD_DIR/experts`) |
 | softmax attention of the 10 attention layers (causal, head dim 256) | NPU | `attn_bfp16`: query heads 0-7 with KV head 0 on column 0, 8-15 with KV head 1 on column 7 |
 | norms, residual adds, q/k norm, partial RoPE, K/V records, output gate | host | `hostops` (shared), `kernels/q36_host.c` |
-| alpha / beta, router, expert GLU, the experts' weighted sum | host | torch, `kernels/q36_host.c` |
+| alpha / beta, router, shared-expert gate, the experts' weighted sum | host | torch, `kernels/q36_host.c`, `hostops` |
 | Gated DeltaNet conv1d, gates, delta rule on an FP32 state, gated norm | host | `kernels/q36_host.c` (Qwen3.5's `gdn_chunk` at 16 / 32 heads) |
 
-Each expert, the shared one included, is an up | gate dispatch, the GLU on
-the host and a down dispatch; the busiest experts go first, and the next
-expert's up | gate is queued while the host works on the current one. After
-prefill the host writes the prompt's K / V rows, conv caches and DeltaNet
+The shared expert is one more expert, slot 256, every row routed to it with
+its gate's score sigmoid(w · x) as the weight. After prefill the host writes the prompt's K / V rows, conv caches and DeltaNet
 states into the decode's buffers, and the LM head takes the last row for the
 first token.
 
@@ -159,7 +163,7 @@ make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
 | `qwen36_35b_a3b_q4nx_decode.py` | The 40-layer decode ELF, the LM head dispatch, the prefill hand-off (`Q36Decoder`) |
 | `gdn_layer.py`, `attn_layer.py`, `moe_block.py`, `lm_head.py` | One GDN layer, one attention layer, the MoE block and the LM head alone, each against the reference |
 | `prefill.py` | The prefill on the fused prefill device (`Qwen36Prefill`) |
-| `fused_spec.py`, `fused_build.py` | The prefill device: GEMM shapes, attention groups, build |
+| `fused_spec.py`, `fused_build.py` | The prefill devices: GEMM shapes, attention groups, build (the experts device into `BUILD_DIR/experts`) |
 | `kernels/` | The decode's core kernels and the prefill's host C (`q36_host.c`) |
 | `kernel_tests/` | Each decode kernel alone against a CPU computation |
 | `qwen36_35b_a3b_q4nx_weights.py` | The bundle reader |
