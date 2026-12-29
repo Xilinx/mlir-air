@@ -37,8 +37,9 @@ HERE = Path(__file__).resolve().parent
 GEMM_DIR = HERE.parents[1] / "matrix_multiplication" / "bfp16_generated_asm"
 RT_DIR = GEMM_DIR.parent / "bfp16_runtime_shape"
 # a run-time shape GEMM's largest K piece (K steps of B the memtiles hold
-# with an f32 C): a K above it is pieces, summed on the host in f32
-RT_KP = 3072
+# beside a bf16 C): a K above it is pieces, each the f32 sum of its K steps
+# rounded to bf16, summed on the host in f32
+RT_KP = 3584
 SRC = HERE / "kernels" / "muse_host.c"
 DEPS = (SRC, HERE.parents[0] / "shared" / "fused_prefill" / "kernels" / "hostops.c")
 TM, TN, TK = 64, 112, 64
@@ -65,11 +66,11 @@ def host_lib(out_dir):
     lib.glu_c.argtypes = [_p, _i, _p, _i, _l, _i, _i, _p, _l]
     _f = ctypes.c_float
     lib.rms_pack_a.argtypes = [_p, _l, _i, _i, _i, _p, _f, _i, _i, _p]
-    lib.post_add.argtypes = [_p, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
+    lib.post_add.argtypes = [_p, _p, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
     lib.psum_fold.argtypes = [_p, _p, _i, _l, _i, _i, _i]
     lib.post_add.argtypes += [_i, _i, _i, _p]
     lib.glu_pack.argtypes = [_p, _i, _l, _i, _i, _i, _i, _i, _p]
-    lib.qkv_post_fa.argtypes = [_p, _i, _l] + [_i] * 7 + [_p, _p, _f]
+    lib.qkv_post_fa.argtypes = [_p, _p, _i, _l] + [_i] * 7 + [_p, _p, _f]
     lib.qkv_post_fa.argtypes += [_p, _p, _i, _f, _i, _p, _p, _p, _l, _p, _p]
     lib.fa_o_gate_pack.argtypes = [_p] + [_i] * 5 + [_p] + [_i] * 4 + [_p]
     return lib
@@ -182,11 +183,10 @@ def _module(G, kind, c, kernel_o, sw_o, glu_kt):
 
 
 def _rt_module(c, kernel_o, n_max, k_max):
-    """rt_gemm's build for one chunk of c.M rows, B of K k_max and N n_max:
-    every dispatch a K piece (f32 C, [n_max / 112][c.M][112]) of up to c.K."""
-    R = rt_example()
-    assert k_max > c.K, "a run-time shape kind takes the f32 piece build"
-    return R.build(c, str(kernel_o), c.M, n_max, k_max)
+    """rt_gemm's GEMM for one chunk of c.M rows, B of K k_max and N n_max:
+    every dispatch a K piece of up to c.K, its C ([n_max / 112][c.M][112])
+    the f32 sum over the piece's K steps cast to bf16 by the cores."""
+    return rt_example().build(c, str(kernel_o), c.M, n_max, k_max, partial=False)
 
 
 def build_gemm(out_dir, M, kinds):
@@ -377,7 +377,7 @@ class RtGemm(F32Gemm):
     dispatch per chunk and piece.
     A is [M / 64][K / 64][strip] (pack_row's with one piece of K), B one
     buffer [N / (8 TN)][8][K / 64][tile] (q4k_pack_b's over all of K), C a
-    buffer per piece, f32 [N / TN][M][TN]."""
+    buffer per piece, bf16 [N / TN][M][TN]."""
 
     def __init__(self, ctx, kind, M, K, N, lib, n_split=1):
         from air.backend.txn_builder import TxnBuilder
@@ -424,11 +424,11 @@ class RtGemm(F32Gemm):
         return [self.bo(self.M * self.K * 9 // 8, 0) for _ in range(n)]
 
     def c_bufs(self, n):
-        """n C buffers (one per K piece), f32 [N / TN][M][TN] flat."""
+        """n C buffers (one per K piece), bf16 [N / TN][M][TN] flat."""
         out = []
         for _ in range(n):
-            b, m = self.bo(self.M * self.NP * 4, 2)
-            out.append((b, m.view(np.float32)))
+            b, m = self.bo(self.M * self.NP * 2, 2)
+            out.append((b, m.view(np.uint16)))
         return out
 
     def start(self, a, b, c, piece=0, chunk=0):
@@ -446,7 +446,7 @@ class RtGemm(F32Gemm):
             raise RuntimeError(f"run-time shape GEMM run ended in {st}")
         self.dev_t += time.perf_counter() - t0
         self.n_runs += 1
-        n = self.cg * 8 * TN * self.M * 4  # bytes of a chunk's panels
+        n = self.cg * 8 * TN * self.M * 2  # bytes of a chunk's panels
         c[0].sync(FROM, n, chunk * n)
         return c[1]
 

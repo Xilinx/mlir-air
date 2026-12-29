@@ -80,7 +80,7 @@ GLU_KT = W.I // 64
 NQKV = 2 * DQ + 2 * W.NKV * W.DH  # q | gate | k | v
 # the kernels of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm): every GEMM on
 # the run-time shape GEMM (one array configuration, a K piece per dispatch,
-# f32 C summed on the host). (kind, K, N) of each op: N padded to 8 TN
+# its bf16 C summed on the host in f32). (kind, K, N) of each op: N padded to 8 TN
 # column groups.
 _PAD = 8 * F.TN
 RT = {
@@ -235,7 +235,14 @@ class MusePrefill:
                     )  # fmt: skip
                     self._t("fold", t0)
                     folded, pend = True, []
-        return [acc] * folded + pend
+        return (acc if folded else None), pend
+
+    @staticmethod
+    def _srcs(cs):
+        """_cs's (accumulator, pieces) as the host functions take them: the
+        accumulator (or null), the pieces' addresses, their number."""
+        acc, pend = cs
+        return (None if acc is None else acc.ctypes.data), F.ptrs(pend), len(pend)
 
     def _t(self, k, t0):
         self.times[k] = self.times.get(k, 0.0) + time.perf_counter() - t0
@@ -421,7 +428,7 @@ class MusePrefill:
         t0 = time.perf_counter()
         dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
         self.lib.post_add(
-            F.ptrs(cs), len(cs), self.g.M, t, W.D, w.ctypes.data, W.POST_EPS,
+            *self._srcs(cs), self.g.M, t, W.D, w.ctypes.data, W.POST_EPS,
             xh.ctypes.data, W.D, None if A is None else wn.ctypes.data, W.EPS,
             self.g.M, kp, len(A or ()), dsts,
         )  # fmt: skip
@@ -442,7 +449,7 @@ class MusePrefill:
         full = W.is_full(L)
         fa = self.fa
         self.lib.qkv_post_fa(
-            F.ptrs(cs), len(cs), self.g.M, rc, r0, t, self.qg.shape[1], W.NQ, W.NKV, 2 * DQ,
+            *self._srcs(cs), self.g.M, rc, r0, t, self.qg.shape[1], W.NQ, W.NKV, 2 * DQ,
             p["qn"].ctypes.data, p["kn"].ctypes.data, W.EPS,
             None if full else self.cs[r0:].ctypes.data,
             None if full else self.sn[r0:].ctypes.data, DH // 2,

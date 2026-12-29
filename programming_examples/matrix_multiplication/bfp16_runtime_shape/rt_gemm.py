@@ -50,16 +50,18 @@ from air import api as air  # noqa: E402
 from air.api.types import i8, i16, i32  # noqa: E402
 
 
-def tensors(c, m_max, n_max, k_max):
+def tensors(c, m_max, n_max, k_max, partial=None):
     """A [M max / tm][K max / tk][strip] and B [N max / (hn tn)][hn][K max / tk][tile]: a row tile's or an N tile's run
     of K steps is one contiguous region; C [N max / (hn tn)][hn][M max / (hm tm)][hm tm tn], bf16 (as i16), or f32 (as
-    i32) when K max exceeds the build's K; the scalars KS, GN, MR, NB, KB."""
+    i32) with partial (by default: when K max exceeds the build's K); the scalars KS, GN, MR, NB, KB."""
+    if partial is None:
+        partial = k_max > c.K
     gn_max = n_max // (c.hn * c.tn)
     A = air.tensor([m_max // c.tm, k_max // c.tk, c.a_strip], i8, name="A")
     B = air.tensor([gn_max, c.hn, k_max // c.tk, c.b_tile], i8, name="B")
     C = air.tensor(
         [gn_max, c.hn, m_max // (c.hm * c.tm), c.hm * c.c_tile],
-        i32 if k_max > c.K else i16,
+        i32 if partial else i16,
         name="C",
     )
     KS = air.tensor([], i32, name="KS")
@@ -241,17 +243,20 @@ def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False):
                         )  # bytes of C
 
 
-def build(c, kernel_o, m_max, n_max, k_max=None):
-    """The build; with k_max above c.K, C is the f32 partial sum of one K piece."""
+def build(c, kernel_o, m_max, n_max, k_max=None, partial=None):
+    """The build; with partial (by default: k_max above c.K), C is the f32 sum of one K piece, else its bf16 rounding
+    (a K above c.K is then pieces each rounded to bf16 before the host adds them)."""
     k_max = k_max or c.K
+    if partial is None:
+        partial = k_max > c.K
     k = G.kernels(kernel_o)
-    A, B, C, KS, GN, MR, NB, KB = tensors(c, m_max, n_max, k_max)
+    A, B, C, KS, GN, MR, NB, KB = tensors(c, m_max, n_max, k_max, partial)
     with air.launch([range(1)], name="gemm") as launch:
 
         @launch.body
         def _(gl):
             rtp = [air.rtp(t.value) for t in (KS, GN, MR, NB, KB)]
-            emit(c, A, B, C, k, *rtp, partial=k_max > c.K)
+            emit(c, A, B, C, k, *rtp, partial=partial)
 
     return launch
 
