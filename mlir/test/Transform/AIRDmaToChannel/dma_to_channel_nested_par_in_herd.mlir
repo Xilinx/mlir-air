@@ -24,32 +24,29 @@ module {
       %alloc = memref.alloc() alignment = 64 : memref<512x512xi32>
       air.execute_terminator %alloc : memref<512x512xi32>
     }
-// CHECK: %[[EVENT0:.*]] = scf.parallel{{.*}}init
-// CHECK: %[[EVENT1:.*]] = scf.parallel{{.*}}init
-// CHECK: %[[EVENT2:.*]] = scf.for{{.*}}iter_args
-// CHECK: %[[EVENT3:.*]] = air.channel.put async{{.*}}@channel_0
-// CHECK: scf.yield
+// The scf.parallel in the herd runs in order, as a nest of scf.fors: as
+// channels, the DMAs of its iterations would be transfers on one channel with
+// no order between them. The host's loops take the herd's shape, [2, 2], that
+// of the channels.
+// CHECK: scf.parallel (%[[X0:.*]], %[[Y0:.*]]) = ({{.*}}) to (%c2{{.*}}, %c2{{.*}})
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: air.channel.put async{{.*}}@channel_0[%[[X0]], %[[Y0]]]
 // CHECK: scf.reduce
-// CHECK: scf.reduce.return
+// CHECK: scf.parallel (%[[X1:.*]], %[[Y1:.*]]) = ({{.*}}) to (%c2{{.*}}, %c2{{.*}})
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: air.channel.put async{{.*}}@channel_1[%[[X1]], %[[Y1]]]
 // CHECK: scf.reduce
-// CHECK: scf.reduce.return
-// CHECK: %[[EVENT4:.*]] = scf.parallel{{.*}}init
-// CHECK: %[[EVENT5:.*]] = scf.parallel{{.*}}init
-// CHECK: %[[EVENT6:.*]] = scf.for{{.*}}iter_args
-// CHECK: %[[EVENT7:.*]] = air.channel.put async{{.*}}@channel_1
-// CHECK: scf.yield
+// CHECK: scf.parallel (%[[X2:.*]], %[[Y2:.*]]) = ({{.*}}) to (%c2{{.*}}, %c2{{.*}})
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: air.channel.get async{{.*}}@channel_2[%[[X2]], %[[Y2]]]
 // CHECK: scf.reduce
-// CHECK: scf.reduce.return
-// CHECK: scf.reduce
-// CHECK: scf.reduce.return
-// CHECK: %[[EVENT8:.*]] = scf.parallel{{.*}}init
-// CHECK: %[[EVENT9:.*]] = scf.parallel{{.*}}init
-// CHECK: %[[EVENT10:.*]] = air.channel.get async{{.*}}@channel_2
-// CHECK: scf.reduce
-// CHECK: scf.reduce.return
-// CHECK: scf.reduce
-// CHECK: scf.reduce.return
-// CHECK: %[[EVENT11:.*]] = air.herd async
+// CHECK: air.herd async
+// CHECK-NOT: scf.parallel
     %0 = air.herd async [%async_token]  tile (%arg3, %arg4) in (%arg5=%c2, %arg6=%c2) args(%arg7=%arg0, %arg8=%arg1, %arg9=%results) : memref<512x512xi32>, memref<512x512xi32>, memref<512x512xi32> attributes {id = 1 : i32} {
       %c1 = arith.constant 1 : index
       %c512 = arith.constant 512 : index
@@ -66,7 +63,8 @@ module {
         air.execute_terminator %3 : index
       }
       %1 = air.wait_all async [%async_token_3, %async_token_1] 
-// CHECK: %[[EVENT12:.*]] = scf.parallel{{.*}}init
+// CHECK: scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
       %2 = scf.parallel (%arg10, %arg11) = (%c0, %c0) to (%c256, %c256) step (%c32, %c32) init (%1) -> !air.async.token {
         %async_token_5, %results_6 = air.execute [%1] -> (index) {
           %6 = arith.addi %results_2, %arg10 : index
@@ -84,7 +82,7 @@ module {
           linalg.fill ins(%c0_i32 : i32) outs(%results_10 : memref<32x32xi32, 2>)
         }
         %3 = air.wait_all async [%async_token_11, %async_token_7, %async_token_5] 
-// CHECK: %[[EVENT13:.*]] = scf.for{{.*}}iter_args
+// CHECK: scf.for{{.*}}iter_args
         %4 = scf.for %arg12 = %c0 to %c512 step %c32 iter_args(%arg13 = %3) -> (!air.async.token) {
           %async_token_12, %results_13 = air.execute -> (memref<32x32xi32, 2>) {
             %alloc = memref.alloc() : memref<32x32xi32, 2>
@@ -94,9 +92,9 @@ module {
             %alloc = memref.alloc() : memref<32x32xi32, 2>
             air.execute_terminator %alloc : memref<32x32xi32, 2>
           }
-// CHECK: %[[EVENT14:.*]] = air.channel.get async{{.*}}@channel_0
+// CHECK: air.channel.get async{{.*}}@channel_0
           %6 = air.dma_memcpy_nd async [%async_token_12, %arg13] (%results_13[] [] [], %arg7[%results_6, %arg12] [%c32, %c32] [%c512, %c1]) {broadcast_pattern = #set, id = 1 : i32} : (memref<32x32xi32, 2>, memref<512x512xi32>)
-// CHECK: %[[EVENT15:.*]] = air.channel.get async{{.*}}@channel_1
+// CHECK: air.channel.get async{{.*}}@channel_1
           %7 = air.dma_memcpy_nd async [%async_token_14, %arg13] (%results_15[] [] [], %arg8[%arg12, %results_8] [%c32, %c32] [%c512, %c1]) {broadcast_pattern = #set1, id = 2 : i32} : (memref<32x32xi32, 2>, memref<512x512xi32>)
           %async_token_16 = air.execute [%7, %6] {
             linalg.matmul ins(%results_13, %results_15 : memref<32x32xi32, 2>, memref<32x32xi32, 2>) outs(%results_10 : memref<32x32xi32, 2>)
@@ -104,13 +102,11 @@ module {
 // CHECK: scf.yield
           scf.yield %async_token_16 : !air.async.token
         }
-// CHECK: %[[EVENT16:.*]] = air.channel.put async{{.*}}@channel_2
+// CHECK: air.channel.put async{{.*}}@channel_2
         %5 = air.dma_memcpy_nd async [%4] (%arg9[%results_6, %results_8] [%c32, %c32] [%c512, %c1], %results_10[] [] []) {id = 3 : i32} : (memref<512x512xi32>, memref<32x32xi32, 2>)
-// CHECK: scf.reduce
         scf.reduce(%5 : !air.async.token) {
         ^bb0(%arg12: !air.async.token, %arg13: !air.async.token):
           %6 = air.wait_all async [%arg12, %arg13] 
-// CHECK: scf.reduce.return
           scf.reduce.return %6 : !air.async.token
         }
       }

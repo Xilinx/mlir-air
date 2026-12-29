@@ -12,8 +12,12 @@ example (whose attention and expert shapes this model shares) with the
 router kernel of its own.
 
 - **prefill**: the prompt in 128-row chunks on the shared fused prefill
-  device. Every projection and expert GEMM and the attention are ops of one
-  xclbin; the router, GLU, norms and RoPE run on the host.
+  device (the q | k | v and o projections and the attention are ops of one
+  xclbin), the routed experts on the shared experts device
+  (`shared/fused_prefill/experts.py`, a second xclbin: the row-split GEMM on
+  all 32 cores, each Q4_K block dequantized once per core pair, a layer's
+  experts one up | gate run whose SiLU GLU drain writes the down's input and
+  one down run); the router, norms and RoPE run on the host.
 - **decode**: **one NPU dispatch per token for the 48 layers**, the router
   choosing and fetching each layer's experts on device, then a second dispatch
   for the Q8 LM head. The KV cache stays on the device across tokens.
@@ -127,6 +131,21 @@ NPU2 (Strix Halo), NPU otherwise idle.
 
 Decode: `make profile` (20 tokens at a fixed context). Prefill: `make
 profile-prefill`, the experts resident.
+
+Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
+q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
+over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the
+experts device. `prefill.py --resident` (the prefill alone), Strix Halo,
+interleaved: 2048 tokens 2.48 s against 2.98 s with the 128-row chunks, 1536
+tokens 2.17 s against 2.32 s. Shorter prompts keep the chunks: the per-layer
+switches between the two hardware contexts cost more than the kernel saves
+there.
+
+The routed experts on the experts device against the Q4_K experts kernel
+(#2829: 256-row jobs on one air.api kernel) they replaced,
+`prefill.py --resident`, Strix Halo, interleaved, 2 rounds: 300 tokens
+0.737-0.740 s against 0.877-0.883 s, 1024 tokens 1.306-1.309 s against
+1.365-1.373 s, 2048 tokens 1.611-1.632 s against 1.656-1.659 s.
 
 ## Prerequisites
 

@@ -51,6 +51,7 @@ from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 from kv_bos import kv_groups  # noqa: E402
@@ -102,12 +103,7 @@ def build_module(waves, maxl, cap=None):
     # covers the rest), so s0b is never negative
     windowed = maxl > W.WINDOW + 16
     WB = W.WINDOW // 16 + 1
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     step, flush = q4k.step, q4k.flush
-    z_rd = k_("gate", "z_round", [i32])
-    gsig = k_("gate", "gate_sigmoid", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -487,9 +483,9 @@ def build_module(waves, maxl, cap=None):
                             for _j in wave_loop(pw):
                                 for jj in air.sequential(0, RG_G):
                                     arr.out_y.get(u, indices=[0, GATE])
-                                    z_rd(z, u, jj)
+                                    GG.z_round(z, u, jj)
                                 o_gate.get(on)
-                                gsig(on, z, on, DQ)
+                                GG.gate_sigmoid(on, z, on)
                                 to_asm.put(on)
 
                     # ---- the issuer: each layer's dense weights, one transfer
@@ -570,10 +566,6 @@ def layer_weights(w, l):
     pieces = np.zeros(PIECES * WP, bfloat16)
     pieces[D:] = nw
     return np.ascontiguousarray(wd), pieces, (qn, kn)
-
-
-def compile_kernels():
-    common.compile_kernel("gate")
 
 
 class MuseDecoder(DL.Decoder):
@@ -691,7 +683,6 @@ def compile_all(waves, maxl):
     artifact)."""
     import lm_head as LM
 
-    compile_kernels()
     here = os.getcwd()
     decs = []
     for read in sorted({*default_reads(maxl), maxl}):
@@ -807,7 +798,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    compile_kernels()
     from reference import Reference, rmsnorm, t
 
     w = W.MuseQ4nx()

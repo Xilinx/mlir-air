@@ -51,6 +51,8 @@ struct DmaBdLimits {
   // BDs on the tile.
   int numBDs = -1;
   unsigned granuleBits = 8;
+  // Largest wrap of a core tile's BD; -1 when not known.
+  int64_t coreMaxWrap = -1;
 
   // Entries of a wrap-and-stride list that one BD holds: the addressing
   // dimensions, plus the iteration dimension outermost.
@@ -68,6 +70,9 @@ struct DmaBdLimits {
   int64_t bytesToGranules(int64_t bytes) const {
     return llvm::divideCeilSigned(bytes * 8, (int64_t)granuleBits);
   }
+  // These limits for the side of a transfer on a buffer of `type`: on an L1
+  // buffer that side is a core tile's BD, whose wraps can be narrower.
+  DmaBdLimits on(BaseMemRefType type) const;
 };
 
 // Limits of a BD on the tile that serves `space`, read from `tm`.
@@ -90,6 +95,34 @@ std::optional<MemorySpace> getMemorySpace(BaseMemRefType memrefTy);
 // Check if a memref type belongs to a specific memory space.
 bool isL1(BaseMemRefType memrefTy);
 bool isL2(BaseMemRefType memrefTy);
+
+// One transfer of a buffer and the number of times it runs per run of the
+// region linearizeBufferTransfers walks.
+struct BufferTransferRun {
+  Operation *op;
+  int64_t times;
+};
+
+// The transfers `writers` and `readers` of a buffer in `block`, in program
+// order, each with the number of times it runs per run of the block. A loop
+// without a write in it contributes its reads times its trip count; a loop with
+// one is unrolled. A loop of a run-time trip count that writes the buffer is
+// taken as two trips when `runTime` (a host chain, see getFillLockCounts):
+// enough to see its writes in steady state; one that only reads it fails, as
+// does anything else that repeats or branches around the transfers.
+LogicalResult linearizeBufferTransfers(
+    Block &block, const llvm::DenseSet<Operation *> &writers,
+    const llvm::DenseSet<Operation *> &readers,
+    SmallVectorImpl<BufferTransferRun> &out, bool runTime = false);
+
+// The fills of an L2 buffer filled by at least two transfers, in program
+// order, each with the number of times it is read before the next fill (the
+// reads before the first fill count for the last: the chain is circular), or
+// nullopt if they cannot be counted. `hostChainOut`, if given, says whether the
+// fills belong to a host chain (air.host_chain), whose loops may run a
+// run-time number of times.
+std::optional<SmallVector<std::pair<Operation *, int64_t>>>
+getFillReadCounts(Value buffer_memref, bool *hostChainOut = nullptr);
 bool isL3(BaseMemRefType memrefTy);
 
 // The words of a control packet to a tile's TileControl port: the stream

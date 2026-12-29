@@ -104,8 +104,8 @@ from pathlib import Path
 
 
 def _layer_norm_ir(seq_len, emb_dim):
-    """The affine LayerNorm launch as text: the C++ row kernel when LN_EXT, else the
-    air.api loop. Either way it is already a launch, which `_wrap_ir_in_launch`
+    """The affine LayerNorm launch as text: the multi-row kernel when LN_EXT, else
+    the one-row loop. Either way it is already a launch, which `_wrap_ir_in_launch`
     leaves as is."""
     return _wrap_ir_in_launch(
         str(
@@ -118,7 +118,7 @@ def _layer_norm_ir(seq_len, emb_dim):
 
 def _ln_externs():
     """Symbols an LN slice links from outside (never prefix-renamed)."""
-    return {"@zero_vectorized_bf16"} | ({"@ln_rows_bf16"} if LN_EXT else set())
+    return {"@zero_vectorized_bf16"}
 
 
 # GELU-tanh constants (match the gelu/gelu.py registry kernel).
@@ -571,9 +571,7 @@ def build_vit_o_ffn_module(
             "ln2",
             {0: 4, 1: 5, 2: 6},
             extern_syms=_ln_externs(),
-            # The C++ kernel's declaration is not among the GEMM slices', so this
-            # slice has to bring it (the air.api version's externs are already in).
-            private_from=LN_EXT,
+            private_from=False,
         ),
         KernelSlice(
             fc1_ir,

@@ -670,7 +670,7 @@ class Buffer(_Reshapable):
                 "Buffer needs a resolved vector_width; the caller resolves it "
                 "with dtype.vector_width(target), which cannot be done here"
             )
-        self.vector_width = int(vector_width)
+        self.vector_width = dtype.legal_lanes(int(vector_width), target)
         # Whether the CALLER named the width or took the dtype's default.
         # air.alloc resolves the default before constructing, so this cannot be
         # inferred from vector_width being None -- it has to be passed. The
@@ -1329,7 +1329,11 @@ class BufferExpr:
             return self.buffer.dtype
         if self.kind in ("cast", "bitcast"):
             return self.dtype
-        if self.kind == "unary" and self.op == "linear_approx" and self.dtype:
+        if (
+            self.kind == "unary"
+            and self.op in ("linear_approx", "lookup")
+            and self.dtype
+        ):
             return self.dtype
         if self.kind == "scalar":
             return None

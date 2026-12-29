@@ -362,15 +362,6 @@ def _compile_fused_kernels(
     )
     from smolvla_vision_builders import build_vit_ln_qkv_module, build_vit_o_ffn_module
 
-    if LN_EXT:
-        # Linked by every ELF that has a LayerNorm launch; it must exist before
-        # compile_and_cache stages the CWD's .o files into air_project/.
-        from air_examples.llms.shared.infra.external_kernels import (
-            compile_layer_norm_rows,
-        )
-
-        compile_layer_norm_rows(config.emb_dim, LN_ROWS)
-
     emb_dim = config.emb_dim
     hidden_dim = config.hidden_dim
     n_heads = config.n_heads

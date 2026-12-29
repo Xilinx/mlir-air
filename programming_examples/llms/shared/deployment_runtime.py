@@ -217,10 +217,34 @@ class FusedPrefillSession:
 
         directory = Path(directory)
         return {
-            f"fused_prefill/{p.name}": {
+            f"fused_prefill/{p.relative_to(directory)}": {
                 "path": str(p.resolve()),
                 "sha256": file_hash(p),
             }
-            for pattern in ("*.xclbin", "*.txn.h", "*.o", "*.so", "manifest.json")
+            # with the bfp16 layer kernels prompts of up to 2048 tokens run on (fused_prefill/layer.py)
+            for pattern in (
+                "*.xclbin",
+                "*.txn.h",
+                "*.o",
+                "*.so",
+                "manifest.json",
+                "layer_bfp16/*.elf",
+                "layer_bfp16/manifest.json",
+            )
             for p in sorted(directory.glob(pattern))
         }
+
+    def prefill_cpu(self, fused_work):
+        """The prefill's host work: fused_work after the fused prefill; after the bfp16 layer kernel, the final
+        RMSNorm of the LM head's rows (the layers' own math runs on the NPU)."""
+        from .fused_prefill.layer import FUSED
+
+        if getattr(self.prefiller, "last_path", None) in (None, FUSED):
+            return fused_work
+        return ["prefill final RMSNorm of the LM head's rows"]
+
+    def prefill_description(self):
+        """What ran the last prefill: the bfp16 layer kernel at its length, or the fused prefill."""
+        from .fused_prefill.layer import FUSED
+
+        return getattr(self.prefiller, "last_path", None) or FUSED

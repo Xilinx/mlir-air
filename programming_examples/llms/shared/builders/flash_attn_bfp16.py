@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""Causal GQA flash attention on packed bfp16 operands (head dim 64 or 128), writing the O projection's packed A.
+"""Causal (or full, with a key count) GQA flash attention on packed bfp16 operands (head dim 64 or 128), writing the O projection's packed A.
 
 Inputs (qkv_bfp16): qp = Q x log2e / sqrt(hd) as the generated GEMM's packed A, [head][q block][hd / 64 x 4608 B];
 kvp = K and V^T as its packed B, [kv head][block][K | V^T][hd / 64 x 4608 B]. Output: pa, the O GEMM's packed A,
@@ -86,6 +86,20 @@ def merge_factors_final(up_c, sp_c, up, sp, up_s, rc, rl, st, inv):
     rl[:] = rl[:] * inv[:]
 
 
+def q_order(n_heads, n_kv, hd):
+    """The q heads in the order qp and pa hold them: at head dim 128 each segment instance u's heads together (head
+    (u*G + g)*gqa + j of qp is q head (g*H + u)*gqa + j, of kv head g*H + u), so that its reads of qp stride by gqa
+    heads, not H*gqa (at 2048 rows and GQA 8 that stride is past a shim buffer descriptor's); None (the heads in
+    order) at head dim 64."""
+    if hd == 64:
+        return None
+    H, gqa = 2, n_heads // n_kv
+    G = n_kv // H
+    return [
+        (g * H + u) * gqa + j for u in range(H) for g in range(G) for j in range(gqa)
+    ]
+
+
 def bodies(
     launch,
     t,
@@ -94,6 +108,8 @@ def bodies(
     n_heads=32,
     n_kv=8,
     hd=64,
+    causal=True,
+    keys=None,
     window=None,
     q0=0,
     q1=None,
@@ -101,18 +117,26 @@ def bodies(
 ):
     """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs).
 
-    window: a sliding window of that many keys (a multiple of 64): query q sees key k only if q - k < window. Key
-    blocks wholly before a q pass's window are not relayed, a core skips the blocks before its q block's window,
-    and the block exactly a window behind the q block keeps only its keys after the diagonal (fa2_maskw_asm).
+    causal False: every query attends to every key, or with keys < seq to the first `keys`: key blocks past the last
+    key are skipped and the rest of the last key's block is masked.
 
-    q0, q1: only the queries of rows [q0, q1) (multiples of 256; q1 None: seq), the other q passes skipped and
-    their rows of pa not written, so that a prompt's attention can run as dispatches over row ranges on the same
-    tensors (causal: rows below q1 read no key at or past q1).
+    window (causal only): a sliding window of that many keys (a multiple of 64): query q sees key k only if
+    q - k < window. Key blocks wholly before a q pass's window are not relayed, a core skips the blocks before its q
+    block's window, and the block exactly a window behind the q block keeps only its keys after the diagonal
+    (fa2_maskw_asm).
 
-    rows: the rows the tensors are laid out for (tensors(rows, ...); None: seq), of which the kernel takes the first
-    seq: a prompt's first rows can then run on a kernel of their own length on the whole prompt's tensors.
+    q0, q1 (causal only): only the queries of rows [q0, q1) (multiples of 256; q1 None: seq), the other q passes
+    skipped and their rows of pa not written, so that a prompt's attention can run as dispatches over row ranges on
+    the same tensors (causal: rows below q1 read no key at or past q1).
+
+    rows (causal only): the rows the tensors are laid out for (tensors(rows, ...); None: seq), of which the kernel
+    takes the first seq: a prompt's first rows can then run on a kernel of their own length on the whole prompt's
+    tensors.
     """
     lq = lk = seq
+    keys = seq if keys is None else keys
+    assert causal and keys == seq or not causal and 0 < keys <= seq
+    assert causal or (window is None and q0 == 0 and q1 in (None, seq) and rows in (None, seq))
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
     # K|V chunks are relayed in pairs (seq a multiple of 512) and steps ping-pong in pairs between two memtile
@@ -131,7 +155,8 @@ def bodies(
     #   head dim 64, GQA 4: both instances see every kv head, heads g * H * NJ + u * NJ + j (two each);
     #   head dim 64, MHA: the instances split the kv heads (kv head g * H + u), one q head each;
     #   head dim 128 (any GQA): the instances split the kv heads and a core computes one q head per step: step
-    #   j * G + g is q head (g * H + u) * gqa + j of kv head g * H + u (G = n_kv / H), its K|V read once per step.
+    #   j * G + g is q head (g * H + u) * gqa + j of kv head g * H + u (G = n_kv / H), its K|V read once per step;
+    #   qp and pa hold the q heads in q_order.
     if HB == 1:
         assert n_heads in (n_kv, 2 * H * n_kv), (
             f"flash attention supports MHA and GQA {2 * H}, got {n_heads} q heads "
@@ -172,8 +197,8 @@ def bodies(
 
     def nch(
         lx,
-    ):  # chunks relayed in q pass lx, whole pairs (the K / V L1 buffers alternate in pairs)
-        return (lx // 2 + 1) * 2
+    ):  # chunks relayed in q pass lx, whole pairs (the K / V L1 buffers alternate in pairs); all without causality
+        return (lx // 2 + 1) * 2 if causal else CPS
 
     def c_lo(lx):
         """The first chunk relayed in q pass lx: with a window, the pair holding the pass's first block in it
@@ -210,10 +235,10 @@ def bodies(
                         :, u : u + 1, :, LX0:LX1, x : x + 1, :
                     ].transpose(0, 1, 3, 2, 4, 5)
                 else:
-                    # heads (g*H + u)*gqa + j, q block lx*NQ + x, walked (j, g, lx)
-                    q_u = qp.reshape(G, H, gqa, NLXA, NQ, QW)[
-                        :, u : u + 1, :, LX0:LX1, x : x + 1, :
-                    ].transpose(2, 0, 1, 3, 4, 5)
+                    # instance u's heads (q_order), q block lx*NQ + x, walked (j, g, lx)
+                    q_u = qp.reshape(H, G, gqa, NLXA, NQ, QW)[
+                        u : u + 1, :, :, LX0:LX1, x : x + 1, :
+                    ].transpose(2, 1, 0, 3, 4, 5)
                 qin[x].put(q_u, indices=[u])
             for s in range(NS):
                 ss = (
@@ -324,6 +349,23 @@ def bodies(
                             air.alloc([tq], bf16, scope=p, vector=32) for _ in range(7)
                         )
                         f.init(cst)
+                        # key blocks holding keys; the later ones are skipped
+                        nkb = -(-keys // lkp)
+                        if keys % lkp:
+                            # added to the last key block's scores ([qb][cb][r][c] 8 x 8 tiles): -1e30 past the
+                            # last key, which exp2 turns into 0
+                            # (row t = qb * 8 + cb of km [64][64] is tile (qb, cb))
+                            km = air.alloc([tq, lkp], bf16, scope=p)
+                            ops.fill(km, 0.0)
+                            kc = keys % lkp
+                            for qb in air.sequential(0, tq // 8):
+                                for cb in range(-(-kc // 8), lkp // 8):  # whole tiles
+                                    km[qb * 8 + cb, :] = -1e30
+                                # the tile the last key is in: its rows' ends
+                                t8, c8 = qb * 8 + kc // 8, kc % 8
+                                if c8:
+                                    for r in air.sequential(0, 8):
+                                        km[t8, r * 8 + c8 : r * 8 + 8] = -1e30
 
                         def get_kv(buf):
                             for s in range(NS):
@@ -361,11 +403,15 @@ def bodies(
                                         # up), P = exp2(S - up) as the PV GEMM's A in ka, sp = sp * r + row sum
                                         # of P (r and its copy in cst)
                                         (f.qk if HB == 1 else f.qk128)(qs[j], kbuf, g_t)
-                                        with ops.branch(q_block == kv_block):
-                                            f.mask(g_t)
-                                        if WB:
-                                            with ops.branch(kv_block + WB == q_block):
-                                                f.maskw(g_t)
+                                        if causal:
+                                            with ops.branch(q_block == kv_block):
+                                                f.mask(g_t)
+                                            if WB:
+                                                with ops.branch(kv_block + WB == q_block):
+                                                    f.maskw(g_t)
+                                        elif keys % lkp:
+                                            with ops.branch(kv_block == nkb - 1):
+                                                g_t[:] = g_t[:] + km[:]
                                         f.smax(g_t, mt, up[j], r_tmp[j], rep, cst)
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
 
@@ -375,22 +421,41 @@ def bodies(
                                             f.resc(g_h, g_h, r_tmp[j], mt, rep)
                                             f.pv(ka, v_h, g_h)
 
-                                    with _when(*seen):
-                                        qk_sm(0)
-                                    for v_h in vbuf:  # V^T
-                                        get_kv(v_h)
-                                    with _when(*seen):
+                                    def heads():
                                         pv(0)  # P of head 0 is in ka
                                         for j in range(1, NJ):
                                             qk_sm(j)
                                             pv(j)
 
+                                    if causal:
+                                        with _when(*seen):
+                                            qk_sm(0)
+                                    elif nkb < lk // lkp:
+                                        with ops.branch(kv_block < nkb):
+                                            qk_sm(0)
+                                    else:
+                                        qk_sm(0)
+                                    for v_h in vbuf:  # V^T
+                                        get_kv(v_h)
+                                    if causal:
+                                        with _when(*seen):
+                                            heads()
+                                    elif nkb < lk // lkp:
+                                        with ops.branch(kv_block < nkb):
+                                            heads()
+                                    else:
+                                        heads()
+
                                 for c2 in air.sequential(0, CPS // 2):
-                                    # the pairs memtile relays in this pass (c_lo, nch)
-                                    rel = [c2 * 2 <= lx]
-                                    if WB:
-                                        rel.append(c2 * 2 + 1 + WB // NS >= lx)
-                                    with _when(*rel):
+                                    if causal:
+                                        # the pairs memtile relays in this pass (c_lo, nch)
+                                        rel = [c2 * 2 <= lx]
+                                        if WB:
+                                            rel.append(c2 * 2 + 1 + WB // NS >= lx)
+                                        with _when(*rel):
+                                            chunk_body(c2 * 2, kv[0], vb[0])
+                                            chunk_body(c2 * 2 + 1, kv[1], vb[1])
+                                    else:
                                         chunk_body(c2 * 2, kv[0], vb[0])
                                         chunk_body(c2 * 2 + 1, kv[1], vb[1])
 
@@ -492,10 +557,10 @@ def bodies(
                         LX0:LX1, x : x + 1, :, u : u + 1, :
                     ].transpose(2, 0, 1, 3, 4)
                 else:
-                    # [q block lx*NQ + x][head (g*H + u)*gqa + j][half][4608 B]: (j, g, lx)
-                    pa_u = pa.reshape(NLXA, NQ, G, H, gqa, HB * 4608)[
-                        LX0:LX1, x : x + 1, :, u : u + 1, :, :
-                    ].transpose(4, 2, 0, 1, 3, 5)
+                    # [q block lx*NQ + x][head (u*G + g)*gqa + j (q_order)][half][4608 B]: (j, g, lx)
+                    pa_u = pa.reshape(NLXA, NQ, H, G, gqa, HB * 4608)[
+                        LX0:LX1, x : x + 1, u : u + 1, :, :, :
+                    ].transpose(4, 3, 0, 1, 2, 5)
                 gpout[x].get(pa_u, indices=[u])
 
 
@@ -520,5 +585,8 @@ def build_flash_attn_bfp16(
     k = externs()
     t = tensors(rows or seq, n_heads, n_kv, hd)
     with air.launch(name="flash_attn") as launch:
-        bodies(launch, t, k, seq, n_heads, n_kv, hd, window, q0, q1, rows)
+        bodies(
+            launch, t, k, seq, n_heads, n_kv, hd,
+            window=window, q0=q0, q1=q1, rows=rows,
+        )  # fmt: skip
     return launch.build(target="npu2")

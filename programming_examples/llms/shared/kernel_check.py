@@ -1,59 +1,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""The pieces every model's kernel tests share: the Peano compile of one
-kernel, and the element-wise gate a test passes or fails on.
-
-A model's kernel_tests/common.py names where its kernels come from and the
-macros that size them, and calls these."""
-
-import os
-import subprocess
-from pathlib import Path
+"""The element-wise gate every model's kernel tests pass or fail on, and the
+comparison they print."""
 
 import numpy as np
 
-PEANO_FLAGS = [
-    "-std=c++20",
-    "--target=aie2p-none-unknown-elf",
-    "-Wno-parentheses",
-    "-Wno-attributes",
-    "-Wno-macro-redefined",
-    "-Wno-deprecated-declarations",
-    "-DNDEBUG",
-    "-D__AIE_API_AIE_ADF_HPP__",
-]
-
 # the canonical bf16 rtol (kernel_registry/README.md)
 RTOL = 1.6e-2
-
-
-def find_source(name, dirs):
-    """The first dirs[i]/<name>.cc that exists."""
-    for d in dirs:
-        p = Path(d) / f"{name}.cc"
-        if p.exists():
-            return p
-    raise FileNotFoundError(f"{name}.cc in none of {[str(d) for d in dirs]}")
-
-
-def compile_kernel(src, out, flags=(), includes=(), opt="-O2"):
-    """Peano: `src` -> object `out`, with the AIE API headers of
-    $MLIR_AIE_INSTALL_DIR."""
-    peano = os.environ["PEANO_INSTALL_DIR"]
-    aie_inc = Path(os.environ["MLIR_AIE_INSTALL_DIR"]) / "include"
-    cmd = [
-        f"{peano}/bin/clang++",
-        opt,
-        *PEANO_FLAGS,
-        *flags,
-        f"-I{aie_inc}",
-        *(f"-I{i}" for i in includes),
-        "-c",
-        str(src),
-        "-o",
-        str(out),
-    ]
-    subprocess.run(cmd, check=True)
 
 
 def compare(got, want):

@@ -2663,7 +2663,14 @@ int64_t air::getRefeedCount(Operation *op) {
 int64_t air::getRefeedCount(air::ChannelInterface op) {
   if (!op)
     return 1;
-  // Per-emission override on the put/get takes precedence over the
+  // A get's own count is the rounds it receives into one place
+  // (foldForLoopNestAsExtendedSizesAndStrides), not a re-feed: a memtile's
+  // descriptor repeats for them with no count of its own. A get reads its
+  // channel's count.
+  if (isa<air::ChannelGetOp>(op.getOperation()))
+    return getRefeedCount(
+        getChannelDeclarationThroughSymbol(op).getOperation());
+  // Per-emission override on the put takes precedence over the
   // channel-level declaration. An EXPLICIT per-emission integer attribute wins
   // for ANY value (including 1), so a shared channel's re-feed default can be
   // locally disabled on a specific emission (e.g. a value-1 re-broadcast that
@@ -3612,9 +3619,19 @@ air::DmaBdLimits air::getDmaBdLimits(const AIE::AIETargetModel &tm,
   if (space == MemorySpace::L3)
     limits.dims = std::min(limits.dims, 3);
   limits.maxWrap = (int64_t(1) << tm.getDmaBdWrapBits(tile)) - 1;
+  limits.coreMaxWrap =
+      (int64_t(1) << tm.getDmaBdWrapBits(AIE::AIETileType::CoreTile)) - 1;
   if (tm.hasProperty(AIE::AIETargetModel::UsesBDIteration))
     limits.maxIterWrap = (int64_t(1) << tm.getDmaBdIterBits(tile)) - 1;
 #endif
+  return limits;
+}
+
+air::DmaBdLimits air::DmaBdLimits::on(BaseMemRefType type) const {
+  DmaBdLimits limits = *this;
+  // (a wrap limit of -1 is none, left so)
+  if (type && isL1(type) && coreMaxWrap > 0 && maxWrap > coreMaxWrap)
+    limits.maxWrap = coreMaxWrap;
   return limits;
 }
 
@@ -3975,10 +3992,11 @@ LogicalResult air::canonicalizeWrapAndStrideList(
         (const_stride == 1)
             ? findLargestAlignedFactor(const_wrap, maxSize, innerAlignment)
             : findLargestFactor(const_wrap, maxSize);
-    // No aligned factor exists. Leave the dim oversized and let the
-    // downstream shim lowering (tileIllegalWrapDim in AIRRtToNpuPass) emit
-    // the diagnostic with full op context.
-    if (a_wrap == 0)
+    // No aligned factor exists, or none but 1 (a prime extent): leave the
+    // dim oversized and let the downstream lowering emit the diagnostic with
+    // full op context. (A factor of 1 would split the extent into itself and
+    // 1, and the dim would be visited again, forever.)
+    if (a_wrap <= 1)
       continue;
     int b_wrap = llvm::divideCeilSigned(const_wrap, a_wrap);
     int new_a_stride = const_stride * a_wrap;
@@ -4150,6 +4168,31 @@ std::optional<int64_t> air::getInductionVarCoefficient(Value v, Value iv) {
   return ivCoefficient(v, iv);
 }
 
+// Whether another get in `get`'s segment (or function) receives from its
+// channel at indices that may be equal (two constant indices that differ name
+// distinct slots of a bundle).
+static bool hasOtherGetOnFifo(air::ChannelGetOp get) {
+  Operation *scope = get->getParentOfType<air::SegmentOp>();
+  if (!scope)
+    scope = get->getParentOfType<FunctionOpInterface>();
+  if (!scope)
+    return true;
+  bool found = false;
+  scope->walk([&](air::ChannelGetOp other) {
+    if (other == get || other.getChanName() != get.getChanName())
+      return WalkResult::advance();
+    for (auto [x, y] : llvm::zip(other.getIndices(), get.getIndices())) {
+      std::optional<int64_t> cx = getConstantIntValue(x);
+      std::optional<int64_t> cy = getConstantIntValue(y);
+      if (cx && cy && *cx != *cy)
+        return WalkResult::advance();
+    }
+    found = true;
+    return WalkResult::interrupt();
+  });
+  return found;
+}
+
 LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     OpBuilder builder, Operation *for_op, Operation *channel_op,
     SmallVector<Value> &offsets, SmallVector<Value> &wraps,
@@ -4169,7 +4212,118 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     }
   }
 
+  // Whether each loop moves the address (any offset depends on its induction
+  // variable); unknown counts as moving. A get keeps the rounds of a loop that
+  // does not, below, only when no loop around it does: folded, an outer
+  // moving loop becomes a dimension inside the repeat, and the order of the
+  // receives would change (A,A,B,B would become A,B,A,B).
+  SmallVector<bool> movesAddress;
   for (auto o : for_loops) {
+    Value iv;
+    if (auto afo = dyn_cast<affine::AffineForOp>(o))
+      iv = afo.getInductionVar();
+    else
+      iv = cast<scf::ForOp>(o).getInductionVar();
+    movesAddress.push_back(llvm::any_of(offsets, [&](Value off) {
+      std::optional<int64_t> c = ivCoefficient(off, iv);
+      return !c || *c != 0;
+    }));
+  }
+  bool countsRounds = false;
+  if (auto get = dyn_cast<air::ChannelGetOp>(channel_op))
+    countsRounds = air::isL2(cast<BaseMemRefType>(get.getMemref().getType()));
+  auto tripCount = [](Operation *o) -> std::optional<int64_t> {
+    if (auto afo = dyn_cast<affine::AffineForOp>(o))
+      return getStaticAffineForTripCountAsInt(afo);
+    return getStaticScfForTripCountAsInt(cast<scf::ForOp>(o));
+  };
+  // A loop that does not move the address leaves no dimension (with
+  // skipZeroStride), and an L2 get keeps its rounds as its count (D87), when
+  // no loop around it moves the address (the repeat would reorder the rounds:
+  // A,A,B,B would become A,B,A,B), the count fits, and no other get receives
+  // from the channel: the memtile repeats the get's one descriptor for its
+  // rounds, and another get's descriptor in the chain would come between
+  // them. An L2 get whose rounds cannot be kept so is not folded: the caller
+  // unrolls the loop instead, and no receive is lost. A count an inner fold
+  // kept goes the same way once a loop moving the address is folded around
+  // it. (Other ops' repeats are dropped below, with a warning.)
+  if (skipZeroStride && countsRounds) {
+    // Whether each loop leaves no dimension: the address advance per trip,
+    // as the fold below computes it, is zero. One the fold cannot compute
+    // fails there too; fail before anything has changed.
+    SmallVector<bool> leavesNoDim;
+    for (auto o : for_loops) {
+      Value iv;
+      std::optional<int64_t> step;
+      if (auto afo = dyn_cast<affine::AffineForOp>(o)) {
+        iv = afo.getInductionVar();
+        step = afo.getStepAsInt();
+      } else {
+        auto sfo = cast<scf::ForOp>(o);
+        iv = sfo.getInductionVar();
+        step = getConstantIntValue(sfo.getStep());
+      }
+      if (!step)
+        return failure();
+      int64_t factor = 0;
+      for (auto [off, stride] : llvm::zip(offsets, strides)) {
+        std::optional<int64_t> c = ivCoefficient(off, iv);
+        if (!c)
+          return failure();
+        if (*c == 0)
+          continue;
+        std::optional<int64_t> st = getConstantIntValue(stride);
+        if (!st)
+          return failure();
+        factor += *st * *c * *step;
+      }
+      leavesNoDim.push_back(factor == 0);
+    }
+    int64_t rounds = 1;
+    if (auto rc =
+            channel_op->getAttrOfType<IntegerAttr>(air::attrs::RefeedCount)) {
+      rounds = rc.getInt();
+      if (rounds > 1 && llvm::is_contained(movesAddress, true))
+        return failure();
+    }
+    for (auto [loopIdx, o] : llvm::enumerate(for_loops)) {
+      if (!leavesNoDim[loopIdx])
+        continue;
+      std::optional<int64_t> trips = tripCount(o);
+      if (trips && *trips <= 1)
+        continue;
+      bool outerMoves = llvm::is_contained(
+          ArrayRef<bool>(movesAddress).drop_front(loopIdx + 1), true);
+      if (!trips || outerMoves || llvm::MulOverflow(rounds, *trips, rounds) ||
+          rounds > std::numeric_limits<int32_t>::max())
+        return failure();
+    }
+    if (rounds > 1) {
+      if (hasOtherGetOnFifo(cast<air::ChannelGetOp>(channel_op)))
+        return failure();
+      // A loop around the nest that moves the address will be folded as a
+      // dimension or unrolled into several gets later: the count would be
+      // repeated per address in the first case and copied to each get in the
+      // second, neither of which keeps the rounds in order.
+      for (Operation *p = for_op->getParentOp();
+           p && !isa<air::HierarchyInterface>(p); p = p->getParentOp()) {
+        Value outerIv;
+        if (auto afo = dyn_cast<affine::AffineForOp>(p))
+          outerIv = afo.getInductionVar();
+        else if (auto sfo = dyn_cast<scf::ForOp>(p))
+          outerIv = sfo.getInductionVar();
+        else
+          continue;
+        if (llvm::any_of(offsets, [&](Value off) {
+              std::optional<int64_t> c = ivCoefficient(off, outerIv);
+              return !c || *c != 0;
+            }))
+          return failure();
+      }
+    }
+  }
+
+  for (auto [loopIdx, o] : llvm::enumerate(for_loops)) {
     int64_t stepSize = -1;
     int loop_lower_bound = 0;
     Value iv = nullptr;
@@ -4213,24 +4367,29 @@ LogicalResult air::foldForLoopNestAsExtendedSizesAndStrides(
     if (skipZeroStride && ind_var_factor == 0) {
       // Dropping the dimension drops the repeat with it: an N-trip loop whose
       // channel op does not use the induction variable performs N transfers,
-      // and the folded op performs one. That is a silent semantic change, so
-      // say so. A producer re-sending one resident buffer N times should reach
-      // here already collapsed by air-annotate-refeed, which records N as
+      // and the folded op performs one. An L2 get, checked above, keeps N as
+      // its air.refeed_count: it receives that many rounds into the same
+      // place, which the memtile's descriptor does by repeating.
+      // getRefeedCount does not read a get's own count, so the lowering is
+      // the same with it or without it. Another op's repeat is warned about.
+      // A producer re-sending one resident buffer N times should reach here
+      // already collapsed by air-annotate-refeed, which records N as
       // air.refeed_count instead of losing it.
-      int64_t droppedTrips = -1;
-      if (auto afo = dyn_cast_if_present<affine::AffineForOp>(o)) {
-        if (auto tc = getStaticAffineForTripCountAsInt(afo))
-          droppedTrips = *tc;
-      } else if (auto sfo = dyn_cast_if_present<scf::ForOp>(o)) {
-        if (auto tc = getStaticScfForTripCountAsInt(sfo))
-          droppedTrips = *tc;
-      }
-      if (droppedTrips > 1)
+      std::optional<int64_t> trips = tripCount(o);
+      if (countsRounds && *trips > 1) {
+        int64_t rounds = *trips;
+        if (auto rc =
+                channel_op->getAttrOfType<IntegerAttr>(air::attrs::RefeedCount))
+          rounds *= rc.getInt();
+        channel_op->setAttr(air::attrs::RefeedCount,
+                            builder.getI32IntegerAttr(rounds));
+      } else if (!countsRounds && trips && *trips > 1) {
         o->emitWarning("folding this loop into the DMA drops a repeat of ")
-            << droppedTrips
+            << *trips
             << ": the enclosed transfer does not use the induction variable, "
                "so the fold keeps one transfer where the loop performed "
-            << droppedTrips;
+            << *trips;
+      }
       continue;
     }
     std::optional<int64_t> trip_count;
@@ -5354,6 +5513,130 @@ bool air::opOrAncestorIsDominantOver(Operation *a, Operation *b) {
     return false;
   DominanceInfo domInfo(aAncestor);
   return domInfo.properlyDominates(aAncestor, bAncestor);
+}
+
+LogicalResult air::linearizeBufferTransfers(
+    Block &block, const llvm::DenseSet<Operation *> &writers,
+    const llvm::DenseSet<Operation *> &readers,
+    SmallVectorImpl<BufferTransferRun> &out, bool runTime) {
+  for (Operation &op : block) {
+    if (writers.contains(&op) || readers.contains(&op)) {
+      out.push_back({&op, 1});
+      continue;
+    }
+    if (op.getNumRegions() == 0)
+      continue;
+    bool holds = false;
+    op.walk([&](Operation *o) {
+      holds |= writers.contains(o) || readers.contains(o);
+    });
+    if (!holds)
+      continue;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto lb = getConstantIntValue(loop.getLowerBound());
+      auto ub = getConstantIntValue(loop.getUpperBound());
+      auto st = getConstantIntValue(loop.getStep());
+      int64_t trips;
+      if (lb && ub && st && *st > 0)
+        trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      else if (runTime && loop->walk([&](Operation *o) {
+                                return writers.contains(o)
+                                           ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+                              })
+                              .wasInterrupted())
+        trips = 2;
+      else
+        return failure();
+      SmallVector<BufferTransferRun> body;
+      if (failed(linearizeBufferTransfers(*loop.getBody(), writers, readers,
+                                          body, runTime)))
+        return failure();
+      bool fills = llvm::any_of(body, [&](const BufferTransferRun &i) {
+        return writers.contains(i.op);
+      });
+      if (!fills) {
+        for (BufferTransferRun i : body)
+          out.push_back({i.op, i.times * trips});
+      } else {
+        if (trips * static_cast<int64_t>(body.size()) > 65536)
+          return failure();
+        for (int64_t t = 0; t < trips; t++)
+          out.append(body.begin(), body.end());
+      }
+      continue;
+    }
+    // A plain nesting (one region, one block, run once): look through it. Any
+    // other loop (affine.for, say) repeats its body a number of times this
+    // walk does not know, so it is not one.
+    if (isa<scf::IfOp, scf::IndexSwitchOp, LoopLikeOpInterface>(op) ||
+        op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
+      return failure();
+    if (failed(linearizeBufferTransfers(op.getRegion(0).front(), writers,
+                                        readers, out, runTime)))
+      return failure();
+  }
+  return success();
+}
+
+std::optional<SmallVector<std::pair<Operation *, int64_t>>>
+air::getFillReadCounts(Value buffer_memref, bool *hostChainOut) {
+  auto ty = dyn_cast<MemRefType>(buffer_memref.getType());
+  if (!ty || !air::isL2(ty))
+    return std::nullopt;
+  llvm::DenseSet<Operation *> writers, readers;
+  for (Operation *user : buffer_memref.getUsers()) {
+    auto mc = dyn_cast<air::MemcpyInterface>(user);
+    if (!mc)
+      continue;
+    if (mc.getDstMemref() == buffer_memref)
+      writers.insert(user);
+    else if (mc.getSrcMemref() == buffer_memref)
+      readers.insert(user);
+  }
+  if (writers.size() < 2 || readers.empty())
+    return std::nullopt;
+  // The innermost op holding every transfer on the buffer.
+  Operation *any = *writers.begin();
+  Operation *scope = any->getParentOp();
+  auto holdsAll = [&](Operation *s) {
+    for (auto *set : {&writers, &readers})
+      for (Operation *o : *set)
+        if (!s->isProperAncestor(o))
+          return false;
+    return true;
+  };
+  while (scope && !holdsAll(scope))
+    scope = scope->getParentOp();
+  if (!scope || scope->getNumRegions() != 1 ||
+      !scope->getRegion(0).hasOneBlock())
+    return std::nullopt;
+  // A host chain (air.host_chain) runs once per dispatch, every task of it
+  // awaited before the next dispatch: its loops may have run-time trip counts.
+  bool hostChain = llvm::any_of(
+      writers, [](Operation *w) { return w->hasAttr("air.host_chain"); });
+  if (hostChainOut)
+    *hostChainOut = hostChain;
+  SmallVector<BufferTransferRun> seq;
+  if (failed(linearizeBufferTransfers(scope->getRegion(0).front(), writers,
+                                      readers, seq, hostChain)))
+    return std::nullopt;
+  // Reads of each fill: the reads after it, up to the next fill; the reads
+  // before the first fill belong to the last (the chain is circular).
+  SmallVector<std::pair<Operation *, int64_t>> fills;
+  int64_t lead = 0;
+  for (BufferTransferRun i : seq) {
+    if (writers.contains(i.op))
+      fills.push_back({i.op, 0});
+    else if (fills.empty())
+      lead += i.times;
+    else
+      fills.back().second += i.times;
+  }
+  if (fills.size() < 2)
+    return std::nullopt;
+  fills.back().second += lead;
+  return fills;
 }
 
 } // namespace xilinx

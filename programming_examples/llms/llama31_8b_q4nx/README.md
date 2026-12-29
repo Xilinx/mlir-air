@@ -9,12 +9,11 @@ weights (per-block 4-bit affine quantization, `w = q*scale + min`) on NPU2
 (AIE2P). The decoder layer runs **entirely on the AIE array** — attention
 included, over a device-resident KV cache — the same mapping FastFlowLM uses.
 
-- **Prefill** (`llama31_8b_q4nx_prefill.py`) — op-by-op bf16 GEMM / RMSNorm /
-  RoPE / SwiGLU / head-first causal-GQA flash attention on the NPU with resident
-  weight BOs; on-device 8-partition LM-head GEMV. Its per-layer roped-K / raw-V
-  seed the decode's device KV cache, so a long prompt is not replayed token-wise.
-  The stitcher/FA builders are dimension-driven and 8B shares 3B's `head_dim=128`
-  head-first FA path, so they are reused rather than re-authored.
+- **Prefill** (`llama31_8b_q4nx_prefill.py`) — each layer one bfp16 kernel on the
+  NPU (RMSNorm + QKV + RoPE, causal-GQA flash attention, O + FFN) with resident
+  weight BOs, through `llama32_3b`'s runner; on-device 8-partition LM-head GEMV.
+  Its per-layer roped-K / raw-V seed the decode's device KV cache, so a long
+  prompt is not replayed token-wise.
 - **Autoregressive decode** (`q4nx_decode_8b.py`) — one dispatch per token through
   the [`fused_decode`](../../fused_decode) superkernel at `MODEL_TYPE=LLAMA_3_1_8B`:
   proj → RoPE → flash attention over the on-device KV → O → FFN, ×32 layers, then
@@ -62,7 +61,7 @@ Worst 0.99523 — the expected range for this codec.
 
 | | |
 |---|---|
-| prefill (TTFT) | **6.22 s** at CTX=2048 (330 tok/s); 6.19 s on-device, 21 ms host |
+| prefill (TTFT) | **1.54 s** at CTX=2048 (`make profile-prefill`): each layer one bfp16 kernel |
 | decode | **10.7 tok/s** (93.1 ms/token), ATTN_MAXL=2048, 128 tokens |
 
 FastFlowLM does not publish a figure for this model that I could source, so

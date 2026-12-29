@@ -3,9 +3,12 @@
 #
 # The gate core's two products on one core, at Muse Glimmer's attention width
 # (32 heads x 128): sigmoid(gate) * o, the attention output o_proj reads, and
-# silu(a) * b, the GLU's form (Qwen3.6's kernels/gate.cc).
+# silu(a) * b, the GLU's form (llms/shared/gdn/gate.py).
 import os
+import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -16,8 +19,13 @@ from ml_dtypes import bfloat16
 import common
 import muse_glimmer15_30b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, i32
+from air.api import bf16
 from air.backend.xrt import XRTBackend
+
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 
 # the element-wise atol, over max |want| (qwen38's: twice its worst, 1.1e-2)
 ATOL = 2e-2
@@ -26,8 +34,6 @@ N = W.NQ * W.DH
 
 
 def build_module():
-    sig = air.extern("gate_sigmoid", link_with="gate.o", scalars=[i32])
-    slu = air.extern("gate_silu", link_with="gate.o", scalars=[i32])
     IN = air.tensor([4, N], bf16)
     OUT = air.tensor([2, N], bf16)
     x_in, y_out = air.channel("XIn"), air.channel("YOut")
@@ -50,17 +56,16 @@ def build_module():
                             a = air.alloc([N], bf16, scope=p)
                             b = air.alloc([N], bf16, scope=p)
                             y = air.alloc([N], bf16, scope=p)
-                            for f in (sig, slu):
+                            for f in (GG.gate_sigmoid, GG.gate_silu):
                                 x_in.get(a)
                                 x_in.get(b)
-                                f(y, a, b, N)
+                                f(y, a, b)
                                 y_out.put(y)
 
     return launch.build(target="npu2")
 
 
 if __name__ == "__main__":
-    common.compile_kernel("gate")
     rng = np.random.default_rng(0)
     x = rng.standard_normal((4, N)).astype(bfloat16)  # gate, o, a, b
     be = XRTBackend(instance_name="gate")

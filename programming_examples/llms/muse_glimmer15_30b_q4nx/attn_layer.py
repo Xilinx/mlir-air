@@ -49,12 +49,13 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 import common  # noqa: E402
 import muse_glimmer15_30b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.gdn import gate as GG  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from attn import rtp  # noqa: E402
 from rms_core import residual_add, rms_apply, rms_inv  # noqa: E402
@@ -100,10 +101,6 @@ def build_module(L, window):
     slot = L - 1
     word = rtp(L, window)
     step, flush = q4k.step, q4k.flush
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    z_rd, gsig = k_("gate", "z_round", [i32]), k_("gate", "gate_sigmoid", [i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -397,9 +394,9 @@ def build_module(L, window):
                             on = air.alloc([DQ], bf16, scope=p)
                             for j in air.sequential(0, RG_G):
                                 arr.out_y.get(u, indices=[0, GATE])
-                                z_rd(z, u, j)
+                                GG.z_round(z, u, j)
                             o_gate.get(on)
-                            gsig(on, z, on, DQ)
+                            GG.gate_sigmoid(on, z, on)
                             to_asm.put(on)
 
                     with DL.herd("glu", GLU_AT, rounding_mode="downward") as h:
@@ -485,7 +482,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    common.compile_kernel("gate")
 
     from reference import Reference, rmsnorm, t
 

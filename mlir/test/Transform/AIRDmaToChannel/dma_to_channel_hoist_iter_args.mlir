@@ -415,3 +415,49 @@ module {
     return
   }
 }
+
+// -----
+
+// Two DMAs in one loop, each reading the host at an offset the loop carries
+// and steps by its own amount (A's columns by 32, B's rows by 2048), hoisted
+// one at a time. The loop hoisted with one DMA carries that DMA's offset
+// only: the other DMA becomes a wait there, reading neither offset.
+
+// CHECK-LABEL: func.func @two_carried_offsets
+// CHECK: scf.for {{.*}} iter_args(%[[A:[^ ]*]] = %{{.*}}, %{{.*}} = %{{.*}}) -> (index, !air.async.token)
+// CHECK-NEXT: air.channel.put {{.*}}@channel_0{{.*}}[0, %[[A]]]
+// CHECK-NEXT: arith.addi %[[A]], %c32
+// CHECK: scf.for {{.*}} iter_args(%[[B:[^ ]*]] = %{{.*}}, %{{.*}} = %{{.*}}) -> (index, !air.async.token)
+// CHECK-NEXT: air.channel.put {{.*}}@channel_1{{.*}}[0, %[[B]]]
+// CHECK-NEXT: arith.addi %[[B]], %c2048
+// CHECK: air.herd @herd
+module {
+  func.func @two_carried_offsets(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx, %ly) in (%sx=%c1, %sy=%c1) args(%a=%arg0, %b=%arg1) : memref<*xbf16>, memref<*xbf16> {
+      air.segment @seg args(%sa=%a, %sb=%b) : memref<*xbf16>, memref<*xbf16> {
+        %c1_0 = arith.constant 1 : index
+        air.herd @herd tile (%x, %y) in (%hx=%c1_0, %hy=%c1_0) args(%ha=%sa, %hb=%sb) : memref<*xbf16>, memref<*xbf16> {
+          %c0 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %c2 = arith.constant 2 : index
+          %c32 = arith.constant 32 : index
+          %c64 = arith.constant 64 : index
+          %c2048 = arith.constant 2048 : index
+          %bufa = memref.alloc() : memref<32x32xbf16, 2 : i32>
+          %bufb = memref.alloc() : memref<32x32xbf16, 2 : i32>
+          %r:2 = scf.for %i = %c0 to %c2 step %c1_1 iter_args(%oa = %c0, %ob = %c0) -> (index, index) {
+            air.dma_memcpy_nd (%bufa[] [] [], %ha[%c0, %oa] [%c32, %c32] [%c64, %c1_1]) : (memref<32x32xbf16, 2 : i32>, memref<*xbf16>)
+            air.dma_memcpy_nd (%bufb[] [] [], %hb[%c0, %ob] [%c32, %c32] [%c64, %c1_1]) : (memref<32x32xbf16, 2 : i32>, memref<*xbf16>)
+            %na = arith.addi %oa, %c32 : index
+            %nb = arith.addi %ob, %c2048 : index
+            scf.yield %na, %nb : index, index
+          }
+          memref.dealloc %bufa : memref<32x32xbf16, 2 : i32>
+          memref.dealloc %bufb : memref<32x32xbf16, 2 : i32>
+        }
+      }
+    }
+    return
+  }
+}

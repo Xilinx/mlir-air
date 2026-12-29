@@ -46,6 +46,23 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 from air_examples.llms.shared.infra.cache import KernelCache, Profiler
 
+# llama32_1b's bfp16 O + FFN kernel selection, shared with this model
+_LLAMA1B = Path(__file__).resolve().parents[1] / "llama32_1b"
+if str(_LLAMA1B) not in sys.path:
+    sys.path.insert(0, str(_LLAMA1B))
+from llama32_1b_prefill import (  # noqa: E402
+    _bfp16_layer,
+    _bfp16_layer_block,
+    _compile_bfp16_layer,
+    _compile_bfp16_offn,
+    _preload_bfp16_layers,
+    _run_bfp16_offn,
+)
+
+# the bfp16 layer kernel's fix-up of the QKV heads for this model: its QK-norm
+_BFP16_FIX = "norm"
+
+
 import types
 
 # ---------------------------------------------------------------------------
@@ -393,6 +410,12 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         f"\n{'='*60}\nCompiling Qwen3 prefill kernels (seq_len={seq_len})...\n{'='*60}\n"
     )
 
+    # the whole layer as one bfp16 kernel when it takes the model's shapes
+    if _bfp16_layer(config, seq_len, cpu_attn, _BFP16_FIX):
+        _compile_bfp16_layer(cache, config, seq_len, _BFP16_FIX)
+        cache._save_manifest()
+        return
+
     from air_examples.llms.shared.builders.gemm_builder import compile_gemm_objects
     from air_examples.llms.shared.builders.rms_qkv_qknorm_rope_multi import (
         rms_qkv_qknorm_rope_gemm_specs,
@@ -411,12 +434,14 @@ def compile_all_kernels(cache, config, seq_len, verbose=False, cpu_attn=False):
         "rms_qkv_qknorm_rope", fused_mod, _rms_qkv_qknorm_rope_backend(verbose)
     )
 
-    print("\n--- o_ffn_qwen (O proj decoupled + Residual + FFN) ---")
-    cache.compile_and_cache(
-        "o_ffn_qwen",
-        build_o_ffn_qwen_module(seq_len, emb_dim, q_dim, hidden_dim),
-        _o_ffn_backend(verbose),
-    )
+    # O + FFN: the bfp16 kernel if the shapes fit, else the bf16 ELFs
+    if not _compile_bfp16_offn(cache, config, seq_len):
+        print("\n--- o_ffn_qwen (O proj decoupled + Residual + FFN) ---")
+        cache.compile_and_cache(
+            "o_ffn_qwen",
+            build_o_ffn_qwen_module(seq_len, emb_dim, q_dim, hidden_dim),
+            _o_ffn_backend(verbose),
+        )
 
     # Flash Attention (head-first, head_dim=128). Skip if using CPU fallback.
     if not cpu_attn:
@@ -509,6 +534,11 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
     """
     if hasattr(weights, "_prefill_weights_preloaded"):
         return
+    if _preload_bfp16_layers(
+        cache, weights, config, seq_len, rope_lut_bf16, _BFP16_FIX
+    ):
+        weights._prefill_weights_preloaded = True
+        return
 
     emb_dim = config.emb_dim
     n_heads = config.n_heads
@@ -541,6 +571,16 @@ def preload_prefill_weights(weights, config, cache, seq_len, rope_lut_bf16):
             layer_idx,
             np.zeros((seq_len, emb_dim), dtype=bfloat16),
         )
+
+        # O + FFN on the bfp16 kernel: one warmup call per layer packs and writes its weights
+        cache._prefill_args = getattr(cache, "_prefill_args", {})
+        zq = np.zeros((seq_len, config.n_heads * config.head_dim), dtype=bfloat16)
+        zx = np.zeros((seq_len, config.emb_dim), dtype=bfloat16)
+        if (
+            _run_bfp16_offn(cache, config, lw, zq, zx, layer_idx, cache._prefill_args)
+            is not None
+        ):
+            continue
 
         # o_ffn_qwen: allocate + write wo/ffn_norm/w_gate/w_up/w_down ({1,5,7,9,12}).
         offn_args = [
@@ -604,6 +644,18 @@ def run_transformer_block_qwen3(
     verbose=False,
 ):
     """Run one Qwen3 transformer block on NPU (kernels pre-compiled in cache)."""
+    bfp16 = _bfp16_layer_block(
+        cache,
+        config,
+        x_bf16,
+        layer_weights,
+        rope_lut_bf16,
+        layer_idx,
+        cpu_attn,
+        _BFP16_FIX,
+    )
+    if bfp16:
+        return bfp16
     seq_len = x_bf16.shape[0]
     emb_dim = config.emb_dim
     n_heads = config.n_heads
@@ -669,6 +721,19 @@ def run_transformer_block_qwen3(
     inter["attn_out"] = attn_out
 
     # ---- Stage E: O proj + Residual + FFN ----
+    cache._prefill_args = getattr(cache, "_prefill_args", {})
+    out = _run_bfp16_offn(
+        cache,
+        config,
+        layer_weights,
+        attn_out,
+        np.asarray(x_bf16, dtype=bfloat16).reshape(seq_len, config.emb_dim),
+        layer_idx,
+        cache._prefill_args,
+    )
+    if out is not None:
+        inter["ffn_out"] = out
+        return out, inter
     offn_args = [
         np.asarray(attn_out, dtype=bfloat16).reshape(seq_len, q_dim),
         np.asarray(layer_weights.wo, dtype=bfloat16).reshape(q_dim, emb_dim),

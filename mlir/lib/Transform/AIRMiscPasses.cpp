@@ -22,6 +22,7 @@
 #include "air/Util/PacketRoutingDomain.h"
 #include "air/Util/Util.h"
 
+#include "mlir/Analysis/Presburger/IntegerRelation.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -4104,6 +4105,535 @@ void AIRAnnotatePacketIDsPass::runOnOperation() {
 }
 
 } // namespace
+
+namespace {
+
+// AIRDeferHostLoopWaitsPass: see Passes.td.
+
+// An affine function of the loop's trip number and of loop-invariant values
+// (symbols), over the integers: coefficient of the trip, of each symbol, and a
+// constant.
+struct TripAffine {
+  int64_t trip = 0;
+  llvm::SmallDenseMap<unsigned, int64_t> sym;
+  int64_t cst = 0;
+  TripAffine scaled(int64_t k) const {
+    TripAffine r;
+    r.trip = trip * k;
+    r.cst = cst * k;
+    for (auto [s, c] : sym)
+      r.sym[s] = c * k;
+    return r;
+  }
+  TripAffine plus(const TripAffine &o, int64_t k = 1) const {
+    TripAffine r = *this;
+    r.trip += o.trip * k;
+    r.cst += o.cst * k;
+    for (auto [s, c] : o.sym)
+      r.sym[s] += c * k;
+    return r;
+  }
+  bool isConst() const {
+    return !trip && llvm::all_of(sym, [](auto p) { return p.second == 0; });
+  }
+};
+
+// The accesses of one host loop trip to L3 buffers, as affine sets of element
+// addresses, for an exact test (Presburger) of whether two trips touch a
+// common element.
+class TripAccesses {
+public:
+  TripAccesses(scf::ForOp loop) : loop(loop) {}
+
+  // Records op's access; false if it is not affine in the trip and
+  // loop-invariant values (with constant strides) or its buffer is unknown.
+  bool add(air::ChannelInterface ch, bool writes) {
+    Value root = rootOf(ch.getMemref());
+    if (!root)
+      return false;
+    Access a;
+    a.op = ch.getOperation();
+    a.root = root;
+    a.writes = writes;
+    auto memTy = cast<BaseMemRefType>(ch.getMemref().getType());
+    SmallVector<OpFoldResult> offs = ch.getMixedOffsets(),
+                              sizes = ch.getMixedSizes(),
+                              strides = ch.getMixedStrides();
+    if (offs.empty()) {
+      // the whole buffer, row major
+      if (!memTy.hasStaticShape())
+        return false;
+      int64_t step = 1;
+      Builder b(loop.getContext());
+      for (int64_t d : llvm::reverse(memTy.getShape())) {
+        offs.insert(offs.begin(), b.getIndexAttr(0));
+        sizes.insert(sizes.begin(), b.getIndexAttr(d));
+        strides.insert(strides.begin(), b.getIndexAttr(step));
+        step *= d;
+      }
+    }
+    if (offs.size() != sizes.size() || offs.size() != strides.size())
+      return false;
+    for (auto [o, sz, st] : llvm::zip(offs, sizes, strides)) {
+      auto stride = getConstantIntValue(st);
+      auto off = affineOf(o);
+      auto size = affineOf(sz);
+      if (!stride || !off || !size || size->trip)
+        return false;
+      a.dims.push_back({*off, *size, *stride});
+    }
+    accesses.push_back(std::move(a));
+    return true;
+  }
+
+  // Whether x and y, in one trip, may touch a common element one of them
+  // writes (both must have been added).
+  bool mayConflictInTrip(Operation *x, Operation *y) const {
+    const Access *a = nullptr, *b = nullptr;
+    for (const Access &acc : accesses) {
+      if (acc.op == x)
+        a = &acc;
+      if (acc.op == y)
+        b = &acc;
+    }
+    if (!a || !b)
+      return true;
+    if (a->root != b->root || (!a->writes && !b->writes))
+      return false;
+    return mayMeet(*a, *b, /*aFirst=*/true, /*sameTrip=*/true);
+  }
+
+  // Whether two different trips touch a common element that one of them
+  // writes.
+  bool tripsOverlap() const {
+    for (auto [x, a] : llvm::enumerate(accesses))
+      for (const Access &b : ArrayRef(accesses).drop_front(x))
+        if (a.root == b.root && (a.writes || b.writes) &&
+            (mayMeet(a, b, /*aFirst=*/true) || mayMeet(a, b, false)))
+          return true;
+    return false;
+  }
+
+private:
+  struct Dim {
+    TripAffine off, size;
+    int64_t stride;
+  };
+  struct Access {
+    Operation *op;
+    Value root;
+    bool writes;
+    SmallVector<Dim> dims;
+  };
+
+  // The buffer `m` is: a launch body argument stands for the operand the
+  // launch binds to it, back to the function's argument.
+  // Only a function's argument is known to be its own buffer: a view, cast or
+  // other op's result may share one with another operand, and is refused.
+  static Value rootOf(Value m) {
+    while (auto arg = dyn_cast<BlockArgument>(m)) {
+      Operation *parent = arg.getOwner()->getParentOp();
+      if (isa<func::FuncOp>(parent))
+        return m;
+      auto h = dyn_cast<air::HierarchyInterface>(parent);
+      if (!h)
+        return nullptr;
+      Value outer = h.getTiedKernelOperand(arg);
+      if (!outer)
+        return nullptr;
+      m = outer;
+    }
+    return nullptr;
+  }
+
+  std::optional<TripAffine> affineOf(OpFoldResult ofr) {
+    if (auto c = getConstantIntValue(ofr)) {
+      TripAffine t;
+      t.cst = *c;
+      return t;
+    }
+    return affineOf(cast<Value>(ofr), 0);
+  }
+
+  // `v` as an affine function: the trip (the induction variable is lb + step
+  // * trip), invariant values as symbols.
+  std::optional<TripAffine> affineOf(Value v, int depth) {
+    if (depth > 16)
+      return std::nullopt;
+    if (auto c = getConstantIntValue(v)) {
+      TripAffine t;
+      t.cst = *c;
+      return t;
+    }
+    if (v == loop.getInductionVar()) {
+      // lb + step * trip
+      auto step = getConstantIntValue(loop.getStep());
+      auto lb = affineOf(loop.getLowerBound(), depth + 1);
+      if (!step || !lb)
+        return std::nullopt;
+      TripAffine t = *lb;
+      t.trip += *step;
+      return t;
+    }
+    // Through the arithmetic of values, linear parts stay linear (so that two
+    // offsets computed from one argument compare); what is not linear is a
+    // symbol of its own if the trip does not reach it.
+    Operation *d = v.getDefiningOp();
+    std::optional<TripAffine> lin;
+    if (d && !d->getNumRegions() && isMemoryEffectFree(d))
+      lin = linearOf(d, depth);
+    if (lin)
+      return lin;
+    if (!dependsOnTrip(v, depth + 1))
+      return symbol(v);
+    return std::nullopt;
+  }
+
+  std::optional<TripAffine> linearOf(Operation *d, int depth) {
+    // Integer arithmetic narrower than index may wrap: only index values are
+    // taken apart (a narrow value that the trip does not reach stays one
+    // symbol, a consistent opaque value).
+    auto narrow = [](Type t) {
+      auto i = dyn_cast<IntegerType>(t);
+      return i && i.getWidth() < 64;
+    };
+    if (llvm::any_of(d->getOperandTypes(), narrow) ||
+        llvm::any_of(d->getResultTypes(), narrow))
+      return std::nullopt;
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+            arith::ExtUIOp>(d))
+      return affineOf(d->getOperand(0), depth + 1);
+    if (isa<arith::AddIOp, arith::SubIOp>(d)) {
+      auto x = affineOf(d->getOperand(0), depth + 1);
+      auto y = affineOf(d->getOperand(1), depth + 1);
+      if (!x || !y)
+        return std::nullopt;
+      return x->plus(*y, isa<arith::AddIOp>(d) ? 1 : -1);
+    }
+    if (isa<arith::MulIOp>(d)) {
+      auto x = affineOf(d->getOperand(0), depth + 1);
+      auto y = affineOf(d->getOperand(1), depth + 1);
+      if (!x || !y)
+        return std::nullopt;
+      if (y->isConst())
+        return x->scaled(y->cst);
+      if (x->isConst())
+        return y->scaled(x->cst);
+      return std::nullopt;
+    }
+    if (auto apply = dyn_cast<affine::AffineApplyOp>(d)) {
+      AffineMap map = apply.getAffineMap();
+      SmallVector<TripAffine> ops;
+      for (Value o : apply.getMapOperands()) {
+        auto t = affineOf(o, depth + 1);
+        if (!t)
+          return std::nullopt;
+        ops.push_back(*t);
+      }
+      return exprOf(map.getResult(0), ops, map.getNumDims());
+    }
+    return std::nullopt;
+  }
+
+  std::optional<TripAffine> exprOf(AffineExpr e, ArrayRef<TripAffine> ops,
+                                   unsigned numDims) {
+    if (auto c = dyn_cast<AffineConstantExpr>(e)) {
+      TripAffine t;
+      t.cst = c.getValue();
+      return t;
+    }
+    if (auto d = dyn_cast<AffineDimExpr>(e))
+      return ops[d.getPosition()];
+    if (auto s = dyn_cast<AffineSymbolExpr>(e))
+      return ops[numDims + s.getPosition()];
+    auto bin = dyn_cast<AffineBinaryOpExpr>(e);
+    if (!bin)
+      return std::nullopt;
+    auto x = exprOf(bin.getLHS(), ops, numDims);
+    auto y = exprOf(bin.getRHS(), ops, numDims);
+    if (!x || !y)
+      return std::nullopt;
+    switch (e.getKind()) {
+    case AffineExprKind::Add:
+      return x->plus(*y);
+    case AffineExprKind::Mul:
+      if (y->isConst())
+        return x->scaled(y->cst);
+      if (x->isConst())
+        return y->scaled(x->cst);
+      return std::nullopt;
+    default:
+      // floordiv / ceildiv / mod of the trip: not affine
+      return std::nullopt;
+    }
+  }
+
+  bool dependsOnTrip(Value v, int depth) {
+    if (v == loop.getInductionVar())
+      return true;
+    if (depth > 16)
+      return true;
+    if (!loop.getRegion().isAncestor(v.getParentRegion()))
+      return false;
+    Operation *d = v.getDefiningOp();
+    if (!d)
+      return true;
+    return llvm::any_of(d->getOperands(),
+                        [&](Value o) { return dependsOnTrip(o, depth + 1); });
+  }
+
+  std::optional<TripAffine> symbol(Value v) {
+    auto it = llvm::find(symbols, v);
+    unsigned idx = it - symbols.begin();
+    if (it == symbols.end())
+      symbols.push_back(v);
+    TripAffine t;
+    t.sym[idx] = 1;
+    return t;
+  }
+
+  // Whether trip t1 of a and a later (aFirst) or earlier trip t2 of b touch
+  // one element: the address sum((off + k) * stride) of each, k in [0, size).
+  bool mayMeet(const Access &a, const Access &b, bool aFirst,
+               bool sameTrip = false) const {
+    // variables: t1, t2, symbols, the k's of a, the k's of b
+    unsigned ns = symbols.size();
+    unsigned n = 2 + ns + a.dims.size() + b.dims.size();
+    presburger::IntegerPolyhedron poly(
+        presburger::PresburgerSpace::getSetSpace(n));
+    auto row = [&] { return SmallVector<int64_t>(n + 1, 0); };
+    auto put = [&](SmallVector<int64_t> &r, const TripAffine &t, unsigned tv,
+                   int64_t k) {
+      r[tv] += t.trip * k;
+      for (auto [s, c] : t.sym)
+        r[2 + s] += c * k;
+      r[n] += t.cst * k;
+    };
+    // trips: 0 <= t, and t1 < t2 (aFirst) or t2 < t1
+    for (unsigned tv : {0u, 1u}) {
+      auto r = row();
+      r[tv] = 1;
+      poly.addInequality(r);
+    }
+    {
+      auto r = row();
+      r[aFirst ? 1 : 0] = 1;
+      r[aFirst ? 0 : 1] = -1;
+      if (sameTrip) {
+        poly.addEquality(r);
+      } else {
+        r[n] = -1;
+        poly.addInequality(r);
+      }
+    }
+    // 0 <= k <= size - 1
+    unsigned kv = 2 + ns;
+    auto bound = [&](const Access &x, unsigned tv) {
+      for (const Dim &d : x.dims) {
+        auto lo = row();
+        lo[kv] = 1;
+        poly.addInequality(lo);
+        auto hi = row();
+        put(hi, d.size, tv, 1);
+        hi[kv] = -1;
+        hi[n] -= 1;
+        poly.addInequality(hi);
+        ++kv;
+      }
+    };
+    unsigned ka = kv;
+    bound(a, 0);
+    unsigned kb = kv;
+    bound(b, 1);
+    // address of a == address of b
+    auto eq = row();
+    for (auto [i, d] : llvm::enumerate(a.dims)) {
+      put(eq, d.off, 0, d.stride);
+      eq[ka + i] += d.stride;
+    }
+    for (auto [i, d] : llvm::enumerate(b.dims)) {
+      put(eq, d.off, 1, -d.stride);
+      eq[kb + i] -= d.stride;
+    }
+    poly.addEquality(eq);
+    // over the integers: the rational relaxation lets trips be fractional
+    return !poly.isIntegerEmpty();
+  }
+
+  scf::ForOp loop;
+  SmallVector<Value> symbols;
+  SmallVector<Access> accesses;
+};
+
+class AIRDeferHostLoopWaitsPass
+    : public air::impl::AIRDeferHostLoopWaitsPassBase<
+          AIRDeferHostLoopWaitsPass> {
+public:
+  void runOnOperation() override {
+    SmallVector<scf::ForOp> loops;
+    getOperation().walk([&](air::LaunchOp launch) {
+      launch.getBody().walk([&](Operation *op) {
+        if (isa<air::SegmentOp, air::HerdOp>(op))
+          return WalkResult::skip();
+        if (auto loop = dyn_cast<scf::ForOp>(op))
+          loops.push_back(loop);
+        return WalkResult::advance();
+      });
+    });
+    for (scf::ForOp loop : loops)
+      chain(loop);
+  }
+
+private:
+  // A subchannel and direction: the endpoints whose order a token path must
+  // give (D33).
+  using Queue = std::tuple<StringRef, SmallVector<int64_t>, bool>;
+
+  // The loop's L3 transfers by queue, in body order; false if the body is not
+  // only L3 transfers, waits and pure ops, a subchannel index is not constant,
+  // or two trips may touch one element one of them writes.
+  static bool
+  queues(scf::ForOp loop, TripAccesses &acc,
+         SmallVector<std::pair<Queue, SmallVector<Operation *>>> &byQueue) {
+    for (Operation &o : loop.getBody()->without_terminator()) {
+      if (auto ch = dyn_cast<air::ChannelInterface>(&o)) {
+        if (!air::isL3(cast<BaseMemRefType>(ch.getMemref().getType())) ||
+            !o.getNumResults())
+          return false;
+        bool writes = isa<air::ChannelGetOp>(&o);
+        if (!acc.add(ch, writes))
+          return false;
+        SmallVector<int64_t> idx;
+        for (Value v : ch.getIndices()) {
+          auto c = getConstantIntValue(v);
+          if (!c)
+            return false;
+          idx.push_back(*c);
+        }
+        Queue q{ch.getChanName(), idx, writes};
+        auto it = llvm::find_if(byQueue, [&](auto &p) { return p.first == q; });
+        if (it == byQueue.end())
+          byQueue.push_back({q, {&o}});
+        else
+          it->second.push_back(&o);
+        continue;
+      }
+      if (isa<air::WaitAllOp>(&o))
+        continue;
+      if (o.getNumRegions() || !isMemoryEffectFree(&o))
+        return false;
+    }
+    return !byQueue.empty() && !acc.tripsOverlap();
+  }
+
+  void chain(scf::ForOp loop) {
+    if (loop.getNumRegionIterArgs() != 1 || loop.getNumResults() != 1)
+      return;
+    Value prev = loop.getRegionIterArgs()[0];
+    if (!isa<air::AsyncTokenType>(prev.getType()))
+      return;
+    Block *body = loop.getBody();
+    auto yield = cast<scf::YieldOp>(body->getTerminator());
+    if (yield.getOperand(0) == prev)
+      return;
+    for (Operation *u : prev.getUsers())
+      if (u->getBlock() != body || !isa<air::AsyncOpInterface>(u))
+        return;
+    SmallVector<std::pair<Queue, SmallVector<Operation *>>> byQueue;
+    TripAccesses acc(loop);
+    if (!queues(loop, acc, byQueue))
+      return;
+    // The yielded token must stand for every transfer of the trip and depend
+    // on nothing from outside the trip but the previous trip's token: the
+    // queues' tails replace it.
+    llvm::SmallPtrSet<Operation *, 32> closure;
+    SmallVector<Value> work{yield.getOperand(0)};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (v == prev)
+        continue;
+      Operation *d = v.getDefiningOp();
+      if (!d || d->getBlock() != body)
+        return;
+      if (!closure.insert(d).second)
+        continue;
+      auto async = dyn_cast<air::AsyncOpInterface>(d);
+      if (!async)
+        return;
+      llvm::append_range(work, async.getAsyncDependencies());
+    }
+    for (auto &q : byQueue)
+      for (Operation *o : q.second)
+        if (!closure.contains(o))
+          return;
+
+    // One token per queue: its last transfer of the trip.
+    OpBuilder b(loop);
+    Location loc = loop.getLoc();
+    Value init = loop.getInitArgs()[0];
+    SmallVector<Value> inits(byQueue.size(), init);
+    auto chained =
+        scf::ForOp::create(b, loc, loop.getLowerBound(), loop.getUpperBound(),
+                           loop.getStep(), inits);
+    chained->setAttrs(loop->getAttrs());
+    Block *nb = chained.getBody();
+    if (!nb->empty())
+      nb->getTerminator()->erase();
+    nb->getOperations().splice(nb->end(), body->getOperations());
+    loop.getInductionVar().replaceAllUsesWith(chained.getInductionVar());
+    // the trip's transfers wait for the previous trip's on their queue only
+    for (Operation *u : llvm::make_early_inc_range(prev.getUsers())) {
+      auto async = cast<air::AsyncOpInterface>(u);
+      for (int i = async.getAsyncDependencies().size() - 1; i >= 0; --i)
+        if (async.getAsyncDependencies()[i] == prev)
+          async.eraseAsyncDependency(i);
+    }
+    // Within the trip, a transfer need not wait for one on another queue that
+    // touches none of its elements: that order was only ever the dependency
+    // analysis serializing accesses to one buffer, and it would keep a
+    // trip's transfers on one queue waiting for another queue's.
+    llvm::SmallDenseMap<Operation *, unsigned> queueOf;
+    for (auto [q, ops] : llvm::enumerate(byQueue))
+      for (Operation *o : ops.second)
+        queueOf[o] = q;
+    for (auto &[o, q] : queueOf) {
+      auto async = cast<air::AsyncOpInterface>(o);
+      for (int i = async.getAsyncDependencies().size() - 1; i >= 0; --i) {
+        Operation *d = async.getAsyncDependencies()[i].getDefiningOp();
+        auto it = d ? queueOf.find(d) : queueOf.end();
+        if (it != queueOf.end() && it->second != q &&
+            !acc.mayConflictInTrip(o, d))
+          async.eraseAsyncDependency(i);
+      }
+    }
+    SmallVector<Value> last;
+    for (auto [q, ops] : llvm::enumerate(byQueue)) {
+      Value before = chained.getRegionIterArgs()[q];
+      for (Operation *o : ops.second) {
+        auto async = cast<air::AsyncOpInterface>(o);
+        if (!llvm::is_contained(async.getAsyncDependencies(), before))
+          async.addAsyncDependency(before);
+        before = o->getResult(0);
+      }
+      last.push_back(before);
+    }
+    yield->setOperands(last);
+    // what waited on the loop waits on every queue's last transfer
+    b.setInsertionPointAfter(chained);
+    Value done =
+        air::WaitAllOp::create(b, loc, air::AsyncTokenType::get(b.getContext()),
+                               chained.getResults())
+            .getAsyncToken();
+    loop.getResult(0).replaceAllUsesWith(done);
+    loop.erase();
+  }
+};
+
+} // namespace
+
+std::unique_ptr<Pass> createAIRDeferHostLoopWaitsPass() {
+  return std::make_unique<AIRDeferHostLoopWaitsPass>();
+}
 
 std::unique_ptr<Pass> createAIRAnnotateRefeedPass() {
   return std::make_unique<AIRAnnotateRefeedPass>();

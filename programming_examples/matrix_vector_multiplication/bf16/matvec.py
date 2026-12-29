@@ -22,14 +22,9 @@ Two things about it are worth stating, because both look like omissions:
   ``air-dma-to-channel`` can hoist it into a channel with a repeat count. The
   whole vector is the same for every core and every iteration; staging it in a
   memtile would buy nothing and cost a copy.
-* **The compute is an external kernel, not ``ops.dot``.** ``mv.cc``'s
-  ``matvec_vectorized_bf16_bf16`` takes three ``i32`` scalars before its
-  buffers -- rows, K, and the row offset within the tile -- so it is reached
-  through ``air.extern`` rather than through a contraction. A bare
-  ``ops.dot`` would emit ``linalg.matvec``, which lowers through
-  ``convert-linalg-to-loops`` and comes out scalar; and the
-  ``lower_linalg_to_func`` route cannot pass the three scalars. The zero fill
-  is the same kernel object for the same reason.
+* **The compute is inline.** Each row is a 64-lane f32 accumulator over K,
+  one reduction, rounded to nearest even. On npu1, which has no 2048-bit
+  vectors, air.api narrows the accumulator's operations to 32 lanes.
 
 The L2 buffers are flat here -- ``[herd_m * tile_m, k]`` rather than
 ``[herd_m, tile_m, k]``. Row-major, those are the same bytes; keeping it flat
@@ -45,7 +40,7 @@ from air.backend.xrt_runner import XRTRunner
 from air.backend.xrt import XRTBackend
 
 from air import api as air
-from air.api import bf16, i32
+from air.api import bf16, f32, ops
 
 # L2 (MemTile) capacity the A and C panels have to fit inside. air.api applies
 # its own device-wide bound as well; this one is per-memtile and is the figure
@@ -56,6 +51,31 @@ L2_CAPACITY = 512 * 1024
 DTYPE = {bfloat16: bf16}
 
 
+def _matvec_rows(a, b, c, at, rows, k, scope):
+    """c[at + r] = bf16(a[r, :] . b) for r < rows."""
+    for r in air.sequential(0, rows):
+        # Allocated in the loop that uses them, so ping-pong sees core scratch
+        # and still doubles a and b.
+        acc = air.alloc([64], f32, scope=scope, vector=64)
+        h = air.alloc([16], f32, scope=scope, vector=16)
+        s = air.alloc([16], f32, scope=scope, vector=16)
+        sb = air.alloc([16], bf16, scope=scope, vector=16)
+        acc[:] = 0.0
+        for kk in air.sequential(0, k, 64):
+            acc[:] = ops.fma(
+                ops.cast(a[r, kk : kk + 64], f32),
+                ops.cast(b[kk : kk + 64], f32),
+                acc[:],
+            )
+        # Halves first, as aie::reduce_add does: the float adds do not
+        # associate.
+        h[:] = (acc[0:16] + acc[32:48]) + (acc[16:32] + acc[48:64])
+        s[0:1] = ops.reduce_add(h[:])
+        # Rounded as a vector: a scalar f32 -> bf16 cast truncates.
+        sb[:] = ops.cast(s[:], bf16)
+        c[at + r : at + r + 1] = sb[0:1]
+
+
 def build_module(
     m,
     k,
@@ -64,7 +84,6 @@ def build_module(
     herd_m,
     np_dtype_in,
     np_dtype_out,
-    link_with="mv.o",
     target="auto",
 ):
     """Build the GEMV module. Returns an ``air.ir.Module``.
@@ -101,20 +120,6 @@ def build_module(
     # air.segment and air.herd each own a separate iteration space.
     l2_m = tile_m * herd_m
 
-    # The kernel and the fill live in the same object file and are linked into
-    # the herd by air.extern. The three leading i32s are rows, K and the row
-    # offset within the C tile; the last of those is a loop variable, which
-    # air.extern index_casts.
-    matvec = air.extern(
-        "matvec_vectorized_bf16_bf16", link_with=link_with, scalars=[i32, i32, i32]
-    )
-    # No scalar: mv.cc defines `void linalg_fill_bf16(bfloat16 *c_out)`, which
-    # takes the buffer alone and gets its extent from -DDIM_M_OUTPUT. The
-    # raw-bindings predecessor declared it `(bf16, memref)` and passed a zero
-    # constant the callee never read -- harmless, since the C ABI drops the
-    # extra leading argument, but the declaration did not describe the symbol.
-    fill = air.extern("linalg_fill_bf16", link_with=link_with)
-
     A = air.tensor([m, k], dt_in)
     B = air.tensor([k], dt_in)
     C = air.tensor([m], dt_out)
@@ -141,15 +146,21 @@ def build_module(
                     # herd_m wider than the part has columns should fail in the
                     # placer, as it did before, not silently strip-mine onto
                     # fewer cores and run at a fraction of the speed.
-                    with air.herd([range(herd_m)], name="herd_0", shape=(herd_m,)) as h:
+                    with air.herd(
+                        [range(herd_m)],
+                        name="herd_0",
+                        shape=(herd_m,),
+                        rounding_mode="to_nearest_even",
+                    ) as h:
 
                         @h.body
                         def _(tx):
-                            l1_a = air.alloc([m_input, k], dt_in, scope=h.private())
-                            l1_b = air.alloc([k], dt_in, scope=h.private())
-                            l1_c = air.alloc([tile_m], dt_out, scope=h.private())
+                            p = h.private()
+                            l1_a = air.alloc([m_input, k], dt_in, scope=p)
+                            l1_b = air.alloc([k], dt_in, scope=p)
+                            l1_c = air.alloc([tile_m], dt_out, scope=p)
 
-                            fill(l1_c)
+                            l1_c[:] = 0.0
 
                             base = tx * tile_m
                             for j in air.sequential(0, tile_m, m_input):
@@ -160,7 +171,7 @@ def build_module(
                                 air.ops.load(
                                     l1_a, l2_a[base + j : base + j + m_input, :]
                                 )
-                                matvec(m_input, k, j, l1_a, l1_b, l1_c)
+                                _matvec_rows(l1_a, l1_b, l1_c, j, m_input, k, p)
 
                             air.ops.store(l1_c, l2_c[base : base + tile_m])
 

@@ -2,15 +2,14 @@
 # SPDX-License-Identifier: MIT
 #
 # The rounding mode and RMSNorm epsilon of the decode's GLU / RMS cores: the
-# MoE output (shared/moe/glu.py), the Q4_K GEMV's output (q4k_mvm.o), and the
-# inline residual add and RMSNorm, each built twice:
+# MoE output (shared/moe/glu.py), the Q4_K GEMV's output (shared/decode/q4k.py),
+# and the inline residual add and RMSNorm, each built twice:
 #
-#   nearest  this example's flags (-DDECODE_ROUND_NEAREST) and the herds'
-#            to_nearest_even, with its epsilon: every bf16 output must equal
-#            round-to-nearest-even of the exact value, bit for bit, and the
-#            norm must use this model's epsilon
-#   default  neither flag, the herds downward and the 1e-6 epsilon: every
-#            bf16 output must equal the exact value floored, bit for bit
+#   nearest  the herds' to_nearest_even, with this example's epsilon: every
+#            bf16 output must equal round-to-nearest-even of the exact value,
+#            bit for bit, and the norm must use this model's epsilon
+#   default  the herds downward and the 1e-6 epsilon: every bf16 output must
+#            equal the exact value floored, bit for bit
 #
 # The inputs carry bits below bf16's last place in both signs, so the two
 # modes give different outputs; the residual add mixes values in the hundreds
@@ -37,20 +36,17 @@ from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(Path(__file__).resolve().parents[3])
 ]
+from air_examples.llms.shared.decode import q4k  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 
 N = 2048  # one hidden vector
-Q = 32  # q4k_flush's rows
+Q = 32  # q4k.flush's rows
 DEFAULT_EPS = 1e-6
 
 
 def build_module(rounding, eps):
-    def ext(obj, name, scalars=()):
-        return air.extern(name, link_with=f"{obj}.o", scalars=list(scalars))
-
-    flush = ext("q4k_mvm", "q4k_flush")
     # host side, packed: [acc | qa] float32, [xb, x, xs, wn] and the three
-    # vector outputs bf16, then q4k_flush's output
+    # vector outputs bf16, then q4k.flush's output
     FI = air.tensor([N + 2 * Q], f32)
     BI = air.tensor([4, N], bf16)
     BO = air.tensor([3, N], bf16)
@@ -92,7 +88,7 @@ def build_module(rounding, eps):
                                 ch[i].get(b)
                             MG.moe_out_routed(y0, acc)
                             moe_residual_add(y1, xb, x, N)
-                            flush(qa, yq)
+                            q4k.flush(qa, yq)
                             for i, b in zip((0, 1, 3), (y0, y1, yq)):
                                 out[i].put(b)
 
@@ -159,12 +155,11 @@ def rms_ref(xs, wn, eps):
     return xf / np.sqrt(np.mean(xf * xf) + eps) * wn.astype(np.float64)
 
 
-def run(build_dir, flags, rounding, eps, args):
+def run(build_dir, rounding, eps, args):
     build_dir.mkdir(parents=True, exist_ok=True)
     here = os.getcwd()
     os.chdir(build_dir)
     try:
-        common.q36_common.compile_kernel("q4k_mvm", flags)
         be = XRTBackend(instance_name="rounding")
         art = be.compile(build_module(rounding, eps))
         outs = [np.zeros((3, N), bfloat16), np.zeros(48, bfloat16)]
@@ -178,7 +173,7 @@ def run(build_dir, flags, rounding, eps, args):
 
 
 def check(tag, got, want, xs, wn, eps, other_eps):
-    names = ("moe_out_routed", "residual_add", "q4k_flush")
+    names = ("moe_out_routed", "residual_add", "q4k.flush")
     ok = True
     for name, g, w in zip(names, got[:2] + [got[3][16:48]], want):
         bad = int(np.sum(g.view(np.uint16) != w.view(np.uint16)))
@@ -214,8 +209,8 @@ def main():
     args = [np.concatenate([acc, qa]), np.stack([xb, x, xs, wn])]
     here = Path.cwd()
     eps = float(common.W.EPS)
-    nearest = run(here / "nearest", common.SIZES, "to_nearest_even", eps, args)
-    default = run(here / "default", [], "downward", DEFAULT_EPS, args)
+    nearest = run(here / "nearest", "to_nearest_even", eps, args)
+    default = run(here / "default", "downward", DEFAULT_EPS, args)
     ok = check("nearest", nearest, want_near, xs, wn, eps, DEFAULT_EPS)
     ok &= check("default", default, want_floor, xs, wn, DEFAULT_EPS, eps)
     print("PASS!" if ok else "failed.")

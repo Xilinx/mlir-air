@@ -1944,6 +1944,8 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
   return true;
 }
 
+static std::optional<bool> evalConstBoolCond(Value cond);
+
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
 /// This enables safe inter-core communication via shared L1 memory.
 ///
@@ -2320,17 +2322,17 @@ static LogicalResult allocateSharedL1BufferLocks(
   // the buffer under a loop the run-time may skip, reading it per row group)
   // than where its peer's are; by its own accesses alone, the cores would
   // hand the buffer over at different rates.
+  SmallVector<PerCoreLockInfo *> users;
+  for (auto &info : coreInfos)
+    if (!info.accessingOps.empty())
+      users.push_back(&info);
+  SmallVector<SmallVector<Operation *>> ops;
+  for (auto *u : users)
+    ops.push_back(bodyOps(u->coreOp));
+  bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
+                 return alikeBodies(ops.front(), o);
+               });
   {
-    SmallVector<PerCoreLockInfo *> users;
-    for (auto &info : coreInfos)
-      if (!info.accessingOps.empty())
-        users.push_back(&info);
-    SmallVector<SmallVector<Operation *>> ops;
-    for (auto *u : users)
-      ops.push_back(bodyOps(u->coreOp));
-    bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
-                   return alikeBodies(ops.front(), o);
-                 });
     // the innermost op around every access, as the first core's op
     Operation *common = nullptr;
     for (auto [u, o] : llvm::zip_equal(users, ops)) {
@@ -2467,6 +2469,66 @@ static LogicalResult allocateSharedL1BufferLocks(
       runTimes = n;
   }
 
+  // Cores that run one kernel (alike), each handing the buffer over with
+  // calls (a call takes or gives the whole buffer once), in runs at the same
+  // places in every core (the k-th run of each in the same block, under
+  // branches whose conditions are the same where they are constants): each
+  // run is bracketed on its own, wherever it is, even when a core has several
+  // in different loops (a kind of pass each, say). The cores reach their k-th
+  // runs alike, so each handover on one side meets one on the other: alike
+  // bodies have loops of the same static trip counts, and a run-time trip
+  // count is trusted to be the same on every core, as it already is for the
+  // loop each run's bracket sits in when it is the only run. Held
+  // instead from the first run to the last, in the loop around them all,
+  // each core of a pair handing buffers both ways would hold its own buffer
+  // for the whole iteration and wait on its partner's, released only at the
+  // end of the partner's iteration: neither would start.
+  bool perRunAt = false;
+  if (!perRun && !hoistAllToCoreBody && !isThreeWay && alike &&
+      strategy != LockStrategy::Mutex) {
+    perRunAt = true;
+    SmallVector<std::tuple<int, unsigned, long>> where0;
+    for (auto [i, u] : llvm::enumerate(users)) {
+      if (!llvm::all_of(u->accessingOps,
+                        [](Operation *a) { return isa<func::CallOp>(a); })) {
+        perRunAt = false;
+        break;
+      }
+      DenseMap<Operation *, int> index;
+      for (auto [j, op] : llvm::enumerate(ops[i]))
+        index[op] = j;
+      SmallVector<std::tuple<int, unsigned, long>> where;
+      for (auto [first, last] : adjacentRuns(u->accessingOps)) {
+        // the place of the run's op, through the air.execute an async
+        // body wraps each call in
+        Operation *op = first, *parent = first->getParentOp();
+        while (isa<air::ExecuteOp>(parent)) {
+          op = parent;
+          parent = parent->getParentOp();
+        }
+        Region *r = op->getParentRegion();
+        where.push_back(
+            std::make_tuple(index.lookup_or(parent, -1), r->getRegionNumber(),
+                            static_cast<long>(std::distance(
+                                r->begin(), op->getBlock()->getIterator()))));
+        // the constant conditions of the branches around it (alikeBodies
+        // compares no condition), -1 for a run-time one
+        for (Operation *p = parent; p && p != u->coreOp.getOperation();
+             p = p->getParentOp())
+          if (auto ifOp = dyn_cast<scf::IfOp>(p)) {
+            std::optional<bool> c = evalConstBoolCond(ifOp.getCondition());
+            where.push_back(std::make_tuple(c ? int(*c) : -1, 0u, -2L));
+          }
+      }
+      if (i == 0)
+        where0 = where;
+      else if (where != where0) {
+        perRunAt = false;
+        break;
+      }
+    }
+  }
+
   for (auto &info : coreInfos) {
     auto coreOp = info.coreOp;
     auto &accessingOps = info.accessingOps;
@@ -2531,7 +2593,7 @@ static LogicalResult allocateSharedL1BufferLocks(
     // run (perRun): holding the buffer from the top of the loop body would
     // also hold up the transfers its peer needs from this core before it can
     // fill the buffer.
-    if (lockScope && !perRun) {
+    if (lockScope && !perRun && !perRunAt) {
       auto forOp = cast<scf::ForOp>(lockScope);
       // From the first access in the loop body to the last: held across the
       // whole body, a consumer's acquire would wait on its peer before this
@@ -2752,6 +2814,123 @@ static bool repeatsBody(air::SegmentOp body, air::SegmentOp seg) {
   if (auto f = seg->getParentOfType<func::FuncOp>())
     renameChannels(f, *names, seg);
   return true;
+}
+
+// An L1 buffer allocated outside a herd, which each core of the herd uses
+// through subviews at constant offsets in its leading dimensions, size 1 there:
+// the core's slice of a buffer partitioned by tile index. Gives the core's copy
+// `buf` (the result of `alloc`, a memref.alloc or the air.execute around one)
+// only that slice, the leading dimensions at size 1 and the subviews' offsets
+// there at 0. The rest of the buffer is never touched by the core, so its copy
+// need not hold it. Leaves the copy whole when any use is not such a subview,
+// or a subview's user could not take the subview's new layout.
+static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
+                                  Value buf) {
+  auto type = dyn_cast<MemRefType>(buf.getType());
+  if (!type || !type.hasStaticShape() || !type.getLayout().isIdentity())
+    return;
+  // The alloc of `buf`: the op itself, or the one the air.execute yields as
+  // `buf`, used by nothing else there.
+  memref::AllocOp inner = dyn_cast<memref::AllocOp>(alloc);
+  if (auto exec = dyn_cast<air::ExecuteOp>(alloc)) {
+    unsigned i = cast<OpResult>(buf).getResultNumber();
+    if (i == 0)
+      return;
+    Value yielded = exec.getRegion().front().getTerminator()->getOperand(i - 1);
+    inner = yielded.getDefiningOp<memref::AllocOp>();
+    if (!inner || !yielded.hasOneUse())
+      return;
+  }
+  if (!inner || inner.getType() != type)
+    return;
+
+  SmallVector<memref::SubViewOp> subviews;
+  for (OpOperand &use : buf.getUses()) {
+    auto sv = dyn_cast<memref::SubViewOp>(use.getOwner());
+    if (!sv || !core->isProperAncestor(sv))
+      return;
+    subviews.push_back(sv);
+  }
+  if (subviews.empty())
+    return;
+
+  // The leading dimensions every subview fixes to one constant index, the same
+  // in all of them.
+  int64_t rank = type.getRank();
+  SmallVector<int64_t> slice;
+  for (int64_t d = 0; d < rank; d++) {
+    std::optional<int64_t> at;
+    bool fixed = true;
+    for (auto sv : subviews) {
+      auto off = getConstantIntValue(sv.getMixedOffsets()[d]);
+      auto size = getConstantIntValue(sv.getMixedSizes()[d]);
+      if (!off || !size || *size != 1 || (at && *at != *off)) {
+        fixed = false;
+        break;
+      }
+      at = off;
+    }
+    if (!fixed)
+      break;
+    slice.push_back(*at);
+  }
+  int64_t k = slice.size();
+  if (llvm::all_of(type.getShape().take_front(k),
+                   [](int64_t n) { return n == 1; }))
+    return;
+
+  SmallVector<int64_t> shape(type.getShape());
+  for (int64_t d = 0; d < k; d++)
+    shape[d] = 1;
+  auto sliceType =
+      MemRefType::get(shape, type.getElementType(), MemRefLayoutAttrInterface{},
+                      type.getMemorySpace());
+
+  // The subviews' new result types, and whether their users can take them.
+  SmallVector<MemRefType> newTypes;
+  for (auto sv : subviews) {
+    SmallVector<OpFoldResult> offsets = sv.getMixedOffsets();
+    OpBuilder b(sv);
+    for (int64_t d = 0; d < k; d++)
+      offsets[d] = b.getIndexAttr(0);
+    auto newType = memref::SubViewOp::inferRankReducedResultType(
+        sv.getType().getShape(), sliceType, offsets, sv.getMixedSizes(),
+        sv.getMixedStrides());
+    // Users that access the memory through the value, whatever its offset.
+    auto accesses = [](Operation *user) {
+      return isa<memref::LoadOp, memref::StoreOp, vector::TransferReadOp,
+                 vector::TransferWriteOp, linalg::LinalgOp, func::CallOp,
+                 air::ChannelInterface, air::DmaMemcpyNdOp>(user);
+    };
+    for (Operation *user : sv->getUsers()) {
+      // A cast's result keeps its type: what uses it must not rely on the
+      // offset either (a further cast could require the old one).
+      if (auto cast = dyn_cast<memref::CastOp>(user)) {
+        if (!memref::CastOp::areCastCompatible(newType, cast.getType()) ||
+            !llvm::all_of(cast->getUsers(), accesses))
+          return;
+        continue;
+      }
+      if (isa<func::CallOp>(user) || !accesses(user))
+        return;
+    }
+    newTypes.push_back(newType);
+  }
+
+  // The core's copy holds its slice only.
+  buf.setType(sliceType);
+  inner.getResult().setType(sliceType);
+  for (auto [sv, newType] : llvm::zip(subviews, newTypes)) {
+    OpBuilder b(sv);
+    SmallVector<OpFoldResult> offsets = sv.getMixedOffsets();
+    for (int64_t d = 0; d < k; d++)
+      offsets[d] = b.getIndexAttr(0);
+    auto narrowed =
+        memref::SubViewOp::create(b, sv.getLoc(), newType, buf, offsets,
+                                  sv.getMixedSizes(), sv.getMixedStrides());
+    sv.getResult().replaceAllUsesWith(narrowed.getResult());
+    sv->erase();
+  }
 }
 
 LogicalResult createAIEModulesAndOutlineCores(
@@ -3273,6 +3452,11 @@ LogicalResult createAIEModulesAndOutlineCores(
           replaceAllUsesInRegionWith(memref.getDefiningOp()->getResult(i),
                                      outlinedL1Alloc->getResult(i),
                                      coreOp.getBody());
+        // A buffer partitioned by tile index: the core's copy holds its
+        // slice only.
+        narrowCoreCopyToSlice(coreOp, outlinedL1Alloc,
+                              outlinedL1Alloc->getResult(
+                                  cast<OpResult>(memref).getResultNumber()));
       }
     }
   }
@@ -5037,14 +5221,14 @@ private:
                        padBeforeAttr.asArrayRef().end());
       padAfter.assign(padAfterAttr.asArrayRef().begin(),
                       padAfterAttr.asArrayRef().end());
-      padded = succeeded(canonicalizePaddedPattern(builder, ci, offsets, wraps,
-                                                   strides, padBefore, padAfter,
-                                                   limits.maxWrap));
+      padded = succeeded(canonicalizePaddedPattern(
+          builder, ci, offsets, wraps, strides, padBefore, padAfter,
+          limits.on(memrefTy).maxWrap));
     }
     if (!padded)
       (void)air::canonicalizeWrapAndStrideList(
           builder, offsets, wraps, strides,
-          air::getTensorVolume(ci.getMemref().getType()), limits,
+          air::getTensorVolume(ci.getMemref().getType()), limits.on(memrefTy),
           innerAlignment);
     air::ChannelInterface new_ci = nullptr;
     if (isa<air::ChannelPutOp>(ci))
@@ -6380,6 +6564,161 @@ public:
     return pktFlow;
   }
 
+  static bool hostChainOf(ArrayRef<Operation *> ops) {
+    return llvm::any_of(
+        ops, [](Operation *op) { return op->hasAttr("air.host_chain"); });
+  }
+
+  // A host chain's start (air.host_chain_runs, built in the memtile's
+  // memtile_dma like any circular chain) leaves the configuration: its BDs
+  // become a task in @__air_issue_templates the host writes and starts in every
+  // dispatch, finite -- its last BD ends it, and it repeats as many times as
+  // the chain runs per dispatch. The other starts of the memtile stay linked.
+  LogicalResult moveHostChainsToTemplates(AIE::DeviceOp device) {
+    // One start at a time: unlinking one can move the next start of its
+    // memtile into the region's entry block (a new op).
+    auto nextStart = [&]() {
+      AIE::DMAStartOp found = nullptr;
+      device.walk([&](AIE::DMAStartOp s) {
+        if (!found && (s->hasAttr("air.host_chain_runs") ||
+                       s->hasAttr("air.host_chain_runs_from")))
+          found = s;
+      });
+      return found;
+    };
+    if (!nextStart())
+      return success();
+    AIE::RuntimeSequenceOp seq = nullptr;
+    device.walk([&](AIE::RuntimeSequenceOp s) {
+      if (s.getSymName() == "__air_issue_templates")
+        seq = s;
+    });
+    OpBuilder cb(device.getBody()->getTerminator());
+    if (!seq) {
+      seq = AIE::RuntimeSequenceOp::create(cb, device.getLoc(),
+                                           "__air_issue_templates", nullptr,
+                                           nullptr, nullptr, nullptr);
+      cb.createBlock(&seq.getBody());
+    }
+    while (AIE::DMAStartOp start = nextStart()) {
+      auto mem = dyn_cast<AIE::MemTileDMAOp>(start->getParentOp());
+      if (!mem)
+        return start->emitOpError("a host chain must be a memtile's");
+      Location loc = start.getLoc();
+      // (a run-time count: the host sets the repeat count, see airrt-to-npu)
+      auto runsAttr = start->getAttrOfType<IntegerAttr>("air.host_chain_runs");
+      int64_t runs = runsAttr ? runsAttr.getInt() : 1;
+      // The chain's blocks, from its first BD around to the one that closes
+      // the circle, or to the last BD of a finite chain.
+      SmallVector<Block *> chain;
+      for (Block *b = start->getSuccessor(0);
+           b && !llvm::is_contained(chain, b) &&
+           !b->getOps<AIE::DMABDOp>().empty();) {
+        chain.push_back(b);
+        auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
+        b = next ? next.getDest() : nullptr;
+      }
+      cb.setInsertionPointToEnd(&seq.getBody().front());
+      auto task = AIEX::DMAConfigureTaskOp::create(
+          cb, loc, cb.getIndexType(), mem.getTile(), start.getChannelDir(),
+          start.getChannelIndex(), /*issue_token=*/true,
+          /*repeat_count=*/runs - 1, /*repeat_count_val=*/Value(),
+          /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
+      task->setAttr("air.host_chain", cb.getUnitAttr());
+      for (StringRef name :
+           {"air.host_chain_aliases", "air.host_chain_runs_from",
+            "air.host_chain_runs_static", "air.host_chain_runs_div"})
+        if (auto a = start->getAttr(name))
+          task->setAttr(name, a);
+      IRMapping map;
+      for (Block *b : chain)
+        map.map(b, cb.createBlock(&task.getBody(), task.getBody().end()));
+      Block *entry = &task.getBody().front();
+      for (Block *b : chain) {
+        OpBuilder tb = OpBuilder::atBlockEnd(map.lookup(b));
+        for (Operation &op : *b) {
+          // constants of the memtile_dma (lock counts): into the task
+          for (Value v : op.getOperands())
+            if (!map.contains(v))
+              if (auto c = v.getDefiningOp<arith::ConstantOp>())
+                if (c->getParentRegion() == start->getParentRegion()) {
+                  OpBuilder eb = OpBuilder::atBlockBegin(entry);
+                  map.map(v, eb.clone(*c)->getResult(0));
+                }
+          // (a fill that waits for no reads -- the first of a dispatch, see
+          // getFillLockCounts -- waits for the lock to be back at its initial
+          // value, which the previous dispatch leaves it at. A BD takes an
+          // acquire with its release, and an acquire >= 0 is encoded as
+          // "acquire when the lock is 0"; an equal acquire takes nothing.)
+          if (auto use = dyn_cast<AIE::UseLockOp>(op))
+            if (use.acquireGE())
+              if (auto v = use.getConstantValue(); succeeded(v) && *v == 0)
+                if (auto lock = use.getLock().getDefiningOp<AIE::LockOp>()) {
+                  auto init = lock.getInit() ? *lock.getInit() : 0;
+                  OpBuilder eb = OpBuilder::atBlockBegin(entry);
+                  Value c = arith::ConstantOp::create(
+                      eb, loc, eb.getI32IntegerAttr(init));
+                  AIE::UseLockOp::create(tb, loc,
+                                         map.lookupOrDefault(use.getLock()),
+                                         AIE::LockAction::Acquire, c,
+                                         /*blocking=*/nullptr);
+                  continue;
+                }
+          auto next = dyn_cast<AIE::NextBDOp>(op);
+          if (next && (next.getDest() == chain.front() ||
+                       !llvm::is_contained(chain, next.getDest()))) {
+            AIE::EndOp::create(tb, loc);
+            continue;
+          }
+          tb.clone(op, map);
+        }
+      }
+      // Unlink the start: what led to its block leads to the next start.
+      Block *own = start->getBlock();
+      Block *next = start->getSuccessor(1);
+      if (own->hasNoPredecessors()) {
+        // the region's entry: it takes the next start (or the end) itself
+        OpBuilder eb(start);
+        Operation *nextTerm = next->getTerminator();
+        bool nextIsStartOnly =
+            isa<AIE::DMAStartOp>(nextTerm) && &next->front() == nextTerm;
+        if (nextIsStartOnly) {
+          eb.clone(*nextTerm);
+          start->erase();
+          nextTerm->erase();
+          next->erase();
+        } else {
+          AIE::EndOp::create(eb, loc);
+          start->erase();
+          if (next->hasNoPredecessors())
+            next->erase();
+        }
+      } else {
+        for (Block *pred : llvm::to_vector(own->getPredecessors())) {
+          Operation *t = pred->getTerminator();
+          for (unsigned i = 0; i < t->getNumSuccessors(); i++)
+            if (t->getSuccessor(i) == own)
+              t->setSuccessor(next, i);
+        }
+        start->erase();
+        own->erase();
+      }
+      // (a finite chain's end, now led to by nothing)
+      Block *finiteEnd = nullptr;
+      if (auto last = dyn_cast<AIE::NextBDOp>(chain.back()->getTerminator()))
+        if (!llvm::is_contained(chain, last.getDest()))
+          finiteEnd = last.getDest();
+      for (Block *b : chain)
+        b->getTerminator()->erase();
+      for (Block *b : chain)
+        b->erase();
+      if (finiteEnd && finiteEnd->hasNoPredecessors() &&
+          !finiteEnd->isEntryBlock())
+        finiteEnd->erase();
+    }
+    return success();
+  }
+
   // Start, from its core, every L3 put a herd addresses with a value it
   // computes (see lowerDeviceIssue). The put is the host's half: it gets a
   // pinned shim BD and the core lock the host releases once it is armed.
@@ -6396,6 +6735,8 @@ public:
             return put->emitOpError("shares its air.device_issue id with "
                                     "another L3 transfer");
         }
+    if (failed(moveHostChainsToTemplates(device)))
+      return failure();
     // Host issues cloned in with the launch's transfers are lowered on the
     // host side; their copies here are dead.
     SmallVector<air::ChannelIssueOp> issues;
@@ -6907,6 +7248,10 @@ public:
       auto &[puts, gets] = putsAndGets;
       if (puts.empty() || gets.empty())
         continue; // Skip buffers that only appear in one direction
+      // A phased buffer's transfers are ordered by a ring of locks
+      // (generateDmaBdProgram) and take no dummies.
+      if (air::getPhasedTransfers(memref))
+        continue;
       // A chain-locked buffer orders its channels with its own locks and
       // needs no balancing.
       Operation *def = memref.getDefiningOp();
@@ -8835,15 +9180,17 @@ public:
     return false;
   }
 
-  /// If `op` is the get or the put of an L1 buffer the core relays, the two
-  /// ops: the buffer is a whole allocation filled by one channel get and sent
-  /// once by one channel put later in the same block, both through this tile's
-  /// DMA. Between the two the core may read and write it: every other use,
-  /// besides its dealloc, lies between them in that block, as do the uses of
-  /// the views and pointers made from it. Every other buffer the core moves on
-  /// either channel must be such a relay too, as a channel's buffers may share
-  /// one counting lock pair.
-  std::optional<std::pair<Operation *, Operation *>>
+  /// If `op` is a get or a put of an L1 buffer the core relays, the buffer's
+  /// gets and puts in program order. The buffer is a whole allocation that the
+  /// core fills by a channel get and sends by a channel put later in the same
+  /// block, both through this tile's DMA, one or more times: in that block its
+  /// gets and puts alternate, starting with a get and ending with a put. Each
+  /// get-put pair is one hold of the buffer, in which the core may read and
+  /// write it: every other use, besides its dealloc, lies inside a hold, as do
+  /// the uses of the views and pointers made from it. Every other buffer the
+  /// core moves on the same channels must be such a relay too, as a channel's
+  /// buffers may share one counting lock pair.
+  std::optional<SmallVector<Operation *>>
   findL1Relay(Operation *op, air::TileDMAAllocator &tileDmaAlloc,
               AIE::TileOp tile, bool wholeChannels = true) {
     if (!isa<air::ChannelGetOp, air::ChannelPutOp>(op))
@@ -8851,33 +9198,37 @@ public:
     Value buf = cast<air::ChannelInterface>(op).getMemref();
     if (!isa_and_present<memref::AllocOp, AIE::BufferOp>(buf.getDefiningOp()))
       return std::nullopt;
-    air::ChannelGetOp get;
-    air::ChannelPutOp put;
+    SmallVector<Operation *> ends;
     for (Operation *user : buf.getUsers()) {
       if (isa<memref::DeallocOp>(user))
         continue;
-      if (auto g = dyn_cast<air::ChannelGetOp>(user);
-          g && !get && g.getMemref() == buf) {
-        get = g;
-        continue;
-      }
-      if (auto p = dyn_cast<air::ChannelPutOp>(user);
-          p && !put && p.getMemref() == buf) {
-        put = p;
+      if (isa<air::ChannelGetOp, air::ChannelPutOp>(user) &&
+          cast<air::ChannelInterface>(user).getMemref() == buf) {
+        if (!llvm::is_contained(ends, user))
+          ends.push_back(user);
         continue;
       }
       if (isa<air::MemcpyInterface>(user))
         return std::nullopt;
     }
-    if (!get || !put || get->getBlock() != put->getBlock() ||
-        !get->isBeforeInBlock(put))
+    if (ends.empty())
       return std::nullopt;
+    Block *block = ends.front()->getBlock();
+    if (llvm::any_of(ends,
+                     [&](Operation *e) { return e->getBlock() != block; }))
+      return std::nullopt;
+    llvm::sort(
+        ends, [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+    if (ends.size() % 2)
+      return std::nullopt;
+    for (auto [i, e] : llvm::enumerate(ends))
+      if (isa<air::ChannelGetOp>(e) != (i % 2 == 0))
+        return std::nullopt;
     // The core's own accesses, and anything made from the buffer, stay within
-    // the hold the relay's locks give it: from the get to the put. The views
-    // of the buffer and the pointers into it are followed; one that leaves
-    // them (stored, made an integer, put in an aggregate, forwarded through
-    // a region) cannot be, and the buffer is then not a relay.
-    Block *block = get->getBlock();
+    // the holds the relay's locks give it: from a get to the following put.
+    // The views of the buffer and the pointers into it are followed; one that
+    // leaves them (stored, made an integer, put in an aggregate, forwarded
+    // through a region) cannot be, and the buffer is then not a relay.
     SetVector<Value> views;
     views.insert(buf);
     for (unsigned i = 0; i < views.size(); i++)
@@ -8896,25 +9247,26 @@ public:
     BufferPointers pointers = collectBufferPointers(views.getArrayRef());
     if (pointers.escapes)
       return std::nullopt;
-    auto inWindow = [&](Operation *user) {
-      if (user == get.getOperation() || user == put.getOperation() ||
-          isa<memref::DeallocOp>(user))
+    auto inHold = [&](Operation *user) {
+      if (llvm::is_contained(ends, user) || isa<memref::DeallocOp>(user))
         return true;
       Operation *at = block->findAncestorOpInBlock(*user);
-      return at && get->isBeforeInBlock(at) && at->isBeforeInBlock(put);
+      if (!at)
+        return false;
+      for (unsigned i = 0; i < ends.size(); i += 2)
+        if (ends[i]->isBeforeInBlock(at) && at->isBeforeInBlock(ends[i + 1]))
+          return true;
+      return false;
     };
     SmallVector<Value> followed(views.begin(), views.end());
     llvm::append_range(followed, pointers.pointers);
     for (Value v : followed)
       for (Operation *user : v.getUsers()) {
-        if (isa<air::MemcpyInterface>(user) && user != get.getOperation() &&
-            user != put.getOperation())
+        if (isa<air::MemcpyInterface>(user) && !llvm::is_contained(ends, user))
           return std::nullopt;
-        if (!inWindow(user))
+        if (!inHold(user))
           return std::nullopt;
       }
-    if (air::getRefeedCount(cast<air::ChannelInterface>(*put)) > 1)
-      return std::nullopt;
     auto onTileDma = [&](Operation *o) {
       for (auto *allocs :
            {&tileDmaAlloc.mm2s_allocs, &tileDmaAlloc.s2mm_allocs})
@@ -8923,19 +9275,39 @@ public:
             return true;
       return false;
     };
-    if (!onTileDma(get) || !onTileDma(put))
-      return std::nullopt;
+    // The gets of one buffer take turns on its locks in program order only if
+    // one DMA channel serves them all, in its BD order; so do the puts.
+    std::optional<AIE::DMAChannel> getChannel, putChannel;
+    for (Operation *e : ends) {
+      bool isPut = isa<air::ChannelPutOp>(e);
+      if (isPut && air::getRefeedCount(cast<air::ChannelInterface>(e)) > 1)
+        return std::nullopt;
+      if (!onTileDma(e))
+        return std::nullopt;
+      auto memcpy = cast<air::MemcpyInterface>(e);
+      auto alloc = tileDmaAlloc.lookupDMAAllocation(tile, memcpy);
+      if (failed(alloc))
+        return std::nullopt;
+      std::optional<AIE::DMAChannel> &seen = isPut ? putChannel : getChannel;
+      AIE::DMAChannel channel = alloc->dma_channel;
+      if (seen && (seen->direction != channel.direction ||
+                   seen->channel != channel.channel))
+        return std::nullopt;
+      seen = channel;
+    }
     if (wholeChannels) {
       auto core = op->getParentOfType<AIE::CoreOp>();
       if (!core)
         return std::nullopt;
+      llvm::SmallSet<StringRef, 2> channels;
+      for (Operation *e : ends)
+        channels.insert(cast<air::ChannelInterface>(e).getChanName());
       bool allRelays = true;
       core->walk([&](Operation *other) {
         auto chan = dyn_cast<air::ChannelInterface>(other);
         if (!chan || !isa<air::ChannelGetOp, air::ChannelPutOp>(other))
           return;
-        if (chan.getChanName() != get.getChanName() &&
-            chan.getChanName() != put.getChanName())
+        if (!channels.contains(chan.getChanName()))
           return;
         if (!findL1Relay(other, tileDmaAlloc, tile, /*wholeChannels=*/false))
           allRelays = false;
@@ -8943,7 +9315,7 @@ public:
       if (!allRelays)
         return std::nullopt;
     }
-    return std::make_pair(get.getOperation(), put.getOperation());
+    return ends;
   }
 
   /// Whether `op` is a channel get and every get on its channel in the same
@@ -9040,8 +9412,11 @@ public:
   /// pairs of their own and are not part of the ring. Returns null, for the
   /// usual release after the get's last use, unless the core's gets on this
   /// DMA channel are one channel, in one block or in blocks that each take the
-  /// channel's buffers whole and in order. Fails, with an error, when the
-  /// lock's credits let the DMA refill a buffer before its last use.
+  /// channel's buffers whole and in order. Within a block, an op that contains
+  /// another block's gets (e.g. an inner loop) splits the block's gets into
+  /// separate groups, each of which must take the buffers whole. Fails, with an
+  /// error, when the lock's credits let the DMA refill a buffer before its last
+  /// use.
   FailureOr<Operation *> findRingReleasePoint(air::MemcpyInterface get,
                                               ArrayRef<Operation *> ringOps,
                                               int64_t slots) {
@@ -9071,18 +9446,55 @@ public:
       llvm::sort(gets, [](air::ChannelGetOp a, air::ChannelGetOp b) {
         return a->isBeforeInBlock(b);
       });
-    SmallVector<air::ChannelGetOp> ring = byBlock.lookup(block);
+    // Split a block's gets at the ops that contain another block's gets on
+    // this channel. Each group starts with the DMA at the head of the chain and
+    // all lock credits returned, so its releases are placed independently. A
+    // release whose fill belongs to the next group only has to follow the
+    // buffer's last use before `end`, the op that starts that next group.
+    struct Group {
+      SmallVector<air::ChannelGetOp> gets;
+      Operation *end = nullptr;
+    };
+    auto groupsOf = [&](Block *b) {
+      SmallVector<Operation *> holders;
+      for (Block *o : llvm::make_first_range(byBlock))
+        if (o != b)
+          if (Operation *h = b->findAncestorOpInBlock(*o->getParentOp()))
+            holders.push_back(h);
+      SmallVector<Group> groups;
+      for (auto g : byBlock.lookup(b)) {
+        if (groups.empty() || llvm::any_of(holders, [&](Operation *h) {
+              return groups.back().gets.back()->isBeforeInBlock(h) &&
+                     h->isBeforeInBlock(g);
+            }))
+          groups.emplace_back();
+        groups.back().gets.push_back(g);
+      }
+      for (Group &grp : groups)
+        for (Operation *h : holders)
+          if (grp.gets.back()->isBeforeInBlock(h) &&
+              (!grp.end || h->isBeforeInBlock(grp.end)))
+            grp.end = h;
+      return groups;
+    };
+    SmallVector<air::ChannelGetOp> ring;
+    Operation *groupEnd = nullptr;
+    for (Group &grp : groupsOf(block))
+      if (llvm::is_contained(grp.gets, self)) {
+        ring = grp.gets;
+        groupEnd = grp.end;
+      }
     int64_t n = ring.size();
     if (n < 2 || slots < 1)
       return nullptr;
-    // Gets in several blocks: each block must take the BD chain whole, in
-    // order, so the DMA is at the chain's start whenever a block begins, and
-    // no block may hold another, whose gets would run in the middle of it.
+    // Gets in several blocks: each group of gets must take the BD chain
+    // whole, in order, so the DMA is at the chain's start whenever a group
+    // begins.
     if (byBlock.size() > 1) {
+      SmallVector<SmallVector<air::ChannelGetOp>> allGroups;
       for (Block *b : llvm::make_first_range(byBlock))
-        for (Block *o : llvm::make_first_range(byBlock))
-          if (b != o && b->findAncestorOpInBlock(*o->getParentOp()))
-            return nullptr;
+        for (Group &grp : groupsOf(b))
+          allGroups.push_back(grp.gets);
       SmallVector<Value> roots, chain;
       for (auto g : ring)
         roots.push_back(air::resolveBufferRoot(g.getMemref()));
@@ -9092,8 +9504,7 @@ public:
         chain.push_back(r);
       }
       auto takesWhole = [&](ArrayRef<Value> unit) {
-        return llvm::all_of(byBlock, [&](auto &entry) {
-          auto &gets = entry.second;
+        return llvm::all_of(allGroups, [&](auto &gets) {
           return gets.size() % unit.size() == 0 &&
                  llvm::all_of(llvm::enumerate(gets), [&](auto ig) {
                    return air::resolveBufferRoot(ig.value().getMemref()) ==
@@ -9176,6 +9587,31 @@ public:
       return last;
     };
 
+    // Whether `holder` touches `buf` before it gets into `buf` from this
+    // channel again, i.e. still reads the contents of this group's get.
+    auto usedBeforeRefill = [&](Operation *holder, Value buf) {
+      const SetVector<Value> &pointers = pointersInto[buf];
+      bool used = false;
+      holder->walk<WalkOrder::PreOrder>([&](Operation *o) {
+        if (auto g = dyn_cast<air::ChannelGetOp>(o))
+          if (g.getChanName() == chan &&
+              air::resolveBufferRoot(g.getMemref()) == buf)
+            return WalkResult::interrupt();
+        if (o == holder || isa<memref::DeallocOp>(o) || air::isPure(o))
+          return WalkResult::advance();
+        if (llvm::any_of(o->getOperands(), [&](Value v) {
+              return (isa<BaseMemRefType>(v.getType()) &&
+                      air::resolveBufferRoot(v) == buf) ||
+                     pointers.contains(v);
+            })) {
+          used = true;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      return used;
+    };
+
     Operation *pos = ring.front();
     for (int64_t k = 0; k <= idx; k++) {
       int64_t m = slots + k;
@@ -9185,7 +9621,11 @@ public:
           continue;
         if (q >= n)
           return unsafe(); // more credits than buffers in the ring
-        Operation *next = m < n ? ring[m].getOperation() : nullptr;
+        Operation *next = m < n ? ring[m].getOperation() : groupEnd;
+        // The refill comes inside the op that ends the group; if that op
+        // still uses the buffer before refilling it, keep the usual release.
+        if (m >= n && groupEnd && usedBeforeRefill(groupEnd, buf))
+          return nullptr;
         Operation *use = lastUse(ring[q], next, buf);
         Operation *bound = use ? use : ring[q].getOperation();
         if (pos->isBeforeInBlock(bound))
@@ -9221,9 +9661,10 @@ public:
     // getLockForDMA in generateDmaBdProgram.
     //
     // An L1 buffer the core only relays (a get fills it, a later put sends
-    // it, nothing else here touches it) is chained through three locks: the
-    // S2MM takes "empty" and gives "full", the core takes "full" at the get
-    // and gives "ready" at the put, the MM2S takes "ready" and gives "empty".
+    // it, nothing else here touches it; possibly several times in a row) is
+    // chained through three locks: the S2MM takes "empty" and gives "full",
+    // the core takes "full" at a get and gives "ready" at the following put,
+    // the MM2S takes "ready" and gives "empty".
     // So the S2MM refills the buffer only after the MM2S has sent it. With a
     // lock pair per direction, the core would give the S2MM's lock back at
     // the put, before the MM2S has read the buffer. The DMA BDs pick up the
@@ -9235,22 +9676,22 @@ public:
       std::string name = bufferOp->getSymName()->str();
       std::string empty = name + "_prod_lock", full = name + "_cons_lock",
                   ready = name + "_send_lock";
-      if (!relay->first->hasAttr("air.shared_prod_lock")) {
+      if (!relay->front()->hasAttr("air.shared_prod_lock")) {
         air::allocateLockOp(device, tile, /*init=*/1, -1,
                             StringAttr::get(ctx, empty));
         air::allocateLockOp(device, tile, /*init=*/0, -1,
                             StringAttr::get(ctx, full));
         air::allocateLockOp(device, tile, /*init=*/0, -1,
                             StringAttr::get(ctx, ready));
-        for (auto [op, cons] : {std::make_pair(relay->first, full),
-                                std::make_pair(relay->second, ready)}) {
+        for (Operation *op : *relay) {
           op->setAttr("air.shared_prod_lock",
                       FlatSymbolRefAttr::get(ctx, empty));
           op->setAttr("air.shared_cons_lock",
-                      FlatSymbolRefAttr::get(ctx, cons));
+                      FlatSymbolRefAttr::get(
+                          ctx, isa<air::ChannelGetOp>(op) ? full : ready));
         }
       }
-      bool isGet = memcpyOpIf.getOperation() == relay->first;
+      bool isGet = isa<air::ChannelGetOp>(memcpyOpIf.getOperation());
       auto lock =
           air::lookupBySymName<AIE::LockOp>(device, isGet ? full : ready);
       if (isGet)
@@ -9533,6 +9974,71 @@ public:
           dmaAlloc.heldLockBuffers.insert(entry.first);
       }
     }
+    // A memtile buffer moved by several transfers on both sides, in phases
+    // (air::getPhasedTransfers): a ring of locks per slot, lock p of a slot
+    // handing it from phase p to phase p + 1. None of the lock pairs below
+    // orders such a buffer's transfers: a pair links one transfer on each side.
+    struct PhasedBuffer {
+      air::PhasedTransfers transfers;
+      SmallVector<SmallVector<AIE::LockOp>> locks; // [phase][slot]
+    };
+    llvm::MapVector<Operation *, PhasedBuffer> phasedBuffers;
+    llvm::DenseMap<Operation *, Operation *> phasedBufferOf;
+    if constexpr (std::is_same_v<dmaAllocatorTy, air::MemTileDMAAllocator>) {
+      if (targetModel.hasProperty(AIE::AIETargetModel::UsesSemaphoreLocks)) {
+        auto device = tile->template getParentOfType<AIE::DeviceOp>();
+        for (auto &entry : dma_memcpys) {
+          for (Operation *op : entry.second) {
+            auto memcpyOp = cast<air::MemcpyInterface>(op);
+            auto buf = dmaAlloc.getBuffer(BufferId, nullptr, memcpyOp);
+            if (failed(buf))
+              continue;
+            Operation *bufOp = buf.value().getOperation();
+            if (!phasedBuffers.contains(bufOp)) {
+              Value m = entry.first.first == AIE::DMAChannelDir::MM2S
+                            ? memcpyOp.getSrcMemref()
+                            : memcpyOp.getDstMemref();
+              auto phased = air::getPhasedTransfers(m);
+              if (!phased)
+                continue;
+              phasedBuffers.insert({bufOp, PhasedBuffer{*phased, {}}});
+            }
+            if (phasedBuffers[bufOp].transfers.phaseSlot.contains(op))
+              phasedBufferOf[op] = bufOp;
+          }
+        }
+        // Each transfer a DMA channel of its own: a channel's transfers fold
+        // into repeats of one BD, which cannot keep their phases apart.
+        llvm::DenseSet<Operation *> declined;
+        for (auto &entry : dma_memcpys) {
+          llvm::DenseSet<Operation *> onChannel;
+          for (Operation *op : entry.second)
+            if (auto it = phasedBufferOf.find(op); it != phasedBufferOf.end())
+              if (!onChannel.insert(it->second).second)
+                declined.insert(it->second);
+        }
+        for (auto &[bufOp, pb] : phasedBuffers) {
+          if (declined.contains(bufOp))
+            continue;
+          // the last phase's locks start free: the first phase goes first
+          int64_t k = pb.transfers.numPhases;
+          for (int64_t p = 0; p < k; p++) {
+            pb.locks.emplace_back();
+            for (int64_t t = 0; t < pb.transfers.numSlots; t++)
+              pb.locks.back().push_back(
+                  air::allocateLockOp(device, tile, p == k - 1 ? 1 : 0));
+          }
+        }
+        phasedBuffers.remove_if(
+            [&](auto &entry) { return declined.contains(entry.first); });
+        for (auto it = phasedBufferOf.begin(); it != phasedBufferOf.end();)
+          if (!phasedBuffers.contains(it->second))
+            phasedBufferOf.erase(it++);
+          else
+            ++it;
+      }
+    }
+
     auto holdsLocks = [&](AIE::DMAChannelDir dir, Operation *op) {
       if (heldLockSide.empty())
         return false;
@@ -9785,7 +10291,7 @@ public:
                   "beside other transfers on its DMA channel; the core's "
                   "releases cannot follow the order of the circular BD chain");
       }
-      if (!infiniteBDLoopMode)
+      if (!infiniteBDLoopMode && !hostChainOf(memcpy_ops))
         for (auto &[rep, task_ops] : repeat_counts)
           if (rep == air::kRunTimeRepeatCount)
             return task_ops.front()->emitOpError(
@@ -9845,6 +10351,116 @@ public:
         repeat_counts.assign(1, all);
       }
 
+      // A host chain (air.host_chain, see AIRDmaToChannel): the transfers of
+      // the channel have run-time lengths, so the host writes the chain and
+      // starts it in every dispatch. The chain is built as a circular one and
+      // later moved into a template (moveHostChainsToTemplates), finite: it
+      // runs as many times per dispatch as its transfers run.
+      bool hostChain = hostChainOf(memcpy_ops);
+      // A host chain's fill waits for the reads of the fill before it, counts
+      // fixed in its BDs: a buffer read a run-time number of times between two
+      // fills (a run-time loop of reads only) has no such count.
+      if (hostChain && dir == AIE::DMAChannelDir::S2MM)
+        for (Operation *op : memcpy_ops) {
+          Value buf = cast<air::MemcpyInterface>(op).getDstMemref();
+          if (!buf)
+            continue;
+          for (Operation *user : buf.getUsers()) {
+            auto reader = dyn_cast<air::MemcpyInterface>(user);
+            if (!reader || reader.getSrcMemref() != buf)
+              continue;
+            for (Operation *p = user->getParentOp();
+                 p && !isa<AIE::DeviceOp, func::FuncOp>(p);
+                 p = p->getParentOp()) {
+              auto loop = dyn_cast<scf::ForOp>(p);
+              if (!loop || air::getStaticScfForTripCountAsInt(loop))
+                continue;
+              bool fills = loop->walk([&](air::MemcpyInterface m) {
+                                 return m.getDstMemref() == buf
+                                            ? WalkResult::interrupt()
+                                            : WalkResult::advance();
+                               })
+                               .wasInterrupted();
+              if (!fills)
+                return user->emitOpError(
+                    "reads a buffer of a host chain a run-time number of "
+                    "times between two of its fills; the fills' lock counts "
+                    "are fixed in their descriptors");
+            }
+          }
+        }
+      // A host chain whose fills wait for different numbers of reads (a
+      // staggered buffer's first, repeated and last fills): one task per loop
+      // nest around its transfers, in program order, each repeated as often
+      // as its loops run -- the repeated fills one task of a run-time repeat
+      // count between the others.
+      if (hostChain && dir == AIE::DMAChannelDir::S2MM &&
+          llvm::any_of(memcpy_ops, [](Operation *op) {
+            auto mc = cast<air::MemcpyInterface>(op);
+            return mc.getDstMemref() &&
+                   air::getFillLockCounts(mc.getDstMemref()).has_value();
+          })) {
+        llvm::SetVector<Operation *> mine(memcpy_ops.begin(), memcpy_ops.end());
+        SmallVector<Operation *> ordered;
+        Operation *first = memcpy_ops.front();
+        first->getParentOfType<AIE::DeviceOp>().walk([&](Operation *o) {
+          if (mine.contains(o))
+            ordered.push_back(o);
+        });
+        auto loopsOf = [](Operation *op) {
+          SmallVector<Operation *> loops;
+          for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+            if (isa<scf::ForOp, affine::AffineForOp>(p))
+              loops.push_back(p);
+          return loops;
+        };
+        repeat_counts.clear();
+        SmallVector<Operation *> groupLoops;
+        for (Operation *op : ordered) {
+          auto loops = loopsOf(op);
+          if (repeat_counts.empty() || loops != groupLoops) {
+            repeat_counts.push_back({0, llvm::SetVector<Operation *>()});
+            groupLoops = loops;
+          }
+          repeat_counts.back().second.insert(op);
+        }
+        infiniteBDLoopMode = false;
+        // (every task is queued at the start of the dispatch)
+        if (maxTasks && repeat_counts.size() > maxTasks)
+          return memcpy_ops.front()->emitOpError("is a host chain of fills in ")
+                 << repeat_counts.size()
+                 << " loop nests, one DMA task each; that takes more than the "
+                 << maxTasks << " tasks the channel can hold";
+      }
+      if (hostChain) {
+        if (!llvm::all_of(memcpy_ops, [](Operation *op) {
+              return op->hasAttr("air.host_chain");
+            }))
+          return memcpy_ops.front()->emitOpError(
+              "has a run-time size in a loop: its DMA channel is a chain the "
+              "host writes every dispatch, and every transfer on the channel "
+              "must have one");
+      }
+      // A host chain of several tasks (a loop with a run-time trip count
+      // between others): each transfer belongs to the task that chains it, or
+      // one equivalent to it.
+      llvm::DenseMap<Operation *, unsigned> ownerTask;
+      if (hostChain)
+        for (Operation *op : memcpy_ops) {
+          for (auto [i, rc] : llvm::enumerate(repeat_counts))
+            if (!ownerTask.count(op) && rc.second.contains(op))
+              ownerTask[op] = i;
+          for (auto [i, rc] : llvm::enumerate(repeat_counts))
+            if (!ownerTask.count(op) &&
+                llvm::any_of(rc.second, [&](Operation *u) {
+                  return air::memcpyIMappedToEquivalentBDs(op, u);
+                }))
+              ownerTask[op] = i;
+          if (!ownerTask.count(op))
+            return op->emitOpError(
+                "has a run-time size but no task of its channel chains it");
+        }
+
       unsigned taskId = 0;
       // For every BD task
       for (auto &[rep, task_ops] : repeat_counts) {
@@ -9862,18 +10478,32 @@ public:
         // over the same buffers in each of its loops: the unit)
         if (rerunChains && infiniteBDLoopMode && !unrolledChain)
           bd_ops = air::getCircularChainUnit(bd_ops);
+        // (a host chain of copies of a unit: the unit, its repeat count the
+        // copies -- the host writes every BD of it in every dispatch)
+        // (the chain before, to map each transfer to its slot of the unit)
+        SmallVector<Operation *> hostChainFull(bd_ops.begin(), bd_ops.end());
+        if (hostChain)
+          bd_ops = air::getCircularChainUnit(bd_ops);
         // (a circular chain of copies of a unit, each a stride on: the unit,
         // its BDs iterating)
         std::optional<IteratingChain> iterating;
         if constexpr (std::is_same_v<bufferOpTy, AIE::BufferOp>)
           if (infiniteBDLoopMode)
             iterating = foldIteratingChain(bd_ops);
+        // (and so are the transfers of a phased buffer, each with its locks)
+        if (iterating && llvm::any_of(bd_ops, [&](Operation *op) {
+              return phasedBufferOf.contains(op);
+            }))
+          iterating.reset();
         // (fills with counts of their own are BDs of their own)
         if (iterating && llvm::any_of(bd_ops, [](Operation *op) {
               auto mc = cast<air::MemcpyInterface>(op);
               return mc.getDstMemref() &&
                      air::getFillLockCounts(mc.getDstMemref()).has_value();
             }))
+          iterating.reset();
+        // (a host chain keeps one BD per transfer: the host sets each length)
+        if (hostChain)
           iterating.reset();
         // (only an iteration the target encodes: else the chain as it is)
         if (iterating) {
@@ -9987,6 +10617,70 @@ public:
             memcpyOp->emitOpError("failed to get buffer.");
             return failure();
           }
+          if (auto it = phasedBufferOf.find(memcpyOp.getOperation());
+              it != phasedBufferOf.end()) {
+            // Waits for the previous phase to be done with its slot, or with
+            // every slot (a lock-only BD for each other one first), and hands
+            // it on to the next phase likewise.
+            PhasedBuffer &pb = phasedBuffers[it->second];
+            auto [phase, slot] =
+                pb.transfers.phaseSlot.lookup(memcpyOp.getOperation());
+            int64_t k = pb.transfers.numPhases;
+            auto &waitOn = pb.locks[(phase + k - 1) % k];
+            auto &handTo = pb.locks[phase];
+            int64_t own = slot < 0 ? 0 : slot;
+            SmallVector<int64_t> others;
+            if (slot < 0)
+              for (int64_t t = 1; t < pb.transfers.numSlots; t++)
+                others.push_back(t);
+            SmallVector<AIE::DMABDOp> lockOnly;
+            auto lockOnlyBd = [&](AIE::LockOp lock, bool acquire) {
+              OpBuilder lb(bd->getTerminator());
+              auto acq = AIE::UseLockOp::create(
+                  lb, loc, lock, AIE::LockAction::AcquireGreaterEqual, 1);
+              if (!acquire)
+                acq.setAcqEnAttr(lb.getBoolAttr(false));
+              lockOnly.push_back(AIE::DMABDOp::create(lb, loc, bufferOp.value(),
+                                                      /*offset=*/0, /*len=*/0));
+              AIE::UseLockOp::create(lb, loc, lock, AIE::LockAction::Release,
+                                     acquire ? 0 : 1);
+            };
+            auto nextBd = [&]() {
+              auto next = cast<AIE::NextBDOp>(bd->getTerminator());
+              Block *blk = new Block();
+              blk->insertBefore(end_bb);
+              auto nb = OpBuilder::atBlockEnd(blk);
+              AIE::NextBDOp::create(nb, loc, next.getDest());
+              next->setSuccessor(blk, 0);
+              bd = blk;
+            };
+            for (int64_t t : others) {
+              lockOnlyBd(waitOn[t], /*acquire=*/true);
+              nextBd();
+            }
+            // generateDmaBd's (first, second): MM2S acquires first, S2MM
+            // second
+            auto pair = dir == AIE::DMAChannelDir::MM2S
+                            ? std::make_pair(waitOn[own], handTo[own])
+                            : std::make_pair(handTo[own], waitOn[own]);
+            auto newBD = generateDmaBd<bufferOpTy>(
+                loc, dir, pair, tile, targetModel, bd, memcpyOp,
+                bufferOp.value(), chan, lockRaceConditionFixV2,
+                /*lockCount=*/1);
+            if (failed(newBD))
+              return bufferOp.value()->emitOpError(
+                  "failed to generate dma bd.");
+            auto task =
+                IntegerAttr::get(IntegerType::get(b.getContext(), 32), taskId);
+            newBD.value()->setAttr("task_id", task);
+            for (int64_t t : others) {
+              nextBd();
+              lockOnlyBd(handTo[t], /*acquire=*/false);
+            }
+            for (AIE::DMABDOp lockBd : lockOnly)
+              lockBd->setAttr("task_id", task);
+            continue;
+          }
           auto locks = dmaAlloc.getLockForDMA(
               memcpyOp, tile, bufferOp.value().getOperation(),
               lockRaceConditionFix, lockRaceConditionFixV2);
@@ -10086,6 +10780,8 @@ public:
           newBD.value()->setAttr(
               "task_id",
               IntegerAttr::get(IntegerType::get(b.getContext(), 32), taskId));
+          if (auto id = memcpyOp->getAttr("air.host_chain"))
+            newBD.value()->setAttr("air.host_chain", id);
           if (iterating && iterating->strides[i] > 0) {
             newBD.value().setIterationAttr(AIE::BDIterationAttr::get(
                 b.getContext(), iterating->size, iterating->strides[i], 0));
@@ -10177,6 +10873,130 @@ public:
               first_bd, channel_head->getTerminator()->getSuccessor(1));
           channel_head->getTerminator()->setSuccessor(start_bb, 1);
           channel_head = start_bb;
+        }
+        if (hostChain) {
+          // Runs of the task per dispatch: the runs per dispatch of its
+          // transfers (the trip counts of the loops around each) over its
+          // BDs. A transfer folded into an equivalent one's BD (the same
+          // buffer and pattern) is run by that BD; the host checks it has the
+          // same length (air.host_chain_aliases). With a loop of a run-time
+          // trip count around them, the host computes the runs from the
+          // transfers' issues (their counts): those folded into the first BD
+          // (air.host_chain_runs_from), over its copies in the task.
+          auto idOf = [](Operation *op) {
+            return op->getAttrOfType<IntegerAttr>("air.host_chain").getInt();
+          };
+          // Which transfers run a run-time number of times: those whose issue
+          // carries a count (AIRDmaToChannel), from the loops of their segment.
+          llvm::DenseSet<int64_t> counted;
+          if (auto dev = startOp->getParentOfType<AIE::DeviceOp>())
+            dev.walk([&](air::ChannelIssueOp issue) {
+              if (issue.getCount())
+                counted.insert(issue.getIssueId());
+            });
+          int64_t total = 0;
+          bool dynamic = false;
+          llvm::DenseMap<Operation *, int64_t> runsOfBD;
+          llvm::DenseMap<Operation *, SmallVector<SmallVector<Operation *>>>
+              loopsOfBD;
+          // (per BD: the transfers in loops of run-time trip counts, and the
+          // runs of those in static loops only)
+          llvm::DenseMap<Operation *, SmallVector<int64_t>> idsOfBD;
+          llvm::DenseMap<Operation *, int64_t> staticRunsOfBD;
+          SmallVector<int64_t> aliases;
+          for (Operation *op : memcpy_ops) {
+            if (ownerTask.lookup(op) != taskId)
+              continue;
+            int64_t runs = 1;
+            bool opDynamic = false;
+            SmallVector<Operation *> loops;
+            for (Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+              if (isa<AIE::DeviceOp, func::FuncOp, ModuleOp>(p))
+                break;
+              std::optional<int64_t> trips;
+              if (auto f = dyn_cast<scf::ForOp>(p))
+                trips = air::getStaticScfForTripCountAsInt(f);
+              else if (auto f = dyn_cast<affine::AffineForOp>(p))
+                trips = air::getStaticAffineForTripCountAsInt(f);
+              else
+                continue;
+              loops.push_back(p);
+              if (trips)
+                runs *= *trips;
+            }
+            if (counted.contains(idOf(op))) {
+              opDynamic = dynamic = true;
+            }
+            // Its slot in the unit, by its position in the chain the unit
+            // repeats; a transfer folded into an equivalent one before (not
+            // in that chain), the first equivalent slot.
+            Operation *bd = nullptr;
+            if (const auto *it = llvm::find(hostChainFull, op);
+                it != hostChainFull.end())
+              bd = bd_ops[(it - hostChainFull.begin()) % bd_ops.size()];
+            for (Operation *u : bd_ops)
+              if (!bd && air::memcpyIMappedToEquivalentBDs(op, u))
+                bd = u;
+            if (!bd)
+              return op->emitOpError(
+                  "has a run-time size but no BD in its channel's chain");
+            if (bd != op)
+              aliases.append({idOf(op), idOf(bd)});
+            runsOfBD[bd] += runs;
+            loopsOfBD[bd].push_back(loops);
+            // (copies of one transfer a pass unrolled share its issue, whose
+            // count is the runs of all of them)
+            if (!opDynamic)
+              staticRunsOfBD[bd] += runs;
+            else if (!llvm::is_contained(idsOfBD[bd], idOf(op)))
+              idsOfBD[bd].push_back(idOf(op));
+            total += runs;
+          }
+          if (dynamic) {
+            // Every BD must run as often: the transfers folded into each sit
+            // in loops of the same trip counts (the same loops, or the same
+            // positions in loops the BDs share).
+            auto key = [&](Operation *u) {
+              SmallVector<SmallVector<Operation *>> k = loopsOfBD[u];
+              llvm::sort(k);
+              return k;
+            };
+            auto k0 = key(bd_ops.front());
+            for (Operation *u : bd_ops)
+              if (key(u) != k0)
+                return u->emitOpError(
+                    "is a BD of a host chain in loops with run-time trip "
+                    "counts that do not run it as often as the chain's first "
+                    "BD");
+            startOp->setAttr("air.host_chain_runs_from",
+                             DenseI64ArrayAttr::get(startOp->getContext(),
+                                                    idsOfBD[bd_ops.front()]));
+            startOp->setAttr(
+                "air.host_chain_runs_static",
+                IntegerAttr::get(IntegerType::get(startOp->getContext(), 32),
+                                 staticRunsOfBD.lookup(bd_ops.front())));
+            startOp->setAttr(
+                "air.host_chain_runs_div",
+                IntegerAttr::get(IntegerType::get(startOp->getContext(), 32),
+                                 llvm::count(bd_ops, bd_ops.front())));
+          } else {
+            int64_t cycles = total / static_cast<int64_t>(bd_ops.size());
+            for (Operation *u : bd_ops)
+              if (runsOfBD.lookup(u) != cycles * llvm::count(bd_ops, u))
+                return u->emitOpError("runs ")
+                       << runsOfBD.lookup(u)
+                       << " times per dispatch with the transfers folded into "
+                          "its BD, not as often as its host chain runs ("
+                       << cycles << " times)";
+            startOp->setAttr(
+                "air.host_chain_runs",
+                IntegerAttr::get(IntegerType::get(startOp->getContext(), 32),
+                                 cycles));
+          }
+          if (!aliases.empty())
+            startOp->setAttr(
+                "air.host_chain_aliases",
+                DenseI64ArrayAttr::get(startOp->getContext(), aliases));
         }
         taskId++;
       }
@@ -12206,6 +13026,10 @@ public:
       for (Operation *user : dma.getTile().getUsers()) {
         if (isa<AIE::MemTileDMAOp, AIE::BufferOp, AIE::LockOp>(user))
           continue;
+        // (a host chain's template: counted below, on its own channel)
+        if (isa<AIEX::DMAConfigureTaskOp>(user) &&
+            user->hasAttr("air.host_chain"))
+          continue;
         if (auto flow = dyn_cast<AIE::FlowOp>(user)) {
           flows.push_back(flow);
           continue;
@@ -12245,6 +13069,18 @@ public:
             bdCount(start);
         taken.insert({start.getChannelDir(), start.getChannelIndex()});
       });
+      // A host chain's template (moveHostChainsToTemplates) is the channel's
+      // BD program: its BDs draw from the channel's pool, and it stays.
+      dma->getParentOfType<AIE::DeviceOp>().walk(
+          [&](AIEX::DMAConfigureTaskOp task) {
+            if (!task->hasAttr("air.host_chain") ||
+                task.getTile() != dma.getTile())
+              return;
+            unsigned n = 0;
+            task.walk([&](AIE::DMABDOp) { n++; });
+            used[poolOf(task.getChannel(), task.getDirection())] += n;
+            taken.insert({task.getDirection(), task.getChannel()});
+          });
       // A flow on an index nothing starts still holds that port.
       for (AIE::FlowOp flow : flows) {
         if (flow.getSource() == dma.getTile() &&

@@ -67,15 +67,76 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 ]
 
 EPS = 1e-5
+# ext=True's lanes of partial sums per row
+VL = 32
+
+
+class _RowsScratch:
+    """ext=True's working buffers: per row, its per-lane sums, their total,
+    and its mean and then rstd as bf16."""
+
+    def __init__(self, scope, rows):
+        def buf(n, dtype, lanes):
+            return air.alloc([n], dtype, scope=scope, vector=lanes)
+
+        self.s = buf(VL * rows, f32, VL)
+        self.h = buf(16 * rows, f32, 16)
+        self.m = buf(VL * rows, bf16, VL)
+
+
+def _row_total(sc, r):
+    """sc.h[16 r] = the sum of row r's lane sums: the halves, then a tree."""
+    h = sc.h[16 * r : 16 * r + 16]
+    h[...] = sc.s[VL * r : VL * r + 16] + sc.s[VL * r + 16 : VL * r + VL]
+    sc.h[16 * r : 16 * r + 1] = ops.reduce_add(h)
+
+
+def _ln_rows(x, param, y, sc, rows, n):
+    """y = the LayerNorm of x's rows, with VL-lane f32 sums taken column
+    block by column block: mean and rstd are rounded to bf16, x - mean is
+    bf16 (parked in y) and its squares are rounded to bf16 before they are
+    summed, and y = bf16(bf16((x - mean) rstd) w + b)."""
+    for r in range(rows):
+        sc.s[VL * r : VL * r + VL] = 0.0
+    for c in air.sequential(0, n, VL):
+        for r in range(rows):
+            s = sc.s[VL * r : VL * r + VL]
+            s[...] = s + ops.cast(x[r, c : c + VL], f32)
+    for r in range(rows):
+        _row_total(sc, r)
+        sc.m[VL * r : VL * r + VL] = ops.cast(
+            sc.h[16 * r : 16 * r + 1] * (1.0 / n), bf16
+        )
+        sc.s[VL * r : VL * r + VL] = 0.0
+        y[r, :] = x[r, :] - sc.m[VL * r : VL * r + 1]
+    for c in air.sequential(0, n, VL):
+        for r in range(rows):
+            d = y[r, c : c + VL]
+            s = sc.s[VL * r : VL * r + VL]
+            s[...] = s + ops.cast(d * d, f32)
+    for r in range(rows):
+        _row_total(sc, r)
+        h = sc.h[16 * r : 16 * r + 1]
+        h[...] = ops.rsqrt(h * (1.0 / n) + EPS)
+        sc.m[VL * r : VL * r + VL] = ops.cast(h, bf16)
+    for r in range(rows):
+        t = y[r, :] * sc.m[VL * r : VL * r + 1]
+        y[r, :] = ops.cast(
+            ops.fma(
+                ops.cast(t, f32),
+                ops.cast(param[0:n], f32),
+                ops.cast(param[n : 2 * n], f32),
+            ),
+            bf16,
+        )
 
 
 def build_launch(M, N, dtype=bf16, vector=16, herd_x=1, ext=False, rows=4):
     """The launch; `build_module` wraps this and returns the module.
 
-    ext=True normalizes ``rows`` rows per DMA with the C++ kernel ln_rows_bf16
-    (layer_norm_rows.cc, ~1.6x faster than the loop below, same accuracy) instead
-    of one row per iteration in the DSL. The kernel object must be compiled with
-    the same N and ``rows`` and linked (compile_layer_norm_rows).
+    ext=True normalizes ``rows`` rows per DMA with _ln_rows (~1.6x faster than
+    the loop below, same accuracy, its cores rounding toward -inf) instead of
+    one row per iteration.
     """
     if vector and N % vector:
         raise ValueError(f"N ({N}) must be divisible by the vector width ({vector})")
@@ -93,8 +154,6 @@ def build_launch(M, N, dtype=bf16, vector=16, herd_x=1, ext=False, rows=4):
                 f"ext=True needs the rows per tile ({rows_per_tile}) divisible by "
                 f"rows ({rows})"
             )
-        ln_rows = air.extern("ln_rows_bf16", link_with="layer_norm_rows.o")
-
     X = air.tensor([M, N], dtype)
     # weight || bias, one DMA rather than two.
     PARAM = air.tensor([2 * N], dtype)
@@ -108,7 +167,7 @@ def build_launch(M, N, dtype=bf16, vector=16, herd_x=1, ext=False, rows=4):
                 [range(herd_x)],
                 name="herd_0",
                 shape=(herd_x,),
-                **({"link_with": "layer_norm_rows.o"} if ext else {}),
+                **({"rounding_mode": "downward"} if ext else {}),
             ) as herd:
 
                 @herd.body
@@ -117,11 +176,12 @@ def build_launch(M, N, dtype=bf16, vector=16, herd_x=1, ext=False, rows=4):
                         rowb = air.alloc([rows, N], dtype, scope=herd.private())
                         outb = air.alloc([rows, N], dtype, scope=herd.private())
                         param = air.alloc([2 * N], dtype, scope=herd.private())
+                        sc = _RowsScratch(herd.private(), rows)
                         ops.load(param, PARAM[:])
                         for it in air.sequential(0, rows_per_tile, rows):
                             r = it + tx * rows_per_tile
                             ops.load(rowb, X[r : r + rows, :])
-                            ln_rows(rowb, param, outb)
+                            _ln_rows(rowb, param, outb, sc, rows, N)
                             ops.store(outb, Y[r : r + rows, :])
                         return
 
@@ -229,8 +289,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--ext",
         action="store_true",
-        help="Use the C++ row kernel (layer_norm_rows.cc) instead of the DSL loop; "
-        "compiles layer_norm_rows.o into the current directory",
+        help="Normalize --rows rows per DMA with the multi-row kernel instead of "
+        "the one-row loop",
     )
     parser.add_argument(
         "--rows",
@@ -257,13 +317,6 @@ if __name__ == "__main__":
     M, N = args.M, args.N
     herd_x = args.herd_x
     print(f"LayerNorm (affine): M={M}, N={N}, herd=[{herd_x},1]")
-
-    if args.ext:
-        from air_examples.llms.shared.infra.external_kernels import (
-            compile_layer_norm_rows,
-        )
-
-        compile_layer_norm_rows(N, args.rows)
 
     mlir_module = build_module(
         M,

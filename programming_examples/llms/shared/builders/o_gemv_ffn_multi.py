@@ -95,14 +95,6 @@ _STAGE2_M_INPUT = 4
 _STAGE2_HERD_COLS = 8
 _STAGE2_N_CASCADE = 4
 
-# Symbols defined in mv_bf16.o, shared by stages 1 and 3. Excluded from
-# per-launch prefix renaming so both call sites resolve the same symbol.
-_EXTERNS = {
-    "@zero_vectorized_bf16",
-    "@matvec_vectorized_bf16",
-    "@partial_plus_r_bf16",
-}
-
 
 def build_o_gemv_ffn_module(emb_dim=2048, hidden_dim=8192):
     """Build the three-launch o_gemv_ffn module.
@@ -163,15 +155,13 @@ def build_o_gemv_ffn_module(emb_dim=2048, hidden_dim=8192):
             "s1",
             {0: 0, 1: 1, 2: 3},
             arg_aliases={3: "%arg6_row0"},
-            extern_syms=_EXTERNS,
         ),
-        KernelSlice(str(stage2), "s2", {0: 7, 1: 6, 2: 11}, extern_syms=_EXTERNS),
+        KernelSlice(str(stage2), "s2", {0: 7, 1: 6, 2: 11}),
         KernelSlice(
             str(stage3),
             "s3",
             {0: 12, 1: 11, 3: 14},
             arg_aliases={2: "%arg6_row0"},
-            extern_syms=_EXTERNS,
         ),
     ]
     # args 2,4,5,8,9,10,13 are placeholders not wired to any launch; they keep

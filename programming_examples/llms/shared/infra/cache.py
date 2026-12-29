@@ -3,10 +3,12 @@
 
 """Kernel compilation cache, profiling, and air_project utilities."""
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 import weakref
 from collections import OrderedDict
@@ -52,6 +54,77 @@ def _wait_for_run(run, xrt, poll_s=50e-6):
         raise RuntimeError(f"NPU kernel run did not complete: {state}")
 
 
+NPU_LOCK = "/tmp/npu.lock"
+
+
+# this process's threads, one at a time on the device (npu_lock)
+_thread_lock = threading.RLock()
+# the descriptor of NPU_LOCK this process was last found to hold it through
+_held_fd = None
+
+
+def _held_here(path):
+    """Whether this process holds a flock on `path`: one of its descriptors of the file shows the lock in its
+    fdinfo (the last one found is checked first)."""
+    global _held_fd
+
+    def holds(fd):
+        try:
+            if os.readlink(f"/proc/self/fd/{fd}") != path:
+                return False
+            with open(f"/proc/self/fdinfo/{fd}") as f:
+                return any(" FLOCK " in line for line in f if line.startswith("lock:"))
+        except OSError:
+            return False
+
+    if _held_fd is not None and holds(_held_fd):
+        return True
+    _held_fd = next((fd for fd in os.listdir("/proc/self/fd") if holds(fd)), None)
+    return _held_fd is not None
+
+
+@contextlib.contextmanager
+def npu_lock():
+    """The device lock (NPU_LOCK), unless this process holds it already: many examples hold it from their first
+    context to their last dispatch, and a second lock of the file in the same process would wait for the first
+    (flock locks belong to the open file, not to the process)."""
+    import filelock
+
+    with (
+        _thread_lock
+    ):  # the threads of this process one at a time, whoever holds the file
+        lock = filelock.FileLock(NPU_LOCK)
+        try:
+            lock.acquire(timeout=0)
+        except filelock.Timeout:
+            if _held_here(NPU_LOCK):
+                yield
+                return
+            lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+
+
+def bfp16_sources_digest():
+    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16 and the
+    bfp16 GEMM generator)."""
+    from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
+
+    llms = Path(__file__).resolve().parents[2]
+    h = hashlib.sha256()
+    for d in (
+        llms / "shared/builders",
+        llms / "shared/kernels_bfp16",
+        Path(bg.__file__).parent,
+    ):
+        for p in sorted(d.rglob("*")):
+            if p.is_file() and p.suffix in (".py", ".cc", ".h", ".s"):
+                h.update(p.name.encode() + p.read_bytes())
+    return h.hexdigest()
+
+
 def prepare_air_project():
     """Clean and prepare the air_project/ directory for a fresh compilation.
 
@@ -74,15 +147,11 @@ def prepare_air_project():
 
     # Copy compiled .o files to air_project/ for aiecc to find. Must include
     # every external symbol referenced by `link_with` in the kernel modules:
-    # - mv.o            : K=2048 GEMVs (rms_gemv_rope, o_gemv_ffn, lm_head_gemv)
-    # - mv_bf16.o       : 2-tile matvec+add (o_gemv_ffn stages 1 and 3)
     # - attn.o          : flash attention (prefill, when --cpu-attn=False)
     # - attn_npu2.o     : flash attention NPU2 variant alias
     obj_names = [
         "attn.o",
         "attn_npu2.o",
-        "mv.o",
-        "mv_bf16.o",
         "attn_decode_npu2.o",
         # external GEMM microkernel variants (prefill o_ffn / rms_gemms_rope):
         # bare mm.o (legacy f32-out / single-variant) + suffixed _m32 (drain,
@@ -409,6 +478,11 @@ class KernelCache:
         """Release this cache's buffers and contexts, retaining compiled artifacts."""
         self._cached_bos.clear()
         self._shared_bos.clear()
+        self.unload()
+
+    def unload(self):
+        """Release this cache's hardware contexts; its buffers stay, and its next call of a kernel reloads it
+        without rewriting the kernel's static inputs."""
         for name, backend in list(self._loaded.items()):
             backend.unload()
             KernelCache._contexts.pop((self._uid, name), None)
@@ -474,6 +548,12 @@ class KernelCache:
             digest.update(f.name.encode())
             digest.update(f.read_bytes())
         ids["kernel_registry"] = digest.hexdigest()[:16]
+        # The bfp16 kernels' builders and generator lay out the args the host packs (flash attention's q head
+        # order, for one): an ELF of other sources takes them in another layout without failing.
+        try:
+            ids["bfp16_sources"] = bfp16_sources_digest()[:16]
+        except Exception as e:
+            ids["bfp16_sources"] = f"?({type(e).__name__})"
         return ids
 
     def _save_manifest(self):
@@ -604,7 +684,6 @@ class KernelCache:
 
     def _load_backend(self, name, backend_kwargs):
         """Open a hardware context for `name`, evicting others if need be."""
-        import filelock
         import pyxrt as xrt
         from air.backend.xrt import XRTBackend, get_shared_device
 
@@ -624,7 +703,7 @@ class KernelCache:
                 # same inode the inner Python lock would self-deadlock against
                 # an outer `flock /tmp/mlir-air-npu.lock make run`. Keep them
                 # on separate files so the layers compose cleanly.
-                with filelock.FileLock("/tmp/npu.lock"):
+                with npu_lock():
                     backend.load(artifact)
                     # Synced per context, not per bo_key: a reload builds a
                     # fresh instruction BO. None in ELF mode.
@@ -749,7 +828,6 @@ class KernelCache:
             the non-static entries are views into shared BOs — see the footgun
             note above; copy them if you need to keep them past the next call.
         """
-        import filelock
         import pyxrt as xrt
 
         if name not in self.artifacts:
@@ -835,13 +913,20 @@ class KernelCache:
             self._cached_bos[_bo_key] = bos
             self._log(f"Allocated {len(bos)} BOs for {_bo_key}")
 
-        bos = self._cached_bos[_bo_key]
+        # The shared buffers follow this call's sizes, so kernels of different lengths can share a bo_key (its
+        # static buffers) while drawing their activations from pools of their own sizes.
+        bos = list(self._cached_bos[_bo_key])
+        for i in shared_idx:
+            sk = _pool_key(i, sizes_in_bytes[i])
+            if sk not in self._shared_bos:
+                self._shared_bos[sk] = _alloc_bo(i, sizes_in_bytes[i])
+            bos[i] = self._shared_bos[sk]
 
         # Write input data to cached BOs.
         # Static inputs (e.g. weights) are written on first call only,
         # then skipped on subsequent calls since BO data is unchanged.
         t0 = time.time()
-        with filelock.FileLock("/tmp/npu.lock"):
+        with npu_lock():
             # Phase 1: Write inputs using bo.map() (zero-copy into BO memory)
             t_write = time.perf_counter()
             n_written = 0

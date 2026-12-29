@@ -95,9 +95,11 @@ def _emit_add(
     herd_name="add_herd",
     scaled_add=None,
     residual_multiplier=1.0,
+    b_row=False,
 ):
     """The eltwise add's segment, OUT = A + B over n elements, in the current launch body (so that it can be one
-    body of a multi-launch kernel as well as a launch of its own)."""
+    body of a multi-launch kernel as well as a launch of its own). b_row: B is one [tile_n] row, added to every
+    tile_n run of A (a bias)."""
     with air.segment(name=seg_name) as seg:
 
         @seg.body
@@ -121,13 +123,16 @@ def _emit_add(
                     )
 
                     a_flat = A.reshape(n)
-                    b_flat = B.reshape(n)
+                    b_flat = None if b_row else B.reshape(n)
                     out_flat = OUT.reshape(n) if out_2d else OUT
 
                     for iv in air.sequential(0, chunk_size, tile_n):
                         off = iv + (tx * herd_y + ty) * chunk_size
                         ops.load(l1_a, a_flat[off : off + tile_n])
-                        ops.load(l1_b, b_flat[off : off + tile_n])
+                        if b_row:
+                            ops.load(l1_b, B[0:tile_n])
+                        else:
+                            ops.load(l1_b, b_flat[off : off + tile_n])
                         if residual_multiplier == 1.0:
                             l1_out[:] = l1_a[:] + l1_b[:]
                         else:

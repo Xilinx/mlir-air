@@ -543,6 +543,54 @@ def AIRAnnotatePacketIDsPass: Pass<"air-annotate-packet-ids", "ModuleOp"> {
   ];
 }
 
+def AIRDeferHostLoopWaitsPass: Pass<"air-defer-host-loop-waits", "ModuleOp"> {
+  let summary = "Order a host loop's transfers per queue, not per trip";
+  let constructor = "xilinx::air::createAIRDeferHostLoopWaitsPass()";
+  let description = [{
+    A loop of a launch body (the host's side: L3 transfers) carries one async
+    token from trip to trip, and each trip's transfers depend on it: the next
+    trip starts only once the previous one's transfers, its outputs included,
+    are done. While the last outputs of a trip drain, the next trip's inputs
+    are not yet issued, and the cores idle.
+
+    When the trips do not touch each other's data, the loop instead carries
+    one token per queue (a subchannel and direction): a trip's transfers on a
+    queue wait for the previous trip's on that queue only, which keeps the
+    queue's order (D33) without making a trip's feeds wait for the previous
+    trip's drains. Within a trip, transfers on different queues that touch no
+    common element stop waiting for each other. What waited on the loop waits
+    on every queue's last transfer. airrt-to-npu lowers such a chain without
+    waiting at the trip's end: a shim channel runs its tasks in order, so the
+    trip issues at once and releases the previous trip's tasks before its first
+    wait on its own transfers.
+
+    "The trips do not touch each other's data" is checked exactly: every
+    access's elements are an affine set of the trip and loop-invariant values
+    (constant strides), the buffers are traced to the function's arguments (two
+    launch operands bound to one argument are one buffer), and no two
+    different trips may touch a common element one of them writes (an integer
+    emptiness test). Anything else leaves the loop as it is.
+
+    ```mlir
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %a = air.channel.put async [%t] @In[] (%A[%i, ...] ...)
+      %c = air.channel.get async [%t] @Out[] (%C[%i, ...] ...)
+      %j = air.wait_all async [%a, %c]
+      scf.yield %j : !air.async.token
+    }
+    ```
+    becomes
+    ```mlir
+    %r:2 = scf.for %i = %c0 to %n step %c1 iter_args(%tp = %t0, %tg = %t0) -> (!air.async.token, !air.async.token) {
+      %a = air.channel.put async [%tp] @In[] (%A[%i, ...] ...)
+      %c = air.channel.get async [%tg] @Out[] (%C[%i, ...] ...)
+      scf.yield %a, %c : !air.async.token, !air.async.token
+    }
+    %d = air.wait_all async [%r#0, %r#1]
+    ```
+  }];
+}
+
 def AIRAnnotateRefeedPass: Pass<"air-annotate-refeed", "ModuleOp"> {
   let summary = "Derive air.refeed_count from a re-feed loop's trip count";
   let constructor = "xilinx::air::createAIRAnnotateRefeedPass()";
@@ -613,6 +661,26 @@ def AIREnforceChannelFifoOrder: Pass<"air-enforce-channel-fifo-order", "ModuleOp
     On the arm that does not run, a conditional's token result carries whatever
     the other arm yields, so an edge through it would order nothing -- and would
     keep that other arm's token live for no reason.
+  }];
+}
+
+def AIRInterleaveHostTrips: Pass<"air-interleave-host-trips", "ModuleOp"> {
+  let summary = "Run a launch's host loop nests over the same trips trip by trip";
+  let constructor = "xilinx::air::createAIRInterleaveHostTrips()";
+  let description = [{
+    In a launch marked air.preserve_shim_dma_order, the host issues its
+    transfers in program order. Hoisted out of a herd whose cores loop over
+    trips (a persistent kernel's tiles), each transfer becomes a loop nest of
+    its own: an scf.parallel over the herd's tiles around an scf.for over the
+    trips. Nests that feed the cores (puts) come before nests that drain them
+    (gets), so a core waiting to drain its first trip holds up the feeds of
+    its next trip, which the host only gets past once that core takes them.
+
+    This pass rewrites such nests, when they run the same cores over the same
+    trips and at least one drains, into one scf.for over the trips whose body
+    runs each nest's trip in turn, its cores still an scf.parallel. Each
+    nest's transfers stay in their order; only the order across nests
+    changes, to the order the cores need them in.
   }];
 }
 

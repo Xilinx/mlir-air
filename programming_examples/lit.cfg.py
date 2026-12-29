@@ -36,6 +36,31 @@ config.name = "AIR_PROGRAMMING_EXAMPLES"
 # environment assignment and lit's internal shell treats as a command name; see
 # the %ld_lib_path substitution in mlir/test/lit.cfg.py.
 config.test_format = lit.formats.ShTest()
+
+# bf16 decoders off the nightly LLM suites: plain bf16 GEMVs and host attention
+# make their numbers say little, and they took over an hour a night. The Q4NX
+# models import their code, so llama32_1b (which nearly every decoder builds on)
+# and qwen3_4b (the Qwen3 Q4NX models and DFlash) keep their verify. Each of
+# these directories' lit.local.cfg excludes its entry; `make verify` / `make
+# profile` there still run them by hand. The LLM page does not publish these
+# models either (generate_readme.LLM_UNPUBLISHED).
+_PERF = {"run_npu2_profile.lit", "run_npu2_sweep.lit", "run_npu2_prefill_sweep.lit"}
+config.llm_off_nightly = {
+    **{m: _PERF for m in ("llama32_1b", "qwen3_4b")},
+    **{
+        m: _PERF | {"run_npu2_verify.lit"}
+        for m in (
+            "llama32_3b",
+            "qwen25_0_5b",
+            "qwen25_1_5b",
+            "qwen25_3b",
+            "qwen3_0_6b",
+            "qwen3_1_7b",
+            "smollm2_1_7b",
+        )
+    },
+}
+
 config.environment["PYTHONPATH"] = os.pathsep.join(
     [
         os.path.join(config.air_obj_root, "python"),
@@ -105,6 +130,7 @@ llvm_config.with_environment("AIETOOLS", config.vitis_aietools_dir)
 
 run_on_npu1 = "echo"
 run_on_npu2 = "echo"
+run_on_npu3 = "echo"
 xrt_flags = ""
 
 # XRT
@@ -140,6 +166,7 @@ if config.xrt_lib_dir and config.enable_run_xrt_tests:
             "gorgon point",
         ]
         npu1_models = ["npu1", "phoenix"]
+        npu3_models = ["npu3", "npu9"]
         # Serializing through flock and run_on_npu.sh is POSIX-only: flock is
         # util-linux, and the script is bash that sources
         # /opt/xilinx/xrt/setup.sh. Now that xrt-smi is found on Windows too,
@@ -152,7 +179,13 @@ if config.xrt_lib_dir and config.enable_run_xrt_tests:
             run_on_npu = (
                 f"flock /tmp/npu.lock {config.air_src_root}/utils/run_on_npu.sh"
             )
-        if any(k in out_lc for k in npu2_models):
+        if any(k in out_lc for k in npu3_models):
+            config.available_features.add("ryzen_ai")
+            config.available_features.add("ryzen_ai_npu3")
+            config.environment["AIR_TARGET_DEVICE"] = "npu3"
+            run_on_npu3 = run_on_npu
+            print("Running tests on NPU3 with command line: ", run_on_npu3 or "(none)")
+        elif any(k in out_lc for k in npu2_models):
             config.available_features.add("ryzen_ai")
             config.available_features.add("ryzen_ai_npu2")
             # Resolved once here so the ~230 test processes in a suite run do not
@@ -184,6 +217,7 @@ else:
 
 config.substitutions.append(("%run_on_npu1%", run_on_npu1))
 config.substitutions.append(("%run_on_npu2%", run_on_npu2))
+config.substitutions.append(("%run_on_npu3%", run_on_npu3))
 config.substitutions.append(("%xrt_flags", xrt_flags))
 config.substitutions.append(("%XRT_DIR", config.xrt_dir))
 

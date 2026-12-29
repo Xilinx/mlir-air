@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # Muse Glimmer's Q4_K projections from the bundle through Qwen3.8's
-# two-token GEMV kernels (kernels/q4k_mvm2.cc, its kernel_tests/q4k_mvm2.py
-# module and runner), on one column of four cores: every projection shape the
+# two-token GEMV (llms/shared/decode/q4k.py, run by Qwen3.8's
+# kernel_tests/q4k_mvm2.py), on one column of four cores: every projection shape the
 # decode runs, K = 6656 (q, gate, k, v, MLP gate / up), 4096 (o) and 19968
 # (down), each token against its float64 product.
 import argparse
@@ -40,7 +40,6 @@ if __name__ == "__main__":
     ap.add_argument("--layer", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    common.compile_kernel("q4k_mvm2")
     w = W.MuseQ4nx()
     rng = np.random.default_rng(a.seed)
     ok = True

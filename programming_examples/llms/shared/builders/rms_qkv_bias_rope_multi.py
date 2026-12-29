@@ -678,11 +678,7 @@ def build_rms_qkv_bias_rope_gemv_module(
         "rms_qkv_bias_rope_gemv",
         base_args,
         slices,
-        extra_externs={
-            "@zero_vectorized_bf16",
-            "@matvec_vectorized_bf16_bf16",
-            "@linalg_fill_bf16",
-        },
+        extra_externs={"@zero_vectorized_bf16"},
         debug_dump_path="/tmp/debug_rms_qkv_bias_rope_gemv.mlir",
     )
     print(

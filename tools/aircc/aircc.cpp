@@ -1323,7 +1323,9 @@ static LogicalResult runAieCompilation() {
     // Preserve air.channel FIFO order across temporally-reused channels. Runs
     // after fusion+canonicalize so it adds direct op-to-op deps (which survive)
     // rather than loop-carried ordering deps (which canonicalize strips). No
-    // canonicalize runs after this point in the pipeline.
+    // canonicalize runs after this point in the pipeline. Host nests run
+    // trip by trip first, so that the order it keeps is the final one.
+    os << ",air-interleave-host-trips";
     os << ",air-enforce-channel-fifo-order";
     os << ",func.func(air-renumber-dma)";
     os << ")";
@@ -1488,6 +1490,9 @@ static LogicalResult runAieCompilation() {
     // cores aiecc actually places. Place once, in aiecc only.
     os << shimBdPass;
     os << "," AIR_CANONICALIZE ",cse";
+    // a host loop's trips overlap their transfers' completion with the next
+    // trip's (airrt-to-npu carries the transfers)
+    os << ",air-defer-host-loop-waits";
     os << ",air-to-std";
     os << ",symbol-dce";
     os << ",affine-expand-index-ops";

@@ -38,9 +38,10 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 
 import common  # noqa: E402
 import moe_block as MB  # noqa: E402
+import router_sig as RS  # noqa: E402
 import hy_memory_30b_a3b_q4nx_weights as W  # noqa: E402
 from air import api as air  # noqa: E402
-from air.api import bf16, f32, i32, ui8  # noqa: E402
+from air.api import bf16, f32, i8, i32, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
@@ -101,11 +102,6 @@ def build_module(L):
     nb = (L + 15) // 16
     slot = L - 1
     step, flush = q4k.step, q4k.flush
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
-    r_bias = k_("router_hy", "router_bias")
-    r_topk = k_("router_hy", "router_topk_sig_at", [i32, i32])
 
     arr = MvmArray(
         row_block=RB,
@@ -374,21 +370,28 @@ def build_module(L):
                         def _(tx):
                             p = h.private()
                             x = air.alloc([D], bf16, scope=p, vector=16)
-                            blk = air.alloc([CB * RB], bf16, scope=p, vector=16)
+                            # i8: the bias block's float32 are read through a view
+                            raw = air.alloc([2 * CB * RB], i8, scope=p)
+                            blk = raw.view_as(bf16, [CB * RB], vector=16)
                             lg = air.alloc([MB.N_LG], f32, scope=p, vector=16)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             to_ab.get(x)
-                            ab_w.get(blk)
-                            r_bias(blk, lg)
+                            ab_w.get(raw)
+                            RS.bias(raw, lg)
                             MR.router_zero(lg, E)
                             for rb in air.sequential(0, NRB_R):
                                 for cb in air.sequential(0, NCB_X):
-                                    ab_w.get(blk)
+                                    ab_w.get(raw)
                                     MR.router_mvm(blk, x, lg, xs, rb, cb)
                             logits[:] = lg[:]
 
                     with air.herd(
-                        [range(1)], name="router", shape=(1,), at=ROUTER_AT
+                        [range(1)],
+                        name="router",
+                        shape=(1,),
+                        at=ROUTER_AT,
+                        rounding_mode="downward",
+                        stack_size=RS.STACK_SIZE,
                     ) as h:
 
                         @h.body
@@ -399,7 +402,7 @@ def build_module(L):
                             sc = air.alloc([16], f32, scope=p)
                             go = air.alloc([16], f32, scope=p)
                             lg[:] = logits[:]
-                            r_topk(lg, idx, sc, 0, 0)
+                            RS.topk(lg, idx, sc, RS.Scratch(p), 0, 0)
                             scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
@@ -500,10 +503,6 @@ def rope_weights(pos, qn, kn):
     return rw.astype(bfloat16)
 
 
-def compile_kernels():
-    common.compile_kernel("router_hy")
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-p", "--print-module-only", action="store_true")
@@ -521,8 +520,6 @@ def main():
     if a.print_module_only:
         print(module)
         return 0
-    compile_kernels()
-
     from reference import Reference, rmsnorm, t
 
     w = W.HyMemoryQ4nx()

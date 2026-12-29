@@ -84,6 +84,8 @@ structure ChanInfo where
   dest : Option Int
   /-- `air.device_issue`: the `air.channel.issue` that starts this transfer (D54). -/
   issueId : Option Nat := none
+  /-- D89: tagged `air.host_chain` instead: every transfer of the op takes that issue's length. -/
+  hostChain : Bool := false
 deriving Inhabited
 
 /-- An `air.channel.issue` (D54): the transfer it starts, and the run-time offset (in elements,
@@ -93,6 +95,10 @@ structure IssueInfo where
   issueId : Nat
   offset : Option ValuePtr
   length : Option ValuePtr
+  /-- D89: an issue of a host chain (`air.host_chain`): it gives its length to every transfer of
+  the ops tagged with its id in its launch instance; `count`, when given, is their number. -/
+  hostChain : Bool := false
+  count : Option ValuePtr := none
 deriving Inhabited
 
 /-- A control-flow decision (D59): its event, the event results it reads, and the values the
@@ -152,8 +158,6 @@ structure IProgram where
   it says which parts of the program the input reached. -/
   branches : Array (String × Nat × List Nat) := #[]
   sample : SampleInfo := {}
-  /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
-  scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
 deriving Inhabited
 
 /-- Whether every decision's value was known, so the whole program was instantiated. -/
@@ -223,24 +227,6 @@ structure IState where
   /-- The frames (symbolic iterations and their places in the path) of the last parallel loop's
   iterations, in order: its reduction folds each iteration's value in that iteration's frame. -/
   iterFrames : List (List (Nat × Nat) × List Nat) := []
-  /-- D72: the `memref.alloc` that made each buffer. -/
-  allocOf : Std.HashMap Nat OperationPtr := {}
-  /-- D72: the ops of the function, to find the users of an alloc. -/
-  funcOps : Array OperationPtr := #[]
-  /-- D72: for each alloc asked about, the herds whose cores each get a copy of its buffer
-  (`none`: the buffer is one the cores share). -/
-  scratchOf : Std.HashMap OperationPtr (Option (List OperationPtr)) := {}
-  /-- D78: each core's copy of a scratch buffer, kept across the herds of one name (phases of
-  one herd): by the buffer, the herd's name, sizes and point, and the segment and launch
-  instances around it. -/
-  phaseCopies : Std.HashMap (Nat × String × List Int × List Int × Option (Nat × List Int) ×
-    Option (Nat × List Int)) Nat := {}
-  /-- D72: allocs kept shared, because a copy was not shown to be written before it is read. -/
-  keepShared : List OperationPtr := []
-  /-- D72 is not applied: every buffer outside a herd is shared. -/
-  noScratch : Bool := false
-  /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
-  scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
   /-- D85: the `air.channel.issue`s of each issue id and launch instance, counted by a first
   instantiation, for ops with `air.device_issue_count = 0`. -/
   issueCounts : Std.HashMap (Nat × Option (Nat × List Int)) Nat := {}
@@ -658,7 +644,6 @@ def captureBody (ctx : IRContext OpCode) (what : String) (ops : Array OperationP
           symmetricBuffer inner s!"alloc in event {id}{pathStr path}" ty path
         else newBufferI s!"alloc in event {id}{pathStr path}" ty dims
       recordRefeed ctx inner nb s!"alloc in event {id}{pathStr path}"
-      modify fun st => { st with allocOf := st.allocOf.insert nb inner }
       allocBufs := allocBufs.insert inner nb
       localBuf := localBuf.insert (.opResult ⟨inner, 0⟩) nb
     else if viewOps.contains iname then
@@ -931,63 +916,6 @@ partial def nestedOps (ctx : IRContext OpCode) (op : OperationPtr) : Array Opera
       out := out ++ nestedOps ctx o
   return out
 
-/-- D72: the herds whose cores each get a copy of the buffer `alloc` makes, or `none` when the
-cores share it (D46). A copy per core needs:
-- an L1 buffer (memory space 2);
-- its only users outside the herds: `memref.dealloc`s and, through the `air.execute` that
-  allocates it and the `args` of launches and segments, herds that take it whole;
-- in each such herd, no channel both put and got, so the cores do not wait for each other.
-That each such herd reads the buffer, and each core writes what it reads before reading it, is
-checked on the model (`Chan.KillsBeforeUse`); when that fails, the buffer is kept shared
-(`IState.keepShared`). -/
-def scratchHerds (ctx : IRContext OpCode) (alloc : OperationPtr) : IM (Option (List OperationPtr)) := do
-  let st ← get
-  if let some r := st.scratchOf[alloc]? then return r
-  let r : Option (List OperationPtr) := Id.run do
-    if st.noScratch || st.keepShared.contains alloc then return none
-    let v := ValuePtr.opResult ⟨alloc, 0⟩
-    let some ty := (parseMemRefType (typeString (v.getType! ctx)) [] false).toOption | return none
-    if ty.space != 2 then return none
-    let mut herds : List OperationPtr := []
-    let mut todo : List ValuePtr := [v]
-    -- Each value is a result or block argument further out than the last: the walk ends.
-    for _ in [0:st.funcOps.size + 1] do
-      let some w := todo.head? | break
-      todo := todo.tail
-      for o in st.funcOps do
-        let operands := o.getOperands! ctx
-        for j in [0:operands.size] do
-          if operands[j]! != w then continue
-          let n := opName ctx o
-          if n == "memref.dealloc" then continue
-          if n == "air.execute_terminator" then
-            let some e := o.getParentOp! ctx | return none
-            todo := todo ++ [.opResult ⟨e, j + 1⟩]
-            continue
-          if n != "air.herd" && n != "air.segment" && n != "air.launch" then return none
-          let some seg := denseInts (findProp (unregProps ctx o) "operandSegmentSizes") | return none
-          if seg.size != 3 then return none
-          let nSizes := seg[1]!.toNat
-          let k := seg[0]!.toNat + nSizes
-          if j < k then return none
-          if n == "air.herd" then
-            let chans (name : String) : List String := (nestedOps ctx o).toList.filterMap fun c =>
-              if opName ctx c != name then none
-              else match findProp (unregProps ctx c) "chan_name" with
-                | some (.flatSymbolRefAttr r) => some r.value
-                | _ => none
-            let gets := chans "air.channel.get"
-            if (chans "air.channel.put").any gets.contains then return none
-            if !herds.contains o then herds := herds ++ [o]
-          else
-            let some b := (o.getRegion! ctx 0).getFirstBlock! ctx | return none
-            let some a := (b.getArguments! ctx)[2 * nSizes + (j - k)]? | return none
-            todo := todo ++ [a]
-    if !todo.isEmpty || herds.isEmpty then return none
-    return some herds
-  modify fun st => { st with scratchOf := st.scratchOf.insert alloc r }
-  return r
-
 mutual
 
 /-- Walk a block's operations (without its terminator) as the host does. -/
@@ -1033,7 +961,6 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
             symmetricBuffer op s!"host alloc{pathStr path}" ty path
           else newBufferI s!"host alloc{pathStr path}" ty dims
         recordRefeed ctx op b s!"memref.alloc{pathStr path}"
-        modify fun st => { st with allocOf := st.allocOf.insert b op }
         env := env.insert (.opResult ⟨op, 0⟩) (.val (.buf b))
       else if name == "memref.get_global" then
         -- Upstream memref.global: one buffer per global, holding its initial value.
@@ -1296,20 +1223,41 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
     match (((op.getAttributes! ctx).entries.find? (·.1 == n.toUTF8)).map (·.2) : Option Attribute) with
     | some (.integerAttr i) => some i.value
     | _ => none
-  let issueId := (attrOf "air.device_issue").map Int.toNat
+  let hostChainId := (attrOf "air.host_chain").map Int.toNat
+  if hostChainId.isSome && (attrOf "air.device_issue").isSome then
+    throw s!"{what}: air.host_chain and air.device_issue on one op (D89)"
+  let issueId := ((attrOf "air.device_issue").map Int.toNat) <|> hostChainId
   -- D85: a count of 0 is as many transfers as issues of its id run in its launch instance,
   -- counted by a first instantiation (`instantiate`); until then, one.
-  let count₀ := ((attrOf "air.device_issue_count").getD 1).toNat
+  -- D89: each run of a host chain's op is one transfer.
+  let count₀ := if hostChainId.isSome then 1 else ((attrOf "air.device_issue_count").getD 1).toNat
   let count ← if count₀ != 0 then pure count₀ else do
     modify fun st => { st with uncounted := true }
     let st ← get
     pure (st.issueCounts.getD (issueId.getD 0, st.launchInst) (if st.issueCounted then 0 else 1))
   let info : ChanInfo := { chan := chan, isPut := isPut, indices := indices, side := side,
-                           padBefore := padBefore, padAfter := padAfter, dest := dest, issueId }
+                           padBefore := padBefore, padAfter := padAfter, dest := dest, issueId,
+                           hostChain := hostChainId.isSome }
   -- D61: `air.refeed_count = N` on a put is N sends of its pattern, in order, as the loop
-  -- air-annotate-refeed collapsed; a get is unaffected. The count is the put's own, else its
-  -- channel's, or the one on the `memref.alloc` of the buffer it sends (an L2 producer).
-  let refeed ← if !isPut then pure 1 else do
+  -- air-annotate-refeed collapsed. The count is the put's own, else its channel's, or the one on
+  -- the `memref.alloc` of the buffer it sends (an L2 producer).
+  -- D87: on an L2 get, its own count is N receives of its pattern into the same place, in order,
+  -- as the loop air-opt-memtile-dma-bds folded (the memtile's descriptor repeats for them); its
+  -- channel's count does not apply to it. A count on any other get is refused: the lowering does
+  -- not count it.
+  let refeed ← if !isPut then
+      match attrOf "air.refeed_count" with
+      | some n =>
+        if n < 1 then throw s!"{what}: air.refeed_count = {n} (D87: it must be at least 1)"
+        let bufs := (← get).buffers
+        let l2 := match staticBuf st captured[memref]! with
+          | some b => bufs[b]!.type.space == 1
+          | none => false
+        if !l2 then
+          throw s!"{what}: air.refeed_count on a get into a buffer outside L2 (D87: only an L2 get counts the rounds it receives)"
+        pure n.toNat
+      | none => pure 1
+    else do
     let own ← match attrOf "air.refeed_count" with
       | some n => if n < 1 then throw s!"{what}: air.refeed_count = {n} (D61: it must be at least 1)"
                   else pure (some n.toNat)
@@ -1325,9 +1273,9 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
         throw s!"{what}: air.refeed_count {n} on the put differs from {onBuf} on the buffer it sends (D61)"
     pure onBuf
   if refeed > 1 && count > 1 then
-    throw s!"{what}: air.refeed_count and air.device_issue_count on one put are not supported (D61)"
+    throw s!"{what}: air.refeed_count and air.device_issue_count on one {if isPut then "put" else "get"} are not supported (D61, D87)"
   if refeed > 1 then
-    -- N sends, each of the op's own kind (sync stays buffered, D51), each after the one before.
+    -- N transfers, each of the op's own kind (sync stays buffered, D51), each after the one before.
     let mut ids : Array Nat := #[]
     for _ in [0:refeed] do
       let ev : Event := { op := op, kind := kind, operandEvents := deps.toArray ++ ids.back?.toArray,
@@ -1368,7 +1316,8 @@ partial def issueOperands (ctx : IRContext OpCode) (op : OperationPtr) (what : S
   let props := unregProps ctx op
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
-  if seg.size != 4 then throw s!"{what}: unexpected operand segments"
+  -- (dependencies, indices, offset, length, and since a host chain counts its runs, count)
+  if seg.size != 4 && seg.size != 5 then throw s!"{what}: unexpected operand segments"
   let operands := op.getOperands! ctx
   let mut groups : Array (Array ValuePtr) := #[]
   let mut start := 0
@@ -1378,7 +1327,9 @@ partial def issueOperands (ctx : IRContext OpCode) (op : OperationPtr) (what : S
   let some (.flatSymbolRefAttr chanRef) := findProp props "chan_name" | throw s!"{what}: missing chan_name"
   let chan := if chanRef.value.startsWith "@" then (chanRef.value.drop 1).toString else chanRef.value
   let some (.integerAttr iid) := findProp props "issue_id" | throw s!"{what}: missing issue_id"
-  return (groups[0]!, { chan, issueId := iid.value.toNat, offset := groups[2]![0]?, length := groups[3]![0]? })
+  let hostChain := (op.getAttributes! ctx).entries.any (·.1 == "air.host_chain".toUTF8)
+  return (groups[0]!, { chan, issueId := iid.value.toNat, offset := groups[2]![0]?, length := groups[3]![0]?,
+                        hostChain, count := (groups[4]?.getD #[])[0]? })
 
 /-- `air.channel.issue` (D54): an event that starts the transfer of the channel op tagged with its
 `issue_id`. Its offset or length is read when it runs. -/
@@ -1388,7 +1339,8 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let props := unregProps ctx op
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
-  if seg.size != 4 then throw s!"{what}: unexpected operand segments"
+  -- (dependencies, indices, offset, length, and since a host chain counts its runs, count)
+  if seg.size != 4 && seg.size != 5 then throw s!"{what}: unexpected operand segments"
   let operands := op.getOperands! ctx
   let mut groups : Array (Array ValuePtr) := #[]
   let mut start := 0
@@ -1401,9 +1353,11 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let deps ← groups[0]!.toList.mapM fun v => liftE (tokOf env ctx what v)
   let offset := groups[2]![0]?
   let length := groups[3]![0]?
+  -- a host chain's runs per dispatch: read when the issue runs, as its length is
+  let count := (groups[4]?.getD #[])[0]?
   let mut captured : Std.HashMap ValuePtr HVal := {}
   let mut dataDeps : List Nat := []
-  for v in (offset.toList ++ length.toList) do
+  for v in (offset.toList ++ length.toList ++ count.toList) do
     let h ← liftE (lookupH env ctx v what)
     if let .tok _ := h then throw s!"{what}: a token used as an offset or length"
     if let .result e _ := h then
@@ -1414,7 +1368,9 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
                       operandEvents := deps.toArray, implicitDeps := [], dataDeps := dataDeps,
                       body := #[], yields := #[] }
   let id ← pushEvent ev { env := captured, path := path }
-  let info : IssueInfo := { chan := chan, issueId := iid.value.toNat, offset := offset, length := length }
+  let hostChain := (op.getAttributes! ctx).entries.any (·.1 == "air.host_chain".toUTF8)
+  let info : IssueInfo := { chan := chan, issueId := iid.value.toNat, offset := offset, length := length,
+                            hostChain, count }
   modify fun st => { st with issues := st.issues.insert id info }
   if !blocking then return env.insert (.opResult ⟨op, 0⟩) (.tok id)
   return env
@@ -1434,10 +1390,6 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   if (findProp props "affinity").isSome || (findProp props "concurrency").isSome then
     throw s!"{what}: affinity/concurrency token lists are not implemented in AIR (D44)"
   let isRank := name == "air.rank"
-  let herdName : Option String := if name != "air.herd" then none else
-    match findProp props "sym_name" with
-    | some (.stringAttr nm) => some (String.fromUTF8! nm.value)
-    | _ => none
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
   if seg.size != (if isRank then 4 else 3) then throw s!"{what}: unexpected operand segments"
@@ -1460,21 +1412,6 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let startEv : Event := { op := op, kind := .scopeStart, operandEvents := deps.toArray,
                            implicitDeps := [], dataDeps := [], body := #[], yields := #[] }
   let start ← pushEvent startEv { path := path }
-  -- D72: the kernel operands each core of a herd gets a copy of: the buffer and its alloc.
-  let mut scratch : Array (Option (Nat × OperationPtr)) := #[]
-  for h in kernel do
-    let st ← get
-    let copied ← match staticBuf st h with
-      | some b =>
-        match st.allocOf[b]? with
-        | some a =>
-          -- With one core, the buffer is that core's own already.
-          if name == "air.herd" && sizes.foldl (· * ·) 1 > 1 &&
-              ((← scratchHerds ctx a).getD []).contains op then pure (some (b, a))
-          else pure none
-        | none => pure none
-      | none => pure none
-    scratch := scratch.push copied
   let outer ← get
   let mut inner : Array Nat := #[start]
   for pt in iterationPoints sizes do
@@ -1491,26 +1428,10 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
       env' := env'.insert a (.val (intVal ctx a i))
     for a in (args.toList.drop nSizes).take nSizes, n in sizes do
       env' := env'.insert a (.val (intVal ctx a n))
-    for a in args.toList.drop (2 * nSizes), h in kernel, c in scratch.toList do
-      match c with
-      | some (b, alloc) =>
-        let st ← get
-        -- D78: herds of one name are phases of one herd, on the same cores: a core keeps its
-        -- copy from one phase to the next.
-        let key := herdName.map fun hn => (b, hn, sizes, pt, st.segInst, st.launchInst)
-        match key.bind (st.phaseCopies[·]?) with
-        | some nb => env' := env'.insert a (.val (.buf nb))
-        | none =>
-          let copy : Buffer := { name := s!"{st.buffers[b]!.name}, copy of core {pt}",
-                                 type := st.buffers[b]!.type }
-          let nb := st.buffers.size
-          set { st with buffers := st.buffers.push copy, bufFrames := st.bufFrames.push st.frames,
-                        scratchCopies := st.scratchCopies.push (nb, alloc, op),
-                        phaseCopies := match key with
-                          | some k => st.phaseCopies.insert k nb
-                          | none => st.phaseCopies }
-          env' := env'.insert a (.val (.buf nb))
-      | none => env' := env'.insert a h
+    -- Kernel operands are passed by reference (D40): an L1 buffer allocated outside a herd is
+    -- one buffer its cores share, never a copy per core (D46).
+    for a in args.toList.drop (2 * nSizes), h in kernel do
+      env' := env'.insert a h
     let _ ← walkOps ctx ops.pop env' (path ++ pt)
     inner := inner ++ (List.range' first ((← get).events.size - first)).toArray
   modify fun st => { st with blocking := outer.blocking, launchInst := outer.launchInst,
@@ -1862,7 +1783,7 @@ def branchOpNames : List String := ["scf.if", "affine.if", "scf.index_switch"]
 of event results decided so far (D59). -/
 partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : List (Option Int))
     (decisions : Std.HashMap ResultKey Int := {}) (sampleN : Option Nat := none)
-    (zeroLoops : List SymKey := []) (keepShared : List OperationPtr := []) (scratch := true)
+    (zeroLoops : List SymKey := [])
     (issueCounts : Option (Std.HashMap (Nat × Option (Nat × List Int)) Nat) := none) :
     Except String IProgram := do
   let .func .func := func.getOpType! ctx
@@ -1903,7 +1824,6 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
           decls := decls.insert name { name, size, broadcast, type, refeed }
   let go : IM (Std.HashMap ValuePtr HVal × Array Nat) := do
     modify fun st => { st with chanDecls := decls, moduleOps := mops, decisions, sampleN, zeroLoops,
-                               keepShared, noScratch := !scratch, funcOps := nestedOps ctx func,
                                issueCounts := issueCounts.getD {}, issueCounted := issueCounts.isSome }
     let mut env : Std.HashMap ValuePtr HVal := {}
     let mut argBufs := #[]
@@ -1943,7 +1863,7 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
     for (v, ii) in st.issues.toList do
       let k := (ii.issueId, st.ctxs[v]!.launchInst)
       counts := counts.insert k (counts.getD k 0 + 1)
-    return ← instantiate ctx func scalarArgs decisions sampleN zeroLoops keepShared scratch (some counts)
+    return ← instantiate ctx func scalarArgs decisions sampleN zeroLoops (some counts)
   let prog : Program := { func, events := st.events, hostOps := #[] }
   return { prog, ctxs := st.ctxs, buffers := st.buffers, dmas := st.dmas,
            resultBufs := st.resultBufs, viewResults := st.viewResults, viewPos := st.viewPos,
@@ -1952,7 +1872,6 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
            decides := st.decides, resultKeys := st.resultKeys, offsets := st.offsets,
            offsetReads := st.offsets.foldl (fun m d => m.insert d.event (m.getD d.event [] ++ d.reads)) {},
            sample := { symLoops := st.symLoops, evFrames := st.evFrames, bufFrames := st.bufFrames },
-           scratchCopies := st.scratchCopies,
            branches := (nestedOps ctx func).filterMap fun o =>
              let n := opName ctx o
              if branchOpNames.contains n then some (n, o.getNumRegions! ctx, st.taken.getD o [])
@@ -2201,8 +2120,8 @@ def unreadOutputs (ctx : IRContext OpCode) (inner : OperationPtr) : Array ValueP
     if !used.contains args[nIns.toNat + k]! && !ins.contains o then out := out.push o
   return out
 
-/-- The buffers an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target, and
-otherwise every memref it touches (D22). -/
+/-- The buffers an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target, none
+for `vector.transfer_read` (D89), and otherwise every memref it touches (D22). -/
 def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : ValuePtr → Option Nat) :
     Array Nat :=
   let name := opName ctx inner
@@ -2213,6 +2132,8 @@ def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : Valu
     match denseInts (findProp (unregProps ctx inner) "operandSegmentSizes") with
     | some #[nIns, nOuts] => (operands.extract nIns.toNat (nIns.toNat + nOuts.toNat)).filterMap bufOf
     | _ => (memrefOperands ctx inner).filterMap bufOf
+  -- D89: upstream `vector.transfer_read` only reads its memref.
+  else if name == "vector.transfer_read" then #[]
   else (memrefOperands ctx inner).filterMap bufOf
 
 /-- What an `air.execute` (or synchronous op) body computes as it runs: the values of its ops,

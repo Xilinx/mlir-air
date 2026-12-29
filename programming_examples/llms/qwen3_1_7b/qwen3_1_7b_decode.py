@@ -115,7 +115,6 @@ def build_o_gemv_ffn_qwen_module(emb_dim, q_dim, hidden_dim):
         _STAGE2_M_INPUT,
         _STAGE2_HERD_COLS,
         _STAGE2_N_CASCADE,
-        _EXTERNS,
     )
     from matvec_2tile_add import build_module as build_2tile_add
     from matvec_swiglu_rms import build_module as build_swiglu_rms
@@ -170,15 +169,13 @@ def build_o_gemv_ffn_qwen_module(emb_dim, q_dim, hidden_dim):
             "s1",
             {0: 0, 1: 1, 2: 3},
             arg_aliases={3: "%arg6_row0"},
-            extern_syms=_EXTERNS,
         ),
-        KernelSlice(str(stage2), "s2", {0: 7, 1: 6, 2: 11}, extern_syms=_EXTERNS),
+        KernelSlice(str(stage2), "s2", {0: 7, 1: 6, 2: 11}),
         KernelSlice(
             str(stage3),
             "s3",
             {0: 12, 1: 11, 3: 14},
             arg_aliases={2: "%arg6_row0"},
-            extern_syms=_EXTERNS,
         ),
     ]
     module = stitch_elf(
@@ -243,20 +240,11 @@ def _lm_gemv_backend(verbose=False):
 
 def compile_decode_kernels(cache, config, verbose=False):
     """Compile the Qwen3 decode kernels."""
-    from air_examples.llms.shared.infra.external_kernels import (
-        compile_mv,
-        compile_mv_bf16,
-    )
-
     emb_dim = config.emb_dim
     hidden_dim = config.hidden_dim
     q_dim = config.n_heads * config.head_dim
 
     print(f"\n{'='*60}\nCompiling Qwen3 decode kernels...\n{'='*60}\n")
-
-    # External .o kernels: GEMV (mv.o), 2tile-add/swiglu (mv_bf16.o), RoPE.
-    compile_mv()
-    compile_mv_bf16()
 
     print(
         "\n--- rms_qkv_qknorm_rope_gemv (FUSED: RMSNorm+QKV+QK-norm+RoPE, 8 launches) ---"

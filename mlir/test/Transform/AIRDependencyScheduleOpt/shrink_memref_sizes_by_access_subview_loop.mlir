@@ -16,6 +16,7 @@
 // Four 8-row slices at rows 0, 8, 16, 24 cover 32 rows.
 
 // CHECK-LABEL: func.func @strided_slices
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<32x8xf32, 2>
 module {
   func.func @strided_slices() {
@@ -53,6 +54,7 @@ module {
 // rows, not one per trip.
 
 // CHECK-LABEL: func.func @overlapping_windows
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<11x8xf32, 2>
 module {
   func.func @overlapping_windows() {
@@ -92,6 +94,7 @@ module {
 // dimensions shrink to 1.
 
 // CHECK-LABEL: func.func @rank_reduced_middle_dim
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<1x1x4x4xf32, 2>
 module {
   func.func @rank_reduced_middle_dim() {
@@ -128,6 +131,7 @@ module {
 // and 24 reach row 31.
 
 // CHECK-LABEL: func.func @loop_lower_bound
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<32x8xf32, 2>
 module {
   func.func @loop_lower_bound() {
@@ -165,6 +169,7 @@ module {
 // A constant offset outside any loop: rows 8 to 15.
 
 // CHECK-LABEL: func.func @constant_offset
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<16x8xf32, 2>
 module {
   func.func @constant_offset() {
@@ -201,6 +206,7 @@ module {
 // strided rows.
 
 // CHECK-LABEL: func.func @strided_subview
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<10x8xf32, 2>
 module {
   func.func @strided_subview() {
@@ -240,6 +246,7 @@ module {
 // 8-row slices, rows 0 to 15.
 
 // CHECK-LABEL: func.func @apply_with_tile_index
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<16x8xf32, 2>
 // CHECK: affine.apply #{{.*}}()[%{{.*}}, %c0]
 module {
@@ -280,6 +287,7 @@ module {
 // shrinks, and dim 3 has a static offset.
 
 // CHECK-LABEL: func.func @herd_offsets_around_static
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<1x1x4x8x8xbf16, 2>
 // CHECK: memref.subview %{{.*}}[%c0{{.*}}, %c0{{.*}}, %{{.*}}, 4, 0] [1, 1, 1, 4, 8]
 module {
@@ -319,6 +327,7 @@ module {
 // user indexes it with the reduced rank.
 
 // CHECK-LABEL: func.func @rank_reducing_view_kept
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<1x1x4x4xf32, 2>
 // CHECK: %[[V:.*]] = memref.subview %{{.*}}[%c0{{.*}}, %c0{{.*}}, 0, 0] [1, 1, 4, 4] [1, 1, 1, 1] : memref<1x1x4x4xf32, 2> to memref<4x4xf32
 // CHECK: memref.store %{{.*}}, %[[V]][%{{.*}}, %{{.*}}] : memref<4x4xf32
@@ -353,6 +362,7 @@ module {
 // replaced with 0.
 
 // CHECK-LABEL: func.func @static_leading_offset
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<2x1x4x8xf32, 2>
 // CHECK: memref.subview %{{.*}}[0, %c0{{.*}}, %{{.*}}, 0] [2, 1, 1, 8]
 module {
@@ -391,6 +401,7 @@ module {
 // Sizes given as SSA constants: both herd offsets are replaced with 0.
 
 // CHECK-LABEL: func.func @dynamic_sizes
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<1x1x4x8xf32, 2>
 // CHECK: memref.subview %{{.*}}[%c0{{.*}}, %c0{{.*}}, %{{.*}}, 0]
 module {
@@ -429,6 +440,7 @@ module {
 // expand_shape and collapse_shape result types follow the subview's strides.
 
 // CHECK-LABEL: func.func @views_of_subview
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<1x1x64xf32, 2>
 // CHECK: %[[S:.*]] = memref.subview {{.*}} : memref<1x1x64xf32, 2> to memref<1x1x32xf32, strided<[64, 64, 1], offset: ?>, 2>
 // CHECK: %[[E:.*]] = memref.expand_shape %[[S]] {{.*}} into memref<1x1x4x8xf32, strided<[64, 64, 8, 1], offset: ?>, 2>

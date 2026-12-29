@@ -278,7 +278,7 @@ def build_requant_cache(
         kn[p] = np.asarray(nm["k_norm"], np.float32) * fix
         ROPE_QK.append((qn.astype(bfloat16), kn.astype(bfloat16)))
 
-        # --- PLE slab: RAW bundle bytes, no de-tiling (see kernels/ple.cc) ---
+        # --- PLE slab: RAW bundle bytes, no de-tiling (see fused_decode_ple/ple_core.py) ---
         pw = _ple_raw(qm, L)
         sl = np.zeros(fd.PLE_LAYER, bfloat16)
         sl[: fd.PLE_EMB_OFF] = pw
@@ -355,7 +355,7 @@ def _ple_raw(qm, L):
     """The three PLE matrices as the bundle stores them, concatenated.
 
     RAW and un-transposed on purpose: the bundle's (8,1536,32) tiling IS the
-    block order kernels/ple.cc consumes, so any de-tiling here would have to be
+    block order fused_decode_ple/ple_core.py consumes, so any de-tiling here would have to be
     undone. layer_ple() de-tiles for the numpy reference; this does not.
     """
     p = f"model.layers.{L}."

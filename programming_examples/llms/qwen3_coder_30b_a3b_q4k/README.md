@@ -70,19 +70,19 @@ Prefill (`prefill.py`, device spec `fused_spec.py`):
 
 | Computation | Where | Implementation |
 | --- | --- | --- |
-| q \| k \| v and o, experts' up \| gate and down | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`) |
+| q \| k \| v and o | NPU | fused_prefill GEMM ops on Q4_K blocks (`wq=3`) |
+| routed experts: up \| gate, SiLU GLU, down | NPU | the shared experts device (`shared/fused_prefill/experts.py`, a second xclbin, built into `BUILD_DIR/experts`) |
 | causal attention, head dim 128 | NPU | `attn_bfp16`: query heads 0-15 with KV heads 0-1 on column 0, 16-31 with 2-3 on column 7 |
 | norms, residual adds, q/k norm, RoPE, K/V records | host | `hostops` (shared) |
-| router, expert GLU, the experts' weighted sum | host | torch, the Qwen3.6 example's `exp_glu_tile` |
+| router, the experts' weighted sum | host | torch, `hostops` |
 
-An expert's rows run in blocks of up to 256, the busiest experts first. A
-layer's blocks go in `MOE_GROUPS` (8) groups, each one up | gate dispatch, the
-GLU on the host and one down dispatch: the dispatch is the GEMM's "x" op
-(`shared/fused_prefill/device.py`), a launch repeated once per block, whose
-block count, blocks and experts are run-time arguments of the op's C++ TXN
-builder; each wave reads its block's A and C and its expert's part of the
-prefill's copy of the experts. The host's GLU of a group
-overlaps the device's up | gate of the next. After prefill the host writes the prompt's
+The experts device is the row-split GEMM on all 32 cores: each Q4_K block of
+the prefill's copy of the experts is dequantized once per core pair and
+shared through neighbour memory, an expert's rows go in blocks of 16-row
+groups, and a layer's experts are one up | gate run, whose SiLU GLU drain
+writes the down GEMM's A, and one down run (`Experts.run`). The host gathers
+each block's rows and adds the weighted outputs back while the device runs
+the next part. After prefill the host writes the prompt's
 K / V rows into the decode's cache, and the LM head takes the last row for the
 first token.
 
@@ -111,6 +111,15 @@ measured with `llama-bench`.
 | prefill, 1024-token prompt | 1.67 s | 1.92 s |
 | prefill, 2048-token prompt | 3.06 s | 4.11 s |
 | prefill, 4096-token prompt | 6.71 s | 10.2 s |
+
+Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
+q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
+over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the fused
+prefill device. `prefill.py --resident` (the prefill alone), Strix Halo,
+interleaved: 2048 tokens 2.09-2.11 s against 2.58-2.61 s with the 128-row
+chunks, 1536 tokens 1.82-1.85 s against 1.96-1.97 s. Shorter prompts keep the
+chunks: the per-layer switches between the two hardware contexts cost more
+than the kernel saves there.
 
 Decode streams about 1.9 GB of weights a token; the NPU's DDR reads top out
 near 58 GB/s, so its floor is above llama.cpp's on the integrated GPU.

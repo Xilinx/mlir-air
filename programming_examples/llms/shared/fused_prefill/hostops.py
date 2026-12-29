@@ -88,12 +88,15 @@ def load(build_dir):
     _lib.tiles_bfp.argtypes = [_p, _i, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.bfp_rows.argtypes = [_p, ctypes.c_long, _p]
     _lib.round_bf16.argtypes = [_p, ctypes.c_long]
+    # a library built before f32_to_bf16 existed (a device build's own, which load does not rebuild) lacks it;
+    # only the callers that build the library first (attn_o's) use it
+    if hasattr(_lib, "f32_to_bf16"):
+        _lib.f32_to_bf16.argtypes = [_p, ctypes.c_long, _p]
     _lib.q4k_prefill.argtypes = [_p, ctypes.c_long, _p]
     _lib.tile_a_rows.argtypes = [_p, _i, _p, _i, _i, _i, _i, _p, _l, _l]
     _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.tile_a_rows_n.argtypes = [_p, _i, _i, _i, _i, _i, _p, _p, _p, _p, _p, _p]
     _lib.glu_tile_a_n.argtypes = [_i, _i, _i, _i, _i, _p, _p, _p, _p, _p]
-    _lib.txn_jobs.argtypes = [_p, _p, _i, _p, _i, _p, _p, _i, _p, _i]
     _lib.rs_scatter_n.argtypes = [_p, _i, _i, _i, _p, _i, _i, _i, _i] + [_p] * 6
     _lib.scatter_add_rows_n.argtypes = [_p, _i, _i, _p, _i, _i, _p, _p, _p, _p, _p]
     _lib.bf16_to_f32.argtypes = [_p, _i, _i, _i, _p]
@@ -257,20 +260,6 @@ def scatter_add_rows_n(out, jobs, b, n):
     )  # fmt: skip
 
 
-def txn_jobs(dst, tasks, waits, plus, parg, off):
-    """kernels/hostops.c txn_jobs: dst uint32 [jobs (L + Lw)], tasks uint32
-    [2, L], waits uint32 [Lw], plus int64 / parg int32 [k], off int64
-    [jobs, 3] (C order)."""
-    assert dst.dtype == np.uint32 and dst.flags.c_contiguous
-    assert dst.size == len(off) * (tasks.shape[1] + len(waits))
-    off = np.ascontiguousarray(off, np.int64)
-    _lib.txn_jobs(
-        dst.ctypes.data, tasks.ctypes.data, tasks.shape[1], waits.ctypes.data,
-        len(waits), plus.ctypes.data, parg.ctypes.data, len(plus),
-        off.ctypes.data, len(off),
-    )  # fmt: skip
-
-
 def rs_scatter_n(out, c, gnc, rounds, jobs, n):
     """out[rows] += w y for each job (coff, mg, rows, w) in turn, y the
     row-split GEMM's tile-ordered output (rs_untile's) at element coff of c
@@ -331,6 +320,13 @@ def bf16_to_f32(src, rows, n):
     out = np.empty((rows, n), np.float32)
     _lib.bf16_to_f32(src.ctypes.data, rows, src.shape[1], n, out.ctypes.data)
     return out
+
+
+def f32_to_bf16(x, dst):
+    """x float32 -> dst (bf16, as many elements, C order), rounded to nearest even."""
+    assert x.dtype == np.float32 and x.flags.c_contiguous and dst.flags.c_contiguous
+    assert dst.size == x.size and dst.itemsize == 2
+    _lib.f32_to_bf16(x.ctypes.data, x.size, dst.ctypes.data)
 
 
 def _c(a):

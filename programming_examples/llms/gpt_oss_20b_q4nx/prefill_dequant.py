@@ -29,13 +29,15 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "kernel_tests"))
 
 from air import api as air  # noqa: E402
-from air.api import bf16, ui8  # noqa: E402
+from air.api import bf16, i16, ui8  # noqa: E402
 from air.backend.xrt import XRTBackend  # noqa: E402
 
+import dequant_core as DC  # noqa: E402
 import prefill_gemm as pg  # noqa: E402
 
 COLS, ROWS = 8, 4
 BLOCK = 2560  # bytes of one 32 x 128 block
+HEAD = 512  # its scales and biases, then the nibbles
 STEP = pg.KC * pg.TN  # elements of one GEMM step
 
 
@@ -50,8 +52,6 @@ def build_module(groups, ncb):
     tiles = gpc * ncb
     k = ncb * pg.TK
     pe = panel_elems(k)
-
-    dq = air.extern("dqp_block", link_with="dequant_prefill.o")
 
     QW = air.tensor([groups, ncb * ROWS * BLOCK], ui8)
     OUT = air.tensor([groups + 1, pe], bf16)
@@ -79,8 +79,17 @@ def build_module(groups, ncb):
                             li = air.alloc([ROWS * BLOCK], ui8, scope=sp, column=x)
                             q_l2.get(li, indices=[x])
                             for r in range(ROWS):
+                                at = r * BLOCK
+                                q_l1.put(li[at : at + HEAD], indices=[x, r])
+                                # the nibbles in 4-byte words, [stripe][four
+                                # columns][column][row half] -> [stripe][four
+                                # columns][row half][column]: each 16 bytes
+                                # one store of the output
                                 q_l1.put(
-                                    li[r * BLOCK : (r + 1) * BLOCK], indices=[x, r]
+                                    li[at + HEAD : at + BLOCK]
+                                    .reshape(2, 32, 4, 2, 4)
+                                    .transpose(0, 1, 3, 2, 4),
+                                    indices=[x, r],
                                 )
                             air.dealloc(li)
                     for x in range(COLS):
@@ -98,26 +107,25 @@ def build_module(groups, ncb):
                         name="dq",
                         shape=(COLS, ROWS),
                         at=(0, 2),
+                        rounding_mode="downward",
                     ) as he:
 
                         @he.body
                         def _(tx, ty):
                             p = he.private()
-                            ib = [air.alloc([BLOCK], ui8, scope=p) for _ in range(2)]
+                            ib = [
+                                air.alloc([BLOCK // 2], i16, scope=p) for _ in range(2)
+                            ]
                             ob = [air.alloc([STEP], bf16, scope=p) for _ in range(2)]
+                            sc = DC.Scratch(p)
                             for _t in air.sequential(0, tiles // 2):
                                 for h in range(2):
-                                    q_l1.get(ib[h], indices=[tx, ty])
-                                    dq(ib[h], ob[h])
+                                    q_l1.get(ib[h][0 : HEAD // 2], indices=[tx, ty])
+                                    q_l1.get(ib[h][HEAD // 2 :], indices=[tx, ty])
+                                    DC.dequant(ib[h], ob[h], sc)
                                     o_l1.put(ob[h], indices=[tx, ty])
 
     return launch.build(target="npu2")
-
-
-def compile_kernel():
-    import common
-
-    common.compile_kernel("dequant_prefill")
 
 
 def biases(blocks):
@@ -139,7 +147,6 @@ class DequantElf:
         cwd = os.getcwd()
         os.chdir(d)
         try:
-            compile_kernel()
             art = XRTBackend(output_format="elf", instance_name="dq").compile(
                 build_module(groups, ncb)
             )
@@ -224,7 +231,6 @@ if __name__ == "__main__":
         print(mod)
         sys.exit(0)
 
-    compile_kernel()
     rng = np.random.default_rng(0)
     qw = rng.integers(0, 256, (args.groups, args.ncb, ROWS, BLOCK), dtype=np.uint8)
     qw[..., :128] = rng.integers(118, 128, qw[..., :128].shape)  # 2^-9 .. 2^0
