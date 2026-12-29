@@ -68,7 +68,7 @@ def host_lib(out_dir):
     lib.post_add.argtypes = [_p, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
     lib.psum_fold.argtypes = [_p, _p, _i, _l, _i, _i, _i]
     lib.post_add.argtypes += [_i, _i, _i, _p]
-    lib.glu_pack.argtypes = [_p, _i, _p, _i, _l, _i, _i, _i, _i, _p]
+    lib.glu_pack.argtypes = [_p, _i, _l, _i, _i, _i, _i, _i, _p]
     lib.qkv_post_fa.argtypes = [_p, _i, _l] + [_i] * 7 + [_p, _p, _f]
     lib.qkv_post_fa.argtypes += [_p, _p, _i, _f, _i, _p, _p, _p, _l, _p, _p]
     lib.fa_o_gate_pack.argtypes = [_p] + [_i] * 5 + [_p] + [_i] * 4 + [_p]
@@ -372,13 +372,14 @@ class F32Gemm:
 
 class RtGemm(F32Gemm):
     """A run-time shape kind (rt_gemm's f32 piece build) of build_gemm's xclbin:
-    one weight of K x N, its K in pieces of up to RT_KP (rt_gemm.k_pieces), one
-    dispatch per piece over all of N (zero-padded to column groups of 8 TN).
+    one weight of K x N, its K in pieces of up to RT_KP (rt_gemm.k_pieces), N
+    (zero-padded to column groups of 8 TN) in n_split equal chunks, one
+    dispatch per chunk and piece.
     A is [M / 64][K / 64][strip] (pack_row's with one piece of K), B one
     buffer [N / (8 TN)][8][K / 64][tile] (q4k_pack_b's over all of K), C a
     buffer per piece, f32 [N / TN][M][TN]."""
 
-    def __init__(self, ctx, kind, M, K, N, lib):
+    def __init__(self, ctx, kind, M, K, N, lib, n_split=1):
         from air.backend.txn_builder import TxnBuilder
 
         self.M, self.KP, self.lib, self.tn, self.ctx = M, RT_KP, lib, TN, ctx
@@ -391,16 +392,21 @@ class RtGemm(F32Gemm):
         self.gn = -(-N // (8 * TN))
         self.NP = self.gn * 8 * TN
         self.pieces = R.k_pieces(K // TK, RT_KP // TK)
+        assert self.gn % n_split == 0, (self.gn, n_split)
+        self.cg = self.gn // n_split  # column groups a chunk
+        self.n_split = n_split
         txn = TxnBuilder(
             str(Path(ctx.path).with_name(f"{Path(ctx.path).stem}_{kind}.txn.h"))
         )
         fn = txn.function_names[0]
-        # each piece's instructions: K steps, column groups, first row group,
-        # first column group, first K step
-        self.piece_insts = []
-        for kb, ks in self.pieces:
-            words = np.asarray(txn(fn, ks, self.gn, 0, 0, kb), np.uint32)
-            self.piece_insts.append((ctx.insts(words)[0], words.size))
+        # each (chunk, piece)'s instructions: K steps, column groups, first
+        # row group, first column group, first K step
+        self.piece_insts = {}
+        for ch in range(n_split):
+            for i, (kb, ks) in enumerate(self.pieces):
+                words = txn(fn, ks, self.cg, 0, ch * self.cg, kb)
+                words = np.asarray(words, np.uint32)
+                self.piece_insts[ch, i] = (ctx.insts(words)[0], words.size)
 
     def weight(self, blocks, K, N):
         """Q4_K blocks [N / 32, K / 256, 4736] -> the B buffer."""
@@ -425,12 +431,24 @@ class RtGemm(F32Gemm):
             out.append((b, m.view(np.float32)))
         return out
 
-    def start(self, a, b, c, piece=0):
+    def start(self, a, b, c, piece=0, chunk=0):
         r = xrt.run(self.kern)
-        for i, v in enumerate((3, *self.piece_insts[piece], a[0], b, c[0])):
+        for i, v in enumerate((3, *self.piece_insts[chunk, piece], a[0], b, c[0])):
             r.set_arg(i, v)
         r.start()
-        return (r, c, time.perf_counter())
+        return (r, c, time.perf_counter(), chunk)
+
+    def wait(self, run):
+        """The run's C buffer, its chunk's columns synced."""
+        r, c, t0, chunk = run
+        st = _poll(r)
+        if "COMPLETED" not in st:
+            raise RuntimeError(f"run-time shape GEMM run ended in {st}")
+        self.dev_t += time.perf_counter() - t0
+        self.n_runs += 1
+        n = self.cg * 8 * TN * self.M * 4  # bytes of a chunk's panels
+        c[0].sync(FROM, n, chunk * n)
+        return c[1]
 
 
 def ptrs(cs):

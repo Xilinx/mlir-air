@@ -24,7 +24,6 @@ import types
 from pathlib import Path
 
 import numpy as np
-import pyxrt as xrt
 import torch
 from ml_dtypes import bfloat16
 
@@ -69,28 +68,28 @@ ORDER = {
         (4, 0, 0), (4, 1, 0), (5, 0, 0), (0, 0, 1), (5, 1, 0), (0, 1, 1),
     ],
 }  # fmt: skip
-# the up | gate GEMM: all of K in one run (64 x 64 tiles), NG columns a run of
-# [32 gate | 32 up] per 64; its SiLU(gate) * up goes straight into the down
-# GEMM's A, the GLU buffer [GM / 64][GLU_KT][4608 B] (f32_gemm "glu")
-GKF, NG = W.D, 3072
+# the up | gate GEMM's columns: units of GU_UNIT gate columns, then the same
+# up columns (GU_UNIT: a whole number of Q4_K block rows and of TN), zero past
+# the intermediate size; its N in GU_SPLIT chunks, each a whole number of the
+# down GEMM's K tiles. The host sums a chunk's K pieces into SiLU(gate) * up
+# straight into the down GEMM's A, the GLU buffer [GM / 64][GLU_KT][4608 B]
+# (muse_host.c glu_pack), and starts each down K piece once its K tiles are.
+GU_UNIT, GU_SPLIT = 224, 5
+GU_UNITS = -(-W.I // GU_UNIT)
 GLU_KT = W.I // 64
 NQKV = 2 * DQ + 2 * W.NKV * W.DH  # q | gate | k | v
-# the kernels of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm): q | gate | k |
-# v, o and down on the run-time shape GEMM (one array configuration, a K
-# piece per dispatch, f32 C summed on the host; down's A the GLU buffer),
-# up | gate with the GLU. (kind, K piece, N, K) of the run-time kinds: N and
-# K their weight's (N padded to 8 TN column groups).
+# the kernels of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm): every GEMM on
+# the run-time shape GEMM (one array configuration, a K piece per dispatch,
+# f32 C summed on the host). (kind, K, N) of each op: N padded to 8 TN
+# column groups.
 _PAD = 8 * F.TN
 RT = {
     "qgkv": ("rt_qkv", W.D, NQKV),
     "o": ("rt_o", DQ, W.D),
+    "gu": ("rt_gu", W.D, 2 * GU_UNIT * GU_UNITS),
     "dn": ("rt_dn", W.I, W.D),
 }
-GEMM_KINDS = [
-    (k, F.RT_KP, -(-n // _PAD) * _PAD, kk)
-    for k, kk, n in (RT["qgkv"], RT["o"], RT["dn"])
-]
-GEMM_KINDS.insert(1, ("glu", GKF, NG, GLU_KT))
+GEMM_KINDS = [(k, F.RT_KP, -(-n // _PAD) * _PAD, kk) for k, kk, n in RT.values()]
 
 
 class MusePrefill:
@@ -110,12 +109,13 @@ class MusePrefill:
         gd = build_dir / "gemm"
         ctx = {m: F.gemm_ctx(gd / f"gemm_m{m}.xclbin") for m in GMS}
         # op -> {GM: its GEMM}
+        split = {"gu": GU_SPLIT}
         self.gx = {
-            op: {m: F.RtGemm(ctx[m], k, m, kk, n, self.lib) for m in GMS}
+            op: {
+                m: F.RtGemm(ctx[m], k, m, kk, n, self.lib, split.get(op, 1))
+                for m in GMS
+            }
             for op, (k, kk, n) in RT.items()
-        }
-        self.gglu = {
-            m: F.F32Gemm(ctx[m], "glu", m, GKF, NG, self.lib, tn=64) for m in GMS
         }
         self.g = self.gx["qgkv"][GMS[-1]]
         self.w = w
@@ -158,20 +158,21 @@ class MusePrefill:
             qgkv = np.concatenate(
                 [raw(sa + f"{n}_proj.weight", ncb_x) for n in ("q", "gate", "k", "v")]
             )
-            # a 64-column tile of the up | gate GEMM: 32 gate rows, then the
-            # same 32 up rows (a Q4_K block row each)
-            gu = np.stack(
-                [
-                    raw(m_ + "gate_proj.weight", ncb_x),
-                    raw(m_ + "up_proj.weight", ncb_x),
-                ],
-                axis=1,
-            ).reshape(-1, ncb_x, D.Q4K_BYTES)
+            # the up | gate GEMM's units: GU_UNIT gate rows, then the same up
+            # rows (Q4_K block rows of 32; zero blocks past the intermediate)
+            ub = GU_UNIT // 32
+            gu = np.zeros((GU_UNITS, 2, ub, ncb_x, D.Q4K_BYTES), np.uint8)
+            for i, part in enumerate(("gate_proj", "up_proj")):
+                rows = raw(m_ + part + ".weight", ncb_x)
+                pad = np.zeros((GU_UNITS * ub, ncb_x, D.Q4K_BYTES), np.uint8)
+                pad[: len(rows)] = rows
+                gu[:, i] = pad.reshape(GU_UNITS, ub, ncb_x, D.Q4K_BYTES)
+            gu = gu.reshape(-1, ncb_x, D.Q4K_BYTES)
             self.wt.append(
                 dict(
                     qgkv=g["qgkv"].weight(qgkv, W.D, NQKV),
                     o=g["o"].weight(raw(sa + "o_proj.weight", ncb_q), DQ, W.D),
-                    gu=self.gglu[GMS[-1]].weight(gu, W.D, 2 * W.I),
+                    gu=g["gu"].weight(gu, W.D, RT["gu"][2]),
                     dn=g["dn"].weight(raw(m_ + "down_proj.weight", ncb_i), W.I, W.D),
                 )
             )
@@ -188,29 +189,17 @@ class MusePrefill:
         and C buffers per K piece of each op."""
         if m in self.bufs:
             return self.bufs[m]
-        gx, gl, w0 = {op: v[m] for op, v in self.gx.items()}, self.gglu[m], self.wt[0]
+        gx = {op: v[m] for op, v in self.gx.items()}
         A = [
-            dict(x=gx["qgkv"].a_bufs(1), o=gx["o"].a_bufs(1), u=gl.a_bufs(1))
+            dict(x=gx["qgkv"].a_bufs(1), o=gx["o"].a_bufs(1), u=gx["gu"].a_bufs(1))
             for _ in range(2)
         ]
-        # per half the GLU buffer, as the up | gate runs' C (from their first
-        # K tile) and the down K pieces' A (likewise)
-        tile = 4608  # a 64 x 64 bfp16 A tile
-        U = []
-        for _ in range(2):
-            n = m // 64 * GLU_KT * tile
-            ps, _ = gl.bo(n, 2)
-            sub = lambda o: xrt.bo(ps, n - o, o)  # noqa: E731
-            U.append(
-                dict(
-                    ps=(ps, None),
-                    glu=[sub(i * NG // 128 * tile) for i in range(len(w0["gu"][0]))],
-                )
-            )
+        # per half the GLU buffer: the down GEMM's A, written by glu_pack
+        U = [gx["dn"].bo(m // 64 * GLU_KT * 4608, 0) for _ in range(2)]
         C = [{op: g.c_bufs(len(g.pieces)) for op, g in gx.items()} for _ in range(2)]
         # per half and op, the K pieces' sum so far (_cs)
         acc = [
-            {op: np.empty(g.M * g.NP, np.float32) for op, g in gx.items()}
+            {op: np.empty(g.M * g.NP, np.float32) for op, g in gx.items() if op != "gu"}
             for _ in range(2)
         ]
         self.bufs[m] = (A, C, U, acc)
@@ -286,7 +275,7 @@ class MusePrefill:
         gm = next(m for m in GMS if 2 * m >= n)
         self.fa.prepare(n, gm)
         self.G = {op: v[gm] for op, v in self.gx.items()}
-        self.g, self.gl = self.G["qgkv"], self.gglu[gm]
+        self.g = self.G["qgkv"]
         self.A, self.C, self.U, self.acc = self._gemm_bufs(gm)
         self.packed = {}
         self.rows = [(h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
@@ -373,35 +362,43 @@ class MusePrefill:
 
     def _s_gu(self, x, j, h):
         """x += rms(o) * w_post (eps 1e-8); then the MLP's A = rms(x) * w_pre
-        and the up | gate GEMM's runs, each writing its SiLU(gate) * up into
-        the GLU buffer."""
+        and the up | gate GEMM's runs, chunk by chunk of N."""
         r0, t = self.rows[h]
         p = self.p[j]
         cs = self._cs("o", self.pend.pop(("o", h)), t, h)
         Au = self.A[h]["u"]
-        self._post_add(cs, x[r0 : r0 + t], t, p["n_pa"], Au, p["n_pf"], GKF)
+        self._post_add(cs, x[r0 : r0 + t], t, p["n_pa"], Au, p["n_pf"], W.D)
+        g, Wt, C = self.G["gu"], self.wt[j]["gu"], self.C[h]["gu"]
         self.pend[("gu", h)] = [
-            self.gl.start(Au[0], b, (c, None))
-            for b, c in zip(self.wt[j]["gu"][0], self.U[h]["glu"])
+            [g.start(Au[0], Wt, C[kp], kp, ch) for kp in range(len(g.pieces))]
+            for ch in range(GU_SPLIT)
         ]
 
     def _s_dn(self, x, j, h):
-        """Each down K piece queued as soon as the up | gate runs that write
-        its K tiles of the GLU buffer are done."""
-        runs = self.pend.pop(("gu", h))
+        """Per chunk of the up | gate GEMM's N: its K pieces summed into
+        SiLU(gate) * up, packed into the GLU buffer (glu_pack); then each
+        down K piece queued as soon as its K tiles are there."""
+        g, t = self.G["gu"], self.rows[h][1]
         pieces = self.G["dn"].pieces  # (first K tile, K tiles) of each piece
-        per = NG // 128  # GLU K tiles a run writes
+        per = GU_UNITS // GU_SPLIT  # units a chunk
+        U = self.U[h]
         dn, ready = {}, 0
-        for i, run in enumerate(runs):
+        for ch, runs in enumerate(self.pend.pop(("gu", h))):
             t0 = time.perf_counter()
-            self.gl.wait(run)
+            cs = [g.wait(r) for r in runs]
             self._t("gemm_wait", t0)
-            done = (i + 1) * per
-            while ready < len(pieces) and (
-                sum(pieces[ready]) <= done or i == len(runs) - 1
-            ):
-                dn.update(self._start("dn", j, h, self.U[h]["ps"], [ready]))
+            t0 = time.perf_counter()
+            self.lib.glu_pack(
+                F.ptrs(cs), len(cs), g.M, t, ch * per, (ch + 1) * per, W.I,
+                GLU_KT, U[1].ctypes.data,
+            )  # fmt: skip
+            U[0].sync(F.TO)
+            self._t("glu", t0)
+            done = min((ch + 1) * per * GU_UNIT, W.I) // 64  # K tiles ready
+            while ready < len(pieces) and sum(pieces[ready]) <= done:
+                dn.update(self._start("dn", j, h, U, [ready]))
                 ready += 1
+        assert ready == len(pieces)
         self.pend[("dn", h)] = dn
 
     def _s_post(self, x, j, h):

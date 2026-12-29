@@ -218,13 +218,14 @@ void glu_c(const uint16_t *const *u, int nu, const uint16_t *const *g, int ng,
 
 #define PAN 112
 
-static void psum_run(const float *const *srcs, int n, long mp, int r, int w,
-                     float *restrict out) {
-  for (int c0 = 0; c0 < w; c0 += PAN) {
-    const long off = ((long)(c0 / PAN) * mp + r) * PAN;
-    const int wd = w - c0 < PAN ? w - c0 : PAN;
+// columns [c0, c0 + w) (c0 a multiple of PAN) of row r into out
+static void psum_cols(const float *const *srcs, int n, long mp, int r, int c0,
+                      int w, float *restrict out) {
+  for (int c = 0; c < w; c += PAN) {
+    const long off = ((long)((c0 + c) / PAN) * mp + r) * PAN;
+    const int wd = w - c < PAN ? w - c : PAN;
     const float *restrict s0 = srcs[0] + off;
-    float *restrict o = out + c0;
+    float *restrict o = out + c;
     for (int j = 0; j < wd; j++)
       o[j] = s0[j];
     for (int i = 1; i < n; i++) {
@@ -233,6 +234,11 @@ static void psum_run(const float *const *srcs, int n, long mp, int r, int w,
         o[j] += s[j];
     }
   }
+}
+
+static void psum_run(const float *const *srcs, int n, long mp, int r, int w,
+                     float *restrict out) {
+  psum_cols(srcs, n, mp, r, 0, w, out);
 }
 
 // acc (= with init, else +=) the sum of the n buffers srcs, rows [0, t) of
@@ -541,33 +547,36 @@ void fa_o_gate_pack(const uint8_t *pa, int nb, int nq, int qmap, int R, int t,
   }
 }
 
-// The GLU of an N piece (columns [c0, c0 + w) of the down GEMM's K; w and c0
-// whole 64-column blocks) packed straight into the down GEMM's A: u silu(g),
-// u and g each the sum of its pieces (glu_c), rounded to bf16 and bfp16 as
-// pack_a_f32 rounds them, into dsts[k / kp] (K pieces kp wide, row tiles of
-// 64). Rows [0, t).
-void glu_pack(const uint16_t *const *u, int nu, const uint16_t *const *g,
-              int ng, long ldc, int t, int w, int c0, int kp,
-              uint8_t *const *dsts) {
-  const int kt = kp / 64;
+// The up | gate GEMM's units [u0, u1) (each GU_UNIT gate columns, then the
+// same up columns: 2 GU_UNIT columns of its C, n K pieces' f32 buffers in
+// psum_run's layout) as SiLU(gate) * up, rounded to bf16 and bfp16 as
+// pack_row rounds them, into the down GEMM's A dst (kt K tiles a row tile;
+// columns u * GU_UNIT.. of the intermediate, those below ic). Rows [0, t).
+#define GU_UNIT 224
+void glu_pack(const float *const *srcs, int n, long mp, int t, int u0, int u1,
+              int ic, int kt, uint8_t *dst) {
+  const int c0 = u0 * GU_UNIT;
+  const int c1 = u1 * GU_UNIT < ic ? u1 * GU_UNIT : ic;
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
   for (int r = 0; r < t; r++) {
-    float su[w], sg[w], y[w];
-    csum_run(u, nu, (long)r * ldc, w, su);
-    csum_run(g, ng, (long)r * ldc, w, sg);
-    glu_run(su, sg, w, y);
+    float g[GU_UNIT], u[GU_UNIT], y[(u1 - u0) * GU_UNIT];
+    for (int q = u0; q < u1; q++) {
+      psum_cols(srcs, n, mp, r, 2 * q * GU_UNIT, GU_UNIT, g);
+      psum_cols(srcs, n, mp, r, (2 * q + 1) * GU_UNIT, GU_UNIT, u);
+      glu_run(u, g, GU_UNIT, y + (q - u0) * GU_UNIT);
+    }
     long base = (long)(r / 64) * kt * GA_TILE +
                 (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
-    for (int b = 0; b < w / 64; b++) {
-      int col = c0 + 64 * b;
-      uint8_t *d = dsts[col / kp] + base + (long)((col % kp) / 64) * GA_TILE;
+    for (int col = c0; col < c1; col += 64) {
+      uint8_t *d = dst + base + (long)(col / 64) * GA_TILE;
+      const float *yb = y + (col - c0);
 #ifdef __AVX512F__
-      bfp_row_avx512(y + 64 * b, 8, d, 144);
+      bfp_row_avx512(yb, 8, d, 144);
 #else
       for (int kb = 0; kb < 8; kb++) {
         uint16_t bb[8];
         for (int q = 0; q < 8; q++)
-          bb[q] = f2bf(y[64 * b + kb * 8 + q]);
+          bb[q] = f2bf(yb[kb * 8 + q]);
         bfp_group(bb, 1, d + 144L * kb);
       }
 #endif
