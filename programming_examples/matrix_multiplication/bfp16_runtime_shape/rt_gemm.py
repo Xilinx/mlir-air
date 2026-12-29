@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""bfp16 x bfp16 -> bf16 GEMM whose K and N are run-time arguments, M and N runs of dispatches: one build, one
-instruction stream, every shape up to the buffers'.
+"""bfp16 x bfp16 -> bf16 GEMM whose K and N are run-time arguments, M, N and a large K runs of dispatches: one build,
+one instruction stream, every shape up to the buffers'.
 
 The design is bfp16_generated_asm's (a 4 x 8 herd, B held in the memtiles per column group, columns staggered, the
 generated microkernel), built once for a chunk of M rows, the largest K, and a chunk of N columns. Each dispatch passes
@@ -15,13 +15,20 @@ dispatches:
   - the DDR side is one run-time loop over the dispatch's column groups, each trip moving what that window of passes
     needs: the next B group of every column, the window's A tiles, its C.
 
-A dispatch's A is A[:KS, 4 MR:4 MR + M / tm] of the A buffer ([K / 64][M max / tm][strip], K step first, so a K prefix
-is one region), its B B[:KS, NB:NB + GN] of [K / 64][N max / (8 tn)][8][tile], its C C[NB:NB + GN, :, MR:MR + M / (4
-tm)] of [N max / (8 tn)][8][M max / (4 tm)][4 tm tn]. A dispatch takes GN >= 2 column groups: the host splits an N
-into pieces of at least two (an N of one column group is padded).
+A dispatch's A is the KS K steps from KB of row tiles 4 MR .. 4 MR + M / tm of the A buffer ([M max / tm][K max /
+64][strip]: a row tile's K steps are one contiguous run), its B those of column groups NB .. NB + GN of [N max / (8
+tn)][8][K max / 64][tile], its C C[NB:NB + GN, :, MR:MR + M / (4 tm)] of [N max / (8 tn)][8][M max / (4 tm)][4 tm tn].
+A dispatch takes GN >= 2 column groups: the host splits an N into pieces of at least two (an N of one column group is
+padded).
+
+A K above the build's (--K-max over --K: the memtiles hold the B slice of one piece of K at most) is several
+dispatches, one per piece of K (KB its first K step): such a build writes C as the f32 sum over the piece's K steps,
+not cast to bf16, and the host adds the pieces in f32 and rounds the sum to bf16.
 
   python rt_gemm.py --M 2048 --M-max 4096 --K 2048 --N 3584 --N-max 8960 --kernel-o kernel.o \
       --shapes 2048x8960x4096,1024x1792x2048
+  python rt_gemm.py --M 2048 --M-max 4096 --K 3072 --K-max 8192 --N 3584 --N-max 8960 --kernel-o kernel.o \
+      --shapes 8192x8960x4096,6144x1792x2048
 """
 
 import argparse
@@ -43,28 +50,40 @@ from air import api as air  # noqa: E402
 from air.api.types import i8, i16, i32  # noqa: E402
 
 
-def tensors(c, m_max, n_max):
-    """A [K / tk][M max / tm][strip] and B [K / tk][N max / (hn tn)][hn][tile], K step first; C [N max / (hn tn)][hn][M
-    max / (hm tm)][hm tm tn] bf16 (as i16); the scalars KS, GN, MR, NB."""
+def tensors(c, m_max, n_max, k_max):
+    """A [M max / tm][K max / tk][strip] and B [N max / (hn tn)][hn][K max / tk][tile]: a row tile's or an N tile's run
+    of K steps is one contiguous region; C [N max / (hn tn)][hn][M max / (hm tm)][hm tm tn], bf16 (as i16), or f32 (as
+    i32) when K max exceeds the build's K; the scalars KS, GN, MR, NB, KB."""
     gn_max = n_max // (c.hn * c.tn)
-    A = air.tensor([c.kt, m_max // c.tm, c.a_strip], i8, name="A")
-    B = air.tensor([c.kt, gn_max, c.hn, c.b_tile], i8, name="B")
+    A = air.tensor([m_max // c.tm, k_max // c.tk, c.a_strip], i8, name="A")
+    B = air.tensor([gn_max, c.hn, k_max // c.tk, c.b_tile], i8, name="B")
     C = air.tensor(
-        [gn_max, c.hn, m_max // (c.hm * c.tm), c.hm * c.c_tile], i16, name="C"
+        [gn_max, c.hn, m_max // (c.hm * c.tm), c.hm * c.c_tile],
+        i32 if k_max > c.K else i16,
+        name="C",
     )
     KS = air.tensor([], i32, name="KS")
     GN = air.tensor([], i32, name="GN")
     MR = air.tensor([], i32, name="MR")
     NB = air.tensor([], i32, name="NB")
-    return A, B, C, KS, GN, MR, NB
+    KB = air.tensor([], i32, name="KB")
+    return A, B, C, KS, GN, MR, NB, KB
 
 
-def emit(c, A, B, C, k, ks, gn, mr, nb):
+def emit(c, A, B, C, k, ks, gn, mr, nb, kb, partial=False):
     """The GEMM of one chunk of c.M rows and up to c.N columns as one segment of the current launch body; ks, gn, mr,
-    nb: the dispatch's K steps, column groups, first row group and first column group (air.rtp).
+    nb, kb: the dispatch's K steps, column groups, first row group, first column group and first K step (air.rtp).
+    With partial, C is the f32 sum over the dispatch's K steps (no bf16 cast): a K of several pieces is that many
+    dispatches, summed by the host.
     """
     stripe, cast = k
     assert c.order == "b" and c.na == 2 and c.kt % 2 == 0
+    c_bytes = 4 if partial else 2  # bytes of a C element
+    c_dt = i32 if partial else i16
+    assert (
+        c.kt * c.b_tile + c.na * c.a_strip + c.hm * c.c_tile * c_bytes
+        <= G.MEMTILE_BYTES
+    ), "memtile: K too large for a held B slice"
     bch = air.channel("Bin", size=[c.hn, 1], broadcast_shape=[c.hn, c.hm])
     ach = air.channel("Ain", size=[1, c.hm], broadcast_shape=[c.hn, c.hm])
     co = air.channel("Cout", size=[c.hn, c.hm])
@@ -73,9 +92,6 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
     cl3 = air.channel("CoutL3", size=[c.hn])
     a_len = c.a_strip  # A bytes per K step
     offs = [c.col_offset(x) for x in range(c.hn)]
-
-    def ext():  # the dispatch's K steps, an outermost run-time extent
-        return {"extent": ks.as_index()}
 
     def qext(q):  # held B chunk q, in K steps: KS // nch, + 1 for the first KS % nch
         return {"extent": (ks.as_index() + (c.nch - 1 - q)) // c.nch}
@@ -88,15 +104,19 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
         gg = nb.as_index() + g
         return C[gg : gg + 1, x : x + 1, rr : rr + 1, :]
 
-    def b_group(g, x):  # B of the chunk's column group g, column x
+    def b_group(
+        g, x
+    ):  # B of the chunk's column group g, column x: the dispatch's KS K steps from KB
         gg = nb.as_index() + g
-        return B[:, gg : gg + 1, x : x + 1, :]
+        k0 = kb.as_index()
+        return B[gg : gg + 1, x : x + 1, k0 : k0 + ks.as_index(), :]
 
-    def a_row(r):  # A of the chunk's row tile r
+    def a_row(r):  # A of the chunk's row tile r: the dispatch's KS K steps from KB
         rr = mr.as_index() * c.hm + r
-        return A[:, rr : rr + 1, :]
+        k0 = kb.as_index()
+        return A[rr : rr + 1, k0 : k0 + ks.as_index(), :]
 
-    with air.segment(name="seg", params=[ks, gn, mr, nb]) as seg:
+    with air.segment(name="seg", params=[ks, gn, mr, nb, kb]) as seg:
 
         @seg.body
         def _():
@@ -115,7 +135,7 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
                 for x in range(c.hn)
             ]
             l2_c = [
-                air.alloc([1, c.hm, c.c_tile], i16, scope=seg.private(), column=x)
+                air.alloc([1, c.hm, c.c_tile], c_dt, scope=seg.private(), column=x)
                 for x in range(c.hn)
             ]
 
@@ -173,7 +193,7 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
             # column's next group (an offset column needs it within the window); then the window's A. The last
             # window is its own trip: there an offset column wraps to group 0.
             for x in range(c.hn):
-                bl2.put(b_group(0, x), indices=[x], **ext())
+                bl2.put(b_group(0, x), indices=[x])
 
             def window(w, nxt, last=False):
                 for x in range(c.hn):
@@ -184,10 +204,10 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
                             cl3.get(c_pass(nxt, x, c.gm - offs[x] + v), indices=[x])
                 for x in range(c.hn):
                     if offs[x] or not last:
-                        bl2.put(b_group(nxt, x), indices=[x], **ext())
+                        bl2.put(b_group(nxt, x), indices=[x])
                 for i in air.sequential(c.gm):
                     for y in range(c.hm):
-                        al2.put(a_row(i * c.hm + y), indices=[y], **ext())
+                        al2.put(a_row(i * c.hm + y), indices=[y])
 
             for w in air.sequential(gn.as_index() - 1):
                 window(w, w + 1)
@@ -203,6 +223,7 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
                 @h.body
                 def _(tx, ty):
                     # the f32 C tile: written by the first K step, cast to bf16 in place (its first half) once per pass
+                    # (sent as it is with partial)
                     acc = air.alloc([c.c_tile * 4], i8, scope=h.private())
                     for _p in air.sequential(npass()):
                         # one A and one B buffer per K step; (KS // 2) * 2 K steps, an even run-time trip count, so
@@ -213,38 +234,54 @@ def emit(c, A, B, C, k, ks, gn, mr, nb):
                             bch.get(b1, indices=[tx, ty])
                             ach.get(a1, indices=[tx, ty])
                             stripe(a1, b1, acc, 0, c.m2 * c.n2 * 128, kk == 0)
-                        cast(acc, acc, c.c_tile)
+                        if not partial:
+                            cast(acc, acc, c.c_tile)
                         co.put(
-                            acc[0 : c.c_tile * 2], indices=[tx, ty]
-                        )  # bytes of 16-bit C
+                            acc[0 : c.c_tile * c_bytes], indices=[tx, ty]
+                        )  # bytes of C
 
 
-def build(c, kernel_o, m_max, n_max):
+def build(c, kernel_o, m_max, n_max, k_max=None):
+    """The build; with k_max above c.K, C is the f32 partial sum of one K piece."""
+    k_max = k_max or c.K
     k = G.kernels(kernel_o)
-    A, B, C, KS, GN, MR, NB = tensors(c, m_max, n_max)
+    A, B, C, KS, GN, MR, NB, KB = tensors(c, m_max, n_max, k_max)
     with air.launch([range(1)], name="gemm") as launch:
 
         @launch.body
         def _(gl):
-            rtp = [air.rtp(t.value) for t in (KS, GN, MR, NB)]
-            emit(c, A, B, C, k, *rtp)
+            rtp = [air.rtp(t.value) for t in (KS, GN, MR, NB, KB)]
+            emit(c, A, B, C, k, *rtp, partial=k_max > c.K)
 
     return launch
 
 
-def pack(c, m_max, n_max, A, W):
+def pack(c, m_max, n_max, k_max, A, W):
     """Host buffers of the build for an M x K x N problem A [M][K], W [K][N]: its rows, K prefix and column groups."""
     M, K = A.shape
     N = W.shape[1]
     kt, gn = K // c.tk, N // (c.hn * c.tn)
-    ck = G.Config(M, K, N, tm=c.tm, tn=c.tn, nch=c.nch)
+    # packing only: K streamed (order "s"), so a K above the memtile's held slice is fine
+    ck = G.Config(M, K, N, tm=c.tm, tn=c.tn, nch=c.nch, order="s")
     pa = G.pack_a(ck, A).view(np.int8).reshape(M // c.tm, kt, c.a_strip)
     pb = G.pack_b(ck, W).view(np.int8).reshape(gn, c.hn, kt, c.b_tile)
-    Ab = np.zeros((c.kt, m_max // c.tm, c.a_strip), np.int8)
-    Ab[:kt, : M // c.tm] = pa.transpose(1, 0, 2)
-    Bb = np.zeros((c.kt, n_max // (c.hn * c.tn), c.hn, c.b_tile), np.int8)
-    Bb[:kt, :gn] = pb.transpose(2, 0, 1, 3)
+    Ab = np.zeros((m_max // c.tm, k_max // c.tk, c.a_strip), np.int8)
+    Ab[: M // c.tm, :kt] = pa
+    Bb = np.zeros((n_max // (c.hn * c.tn), c.hn, k_max // c.tk, c.b_tile), np.int8)
+    Bb[:gn, :, :kt] = pb
     return Ab, Bb
+
+
+def k_pieces(steps, chunk):
+    """A K of `steps` K steps in pieces of at most `chunk` (even) steps, each even: (first step, steps)."""
+    n = -(-steps // chunk)
+    pairs = steps // 2
+    out, k = [], 0
+    for i in range(n):
+        s = 2 * (pairs // n + (i < pairs % n))
+        out.append((k, s))
+        k += s
+    return out
 
 
 def n_pieces(groups, chunk):
@@ -271,6 +308,11 @@ def main():
         "--M-max", type=int, default=4096, help="the largest M, chunks of --M"
     )
     p.add_argument("--K", type=int, default=2048, help="the largest K of a dispatch")
+    p.add_argument(
+        "--K-max",
+        type=int,
+        help="the largest K, in pieces of at most --K summed by the host (default --K: one piece)",
+    )
     p.add_argument(
         "--N",
         type=int,
@@ -299,6 +341,8 @@ def main():
     )
     p.add_argument("-v", "--verbose", action="store_true")
     a = p.parse_args()
+    k_max = a.K_max or a.K
+    partial = k_max > a.K
     c = G.Config(a.M, a.K, a.N)
     if a.tile:
         print(c.tm, c.tn)
@@ -307,12 +351,13 @@ def main():
     shapes = [tuple(int(v) for v in s.split("x")) for s in a.shapes.split(",")]
     assert a.M_max % a.M == 0, "--M-max is a number of chunks of --M rows"
     for K, N, M in shapes:
-        assert K <= a.K and K % (2 * c.tk) == 0 and K // c.tk >= c.nch, f"K = {K}"
+        assert K <= k_max and K % (2 * c.tk) == 0, f"K = {K}"
+        assert all(s >= c.nch for _, s in k_pieces(K // c.tk, c.kt)), f"K = {K}"
         assert (
             N <= a.N_max and N % (c.hn * c.tn) == 0 and N // (c.hn * c.tn) >= 2
         ), f"N = {N}"
         assert M <= a.M_max and M % a.M == 0, f"M = {M}"
-    module = build(c, os.path.abspath(a.kernel_o), a.M_max, a.N_max).build(
+    module = build(c, os.path.abspath(a.kernel_o), a.M_max, a.N_max, k_max).build(
         target="npu2"
     )
     from air.backend.xrt import XRTBackend
@@ -344,17 +389,26 @@ def main():
             .astype(bfloat16)
         )
         ref = ref.reshape(M, N // c.tn, c.tn).transpose(1, 0, 2).copy().view(np.int16)
-        Ab, Bb = pack(c, a.M_max, a.N_max, A, W)
+        Ab, Bb = pack(c, a.M_max, a.N_max, k_max, A, W)
         gn_max = a.N_max // (c.hn * c.tn)
-        Cb = np.zeros((gn_max, c.hn, gm_max, c.hm * c.c_tile), np.int16)
-        # one dispatch per chunk of M rows and piece of N; each writes its part of C
+        shape = (gn_max, c.hn, gm_max, c.hm * c.c_tile)
+        c_np = np.float32 if partial else np.int16
+        Cb = np.zeros(shape, c_np)
+        S = np.zeros(shape, np.float32)  # with partial: the sum of the K pieces
+        # one dispatch per chunk of M rows, piece of N and piece of K; each writes its part of C
         for d in range(M // a.M):
+            rows = slice(d * c.gm, (d + 1) * c.gm)
             for nb, gn in n_pieces(N // (c.hn * c.tn), c.gn):
-                Cb = (
-                    np.asarray(run(Ab, Bb, Cb, K // c.tk, gn, d * c.gm, nb)[2])
-                    .view(np.int16)
-                    .reshape(Cb.shape)
-                )
+                for kb, ks in k_pieces(K // c.tk, c.kt):
+                    Cb = (
+                        np.asarray(run(Ab, Bb, Cb, ks, gn, d * c.gm, nb, kb)[2])
+                        .view(c_np)
+                        .reshape(shape)
+                    )
+                    if partial:
+                        S[nb : nb + gn, :, rows] += Cb[nb : nb + gn, :, rows]
+        if partial:
+            Cb = S.astype(bfloat16).view(np.int16)
         got = Cb.reshape(gn_max * c.hn, a.M_max, c.tn)[: N // c.tn, :M]
         bad = int((got != ref).sum())
         ok &= bad == 0
