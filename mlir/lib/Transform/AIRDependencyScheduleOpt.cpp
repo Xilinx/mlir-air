@@ -4008,6 +4008,29 @@ static bool readsRefedL2Buffer(air::ChannelPutOp put) {
   return alloc && air::getRefeedCount(alloc) > 1;
 }
 
+// True if `for_op` fills a memtile (L2) buffer whose fills are not all read
+// the same number of times (one filled once and re-sent several times, the
+// others sent once each, say). air-to-aie counts that per fill
+// (air::getFillLockCounts) only if each fill is a transfer of its own: left as
+// a loop, the trips share one transfer and the buffer falls back to one lock
+// count for every fill.
+static bool fillsL2BufferReadUnevenly(scf::ForOp for_op) {
+  bool uneven = false;
+  llvm::SmallDenseSet<Value> seen;
+  for_op.getBody()->walk([&](air::ChannelGetOp get) {
+    Value buf = get.getMemref();
+    auto ty = dyn_cast<BaseMemRefType>(buf.getType());
+    if (!ty || !air::isL2(ty) || !seen.insert(buf).second)
+      return WalkResult::advance();
+    auto fills = air::getFillReadCounts(buf);
+    uneven = fills && llvm::any_of(*fills, [&](auto &f) {
+               return f.second != fills->front().second;
+             });
+    return uneven ? WalkResult::interrupt() : WalkResult::advance();
+  });
+  return uneven;
+}
+
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
   // Loops at or above `scope` are not counted in the compound trip count. For a
   // rolled tile body these are the inter-tile loops, which are not part of the
@@ -4133,8 +4156,11 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
     // The guard is for a buffer refilled every iteration. A buffer filled once
     // per launch iteration and re-sent every iteration (a B-stationary GEMM
     // tile) needs the unroll: its lock must count the re-sends.
+    // Nor when the loop fills a buffer whose fills are read different numbers
+    // of times: as a loop, all of its trips would take one lock count.
     if (!someIVInOffsets && compoundTrip >= kRedundantUnrollLockLimit &&
-        !isFilledOncePerLaunchIteration(for_op))
+        !isFilledOncePerLaunchIteration(for_op) &&
+        !fillsL2BufferReadUnevenly(for_op))
       return failure();
 
     // Unroll loop; preserve async tokens after unroll.
