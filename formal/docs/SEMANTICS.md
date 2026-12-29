@@ -101,6 +101,7 @@ is wrong; the replacement is pending or recorded).
 | D86 | What waiting on a token guarantees in every execution, for a pass that drops a dependency another one implies (`air-dependency-canonicalize`): an async op's token, everything its dependencies' tokens guarantee and those tokens; a branch op's token (`scf.if`, `scf.index_switch`, `affine.if`), only what the token every region yields guarantees, in each region; an `scf.for` iteration argument, its initial token's guarantee, kept from one iteration to the next only where the yielded token waits for the iteration argument (D26), else only what the yield waits for too; the loop's token, what its iteration argument guarantees; an `scf.parallel`'s token, its initial token and what that guarantees. A dependency may be dropped only when another dependency of the same op guarantees it. A union of all regions' edges, or a loop assumed to wait for its initial token in every iteration, is not such a guarantee | ✅ 2026-12-23 ("OK": branch = intersection over regions; loop per D26) | — (static, `TokPrune`) | `TokPrune.*` theorems |
 | D87 | `air.refeed_count = N` on an L2 get (into memory space 1) is N receives of its pattern into the same place, in order, its token firing after the last: the loop of N gets `air-opt-memtile-dma-bds` folds, keeping N; the memtile's descriptor repeats for them, so the lowering does not count it. The channel's count does not apply to a get. A count on a get outside L2 is refused (a core takes its lock once). Replaces D61's "a get is unaffected" for a get's own count | ✅ 2026-12-25 ("option 1, reuse air.refeed_count") | `Instance.channelInstance` | `Chan.*` theorems (the receives are ordinary transfers) |
 | D88 | Refinement of D22, upstream semantics: `vector.transfer_read` reads its memref and writes none (upstream `MemoryEffects::Read`); its result stays opaque. Its footprint reads the whole buffer, as D22's other ops do; `vector.transfer_write` stays a D22 op (reads and writes its memref) | upstream semantics; no AIR decision involved | `writtenBuffers` | footprints |
+| D89 | A host chain: an `air.channel.issue` marked `air.host_chain`, with the channel ops tagged `air.host_chain = i`, its `issue_id`. Unlike D54, one issue serves every transfer of those ops in its launch instance: each takes the issue's `length` as D54 (3) says, and moves no element before the issue has run. One such issue per id and launch instance; its `count`, when given, is the number of those transfers, and any other number is an error. One id is a host chain's or D54's, not both | ✅ 2026-12-29 ("write it", after the host-chain draft) | `Instance.issueInstance`, `Instance.channelInstance`, pairing in `analyzeChannels` | `Chan.*` theorems (the issue is an event; each transfer waits for it) |
 | D80 | `scf.parallel`, `scf.forall` and `affine.parallel` mean what upstream says: the iterations may run in any order, overlapping or one at a time (D27 said all at once). Run one at a time in an order, each iteration waits for the blocking ops of the iterations before it, so a program must complete in every such order: a blocking op that needs an event of another iteration of a loop it is in, or of another loop's iteration that in turn waits, deadlocks in some order. Concurrency is only `air.herd`'s and `air.segment`'s (D37) | ✅ 2026-12-10 (from the upstream-draft review: AIR's loops follow upstream's meaning) | `Veir.Air.Permute` (`serialize`, `Gss`, `gssOkB`), `Exe/AirVeir.lean` (`d80Lines`) | `Chan.d80_free`, `Chan.d80_free_chunked`, `Chan.d80_deadlock`, `Chan.d80_deadlock_chunked`, `Chan.serialize_completes` |
 
 ## D1. Blocking `air.wait_all` ✅
@@ -741,3 +742,26 @@ pattern into the same place, in order, its token after the last, as the loop was
 - A count on a get outside L2 is refused: nothing in the lowering would count those rounds.
 - Nested folded loops multiply their counts on the get.
 Tests: `formal/test/d87.mlir`; `unroll_repeated_get.mlir` (the fold keeps the count).
+
+## D89. A host chain: one issue for every run (✅ 2026-12-29)
+
+`air-dma-to-channel` (mlir-air#2853) makes an L2 transfer with a run-time length a host chain when it
+is in a loop of its segment, or shares its channel with other transfers of the segment. The
+memtile's channel runs its descriptors as one chain, and a descriptor cannot be written while the
+chain runs. So the host writes the whole chain once per dispatch, each descriptor's length from its
+transfer's issue, and starts it with a repeat count. In AIR, one `air.channel.issue` marked
+`air.host_chain` stands before the loops, and the channel op is tagged `air.host_chain = i` instead of
+`air.device_issue`. D54's "the k-th issue starts the k-th transfer" does not describe it, so:
+1. The issue with `issue_id = i` and the ops tagged `air.host_chain = i` belong together. Every
+   transfer of those ops in the issue's launch instance (each run of each op) takes the issue's
+   `length` as its outermost extent, as D54 (3) says, and moves no element before the issue has run.
+2. There is one such issue per id and launch instance.
+3. `count`, when given, is the number of those transfers in the launch instance (the trip counts of
+   the run-time loops around the op, multiplied); any other number is an error. The lowering
+   repeats the chain's tasks from it.
+4. An id is a host chain's or D54's: an issue marked `air.host_chain` with an op tagged
+   `air.device_issue`, or the reverse, is an error.
+
+The model checks `count` when it pairs the transfers with the issue, so the count must be known
+before running (`--args`); otherwise the function is refused, and a loop template does not cover a
+host chain yet. Test: `formal/test/d89.mlir`.
