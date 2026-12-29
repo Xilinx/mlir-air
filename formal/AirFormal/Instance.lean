@@ -140,6 +140,10 @@ structure IProgram where
   chanDecls : Std.HashMap String ChanDecl := {}
   chans : Std.HashMap Nat ChanInfo := {}
   issues : Std.HashMap Nat IssueInfo := {}
+  /-- D90: each `air.token.alloc` instance, its bound buffer and initial count. -/
+  sems : Array (Nat × Int) := #[]
+  /-- D90: each `air.token.acquire`/`release` event: its token, whether it acquires, the amount. -/
+  semUses : Std.HashMap Nat (Nat × Bool × Int) := {}
   /-- Initial contents of buffers that have them (`memref.global`). -/
   inits : Std.HashMap Nat (Array Val) := {}
   /-- D59: the control-flow decisions on values events compute. -/
@@ -177,6 +181,10 @@ structure IState where
   chanDecls : Std.HashMap String ChanDecl := {}
   chans : Std.HashMap Nat ChanInfo := {}
   issues : Std.HashMap Nat IssueInfo := {}
+  /-- D90: each `air.token.alloc` instance, its bound buffer and initial count. -/
+  sems : Array (Nat × Int) := #[]
+  /-- D90: each `air.token.acquire`/`release` event: its token, whether it acquires, the amount. -/
+  semUses : Std.HashMap Nat (Nat × Bool × Int) := {}
   inits : Std.HashMap Nat (Array Val) := {}
   /-- The buffer of each `memref.global` read so far. -/
   globals : Std.HashMap String Nat := {}
@@ -438,6 +446,9 @@ def evalHostArith (ctx : IRContext OpCode) (op : OperationPtr) (env : Std.HashMa
     for i in [0:op.getNumResults! ctx] do
       env := env.insert (.opResult ⟨op, i⟩) (.val .undef)
   return env
+
+/-- D90: the opaque value an `air.token.alloc` instance stands for carries this tag. -/
+def semTag : Nat := 999999937
 
 /-- The buffer a memref value names, as far as it is known before running. -/
 def staticBuf (st : IState) (h : HVal) : Option Nat :=
@@ -937,6 +948,35 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
                           dataDeps := [], body := #[], yields := #[] }
       let id ← pushEvent ev { path := path }
       if op.getNumResults! ctx = 1 then env := env.insert (.opResult ⟨op, 0⟩) (.tok id)
+      continue
+    -- D90: a counting token bound to a buffer, and its acquires and releases.
+    if name == "air.token.alloc" then
+      let some m := (op.getOperands! ctx)[0]?
+        | throw s!"{what}: expected the memref the token is bound to (D90)"
+      let h ← liftE (lookupH env ctx m what)
+      let some b := staticBuf (← get) h
+        | throw s!"{what}: the memref does not name a buffer the model knows (D90)"
+      let id := (← get).sems.size
+      modify fun st => { st with sems := st.sems.push (b, (intAttrNamed ctx op "init").getD 0) }
+      env := env.insert (.opResult ⟨op, 0⟩) (.val (.opaque semTag (UInt64.ofNat id)))
+      continue
+    if name == "air.token.acquire" || name == "air.token.release" then
+      let operands := op.getOperands! ctx
+      let some s := operands.back? | throw s!"{what}: expected the token (D90)"
+      let sem ← match ← liftE (lookupH env ctx s what) with
+        | .val (.opaque t i) => if t == semTag then pure i.toNat else
+            throw s!"{what}: the last operand is not an air.token.alloc token (D90)"
+        | _ => throw s!"{what}: the last operand is not an air.token.alloc token (D90)"
+      let deps ← operands.pop.toList.mapM fun v => liftE (tokOf env ctx what v)
+      let amount := (intAttrNamed ctx op "amount").getD 1
+      if amount < 1 then throw s!"{what}: amount {amount} (D90: at least 1)"
+      let blocking := op.getNumResults! ctx = 0
+      let ev : Event := { op := op, kind := if blocking then .waitAllBlocking else .waitAll,
+                          operandEvents := deps.toArray, implicitDeps := [], dataDeps := [],
+                          body := #[], yields := #[] }
+      let id ← pushEvent ev { path := path }
+      modify fun st => { st with semUses := st.semUses.insert id (sem, name == "air.token.acquire", amount) }
+      if !blocking then env := env.insert (.opResult ⟨op, 0⟩) (.tok id)
       continue
     match op.getOpType! ctx with
     | .arith _ =>
@@ -1779,6 +1819,110 @@ partial def castShapeOf (ctx : IRContext OpCode) (ops : Array OperationPtr) (a :
 
 def branchOpNames : List String := ["scf.if", "affine.if", "scf.index_switch"]
 
+
+/-- D90: an event renumbering `pi` (old to new) applied to every event index the program holds. -/
+def IProgram.renumber (ip : IProgram) (pi : Array Nat) : IProgram := Id.run do
+  let n := pi.size
+  let f (e : Nat) : Nat := pi[e]?.getD e
+  let fh : HVal → HVal
+    | .tok e => .tok (f e)
+    | .result e i => .result (f e) i
+    | h => h
+  let fi (x : Option (Nat × List Int)) := x.map fun (e, l) => (f e, l)
+  let mut events : Array Event := Array.replicate n default
+  let mut ctxs : Array EventCtx := Array.replicate n default
+  let mut evFrames : Array (List (Nat × Nat)) := Array.replicate ip.sample.evFrames.size []
+  for v in [0:n] do
+    let e := ip.prog.events[v]!
+    events := events.set! (f v) { e with operandEvents := e.operandEvents.map f,
+                                         implicitDeps := e.implicitDeps.map f,
+                                         dataDeps := e.dataDeps.map f }
+    let c := ip.ctxs[v]!
+    ctxs := ctxs.set! (f v) { c with env := c.env.fold (fun m k h => m.insert k (fh h)) {},
+                                     launchInst := fi c.launchInst, segInst := fi c.segInst,
+                                     thread := c.thread.map fun (par, e, l) => (par, if par then e else f e, l) }
+    if v < ip.sample.evFrames.size then evFrames := evFrames.set! (f v) ip.sample.evFrames[v]!
+  let mapKeys {β : Type} (m : Std.HashMap Nat β) : Std.HashMap Nat β := m.fold (fun r k x => r.insert (f k) x) {}
+  let mapPair {β : Type} (m : Std.HashMap (Nat × Nat) β) : Std.HashMap (Nat × Nat) β :=
+    m.fold (fun r (e, i) x => r.insert (f e, i) x) {}
+  let fd (d : Decision) : Decision := { d with event := f d.event, reads := d.reads.map fun (e, i) => (f e, i) }
+  return { ip with
+    prog := { ip.prog with events }, ctxs,
+    dmas := mapKeys ip.dmas, resultBufs := mapPair ip.resultBufs,
+    viewResults := ip.viewResults.fold (fun r (e, i) => r.insert (f e, i)) {},
+    viewPos := mapPair ip.viewPos, chans := mapKeys ip.chans, issues := mapKeys ip.issues,
+    semUses := mapKeys ip.semUses, decides := ip.decides.map fd, offsets := ip.offsets.map fd,
+    offsetReads := ip.offsetReads.fold (fun r k l => r.insert (f k) (l.map fun (e, i) => (f e, i))) {},
+    resultKeys := mapPair ip.resultKeys,
+    sample := { ip.sample with evFrames } }
+
+/-- D90: pair each `air.token.acquire` with the release that lets it through, make it wait for that
+release, and number the events again so that every event comes after those it waits for.
+- A token's acquires are totally ordered by tokens, and so are its releases.
+- The j-th acquire, taking `a_j`, waits for the first release after which the initial count and
+  the amounts released cover the amounts acquired up to it.
+- An acquire the releases never cover, or a cycle of waits, deadlocks. -/
+def IProgram.withTokens (ip : IProgram) : Except String IProgram := do
+  if ip.semUses.isEmpty then return ip
+  if !ip.sample.symLoops.isEmpty then
+    throw "air.token acquires and releases in a loop template are not supported (D90; pass --args)"
+  let g := ip.prog.graph
+  let rows := g.reachRows
+  let n := ip.prog.events.size
+  let mut added : Std.HashMap Nat (List Nat) := {}
+  for s in [0:ip.sems.size] do
+    let init := ip.sems[s]!.2
+    let uses := (List.range n).filterMap fun v =>
+      (ip.semUses[v]?).bind fun (t, acq, a) => if t == s then some (v, acq, a) else none
+    let ordered (xs : List (Nat × Bool × Int)) (what : String) :
+        Except String (List (Nat × Bool × Int)) := do
+      let sorted := (xs.toArray.qsort fun a b => g.reachFast rows a.1 b.1).toList
+      for (a, b) in sorted.zip sorted.tail do
+        if !g.reachFast rows a.1 b.1 then
+          throw s!"air.token {s}: {what}s of events {a.1} and {b.1} with no token path between them (D90: a token's {what}s are ordered)"
+      return sorted
+    let acqs ← ordered (uses.filter (·.2.1)) "acquire"
+    let rels ← ordered (uses.filter (!·.2.1)) "release"
+    let mut need : Int := 0
+    for (v, _, a) in acqs do
+      need := need + a
+      if need ≤ init then continue
+      let mut got := init
+      let mut rel? : Option Nat := none
+      for (r, _, b) in rels do
+        got := got + b
+        if got ≥ need then
+          rel? := some r
+          break
+      match rel? with
+      | some r => added := added.insert v (added.getD v [] ++ [r])
+      | none => throw s!"air.token {s}: the acquire of event {v} needs {need - init} released in all, more than its releases give (D90: the program deadlocks)"
+  -- A topological order of the events with the added waits (Kahn); a cycle deadlocks.
+  let preds : Array (List Nat) := g.preds.mapIdx fun v ps => ps ++ added.getD v []
+  let mut succs : Array (List Nat) := Array.replicate n []
+  let mut indeg : Array Nat := Array.replicate n 0
+  for v in [0:n] do
+    for u in preds[v]! do
+      succs := succs.modify u (v :: ·)
+      indeg := indeg.modify v (· + 1)
+  -- the ready events, smallest first, so that the order stays close to the old one
+  let mut ready : Array Nat := ((List.range n).filter fun v => indeg[v]! == 0).toArray
+  let mut order : Array Nat := #[]
+  while !ready.isEmpty do
+    let v := ready.foldl min ready[0]!
+    ready := ready.erase v
+    order := order.push v
+    for w in succs[v]! do
+      indeg := indeg.modify w (· - 1)
+      if indeg[w]! == 0 then ready := ready.push w
+  if order.size < n then
+    let stuck := (List.range n).filter fun v => indeg[v]! > 0
+    throw s!"air.token acquires and releases wait for each other in a cycle: events {stuck.take 8} never finish (D90: the program deadlocks)"
+  let mut pi : Array Nat := Array.replicate n 0
+  for i in [0:n] do pi := pi.set! order[i]! i
+  let events := ip.prog.events.mapIdx fun v e => { e with implicitDeps := e.implicitDeps ++ added.getD v [] }
+  return ({ ip with prog := { ip.prog with events } }).renumber pi
+
 /-- Instantiate a function, with the given scalar arguments (others are unknown) and the values
 of event results decided so far (D59). -/
 partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : List (Option Int))
@@ -1865,10 +2009,12 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
       counts := counts.insert k (counts.getD k 0 + 1)
     return ← instantiate ctx func scalarArgs decisions sampleN zeroLoops (some counts)
   let prog : Program := { func, events := st.events, hostOps := #[] }
-  return { prog, ctxs := st.ctxs, buffers := st.buffers, dmas := st.dmas,
+  let ip : IProgram :=
+         { prog, ctxs := st.ctxs, buffers := st.buffers, dmas := st.dmas,
            resultBufs := st.resultBufs, viewResults := st.viewResults, viewPos := st.viewPos,
            argBufs, loops := st.loops,
            chanDecls := st.chanDecls, chans := st.chans, issues := st.issues, inits := st.inits,
+           sems := st.sems, semUses := st.semUses,
            decides := st.decides, resultKeys := st.resultKeys, offsets := st.offsets,
            offsetReads := st.offsets.foldl (fun m d => m.insert d.event (m.getD d.event [] ++ d.reads)) {},
            sample := { symLoops := st.symLoops, evFrames := st.evFrames, bufFrames := st.bufFrames },
@@ -1876,6 +2022,7 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
              let n := opName ctx o
              if branchOpNames.contains n then some (n, o.getNumRegions! ctx, st.taken.getD o [])
              else none }
+  ip.withTokens
 
 /-! ### Running -/
 
