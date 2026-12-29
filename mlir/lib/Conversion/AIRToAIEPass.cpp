@@ -1971,11 +1971,89 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
         "needs counting locks (AIE2 and later) for its acquires and releases");
   std::string bufName = sharedBuffer.getSymName().value_or("shared_l1").str();
   OpBuilder lockBuilder(ownerTile);
+  llvm::DenseMap<Value, AIE::LockOp> lockOf;
   for (auto [k, constToken] : llvm::enumerate(tokens)) {
     air::TokenAllocOp token = constToken;
-    AIE::LockOp lock = air::allocateLockOp(
+    lockOf[token.getResult()] = air::allocateLockOp(
         aie_device, ownerTile, token.getInitAttr().getInt(), -1,
         lockBuilder.getStringAttr(bufName + "_token" + std::to_string(k)));
+  }
+  auto amountOf = [](Operation *op) {
+    if (auto a = dyn_cast<air::TokenAcquireOp>(op))
+      return a.getAmountAttr().getInt();
+    return cast<air::TokenReleaseOp>(op).getAmountAttr().getInt();
+  };
+  auto tokenOf = [](Operation *op) {
+    return op->getOperand(op->getNumOperands() - 1);
+  };
+  // The async acquire or release an op's token feeds, or an op waits for.
+  auto replaceByWait = [](Operation *op) {
+    auto async = cast<air::AsyncOpInterface>(op);
+    if (Value t = async.getAsyncToken()) {
+      OpBuilder b(op);
+      auto wait = air::WaitAllOp::create(
+          b, op->getLoc(), air::AsyncTokenType::get(op->getContext()),
+          async.getAsyncDependencies());
+      t.replaceAllUsesWith(wait.getAsyncToken());
+    }
+    op->erase();
+  };
+  // A put or get of the buffer between an acquire and a release is the tile
+  // DMA's: its buffer descriptor takes and gives the locks, not the core.
+  // The acquire's token feeds only the transfer, and the release waits only
+  // for it. A put (the DMA reads) acquires what the writers release; a get
+  // (the DMA writes) the other way round: as the producer/consumer pair
+  // allocateSharedL1BufferLocks gives a DMA, whose counts are the
+  // producer lock's init.
+  llvm::SmallDenseSet<Value> aliases;
+  air::collectBufferAliases(sharedBuffer.getResult(), aliases);
+  SmallVector<air::ChannelInterface> transfers;
+  aie_device.walk([&](air::ChannelInterface chan) {
+    if (chan->getParentOfType<AIE::CoreOp>() &&
+        aliases.contains(chan.getMemref()))
+      transfers.push_back(chan);
+  });
+  for (air::ChannelInterface chan : transfers) {
+    auto async = dyn_cast<air::AsyncOpInterface>(chan.getOperation());
+    Operation *acq = nullptr, *rel = nullptr;
+    if (async)
+      for (Value d : async.getAsyncDependencies())
+        if (auto a = d.getDefiningOp<air::TokenAcquireOp>())
+          if (lockOf.count(tokenOf(a)))
+            acq = a;
+    if (async && async.getAsyncToken())
+      for (Operation *user : async.getAsyncToken().getUsers())
+        if (auto r = dyn_cast<air::TokenReleaseOp>(user))
+          if (lockOf.count(tokenOf(r)))
+            rel = r;
+    if (!acq && !rel)
+      continue;
+    if (!acq || !rel || !acq->getResult(0).hasOneUse() ||
+        cast<air::AsyncOpInterface>(rel).getAsyncDependencies().size() != 1)
+      return chan->emitOpError(
+          "transfers a buffer with counting tokens: it needs an acquire whose "
+          "token only it waits for, and a release that waits only for it");
+    bool isPut = isa<air::ChannelPutOp>(chan.getOperation());
+    AIE::LockOp cons = isPut ? lockOf[tokenOf(acq)] : lockOf[tokenOf(rel)];
+    AIE::LockOp prod = isPut ? lockOf[tokenOf(rel)] : lockOf[tokenOf(acq)];
+    int64_t n = prod.getInit().value_or(0);
+    if (amountOf(acq) != n || amountOf(rel) != n)
+      return chan->emitOpError("transfers a buffer with counting tokens with "
+                               "an acquire of ")
+             << amountOf(acq) << " and a release of " << amountOf(rel)
+             << "; its buffer descriptor takes and gives the initial count "
+                "of the token the writers acquire, "
+             << n;
+    chan->setAttr("air.shared_prod_lock",
+                  FlatSymbolRefAttr::get(prod.getSymNameAttr()));
+    chan->setAttr("air.shared_cons_lock",
+                  FlatSymbolRefAttr::get(cons.getSymNameAttr()));
+    replaceByWait(acq);
+    replaceByWait(rel);
+  }
+  for (auto constToken : tokens) {
+    air::TokenAllocOp token = constToken;
+    AIE::LockOp lock = lockOf[token.getResult()];
     SmallVector<Operation *> uses;
     aie_device.walk([&](Operation *op) {
       if (!isa<air::TokenAcquireOp, air::TokenReleaseOp>(op))
@@ -1987,21 +2065,12 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
     for (Operation *op : uses) {
       OpBuilder b(op);
       bool acquire = isa<air::TokenAcquireOp>(op);
-      int64_t amount =
-          acquire ? cast<air::TokenAcquireOp>(op).getAmountAttr().getInt()
-                  : cast<air::TokenReleaseOp>(op).getAmountAttr().getInt();
+      int64_t amount = amountOf(op);
       AIE::UseLockOp::create(b, op->getLoc(), lock,
                              acquire ? AIE::LockAction::AcquireGreaterEqual
                                      : AIE::LockAction::Release,
                              amount);
-      auto async = cast<air::AsyncOpInterface>(op);
-      if (Value t = async.getAsyncToken()) {
-        auto wait = air::WaitAllOp::create(
-            b, op->getLoc(), air::AsyncTokenType::get(op->getContext()),
-            async.getAsyncDependencies());
-        t.replaceAllUsesWith(wait.getAsyncToken());
-      }
-      op->erase();
+      replaceByWait(op);
     }
   }
   return success();
