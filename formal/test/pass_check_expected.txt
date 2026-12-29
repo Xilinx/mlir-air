@@ -151,6 +151,7 @@
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplex_l2.mlir#0 @plain: ok
 -air-dependency -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplex_l2.mlir#1 @mux: ok
 -air-dependency -air-hoist-dma-in-accum-pattern: AIRDependencyScheduleOpt/hoist_dma.mlir#0 @matmul: not decided
+-air-dependency: AIRDependency/token_handoff.mlir#0 @handoff: ok
 -air-erase-unused-channels: AIRMiscPasses/air_erase_unused_channels.mlir#0 @f: fragment
 -air-fuse-alloc-dealloc: AIRDependencyScheduleOpt/disable_alloc_sink.mlir#0 @mixed_raw: fragment
 -air-fuse-alloc-dealloc: AIRDependencyScheduleOpt/disable_alloc_sink.mlir#1: unchanged

@@ -721,7 +721,11 @@ public:
           return;
         }
 
-        if (isa<air::DmaMemcpyNdOp>(op))
+        if (isa<air::TokenAllocOp>(op))
+          return; // Binds a buffer, takes no time: not an event.
+        if (isa<air::TokenAcquireOp, air::TokenReleaseOp>(op))
+          createAsyncTokenOp(rewriter, op);
+        else if (isa<air::DmaMemcpyNdOp>(op))
           createAsyncDMA(rewriter, op);
         else if (isa<air::ChannelInterface>(op))
           createAsyncChannel(rewriter, op);
@@ -848,6 +852,10 @@ private:
       // wait on their dependencies first.
       if (isa<air::AsyncOpInterface>(op) ||
           op->getParentOfType<air::ExecuteOp>())
+        return;
+      // A counting token binds the buffer an execute allocates; it reads
+      // none of it (D90).
+      if (isa<air::TokenAllocOp>(op))
         return;
       for (Value v : op->getOperands()) {
         auto exec = v.getDefiningOp<air::ExecuteOp>();
@@ -999,6 +1007,26 @@ private:
     if (eraseOpWithCheck(rewriter, op, "createAsyncDMA").failed()) {
       signalPassFailure();
     }
+  }
+
+  // An air.token.acquire or air.token.release, async (D90).
+  void createAsyncTokenOp(RewriterBase &rewriter, Operation *op) {
+    rewriter.setInsertionPoint(op);
+    Type tokenType = air::AsyncTokenType::get(op->getContext());
+    Operation *async;
+    if (auto acquire = dyn_cast<air::TokenAcquireOp>(op))
+      async = air::TokenAcquireOp::create(rewriter, op->getLoc(), tokenType,
+                                          ValueRange{}, acquire.getToken(),
+                                          acquire.getAmountAttr());
+    else {
+      auto release = cast<air::TokenReleaseOp>(op);
+      async = air::TokenReleaseOp::create(rewriter, op->getLoc(), tokenType,
+                                          ValueRange{}, release.getToken(),
+                                          release.getAmountAttr());
+    }
+    created.insert(async);
+    if (eraseOpWithCheck(rewriter, op, "createAsyncTokenOp").failed())
+      signalPassFailure();
   }
 
   // Re-instantiate the channel op with async interface
@@ -1298,6 +1326,12 @@ private:
     }
     if (isa<air::WaitAllOp>(op))
       return;
+    // An acquire or release of a counting token orders everything before it
+    // against everything after it (D90): it conflicts with every access.
+    if (isa<air::TokenAcquireOp, air::TokenReleaseOp>(op)) {
+      out.push_back(Access{Value(), /*writes=*/true});
+      return;
+    }
     for (Region &region : op->getRegions())
       for (Block &block : region)
         for (Operation &inner : block)
