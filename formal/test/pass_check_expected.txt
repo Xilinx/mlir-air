@@ -57,7 +57,6 @@
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/nested_parallel_in_herd_async.mlir: air-opt failed
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/nested_parallel_in_herd_sync.mlir#0 @sync_parallel: inherited
 (-air-dependency where synchronous) -air-dma-to-channel=shim-dma-channels-per-col=1: AIRDmaToChannel/dma_to_channel_core_stream_no_packet.mlir#0: refused: error: @f: 'air.channel.stream_get' (iteration [0, 0, 0, 0]): 'air.channel.stream_get' is not supported in a function body
-++ now
 --air-split-l2-memref=max-launch-channels-mm2s=16 max-launch-channels-s2mm=16: AIRMiscPasses/air_split_l2_memref_launch_offset.mlir#0 @vecadd: inherited
 --air-split-l2-memref=tiles-per-l2-tile=1 max-launch-channels-mm2s=4 max-launch-channels-s2mm=4: AIRMiscPasses/air_split_l2_memref_launch_cap.mlir#0 @test: ok
 --air-split-l2-memref=tiles-per-l2-tile=1 max-launch-channels-mm2s=4 max-launch-channels-s2mm=4: AIRMiscPasses/air_split_l2_memref_launch_cap_s2mm.mlir#0 @test_s2mm: inherited
