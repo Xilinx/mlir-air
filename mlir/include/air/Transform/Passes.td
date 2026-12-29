@@ -543,6 +543,48 @@ def AIRAnnotatePacketIDsPass: Pass<"air-annotate-packet-ids", "ModuleOp"> {
   ];
 }
 
+def AIRDeferHostLoopWaitsPass: Pass<"air-defer-host-loop-waits", "ModuleOp"> {
+  let summary = "Wait on a host loop trip's transfers during the next trip";
+  let constructor = "xilinx::air::createAIRDeferHostLoopWaitsPass()";
+  let description = [{
+    A loop of a launch body (the host's side: L3 transfers) carries one async
+    token from trip to trip, and each trip's transfers depend on it: the next
+    trip starts only once the previous one's transfers, its outputs included,
+    are done. While the last outputs of a trip drain, the next trip's inputs
+    are not yet issued, and the cores idle.
+
+    When the trips do not touch each other's data -- no L3 buffer the loop
+    writes is read in it, and every write's offset moves with the induction
+    variable -- the trips need not wait for each other to start. This pass
+    drops the transfers' dependency on the previous trip's token and waits on
+    that token in the trip instead (a blocking air.wait_all, marked
+    `air.prev_trip_wait`), so a trip's transfers are awaited during the next
+    trip; the loop's result, its last trip, is waited on right after the loop.
+    airrt-to-npu carries the previous trip's DMA tasks into the next trip and
+    releases them before the trip's first wait on its own transfers.
+
+    ```mlir
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %a = air.channel.put async [%t] @In[] (%A[%i, ...] ...)
+      %c = air.channel.get async [%t] @Out[] (%C[%i, ...] ...)
+      %j = air.wait_all async [%a, %c]
+      scf.yield %j : !air.async.token
+    }
+    ```
+    becomes
+    ```mlir
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %a = air.channel.put async @In[] (%A[%i, ...] ...)
+      %c = air.channel.get async @Out[] (%C[%i, ...] ...)
+      %j = air.wait_all async [%a, %c]
+      air.wait_all [%t] {air.prev_trip_wait}
+      scf.yield %j : !air.async.token
+    }
+    air.wait_all [%r]
+    ```
+  }];
+}
+
 def AIRAnnotateRefeedPass: Pass<"air-annotate-refeed", "ModuleOp"> {
   let summary = "Derive air.refeed_count from a re-feed loop's trip count";
   let constructor = "xilinx::air::createAIRAnnotateRefeedPass()";

@@ -4105,6 +4105,133 @@ void AIRAnnotatePacketIDsPass::runOnOperation() {
 
 } // namespace
 
+namespace {
+
+// AIRDeferHostLoopWaitsPass: see Passes.td.
+constexpr StringLiteral kPrevTripWait = "air.prev_trip_wait";
+
+// Whether `v` is computed from `iv` (through ops without memory effects).
+static bool computedFrom(Value v, Value iv) {
+  SmallVector<Value> work{v};
+  llvm::SmallPtrSet<Value, 16> seen;
+  while (!work.empty()) {
+    Value x = work.pop_back_val();
+    if (!seen.insert(x).second)
+      continue;
+    if (x == iv)
+      return true;
+    Operation *d = x.getDefiningOp();
+    if (!d || d->getNumRegions() || !isMemoryEffectFree(d))
+      continue;
+    llvm::append_range(work, d->getOperands());
+  }
+  return false;
+}
+
+class AIRDeferHostLoopWaitsPass
+    : public air::impl::AIRDeferHostLoopWaitsPassBase<
+          AIRDeferHostLoopWaitsPass> {
+public:
+  void runOnOperation() override {
+    SmallVector<scf::ForOp> loops;
+    getOperation().walk([&](air::LaunchOp launch) {
+      launch.getBody().walk([&](Operation *op) {
+        if (isa<air::SegmentOp, air::HerdOp>(op))
+          return WalkResult::skip();
+        if (auto loop = dyn_cast<scf::ForOp>(op))
+          loops.push_back(loop);
+        return WalkResult::advance();
+      });
+    });
+    for (scf::ForOp loop : loops)
+      defer(loop);
+  }
+
+private:
+  // Whether the trips of `loop` touch each other's data: false only if no L3
+  // buffer the loop writes is read in it and every write moves with the
+  // induction variable (one of its offsets is computed from it).
+  static bool independentTrips(scf::ForOp loop) {
+    Block *body = loop.getBody();
+    Value iv = loop.getInductionVar();
+    llvm::SmallPtrSet<Value, 8> written, read;
+    bool any = false;
+    for (Operation &o : body->without_terminator()) {
+      if (auto ch = dyn_cast<air::ChannelInterface>(&o)) {
+        if (!air::isL3(cast<BaseMemRefType>(ch.getMemref().getType())))
+          return false;
+        any = true;
+        if (isa<air::ChannelGetOp>(&o)) {
+          written.insert(ch.getMemref());
+          if (llvm::none_of(ch.getMixedOffsets(), [&](OpFoldResult ofr) {
+                auto v = dyn_cast<Value>(ofr);
+                return v && computedFrom(v, iv);
+              }))
+            return false;
+        } else {
+          read.insert(ch.getMemref());
+        }
+        continue;
+      }
+      if (isa<air::WaitAllOp>(&o))
+        continue;
+      if (o.getNumRegions() || !isMemoryEffectFree(&o))
+        return false;
+    }
+    return any &&
+           llvm::none_of(written, [&](Value m) { return read.contains(m); });
+  }
+
+  void defer(scf::ForOp loop) {
+    if (loop.getNumRegionIterArgs() != 1 || loop.getNumResults() != 1)
+      return;
+    Value prev = loop.getRegionIterArgs()[0];
+    if (!isa<air::AsyncTokenType>(prev.getType()))
+      return;
+    Block *body = loop.getBody();
+    auto yield = cast<scf::YieldOp>(body->getTerminator());
+    if (yield.getOperand(0) == prev || !independentTrips(loop))
+      return;
+    for (Operation *u : prev.getUsers())
+      if (u->getBlock() != body || !isa<air::AsyncOpInterface>(u) ||
+          u->hasAttr(kPrevTripWait))
+        return;
+    // The trip's transfers no longer wait for the previous trip's ...
+    for (Operation *u : llvm::make_early_inc_range(prev.getUsers())) {
+      auto async = cast<air::AsyncOpInterface>(u);
+      for (int i = async.getAsyncDependencies().size() - 1; i >= 0; --i)
+        if (async.getAsyncDependencies()[i] == prev)
+          async.eraseAsyncDependency(i);
+    }
+    // ... which the trip waits for instead, before it ends.
+    OpBuilder b(yield);
+    auto w = air::WaitAllOp::create(b, loop.getLoc(), Type{},
+                                    SmallVector<Value>{prev});
+    w->setAttr(kPrevTripWait, b.getUnitAttr());
+    // The last trip's, right after the loop: what waited on the loop's
+    // result waits on that.
+    b.setInsertionPointAfter(loop);
+    Value res = loop.getResult(0);
+    SmallVector<OpOperand *> uses;
+    for (OpOperand &u : res.getUses())
+      uses.push_back(&u);
+    air::WaitAllOp::create(b, loop.getLoc(), Type{}, SmallVector<Value>{res});
+    Value done =
+        air::WaitAllOp::create(b, loop.getLoc(),
+                               air::AsyncTokenType::get(loop.getContext()),
+                               SmallVector<Value>{})
+            .getAsyncToken();
+    for (OpOperand *u : uses)
+      u->set(done);
+  }
+};
+
+} // namespace
+
+std::unique_ptr<Pass> createAIRDeferHostLoopWaitsPass() {
+  return std::make_unique<AIRDeferHostLoopWaitsPass>();
+}
+
 std::unique_ptr<Pass> createAIRAnnotateRefeedPass() {
   return std::make_unique<AIRAnnotateRefeedPass>();
 }

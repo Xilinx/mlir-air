@@ -169,17 +169,19 @@ module {
 // -----
 
 // The previous trip's drain is waited on twice: it is awaited once. The current
-// trip's drain, also waited on in its own trip, is awaited there and not
-// carried; the wait naming both keeps the current one as an ordinary wait.
+// trip's other drain (on another channel; one behind it on the same channel
+// would be awaited in channel order), also waited on in its own trip, is
+// awaited there and not carried; the wait naming both keeps the current one as
+// an ordinary wait.
 
 // CHECK-LABEL: aie.runtime_sequence @mixed_and_repeated
 // CHECK:       scf.if
 // CHECK:         %[[D0:.*]] = aiex.dma_configure_task_for @out0
-// CHECK:         %[[E0:.*]] = aiex.dma_configure_task_for @out0
+// CHECK:         %[[E0:.*]] = aiex.dma_configure_task_for @out1
 // CHECK:         aiex.dma_await_task(%[[E0]])
 // CHECK:         scf.for %{{.*}} iter_args(%[[PREV:.*]] = %[[D0]]) -> (index)
 // CHECK:           %[[D:.*]] = aiex.dma_configure_task_for @out0
-// CHECK:           %[[E:.*]] = aiex.dma_configure_task_for @out0
+// CHECK:           %[[E:.*]] = aiex.dma_configure_task_for @out1
 // CHECK:           aiex.dma_await_task(%[[E]])
 // CHECK:           aiex.dma_await_task(%[[PREV]])
 // CHECK-NOT:       aiex.dma_await_task(%[[PREV]])
@@ -190,6 +192,7 @@ module {
     %tile_0_2 = aie.tile(0, 2)
     aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
     aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    aie.shim_dma_allocation @out1(%tile_0_0, S2MM, 1)
     %core_0_2 = aie.core(%tile_0_2) {
       aie.end
     } {air.herd_name = "herd_0", link_with = "kernel.o"}
@@ -215,7 +218,7 @@ module {
       %wi = arith.index_cast %w : index to i64
       %off = arith.muli %wi, %c64_i64 : i64
       %d = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
-      %e = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c64_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %e = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c64_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out1} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
       airrt.wait_all %prev, %e
       airrt.wait_all %prev
       %j = airrt.wait_all %d, %e : !airrt.event
@@ -354,6 +357,113 @@ module {
       airrt.wait_all %prev
       // expected-error @+1 {{uses a loop-carried transfer event other than by a blocking wait in the loop body, which is not supported}}
       %j = airrt.wait_all %prev : !airrt.event
+      scf.yield %d : !airrt.event
+    }
+    airrt.wait_all %r
+    return
+  }
+}
+
+// -----
+
+// A carried drain with a drain behind it on the same channel, awaited in the
+// trip: the channel retires them in order, so the carried one is awaited in its
+// own trip too, and the next trip and the loop's end do not await it again.
+
+// CHECK-LABEL: aie.runtime_sequence @same_channel_behind
+// CHECK:       scf.for %{{.*}} iter_args(%[[PREV:.*]] = %{{.*}}) -> (index)
+// CHECK-NOT:     aiex.dma_await_task(%[[PREV]])
+// CHECK:         scf.yield
+// CHECK-NOT:   aiex.dma_await_task
+// CHECK:       }
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    aie.shim_dma_allocation @out1(%tile_0_0, S2MM, 1)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @same_channel_behind(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>, %n: i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %drain = arith.constant 5 : i32
+    %p = airrt.segment_load "seg" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+    %nn = arith.index_cast %n : i32 to index
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %w = %c0 to %nn step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %wi = arith.index_cast %w : index to i64
+      %off = arith.muli %wi, %c64_i64 : i64
+      %d = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %e = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c64_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      airrt.wait_all %e
+      airrt.wait_all %prev
+      scf.yield %d : !airrt.event
+    }
+    airrt.wait_all %r
+    return
+  }
+}
+
+// -----
+
+// A wait air-defer-host-loop-waits made (air.prev_trip_wait) at the trip's end:
+// the previous trip's drain is awaited, and freed, before the trip's first wait
+// on its own transfers.
+
+// CHECK-LABEL: aie.runtime_sequence @prev_trip_wait
+// CHECK:       scf.for %{{.*}} iter_args(%[[PREV:.*]] = %{{.*}}) -> (index)
+// CHECK:         %[[E:.*]] = aiex.dma_configure_task_for @out1
+// CHECK:         aiex.dma_start_task(%[[E]])
+// CHECK-NEXT:    aiex.dma_await_task(%[[PREV]])
+// CHECK-NEXT:    aiex.dma_free_task(%[[PREV]])
+// CHECK-NEXT:    aiex.dma_await_task(%[[E]])
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    aie.shim_dma_allocation @out1(%tile_0_0, S2MM, 1)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @prev_trip_wait(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>, %n: i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %drain = arith.constant 5 : i32
+    %p = airrt.segment_load "seg" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+    %nn = arith.index_cast %n : i32 to index
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %w = %c0 to %nn step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %wi = arith.index_cast %w : index to i64
+      %off = arith.muli %wi, %c64_i64 : i64
+      %d = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %e = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out1} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      airrt.wait_all %e
+      airrt.wait_all %prev {air.prev_trip_wait}
       scf.yield %d : !airrt.event
     }
     airrt.wait_all %r
