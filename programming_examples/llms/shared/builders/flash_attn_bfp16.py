@@ -136,7 +136,9 @@ def bodies(
     lq = lk = seq
     keys = seq if keys is None else keys
     assert causal and keys == seq or not causal and 0 < keys <= seq
-    assert causal or (window is None and q0 == 0 and q1 in (None, seq) and rows in (None, seq))
+    assert causal or (
+        window is None and q0 == 0 and q1 in (None, seq) and rows in (None, seq)
+    )
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
     # K|V chunks are relayed in pairs (seq a multiple of 512) and steps ping-pong in pairs between two memtile
@@ -169,7 +171,6 @@ def bodies(
         G, NJ = n_kv // H, 1
         NG = G * gqa
     assert NG % 2 == 0  # steps ping-pong in pairs
-    NLX = lq // lqp
     q1 = lq if q1 is None else q1
     assert q0 % lqp == 0 and q1 % lqp == 0 and 0 <= q0 < q1 <= lq, (q0, q1)
     LX0, LX1 = q0 // lqp, q1 // lqp  # the q passes run
@@ -181,7 +182,7 @@ def bodies(
     )  # the tensors' q passes and chunks per stage
     # A stage's K|V blocks ping-pong between two memtile buffers, so that a step's load overlaps the previous
     # step's relays. Past what a memtile holds (head dim 128 at 4096 keys: 2 x 295 KB), or past the buffer
-    # descriptors its channel has (a load and NLX relays per buffer, 24 BDs; 3072 keys), one buffer, reloaded per
+    # descriptors its channel has (a load and a relay per q pass per buffer, 24 BDs; 3072 keys), one buffer, reloaded per
     # step
     NBUF = (
         2
@@ -407,7 +408,9 @@ def bodies(
                                             with ops.branch(q_block == kv_block):
                                                 f.mask(g_t)
                                             if WB:
-                                                with ops.branch(kv_block + WB == q_block):
+                                                with ops.branch(
+                                                    kv_block + WB == q_block
+                                                ):
                                                     f.maskw(g_t)
                                         elif keys % lkp:
                                             with ops.branch(kv_block == nkb - 1):

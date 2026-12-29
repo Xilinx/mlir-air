@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Host side of Muse Glimmer's prefill on the f32-accumulating bfp16 GEMM
-// (tm 64, tn 112 or 64, tk 64; A [M/64][K/64][m2 4][k1 8][m1 2][m0 8][k0 8]
+// (tm 64, tn 112, tk 64; A [M/64][K/64][m2 4][k1 8][m1 2][m0 8][k0 8]
 // and B [N/tn][K/64][n2][k1 8][n1 2][n0 8][k0 8], each 8 x 8 block as 8 bfp16
 // groups of 8 k, 9 bytes each). The weights are the bundle's Q4_K blocks,
 // dequantized here exactly as the cores' dq4k_bfp16 would dequantize them.
@@ -102,114 +102,10 @@ void q4k_pack_b(const uint8_t *blocks, int nrb, int ncb, int k0, int kp, int n0,
     }
 }
 
-// rows [0, t) of x (f32, row stride ldx, kx columns), columns [k0, k0 + kp),
-// rounded to bf16 and then bfp16 as the GEMM's A ([Mp / 64] row tiles; rows
-// past t and columns past kx zero)
-void pack_a_f32(const float *x, long ldx, int kx, int t, int Mp, int k0, int kp,
-                uint8_t *dst) {
-  const int kt = kp / 64;
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < Mp; r++) {
-    long base = (long)(r / 64) * kt * GA_TILE +
-                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
-    for (int s = 0; s < kt; s++) {
-      uint8_t *d = dst + base + s * GA_TILE;
-      if (r >= t || k0 + s * 64 >= kx) {
-        for (int kb = 0; kb < 8; kb++)
-          memset(d + 144L * kb, 0, 9);
-        continue;
-      }
-      const float *xs = x + r * ldx + k0 + s * 64;
-#ifdef __AVX512F__
-      bfp_row_avx512(xs, 8, d, 144);
-#else
-      for (int kb = 0; kb < 8; kb++) {
-        uint16_t b[8];
-        for (int i = 0; i < 8; i++)
-          b[i] = f2bf(xs[kb * 8 + i]);
-        bfp_group(b, 1, d + 144L * kb);
-      }
-#endif
-    }
-  }
-}
-
-// as pack_a_f32 from bf16 (kx a multiple of 64 for pack_a_f32, of 8 here):
-// element (r, k) at src[r * rs + (k / 128) * ks +
-// k % 128] (rows: rs = ld, ks = 128; bf16 tiles [K / 128][TM][128] of a
-// chunk: rs = 128, ks = TM * 128)
-void pack_a_bf16(const uint16_t *src, long rs, long ks, int kx, int t, int Mp,
-                 int k0, int kp, uint8_t *dst) {
-  const int kt = kp / 64;
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < Mp; r++) {
-    long base = (long)(r / 64) * kt * GA_TILE +
-                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
-    for (int s = 0; s < kt; s++)
-      for (int kb = 0; kb < 8; kb++) {
-        uint8_t *d = dst + base + s * GA_TILE + 144L * kb;
-        if (r >= t || k0 + s * 64 + kb * 8 >= kx) {
-          memset(d, 0, 9);
-          continue;
-        }
-        int k = k0 + s * 64 + kb * 8;
-        bfp_group(src + r * rs + (k / 128) * ks + k % 128, 1, d);
-      }
-  }
-}
-
-// ---- a GEMM's outputs: the K pieces of an N piece, n C buffers (bf16 rows,
-// stride ldc), summed in f32 in piece order, rows [0, t), columns [0, w) ----
-
-static void csum_run(const uint16_t *const *srcs, int n, long off, int w,
-                     float *restrict out) {
-  const uint16_t *restrict s0 = srcs[0] + off;
-  for (int j = 0; j < w; j++)
-    out[j] = bf_f(s0[j]);
-  for (int i = 1; i < n; i++) {
-    const uint16_t *restrict s = srcs[i] + off;
-    for (int j = 0; j < w; j++)
-      out[j] += bf_f(s[j]);
-  }
-}
-
-// dst (f32, row stride ldd) = the sum
-void sum_c_f32(const uint16_t *const *srcs, int n, long ldc, int t, int w,
-               float *dst, long ldd) {
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < t; r++)
-    csum_run(srcs, n, (long)r * ldc, w, dst + (long)r * ldd);
-}
-
-// dst (bf16, row stride ldd) = the sum, rounded to nearest even
-void sum_c_bf16(const uint16_t *const *srcs, int n, long ldc, int t, int w,
-                uint16_t *dst, long ldd) {
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < t; r++) {
-    float acc[w];
-    csum_run(srcs, n, (long)r * ldc, w, acc);
-    uint16_t *restrict d = dst + (long)r * ldd;
-    for (int j = 0; j < w; j++)
-      d[j] = f2bf(acc[j]);
-  }
-}
-
 static void glu_run(const float *restrict u, const float *restrict g, int w,
                     float *restrict y) {
   for (int j = 0; j < w; j++)
     y[j] = u[j] * (g[j] / (1.f + vexp(-g[j])));
-}
-
-// y (f32, row stride ldy) = u silu(g), u and g each the sum of its pieces
-void glu_c(const uint16_t *const *u, int nu, const uint16_t *const *g, int ng,
-           long ldc, int t, int w, float *y, long ldy) {
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < t; r++) {
-    float su[w], sg[w];
-    csum_run(u, nu, (long)r * ldc, w, su);
-    csum_run(g, ng, (long)r * ldc, w, sg);
-    glu_run(su, sg, w, y + (long)r * ldy);
-  }
 }
 
 // ---- a run-time shape GEMM's outputs: n K pieces' C buffers (bf16, the
@@ -270,7 +166,7 @@ void psum_fold(float *acc, const uint16_t *const *srcs, int n, long mp, int t,
 // ---- the norms fused with their neighbours ----
 
 // Row r of the A of K pieces kp wide (npieces of them, dsts[i] the i-th,
-// [Mp / 64] row tiles as pack_a_f32 writes them) from y (kx columns, or
+// [Mp / 64] row tiles, the GEMM's A layout) from y (kx columns, or
 // null: a row past the prompt); columns past kx zero.
 static void pack_row(const float *y, int kx, int r, int kp, int npieces,
                      uint8_t *const *dsts) {
@@ -325,8 +221,8 @@ void rms_pack_a(const float *x, long ldx, int kx, int t, int Mp, const float *w,
 // (pack_row's, rows [0, Mp), past t zero) of rms(x[r]) * wn (eps en), as
 // rms_pack_a packs it, while the row is in cache (FastFlowLM's
 // add_norm_pack_groups).
-void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp, int t, int d,
-              const float *w, float eps, float *x, long ldx,
+void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp,
+              int t, int d, const float *w, float eps, float *x, long ldx,
               const float *wn, float en, int Mp, int kp, int npieces,
               uint8_t *const *dsts) {
   // blocks of PA_RB rows: their sums read panel by panel (runs of PA_RB
@@ -337,7 +233,7 @@ void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp, in
   for (int b0 = 0; b0 < nr; b0 += PA_RB) {
     const int b1 = b0 + PA_RB < nr ? b0 + PA_RB : nr;
     const int s1 = b1 < t ? b1 : t; // rows of the prompt in the block
-    float (*yb)[d] = malloc(sizeof(float) * PA_RB * d);
+    float(*yb)[d] = malloc(sizeof(float) * PA_RB * d);
     for (int c = 0; c < d; c += PAN)
       for (int r = b0; r < s1; r++)
         psum_cols(acc, srcs, nk, mp, r, c, d - c < PAN ? d - c : PAN,
@@ -377,12 +273,14 @@ static inline long fa_off(int r, int k1, int kn, int q) {
 }
 
 // qkv_post for flash_attn_bfp16: the chunk's rows (rows r0 + r of the nk C
-// buffers, psum_run's, rows R + r of the prompt, [0, t); the rest of the chunk's 64-row
-// blocks zero) summed into qg, then q (rms with qn, rotary, * qscale) packed
-// as its qp [nq][nb][9216 B], k (rms with kn, rotary) and v to k_out / v_out
-// (bf16 [t, nkv dh]) and both into its kvp [nkv][nb][K | V^T][9216 B]
-// (dh 128: K one operand of 16 column groups, V^T two of 8 key groups).
-void qkv_post_fa(const float *acc, const uint16_t *const *srcs, int nk, long mp, int r0, int R, int t, int w, int nq, int nkv, int kc,
+// buffers, psum_run's, rows R + r of the prompt, [0, t); the rest of the
+// chunk's 64-row blocks zero) summed into qg, then q (rms with qn, rotary, *
+// qscale) packed as its qp [nq][nb][9216 B], k (rms with kn, rotary) and v to
+// k_out / v_out (bf16 [t, nkv dh]) and both into its kvp [nkv][nb][K |
+// V^T][9216 B] (dh 128: K one operand of 16 column groups, V^T two of 8 key
+// groups).
+void qkv_post_fa(const float *acc, const uint16_t *const *srcs, int nk, long mp,
+                 int r0, int R, int t, int w, int nq, int nkv, int kc,
                  const float *qn, const float *kn, float eps, const float *cs,
                  const float *sn, int hr, float qscale, int nb, uint8_t *qp,
                  uint8_t *kvp, uint16_t *qg, long ldq, uint16_t *k_out,
@@ -571,8 +469,8 @@ void fa_o_gate_pack(const uint8_t *pa, int nb, int nq, int qmap, int R, int t,
 // pack_row rounds them, into the down GEMM's A dst (kt K tiles a row tile;
 // columns u * GU_UNIT.. of the intermediate, those below ic). Rows [0, t).
 #define GU_UNIT 224
-void glu_pack(const uint16_t *const *srcs, int n, long mp, int t, int u0, int u1,
-              int ic, int kt, uint8_t *dst) {
+void glu_pack(const uint16_t *const *srcs, int n, long mp, int t, int u0,
+              int u1, int ic, int kt, uint8_t *dst) {
   // a task: 64 rows (one row tile) x 2 units (7 K tiles), whose C reads are
   // runs of 64 rows of a panel, contiguous
   const int nrb = (t + 63) / 64, npair = (u1 - u0 + 1) / 2;

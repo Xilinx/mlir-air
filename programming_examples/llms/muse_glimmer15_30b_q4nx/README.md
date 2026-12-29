@@ -3,8 +3,8 @@
 This example runs the dense Muse Glimmer 1.5 30B with the weights FastFlowLM
 ships, on MLIR-AIR: the decode on the tile map of
 [Qwen3.8-27B](../qwen38_27b_q4nx)'s decode, every layer an attention layer;
-the prefill's projections on the f32-accumulating bfp16 GEMM of
-[`matrix_multiplication/bfp16_generated_asm`](../../matrix_multiplication/bfp16_generated_asm).
+the prefill's projections on the run-time shape bfp16 GEMM of
+[`matrix_multiplication/bfp16_runtime_shape`](../../matrix_multiplication/bfp16_runtime_shape).
 
 Text generation (greedy autoregressive decode, batch 1) with
 [`FastFlowLM/Muse-Glimmer-1.5-30B-NPU2`](https://huggingface.co/FastFlowLM/Muse-Glimmer-1.5-30B-NPU2)
@@ -48,15 +48,17 @@ LM head gives the first token from the prompt's last row.
 time, in two halves of 1024 or 2048 rows once it is longer than 1024:
 
 - **the projections** on the GEMM of
-  `matrix_multiplication/bfp16_generated_asm`, built by `f32_gemm.py` into one
-  xclbin per half size with a kernel per array configuration (a change of
-  configuration reloads the array, 2-4 ms, so q | gate | k | v, o and down
-  share one): C accumulates in **f32** in the cores' L1. q | gate | k | v, o
-  and down run as K pieces of 3328 whose bf16 outputs the host sums in f32;
-  up | gate runs all of K (6656) on 64 x 64 tiles and its epilogue (`sm_gen.py`
-  `swiglu64_asm`) writes SiLU(gate) * up straight into down's packed A. The
-  weights are the bundle's Q4_K blocks, dequantized on the host into the
-  GEMM's bfp16 layout as the cores would (`kernels/muse_host.c`).
+  `matrix_multiplication/bfp16_runtime_shape`, built by `f32_gemm.py` into one
+  xclbin per half size. K and N are run-time arguments, so q | gate | k | v, o,
+  up | gate and down share one array configuration and none of them is padded
+  to another's shape. A K above what the memtiles hold runs as pieces, each the
+  f32 sum of its K steps rounded to bf16; the host adds the pieces in f32,
+  partly while the device runs the next one. up | gate holds its weights in
+  units of 224 gate columns then the same 224 up columns and runs in chunks of
+  columns: for each chunk the host computes SiLU(gate) * up in f32 and packs it
+  into down's A (`glu_pack`), and each K piece of down starts once the columns
+  it reads are packed. The weights are the bundle's Q4_K blocks, dequantized on
+  the host into the GEMM's bfp16 layout (`kernels/muse_host.c`).
 - **the attention** on the bfp16 flash attention of
   [`shared/builders/flash_attn_bfp16.py`](../shared/builders/flash_attn_bfp16.py)
   (`fa_attn.py`): 32 cores, the sliding layers with its 2048-key window, one
@@ -66,21 +68,15 @@ time, in two halves of 1024 or 2048 rows once it is longer than 1024:
   rows, as FastFlowLM's host does: the K pieces' sum, the q / k norms, RoPE and
   the attention's packed operands (`qkv_post_fa`); the output gate into o's A
   (`fa_o_gate_pack`); the residual add, the next norm and its A
-  (`post_add`).
+  (`post_add`); the gated MLP's activation into down's A (`glu_pack`).
 
 ## Results
 
-NPU2 (Strix Halo), mlir-aie 1.5.1.dev91, llvm-aie 22.0.0.2026120701; greedy
-output equal to the CPU reference's.
+NPU2 (Strix Halo); greedy output equal to the CPU reference's.
 
 | | this example | FastFlowLM 1.0.17 |
 |---|---|---|
 | decode | 277 ms/token (3.61 tok/s) | 3.55 tok/s |
-| prefill, 1022 tokens | 2.39-2.45 s | 2.71 s |
-| prefill, 2036 tokens | 4.13-4.15 s | 4.89 s |
-| prefill, 4066 tokens | 6.91-6.95 s | 9.5 s |
-
-Prefill times are warm runs (the first of a process is about 0.2 s slower).
 
 ## Usage
 

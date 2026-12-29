@@ -1,18 +1,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Muse Glimmer 1.5 30B prefill: the projections on the f32-accumulating
-bfp16 GEMM (f32_gemm.py), the attention on the bfp16 flash attention
-(fa_attn.py), each on its own hw context, the rest on the host.
+"""Muse Glimmer 1.5 30B prefill: the projections on the run-time shape
+bfp16 GEMM (f32_gemm.py, one array configuration for all of them), the
+attention on the bfp16 flash attention (fa_attn.py), each on its own hw
+context, the rest on the host.
 
 A layer, the prompt in one or two halves: the q | gate | k | v GEMM; the
 K pieces' sum, q / k norms and RoPE (none on a full layer) into the
 attention's packed operands (qkv_post_fa), a 128-row chunk at a time; the
 half's attention; the output gate into the o GEMM's A; the o GEMM; the
 post-attention norm, the residual and the pre-MLP norm in one pass
-(post_add); the up | gate GEMM, whose epilogue writes SiLU(gate) * up into
-the down GEMM's A; the down GEMM; the post-MLP norm, the residual and the
-next layer's input norm. The host works on one half while the device runs
-the other's.
+(post_add); the up | gate GEMM, a chunk of its columns at a time, each
+chunk's SiLU(gate) * up packed by the host into the down GEMM's A
+(glu_pack); the down GEMM, a K piece as soon as its columns are packed; the
+post-MLP norm, the residual and the next layer's input norm. The host works
+on one half while the device runs the other's.
 
 prefill(ids) keeps what the decode takes: each layer's K and V.
 """
@@ -53,6 +55,7 @@ def _done(r):
     st = str(r.state())
     return not ("RUNNING" in st or "QUEUED" in st or "NEW" in st)
 
+
 DQ = W.NQ * W.DH  # q's width
 # the longest prompt; a GEMM's rows (gemm/gemm_m<GM>.xclbin) are a half's,
 # GM. A prompt runs in two halves of the smallest GM that holds it.
@@ -78,10 +81,8 @@ GU_UNIT, GU_SPLIT = 224, 3
 GU_UNITS = -(-W.I // GU_UNIT)
 GLU_KT = W.I // 64
 NQKV = 2 * DQ + 2 * W.NKV * W.DH  # q | gate | k | v
-# the kernels of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm): every GEMM on
-# the run-time shape GEMM (one array configuration, a K piece per dispatch,
-# its bf16 C summed on the host in f32). (kind, K, N) of each op: N padded to 8 TN
-# column groups.
+# the kinds of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm), (kind, K, N) of
+# each op; the build pads N to whole column groups of 8 TN
 _PAD = 8 * F.TN
 RT = {
     "qgkv": ("rt_qkv", W.D, NQKV),
@@ -93,7 +94,7 @@ GEMM_KINDS = [(k, F.RT_KP, -(-n // _PAD) * _PAD, kk) for k, kk, n in RT.values()
 
 
 class MusePrefill:
-    """The GEMMs (BUILD_DIR/gemm/gemm_m<GM>.xclbin, f32_gemm.F32Gemm) and the
+    """The GEMMs (BUILD_DIR/gemm/gemm_m<GM>.xclbin, f32_gemm.RtGemm) and the
     flash attention (BUILD_DIR/fa, fa_attn.FaAttn), each on its hw context."""
 
     def __init__(self, build_dir, w, layers=None, threads=HOST_THREADS):
@@ -179,8 +180,7 @@ class MusePrefill:
 
     def _buffers(self):
         """The host's rows, the whole prompt's; the GEMMs' (_gemm_bufs)."""
-        nq = 2 * DQ + 2 * W.NKV * W.DH
-        self.qg = np.zeros((MAX_LEN, nq), bfloat16)
+        self.qg = np.zeros((MAX_LEN, NQKV), bfloat16)
         self.bufs = {}
 
     def _gemm_bufs(self, m):
@@ -276,8 +276,8 @@ class MusePrefill:
         the post-MLP norm. The device runs its runs in the order they are
         queued, so the halves' stages go in an order (ORDER) in which every
         wait on the device has the other half's runs queued behind it, the
-        two halves' runs of a kernel go back to back (a change of kernel or
-        hw context reloads the array, 2-4 ms), and the next layer's first
+        two halves' runs of a hw context go back to back (a change of hw
+        context reloads the array), and the next layer's first
         half starts before this one's second half ends."""
         gm = next(m for m in GMS if 2 * m >= n)
         self.fa.prepare(n, gm)
@@ -422,9 +422,9 @@ class MusePrefill:
 
     def _post_add(self, cs, xh, t, w, A=None, wn=None, kp=W.D):
         """xh[:t] += rms(the sum of the K pieces' C buffers cs) * w (eps
-        1e-8); with A,
-        also rms(xh) * wn packed into A (K pieces of kp; _rms_pack's), synced:
-        FastFlowLM's add + norm + pack in one pass over the rows."""
+        1e-8); with A, also rms(xh) * wn packed into A (K pieces of kp,
+        _rms_pack's), synced: the add, norm and pack in one pass over the
+        rows, as FastFlowLM's add_norm_pack does."""
         t0 = time.perf_counter()
         dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
         self.lib.post_add(

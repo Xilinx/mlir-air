@@ -119,8 +119,7 @@ def fa_kernel_object():
     the padded kernel).
     """
     if all(
-        Path(o).exists()
-        for o in ("fa_bfp16.o", "fa_qk128.o", "fa_maskw.o", "geglu.o")
+        Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "fa_maskw.o", "geglu.o")
     ):
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")

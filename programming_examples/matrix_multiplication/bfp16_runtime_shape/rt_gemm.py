@@ -53,7 +53,8 @@ from air.api.types import i8, i16, i32  # noqa: E402
 def tensors(c, m_max, n_max, k_max, partial=None):
     """A [M max / tm][K max / tk][strip] and B [N max / (hn tn)][hn][K max / tk][tile]: a row tile's or an N tile's run
     of K steps is one contiguous region; C [N max / (hn tn)][hn][M max / (hm tm)][hm tm tn], bf16 (as i16), or f32 (as
-    i32) with partial (by default: when K max exceeds the build's K); the scalars KS, GN, MR, NB, KB."""
+    i32) with partial (by default: when K max exceeds the build's K); the scalars KS, GN, MR, NB, KB.
+    """
     if partial is None:
         partial = k_max > c.K
     gn_max = n_max // (c.hn * c.tn)
