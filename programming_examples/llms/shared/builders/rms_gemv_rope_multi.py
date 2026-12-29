@@ -258,8 +258,6 @@ def _build_rope_1d(n_rows, embed_dim, np_dtype, herd_x=1, target="npu2"):
 # External kernel function names shared across all sub-kernels
 _EXTERN_FUNCS = {
     "@zero_vectorized_bf16",  # RMSNorm (if used)
-    "@matvec_vectorized_bf16_bf16",  # GEMV
-    "@linalg_fill_bf16",  # GEMV
 }
 
 

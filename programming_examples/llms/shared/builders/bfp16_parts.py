@@ -67,23 +67,14 @@ def fitting(config, options):
     raise AssertionError(f"no GEMM configuration of {options} fits")
 
 
-def gemm_name(tm, tn, tag="", tk=64):
-    """The symbol (and object stem) of the generated GEMM microkernel for C tile tm x tn and K step tk."""
-    return f"gemm_{tm}x{tn}{tag}" + (f"_k{tk}" if tk != 64 else "")
-
-
-def kernel_objects(emb, tiles=((64, 128), (128, 64)), q4k=False):
+def kernel_objects(emb, tiles=((64, 128), (128, 64))):
     """The objects the kernels link, built in the current directory: the generated GEMM microkernels for the C
-    tiles (tm, tn), (tm, tn, tag) (a second symbol of the same tile, for a call with another A type) or
-    (tm, tn, tag, tk) (K step tk), flash attention's and the SwiGLU epilogues' generated functions, and with q4k
-    fused_prefill's Q4_K dequantization (dq4k.o).
+    tiles (tm, tn) or (tm, tn, tag) (a second symbol of the same tile, for a call with another A type), and flash
+    attention's and the SwiGLU epilogue's generated functions.
     """
-    if q4k:
-        dq4k_object()
     for tile in sorted(set(tiles) | {(64, 128), (128, 64)}):
         tm, tn = tile[:2]
-        tk = tile[3] if len(tile) > 3 else 64
-        name = gemm_name(*tile)
+        name = f"gemm_{tm}x{tn}" + "".join(tile[2:])
         if Path(f"{name}.o").exists():
             continue
         subprocess.check_call(
@@ -93,7 +84,7 @@ def kernel_objects(emb, tiles=((64, 128), (128, 64)), q4k=False):
                 "--m",
                 str(tm),
                 "--k",
-                str(tk),
+                "64",
                 "--n",
                 str(tn),
                 "--half",
@@ -121,42 +112,13 @@ def kernel_objects(emb, tiles=((64, 128), (128, 64)), q4k=False):
     fa_kernel_object()
 
 
-def dq4k_object():
-    """dq4k.o in the current directory: fused_prefill's gemm_bfp16.cc built for its Q4_K B tiles (64 columns x
-    128 K), whose dq4k_bfp16 dequantizes a K step's two Q4_K packets into a bfp16 B tile.
-    """
-    if Path("dq4k.o").exists():
-        return
-    from air_examples.llms.shared.fused_prefill import build as fb
-
-    subprocess.check_call(
-        [
-            fb._peano(),
-            *fb._flags(),
-            "-c",
-            str(
-                Path(__file__).resolve().parents[1]
-                / "fused_prefill/kernels/gemm_bfp16.cc"
-            ),
-            "-o",
-            "dq4k.o",
-            "-DDIM_M=64",
-            "-DDIM_N=64",
-            "-DDIM_K=128",
-            "-DGEMM_Q4K",
-        ]
-    )
-
-
 def fa_kernel_object():
     """fa_bfp16.o in the current directory: flash attention's generated assembly functions -- the 64 x 64 x 64
     bfp16 GEMMs (C = A B^T and C += A B^T, gemm_gen.py) and the softmax / rescale / merge / zero / cascade sweeps
     (sm_gen.py). The generators place each kernel's loop on a 16-byte boundary in two passes (a size probe, then
     the padded kernel).
     """
-    if all(
-        Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "geglu.o", "swiglu32.o")
-    ):
+    if all(Path(o).exists() for o in ("fa_bfp16.o", "fa_qk128.o", "geglu.o")):
         return
     peano = os.path.join(os.environ["PEANO_INSTALL_DIR"], "bin")
     gen = KERNELS / "fa_gen"
@@ -213,7 +175,6 @@ def fa_kernel_object():
     py(gen / "sm_mk.py", Path("smgen").resolve())
     asm("smgen/sm.s", "fa_sm.o")
     asm("smgen/swiglu.s", "swiglu.o")
-    asm("smgen/swiglu32.s", "swiglu32.o")
     asm("smgen/geglu.s", "geglu.o")
     subprocess.check_call(
         [
@@ -246,17 +207,12 @@ def externs(emb=2048):
         geglu=air.extern(
             "geglu_asm", link_with="geglu.o", scalars=[i32], no_lock_acquires=True
         ),
-        swiglu32=air.extern(
-            "swiglu32_asm", link_with="swiglu32.o", scalars=[i32], no_lock_acquires=True
-        ),
-        # dq4k_bfp16 of a K step's two Q4_K packets in one buffer
-        dq4k=air.extern("dq4k2_bfp16", link_with="dq4k.o", no_lock_acquires=True),
         mm=bg.kernels("gemm_64x128.o", "gemm_64x128"),
         dn=bg.kernels("gemm_128x64.o", "gemm_128x64"),
         # the microkernel of any other C tile (kernel_objects builds it), declared once per tile
         gemm=functools.cache(
-            lambda tm, tn, tag="", tk=64: bg.kernels(
-                gemm_name(tm, tn, tag, tk) + ".o", gemm_name(tm, tn, tag, tk)
+            lambda tm, tn, tag="": bg.kernels(
+                f"gemm_{tm}x{tn}{tag}.o", f"gemm_{tm}x{tn}{tag}"
             )
         ),
         fa=SimpleNamespace(
@@ -287,18 +243,6 @@ def swiglu_epilogue(swiglu):
     def epi(acc):
         for m2 in air.sequential(4):
             swiglu(acc, m2)
-
-    return epi
-
-
-def swiglu32_epilogue(swiglu32):
-    """swiglu_epilogue for a 64 x 64 up|gate C tile (columns 0..31 up, 32..63 gate): SiLU(gate) * up, 64 x 32, as
-    half of each row group's blocks of the down GEMM's packed bfp16 A ([m2 4][576 B] at the start of the tile).
-    """
-
-    def epi(acc):
-        for m2 in air.sequential(4):
-            swiglu32(acc, m2)
 
     return epi
 

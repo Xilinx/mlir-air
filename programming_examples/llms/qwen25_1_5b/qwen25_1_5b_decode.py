@@ -137,14 +137,7 @@ def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv"):
         FuncArg("%arg2", f"memref<{m}xbf16>"),
     ]
     # GEMV func args: {0: weight (MxK), 1: input (K,), 2: output (M,)}.
-    slices = [
-        KernelSlice(
-            gemv_ir,
-            "g",
-            {0: 0, 1: 1, 2: 2},
-            extern_syms={"@matvec_vectorized_bf16_bf16", "@linalg_fill_bf16"},
-        )
-    ]
+    slices = [KernelSlice(gemv_ir, "g", {0: 0, 1: 1, 2: 2})]
     return stitch_elf(name, base_args, slices)
 
 
@@ -207,8 +200,6 @@ def _lm_gemv_backend(verbose=False):
 
 def compile_decode_kernels(cache, config, verbose=False):
     """Compile the Qwen2.5 decode kernels."""
-    from air_examples.llms.shared.infra.external_kernels import compile_mv
-
     emb_dim = config.emb_dim
     n_heads = config.n_heads
     n_kv_heads = config.n_kv_heads
@@ -218,9 +209,6 @@ def compile_decode_kernels(cache, config, verbose=False):
     kv_dim = n_kv_heads * head_dim
 
     print(f"\n{'='*60}\nCompiling Qwen2.5 decode kernels...\n{'='*60}\n")
-
-    # External .o: GEMV (mv.o).
-    compile_mv()
 
     print("\n--- rms_qkv_bias_rope_gemv (FUSED: RMSNorm+QKV+bias+RoPE, M=1) ---")
     cache.compile_and_cache(

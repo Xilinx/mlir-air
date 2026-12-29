@@ -52,8 +52,14 @@ def attn_points(heads):
 
 def load_spec(ref):
     """A spec module by name, or "dense:<model>[:<max_len>]" for a model in
-    models.py, with its max_len replaced when one is given. "<module>:<max_len>"
-    is the module with CFG from its config(max_len)."""
+    models.py, with its max_len replaced when one is given, or
+    "experts:<d_model>:<inter>[:<max_len>]" for a MoE model's routed experts
+    device (experts.py). "<module>:<max_len>" is the module with CFG from its
+    config(max_len)."""
+    if ref.startswith("experts:"):
+        from .experts import spec
+
+        return spec(*(int(v) for v in ref[8:].split(":")))
     if ref.startswith("dense:"):
         from .models import MODELS, spec
 
@@ -307,7 +313,7 @@ def _compile(args):
 
 def main(spec_name, argv=None):
     """python3 build.py BUILD_DIR [-j N] [--max-len N], for the spec spec_name
-    (load_spec)."""
+    (load_spec). Returns the parsed arguments."""
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("-j", type=int, default=4)
@@ -341,3 +347,4 @@ def main(spec_name, argv=None):
     nops = len(manifest["gemm"]) + len(manifest["experts"]) + len(manifest["rs"])
     nops += len(manifest["attn"]) + bool(manifest["lm"])
     print(f"built {nops} ops into {out}")
+    return a

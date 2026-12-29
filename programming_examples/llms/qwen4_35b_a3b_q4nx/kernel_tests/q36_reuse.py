@@ -4,8 +4,8 @@
 # Run one of Qwen3.6-35B-A3B's kernel tests on Qwen4's weights: the kernels
 # Qwen4 takes unchanged (GDN prep and step, the output gates, router) checked
 # on this bundle's tensors, with the test as Qwen3.6 has it. Qwen4's GDN gate is sigmoid(z) (output_gate_type), gate_sigmoid after
-# dn_norm: gate.py checks both kernels. Qwen4 keeps gate.cc and gdn_prep.cc,
-# built with -DDECODE_F32_ACT: their tests take --cc=-DDECODE_F32_ACT.
+# dn_norm: gate.py checks both kernels. Qwen4 runs the GDN prep and the gates
+# with float32 activations: their tests take --f32-act.
 #
 #   python q36_reuse.py <test> [its args]     e.g. q36_reuse.py router --layer 5
 import runpy

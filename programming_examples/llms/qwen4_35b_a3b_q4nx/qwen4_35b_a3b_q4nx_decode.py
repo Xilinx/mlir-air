@@ -66,7 +66,6 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
     str(HERE.parents[1])
 ]
 
-import common  # noqa: E402
 import gemv  # noqa: E402
 import hc_host as H  # noqa: E402
 import hc_core as HK  # noqa: E402
@@ -183,39 +182,15 @@ def build_module(waves):
     the host, so the module does not depend on the context length."""
     pw, ngw = PER_WAVE, NG_WAVE
     nl, ng = pw * waves, ngw * waves
-    k_ = lambda o, n, s=(): air.extern(  # noqa: E731
-        n, link_with=f"{o}.o", scalars=list(s)
-    )
     q8, q4 = gemv.q8h_step, gemv.q4k_step
     q8s, q4s = gemv.q8h_step, gemv.q4k_step  # on x buffer 1, at an offset
     q8p = gemv.q8h_step_p  # a mixer's down: a stream a column
     flush = gemv.flush
-    conv_k = k_("gdn_prep", "gdn_conv_cache", [i32])
-    l2n = k_("gdn_prep", "gdn_l2norm", [i32, i32])
-    pack = k_("gdn_prep", "gdn_pack", [i32])
-    ab_zero, ab_mvm = k_("gdn_prep", "ab_zero"), k_("gdn_prep", "ab_mvm", [i32, i32])
-    ab_act = k_("gdn_prep", "ab_activate")
     q8rt = gemv.bf16_step16  # the router logits on the array
     # a mixer's up projection, its sigmoid applied (one column block)
     q8sig = gemv.q8h_step_sig
     bf16u = gemv.bf16_step  # the indexer's projections
     assert NU_HU == 2
-    z_rd = k_("gate", "z_round", [i32])
-    dn = k_("gate", "dn_norm_rhv")
-    gsig = k_("gate", "gate_sigmoid", [i32])
-    # the shared cores' kernels; the GDN output gate is sigmoid(z)
-    K = types.SimpleNamespace(
-        ab_zero=ab_zero,
-        ab_mvm=ab_mvm,
-        ab_act=ab_act,
-        conv_k=conv_k,
-        l2n=l2n,
-        pack=pack,
-        z_rd=z_rd,
-        dn=dn,
-        gsilu=gsig,
-        gsig=gsig,
-    )
 
     arr = MvmArray(
         row_block=RB,
@@ -476,7 +451,9 @@ def build_module(waves):
                     def router(p):
                         return lambda j, x, blk: to_ab.get(x)
 
-                    GD.ab_core(pw, ngw, gconst, ab_sh, (to_ab, ab_w), router, k=K)
+                    GD.ab_core(
+                        pw, ngw, gconst, ab_sh, (to_ab, ab_w), router, f32_act=True
+                    )
 
                     # ---- conv (GDN layers)
                     cconst = types.SimpleNamespace(
@@ -489,13 +466,21 @@ def build_module(waves):
                         SLOT=SLOT,
                     )
                     GD.conv_core(
-                        arr, ngw, cconst, ab_sh, (cw_in, cw_out, kvq_ch), CONV, k=K
+                        arr,
+                        ngw,
+                        cconst,
+                        ab_sh,
+                        (cw_in, cw_out, kvq_ch),
+                        CONV,
+                        f32_act=True,
                     )
 
                     # ---- gate: DeltaNet norm and sigmoid gate, or the
                     # attention's sigmoid gate
                     gtc = types.SimpleNamespace(GATE_AT=GATE_AT, RG_Z=RG_Z, HD=HD)
-                    GD.gate_core(arr, pw, ngw, gtc, DQ, (o_in, to_asm), GATE, k=K)
+                    GD.gate_core(
+                        arr, pw, ngw, gtc, DQ, (o_in, to_asm), GATE, f32_act=lbase
+                    )
 
                     # ---- the attention layer's q, k, v projections, as the
                     # array gives them, to the host (it norms and ropes them)
@@ -1247,24 +1232,12 @@ class Q4Decoder(DL.Decoder):
         return self.unpack_logits(np.frombuffer(yb.map(), bfloat16)).astype(np.float32)
 
 
-def compile_kernels():
-    """The wave's kernel objects, here."""
-    # Qwen3.6's activations (FLM's tanh sigmoid, bf16 exp2) in float32 math
-    # (f32_math.h), the precision of Qwen4's reference.
-    act = lambda k: (
-        ["-DDECODE_F32_ACT"] if k in ("gate", "gdn_prep") else []
-    )  # noqa: E731
-    for k in ("gate", "gdn_prep"):
-        common.compile_kernel(k, act(k))
-
-
 def compile_all(waves, maxl):
     """Kernels, the layers' ELF (one, whatever the context: the host attends)
     and the LM head's in lm/. Returns (the layers' ELFs as
     DL.compile_reads gives them, the LM head's artifact)."""
     import lm_head as LM
 
-    compile_kernels()
     decs = DL.compile_reads(lambda r: build_module(waves), maxl)
     here = os.getcwd()
     os.makedirs("lm", exist_ok=True)

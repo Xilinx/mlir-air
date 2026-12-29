@@ -1,8 +1,9 @@
 module {
   air.channel @A [2, 1]
   air.channel @B [2, 1]
-  // D72: each core gets its own block of %in into the whole of %s, then copies %s out. Each
-  // core writes all of %s before reading it: one copy per core.
+  // Each core gets its own block of %in into the whole of %s, then copies %s out. %s is one buffer
+  // the cores share (D46), each using all of it: they race (D47). Per-core data goes in an alloc
+  // inside the herd.
   func.func @per_core_tile(%in: memref<8xi32>, %out: memref<8xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
@@ -26,7 +27,7 @@ module {
     }
     return
   }
-  // A core copies %s out before it writes it: %s is one buffer the cores share.
+  // A core copies %s out before it writes it; the cores race on %s.
   func.func @read_before_write(%in: memref<8xi32>, %out: memref<8xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
@@ -50,8 +51,8 @@ module {
     }
     return
   }
-  // One herd writes a half of %s per core, the next reads it: the second herd reads what it
-  // does not write, so %s is shared, and the herds communicate through it.
+  // One herd writes a half of %s per core, the next reads it: the herds communicate through %s,
+  // and the cores of each herd touch their own halves. No race.
   func.func @herd_to_herd(%in: memref<8xi32>, %out: memref<4xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<4xi32> {
@@ -80,7 +81,7 @@ module {
     }
     return
   }
-  // The cores put and get one channel (@B): they may wait for each other, so %s is shared.
+  // The cores put and get one channel (@B), and race on %s.
   func.func @cores_synchronise(%in: memref<8xi32>, %out: memref<8xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
@@ -109,7 +110,7 @@ module {
     }
     return
   }
-  // After the herd, the segment copies %s out: %s is shared.
+  // After the herd, the segment copies %s out; the cores race on %s.
   func.func @read_after_herd(%in: memref<8xi32>, %out: memref<8xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%i) in (%si=%c1) args(%a=%in, %o=%out) : memref<8xi32>, memref<8xi32> {
@@ -130,8 +131,7 @@ module {
     }
     return
   }
-  // The cores only write %s: whatever reads it next would see what they left, so it is not
-  // scratch, and %s is shared.
+  // The cores only write %s, all of it: they race on it.
   func.func @write_only(%in: memref<8xi32>) {
     %c1 = arith.constant 1 : index
     air.launch (%i) in (%si=%c1) args(%a=%in) : memref<8xi32> {

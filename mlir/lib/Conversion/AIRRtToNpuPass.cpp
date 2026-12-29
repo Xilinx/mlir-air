@@ -1437,6 +1437,41 @@ struct FoldConstIndexSwitchPattern
   }
 };
 
+// A loop whose trips wait on transfers of the trip before
+// (markCarriedTransfers, buildCarriedTasks): on the loop, whether each carried
+// transfer is a drain (device to host); on a transfer, its slot; on a wait, the
+// slots it waits on, of the previous trip (in the body) or of the last trip
+// (after the loop).
+static constexpr llvm::StringLiteral kCarriedDrainsAttr = "air.carried_drains";
+static constexpr llvm::StringLiteral kCarriedSlotAttr = "air.carried_slot";
+static constexpr llvm::StringLiteral kCarriedWaitAttr = "air.carried_wait";
+static constexpr llvm::StringLiteral kCarriedLastAttr = "air.carried_last";
+// On a loop buildCarriedTasks made: where its carried tasks start among its
+// iter_args (after the loop's own).
+static constexpr llvm::StringLiteral kCarriedFirstAttr = "air.carried_first";
+
+// Whether `v` is a task a loop carries: an iter_arg or a result of a loop
+// buildCarriedTasks made.
+static bool isCarriedTask(Value v) {
+  auto firstOf = [](scf::ForOp loop) -> std::optional<int64_t> {
+    if (!loop)
+      return std::nullopt;
+    if (auto a = loop->getAttrOfType<IntegerAttr>(kCarriedFirstAttr))
+      return a.getInt();
+    return std::nullopt;
+  };
+  if (auto arg = dyn_cast<BlockArgument>(v)) {
+    auto loop = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    auto first = firstOf(loop);
+    return first && arg.getArgNumber() >= loop.getNumInductionVars() + *first;
+  }
+  auto res = dyn_cast<OpResult>(v);
+  if (!res)
+    return false;
+  auto first = firstOf(dyn_cast<scf::ForOp>(res.getOwner()));
+  return first && res.getResultNumber() >= *first;
+}
+
 struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
   using OpConversionPattern<airrt::DmaMemcpyNdOp>::OpConversionPattern;
 
@@ -2058,7 +2093,10 @@ struct DmaToNpuPattern : public OpConversionPattern<airrt::DmaMemcpyNdOp> {
     }
 
     // The task stands for the transfer: the wait_alls naming the transfer's
-    // event await or free it (AIRRtWaitAllOpConversion).
+    // event await or free it (AIRRtWaitAllOpConversion). A transfer a loop
+    // carries to its next trip keeps its slot (markCarriedTransfers).
+    if (auto slot = op->getAttr(kCarriedSlotAttr))
+      configTaskOp->setAttr(kCarriedSlotAttr, slot);
     if (op->getNumResults())
       rewriter.replaceOp(op, configTaskOp.getResult());
     else
@@ -3923,6 +3961,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       signalPassFailure();
       return;
     }
+    if (failed(lowerHostChains(module))) {
+      signalPassFailure();
+      return;
+    }
     if (failed(lowerHostIssues(module))) {
       signalPassFailure();
       return;
@@ -3979,6 +4021,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     unrollAffineFors(module);
     waitForBranchTransfers(module);
     dropAirrtEventResults(module);
+    if (failed(markCarriedTransfers(module)))
+      return signalPassFailure();
     dropAirrtEventIterArgs(module);
 
     // Fold affine.apply ops with constant operands after loop unrolling.
@@ -4080,6 +4124,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     target.addLegalDialect<arith::ArithDialect, AIE::AIEDialect,
                            AIEX::AIEXDialect, memref::MemRefDialect>();
     target.addLegalOp<UnrealizedConversionCastOp>();
+    // the waits on carried transfers stay until buildCarriedTasks
+    target.addDynamicallyLegalOp<airrt::WaitAllOp>([](airrt::WaitAllOp w) {
+      return w->hasAttr(kCarriedWaitAttr) || w->hasAttr(kCarriedLastAttr);
+    });
     target.addDynamicallyLegalOp<affine::AffineStoreOp>(
         [&](affine::AffineStoreOp op) {
           if (isCoreCode(op, coreFuncsAtConversion))
@@ -4157,6 +4205,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
+    if (failed(buildCarriedTasks(module)))
+      return signalPassFailure();
 
     // Simplify arith ops (from airrt-to-npu)
     RewritePatternSet canoPatterns_2(ctx);
@@ -4623,6 +4673,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       if (o->hasAttr(air::attrs::LaunchWave))
         o->removeAttr(air::attrs::LaunchWave);
       o->removeAttr(kHerdFreeAttr);
+      o->removeAttr(kCarriedDrainsAttr);
+      o->removeAttr(kCarriedFirstAttr);
     });
     // Strip the internal multi-iteration launch markers -- all their consumers
     // (the launch_end drain, per-iteration paced-MM2S segmentation) have run --
@@ -5572,7 +5624,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     module.walk([&](AIEX::DMAAwaitTaskOp await) {
       Value task = await.getTask();
       Operation *cfg = task.getDefiningOp();
-      if (!cfg || isa<AIE::RuntimeSequenceOp, func::FuncOp>(cfg->getParentOp()))
+      // A carried task (an iter_arg or a loop's result) was configured in the
+      // loop: its ids are the runtime pool's.
+      if (!isCarriedTask(task) &&
+          (!cfg ||
+           isa<AIE::RuntimeSequenceOp, func::FuncOp>(cfg->getParentOp())))
         return;
       for (Operation *u : task.getUsers()) {
         if (!isa<AIEX::DMAFreeTaskOp>(u))
@@ -6967,8 +7023,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (it == byChannel.end())
             continue;
           SmallVector<Value> events;
+          // a transfer a loop carries is waited on by its next trip
           for (auto &dma : it->second)
-            if (!waited.contains(dma))
+            if (!waited.contains(dma) && !dma->hasAttr(kCarriedSlotAttr))
               events.push_back(withEvent(dma));
           if (events.empty())
             continue;
@@ -6999,6 +7056,237 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     dma->erase();
     dma = withResult;
     return withResult->getResult(0);
+  }
+
+  // Host chains (air.host_chain, see air-to-aie): a memtile channel's chain the
+  // host writes and starts in every dispatch. Where the issues of a chain's
+  // transfers stand (hoisted to the start of their segment), the sequence
+  // writes the template with each BD's length from its transfer's issue, starts
+  // it, and waits for it at its end.
+  LogicalResult lowerHostChains(ModuleOp module) {
+    SmallVector<air::ChannelIssueOp> issues;
+    module.walk([&](air::ChannelIssueOp op) {
+      if (op->hasAttr("air.host_chain"))
+        issues.push_back(op);
+    });
+    llvm::MapVector<std::pair<Operation *, Operation *>,
+                    SmallVector<air::ChannelIssueOp>>
+        groups;
+    for (air::ChannelIssueOp issue : issues) {
+      auto func = issue->getParentOfType<func::FuncOp>();
+      auto device = issue->getParentOfType<AIE::DeviceOp>();
+      if (!func || !device || !issue.getLength())
+        return issue->emitOpError("is not a host chain's length");
+      int64_t id = issue.getIssueId();
+      AIEX::DMAConfigureTaskOp tmpl;
+      device.walk([&](AIEX::DMAConfigureTaskOp t) {
+        if (!t->hasAttr("air.host_chain"))
+          return;
+        t.walk([&](AIE::DMABDOp bd) {
+          auto a = bd->getAttrOfType<IntegerAttr>("air.host_chain");
+          if (a && a.getInt() == id)
+            tmpl = t;
+        });
+        // (a transfer folded into another's BD)
+        if (auto aliases =
+                t->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_aliases"))
+          for (int64_t i = 0; i + 1 < aliases.size(); i += 2)
+            if (aliases[i] == id)
+              tmpl = t;
+      });
+      if (!tmpl)
+        return issue->emitOpError("has no host chain to write");
+      groups[{func.getOperation(), tmpl.getOperation()}].push_back(issue);
+    }
+    // Every chain is written and started at the start of the dispatch: the
+    // sequence waits for some of its DDR transfers on the way (a full task
+    // queue), and those feeding or draining a chain's memtile channel finish
+    // only once the chain runs. Lengths are recomputed there from the
+    // sequence's arguments.
+    llvm::DenseMap<Operation *, OpBuilder> heads;
+    llvm::DenseMap<Operation *, IRMapping> hoisted;
+    std::function<FailureOr<Value>(Value, OpBuilder &, IRMapping &)> hoist =
+        [&](Value v, OpBuilder &b, IRMapping &m) -> FailureOr<Value> {
+      if (m.contains(v) ||
+          isa<BlockArgument>(v) &&
+              isa<func::FuncOp>(
+                  cast<BlockArgument>(v).getOwner()->getParentOp()))
+        return m.lookupOrDefault(v);
+      Operation *def = v.getDefiningOp();
+      if (!def || !mlir::isPure(def) || def->getNumRegions())
+        return failure();
+      for (Value o : def->getOperands())
+        if (failed(hoist(o, b, m)))
+          return failure();
+      return b.clone(*def, m)->getResult(cast<OpResult>(v).getResultNumber());
+    };
+    for (auto &entry : groups) {
+      auto func = cast<func::FuncOp>(entry.first.first);
+      auto tmpl = cast<AIEX::DMAConfigureTaskOp>(entry.first.second);
+      // (a reference, not a structured binding: lambdas below capture it)
+      SmallVector<air::ChannelIssueOp> &group = entry.second;
+      air::ChannelIssueOp first = group.front();
+      for (air::ChannelIssueOp i : group)
+        for (Operation *p = i->getParentOp(); p != func; p = p->getParentOp()) {
+          // (the chain is written and started unconditionally)
+          if (isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp>(p))
+            return i->emitOpError("is a host chain's length under a "
+                                  "condition; a host chain is written and "
+                                  "started in every dispatch");
+          std::optional<int64_t> trips;
+          if (auto f = dyn_cast<affine::AffineForOp>(p))
+            trips = air::getStaticAffineForTripCountAsInt(f);
+          else if (auto f = dyn_cast<scf::ForOp>(p))
+            trips = air::getStaticScfForTripCountAsInt(f);
+          else
+            continue;
+          if (trips != 1)
+            return i->emitOpError("is a host chain's length in a loop of the "
+                                  "sequence; a host chain is written once "
+                                  "per dispatch");
+        }
+      auto [it, fresh] = heads.try_emplace(
+          func, OpBuilder::atBlockBegin(&func.getBody().front()));
+      (void)fresh;
+      OpBuilder &b = it->second;
+      IRMapping &lenMap = hoisted[func];
+      Location loc = first.getLoc();
+      // Values the template uses from its holder (constants a canonicalizer
+      // hoisted out of the task: lock counts) come along: the holder goes.
+      IRMapping map;
+      WalkResult walked = tmpl.walk([&](Operation *op) {
+        for (Value v : op->getOperands()) {
+          Operation *def = v.getDefiningOp();
+          if (!def || map.contains(v) || tmpl->isAncestor(def) ||
+              def->getParentOp() != tmpl->getParentOp())
+            continue;
+          if (!mlir::isPure(def) || def->getNumRegions() ||
+              def->getNumOperands()) {
+            op->emitOpError("in a host chain uses a value of its template's "
+                            "holder that is not a constant");
+            return WalkResult::interrupt();
+          }
+          map.map(v, b.clone(*def)->getResult(0));
+        }
+        return WalkResult::advance();
+      });
+      if (walked.wasInterrupted())
+        return failure();
+      // A transfer folded into another's BD runs with that BD's length.
+      auto issueOf = [&](int64_t id) {
+        air::ChannelIssueOp found;
+        for (air::ChannelIssueOp i : group)
+          if (i.getIssueId() == static_cast<uint64_t>(id))
+            found = i;
+        return found;
+      };
+      auto root = [](Value v) {
+        while (Operation *def = v.getDefiningOp())
+          if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+                  arith::ExtUIOp>(def))
+            v = def->getOperand(0);
+          else
+            break;
+        return v;
+      };
+      if (auto aliases =
+              tmpl->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_aliases"))
+        for (int64_t i = 0; i + 1 < aliases.size(); i += 2) {
+          air::ChannelIssueOp alias = issueOf(aliases[i]);
+          air::ChannelIssueOp bdIssue = issueOf(aliases[i + 1]);
+          if (alias && bdIssue &&
+              root(alias.getLength()) != root(bdIssue.getLength()))
+            return alias->emitOpError(
+                "shares a BD of its host chain with a transfer of another "
+                "run-time length");
+        }
+      auto task = cast<AIEX::DMAConfigureTaskOp>(b.clone(*tmpl, map));
+      task->removeAttr("air.host_chain");
+      task->removeAttr("air.host_chain_aliases");
+      // A run-time repeat count: the runs per dispatch of the transfers its
+      // first BD stands for (their issues' counts), over the BD's copies.
+      if (auto from = task->getAttrOfType<DenseI64ArrayAttr>(
+              "air.host_chain_runs_from")) {
+        auto div = task->getAttrOfType<IntegerAttr>("air.host_chain_runs_div");
+        OpBuilder rb(task);
+        auto fixed =
+            task->getAttrOfType<IntegerAttr>("air.host_chain_runs_static");
+        Value sum =
+            arith::ConstantIndexOp::create(rb, loc, fixed ? fixed.getInt() : 0);
+        for (int64_t id : from.asArrayRef()) {
+          air::ChannelIssueOp issue = issueOf(id);
+          if (!issue || !issue.getCount())
+            return task->emitOpError("of a host chain has no run-time count "
+                                     "for transfer ")
+                   << id;
+          FailureOr<Value> c = hoist(issue.getCount(), rb, lenMap);
+          if (failed(c))
+            return issue->emitOpError("has a host chain's count that is not "
+                                      "computed from the sequence's "
+                                      "arguments");
+          sum = arith::AddIOp::create(rb, loc, sum, *c);
+        }
+        Value runs = arith::DivUIOp::create(
+            rb, loc, sum,
+            arith::ConstantIndexOp::create(rb, loc, div ? div.getInt() : 1));
+        Value repeat = arith::IndexCastOp::create(
+            rb, loc, rb.getI32Type(),
+            arith::SubIOp::create(rb, loc, runs,
+                                  arith::ConstantIndexOp::create(rb, loc, 1)));
+        task.getRepeatCountValMutable().assign(repeat);
+        task.removeRepeatCountAttr();
+        task->removeAttr("air.host_chain_runs_from");
+        task->removeAttr("air.host_chain_runs_div");
+        task->removeAttr("air.host_chain_runs_static");
+      }
+      SmallVector<AIE::DMABDOp> bds;
+      task.walk([&](AIE::DMABDOp bd) { bds.push_back(bd); });
+      for (AIE::DMABDOp bd : bds) {
+        auto a = bd->getAttrOfType<IntegerAttr>("air.host_chain");
+        if (!a)
+          return bd->emitOpError("in a host chain stands for no transfer");
+        air::ChannelIssueOp issue = issueOf(a.getInt());
+        if (!issue)
+          return first->emitOpError("leaves a BD of its host chain without a "
+                                    "length");
+        if (bd.getStaticSizes() && !bd.getStaticSizes()->empty())
+          return bd->emitOpError("of a host chain has a multi-dimensional "
+                                 "pattern; only a whole-buffer one is "
+                                 "supported");
+        auto bound = issue->getAttrOfType<IntegerAttr>("air.length_bound");
+        int64_t full = bd.getLenInBytes() * 8 /
+                       cast<BaseMemRefType>(bd.getBuffer().getType())
+                           .getElementTypeBitWidth();
+        if (!bound || full % bound.getInt())
+          return bd->emitOpError("of a host chain: its length is no whole "
+                                 "number of the transfer's outer units");
+        // elements per unit of the transfer's run-time outer size
+        int64_t unit = full / bound.getInt();
+        OpBuilder lb(task);
+        FailureOr<Value> hl = hoist(issue.getLength(), lb, lenMap);
+        if (failed(hl))
+          return issue->emitOpError("has a host chain's length that is not "
+                                    "computed from the sequence's arguments");
+        Value n = *hl;
+        if (n.getType().isIndex())
+          n = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), n);
+        else if (n.getType() != lb.getI32Type())
+          n = arith::TruncIOp::create(lb, loc, lb.getI32Type(), n);
+        Value len = arith::MulIOp::create(
+            lb, loc, n,
+            arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), unit));
+        bd.getLenMutable().assign(len);
+        bd.removeStaticLenAttr();
+        bd->removeAttr("air.host_chain");
+      }
+      b.setInsertionPointAfter(task);
+      AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      OpBuilder e(func.getBody().back().getTerminator());
+      AIEX::DMAAwaitTaskOp::create(e, loc, task.getResult());
+    }
+    for (air::ChannelIssueOp issue : issues)
+      issue.erase();
+    return success();
   }
 
   // Release core-started tasks to their cores. Arms written back to back
@@ -7260,6 +7548,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // dispatch, once the descriptors are written.
         llvm::MapVector<StringAttr, int64_t> locks;
         for (Operation &op : holder.getBody().front()) {
+          if (op.hasAttr("air.host_chain"))
+            continue;
           b.clone(op, map);
           if (auto lock =
                   op.getAttrOfType<StringAttr>("air.device_issue_lock")) {
@@ -8125,6 +8415,351 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                 : newOp->getResult(kept++));
       op->erase();
     }
+  }
+
+  // A runtime loop that waits on a transfer of its previous trip names it
+  // through an !airrt.event iter_arg, and on its last trip's through a result.
+  // Lowered, the transfer is a DMA task the next trip has to hold on to. Here,
+  // before the conversion, each such transfer gets a slot, and each wait on
+  // the iter_arg (in the body) or on the result (moved to right after the
+  // loop) is marked with the slots it waits on; the events are then dropped
+  // with the others (dropAirrtEventIterArgs). buildCarriedTasks carries the
+  // tasks once they exist. Iter_args that carry no transfer are only dropped.
+  LogicalResult markCarriedTransfers(ModuleOp module) {
+    SmallVector<scf::ForOp> loops;
+    module.walk([&](func::FuncOp f) {
+      f.walk([&](scf::ForOp l) {
+        if (llvm::any_of(l.getResultTypes(),
+                         [](Type t) { return isa<airrt::EventType>(t); }))
+          loops.push_back(l);
+      });
+    });
+    for (scf::ForOp loop : loops)
+      if (failed(markCarriedTransfersOf(module, loop)))
+        return failure();
+    return success();
+  }
+
+  // The transfers an event stands for, through the wait_alls that join
+  // events; whether they are all ops of `blk`.
+  static bool transfersOf(Value v, Block *blk,
+                          llvm::SetVector<Operation *> &out) {
+    SmallVector<Value> work{v};
+    llvm::SmallPtrSet<Value, 16> seen;
+    bool inBlk = true;
+    while (!work.empty()) {
+      Value x = work.pop_back_val();
+      if (!seen.insert(x).second)
+        continue;
+      Operation *d = x.getDefiningOp();
+      if (auto dma = dyn_cast_if_present<airrt::DmaMemcpyNdOp>(d)) {
+        inBlk &= dma->getBlock() == blk;
+        out.insert(dma);
+      } else if (auto wa = dyn_cast_if_present<airrt::WaitAllOp>(d)) {
+        for (Value o : wa->getOperands())
+          work.push_back(o);
+      }
+    }
+    return inBlk;
+  }
+
+  LogicalResult markCarriedTransfersOf(ModuleOp module, scf::ForOp loop) {
+    Block *body = loop.getBody();
+    auto yield = cast<scf::YieldOp>(body->getTerminator());
+    unsigned n = loop.getNumRegionIterArgs();
+    SmallVector<llvm::SetVector<Operation *>> carried(n);
+    bool any = false;
+    for (unsigned i = 0; i < n; ++i) {
+      Value arg = loop.getRegionIterArgs()[i];
+      if (!isa<airrt::EventType>(arg.getType()))
+        continue;
+      // Carried: the next trip waits on this trip's transfers, and only on
+      // them. An event the trips only fold into the next one's (a join with
+      // the iter_arg, the usual loop-carried token) stands for every trip's
+      // transfers so far; the trip's end waits for those, as before. So does
+      // an event no trip waits on.
+      if (arg.use_empty())
+        continue;
+      llvm::SetVector<Operation *> transfers;
+      bool own = transfersOf(yield.getOperand(i), body, transfers);
+      bool folds = false;
+      SmallVector<Value> work{yield.getOperand(i)};
+      llvm::SmallPtrSet<Value, 16> seen;
+      while (!work.empty()) {
+        Value x = work.pop_back_val();
+        if (!seen.insert(x).second)
+          continue;
+        folds |= x == arg;
+        if (auto wa = x.getDefiningOp<airrt::WaitAllOp>())
+          llvm::append_range(work, wa->getOperands());
+      }
+      // A transfer its own trip already waits on is done by the next trip.
+      llvm::SetVector<Operation *> waitedInTrip;
+      for (Operation &o : *body)
+        if (auto w = dyn_cast<airrt::WaitAllOp>(&o); w && !w->getNumResults())
+          for (Value v : w->getOperands())
+            (void)transfersOf(v, body, waitedInTrip);
+      transfers.set_subtract(waitedInTrip);
+      if (folds || transfers.empty())
+        continue;
+      for (Operation *u : arg.getUsers())
+        if (!isa<airrt::WaitAllOp>(u) || u->getBlock() != body ||
+            u->getNumResults())
+          return u->emitOpError("uses a loop-carried transfer event other "
+                                "than by a blocking wait in the loop body, "
+                                "which is not supported");
+      if (!own)
+        return loop.emitOpError("carries the event of a transfer outside its "
+                                "body across trips, which is not supported");
+      llvm::SetVector<Operation *> init;
+      (void)transfersOf(loop.getInitArgs()[i], nullptr, init);
+      if (!init.empty())
+        return loop.emitOpError("carries a transfer across trips from before "
+                                "the loop, which is not supported");
+      // A wait on the result is moved to right after the loop: nothing
+      // before it may be work the last trip's transfers wait for.
+      for (Operation *u : loop.getResult(i).getUsers()) {
+        if (!isa<airrt::WaitAllOp>(u) || u->getBlock() != loop->getBlock())
+          return u->emitOpError("uses a loop-carried transfer event other "
+                                "than by a wait after the loop, which is not "
+                                "supported");
+        for (Operation *o = loop->getNextNode(); o != u; o = o->getNextNode())
+          if (!isa<airrt::WaitAllOp>(o) && !isMemoryEffectFree(o))
+            return u->emitOpError("waits on a loop's last trip of carried "
+                                  "transfers after other work, which is not "
+                                  "supported");
+      }
+      carried[i] = std::move(transfers);
+      any = true;
+    }
+    if (!any)
+      return success();
+    auto isCarrying = [&](unsigned i) { return !carried[i].empty(); };
+    // the carried transfers, each once, in body order
+    SmallVector<Operation *> slots;
+    for (Operation &o : *body)
+      if (llvm::any_of(carried, [&](auto &c) { return c.contains(&o); }))
+        slots.push_back(&o);
+    OpBuilder b(loop->getContext());
+    SmallVector<bool> drains;
+    for (auto [k, dma] : llvm::enumerate(slots)) {
+      dma->setAttr(kCarriedSlotAttr, b.getI32IntegerAttr(k));
+      auto md = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
+      bool drain = false;
+      if (md)
+        module.walk([&](AIE::DeviceOp d) {
+          drain |= isDeviceToHostShimChannel(d, md.getValue());
+        });
+      drains.push_back(drain);
+    }
+    loop->setAttr(kCarriedDrainsAttr, b.getDenseBoolArrayAttr(drains));
+    auto slotsOf = [&](unsigned i) {
+      SmallVector<int32_t> out;
+      for (auto [k, dma] : llvm::enumerate(slots))
+        if (carried[i].contains(dma))
+          out.push_back(k);
+      return out;
+    };
+    auto mark = [&](Operation *w, StringRef attr, ArrayRef<int32_t> ks) {
+      SmallVector<int32_t> all;
+      if (auto old = w->getAttrOfType<DenseI32ArrayAttr>(attr))
+        llvm::append_range(all, old.asArrayRef());
+      llvm::append_range(all, ks);
+      w->setAttr(attr, b.getDenseI32ArrayAttr(all));
+    };
+    // the waits in the body: the previous trip's transfers
+    for (unsigned i = 0; i < n; ++i) {
+      if (!isCarrying(i))
+        continue;
+      Value arg = loop.getRegionIterArgs()[i];
+      for (Operation *u : llvm::make_early_inc_range(arg.getUsers())) {
+        // what else it waits on stays an ordinary wait, just before
+        SmallVector<Value> rest;
+        for (Value v : u->getOperands())
+          if (v != arg)
+            rest.push_back(v);
+        if (!rest.empty() && !u->hasAttr(kCarriedWaitAttr)) {
+          b.setInsertionPoint(u);
+          auto w = airrt::WaitAllOp::create(b, u->getLoc(), TypeRange{}, rest);
+          w->setAttrs(u->getAttrs());
+          rest.clear();
+        }
+        u->setOperands(rest);
+        mark(u, kCarriedWaitAttr, slotsOf(i));
+      }
+    }
+    // The joins that make a carried event only pass it on: lowered, a join
+    // waits like any wait_all, which would await the transfers in their own
+    // trip.
+    for (unsigned i = 0; i < n; ++i) {
+      if (!isCarrying(i))
+        continue;
+      llvm::SetVector<Operation *> work;
+      if (Operation *d = yield.getOperand(i).getDefiningOp())
+        work.insert(d);
+      b.setInsertionPoint(yield);
+      yield->setOperand(
+          i, airrt::WaitAllOp::create(b, loop.getLoc(),
+                                      airrt::EventType::get(loop.getContext()),
+                                      ValueRange{})
+                 .getResult(0));
+      llvm::SmallPtrSet<Operation *, 16> erased;
+      while (!work.empty()) {
+        Operation *op = work.pop_back_val();
+        auto j = dyn_cast<airrt::WaitAllOp>(op);
+        if (!j || !j->use_empty() || j->getNumResults() != 1)
+          continue;
+        for (Value o : j->getOperands())
+          if (Operation *d = o.getDefiningOp())
+            if (!erased.contains(d))
+              work.insert(d);
+        erased.insert(j);
+        j->erase();
+      }
+    }
+    // a wait on a result: the last trip's, right after the loop
+    SmallVector<int32_t> last;
+    for (unsigned i = 0; i < n; ++i)
+      if (isCarrying(i) && !loop.getResult(i).use_empty())
+        llvm::append_range(last, slotsOf(i));
+    if (!last.empty()) {
+      b.setInsertionPointAfter(loop);
+      auto w =
+          airrt::WaitAllOp::create(b, loop.getLoc(), TypeRange{}, ValueRange{});
+      w->setAttr(kCarriedLastAttr, b.getDenseI32ArrayAttr(last));
+    }
+    return success();
+  }
+
+  // After the conversion: the loops markCarriedTransfers marked carry their
+  // slots' tasks. The first trip is peeled (there is no previous trip to wait
+  // on, and an iter_arg needs a task to start from), under a guard that the
+  // loop runs at all; the loop from the second trip on carries one task per
+  // slot; a marked wait in it awaits (a drain) or frees (a feed) the previous
+  // trip's, the one after it the last trip's.
+  LogicalResult buildCarriedTasks(ModuleOp module) {
+    SmallVector<scf::ForOp> loops;
+    module.walk([&](scf::ForOp l) {
+      if (l->hasAttr(kCarriedDrainsAttr))
+        loops.push_back(l);
+    });
+    for (scf::ForOp loop : loops) {
+      auto drains = loop->getAttrOfType<DenseBoolArrayAttr>(kCarriedDrainsAttr)
+                        .asArrayRef();
+      Block *body = loop.getBody();
+      // A slot's transfer may have become several tasks (a split transfer):
+      // the loop carries each.
+      SmallVector<Value> tasks;
+      SmallVector<int32_t> slotOf;
+      llvm::SmallBitVector seen(drains.size());
+      for (Operation &o : *body)
+        if (auto a = o.getAttrOfType<IntegerAttr>(kCarriedSlotAttr)) {
+          tasks.push_back(o.getResult(0));
+          slotOf.push_back(a.getInt());
+          seen.set(a.getInt());
+        }
+      if (!seen.all())
+        return loop.emitOpError("lost a transfer it carries to its next trip "
+                                "(merged with another?), which is not "
+                                "supported");
+      Operation *lastWait = loop->getNextNode();
+      if (lastWait && !lastWait->hasAttr(kCarriedLastAttr))
+        lastWait = nullptr;
+      Location loc = loop.getLoc();
+      OpBuilder b(loop);
+      Value lb = loop.getLowerBound(), ub = loop.getUpperBound(),
+            step = loop.getStep();
+      bool unsignedCmp = loop.getUnsignedCmp();
+      // The loop's own iter_args ride along; a loop that does not run
+      // returns their inits.
+      unsigned nown = loop.getNumRegionIterArgs();
+      auto runs = arith::CmpIOp::create(b, loc,
+                                        unsignedCmp ? arith::CmpIPredicate::ult
+                                                    : arith::CmpIPredicate::slt,
+                                        lb, ub);
+      auto guard = scf::IfOp::create(b, loc, loop.getResultTypes(), runs,
+                                     /*withElseRegion=*/nown != 0);
+      if (nown) {
+        b.setInsertionPointToStart(guard.elseBlock());
+        scf::YieldOp::create(b, loc, loop.getInitArgs());
+      }
+      b.setInsertionPointToStart(guard.thenBlock());
+      // Each slot once per trip, however many waits name it.
+      auto release = [&](OpBuilder &ob, ArrayRef<int32_t> ks,
+                         ValueRange carried, llvm::SmallBitVector &done) {
+        for (int32_t k : ks) {
+          if (done.test(k))
+            continue;
+          done.set(k);
+          for (auto [t, slot] : llvm::zip(carried, slotOf))
+            if (slot == k) {
+              if (drains[k])
+                AIEX::DMAAwaitTaskOp::create(ob, loc, t);
+              else
+                AIEX::DMAFreeTaskOp::create(ob, loc, t);
+            }
+        }
+      };
+      auto cloneTrip = [&](OpBuilder &ob, Value iv, ValueRange own,
+                           ValueRange prev, IRMapping &map) {
+        map.map(loop.getInductionVar(), iv);
+        for (auto [a, v] : llvm::zip(loop.getRegionIterArgs(), own))
+          map.map(a, v);
+        llvm::SmallBitVector done(drains.size());
+        for (Operation &o : body->without_terminator()) {
+          auto ks = o.getAttrOfType<DenseI32ArrayAttr>(kCarriedWaitAttr);
+          if (!ks) {
+            ob.clone(o, map);
+            continue;
+          }
+          if (!prev.empty())
+            release(ob, ks.asArrayRef(), prev, done);
+        }
+      };
+      auto yieldOf = [&](IRMapping &map) {
+        SmallVector<Value> ys;
+        for (Value y : body->getTerminator()->getOperands())
+          ys.push_back(map.lookupOrDefault(y));
+        return ys;
+      };
+      IRMapping first;
+      cloneTrip(b, lb, loop.getInitArgs(), {}, first);
+      SmallVector<Value> init = yieldOf(first);
+      for (Value t : tasks)
+        init.push_back(first.lookup(t));
+      Value next = arith::AddIOp::create(b, loc, lb, step);
+      auto rest = scf::ForOp::create(
+          b, loc, next, ub, step, init,
+          [&](OpBuilder &ob, Location l, Value iv, ValueRange args) {
+            IRMapping map;
+            cloneTrip(ob, iv, args.take_front(nown), args.drop_front(nown),
+                      map);
+            SmallVector<Value> yields = yieldOf(map);
+            for (Value t : tasks)
+              yields.push_back(map.lookup(t));
+            scf::YieldOp::create(ob, l, yields);
+          },
+          unsignedCmp);
+      rest->setAttr(kCarriedDrainsAttr, b.getDenseBoolArrayAttr(drains));
+      // the carried tasks are rest's results after its own
+      rest->setAttr(kCarriedFirstAttr, b.getI32IntegerAttr(nown));
+      b.setInsertionPointAfter(rest);
+      if (lastWait) {
+        llvm::SmallBitVector done(drains.size());
+        release(b,
+                lastWait->getAttrOfType<DenseI32ArrayAttr>(kCarriedLastAttr)
+                    .asArrayRef(),
+                rest.getResults().drop_front(nown), done);
+        lastWait->erase();
+      }
+      if (nown)
+        scf::YieldOp::create(b, loc, rest.getResults().take_front(nown));
+      loop.replaceAllUsesWith(guard.getResults());
+      loop.erase();
+    }
+    // the slot marks are spent
+    module.walk([](Operation *o) { o->removeAttr(kCarriedSlotAttr); });
+    return success();
   }
 
   // Drop !airrt.event iter_args from scf.for loops. Unrolling used to dissolve

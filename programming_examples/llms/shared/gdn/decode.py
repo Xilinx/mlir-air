@@ -10,8 +10,13 @@ from air.api import bf16, f32, i8
 
 from ..decode.layer import herd, l2, wave_loop
 from ..moe import router as MR
+from ..decode import f32_math as F
+from ..decode import sigmoid as SIG
 from . import gate as GG
 from . import prep as GP
+
+# a core's stack with the float32 activations: their frames
+F32_STACK = 4608
 
 
 def state_memtile(seg, ngw, g, chans):
@@ -37,48 +42,38 @@ def state_memtile(seg, ngw, g, chans):
                 air.dealloc(ob)
 
 
-def ab_core(pw, ngw, g, ab_sh, chans, router=None, k=None):
+def ab_core(pw, ngw, g, ab_sh, chans, router=None, f32_act=False):
     """Alpha / beta of every layer of the wave (an attention layer's weights
     are zero and its result unused), into the shared L1 for the conv core.
     `router(p)` allocates in the core and returns its per-layer step
-    `(j, x, blk)`, run after alpha / beta on the same x. `k`: a model's own
-    kernels (ab_zero, ab_mvm, ab_act) instead of prep.py's, which round
-    downward."""
+    `(j, x, blk)`, run after alpha / beta on the same x. `f32_act`: exp and
+    sigmoid in float32 (Qwen4)."""
     to_ab, ab_w = chans
-    with herd("ab", g.AB_AT, rounding_mode=None if k else "downward") as h:
+    stack = F32_STACK if f32_act else None
+    with herd("ab", g.AB_AT, rounding_mode="downward", stack_size=stack) as h:
 
         @h.body
         def _(tx):
             p = h.private()
             x = air.alloc([g.D], bf16, scope=p)
             # [A | dt bias] f32, at the head of the first block
-            if k:
-                adt = air.alloc([4 * g.NV], bf16, scope=p)
-            else:
-                adt = air.alloc([8 * g.NV], i8, scope=p, vector=64)
+            adt = air.alloc([8 * g.NV], i8, scope=p, vector=64)
             blk = air.alloc([g.CB * g.RB], bf16, scope=p)
             ab = air.alloc([2 * g.NV], f32, scope=p)
-            if not k:
-                xs = air.alloc([16], bf16, scope=p, vector=16)
+            xs = air.alloc([16], bf16, scope=p, vector=16)
+            fs = F.Scratch(p) if f32_act else None
             after = router(p) if router else None
             for j in wave_loop(pw):
                 to_ab.get(x)
                 ab_w.get(blk)
-                if k:
-                    adt[:] = blk[0 : 4 * g.NV]
-                    k.ab_zero(ab)
-                else:
-                    GP.adt_bytes(adt, blk)
-                    MR.router_zero(ab)
+                GP.adt_bytes(adt, blk)
+                MR.router_zero(ab)
                 for rb in air.sequential(0, 2 * g.NV // g.RB):
                     for cb in air.sequential(0, g.NCB_X):
                         ab_w.get(blk)
-                        if k:
-                            k.ab_mvm(blk, x, ab, rb, cb)
-                        else:
-                            MR.router_mvm(blk, x, ab, xs, rb, cb)
-                if k:
-                    k.ab_act(ab, adt)
+                        MR.router_mvm(blk, x, ab, xs, rb, cb)
+                if f32_act:
+                    GP.ab_activate_f32(ab, adt, *fs.buffers())
                 else:
                     GP.ab_activate(ab, adt)
                 with air.ops.branch(j < ngw):
@@ -87,32 +82,28 @@ def ab_core(pw, ngw, g, ab_sh, chans, router=None, k=None):
                     after(j, x, blk)
 
 
-def conv_core(arr, ngw, g, ab_sh, chans, dest, k=None):
+def conv_core(arr, ngw, g, ab_sh, chans, dest, f32_act=False):
     """Per GDN layer: the qkv rounds through the causal conv (q and k then
     L2-normed), then each value head's packed q, k, v and alpha / beta to the
-    recurrence column. `k`: a model's own kernels (conv_k, l2n, pack) instead
-    of prep.py's, which round downward."""
+    recurrence column. `f32_act`: the conv's SiLU in float32 (Qwen4)."""
     cw_in, cw_out, kvq_ch = chans
     nq = g.NK * g.HD // 512
-    with herd("conv", g.CONV_AT, rounding_mode=None if k else "downward") as h:
+    with herd("conv", g.CONV_AT, rounding_mode="downward") as h:
 
         @h.body
         def _(tx):
             p = h.private()
             # prep.py's bodies are written for 16 lanes
-            vec = None if k else 16
-            u = air.alloc([arr.round], bf16, scope=p, vector=vec)
-            hx_ = air.alloc([7 * g.HD], bf16, scope=p, vector=vec)
-            ho = air.alloc([3 * g.HD], bf16, scope=p, vector=vec)
-            cv = air.alloc([g.QKV], bf16, scope=p, vector=vec)
+            u = air.alloc([arr.round], bf16, scope=p, vector=16)
+            hx_ = air.alloc([7 * g.HD], bf16, scope=p, vector=16)
+            ho = air.alloc([3 * g.HD], bf16, scope=p, vector=16)
+            cv = air.alloc([g.QKV], bf16, scope=p, vector=16)
             ab = air.alloc([2 * g.NV], f32, scope=p)
-            if k:
-                kvq = air.alloc([3 * g.SLOT], bf16, scope=p)
-            else:
-                kvq = air.alloc([6 * g.SLOT], i8, scope=p)
-                sf, a0, a1, st = (
-                    air.alloc([16], f32, scope=p, vector=16) for _ in range(4)
-                )
+            kvq = air.alloc([6 * g.SLOT], i8, scope=p)
+            sf, a0, a1, st = (
+                air.alloc([16], f32, scope=p, vector=16) for _ in range(4)
+            )
+            fs = F.Scratch(p) if f32_act else None
             for _j in wave_loop(ngw):
                 for lo, hi, norm in (
                     (0, nq, 1),
@@ -124,33 +115,33 @@ def conv_core(arr, ngw, g, ab_sh, chans, dest, k=None):
                         for kk in range(4):
                             c = rd * 4 + kk
                             cw_in.get(hx_)
-                            if k:
-                                k.conv_k(hx_, u, cv, ho, c)
+                            if f32_act:
+                                GP.gdn_conv_cache_f32(
+                                    hx_, u, cv, ho, sf, c, *fs.buffers()
+                                )
                             else:
                                 GP.gdn_conv_cache(hx_, u, cv, ho, sf, c)
                             cw_out.put(ho)
                             if norm is None:
                                 continue
-                            if k:
-                                k.l2n(cv, c, norm)
-                            else:
-                                GP.gdn_l2norm(cv, a0, a1, st, c, norm)
+                            GP.gdn_l2norm(cv, a0, a1, st, c, norm)
                 ab[:] = ab_sh[:]
                 for hh in air.sequential(0, g.NV):
-                    if k:
-                        k.pack(cv, ab, kvq, hh)
-                    else:
-                        GP.gdn_pack(cv, ab, kvq, hh)
+                    GP.gdn_pack(cv, ab, kvq, hh)
                     kvq_ch.put(kvq, indices=[0])
 
 
-def gate_core(arr, pw, ngw, g, dq, chans, dest, k=None):
+def gate_core(arr, pw, ngw, g, dq, chans, dest, f32_act=None):
     """Per layer: z from the array, then the DeltaNet norm and SiLU gate (GDN
-    layers) or the sigmoid gate (attention layers) on the mixer output. `k`:
-    a model's own kernels (z_rd, dn, gsilu, gsig) instead of gate.py's, which
-    round downward."""
+    layers) or the sigmoid gate (attention layers) on the mixer output.
+    `f32_act` (Qwen4), the dispatch's index of the wave's first layer: the
+    norm's last product and the gates' sigmoid in float32, and the GDN
+    layers' gate sigmoid(z) too."""
     o_in, to_asm = chans
-    with herd("gate", g.GATE_AT, rounding_mode=None if k else "downward") as h:
+    params, stack = ([], None) if f32_act is None else ([f32_act], F32_STACK)
+    with herd(
+        "gate", g.GATE_AT, rounding_mode="downward", params=params, stack_size=stack
+    ) as h:
 
         @h.body
         def _(tx):
@@ -160,28 +151,31 @@ def gate_core(arr, pw, ngw, g, dq, chans, dest, k=None):
             wn = air.alloc([g.HD], bf16, scope=p, vector=16)
             o = air.alloc([dq], bf16, scope=p, vector=16)
             on = air.alloc([dq], bf16, scope=p, vector=16)
-            if k is None:
-                acc = air.alloc([16], f32, scope=p, vector=16)
-                st = air.alloc([16], f32, scope=p, vector=16)
+            acc = air.alloc([16], f32, scope=p, vector=16)
+            st = air.alloc([16], f32, scope=p, vector=16)
+            if f32_act is not None:
+                lb = [air.alloc([16], bf16, scope=p, vector=16) for _ in range(4)]
+                ss = SIG.Scratch(p).buffers()
             for j in wave_loop(pw):
                 for jj in air.sequential(0, g.RG_Z):
                     arr.out_y.get(u, indices=[0, dest])
-                    if k:
-                        k.z_rd(z, u, jj)
-                    else:
-                        GG.z_round(z, u, jj)
+                    GG.z_round(z, u, jj)
                 o_in.get(wn)
                 o_in.get(o)
                 with air.ops.branch(j < ngw):
-                    if k:
-                        k.dn(on, o, wn)
-                        k.gsilu(on, z, on, dq)
+                    if f32_act is not None:
+                        # the dispatch's first norm in the core's mode
+                        with air.ops.branch(f32_act + j == 0) as first:
+                            GG.dn_norm_rhv_f32(on, o, wn, acc, st, *lb)
+                        with first.otherwise():
+                            GG.dn_norm_rhv_f32_even(on, o, wn, acc, st, *lb)
+                        GG.gate_sigmoid_f32(on, z, on, *ss)
                     else:
                         GG.dn_norm_rhv(on, o, wn, acc, st)
                         GG.gate_silu(on, z, on)
                 with air.ops.branch(j >= ngw):
-                    if k:
-                        k.gsig(on, z, o, dq)
+                    if f32_act is not None:
+                        GG.gate_sigmoid_f32(on, z, o, *ss)
                     else:
                         GG.gate_sigmoid(on, z, o)
                 to_asm.put(on)
