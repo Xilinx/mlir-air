@@ -45,11 +45,15 @@ LM head gives the first token from the prompt's last row.
 ## Prefill
 
 `prefill.py` runs the whole prompt (up to 4096 tokens) through a layer at a
-time, in two halves of 1024 or 2048 rows once it is longer than 1024:
+time, in two halves of 1024 or 2048 rows once it is longer than 1024, on the
+run-time shape GEMM prefill of
+[`shared/fused_prefill/rt_prefill.py`](../shared/fused_prefill/rt_prefill.py)
+(the model's shape in `rt_models.py`); this example adds its weights, norms
+and attention hooks:
 
 - **the projections** on the GEMM of
-  `matrix_multiplication/bfp16_runtime_shape`, built by `f32_gemm.py` into one
-  xclbin per half size. K and N are run-time arguments, so q | gate | k | v, o,
+  `matrix_multiplication/bfp16_runtime_shape`, built into one xclbin per half
+  size. K and N are run-time arguments, so q | gate | k | v, o,
   up | gate and down share one array configuration and none of them is padded
   to another's shape. A K above what the memtiles hold runs as pieces, each the
   f32 sum of its K steps rounded to bf16; the host adds the pieces in f32,
@@ -58,17 +62,19 @@ time, in two halves of 1024 or 2048 rows once it is longer than 1024:
   columns: for each chunk the host computes SiLU(gate) * up in f32 and packs it
   into down's A (`glu_pack`), and each K piece of down starts once the columns
   it reads are packed. The weights are the bundle's Q4_K blocks, dequantized on
-  the host into the GEMM's bfp16 layout (`kernels/muse_host.c`).
+  the host into the GEMM's bfp16 layout.
 - **the attention** on the bfp16 flash attention of
-  [`shared/builders/flash_attn_bfp16.py`](../shared/builders/flash_attn_bfp16.py)
-  (`fa_attn.py`): 32 cores, the sliding layers with its 2048-key window, one
+  [`shared/builders/flash_attn_bfp16.py`](../shared/builders/flash_attn_bfp16.py):
+  32 cores, the sliding layers with its 2048-key window, one
   dispatch per half -- the first half's queries on a kernel of its own rows
   while the host prepares the second's.
-- **the host** (`kernels/muse_host.c`) folds each step into one pass over the
-  rows, as FastFlowLM's host does: the K pieces' sum, the q / k norms, RoPE and
-  the attention's packed operands (`qkv_post_fa`); the output gate into o's A
-  (`fa_o_gate_pack`); the residual add, the next norm and its A
-  (`post_add`); the gated MLP's activation into down's A (`glu_pack`).
+- **the host** folds each step into one pass over the rows, as FastFlowLM's
+  host does. This model's steps (`kernels/muse_host.c`): the K pieces' sum, the
+  q / k norms, RoPE and the attention's packed operands (`qkv_post_fa`); the
+  output gate into o's A (`fa_o_gate_pack`). The shared ones
+  (`shared/fused_prefill/kernels/rt_hostops.c`): the residual add, the next
+  norm and its A (`post_add`); the gated MLP's activation into down's A
+  (`glu_pack`).
 
 ## Results
 

@@ -1,0 +1,359 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+"""A dense decoder's prefill on the run-time shape GEMM (rt_gemm.py) and the
+bfp16 flash attention (rt_attn.py), each on its own hw context, the rest on
+the host (kernels/rt_hostops.c and the model's own host file).
+
+A layer, the prompt in one or two halves: the q | k | v GEMM (with the output
+gate's columns when the model has one); the model's attention_pre hook (the K
+pieces' sum, norms, RoPE, into the attention's packed operands); the half's
+attention; the model's attention_post hook (into the o GEMM's A); the o
+GEMM; the residual add with its norms and the pre-MLP norm in one pass
+(post_add); the up | gate GEMM, a chunk of its columns at a time, each
+chunk's SiLU(gate) * up packed into the down GEMM's A (glu_pack); the down
+GEMM, a K piece as soon as its columns are packed; the residual add and the
+next layer's input norm. The host works on one half while the device runs
+the other's.
+
+A model subclasses RtPrefill with its RtDesc (rt_models.py), host file (which
+includes kernels/rt_hostops.c) and:
+  layer_weights(L)   Q4_K blocks [rows / 32, K / 256, 4736] of "qkv" (q |
+                     [gate |] k | v rows), "o", "gate", "up", "down"
+  layer_norms(L)     float32 weights "attn" (input), "ffn" (pre-MLP), and
+                     "attn_post" / "ffn_post" (on a sublayer's output before
+                     the residual add; None when the model has none)
+  embed(ids)         float32 [n, d] rows the first layer's norm takes
+  windowed(L)        whether layer L takes the sliding window
+  attention_pre(j, h, cs, rc, r0, t)  rows [r0, r0 + t) of the q | k | v GEMM
+                     (rows rc on of its K pieces cs, _srcs's form) into the
+                     attention's operands (self.fa)
+  attention_post(j, h, A)  the half's attention output (self.fa.pa) into the
+                     o GEMM's A buffer A
+and the eps attributes `eps` (the norms') and `post_eps` (the post norms')."""
+
+import ctypes
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import hostops as H
+from . import rt_attn as FA
+from . import rt_gemm as G
+from .rt_models import spec
+
+CHUNK = 128  # rows the host prepares at a time (attention_pre)
+# a layer's stages (stage, half, layer offset), by the number of halves; the
+# first layer's stage 0 goes before (RtPrefill._run)
+ORDER = {
+    1: [(1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0), (5, 0, 0), (0, 0, 1)],
+    2: [
+        (1, 0, 0), (1, 1, 0), (2, 0, 0), (2, 1, 0), (3, 0, 0), (3, 1, 0),
+        (4, 0, 0), (4, 1, 0), (5, 0, 0), (0, 0, 1), (5, 1, 0), (0, 1, 1),
+    ],
+}  # fmt: skip
+
+
+def build(build_dir, desc, j=4):
+    """The prefill's builds: build_dir/gemm (rt_gemm.build, one per half size)
+    and build_dir/fa (rt_attn.build, every kernel a prompt takes), j at a
+    time; then build_dir/fused_build.done."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    sp = spec(desc)
+    build_dir = Path(build_dir)
+    jobs = [("gemm", (build_dir / "gemm", m, sp.kinds)) for m in desc.gms]
+    jobs += [("fa", (build_dir / "fa", desc, *v)) for v in sp.attn]
+    with ProcessPoolExecutor(j) as ex:
+        for path in ex.map(_build, jobs):
+            print("built", path, flush=True)
+    (build_dir / "fused_build.done").write_text("\n".join(str(j[1]) for j in jobs))
+
+
+def _build(job):
+    kind, args = job
+    return (FA.build if kind == "fa" else G.build)(*args)
+
+
+class RtPrefill:
+    """The GEMMs (BUILD_DIR/gemm/gemm_m<GM>.xclbin, rt_gemm.RtGemm) and the
+    attention (BUILD_DIR/fa, rt_attn.FaAttn) of a model's RtDesc."""
+
+    def __init__(self, build_dir, desc, host_src, layers=None, threads=16):
+        build_dir = Path(build_dir)
+        self.desc, self.sp = desc, spec(desc)
+        self.max_len = desc.max_len
+        # the shared host ops on this prefill's threads
+        (build_dir / "host").mkdir(exist_ok=True)
+        H.build(str(build_dir / "host"), threads)
+        H.load(str(build_dir / "host"))
+        self.fa = FA.FaAttn(build_dir / "fa", desc)
+        self.lib = G.host_lib(build_dir, host_src)
+        ctx = {
+            m: G.gemm_ctx(build_dir / "gemm" / f"gemm_m{m}.xclbin") for m in desc.gms
+        }
+        split = {"gu": self.sp.gu_split}
+        # op -> {GM: its GEMM}
+        self.gx = {
+            op: {
+                m: G.RtGemm(ctx[m], k, m, kk, n, self.lib, split.get(op, 1))
+                for m in desc.gms
+            }
+            for op, (k, kk, n) in self.sp.rt.items()
+        }
+        self.g = self.gx["qgkv"][desc.gms[-1]]
+        self.layers = list(range(desc.layers)) if layers is None else list(layers)
+        self.times, self.dev_t = {}, 0.0
+        self.bufs = {}
+
+    def load(self):
+        """Every layer's weights into the GEMMs' B buffers, and its norms."""
+        g = {op: v[self.desc.gms[-1]] for op, v in self.gx.items()}
+        self.wt, self.norms = [], []
+        for L in self.layers:
+            q = self.layer_weights(L)
+            gu = G.gu_blocks(q["gate"], q["up"], self.sp.gu_units)
+            self.wt.append(
+                dict(
+                    qgkv=g["qgkv"].weight(q["qkv"]),
+                    o=g["o"].weight(q["o"]),
+                    gu=g["gu"].weight(gu),
+                    dn=g["dn"].weight(q["down"]),
+                )
+            )
+            self.norms.append(self.layer_norms(L))
+
+    def _gemm_bufs(self, m):
+        """GEMM m's buffers, made on its first prompt: per half, the A
+        buffers (x: the q | k | v GEMM's, o, u: the up | gate GEMM's), the
+        GLU buffer (down's A), C buffers per K piece of each op and the K
+        pieces' f32 sums (_cs)."""
+        if m in self.bufs:
+            return self.bufs[m]
+        gx = {op: v[m] for op, v in self.gx.items()}
+        A = [
+            dict(x=gx["qgkv"].a_bufs(1), o=gx["o"].a_bufs(1), u=gx["gu"].a_bufs(1))
+            for _ in range(2)
+        ]
+        U = [gx["dn"].bo(m // 64 * self.sp.glu_kt * 4608, 0) for _ in range(2)]
+        C = [{op: g.c_bufs(len(g.pieces)) for op, g in gx.items()} for _ in range(2)]
+        acc = [
+            {op: np.empty(g.M * g.NP, np.float32) for op, g in gx.items() if op != "gu"}
+            for _ in range(2)
+        ]
+        self.bufs[m] = (A, C, U, acc)
+        return self.bufs[m]
+
+    # ---- the GEMMs' pieces ----
+
+    def _start(self, op, j, h, A, pieces=None):
+        """Runs of op (layer j, half h) on the A buffer A, its K pieces
+        (all by default): {piece: run}."""
+        g, Wt, C = self.G[op], self.wt[j][op], self.C[h][op]
+        pieces = range(len(g.pieces)) if pieces is None else pieces
+        return {kp: g.start(A, Wt, C[kp], kp) for kp in pieces}
+
+    def _cs(self, op, runs, t, h):
+        """op's K pieces' C buffers (rows [0, t) read), their runs waited:
+        while the device still runs a piece, the ones done are summed into
+        the half's accumulator (f32, in piece order), so that what is left
+        to sum is short. (accumulator or None, the pieces not in it)."""
+        g, acc = self.G[op], self.acc[h][op]
+        kps = sorted(runs)
+        folded, pend = False, []
+        for i, kp in enumerate(kps):
+            t0 = time.perf_counter()
+            pend.append(g.wait(runs.pop(kp)))
+            self._t("gemm_wait", t0)
+            if i + 1 < len(kps) and len(pend) > 1 - folded:
+                if not G.done(runs[kps[i + 1]][0]):
+                    t0 = time.perf_counter()
+                    self.lib.psum_fold(
+                        acc.ctypes.data, G.ptrs(pend), len(pend), g.M, t,
+                        g.gn * 8, int(not folded),
+                    )  # fmt: skip
+                    self._t("fold", t0)
+                    folded, pend = True, []
+        return (acc if folded else None), pend
+
+    @staticmethod
+    def _srcs(cs):
+        """_cs's (accumulator, pieces) as the host functions take them: the
+        accumulator (or null), the pieces' addresses, their number."""
+        acc, pend = cs
+        return (None if acc is None else acc.ctypes.data), G.ptrs(pend), len(pend)
+
+    def _t(self, k, t0):
+        self.times[k] = self.times.get(k, 0.0) + time.perf_counter() - t0
+
+    # ---- a prompt ----
+
+    def prefill(self, ids):
+        """The prompt's hidden states after the last layer, float32 [n, d]."""
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        n = len(ids)
+        if n > self.max_len:
+            raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
+        x = np.ascontiguousarray(self.embed(ids), np.float32)
+        chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
+        self._run(x, n, chunks)
+        self.n = n
+        return x
+
+    def _run(self, x, n, chunks):
+        """Every layer, x in place. The prompt's rows go in halves of the
+        smallest GM that holds them in two (one half when it fits), each
+        through six stages a layer: 0 the input norm and the q | k | v GEMM,
+        1 attention_pre and the attention, 2 attention_post and the o GEMM, 3
+        the post-attention and pre-MLP norms and the up | gate GEMM, 4 the GLU
+        and the down GEMM, 5 the post-MLP norm. The device runs its runs in
+        the order they are queued, so the halves' stages go in an order
+        (ORDER) in which every wait on the device has the other half's runs
+        queued behind it, the two halves' runs of a hw context go back to
+        back (a change of hw context reloads the array), and the next layer's
+        first half starts before this one's second half ends."""
+        gm = next(m for m in self.desc.gms if 2 * m >= n)
+        self.fa.prepare(n, gm)
+        self.G = {op: v[gm] for op, v in self.gx.items()}
+        self.g = self.G["qgkv"]
+        self.A, self.C, self.U, self.acc = self._gemm_bufs(gm)
+        self.packed = {}
+        self.rows = [(h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
+        self.hchunks = [
+            [c for c, (r0, _) in enumerate(chunks) if h0 <= r0 < h0 + gm]
+            for h0, _ in self.rows
+        ]
+        self.chunks, self.pend = chunks, {}
+        stages = (
+            self._s_qkv,
+            self._s_attn,
+            self._s_o,
+            self._s_gu,
+            self._s_dn,
+            self._s_post,
+        )
+        nl = len(self.layers)
+        for h in range(len(self.rows)):
+            self._s_qkv(x, 0, h)
+        for j in range(nl):
+            for st, h, dj in ORDER[len(self.rows)]:
+                if j + dj < nl:
+                    stages[st](x, j + dj, h)
+
+    def _rms_pack(self, A, x, t, w):
+        """rms(x[:t]) * w into the A buffers A, synced."""
+        t0 = time.perf_counter()
+        x = np.ascontiguousarray(x)
+        dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
+        self.lib.rms_pack_a(
+            x.ctypes.data, x.shape[1], x.shape[1], t, self.g.M, w.ctypes.data,
+            self.eps, self.desc.d, len(A), dsts,
+        )  # fmt: skip
+        for a in A:
+            a[0].sync(G.TO)
+        self._t("pack", t0)
+
+    def _s_qkv(self, x, j, h):
+        r0, t = self.rows[h]
+        A = self.A[h]["x"]
+        # packed by the previous layer's _s_post but in the first layer
+        if not self.packed.pop(h, False):
+            self._rms_pack(A, x[r0 : r0 + t], t, self.norms[j]["attn"])
+        self.pend[("qgkv", h)] = self._start("qgkv", j, h, A[0])
+
+    def _s_attn(self, x, j, h):
+        """attention_pre per chunk of the half, then the half's attention (its
+        rows' queries: the first half's keys are its own, so it runs while
+        the host takes the second)."""
+        cs = self._cs("qgkv", self.pend.pop(("qgkv", h)), self.rows[h][1], h)
+        t0 = time.perf_counter()
+        R0, t = self.rows[h]
+        for c in self.hchunks[h]:
+            r0, tc = self.chunks[c]
+            self.attention_pre(j, h, cs, r0 - R0, r0, tc)
+        self._t("attn_pre", t0)
+        windowed = self.windowed(self.layers[j])
+        self.pend[("att", h)] = self.fa.start(h, R0, R0 + t, windowed)
+
+    def _s_o(self, x, j, h):
+        t0 = time.perf_counter()
+        self.fa.wait(self.pend.pop(("att", h)))
+        self._t("attn_wait", t0)
+        Ao = self.A[h]["o"]
+        t0 = time.perf_counter()
+        self.attention_post(j, h, Ao)
+        for a in Ao:
+            a[0].sync(G.TO)
+        self._t("attn_post", t0)
+        self.pend[("o", h)] = self._start("o", j, h, Ao[0])
+
+    def _s_gu(self, x, j, h):
+        """x += the o GEMM's output (through the post-attention norm); then
+        the MLP's A = rms(x) * w_ffn and the up | gate GEMM's runs, chunk by
+        chunk of N."""
+        r0, t = self.rows[h]
+        nm = self.norms[j]
+        cs = self._cs("o", self.pend.pop(("o", h)), t, h)
+        Au = self.A[h]["u"]
+        self._post_add(cs, x[r0 : r0 + t], t, nm["attn_post"], Au, nm["ffn"])
+        g, Wt, C = self.G["gu"], self.wt[j]["gu"], self.C[h]["gu"]
+        self.pend[("gu", h)] = [
+            [g.start(Au[0], Wt, C[kp], kp, ch) for kp in range(len(g.pieces))]
+            for ch in range(self.sp.gu_split)
+        ]
+
+    def _s_dn(self, x, j, h):
+        """Per chunk of the up | gate GEMM's columns: its K pieces summed into
+        SiLU(gate) * up, packed into the GLU buffer (glu_pack); then each
+        down K piece queued as soon as its K tiles are there."""
+        g, t = self.G["gu"], self.rows[h][1]
+        pieces = self.G["dn"].pieces  # (first K tile, K tiles) of each piece
+        per = self.sp.gu_units // self.sp.gu_split  # units a chunk
+        U = self.U[h]
+        dn, ready = {}, 0
+        for ch, runs in enumerate(self.pend.pop(("gu", h))):
+            t0 = time.perf_counter()
+            cs = [g.wait(r) for r in runs]
+            self._t("gemm_wait", t0)
+            t0 = time.perf_counter()
+            self.lib.glu_pack(
+                G.ptrs(cs), len(cs), g.M, t, G.GU_UNIT, ch * per, (ch + 1) * per,
+                self.desc.inter, self.sp.glu_kt, U[1].ctypes.data,
+            )  # fmt: skip
+            U[0].sync(G.TO)
+            self._t("glu", t0)
+            done = min((ch + 1) * per * G.GU_UNIT, self.desc.inter) // 64
+            while ready < len(pieces) and sum(pieces[ready]) <= done:
+                dn.update(self._start("dn", j, h, U, [ready]))
+                ready += 1
+        assert ready == len(pieces)
+        self.pend[("dn", h)] = dn
+
+    def _s_post(self, x, j, h):
+        """x += the down GEMM's output (through the post-MLP norm), and the
+        next layer's input norm packed into its q | k | v GEMM's A
+        (_s_qkv's)."""
+        r0, t = self.rows[h]
+        cs = self._cs("dn", self.pend.pop(("dn", h)), t, h)
+        nxt = j + 1 < len(self.layers)
+        self._post_add(
+            cs, x[r0 : r0 + t], t, self.norms[j]["ffn_post"],
+            *((self.A[h]["x"], self.norms[j + 1]["attn"]) if nxt else ()),
+        )  # fmt: skip
+        self.packed[h] = nxt
+
+    def _post_add(self, cs, xh, t, w, A=None, wn=None):
+        """xh[:t] += rms(the sum of the K pieces' C buffers cs) * w (w None:
+        the sum itself); with A, also rms(xh) * wn packed into A, synced: the
+        add, the norms and the pack in one pass over the rows."""
+        t0 = time.perf_counter()
+        dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
+        self.lib.post_add(
+            *self._srcs(cs), self.g.M, t, self.desc.d,
+            None if w is None else w.ctypes.data, self.post_eps, xh.ctypes.data,
+            self.desc.d, None if A is None else wn.ctypes.data, self.eps,
+            self.g.M, self.desc.d, len(A or ()), dsts,
+        )  # fmt: skip
+        for a in A or ():
+            a[0].sync(G.TO)
+        self._t("host", t0)
