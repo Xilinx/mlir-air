@@ -45,8 +45,6 @@ from air_examples.llms.shared.infra.stitching import (
 import types
 from pathlib import Path
 
-_EXTERN_FUNCS = {"@matvec_vectorized_bf16_bf16", "@linalg_fill_bf16"}
-
 
 def build_lm_head_gemv_module(
     emb_dim=2048,
@@ -88,12 +86,7 @@ def build_lm_head_gemv_module(
         base_args.append(FuncArg(f"%arg{2+2*p}", f"memref<{n_part}xbf16>"))
 
     slices = [
-        KernelSlice(
-            gemv_ir,
-            f"p{p}",
-            {0: 1 + 2 * p, 1: 0, 2: 2 + 2 * p},
-            extern_syms=_EXTERN_FUNCS,
-        )
+        KernelSlice(gemv_ir, f"p{p}", {0: 1 + 2 * p, 1: 0, 2: 2 + 2 * p})
         for p in range(n_partitions)
     ]
 

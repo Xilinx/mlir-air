@@ -311,3 +311,135 @@ module {
     return
   }
 }
+
+// -----
+
+// The ping-pong relay of the first case with its loop fully unrolled: each
+// buffer is got and put twice in one block. Every get-put pair is one hold of
+// the buffer, so each buffer still gets its three-lock cycle, and the core
+// takes and gives the locks of the two buffers in turn.
+// CHECK-LABEL: aie.device(npu2) @seg_unrolled {
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 1 : i32, sym_name = "[[P:buf[0-9]+]]_prod_lock"}
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 0 : i32, sym_name = "[[P]]_send_lock"}
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 1 : i32, sym_name = "[[Q:buf[0-9]+]]_prod_lock"}
+// CHECK-DAG: aie.lock(%{{.*}}) {init = 0 : i32, sym_name = "[[Q]]_send_lock"}
+// CHECK: aie.mem(
+// CHECK: aie.dma_start(MM2S, 0
+// CHECK: aie.use_lock(%[[X:buf[0-9]+]]_send_lock, AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.dma_bd(%[[X]] :
+// CHECK-NEXT: aie.use_lock(%[[X]]_prod_lock, Release, %{{.*}})
+// CHECK: aie.dma_start(S2MM, 0
+// CHECK: aie.use_lock(%[[X]]_prod_lock, AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.dma_bd(%[[X]] :
+// CHECK-NEXT: aie.use_lock(%[[X]]_cons_lock, Release, %{{.*}})
+// CHECK: aie.core(
+// CHECK: aie.use_lock(%[[A:buf[0-9]+]]_cons_lock, AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[A]]_send_lock, Release, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[B:buf[0-9]+]]_cons_lock, AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[B]]_send_lock, Release, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[A]]_cons_lock, AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[A]]_send_lock, Release, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[B]]_cons_lock, AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.use_lock(%[[B]]_send_lock, Release, %{{.*}})
+
+module {
+  air.channel @In [1, 1]
+  air.channel @Out [1, 1]
+  func.func @unrolled(%arg0: memref<64xi32>, %arg1: memref<64xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%ls=%c1) args(%in=%arg0, %out=%arg1) : memref<64xi32>, memref<64xi32> {
+      air.channel.put @In[] (%in[] [] []) : (memref<64xi32>)
+      air.segment @seg_unrolled {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) {
+          %ping = memref.alloc() : memref<16xi32, 2>
+          %pong = memref.alloc() : memref<16xi32, 2>
+          air.channel.get @In[%x, %y] (%ping[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%ping[] [] []) : (memref<16xi32, 2>)
+          air.channel.get @In[%x, %y] (%pong[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%pong[] [] []) : (memref<16xi32, 2>)
+          air.channel.get @In[%x, %y] (%ping[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%ping[] [] []) : (memref<16xi32, 2>)
+          air.channel.get @In[%x, %y] (%pong[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%pong[] [] []) : (memref<16xi32, 2>)
+          memref.dealloc %ping : memref<16xi32, 2>
+          memref.dealloc %pong : memref<16xi32, 2>
+        }
+      }
+      air.channel.get @Out[] (%out[] [] []) : (memref<64xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
+// The buffer is got twice before it is put: the second get overwrites data
+// the core has not sent, so the gets and puts do not pair into holds and the
+// buffer is not a relay.
+// CHECK-LABEL: aie.device(npu2) @seg_two_gets {
+// CHECK-NOT: _send_lock
+// CHECK: aie.core(
+
+module {
+  air.channel @In [1, 1]
+  air.channel @Out [1, 1]
+  func.func @two_gets(%arg0: memref<64xi32>, %arg1: memref<64xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%ls=%c1) args(%in=%arg0, %out=%arg1) : memref<64xi32>, memref<64xi32> {
+      air.channel.put @In[] (%in[] [] []) : (memref<64xi32>)
+      air.segment @seg_two_gets {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) {
+          %a = memref.alloc() : memref<16xi32, 2>
+          air.channel.get @In[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.get @In[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          memref.dealloc %a : memref<16xi32, 2>
+        }
+      }
+      air.channel.get @Out[] (%out[] [] []) : (memref<64xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
+// The buffer is got from two channels in turn, and the tile serves them on two
+// S2MM channels. Nothing orders the two DMAs, so the gets could take the
+// buffer's locks out of program order: the buffer is not a relay.
+// CHECK-LABEL: aie.device(npu2) @seg_two_channels {
+// CHECK-NOT: _send_lock
+// CHECK: aie.dma_start(S2MM, 0
+// CHECK-NOT: _send_lock
+// CHECK: aie.dma_start(S2MM, 1
+// CHECK-NOT: _send_lock
+// CHECK: air.herd_name = "h"
+
+module {
+  air.channel @In0 [1, 1]
+  air.channel @In1 [1, 1]
+  air.channel @Out [1, 1]
+  func.func @two_channels(%arg0: memref<64xi32>, %arg1: memref<64xi32>, %arg2: memref<64xi32>) {
+    %c1 = arith.constant 1 : index
+    air.launch (%lx) in (%ls=%c1) args(%in0=%arg0, %in1=%arg1, %out=%arg2) : memref<64xi32>, memref<64xi32>, memref<64xi32> {
+      air.channel.put @In0[] (%in0[] [] []) : (memref<64xi32>)
+      air.channel.put @In1[] (%in1[] [] []) : (memref<64xi32>)
+      air.segment @seg_two_channels {
+        %c1_0 = arith.constant 1 : index
+        air.herd @h tile (%x, %y) in (%sx=%c1_0, %sy=%c1_0) {
+          %a = memref.alloc() : memref<16xi32, 2>
+          air.channel.get @In0[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.get @In1[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          air.channel.put @Out[%x, %y] (%a[] [] []) : (memref<16xi32, 2>)
+          memref.dealloc %a : memref<16xi32, 2>
+        }
+      }
+      air.channel.get @Out[] (%out[] [] []) : (memref<64xi32>)
+    }
+    return
+  }
+}

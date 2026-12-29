@@ -15,6 +15,7 @@
 // A loop from 8 to 32 step 8: rows 8, 16 and 24, so 25 rows.
 
 // CHECK-LABEL: func.func @loop_lower_bound
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<25x8xf32, 2>
 module {
   func.func @loop_lower_bound() {
@@ -50,6 +51,7 @@ module {
 // A constant index: row 8, so 9 rows.
 
 // CHECK-LABEL: func.func @constant_offset
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<9x8xf32, 2>
 module {
   func.func @constant_offset() {
@@ -83,6 +85,7 @@ module {
 // a vector<8x4> covers 4 rows and 8 columns.
 
 // CHECK-LABEL: func.func @transposed
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4x8xf32, 2>
 module {
   func.func @transposed() {
@@ -114,6 +117,7 @@ module {
 // A read and a write at constant rows 6 and 2: the bound covers both, 7 rows.
 
 // CHECK-LABEL: func.func @read_and_write
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<7x8xf32, 2>
 module {
   func.func @read_and_write() {
@@ -149,6 +153,7 @@ module {
 // row 5 covers row 5 alone. With the write at row 2, 6 rows.
 
 // CHECK-LABEL: func.func @broadcast_read
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<6x8xf32, 2>
 module {
   func.func @broadcast_read() {
@@ -186,6 +191,7 @@ module {
 // results reach 3 and 1, so 4 and 2 along those dimensions.
 
 // CHECK-LABEL: func.func @delinearized_index
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4x2x8xf32, 2>
 module {
   func.func @delinearized_index() {
@@ -227,6 +233,7 @@ module {
 // 8 columns.
 
 // CHECK-LABEL: func.func @unbounded_index
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<16x8xf32, 2>
 module {
   func.func @unbounded_index() {
@@ -265,6 +272,7 @@ module {
 // element along the others: rows 0 to 3, column 1, so 4x2x8.
 
 // CHECK-LABEL: func.func @lower_rank_vector
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4x2x8xf32, 2>
 module {
   func.func @lower_rank_vector() {
@@ -301,6 +309,7 @@ module {
 // keeps its 8 columns, and the masked tail stays out of bounds.
 
 // CHECK-LABEL: func.func @inner_offset_out_of_bounds
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<2x8xf32, 2>
 module {
   func.func @inner_offset_out_of_bounds() {
@@ -336,6 +345,7 @@ module {
 // A negative coefficient: 7 - i for i < 4 reaches rows 4 to 7, so 8 rows.
 
 // CHECK-LABEL: func.func @negative_coefficient
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<8x8xf32, 2>
 module {
   func.func @negative_coefficient() {
@@ -372,6 +382,7 @@ module {
 // An index cast to i32 and back keeps its value: rows 0 to 3, so 4 rows.
 
 // CHECK-LABEL: func.func @cast_round_trip
+// CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<4x8xf32, 2>
 module {
   func.func @cast_round_trip() {

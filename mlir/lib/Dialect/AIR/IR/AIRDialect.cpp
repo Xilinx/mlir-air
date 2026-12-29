@@ -127,6 +127,9 @@ void air::copyChannelSteeringAttrs(Operation *src, Operation *dst) {
   // The pairing with the air.channel.issue that patches and starts the op.
   if (auto issue = src->getAttr("air.device_issue"))
     dst->setAttr("air.device_issue", issue);
+  // A transfer of a host chain: the issue that gives its BD its length.
+  if (auto chain = src->getAttr("air.host_chain"))
+    dst->setAttr("air.host_chain", chain);
   // The stream port an npu_core_stream channel is pinned to.
   if (auto port = src->getAttr("core_port"))
     dst->setAttr("core_port", port);
@@ -4712,6 +4715,10 @@ LogicalResult air::ChannelIssueOp::verify() {
   if (core && getLength())
     return emitOpError("is issued by a core, which can set an offset but not "
                        "a length");
+  // (the runs of a host chain's transfer: the host writes its chain)
+  if (getCount() && !getLength())
+    return emitOpError("counts the runs of a transfer whose length the host "
+                       "sets; give it a length");
   return success();
 }
 

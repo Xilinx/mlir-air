@@ -397,6 +397,90 @@ static SmallVector<int64_t> getUnitSlots(ArrayRef<Operation *> ops,
   return slots;
 }
 
+// Returns true if the transfers in `ops`, unrolled in program order (each loop
+// with a constant trip count repeated that many times), fill `numBuffers`
+// distinct buffers in the same cyclic order throughout. One circular BD chain
+// then serves all of them, even when the loops that hold them start the cycle
+// at different buffers, e.g. a single transfer into r0 followed by a loop over
+// r1, r0. Returns false if a loop around the transfers has no constant
+// positive trip count, if an op around them has more than one region (a
+// branch) or a region with several blocks, or if the unrolled sequence exceeds
+// a size cap. On success, `turn` holds the first `numBuffers` transfers in
+// execution order.
+static bool takenInTurn(ArrayRef<Operation *> ops, unsigned numBuffers,
+                        SmallVectorImpl<Operation *> &turn) {
+  constexpr size_t kMaxTransfers = 1 << 16;
+  Region *region = air::findCommonRegionContainingAllAncestors(
+      SmallVector<Operation *>(ops.begin(), ops.end()));
+  if (!region || numBuffers < 2)
+    return false;
+  llvm::SmallPtrSet<Operation *, 16> transfers(ops.begin(), ops.end());
+  // Ops inside `region` that contain one of the transfers.
+  llvm::SmallPtrSet<Operation *, 16> holders;
+  for (Operation *op : ops)
+    for (Operation *p = op->getParentOp();
+         p && region->isAncestor(p->getParentRegion()); p = p->getParentOp())
+      holders.insert(p);
+  SmallVector<Operation *> order;
+  auto bufferOf = [](Operation *op) {
+    return air::resolveBufferRoot(cast<air::ChannelInterface>(op).getMemref());
+  };
+  std::function<bool(Block &)> walk = [&](Block &block) {
+    // Blocks of one region are not run in layout order.
+    if (!block.getParent()->hasOneBlock())
+      return false;
+    for (Operation &op : block) {
+      if (order.size() > kMaxTransfers)
+        return false;
+      if (transfers.contains(&op)) {
+        order.push_back(&op);
+        continue;
+      }
+      if (!holders.contains(&op))
+        continue;
+      std::optional<int64_t> trips = 1;
+      if (auto f = dyn_cast<scf::ForOp>(op))
+        trips = air::getStaticScfForTripCountAsInt(f);
+      else if (auto f = dyn_cast<affine::AffineForOp>(op))
+        trips = f.hasConstantBounds() ? air::getStaticAffineForTripCountAsInt(f)
+                                      : std::nullopt;
+      else if (isa<LoopLikeOpInterface>(op) || op.getNumRegions() != 1)
+        trips = std::nullopt;
+      if (!trips || *trips < 1)
+        return false;
+      size_t start = order.size();
+      for (Region &r : op.getRegions())
+        for (Block &b : r)
+          if (!walk(b))
+            return false;
+      size_t len = order.size() - start;
+      for (int64_t t = 1; t < *trips; t++) {
+        if (order.size() + len > kMaxTransfers)
+          return false;
+        for (size_t i = 0; i < len; i++)
+          order.push_back(order[start + i]);
+      }
+    }
+    return true;
+  };
+  for (Block &b : *region)
+    if (!walk(b))
+      return false;
+  if (order.size() % numBuffers)
+    return false;
+  llvm::SmallDenseSet<Value> buffers;
+  for (Operation *op : ArrayRef(order).take_front(numBuffers))
+    buffers.insert(bufferOf(op));
+  if (buffers.size() != numBuffers)
+    return false;
+  for (size_t i = numBuffers; i < order.size(); i++)
+    if (bufferOf(order[i]) != bufferOf(order[i % numBuffers]) ||
+        !air::memcpyIMappedToEquivalentBDs(order[i], order[i % numBuffers]))
+      return false;
+  turn.assign(order.begin(), order.begin() + numBuffers);
+  return true;
+}
+
 // Given a vector of memcpy operations, split them into BD tasks paired with the
 // repeat count each task runs at, relative to a common ancestor region. See the
 // header for why adjacency in program order gates the merge.
@@ -523,6 +607,9 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
     }
   }
 
+  // Set by takenInTurn when the rotation is only visible after unrolling the
+  // loops; it then gives the BD order of the circular chain.
+  SmallVector<Operation *> turn;
   // Detect if all operations form an N-buffer rotation pattern.
   // For N-buffer rotation (e.g., 4-buffer sliding window), we need to generate
   // a single circular BD chain even if operations have different loop contexts.
@@ -633,9 +720,11 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
             cast<air::ChannelInterface>(op).getMemref());
       }
       ArrayRef<Value> first = perLoop.front().second;
-      if (first.size() != numBuffers || llvm::any_of(perLoop, [&](auto &e) {
-            return ArrayRef<Value>(e.second) != first;
-          }))
+      if ((first.size() != numBuffers ||
+           llvm::any_of(
+               perLoop,
+               [&](auto &e) { return ArrayRef<Value>(e.second) != first; })) &&
+          !takenInTurn(allOps, numBuffers, turn))
         return false;
     }
 
@@ -648,7 +737,8 @@ air::getRepeatCounts(std::vector<Operation *> memcpy_ops,
   // count. This ensures generateDmaBdProgram() creates a single circular BD
   // chain (infiniteBDLoopMode = true) instead of separate terminated tasks.
   if (detectNBufferRotation(memcpyIOps)) {
-    SmallVector<Operation *> opVec = memcpyIOps.takeVector();
+    SmallVector<Operation *> opVec =
+        turn.empty() ? memcpyIOps.takeVector() : turn;
     repeatCounts.emplace_back(0, llvm::SetVector<Operation *>());
     for (auto *op : opVec)
       repeatCounts.back().second.insert(op);
@@ -928,10 +1018,15 @@ struct FillItem {
   int64_t times;
 };
 } // namespace
+// A loop of a run-time trip count that fills the buffer is taken as two trips
+// when `runTime` (a host chain, see getFillLockCounts): enough to see its
+// fills in steady state. One that only reads it has as many reads as it has
+// trips, which no fixed count can express: it fails.
 static LogicalResult linearizeFills(Block &block,
                                     const llvm::DenseSet<Operation *> &writers,
                                     const llvm::DenseSet<Operation *> &readers,
-                                    SmallVector<FillItem> &out) {
+                                    SmallVector<FillItem> &out,
+                                    bool runTime = false) {
   for (Operation &op : block) {
     if (writers.contains(&op) || readers.contains(&op)) {
       out.push_back({&op, 1});
@@ -949,11 +1044,21 @@ static LogicalResult linearizeFills(Block &block,
       auto lb = getConstantIntValue(loop.getLowerBound());
       auto ub = getConstantIntValue(loop.getUpperBound());
       auto st = getConstantIntValue(loop.getStep());
-      if (!lb || !ub || !st || *st <= 0)
+      int64_t trips;
+      if (lb && ub && st && *st > 0)
+        trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      else if (runTime && loop->walk([&](Operation *o) {
+                                return writers.contains(o)
+                                           ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+                              })
+                              .wasInterrupted())
+        trips = 2;
+      else
         return failure();
-      int64_t trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
       SmallVector<FillItem> body;
-      if (failed(linearizeFills(*loop.getBody(), writers, readers, body)))
+      if (failed(
+              linearizeFills(*loop.getBody(), writers, readers, body, runTime)))
         return failure();
       bool fills = llvm::any_of(
           body, [&](const FillItem &i) { return writers.contains(i.op); });
@@ -974,7 +1079,8 @@ static LogicalResult linearizeFills(Block &block,
     if (isa<scf::IfOp, scf::IndexSwitchOp, LoopLikeOpInterface>(op) ||
         op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
       return failure();
-    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out)))
+    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out,
+                              runTime)))
       return failure();
   }
   return success();
@@ -1011,9 +1117,13 @@ std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
   if (!scope || scope->getNumRegions() != 1 ||
       !scope->getRegion(0).hasOneBlock())
     return std::nullopt;
+  // A host chain (air.host_chain) runs once per dispatch, every task of it
+  // awaited before the next dispatch: its loops may have run-time trip counts.
+  bool hostChain = llvm::any_of(
+      writers, [](Operation *w) { return w->hasAttr("air.host_chain"); });
   SmallVector<FillItem> seq;
-  if (failed(
-          linearizeFills(scope->getRegion(0).front(), writers, readers, seq)))
+  if (failed(linearizeFills(scope->getRegion(0).front(), writers, readers, seq,
+                            hostChain)))
     return std::nullopt;
   // Reads of each fill: the reads after it, up to the next fill; the reads
   // before the first fill belong to the last (the chain is circular).
@@ -1036,13 +1146,30 @@ std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
   if (llvm::any_of(fills, [](auto &f) { return f.second <= 0; }))
     return std::nullopt;
   FillLockCounts out;
+  // (a host chain: a fill repeated by a run-time loop waits, in steady state,
+  // for the reads of its own previous fill; on its first trip the fill before
+  // the loop has fewer. The dispatch's first fill makes up the difference: it
+  // waits for that many fewer reads, which is safe as the previous dispatch is
+  // done with the buffer before this one starts.)
+  int64_t deficit = 0;
   for (size_t k = 0; k < fills.size(); k++) {
     int64_t prev = fills[(k + fills.size() - 1) % fills.size()].second;
     auto counts = std::make_pair(prev, fills[k].second);
     auto [it, inserted] = out.prevOwn.try_emplace(fills[k].first, counts);
+    if (inserted || it->second == counts)
+      continue;
     // One transfer, one BD: it must fill with the same counts every time.
-    if (!inserted && it->second != counts)
+    if (!hostChain || it->second.second != counts.second ||
+        counts.first < it->second.first)
       return std::nullopt;
+    deficit += counts.first - it->second.first;
+    it->second = counts;
+  }
+  if (deficit) {
+    auto &first = out.prevOwn[fills.front().first];
+    if (first.first < deficit)
+      return std::nullopt;
+    first.first -= deficit;
   }
   out.writeLockInit = fills.back().second;
   return out;

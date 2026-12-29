@@ -267,10 +267,10 @@ def extractOrThrow (ctx : IRContext OpCode) (func : OperationPtr) (scalars : Lis
 /-- Instantiate with run-time control flow (D59, `AirFormal.Running`), on the memref contents given;
 also returns the line saying what is known of the decisions, if there are any. -/
 def extractRunningOnce (args : Args) (ctx : IRContext OpCode) (func : OperationPtr)
-    (scalars : List (Option Int)) (partialOk : Bool) (keepShared : List OperationPtr) :
+    (scalars : List (Option Int)) (partialOk : Bool) :
     IO (IProgram × Option String) := do
   let name := funcName ctx func
-  match instantiateRunning ctx func scalars args.argData (keepShared := keepShared) with
+  match instantiateRunning ctx func scalars args.argData with
   | .error e => throw (IO.userError s!"@{name}: {e}")
   | .ok (ip, _, status) =>
     unless ip.prog.graph.forwardB do
@@ -308,54 +308,12 @@ def extractRunningOnce (args : Args) (ctx : IRContext OpCode) (func : OperationP
           execution reads them is not established ({why}), so the verdicts below are for this control flow"
     return (ip, line)
 
-/-- D72: the allocs whose copies, on some order of the puts (D52), are not shown written before
-they are read. A model that cannot be built, or does not complete, shows none of them. -/
-def unkilledAllocs (ctx : IRContext OpCode) (ip : IProgram) : List OperationPtr := Id.run do
-  let all := (ip.scratchCopies.toList.map (·.2.1)).eraseDups
-  let .ok ca := ip.analyzeChannels | return all
-  let .ok orders := ip.putOrders ca | return all
-  let (fps0, _) := ip.footprintsR ctx
-  let mut out : List OperationPtr := []
-  for o in orders do
-    let .ok cm := ip.chanModel ca o | return all
-    -- D72's check is on the element program.
-    if cm.nElems > maxElems then return all
-    let fp := ip.labelRFp ca cm fps0
-    let cv := cm.verdict fp (checkRaces := false)
-    if cv.completes != some true then return all
-    out := (out ++ cm.unkilled ip fp cv.trace.get).eraseDups
-  return out
-
-/-- `extractRunningOnce`, with each core's copy of a scratch buffer (D72) where every copy is
-written before it is read; the other allocs are kept shared, and the program extracted again. -/
+/-- `extractRunningOnce`. An L1 buffer allocated outside a herd is one buffer its cores share
+(D46): there is no copy per core to settle. -/
 def extractRunning (args : Args) (ctx : IRContext OpCode) (func : OperationPtr) (scalars : List (Option Int))
-    (partialOk : Bool := false) : IO (IProgram × Option String) := do
-  let mut keep : List OperationPtr := []
-  -- Each round keeps at least one more alloc shared, or ends.
-  let timing := (← IO.getEnv "VEIR_TIMING").isSome
-  let t0 ← IO.monoMsNow
-  for round in [0:(nestedOps ctx func).size + 1] do
-    let (ip, line) ← extractRunningOnce args ctx func scalars partialOk keep
-    if timing then
-      IO.eprintln s!"[timing] D72 round {round}: {ip.prog.events.size} events, \
-        {ip.scratchCopies.size} copies, {keep.length} kept shared: {(← IO.monoMsNow) - t0} ms"
-    if ip.scratchCopies.isEmpty then
-      let note := if keep.isEmpty then none else
-        some s!"  D72: {keep.length} buffer(s) outside a herd shared by its cores: a copy per core \
-          is not shown to be written before it is read"
-      return (ip, match line, note with
-        | some l, some n => some (l ++ "\n" ++ n)
-        | l, n => l <|> n)
-    let bad := unkilledAllocs ctx ip
-    if bad.isEmpty then
-      let n := (ip.scratchCopies.toList.map (·.2.1)).eraseDups.length
-      let note := s!"  D72: {n} buffer(s) outside a herd, one copy per core: every copy is written \
-        before it is read, so what it holds before is never seen, in every complete execution \
-        (proven, Chan.scratch_irrelevant_of_killsOk)\
-        {if keep.isEmpty then "" else s!"; {keep.length} other(s) shared by the cores: a copy per core is not shown to be written before it is read"}"
-      return (ip, some (match line with | some l => l ++ "\n" ++ note | none => note))
-    keep := keep ++ bad
-  throw (IO.userError s!"@{funcName ctx func}: internal error: D72 did not settle")
+    (partialOk : Bool := false) : IO (IProgram × Option String) :=
+  extractRunningOnce args ctx func scalars partialOk
+
 def runScalars (args : Args) : List (Option Int) :=
   (args.scalarArgs.getD []).map (fun x => some (x.getD 0)) ++ List.replicate 64 (some 0)
 

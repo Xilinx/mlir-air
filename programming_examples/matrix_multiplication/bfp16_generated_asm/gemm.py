@@ -40,7 +40,7 @@ from air import api as air
 from air.api.types import i8, i16, i32
 
 # C tiles (tm x tn) the generated kernel is scheduled for, in order of preference
-TILES = [(64, 112), (80, 96), (64, 128), (64, 64)]
+TILES = [(64, 112), (80, 96), (64, 128), (64, 64), (64, 96)]
 L1_BYTES = 63 * 1024  # a core's 64 KB data memory less its stack
 MEMTILE_BYTES = 512 * 1024
 

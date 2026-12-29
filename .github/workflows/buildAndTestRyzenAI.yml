@@ -157,6 +157,9 @@ jobs:
           # concurrent NPU inference causing out-of-memory crashes.
           ninja check-programming-examples-peano || ninja check-programming-examples-peano
 
+          # Programming guide designs (programming_guide/).
+          ninja check-programming-guide-peano
+
           # LLM compile/verify are intentionally NOT run here. They are covered
           # end to end (compile + verify + perf, all models) by the dedicated
           # nightly benchmark (nightlyPerfBenchmark.yml) on the Krackan runner,

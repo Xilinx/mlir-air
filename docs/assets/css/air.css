@@ -88,12 +88,15 @@
 /* ── Landing page: quick-nav cards ──────────────────────────────────────── */
 .air-cards {
   display: grid;
-  /* Always exactly 4 equal columns on desktop, wrap gracefully on mobile */
-  grid-template-columns: repeat(4, 1fr);
+  /* One row of equal columns on desktop, wrap gracefully on smaller screens */
+  grid-template-columns: repeat(5, 1fr);
   gap: 1rem;
   margin: 1.5rem 0 2rem;
 }
 
+@media (max-width: 1220px) {
+  .air-cards { grid-template-columns: repeat(3, 1fr); }
+}
 @media (max-width: 900px) {
   .air-cards { grid-template-columns: repeat(2, 1fr); }
 }

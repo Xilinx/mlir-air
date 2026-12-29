@@ -11,6 +11,7 @@ from air.api import ops
 from air.api.types import bf16, f32
 
 from ....fused_decode import act_lut
+from ..decode import sigmoid as native
 from ..moe import glu
 
 HD = 128  # a Gated DeltaNet value head
@@ -26,11 +27,8 @@ def _bf(v):
     return ops.cast(v, bf16)
 
 
-@air.function
-def dn_norm_rhv(y, o, w, acc, st):
-    """RMSNorm (eps 1e-6) times w of each 128-wide head of the step cores'
-    outputs, o = [4 cores][NH heads][32 values], into head order y = [NH
-    heads][128]; acc, st: f32 [16]."""
+def _dn(y, o, w, acc, st, product):
+    """dn_norm_rhv's body, its last product product(wx, inv)."""
     nh = o.shape[0] // HD
     for h in air.sequential(0, nh):
         acc[:] = 0.0
@@ -46,7 +44,46 @@ def dn_norm_rhv(y, o, w, acc, st):
             for i in range(0, VC, 16):
                 at = r * nh * VC + h * VC + i
                 wx = _f(o[at : at + 16]) * _f(w[r * VC + i : r * VC + i + 16])
-                y[h * HD + r * VC + i : h * HD + r * VC + i + 16] = _bf(wx * acc[0:1])
+                y[h * HD + r * VC + i : h * HD + r * VC + i + 16] = _bf(
+                    product(wx, acc[0:1])
+                )
+
+
+@air.function
+def dn_norm_rhv(y, o, w, acc, st):
+    """RMSNorm (eps 1e-6) times w of each 128-wide head of the step cores'
+    outputs, o = [4 cores][NH heads][32 values], into head order y = [NH
+    heads][128]; acc, st: f32 [16]."""
+    _dn(y, o, w, acc, st, lambda wx, inv: wx * inv)
+
+
+def _mac16(a, b, lb):
+    """a b from two bf16 limbs of each, ah bh + ah bl + al bh (f32_math.h
+    mac16); lb: bf16 [16] scratch ah, al, bh, bl."""
+    ah, al, bh, bl = lb
+    ah[:] = _bf(a)
+    al[:] = _bf(a - _f(ah[:]))
+    bh[:] = _bf(b)
+    bl[:] = _bf(b - _f(bh[:]))
+    return ops.fma(
+        _f(al[:]),
+        _f(bh[:]),
+        ops.fma(_f(ah[:]), _f(bl[:]), ops.fma(_f(ah[:]), _f(bh[:]), 0.0)),
+    )
+
+
+def _dn_f32(y, o, w, acc, st, *lb):
+    _dn(y, o, w, acc, st, lambda wx, inv: _mac16(wx, inv, lb))
+
+
+# dn_norm_rhv with its last product in float32 (f32_math.h fmul16), as Qwen4's
+# kernel ran it: in the core's mode the first time a dispatch calls it, in
+# round to nearest even after that, which its sigmoid gate set and left set.
+# lb: bf16 [16] x 4.
+dn_norm_rhv_f32 = air.function(name="dn_norm_rhv_f32")(_dn_f32)
+dn_norm_rhv_f32_even = air.function(
+    name="dn_norm_rhv_f32_even", rounding_mode="to_nearest_even"
+)(_dn_f32)
 
 
 def _silu(x):
@@ -58,6 +95,18 @@ def _silu(x):
 def gate_sigmoid(y, gate, o):
     """y = sigmoid(gate) o."""
     y[:] = _bf(_f(glu.sigmoid(gate[:])) * _f(o[:]))
+
+
+@air.function(rounding_mode="to_nearest_even")
+def gate_sigmoid_f32(y, gate, o, *ss):
+    """y = sigmoid(gate) o with the native float32 sigmoid, which needs
+    round to nearest even (f32_math.h sigmoid_native, as Qwen4 runs it);
+    ss: a decode.sigmoid.Scratch's buffers."""
+    sc = native.Scratch.of(ss)
+    for i in air.sequential(0, y.shape[0], 32):
+        sc.v[:] = _f(gate[i : i + 32])
+        native.native(sc)
+        y[i : i + 32] = _bf(_f(_bf(sc.out[:])) * _f(o[i : i + 32]))
 
 
 @air.function

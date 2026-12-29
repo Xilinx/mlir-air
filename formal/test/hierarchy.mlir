@@ -39,9 +39,8 @@
 // INTERP-NEXT:  race-free: every execution ends with this memory
 // INTERP-LABEL: @rank_talk: %arg0 = [1001 : i32, 1000 : i32, 2 : i32, 3 : i32]
 
-// Decision D47 -- an L1 buffer outside the herd, written whole by every tile, is one buffer (D46 = A):
-// the tiles race. The tiles do not read it, so it is not scratch they each get a copy of (D72).
+// Decision D47 -- an L1 buffer outside the herd, written whole by every tile, is one buffer (D46):
+// the tiles race.
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d47_herd_scratch.mlir 2>/dev/null | filecheck %s --check-prefix=SCRATCH
 // SCRATCH: @herd_scratch: 4 event(s), 2 buffer(s), 1 race(s)
-// SCRATCH-NEXT: D72: 1 buffer(s) outside a herd shared by its cores
 // SCRATCH:      race: WAW {{.*}} between finish of event 1 (iteration [0, 0]) (linalg.fill) and finish of event 2 (iteration [1, 0]) (linalg.fill)

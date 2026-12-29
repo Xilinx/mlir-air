@@ -9,8 +9,8 @@ The GEMM tiles/layouts and the FlashAttention schedule are not chosen here: they
 from kernel_registry (gemm_config / fa_config) at the batched shapes.
 
 SMOLVLA_LN_EXT (default 1)
-    The LayerNorm implementation: the C++ row kernel `layer_norm/layer_norm_rows.cc`
-    (about 1.6x faster, same accuracy, not bit-identical), or with 0 the air.api loop.
+    The LayerNorm implementation: layer_norm.py's multi-row kernel (ext=True; about
+    1.6x faster, same accuracy, not bit-identical), or with 0 its one-row loop.
 
 SMOLVLA_OFFN_TILING, SMOLVLA_LNQKV_TILING (default: computed)
     `runtime_loop_tiling_sizes` of the vit_o_ffn and vit_ln_qkv ELFs: how much of the
@@ -48,7 +48,7 @@ def _sizes_override(name):
 
 
 LN_EXT = os.environ.get("SMOLVLA_LN_EXT", "1") == "1"
-# Rows one LayerNorm kernel call normalizes; the best point on NPU2 (layer_norm_rows.cc).
+# Rows one LayerNorm kernel call normalizes; the best point on NPU2.
 LN_ROWS = 4
 OFFN_TILING_OVERRIDE = _sizes_override("SMOLVLA_OFFN_TILING")
 LNQKV_TILING_OVERRIDE = _sizes_override("SMOLVLA_LNQKV_TILING")

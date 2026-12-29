@@ -40,7 +40,7 @@ Phase-1-verified decode GEMV tile configs (see docs phase1_kernels.md):
   K/V   256×2048  : tile_m=8  m_input=8  herd_m=8
   Gate/Up 11008×2048 : tile_m=8 m_input=8 herd_m=8
   Down  2048×11008 : tile_m=2  m_input=1  herd_m=8  (NPU standalone ELF; needs
-        omit_pingpong=all + its own down_mv.o)
+        omit_pingpong=all)
 
 O / Gate / Up / Down ALL run on NPU as standalone GEMV ELFs. The residual add /
 FFN RMSNorm / SwiGLU stay on host (single-token, cheap, exact). Down (K=11008)
@@ -128,7 +128,7 @@ def build_rms_qkv_bias_rope_gemv_module(emb_dim, q_dim, kv_dim, config, eps=1e-6
 # ---------------------------------------------------------------------------
 
 
-def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv", link_with="mv.o"):
+def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv"):
     """Standalone GEMV ELF: C[m] = A[m,k] @ B[k]. 3-arg func.
 
     Func args: %arg0 A (m,k)  %arg1 B (k,)  %arg2 C (m,)
@@ -148,25 +148,14 @@ def build_gemv_module(m, k, tile_m, m_input, herd_m=8, name="gemv", link_with="m
         FuncArg,
     )
 
-    gemv_ir = str(
-        build_gemv(
-            m, k, tile_m, m_input, herd_m, bfloat16, bfloat16, link_with=link_with
-        )
-    )
+    gemv_ir = str(build_gemv(m, k, tile_m, m_input, herd_m, bfloat16, bfloat16))
     base_args = [
         FuncArg("%arg0", f"memref<{m}x{k}xbf16>"),
         FuncArg("%arg1", f"memref<{k}xbf16>"),
         FuncArg("%arg2", f"memref<{m}xbf16>"),
     ]
     # GEMV func args: {0: weight (MxK), 1: input (K,), 2: output (M,)}.
-    slices = [
-        KernelSlice(
-            gemv_ir,
-            "g",
-            {0: 0, 1: 1, 2: 2},
-            extern_syms={"@matvec_vectorized_bf16_bf16", "@linalg_fill_bf16"},
-        )
-    ]
+    slices = [KernelSlice(gemv_ir, "g", {0: 0, 1: 1, 2: 2})]
     return stitch_elf(name, base_args, slices)
 
 
@@ -236,8 +225,6 @@ def _lm_gemv_backend(verbose=False):
 
 def compile_decode_kernels(cache, config, verbose=False):
     """Compile the Qwen2.5 decode kernels."""
-    from air_examples.llms.shared.infra.external_kernels import compile_mv
-
     emb_dim = config.emb_dim
     n_heads = config.n_heads
     n_kv_heads = config.n_kv_heads
@@ -247,9 +234,6 @@ def compile_decode_kernels(cache, config, verbose=False):
     kv_dim = n_kv_heads * head_dim
 
     print(f"\n{'='*60}\nCompiling Qwen2.5 decode kernels...\n{'='*60}\n")
-
-    # External .o: GEMV (mv.o).
-    compile_mv()
 
     print("\n--- rms_qkv_bias_rope_gemv (FUSED: RMSNorm+QKV+bias+RoPE, M=1) ---")
     cache.compile_and_cache(
@@ -281,16 +265,9 @@ def compile_decode_kernels(cache, config, verbose=False):
     )
     # Down proj GEMV (M=emb=2048, K=hidden=11008). The STANDALONE matvec stages
     # A in L2 and streams B L3→L1, so K=11008 compiles + runs (unlike the fused
-    # cascade, which double-buffers full-K in L1 and overflows). tile_m=2 m_input=1.
-    # Down needs tile_m=2 (K=11008 L2 budget), but the shared mv.o is built with
-    # DIM_M_OUTPUT=8 for o/gate/up. linalg_fill_bf16 zeros DIM_M_OUTPUT rows, so
-    # down must link its own mv.o (DIM_M_OUTPUT=tile_m=2) → down_mv.o.
+    # cascade, which double-buffers full-K in L1 and overflows). tile_m=2 m_input=1
+    # (K=11008 L2 budget).
     d_tm, d_mi, d_hm = _GEMV_DOWN
-    compile_mv(tile_m=d_tm)  # writes mv.o with DIM_M_OUTPUT=d_tm
-    import shutil as _shutil
-
-    _shutil.copy2("mv.o", "down_mv.o")
-    compile_mv()  # restore mv.o (DIM_M_OUTPUT=8) for o/gate/up
     print(f"\n--- down_gemv (Down proj GEMV, {emb_dim}x{hidden_dim}) ---")
     cache.compile_and_cache(
         "down_gemv",
@@ -301,7 +278,6 @@ def compile_decode_kernels(cache, config, verbose=False):
             d_mi,
             d_hm,
             name="down_gemv",
-            link_with="down_mv.o",
         ),
         _gemv_backend(verbose, "down_gemv", omit_pingpong=True),
     )

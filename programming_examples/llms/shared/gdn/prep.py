@@ -13,6 +13,7 @@ from air.api import ops
 from air.api.types import bf16, f32, i8
 
 from ....fused_decode import act_lut
+from ..decode import f32_math as F
 
 HD = 128  # head dim, keys and values
 V = 16
@@ -29,13 +30,19 @@ def _bf(v):
     return ops.cast(v, bf16)
 
 
-def _conv(xs, hx, y, at, sf, i):
+def _conv(xs, hx, y, at, sf, i, fs=None):
     """y[at + i ..] = SiLU(x0 w0 + x1 w1 + x2 w2 + x3 w3), 16 channels: xs
-    the four inputs' slices, the weights hx[3 HD + i ..] on."""
+    the four inputs' slices, the weights hx[3 HD + i ..] on. With fs, an
+    f32_math.Scratch, SiLU(y) = sigmoid_f32(y) y in float32."""
     acc = _f(xs[0]) * _f(hx[3 * HD + i : 3 * HD + i + V])
     for t, x in enumerate(xs[1:]):
         acc = ops.fma(_f(x), _f(hx[(4 + t) * HD + i : (4 + t) * HD + i + V]), acc)
     sf[:] = acc
+    if fs is not None:
+        fs.sf[:] = sf[:]
+        F.sigmoid_f32(*fs.buffers())
+        y[at + i : at + i + V] = _bf(fs.sf[:] * sf[:])
+        return
     # SiLU(y) = y / (1 + 2^(-y log2 e))
     ys = _f(_bf(sf[:])) * -LOG2_E
     den = _f(_bf(ops.exp2(ys))) + 1.0
@@ -48,13 +55,24 @@ def gdn_conv_cache(hx, rnd, y, ho, sf, c):
     hx = [x0, x1, x2, w0, w1, w2, w3] from the cache, x3 the chunk's new input
     (chunk c % 4 of a 512-row round), y[128 c ..] the output; the cache's next
     inputs ho = [x1, x2, x3]. sf: f32 [16]."""
+    _conv_cache(hx, rnd, y, ho, sf, c, None)
+
+
+@air.function
+def gdn_conv_cache_f32(hx, rnd, y, ho, sf, c, *fs):
+    """gdn_conv_cache with SiLU in float32 (sigmoid_f32), as Qwen4 runs
+    it; fs: an f32_math.Scratch's buffers."""
+    _conv_cache(hx, rnd, y, ho, sf, c, F.Scratch.of(fs))
+
+
+def _conv_cache(hx, rnd, y, ho, sf, c, fs):
     x3 = HD * (c % 4)
     # two steps a trip: the loop's latency chain overlaps between them
     for i2 in air.sequential(0, HD, 2 * V):
         for i in (i2, i2 + V):
             x0, x1, x2 = (hx[t * HD + i : t * HD + i + V] for t in range(3))
             xn = rnd[x3 + i : x3 + i + V]
-            _conv((x0, x1, x2, xn), hx, y, HD * c, sf, i)
+            _conv((x0, x1, x2, xn), hx, y, HD * c, sf, i, fs)
             ho[i : i + V] = x1
             ho[HD + i : HD + i + V] = x2
             ho[2 * HD + i : 2 * HD + i + V] = xn
@@ -126,6 +144,26 @@ def ab_activate(ab, adt):
     # tokens in a loop: one copy of the body, in the core's stack
     for t in air.sequential(0, ab.shape[0], 2 * nv):
         _activate(ab, a_dt, nv, t)
+
+
+@air.function
+def ab_activate_f32(ab, adt, *fs):
+    """ab_activate with exp and sigmoid in float32 (exp_f32, sigmoid_f32),
+    as Qwen4 runs it; one token; fs: an f32_math.Scratch's buffers."""
+    nv = adt.shape[0] // 8
+    a_dt = adt.view_as(f32, [2 * nv])
+    s = F.Scratch.of(fs)
+    # rolled: one copy of exp in the core's program
+    for j in air.sequential(0, nv, V):
+        d = _bf(ab[j : j + V] + a_dt[nv + j : nv + j + V])
+        d = ops.minimum(ops.maximum(d, -87.0), 88.0)
+        s.sf[:] = _f(_bf(ops.linear_approx(d, act_lut.SOFTPLUS, f32) * a_dt[j : j + V]))
+        F._exp(*fs)
+        ab[j : j + V] = _f(_bf(s.sf[:]))
+    for j in air.sequential(nv, 2 * nv, V):
+        s.sf[:] = ab[j : j + V]
+        F.sigmoid_f32(*fs)
+        ab[j : j + V] = s.sf[:]
 
 
 def _activate(ab, a_dt, nv, t):

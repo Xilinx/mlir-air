@@ -159,25 +159,23 @@ func.func @func1() {
   return
 }
 
-// Multiple herds.
+// Multiple herds of one name, phases of one herd, share an L1 buffer allocated
+// outside them; each core uses its 16x16 block, taken by tile index. The buffer
+// is one buffer (D46), so it is not shrunk to one core's block.
 
-// CHECK: func.func private @linalg_fill_bf16(bf16, memref<1x1x16x16x4x4xbf16, 2 : i32>)
+// CHECK: func.func private @linalg_fill_bf16(bf16, memref<1x1x16x16x4x4xbf16, strided<[16384, 16384, 512, 16, 4, 1], offset: ?>, 2 : i32>)
 // CHECK-LABEL: func.func @func2
 // CHECK: air.launch
 // CHECK: air.segment
-// CHECK: %[[EVENT1:.*]], %[[RESULT1:.*]] = air.execute -> (memref<1x1x16x16x4x4xbf16, 2 : i32>) {
-// CHECK-NEXT: memref.alloc() : memref<1x1x16x16x4x4xbf16, 2 : i32>
-// CHECK: %[[EVENT2:.*]] = air.herd @herd_0 async [%[[EVENT1]]]  tile (%{{.*}}, %{{.*}}) in (%{{.*}}=%c2, %{{.*}}=%c2) args(%{{.*}}=%[[RESULT1]]) : memref<1x1x16x16x4x4xbf16, 2 : i32>
-// CHECK: func.call @linalg_fill_bf16(%{{.*}}, %{{.*}}) : (bf16, memref<1x1x16x16x4x4xbf16, 2 : i32>) -> ()
-// CHECK: %[[EVENT3:.*]] = air.herd @herd_0 async [%[[EVENT2]]]  tile (%{{.*}}, %{{.*}}) in (%{{.*}}=%c2, %{{.*}}=%c2) args(%{{.*}}=%[[RESULT1]]) : memref<1x1x16x16x4x4xbf16, 2 : i32>
-// CHECK: func.call @linalg_fill_bf16(%{{.*}}, %{{.*}}) : (bf16, memref<1x1x16x16x4x4xbf16, 2 : i32>) -> ()
-// CHECK: %[[EVENT4:.*]] = air.herd @herd_0 async  tile (%{{.*}}, %{{.*}}) in (%{{.*}}=%c2, %{{.*}}=%c2) args(%{{.*}}=%[[RESULT1]]) : memref<1x1x16x16x4x4xbf16, 2 : i32>
-// CHECK-DAG: %[[CST1:.*]] = arith.constant 1 : index
-// CHECK-DAG: %[[CST4:.*]] = arith.constant 4 : index
-// CHECK-DAG: %[[CST16:.*]] = arith.constant 16 : index
-// CHECK-DAG: %[[CST0:.*]] = arith.constant 0 : index
-// CHECK: air.channel.put async [{{.*}}]  @channel_12[%{{.*}}, %{{.*}}] (%{{.*}}[%[[CST0]], %[[CST0]], 0, 0, %[[CST0]], %[[CST0]]] [%[[CST1]], %[[CST1]], %[[CST16]], %[[CST4]], %[[CST16]], %[[CST4]]] [8192, 8192, 16, 4, 256, 1]) {{.*}} : (memref<1x1x16x16x4x4xbf16, 2 : i32>)
-// CHECK: memref.dealloc %{{.*}} : memref<1x1x16x16x4x4xbf16, 2 : i32>
+// CHECK: %[[EVENT1:.*]], %[[RESULT1:.*]] = air.execute -> (memref<1x1x32x32x4x4xbf16, 2 : i32>) {
+// CHECK-NEXT: memref.alloc() : memref<1x1x32x32x4x4xbf16, 2 : i32>
+// CHECK: %[[EVENT2:.*]] = air.herd @herd_0 async [%[[EVENT1]]]  tile (%{{.*}}, %{{.*}}) in (%{{.*}}=%c2, %{{.*}}=%c2) args(%{{.*}}=%[[RESULT1]]) : memref<1x1x32x32x4x4xbf16, 2 : i32>
+// CHECK: func.call @linalg_fill_bf16
+// CHECK: %[[EVENT3:.*]] = air.herd @herd_0 async [%[[EVENT2]]]  tile (%{{.*}}, %{{.*}}) in (%{{.*}}=%c2, %{{.*}}=%c2) args(%{{.*}}=%[[RESULT1]]) : memref<1x1x32x32x4x4xbf16, 2 : i32>
+// CHECK: func.call @linalg_fill_bf16
+// CHECK: %[[EVENT4:.*]] = air.herd @herd_0 async  tile (%{{.*}}, %{{.*}}) in (%{{.*}}=%c2, %{{.*}}=%c2) args(%{{.*}}=%[[RESULT1]]) : memref<1x1x32x32x4x4xbf16, 2 : i32>
+// CHECK: air.channel.put async {{.*}} @channel_12[%{{.*}}, %{{.*}}] ({{.*}}) {{.*}} : (memref<1x1x32x32x4x4xbf16, 2 : i32>)
+// CHECK: memref.dealloc %{{.*}} : memref<1x1x32x32x4x4xbf16, 2 : i32>
 
 #map = affine_map<()[s0] -> (s0 * 16)>
 air.channel @channel_12 [2, 2]
@@ -257,9 +255,9 @@ func.func @func2() {
 // Vector transfer_read/write access to memref, L1 memref allocated globally.
 
 // CHECK-LABEL: func.func @func3
-// CHECK: memref.alloc() : memref<1x1x16x16x4x4xbf16, 2 : i32>
 // CHECK: air.herd @herd_0
 // CHECK: %[[CST0:.*]] = arith.constant 0 : index
+// CHECK: memref.alloc() : memref<1x1x16x16x4x4xbf16, 2 : i32>
 // CHECK: scf.for
 // CHECK: scf.for
 // CHECK: scf.for
@@ -335,11 +333,11 @@ func.func @func3() {
 // Vector transfer_read/write access to memref, L1 memref allocated globally. Alternative memref layout.
 
 // CHECK-LABEL: func.func @func4
-// CHECK: memref.alloc() : memref<1x1x16x16x4x4xf32, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x16x8x8x4xbf16, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x8x16x4x8xbf16, 2 : i32>
 // CHECK: air.herd @herd_0
 // CHECK: %[[CST0:.*]] = arith.constant 0 : index
+// CHECK: memref.alloc() : memref<1x1x16x16x4x4xf32, 2 : i32>
 // CHECK: scf.for
 // CHECK: scf.for
 // CHECK: scf.for
@@ -509,12 +507,12 @@ func.func @func5() {
 // Vectorization with linalg.generic.
 
 // CHECK-LABEL: func.func @func6
-// CHECK: memref.alloc() : memref<1x1x8x8x4x4xi32, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x8x4x8x4xi32, 2 : i32>
 // CHECK: memref.alloc() : memref<1x1x4x8x4x8xi32, 2 : i32>
 // CHECK: air.herd @herd_0
 // CHECK-DAG: %[[CST0:.*]] = arith.constant 0 : index
 // CHECK-DAG: %[[CSTINT0:.*]] = arith.constant 0 : i32
+// CHECK: memref.alloc() : memref<1x1x8x8x4x4xi32, 2 : i32>
 // CHECK: linalg.fill ins(%[[CSTINT0]] : i32) outs(%{{.*}} : memref<1x1x8x8x4x4xi32, 2 : i32>)
 // CHECK: scf.for
 // CHECK: scf.for

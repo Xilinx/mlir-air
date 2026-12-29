@@ -616,6 +616,26 @@ def AIREnforceChannelFifoOrder: Pass<"air-enforce-channel-fifo-order", "ModuleOp
   }];
 }
 
+def AIRInterleaveHostTrips: Pass<"air-interleave-host-trips", "ModuleOp"> {
+  let summary = "Run a launch's host loop nests over the same trips trip by trip";
+  let constructor = "xilinx::air::createAIRInterleaveHostTrips()";
+  let description = [{
+    In a launch marked air.preserve_shim_dma_order, the host issues its
+    transfers in program order. Hoisted out of a herd whose cores loop over
+    trips (a persistent kernel's tiles), each transfer becomes a loop nest of
+    its own: an scf.parallel over the herd's tiles around an scf.for over the
+    trips. Nests that feed the cores (puts) come before nests that drain them
+    (gets), so a core waiting to drain its first trip holds up the feeds of
+    its next trip, which the host only gets past once that core takes them.
+
+    This pass rewrites such nests, when they run the same cores over the same
+    trips and at least one drains, into one scf.for over the trips whose body
+    runs each nest's trip in turn, its cores still an scf.parallel. Each
+    nest's transfers stay in their order; only the order across nests
+    changes, to the order the cores need them in.
+  }];
+}
+
 def AIRVerifyChannelFifoOrder: Pass<"air-verify-channel-fifo-order", "ModuleOp"> {
   let summary = "Verify that same-slot channel ops are totally ordered";
   let constructor = "xilinx::air::createAIRVerifyChannelFifoOrder()";
