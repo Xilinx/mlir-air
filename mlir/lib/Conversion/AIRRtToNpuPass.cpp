@@ -7105,6 +7105,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       });
       if (!tmpl)
         return issue->emitOpError("has no host chain to write");
+      // (a chain cut into segments: its issues go with its first segment)
+      if (auto seg =
+              tmpl->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_segment"))
+        device.walk([&](AIEX::DMAConfigureTaskOp t) {
+          auto o =
+              t->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_segment");
+          if (o && o[3] == seg[3] && o[0] == 0)
+            tmpl = t;
+        });
       groups[{func.getOperation(), tmpl.getOperation()}].push_back(issue);
     }
     // Every chain is written and started at the start of the dispatch: the
@@ -7129,6 +7138,17 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           return failure();
       return b.clone(*def, m)->getResult(cast<OpResult>(v).getResultNumber());
     };
+    // Chains cut into segments, per dispatch (see below), and where in it
+    // their later segments start: after its last DDR transfer.
+    struct SegmentedChain {
+      SmallVector<AIEX::DMAConfigureTaskOp> made;
+      int64_t runs;
+    };
+    struct SegmentedChains {
+      Operation *at = nullptr;
+      SmallVector<SegmentedChain> chains;
+    };
+    llvm::MapVector<Operation *, SegmentedChains> segmented;
     for (auto &entry : groups) {
       auto func = cast<func::FuncOp>(entry.first.first);
       auto tmpl = cast<AIEX::DMAConfigureTaskOp>(entry.first.second);
@@ -7209,89 +7229,216 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
                 "shares a BD of its host chain with a transfer of another "
                 "run-time length");
         }
-      auto task = cast<AIEX::DMAConfigureTaskOp>(b.clone(*tmpl, map));
-      task->removeAttr("air.host_chain");
-      task->removeAttr("air.host_chain_aliases");
-      // A run-time repeat count: the runs per dispatch of the transfers its
-      // first BD stands for (their issues' counts), over the BD's copies.
-      if (auto from = task->getAttrOfType<DenseI64ArrayAttr>(
-              "air.host_chain_runs_from")) {
-        auto div = task->getAttrOfType<IntegerAttr>("air.host_chain_runs_div");
-        OpBuilder rb(task);
-        auto fixed =
-            task->getAttrOfType<IntegerAttr>("air.host_chain_runs_static");
-        Value sum =
-            arith::ConstantIndexOp::create(rb, loc, fixed ? fixed.getInt() : 0);
-        for (int64_t id : from.asArrayRef()) {
-          air::ChannelIssueOp issue = issueOf(id);
-          if (!issue || !issue.getCount())
-            return task->emitOpError("of a host chain has no run-time count "
-                                     "for transfer ")
-                   << id;
-          FailureOr<Value> c = hoist(issue.getCount(), rb, lenMap);
-          if (failed(c))
-            return issue->emitOpError("has a host chain's count that is not "
-                                      "computed from the sequence's "
-                                      "arguments");
-          sum = arith::AddIOp::create(rb, loc, sum, *c);
+      auto instantiate = [&](AIEX::DMAConfigureTaskOp from)
+          -> FailureOr<AIEX::DMAConfigureTaskOp> {
+        auto task = cast<AIEX::DMAConfigureTaskOp>(b.clone(*from, map));
+        task->removeAttr("air.host_chain_segment");
+        task->removeAttr("air.host_chain");
+        task->removeAttr("air.host_chain_aliases");
+        // A run-time repeat count: the runs per dispatch of the transfers its
+        // first BD stands for (their issues' counts), over the BD's copies.
+        if (auto from = task->getAttrOfType<DenseI64ArrayAttr>(
+                "air.host_chain_runs_from")) {
+          auto div =
+              task->getAttrOfType<IntegerAttr>("air.host_chain_runs_div");
+          OpBuilder rb(task);
+          auto fixed =
+              task->getAttrOfType<IntegerAttr>("air.host_chain_runs_static");
+          Value sum = arith::ConstantIndexOp::create(
+              rb, loc, fixed ? fixed.getInt() : 0);
+          for (int64_t id : from.asArrayRef()) {
+            air::ChannelIssueOp issue = issueOf(id);
+            if (!issue || !issue.getCount())
+              return LogicalResult(
+                  task->emitOpError("of a host chain has no run-time count "
+                                    "for transfer ")
+                  << id);
+            FailureOr<Value> c = hoist(issue.getCount(), rb, lenMap);
+            if (failed(c))
+              return LogicalResult(
+                  issue->emitOpError("has a host chain's count that is not "
+                                     "computed from the sequence's "
+                                     "arguments"));
+            sum = arith::AddIOp::create(rb, loc, sum, *c);
+          }
+          Value runs = arith::DivUIOp::create(
+              rb, loc, sum,
+              arith::ConstantIndexOp::create(rb, loc, div ? div.getInt() : 1));
+          Value repeat = arith::IndexCastOp::create(
+              rb, loc, rb.getI32Type(),
+              arith::SubIOp::create(
+                  rb, loc, runs, arith::ConstantIndexOp::create(rb, loc, 1)));
+          task.getRepeatCountValMutable().assign(repeat);
+          task.removeRepeatCountAttr();
+          task->removeAttr("air.host_chain_runs_from");
+          task->removeAttr("air.host_chain_runs_div");
+          task->removeAttr("air.host_chain_runs_static");
         }
-        Value runs = arith::DivUIOp::create(
-            rb, loc, sum,
-            arith::ConstantIndexOp::create(rb, loc, div ? div.getInt() : 1));
-        Value repeat = arith::IndexCastOp::create(
-            rb, loc, rb.getI32Type(),
-            arith::SubIOp::create(rb, loc, runs,
-                                  arith::ConstantIndexOp::create(rb, loc, 1)));
-        task.getRepeatCountValMutable().assign(repeat);
-        task.removeRepeatCountAttr();
-        task->removeAttr("air.host_chain_runs_from");
-        task->removeAttr("air.host_chain_runs_div");
-        task->removeAttr("air.host_chain_runs_static");
+        SmallVector<AIE::DMABDOp> bds;
+        task.walk([&](AIE::DMABDOp bd) { bds.push_back(bd); });
+        for (AIE::DMABDOp bd : bds) {
+          auto a = bd->getAttrOfType<IntegerAttr>("air.host_chain");
+          if (!a)
+            return LogicalResult(
+                bd->emitOpError("in a host chain stands for no transfer"));
+          air::ChannelIssueOp issue = issueOf(a.getInt());
+          if (!issue)
+            return LogicalResult(
+                first->emitOpError("leaves a BD of its host chain without a "
+                                   "length"));
+          if (bd.getStaticSizes() && !bd.getStaticSizes()->empty())
+            return LogicalResult(
+                bd->emitOpError("of a host chain has a multi-dimensional "
+                                "pattern; only a whole-buffer one is "
+                                "supported"));
+          auto bound = issue->getAttrOfType<IntegerAttr>("air.length_bound");
+          int64_t full = bd.getLenInBytes() * 8 /
+                         cast<BaseMemRefType>(bd.getBuffer().getType())
+                             .getElementTypeBitWidth();
+          if (!bound || full % bound.getInt())
+            return LogicalResult(
+                bd->emitOpError("of a host chain: its length is no whole "
+                                "number of the transfer's outer units"));
+          // elements per unit of the transfer's run-time outer size
+          int64_t unit = full / bound.getInt();
+          OpBuilder lb(task);
+          FailureOr<Value> hl = hoist(issue.getLength(), lb, lenMap);
+          if (failed(hl))
+            return LogicalResult(
+                issue->emitOpError("has a host chain's length that is not "
+                                   "computed from the sequence's arguments"));
+          Value n = *hl;
+          if (n.getType().isIndex())
+            n = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), n);
+          else if (n.getType() != lb.getI32Type())
+            n = arith::TruncIOp::create(lb, loc, lb.getI32Type(), n);
+          Value len = arith::MulIOp::create(
+              lb, loc, n,
+              arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), unit));
+          bd.getLenMutable().assign(len);
+          bd.removeStaticLenAttr();
+          bd->removeAttr("air.host_chain");
+        }
+        return task;
+      };
+      auto segAttr =
+          tmpl->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_segment");
+      if (!segAttr) {
+        FailureOr<AIEX::DMAConfigureTaskOp> task = instantiate(tmpl);
+        if (failed(task))
+          return failure();
+        b.setInsertionPointAfter(*task);
+        AIEX::DMAStartTaskOp::create(b, loc, task->getResult());
+        OpBuilder e(func.getBody().back().getTerminator());
+        AIEX::DMAAwaitTaskOp::create(e, loc, task->getResult());
+        continue;
       }
-      SmallVector<AIE::DMABDOp> bds;
-      task.walk([&](AIE::DMABDOp bd) { bds.push_back(bd); });
-      for (AIE::DMABDOp bd : bds) {
-        auto a = bd->getAttrOfType<IntegerAttr>("air.host_chain");
-        if (!a)
-          return bd->emitOpError("in a host chain stands for no transfer");
-        air::ChannelIssueOp issue = issueOf(a.getInt());
-        if (!issue)
-          return first->emitOpError("leaves a BD of its host chain without a "
-                                    "length");
-        if (bd.getStaticSizes() && !bd.getStaticSizes()->empty())
-          return bd->emitOpError("of a host chain has a multi-dimensional "
-                                 "pattern; only a whole-buffer one is "
-                                 "supported");
-        auto bound = issue->getAttrOfType<IntegerAttr>("air.length_bound");
-        int64_t full = bd.getLenInBytes() * 8 /
-                       cast<BaseMemRefType>(bd.getBuffer().getType())
-                           .getElementTypeBitWidth();
-        if (!bound || full % bound.getInt())
-          return bd->emitOpError("of a host chain: its length is no whole "
-                                 "number of the transfer's outer units");
-        // elements per unit of the transfer's run-time outer size
-        int64_t unit = full / bound.getInt();
-        OpBuilder lb(task);
-        FailureOr<Value> hl = hoist(issue.getLength(), lb, lenMap);
-        if (failed(hl))
-          return issue->emitOpError("has a host chain's length that is not "
-                                    "computed from the sequence's arguments");
-        Value n = *hl;
-        if (n.getType().isIndex())
-          n = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), n);
-        else if (n.getType() != lb.getI32Type())
-          n = arith::TruncIOp::create(lb, loc, lb.getI32Type(), n);
-        Value len = arith::MulIOp::create(
-            lb, loc, n,
-            arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), unit));
-        bd.getLenMutable().assign(len);
-        bd.removeStaticLenAttr();
-        bd->removeAttr("air.host_chain");
+      // A chain cut into segments (see air-to-aie): its first segment starts
+      // here, the others run one after another, each once the one before it is
+      // done (its BDs then free), from after the dispatch's last DDR transfer
+      // is issued: the transfers that feed the chain are queued by then.
+      int64_t nseg = segAttr[1], runs = segAttr[2];
+      SmallVector<AIEX::DMAConfigureTaskOp> segs(nseg);
+      tmpl->getParentOfType<AIE::DeviceOp>().walk(
+          [&](AIEX::DMAConfigureTaskOp t) {
+            auto o =
+                t->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_segment");
+            if (o && o[3] == segAttr[3])
+              segs[o[0]] = t;
+          });
+      SmallVector<AIEX::DMAConfigureTaskOp> made;
+      for (AIEX::DMAConfigureTaskOp t : segs) {
+        if (!t)
+          return tmpl->emitOpError("is a host chain with a segment missing");
+        // (each segment's constants from its holder come along too)
+        t.walk([&](Operation *op) {
+          for (Value v : op->getOperands()) {
+            Operation *def = v.getDefiningOp();
+            if (def && !map.contains(v) && !t->isAncestor(def) &&
+                def->getParentOp() == t->getParentOp() && mlir::isPure(def) &&
+                !def->getNumRegions() && !def->getNumOperands())
+              map.map(v, b.clone(*def)->getResult(0));
+          }
+        });
+        FailureOr<AIEX::DMAConfigureTaskOp> task = instantiate(t);
+        if (failed(task))
+          return failure();
+        made.push_back(*task);
       }
-      b.setInsertionPointAfter(task);
-      AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      b.setInsertionPointAfter(made.back());
+      AIEX::DMAStartTaskOp::create(b, loc, made.front().getResult());
+      // (a loop of one trip -- the launch's, say -- is no loop)
+      Operation *lastFeed = nullptr;
+      WalkResult nested = func.walk([&](airrt::DmaMemcpyNdOp dma) {
+        for (Operation *p = dma->getParentOp(); p != func;
+             p = p->getParentOp()) {
+          std::optional<int64_t> trips;
+          if (auto f = dyn_cast<scf::ForOp>(p))
+            trips = air::getStaticScfForTripCountAsInt(f);
+          else if (auto f = dyn_cast<affine::AffineForOp>(p))
+            trips = air::getStaticAffineForTripCountAsInt(f);
+          else if (!isa<scf::ParallelOp, affine::AffineParallelOp>(p))
+            continue;
+          if (trips != 1)
+            return WalkResult::interrupt();
+        }
+        lastFeed = dma; // (the walk goes in program order)
+        return WalkResult::advance();
+      });
+      if (nested.wasInterrupted())
+        return tmpl->emitOpError(
+            "is a host chain cut into segments in a dispatch whose DDR "
+            "transfers run in a loop; the segments run after the last "
+            "transfer is issued, which a loop does not have");
+      // (right after it, before the waits that follow it in its block)
+      if (!segmented.count(func.getOperation()))
+        segmented[func.getOperation()].at = lastFeed;
+      segmented[func.getOperation()].chains.push_back({made, runs});
+    }
+    // The segments of a dispatch's chains run in turn, chain after chain, a
+    // segment of each per step: the chains feed cores that work together (a
+    // row of cores waits for the others' operands), so one chain cannot run
+    // ahead of the others' segments.
+    for (auto &[funcOp, s] : segmented) {
+      auto func = cast<func::FuncOp>(funcOp);
+      Location loc = func.getLoc();
+      OpBuilder q =
+          s.at ? OpBuilder(s.at->getBlock(), std::next(Block::iterator(s.at)))
+               : OpBuilder::atBlockBegin(&func.getBody().front());
+      if (!s.at) {
+        // (no DDR transfer: after the chains' first segments)
+        Operation *last = nullptr;
+        for (auto &c : s.chains)
+          for (Operation *u : c.made.front()->getUsers())
+            if (!last || last->isBeforeInBlock(u))
+              last = u;
+        if (last)
+          q.setInsertionPointAfter(last);
+      }
+      SmallVector<Value> prev;
+      for (auto &c : s.chains)
+        prev.push_back(c.made.front().getResult());
+      int64_t steps = 0;
+      for (auto &c : s.chains)
+        steps = std::max<int64_t>(steps,
+                                  c.runs * static_cast<int64_t>(c.made.size()));
+      for (int64_t i = 1; i < steps; i++)
+        for (auto [ci, c] : llvm::enumerate(s.chains)) {
+          int64_t n = c.runs * static_cast<int64_t>(c.made.size());
+          if (i >= n)
+            continue;
+          AIEX::DMAAwaitTaskOp::create(q, loc, prev[ci]);
+          auto next = cast<AIEX::DMAConfigureTaskOp>(
+              q.clone(*c.made[i % c.made.size()]));
+          AIEX::DMAStartTaskOp::create(q, loc, next.getResult());
+          prev[ci] = next.getResult();
+        }
       OpBuilder e(func.getBody().back().getTerminator());
-      AIEX::DMAAwaitTaskOp::create(e, loc, task.getResult());
+      for (Value v : prev)
+        AIEX::DMAAwaitTaskOp::create(e, loc, v);
+      for (auto &c : s.chains)
+        for (size_t k = 1; k < c.made.size(); k++)
+          c.made[k]->erase();
     }
     for (air::ChannelIssueOp issue : issues)
       issue.erase();
