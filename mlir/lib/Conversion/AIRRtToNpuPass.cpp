@@ -4205,7 +4205,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
     if (failed(applyPartialConversion(module, target, std::move(patterns))))
       signalPassFailure();
-    buildCarriedTasks(module);
+    if (failed(buildCarriedTasks(module)))
+      return signalPassFailure();
 
     // Simplify arith ops (from airrt-to-npu)
     RewritePatternSet canoPatterns_2(ctx);
@@ -7022,8 +7023,9 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (it == byChannel.end())
             continue;
           SmallVector<Value> events;
+          // a transfer a loop carries is waited on by its next trip
           for (auto &dma : it->second)
-            if (!waited.contains(dma))
+            if (!waited.contains(dma) && !dma->hasAttr(kCarriedSlotAttr))
               events.push_back(withEvent(dma));
           if (events.empty())
             continue;
@@ -8471,14 +8473,12 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       Value arg = loop.getRegionIterArgs()[i];
       if (!isa<airrt::EventType>(arg.getType()))
         continue;
-      // Carried: the next trip blocks on this trip's transfers, and only on
+      // Carried: the next trip waits on this trip's transfers, and only on
       // them. An event the trips only fold into the next one's (a join with
       // the iter_arg, the usual loop-carried token) stands for every trip's
-      // transfers so far; the trip's end waits for those, as before.
-      if (arg.use_empty() || llvm::any_of(arg.getUsers(), [&](Operation *u) {
-            return !isa<airrt::WaitAllOp>(u) || u->getBlock() != body ||
-                   u->getNumResults();
-          }))
+      // transfers so far; the trip's end waits for those, as before. So does
+      // an event no trip waits on.
+      if (arg.use_empty())
         continue;
       llvm::SetVector<Operation *> transfers;
       bool own = transfersOf(yield.getOperand(i), body, transfers);
@@ -8493,8 +8493,21 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         if (auto wa = x.getDefiningOp<airrt::WaitAllOp>())
           llvm::append_range(work, wa->getOperands());
       }
+      // A transfer its own trip already waits on is done by the next trip.
+      llvm::SetVector<Operation *> waitedInTrip;
+      for (Operation &o : *body)
+        if (auto w = dyn_cast<airrt::WaitAllOp>(&o); w && !w->getNumResults())
+          for (Value v : w->getOperands())
+            (void)transfersOf(v, body, waitedInTrip);
+      transfers.set_subtract(waitedInTrip);
       if (folds || transfers.empty())
         continue;
+      for (Operation *u : arg.getUsers())
+        if (!isa<airrt::WaitAllOp>(u) || u->getBlock() != body ||
+            u->getNumResults())
+          return u->emitOpError("uses a loop-carried transfer event other "
+                                "than by a blocking wait in the loop body, "
+                                "which is not supported");
       if (!own)
         return loop.emitOpError("carries the event of a transfer outside its "
                                 "body across trips, which is not supported");
@@ -8503,11 +8516,19 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       if (!init.empty())
         return loop.emitOpError("carries a transfer across trips from before "
                                 "the loop, which is not supported");
-      for (Operation *u : loop.getResult(i).getUsers())
-        if (!isa<airrt::WaitAllOp>(u))
+      // A wait on the result is moved to right after the loop: nothing
+      // before it may be work the last trip's transfers wait for.
+      for (Operation *u : loop.getResult(i).getUsers()) {
+        if (!isa<airrt::WaitAllOp>(u) || u->getBlock() != loop->getBlock())
           return u->emitOpError("uses a loop-carried transfer event other "
-                                "than by waiting on it, which is not "
+                                "than by a wait after the loop, which is not "
                                 "supported");
+        for (Operation *o = loop->getNextNode(); o != u; o = o->getNextNode())
+          if (!isa<airrt::WaitAllOp>(o) && !isMemoryEffectFree(o))
+            return u->emitOpError("waits on a loop's last trip of carried "
+                                  "transfers after other work, which is not "
+                                  "supported");
+      }
       carried[i] = std::move(transfers);
       any = true;
     }
@@ -8552,10 +8573,17 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         continue;
       Value arg = loop.getRegionIterArgs()[i];
       for (Operation *u : llvm::make_early_inc_range(arg.getUsers())) {
+        // what else it waits on stays an ordinary wait, just before
         SmallVector<Value> rest;
         for (Value v : u->getOperands())
           if (v != arg)
             rest.push_back(v);
+        if (!rest.empty() && !u->hasAttr(kCarriedWaitAttr)) {
+          b.setInsertionPoint(u);
+          auto w = airrt::WaitAllOp::create(b, u->getLoc(), TypeRange{}, rest);
+          w->setAttrs(u->getAttrs());
+          rest.clear();
+        }
         u->setOperands(rest);
         mark(u, kCarriedWaitAttr, slotsOf(i));
       }
@@ -8566,22 +8594,26 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     for (unsigned i = 0; i < n; ++i) {
       if (!isCarrying(i))
         continue;
-      SmallVector<Operation *> work;
+      llvm::SetVector<Operation *> work;
       if (Operation *d = yield.getOperand(i).getDefiningOp())
-        work.push_back(d);
+        work.insert(d);
       b.setInsertionPoint(yield);
       yield->setOperand(
           i, airrt::WaitAllOp::create(b, loop.getLoc(),
                                       airrt::EventType::get(loop.getContext()),
                                       ValueRange{})
                  .getResult(0));
+      llvm::SmallPtrSet<Operation *, 16> erased;
       while (!work.empty()) {
-        auto j = dyn_cast<airrt::WaitAllOp>(work.pop_back_val());
+        Operation *op = work.pop_back_val();
+        auto j = dyn_cast<airrt::WaitAllOp>(op);
         if (!j || !j->use_empty() || j->getNumResults() != 1)
           continue;
         for (Value o : j->getOperands())
           if (Operation *d = o.getDefiningOp())
-            work.push_back(d);
+            if (!erased.contains(d))
+              work.insert(d);
+        erased.insert(j);
         j->erase();
       }
     }
@@ -8605,7 +8637,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // loop runs at all; the loop from the second trip on carries one task per
   // slot; a marked wait in it awaits (a drain) or frees (a feed) the previous
   // trip's, the one after it the last trip's.
-  void buildCarriedTasks(ModuleOp module) {
+  LogicalResult buildCarriedTasks(ModuleOp module) {
     SmallVector<scf::ForOp> loops;
     module.walk([&](scf::ForOp l) {
       if (l->hasAttr(kCarriedDrainsAttr))
@@ -8615,10 +8647,21 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto drains = loop->getAttrOfType<DenseBoolArrayAttr>(kCarriedDrainsAttr)
                         .asArrayRef();
       Block *body = loop.getBody();
-      SmallVector<Value> slotTask(drains.size());
+      // A slot's transfer may have become several tasks (a split transfer):
+      // the loop carries each.
+      SmallVector<Value> tasks;
+      SmallVector<int32_t> slotOf;
+      llvm::SmallBitVector seen(drains.size());
       for (Operation &o : *body)
-        if (auto a = o.getAttrOfType<IntegerAttr>(kCarriedSlotAttr))
-          slotTask[a.getInt()] = o.getResult(0);
+        if (auto a = o.getAttrOfType<IntegerAttr>(kCarriedSlotAttr)) {
+          tasks.push_back(o.getResult(0));
+          slotOf.push_back(a.getInt());
+          seen.set(a.getInt());
+        }
+      if (!seen.all())
+        return loop.emitOpError("lost a transfer it carries to its next trip "
+                                "(merged with another?), which is not "
+                                "supported");
       Operation *lastWait = loop->getNextNode();
       if (lastWait && !lastWait->hasAttr(kCarriedLastAttr))
         lastWait = nullptr;
@@ -8626,11 +8669,14 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       OpBuilder b(loop);
       Value lb = loop.getLowerBound(), ub = loop.getUpperBound(),
             step = loop.getStep();
+      bool unsignedCmp = loop.getUnsignedCmp();
       // The loop's own iter_args ride along; a loop that does not run
       // returns their inits.
       unsigned nown = loop.getNumRegionIterArgs();
-      auto runs =
-          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, lb, ub);
+      auto runs = arith::CmpIOp::create(b, loc,
+                                        unsignedCmp ? arith::CmpIPredicate::ult
+                                                    : arith::CmpIPredicate::slt,
+                                        lb, ub);
       auto guard = scf::IfOp::create(b, loc, loop.getResultTypes(), runs,
                                      /*withElseRegion=*/nown != 0);
       if (nown) {
@@ -8638,19 +8684,28 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         scf::YieldOp::create(b, loc, loop.getInitArgs());
       }
       b.setInsertionPointToStart(guard.thenBlock());
+      // Each slot once per trip, however many waits name it.
       auto release = [&](OpBuilder &ob, ArrayRef<int32_t> ks,
-                         ValueRange tasks) {
-        for (int32_t k : ks)
-          if (drains[k])
-            AIEX::DMAAwaitTaskOp::create(ob, loc, tasks[k]);
-          else
-            AIEX::DMAFreeTaskOp::create(ob, loc, tasks[k]);
+                         ValueRange carried, llvm::SmallBitVector &done) {
+        for (int32_t k : ks) {
+          if (done.test(k))
+            continue;
+          done.set(k);
+          for (auto [t, slot] : llvm::zip(carried, slotOf))
+            if (slot == k) {
+              if (drains[k])
+                AIEX::DMAAwaitTaskOp::create(ob, loc, t);
+              else
+                AIEX::DMAFreeTaskOp::create(ob, loc, t);
+            }
+        }
       };
       auto cloneTrip = [&](OpBuilder &ob, Value iv, ValueRange own,
                            ValueRange prev, IRMapping &map) {
         map.map(loop.getInductionVar(), iv);
         for (auto [a, v] : llvm::zip(loop.getRegionIterArgs(), own))
           map.map(a, v);
+        llvm::SmallBitVector done(drains.size());
         for (Operation &o : body->without_terminator()) {
           auto ks = o.getAttrOfType<DenseI32ArrayAttr>(kCarriedWaitAttr);
           if (!ks) {
@@ -8658,7 +8713,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             continue;
           }
           if (!prev.empty())
-            release(ob, ks.asArrayRef(), prev);
+            release(ob, ks.asArrayRef(), prev, done);
         }
       };
       auto yieldOf = [&](IRMapping &map) {
@@ -8670,7 +8725,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       IRMapping first;
       cloneTrip(b, lb, loop.getInitArgs(), {}, first);
       SmallVector<Value> init = yieldOf(first);
-      for (Value t : slotTask)
+      for (Value t : tasks)
         init.push_back(first.lookup(t));
       Value next = arith::AddIOp::create(b, loc, lb, step);
       auto rest = scf::ForOp::create(
@@ -8680,19 +8735,21 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             cloneTrip(ob, iv, args.take_front(nown), args.drop_front(nown),
                       map);
             SmallVector<Value> yields = yieldOf(map);
-            for (Value t : slotTask)
+            for (Value t : tasks)
               yields.push_back(map.lookup(t));
             scf::YieldOp::create(ob, l, yields);
-          });
+          },
+          unsignedCmp);
       rest->setAttr(kCarriedDrainsAttr, b.getDenseBoolArrayAttr(drains));
-      // the slot tasks are rest's results after its own
+      // the carried tasks are rest's results after its own
       rest->setAttr(kCarriedFirstAttr, b.getI32IntegerAttr(nown));
       b.setInsertionPointAfter(rest);
       if (lastWait) {
+        llvm::SmallBitVector done(drains.size());
         release(b,
                 lastWait->getAttrOfType<DenseI32ArrayAttr>(kCarriedLastAttr)
                     .asArrayRef(),
-                rest.getResults().drop_front(nown));
+                rest.getResults().drop_front(nown), done);
         lastWait->erase();
       }
       if (nown)
@@ -8702,6 +8759,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
     // the slot marks are spent
     module.walk([](Operation *o) { o->removeAttr(kCarriedSlotAttr); });
+    return success();
   }
 
   // Drop !airrt.event iter_args from scf.for loops. Unrolling used to dissolve
