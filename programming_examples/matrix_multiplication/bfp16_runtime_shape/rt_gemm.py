@@ -394,7 +394,7 @@ def main():
         shape = (gn_max, c.hn, gm_max, c.hm * c.c_tile)
         c_np = np.float32 if partial else np.int16
         Cb = np.zeros(shape, c_np)
-        S = np.zeros(shape, np.float32)  # with partial: the sum of the K pieces
+        S = np.zeros(shape, np.float32) if partial else None  # the sum of the K pieces
         # one dispatch per chunk of M rows, piece of N and piece of K; each writes its part of C
         for d in range(M // a.M):
             rows = slice(d * c.gm, (d + 1) * c.gm)

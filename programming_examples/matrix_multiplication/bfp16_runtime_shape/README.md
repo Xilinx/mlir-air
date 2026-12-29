@@ -36,8 +36,10 @@ Such a build differs in two ways:
   `[N / (8 tn)][8][K / 64][tile]`, so a piece is one linear transfer at a run-time offset;
 - the cores write C as the f32 sum over the piece's K steps instead of casting it to bf16 (the memtile's C buffers
   double, so a piece holds up to 3072 K steps' B at the 64 x 112 tile). The host adds the pieces in f32 and rounds
-  the sum to bf16 once, round to nearest even: the same products and the same f32 accumulation as one dispatch over
-  all of K, split at the pieces.
+  the sum to bf16 once, round to nearest even. The f32 sums are grouped differently from one dispatch over all of K
+  (each piece's sum is added to the others' rather than accumulated on), so for general inputs the result can differ
+  from an unsplit K by f32 rounding; the example's small-integer inputs sum exactly either way, which is what lets it
+  check bit for bit.
 
 ```
 make run K=3072 K_MAX=8192 SHAPES=8192x8960x4096,6144x3584x2048 PEANO_INSTALL_DIR=...
