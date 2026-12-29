@@ -101,6 +101,9 @@
 -air-annotate-packet-ids=report=true: AIRAnnotatePacketIDs/forward_chain.mlir#2: unchanged
 -air-annotate-refeed: AIRMiscPasses/air_annotate_refeed.mlir: air-opt failed
 -air-construct-ping-pong-dependency-pattern: AIRDependencyScheduleOpt/construct_ping_pong.mlir#0: refused: error: @affine_if: air.channel.get (iteration [0, 0, 1, 0, 0]): index 1 in dimension 0 of @channel_3 is outside its destinations [1, 2] (D83)
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#0 @window: fragment
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#1: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#2: unchanged
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/dest_survives_dependency.mlir#0 @f: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#0 @loop: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#1 @branch_in_loop: fragment
