@@ -49,11 +49,15 @@ HOST_THREADS = Q38.HOST_THREADS
 _p, _i, _l = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
 _poll = F._poll
 
+
+def _done(r):
+    st = str(r.state())
+    return not ("RUNNING" in st or "QUEUED" in st or "NEW" in st)
+
 DQ = W.NQ * W.DH  # q's width
-# the longest prompt; a GEMM's shape (gemm/gemm_m<GM>.xclbin) is a half's
-# rows GM, a K piece, an N piece. A prompt runs in two halves of the
-# smallest GM that holds it.
-MAX_LEN, GK, GN = 4096, 3328, 3584  # MAX_LEN: FastFlowLM's max_prefill_len
+# the longest prompt; a GEMM's rows (gemm/gemm_m<GM>.xclbin) are a half's,
+# GM. A prompt runs in two halves of the smallest GM that holds it.
+MAX_LEN = 4096  # FastFlowLM's max_prefill_len
 CHUNK = 128  # rows the host prepares at a time
 GMS = (1024, 2048)
 # a layer's stages (stage, half, layer offset), by the number of halves; the
@@ -70,9 +74,23 @@ ORDER = {
 # GEMM's A, the GLU buffer [GM / 64][GLU_KT][4608 B] (f32_gemm "glu")
 GKF, NG = W.D, 3072
 GLU_KT = W.I // 64
+NQKV = 2 * DQ + 2 * W.NKV * W.DH  # q | gate | k | v
 # the kernels of gemm/gemm_m<GM>.xclbin (f32_gemm.build_gemm): q | gate | k |
-# v and o, up | gate with the GLU, down on the GLU buffer
-GEMM_KINDS = [("plain", GK, GN, 0), ("glu", GKF, NG, GLU_KT), ("dn", GK, GN, GLU_KT)]
+# v, o and down on the run-time shape GEMM (one array configuration, a K
+# piece per dispatch, f32 C summed on the host; down's A the GLU buffer),
+# up | gate with the GLU. (kind, K piece, N, K) of the run-time kinds: N and
+# K their weight's (N padded to 8 TN column groups).
+_PAD = 8 * F.TN
+RT = {
+    "qgkv": ("rt_qkv", W.D, NQKV),
+    "o": ("rt_o", DQ, W.D),
+    "dn": ("rt_dn", W.I, W.D),
+}
+GEMM_KINDS = [
+    (k, F.RT_KP, -(-n // _PAD) * _PAD, kk)
+    for k, kk, n in (RT["qgkv"], RT["o"], RT["dn"])
+]
+GEMM_KINDS.insert(1, ("glu", GKF, NG, GLU_KT))
 
 
 class MusePrefill:
@@ -91,12 +109,15 @@ class MusePrefill:
         self.lib = F.host_lib(build_dir)
         gd = build_dir / "gemm"
         ctx = {m: F.gemm_ctx(gd / f"gemm_m{m}.xclbin") for m in GMS}
-        self.gs = {m: F.F32Gemm(ctx[m], "plain", m, GK, GN, self.lib) for m in GMS}
+        # op -> {GM: its GEMM}
+        self.gx = {
+            op: {m: F.RtGemm(ctx[m], k, m, kk, n, self.lib) for m in GMS}
+            for op, (k, kk, n) in RT.items()
+        }
         self.gglu = {
             m: F.F32Gemm(ctx[m], "glu", m, GKF, NG, self.lib, tn=64) for m in GMS
         }
-        self.gdn = {m: F.F32Gemm(ctx[m], "dn", m, GK, GN, self.lib) for m in GMS}
-        self.g = self.gs[GMS[-1]]
+        self.g = self.gx["qgkv"][GMS[-1]]
         self.w = w
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
         self.nt = threads
@@ -116,7 +137,7 @@ class MusePrefill:
         )
 
     def _load(self):
-        g, w = self.g, self.w
+        g, w = {op: v[GMS[-1]] for op, v in self.gx.items()}, self.w
         ncb_x, ncb_q, ncb_i = W.D // 256, DQ // 256, W.I // 256
         self.p, self.wt = [], []
         for L in self.layers:
@@ -148,10 +169,10 @@ class MusePrefill:
             ).reshape(-1, ncb_x, D.Q4K_BYTES)
             self.wt.append(
                 dict(
-                    qgkv=g.weight(qgkv, W.D, 2 * DQ + 2 * W.NKV * W.DH),
-                    o=g.weight(raw(sa + "o_proj.weight", ncb_q), DQ, W.D),
+                    qgkv=g["qgkv"].weight(qgkv, W.D, NQKV),
+                    o=g["o"].weight(raw(sa + "o_proj.weight", ncb_q), DQ, W.D),
                     gu=self.gglu[GMS[-1]].weight(gu, W.D, 2 * W.I),
-                    dn=g.weight(raw(m_ + "down_proj.weight", ncb_i), W.I, W.D),
+                    dn=g["dn"].weight(raw(m_ + "down_proj.weight", ncb_i), W.I, W.D),
                 )
             )
 
@@ -162,15 +183,14 @@ class MusePrefill:
         self.bufs = {}
 
     def _gemm_bufs(self, m):
-        """GEMM m's buffers, made on its first prompt: per half, A buffers
-        per K piece of each depth (x: the q | gate | k | v and the up | gate
-        GEMMs', which a half never needs at once) and C buffers per run of
-        each op."""
+        """GEMM m's buffers, made on its first prompt: per half, the A
+        buffers (x: the q | gate | k | v GEMM's, o, u: the up | gate GEMM's)
+        and C buffers per K piece of each op."""
         if m in self.bufs:
             return self.bufs[m]
-        g, gl, w0 = self.gs[m], self.gglu[m], self.wt[0]
+        gx, gl, w0 = {op: v[m] for op, v in self.gx.items()}, self.gglu[m], self.wt[0]
         A = [
-            dict(x=g.a_bufs(len(w0["qgkv"])), o=g.a_bufs(len(w0["o"])), u=gl.a_bufs(1))
+            dict(x=gx["qgkv"].a_bufs(1), o=gx["o"].a_bufs(1), u=gl.a_bufs(1))
             for _ in range(2)
         ]
         # per half the GLU buffer, as the up | gate runs' C (from their first
@@ -183,42 +203,50 @@ class MusePrefill:
             sub = lambda o: xrt.bo(ps, n - o, o)  # noqa: E731
             U.append(
                 dict(
-                    ps=ps,
+                    ps=(ps, None),
                     glu=[sub(i * NG // 128 * tile) for i in range(len(w0["gu"][0]))],
-                    dn=[sub(k * GK // 64 * tile) for k in range(len(w0["dn"]))],
                 )
             )
-        # the o GEMM's A past the attention's DQ columns stays zero: the
-        # output gate writes only its own (o_gate_pack)
-        for half in A:
-            for a in half["o"]:
-                a[1][:] = 0
-                a[0].sync(F.TO)
-        C = [
-            {op: g.c_bufs(len(v) * len(v[0])) for op, v in w0.items() if op != "gu"}
+        C = [{op: g.c_bufs(len(g.pieces)) for op, g in gx.items()} for _ in range(2)]
+        # per half and op, the K pieces' sum so far (_cs)
+        acc = [
+            {op: np.empty(g.M * g.NP, np.float32) for op, g in gx.items()}
             for _ in range(2)
         ]
-        self.bufs[m] = (A, C, U)
+        self.bufs[m] = (A, C, U, acc)
         return self.bufs[m]
 
     # ---- the GEMM's pieces ----
 
-    def _start(self, op, j, h, A, order):
-        """Runs of op (layer j, half h) on the A buffers A, in order (an
-        iterable of (K piece, N piece)): {(kp, np): run}."""
-        Wt, C = self.wt[j][op], self.C[h][op]
-        nn = len(Wt[0])
-        return {
-            (kp, npc): self.g.start(A[kp], Wt[kp][npc], C[kp * nn + npc])
-            for kp, npc in order
-        }
+    def _start(self, op, j, h, A, pieces=None):
+        """Runs of op (layer j, half h) on the A buffer A, its K pieces
+        (all by default): {piece: run}."""
+        g, Wt, C = self.G[op], self.wt[j][op], self.C[h][op]
+        pieces = range(len(g.pieces)) if pieces is None else pieces
+        return {kp: g.start(A, Wt, C[kp], kp) for kp in pieces}
 
-    def _cs(self, runs, npc, kps):
-        """N piece npc's C buffers, its K pieces kps (their runs waited)."""
-        t0 = time.perf_counter()
-        cs = [self.g.wait(runs.pop((kp, npc))) for kp in kps]
-        self._t("gemm_wait", t0)
-        return cs
+    def _cs(self, op, runs, t, h):
+        """op's K pieces' C buffers (rows [0, t) read), their runs waited:
+        while the device still runs a piece, the ones done are summed into
+        the half's accumulator (f32, host memory, in piece order), so that
+        what is left to sum is short."""
+        g, acc = self.G[op], self.acc[h][op]
+        kps = sorted(runs)
+        folded, pend = False, []
+        for i, kp in enumerate(kps):
+            t0 = time.perf_counter()
+            pend.append(g.wait(runs.pop(kp)))
+            self._t("gemm_wait", t0)
+            if i + 1 < len(kps) and len(pend) > 1 - folded:
+                if not _done(runs[kps[i + 1]][0]):
+                    t0 = time.perf_counter()
+                    self.lib.psum_fold(
+                        acc.ctypes.data, F.ptrs(pend), len(pend), g.M, t,
+                        g.gn * 8, int(not folded),
+                    )  # fmt: skip
+                    self._t("fold", t0)
+                    folded, pend = True, []
+        return [acc] * folded + pend
 
     def _t(self, k, t0):
         self.times[k] = self.times.get(k, 0.0) + time.perf_counter() - t0
@@ -257,8 +285,9 @@ class MusePrefill:
         half starts before this one's second half ends."""
         gm = next(m for m in GMS if 2 * m >= n)
         self.fa.prepare(n, gm)
-        self.g, self.gl, self.gd = self.gs[gm], self.gglu[gm], self.gdn[gm]
-        self.A, self.C, self.U = self._gemm_bufs(gm)
+        self.G = {op: v[gm] for op, v in self.gx.items()}
+        self.g, self.gl = self.G["qgkv"], self.gglu[gm]
+        self.A, self.C, self.U, self.acc = self._gemm_bufs(gm)
         self.packed = {}
         self.rows = [(h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
         self.hchunks = [
@@ -283,7 +312,7 @@ class MusePrefill:
                 if j + dj < nl:
                     stages[st](x, j + dj, h)
 
-    def _rms_pack(self, A, x, t, w, kp=GK):
+    def _rms_pack(self, A, x, t, w, kp=W.D):
         """rms(x[:t]) * w into the A buffers A (one per K piece of kp),
         synced."""
         t0 = time.perf_counter()
@@ -297,23 +326,13 @@ class MusePrefill:
             a[0].sync(F.TO)
         self._t("pack", t0)
 
-    def _pack(self, A, x, t):
-        t0 = time.perf_counter()
-        for kp, a in enumerate(A):
-            self.g.pack_a(x, t, a, kp * GK)
-        self._t("pack", t0)
-
-    def _all(self, op, j):
-        nk, nn = len(self.wt[j][op]), len(self.wt[j][op][0])
-        return ((k, n) for n in range(nn) for k in range(nk))
-
     def _s_qkv(self, x, j, h):
         r0, t = self.rows[h]
         A = self.A[h]["x"]
         # packed by the previous layer's _s_post but in the first layer
         if not self.packed.pop(h, False):
             self._rms_pack(A, x[r0 : r0 + t], t, self.p[j]["n_in"])
-        self.pend[("qgkv", h)] = self._start("qgkv", j, h, A, self._all("qgkv", j))
+        self.pend[("qgkv", h)] = self._start("qgkv", j, h, A[0])
 
     def _s_attn(self, x, j, h):
         """Per chunk of the half, the q | gate | k | v GEMM's output into qg
@@ -321,9 +340,7 @@ class MusePrefill:
         the half's attention (its rows' queries: the first half's keys are its
         own, so it runs while the host takes the second)."""
         L = self.layers[j]
-        runs = self.pend.pop(("qgkv", h))
-        nk, nn = len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0])
-        cs = [c for npc in range(nn) for c in self._cs(runs, npc, range(nk))]
+        cs = self._cs("qgkv", self.pend.pop(("qgkv", h)), self.rows[h][1], h)
         if h == 0:
             self.kv[j] = ([], [])
         t0 = time.perf_counter()
@@ -347,12 +364,12 @@ class MusePrefill:
         qg = self.qg[R0 : R0 + t]
         self.lib.fa_o_gate_pack(
             self.fa.pa.ctypes.data, self.fa.nb, W.NQ, FA.PA_QMAP, R0, t,
-            qg[:, DQ:].ctypes.data, qg.shape[1], 0, GK, len(Ao), dsts,
+            qg[:, DQ:].ctypes.data, qg.shape[1], 0, DQ, len(Ao), dsts,
         )  # fmt: skip
         for a in Ao:
             a[0].sync(F.TO)
         self._t("attn_post", t0)
-        self.pend[("o", h)] = self._start("o", j, h, Ao, self._all("o", j))
+        self.pend[("o", h)] = self._start("o", j, h, Ao[0])
 
     def _s_gu(self, x, j, h):
         """x += rms(o) * w_post (eps 1e-8); then the MLP's A = rms(x) * w_pre
@@ -360,11 +377,9 @@ class MusePrefill:
         the GLU buffer."""
         r0, t = self.rows[h]
         p = self.p[j]
-        runs = self.pend.pop(("o", h))
-        nko, nno = len(self.wt[j]["o"]), len(self.wt[j]["o"][0])
-        cs = [c for npc in range(nno) for c in self._cs(runs, npc, range(nko))]
+        cs = self._cs("o", self.pend.pop(("o", h)), t, h)
         Au = self.A[h]["u"]
-        self._post_add(cs, nko, nno, x[r0 : r0 + t], t, p["n_pa"], Au, p["n_pf"], GKF)
+        self._post_add(cs, x[r0 : r0 + t], t, p["n_pa"], Au, p["n_pf"], GKF)
         self.pend[("gu", h)] = [
             self.gl.start(Au[0], b, (c, None))
             for b, c in zip(self.wt[j]["gu"][0], self.U[h]["glu"])
@@ -374,21 +389,18 @@ class MusePrefill:
         """Each down K piece queued as soon as the up | gate runs that write
         its K tiles of the GLU buffer are done."""
         runs = self.pend.pop(("gu", h))
-        nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
-        per, kpt = NG // 128, GK // 64  # GLU K tiles a run writes, a piece reads
+        pieces = self.G["dn"].pieces  # (first K tile, K tiles) of each piece
+        per = NG // 128  # GLU K tiles a run writes
         dn, ready = {}, 0
         for i, run in enumerate(runs):
             t0 = time.perf_counter()
             self.gl.wait(run)
             self._t("gemm_wait", t0)
             done = (i + 1) * per
-            while ready < nkd and ((ready + 1) * kpt <= done or i == len(runs) - 1):
-                for n in range(nnd):
-                    dn[(ready, n)] = self.gd.start(
-                        (self.U[h]["dn"][ready], None),
-                        self.wt[j]["dn"][ready][n],
-                        self.C[h]["dn"][ready * nnd + n],
-                    )
+            while ready < len(pieces) and (
+                sum(pieces[ready]) <= done or i == len(runs) - 1
+            ):
+                dn.update(self._start("dn", j, h, self.U[h]["ps"], [ready]))
                 ready += 1
         self.pend[("dn", h)] = dn
 
@@ -396,24 +408,23 @@ class MusePrefill:
         """x += rms(down) * w_post (eps 1e-8), and the next layer's input
         norm packed into its q | gate | k | v GEMM's A (_s_qkv's)."""
         r0, t = self.rows[h]
-        runs = self.pend.pop(("dn", h))
-        nkd, nnd = len(self.wt[j]["dn"]), len(self.wt[j]["dn"][0])
-        cs = [c for npc in range(nnd) for c in self._cs(runs, npc, range(nkd))]
+        cs = self._cs("dn", self.pend.pop(("dn", h)), t, h)
         nxt = j + 1 < len(self.layers)
         self._post_add(
-            cs, nkd, nnd, x[r0 : r0 + t], t, self.p[j]["n_po"],
-            *((self.A[h]["x"], self.p[j + 1]["n_in"], GK) if nxt else ()),
+            cs, x[r0 : r0 + t], t, self.p[j]["n_po"],
+            *((self.A[h]["x"], self.p[j + 1]["n_in"], W.D) if nxt else ()),
         )  # fmt: skip
         self.packed[h] = nxt
 
-    def _post_add(self, cs, nk, nn, xh, t, w, A=None, wn=None, kp=GK):
-        """xh[:t] += rms(the sum of the C buffers cs) * w (eps 1e-8); with A,
+    def _post_add(self, cs, xh, t, w, A=None, wn=None, kp=W.D):
+        """xh[:t] += rms(the sum of the K pieces' C buffers cs) * w (eps
+        1e-8); with A,
         also rms(xh) * wn packed into A (K pieces of kp; _rms_pack's), synced:
         FastFlowLM's add + norm + pack in one pass over the rows."""
         t0 = time.perf_counter()
         dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
         self.lib.post_add(
-            F.ptrs(cs), nk, nn, GN, self.g.NP, t, W.D, w.ctypes.data, W.POST_EPS,
+            F.ptrs(cs), len(cs), self.g.M, t, W.D, w.ctypes.data, W.POST_EPS,
             xh.ctypes.data, W.D, None if A is None else wn.ctypes.data, W.EPS,
             self.g.M, kp, len(A or ()), dsts,
         )  # fmt: skip
@@ -434,8 +445,7 @@ class MusePrefill:
         full = W.is_full(L)
         fa = self.fa
         self.lib.qkv_post_fa(
-            F.ptrs(cs), len(self.wt[j]["qgkv"]), len(self.wt[j]["qgkv"][0]), GN,
-            self.g.NP, rc, r0, t, self.qg.shape[1], W.NQ, W.NKV, 2 * DQ,
+            F.ptrs(cs), len(cs), self.g.M, rc, r0, t, self.qg.shape[1], W.NQ, W.NKV, 2 * DQ,
             p["qn"].ctypes.data, p["kn"].ctypes.data, W.EPS,
             None if full else self.cs[r0:].ctypes.data,
             None if full else self.sn[r0:].ctypes.data, DH // 2,

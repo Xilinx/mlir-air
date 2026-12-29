@@ -35,6 +35,10 @@ from air_examples.llms.shared.fused_prefill.engine import Ctx  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 GEMM_DIR = HERE.parents[1] / "matrix_multiplication" / "bfp16_generated_asm"
+RT_DIR = GEMM_DIR.parent / "bfp16_runtime_shape"
+# a run-time shape GEMM's largest K piece (K steps of B the memtiles hold
+# with an f32 C): a K above it is pieces, summed on the host in f32
+RT_KP = 3072
 SRC = HERE / "kernels" / "muse_host.c"
 DEPS = (SRC, HERE.parents[0] / "shared" / "fused_prefill" / "kernels" / "hostops.c")
 TM, TN, TK = 64, 112, 64
@@ -61,21 +65,32 @@ def host_lib(out_dir):
     lib.glu_c.argtypes = [_p, _i, _p, _i, _l, _i, _i, _p, _l]
     _f = ctypes.c_float
     lib.rms_pack_a.argtypes = [_p, _l, _i, _i, _i, _p, _f, _i, _i, _p]
-    lib.post_add.argtypes = [_p, _i, _i, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
+    lib.post_add.argtypes = [_p, _i, _l, _i, _i, _p, _f, _p, _l, _p, _f]
+    lib.psum_fold.argtypes = [_p, _p, _i, _l, _i, _i, _i]
     lib.post_add.argtypes += [_i, _i, _i, _p]
     lib.glu_pack.argtypes = [_p, _i, _p, _i, _l, _i, _i, _i, _i, _p]
-    lib.qkv_post_fa.argtypes = [_p, _i, _i, _i, _l] + [_i] * 7 + [_p, _p, _f]
+    lib.qkv_post_fa.argtypes = [_p, _i, _l] + [_i] * 7 + [_p, _p, _f]
     lib.qkv_post_fa.argtypes += [_p, _p, _i, _f, _i, _p, _p, _p, _l, _p, _p]
     lib.fa_o_gate_pack.argtypes = [_p] + [_i] * 5 + [_p] + [_i] * 4 + [_p]
     return lib
 
 
-def gemm_example():
-    """matrix_multiplication/bfp16_generated_asm/gemm.py, as a module."""
-    spec = importlib.util.spec_from_file_location("bfp16_gemm", GEMM_DIR / "gemm.py")
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def gemm_example():
+    """matrix_multiplication/bfp16_generated_asm/gemm.py, as a module."""
+    return _load("bfp16_gemm", GEMM_DIR / "gemm.py")
+
+
+def rt_example():
+    """matrix_multiplication/bfp16_runtime_shape/rt_gemm.py (the GEMM of run-time
+    K and N), as a module."""
+    return _load("bfp16_rt_gemm", RT_DIR / "rt_gemm.py")
 
 
 SM_GEN = HERE.parents[0] / "shared" / "kernels_bfp16" / "fa_gen" / "sm_gen.py"
@@ -166,6 +181,14 @@ def _module(G, kind, c, kernel_o, sw_o, glu_kt):
     return launch
 
 
+def _rt_module(c, kernel_o, n_max, k_max):
+    """rt_gemm's build for one chunk of c.M rows, B of K k_max and N n_max:
+    every dispatch a K piece (f32 C, [n_max / 112][c.M][112]) of up to c.K."""
+    R = rt_example()
+    assert k_max > c.K, "a run-time shape kind takes the f32 piece build"
+    return R.build(c, str(kernel_o), c.M, n_max, k_max)
+
+
 def build_gemm(out_dir, M, kinds):
     """The GEMMs kinds ((kind, KP, NP, glu_kt) each: _module's kind of shape
     (M, KP, NP)) in one xclbin, out_dir / gemm_m<M>.xclbin (one hw context),
@@ -183,6 +206,7 @@ def build_gemm(out_dir, M, kinds):
     xclbin = out / f"gemm_m{M}.xclbin"
     prev, pdis, kmap = "", {}, {}
     for kind, KP, NP, glu_kt in kinds:
+        rt = kind.startswith("rt_")
         if kind == "glu":
             c = G.Config(M, KP, NP, tm=64, tn=64)
         else:
@@ -196,7 +220,11 @@ def build_gemm(out_dir, M, kinds):
         cwd = Path.cwd()
         try:
             os.chdir(work)
-            module = _module(G, kind, c, kernel_o, sw_o, glu_kt).build(target="npu2")
+            if rt:
+                module = _rt_module(c, kernel_o, NP, glu_kt).build(target="npu2")
+            else:
+                module = _module(G, kind, c, kernel_o, sw_o, glu_kt)
+                module = module.build(target="npu2")
             be = XRTBackend(
                 output_format="xclbin",
                 kernel_name=kname,
@@ -205,12 +233,18 @@ def build_gemm(out_dir, M, kinds):
                 xclbin_input=prev,
                 omit_while_true_loop=False,
                 omit_pingpong="L2",
+                emit_txn_cpp=rt,
             )
             be.compile(module, output_binary_name="gemm", insts="gemm.insts.bin")
             be.unload()
         finally:
             os.chdir(cwd)
-        shutil.copy(work / "gemm.insts.bin", out / f"gemm_m{M}_{kind}.insts.bin")
+        if rt:  # its instructions are made per dispatch, at run time
+            shutil.copy(
+                work / "air_project" / "npu.air.txn.h", out / f"gemm_m{M}_{kind}.txn.h"
+            )
+        else:
+            shutil.copy(work / "gemm.insts.bin", out / f"gemm_m{M}_{kind}.insts.bin")
         pdi = (work / "air_project" / "seg.pdi").read_bytes()
         if pdi in pdis:
             kmap[kind] = pdis[pdi]
@@ -334,6 +368,69 @@ class F32Gemm:
         if c[1] is not None:
             c[0].sync(FROM)
         return c[1]
+
+
+class RtGemm(F32Gemm):
+    """A run-time shape kind (rt_gemm's f32 piece build) of build_gemm's xclbin:
+    one weight of K x N, its K in pieces of up to RT_KP (rt_gemm.k_pieces), one
+    dispatch per piece over all of N (zero-padded to column groups of 8 TN).
+    A is [M / 64][K / 64][strip] (pack_row's with one piece of K), B one
+    buffer [N / (8 TN)][8][K / 64][tile] (q4k_pack_b's over all of K), C a
+    buffer per piece, f32 [N / TN][M][TN]."""
+
+    def __init__(self, ctx, kind, M, K, N, lib):
+        from air.backend.txn_builder import TxnBuilder
+
+        self.M, self.KP, self.lib, self.tn, self.ctx = M, RT_KP, lib, TN, ctx
+        kmap = json.loads(Path(ctx.path).with_suffix(".kernels.json").read_text())
+        self.kern = xrt.kernel(ctx.ctx, kmap[kind])
+        self.dev_t, self.n_runs = 0.0, 0
+
+        R = rt_example()
+        self.K, self.N = K, N
+        self.gn = -(-N // (8 * TN))
+        self.NP = self.gn * 8 * TN
+        self.pieces = R.k_pieces(K // TK, RT_KP // TK)
+        txn = TxnBuilder(
+            str(Path(ctx.path).with_name(f"{Path(ctx.path).stem}_{kind}.txn.h"))
+        )
+        fn = txn.function_names[0]
+        # each piece's instructions: K steps, column groups, first row group,
+        # first column group, first K step
+        self.piece_insts = []
+        for kb, ks in self.pieces:
+            words = np.asarray(txn(fn, ks, self.gn, 0, 0, kb), np.uint32)
+            self.piece_insts.append((ctx.insts(words)[0], words.size))
+
+    def weight(self, blocks, K, N):
+        """Q4_K blocks [N / 32, K / 256, 4736] -> the B buffer."""
+        assert (K, N) == (self.K, self.N), (K, N)
+        blocks = np.ascontiguousarray(blocks, np.uint8)
+        nrb, ncb = blocks.shape[:2]
+        b, m = self.bo(self.NP * K * 9 // 8, 1)
+        self.lib.q4k_pack_b(
+            blocks.ctypes.data, nrb, ncb, 0, K, 0, self.NP, TN, m.ctypes.data
+        )
+        b.sync(TO)
+        return b
+
+    def a_bufs(self, n):
+        return [self.bo(self.M * self.K * 9 // 8, 0) for _ in range(n)]
+
+    def c_bufs(self, n):
+        """n C buffers (one per K piece), f32 [N / TN][M][TN] flat."""
+        out = []
+        for _ in range(n):
+            b, m = self.bo(self.M * self.NP * 4, 2)
+            out.append((b, m.view(np.float32)))
+        return out
+
+    def start(self, a, b, c, piece=0):
+        r = xrt.run(self.kern)
+        for i, v in enumerate((3, *self.piece_insts[piece], a[0], b, c[0])):
+            r.set_arg(i, v)
+        r.start()
+        return (r, c, time.perf_counter())
 
 
 def ptrs(cs):

@@ -212,6 +212,50 @@ void glu_c(const uint16_t *const *u, int nu, const uint16_t *const *g, int ng,
   }
 }
 
+// ---- a run-time shape GEMM's outputs: n K pieces' f32 C buffers, each
+// [N / 112][mp][112] (column panels of 112, mp rows each), summed in f32 in
+// piece order: row r, columns [0, w) ----
+
+#define PAN 112
+
+static void psum_run(const float *const *srcs, int n, long mp, int r, int w,
+                     float *restrict out) {
+  for (int c0 = 0; c0 < w; c0 += PAN) {
+    const long off = ((long)(c0 / PAN) * mp + r) * PAN;
+    const int wd = w - c0 < PAN ? w - c0 : PAN;
+    const float *restrict s0 = srcs[0] + off;
+    float *restrict o = out + c0;
+    for (int j = 0; j < wd; j++)
+      o[j] = s0[j];
+    for (int i = 1; i < n; i++) {
+      const float *restrict s = srcs[i] + off;
+      for (int j = 0; j < wd; j++)
+        o[j] += s[j];
+    }
+  }
+}
+
+// acc (= with init, else +=) the sum of the n buffers srcs, rows [0, t) of
+// each of npan panels (psum_run's layout, mp rows a panel), in order: K
+// pieces folded while the device runs the next
+void psum_fold(float *acc, const float *const *srcs, int n, long mp, int t,
+               int npan, int init) {
+#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
+  for (int p = 0; p < npan; p++) {
+    const long off = (long)p * mp * PAN, len = (long)t * PAN;
+    float *restrict a = acc + off;
+    for (int i = 0; i < n; i++) {
+      const float *restrict s = srcs[i] + off;
+      if (init && i == 0)
+        for (long j = 0; j < len; j++)
+          a[j] = s[j];
+      else
+        for (long j = 0; j < len; j++)
+          a[j] += s[j];
+    }
+  }
+}
+
 // ---- the norms fused with their neighbours ----
 
 // Row r of the A of K pieces kp wide (npieces of them, dsts[i] the i-th,
@@ -265,14 +309,13 @@ void rms_pack_a(const float *x, long ldx, int kx, int t, int Mp, const float *w,
   }
 }
 
-// x[r] += rms(y[r]) * w, y the GEMM's output: nn N pieces gn wide (the last
-// to d), each the sum of its nk K pieces' C buffers (srcs[npc * nk + kp],
-// bf16 rows of stride ldc) in piece order. With wn, also the next GEMM's A
+// x[r] += rms(y[r]) * w, y the GEMM's output: the sum of its nk K pieces'
+// C buffers (psum_run's, mp rows a panel) in piece order. With wn, also the next GEMM's A
 // (pack_row's, rows [0, Mp), past t zero) of rms(x[r]) * wn (eps en), as
 // rms_pack_a packs it, while the row is in cache (FastFlowLM's
 // add_norm_pack_groups).
-void post_add(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
-              int t, int d, const float *w, float eps, float *x, long ldx,
+void post_add(const float *const *srcs, int nk, long mp, int t, int d,
+              const float *w, float eps, float *x, long ldx,
               const float *wn, float en, int Mp, int kp, int npieces,
               uint8_t *const *dsts) {
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
@@ -282,10 +325,7 @@ void post_add(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
       pack_row(NULL, d, r, kp, npieces, dsts);
       continue;
     }
-    for (int npc = 0; npc < nn; npc++) {
-      int c0 = npc * gn, wd = d - c0 < gn ? d - c0 : gn;
-      csum_run(srcs + npc * nk, nk, (long)r * ldc, wd, y + c0);
-    }
+    psum_run(srcs, nk, mp, r, d, y);
     float inv = 1.f / sqrtf(sumsq(y, d) / d + eps);
     float *xr = x + r * ldx;
     for (int j = 0; j < d; j++)
@@ -312,14 +352,13 @@ static inline long fa_off(int r, int k1, int kn, int q) {
   return ((long)(i * kn + k1) * 2 + j) * 72 + (r % 8) * 9;
 }
 
-// qkv_post for flash_attn_bfp16: the chunk's rows (rows r0 + r of the C
-// buffers, rows R + r of the prompt, [0, t); the rest of the chunk's 64-row
+// qkv_post for flash_attn_bfp16: the chunk's rows (rows r0 + r of the nk C
+// buffers, psum_run's, rows R + r of the prompt, [0, t); the rest of the chunk's 64-row
 // blocks zero) summed into qg, then q (rms with qn, rotary, * qscale) packed
 // as its qp [nq][nb][9216 B], k (rms with kn, rotary) and v to k_out / v_out
 // (bf16 [t, nkv dh]) and both into its kvp [nkv][nb][K | V^T][9216 B]
 // (dh 128: K one operand of 16 column groups, V^T two of 8 key groups).
-void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
-                 int r0, int R, int t, int w, int nq, int nkv, int kc,
+void qkv_post_fa(const float *const *srcs, int nk, long mp, int r0, int R, int t, int w, int nq, int nkv, int kc,
                  const float *qn, const float *kn, float eps, const float *cs,
                  const float *sn, int hr, float qscale, int nb, uint8_t *qp,
                  uint8_t *kvp, uint16_t *qg, long ldq, uint16_t *k_out,
@@ -333,10 +372,7 @@ void qkv_post_fa(const uint16_t *const *srcs, int nk, int nn, int gn, long ldc,
     if (r < t) {
       float y[w];
       uint16_t *g = qg + (long)r * ldq;
-      for (int npc = 0; npc < nn; npc++) {
-        int c0 = npc * gn, wd = w - c0 < gn ? w - c0 : gn;
-        csum_run(srcs + npc * nk, nk, (long)(r0 + r) * ldc, wd, y + c0);
-      }
+      psum_run(srcs, nk, mp, r0 + r, w, y);
       for (int j = 0; j < w; j++)
         g[j] = f2bf(y[j]);
       const float *c = cs ? cs + (long)r * hr : 0,
