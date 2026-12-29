@@ -541,3 +541,70 @@ module {
     return
   }
 }
+
+// -----
+
+// L2 transfers with a run-time outermost size in a loop of their segment form
+// host chains: each op is tagged with its issue, and the issue, carrying the
+// dispatch's length, is placed before the loop.
+
+// CHECK-LABEL: func.func @l2_length_loop
+// CHECK: air.segment
+// CHECK: %[[N:.*]] = arith.index_cast %{{.*}} : i32 to index
+// CHECK-DAG: air.channel.issue @kin[] length(%[[N]]) {air.host_chain, air.length_bound = 8 : i64, issue_id = {{[0-9]+}} : i64}
+// CHECK-DAG: air.channel.issue @kout[] length(%[[N]]) {air.host_chain, air.length_bound = 8 : i64, issue_id = {{[0-9]+}} : i64}
+// CHECK: scf.for
+// CHECK-DAG: air.channel.get @kin[] (%{{.*}}[] [] []) {air.host_chain = {{[0-9]+}} : i64}
+// CHECK-DAG: air.channel.put @kout[] (%{{.*}}[] [] []) {air.host_chain = {{[0-9]+}} : i64}
+// CHECK-NOT: air.device_issue
+module {
+  air.channel @kin []
+  air.channel @kout []
+  func.func @l2_length_loop(%arg0: memref<8x256xi32>, %arg1: i32) {
+    air.launch () in () args(%x0=%arg0, %n0=%arg1) : memref<8x256xi32>, i32 {
+      air.segment @seg args(%x=%x0, %n=%n0) : memref<8x256xi32>, i32 {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c256 = arith.constant 256 : index
+        %l2 = memref.alloc() : memref<8x256xi32, 1 : i32>
+        scf.for %t = %c0 to %c2 step %c1 {
+          %len = arith.index_cast %n : i32 to index
+          air.channel.get @kin[] (%l2[%c0, %c0] [%len, %c256] [%c256, %c1]) : (memref<8x256xi32, 1 : i32>)
+          air.channel.put @kout[] (%l2[%c0, %c0] [%len, %c256] [%c256, %c1]) : (memref<8x256xi32, 1 : i32>)
+        }
+        air.herd @fwd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) args(%h=%x) : memref<8x256xi32> {
+          %buf = memref.alloc() : memref<256xi32, 2 : i32>
+          air.channel.get @kout[] (%buf[] [] []) : (memref<256xi32, 2 : i32>)
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+module {
+  air.channel @kin2 []
+  func.func @l2_length_from_trip(%arg0: i32) {
+    air.launch () in () args(%n0=%arg0) : i32 {
+      air.segment @seg args(%n=%n0) : i32 {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %c256 = arith.constant 256 : index
+        %l2 = memref.alloc() : memref<8x256xi32, 1 : i32>
+        scf.for %t = %c1 to %c2 step %c1 {
+          // expected-error@+1 {{a run-time size of a transfer in a loop of its segment must be the same in every trip: it is computed in the loop}}
+          air.channel.get @kin2[] (%l2[%c0, %c0] [%t, %c256] [%c256, %c1]) : (memref<8x256xi32, 1 : i32>)
+        }
+        air.herd @fwd tile (%tx, %ty) in (%sx=%c1, %sy=%c1) {
+          %buf = memref.alloc() : memref<256xi32, 2 : i32>
+          air.channel.put @kin2[] (%buf[] [] []) : (memref<256xi32, 2 : i32>)
+        }
+      }
+    }
+    return
+  }
+}

@@ -13,45 +13,53 @@
 #     corresponding slice of R, writes D back to L3.
 #
 # AIE2P cascade payloads are fixed 512 bits = vector<32xbf16>, so the L1
-# partial buffer is widened to 32 lanes even though the kernel only writes
-# the first `m` (=8 default). The cascade flows north→south on AIE2P, so
+# partial buffer is widened to 32 lanes even though only the first `m`
+# (=8 default) are written. The cascade flows north→south on AIE2P, so
 # matvec_h is pinned to a higher row than addr_h.
+#
+# Each row's dot product is a 32-lane f32 accumulator reduced once; the partial
+# and the residual add round to nearest even.
 
 import argparse
 
 import numpy as np
 from ml_dtypes import bfloat16
 
-from air.ir import (
-    BF16Type,
-    IntegerAttr,
-    MemRefType,
-    StringAttr,
-    UnitAttr,
-)
-from air.dialects.air import (
-    Channel,
-    ChannelGet,
-    ChannelPut,
-    MemorySpace,
-    T,
-    herd,
-    launch,
-    module_builder,
-    segment,
-)
-from air.dialects.air import channel as channel_decl
-from air.dialects.func import FuncOp, CallOp
-from air.dialects.memref import AllocOp, DeallocOp, subview
-from air.dialects.memref import cast as memref_cast
-from air.dialects.scf import for_, yield_
-from air.dialects import arith
+from air import api as air
+from air.api import ops
+from air.api.types import bf16, f32
 from air.backend.xrt_runner import XRTRunner
 
-KERNEL_OBJ_NAME = "mv_bf16.o"
+CASCADE_WIDTH = 32  # AIE2P cascade payload, in bf16 lanes.
+LANES = 32
 
 
-def build_module(M, K, m=8, k=512, n_cores=8):
+def _matvec_rows(a, b, c, m, k, scope):
+    """c[r] = bf16(c[r] + a[r, :] . b) for r < m, two rows at a time so the
+    multiplies of one fill the load slots of the other."""
+    for r in air.sequential(0, m, 2):
+        # Allocated in the loop that uses them, so ping-pong sees core scratch.
+        acc = [air.alloc([LANES], f32, scope=scope, vector=LANES) for _ in range(2)]
+        s = air.alloc([16], f32, scope=scope, vector=16)
+        sb = air.alloc([16], bf16, scope=scope, vector=16)
+        for q in range(2):
+            acc[q][:] = 0.0
+        for i in air.sequential(0, k, LANES):
+            for q in range(2):
+                acc[q][:] = ops.fma(
+                    ops.cast(a[r + q, i : i + LANES], f32),
+                    ops.cast(b[i : i + LANES], f32),
+                    acc[q][:],
+                )
+        for q in range(2):
+            s[0:1] = ops.reduce_add(acc[q][:])
+            s[0:1] = s[0:1] + ops.cast(c[r + q : r + q + 1], f32)
+            # Rounded as a vector: a scalar f32 -> bf16 cast truncates.
+            sb[:] = ops.cast(s[:], bf16)
+            c[r + q : r + q + 1] = sb[0:1]
+
+
+def build_module(M, K, m=8, k=512, n_cores=8, target="npu2"):
     """Build the 2-tile-per-column matvec+add module.
 
     Args:
@@ -63,207 +71,115 @@ def build_module(M, K, m=8, k=512, n_cores=8):
     """
     assert M % (m * n_cores) == 0
     assert K % k == 0
+    assert k % LANES == 0 and m % 2 == 0 and m <= CASCADE_WIDTH
 
     M_per_core = M // n_cores
     M_div_m_per_core = M_per_core // m
     K_div_k = K // k
 
-    @module_builder
-    def build():
-        bf16_ty = BF16Type.get()
+    A = air.tensor([M, K], bf16)
+    B = air.tensor([K], bf16)
+    R = air.tensor([M], bf16)
+    D = air.tensor([M], bf16)
 
-        A_l3 = MemRefType.get([M, K], bf16_ty)
-        B_l3 = MemRefType.get([K], bf16_ty)
-        R_l3 = MemRefType.get([M], bf16_ty)
-        D_l3 = MemRefType.get([M], bf16_ty)
+    mem_a = air.channel("memA", size=[n_cores])
+    in_a = air.channel("inA", size=[n_cores])
+    in_b = air.channel("inB", size=[1, 1], broadcast_shape=[n_cores, 1])
+    in_r = air.channel("inR", size=[1, 1], broadcast_shape=[n_cores, 1])
+    partial_cas = air.channel("partial_cas", size=[n_cores], channel_type="npu_cascade")
+    out_d = air.channel("outD", size=[n_cores])
 
-        l1_ms = IntegerAttr.get(T.i32(), MemorySpace.L1)
-        l2_ms = IntegerAttr.get(T.i32(), MemorySpace.L2)
+    with air.launch([range(1), range(1)], name="matvec_2tile_add") as launch:
 
-        CASCADE_WIDTH = 32  # AIE2P cascade payload, in bf16 lanes.
-        A_chunk_l2 = MemRefType.get([m * k], bf16_ty, memory_space=l2_ms)
-        A_chunk_l1 = MemRefType.get([m * k], bf16_ty, memory_space=l1_ms)
-        B_l1 = MemRefType.get([k], bf16_ty, memory_space=l1_ms)
-        R_full_l1 = MemRefType.get([M], bf16_ty, memory_space=l1_ms)
-        partial_l1 = MemRefType.get([CASCADE_WIDTH], bf16_ty, memory_space=l1_ms)
-        partial_slice_ty = MemRefType.get([m], bf16_ty, memory_space=l1_ms)
-        D_l1 = MemRefType.get([m], bf16_ty, memory_space=l1_ms)
-
-        channel_decl("memA", size=[n_cores])
-        channel_decl("inA", size=[n_cores])
-        Channel("inB", size=[1, 1], broadcast_shape=[n_cores, 1])
-        Channel("inR", size=[1, 1], broadcast_shape=[n_cores, 1])
-        channel_decl("partial_cas", size=[n_cores], channel_type="npu_cascade")
-        channel_decl("outD", size=[n_cores])
-
-        zero_func = FuncOp(
-            "zero_vectorized_bf16", ([partial_slice_ty], []), visibility="private"
-        )
-        zero_func.attributes["link_with"] = StringAttr.get(KERNEL_OBJ_NAME)
-        zero_func.attributes["llvm.emit_c_interface"] = UnitAttr.get()
-
-        matvec_func = FuncOp(
-            "matvec_vectorized_bf16",
-            ([A_chunk_l1, B_l1, partial_slice_ty], []),
-            visibility="private",
-        )
-        matvec_func.attributes["link_with"] = StringAttr.get(KERNEL_OBJ_NAME)
-        matvec_func.attributes["llvm.emit_c_interface"] = UnitAttr.get()
-
-        partial_plus_r_func = FuncOp(
-            "partial_plus_r_bf16",
-            ([partial_slice_ty, R_full_l1, T.i32(), D_l1], []),
-            visibility="private",
-        )
-        partial_plus_r_func.attributes["link_with"] = StringAttr.get(KERNEL_OBJ_NAME)
-        partial_plus_r_func.attributes["llvm.emit_c_interface"] = UnitAttr.get()
-
-        @FuncOp.from_py_func(A_l3, B_l3, R_l3, D_l3)
-        def matvec_2tile_add(A, B, R, D):
-            @launch(sizes=[1, 1], operands=[A, B, R, D])
-            def launch_body(li, lj, lsx, lsy, a, b, r, d):
-                for i in range(n_cores):
-                    c_col = arith.ConstantOp.create_index(i)
-                    # A: stream (m × k) micro-tiles to col i's memtile.
-                    # Outer-dim offset is in micro-tile units (stride m*K).
-                    ChannelPut(
-                        "memA",
-                        a,
-                        indices=[c_col],
-                        offsets=[i * M_div_m_per_core, 0, 0, 0],
-                        sizes=[M_div_m_per_core, K_div_k, m, k],
-                        strides=[m * K, k, K, 1],
-                    )
-                # B: replay the same K-chunk stream per outer iter
-                # (outer-dim stride=0). R: broadcast the full vector
-                # once and reuse via per-iter offset inside addr_h.
-                ChannelPut(
-                    "inB",
-                    b,
-                    offsets=[0, 0, 0],
-                    sizes=[M_div_m_per_core, K_div_k, k],
-                    strides=[0, k, 1],
+        @launch.body
+        def _(li, lj):
+            for i in range(n_cores):
+                # A: stream (m x k) micro-tiles to col i's memtile.
+                rows = A[i * M_per_core : (i + 1) * M_per_core, :]
+                mem_a.put(
+                    rows.reshape(M_div_m_per_core, m, K_div_k, k).transpose(0, 2, 1, 3),
+                    indices=[i],
                 )
-                ChannelPut(
-                    "inR",
-                    r,
-                    offsets=[0],
-                    sizes=[M],
-                    strides=[1],
-                )
+            # B: replay the same K-chunk stream per outer iter. R: broadcast
+            # the full vector once and reuse via per-iter offset inside addr_h.
+            in_b.put(B.reshape(K_div_k, k).broadcast_to(M_div_m_per_core, K_div_k, k))
+            in_r.put(R)
 
-                @segment(name="seg")
-                def segment_body():
+            with air.segment(name="seg") as seg:
+
+                @seg.body
+                def _():
                     for i in range(n_cores):
-                        c_col_s = arith.ConstantOp.create_index(i)
-                        for _ in for_(M_div_m_per_core * K_div_k):
-                            l2_a_op = AllocOp(A_chunk_l2, [], [])
-                            l2_a = l2_a_op.result
-                            ChannelGet("memA", l2_a, indices=[c_col_s])
-                            ChannelPut("inA", l2_a, indices=[c_col_s])
-                            DeallocOp(l2_a_op)
-                            yield_([])
+                        for _ in air.sequential(0, M_div_m_per_core * K_div_k):
+                            l2_a = air.alloc([m * k], bf16, scope=seg.private())
+                            mem_a.get(l2_a, indices=[i])
+                            in_a.put(l2_a, indices=[i])
+                            air.dealloc(l2_a)
 
-                    @herd(name="matvec_h", sizes=[n_cores, 1])
-                    def matvec_herd(tx, ty, sx, sy):
-                        for _outer in for_(M_div_m_per_core):
-                            # 32-lane buf for the cascade payload; the
-                            # matvec/zero kernels only touch the first
-                            # `m` lanes (rest is unused padding).
-                            l1_part_op = AllocOp(partial_l1, [], [])
-                            l1_part = l1_part_op.result
-                            l1_part_slice_strided = subview(
-                                l1_part,
-                                [0],
-                                [m],
-                                [1],
-                            )
-                            l1_part_slice = memref_cast(
-                                partial_slice_ty,
-                                l1_part_slice_strided,
-                            )
-                            CallOp(zero_func, [l1_part_slice])
-                            for _kc in for_(K_div_k):
-                                l1_b_op = AllocOp(B_l1, [], [])
-                                l1_b = l1_b_op.result
-                                ChannelGet("inB", l1_b, indices=[tx, ty])
-                                l1_a_op = AllocOp(A_chunk_l1, [], [])
-                                l1_a = l1_a_op.result
-                                ChannelGet("inA", l1_a, indices=[tx])
-                                CallOp(matvec_func, [l1_a, l1_b, l1_part_slice])
-                                DeallocOp(l1_a_op)
-                                DeallocOp(l1_b_op)
-                                yield_([])
-                            ChannelPut("partial_cas", l1_part, indices=[tx])
-                            DeallocOp(l1_part_op)
-                            yield_([])
+                    with air.herd(
+                        [range(n_cores), range(1)],
+                        name="matvec_h",
+                        shape=(n_cores, 1),
+                        at=(0, 3),
+                        rounding_mode="to_nearest_even",
+                    ) as h:
 
-                    matvec_herd.attributes["link_with"] = StringAttr.get(
-                        KERNEL_OBJ_NAME
-                    )
-                    # Pin matvec_h north of addr_h; cascade flows N→S on AIE2P.
-                    matvec_herd.attributes["x_loc"] = IntegerAttr.get(T.i64(), 0)
-                    matvec_herd.attributes["y_loc"] = IntegerAttr.get(T.i64(), 3)
+                        @h.body
+                        def _(tx, ty):
+                            p = h.private()
+                            for _outer in air.sequential(0, M_div_m_per_core):
+                                l1_part = air.alloc([CASCADE_WIDTH], bf16, scope=p)
+                                l1_part[0:m] = 0.0
+                                for _kc in air.sequential(0, K_div_k):
+                                    l1_b = air.alloc([k], bf16, scope=p)
+                                    in_b.get(l1_b, indices=[tx, ty])
+                                    l1_a = air.alloc([m, k], bf16, scope=p)
+                                    in_a.get(l1_a, indices=[tx])
+                                    _matvec_rows(l1_a, l1_b, l1_part, m, k, p)
+                                    air.dealloc(l1_a)
+                                    air.dealloc(l1_b)
+                                partial_cas.put(l1_part, indices=[tx])
+                                air.dealloc(l1_part)
 
-                    @herd(name="addr_h", sizes=[n_cores, 1])
-                    def addr_herd(tx, ty, sx, sy):
-                        M_per_core_c = arith.constant(T.i32(), M_per_core)
-                        m_c = arith.constant(T.i32(), m)
-                        tx_i32 = arith.index_cast(T.i32(), tx)
-                        core_base = arith.muli(tx_i32, M_per_core_c)
+                    with air.herd(
+                        [range(n_cores), range(1)],
+                        name="addr_h",
+                        shape=(n_cores, 1),
+                        at=(0, 2),
+                        # The C++ add never set a mode: the core's default.
+                        rounding_mode="downward",
+                    ) as h:
 
-                        # Pull R once and reuse across all outer iters.
-                        l1_r_op = AllocOp(R_full_l1, [], [])
-                        l1_r = l1_r_op.result
-                        ChannelGet("inR", l1_r, indices=[tx, ty])
+                        @h.body
+                        def _(tx, ty):
+                            p = h.private()
+                            # Pull R once and reuse across all outer iters.
+                            l1_r = air.alloc([M], bf16, scope=p)
+                            in_r.get(l1_r, indices=[tx, ty])
+                            for outer in air.sequential(0, M_div_m_per_core):
+                                l1_part = air.alloc([CASCADE_WIDTH], bf16, scope=p)
+                                l1_d = air.alloc([m], bf16, scope=p)
+                                s = air.alloc([CASCADE_WIDTH], f32, scope=p, vector=16)
+                                sb = air.alloc(
+                                    [CASCADE_WIDTH], bf16, scope=p, vector=16
+                                )
+                                partial_cas.get(l1_part, indices=[tx])
+                                at = tx * M_per_core + outer * m
+                                s[0:m] = ops.cast(l1_part[0:m], f32) + ops.cast(
+                                    l1_r[at : at + m], f32
+                                )
+                                sb[:] = ops.cast(s[:], bf16)
+                                l1_d[:] = sb[0:m]
+                                out_d.put(l1_d, indices=[tx])
+                                air.dealloc(l1_d)
+                                air.dealloc(l1_part)
 
-                        for outer in for_(M_div_m_per_core):
-                            l1_part_op = AllocOp(partial_l1, [], [])
-                            l1_d_op = AllocOp(D_l1, [], [])
-                            l1_part = l1_part_op.result
-                            l1_d = l1_d_op.result
-                            ChannelGet("partial_cas", l1_part, indices=[tx])
-                            l1_part_slice_strided = subview(
-                                l1_part,
-                                [0],
-                                [m],
-                                [1],
-                            )
-                            l1_part_slice = memref_cast(
-                                partial_slice_ty,
-                                l1_part_slice_strided,
-                            )
-                            outer_i32 = arith.index_cast(T.i32(), outer)
-                            iter_off = arith.muli(outer_i32, m_c)
-                            offset = arith.addi(core_base, iter_off)
-                            CallOp(
-                                partial_plus_r_func,
-                                [l1_part_slice, l1_r, offset, l1_d],
-                            )
-                            ChannelPut("outD", l1_d, indices=[tx])
-                            DeallocOp(l1_d_op)
-                            DeallocOp(l1_part_op)
-                            yield_([])
-                        DeallocOp(l1_r_op)
+            # Per-core D gets, after the segment so program order encodes
+            # producer→consumer (#1671).
+            for i in range(n_cores):
+                out_d.get(D[i * M_per_core : (i + 1) * M_per_core], indices=[i])
 
-                    addr_herd.attributes["link_with"] = StringAttr.get(KERNEL_OBJ_NAME)
-                    addr_herd.attributes["x_loc"] = IntegerAttr.get(T.i64(), 0)
-                    addr_herd.attributes["y_loc"] = IntegerAttr.get(T.i64(), 2)
-
-                # Per-core D gets, placed AFTER @segment so source program
-                # order encodes producer→consumer (#1671).
-                for i in range(n_cores):
-                    c_col = arith.ConstantOp.create_index(i)
-                    ChannelGet(
-                        "outD",
-                        d,
-                        indices=[c_col],
-                        offsets=[i * M_per_core],
-                        sizes=[M_per_core],
-                        strides=[1],
-                    )
-
-    return build()
+    return launch.build(target=target)
 
 
 if __name__ == "__main__":

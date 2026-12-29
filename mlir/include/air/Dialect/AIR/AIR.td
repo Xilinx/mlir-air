@@ -1310,7 +1310,7 @@ def air_ChannelIssueOp
       Arguments<(ins Variadic<air_AsyncToken>:$async_dependencies,
           FlatSymbolRefAttr:$chan_name, Variadic<Index>:$indices,
           Optional<AnySignlessIntegerOrIndex>:$offset, Optional<Index>:$length,
-          I64Attr:$issue_id)>,
+          Optional<Index>:$count, I64Attr:$issue_id)>,
       Results<(outs Optional<air_AsyncToken>:$async_token)> {
   let summary = "Start a transfer whose parameters are known only at run time";
   let description = [{
@@ -1325,6 +1325,8 @@ def air_ChannelIssueOp
 
     - `offset`: elements to add to the static offset of the paired op.
     - `length`: the run-time extent of the paired op's outermost dimension.
+    - `count`: how many times per dispatch the paired op runs, where loops
+      with run-time trip counts decide it (a host chain, `air.host_chain`).
 
     ```mlir
     // The core starts the paired put on @wexp, `%elems` elements further in.
@@ -1336,6 +1338,7 @@ def air_ChannelIssueOp
     $chan_name `[` ($indices^)? `]`
     (`offset` `(` $offset^ `:` type($offset) `)`)?
     (`length` `(` $length^ `)`)?
+    (`count` `(` $count^ `)`)?
     attr-dict
   }];
   let hasVerifier = 1;

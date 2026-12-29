@@ -77,7 +77,6 @@ _LM_N_PARTITIONS = 10
 # herd_m*tile_m <= 73, so the default 64 fits -- unlike Qwen3-8B at K=4096, which
 # misses it by 128 B and has to halve tile_m). Only m_input has to come down:
 # m_input=4 would put the ping-pong L1 A tiles at 2*28 KiB of a 64 KiB L1.
-# tile_m stays 8, so the default mv.o (DIM_M_OUTPUT=8) is reused as-is.
 _LM_HERD_M = 8
 _LM_TILE_M = 8
 _LM_M_INPUT = 2
