@@ -1310,6 +1310,26 @@ SmallVector<Value> valuesOf(memref::AllocOp a) {
   return vs;
 }
 
+/// Adds to `vs` the values that view one of its buffers: the results of
+/// view-like ops on them, and an air.execute's result for a view its body
+/// yields (as air-dependency wraps a memref.view), transitively.
+void addViews(SmallVectorImpl<Value> &vs) {
+  auto add = [&](Value v) {
+    if (!llvm::is_contained(vs, v))
+      vs.push_back(v);
+  };
+  for (unsigned i = 0; i < vs.size(); ++i)
+    for (OpOperand &use : vs[i].getUses()) {
+      Operation *u = use.getOwner();
+      if (isa<ViewLikeOpInterface>(u))
+        for (Value v : u->getResults())
+          add(v);
+      else if (isa<air::ExecuteTerminatorOp>(u) &&
+               isa_and_nonnull<ViewLikeOpInterface>(vs[i].getDefiningOp()))
+        add(u->getParentOp()->getResult(use.getOperandNumber() + 1));
+    }
+}
+
 /// The ops of `blk` as tile `env` runs them: an affine.if is replaced by the
 /// ops of the branch it takes, followed by the affine.if itself (which then
 /// stands for binding its results). Terminators are dropped.
@@ -3655,15 +3675,12 @@ std::optional<std::string> Lowering::analyzeCores() {
                     dyn_cast<air::ExecuteOp>(r.bufs.front()->getParentOp()))
               for (Value res : e.getResults())
                 vs.push_back(res);
+            addViews(vs);
             SmallVector<int> uses;
             for (unsigned i = 0; i < vs.size(); ++i)
               for (Operation *u : vs[i].getUsers()) {
-                if (isa<ViewLikeOpInterface>(u)) {
-                  for (Value v : u->getResults())
-                    vs.push_back(v);
-                  continue;
-                }
-                if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u) ||
+                if (isa<ViewLikeOpInterface, memref::DeallocOp,
+                        air::ExecuteTerminatorOp>(u) ||
                     llvm::is_contained(r.ops, u) ||
                     llvm::is_contained(o.ops, u))
                   continue;
@@ -3737,11 +3754,7 @@ std::optional<std::string> Lowering::analyzeCores() {
                                : air::ExecuteOp())
                 for (Value res : e.getResults())
                   vs.push_back(res);
-            for (unsigned i = 0; i < vs.size(); ++i)
-              for (Operation *u : vs[i].getUsers())
-                if (isa<ViewLikeOpInterface>(u))
-                  for (Value v : u->getResults())
-                    vs.push_back(v);
+            addViews(vs);
             auto &uses = usesOf[a];
             for (Value v : vs)
               for (Operation *u : v.getUsers()) {
@@ -4054,14 +4067,11 @@ std::optional<std::string> Lowering::analyzeCores() {
                   for (Value res : e.getResults())
                     vs.push_back(res);
               }
+              addViews(vs);
               for (unsigned i = 0; i < vs.size(); ++i)
                 for (Operation *u : vs[i].getUsers()) {
-                  if (isa<ViewLikeOpInterface>(u)) {
-                    for (Value v : u->getResults())
-                      vs.push_back(v);
-                    continue;
-                  }
-                  if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u))
+                  if (isa<ViewLikeOpInterface, memref::DeallocOp,
+                          air::ExecuteTerminatorOp>(u))
                     continue;
                   if (!llvm::is_contained(f.ops, u) &&
                       !llvm::is_contained(d.ops, u) && !held(u)) {
