@@ -1159,14 +1159,16 @@
 -transform-interpreter: AIRTransform/RestrictStores/restrict_stores.mlir#3: unchanged
 -transform-interpreter: AIRTransform/RestrictStores/restrict_stores.mlir#4: refused: error: @allocated_destination: 'tensor.empty': 'tensor.empty' is not supported in a function body
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#0 @sequential_loops: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#10: unchanged
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#11: unchanged
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#1: unchanged
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#2 @dma_sources: ok
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#3: unchanged
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#4 @freed_in_loops: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#3 @dma_across_sources: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#4 @two_streams_two_loops: ok
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#5: unchanged
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#6 @alignment: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#6 @freed_in_loops: ok
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#7: unchanged
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#8: unchanged
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#8 @alignment: ok
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#9: unchanged
 -transform-interpreter: AIRTransform/ReuseInputAsInit/carried.mlir#0: refused: error: @not_carried: 'tensor.empty': 'tensor.empty' is not supported in a function body
 -transform-interpreter: AIRTransform/ReuseInputAsInit/not_reused.mlir: air-opt failed
