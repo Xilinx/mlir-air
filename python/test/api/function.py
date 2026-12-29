@@ -141,19 +141,13 @@ def to_bf16(src, dst):
 
 
 # CHECK-LABEL: TEST: a_rounding_mode_of_its_own
-# The herd rounds toward -inf; the function saves crRnd (index 1 on npu2), sets
-# conv_even (12), and puts the saved mode back before it returns. Its cast
-# carries no mode, the herd's does.
+# The herd's cast rounds toward -inf, the function's to nearest even; the
+# backend sets the function's mode at its entry.
 # CHECK: arith.truncf {{.*}} downward
 # CHECK: func.func private @to_bf16(
-# CHECK-SAME: llvm.no_inline
-# CHECK: %[[R:.*]] = arith.constant 1 : i32
-# CHECK: %[[S:.*]] = call @llvm.aie2p.get.ctrl.reg(%[[R]])
-# CHECK: %[[M:.*]] = arith.constant 12 : i32
-# CHECK: call @llvm.aie2p.set.ctrl.reg(%{{.*}}, %[[M]])
-# CHECK: arith.truncf %{{.*}} : vector<16xf32> to vector<16xbf16>
-# CHECK: call @llvm.aie2p.set.ctrl.reg(%{{.*}}, %[[S]])
-# CHECK-NEXT: return
+# CHECK-NOT: ctrl.reg
+# CHECK: arith.truncf {{.*}} to_nearest_even
+# CHECK-NEXT: vector.transfer_write
 @run
 def a_rounding_mode_of_its_own():
     S = air.tensor([128], f32)
@@ -189,10 +183,10 @@ def calls_plain(src, dst):
 
 # CHECK-LABEL: TEST: a_body_per_caller_mode
 # A function without a mode of its own takes its caller's: called inside one
-# with a mode and directly from a downward herd, it is two bodies, the second's
-# cast rounding downward.
+# with a mode and directly from a downward herd, it is two bodies, one cast
+# rounding to nearest even and the other downward.
 # CHECK: func.func private @plain_cast(
-# CHECK: arith.truncf %{{.*}} : vector<16xf32>
+# CHECK: arith.truncf {{.*}} to_nearest_even
 # CHECK: func.func private @plain_cast_1(
 # CHECK: arith.truncf {{.*}} downward
 @run

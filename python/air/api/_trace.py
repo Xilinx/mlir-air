@@ -2080,11 +2080,6 @@ _ROUNDING_MODES = {
 }
 
 
-# arith::RoundingMode's encoding -> aie::rounding_mode's, as the core's crRnd
-# takes it (mlir-aie's aieRoundingMode)
-_AIE_ROUNDING = {0: 12, 1: 0, 2: 1, 3: 2, 4: 11}
-
-
 def _parse_rounding_mode(mode, herd_name):
     if mode is None:
         return None
