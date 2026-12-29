@@ -1,0 +1,167 @@
+//===- carried_transfer_events.mlir ----------------------------*- MLIR -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// SPDX-License-Identifier: MIT
+//
+//===----------------------------------------------------------------------===//
+
+// RUN: air-opt -airrt-to-npu -split-input-file -verify-diagnostics %s | FileCheck %s
+
+// A runtime loop waits on each trip's drain one trip later: the drain's event
+// rides an iter_arg to the next trip, and the last trip's leaves as the
+// loop's result. The loop carries the drain's task instead: the first trip is
+// peeled under a guard that the loop runs, the next trips await (and free) the
+// previous trip's task where they waited on the event, and the last trip's is
+// awaited after the loop. The feed, waited on in its own trip, is freed there.
+
+// CHECK-LABEL: aie.runtime_sequence @drain_one_trip_later
+// CHECK:       %[[RUNS:.*]] = arith.cmpi
+// CHECK:       scf.if %[[RUNS]] {
+// CHECK:         %[[F0:.*]] = aiex.dma_configure_task_for @feedIn
+// CHECK:         aiex.dma_start_task(%[[F0]])
+// CHECK:         %[[D0:.*]] = aiex.dma_configure_task_for @out0
+// CHECK:         aiex.dma_start_task(%[[D0]])
+// CHECK:         aiex.dma_free_task(%[[F0]])
+// CHECK-NOT:     aiex.dma_await_task
+// CHECK:         %[[R:.*]] = scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args(%[[PREV:.*]] = %[[D0]]) -> (index) {
+// CHECK:           %[[F:.*]] = aiex.dma_configure_task_for @feedIn
+// CHECK:           %[[D:.*]] = aiex.dma_configure_task_for @out0
+// CHECK:           aiex.dma_start_task(%[[D]])
+// CHECK:           aiex.dma_free_task(%[[F]])
+// CHECK-NEXT:      aiex.dma_await_task(%[[PREV]])
+// CHECK-NEXT:      aiex.dma_free_task(%[[PREV]])
+// CHECK-NEXT:      scf.yield %[[D]] : index
+// CHECK:         aiex.dma_await_task(%[[R]])
+// CHECK-NEXT:    aiex.dma_free_task(%[[R]])
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @drain_one_trip_later(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>, %n: i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %feed = arith.constant 4 : i32
+    %drain = arith.constant 5 : i32
+    %p = airrt.segment_load "seg" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+    %nn = arith.index_cast %n : i32 to index
+    %e0 = airrt.wait_all : !airrt.event
+    %r = scf.for %w = %c0 to %nn step %c1 iter_args(%prev = %e0) -> (!airrt.event) {
+      %wi = arith.index_cast %w : index to i64
+      %off = arith.muli %wi, %c64_i64 : i64
+      %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %d = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      airrt.wait_all %f
+      airrt.wait_all %prev
+      scf.yield %d : !airrt.event
+    }
+    airrt.wait_all %r {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// A feed carried to the next trip, joined with the drain: the wait on it frees
+// the feed's task (a feed is not awaited) and awaits the drain's. The join only
+// passes the event on, so nothing is awaited in the trip itself. The loop's
+// own offset rides along; a loop that does not run returns its init.
+
+// CHECK-LABEL: aie.runtime_sequence @feed_and_offset
+// CHECK:       %[[G:.*]] = scf.if %{{.*}} -> (index) {
+// CHECK:         aiex.dma_configure_task_for @out0
+// CHECK-NOT:     aiex.dma_await_task
+// CHECK-NOT:     aiex.dma_free_task
+// CHECK:         %[[R:.*]]:3 = scf.for %{{.*}} iter_args(%[[OFF:.*]] = %{{.*}}, %[[PF:.*]] = %{{.*}}, %[[PD:.*]] = %{{.*}}) -> (index, index, index) {
+// CHECK:           aiex.dma_free_task(%[[PF]])
+// CHECK-NEXT:      aiex.dma_await_task(%[[PD]])
+// CHECK-NEXT:      aiex.dma_free_task(%[[PD]])
+// CHECK:         aiex.dma_free_task(%[[R]]#1)
+// CHECK-NEXT:    aiex.dma_await_task(%[[R]]#2)
+// CHECK-NEXT:    aiex.dma_free_task(%[[R]]#2)
+// CHECK-NEXT:    scf.yield %[[R]]#0 : index
+// CHECK:       } else {
+// CHECK:         scf.yield %{{.*}} : index
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    %tile_0_2 = aie.tile(0, 2)
+    aie.shim_dma_allocation @feedIn(%tile_0_0, MM2S, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+    %core_0_2 = aie.core(%tile_0_2) {
+      aie.end
+    } {air.herd_name = "herd_0", link_with = "kernel.o"}
+  } {sym_name = "seg"}
+  airrt.module_metadata {
+    airrt.segment_metadata attributes {sym_name = "seg"} {
+      airrt.herd_metadata {size_x = 1 : i64, size_y = 1 : i64, loc_x = 0 : i64, loc_y = 2 : i64, sym_name = "herd_0"}
+    }
+  }
+  func.func @feed_and_offset(%arg0: memref<4096xi32>, %arg1: memref<4096xi32>, %n: i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c64 = arith.constant 64 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %feed = arith.constant 4 : i32
+    %drain = arith.constant 5 : i32
+    %p = airrt.segment_load "seg" : i64
+    %h = airrt.herd_load "herd_0" () {segment_name = "seg"} : () -> i64
+    %nn = arith.index_cast %n : i32 to index
+    %e0 = airrt.wait_all : !airrt.event
+    %r:2 = scf.for %w = %c0 to %nn step %c1 iter_args(%o = %c0, %prev = %e0) -> (index, !airrt.event) {
+      %off = arith.index_cast %o : index to i64
+      %f = airrt.dma_memcpy_nd(%feed, %c0_i64, %c0_i64, %arg0[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @feedIn} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      %d = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %off], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      airrt.wait_all %prev
+      %j = airrt.wait_all %f, %d : !airrt.event
+      %next = arith.addi %o, %c64 : index
+      scf.yield %next, %j : index, !airrt.event
+    }
+    airrt.wait_all %r#1 {"air.launch_end"}
+    return
+  }
+}
+
+// -----
+
+// A trip that carries a transfer from before the loop: not supported.
+module {
+  aie.device(npu2) @seg {
+    %tile_0_0 = aie.tile(0, 0)
+    aie.shim_dma_allocation @out0(%tile_0_0, S2MM, 0)
+  } {sym_name = "seg"}
+  func.func @from_before(%arg1: memref<4096xi32>, %n: i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c0_i64 = arith.constant 0 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %drain = arith.constant 5 : i32
+    %nn = arith.index_cast %n : i32 to index
+    %d0 = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c0_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+    // expected-error @+1 {{carries a transfer across trips from before the loop, which is not supported}}
+    %r = scf.for %w = %c0 to %nn step %c1 iter_args(%prev = %d0) -> (!airrt.event) {
+      %d = airrt.dma_memcpy_nd(%drain, %c0_i64, %c0_i64, %arg1[%c0_i64, %c0_i64, %c0_i64, %c64_i64], [%c1_i64, %c1_i64, %c1_i64, %c64_i64], [%c0_i64, %c0_i64, %c0_i64, %c1_i64]) {metadata = @out0} : (i32, i64, i64, memref<4096xi32>) : !airrt.event
+      airrt.wait_all %prev
+      scf.yield %d : !airrt.event
+    }
+    airrt.wait_all %r
+    return
+  }
+}
