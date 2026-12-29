@@ -8786,6 +8786,15 @@ private:
       if (bAnchor != a && bAnchor != b &&
           bAnchor->getBlock() == a->getBlock() && a->isBeforeInBlock(bAnchor))
         return true;
+    // b (or the loop around it) is already in a's block but before a,
+    // typically because an earlier merge placed it there. The other ends of
+    // the merged channel handle a's transfer first, so b has to move after a
+    // here too. If something between b and its new position uses b's
+    // result, the channels are not merged.
+    if (Operation *bAnchor = a->getParentRegion()->findAncestorOpInRegion(*b))
+      if (bAnchor != a && bAnchor->getBlock() == a->getBlock() &&
+          bAnchor->isBeforeInBlock(a))
+        return moveAfterMerged(bAnchor, a, dryRun);
     // b in loops a has no counterpart for would need moving after a.
     bool bDeeper = getParentLoopNest(b).size() > getParentLoopNest(a).size();
     if (!a->getParentOfType<LoopLikeOpInterface>())
@@ -8822,6 +8831,27 @@ private:
     for (auto [aOtherOp, bOtherOp] : llvm::zip_equal(aChanOps, bChanOps))
       if (!mergeChannelOps(rewriter, aOtherOp, bOtherOp, dryRun))
         return false;
+    return true;
+  }
+  // Moves `op` to just after `a`, or after the last op an earlier merge
+  // placed after `a`. Returns false without moving anything if an op in
+  // between uses a result of `op`. With `dryRun`, only checks.
+  bool moveAfterMerged(Operation *op, Operation *a, bool dryRun) {
+    Operation *last = lastMergedAfter.lookup(a);
+    if (!last || last->getBlock() != a->getBlock())
+      last = a;
+    for (Operation *it = op->getNextNode(); it; it = it->getNextNode()) {
+      for (Value result : op->getResults())
+        for (Operation *user : result.getUsers())
+          if (it->isAncestor(user))
+            return false;
+      if (it == last)
+        break;
+    }
+    if (dryRun)
+      return true;
+    op->moveAfter(last);
+    lastMergedAfter[a] = op;
     return true;
   }
   // Whether `a` and `b` sit under affine.if guards, up to `aRoot` and `bRoot`,
@@ -10122,6 +10152,19 @@ private:
     std::vector<air::ChannelGetOp> b_gets =
         getChannelGetOpThroughSymbol(chan_b);
     dryMovedTokens.clear();
+    // If b's transfers already come before a's in the same block on every
+    // end, both ends agree and nothing has to move. Otherwise b's transfers
+    // are placed after a's on every end.
+    auto bFirstInBlock = [](Operation *a, Operation *b) {
+      return a->getBlock() == b->getBlock() && b->isBeforeInBlock(a);
+    };
+    bool bFirstEverywhere = true;
+    for (unsigned i = 0; i < a_puts.size(); i++)
+      bFirstEverywhere &= bFirstInBlock(a_puts[i], b_puts[i]);
+    for (unsigned i = 0; i < a_gets.size(); i++)
+      bFirstEverywhere &= bFirstInBlock(a_gets[i], b_gets[i]);
+    if (bFirstEverywhere)
+      return true;
     for (unsigned i = 0; i < a_puts.size(); i++)
       if (!fuseParentRegionNestByIneterleaving(rewriter, a_puts[i], b_puts[i],
                                                /*dryRun=*/true))

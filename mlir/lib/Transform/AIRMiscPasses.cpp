@@ -1468,6 +1468,46 @@ private:
                                        SmallVector<int> memrefShape);
 };
 
+// Returns the ops in `others` (the other side of `op`'s channel) that carry
+// the data `op` moves, ignoring ops in `erased`. Normally that is all of
+// them. When this side has one transfer per buffer, and as many transfers as
+// the other side, the channel is time-multiplexed: the k-th transfer on one
+// side pairs with the k-th on the other, so only `op`'s counterpart is
+// returned.
+static std::vector<air::ChannelInterface>
+multiplexedCounterpart(air::ChannelInterface op,
+                       std::vector<air::ChannelInterface> others,
+                       const llvm::SetVector<Operation *> &erased) {
+  // Ops replaced by tiled ones are erased only at the end of the pass.
+  llvm::erase_if(others, [&](air::ChannelInterface c) {
+    return erased.contains(c.getOperation());
+  });
+  auto decl = air::getChannelDeclarationThroughSymbol(op);
+  if (!decl)
+    return others;
+  std::vector<air::ChannelInterface> sameSide;
+  if (isa<air::ChannelPutOp>(op.getOperation())) {
+    for (auto put : air::getChannelPutOpThroughSymbol(decl))
+      if (!erased.contains(put.getOperation()))
+        sameSide.push_back(put);
+  } else {
+    for (auto get : air::getChannelGetOpThroughSymbol(decl))
+      if (!erased.contains(get.getOperation()))
+        sameSide.push_back(get);
+  }
+  if (sameSide.size() < 2 || sameSide.size() != others.size())
+    return others;
+  llvm::SmallPtrSet<Value, 4> memrefs;
+  for (auto c : sameSide)
+    memrefs.insert(c.getMemref());
+  if (memrefs.size() != sameSide.size())
+    return others;
+  auto it = llvm::find(sameSide, op);
+  if (it == sameSide.end())
+    return others;
+  return {others[std::distance(sameSide.begin(), it)]};
+}
+
 // Tile air.channel put/get wrt a memref.
 FailureOr<Value> tileChannelOpByFactor(
     air::ChannelInterface originalChanOp, int factor, int originalMemrefSize,
@@ -2007,6 +2047,8 @@ void AIRSplitL2MemrefForBufferConstraintPass::partitionMemref(
 std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
     SetVector<air::ChannelInterface> putgets, SmallVector<int> memrefShape) {
   std::optional<int> memrefDim = std::nullopt;
+  if (putgets.size() < 2)
+    return std::nullopt;
   for (unsigned i = 0; i < putgets.size() - 1; i++) {
     for (unsigned j = i + 1; j < putgets.size(); j++) {
       air::ChannelInterface ci = putgets[i];
@@ -2043,6 +2085,26 @@ std::optional<int> AIRSplitL2MemrefForBufferConstraintPass::getMemrefSplitDim(
           });
       if (d != offsetZip.end())
         memrefDim = std::distance(offsetZip.begin(), d);
+    }
+  }
+  // No two transfers differ by a constant offset. One op can still cover
+  // several channel instances when a loop induction variable is both a
+  // channel index and an offset; that offset's dimension is the split one.
+  if (!memrefDim) {
+    for (air::ChannelInterface c : putgets) {
+      SmallVector<Value> indices(c.getIndices());
+      for (auto [dim, offset] : llvm::enumerate(air::getOffsetsAsValues(c))) {
+        auto iv = dyn_cast<BlockArgument>(offset);
+        if (iv &&
+            isa_and_present<scf::ParallelOp, scf::ForOp>(
+                iv.getOwner()->getParentOp()) &&
+            llvm::is_contained(indices, offset)) {
+          memrefDim = dim;
+          break;
+        }
+      }
+      if (memrefDim)
+        break;
     }
   }
   // Match offset dims with memref dims.
@@ -2369,6 +2431,11 @@ AIRSplitL2MemrefForBufferConstraintPass::getTargetMemrefAllocs(
         for (auto get : air::getChannelGetOpThroughSymbol(chanOp))
           putgets.insert(get);
     }
+    // A time-multiplexed channel also carries other buffers' transfers.
+    // Their offsets and strides refer to those buffers, so only this
+    // buffer's transfers are used to choose its split.
+    putgets.remove_if(
+        [&](air::ChannelInterface ci) { return ci.getMemref() != memref; });
 
     splitDim =
         getMemrefSplitDim(putgets, air::getTensorShape(memref.getType()));
@@ -2767,8 +2834,11 @@ void AIRSplitL2MemrefForBufferConstraintPass::runOnFunction(func::FuncOp func) {
                                   *newWaitAll);
 
       // Now that one side of those channels are tiled, perform tiling on the
-      // other side, too. Process ALL channel ops on the other side.
-      auto theOtherChanOps = air::getTheOtherChannelOpThroughSymbol(chanUserOp);
+      // other side, too. On a time-multiplexed channel, only the op paired
+      // with this one is tiled.
+      auto theOtherChanOps = multiplexedCounterpart(
+          chanUserOp, air::getTheOtherChannelOpThroughSymbol(chanUserOp),
+          erased);
 
       // Process each channel op on the other side
       for (auto &theOtherChanOp : theOtherChanOps) {
