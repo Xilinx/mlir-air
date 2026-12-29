@@ -95,6 +95,34 @@ std::optional<MemorySpace> getMemorySpace(BaseMemRefType memrefTy);
 // Check if a memref type belongs to a specific memory space.
 bool isL1(BaseMemRefType memrefTy);
 bool isL2(BaseMemRefType memrefTy);
+
+// One transfer of a buffer and the number of times it runs per run of the
+// region linearizeBufferTransfers walks.
+struct BufferTransferRun {
+  Operation *op;
+  int64_t times;
+};
+
+// The transfers `writers` and `readers` of a buffer in `block`, in program
+// order, each with the number of times it runs per run of the block. A loop
+// without a write in it contributes its reads times its trip count; a loop with
+// one is unrolled. A loop of a run-time trip count that writes the buffer is
+// taken as two trips when `runTime` (a host chain, see getFillLockCounts):
+// enough to see its writes in steady state; one that only reads it fails, as
+// does anything else that repeats or branches around the transfers.
+LogicalResult linearizeBufferTransfers(
+    Block &block, const llvm::DenseSet<Operation *> &writers,
+    const llvm::DenseSet<Operation *> &readers,
+    SmallVectorImpl<BufferTransferRun> &out, bool runTime = false);
+
+// The fills of an L2 buffer filled by at least two transfers, in program
+// order, each with the number of times it is read before the next fill (the
+// reads before the first fill count for the last: the chain is circular), or
+// nullopt if they cannot be counted. `hostChainOut`, if given, says whether the
+// fills belong to a host chain (air.host_chain), whose loops may run a
+// run-time number of times.
+std::optional<SmallVector<std::pair<Operation *, int64_t>>>
+getFillReadCounts(Value buffer_memref, bool *hostChainOut = nullptr);
 bool isL3(BaseMemRefType memrefTy);
 
 // The words of a control packet to a tile's TileControl port: the stream

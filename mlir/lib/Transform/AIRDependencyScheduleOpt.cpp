@@ -4008,40 +4008,27 @@ static bool readsRefedL2Buffer(air::ChannelPutOp put) {
   return alloc && air::getRefeedCount(alloc) > 1;
 }
 
-// True if `for_op` fills a memtile (L2) buffer that is also filled and sent
-// outside the loop. The buffer's fills then need not all be sent the same
-// number of times (one filled once and re-sent several times, the others sent
-// once each, say), and air-to-aie can only count that per fill if each fill is
-// a transfer of its own (air::getFillLockCounts): left as a loop, the trips
-// share one transfer and the buffer falls back to one lock count for every
-// fill.
-static bool fillsL2BufferUsedOutside(scf::ForOp for_op) {
-  llvm::SmallDenseSet<Value> roots;
+// True if `for_op` fills a memtile (L2) buffer whose fills are not all read
+// the same number of times (one filled once and re-sent several times, the
+// others sent once each, say). air-to-aie counts that per fill
+// (air::getFillLockCounts) only if each fill is a transfer of its own: left as
+// a loop, the trips share one transfer and the buffer falls back to one lock
+// count for every fill.
+static bool fillsL2BufferReadUnevenly(scf::ForOp for_op) {
+  bool uneven = false;
+  llvm::SmallDenseSet<Value> seen;
   for_op.getBody()->walk([&](air::ChannelGetOp get) {
-    auto ty = dyn_cast<BaseMemRefType>(get.getMemref().getType());
-    if (ty && air::isL2(ty))
-      roots.insert(air::resolveBufferRoot(get.getMemref()));
+    Value buf = get.getMemref();
+    auto ty = dyn_cast<BaseMemRefType>(buf.getType());
+    if (!ty || !air::isL2(ty) || !seen.insert(buf).second)
+      return WalkResult::advance();
+    auto fills = air::getFillReadCounts(buf);
+    uneven = fills && llvm::any_of(*fills, [&](auto &f) {
+               return f.second != fills->front().second;
+             });
+    return uneven ? WalkResult::interrupt() : WalkResult::advance();
   });
-  if (roots.empty())
-    return false;
-  Operation *top = for_op->getParentOfType<air::SegmentOp>();
-  if (!top)
-    top = for_op->getParentOfType<func::FuncOp>();
-  if (!top)
-    return false;
-  llvm::SmallDenseSet<Value> filledOutside, sentOutside;
-  top->walk([&](air::ChannelInterface chan) {
-    if (for_op->isAncestor(chan))
-      return;
-    Value root = air::resolveBufferRoot(chan.getMemref());
-    if (!roots.contains(root))
-      return;
-    (isa<air::ChannelGetOp>(chan.getOperation()) ? filledOutside : sentOutside)
-        .insert(root);
-  });
-  return llvm::any_of(roots, [&](Value r) {
-    return filledOutside.contains(r) && sentOutside.contains(r);
-  });
+  return uneven;
 }
 
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
@@ -4169,11 +4156,11 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
     // The guard is for a buffer refilled every iteration. A buffer filled once
     // per launch iteration and re-sent every iteration (a B-stationary GEMM
     // tile) needs the unroll: its lock must count the re-sends.
-    // Nor when the loop fills a buffer that is also filled and sent outside it:
-    // as a loop, all of its trips would take that buffer's one lock count.
+    // Nor when the loop fills a buffer whose fills are read different numbers
+    // of times: as a loop, all of its trips would take one lock count.
     if (!someIVInOffsets && compoundTrip >= kRedundantUnrollLockLimit &&
         !isFilledOncePerLaunchIteration(for_op) &&
-        !fillsL2BufferUsedOutside(for_op))
+        !fillsL2BufferReadUnevenly(for_op))
       return failure();
 
     // Unroll loop; preserve async tokens after unroll.

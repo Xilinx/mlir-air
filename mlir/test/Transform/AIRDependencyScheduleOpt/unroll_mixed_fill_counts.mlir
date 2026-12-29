@@ -86,3 +86,46 @@ module {
     return
   }
 }
+
+// -----
+
+// A fill and a send outside the loop, and the same pair in it: every fill is
+// still sent once, so the loop stays rolled.
+
+// CHECK-LABEL: @rolled_outside_pair_same_count
+// CHECK:       air.channel.get async {{.*}} @pair_in
+// CHECK:       air.channel.put async {{.*}} @pair_out
+// CHECK:       scf.for
+// CHECK:         air.channel.get async {{.*}} @pair_in
+// CHECK:         air.channel.put async {{.*}} @pair_out
+// CHECK:         scf.yield
+
+module {
+  air.channel @pair_in [1]
+  air.channel @pair_out [1]
+  func.func @rolled_outside_pair_same_count(%arg0: memref<69632xi8>) {
+    %0 = air.launch async () in () args(%a = %arg0) : memref<69632xi8> {
+      %p = air.channel.put async @pair_in[] (%a[] [] []) {id = 1 : i32} : (memref<69632xi8>)
+      %1 = air.segment @seg_pair async {
+        %c0 = arith.constant 0 : index
+        %c1 = arith.constant 1 : index
+        %c16 = arith.constant 16 : index
+        %t0, %buf = air.execute -> (memref<4096xi8, 1 : i32>) {
+          %alloc = memref.alloc() : memref<4096xi8, 1 : i32>
+          air.execute_terminator %alloc : memref<4096xi8, 1 : i32>
+        }
+        %g = air.channel.get async [%t0] @pair_in[] (%buf[] [] []) {id = 2 : i32} : (memref<4096xi8, 1 : i32>)
+        %s0 = air.channel.put async [%g] @pair_out[] (%buf[] [] []) {id = 3 : i32} : (memref<4096xi8, 1 : i32>)
+        %t = scf.for %iv = %c0 to %c16 step %c1 iter_args(%arg = %s0) -> (!air.async.token) {
+          %f = air.channel.get async [%arg] @pair_in[] (%buf[] [] []) {id = 4 : i32} : (memref<4096xi8, 1 : i32>)
+          %q = air.channel.put async [%f] @pair_out[] (%buf[] [] []) {id = 5 : i32} : (memref<4096xi8, 1 : i32>)
+          scf.yield %q : !air.async.token
+        }
+        %t1 = air.execute [%t] {
+          memref.dealloc %buf : memref<4096xi8, 1 : i32>
+        }
+      }
+    }
+    return
+  }
+}
