@@ -7402,7 +7402,16 @@ std::string Lowering::emit() {
       unsigned n = m.tasks.size();
       llvm::BitVector placed(n);
       SmallVector<unsigned> at(chName.size(), 0);
+      // The earliest launch iteration with a task still to place: the
+      // channels take turns within it and go on to the next together, as
+      // air-to-aie's sequence loop issues them. Turns across iterations would
+      // run a channel of fewer tasks an iteration ahead of one of more (one
+      // flash-attention head's values ahead of its keys), the cores waiting
+      // on transfers queued behind the one the sequence waits on.
+      int64_t iter = 0;
       auto ready = [&](unsigned t) {
+        if (m.tasks[t].firstIteration > iter)
+          return false;
         // (a task that follows drains waits on them where it goes: after
         // every task before it, as in program order, those drains' inputs
         // among them)
@@ -7424,6 +7433,10 @@ std::string Lowering::emit() {
       };
       unsigned lowest = 0;
       while (order.size() < n) {
+        iter = std::numeric_limits<int64_t>::max();
+        for (unsigned t = 0; t < n; ++t)
+          if (!placed[t])
+            iter = std::min(iter, m.tasks[t].firstIteration);
         bool any = false;
         for (unsigned c = 0; c < chName.size(); ++c) {
           if (at[c] == chTasks[c].size())
