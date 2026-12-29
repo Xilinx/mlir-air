@@ -324,22 +324,35 @@ void post_add(const float *const *srcs, int nk, long mp, int t, int d,
               const float *w, float eps, float *x, long ldx,
               const float *wn, float en, int Mp, int kp, int npieces,
               uint8_t *const *dsts) {
+  // blocks of PA_RB rows: their sums read panel by panel (runs of PA_RB
+  // rows, contiguous), then each row's norms
+  enum { PA_RB = 8 };
+  const int nr = wn ? Mp : t;
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < (wn ? Mp : t); r++) {
-    float y[d];
-    if (r >= t) {
-      pack_row(NULL, d, r, kp, npieces, dsts);
-      continue;
+  for (int b0 = 0; b0 < nr; b0 += PA_RB) {
+    const int b1 = b0 + PA_RB < nr ? b0 + PA_RB : nr;
+    const int s1 = b1 < t ? b1 : t; // rows of the prompt in the block
+    float (*yb)[d] = malloc(sizeof(float) * PA_RB * d);
+    for (int c = 0; c < d; c += PAN)
+      for (int r = b0; r < s1; r++)
+        psum_cols(srcs, nk, mp, r, c, d - c < PAN ? d - c : PAN,
+                  yb[r - b0] + c);
+    for (int r = b0; r < b1; r++) {
+      float *y = yb[r - b0];
+      if (r >= t) {
+        pack_row(NULL, d, r, kp, npieces, dsts);
+        continue;
+      }
+      float inv = 1.f / sqrtf(sumsq(y, d) / d + eps);
+      float *xr = x + r * ldx;
+      for (int j = 0; j < d; j++)
+        xr[j] += y[j] * inv * w[j];
+      if (wn) {
+        rms_row(xr, d, wn, en, y);
+        pack_row(y, d, r, kp, npieces, dsts);
+      }
     }
-    psum_run(srcs, nk, mp, r, d, y);
-    float inv = 1.f / sqrtf(sumsq(y, d) / d + eps);
-    float *xr = x + r * ldx;
-    for (int j = 0; j < d; j++)
-      xr[j] += y[j] * inv * w[j];
-    if (wn) {
-      rms_row(xr, d, wn, en, y);
-      pack_row(y, d, r, kp, npieces, dsts);
-    }
+    free(yb);
   }
 }
 
@@ -555,31 +568,38 @@ void fa_o_gate_pack(const uint8_t *pa, int nb, int nq, int qmap, int R, int t,
 #define GU_UNIT 224
 void glu_pack(const float *const *srcs, int n, long mp, int t, int u0, int u1,
               int ic, int kt, uint8_t *dst) {
-  const int c0 = u0 * GU_UNIT;
-  const int c1 = u1 * GU_UNIT < ic ? u1 * GU_UNIT : ic;
-#pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
-  for (int r = 0; r < t; r++) {
-    float g[GU_UNIT], u[GU_UNIT], y[(u1 - u0) * GU_UNIT];
-    for (int q = u0; q < u1; q++) {
-      psum_cols(srcs, n, mp, r, 2 * q * GU_UNIT, GU_UNIT, g);
-      psum_cols(srcs, n, mp, r, (2 * q + 1) * GU_UNIT, GU_UNIT, u);
-      glu_run(u, g, GU_UNIT, y + (q - u0) * GU_UNIT);
-    }
-    long base = (long)(r / 64) * kt * GA_TILE +
-                (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
-    for (int col = c0; col < c1; col += 64) {
-      uint8_t *d = dst + base + (long)(col / 64) * GA_TILE;
-      const float *yb = y + (col - c0);
+  // a task: 64 rows (one row tile) x 2 units (7 K tiles), whose C reads are
+  // runs of 64 rows of a panel, contiguous
+  const int nrb = (t + 63) / 64, npair = (u1 - u0 + 1) / 2;
+#pragma omp parallel for collapse(2) num_threads(PACK_THREADS) schedule(static)
+  for (int rb = 0; rb < nrb; rb++)
+    for (int pr = 0; pr < npair; pr++) {
+      const int q0 = u0 + 2 * pr, q1 = q0 + 2 < u1 ? q0 + 2 : u1;
+      const int c0 = q0 * GU_UNIT;
+      const int c1 = q1 * GU_UNIT < ic ? q1 * GU_UNIT : ic;
+      float g[GU_UNIT], u[GU_UNIT], y[2 * GU_UNIT];
+      for (int r = rb * 64; r < t && r < rb * 64 + 64; r++) {
+        for (int q = q0; q < q1; q++) {
+          psum_cols(srcs, n, mp, r, 2 * q * GU_UNIT, GU_UNIT, g);
+          psum_cols(srcs, n, mp, r, (2 * q + 1) * GU_UNIT, GU_UNIT, u);
+          glu_run(u, g, GU_UNIT, y + (q - q0) * GU_UNIT);
+        }
+        long base = (long)rb * kt * GA_TILE +
+                    (((r % 64) / 16 * 8) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9;
+        for (int col = c0; col < c1; col += 64) {
+          uint8_t *d = dst + base + (long)(col / 64) * GA_TILE;
+          const float *yb = y + (col - c0);
 #ifdef __AVX512F__
-      bfp_row_avx512(yb, 8, d, 144);
+          bfp_row_avx512(yb, 8, d, 144);
 #else
-      for (int kb = 0; kb < 8; kb++) {
-        uint16_t bb[8];
-        for (int q = 0; q < 8; q++)
-          bb[q] = f2bf(yb[kb * 8 + q]);
-        bfp_group(bb, 1, d + 144L * kb);
-      }
+          for (int kb = 0; kb < 8; kb++) {
+            uint16_t bb[8];
+            for (int k = 0; k < 8; k++)
+              bb[k] = f2bf(yb[kb * 8 + k]);
+            bfp_group(bb, 1, d + 144L * kb);
+          }
 #endif
+        }
+      }
     }
-  }
 }
