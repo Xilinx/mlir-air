@@ -70,6 +70,37 @@ module {
 
 // -----
 
+// The slots overlap within a row: four slots of 32 elements, 16 apart, in rows
+// of 128. The last one ends at element 79, so the row keeps all 128 elements;
+// only the row count shrinks.
+
+// CHECK-LABEL: func.func @overlap_inner
+// CHECK: memref.alloc() {air.shrinkage = true} : memref<1x128xi8, 1>
+
+module {
+  air.channel @in [1, 1]
+  air.channel @out [1, 1]
+  func.func @overlap_inner() {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%l) in (%ls=%c1) {
+      %1 = air.segment @seg async {
+        %t, %buf = air.execute -> (memref<8x128xi8, 1>) {
+          %a = memref.alloc() : memref<8x128xi8, 1>
+          air.execute_terminator %a : memref<8x128xi8, 1>
+        }
+        %g = air.channel.get async [%t] @in[] (%buf[0, 0] [4, 32] [16, 1]) : (memref<8x128xi8, 1>)
+        %p = air.channel.put async [%g] @out[] (%buf[0, 0] [1, 64] [128, 1]) : (memref<8x128xi8, 1>)
+        %4 = air.execute [%p] {
+          memref.dealloc %buf : memref<8x128xi8, 1>
+        }
+      }
+    }
+    return
+  }
+}
+
+// -----
+
 // A shrunk alloc keeps the original's attributes, here the memtile column it
 // is pinned to, whether or not it is wrapped in an air.execute.
 
