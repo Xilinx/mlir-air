@@ -1,8 +1,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Shared bits of the Qwen3-Coder kernel tests: the Peano compile of one kernel.
-# The kernels are Qwen3.6's (and fused_decode_gdn's) at this model's sizes.
+# Shared bits of the Qwen3-Coder kernel tests: the weights and Qwen3.6's
+# comparison.
 import importlib.util
 import sys
 from pathlib import Path
@@ -23,9 +23,3 @@ _spec.loader.exec_module(q36_common)
 sys.path[:] = _path  # it puts Qwen3.6's example first
 
 compare = q36_common.compare
-SIZES = [f"-DMOE_N_EXPERTS={W.N_EXPERTS}", f"-DMOE_I={W.I_EXP}"]
-
-
-def compile_kernel(name, extra=()):
-    """Qwen3.6's kernels/<name>.cc -> ./<name>.o at this model's sizes."""
-    q36_common.compile_kernel(name, [*SIZES, *extra])

@@ -4,7 +4,8 @@
 # A Gated DeltaNet layer's step inputs on one core: the conv4 + SiLU of the new
 # q/k/v projection against three earlier ones, q/k l2-normalized, alpha / beta
 # from their projection, packed per value head as the step cores take them
-# (shared/gdn/prep.py, or with --cc gdn_prep.cc as Qwen4 builds it).
+# (shared/gdn/prep.py; with --f32-act its float32 SiLU, exp and sigmoid, as
+# Qwen4 runs them).
 import argparse
 import os
 import sys
@@ -21,13 +22,14 @@ from ml_dtypes import bfloat16
 import common
 import qwen36_35b_a3b_q4nx_weights as W
 from air import api as air
-from air.api import bf16, f32, i8, i32
+from air.api import bf16, f32, i8
 from air.backend.xrt import XRTBackend
 
 # llms/ is imported as the air_examples package, not through sys.path
 sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
     str(Path(__file__).resolve().parents[3])
 ]
+from air_examples.llms.shared.decode import f32_math as FM  # noqa: E402
 from air_examples.llms.shared.gdn import prep as GP  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
@@ -41,15 +43,8 @@ SLOT = HD + 32
 RB, CB = 32, 256
 
 
-def build_module(cc=False):
-    """With cc, gdn_prep.o's kernels in place of prep.py's."""
-    if cc:
-        k_ = lambda n, s=(): air.extern(  # noqa: E731
-            n, link_with="gdn_prep.o", scalars=list(s)
-        )
-        conv_k, l2n = k_("gdn_conv_cache", [i32]), k_("gdn_l2norm", [i32, i32])
-        ab_zero, ab_mvm = k_("ab_zero"), k_("ab_mvm", [i32, i32])
-        ab_act, pack = k_("ab_activate"), k_("gdn_pack", [i32])
+def build_module(f32_act=False):
+    """With f32_act, the float32 activations of prep.py."""
     # each round's new projection rows; each chunk's cache and weights [x0, x1,
     # x2, w0, w1, w2, w3]
     U = air.tensor([NRD, 4 * HD], bf16)
@@ -81,13 +76,15 @@ def build_module(cc=False):
                         [range(1)],
                         name="prep",
                         shape=(1,),
-                        rounding_mode=None if cc else "downward",
+                        rounding_mode="downward",
+                        # the float32 activations' frames
+                        stack_size=5120 if f32_act else None,
                     ) as he:
 
                         @he.body
                         def _(tx):
                             p = he.private()
-                            vec = None if cc else 16
+                            vec = 16
                             u = air.alloc([4 * HD], bf16, scope=p, vector=vec)
                             hx = air.alloc([7 * HD], bf16, scope=p, vector=vec)
                             ho = air.alloc([3 * HD], bf16, scope=p, vector=vec)
@@ -100,12 +97,9 @@ def build_module(cc=False):
                             x = air.alloc([W.D], bf16, scope=p)
                             xs = air.alloc([16], bf16, scope=p, vector=16)
                             ab = air.alloc([2 * NV], f32, scope=p)
-                            if cc:
-                                adt = air.alloc([4 * NV], bf16, scope=p)
-                                kvq = air.alloc([3 * SLOT], bf16, scope=p)
-                            else:
-                                adt = air.alloc([8 * NV], i8, scope=p, vector=64)
-                                kvq = air.alloc([6 * SLOT], i8, scope=p)
+                            adt = air.alloc([8 * NV], i8, scope=p, vector=64)
+                            kvq = air.alloc([6 * SLOT], i8, scope=p)
+                            fs = FM.Scratch(p) if f32_act else None
                             # q chunks (normed, scaled), k (normed), v
                             nq = NK // 4
                             for lo, hi, norm in (
@@ -118,41 +112,30 @@ def build_module(cc=False):
                                     for k in air.sequential(0, 4):
                                         c = rd * 4 + k
                                         b_in.get(hx)
-                                        if cc:
-                                            conv_k(hx, u, cv, ho, c)
+                                        if f32_act:
+                                            GP.gdn_conv_cache_f32(
+                                                hx, u, cv, ho, sf, c, *fs.buffers()
+                                            )
                                         else:
                                             GP.gdn_conv_cache(hx, u, cv, ho, sf, c)
                                         ho_out.put(ho)
                                         if norm is None:
                                             continue
-                                        if cc:
-                                            l2n(cv, c, norm)
-                                        else:
-                                            GP.gdn_l2norm(cv, a0, a1, st, c, norm)
+                                        GP.gdn_l2norm(cv, a0, a1, st, c, norm)
                             b_in.get(x)
                             b_in.get(blk)
-                            if cc:
-                                adt[:] = blk[0 : 4 * NV]
-                                ab_zero(ab)
-                            else:
-                                GP.adt_bytes(adt, blk)
-                                MR.router_zero(ab)
+                            GP.adt_bytes(adt, blk)
+                            MR.router_zero(ab)
                             for rb in air.sequential(0, 2):
                                 for cb in air.sequential(0, W.D // CB):
                                     b_in.get(blk)
-                                    if cc:
-                                        ab_mvm(blk, x, ab, rb, cb)
-                                    else:
-                                        MR.router_mvm(blk, x, ab, xs, rb, cb)
-                            if cc:
-                                ab_act(ab, adt)
+                                    MR.router_mvm(blk, x, ab, xs, rb, cb)
+                            if f32_act:
+                                GP.ab_activate_f32(ab, adt, *fs.buffers())
                             else:
                                 GP.ab_activate(ab, adt)
                             for h in air.sequential(0, NV):
-                                if cc:
-                                    pack(cv, ab, kvq, h)
-                                else:
-                                    GP.gdn_pack(cv, ab, kvq, h)
+                                GP.gdn_pack(cv, ab, kvq, h)
                                 kvq_out.put(kvq)
 
     return launch.build(target="npu2")
@@ -180,16 +163,15 @@ if __name__ == "__main__":
     ap.add_argument("--layer", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
-        "--cc",
-        help="test gdn_prep.cc built with these flags instead (Qwen4: -DDECODE_F32_ACT)",
+        "--f32-act",
+        action="store_true",
+        help="the float32 activations, as Qwen4 runs them",
     )
     a = ap.parse_args()
-    module = build_module(a.cc is not None)
+    module = build_module(a.f32_act)
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    if a.cc is not None:
-        common.compile_kernel("gdn_prep", a.cc.split())
     w = W.Qwen36Q4nx()
     rng = np.random.default_rng(a.seed)
     xs = w.embed(rng.integers(0, W.VOCAB, 4))
