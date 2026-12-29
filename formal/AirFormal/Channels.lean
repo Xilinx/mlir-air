@@ -295,6 +295,28 @@ def IProgram.analyzeChannels (ip : IProgram) : Except String ChanAnalysis := do
       ((ip.chans[v]?).bind (·.issueId)) == some id && ip.ctxs[v]!.launchInst == li
     let issues := (List.range n).filter fun v =>
       ((ip.issues[v]?).map (·.issueId)) == some id && ip.ctxs[v]!.launchInst == li
+    let chainIssue := issues.any fun i => (ip.issues[i]?.map (·.hostChain)) == some true
+    let chainTagged := tagged.any fun t => ((ip.chans[t]?).map (·.hostChain)) == some true
+    if chainIssue || chainTagged then
+      -- D89: one issue per launch instance gives every transfer of its ops its length; they wait
+      -- for it. A count is the number of those transfers.
+      if !(issues.all fun i => (ip.issues[i]?.map (·.hostChain)) == some true) ||
+         !(tagged.all fun t => ((ip.chans[t]?).map (·.hostChain)) == some true) then
+        throw s!"issue_id {id}: a host chain's issue and air.device_issue mixed (D89)"
+      let [i] := issues
+        | throw s!"issue_id {id}: {issues.length} air.channel.issue(s) of a host chain in one launch instance (D89: one)"
+      if let some cv := (ip.issues[i]?).bind (·.count) then
+        match ip.ctxs[i]!.env[cv]? with
+        | some (.val x) =>
+          match x.toInt? with
+          | some n =>
+            if n != tagged.length then
+              throw s!"issue_id {id}: the host chain's count is {n}, its ops run {tagged.length} time(s) (D89)"
+          | none => throw s!"issue_id {id}: the host chain's count is not known (pass --args)"
+        | _ => throw s!"issue_id {id}: a host chain's count computed by an event is not supported (D89)"
+      for t in tagged do
+        issueOf := issueOf.insert t i
+      continue
     if tagged.length != issues.length then
       throw s!"issue_id {id}: {issues.length} air.channel.issue(s) for {tagged.length} transfer(s) tagged air.device_issue in one launch instance (D54)"
     for t in tagged, i in issues do
