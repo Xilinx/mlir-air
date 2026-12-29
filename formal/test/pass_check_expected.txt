@@ -6,7 +6,7 @@
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_async_loop.mlir#1 @execute_update: inherited
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_nested_for_in_herd.mlir#0 @async: inherited
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_nested_for_in_herd.mlir#0 @sync: inherited
-(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_run_time_loop.mlir#0 @window: output refused
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_run_time_loop.mlir#0 @window: fragment
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_run_time_loop.mlir#1 @nested: ok
 (-air-dependency where synchronous) -air-dma-to-channel -cse: AIRDmaToChannel/specialized_broadcast_to_channel_4x4.mlir#0: no function
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/broadcast_set_lower_bound.mlir#0 @set_from_column_one: introduced
@@ -122,6 +122,7 @@
 -air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#5 @live_result: ok
 -air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#6 @dead_result: inherited
 -air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#7 @inner_loop_update: ok
+-air-dependency -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_iter_args.mlir#8 @two_carried_offsets: ok
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch.mlir#0 @branch_in_case: inherited
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch.mlir#0 @computed_selectors: inherited
 -air-dependency -air-dma-to-channel: AIRDmaToChannel/dma_to_channel_hoist_index_switch.mlir#0 @pick_buffer: inherited
@@ -212,6 +213,8 @@
 -air-fuse-channels -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unpeel.mlir#7 @two_at_next: ok
 -air-fuse-channels -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unpeel.mlir#8 @two_next: ok
 -air-fuse-channels -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unpeel.mlir#9: unchanged
+-air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_carried_values.mlir#0: unchanged
+-air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_carried_values.mlir#1 @two_results: ok
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_steps.mlir#0 @four_passes: inherited
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_steps.mlir#1 @four_passes_computing: inherited
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_steps.mlir#2 @four_passes_rerun: inherited
@@ -236,6 +239,8 @@
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_l1_alloc.mlir#0 @hoist_l1_alloc: inherited
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_l1_alloc.mlir#1 @alloc_waits_on_first_nest: ok
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_l1_one_buffer.mlir#0 @two_passes_one_buffer: fragment
+-air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_ordered_host.mlir#0 @two_loops: ok
+-air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_ordered_host.mlir#1 @two_loops_unordered: ok
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_program_order.mlir#0 @program_order: ok
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_program_order.mlir#1 @reversed_program_order: ok
 -air-fuse-channels=aggressive-mode=L1 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_program_order.mlir#2 @reversed_three_way: ok
@@ -308,6 +313,7 @@
 -air-hoist-ops-not-using-ping-pong: AIRDependencyScheduleOpt/hoist_non_pingpong_ops.mlir#0 @hoist_ops: fragment
 -air-hoist-ops-not-using-ping-pong: AIRDependencyScheduleOpt/hoist_preserves_disable_ping_pong_attr.mlir#0 @hoist_preserves_disable_ping_pong_attr: fragment
 -air-hoist-ops-not-using-ping-pong: AIRDependencyScheduleOpt/hoist_preserves_loop_annotation.mlir#0 @hoist_preserves_loop_annotation: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @blocking_wait_between: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @carried_integer: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @feed_then_drain: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @feeds_only: fragment
@@ -315,9 +321,14 @@
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @index_between: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @no_token_carried: inherited
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @not_in_order: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @one_core_runs: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @other_trips: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @start_used_in_body: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @store_between: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @transfer_between: fragment
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @two_core_loops: inherited
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @unrolled_core_loop: ok
+-air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @unsigned_trips: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @waits_between: fragment
 -air-interleave-host-trips: AIRInterleaveHostTrips/interleave_host_trips.mlir#0 @yields_given_token: inherited
 -air-isolate-async-dma-loop-nests: AIRDependencyScheduleOpt/hoist_herd_int_iter_arg.mlir#0 @int_iter_arg: ok
@@ -402,6 +413,8 @@
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring.mlir#0 @shared_ring: fragment
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring_diff_channel.mlir#0 @diff_channel: fragment
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring_mixed.mlir#0 @mixed_marked_unmarked: fragment
+-air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_carried_value.mlir#0 @carries_offset: fragment
+-air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_carried_value.mlir#0 @carries_token: fragment
 -air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_disable_opt_out.mlir#0 @no_opt_out_labels: inherited
 -air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_disable_opt_out.mlir#0 @opt_out_on_nested_for_rejects_outer: inherited
 -air-label-scf-for-to-ping-pong: AIRDependencyScheduleOpt/label_ping_pong_disable_opt_out.mlir#0 @opt_out_rejects: inherited
@@ -1149,14 +1162,16 @@
 -transform-interpreter: AIRTransform/RestrictStores/restrict_stores.mlir#3: unchanged
 -transform-interpreter: AIRTransform/RestrictStores/restrict_stores.mlir#4: refused: error: @allocated_destination: 'tensor.empty': 'tensor.empty' is not supported in a function body
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#0 @sequential_loops: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#10: unchanged
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#11: unchanged
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#1: unchanged
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#2 @dma_sources: ok
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#3: unchanged
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#4 @freed_in_loops: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#3 @dma_across_sources: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#4 @two_streams_two_loops: ok
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#5: unchanged
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#6 @alignment: ok
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#6 @freed_in_loops: ok
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#7: unchanged
--transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#8: unchanged
+-transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#8 @alignment: ok
 -transform-interpreter: AIRTransform/ReuseHerdAllocs/reuse_herd_allocs.mlir#9: unchanged
 -transform-interpreter: AIRTransform/ReuseInputAsInit/carried.mlir#0: refused: error: @not_carried: 'tensor.empty': 'tensor.empty' is not supported in a function body
 -transform-interpreter: AIRTransform/ReuseInputAsInit/not_reused.mlir: air-opt failed
