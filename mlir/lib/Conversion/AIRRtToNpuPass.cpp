@@ -7367,11 +7367,23 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       }
       b.setInsertionPointAfter(made.back());
       AIEX::DMAStartTaskOp::create(b, loc, made.front().getResult());
-      // (a loop of one trip -- the launch's, say -- is no loop)
+      // The later segments go right after the dispatch's last DDR transfer is
+      // issued, which needs: no transfer in a loop (a loop of one trip -- the
+      // launch's, say -- is no loop) or under a condition, and no channel with
+      // more transfers than its task queue holds (the host would wait for
+      // room on the way, for a transfer that may need a later segment).
+      const auto &tm = AIE::getTargetModel(tmpl->getParentOfType<AIE::DeviceOp>());
+      int64_t depth = tm.getDmaTaskQueueDepth();
       Operation *lastFeed = nullptr;
-      WalkResult nested = func.walk([&](airrt::DmaMemcpyNdOp dma) {
+      llvm::DenseMap<Attribute, int64_t> perChannel;
+      std::string why;
+      func.walk([&](airrt::DmaMemcpyNdOp dma) {
         for (Operation *p = dma->getParentOp(); p != func;
              p = p->getParentOp()) {
+          if (isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp>(p)) {
+            why = "under a condition";
+            return WalkResult::interrupt();
+          }
           std::optional<int64_t> trips;
           if (auto f = dyn_cast<scf::ForOp>(p))
             trips = air::getStaticScfForTripCountAsInt(f);
@@ -7379,17 +7391,25 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             trips = air::getStaticAffineForTripCountAsInt(f);
           else if (!isa<scf::ParallelOp, affine::AffineParallelOp>(p))
             continue;
-          if (trips != 1)
+          if (trips != 1) {
+            why = "in a loop";
             return WalkResult::interrupt();
+          }
         }
+        if (auto md = dma->getAttr("metadata"))
+          if (depth && ++perChannel[md] > depth) {
+            why = "more on one channel than its task queue holds";
+            return WalkResult::interrupt();
+          }
         lastFeed = dma; // (the walk goes in program order)
         return WalkResult::advance();
       });
-      if (nested.wasInterrupted())
+      if (!why.empty())
         return tmpl->emitOpError(
-            "is a host chain cut into segments in a dispatch whose DDR "
-            "transfers run in a loop; the segments run after the last "
-            "transfer is issued, which a loop does not have");
+                   "is a host chain cut into segments; its later segments run "
+                   "after the dispatch's last DDR transfer is issued, but the "
+                   "dispatch issues its DDR transfers ")
+               << why;
       // (right after it, before the waits that follow it in its block)
       if (!segmented.count(func.getOperation()))
         segmented[func.getOperation()].at = lastFeed;
@@ -7399,9 +7419,34 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // segment of each per step: the chains feed cores that work together (a
     // row of cores waits for the others' operands), so one chain cannot run
     // ahead of the others' segments.
+    // (the steps keep the chains in pace only if their segments are alike:
+    // as many, with the same BDs' lock counts)
+    auto shape = [](AIEX::DMAConfigureTaskOp t) {
+      SmallVector<int64_t> out;
+      t.walk([&](Operation *op) {
+        if (isa<AIE::DMABDOp>(op))
+          out.push_back(-1);
+        else if (auto use = dyn_cast<AIE::UseLockOp>(op))
+          if (auto v = use.getConstantValue(); succeeded(v))
+            out.push_back(*v * 4 + static_cast<int64_t>(use.getAction()));
+      });
+      return out;
+    };
     for (auto &[funcOp, s] : segmented) {
       auto func = cast<func::FuncOp>(funcOp);
       Location loc = func.getLoc();
+      for (auto &c : s.chains) {
+        auto &c0 = s.chains.front();
+        bool alike = c.runs == c0.runs && c.made.size() == c0.made.size();
+        for (size_t k = 0; alike && k < c.made.size(); k++)
+          alike = shape(c.made[k]) == shape(c0.made[k]);
+        if (!alike)
+          return c.made.front()->emitOpError(
+              "is a host chain cut into segments unlike another chain's of "
+              "its dispatch; the segments of the dispatch's chains run in "
+              "steps, one of each, which keeps the cores they feed together "
+              "only for chains in segments alike");
+      }
       OpBuilder q =
           s.at ? OpBuilder(s.at->getBlock(), std::next(Block::iterator(s.at)))
                : OpBuilder::atBlockBegin(&func.getBody().front());

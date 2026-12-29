@@ -215,23 +215,21 @@ module {
 // -----
 
 // A host chain of more BDs than a memtile holds active at once (24): the fills
-// of one layer, a held pair then 24 streamed ones, 26 BDs. It is cut into
-// segments of at most 12 BDs, each a task of its own (index, count, runs per
-// dispatch, chain) that the host runs one after another.
+// of one layer, a held pair then 24 streamed ones, 26 BDs. The memtile's send
+// chain (2 BDs) stays whole; the fills are cut into segments of what it leaves
+// (22 BDs), each a task of its own (index, count, runs per dispatch, chain)
+// that the host runs one after another.
 
 // CHECK-LABEL: aie.device(npu2) @seg_segments
 // CHECK: aie.runtime_sequence @__air_issue_templates()
 // CHECK: aiex.dma_configure_task(%{{.*}}, MM2S, 0) {
 // CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
-// CHECK-COUNT-12: aie.dma_bd
-// CHECK: air.host_chain_segment = array<i64: 0, 3, 1, [[G:[0-9]+]]>
+// CHECK-COUNT-22: aie.dma_bd
+// CHECK: air.host_chain_segment = array<i64: 0, 2, 1, [[G:[0-9]+]]>
 // CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
-// CHECK-COUNT-12: aie.dma_bd
-// CHECK: air.host_chain_segment = array<i64: 1, 3, 1, [[G]]>
-// CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
-// CHECK-COUNT-2: aie.dma_bd
+// CHECK-COUNT-4: aie.dma_bd
 // CHECK-NOT: aie.dma_bd
-// CHECK: air.host_chain_segment = array<i64: 2, 3, 1, [[G]]>
+// CHECK: air.host_chain_segment = array<i64: 1, 2, 1, [[G]]>
 module {
   air.channel @SegIn []
   air.channel @SegMid []
