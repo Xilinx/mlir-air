@@ -5539,11 +5539,14 @@ static Value cloneOneTrip(OpBuilder &b, HostTripNest nest, Value iv,
 static void interleaveHostTrips(ArrayRef<HostTripNest> group);
 
 // For each host transfer in `launch` (a channel op outside its herds), the op
-// of a herd's body holding the core transfer it pairs with: a channel's host
-// transfers in the launch's program order pair with its core transfers in
-// the herd's. The launch itself for a channel with no core transfer in it
-// (its cores not in view: nothing to tell its nests apart by). None for a
-// channel whose host and core transfers differ in number.
+// of a herd's body holding the core transfers it serves (a loop the core
+// runs): the one op holding all of its channel's core transfers; or, the
+// channel's core transfers in several such ops, the one holding the core
+// transfer it pairs with, a channel's host transfers in the launch's program
+// order pairing with its core transfers in the herd's. The launch itself for
+// a channel with no core transfer in it (its cores not in view: nothing to
+// tell its nests apart by). None for a channel in several ops whose host and
+// core transfers differ in number.
 static DenseMap<Operation *, Operation *> corePhases(air::LaunchOp launch) {
   llvm::MapVector<StringRef,
                   std::pair<SmallVector<Operation *>, SmallVector<Operation *>>>
@@ -5561,12 +5564,21 @@ static DenseMap<Operation *, Operation *> corePhases(air::LaunchOp launch) {
         phases[h] = launch.getOperation();
       continue;
     }
+    auto phaseOf = [](Operation *c) {
+      Block &body = c->getParentOfType<air::HerdOp>().getBody().front();
+      return body.findAncestorOpInBlock(*c);
+    };
+    // (a core loop unrolled, for ping-pong say, has more transfers than the
+    // host's loop feeding it)
+    if (llvm::all_equal(llvm::map_range(core, phaseOf))) {
+      for (Operation *h : host)
+        phases[h] = phaseOf(core.front());
+      continue;
+    }
     if (host.size() != core.size())
       continue;
-    for (auto [h, c] : llvm::zip_equal(host, core)) {
-      Block &body = c->getParentOfType<air::HerdOp>().getBody().front();
-      phases[h] = body.findAncestorOpInBlock(*c);
-    }
+    for (auto [h, c] : llvm::zip_equal(host, core))
+      phases[h] = phaseOf(c);
   }
   return phases;
 }

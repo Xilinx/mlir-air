@@ -156,6 +156,14 @@
 // CHECK: air.channel.get{{.*}}@r
 // CHECK: air.segment
 
+// A core loop holding each transfer twice (unrolled, as ping-pong does): its
+// channels' host transfers all serve that loop, and the nests interleave.
+// CHECK-LABEL: func.func @unrolled_core_loop
+// CHECK: scf.for {{.*}} -> (!air.async.token, !air.async.token)
+// CHECK: air.channel.put{{.*}}@w
+// CHECK: air.channel.get{{.*}}@r
+// CHECK: air.segment
+
 // A wait the host blocks on between the nests: the drain is not moved ahead
 // of it.
 // CHECK-LABEL: func.func @blocking_wait_between
@@ -834,6 +842,50 @@ module {
             %g = air.channel.get async [%a] @w[%x, %y] (%b[] [] []) : (memref<64xbf16, 2 : i32>)
             %p = air.channel.put async [%g] @r[%x, %y] (%b[] [] []) : (memref<64xbf16, 2 : i32>)
             scf.yield %p : !air.async.token
+          }
+        }
+      }
+    }
+    return
+  }
+
+  func.func @unrolled_core_loop(%arg0: memref<*xbf16>, %arg1: memref<*xbf16>) {
+    %one = arith.constant 1 : index
+    %l = air.launch async (%lx, %ly) in (%sx=%one, %sy=%one) args(%A=%arg0, %C=%arg1) : memref<*xbf16>, memref<*xbf16> attributes {air.preserve_shim_dma_order} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c64 = arith.constant 64 : index
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c4_i32 = arith.constant 4 : i32
+      %z0 = air.wait_all async
+      %f1 = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %z0) -> (!air.async.token) : i32 {
+        %o = arith.index_cast %i : i32 to index
+        %t = air.channel.put async [%a] @w[%c0, %c0] (%A[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        scf.yield %t : !air.async.token
+      }
+      %z1 = air.wait_all async
+      %d1 = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a = %z1) -> (!air.async.token) : i32 {
+        %o = arith.index_cast %i : i32 to index
+        %t = air.channel.get async [%a] @r[%c0, %c0] (%C[%o] [%c64] [%c1]) : (memref<*xbf16>)
+        scf.yield %t : !air.async.token
+      }
+      %s = air.segment @seg async {
+        %c1_s = arith.constant 1 : index
+        %h = air.herd @herd async tile (%x, %y) in (%hx=%c1_s, %hy=%c1_s) {
+          %c0_h = arith.constant 0 : index
+          %c1_h = arith.constant 1 : index
+          %c4_h = arith.constant 2 : index
+          %tb, %b = air.execute -> (memref<64xbf16, 2 : i32>) {
+            %m = memref.alloc() : memref<64xbf16, 2 : i32>
+            air.execute_terminator %m : memref<64xbf16, 2 : i32>
+          }
+          %p1 = scf.for %i = %c0_h to %c4_h step %c1_h iter_args(%a = %tb) -> (!air.async.token) {
+            %g = air.channel.get async [%a] @w[%x, %y] (%b[] [] []) : (memref<64xbf16, 2 : i32>)
+            %p = air.channel.put async [%g] @r[%x, %y] (%b[] [] []) : (memref<64xbf16, 2 : i32>)
+            %g2 = air.channel.get async [%p] @w[%x, %y] (%b[] [] []) : (memref<64xbf16, 2 : i32>)
+            %p2 = air.channel.put async [%g2] @r[%x, %y] (%b[] [] []) : (memref<64xbf16, 2 : i32>)
+            scf.yield %p2 : !air.async.token
           }
         }
       }
