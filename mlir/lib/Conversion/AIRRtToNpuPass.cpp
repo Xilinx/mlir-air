@@ -1449,6 +1449,10 @@ static constexpr llvm::StringLiteral kCarriedLastAttr = "air.carried_last";
 // On a loop buildCarriedTasks made: where its carried tasks start among its
 // iter_args (after the loop's own).
 static constexpr llvm::StringLiteral kCarriedFirstAttr = "air.carried_first";
+// On the wait that releases the previous trip's transfers of a queue chain (see
+// markCarriedTransfersOf): its releases may go as early as the trip's first
+// wait on its own transfers (hoistEarlyReleases).
+static constexpr llvm::StringLiteral kPrevTripWaitAttr = "air.prev_trip_wait";
 
 // Whether `v` is a task a loop carries: an iter_arg or a result of a loop
 // buildCarriedTasks made.
@@ -4666,6 +4670,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (clOutputElf)
       versionLoopSelectedBDs(module);
 
+    if (failed(dropCarriedReleasesOfReleasedTasks(module)))
+      return signalPassFailure();
+    hoistEarlyReleases(module);
+
     // Strip the internal per-op wave index now that all per-wave ordering
     // (paced segmentation, RTP/set_lock hoist, output-S2MM hoist) has consumed
     // it, so it does not leak into the emitted IR.
@@ -4674,6 +4682,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         o->removeAttr(air::attrs::LaunchWave);
       o->removeAttr(kHerdFreeAttr);
       o->removeAttr(kCarriedDrainsAttr);
+      o->removeAttr(kPrevTripWaitAttr);
       o->removeAttr(kCarriedFirstAttr);
     });
     // Strip the internal multi-iteration launch markers -- all their consumers
@@ -8417,6 +8426,93 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     }
   }
 
+  // A carried task that its own trip awaits or frees after all (a paced feed
+  // the conversion's later scheduling awaits in its trip) is released there:
+  // its release by the next trip, and after the loop, would be a second one.
+  LogicalResult dropCarriedReleasesOfReleasedTasks(ModuleOp module) {
+    SmallVector<scf::ForOp> loops;
+    module.walk([&](scf::ForOp loop) {
+      if (loop->hasAttr(kCarriedFirstAttr))
+        loops.push_back(loop);
+    });
+    for (scf::ForOp loop : loops) {
+      auto first = loop->getAttrOfType<IntegerAttr>(kCarriedFirstAttr);
+      Block *body = loop.getBody();
+      auto yield = cast<scf::YieldOp>(body->getTerminator());
+      for (unsigned k = first.getInt(); k < loop.getNumResults(); ++k) {
+        Value task = yield.getOperand(k);
+        bool releasedInTrip = false, conditional = false;
+        for (Operation *u : task.getUsers())
+          if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u)) {
+            releasedInTrip = true;
+            conditional |= u->getBlock() != body;
+          }
+        if (!releasedInTrip)
+          continue;
+        // Released on some paths of its trip only: neither keeping nor
+        // dropping the carried release is right on every path.
+        if (conditional)
+          return loop.emitOpError("carries a task its own trip releases "
+                                  "only conditionally, which is not "
+                                  "supported");
+        for (Value v : {Value(loop.getRegionIterArgs()[k]), loop.getResult(k)})
+          for (Operation *u : llvm::make_early_inc_range(v.getUsers()))
+            if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u))
+              u->erase();
+      }
+    }
+    return success();
+  }
+
+  // A trip's releases of the previous trip's tasks, from a wait
+  // air-defer-host-loop-waits made, move up to just before the trip's first
+  // wait on its own transfers (with the frees that follow their awaits): the
+  // previous trip's transfers never wait for this trip's work, and released
+  // early their descriptors are free for the trip's later transfers.
+  void hoistEarlyReleases(ModuleOp module) {
+    SmallVector<Block *> blocks;
+    module.walk([&](scf::ForOp loop) {
+      if (llvm::any_of(*loop.getBody(), [](Operation &o) {
+            return o.hasAttr(kPrevTripWaitAttr);
+          }))
+        blocks.push_back(loop.getBody());
+    });
+    for (Block *blk : blocks) {
+      SmallVector<Operation *> early;
+      llvm::SmallPtrSet<Value, 16> tasks;
+      for (Operation &o : *blk)
+        if (o.hasAttr(kPrevTripWaitAttr)) {
+          early.push_back(&o);
+          if (auto a = dyn_cast<AIEX::DMAAwaitTaskOp>(&o))
+            tasks.insert(a.getTask());
+        }
+      // the frees releaseAwaitedTasks put after those awaits
+      for (Operation &o : *blk)
+        if (auto f = dyn_cast<AIEX::DMAFreeTaskOp>(&o))
+          if (tasks.contains(f.getTask()) && !f->hasAttr(kPrevTripWaitAttr))
+            early.push_back(&o);
+      llvm::sort(early, [](Operation *a, Operation *b) {
+        return a->isBeforeInBlock(b);
+      });
+      Operation *first = nullptr;
+      for (Operation &o : *blk)
+        if (auto a = dyn_cast<AIEX::DMAAwaitTaskOp>(&o);
+            a && !llvm::is_contained(early, &o)) {
+          first = &o;
+          break;
+        }
+      if (early.empty())
+        continue;
+      // just before the trip's first wait on its own transfers: after the
+      // trip has issued what it can (an earlier release would hold it back
+      // behind the previous trip's last outputs), before it waits
+      if (!first)
+        first = blk->getTerminator();
+      for (Operation *o : early)
+        o->moveBefore(first);
+    }
+  }
+
   // A runtime loop that waits on a transfer of its previous trip names it
   // through an !airrt.event iter_arg, and on its last trip's through a result.
   // Lowered, the transfer is a DMA task the next trip has to hold on to. Here,
@@ -8468,6 +8564,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     auto yield = cast<scf::YieldOp>(body->getTerminator());
     unsigned n = loop.getNumRegionIterArgs();
     SmallVector<llvm::SetVector<Operation *>> carried(n);
+    // per queue chain, the wait that releases the previous trip's tasks
+    SmallVector<Operation *> chainWaits(n, nullptr);
     bool any = false;
     for (unsigned i = 0; i < n; ++i) {
       Value arg = loop.getRegionIterArgs()[i];
@@ -8500,8 +8598,56 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           for (Value v : w->getOperands())
             (void)transfersOf(v, body, waitedInTrip);
       transfers.set_subtract(waitedInTrip);
-      if (folds || transfers.empty())
+      if (transfers.empty())
         continue;
+      if (folds) {
+        llvm::SetVector<Operation *> init;
+        (void)transfersOf(loop.getInitArgs()[i], nullptr, init);
+        if (!init.empty())
+          return loop.emitOpError("carries a transfer across trips from "
+                                  "before the loop, which is not supported");
+        // A queue chain: each trip's transfers on one shim channel join the
+        // previous trip's (air-defer-host-loop-waits chains a host loop's
+        // transfers per queue). The channel runs its tasks in the order
+        // they are issued, which is the order the chain asks for, so a trip
+        // issues without waiting; it releases the previous trip's tasks
+        // instead. Anything else folded into the next trip's event (the
+        // usual token over the whole trip) waits at the trip's end, as
+        // before.
+        if (llvm::any_of(arg.getUsers(),
+                         [&](Operation *u) {
+                           return !isa<airrt::WaitAllOp>(u) ||
+                                  u->getBlock() != body ||
+                                  u->getNumResults() != 1;
+                         }) ||
+            !own)
+          continue;
+        auto channelOf = [](Operation *dma) {
+          auto md = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
+          return md ? md.getValue() : StringRef();
+        };
+        StringRef ch = channelOf(transfers.front());
+        if (ch.empty() || llvm::any_of(transfers, [&](Operation *t) {
+              return channelOf(t) != ch;
+            }))
+          continue;
+        for (Operation *u : llvm::make_early_inc_range(arg.getUsers())) {
+          SmallVector<Value> rest;
+          for (Value v : u->getOperands())
+            if (v != arg)
+              rest.push_back(v);
+          u->setOperands(rest);
+        }
+        // At the trip's end for now: a release among the trip's feeds would
+        // fence the bursts the scheduling weaves across channels.
+        // hoistEarlyReleases moves it up once the trip's waits are placed.
+        OpBuilder wb(yield);
+        chainWaits[i] = airrt::WaitAllOp::create(wb, loop.getLoc(), TypeRange{},
+                                                 ValueRange{});
+        carried[i] = std::move(transfers);
+        any = true;
+        continue;
+      }
       for (Operation *u : arg.getUsers())
         if (!isa<airrt::WaitAllOp>(u) || u->getBlock() != body ||
             u->getNumResults())
@@ -8567,6 +8713,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       llvm::append_range(all, ks);
       w->setAttr(attr, b.getDenseI32ArrayAttr(all));
     };
+    for (unsigned i = 0; i < n; ++i)
+      if (chainWaits[i]) {
+        mark(chainWaits[i], kCarriedWaitAttr, slotsOf(i));
+        chainWaits[i]->setAttr(kPrevTripWaitAttr, b.getUnitAttr());
+      }
     // the waits in the body: the previous trip's transfers
     for (unsigned i = 0; i < n; ++i) {
       if (!isCarrying(i))
@@ -8712,8 +8863,15 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             ob.clone(o, map);
             continue;
           }
-          if (!prev.empty())
-            release(ob, ks.asArrayRef(), prev, done);
+          if (prev.empty())
+            continue;
+          Block *blk = ob.getInsertionBlock();
+          Operation *before = blk->empty() ? nullptr : &blk->back();
+          release(ob, ks.asArrayRef(), prev, done);
+          if (o.hasAttr(kPrevTripWaitAttr))
+            for (Operation *r = before ? before->getNextNode() : &blk->front();
+                 r; r = r->getNextNode())
+              r->setAttr(kPrevTripWaitAttr, ob.getUnitAttr());
         }
       };
       auto yieldOf = [&](IRMapping &map) {
