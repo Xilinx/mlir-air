@@ -31,7 +31,86 @@ vision tower is out of scope.
   it: the host keeps the KV caches and the indexer's pools, the conv caches
   and the Gated DeltaNet states stay on the device across tokens.
 
-## Architecture
+## Run
+
+### Prerequisites
+
+The mlir-air Python environment with an NPU2 (XRT), Peano, and
+`requirements.txt`. The bundle and the n-gram table come from the Hub at the
+pinned revision, or from `QWEN4_FLM_DIR` (a directory holding both). The
+n-gram table is read per token: keep it on a local disk.
+
+### Commands
+
+```
+make compile                   # the decode and LM head ELFs
+make compile-fused-prefill     # the fused prefill device (FUSED_DIR)
+make run                       # PROMPT prefilled, GEN tokens, against the reference
+make profile                   # TTFT and decode tok/s of PROMPT, no reference
+make profile-decode            # decode tok/s at each of CONTEXTS
+make profile-prefill CTX=1024  # TTFT of a CTX-token prompt
+make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
+make tasks TASKS=gsm8k         # GSM8K on the NPU and on HF BF16
+```
+
+## Verification
+
+The CPU reference (`reference.py`, FastFlowLM's forward in float32) matches
+HF transformers' Qwen4-MoE layers fed the same weights (`check_vs_hf.py`,
+cosine 1.0000000). This model's hidden states are chaotic under bf16
+rounding (rounding only the GEMM inputs drops the per-layer cosine to 0.5 -
+0.7 at some positions), so the decode's accuracy is measured as
+teacher-forced KL divergence of its logits from the float32 reference over
+three texts (605 positions): 0.0142 mean, 0.0035 median, top-1 agreement
+96.4%, against 0.0072 / 0.0015 / 95.9% for the reference with every GEMM
+input rounded to bf16. The prefill's, on the same texts, is within 0.0105 -
+0.0142 mean KL and 95.0 - 96.5% top-1 (`make run` checks the prefill's KV
+cache and Gated DeltaNet states against the reference); that range is the
+spread of the measurement itself (perturbing every mixer output by 1e-6
+relative moves it that much).
+
+`make verify` runs every kernel test (`kernel_tests/`, `make kernels`), the
+HC core's stage against the array (`hc_stage.py`), one wave against the
+reference at a short context (`--waves 1 --verify`: every layer's four
+streams and the greedy tokens), one wave past the indexer's dense range
+(`sparse_wave.py`: a 4100-token prompt; closer to the reference with the
+indexer than to one with dense attention, and a control with the pools
+shuffled), the 40 layers end to end (`make run`), and `check_vs_hf.py`.
+
+A greedy token that differs from the reference's passes as a near-tie when
+the reference leads with its own by at most 1.18 logits (`NEAR_TIE` in the
+driver); the driver prints the lead either way. The bound is the largest
+lead at which the reference itself, with every GEMM input rounded to bf16,
+picks a different token: over the three accuracy texts (605 positions) it
+does so at 25, with leads from 0.006 to 1.18 logits, median 0.21. The
+40-layer run needs more than the median: at the default prompt's sixth
+token the reference prefers ' France' (0.22) to ' Germany' (0.13), a lead
+of 0.58 logits, and the NPU picks ' Germany', while its KL divergence to
+the reference over wikitext-2 (`make accuracy`) stays within the noise of
+the published numbers. The one-wave check needs it at its default prompt
+too: at position 8, layer 3's 8th and 9th experts differ by 0.4% in the
+reference's routing probabilities, and the decode's attention output
+(cosine 0.99985 to the reference's, from the array's bf16 projections)
+swaps them, as does the reference with that attention output substituted;
+the four layers then pick a token the reference trails by 0.064 logits.
+
+`make accuracy` measures teacher-forced PPL and KL divergence on wikitext-2
+against the bf16 checkpoint (`ACC_REF=bf16`) or against transformers' model
+with the bundle's own weights (`ACC_REF=dequant`), through the decode or the
+prefill (`ACC_PATH`); `make tasks` scores GSM8K and MMLU on the NPU and on
+the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
+`run_npu2_tasks.lit`). Both are informational; `make verify` is the gate.
+
+## Performance
+
+Decode and prefill are measured nightly on the
+[LLMs on NPU page](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks)
+([prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms)).
+Locally: `make profile` (TTFT and decode tok/s of `PROMPT`), `make
+profile-decode` (decode at each of `CONTEXTS`) and `make profile-prefill
+CTX=1024` (TTFT of a `CTX`-token prompt).
+
+## Model config
 
 | | |
 |---|---|
@@ -98,89 +177,7 @@ four 128-row chunks per dispatch.
   the routed experts' host work; the n-gram block's products on a side
   thread.
 
-## Correctness
-
-The CPU reference (`reference.py`, FastFlowLM's forward in float32) matches
-HF transformers' Qwen4-MoE layers fed the same weights (`check_vs_hf.py`,
-cosine 1.0000000). This model's hidden states are chaotic under bf16
-rounding (rounding only the GEMM inputs drops the per-layer cosine to 0.5 -
-0.7 at some positions), so the decode's accuracy is measured as
-teacher-forced KL divergence of its logits from the float32 reference over
-three texts (605 positions): 0.0142 mean, 0.0035 median, top-1 agreement
-96.4%, against 0.0072 / 0.0015 / 95.9% for the reference with every GEMM
-input rounded to bf16. The prefill's, on the same texts, is within 0.0105 -
-0.0142 mean KL and 95.0 - 96.5% top-1 (`make run` checks the prefill's KV
-cache and Gated DeltaNet states against the reference); that range is the
-spread of the measurement itself (perturbing every mixer output by 1e-6
-relative moves it that much).
-
-## Results
-
-40 layers on a Strix Halo (NPU2), 5 s between requests (the first dispatch
-after about 10 s of idle costs another ~130 ms on both):
-
-| | this example | FastFlowLM v1.0.15, same node |
-|---|---|---|
-| decode at a 2K / 8K / 32K context, host included | 68.3 / 69.3 / 69.7 ms per token | 66.8 - 67.1 / 67.9 - 68.8 / 69.3 - 70.5 ms per token |
-| prefill, 1177 tokens | 1.77 - 1.79 s | 2.05 - 2.08 s |
-| prefill, 2082 tokens | 3.02 - 3.10 s | 3.37 - 3.38 s |
-| TTFT, 276 tokens (warm) | 0.66 - 0.68 s | 0.97 - 1.0 s |
-
-## Prerequisites
-
-The mlir-air Python environment with an NPU2 (XRT), Peano, and
-`requirements.txt`. The bundle and the n-gram table come from the Hub at the
-pinned revision, or from `QWEN4_FLM_DIR` (a directory holding both). The
-n-gram table is read per token: keep it on a local disk.
-
-## Build and run
-
-```
-make compile                   # the decode and LM head ELFs
-make compile-fused-prefill     # the fused prefill device (FUSED_DIR)
-make run                       # PROMPT prefilled, GEN tokens, against the reference
-make profile                   # TTFT and decode tok/s of PROMPT, no reference
-make profile-decode            # decode tok/s at each of CONTEXTS
-make profile-prefill CTX=1024  # TTFT of a CTX-token prompt
-make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
-make tasks TASKS=gsm8k         # GSM8K on the NPU and on HF BF16
-```
-
-## Tests
-
-`make verify` runs every kernel test (`kernel_tests/`, `make kernels`), the
-HC core's stage against the array (`hc_stage.py`), one wave against the
-reference at a short context (`--waves 1 --verify`: every layer's four
-streams and the greedy tokens), one wave past the indexer's dense range
-(`sparse_wave.py`: a 4100-token prompt; closer to the reference with the
-indexer than to one with dense attention, and a control with the pools
-shuffled), the 40 layers end to end (`make run`), and `check_vs_hf.py`.
-
-A greedy token that differs from the reference's passes as a near-tie when
-the reference leads with its own by at most 1.18 logits (`NEAR_TIE` in the
-driver); the driver prints the lead either way. The bound is the largest
-lead at which the reference itself, with every GEMM input rounded to bf16,
-picks a different token: over the three accuracy texts (605 positions) it
-does so at 25, with leads from 0.006 to 1.18 logits, median 0.21. The
-40-layer run needs more than the median: at the default prompt's sixth
-token the reference prefers ' France' (0.22) to ' Germany' (0.13), a lead
-of 0.58 logits, and the NPU picks ' Germany', while its KL divergence to
-the reference over wikitext-2 (`make accuracy`) stays within the noise of
-the published numbers. The one-wave check needs it at its default prompt
-too: at position 8, layer 3's 8th and 9th experts differ by 0.4% in the
-reference's routing probabilities, and the decode's attention output
-(cosine 0.99985 to the reference's, from the array's bf16 projections)
-swaps them, as does the reference with that attention output substituted;
-the four layers then pick a token the reference trails by 0.064 logits.
-
-`make accuracy` measures teacher-forced PPL and KL divergence on wikitext-2
-against the bf16 checkpoint (`ACC_REF=bf16`) or against transformers' model
-with the bundle's own weights (`ACC_REF=dequant`), through the decode or the
-prefill (`ACC_PATH`); `make tasks` scores GSM8K and MMLU on the NPU and on
-the bf16 checkpoint (`run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit`,
-`run_npu2_tasks.lit`). Both are informational; `make verify` is the gate.
-
-## Files
+### Files
 
 | | |
 |---|---|

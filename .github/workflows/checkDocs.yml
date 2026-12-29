@@ -16,6 +16,8 @@ on:
       - "programming_guide/**"
       - "mkdocs.yml"
       - "utils/mkdocs_programming_guide.py"
+      - "utils/check_example_readmes.py"
+      - "programming_examples/**/README.md"
       - ".github/workflows/checkDocs.yml"
   workflow_dispatch:
 
@@ -29,6 +31,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Check example READMEs
+        run: python3 utils/check_example_readmes.py
 
       - name: Install MkDocs
         run: pip install -r docs/requirements-mkdocs.txt

@@ -25,69 +25,9 @@ so nothing here may be driven off a modulo.
 - **Host orchestration** (`lfm2_1_2b_q4nx_inference.py`) — embedding, final
   RMSNorm, sampler, chat template, EOS and streaming between tokens.
 
-## Architecture
+## Run
 
-```
-                        ATTENTION (6)              SHORTCONV (10)
-                    ---------------------    --------------------------
-  RMSNorm(operator_norm) for both
-                        Q/K/V proj               in_proj -> [B | C | x]
-                        QK-norm (per head)       h = B * x
-                        RoPE (theta 1e6)         h = causal_dwconv(h, 3 taps)
-                        FlashAttention           y = C * h
-                    ------------- both then: -------------
-        out_proj -> +residual -> RMSNorm(ffn_norm) -> SwiGLU FFN -> +residual
-```
-
-`out_proj` is 2048×2048 for **both** block types, which is why one `o_ffn` ELF
-serves both: the ShortConv result lands where attention output would.
-
-### The prefill hands the decode TWO regions
-
-A pure transformer passes one thing across the prefill/decode boundary: a KV
-cache. LFM2 passes two, because half its layers have no KV at all.
-
-```
-  arg4 = [ 16 KV-cache slabs | 16 ShortConv-state slabs ]
-```
-
-- attention layers seed a **region-major K/V** slab;
-- ShortConv layers seed a **carried state**: the last `conv_L_cache - 1` rows of
-  the *pre-convolution* gated signal `h`. Causality here is a left **pad**, not
-  a mask, so that state *is* the pad the next token's convolution consumes.
-
-Every layer gets a slot in both regions even though it uses exactly one. That is
-deliberate: it keeps the decode's per-layer address a plain `iv * SLAB` and
-costs a few hundred KB, where the alternative is an irregular per-layer offset
-table threaded through every DMA in the launch.
-
-## Performance (NPU2, AMD Strix, 16 layers, warm)
-
-- **Prefill TTFT** @ 2048 ≈ **1.42 s** warm (`make profile`; the cold number
-  includes the one-time host weight load and Q4_0 quantization and is not the
-  steady-state figure).
-- **Decode**: **53.2 tok/s** end to end (`make profile`, 200 tokens) — the whole
-  model in ONE dispatch, streaming 0.755 GB of weights per token.
-- Decode-only, synthetic weights, 64 iters: 18.1 ms/token at ATTN_MAXL 2048
-  (55.2 tok/s) and 15.6 ms at 16. Context is nearly free here: 2032 extra tokens
-  of KV cost 2.5 ms, i.e. **0.12 ms per 1k**.
-
-Measure them yourself with `make profile` (end to end) and
-`make decode-gate` (decode only). Check `uptime` first — a busy box has produced
-phantom regressions here before.
-
-## Why Q4_0 from the fp checkpoint
-
-The device kernels are built `-DQ4_0`: symmetric signed int4, `w = q * scale`,
-per 32-element group along the reduction dim, with no offset term. There is no
-pre-quantized LFM2 bundle, and re-quantizing an *affine* 4-bit bundle into a
-symmetric grid would quantize twice and lose more than starting from full
-precision. So the weights are quantized once, from the bf16 checkpoint —
-simpler and strictly more accurate. Round-trip cosine is **0.9953**
-(`make gate`); that is the correct bar for Q4_0, not the ~0.997 an affine Q4_1
-codec reaches.
-
-## Prerequisites
+### Prerequisites
 
 ```bash
 source utils/env_setup.sh
@@ -95,7 +35,7 @@ pip install -r requirements.txt        # huggingface_hub, safetensors, transform
 export HF_TOKEN=...                    # checkpoint + tokenizer download
 ```
 
-## Quick Start
+### Commands
 
 ```bash
 # Build 1 — The fused prefill (no weights/NPU needed). `make compile-prefill`
@@ -121,14 +61,14 @@ make verify
 make verify-paris
 ```
 
-## Correctness
+## Verification
 
-| gate | what it covers | result |
+| gate | what it covers | pass condition |
 |---|---|---|
-| `make gate` | Q4_0 round-trip on a real tensor | cosine **0.9953** |
-| `make verify-paris` | prefill only: weights, schedule, every GEMM's operand order | first token **' Paris'** |
+| `python3 lfm2_1_2b_q4nx_weights.py --gate` | Q4_0 round-trip on a real tensor | cosine > 0.99 (Q4_0 reaches 0.9953) |
+| `make verify-paris` | prefill only: weights, schedule, every GEMM's operand order | first token ' Paris' |
 | `make decode-gate` | decode only, both layer types interleaved, no prefill | see below |
-| `make verify` | **end to end**, top-k token-set inclusion vs HF bf16 | **PASS**, 2 prompts × 32 tokens, k=5 |
+| `make verify` | **end to end**, top-k token-set inclusion vs HF bf16 | 2 prompts × 32 tokens, k=5 |
 
 `make verify` is the gate that matters, and the one CI runs. The other three
 exist to localise a failure: they split "the weights are wrong" from "the decode
@@ -151,7 +91,68 @@ state per layer. Two things about it are worth knowing before reading a number:
   depth-independent by construction: it bounds what one *model layer* adds, not
   the total.
 
-## How it works
+## Performance
+
+Decode and prefill are measured nightly on the
+[LLMs on NPU page](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks)
+([prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms)).
+Locally: `make profile` (TTFT and decode tok/s end to end) and
+`make profile-prefill CTX=2048` (warm prefill TTFT).
+
+## Model config
+
+16 layers (6 attention + 10 ShortConv), emb 2048, 32 heads / 8 KV heads,
+head_dim 64, hidden 8192, conv_dim 2048, 3 conv taps, vocab 65536, QK-norm.
+
+```
+                        ATTENTION (6)              SHORTCONV (10)
+                    ---------------------    --------------------------
+  RMSNorm(operator_norm) for both
+                        Q/K/V proj               in_proj -> [B | C | x]
+                        QK-norm (per head)       h = B * x
+                        RoPE (theta 1e6)         h = causal_dwconv(h, 3 taps)
+                        FlashAttention           y = C * h
+                    ------------- both then: -------------
+        out_proj -> +residual -> RMSNorm(ffn_norm) -> SwiGLU FFN -> +residual
+```
+
+`out_proj` is 2048×2048 for **both** block types, which is why one `o_ffn` ELF
+serves both: the ShortConv result lands where attention output would. The
+decode streams 0.755 GB of Q4_0 weights per token.
+
+## Design
+
+### The prefill hands the decode TWO regions
+
+A pure transformer passes one thing across the prefill/decode boundary: a KV
+cache. LFM2 passes two, because half its layers have no KV at all.
+
+```
+  arg4 = [ 16 KV-cache slabs | 16 ShortConv-state slabs ]
+```
+
+- attention layers seed a **region-major K/V** slab;
+- ShortConv layers seed a **carried state**: the last `conv_L_cache - 1` rows of
+  the *pre-convolution* gated signal `h`. Causality here is a left **pad**, not
+  a mask, so that state *is* the pad the next token's convolution consumes.
+
+Every layer gets a slot in both regions even though it uses exactly one. That is
+deliberate: it keeps the decode's per-layer address a plain `iv * SLAB` and
+costs a few hundred KB, where the alternative is an irregular per-layer offset
+table threaded through every DMA in the launch.
+
+### Why Q4_0 from the fp checkpoint
+
+The device kernels are built `-DQ4_0`: symmetric signed int4, `w = q * scale`,
+per 32-element group along the reduction dim, with no offset term. There is no
+pre-quantized LFM2 bundle, and re-quantizing an *affine* 4-bit bundle into a
+symmetric grid would quantize twice and lose more than starting from full
+precision. So the weights are quantized once, from the bf16 checkpoint —
+simpler and strictly more accurate. Round-trip cosine is **0.9953**
+(`python3 lfm2_1_2b_q4nx_weights.py --gate`); that is the correct bar for Q4_0, not the ~0.997 an affine Q4_1
+codec reaches.
+
+### Context length
 
 The decode is ONE xclbin whose per-token context length `L` is set by patching a
 few instruction words on the host (`decode_insts_gen.py`). Two same-`ATTN_MAXL`
@@ -167,7 +168,7 @@ single template is correct at every context length.
 > the template's own compiled signature and refuses, but `make clean` after a
 > bisect is the habit to keep.
 
-## Key Files
+### Key files
 
 | file | role |
 |---|---|

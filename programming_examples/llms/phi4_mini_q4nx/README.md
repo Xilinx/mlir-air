@@ -11,9 +11,8 @@ included, over a device-resident KV cache — the same mapping FastFlowLM uses.
 
 - **Prefill** (`phi4_mini_q4nx_prefill.py`) — each layer one bfp16 kernel on the NPU
   (RMSNorm + QKV + partial RoPE, causal-GQA flash attention, O + FFN) with resident
-  weight BOs; on-device 13-partition LM-head GEMV. ~0.63 s at 2048 tokens
-  (`make profile-prefill`). Its per-layer roped-K / raw-V seed the decode's device
-  KV cache, so a long prompt is not replayed token-wise.
+  weight BOs; on-device 13-partition LM-head GEMV. Its per-layer roped-K / raw-V
+  seed the decode's device KV cache, so a long prompt is not replayed token-wise.
 - **Autoregressive decode** (`q4nx_decode_phi4.py`) — one dispatch per token
   through the [`fused_decode`](../../fused_decode) superkernel at
   `MODEL_TYPE=PHI4_4B`: proj → RoPE → flash attention over the on-device KV → O →
@@ -25,7 +24,61 @@ NPU weights are FastFlowLM's `model.q4nx` packing
 `microsoft/Phi-4-mini-instruct`, which is ungated and is the same repo
 FastFlowLM's own reference generator uses (`models_simple/verify_phi4.py`).
 
-## Model Config
+## Run
+
+```bash
+make compile          # fused prefill (one-time; no weights; per-op: compile-prefill)
+make compile-decode   # fused decode templates into this dir (no weights)
+make run              # prefill + 32 layers/LM head on-device, one dispatch per token
+make chat             # interactive chat REPL (streaming)
+make verify           # top-k token-set gate: NPU q4nx vs HF bf16
+```
+
+## Verification
+
+`make verify` is the shared top-k token-set inclusion gate (k=5, first divergence
+over 32 greedy tokens, 2 prompts) of the NPU q4nx run against the HF bf16
+reference; `make verify-full` runs all 8 prompts.
+
+### Two LM-head precisions
+
+The prefill and the decode do **not** use the same LM head, and for Phi-4 it is
+visible in the gate:
+
+- **Prefill** builds its LM head from `w.lm_head`, which for a tied model is the
+  **bf16 embedding**, and runs it as an on-device 13-partition GEMV.
+- **Decode** streams the LM head from the **4-bit q4k cascade** (FLM's design;
+  their `decoding_layer.cpp` allocates it at 5 bits/element).
+
+Prompts replayed token-by-token through the decode can miss the gate where
+prompts routed through the prefill pass, because the 4-bit head reorders Phi-4's
+flat first-token distributions. Llama-3.2-3B has the same two-headed design and
+does not show it -- its margins are wider.
+
+`make verify` prefills every prompt. `make verify-replay` runs the same gate
+with the prompt replayed through the decode, so it scores the 4-bit head; expect
+it to miss on Phi-4. Both print the path they ran (`[verify] path: ...`).
+
+### Weight fidelity (Q4NX dequant vs HF bf16, layer 0)
+
+`python3 phi4_mini_q4nx_weights.py` — measured:
+
+| proj | q | k | v | o | up | gate | down |
+|---|---|---|---|---|---|---|---|
+| cosine | 0.99709 | 0.99670 | 0.99699 | 0.99761 | 0.99826 | 0.99821 | 0.99810 |
+
+Worst 0.99670. `cosine(bundle lm_head, embed_tokens) = 0.99958` confirms the LM
+head really is tied, so the lossless bf16 embedding is used for it rather than
+the bundle's separate quantized copy.
+
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` measures decode and `make profile-fused-prefill` the prefill.
+
+## Model config
 
 32 layers, emb_dim=3072, n_heads=24, head_dim=128, n_kv_heads=8 (GQA group=3),
 q_dim=3072, kv_dim=1024, hidden_dim=8192, vocab_size=200064, rope_theta=10000,
@@ -43,7 +96,7 @@ into `ROPE_DIM`; `apply_rope` rotates `ROPE_DIM` (halves `ROPE_DIM/2` apart) and
 copies the tail, and the cos/sin LUT shrinks to 96 wide so the kernel reads sin
 at `rope_w + ROPE_DIM/2`. `ROPE_DIM == DH` for every other model, and the
 resulting `rope.o` is **byte-identical** for llama-1B/3B, gemma3-4b and
-qwen2.5-3b — verified by md5 against a pre-change build.
+qwen2.5-3b to one built without `PARTIAL_ROPE_DIM`.
 
 **LongRoPE.** The bundle carries `rope.short/long.weight[48]` factor tables
 (48 = 96/2 frequencies). `short_factor` is all 1.0, so within
@@ -56,51 +109,12 @@ shipped 2048 template therefore never leaves the short regime.
 `self_attn.qkv_proj` [5120,3072] and `mlp.gate_up_proj` [16384,3072], and the
 GGUF is fused the same way — but FastFlowLM's converter *writes the q4nx bundle
 already split* into q/k/v and gate/up, so the loader needs no unfusing. Only the
-cosine check below splits the HF side to compare like with like; that it lands at
+weight-fidelity cosine check splits the HF side to compare like with like; that it lands at
 0.997 confirms the converter's `[q,k,v]` / `[gate,up]` row order.
 
-## Weight fidelity (Q4NX dequant vs HF bf16, layer 0)
+## Design
 
-`python3 phi4_mini_q4nx_weights.py` — measured:
-
-| proj | q | k | v | o | up | gate | down |
-|---|---|---|---|---|---|---|---|
-| cosine | 0.99709 | 0.99670 | 0.99699 | 0.99761 | 0.99826 | 0.99821 | 0.99810 |
-
-Worst 0.99670. `cosine(bundle lm_head, embed_tokens) = 0.99958` confirms the LM
-head really is tied, so the lossless bf16 embedding is used for it rather than
-the bundle's separate quantized copy.
-
-## Quick start
-
-```bash
-make compile          # fused prefill (one-time; no weights; per-op: compile-prefill)
-make compile-decode   # fused decode templates into this dir (~15 min; no weights)
-make run              # prefill + 32 layers/LM head on-device, one dispatch per token
-make chat             # interactive chat REPL (streaming)
-make verify           # top-k token-set gate: NPU q4nx vs HF bf16
-```
-
-## Two LM-head precisions (read this)
-
-The prefill and the decode do **not** use the same LM head, and for Phi-4 it is
-visible in the gate:
-
-- **Prefill** builds its LM head from `w.lm_head`, which for a tied model is the
-  **bf16 embedding**, and runs it as an on-device 13-partition GEMV.
-- **Decode** streams the LM head from the **4-bit q4k cascade** (FLM's design;
-  their `decoding_layer.cpp` allocates it at 5 bits/element).
-
-Measured: prompts routed through the prefill pass `make verify-full` **8/8**;
-prompts replayed token-by-token through the decode score **5/8**, because the
-4-bit head reorders Phi-4's flat first-token distributions. Llama-3.2-3B has the
-same two-headed design and does not show it -- its margins are wider.
-
-`make verify` prefills every prompt. `make verify-replay` runs the same gate
-with the prompt replayed through the decode, so it scores the 4-bit head; expect
-it to miss on Phi-4. Both print the path they ran (`[verify] path: ...`).
-
-## Build notes
+### Build notes
 
 - **`llvm-link` must be LLVM <23** for the inline-attn merge. If the AIR env
   script puts an LLVM 24 `llvm-link` first, prepend a compatible one:
