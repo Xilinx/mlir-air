@@ -1417,8 +1417,8 @@ BlockArgument funcArgOf(Value v) {
 }
 
 /// `v` as `scale * a + addend` of a function argument `a`, through casts,
-/// adds and multiplies by values known here and the hierarchy operands it is
-/// tied to; null if it is not of that form.
+/// adds and multiplies by values known here, selects on conditions known here
+/// and the hierarchy operands it is tied to; null if it is not of that form.
 BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend,
                               const Env &env = Env()) {
   scale = 1;
@@ -1437,6 +1437,15 @@ BlockArgument affineInFuncArg(Value v, int64_t &scale, int64_t &addend,
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
             arith::ExtUIOp, arith::TruncIOp>(d)) {
       v = d->getOperand(0);
+      continue;
+    }
+    // (a select on a loop's iteration, say: the arm this one takes, as
+    // air-to-aie's sequence takes it once its loops unroll)
+    if (auto sel = dyn_cast<arith::SelectOp>(d)) {
+      auto c = evalIndex(sel.getCondition(), env);
+      if (!c)
+        return nullptr;
+      v = *c ? sel.getTrueValue() : sel.getFalseValue();
       continue;
     }
     if (auto ap = dyn_cast<affine::AffineApplyOp>(d)) {
