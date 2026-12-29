@@ -4228,17 +4228,22 @@ private:
 
   // The buffer `m` is: a launch body argument stands for the operand the
   // launch binds to it, back to the function's argument.
+  // Only a function's argument is known to be its own buffer: a view, cast or
+  // other op's result may share one with another operand, and is refused.
   static Value rootOf(Value m) {
     while (auto arg = dyn_cast<BlockArgument>(m)) {
-      auto h = dyn_cast<air::HierarchyInterface>(arg.getOwner()->getParentOp());
-      if (!h)
+      Operation *parent = arg.getOwner()->getParentOp();
+      if (isa<func::FuncOp>(parent))
         return m;
+      auto h = dyn_cast<air::HierarchyInterface>(parent);
+      if (!h)
+        return nullptr;
       Value outer = h.getTiedKernelOperand(arg);
       if (!outer)
         return nullptr;
       m = outer;
     }
-    return m;
+    return nullptr;
   }
 
   std::optional<TripAffine> affineOf(OpFoldResult ofr) {
@@ -4285,6 +4290,16 @@ private:
   }
 
   std::optional<TripAffine> linearOf(Operation *d, int depth) {
+    // Integer arithmetic narrower than index may wrap: only index values are
+    // taken apart (a narrow value that the trip does not reach stays one
+    // symbol, a consistent opaque value).
+    auto narrow = [](Type t) {
+      auto i = dyn_cast<IntegerType>(t);
+      return i && i.getWidth() < 64;
+    };
+    if (llvm::any_of(d->getOperandTypes(), narrow) ||
+        llvm::any_of(d->getResultTypes(), narrow))
+      return std::nullopt;
     if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
             arith::ExtUIOp>(d))
       return affineOf(d->getOperand(0), depth + 1);
@@ -4528,6 +4543,29 @@ private:
     TripAccesses acc(loop);
     if (!queues(loop, acc, byQueue))
       return;
+    // The yielded token must stand for every transfer of the trip and depend
+    // on nothing from outside the trip but the previous trip's token: the
+    // queues' tails replace it.
+    llvm::SmallPtrSet<Operation *, 64> closure;
+    SmallVector<Value> work{yield.getOperand(0)};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (v == prev)
+        continue;
+      Operation *d = v.getDefiningOp();
+      if (!d || d->getBlock() != body)
+        return;
+      if (!closure.insert(d).second)
+        continue;
+      auto async = dyn_cast<air::AsyncOpInterface>(d);
+      if (!async)
+        return;
+      llvm::append_range(work, async.getAsyncDependencies());
+    }
+    for (auto &q : byQueue)
+      for (Operation *o : q.second)
+        if (!closure.contains(o))
+          return;
 
     // One token per queue: its last transfer of the trip.
     OpBuilder b(loop);

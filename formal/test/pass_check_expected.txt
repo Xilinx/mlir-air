@@ -108,6 +108,9 @@
 -air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#4: unchanged
 -air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#5: unchanged
 -air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#6 @disjoint_queues: fragment
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#7: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#8: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#9: unchanged
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/dest_survives_dependency.mlir#0 @f: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#0 @loop: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#1 @branch_in_loop: fragment

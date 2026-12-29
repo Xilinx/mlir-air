@@ -220,3 +220,94 @@ module {
     return
   }
 }
+
+// -----
+
+// One operand is a view of the other's buffer: only a function's argument is
+// known to be its own buffer, so the trips are left in order.
+
+// CHECK-LABEL: func.func @view_operand
+// CHECK:       scf.for %{{.*}} iter_args(%{{.*}} = %{{.*}}) -> (!air.async.token)
+module {
+  air.channel @In [1]
+  air.channel @Out [1]
+  func.func @view_operand(%C: memref<64x64xi32>, %n: index) {
+    %v = memref.subview %C[8, 0] [56, 64] [1, 1] : memref<64x64xi32> to memref<56x64xi32, strided<[64, 1], offset: 512>>
+    %0 = air.launch async () in () args(%a = %v, %c = %C, %nn = %n) : memref<56x64xi32, strided<[64, 1], offset: 512>>, memref<64x64xi32>, index {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c8 = arith.constant 8 : index
+      %c64 = arith.constant 64 : index
+      %t0 = air.wait_all async
+      %r = scf.for %i = %c0 to %nn step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+        %row = arith.muli %i, %c8 : index
+        %p = air.channel.put async [%t] @In[] (%a[%row, %c0] [%c8, %c64] [%c64, %c1]) : (memref<56x64xi32, strided<[64, 1], offset: 512>>)
+        %g = air.channel.get async [%t] @Out[] (%c[%row, %c0] [%c8, %c64] [%c64, %c1]) : (memref<64x64xi32>)
+        %j = air.wait_all async [%p, %g]
+        scf.yield %j : !air.async.token
+      }
+      air.wait_all [%r]
+    }
+    return
+  }
+}
+
+// -----
+
+// The trip reaches the rows through an i8 value, which wraps: two rows that
+// differ in index may be one row. The trips are left in order.
+
+// CHECK-LABEL: func.func @narrow_offset
+// CHECK:       scf.for %{{.*}} iter_args(%{{.*}} = %{{.*}}) -> (!air.async.token)
+module {
+  air.channel @Out [2]
+  func.func @narrow_offset(%C: memref<64x64xi32>, %n: index) {
+    %0 = air.launch async () in () args(%c = %C, %nn = %n) : memref<64x64xi32>, index {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c8 = arith.constant 8 : index
+      %c64 = arith.constant 64 : index
+      %t0 = air.wait_all async
+      %r = scf.for %i = %c0 to %nn step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+        %i8 = arith.index_cast %i : index to i8
+        %c32_i8 = arith.constant 32 : i8
+        %r8 = arith.muli %i8, %c32_i8 : i8
+        %row = arith.index_castui %r8 : i8 to index
+        %g = air.channel.get async [%t] @Out[%c0] (%c[%row, %c0] [%c8, %c64] [%c64, %c1]) : (memref<64x64xi32>)
+        scf.yield %g : !air.async.token
+      }
+      air.wait_all [%r]
+    }
+    return
+  }
+}
+
+// -----
+
+// The loop's token stands for the feed only, not the drain: replacing it with
+// the queues' tails would change what the next trip and the loop's users wait
+// for. The loop is left as it is.
+
+// CHECK-LABEL: func.func @partial_token
+// CHECK:       scf.for %{{.*}} iter_args(%{{.*}} = %{{.*}}) -> (!air.async.token)
+module {
+  air.channel @In [1]
+  air.channel @Out [1]
+  func.func @partial_token(%A: memref<64x64xi32>, %C: memref<64x64xi32>, %n: index) {
+    %0 = air.launch async () in () args(%a = %A, %c = %C, %nn = %n) : memref<64x64xi32>, memref<64x64xi32>, index {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c8 = arith.constant 8 : index
+      %c64 = arith.constant 64 : index
+      %t0 = air.wait_all async
+      %r = scf.for %i = %c0 to %nn step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+        %row = arith.muli %i, %c8 : index
+        %p = air.channel.put async [%t] @In[] (%a[%row, %c0] [%c8, %c64] [%c64, %c1]) : (memref<64x64xi32>)
+        %g = air.channel.get async [%t] @Out[] (%c[%row, %c0] [%c8, %c64] [%c64, %c1]) : (memref<64x64xi32>)
+        scf.yield %p : !air.async.token
+      }
+      air.wait_all [%r]
+    }
+    return
+  }
+}

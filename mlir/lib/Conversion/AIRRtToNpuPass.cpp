@@ -4670,7 +4670,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     if (clOutputElf)
       versionLoopSelectedBDs(module);
 
-    dropCarriedReleasesOfReleasedTasks(module);
+    if (failed(dropCarriedReleasesOfReleasedTasks(module)))
+      return signalPassFailure();
     hoistEarlyReleases(module);
 
     // Strip the internal per-op wave index now that all per-wave ordering
@@ -8428,7 +8429,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // A carried task that its own trip awaits or frees after all (a paced feed
   // the conversion's later scheduling awaits in its trip) is released there:
   // its release by the next trip, and after the loop, would be a second one.
-  void dropCarriedReleasesOfReleasedTasks(ModuleOp module) {
+  LogicalResult dropCarriedReleasesOfReleasedTasks(ModuleOp module) {
     SmallVector<scf::ForOp> loops;
     module.walk([&](scf::ForOp loop) {
       if (loop->hasAttr(kCarriedFirstAttr))
@@ -8440,17 +8441,27 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       auto yield = cast<scf::YieldOp>(body->getTerminator());
       for (unsigned k = first.getInt(); k < loop.getNumResults(); ++k) {
         Value task = yield.getOperand(k);
-        bool releasedInTrip = llvm::any_of(task.getUsers(), [&](Operation *u) {
-          return isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u);
-        });
+        bool releasedInTrip = false, conditional = false;
+        for (Operation *u : task.getUsers())
+          if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u)) {
+            releasedInTrip = true;
+            conditional |= u->getBlock() != body;
+          }
         if (!releasedInTrip)
           continue;
+        // Released on some paths of its trip only: neither keeping nor
+        // dropping the carried release is right on every path.
+        if (conditional)
+          return loop.emitOpError("carries a task its own trip releases "
+                                  "only conditionally, which is not "
+                                  "supported");
         for (Value v : {Value(loop.getRegionIterArgs()[k]), loop.getResult(k)})
           for (Operation *u : llvm::make_early_inc_range(v.getUsers()))
             if (isa<AIEX::DMAAwaitTaskOp, AIEX::DMAFreeTaskOp>(u))
               u->erase();
       }
     }
+    return success();
   }
 
   // A trip's releases of the previous trip's tasks, from a wait
@@ -8590,6 +8601,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       if (transfers.empty())
         continue;
       if (folds) {
+        llvm::SetVector<Operation *> init;
+        (void)transfersOf(loop.getInitArgs()[i], nullptr, init);
+        if (!init.empty())
+          return loop.emitOpError("carries a transfer across trips from "
+                                  "before the loop, which is not supported");
         // A queue chain: each trip's transfers on one shim channel join the
         // previous trip's (air-defer-host-loop-waits chains a host loop's
         // transfers per queue). The channel runs its tasks in the order
