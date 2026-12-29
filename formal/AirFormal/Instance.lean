@@ -450,6 +450,13 @@ def evalHostArith (ctx : IRContext OpCode) (op : OperationPtr) (env : Std.HashMa
 /-- D90: the opaque value an `air.token.alloc` instance stands for carries this tag. -/
 def semTag : Nat := 999999937
 
+/-- D90: `init` or `amount` of an `air.token` op: a property of the op, or (as hand-written tests
+have it) an attribute. -/
+def tokenAttr (ctx : IRContext OpCode) (op : OperationPtr) (n : String) : Option Int :=
+  match findProp (unregProps ctx op) n with
+  | some (.integerAttr i) => some i.value
+  | _ => intAttrNamed ctx op n
+
 /-- The buffer a memref value names, as far as it is known before running. -/
 def staticBuf (st : IState) (h : HVal) : Option Nat :=
   match h with
@@ -957,7 +964,7 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
       let some b := staticBuf (← get) h
         | throw s!"{what}: the memref does not name a buffer the model knows (D90)"
       let id := (← get).sems.size
-      modify fun st => { st with sems := st.sems.push (b, (intAttrNamed ctx op "init").getD 0) }
+      modify fun st => { st with sems := st.sems.push (b, (tokenAttr ctx op "init").getD 0) }
       env := env.insert (.opResult ⟨op, 0⟩) (.val (.opaque semTag (UInt64.ofNat id)))
       continue
     if name == "air.token.acquire" || name == "air.token.release" then
@@ -968,7 +975,7 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
             throw s!"{what}: the last operand is not an air.token.alloc token (D90)"
         | _ => throw s!"{what}: the last operand is not an air.token.alloc token (D90)"
       let deps ← operands.pop.toList.mapM fun v => liftE (tokOf env ctx what v)
-      let amount := (intAttrNamed ctx op "amount").getD 1
+      let amount := (tokenAttr ctx op "amount").getD 1
       if amount < 1 then throw s!"{what}: amount {amount} (D90: at least 1)"
       let blocking := op.getNumResults! ctx = 0
       let ev : Event := { op := op, kind := if blocking then .waitAllBlocking else .waitAll,

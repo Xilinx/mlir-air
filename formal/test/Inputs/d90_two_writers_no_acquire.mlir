@@ -14,8 +14,8 @@
         %3 = "arith.constant"() <{value = 1 : index}> : () -> index
         %4 = "arith.constant"() <{value = 2 : index}> : () -> index
         %5 = "memref.alloc"() <{operandSegmentSizes = array<i32: 0, 0>}> : () -> memref<16xi32, 2 : i32>
-        %6 = "air.token.alloc"(%5) {init = 0 : i64} : (memref<16xi32, 2 : i32>) -> !air.token
-        %7 = "air.token.alloc"(%5) {init = 1 : i64} : (memref<16xi32, 2 : i32>) -> !air.token
+        %6 = "air.token.alloc"(%5) <{init = 0 : i64}> : (memref<16xi32, 2 : i32>) -> !air.token
+        %7 = "air.token.alloc"(%5) <{init = 1 : i64}> : (memref<16xi32, 2 : i32>) -> !air.token
         "air.herd"(%3, %4, %5, %6, %7) <{operandSegmentSizes = array<i32: 0, 2, 3>, sym_name = "h"}> ({
         ^bb0(%arg3: index, %arg4: index, %arg5: index, %arg6: index, %arg7: memref<16xi32, 2 : i32>, %arg8: !air.token, %arg9: !air.token):
           %8 = "arith.constant"() <{value = 0 : index}> : () -> index
@@ -29,17 +29,17 @@
               %14 = "memref.subview"(%arg7, %8) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, static_offsets = array<i64: -9223372036854775808>, static_sizes = array<i64: 8>, static_strides = array<i64: 1>}> : (memref<16xi32, 2 : i32>, index) -> memref<8xi32, strided<[1], offset: ?>, 2 : i32>
               "func.call"(%14) <{callee = @flush}> : (memref<8xi32, strided<[1], offset: ?>, 2 : i32>) -> ()
               "air.channel.put"(%arg7) <{chan_name = @out, operandSegmentSizes = array<i32: 0, 0, 1, 0, 0, 0, 0>, static_src_offsets = array<i64>, static_src_sizes = array<i64>, static_src_strides = array<i64>}> : (memref<16xi32, 2 : i32>) -> ()
-              "air.token.release"(%arg9) : (!air.token) -> ()
+              "air.token.release"(%arg9) <{amount = 1 : i64}> : (!air.token) -> ()
               "scf.yield"() : () -> ()
             }) : (index, index, index) -> ()
             "scf.yield"() : () -> ()
           }, {
             "scf.for"(%8, %10, %9) ({
             ^bb0(%arg10: index):
-              "air.token.acquire"(%arg9) : (!air.token) -> ()
+              "air.token.acquire"(%arg9) <{amount = 1 : i64}> : (!air.token) -> ()
               %13 = "memref.subview"(%arg7, %11) <{operandSegmentSizes = array<i32: 1, 1, 0, 0>, static_offsets = array<i64: -9223372036854775808>, static_sizes = array<i64: 8>, static_strides = array<i64: 1>}> : (memref<16xi32, 2 : i32>, index) -> memref<8xi32, strided<[1], offset: ?>, 2 : i32>
               "func.call"(%13) <{callee = @flush}> : (memref<8xi32, strided<[1], offset: ?>, 2 : i32>) -> ()
-              "air.token.release"(%arg8) : (!air.token) -> ()
+              "air.token.release"(%arg8) <{amount = 1 : i64}> : (!air.token) -> ()
               "scf.yield"() : () -> ()
             }) : (index, index, index) -> ()
             "scf.yield"() : () -> ()
