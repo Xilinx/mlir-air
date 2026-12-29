@@ -220,6 +220,111 @@ module {
 
 // -----
 
+// Two writers, a part each, and a DMA that sends the buffer: a pair of tokens
+// per writer, and a transfer per part, each between its writer's tokens. Each
+// buffer descriptor takes and gives its writer's locks.
+// CHECK-LABEL: aie.device
+// CHECK: aie.mem
+// CHECK: aie.use_lock(%[[F1:.*]], AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<16xi32, 2 : i32> offset = 0 len = 8)
+// CHECK-NEXT: aie.use_lock(%[[E1:.*]], Release, %{{.*}})
+// CHECK: aie.use_lock(%[[F2:.*]], AcquireGreaterEqual, %{{.*}})
+// CHECK-NEXT: aie.dma_bd(%{{.*}} : memref<16xi32, 2 : i32> offset = 8 len = 8)
+// CHECK-NEXT: aie.use_lock(%[[E2:.*]], Release, %{{.*}})
+
+module {
+  air.channel @yout []
+  func.func @tok4(%arg0: memref<2x16xi32>) {
+    %0 = air.launch async () in () args(%arg1=%arg0) : memref<2x16xi32> attributes {id = 3 : i32} {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c16 = arith.constant 16 : index
+      %1 = air.segment @seg async  attributes {id = 2 : i32} {
+        %c1_0 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %async_token, %results = air.execute -> (memref<16xi32, 2 : i32>) {
+          %alloc = memref.alloc() : memref<16xi32, 2 : i32>
+          air.execute_terminator %alloc : memref<16xi32, 2 : i32>
+        } {id = 1 : i32}
+        %4 = air.token.alloc %results : memref<16xi32, 2 : i32>
+        %5 = air.token.alloc %results init(1) : memref<16xi32, 2 : i32>
+        %6 = air.token.alloc %results : memref<16xi32, 2 : i32>
+        %7 = air.token.alloc %results init(1) : memref<16xi32, 2 : i32>
+        %8 = air.herd @h async [%async_token]  tile (%arg2, %arg3) in (%arg4=%c1_0, %arg5=%c2) args(%arg6=%results, %arg7=%4, %arg8=%5, %arg9=%6, %arg10=%7) : memref<16xi32, 2 : i32>, !air.token, !air.token, !air.token, !air.token attributes {id = 1 : i32} {
+          %c0_2 = arith.constant 0 : index
+          %c1_3 = arith.constant 1 : index
+          %c2_4 = arith.constant 2 : index
+          %c8 = arith.constant 8 : index
+          %c16_5 = arith.constant 16 : index
+          %c100_i32 = arith.constant 100 : i32
+          %c1000_i32 = arith.constant 1000 : i32
+          %9 = arith.cmpi eq, %arg3, %c0_2 : index
+          %10 = scf.if %9 -> (!air.async.token) {
+            %11 = air.wait_all async  {id = 2 : i32}
+            %12 = scf.for %arg11 = %c0_2 to %c2_4 step %c1_3 iter_args(%arg12 = %11) -> (!air.async.token) {
+              %14 = arith.index_cast %arg11 : index to i32
+              %15 = arith.muli %14, %c1000_i32 : i32
+              %16 = air.token.acquire async [%arg12]  %arg8
+              %17 = air.wait_all async [%16]  {id = 1 : i32}
+              %18 = scf.for %arg13 = %c0_2 to %c8 step %c1_3 iter_args(%arg14 = %17) -> (!air.async.token) {
+                %27 = arith.index_cast %arg13 : index to i32
+                %28 = arith.addi %15, %27 : i32
+                %async_token_6 = air.execute [%arg14] {
+                  memref.store %28, %arg6[%arg13] : memref<16xi32, 2 : i32>
+                } {id = 2 : i32}
+                %29 = air.wait_all async [%async_token_6]  {id = 7 : i32}
+                scf.yield %29 : !air.async.token
+              }
+              %19 = air.token.release async [%18]  %arg7
+              %20 = air.token.acquire async [%19]  %arg7
+              %21 = air.channel.put async [%20]  @yout[] (%arg6[%c0_2] [%c8] [%c1_3]) {id = 1 : i32} : (memref<16xi32, 2 : i32>)
+              %22 = air.token.release async [%21]  %arg8
+              %23 = air.token.acquire async [%22]  %arg9
+              %24 = air.channel.put async [%23]  @yout[] (%arg6[%c8] [%c8] [%c1_3]) {id = 2 : i32} : (memref<16xi32, 2 : i32>)
+              %25 = air.token.release async [%24]  %arg10
+              %26 = air.wait_all async [%25]  {id = 8 : i32}
+              scf.yield %26 : !air.async.token
+            }
+            %13 = air.wait_all async [%12]  {id = 9 : i32}
+            scf.yield %13 : !air.async.token
+          } else {
+            %11 = air.wait_all async  {id = 4 : i32}
+            %12 = scf.for %arg11 = %c0_2 to %c2_4 step %c1_3 iter_args(%arg12 = %11) -> (!air.async.token) {
+              %14 = arith.index_cast %arg11 : index to i32
+              %15 = arith.muli %14, %c1000_i32 : i32
+              %16 = arith.addi %15, %c100_i32 : i32
+              %17 = air.token.acquire async [%arg12]  %arg10
+              %18 = air.wait_all async [%17]  {id = 3 : i32}
+              %19 = scf.for %arg13 = %c8 to %c16_5 step %c1_3 iter_args(%arg14 = %18) -> (!air.async.token) {
+                %22 = arith.index_cast %arg13 : index to i32
+                %23 = arith.addi %16, %22 : i32
+                %async_token_6 = air.execute [%arg14] {
+                  memref.store %23, %arg6[%arg13] : memref<16xi32, 2 : i32>
+                } {id = 3 : i32}
+                %24 = air.wait_all async [%async_token_6]  {id = 10 : i32}
+                scf.yield %24 : !air.async.token
+              }
+              %20 = air.token.release async [%19]  %arg9
+              %21 = air.wait_all async [%20]  {id = 11 : i32}
+              scf.yield %21 : !air.async.token
+            }
+            %13 = air.wait_all async [%12]  {id = 12 : i32}
+            scf.yield %13 : !air.async.token
+          }
+        }
+        %async_token_1 = air.execute [%8] {
+          memref.dealloc %results : memref<16xi32, 2 : i32>
+        } {id = 4 : i32}
+      }
+      %2 = air.channel.get async  @yout[] (%arg1[%c0, %c0] [%c1, %c16] [%c16, %c1]) {id = 3 : i32} : (memref<2x16xi32>)
+      %3 = air.channel.get async [%2]  @yout[] (%arg1[%c1, %c0] [%c1, %c16] [%c16, %c1]) {id = 4 : i32} : (memref<2x16xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
 // The DMA would take 2 from the token its writer acquires 1 of, starting at
 // 1: its buffer descriptor takes and gives that initial count.
 

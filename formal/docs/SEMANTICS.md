@@ -811,6 +811,12 @@ air.herd ... args(%b=%buf, %f=%full, %e=%empty) ... {
    must be adjacent tiles of an npu1/npu2 device; otherwise the compiler reports an error. npu3 has
    no shared L1.
 
+Several writers of one buffer and one reader: one pair of tokens per writer, and the reader taking
+each writer's part on its own (for a DMA, one transfer per part, each between that writer's acquire
+and release). One pair shared by the writers is refused by point 3, and rightly: a count does not
+say who released it, so a writer that runs ahead takes a second turn and writes its part again
+before the reader has read the first.
+
 The model (`IProgram.withTokens`) pairs each acquire with its release after instantiation, adds the
 wait as an edge (point 4), and numbers the events again in an order of the new graph (the channel
 model needs every edge to point forward). Not yet: tokens in a loop template (refused); points 3 and
