@@ -544,7 +544,7 @@ def AIRAnnotatePacketIDsPass: Pass<"air-annotate-packet-ids", "ModuleOp"> {
 }
 
 def AIRDeferHostLoopWaitsPass: Pass<"air-defer-host-loop-waits", "ModuleOp"> {
-  let summary = "Wait on a host loop trip's transfers during the next trip";
+  let summary = "Order a host loop's transfers per queue, not per trip";
   let constructor = "xilinx::air::createAIRDeferHostLoopWaitsPass()";
   let description = [{
     A loop of a launch body (the host's side: L3 transfers) carries one async
@@ -553,15 +553,23 @@ def AIRDeferHostLoopWaitsPass: Pass<"air-defer-host-loop-waits", "ModuleOp"> {
     are done. While the last outputs of a trip drain, the next trip's inputs
     are not yet issued, and the cores idle.
 
-    When the trips do not touch each other's data -- no L3 buffer the loop
-    writes is read in it, and every write's offset moves with the induction
-    variable -- the trips need not wait for each other to start. This pass
-    drops the transfers' dependency on the previous trip's token and waits on
-    that token in the trip instead (a blocking air.wait_all, marked
-    `air.prev_trip_wait`), so a trip's transfers are awaited during the next
-    trip; the loop's result, its last trip, is waited on right after the loop.
-    airrt-to-npu carries the previous trip's DMA tasks into the next trip and
-    releases them before the trip's first wait on its own transfers.
+    When the trips do not touch each other's data, the loop instead carries
+    one token per queue (a subchannel and direction): a trip's transfers on a
+    queue wait for the previous trip's on that queue only, which keeps the
+    queue's order (D33) without making a trip's feeds wait for the previous
+    trip's drains. Within a trip, transfers on different queues that touch no
+    common element stop waiting for each other. What waited on the loop waits
+    on every queue's last transfer. airrt-to-npu lowers such a chain without
+    waiting at the trip's end: a shim channel runs its tasks in order, so the
+    trip issues at once and releases the previous trip's tasks before its first
+    wait on its own transfers.
+
+    "The trips do not touch each other's data" is checked exactly: every
+    access's elements are an affine set of the trip and loop-invariant values
+    (constant strides), the buffers are traced to the function's arguments (two
+    launch operands bound to one argument are one buffer), and no two
+    different trips may touch a common element one of them writes (an integer
+    emptiness test). Anything else leaves the loop as it is.
 
     ```mlir
     %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
@@ -573,14 +581,12 @@ def AIRDeferHostLoopWaitsPass: Pass<"air-defer-host-loop-waits", "ModuleOp"> {
     ```
     becomes
     ```mlir
-    %r = scf.for %i = %c0 to %n step %c1 iter_args(%t = %t0) -> (!air.async.token) {
-      %a = air.channel.put async @In[] (%A[%i, ...] ...)
-      %c = air.channel.get async @Out[] (%C[%i, ...] ...)
-      %j = air.wait_all async [%a, %c]
-      air.wait_all [%t] {air.prev_trip_wait}
-      scf.yield %j : !air.async.token
+    %r:2 = scf.for %i = %c0 to %n step %c1 iter_args(%tp = %t0, %tg = %t0) -> (!air.async.token, !air.async.token) {
+      %a = air.channel.put async [%tp] @In[] (%A[%i, ...] ...)
+      %c = air.channel.get async [%tg] @Out[] (%C[%i, ...] ...)
+      scf.yield %a, %c : !air.async.token, !air.async.token
     }
-    air.wait_all [%r]
+    %d = air.wait_all async [%r#0, %r#1]
     ```
   }];
 }

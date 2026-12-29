@@ -1449,9 +1449,9 @@ static constexpr llvm::StringLiteral kCarriedLastAttr = "air.carried_last";
 // On a loop buildCarriedTasks made: where its carried tasks start among its
 // iter_args (after the loop's own).
 static constexpr llvm::StringLiteral kCarriedFirstAttr = "air.carried_first";
-// On a wait air-defer-host-loop-waits made (the previous trip's transfers,
-// which never wait for the trip's own work): its releases may go as early as
-// the trip's first wait on its own transfers (hoistEarlyReleases).
+// On the wait that releases the previous trip's transfers of a queue chain (see
+// markCarriedTransfersOf): its releases may go as early as the trip's first
+// wait on its own transfers (hoistEarlyReleases).
 static constexpr llvm::StringLiteral kPrevTripWaitAttr = "air.prev_trip_wait";
 
 // Whether `v` is a task a loop carries: an iter_arg or a result of a loop
@@ -8490,8 +8490,13 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           first = &o;
           break;
         }
-      if (!first || early.empty() || early.front()->isBeforeInBlock(first))
+      if (early.empty())
         continue;
+      // just before the trip's first wait on its own transfers: after the
+      // trip has issued what it can (an earlier release would hold it back
+      // behind the previous trip's last outputs), before it waits
+      if (!first)
+        first = blk->getTerminator();
       for (Operation *o : early)
         o->moveBefore(first);
     }
@@ -8548,6 +8553,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     auto yield = cast<scf::YieldOp>(body->getTerminator());
     unsigned n = loop.getNumRegionIterArgs();
     SmallVector<llvm::SetVector<Operation *>> carried(n);
+    // per queue chain, the wait that releases the previous trip's tasks
+    SmallVector<Operation *> chainWaits(n, nullptr);
     bool any = false;
     for (unsigned i = 0; i < n; ++i) {
       Value arg = loop.getRegionIterArgs()[i];
@@ -8580,8 +8587,51 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           for (Value v : w->getOperands())
             (void)transfersOf(v, body, waitedInTrip);
       transfers.set_subtract(waitedInTrip);
-      if (folds || transfers.empty())
+      if (transfers.empty())
         continue;
+      if (folds) {
+        // A queue chain: each trip's transfers on one shim channel join the
+        // previous trip's (air-defer-host-loop-waits chains a host loop's
+        // transfers per queue). The channel runs its tasks in the order
+        // they are issued, which is the order the chain asks for, so a trip
+        // issues without waiting; it releases the previous trip's tasks
+        // instead. Anything else folded into the next trip's event (the
+        // usual token over the whole trip) waits at the trip's end, as
+        // before.
+        if (llvm::any_of(arg.getUsers(),
+                         [&](Operation *u) {
+                           return !isa<airrt::WaitAllOp>(u) ||
+                                  u->getBlock() != body ||
+                                  u->getNumResults() != 1;
+                         }) ||
+            !own)
+          continue;
+        auto channelOf = [](Operation *dma) {
+          auto md = dma->getAttrOfType<FlatSymbolRefAttr>("metadata");
+          return md ? md.getValue() : StringRef();
+        };
+        StringRef ch = channelOf(transfers.front());
+        if (ch.empty() || llvm::any_of(transfers, [&](Operation *t) {
+              return channelOf(t) != ch;
+            }))
+          continue;
+        for (Operation *u : llvm::make_early_inc_range(arg.getUsers())) {
+          SmallVector<Value> rest;
+          for (Value v : u->getOperands())
+            if (v != arg)
+              rest.push_back(v);
+          u->setOperands(rest);
+        }
+        // At the trip's end for now: a release among the trip's feeds would
+        // fence the bursts the scheduling weaves across channels.
+        // hoistEarlyReleases moves it up once the trip's waits are placed.
+        OpBuilder wb(yield);
+        chainWaits[i] = airrt::WaitAllOp::create(wb, loop.getLoc(), TypeRange{},
+                                                 ValueRange{});
+        carried[i] = std::move(transfers);
+        any = true;
+        continue;
+      }
       for (Operation *u : arg.getUsers())
         if (!isa<airrt::WaitAllOp>(u) || u->getBlock() != body ||
             u->getNumResults())
@@ -8647,6 +8697,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       llvm::append_range(all, ks);
       w->setAttr(attr, b.getDenseI32ArrayAttr(all));
     };
+    for (unsigned i = 0; i < n; ++i)
+      if (chainWaits[i]) {
+        mark(chainWaits[i], kCarriedWaitAttr, slotsOf(i));
+        chainWaits[i]->setAttr(kPrevTripWaitAttr, b.getUnitAttr());
+      }
     // the waits in the body: the previous trip's transfers
     for (unsigned i = 0; i < n; ++i) {
       if (!isCarrying(i))
