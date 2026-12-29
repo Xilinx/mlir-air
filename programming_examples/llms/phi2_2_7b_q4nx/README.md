@@ -13,7 +13,7 @@ The checkpoint is [`microsoft/phi-2`](https://huggingface.co/microsoft/phi-2/tre
 
 These are the native configurations: the fixed-input gate, the CI tests and the profiles use them. One fused prefill build serves all of them and takes any input of up to 2048 tokens; a configuration's KV capacity C bounds the input plus the outputs. Batch size is one.
 
-## Usage
+## Run
 
 See [build, run, verification and profiling commands](../shared/AFFINE_Q4_DEPLOYMENTS.md).
 `make help` lists the common interface. `make compile-all`, `make verify-all` and
@@ -21,7 +21,17 @@ See [build, run, verification and profiling commands](../shared/AFFINE_Q4_DEPLOY
 `make verify`, `make accuracy` and `make tasks` run the shared [verify subsystem](../verify/README.md)
 through `verify_adapter.py`; the fixed-input gate is `make verify-native`.
 
-## Prefill on the fused prefill
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile P=<P>` measures one native configuration's TTFT and decode,
+and `make profile-fused-prefill FUSED_LENGTHS=512,1024,2048` the prefill alone.
+
+## Design
+
+### Prefill on the fused prefill
 
 One biased LayerNorm per chunk feeds both the qkv and the fc1 GEMM. The host
 adds the q/k/v, fc1, dense and fc2 biases, applies RoPE to the first 32 of each
@@ -32,6 +42,6 @@ of its 128, as in the decode's KV, so the prefill's K and V rows copy into the
 fused decode's KV buffer unchanged, and the dense projection reads the
 attention output with its canonical Q4 weights spread over the same columns.
 
-## Implementation and measured results
+### Implementation
 
-See the [architecture and source guide](../shared/AFFINE_Q4_IMPLEMENTATION.md) for the model-specific mapping and common infrastructure. [Fresh upstream verification and profiling](../shared/AFFINE_Q4_RESULTS.md) lists all native configurations as measured with the earlier per-op prefill; the accompanying JSON retains gate hashes and individual request samples.
+See the [architecture and source guide](../shared/AFFINE_Q4_IMPLEMENTATION.md) for the model-specific mapping and common infrastructure.

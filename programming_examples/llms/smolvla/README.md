@@ -15,7 +15,68 @@ the LLM examples beside it.
 | [`docs/profile.md`](docs/profile.md) | how to measure, and where the time goes |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | design notes and traps |
 
-## What runs where
+## Run
+
+Needs AMD NPU2 hardware, the MLIR-AIR environment, and one interpreter with both
+`torch` + `lerobot` and `air` + `pyxrt` (`pip install -r requirements.txt`). The
+checkpoint is public, so no `HF_TOKEN` is needed.
+
+```bash
+make compile       # build every vision ELF; no NPU dispatch, no download
+make verify        # the gate
+make run           # one end-to-end forward
+make profile       # CPU against NPU, interleaved
+make cpu-baseline  # the unmodified CPU model on its own
+```
+
+`run` and `verify` take `INPUT=synthetic|real` and `CAMERAS=1|2|3`; `profile`
+takes `CAMERAS`. The defaults are the shipping configuration. Setup, every
+variable and the NPU lock are in [`docs/usage.md`](docs/usage.md).
+
+## Verification
+
+`make verify` is the gate. It compares the final action chunk, the (1,50,6)
+tensor the robot would execute, against the unmodified LeRobot CPU model, with
+the flow-matching noise pinned so the comparison is deterministic. It passes at
+cosine ≥ 0.99 and nMSE ≤ 0.04.
+
+```bash
+make verify                    # the gate: synthetic input, PASS/FAIL
+make verify INPUT=real         # a survey over recorded frames; always exits 0
+make verify-all                # the gate on the all-NPU path
+```
+
+This checks that the port did not change the model's behaviour, not that the
+model is good at the task.
+
+## Performance
+
+[Vision-language-action policies](https://xilinx.github.io/mlir-air/dev/llms/#vision-language-action-policies)
+on the nightly page: `smolvla` is the action-chunk latency with NPU vision,
+`smolvla_all` with every stage on the NPU. Locally:
+
+```bash
+make profile          # pure CPU against NPU vision, interleaved in one process
+make profile-all      # adds NPU vision + backbone, and every stage on the NPU
+```
+
+Both warm every arm, interleave the arms rep by rep and report medians, a
+per-stage table and the NPU device time per ELF. Pin the CPU governor and the
+NPU power mode before comparing runs; see [`docs/profile.md`](docs/profile.md).
+
+## Model config
+
+Vision: SigLIP ViT, 12 layers, seq 1024 (512×512 image, patch 16), hidden 768,
+MLP 3072, 12 heads × 64, MHA with no mask, affine LayerNorm (eps 1e-6),
+GELU-tanh, a bias on every Linear. Connector: pixel-shuffle (space-to-depth ×4,
+a pure reshape), then a 64×12288×960 projection.
+
+Backbone: SmolLM2-360M, 16 layers, seq 241, hidden 960, GQA 15/5. Action expert:
+16 layers, hidden 720, 50 action tokens, 10 denoise steps.
+
+## Design
+
+### What runs where
 
 SmolVLA has three stages. By default only the vision encoder runs on the NPU;
 `--npu-all` moves the other two there as well.
@@ -38,21 +99,7 @@ Whether `--npu-all` beats the CPU backbone and expert depends on the host CPU:
 the NPU stages change little from one NPU2 machine to another, the CPU stages
 change a lot. Measure on the target machine.
 
-## Performance
-
-```bash
-make profile          # pure CPU against NPU vision, interleaved in one process
-make profile-all      # adds NPU vision + backbone, and every stage on the NPU
-```
-
-Both warm every arm, interleave the arms rep by rep and report medians, a
-per-stage table and the NPU device time per ELF. Pin the CPU governor and the
-NPU power mode before comparing runs; see [`docs/profile.md`](docs/profile.md).
-
-The nightly benchmark records both configurations: `smolvla` is the action-chunk
-latency with NPU vision, `smolvla_all` with every stage on the NPU.
-
-## The all-NPU path
+### The all-NPU path
 
 Opt-in. The default `make run`, `make verify` and `make profile` run vision only.
 
@@ -78,8 +125,8 @@ environment form. The code is under `experimental/`.
   packing (`experimental/expert_runtime_v2.py`).
 
 The expert engine's jobs read each other's outputs back from host memory, which
-needs a compiler that orders those reads behind the transfers that write them;
-current mlir-air does. Self-attention layers are the even ones: an engine built
+needs a compiler that orders those reads behind the transfers that write them,
+as mlir-air does. Self-attention layers are the even ones: an engine built
 with the other pattern produces garbage.
 
 The all-NPU path is less accurate than vision only. The backbone and expert use
@@ -87,51 +134,22 @@ bfp16 weights and bf16 activations, and the error accumulates over the 10
 denoise steps. It still passes the gate; see
 [`docs/correctness.md`](docs/correctness.md).
 
-## Correctness
+### Kernels
 
-`make verify` is the gate. It compares the final action chunk, the (1,50,6)
-tensor the robot would execute, against the unmodified LeRobot CPU model, with
-the flow-matching noise pinned so the comparison is deterministic. It passes at
-cosine ≥ 0.99 and nMSE ≤ 0.04.
+The vision stage uses kernels from the shared registry
+(`../../kernel_registry/`), including its LayerNorm and GELU-tanh pages.
 
-```bash
-make verify                    # the gate: synthetic input, PASS/FAIL
-make verify INPUT=real         # a survey over recorded frames; always exits 0
-make verify-all                # the gate on the all-NPU path
-```
+| Kernel | Shape | Use |
+|---|---|---|
+| GEMM (bf16 in, bf16 out, drain) | 1024×768×768 | q/k/v/out projections, patch embedding |
+| GEMM | 1024×768×3072, 1024×3072×768 | MLP fc1, fc2 |
+| GEMM | 64×12288×960 | connector projection (M=64 needs `tile_m=16`, `herd_m=4`) |
+| FlashAttention, non-causal | 1024², 12/12 MHA | attention; fills the 8×4 array |
+| LayerNorm (affine) | 1024×768 | |
+| GELU-tanh | 1024×3072 | |
+| EltwiseAdd | 1024×768 | bias adds and residuals |
 
-This checks that the port did not change the model's behaviour, not that the
-model is good at the task.
-
-## Model config
-
-Vision: SigLIP ViT, 12 layers, seq 1024 (512×512 image, patch 16), hidden 768,
-MLP 3072, 12 heads × 64, MHA with no mask, affine LayerNorm (eps 1e-6),
-GELU-tanh, a bias on every Linear. Connector: pixel-shuffle (space-to-depth ×4,
-a pure reshape), then a 64×12288×960 projection.
-
-Backbone: SmolLM2-360M, 16 layers, seq 241, hidden 960, GQA 15/5. Action expert:
-16 layers, hidden 720, 50 action tokens, 10 denoise steps.
-
-## Running it
-
-Needs AMD NPU2 hardware, the MLIR-AIR environment, and one interpreter with both
-`torch` + `lerobot` and `air` + `pyxrt` (`pip install -r requirements.txt`). The
-checkpoint is public, so no `HF_TOKEN` is needed.
-
-```bash
-make compile       # build every vision ELF; no NPU dispatch, no download
-make verify        # the gate
-make run           # one end-to-end forward
-make profile       # CPU against NPU, interleaved
-make cpu-baseline  # the unmodified CPU model on its own
-```
-
-`run` and `verify` take `INPUT=synthetic|real` and `CAMERAS=1|2|3`; `profile`
-takes `CAMERAS`. The defaults are the shipping configuration. Setup, every
-variable and the NPU lock are in [`docs/usage.md`](docs/usage.md).
-
-## Files
+### Files
 
 | File | Role |
 |---|---|
@@ -147,18 +165,3 @@ variable and the NPU lock are in [`docs/usage.md`](docs/usage.md).
 | `verify_adapter.py` | the regression gate |
 | `experimental/` | the backbone and action-expert NPU paths, their kernels and build probes |
 | `run_npu2_*.lit` | the lit tests: compile, verify and profile; the `_all` ones verify and profile the all-NPU path |
-
-## Kernels
-
-The vision stage uses kernels from the shared registry
-(`../../kernel_registry/`); this example added the LayerNorm and GELU-tanh pages.
-
-| Kernel | Shape | Use |
-|---|---|---|
-| GEMM (bf16 in, bf16 out, drain) | 1024×768×768 | q/k/v/out projections, patch embedding |
-| GEMM | 1024×768×3072, 1024×3072×768 | MLP fc1, fc2 |
-| GEMM | 64×12288×960 | connector projection (M=64 needs `tile_m=16`, `herd_m=4`) |
-| FlashAttention, non-causal | 1024², 12/12 MHA | attention; fills the 8×4 array |
-| LayerNorm (affine) | 1024×768 | |
-| GELU-tanh | 1024×3072 | |
-| EltwiseAdd | 1024×768 | bias adds and residuals |

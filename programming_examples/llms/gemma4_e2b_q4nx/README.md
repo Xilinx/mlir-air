@@ -9,9 +9,11 @@ token through a single 35-layer dispatch.
 The same code runs Gemma4-E4B at `GEMMA4_VARIANT=e4b`; see
 [`gemma4_e4b_q4nx`](../gemma4_e4b_q4nx).
 
+## Run
+
 ```bash
-export PEANO_INSTALL_DIR=/path/to/llvm-aie   # must be >= 22.0.0, see Reproducibility
-make compile               # prefill ELFs, the decode ELF and the layer-gate template
+export PEANO_INSTALL_DIR=/path/to/llvm-aie   # must be >= 22.0.0, see below
+make compile               # prefill ELFs, fused prefill, decode ELF, layer-gate template
 make run                   # generate on device; gated on the Paris continuation
 make ask PROMPT="..."      # a single Q&A turn
 make prefill               # prefill only, gated vs the CPU reference
@@ -30,34 +32,21 @@ layers, left here as `decode_scratchpad.*`. `compile-decode-full` builds the
 token driver's xclbin templates instead (`decode_L<N>.{xclbin,insts.bin}`), which
 the driver uses with `DECODE_ELF=0`.
 
+**Peano must be at least 22.x.** The repo's pinned llvm-aie (21.0.0) compiles
+this model and then returns all-NaN from every layer -- a silent wrong answer,
+not a build failure, and one that looks exactly like a numerics bug in the
+design. The engine's `preflight-peano` refuses, and the lit tests require the
+`peano_ge22` feature so they skip rather than red on the pin.
+
+## Verification
+
 `make verify` here scores the decoder layer per class against a numpy reference
 rather than the siblings' top-k token-set check. That check is available as
 `make verify-topk` / `make verify-full`, but it is not what `verify` runs: the
 layer gate needs no second checkpoint, and the top-k one downloads a bf16
 Gemma4-E2B. Two gates over different things, neither subsuming the other.
 
-## What makes this model need its own engine
-
-Two things, both of which `fused_decode` has no room for.
-
-**Per-layer embeddings (PLE).** Gemma4 carries a second per-token embedding
-table and folds a slice of it into every layer, after the FFN residual. The
-per-layer input is itself computed on device from the token embedding rather
-than the hidden state — a 1536→256 projection with a per-layer weight slice,
-RMS-normed and added to that layer's row of the table. Three extra herds.
-
-**A per-layer class map.** Layer type crosses with the KV/FFN regime:
-
-| | own KV, FFN 6144 | shared KV, FFN 12288 |
-|---|---|---|
-| **sliding** (dh 256, θ 1e4) | 0–3, 5–8, 10–13 | 15–18, 20–23, … (KV from 13) |
-| **full** (dh 512, θ 1e6, partial rotary 0.25) | 4, 9, 14 | 19, 24, 29, 34 (KV from 14) |
-
-The last 20 layers carry no k/v projection at all: they attend the cache of the
-last layer of their *own type* below the sharing boundary (35 − 20 = 15). The
-wide FFN spends exactly what the skipped KV projection saved.
-
-## The gate
+### The layer gate
 
 `make check` is the CPU-only per-layer gate against FastFlowLM's own golden
 activations. It is the reference's gate, and it needs an FLM source tree
@@ -94,15 +83,42 @@ runs the layer that owns the cache and slab 1 runs the shared layer with
 own. `--prefix-dump` starts the reference chain from the device's own upstream
 output, which is what isolates the layer under test.
 
-## Reproducibility
+### The token gate
 
-**Peano must be at least 22.x.** The repo's pinned llvm-aie (21.0.0) compiles
-this model and then returns all-NaN from every layer — a silent wrong answer,
-not a build failure, and one that looks exactly like a numerics bug in the
-design. The engine's `preflight-peano` refuses, and the lit tests require the
-`peano_ge22` feature so they skip rather than red on the pin.
+`make run` is the gate. Greedy from `<bos> The capital of France is`, it must
+produce `[9079, 236761]` -- `' Paris.'` -- and then stop on `<end_of_turn>`.
+That sequence is not merely recorded from a device run: the CPU oracle
+(`forward_prompt`, re-run on the growing prompt) emits exactly
+`[9079, 236761, 106]`.
 
-**Weights.** `MODEL_SOURCE` defaults to the HF repo id
+**The gate covers the stop, not just the tokens,** because two of them is a
+short sequence and the failure mode here is a correct first token followed by
+plausible garbage. The first token comes from the *prefill*, so it passes even
+when the decode is broken -- seeding the KV cache without the padded-head
+interleave produced `' Parisнии est le Humदा is a het de'`.
+
+### The top-k gate
+
+`verify_adapter.py` wires this example into the shared `verify/` subsystem
+(`make verify-topk`, `verify-full`, `diagnosis`). The Gemma4 tokenizer adds no
+`<bos>`, and without it the model -- the bf16 reference as much as the NPU -- is
+out of distribution, so the adapter sets `PROMPT_BOS = 2` and the runner
+prepends it. Without it both sides emit `<turn|>` runs and diverge on near-flat
+logits.
+
+## Performance
+
+Decode and prefill on the nightly page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` (TTFT and decode tok/s) and `make profile-fused-prefill`
+(fused prefill time at each of `FUSED_LENGTHS`). `make profile` runs with
+`--ignore-eos`, because this model answers the Paris prompt in two tokens and a
+run that honours the stop reports per-call setup rather than decode.
+
+## Model config
+
+`MODEL_SOURCE` defaults to the HF repo id
 [`FastFlowLM/Gemma4-E2B-IT-NPU2`](https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2)
 and accepts a local directory or file. The repo is ungated, and it also ships
 `tokenizer.json` / `config.json` / `chat_template.jinja`, so the CPU-reference
@@ -112,7 +128,30 @@ The bundle carries **two** codecs — Codec B (I8, packed) for the projections a
 lm_head, int8 group-32 with an f32 per-group scale for the two embedding tables
 — and `model.per_layer_token_embd.weight` is already pre-scaled by `sqrt(256)`.
 
-## Prefill
+## Design
+
+### What makes this model need its own engine
+
+Two things, both of which `fused_decode` has no room for.
+
+**Per-layer embeddings (PLE).** Gemma4 carries a second per-token embedding
+table and folds a slice of it into every layer, after the FFN residual. The
+per-layer input is itself computed on device from the token embedding rather
+than the hidden state — a 1536→256 projection with a per-layer weight slice,
+RMS-normed and added to that layer's row of the table. Three extra herds.
+
+**A per-layer class map.** Layer type crosses with the KV/FFN regime:
+
+| | own KV, FFN 6144 | shared KV, FFN 12288 |
+|---|---|---|
+| **sliding** (dh 256, θ 1e4) | 0–3, 5–8, 10–13 | 15–18, 20–23, … (KV from 13) |
+| **full** (dh 512, θ 1e6, partial rotary 0.25) | 4, 9, 14 | 19, 24, 29, 34 (KV from 14) |
+
+The last 20 layers carry no k/v projection at all: they attend the cache of the
+last layer of their *own type* below the sharing boundary (35 − 20 = 15). The
+wide FFN spends exactly what the skipped KV projection saved.
+
+### Prefill
 
 `gemma4_e2b_q4nx_prefill.py` builds 22 ELFs and runs the whole prompt on the
 NPU: RMSNorm, Q/K/V, per-head QK-norm, the weightless value-norm, RoPE, MQA
@@ -136,11 +175,11 @@ Two device constraints are worth knowing before changing the tiling:
   stable over repeats and more accurate. See `gemm_herd_n`.
 
 The 28 sliding layers and the 7 full layers differ in head_dim (256 / 512), and
-512 is a head dim no other model here builds -- `shared/infra/fa_headfirst`
-gained a `_FA_TILING[512]` entry for it, verified on device at cos 0.999700
-against a float64 SDPA reference.
+512 is a head dim no other model here builds: `shared/infra/fa_headfirst` has a
+`_FA_TILING[512]` entry for it, verified on device at cos 0.999700 against a
+float64 SDPA reference.
 
-## Decode
+### Decode
 
 `gemma4_e2b_q4nx_inference.py` runs the prefill, seeds the device KV cache from
 it, and then dispatches one token at a time: all 35 decoder layers, the PLE
@@ -157,18 +196,6 @@ address 4 GiB of one buffer, so when the slabs exceed that the builder splits
 them over several buffers, and `KVBuffers` (`../../fused_decode/kv_bos.py`)
 allocates and seeds them to match.
 
-`make run` is the gate. Greedy from `<bos> The capital of France is`, it must
-produce `[9079, 236761]` -- `' Paris.'` -- and then stop on `<end_of_turn>`.
-That sequence is not merely recorded from a device run: the CPU oracle
-(`forward_prompt`, re-run on the growing prompt) emits exactly
-`[9079, 236761, 106]`.
-
-**The gate covers the stop, not just the tokens,** because two of them is a
-short sequence and the failure mode here is a correct first token followed by
-plausible garbage. The first token comes from the *prefill*, so it passes even
-when the decode is broken -- seeding the KV cache without the padded-head
-interleave produced `' Parisнии est le Humदा is a het de'`.
-
 **The KV hand-off is the part with no sibling.** Every device KV row is
 `REGION_W = 1024 = 2 CUs x 512`, and the single MQA head is replicated into both
 halves. A sliding layer's head is 256 wide and does *not* sit contiguously in
@@ -177,77 +204,12 @@ that the rope kernel's fixed `(i, i+256)` pairing lands on the real `(i, i+128)`
 pairs. `seed_kv` is the only place that knows this, and getting it wrong seeds
 plausible garbage rather than raising.
 
-Measured here end to end (`make profile`, 64 tokens from a 6-token prompt):
-TTFT **4.505 s**, decode **19.72 tok/s**. That sits just above the synthetic
-sweep's 18.21 tok/s at 1k context, which is what a 70-slot cache against a
-1024-slot one should look like.
+## Known limitations
 
-## The top-k gate
-
-`verify_adapter.py` wires this example into the shared `verify/` subsystem
-(`make verify-topk`, `verify-full`, `diagnosis`). The Gemma4 tokenizer adds no
-`<bos>`, and without it the model -- the bf16 reference as much as the NPU -- is
-out of distribution, so the adapter sets `PROMPT_BOS = 2` and the runner
-prepends it. With it the gate passes; before it, both sides emitted `<turn|>`
-runs and diverged on near-flat logits.
-
-## Benchmarks
-
-Both curves the [LLM benchmark page](https://xilinx.github.io/mlir-air/llms/)
-carries are wired up:
-
-- `run_npu2_prefill_sweep.lit` -- TTFT vs padded prompt length. Measured here:
-  512 -> 1184 ms (432 tok/s), 1024 -> 2177 ms (470 tok/s), 2048 -> 4719 ms
-  (434 tok/s), first-token gate passing at every length.
-- `run_npu2_sweep.lit` -- decode tok/s vs KV depth, all 35 layers, at 2k, 8k,
-  32k and 128k. Whether 128k is reachable depends on how much host memory XRT
-  will pin for the KV cache, so it is expected-fail. The numbers are on the
-  benchmark page, measured fresh each night rather than copied here.
-
-The decode sweep's points are no longer expected-fail except at 131072, which
-turns on how much host memory XRT will pin for the KV cache and so is a
-property of the machine rather than of this model.
-
-`run_npu2_profile.lit` still runs `profile-prefill`, so the published row
-carries a real TTFT and a null decode tok/s. That is no longer forced -- see the
-section below -- but pointing it back at `profile` is a separate change, NOT a
-missing driver: `make profile` measures both halves, and does so with
-`--ignore-eos`, because this model answers the Paris prompt in two tokens and a
-run that honours the stop reports per-call setup rather than decode.
-
-## The decode dispatch hang (#1984, fixed)
-
-`_compile_decode_build` builds exactly what the sweep wants: the full 35-wave
-decode, not the layer gate's single wave. That dispatch used to hang
-nondeterministically on the benchmark runner -- ERT_CMD_STATE_TIMEOUT on ~40% of
-attempts at 4-5 waves, compounding to near-certain failure at 35 -- while a
-development box ran it clean.
-
-The issue recorded amdxdna/XRT 2.21.0 on the runner against 2.23.0 on the
-development box as the only measured difference, firmware, Peano and power mode
-matching. That was a red herring. The cause was a chain-lock deadlock, fixed in
-#2008: a serialized memtile fan-in whose producers ran ahead under ping-pong and
-parked a packet on a switchbox arbiter the router had shared with an earlier
-stage of the same chain. That is a compile-time property of the design, so it
-was never specific to a host -- the runner simply lost the race more often, and
-the development box reproduces it too at `default` power mode.
-
-A sweep-only dispatch of the nightly benchmark on its own runner took gemma4
-from 8/8 contexts hanging to 8/8 measured. `--expect-fail` is gone from
-`run_npu2_sweep.lit` accordingly, except at 131072, which turns on how much
-host memory XRT will pin for the KV cache and is a property of the machine
-rather than of this defect. The sibling sweeps carry the same.
-
-**The token gate still has no lit, but that is now work not yet done rather
-than a blocker.** `make run` is a real gate and passes locally, and every one of
-its dispatches is a 35-wave decode -- which used to mean a lit around it would
-not go red on this runner, it would TIME OUT and block the nightly, something
-`--expect-fail` cannot express. With the dispatch reliable, two follow-ups are
-unblocked: pointing `run_npu2_profile.lit` back at `make profile` with
-`--n-tokens 64` so the published row carries a real decode tok/s instead of
-null, and adding a `run_npu2_verify_decode.lit` around `make run`. Until those
-land, CI's on-device decode coverage stays the per-layer gate (one wave).
-
-Reproduce with:
-
-    make -C ../../fused_decode_ple compile-decode LBUILD=1024 UNI_DEC=35
+- `make run`, the token gate, has no lit test; CI's on-device decode coverage
+  is the per-layer gate (one wave).
+- `run_npu2_profile.lit` runs `profile-prefill`, so the published perf.json row
+  carries a TTFT and a null decode tok/s.
+- The decode sweep's 131072 point is expected-fail: it depends on how much host
+  memory XRT will pin for the KV cache, a property of the machine rather than
+  of this model.

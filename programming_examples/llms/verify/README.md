@@ -2,15 +2,15 @@
 
 Two ways to look at the production Llama-3.2-1B NPU2 inference pipeline,
 both comparing against HuggingFace transformers in **bf16** (same dtype
-as NPU — fair fight). Companion doc: `../docs/VERIFICATION.html`.
+as NPU — fair fight). Companion doc: [`VERIFICATION.html`](../llama32_1b/docs/detail/VERIFICATION.html).
 
 Targets live in the parent Makefile (`programming_examples/llms/llama32_1b/Makefile`):
 
 ```
 cd programming_examples/llms/llama32_1b
 
-make verify [MODEL=instruct|base]                # ~4 min — top-k token-level correctness gate
-make diagnosis [MODEL=...] [PROMPT="..."]        # ~3 min — per-layer cosine, informational
+make verify [MODEL=instruct|base]                # top-k token-level correctness gate
+make diagnosis [MODEL=...] [PROMPT="..."]        # per-layer cosine, informational
 make clean                                       # rm build_*/ + verify/reports/
 ```
 
@@ -95,7 +95,8 @@ shared by the NPU runner. Plan for ~6-8 GB working set.
 | `verify_runner.py` | CLI orchestrator — picks `verify` vs `diagnosis` by `--prompts` |
 | `comparators.py` | `compare_pair` (cosine + max_abs), `compute_topk_set_check` (top-k token-level), `topk_token_ids` |
 | `report.py` | `Report` accumulator + JSON / markdown dumpers |
-| `runners/npu_runner.py` | NPU production prefill + decode wrapper |
+| `runners/base.py` | `Runner` protocol the NPU and HF runners implement |
+| `runners/fused_prefill.py` | The shared fused prefill, for the q4nx verify adapters |
 | `runners/hf_runner.py` | HuggingFace transformers bf16 wrapper |
 | `runners/_records.py` | `PrefillRecord` / `DecodeStepRecord` dataclasses |
 | `prompts/instruct.txt` | 8 instruction-style prompts (verify MODEL=instruct) |
