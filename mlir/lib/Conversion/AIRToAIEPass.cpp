@@ -6336,8 +6336,7 @@ static Value memtileSideMemref(Operation *op) {
 // a core-started DMA moves is placed at a fixed address, and with
 // use-objectfifo the objectfifo allocates the channel's buffers itself, so
 // neither can take a bank.
-static LogicalResult diagnoseMemBankRequests(ModuleOp module,
-                                             bool useObjFifo) {
+static LogicalResult diagnoseMemBankRequests(ModuleOp module, bool useObjFifo) {
   WalkResult result = module.walk([&](memref::AllocOp alloc) {
     Attribute attr = alloc->getAttr("aie.mem_bank");
     if (!attr)
