@@ -5019,11 +5019,23 @@ std::optional<std::string> Lowering::place() {
     for (auto &[core, ds] : drainsOf) {
       if (ds.size() <= 2)
         continue;
+      // A receive's packets keep their order only against those of senders
+      // on the same channel: the host's, whose shim tasks into one receiver
+      // share a channel (see the shim ends). Another sender's interleave
+      // with them in any order, and on one ring of BDs would land in
+      // another stream's slots, as air-to-aie's own channel keeps apart.
+      auto hostSent = [&](StringRef sub) {
+        for (auto &[s, rs] : m.streams)
+          if (llvm::is_contained(rs, sub))
+            return m.sendLevel.lookup(s) == Level::L3;
+        return false;
+      };
       SmallVector<unsigned> pk;
       for (unsigned ri : ds) {
         Ring &r = m.rings[ri];
         if (m.packetEnds.contains(r.sub) && r.relayOf < 0 && !r.relayed &&
-            r.oneBlock && r.period == r.bdOps.size())
+            r.oneBlock && r.period == r.bdOps.size() &&
+            (!r.fill || hostSent(r.sub)))
           pk.push_back(ri);
       }
       // (those of one block: the channel takes their BDs in its order)
