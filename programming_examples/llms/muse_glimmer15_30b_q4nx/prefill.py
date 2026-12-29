@@ -74,7 +74,7 @@ ORDER = {
 # down GEMM's K tiles. The host sums a chunk's K pieces into SiLU(gate) * up
 # straight into the down GEMM's A, the GLU buffer [GM / 64][GLU_KT][4608 B]
 # (muse_host.c glu_pack), and starts each down K piece once its K tiles are.
-GU_UNIT, GU_SPLIT = 224, 5
+GU_UNIT, GU_SPLIT = 224, 3
 GU_UNITS = -(-W.I // GU_UNIT)
 GLU_KT = W.I // 64
 NQKV = 2 * DQ + 2 * W.NKV * W.DH  # q | gate | k | v
