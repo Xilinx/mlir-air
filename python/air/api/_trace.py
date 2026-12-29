@@ -2190,9 +2190,20 @@ def _refuse_in_function(what):
 
 
 def alloc(
-    shape, dtype, scope=None, vector=None, column=None, split=True, _hoisted=False
+    shape,
+    dtype,
+    scope=None,
+    vector=None,
+    column=None,
+    split=True,
+    mem_bank=None,
+    _hoisted=False,
 ):
     """Allocate a tile: L1 in a herd body, or L2 in a segment body.
+
+    ``mem_bank`` places a core's L1 buffer in that data memory bank. Putting
+    a buffer the kernel reads and one a DMA writes at the same time in
+    different banks avoids bank conflicts between them.
 
     ``column`` pins an L2 buffer to one memtile column and ``split=False`` keeps
     it whole. Both are placement, not semantics -- the kernel computes the same
@@ -2220,6 +2231,7 @@ def alloc(
                 vector=vector,
                 column=column,
                 split=split,
+                mem_bank=mem_bank,
                 _hoisted=_hoisted,
             ),
             dtype,
@@ -2424,6 +2436,21 @@ def alloc(
             )
         if not split:
             op.operation.attributes["air.no_split"] = UnitAttr.get()
+    if mem_bank is not None:
+        from air.ir import IntegerAttr
+        from air.extras import types as T2
+
+        if space != "L1" or scope.kind != "private":
+            raise ValueError(
+                "air.alloc(mem_bank=...) applies only to L1 buffers allocated "
+                f"with scope=<herd>.private(); this is an {space} allocation "
+                f"in a {scope.kind} scope"
+            )
+        if isinstance(mem_bank, bool) or not isinstance(mem_bank, int) or mem_bank < 0:
+            raise TypeError(
+                f"air.alloc(mem_bank=...) takes a bank index, got {mem_bank!r}"
+            )
+        op.operation.attributes["aie.mem_bank"] = IntegerAttr.get(T2.i32(), mem_bank)
 
     buf.arm_path = arm_path if space in ("L1", "L2") else ()
     holder.register_buffer(buf)

@@ -3967,6 +3967,11 @@ struct AllocL1BuffersPattern : public OpRewritePattern<memref::AllocOp> {
         alloc->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()),
         herd_local_x, herd_local_y);
 
+    // Pass a requested bank on to the buffer; aie-assign-buffer-addresses
+    // places it there.
+    if (auto bank = alloc->getAttrOfType<IntegerAttr>("aie.mem_bank"))
+      buffer.setMemBankAttr(rewriter.getI32IntegerAttr(bank.getInt()));
+
     rewriter.replaceOp(alloc, buffer->getResults());
     return success();
   }
