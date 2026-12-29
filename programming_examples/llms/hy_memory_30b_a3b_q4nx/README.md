@@ -14,7 +14,7 @@ router kernel of its own.
 - **prefill**: the prompt in 128-row chunks on the shared fused prefill
   device (the q | k | v and o projections and the attention are ops of one
   xclbin), the routed experts on the shared experts device
-  (`shared/fused_prefill/experts.py`, a second xclbin: the row-split GEMM on
+  (`shared/moe/experts.py`, a second xclbin: the row-split GEMM on
   all 32 cores, each Q4_K block dequantized once per core pair, a layer's
   experts one up | gate run whose SiLU GLU drain writes the down's input and
   one down run); the router, norms and RoPE run on the host.

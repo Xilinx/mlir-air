@@ -8,7 +8,7 @@ bundle's Q4_K blocks in the device's layout of them (Config.q4k,
 hostops.q4k_prefill) from the prefill's own copy, and the attention: 32 query
 heads in two groups of 16 on columns 0 and 7, two KV heads each, head_dim
 128, causal. The routed experts run on the shared experts device
-(shared/fused_prefill/experts.py) at D_MODEL, I."""
+(shared/moe/experts.py) at D_MODEL, I."""
 
 import sys
 import types
