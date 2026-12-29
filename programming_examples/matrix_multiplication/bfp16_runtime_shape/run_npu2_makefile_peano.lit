@@ -3,13 +3,14 @@
 //
 // REQUIRES: ryzen_ai_npu2, peano
 //
-// One build (M 2048, K up to 2048, N up to 3584), one instruction stream; four dispatches of other K and N.
+// One build (2048-row chunks of M up to 4096, K up to 2048, N up to 3584), one instruction stream; four problems of
+// other K, N and M (one dispatch per chunk).
 // RUN: mkdir -p test_npu2_peano
 // RUN: cd test_npu2_peano
 // RUN: make -f %S/Makefile clean
 // RUN: %run_on_npu2% make -f %S/Makefile run PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s
-// CHECK: K=2048 N=3584: ok
-// CHECK: K=1024 N=3584: ok
-// CHECK: K=2048 N=1792: ok
-// CHECK: K=1024 N=1792: ok
+// CHECK: K=2048 N=3584 M=4096: ok
+// CHECK: K=1024 N=3584 M=2048: ok
+// CHECK: K=2048 N=1792 M=2048: ok
+// CHECK: K=1024 N=1792 M=4096: ok
 // CHECK: PASS!
