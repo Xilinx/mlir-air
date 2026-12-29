@@ -2,10 +2,10 @@
 
 `rt_gemm.py` is the GEMM of [`bfp16_generated_asm`](../bfp16_generated_asm) (bfp16 x bfp16 -> bf16 on a 4 x 8 herd,
 B held in the memtiles per column group, staggered columns, the generated microkernel) built once for the largest
-problem it serves, for a chunk of M rows. Every dispatch passes its own K and N as kernel arguments (`KS` = K / 64
-K steps, `GN` = N / (8 tn) column groups) and the first row group of its chunk (`MR`); an M of several chunks is that
-many dispatches. One xclbin and one instruction stream run every shape up to the build's, with no PDI switch and no
-zero padding of K or N.
+problem it serves, for a chunk of M rows and of N columns. Every dispatch passes its own K and N as kernel arguments
+(`KS` = K / 64 K steps, `GN` = N / (8 tn) column groups) and where its piece starts (`MR`, the first row group; `NB`,
+the first column group); an M or N of several chunks is that many dispatches. One xclbin and one instruction stream
+run every shape up to the buffers', with no PDI switch and no zero padding of K or N.
 
 What makes the shape a run-time value, in AIR:
 
@@ -22,9 +22,10 @@ What makes the shape a run-time value, in AIR:
   and drains every channel together.
 
 ```
-make run M=2048 M_MAX=4096 K=2048 N=3584 SHAPES=2048x3584x4096,1024x1792x2048 PEANO_INSTALL_DIR=...
+make run M=2048 M_MAX=4096 K=2048 N=3584 N_MAX=8960 SHAPES=2048x8960x4096,1024x1792x2048 PEANO_INSTALL_DIR=...
 ```
 
-M must be a multiple of the chunk (`M`); N must be at least two column groups (16 tn). The host waits for each
+M must be a multiple of its chunk (`M`). A dispatch takes at least two column groups (16 tn); the host splits N into
+pieces of at least two, so only an N of one column group needs padding. The host waits for each
 window's transfers before it starts the next window's, so a dispatch costs a few percent more than a build for its
 own shape.
