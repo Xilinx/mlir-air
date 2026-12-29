@@ -3131,22 +3131,17 @@ LogicalResult lowerSharedL1Buffer(Value memref,
   return success();
 }
 
-// An L1 buffer allocated outside a herd, which each core of the herd uses
-// through subviews at constant offsets in its leading dimensions, size 1 there:
-// the core's slice of a buffer partitioned by tile index. Gives the core's copy
-// `buf` (the result of `alloc`, a memref.alloc or the air.execute around one)
-// only that slice, the leading dimensions at size 1 and the subviews' offsets
-// there at 0. The rest of the buffer is never touched by the core, so its copy
-// need not hold it. Leaves the copy whole when any use is not such a subview,
-// or a subview's user could not take the subview's new layout.
-static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
-                                  Value buf) {
+// See AIRToAIECalls.h.
+void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc, Value buf) {
   auto type = dyn_cast<MemRefType>(buf.getType());
   if (!type || !type.hasStaticShape() || !type.getLayout().isIdentity())
     return;
   // The alloc of `buf`: the op itself, or the one the air.execute yields as
-  // `buf`, used by nothing else there.
+  // `buf`, used by nothing else there; or the core's aie.buffer `buf` is.
   memref::AllocOp inner = dyn_cast<memref::AllocOp>(alloc);
+  auto own = dyn_cast<AIE::BufferOp>(alloc);
+  if (own && own.getResult() != buf)
+    return;
   if (auto exec = dyn_cast<air::ExecuteOp>(alloc)) {
     unsigned i = cast<OpResult>(buf).getResultNumber();
     if (i == 0)
@@ -3156,7 +3151,7 @@ static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
     if (!inner || !yielded.hasOneUse())
       return;
   }
-  if (!inner || inner.getType() != type)
+  if (!own && (!inner || inner.getType() != type))
     return;
 
   SmallVector<memref::SubViewOp> subviews;
@@ -3234,7 +3229,8 @@ static void narrowCoreCopyToSlice(AIE::CoreOp core, Operation *alloc,
 
   // The core's copy holds its slice only.
   buf.setType(sliceType);
-  inner.getResult().setType(sliceType);
+  if (inner)
+    inner.getResult().setType(sliceType);
   for (auto [sv, newType] : llvm::zip(subviews, newTypes)) {
     OpBuilder b(sv);
     SmallVector<OpFoldResult> offsets = sv.getMixedOffsets();

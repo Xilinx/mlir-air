@@ -6165,6 +6165,8 @@ std::string Lowering::emit() {
   }
 
   // Cores: the herd body for each tile, without tokens, run forever.
+  // (each core's own copies of the herd's L1 operands, narrowed below)
+  SmallVector<std::pair<AIE::CoreOp, AIE::BufferOp>> ownCopies;
   for (unsigned ci = 0; ci < m.cores.size(); ++ci) {
     Core &c = m.cores[ci];
     air::HerdOp herd = m.herds[c.herd].op;
@@ -6465,6 +6467,9 @@ std::string Lowering::emit() {
       cf::BranchOp::create(b, loc, body);
     else
       AIE::EndOp::create(b, loc);
+    for (auto &[arg, buf] : l1Of[ci])
+      if (auto own = buf.getDefiningOp<AIE::BufferOp>())
+        ownCopies.push_back({core, own});
   }
   {
     std::string err;
@@ -7653,6 +7658,11 @@ std::string Lowering::emit() {
                                       call.getCalleeType());
     air::matchCallToCallee(call, fn);
   }
+  // An operand of the herd partitioned by tile index: the core's copy holds
+  // the slice the core takes, as air-to-aie's does, once the calls take it
+  // through casts to their callees' types.
+  for (auto [core, own] : ownCopies)
+    air::narrowCoreCopyToSlice(core, own, own.getResult());
   // The functions cloned for cores: no async tokens in the device, the
   // dependences the program states being its order.
   for (auto f : dev.getOps<func::FuncOp>()) {

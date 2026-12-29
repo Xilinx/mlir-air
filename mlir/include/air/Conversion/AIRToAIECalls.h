@@ -63,6 +63,18 @@ mlir::LogicalResult lowerSharedL1Buffer(
     uint64_t &id, AIE::TileOp owner = nullptr, AIE::BufferOp *created = nullptr,
     bool warn = true, SharedL1Dma *dma = nullptr);
 
+/// An L1 buffer allocated outside a herd, which each core of the herd uses
+/// through subviews at constant offsets in its leading dimensions, size 1
+/// there: the core's slice of a buffer partitioned by tile index. Gives the
+/// core's copy `buf` -- the result of `alloc`, a memref.alloc, the air.execute
+/// around one, or the core's own aie.buffer -- only that slice, the leading
+/// dimensions at size 1 and the subviews' offsets there at 0. The rest of the
+/// buffer is never touched by the core, so its copy need not hold it. Leaves
+/// the copy whole when any use is not such a subview in `core`, or a
+/// subview's user could not take the subview's new layout.
+void narrowCoreCopyToSlice(AIE::CoreOp core, mlir::Operation *alloc,
+                           mlir::Value buf);
+
 /// Clones `orig`, a function the module defines and `core` calls, into
 /// `device`, with the functions and globals it refers to.
 mlir::FailureOr<mlir::func::FuncOp> cloneDefinedCallee(AIE::DeviceOp device,
