@@ -7,7 +7,7 @@
 // RUN: mkdir -p test_npu2_peano
 // RUN: cd test_npu2_peano
 // RUN: make -f %S/Makefile clean
-// RUN: make -f %S/Makefile run PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s
+// RUN: %run_on_npu2% make -f %S/Makefile run PEANO_INSTALL_DIR=%PEANO_INSTALL_DIR | FileCheck %s
 // CHECK: K=2048 N=3584: ok
 // CHECK: K=1024 N=3584: ok
 // CHECK: K=2048 N=1792: ok

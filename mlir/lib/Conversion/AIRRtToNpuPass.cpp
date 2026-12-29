@@ -7075,6 +7075,11 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
       air::ChannelIssueOp first = group.front();
       for (air::ChannelIssueOp i : group)
         for (Operation *p = i->getParentOp(); p != func; p = p->getParentOp()) {
+          // (the chain is written and started unconditionally)
+          if (isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp>(p))
+            return i->emitOpError("is a host chain's length under a "
+                                  "condition; a host chain is written and "
+                                  "started in every dispatch");
           std::optional<int64_t> trips;
           if (auto f = dyn_cast<affine::AffineForOp>(p))
             trips = air::getStaticAffineForTripCountAsInt(f);

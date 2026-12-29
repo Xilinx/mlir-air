@@ -10295,6 +10295,38 @@ public:
       // later moved into a template (moveHostChainsToTemplates), finite: it
       // runs as many times per dispatch as its transfers run.
       bool hostChain = hostChainOf(memcpy_ops);
+      // A host chain's fill waits for the reads of the fill before it, counts
+      // fixed in its BDs: a buffer read a run-time number of times between two
+      // fills (a run-time loop of reads only) has no such count.
+      if (hostChain && dir == AIE::DMAChannelDir::S2MM)
+        for (Operation *op : memcpy_ops) {
+          Value buf = cast<air::MemcpyInterface>(op).getDstMemref();
+          if (!buf)
+            continue;
+          for (Operation *user : buf.getUsers()) {
+            auto reader = dyn_cast<air::MemcpyInterface>(user);
+            if (!reader || reader.getSrcMemref() != buf)
+              continue;
+            for (Operation *p = user->getParentOp();
+                 p && !isa<AIE::DeviceOp, func::FuncOp>(p);
+                 p = p->getParentOp()) {
+              auto loop = dyn_cast<scf::ForOp>(p);
+              if (!loop || air::getStaticScfForTripCountAsInt(loop))
+                continue;
+              bool fills = loop->walk([&](air::MemcpyInterface m) {
+                                 return m.getDstMemref() == buf
+                                            ? WalkResult::interrupt()
+                                            : WalkResult::advance();
+                               })
+                               .wasInterrupted();
+              if (!fills)
+                return user->emitOpError(
+                    "reads a buffer of a host chain a run-time number of "
+                    "times between two of its fills; the fills' lock counts "
+                    "are fixed in their descriptors");
+            }
+          }
+        }
       // A host chain whose fills wait for different numbers of reads (a
       // staggered buffer's first, repeated and last fills): one task per loop
       // nest around its transfers, in program order, each repeated as often
@@ -10308,11 +10340,11 @@ public:
           })) {
         llvm::SetVector<Operation *> mine(memcpy_ops.begin(), memcpy_ops.end());
         SmallVector<Operation *> ordered;
-        memcpy_ops.front()->getParentOfType<AIE::DeviceOp>().walk(
-            [&](Operation *o) {
-              if (mine.contains(o))
-                ordered.push_back(o);
-            });
+        Operation *first = memcpy_ops.front();
+        first->getParentOfType<AIE::DeviceOp>().walk([&](Operation *o) {
+          if (mine.contains(o))
+            ordered.push_back(o);
+        });
         auto loopsOf = [](Operation *op) {
           SmallVector<Operation *> loops;
           for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
@@ -10331,6 +10363,12 @@ public:
           repeat_counts.back().second.insert(op);
         }
         infiniteBDLoopMode = false;
+        // (every task is queued at the start of the dispatch)
+        if (maxTasks && repeat_counts.size() > maxTasks)
+          return memcpy_ops.front()->emitOpError("is a host chain of fills in ")
+                 << repeat_counts.size()
+                 << " loop nests, one DMA task each; that takes more than the "
+                 << maxTasks << " tasks the channel can hold";
       }
       if (hostChain) {
         if (!llvm::all_of(memcpy_ops, [](Operation *op) {
@@ -10380,6 +10418,8 @@ public:
           bd_ops = air::getCircularChainUnit(bd_ops);
         // (a host chain of copies of a unit: the unit, its repeat count the
         // copies -- the host writes every BD of it in every dispatch)
+        // (the chain before, to map each transfer to its slot of the unit)
+        SmallVector<Operation *> hostChainFull(bd_ops.begin(), bd_ops.end());
         if (hostChain)
           bd_ops = air::getCircularChainUnit(bd_ops);
         // (a circular chain of copies of a unit, each a stride on: the unit,
@@ -10825,7 +10865,13 @@ public:
             if (counted.contains(idOf(op))) {
               opDynamic = dynamic = true;
             }
-            Operation *bd = llvm::is_contained(bd_ops, op) ? op : nullptr;
+            // Its slot in the unit, by its position in the chain the unit
+            // repeats; a transfer folded into an equivalent one before (not
+            // in that chain), the first equivalent slot.
+            Operation *bd = nullptr;
+            if (const auto *it = llvm::find(hostChainFull, op);
+                it != hostChainFull.end())
+              bd = bd_ops[(it - hostChainFull.begin()) % bd_ops.size()];
             for (Operation *u : bd_ops)
               if (!bd && air::memcpyIMappedToEquivalentBDs(op, u))
                 bd = u;

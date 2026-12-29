@@ -3300,10 +3300,19 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
         // A loop of a run-time trip count stays a loop in the control
         // program: hoisted op by op, each op would get a loop of its own,
         // issued whole before the next one's first trip, while the cores
-        // need every op's data of a trip together. Its ops, whatever their
-        // buffers, are hoisted together.
-        auto forOp = dyn_cast<scf::ForOp>(loop);
-        bool runTime = forOp && !air::getStaticScfForTripCountAsInt(forOp);
+        // need every op's data of a trip together. The ops of an outermost
+        // loop that is or holds one, whatever their buffers, are hoisted
+        // together.
+        // (not looking into a nested hierarchy: its loops are its own)
+        bool runTime = loop->walk<WalkOrder::PreOrder>([](Operation *o) {
+                             if (isa<air::HierarchyInterface>(o))
+                               return WalkResult::skip();
+                             auto f = dyn_cast<scf::ForOp>(o);
+                             return f && !air::getStaticScfForTripCountAsInt(f)
+                                        ? WalkResult::interrupt()
+                                        : WalkResult::advance();
+                           })
+                           .wasInterrupted();
         auto [it, isNew] = groupOf.try_emplace(
             {hier, runTime ? Value() : buf, loop}, hoistGroups.size());
         if (isNew)

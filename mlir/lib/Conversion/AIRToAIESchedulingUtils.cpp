@@ -1018,8 +1018,10 @@ struct FillItem {
   int64_t times;
 };
 } // namespace
-// A loop of a run-time trip count is taken as two trips when `runTime` (a
-// host chain, see getFillLockCounts): enough to see its fills in steady state.
+// A loop of a run-time trip count that fills the buffer is taken as two trips
+// when `runTime` (a host chain, see getFillLockCounts): enough to see its
+// fills in steady state. One that only reads it has as many reads as it has
+// trips, which no fixed count can express: it fails.
 static LogicalResult linearizeFills(Block &block,
                                     const llvm::DenseSet<Operation *> &writers,
                                     const llvm::DenseSet<Operation *> &readers,
@@ -1045,7 +1047,12 @@ static LogicalResult linearizeFills(Block &block,
       int64_t trips;
       if (lb && ub && st && *st > 0)
         trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
-      else if (runTime)
+      else if (runTime && loop->walk([&](Operation *o) {
+                                return writers.contains(o)
+                                           ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+                              })
+                              .wasInterrupted())
         trips = 2;
       else
         return failure();

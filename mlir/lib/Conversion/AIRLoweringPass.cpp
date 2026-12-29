@@ -1575,8 +1575,19 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
           drainsSoFar.push_back(dma);
           continue;
         }
-        if (!isInput(op))
+        // (drains nested in an op -- a loop's, issued trip by trip -- stay
+        // where they are, so a drain of their channel may not pass them)
+        auto keepNestedDrains = [&] {
+          if (anchor)
+            op->walk([&](airrt::DmaMemcpyNdOp in) {
+              if (in.getOperation() != op && isDrain(in))
+                stayedSinceAnchor.push_back(in);
+            });
+        };
+        if (!isInput(op)) {
+          keepNestedDrains();
           continue;
+        }
         auto it = deps.find(op);
         bool dependsOnDrain =
             it != deps.end() && llvm::any_of(drainsSoFar, [&](auto d) {
@@ -1589,15 +1600,12 @@ static void deferDeviceToHostDrainWaits(ModuleOp module) {
         } else if (!anchor) {
           anchor = op;
         }
-        // (drains nested in an input -- a loop's, issued trip by trip --
-        // stay where they are, so a drain of their channel may not pass them)
         if (anchor)
           op->walk([&](airrt::DmaMemcpyNdOp in) {
             if (in->getNumResults() && !isDrain(in))
               readSinceAnchor.push_back(in);
-            else if (in.getOperation() != op && isDrain(in))
-              stayedSinceAnchor.push_back(in);
           });
+        keepNestedDrains();
       }
       // In program order, not as hoisted: a drain moved above an input that
       // reads the same region before the drain overwrites it is not what that
