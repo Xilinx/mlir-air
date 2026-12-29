@@ -161,6 +161,13 @@ class DType:
                 f"known targets are {sorted(self.vector_widths)}"
             ) from None
 
+    def legal_lanes(self, lanes, target):
+        """``lanes``, narrowed to the widest vector ``target`` has a type for."""
+        max_bits = _LEGAL_VECTOR_BITS.get(target)
+        if max_bits is None or lanes * self.bits <= max_bits:
+            return lanes
+        return max_bits // self.bits
+
     def mlir(self):
         """The MLIR element type. Requires an active Context."""
         # Imported lazily: air.backend pulls in the MLIR bindings, and importing
@@ -180,6 +187,11 @@ class DType:
     def __repr__(self):
         return f"air.api.{self.name}"
 
+
+# The widest vector the target's backend has a type for. AIE2's has none of
+# 2048 bits, so an f32 vector stops at 32 lanes on npu1 however wide the
+# buffer asks for.
+_LEGAL_VECTOR_BITS = {"npu1": 1024}
 
 bf16 = DType("bf16", bfloat16, {"npu1": 16, "npu2": 32, "npu3": 0}, is_float=True)
 # AIE2 and AIE2P have no fp16 instruction, scalar or vector -- bf16 is the

@@ -3,10 +3,12 @@
 """Hy-Memory-30B-A3B on the shared fused prefill device (shared/fused_prefill):
 the spec build.py reads.
 
-Every GEMM reads the bundle's Q4_K blocks in the device's layout of them
-(Config.q4k, hostops.q4k_prefill), from the prefill's own copy of the dense
-projections and of the experts. Attention: 32 query heads in two groups of 16
-on columns 0 and 7, two KV heads each, head_dim 128, causal.
+The device holds the attention half: the q | k | v and o GEMMs, reading the
+bundle's Q4_K blocks in the device's layout of them (Config.q4k,
+hostops.q4k_prefill) from the prefill's own copy, and the attention: 32 query
+heads in two groups of 16 on columns 0 and 7, two KV heads each, head_dim
+128, causal. The experts run on the shared experts device
+(shared/fused_prefill/experts.py) at D_MODEL, I.
 
 The shared expert has a routed expert's shape and runs as one more: expert
 slot N_EXPERTS of a layer, every row routed to it with weight 1. Layer 0's
@@ -38,16 +40,8 @@ def npad(v):
 SHAPES = {
     "qkv": (D_MODEL, DQ + 2 * KV_HEADS * DH),  # q | k | v
     "o": (DQ, D_MODEL),
-    # experts' up | gate, interleaved per 128 rows as the decode's WE holds
-    # them, and down
-    "gu": (D_MODEL, 2 * I),
-    "down": (I, D_MODEL),
 }
 
-# an expert's column blocks in the decode's WE: up | gate, then down
-E_GROUPS = (2 * I // 128) * (D_MODEL // D.Q4K_COLS) + (D_MODEL // 128) * (
-    I // D.Q4K_COLS
-)
 N_EXPERTS, TOP_K = 128, 8
 # expert slots of a layer (the routed experts, then the shared one) and the
 # slots a row takes
@@ -69,16 +63,6 @@ def config(max_len):
         act="silu",
         ops={"a": ("a0", "a1")},
         q4k=True,
-        # kmax: a group of small experts can hold a single chunk of every
-        # routed expert (a group larger than kmax blocks is split). cap, per
-        # kind: one single chunk per slot at most, and pairs for max_len *
-        # ROW_SLOTS rows plus one per slot.
-        experts=D.Experts(
-            kmax=N_EXPERTS,
-            cap=max_len * ROW_SLOTS // (2 * D.M) + SLOTS,
-            stride=E_GROUPS,
-            experts=SLOTS,
-        ),
     )
 
 
@@ -88,8 +72,3 @@ ATTN_POINTS = attn_points(HEADS)
 
 def gemm_shapes():
     return sorted({(k, npad(n), 0, 3) for k, n in SHAPES.values()})
-
-
-def expert_shapes():
-    """The experts' GEMMs, run as "x" ops on runs of blocks."""
-    return sorted({(k, npad(n), 0, 3) for k, n in (SHAPES["gu"], SHAPES["down"])})

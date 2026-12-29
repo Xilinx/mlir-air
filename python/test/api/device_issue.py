@@ -179,3 +179,41 @@ def l2_extent():
                             kv.get(blk)
 
     print(launch.mlir())
+
+
+# CHECK-LABEL: TEST: derived_bound_and_extent
+#
+# A run-time parameter's floor division is a loop bound and an L2 extent: the
+# bound and the extent are affine maps of the parameter.
+# CHECK-DAG: #[[HALF:.*]] = affine_map<()[s0] -> (s0 floordiv 2)>
+# CHECK-DAG: #[[THIRD:.*]] = affine_map<()[s0] -> ((s0 + 2) floordiv 3)>
+# CHECK: air.segment @seg
+# CHECK: %[[E:.*]] = affine.apply #[[THIRD]]()[%{{.*}}]
+# CHECK: air.channel.put @Kv2[] (%{{.*}}[0, 0] [%[[E]], 256] [256, 1])
+# CHECK: air.herd @fwd
+# CHECK: %[[H:.*]] = affine.apply #[[HALF]]()[%{{.*}}]
+# CHECK: scf.for %{{.*}} = %{{.*}} to %[[H]]
+@run
+def derived_bound_and_extent():
+    L = air.tensor([], i32, name="L")
+    kv = air.channel("Kv2")
+    with air.launch(name="l2d", repeat=1) as launch:
+
+        @launch.body
+        def _(w):
+            n = air.rtp(L.value)
+            with air.segment(name="seg", params=[n]) as seg:
+
+                @seg.body
+                def _():
+                    buf = air.alloc([8, E], i32, scope=seg.private())
+                    kv.put(buf, extent=(n.as_index() + 2) // 3)
+                    with air.herd([range(1)], name="fwd", shape=(1,), params=[n]) as h:
+
+                        @h.body
+                        def _(tx):
+                            blk = air.alloc([E], i32, scope=h.private())
+                            for _k in air.sequential(0, n.as_index() // 2):
+                                kv.get(blk)
+
+    print(launch.mlir())

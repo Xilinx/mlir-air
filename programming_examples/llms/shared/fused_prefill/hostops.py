@@ -97,7 +97,6 @@ def load(build_dir):
     _lib.glu_tile_a.argtypes = [_p, _i, _i, _i, _i, _i, _p, _l, _l]
     _lib.tile_a_rows_n.argtypes = [_p, _i, _i, _i, _i, _i, _p, _p, _p, _p, _p, _p]
     _lib.glu_tile_a_n.argtypes = [_i, _i, _i, _i, _i, _p, _p, _p, _p, _p]
-    _lib.txn_jobs.argtypes = [_p, _p, _i, _p, _i, _p, _p, _i, _p, _i]
     _lib.rs_scatter_n.argtypes = [_p, _i, _i, _i, _p, _i, _i, _i, _i] + [_p] * 6
     _lib.scatter_add_rows_n.argtypes = [_p, _i, _i, _p, _i, _i, _p, _p, _p, _p, _p]
     _lib.bf16_to_f32.argtypes = [_p, _i, _i, _i, _p]
@@ -258,20 +257,6 @@ def scatter_add_rows_n(out, jobs, b, n):
         out.ctypes.data, out.shape[1], ldy, b.ctypes.data, n, len(jobs),
         y.ctypes.data, rows.ctypes.data, w.ctypes.data, r0.ctypes.data,
         t.ctypes.data,
-    )  # fmt: skip
-
-
-def txn_jobs(dst, tasks, waits, plus, parg, off):
-    """kernels/hostops.c txn_jobs: dst uint32 [jobs (L + Lw)], tasks uint32
-    [2, L], waits uint32 [Lw], plus int64 / parg int32 [k], off int64
-    [jobs, 3] (C order)."""
-    assert dst.dtype == np.uint32 and dst.flags.c_contiguous
-    assert dst.size == len(off) * (tasks.shape[1] + len(waits))
-    off = np.ascontiguousarray(off, np.int64)
-    _lib.txn_jobs(
-        dst.ctypes.data, tasks.ctypes.data, tasks.shape[1], waits.ctypes.data,
-        len(waits), plus.ctypes.data, parg.ctypes.data, len(plus),
-        off.ctypes.data, len(off),
     )  # fmt: skip
 
 

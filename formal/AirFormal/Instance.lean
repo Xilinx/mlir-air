@@ -84,6 +84,8 @@ structure ChanInfo where
   dest : Option Int
   /-- `air.device_issue`: the `air.channel.issue` that starts this transfer (D54). -/
   issueId : Option Nat := none
+  /-- D89: tagged `air.host_chain` instead: every transfer of the op takes that issue's length. -/
+  hostChain : Bool := false
 deriving Inhabited
 
 /-- An `air.channel.issue` (D54): the transfer it starts, and the run-time offset (in elements,
@@ -93,6 +95,10 @@ structure IssueInfo where
   issueId : Nat
   offset : Option ValuePtr
   length : Option ValuePtr
+  /-- D89: an issue of a host chain (`air.host_chain`): it gives its length to every transfer of
+  the ops tagged with its id in its launch instance; `count`, when given, is their number. -/
+  hostChain : Bool := false
+  count : Option ValuePtr := none
 deriving Inhabited
 
 /-- A control-flow decision (D59): its event, the event results it reads, and the values the
@@ -1217,16 +1223,21 @@ partial def channelInstance (ctx : IRContext OpCode) (op : OperationPtr)
     match (((op.getAttributes! ctx).entries.find? (·.1 == n.toUTF8)).map (·.2) : Option Attribute) with
     | some (.integerAttr i) => some i.value
     | _ => none
-  let issueId := (attrOf "air.device_issue").map Int.toNat
+  let hostChainId := (attrOf "air.host_chain").map Int.toNat
+  if hostChainId.isSome && (attrOf "air.device_issue").isSome then
+    throw s!"{what}: air.host_chain and air.device_issue on one op (D89)"
+  let issueId := ((attrOf "air.device_issue").map Int.toNat) <|> hostChainId
   -- D85: a count of 0 is as many transfers as issues of its id run in its launch instance,
   -- counted by a first instantiation (`instantiate`); until then, one.
-  let count₀ := ((attrOf "air.device_issue_count").getD 1).toNat
+  -- D89: each run of a host chain's op is one transfer.
+  let count₀ := if hostChainId.isSome then 1 else ((attrOf "air.device_issue_count").getD 1).toNat
   let count ← if count₀ != 0 then pure count₀ else do
     modify fun st => { st with uncounted := true }
     let st ← get
     pure (st.issueCounts.getD (issueId.getD 0, st.launchInst) (if st.issueCounted then 0 else 1))
   let info : ChanInfo := { chan := chan, isPut := isPut, indices := indices, side := side,
-                           padBefore := padBefore, padAfter := padAfter, dest := dest, issueId }
+                           padBefore := padBefore, padAfter := padAfter, dest := dest, issueId,
+                           hostChain := hostChainId.isSome }
   -- D61: `air.refeed_count = N` on a put is N sends of its pattern, in order, as the loop
   -- air-annotate-refeed collapsed. The count is the put's own, else its channel's, or the one on
   -- the `memref.alloc` of the buffer it sends (an L2 producer).
@@ -1305,7 +1316,8 @@ partial def issueOperands (ctx : IRContext OpCode) (op : OperationPtr) (what : S
   let props := unregProps ctx op
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
-  if seg.size != 4 then throw s!"{what}: unexpected operand segments"
+  -- (dependencies, indices, offset, length, and since a host chain counts its runs, count)
+  if seg.size != 4 && seg.size != 5 then throw s!"{what}: unexpected operand segments"
   let operands := op.getOperands! ctx
   let mut groups : Array (Array ValuePtr) := #[]
   let mut start := 0
@@ -1315,7 +1327,9 @@ partial def issueOperands (ctx : IRContext OpCode) (op : OperationPtr) (what : S
   let some (.flatSymbolRefAttr chanRef) := findProp props "chan_name" | throw s!"{what}: missing chan_name"
   let chan := if chanRef.value.startsWith "@" then (chanRef.value.drop 1).toString else chanRef.value
   let some (.integerAttr iid) := findProp props "issue_id" | throw s!"{what}: missing issue_id"
-  return (groups[0]!, { chan, issueId := iid.value.toNat, offset := groups[2]![0]?, length := groups[3]![0]? })
+  let hostChain := (op.getAttributes! ctx).entries.any (·.1 == "air.host_chain".toUTF8)
+  return (groups[0]!, { chan, issueId := iid.value.toNat, offset := groups[2]![0]?, length := groups[3]![0]?,
+                        hostChain, count := (groups[4]?.getD #[])[0]? })
 
 /-- `air.channel.issue` (D54): an event that starts the transfer of the channel op tagged with its
 `issue_id`. Its offset or length is read when it runs. -/
@@ -1325,7 +1339,8 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let props := unregProps ctx op
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
-  if seg.size != 4 then throw s!"{what}: unexpected operand segments"
+  -- (dependencies, indices, offset, length, and since a host chain counts its runs, count)
+  if seg.size != 4 && seg.size != 5 then throw s!"{what}: unexpected operand segments"
   let operands := op.getOperands! ctx
   let mut groups : Array (Array ValuePtr) := #[]
   let mut start := 0
@@ -1338,9 +1353,11 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let deps ← groups[0]!.toList.mapM fun v => liftE (tokOf env ctx what v)
   let offset := groups[2]![0]?
   let length := groups[3]![0]?
+  -- a host chain's runs per dispatch: read when the issue runs, as its length is
+  let count := (groups[4]?.getD #[])[0]?
   let mut captured : Std.HashMap ValuePtr HVal := {}
   let mut dataDeps : List Nat := []
-  for v in (offset.toList ++ length.toList) do
+  for v in (offset.toList ++ length.toList ++ count.toList) do
     let h ← liftE (lookupH env ctx v what)
     if let .tok _ := h then throw s!"{what}: a token used as an offset or length"
     if let .result e _ := h then
@@ -1351,7 +1368,9 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
                       operandEvents := deps.toArray, implicitDeps := [], dataDeps := dataDeps,
                       body := #[], yields := #[] }
   let id ← pushEvent ev { env := captured, path := path }
-  let info : IssueInfo := { chan := chan, issueId := iid.value.toNat, offset := offset, length := length }
+  let hostChain := (op.getAttributes! ctx).entries.any (·.1 == "air.host_chain".toUTF8)
+  let info : IssueInfo := { chan := chan, issueId := iid.value.toNat, offset := offset, length := length,
+                            hostChain, count }
   modify fun st => { st with issues := st.issues.insert id info }
   if !blocking then return env.insert (.opResult ⟨op, 0⟩) (.tok id)
   return env
@@ -2102,7 +2121,7 @@ def unreadOutputs (ctx : IRContext OpCode) (inner : OperationPtr) : Array ValueP
   return out
 
 /-- The buffers an uninterpreted op writes: a linalg op's `outs`, `memref.copy`'s target, none
-for `vector.transfer_read` (D88), and otherwise every memref it touches (D22). -/
+for `vector.transfer_read` (D89), and otherwise every memref it touches (D22). -/
 def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : ValuePtr → Option Nat) :
     Array Nat :=
   let name := opName ctx inner
@@ -2113,7 +2132,7 @@ def writtenBuffers (ctx : IRContext OpCode) (inner : OperationPtr) (bufOf : Valu
     match denseInts (findProp (unregProps ctx inner) "operandSegmentSizes") with
     | some #[nIns, nOuts] => (operands.extract nIns.toNat (nIns.toNat + nOuts.toNat)).filterMap bufOf
     | _ => (memrefOperands ctx inner).filterMap bufOf
-  -- D88: upstream `vector.transfer_read` only reads its memref.
+  -- D89: upstream `vector.transfer_read` only reads its memref.
   else if name == "vector.transfer_read" then #[]
   else (memrefOperands ctx inner).filterMap bufOf
 

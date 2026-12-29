@@ -3874,6 +3874,31 @@ static std::string issueLockOfRelease(Operation *set) {
   return ("__air_device_issue_lock_" + herd).str();
 }
 
+// The ops of `anchor`'s block after it that the values `op` (and its
+// regions) use are computed by, and those that theirs are, in block order:
+// `defs`. False when one of them is not memory-effect free.
+static bool pureDefsAfter(Operation *op, Operation *anchor,
+                          SmallVectorImpl<Operation *> &defs) {
+  Block *blk = anchor->getBlock();
+  llvm::SetVector<Operation *> found;
+  SmallVector<Value> todo;
+  op->walk([&](Operation *o) { llvm::append_range(todo, o->getOperands()); });
+  while (!todo.empty()) {
+    Operation *d = todo.pop_back_val().getDefiningOp();
+    if (!d || d->getBlock() != blk || d->isBeforeInBlock(anchor) ||
+        d == anchor || found.contains(d) || op->isAncestor(d))
+      continue;
+    if (d->getNumRegions() || !isMemoryEffectFree(d))
+      return false;
+    found.insert(d);
+    llvm::append_range(todo, d->getOperands());
+  }
+  defs.assign(found.begin(), found.end());
+  llvm::sort(defs,
+             [](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+  return true;
+}
+
 struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
   // Tasks in flight per shim feed channel: the shim DMA task queue depth,
   // which a channel holds regardless of how large its tasks are.
@@ -3895,6 +3920,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
 
     // Move func op to the end of device op's body
     if (failed(moveFuncOpToEndOfDeviceOp(module))) {
+      signalPassFailure();
+      return;
+    }
+    if (failed(lowerHostChains(module))) {
       signalPassFailure();
       return;
     }
@@ -4444,6 +4473,7 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // RTP hoist just placed). The output drain (dma_await_task) stays at the
     // wave boundary (emitted for the launch end's wait). Gated to fused
     // multi-iteration launches so single-dispatch sequences are byte-identical.
+    bool armFailed = false;
     module.walk([&](AIE::RuntimeSequenceOp seq) {
       if (seq.getBody().empty())
         return;
@@ -4533,8 +4563,24 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
           if (it == waveInputAnchor.end())
             continue;
           Operation *anchor = it->second;
-          if (!cfg->isBeforeInBlock(anchor))
+          if (!cfg->isBeforeInBlock(anchor)) {
+            // What the configure reads from after the anchor (its offsets),
+            // computed ahead of it too. Left after the feeds, the output
+            // would be armed too late: a core could hold its output while
+            // the host waits on a feed it takes after.
+            SmallVector<Operation *> defs;
+            if (!pureDefsAfter(cfg, anchor, defs)) {
+              cfg->emitOpError("output transfer cannot be armed ahead of "
+                               "its wave's first input feed: its descriptor "
+                               "reads a value computed after that feed by an "
+                               "op that cannot move ahead of it");
+              armFailed = true;
+              continue;
+            }
+            for (Operation *d : defs)
+              d->moveBefore(anchor);
             cfg->moveBefore(anchor);
+          }
           // its single start task moves with it, staying right after the cfg.
           for (auto *u : cfg.getResult().getUsers())
             if (isa<AIEX::DMAStartTaskOp>(u) && !u->isBeforeInBlock(anchor))
@@ -4542,6 +4588,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         }
       }
     });
+    if (armFailed)
+      return signalPassFailure();
 
     // Bound how far one shim feed channel may run ahead of its siblings.
     if (failed(boundShimFeedBursts(module))) {
@@ -4552,8 +4600,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     // A loop body cloned whole must be in order: a use the hoists above put
     // ahead of its definition would keep the first trip's value.
     repairDominance(module);
-    if (clUnrollFeedLoops)
+    if (clUnrollFeedLoops) {
       protectLoopFeedDescriptors(module);
+      awaitBeforeLoops(module);
+    }
     if (clMergeContiguousFeeds)
       mergeContiguousFeeds(module);
     releaseAwaitedTasks(module);
@@ -6177,6 +6227,98 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     });
   }
 
+  // A loop left rolled among unrolled trips (protectLoopFeedDescriptors)
+  // awaits its own tasks on a channel, taking that channel's tokens in turn:
+  // a task of the same block started before it on that channel, with a
+  // token, not awaited by then, has its token taken by the loop's first
+  // await, and the loop frees and reconfigures a descriptor still moving
+  // data. Such a task is awaited before the loop. (Unrolled, a trip's last
+  // tasks come right before the next trip's loop, after the ordering above
+  // has run.)
+  void awaitBeforeLoops(ModuleOp module) {
+    module.walk([&](AIE::RuntimeSequenceOp seq) {
+      SmallVector<Block *> blocks;
+      seq.getBody().walk([&](Block *b) { blocks.push_back(b); });
+      for (Block *blk : blocks) {
+        using ChannelKey = std::pair<int64_t, StringRef>;
+        auto channelOf = [](AIEX::DMAConfigureTaskForOp cfg) -> ChannelKey {
+          if (auto hw = shimChannelOf(cfg))
+            return {*hw, StringRef()};
+          return {-1, cfg.getAlloc().getLeafReference().getValue()};
+        };
+        auto cfgOf = [](Value task) {
+          return task.getDefiningOp<AIEX::DMAConfigureTaskForOp>();
+        };
+        llvm::MapVector<ChannelKey, SmallVector<AIEX::DMAConfigureTaskForOp>>
+            open;
+        auto close = [&](AIEX::DMAConfigureTaskForOp cfg) {
+          if (cfg)
+            llvm::erase(open[channelOf(cfg)], cfg);
+        };
+        // (by hand: the awaits erased below come after the current op)
+        for (Operation *op = blk->empty() ? nullptr : &blk->front(); op;
+             op = op->getNextNode()) {
+          Operation &o = *op;
+          if (auto start = dyn_cast<AIEX::DMAStartTaskOp>(&o)) {
+            auto cfg = cfgOf(start.getTask());
+            if (cfg && cfg->getBlock() == blk && cfg.getIssueToken())
+              open[channelOf(cfg)].push_back(cfg);
+            continue;
+          }
+          if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(&o)) {
+            close(cfgOf(aw.getTask()));
+            continue;
+          }
+          if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(&o)) {
+            close(cfgOf(fr.getTask()));
+            continue;
+          }
+          // (a task released in a branch, on any path, is taken as released:
+          // awaiting it again before a loop could wait on a token taken)
+          auto closeInside = [&](Operation &region) {
+            region.walk([&](Operation *n) {
+              if (auto aw = dyn_cast<AIEX::DMAAwaitTaskOp>(n))
+                close(cfgOf(aw.getTask()));
+              else if (auto fr = dyn_cast<AIEX::DMAFreeTaskOp>(n))
+                close(cfgOf(fr.getTask()));
+            });
+          };
+          if (!isa<scf::ForOp>(o)) {
+            if (o.getNumRegions())
+              closeInside(o);
+            continue;
+          }
+          // The channels the loop awaits tasks of its own on.
+          llvm::SmallSetVector<ChannelKey, 4> awaited;
+          o.walk([&](AIEX::DMAAwaitTaskOp aw) {
+            auto cfg = cfgOf(aw.getTask());
+            if (cfg && o.isAncestor(cfg))
+              awaited.insert(channelOf(cfg));
+          });
+          OpBuilder before(&o);
+          for (const ChannelKey &ch : awaited) {
+            for (auto older : open[ch]) {
+              AIEX::DMAAwaitTaskOp::create(before, o.getLoc(),
+                                           older.getResult());
+              // (its later awaits, now second ones, go: in this block or in
+              // an op of it from the loop on)
+              for (Operation *u :
+                   llvm::make_early_inc_range(older.getResult().getUsers())) {
+                Operation *at = blk->findAncestorOpInBlock(*u);
+                if (isa<AIEX::DMAAwaitTaskOp>(u) && at &&
+                    (at == &o || o.isBeforeInBlock(at)))
+                  u->erase();
+              }
+            }
+            open[ch].clear();
+          }
+          // (tasks of this block released inside the loop: no longer open)
+          closeInside(o);
+        }
+      }
+    });
+  }
+
   // Put each channel's awaits in the order its tasks were started, and release
   // what an await proves finished. A shim channel retires its tasks in order
   // and an await consumes the oldest completion token outstanding on the
@@ -6863,6 +7005,237 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
     return withResult->getResult(0);
   }
 
+  // Host chains (air.host_chain, see air-to-aie): a memtile channel's chain the
+  // host writes and starts in every dispatch. Where the issues of a chain's
+  // transfers stand (hoisted to the start of their segment), the sequence
+  // writes the template with each BD's length from its transfer's issue, starts
+  // it, and waits for it at its end.
+  LogicalResult lowerHostChains(ModuleOp module) {
+    SmallVector<air::ChannelIssueOp> issues;
+    module.walk([&](air::ChannelIssueOp op) {
+      if (op->hasAttr("air.host_chain"))
+        issues.push_back(op);
+    });
+    llvm::MapVector<std::pair<Operation *, Operation *>,
+                    SmallVector<air::ChannelIssueOp>>
+        groups;
+    for (air::ChannelIssueOp issue : issues) {
+      auto func = issue->getParentOfType<func::FuncOp>();
+      auto device = issue->getParentOfType<AIE::DeviceOp>();
+      if (!func || !device || !issue.getLength())
+        return issue->emitOpError("is not a host chain's length");
+      int64_t id = issue.getIssueId();
+      AIEX::DMAConfigureTaskOp tmpl;
+      device.walk([&](AIEX::DMAConfigureTaskOp t) {
+        if (!t->hasAttr("air.host_chain"))
+          return;
+        t.walk([&](AIE::DMABDOp bd) {
+          auto a = bd->getAttrOfType<IntegerAttr>("air.host_chain");
+          if (a && a.getInt() == id)
+            tmpl = t;
+        });
+        // (a transfer folded into another's BD)
+        if (auto aliases =
+                t->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_aliases"))
+          for (int64_t i = 0; i + 1 < aliases.size(); i += 2)
+            if (aliases[i] == id)
+              tmpl = t;
+      });
+      if (!tmpl)
+        return issue->emitOpError("has no host chain to write");
+      groups[{func.getOperation(), tmpl.getOperation()}].push_back(issue);
+    }
+    // Every chain is written and started at the start of the dispatch: the
+    // sequence waits for some of its DDR transfers on the way (a full task
+    // queue), and those feeding or draining a chain's memtile channel finish
+    // only once the chain runs. Lengths are recomputed there from the
+    // sequence's arguments.
+    llvm::DenseMap<Operation *, OpBuilder> heads;
+    llvm::DenseMap<Operation *, IRMapping> hoisted;
+    std::function<FailureOr<Value>(Value, OpBuilder &, IRMapping &)> hoist =
+        [&](Value v, OpBuilder &b, IRMapping &m) -> FailureOr<Value> {
+      if (m.contains(v) ||
+          isa<BlockArgument>(v) &&
+              isa<func::FuncOp>(
+                  cast<BlockArgument>(v).getOwner()->getParentOp()))
+        return m.lookupOrDefault(v);
+      Operation *def = v.getDefiningOp();
+      if (!def || !mlir::isPure(def) || def->getNumRegions())
+        return failure();
+      for (Value o : def->getOperands())
+        if (failed(hoist(o, b, m)))
+          return failure();
+      return b.clone(*def, m)->getResult(cast<OpResult>(v).getResultNumber());
+    };
+    for (auto &entry : groups) {
+      auto func = cast<func::FuncOp>(entry.first.first);
+      auto tmpl = cast<AIEX::DMAConfigureTaskOp>(entry.first.second);
+      // (a reference, not a structured binding: lambdas below capture it)
+      SmallVector<air::ChannelIssueOp> &group = entry.second;
+      air::ChannelIssueOp first = group.front();
+      for (air::ChannelIssueOp i : group)
+        for (Operation *p = i->getParentOp(); p != func; p = p->getParentOp()) {
+          // (the chain is written and started unconditionally)
+          if (isa<scf::IfOp, scf::IndexSwitchOp, affine::AffineIfOp>(p))
+            return i->emitOpError("is a host chain's length under a "
+                                  "condition; a host chain is written and "
+                                  "started in every dispatch");
+          std::optional<int64_t> trips;
+          if (auto f = dyn_cast<affine::AffineForOp>(p))
+            trips = air::getStaticAffineForTripCountAsInt(f);
+          else if (auto f = dyn_cast<scf::ForOp>(p))
+            trips = air::getStaticScfForTripCountAsInt(f);
+          else
+            continue;
+          if (trips != 1)
+            return i->emitOpError("is a host chain's length in a loop of the "
+                                  "sequence; a host chain is written once "
+                                  "per dispatch");
+        }
+      auto [it, fresh] = heads.try_emplace(
+          func, OpBuilder::atBlockBegin(&func.getBody().front()));
+      (void)fresh;
+      OpBuilder &b = it->second;
+      IRMapping &lenMap = hoisted[func];
+      Location loc = first.getLoc();
+      // Values the template uses from its holder (constants a canonicalizer
+      // hoisted out of the task: lock counts) come along: the holder goes.
+      IRMapping map;
+      WalkResult walked = tmpl.walk([&](Operation *op) {
+        for (Value v : op->getOperands()) {
+          Operation *def = v.getDefiningOp();
+          if (!def || map.contains(v) || tmpl->isAncestor(def) ||
+              def->getParentOp() != tmpl->getParentOp())
+            continue;
+          if (!mlir::isPure(def) || def->getNumRegions() ||
+              def->getNumOperands()) {
+            op->emitOpError("in a host chain uses a value of its template's "
+                            "holder that is not a constant");
+            return WalkResult::interrupt();
+          }
+          map.map(v, b.clone(*def)->getResult(0));
+        }
+        return WalkResult::advance();
+      });
+      if (walked.wasInterrupted())
+        return failure();
+      // A transfer folded into another's BD runs with that BD's length.
+      auto issueOf = [&](int64_t id) {
+        air::ChannelIssueOp found;
+        for (air::ChannelIssueOp i : group)
+          if (i.getIssueId() == static_cast<uint64_t>(id))
+            found = i;
+        return found;
+      };
+      auto root = [](Value v) {
+        while (Operation *def = v.getDefiningOp())
+          if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
+                  arith::ExtUIOp>(def))
+            v = def->getOperand(0);
+          else
+            break;
+        return v;
+      };
+      if (auto aliases =
+              tmpl->getAttrOfType<DenseI64ArrayAttr>("air.host_chain_aliases"))
+        for (int64_t i = 0; i + 1 < aliases.size(); i += 2) {
+          air::ChannelIssueOp alias = issueOf(aliases[i]);
+          air::ChannelIssueOp bdIssue = issueOf(aliases[i + 1]);
+          if (alias && bdIssue &&
+              root(alias.getLength()) != root(bdIssue.getLength()))
+            return alias->emitOpError(
+                "shares a BD of its host chain with a transfer of another "
+                "run-time length");
+        }
+      auto task = cast<AIEX::DMAConfigureTaskOp>(b.clone(*tmpl, map));
+      task->removeAttr("air.host_chain");
+      task->removeAttr("air.host_chain_aliases");
+      // A run-time repeat count: the runs per dispatch of the transfers its
+      // first BD stands for (their issues' counts), over the BD's copies.
+      if (auto from = task->getAttrOfType<DenseI64ArrayAttr>(
+              "air.host_chain_runs_from")) {
+        auto div = task->getAttrOfType<IntegerAttr>("air.host_chain_runs_div");
+        OpBuilder rb(task);
+        auto fixed =
+            task->getAttrOfType<IntegerAttr>("air.host_chain_runs_static");
+        Value sum =
+            arith::ConstantIndexOp::create(rb, loc, fixed ? fixed.getInt() : 0);
+        for (int64_t id : from.asArrayRef()) {
+          air::ChannelIssueOp issue = issueOf(id);
+          if (!issue || !issue.getCount())
+            return task->emitOpError("of a host chain has no run-time count "
+                                     "for transfer ")
+                   << id;
+          FailureOr<Value> c = hoist(issue.getCount(), rb, lenMap);
+          if (failed(c))
+            return issue->emitOpError("has a host chain's count that is not "
+                                      "computed from the sequence's "
+                                      "arguments");
+          sum = arith::AddIOp::create(rb, loc, sum, *c);
+        }
+        Value runs = arith::DivUIOp::create(
+            rb, loc, sum,
+            arith::ConstantIndexOp::create(rb, loc, div ? div.getInt() : 1));
+        Value repeat = arith::IndexCastOp::create(
+            rb, loc, rb.getI32Type(),
+            arith::SubIOp::create(rb, loc, runs,
+                                  arith::ConstantIndexOp::create(rb, loc, 1)));
+        task.getRepeatCountValMutable().assign(repeat);
+        task.removeRepeatCountAttr();
+        task->removeAttr("air.host_chain_runs_from");
+        task->removeAttr("air.host_chain_runs_div");
+        task->removeAttr("air.host_chain_runs_static");
+      }
+      SmallVector<AIE::DMABDOp> bds;
+      task.walk([&](AIE::DMABDOp bd) { bds.push_back(bd); });
+      for (AIE::DMABDOp bd : bds) {
+        auto a = bd->getAttrOfType<IntegerAttr>("air.host_chain");
+        if (!a)
+          return bd->emitOpError("in a host chain stands for no transfer");
+        air::ChannelIssueOp issue = issueOf(a.getInt());
+        if (!issue)
+          return first->emitOpError("leaves a BD of its host chain without a "
+                                    "length");
+        if (bd.getStaticSizes() && !bd.getStaticSizes()->empty())
+          return bd->emitOpError("of a host chain has a multi-dimensional "
+                                 "pattern; only a whole-buffer one is "
+                                 "supported");
+        auto bound = issue->getAttrOfType<IntegerAttr>("air.length_bound");
+        int64_t full = bd.getLenInBytes() * 8 /
+                       cast<BaseMemRefType>(bd.getBuffer().getType())
+                           .getElementTypeBitWidth();
+        if (!bound || full % bound.getInt())
+          return bd->emitOpError("of a host chain: its length is no whole "
+                                 "number of the transfer's outer units");
+        // elements per unit of the transfer's run-time outer size
+        int64_t unit = full / bound.getInt();
+        OpBuilder lb(task);
+        FailureOr<Value> hl = hoist(issue.getLength(), lb, lenMap);
+        if (failed(hl))
+          return issue->emitOpError("has a host chain's length that is not "
+                                    "computed from the sequence's arguments");
+        Value n = *hl;
+        if (n.getType().isIndex())
+          n = arith::IndexCastOp::create(lb, loc, lb.getI32Type(), n);
+        else if (n.getType() != lb.getI32Type())
+          n = arith::TruncIOp::create(lb, loc, lb.getI32Type(), n);
+        Value len = arith::MulIOp::create(
+            lb, loc, n,
+            arith::ConstantIntOp::create(lb, loc, lb.getI32Type(), unit));
+        bd.getLenMutable().assign(len);
+        bd.removeStaticLenAttr();
+        bd->removeAttr("air.host_chain");
+      }
+      b.setInsertionPointAfter(task);
+      AIEX::DMAStartTaskOp::create(b, loc, task.getResult());
+      OpBuilder e(func.getBody().back().getTerminator());
+      AIEX::DMAAwaitTaskOp::create(e, loc, task.getResult());
+    }
+    for (air::ChannelIssueOp issue : issues)
+      issue.erase();
+    return success();
+  }
+
   // Release core-started tasks to their cores. Arms written back to back
   // form a batch: the host sets the core's lock to the batch size, so each
   // core issue consumes one armed BD. Lock writes are absolute, so a batch
@@ -7122,6 +7495,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         // dispatch, once the descriptors are written.
         llvm::MapVector<StringAttr, int64_t> locks;
         for (Operation &op : holder.getBody().front()) {
+          if (op.hasAttr("air.host_chain"))
+            continue;
           b.clone(op, map);
           if (auto lock =
                   op.getAttrOfType<StringAttr>("air.device_issue_lock")) {

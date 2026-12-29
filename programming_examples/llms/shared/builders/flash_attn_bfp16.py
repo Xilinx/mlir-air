@@ -86,11 +86,11 @@ def q_order(n_heads, n_kv, hd):
 
 def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, causal=True, keys=None):
     """Register the launch body on `launch`: tensors t (qp, kvp, pa), kernels k (bfp16_parts.externs). causal
-    False: every query attends to every key, or with keys < seq to the first `keys` (the rest of the last key block,
-    fewer than 64, is masked)."""
+    False: every query attends to every key, or with keys < seq to the first `keys`: key blocks past the last key are
+    skipped and the rest of the last key's block is masked."""
     lq = lk = seq
     keys = seq if keys is None else keys
-    assert causal and keys == seq or not causal and 0 <= seq - keys < 64
+    assert causal and keys == seq or not causal and 0 < keys <= seq
     lkp, lqp, NQ, NS, H = 64, 256, 4, 4, 2
     tq = lqp // NQ
     # K|V chunks are relayed in pairs (seq a multiple of 512) and steps ping-pong in pairs between two memtile
@@ -267,7 +267,9 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, causal=True, keys=
                             air.alloc([tq], bf16, scope=p, vector=32) for _ in range(7)
                         )
                         f.init(cst)
-                        if keys < seq:
+                        # key blocks holding keys; the later ones are skipped
+                        nkb = -(-keys // lkp)
+                        if keys % lkp:
                             # added to the last key block's scores ([qb][cb][r][c] 8 x 8 tiles): -1e30 past the
                             # last key, which exp2 turns into 0
                             # (row t = qb * 8 + cb of km [64][64] is tile (qb, cb))
@@ -317,8 +319,8 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, causal=True, keys=
                                         if causal:
                                             with ops.branch(q_block == kv_block):
                                                 f.mask(g_t)
-                                        elif keys < seq:
-                                            with ops.branch(kv_block == lk // lkp - 1):
+                                        elif keys % lkp:
+                                            with ops.branch(kv_block == nkb - 1):
                                                 g_t[:] = g_t[:] + km[:]
                                         f.smax(g_t, mt, up[j], r_tmp[j], rep, cst)
                                         f.smp(g_t, ka, rep, rsb, cst, sp[j])
@@ -338,12 +340,18 @@ def bodies(launch, t, k, seq=2048, n_heads=32, n_kv=8, hd=64, causal=True, keys=
                                     if causal:
                                         with ops.branch(q_block >= kv_block):
                                             qk_sm(0)
+                                    elif nkb < lk // lkp:
+                                        with ops.branch(kv_block < nkb):
+                                            qk_sm(0)
                                     else:
                                         qk_sm(0)
                                     for v_h in vbuf:  # V^T
                                         get_kv(v_h)
                                     if causal:
                                         with ops.branch(q_block >= kv_block):
+                                            heads()
+                                    elif nkb < lk // lkp:
+                                        with ops.branch(kv_block < nkb):
                                             heads()
                                     else:
                                         heads()

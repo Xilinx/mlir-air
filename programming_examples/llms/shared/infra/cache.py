@@ -108,9 +108,8 @@ def npu_lock():
 
 
 def bfp16_sources_digest():
-    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16, the
-    bfp16 GEMM generator and fused_prefill's gemm_bfp16.cc, whose Q4_K dequantization the experts kernel links).
-    """
+    """A digest of the sources the bfp16 kernels are built from (shared/builders, shared/kernels_bfp16 and the
+    bfp16 GEMM generator)."""
     from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 
     llms = Path(__file__).resolve().parents[2]
@@ -123,8 +122,6 @@ def bfp16_sources_digest():
         for p in sorted(d.rglob("*")):
             if p.is_file() and p.suffix in (".py", ".cc", ".h", ".s"):
                 h.update(p.name.encode() + p.read_bytes())
-    dq = llms / "shared/fused_prefill/kernels/gemm_bfp16.cc"
-    h.update(dq.name.encode() + dq.read_bytes())
     return h.hexdigest()
 
 
@@ -150,15 +147,11 @@ def prepare_air_project():
 
     # Copy compiled .o files to air_project/ for aiecc to find. Must include
     # every external symbol referenced by `link_with` in the kernel modules:
-    # - mv.o            : K=2048 GEMVs (rms_gemv_rope, o_gemv_ffn, lm_head_gemv)
-    # - mv_bf16.o       : 2-tile matvec+add (o_gemv_ffn stages 1 and 3)
     # - attn.o          : flash attention (prefill, when --cpu-attn=False)
     # - attn_npu2.o     : flash attention NPU2 variant alias
     obj_names = [
         "attn.o",
         "attn_npu2.o",
-        "mv.o",
-        "mv_bf16.o",
         "attn_decode_npu2.o",
         # external GEMM microkernel variants (prefill o_ffn / rms_gemms_rope):
         # bare mm.o (legacy f32-out / single-variant) + suffixed _m32 (drain,

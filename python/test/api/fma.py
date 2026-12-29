@@ -153,6 +153,25 @@ def f32_fma_is_emitted_but_needs_bf16_emulation():
     )
 
 
+# CHECK-LABEL: TEST: f32_fma_narrowed_to_npu1_vectors
+# AIE2 has no 2048-bit vector type, so a 64-lane f32 buffer runs at 32 lanes on
+# npu1.
+# CHECK: vector.fma {{.*}} : vector<32xf32>
+# CHECK-NOT: vector<64xf32>
+@run
+def f32_fma_narrowed_to_npu1_vectors():
+    fma = lambda b, c: air.ops.fma(b[:], c[:], c[:])
+    print(build(fma, dtype=f32, vector=64).mlir(target="npu1"))
+
+
+# CHECK-LABEL: TEST: f32_fma_keeps_its_width_on_npu2
+# CHECK: vector.fma {{.*}} : vector<64xf32>
+@run
+def f32_fma_keeps_its_width_on_npu2():
+    fma = lambda b, c: air.ops.fma(b[:], c[:], c[:])
+    print(build(fma, dtype=f32, vector=64).mlir(target="npu2"))
+
+
 # CHECK-LABEL: TEST: the_unfused_pair_still_emits_two_ops
 # The other half of the matched pair, in the same file so the two cannot drift
 # apart unnoticed. vector_muladd depends on `alpha * b[:] + c[:]` continuing to

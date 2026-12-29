@@ -3619,9 +3619,19 @@ air::DmaBdLimits air::getDmaBdLimits(const AIE::AIETargetModel &tm,
   if (space == MemorySpace::L3)
     limits.dims = std::min(limits.dims, 3);
   limits.maxWrap = (int64_t(1) << tm.getDmaBdWrapBits(tile)) - 1;
+  limits.coreMaxWrap =
+      (int64_t(1) << tm.getDmaBdWrapBits(AIE::AIETileType::CoreTile)) - 1;
   if (tm.hasProperty(AIE::AIETargetModel::UsesBDIteration))
     limits.maxIterWrap = (int64_t(1) << tm.getDmaBdIterBits(tile)) - 1;
 #endif
+  return limits;
+}
+
+air::DmaBdLimits air::DmaBdLimits::on(BaseMemRefType type) const {
+  DmaBdLimits limits = *this;
+  // (a wrap limit of -1 is none, left so)
+  if (type && isL1(type) && coreMaxWrap > 0 && maxWrap > coreMaxWrap)
+    limits.maxWrap = coreMaxWrap;
   return limits;
 }
 
@@ -3982,10 +3992,11 @@ LogicalResult air::canonicalizeWrapAndStrideList(
         (const_stride == 1)
             ? findLargestAlignedFactor(const_wrap, maxSize, innerAlignment)
             : findLargestFactor(const_wrap, maxSize);
-    // No aligned factor exists. Leave the dim oversized and let the
-    // downstream shim lowering (tileIllegalWrapDim in AIRRtToNpuPass) emit
-    // the diagnostic with full op context.
-    if (a_wrap == 0)
+    // No aligned factor exists, or none but 1 (a prime extent): leave the
+    // dim oversized and let the downstream lowering emit the diagnostic with
+    // full op context. (A factor of 1 would split the extent into itself and
+    // 1, and the dim would be visited again, forever.)
+    if (a_wrap <= 1)
       continue;
     int b_wrap = llvm::divideCeilSigned(const_wrap, a_wrap);
     int new_a_stride = const_stride * a_wrap;

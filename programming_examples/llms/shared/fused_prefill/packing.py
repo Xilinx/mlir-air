@@ -238,6 +238,21 @@ def a_layout(gemm_format, k, chunks=1):
     return np.uint8, (D.HR, steps, chunks, D.A_BFP)
 
 
+def rs_glu_units(units, rg_gu, ncb_x):
+    """A layer's experts as hostops.q4k_prefill takes them (units [experts, groups, 4, block]: each expert's gate |
+    up row groups (up slice s, then gate slice s) of ncb_x column blocks each, rg_gu of them, then its down's) with
+    the gate | up row groups laid out for the row-split GEMM's GLU drain (gemm_rs.cc rs_glu): each 64-row panel (two
+    32-row Q4_K blocks, a core pair's halves) is 32 channels' up then their gate, panel p channels 32 p .. 32 p + 31.
+    Up / gate group pairs (2 s, 2 s + 1) hold blocks u_s[0..3], g_s[0..3]; they become [u0 g0 u1 g1],
+    [u2 g2 u3 g3]."""
+    units = np.array(units)
+    E, nb = units.shape[0], rg_gu * ncb_x
+    gu = units[:, :nb].reshape(E, rg_gu // 2, 2, ncb_x, 2, 2, *units.shape[3:])
+    # [e, s, up/gate, column block, h, i, unit] -> [e, s, h, column block, i, up/gate]
+    units[:, :nb] = gu.transpose(0, 1, 4, 3, 5, 2, 6).reshape(units[:, :nb].shape)
+    return units
+
+
 def rs_pack_q8(q8, d, gnc):
     """Q8_0 (q int8 [n, k], d [n, k / 32], bf16 values) as the row-split
     GEMM of gnc columns (Config.gnc) reads it (device._gemm_rs):

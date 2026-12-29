@@ -22,9 +22,9 @@ accumulator is cast to bf16 in place (round to nearest even) once per pass by a 
 
 ## Dataflow (`gemm.py`)
 
-Each core owns a tm x tn tile of C (64 x 112 or 80 x 96, picked from M and N) and walks K in steps of 64: per step it
-receives one B tile and one A strip and calls `gemm_stripe` once. A pass computes one row group of A times one column
-group of B on the 4 x 8 herd.
+Each core owns a tm x tn tile of C (64 x 112, 80 x 96, 64 x 128, 64 x 64 or 64 x 96, the first that M and N allow)
+and walks K in steps of 64: per step it receives one B tile and one A strip and calls `gemm_stripe` once. A pass
+computes one row group of A times one column group of B on the 4 x 8 herd.
 
 - B is stationary: a column's B slice (all of K, in 3 chunks) stays in its memtile for all row groups of a column
   group, so B is read from DDR about once and A once per column group. A streams in K steps through a ring of 2

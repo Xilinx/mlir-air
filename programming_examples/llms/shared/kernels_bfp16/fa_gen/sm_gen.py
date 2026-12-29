@@ -1723,12 +1723,11 @@ def bf16_bits(v):
     return int(bf16_round(np.array([v], np.float32)).view(np.uint32)[0]) >> 16
 
 
-def glu_ops(act="silu", nk1=8):
+def glu_ops(act="silu"):
     """swiglu_asm / geglu_asm (c, m2): the gate|up GEMM's epilogue for row group m2 of its core's f32 C tile c (64 x
     128, the generated kernel's layout [m1 2][m2 4][n2 8][n1 2][m0 8][n0 8]: columns 0..63 gate, 64..127 up):
     act(gate) * up as blocks (m2, k1 0..7, m1 0..1) of the down GEMM's packed bfp16 A, pushed from c + m2 * 1152 B
-    on. With nk1 = 4 (swiglu32_asm) the tile is 64 x 64, columns 0..31 up and 32..63 gate: blocks (m2, k1 0..3,
-    m1 0..1), pushed from c + m2 * 576 B on. Per block of 64 values, g = bf16(gate), then
+    on. Per block of 64 values, g = bf16(gate), then
       act "silu" (as llms/ silu_and_mul in bf16): t = tanh(g / 2);
       act "gelu" (tanh form): q = bf16(g * g), a = bf16(C1 + q * C2), t = tanh(g * a);
     h = bf16((t + 1) / 2) (one vmac: t * 0.5 + 0.5, exact in f32), s = bf16(g * h), then s * bf16(up) in f32 ->
@@ -1758,7 +1757,7 @@ def glu_ops(act="silu", nk1=8):
         ]
     s_lo, s_hi = ("x4", "x5") if gelu else ("x8", "x9")  # s; y4 holds C2 for gelu
     s_y = "y2" if gelu else "y4"
-    for k1 in range(nk1):
+    for k1 in range(8):
         for m1 in range(2):
             pg, pu = ("p0", "p3") if m1 == 0 else ("p1", "p4")
             ops += [vlda_bm("bmll0", pg), vlda_bm("bmlh0", pg), vconv_tox("x0", "cml0")]
@@ -1804,40 +1803,32 @@ def geglu_ops():
     return glu_ops("gelu")
 
 
-def swiglu32_ops():
-    return glu_ops("silu", 4)
-
-
-def sim_glu(bundles, act="silu", seed=0, nk1=8, up_first=False):
+def sim_glu(bundles, act="silu", seed=0):
     rng = np.random.default_rng(seed)
-    C = (rng.standard_normal(1024 * nk1) * 3).astype(
+    C = (rng.standard_normal(8192) * 3).astype(
         np.float32
-    )  # [m1 2][m2 4][n2 nk1][n1 2][64]
+    )  # [m1 2][m2 4][n2 8][n1 2][64]
     mem = np.zeros(1 << 17, np.uint8)
-    BC, m2, G = 0x4000, 2, nk1 * 512  # G: bytes per (m1, m2)
-    mem[BC : BC + 4096 * nk1] = C.view(np.uint8)
-    out0 = BC + m2 * nk1 * 144
-    gt, up = (
-        (G // 2, 0) if up_first else (0, G // 2)
-    )  # the gate and up halves of a (m1, m2)
+    BC, m2 = 0x4000, 2
+    mem[BC : BC + 32768] = C.view(np.uint8)
+    out0 = BC + m2 * 1152
     sim = Sim(
         mem,
         {
-            "p0": BC + m2 * G + gt,
-            "p1": BC + m2 * G + 4 * G + gt,
-            "p3": BC + m2 * G + up,
-            "p4": BC + m2 * G + 4 * G + up,
+            "p0": BC + m2 * 4096,
+            "p1": BC + m2 * 4096 + 16384,
+            "p3": BC + m2 * 4096 + 2048,
+            "p4": BC + m2 * 4096 + 16384 + 2048,
             "p2": out0,
         },
     )
     sim.run2(bundles)
-    c = C.reshape(2, 4, nk1, 2, 64)
+    c = C.reshape(2, 4, 8, 2, 64)
     blocks = []
-    for k1 in range(nk1):
+    for k1 in range(8):
         for m1 in range(2):
-            gn, un = (nk1 // 2, 0) if up_first else (0, nk1 // 2)
-            g = bf16_round(c[m1, m2, gn + k1 // 2, k1 % 2])
-            u = bf16_round(c[m1, m2, un + k1 // 2, k1 % 2])
+            g = bf16_round(c[m1, m2, k1 // 2, k1 % 2])
+            u = bf16_round(c[m1, m2, 4 + k1 // 2, k1 % 2])
             if act == "gelu":
                 q = bf16_round(g * g)
                 c1, c2 = bf16_round(np.array([GELU_C1, GELU_C2], np.float32))
@@ -1860,7 +1851,7 @@ def sim_glu(bundles, act="silu", seed=0, nk1=8, up_first=False):
                 )
             )
     want = np.concatenate(blocks)
-    got = mem[out0 : out0 + 2 * nk1 * 72]
+    got = mem[out0 : out0 + 16 * 72]
     return (
         []
         if np.array_equal(got, want)
@@ -1959,7 +1950,6 @@ def kernels():
         ("cget", cget_ops, 8),
         ("swiglu", swiglu_ops, 48),
         ("geglu", geglu_ops, GEGLU_PER),
-        ("swiglu32", swiglu32_ops, 48),
         ("pk", pk_ops, 48),
     ):
         setup = lambda n: [
@@ -2028,7 +2018,6 @@ def main():
             ("mask", sim_mask(K["mask"][0])),
             ("swiglu", sim_glu(K["swiglu"][0])),
             ("geglu", sim_glu(K["geglu"][0], "gelu")),
-            ("swiglu32", sim_glu(K["swiglu32"][0], nk1=4, up_first=True)),
             ("pk", sim_pk(K["pk"][0])),
         ):
             print("sim", nm, "OK" if not errs else errs)
@@ -2047,7 +2036,6 @@ def main():
                 "cget",
                 "swiglu",
                 "geglu",
-                "swiglu32",
                 "pk",
             ):
                 f.write(
@@ -2189,33 +2177,6 @@ ARGS = {
 }
 
 ARGS["geglu_asm"] = ARGS["swiglu_asm"]  # the same arguments and pointers
-# swiglu32_asm(c, m2): the 64 x 64 tile's row group m2: up tiles at c + m2 * 2048 (+ 8192 for m1 = 1), gate tiles
-# 1024 B on, its blocks pushed from c + m2 * 576
-ARGS["swiglu32_asm"] = (
-    1,
-    [
-        "mova r1, #11",
-        "lshl r2, r0, r1",
-        "mova r1, #9",
-        "lshl r3, r0, r1",
-        "mova r1, #6",
-        "lshl r4, r0, r1",
-        "add r3, r3, r4",
-        "mov p2, p0",
-        "mov m0, r2",
-        "padda [p0], m0",
-        "mov m0, r3",
-        "padda [p2], m0",
-        "mov p3, p0",
-        "movxm m0, #1024",
-        "padda [p0], m0",
-        "movxm m0, #8192",
-        "mov p1, p0",
-        "padda [p1], m0",
-        "mov p4, p3",
-        "padda [p4], m0",
-    ],
-)
 
 OBJ_KEYS = {
     "fa2_smax_asm": "smax",
@@ -2229,7 +2190,6 @@ OBJ_KEYS = {
     "fa2_mask_asm": "mask",
     "swiglu_asm": "swiglu",
     "geglu_asm": "geglu",
-    "swiglu32_asm": "swiglu32",
     "fa2_pk_asm": "pk",
 }
 
@@ -2247,7 +2207,6 @@ def asm_funcs(K, lines):
         ("fa2_mask_asm", 2, K["mask"][0], lines["mask"]),
         ("swiglu_asm", 5, K["swiglu"][0], lines["swiglu"]),
         ("geglu_asm", 5, K["geglu"][0], lines["geglu"]),
-        ("swiglu32_asm", 5, K["swiglu32"][0], lines["swiglu32"]),
         ("fa2_pk_asm", 3, K["pk"][0], lines["pk"]),
     ]
 

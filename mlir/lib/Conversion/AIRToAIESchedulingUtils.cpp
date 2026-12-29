@@ -1018,10 +1018,15 @@ struct FillItem {
   int64_t times;
 };
 } // namespace
+// A loop of a run-time trip count that fills the buffer is taken as two trips
+// when `runTime` (a host chain, see getFillLockCounts): enough to see its
+// fills in steady state. One that only reads it has as many reads as it has
+// trips, which no fixed count can express: it fails.
 static LogicalResult linearizeFills(Block &block,
                                     const llvm::DenseSet<Operation *> &writers,
                                     const llvm::DenseSet<Operation *> &readers,
-                                    SmallVector<FillItem> &out) {
+                                    SmallVector<FillItem> &out,
+                                    bool runTime = false) {
   for (Operation &op : block) {
     if (writers.contains(&op) || readers.contains(&op)) {
       out.push_back({&op, 1});
@@ -1039,11 +1044,21 @@ static LogicalResult linearizeFills(Block &block,
       auto lb = getConstantIntValue(loop.getLowerBound());
       auto ub = getConstantIntValue(loop.getUpperBound());
       auto st = getConstantIntValue(loop.getStep());
-      if (!lb || !ub || !st || *st <= 0)
+      int64_t trips;
+      if (lb && ub && st && *st > 0)
+        trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      else if (runTime && loop->walk([&](Operation *o) {
+                                return writers.contains(o)
+                                           ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+                              })
+                              .wasInterrupted())
+        trips = 2;
+      else
         return failure();
-      int64_t trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
       SmallVector<FillItem> body;
-      if (failed(linearizeFills(*loop.getBody(), writers, readers, body)))
+      if (failed(
+              linearizeFills(*loop.getBody(), writers, readers, body, runTime)))
         return failure();
       bool fills = llvm::any_of(
           body, [&](const FillItem &i) { return writers.contains(i.op); });
@@ -1064,7 +1079,8 @@ static LogicalResult linearizeFills(Block &block,
     if (isa<scf::IfOp, scf::IndexSwitchOp, LoopLikeOpInterface>(op) ||
         op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
       return failure();
-    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out)))
+    if (failed(linearizeFills(op.getRegion(0).front(), writers, readers, out,
+                              runTime)))
       return failure();
   }
   return success();
@@ -1101,9 +1117,13 @@ std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
   if (!scope || scope->getNumRegions() != 1 ||
       !scope->getRegion(0).hasOneBlock())
     return std::nullopt;
+  // A host chain (air.host_chain) runs once per dispatch, every task of it
+  // awaited before the next dispatch: its loops may have run-time trip counts.
+  bool hostChain = llvm::any_of(
+      writers, [](Operation *w) { return w->hasAttr("air.host_chain"); });
   SmallVector<FillItem> seq;
-  if (failed(
-          linearizeFills(scope->getRegion(0).front(), writers, readers, seq)))
+  if (failed(linearizeFills(scope->getRegion(0).front(), writers, readers, seq,
+                            hostChain)))
     return std::nullopt;
   // Reads of each fill: the reads after it, up to the next fill; the reads
   // before the first fill belong to the last (the chain is circular).
@@ -1126,13 +1146,30 @@ std::optional<air::FillLockCounts> air::getFillLockCounts(Value buffer_memref) {
   if (llvm::any_of(fills, [](auto &f) { return f.second <= 0; }))
     return std::nullopt;
   FillLockCounts out;
+  // (a host chain: a fill repeated by a run-time loop waits, in steady state,
+  // for the reads of its own previous fill; on its first trip the fill before
+  // the loop has fewer. The dispatch's first fill makes up the difference: it
+  // waits for that many fewer reads, which is safe as the previous dispatch is
+  // done with the buffer before this one starts.)
+  int64_t deficit = 0;
   for (size_t k = 0; k < fills.size(); k++) {
     int64_t prev = fills[(k + fills.size() - 1) % fills.size()].second;
     auto counts = std::make_pair(prev, fills[k].second);
     auto [it, inserted] = out.prevOwn.try_emplace(fills[k].first, counts);
+    if (inserted || it->second == counts)
+      continue;
     // One transfer, one BD: it must fill with the same counts every time.
-    if (!inserted && it->second != counts)
+    if (!hostChain || it->second.second != counts.second ||
+        counts.first < it->second.first)
       return std::nullopt;
+    deficit += counts.first - it->second.first;
+    it->second = counts;
+  }
+  if (deficit) {
+    auto &first = out.prevOwn[fills.front().first];
+    if (first.first < deficit)
+      return std::nullopt;
+    first.first -= deficit;
   }
   out.writeLockInit = fills.back().second;
   return out;

@@ -212,10 +212,24 @@ static SmallVector<Value> getYieldedValues(OpResult v) {
   return yielded;
 }
 
+// Whether cloneOpsInBlock clones `op`, marked "hoist", with its operands. A
+// DMA not being hoisted, or a channel op that stays (the internal half of a
+// DMA, or one the user wrote), becomes a wait on its tokens instead: the
+// values it reads are not needed where it is hoisted to.
+static bool isClonedWithOperands(Operation *op) {
+  auto dep = op->getAttrOfType<StringAttr>("loop-carried-dep");
+  if (isa<air::DmaMemcpyNdOp>(op))
+    return dep != nullptr;
+  if (isa<air::ChannelInterface>(op))
+    return dep && dep.getValue() != "internalGetPut";
+  return true;
+}
+
 // Whether hoisting `loop` carries its iter_arg `index`: an op marked "hoist"
-// reads the iter_arg or the loop's result, or passes it on to such an op as a
-// loop's yielded or initial value, or as a value an if yields. An op in an
-// air.execute counts if the execute is marked and cloned whole, being pure.
+// and cloned with its operands reads the iter_arg or the loop's result, or
+// passes it on to such an op as a loop's yielded or initial value, or as a
+// value an if yields. An op in an air.execute counts if the execute is marked
+// and cloned whole, being pure.
 static bool isCarriedForHoistedOps(scf::ForOp loop, unsigned index) {
   SmallVector<Value> work{loop.getRegionIterArgs()[index],
                           loop.getResult(index)};
@@ -244,7 +258,7 @@ static bool isCarriedForHoistedOps(scf::ForOp loop, unsigned index) {
       } else if (auto exec = user->getParentOfType<air::ExecuteOp>()) {
         if (exec->hasAttr("hoist") && air::isPure(exec))
           return true;
-      } else if (user->hasAttr("hoist")) {
+      } else if (user->hasAttr("hoist") && isClonedWithOperands(user)) {
         return true;
       }
     }
@@ -2311,6 +2325,30 @@ static LogicalResult splitOffset(OpBuilder &b, Location loc, Value v,
   return success();
 }
 
+// Makes v available before outerLoop: the pure ops in the loop that compute
+// it are cloned at the builder (recorded in map). Fails if v depends on a
+// loop's induction variable or on an op with effects in the loop.
+static LogicalResult cloneLoopInvariant(Value v, Operation *outerLoop,
+                                        OpBuilder &pre, IRMapping &map) {
+  if (map.contains(v))
+    return success();
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return outerLoop->isAncestor(
+               cast<BlockArgument>(v).getOwner()->getParentOp())
+               ? failure()
+               : success();
+  if (!outerLoop->isAncestor(def))
+    return success();
+  if (!mlir::isPure(def) || def->getNumRegions())
+    return failure();
+  for (Value o : def->getOperands())
+    if (failed(cloneLoopInvariant(o, outerLoop, pre, map)))
+      return failure();
+  pre.clone(*def, map);
+  return success();
+}
+
 // A transfer in a herd whose offset depends on a value the core computes
 // cannot be placed on a static buffer descriptor. Keep the host part on the
 // channel op, whose descriptor the core then patches and starts, and put an
@@ -2457,7 +2495,7 @@ static LogicalResult splitDeviceIssued(air::ChannelInterface op,
         b, loc, /*async_token=*/Type(), ValueRange{},
         FlatSymbolRefAttr::get(b.getContext(), op.getChanName()),
         op.getIndices(), deviceElems,
-        /*length=*/Value(), b.getI64IntegerAttr(issueId));
+        /*length=*/Value(), /*count=*/Value(), b.getI64IntegerAttr(issueId));
   };
   // Wrapped in air.execute so the dependency passes order it.
   auto async = cast<air::AsyncOpInterface>(op.getOperation());
@@ -2490,24 +2528,8 @@ static LogicalResult splitDeviceIssued(air::ChannelInterface op,
   }
   IRMapping map;
   OpBuilder pre(outerLoop);
-  std::function<LogicalResult(Value)> pull = [&](Value v) -> LogicalResult {
-    if (map.contains(v))
-      return success();
-    Operation *def = v.getDefiningOp();
-    if (!def)
-      return outerLoop->isAncestor(
-                 cast<BlockArgument>(v).getOwner()->getParentOp())
-                 ? failure()
-                 : success();
-    if (!outerLoop->isAncestor(def))
-      return success();
-    if (!mlir::isPure(def) || def->getNumRegions())
-      return failure();
-    for (Value o : def->getOperands())
-      if (failed(pull(o)))
-        return failure();
-    pre.clone(*def, map);
-    return success();
+  auto pull = [&](Value v) {
+    return cloneLoopInvariant(v, outerLoop, pre, map);
   };
   for (OpOperand &o : op->getOpOperands()) {
     if (failed(pull(o.get())))
@@ -2573,11 +2595,99 @@ static LogicalResult splitHostIssued(air::ChannelInterface op,
     put.setStaticSrcSizesAttr(staticAttr);
   else
     get.setStaticDstSizesAttr(staticAttr);
+  // An L2 transfer in a loop of its segment is one fill or drain of a chain
+  // the memtile's channel repeats in every dispatch: the host writes the whole
+  // chain, the length of each of its BDs from its transfer's issue, and starts
+  // it at the start of the dispatch (a host chain). The issue leaves the loops:
+  // its length is the dispatch's, the same in every trip.
+  // So is one that shares its channel side with other transfers of the
+  // segment: the channel runs them all as one chain.
+  Operation *outerLoop = nullptr;
+  bool sharesChannel = false;
+  if (!l3) {
+    for (Operation *p = op->getParentOp(); p && p != seg.getOperation();
+         p = p->getParentOp())
+      if (isa<scf::ForOp, affine::AffineForOp, scf::ParallelOp>(p))
+        outerLoop = p;
+    seg.walk([&](air::ChannelInterface other) {
+      if (other != op && other.getChanName() == op.getChanName() &&
+          isa<air::ChannelPutOp>(other.getOperation()) == bool(put) &&
+          !other->getParentOfType<air::HerdOp>())
+        sharesChannel = true;
+    });
+  }
+  if (outerLoop || sharesChannel) {
+    op->setAttr("air.host_chain", lb.getI64IntegerAttr(issueId));
+    IRMapping map;
+    // (before the loops around the op, or right before it)
+    OpBuilder pre(outerLoop ? outerLoop : op.getOperation());
+    auto pull = [&](Value v) {
+      return outerLoop ? cloneLoopInvariant(v, outerLoop, pre, map) : success();
+    };
+    SmallVector<Value> indices;
+    for (Value v : op.getIndices()) {
+      if (failed(pull(v)))
+        return op->emitOpError("a transfer with a run-time size in a loop of "
+                               "its segment needs channel indices that are "
+                               "the same in every trip");
+      indices.push_back(map.lookupOrDefault(v));
+    }
+    if (failed(pull(length)))
+      return op->emitOpError("a run-time size of a transfer in a loop of its "
+                             "segment must be the same in every trip: it is "
+                             "computed in the loop");
+    // Times the transfer runs per dispatch, if loops with run-time trip
+    // counts decide it: the product of the trip counts of the loops around
+    // it, computed before them (their bounds must not change from trip to
+    // trip).
+    Value count;
+    bool dynamicTrips = false;
+    for (Operation *p = op->getParentOp(); p != seg.getOperation();
+         p = p->getParentOp())
+      if (auto f = dyn_cast<scf::ForOp>(p))
+        dynamicTrips |= !air::getStaticScfForTripCountAsInt(f).has_value();
+    if (dynamicTrips) {
+      Location loc = op->getLoc();
+      for (Operation *p = op->getParentOp(); p != seg.getOperation();
+           p = p->getParentOp()) {
+        auto f = dyn_cast<scf::ForOp>(p);
+        if (!f) {
+          if (isa<affine::AffineForOp, scf::ParallelOp>(p))
+            return op->emitOpError("a transfer with a run-time size in a "
+                                   "loop with a run-time trip count must be "
+                                   "in scf.for loops only");
+          continue;
+        }
+        for (Value v : {f.getLowerBound(), f.getUpperBound(), f.getStep()})
+          if (failed(pull(v)))
+            return op->emitOpError(
+                "a transfer with a run-time size is in a loop whose bounds "
+                "change from trip to trip");
+        Value lbv = map.lookupOrDefault(f.getLowerBound());
+        Value ubv = map.lookupOrDefault(f.getUpperBound());
+        Value stv = map.lookupOrDefault(f.getStep());
+        Value trips = arith::CeilDivSIOp::create(
+            pre, loc, arith::SubIOp::create(pre, loc, ubv, lbv), stv);
+        count = count
+                    ? arith::MulIOp::create(pre, loc, count, trips).getResult()
+                    : trips;
+      }
+    }
+    auto issue = air::ChannelIssueOp::create(
+        pre, op->getLoc(), /*async_token=*/Type(), ValueRange{},
+        FlatSymbolRefAttr::get(op->getContext(), op.getChanName()), indices,
+        /*offset=*/Value(), map.lookupOrDefault(length), count,
+        pre.getI64IntegerAttr(issueId));
+    issue->setAttr("air.host_chain", pre.getUnitAttr());
+    issue->setAttr("air.length_bound",
+                   pre.getI64IntegerAttr(memrefType.getDimSize(0)));
+    return success();
+  }
   op->setAttr("air.device_issue", lb.getI64IntegerAttr(issueId));
   auto issue = air::ChannelIssueOp::create(
       lb, op->getLoc(), /*async_token=*/Type(), ValueRange{},
       FlatSymbolRefAttr::get(op->getContext(), op.getChanName()),
-      op.getIndices(), /*offset=*/Value(), length,
+      op.getIndices(), /*offset=*/Value(), length, /*count=*/Value(),
       lb.getI64IntegerAttr(issueId));
   // The most the length can be: the host keeps a control packet per value.
   issue->setAttr("air.length_bound",
@@ -3201,12 +3311,28 @@ struct DmaToChannelPass : public air::impl::DmaToChannelBase<DmaToChannelPass> {
           hoistGroups.push_back({getput});
           continue;
         }
-        auto [it, isNew] =
-            groupOf.try_emplace({hier, buf, loop}, hoistGroups.size());
+        // A loop of a run-time trip count stays a loop in the control
+        // program: hoisted op by op, each op would get a loop of its own,
+        // issued whole before the next one's first trip, while the cores
+        // need every op's data of a trip together. The ops of an outermost
+        // loop that is or holds one, whatever their buffers, are hoisted
+        // together.
+        // (not looking into a nested hierarchy: its loops are its own)
+        bool runTime = loop->walk<WalkOrder::PreOrder>([](Operation *o) {
+                             if (isa<air::HierarchyInterface>(o))
+                               return WalkResult::skip();
+                             auto f = dyn_cast<scf::ForOp>(o);
+                             return f && !air::getStaticScfForTripCountAsInt(f)
+                                        ? WalkResult::interrupt()
+                                        : WalkResult::advance();
+                           })
+                           .wasInterrupted();
+        auto [it, isNew] = groupOf.try_emplace(
+            {hier, runTime ? Value() : buf, loop}, hoistGroups.size());
         if (isNew)
           hoistGroups.emplace_back();
         hoistGroups[it->second].push_back(getput);
-        if (isa<air::ChannelGetOp>(getput.getOperation()))
+        if (runTime || isa<air::ChannelGetOp>(getput.getOperation()))
           written.insert(it->second);
       }
       // Hoisted together, the ops share one iteration domain: that of the

@@ -97,7 +97,6 @@ def compile_head(out):
                 head,
                 "head",
                 mapping,
-                extern_syms={"@matvec_vectorized_bf16_bf16", "@linalg_fill_bf16"},
             ),
         ],
     )
