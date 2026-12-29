@@ -41,6 +41,34 @@ func.func @host(%n: index) {
 
 // -----
 
+// A host chain's transfer: a run-time length, and the runs per dispatch.
+// CHECK-LABEL: func.func @host_count
+// CHECK: air.channel.issue @c[] length(%{{.*}}) count(%{{.*}}) {air.host_chain, issue_id = 1 : i64}
+air.channel @c [1]
+func.func @host_count(%n: index, %m: index) {
+  %c1 = arith.constant 1 : index
+  air.launch (%x) in (%sx = %c1) args(%len = %n, %runs = %m) : index, index {
+    air.channel.issue @c[] length(%len) count(%runs) {air.host_chain, issue_id = 1 : i64}
+  }
+  return
+}
+
+// -----
+
+air.channel @c [1]
+func.func @core_count() {
+  %c1 = arith.constant 1 : index
+  air.herd tile (%x, %y) in (%sx = %c1, %sy = %c1) {
+    %e = arith.constant 64 : i64
+    %n = arith.constant 4 : index
+    // expected-error@+1 {{counts the runs of a transfer whose length the host sets}}
+    air.channel.issue @c[] offset(%e : i64) count(%n) {issue_id = 0 : i64}
+  }
+  return
+}
+
+// -----
+
 air.channel @c [1]
 func.func @nothing() {
   // expected-error@+1 {{patches nothing}}

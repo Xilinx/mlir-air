@@ -6,6 +6,8 @@
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_hoist_async_loop.mlir#1 @execute_update: inherited
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_nested_for_in_herd.mlir#0 @async: inherited
 (-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_nested_for_in_herd.mlir#0 @sync: inherited
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_run_time_loop.mlir#0 @window: output refused
+(-air-dependency where synchronous) -air-dma-to-channel -canonicalize -cse: AIRDmaToChannel/dma_to_channel_run_time_loop.mlir#1 @nested: ok
 (-air-dependency where synchronous) -air-dma-to-channel -cse: AIRDmaToChannel/specialized_broadcast_to_channel_4x4.mlir#0: no function
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/broadcast_set_lower_bound.mlir#0 @set_from_column_one: introduced
 (-air-dependency where synchronous) -air-dma-to-channel: AIRDmaToChannel/cascade_broadcast_hoist_constant_slice.mlir#0 @matvec_cascade_bf16: inherited
@@ -392,6 +394,7 @@
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/isolate_host_read_back.mlir#0 @read_back_execute: inherited
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/isolate_host_read_back.mlir#0 @read_back_launch_args: inherited
 -air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/isolate_host_read_back.mlir#0 @read_back_view: inherited
+-air-isolate-async-dma-loop-nests=scope=func: AIRDependencyScheduleOpt/isolate_host_read_back.mlir#0 @run_time_trips: inherited
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_core_scratch.mlir#0 @core_scratch: fragment
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring.mlir#0 @shared_ring: fragment
 -air-label-scf-for-to-ping-pong -air-ping-pong-transform: AIRDependencyScheduleOpt/ping_pong_shared_resident_ring_diff_channel.mlir#0 @diff_channel: fragment

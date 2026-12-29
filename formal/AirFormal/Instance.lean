@@ -1384,7 +1384,8 @@ partial def issueOperands (ctx : IRContext OpCode) (op : OperationPtr) (what : S
   let props := unregProps ctx op
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
-  if seg.size != 4 then throw s!"{what}: unexpected operand segments"
+  -- (dependencies, indices, offset, length, and since a host chain counts its runs, count)
+  if seg.size != 4 && seg.size != 5 then throw s!"{what}: unexpected operand segments"
   let operands := op.getOperands! ctx
   let mut groups : Array (Array ValuePtr) := #[]
   let mut start := 0
@@ -1404,7 +1405,8 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let props := unregProps ctx op
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
-  if seg.size != 4 then throw s!"{what}: unexpected operand segments"
+  -- (dependencies, indices, offset, length, and since a host chain counts its runs, count)
+  if seg.size != 4 && seg.size != 5 then throw s!"{what}: unexpected operand segments"
   let operands := op.getOperands! ctx
   let mut groups : Array (Array ValuePtr) := #[]
   let mut start := 0
@@ -1417,9 +1419,11 @@ partial def issueInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let deps ← groups[0]!.toList.mapM fun v => liftE (tokOf env ctx what v)
   let offset := groups[2]![0]?
   let length := groups[3]![0]?
+  -- a host chain's runs per dispatch: read when the issue runs, as its length is
+  let count := (groups[4]?.getD #[])[0]?
   let mut captured : Std.HashMap ValuePtr HVal := {}
   let mut dataDeps : List Nat := []
-  for v in (offset.toList ++ length.toList) do
+  for v in (offset.toList ++ length.toList ++ count.toList) do
     let h ← liftE (lookupH env ctx v what)
     if let .tok _ := h then throw s!"{what}: a token used as an offset or length"
     if let .result e _ := h then
