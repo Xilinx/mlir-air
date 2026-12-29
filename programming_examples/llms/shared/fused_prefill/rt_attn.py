@@ -20,6 +20,8 @@ from pathlib import Path
 import numpy as np
 import pyxrt as xrt
 
+from .rt_gemm import poll
+
 STEP = 512  # the kernel's sequence step
 TO = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE
 FROM = xrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE
@@ -35,15 +37,18 @@ def padded(n):
 def runs(desc, n, gm):
     """The kernels (seq, window, q0, q1, rows) a prompt of n rows takes in
     halves of gm rows: [half][windowed]. The first half's keys are its own: a
-    kernel of gm rows. The sliding layers take the windowed kernel where the
-    window can cut (rows past it)."""
+    kernel of gm rows. A sliding layer takes the windowed kernel of a half
+    whose keys can reach past the window, the causal one otherwise."""
+
+    def win(keys):
+        return desc.window if desc.window and keys > desc.window else None
+
     seq = padded(n)
     if n <= gm:
-        return [[(seq, None, 0, seq, seq)] * 2]
-    w = desc.window if desc.window and seq > desc.window else None
+        return [[(seq, None, 0, seq, seq), (seq, win(seq), 0, seq, seq)]]
     return [
-        [(gm, None, 0, gm, seq)] * 2,
-        [(seq, None, gm, seq, seq), (seq, w, gm, seq, seq)],
+        [(gm, None, 0, gm, seq), (gm, win(gm), 0, gm, seq)],
+        [(seq, None, gm, seq, seq), (seq, win(seq), gm, seq, seq)],
     ]
 
 
@@ -105,14 +110,6 @@ def build(out_dir, desc, seq, window, q0, q1, rows):
     finally:
         os.chdir(cwd)
     return out / f"{nm}.elf"
-
-
-def _poll(r):
-    while True:
-        st = str(r.state())
-        if not ("RUNNING" in st or "QUEUED" in st or "NEW" in st):
-            return st
-        time.sleep(2e-5)
 
 
 class FaAttn:
@@ -184,7 +181,7 @@ class FaAttn:
     def wait(self, run):
         """A start's end; its rows of pa synced back."""
         r, t0, r0, r1 = run
-        st = _poll(r)
+        st = poll(r)
         if "COMPLETED" not in st:
             raise RuntimeError(f"flash attention run ended in {st}")
         self.dev_t += time.perf_counter() - t0

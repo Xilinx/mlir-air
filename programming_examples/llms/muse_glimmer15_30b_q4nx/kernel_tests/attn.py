@@ -10,7 +10,10 @@
 # those with query - key < window.
 import argparse
 import os
+import sys
 import tempfile
+import types
+from pathlib import Path
 
 import filelock
 import numpy as np
@@ -21,7 +24,11 @@ import muse_glimmer15_30b_q4nx_weights as W
 from air import api as air
 from air.api import bf16
 from air.backend.xrt import XRTBackend
-from air_examples.llms.shared.decode import attention as AT
+
+sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path__ = [
+    str(Path(__file__).resolve().parents[3])
+]
+from air_examples.llms.shared.decode import attention as AT  # noqa: E402
 
 # the element-wise atol, over max |want| (qwen38's: two BFP16 matmuls and a
 # bf16 softmax)

@@ -748,9 +748,11 @@ def generate(a):
             logits = dec.step(emb(nxt).numpy().astype(bfloat16), L)
         print(f"{a.prompt!r} -> {tok.decode(out)!r}  ids {out}")
         want = [int(v) for v in a.expect.split(",")] if a.expect else None
-        ok = want is None or out == want[: len(out)]
+        # the tokens both cover: a longer generation than the reference's
+        n = min(len(out), len(want)) if want else 0
+        ok = want is None or out[:n] == want[:n]
         if want is not None:
-            print(f"reference ids {want[: len(out)]}: {'match' if ok else 'DIFFER'}")
+            print(f"reference ids {want[:n]}: {'match' if ok else 'DIFFER'}")
         if a.bench:
             bl = a.bench_l or len(ids)
             dec.bench(emb(ids[-1]).numpy().astype(bfloat16), bl, a.bench)

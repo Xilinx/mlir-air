@@ -153,20 +153,23 @@ def build(out_dir, M, kinds):
     return xclbin
 
 
-def poll(r):
-    """A run's end, polled: pyxrt's run.wait holds the GIL for the whole wait,
-    which would stop a worker thread's Python between its C calls."""
-    while True:
-        st = str(r.state())
-        if not ("RUNNING" in st or "QUEUED" in st or "NEW" in st):
-            return st
-        time.sleep(2e-5)
+# the ert_cmd_state names of a run not yet ended
+_PENDING = ("NEW", "QUEUED", "SUBMITTED", "RUNNING")
 
 
 def done(r):
     """Whether run r has ended."""
     st = str(r.state())
-    return not ("RUNNING" in st or "QUEUED" in st or "NEW" in st)
+    return not any(p in st for p in _PENDING)
+
+
+def poll(r):
+    """A run's end, polled: pyxrt's run.wait holds the GIL for the whole wait,
+    which would stop a worker thread's Python between its C calls. Its final
+    state."""
+    while not done(r):
+        time.sleep(2e-5)
+    return str(r.state())
 
 
 def gemm_ctx(xclbin):
