@@ -1035,6 +1035,15 @@ struct L2Buf {
   /// then fills again ...): per phase, its transfers. Each phase waits on a
   /// lock the one before it releases; the last releases the first's.
   SmallVector<int> phases;
+  /// Filled once a round and sent a different number of times each round,
+  /// on one channel each way (as air-to-aie's air::getFillLockCounts): the
+  /// (previous fill's sends, own sends) of each fill, distinct pairs once;
+  /// a fill's op has its pair's index (fillPairOf, per fill in program
+  /// order). A fill takes the previous fill's sends from the producer lock
+  /// and gives its own to the consumer lock; a send takes one and gives one
+  /// back.
+  std::vector<std::pair<int, int>> fillReads;
+  std::vector<int> fillPairOf;
   int mem = -1; // memtile column
 };
 
@@ -1299,6 +1308,26 @@ SmallVector<Value> valuesOf(memref::AllocOp a) {
       if (y == a.getResult())
         vs.push_back(e->getResult(i + 1));
   return vs;
+}
+
+/// Adds to `vs` the values that view one of its buffers: the results of
+/// view-like ops on them, and an air.execute's result for a view its body
+/// yields (as air-dependency wraps a memref.view), transitively.
+void addViews(SmallVectorImpl<Value> &vs) {
+  auto add = [&](Value v) {
+    if (!llvm::is_contained(vs, v))
+      vs.push_back(v);
+  };
+  for (unsigned i = 0; i < vs.size(); ++i)
+    for (OpOperand &use : vs[i].getUses()) {
+      Operation *u = use.getOwner();
+      if (isa<ViewLikeOpInterface>(u))
+        for (Value v : u->getResults())
+          add(v);
+      else if (isa<air::ExecuteTerminatorOp>(u) &&
+               isa_and_nonnull<ViewLikeOpInterface>(vs[i].getDefiningOp()))
+        add(u->getParentOp()->getResult(use.getOperandNumber() + 1));
+    }
 }
 
 /// The ops of `blk` as tile `env` runs them: an affine.if is replaced by the
@@ -2615,6 +2644,33 @@ std::optional<std::string> Lowering::analyzeL2() {
       even = seq[i] == seq[i % round];
     L2Buf &lb = m.l2bufs[b];
     if (!even) {
+      // One fill a round, sent a different number of times: the fills carry
+      // the counts, and the sends run as one ring.
+      SmallVector<int> reads;
+      bool oneFill = seq.back() == 'd' && subsOf[b].first.size() == 1 &&
+                     subsOf[b].second.size() == 1 &&
+                     air::getRefeedCount(lb.alloc.getOperation()) <= 1;
+      for (size_t i = 0; oneFill && i < seq.size(); ++i) {
+        if (seq[i] == 'f') {
+          oneFill = i + 1 < seq.size() && seq[i + 1] == 'd';
+          reads.push_back(0);
+        } else {
+          ++reads.back();
+          oneFill = reads.back() <= (int)tm.getMaxLockValue();
+        }
+      }
+      if (oneFill) {
+        llvm::DenseMap<std::pair<int, int>, int> pairIdx;
+        for (size_t i = 0; i < reads.size(); ++i) {
+          std::pair<int, int> pr{reads[(i + reads.size() - 1) % reads.size()],
+                                 reads[i]};
+          auto [it, fresh] = pairIdx.try_emplace(pr, lb.fillReads.size());
+          if (fresh)
+            lb.fillReads.push_back(pr);
+          lb.fillPairOf.push_back(it->second);
+        }
+        continue;
+      }
       // Phases: the runs of fills and of drains, a run ending in drains.
       if (seq.back() != 'd' || air::getRefeedCount(lb.alloc.getOperation()) > 1)
         return std::string("memtile buffer used in uneven rounds");
@@ -2670,10 +2726,19 @@ std::optional<std::string> Lowering::analyzeL2() {
         lb.pairs.push_back({e.sub, n / std::max(rounds, 1)});
     }
   }
-  // A phased buffer's op: its phase.
+  // A phased buffer's op: its phase. A fill of a buffer sent a different
+  // number of times each round: its counts.
   for (auto &[ek, seq] : seqs)
     for (L2Op &o : seq) {
       L2Buf &lb = m.l2bufs[o.first];
+      if (!lb.fillReads.empty()) {
+        // (the sends all alike)
+        o.k = m.l2ends[ek].fill
+                  ? lb.fillPairOf[llvm::count(
+                        StringRef(useSeq[o.first]).take_front(o.pos), 'f')]
+                  : 0;
+        continue;
+      }
       if (lb.phases.empty())
         continue;
       int at = 0, ph = 0;
@@ -2710,7 +2775,8 @@ std::optional<std::string> Lowering::analyzeL2() {
   auto same = [&](const L2Op &x, const L2Op &y) {
     if (x.first != y.first ||
         (x.k != y.k && (m.l2bufs[x.first].chain || m.l2bufs[x.first].turns ||
-                        !m.l2bufs[x.first].phases.empty())) ||
+                        !m.l2bufs[x.first].phases.empty() ||
+                        !m.l2bufs[x.first].fillReads.empty())) ||
         x.second.offset != y.second.offset || x.second.len != y.second.len ||
         x.second.dims.size() != y.second.dims.size())
       return false;
@@ -3609,15 +3675,12 @@ std::optional<std::string> Lowering::analyzeCores() {
                     dyn_cast<air::ExecuteOp>(r.bufs.front()->getParentOp()))
               for (Value res : e.getResults())
                 vs.push_back(res);
+            addViews(vs);
             SmallVector<int> uses;
             for (unsigned i = 0; i < vs.size(); ++i)
               for (Operation *u : vs[i].getUsers()) {
-                if (isa<ViewLikeOpInterface>(u)) {
-                  for (Value v : u->getResults())
-                    vs.push_back(v);
-                  continue;
-                }
-                if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u) ||
+                if (isa<ViewLikeOpInterface, memref::DeallocOp,
+                        air::ExecuteTerminatorOp>(u) ||
                     llvm::is_contained(r.ops, u) ||
                     llvm::is_contained(o.ops, u))
                   continue;
@@ -3691,11 +3754,7 @@ std::optional<std::string> Lowering::analyzeCores() {
                                : air::ExecuteOp())
                 for (Value res : e.getResults())
                   vs.push_back(res);
-            for (unsigned i = 0; i < vs.size(); ++i)
-              for (Operation *u : vs[i].getUsers())
-                if (isa<ViewLikeOpInterface>(u))
-                  for (Value v : u->getResults())
-                    vs.push_back(v);
+            addViews(vs);
             auto &uses = usesOf[a];
             for (Value v : vs)
               for (Operation *u : v.getUsers()) {
@@ -4008,14 +4067,11 @@ std::optional<std::string> Lowering::analyzeCores() {
                   for (Value res : e.getResults())
                     vs.push_back(res);
               }
+              addViews(vs);
               for (unsigned i = 0; i < vs.size(); ++i)
                 for (Operation *u : vs[i].getUsers()) {
-                  if (isa<ViewLikeOpInterface>(u)) {
-                    for (Value v : u->getResults())
-                      vs.push_back(v);
-                    continue;
-                  }
-                  if (isa<memref::DeallocOp, air::ExecuteTerminatorOp>(u))
+                  if (isa<ViewLikeOpInterface, memref::DeallocOp,
+                          air::ExecuteTerminatorOp>(u))
                     continue;
                   if (!llvm::is_contained(f.ops, u) &&
                       !llvm::is_contained(d.ops, u) && !held(u)) {
@@ -5569,6 +5625,13 @@ std::string Lowering::emit() {
       l2.push_back(bp);
       continue;
     }
+    if (!lb.fillReads.empty()) {
+      // (the first fill waits for the sends of the last)
+      bp.prod.push_back(lock(t, lb.fillReads[lb.fillPairOf[0]].first));
+      bp.cons.push_back(lock(t, 0));
+      l2.push_back(bp);
+      continue;
+    }
     if (!lb.phases.empty()) {
       // (the first phase's lock holds what the last releases into it)
       int n = lb.phases.size(), last = lb.phases.back(), first = lb.phases[0];
@@ -5642,6 +5705,14 @@ std::string Lowering::emit() {
         if (!l)
           l = lock(tile(lb.mem, memRow), 1);
         c.bds.push_back({l, 1, bp.buf, l, 1, o.second});
+      } else if (!lb.fillReads.empty()) {
+        if (e.fill) {
+          auto [prev, own] = lb.fillReads[o.k];
+          c.bds.push_back(
+              {bp.prod[0], prev, bp.buf, bp.cons[0], own, o.second});
+        } else {
+          c.bds.push_back({bp.cons[0], 1, bp.buf, bp.prod[0], 1, o.second});
+        }
       } else if (!lb.phases.empty()) {
         // Phase p takes, per transfer, its share of what phase p - 1
         // released, and releases its share of what phase p + 1 takes.
@@ -7263,6 +7334,17 @@ std::string Lowering::emit() {
     // on their channel still to start. Starting them cannot block, and a
     // sequence that waits first can deadlock: e.g. on its input queue while
     // the cores wait on an output the host has not yet asked for.
+    // Each channel's tasks, in order: a task starts after those before it on
+    // its channel.
+    SmallVector<SmallVector<unsigned>> chTasks(chName.size());
+    for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti)
+      chTasks[chOf[ti]].push_back(ti);
+    auto nextOn = [&](unsigned c) -> int {
+      for (unsigned j : chTasks[c])
+        if (!issued[j])
+          return j;
+      return -1;
+    };
     startAhead = [&](unsigned ti) {
       // (once every channel is held, no later task can go)
       llvm::BitVector held(chName.size());
@@ -7273,14 +7355,67 @@ std::string Lowering::emit() {
           continue;
         StringRef uc = chName[chOf[j]];
         if (u.issueId >= 0 || !u.after.empty() || held.test(chOf[j]) ||
-            inFlight[uc].size() == queueDepth || busy(uc)) {
+            nextOn(chOf[j]) != (int)j || inFlight[uc].size() == queueDepth ||
+            busy(uc)) {
           held.set(chOf[j]);
           continue;
         }
         emitHost(j);
       }
     };
-    for (unsigned ti = 0, e = m.tasks.size(); ti < e; ++ti) {
+    // The order the tasks go in: the channels in turn, a task each, as
+    // air-to-aie weaves them. In program order, a channel of more tasks than
+    // it queues would have the sequence wait on each of its tasks in turn
+    // while the other channels' queues ran dry: e.g. a GEMM's output
+    // columns, each column's cores held up by the next column's, through
+    // the inputs they share. A task that follows drains goes after all the
+    // tasks before it, and a drain after the earlier sends of host memory it
+    // writes.
+    SmallVector<unsigned> order;
+    {
+      unsigned n = m.tasks.size();
+      llvm::BitVector placed(n);
+      SmallVector<unsigned> at(chName.size(), 0);
+      auto ready = [&](unsigned t) {
+        // (a task that follows drains waits on them where it goes: after
+        // every task before it, as in program order, those drains' inputs
+        // among them)
+        if (!m.tasks[t].after.empty())
+          for (unsigned j = 0; j < t; ++j)
+            if (!placed[j])
+              return false;
+        if (!m.tasks[t].isPut)
+          for (unsigned j = 0; j < t; ++j)
+            if (!placed[j] && m.tasks[j].isPut &&
+                m.tasks[j].argIndex == m.tasks[t].argIndex)
+              return false;
+        return true;
+      };
+      auto place = [&](unsigned t) {
+        placed.set(t);
+        order.push_back(t);
+        ++at[chOf[t]];
+      };
+      unsigned lowest = 0;
+      while (order.size() < n) {
+        bool any = false;
+        for (unsigned c = 0; c < chName.size(); ++c) {
+          if (at[c] == chTasks[c].size())
+            continue;
+          unsigned t = chTasks[c][at[c]];
+          if (ready(t)) {
+            place(t);
+            any = true;
+          }
+        }
+        if (!any) {
+          while (placed[lowest])
+            ++lowest;
+          place(lowest);
+        }
+      }
+    }
+    for (unsigned ti : order) {
       if (issued[ti])
         continue;
       ShimTask &t = m.tasks[ti];

@@ -2,13 +2,14 @@
 
 // Five sends on one channel, then the receive of the results. The fifth send
 // waits for a free slot in the channel's queue, and that needs the cores to
-// make progress, which needs the receive: the receive starts first.
+// make progress, which needs the receive: the receive starts first (the
+// channels taking turns, it goes right after the first send).
 
 // CHECK: aie.runtime_sequence @f
 // CHECK: %[[IN0:.*]] = aiex.dma_configure_task_for @air_In_0
-// CHECK-COUNT-3: aiex.dma_configure_task_for @air_In_0
 // CHECK: %[[OUT:.*]] = aiex.dma_configure_task_for @air_Out_0
 // CHECK: aiex.dma_start_task(%[[OUT]])
+// CHECK-COUNT-3: aiex.dma_configure_task_for @air_In_0
 // CHECK: aiex.dma_await_task(%[[IN0]])
 // CHECK: aiex.dma_configure_task_for @air_In_0
 
