@@ -70,6 +70,25 @@ def build(build_dir, desc, j=4):
     (build_dir / "fused_build.done").write_text("\n".join(str(j[1]) for j in jobs))
 
 
+def bench(pf, prompt, lengths, repeat):
+    """Warm prefills of prompt(n) (n token ids) at each of lengths on pf, an
+    RtPrefill: one untimed, then `repeat` timed; one line per length in the
+    form bench/sweep_prefill.py --fused reads."""
+    for n in lengths:
+        ids = prompt(n)
+        pf.prefill(ids)
+        ts = []
+        for _ in range(repeat):
+            t0 = time.perf_counter()
+            pf.prefill(ids)
+            ts.append((time.perf_counter() - t0) * 1e3)
+        ts.sort()
+        print(
+            f"[bench] prefill L={n} median {ts[len(ts) // 2]:.1f} ms min {ts[0]:.1f} ms",
+            flush=True,
+        )
+
+
 def _build(job):
     kind, args = job
     return (FA.build if kind == "fa" else G.build)(*args)

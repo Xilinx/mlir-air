@@ -3,10 +3,10 @@
 #
 # Muse Glimmer 1.5 30B Q4NX on NPU2 (MLIR-AIR). The decode: the 52 layers in
 # one dispatch and the Q4_K LM head in a second, FastFlowLM's layout. The
-# prefill: the projections on the f32-accumulating bfp16 GEMM of
-# matrix_multiplication/bfp16_generated_asm, the attention on the shared fused
-# prefill's flash attention (shared/builders, one dispatch per layer), the
-# rest on the host (prefill.py). Weights come
+# prefill: shared/fused_prefill/rt_prefill.py (the projections on the
+# run-time shape bfp16 GEMM, the attention on shared/builders'
+# flash_attn_bfp16, the rest on the host), this model's steps in prefill.py.
+# Weights come
 # from FastFlowLM's model.q4nx bundle (FastFlowLM/Muse-Glimmer-1.5-30B-NPU2;
 # MUSE_FLM_DIR names a local copy).
 #
@@ -21,6 +21,8 @@
 #                        and the LM head alone, prefill-fused, then run
 #   make profile         TTFT and decode throughput of PROMPT
 #   make profile-prefill TTFT of a CTX-token prompt
+#   make profile-fused-prefill  The prefill's TTFT at each of FUSED_LENGTHS
+#                        (bench/sweep_prefill.py --fused)
 #
 # The prompt is prefilled on FUSED_DIR's build and handed to the decode, whose
 # LM head gives the first token; with FUSED_PREFILL_DIR= it goes through the
@@ -37,6 +39,7 @@ N_TOKENS  ?= 32
 CTX       ?= 1024
 BUILD_DIR ?= build_decode
 LONG_LEN  ?= 300
+FUSED_LENGTHS ?= 512,1024,2048,4096
 
 FUSED_DIR ?= $(CURDIR)/_fused_prefill
 override FUSED_DIR := $(abspath $(FUSED_DIR))
@@ -48,7 +51,7 @@ export FUSED_PREFILL_DIR
 FUSED_DONE := fused_build.done
 FUSED_DEP := $(if $(FUSED_PREFILL_DIR),$(abspath $(FUSED_PREFILL_DIR))/$(FUSED_DONE))
 
-.PHONY: compile compile-fused-prefill run prefill-fused verify profile \
+.PHONY: compile compile-fused-prefill profile-fused-prefill run prefill-fused verify profile \
 	profile-prefill clean
 
 compile:
@@ -68,6 +71,11 @@ run: $(FUSED_DEP)
 prefill-fused: $(FUSED_DIR)/$(FUSED_DONE)
 	$(PYTHON) $(srcdir)/prefill.py $(FUSED_DIR) --prompt "$(PROMPT)" \
 		--prompt-len $(LONG_LEN)
+
+# bench/sweep_prefill.py --fused: the prefill's TTFT at each of FUSED_LENGTHS
+profile-fused-prefill: $(FUSED_DIR)/$(FUSED_DONE)
+	$(PYTHON) $(srcdir)/prefill.py $(FUSED_DIR) --no-ref --runs 3 \
+		--lengths $(FUSED_LENGTHS)
 
 verify:
 	mkdir -p build_attn_layer && cd build_attn_layer && \

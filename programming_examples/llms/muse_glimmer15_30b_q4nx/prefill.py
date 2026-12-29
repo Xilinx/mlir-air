@@ -163,12 +163,26 @@ def main():
     ap.add_argument("--layers", type=int, default=W.N_LAYERS)
     ap.add_argument("--no-ref", action="store_true")
     ap.add_argument("--runs", type=int, default=1)
+    ap.add_argument(
+        "--lengths",
+        help="comma-separated prompt lengths: time each (a warm-up, then --runs "
+        "timed prefills) and print bench/sweep_prefill.py's [bench] lines",
+    )
     args = ap.parse_args()
 
     w = W.MuseQ4nx()
-    ids = w.tokenizer().encode(args.prompt).ids
-    if args.prompt_len:
-        ids = (ids * (args.prompt_len // len(ids) + 1))[: args.prompt_len]
+    base = w.tokenizer().encode(args.prompt).ids
+
+    def prompt(n):  # the prompt's tokens repeated to n
+        return (base * (n // len(base) + 1))[:n]
+
+    ids = prompt(args.prompt_len) if args.prompt_len else base
+    if args.lengths:
+        with filelock.FileLock(os.path.join(tempfile.gettempdir(), "npu.lock")):
+            pf = MusePrefill(args.build_dir, w)
+            lengths = [int(v) for v in args.lengths.split(",") if v.strip()]
+            RP.bench(pf, prompt, lengths, max(args.runs, 1))
+        return 0
     layers = list(range(args.layers))
     t0 = time.perf_counter()
     # the device is held from the first context to the last dispatch
