@@ -331,6 +331,9 @@ def _compile(args):
             mod = Module.parse(fused_module(spec))
             art = be.compile(mod, output_binary_name=name)
         shutil.move(work / art.txn_header, Path(out) / f"{name}.txn.h")
+        # the lowered device, for the switches between devices that share a
+        # hardware context (switches.py)
+        shutil.move(work / "air_project/npu.air.mlir", Path(out) / f"{name}.npu.mlir")
     else:
         mod = module(spec, "lm", ()).build(target="npu2")
         be.compile(mod, output_binary_name=name, insts=f"{name}.insts.bin")

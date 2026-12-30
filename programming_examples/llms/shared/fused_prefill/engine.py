@@ -32,11 +32,18 @@ TO, FROM = (
 
 
 class _Run:
-    """An xrt.run that can be rebuilt on a fresh context with the same args."""
+    """An xrt.run that can be rebuilt on a fresh context with the same args.
+    start() first switches the context's array to the run's device when the
+    context holds more than one (Ctx.host)."""
 
     def __init__(self, ctx, args):
         self.ctx, self.args = ctx, list(args)
         self.make()
+
+    def start(self):
+        if self.ctx.switched():
+            self.ctx.switches.to(self.ctx.device)
+        self.r.start()
 
     def make(self):
         self.r = xrt.run(self.ctx.kern)
@@ -50,25 +57,45 @@ class _Run:
 
 class Ctx:
     """One xclbin on its own hw_context, with prepared runs. close() releases
-    the context (BOs survive); open() makes it again and rebinds the runs."""
+    the context (BOs survive); open() makes it again and rebinds the runs.
+
+    A guest (host) runs either on its own context or, hosted, on its base's,
+    whose array the switches move between the devices."""
 
     def __init__(self, dev, xclbin):
         self.dev = dev
         self.xb = xrt.xclbin(str(xclbin))
         dev.register_xclbin(self.xb)
         self.runs = []
+        # the device whose runs these are; the switches of a context that
+        # several devices share (host), None while it holds this one alone;
+        # a guest's base Ctx, and whether its runs go to the base's context
+        self.device, self.switches, self.base, self.hosted = "base", None, None, False
         self.open()
 
     def open(self):
-        self.ctx = xrt.hw_context(self.dev, self.xb.get_uuid())
-        self.kern = xrt.kernel(self.ctx, "MLIR_AIE")
+        self.own = xrt.hw_context(self.dev, self.xb.get_uuid())
+        self.own_kern = xrt.kernel(self.own, "MLIR_AIE")
+        if self.switches is not None and self.base is None:
+            self.switches.reset()
+        self.bind()
+
+    def bind(self):
+        """Make the runs on the context they go to now (own, or the base's)."""
+        on = self.base if self.hosted else None
+        self.ctx = on.own if on else self.own
+        self.kern = on.own_kern if on else self.own_kern
         for r in self.runs:
             r.make()
+
+    def switched(self):
+        """Whether a run of this Ctx goes through the switches."""
+        return self.switches is not None and (self.base is None or self.hosted)
 
     def close(self):
         for r in self.runs:
             r.r = None
-        self.kern = self.ctx = None
+        self.kern = self.ctx = self.own = self.own_kern = None
 
     def bo(self, nbytes, arg):
         return xrt.bo(
@@ -90,6 +117,58 @@ class Ctx:
         r = _Run(self, [3, ib, n, *bos])
         self.runs.append(r)
         return r
+
+    def host(self, guest, name, switches_dir, dummy):
+        """Run guest (the Ctx of another device of the build, `name` in its
+        switches, switches.py) on this hardware context: guest's own closes,
+        its runs move to this context's kernel, and a run of either device
+        first switches the array to its device by the switch kernel in
+        switches_dir (a run of this context like any other: the context runs
+        them in order). dummy: buffers for the switch kernels' arguments."""
+        if self.switches is None:
+            self.switches = Switches(self, switches_dir, dummy)
+        guest.device, guest.switches, guest.base = name, self.switches, self
+        guest.hosted = True
+        guest.bind()
+
+
+class Switches:
+    """The switch kernels between the devices of one hardware context
+    (switches.py: <from>_then_<to>.txn), and the device its array holds: the
+    base xclbin's when the context opens."""
+
+    def __init__(self, ctx, folder, dummy):
+        self.ctx, self.dummy, self.runs = ctx, dummy, {}
+        index = json.loads((Path(folder) / "switches.json").read_text())
+        for name, f in index.items():
+            words = np.fromfile(Path(folder) / f, np.uint32)
+            ib, _ = ctx.insts(words)
+            self.runs[name] = _Run(self, [3, ib, len(words), *dummy])
+        self.reset()
+
+    # a _Run's context: the kernel is the base context's own
+    kern = property(lambda self: self.ctx.own_kern)
+
+    def switched(self):
+        return False
+
+    def reset(self):
+        self.cur = "base"
+        for r in self.runs.values():
+            r.make()
+            r.started = False
+
+    def to(self, device):
+        if device == self.cur:
+            return
+        run = self.runs[f"{self.cur}_then_{device}"]
+        if run.started:  # an xrt.run starts again only once waited (long done)
+            st = run.r.wait()
+            if "COMPLETED" not in str(st):
+                raise RuntimeError(f"switch {self.cur} -> {device}: {st}")
+        run.r.start()  # not waited: the context runs the next run after it
+        run.started = True
+        self.cur = device
 
 
 def view(bo, dtype, shape):
@@ -145,6 +224,7 @@ class Engine:
         self.txn = TxnBuilder(str(self.dir / "fused_prefill.txn.h"))
         self.dev_t, self.by_op = 0.0, {}
         self.suspended = False
+        self.guests = []  # engines run on this one's context (host)
         self.dummy = [self.fp.bo(4096, i) for i in range(self.nargs)]
         self.abuf, self.sites, self.expert_slots = {}, {}, {}
         self.chunk_bufs, self.chunk_runs, self.chunk_attn = {}, {}, {}
@@ -162,7 +242,7 @@ class Engine:
         # host can read that line back with the previous dispatch's bytes.
         out.sync(TO, 64, 0)
         t0 = time.perf_counter()
-        run.r.start()
+        run.start()
         st = run.r.wait()
         dt = time.perf_counter() - t0
         self.dev_t += dt
@@ -319,7 +399,7 @@ class Engine:
             run.set_arg(4, s["w"])
             for part in range(len(cm)):
                 cb.sync(TO, 64, part * cm[0].nbytes)
-            run.r.start()
+            run.start()
         return run, cb, cm[slot], s["npd"], site, slot * cm[0].nbytes, tag
 
     def warm(self, site):
@@ -407,7 +487,7 @@ class Engine:
         for c in range(len(st["am"])):
             st["c"].sync(TO, 64, c * chunk)
         st["t0"] = time.perf_counter()
-        st["run"].r.start()
+        st["run"].start()
 
     def expert_wait(self, st, t):
         r = st["run"].r.wait()
@@ -597,7 +677,7 @@ class Engine:
             ch["iv"][:] = self._insts(at["seq"], *pt)
             ch["ib"].sync(TO)
             ch["pt"] = pt
-        ch["run"].r.start()
+        ch["run"].start()
         return ch["run"], ch, f"attn {op}"
 
     def attn_wait(self, pend):
@@ -673,6 +753,35 @@ class Engine:
 
     def contexts(self):
         return [self.fp]
+
+    def host(self, guest, name):
+        """Run the engine `guest` (device `name` of this build's switches,
+        switches.py) on this engine's hardware context, when the build has
+        them (True); else guest keeps a context of its own (False). Its
+        suspend / resume then follow this engine's: suspend this one first,
+        resume it first."""
+        folder = self.dir / "switches"
+        if not (folder / "switches.json").exists():
+            return False
+        self.fp.host(guest.fp, name, folder, self.dummy)
+        self.guests.append(guest)
+        return True
+
+    def share(self, on):
+        """Run the hosted engines on this engine's context (on), or each on its
+        own: a prompt that leaves this context unused but for them (one whose
+        attention another context runs, attn_o) is better off without the
+        switches."""
+        for g in self.guests:
+            if g.fp.hosted != on:
+                g.fp.hosted = on
+                g.fp.bind()
+
+    def other_context_ran(self):
+        """Another hardware context (attn_o's ELF) ran on the NPU: this one's
+        array comes back as its xclbin's device, whichever it held."""
+        if self.fp.switches is not None:
+            self.fp.switches.reset()
 
     def suspend(self):
         """Release the hw_contexts; the weight BOs stay. prefill() resumes."""
@@ -768,7 +877,7 @@ class RSEngine(Engine):
             st["c"][0].sync(TO, 64, 0)
             st["done"] = False
             st["t0"] = time.perf_counter()
-            st["run"].r.start()
+            st["run"].start()
         return dict(st=st, site=s, slot=slot, c=c, role=role, tag=tag)
 
     def gemm_wait_tiles(self, pend):
@@ -866,7 +975,7 @@ class RSEngine(Engine):
             run.set_arg(2 + i, v)
         c.sync(TO, 64, 0)
         run.t0 = time.perf_counter()
-        run.r.start()
+        run.start()
         return run
 
     def _wait_batch(self, run, tag, c, nbytes):

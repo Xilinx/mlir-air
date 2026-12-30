@@ -89,6 +89,9 @@ class HyPrefill(Engine):
         super().__init__(build_dir, S.config(max_len), max_len)
         # the routed experts' device, built into build_dir/experts by fused_build.py
         self.xeng = Experts(Path(build_dir) / "experts", S.D_MODEL, S.I, HOST_THREADS)
+        # the experts device on this engine's hardware context, switched in by the build's
+        # switches (shared/fused_prefill/switches.py): no hardware-context switch per layer
+        self.host(self.xeng, "experts")
         self.w = w
         self.layers = list(range(W.N_LAYERS)) if layers is None else list(layers)
         inv = 1.0 / W.THETA ** (np.arange(0, W.DH, 2) / W.DH)
@@ -188,10 +191,14 @@ class HyPrefill(Engine):
         chunks = self.chunk_rows(n)
         self.kv = {}
         whole = self.attn_o.bucket(n) is not None
+        # attn_o's context runs the attention of a whole prompt: the experts then
+        # run on their own context, as this one is left unused but for them
+        self.share(not whole)
         for j in range(len(self.layers)):
             if whole:  # the attention half over the whole prompt in one dispatch
                 t0 = time.perf_counter()
                 x += self.attn_o.run(j, x)
+                self.other_context_ran()
                 self.kv[j] = None  # attn_o.kv(j)
                 self._t("attn_o", t0)
                 self._moe(j, x, None, chunks)

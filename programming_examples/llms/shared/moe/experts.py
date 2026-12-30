@@ -63,7 +63,10 @@ def spec(d_model, inter, max_len=4096):
 
 def build(spec_name, d_model, inter, argv=None):
     """python3 fused_build.py BUILD_DIR [-j N] [--max-len N] of a MoE model: its fused prefill device (spec_name,
-    build.load_spec) into BUILD_DIR, its experts device into BUILD_DIR/experts."""
+    build.load_spec) into BUILD_DIR, its experts device into BUILD_DIR/experts, and the switches between the two in
+    the fused prefill device's hardware context (switches.py) into BUILD_DIR/switches.
+    """
+    from ..fused_prefill import switches
     from ..fused_prefill.build import main
 
     a = main(spec_name, argv)
@@ -72,6 +75,7 @@ def build(spec_name, d_model, inter, argv=None):
         [str(Path(a.out) / "experts"), "-j", str(a.j)]
         + (["--max-len", str(a.max_len)] if a.max_len else []),
     )
+    switches.build(a.out, {"experts": Path(a.out) / "experts"})
 
 
 class Experts(RSEngine):
