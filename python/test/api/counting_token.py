@@ -106,6 +106,7 @@ def unused_token_is_pruned():
 # CHECK: TypeError: air.counting_token binds an L1 buffer allocated with <segment>.shared()
 # CHECK: ValueError: a token's initial count must be >= 0, got -1
 # CHECK: ValueError: a token acquire takes a positive count, got 0
+# CHECK: RuntimeError: a token release belongs in a herd body
 @run
 def misuse():
     def attempt(body):
@@ -149,4 +150,9 @@ def misuse():
         lambda seg: air.counting_token(
             air.alloc([N], bf16, scope=seg.shared())
         ).acquire(0)
+    )
+    attempt(
+        lambda seg: air.counting_token(
+            air.alloc([N], bf16, scope=seg.shared())
+        ).release()
     )
