@@ -184,15 +184,17 @@ class RtDense(RP.RtPrefill):
 
 class RtLayerPrefill(WrappedPrefill):
     """pf's prefill (a loaded fused prefill) on RtDense for the prompts its
-    build takes; the longer ones are pf's. idle: RtDense's hw contexts stay
-    closed between its prompts, for a prefill wrapped around this one that
-    runs the short prompts on kernels of its own (layer.py's), which run
-    slower beside open contexts."""
+    build takes from min_len tokens on; the shorter and the longer
+    ones are pf's, with RtDense's hw contexts closed (kernels of another
+    prefill run slower beside open contexts). idle: they stay closed between
+    its prompts too, for a prefill wrapped around this one that runs the
+    short prompts on kernels of its own (layer.py's)."""
 
-    def __init__(self, pf, build_dir, idle=False):
+    def __init__(self, pf, build_dir, idle=False, min_len=1):
         super().__init__(pf)
         self.rt = RtDense(Path(build_dir) / RT_DIR, pf)
         self.idle = idle
+        self.min_len = min_len
         if idle:
             self.rt.suspend()
 
@@ -200,7 +202,8 @@ class RtLayerPrefill(WrappedPrefill):
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
         # rt's max_len is the build's padded to the attention's step
-        if n > min(self.rt.max_len, self.pf.max_len):
+        if not self.min_len <= n <= min(self.rt.max_len, self.pf.max_len):
+            self.rt.suspend()
             return self.fall_back(ids, logits_from)
         self.rt.resume()
         try:

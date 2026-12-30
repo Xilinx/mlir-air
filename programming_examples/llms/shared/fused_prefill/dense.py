@@ -455,9 +455,15 @@ class DensePrefill(Engine):
 # Models narrower than this keep the bfp16 layer kernel (layer.py) for the
 # prompts it takes when they also have the run-time shape GEMM prefill: one
 # kernel per layer beats the GEMM prefill's host steps and dispatches on their
-# short prompts. Wider ones (7B and up) run every prompt the GEMM prefill takes
-# on it, as fast or faster there at every length.
+# short prompts. Wider ones (7B and up) run the GEMM prefill from RT_MIN_LEN's
+# first length on.
 LAYER_KERNEL_D = 4096
+# The shortest prompts the run-time shape GEMM prefill takes, on a model at
+# least LAYER_KERNEL_D wide and on a narrower one: its smallest half is 512
+# rows, so a shorter prompt pays for them, and the fused prefill's 128-row
+# chunks are faster up to about 384 tokens on the former and 600 to 900 on
+# the latter.
+RT_MIN_LEN = (385, 769)
 
 
 def load(name, build_dir, model=None, context=None):
@@ -496,7 +502,8 @@ def load(name, build_dir, model=None, context=None):
     # the prompts the build's run-time shape GEMM prefill takes on it, when the
     # build has one
     if rt:
-        pf = rt_dense.RtLayerPrefill(pf, build_dir, idle=layer)
+        short = RT_MIN_LEN[desc.d < LAYER_KERNEL_D]
+        pf = rt_dense.RtLayerPrefill(pf, build_dir, idle=layer, min_len=short)
     if layer:
         return LayerPrefill(pf, Path(build_dir) / "layer_bfp16")
     return pf
