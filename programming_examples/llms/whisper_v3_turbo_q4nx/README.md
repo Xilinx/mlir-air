@@ -3,7 +3,7 @@
 This example reimplements the corresponding AMD NPU design, originally
 developed by the [FastFlowLM](https://github.com/ROCm/FastFlowLM) team, using
 the higher-level abstractions of the MLIR-AIR dialect. It runs greedy
-transcription (batch 1, one 30 s window) of
+transcription (batch 1, one 30-second window) of
 [openai/whisper-large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo)
 with the weights FastFlowLM itself ships:
 [`FastFlowLM/Whisper-V3-Turbo-NPU2`](https://huggingface.co/FastFlowLM/Whisper-V3-Turbo-NPU2)
@@ -21,7 +21,51 @@ the device with the GEMMs. The conv front end's two convs, the cross-attention
 K/V projection, the decoder and the LM head run on one
 [fused_prefill](../shared/fused_prefill) device (`whisper_spec.py`).
 
-## Architecture
+## Run
+
+```bash
+make compile                      # the device and the encoder layer kernel, into build/device
+make run AUDIO=speech.flac        # 16 kHz, one 30-second window at most
+make verify                       # the gate on the first N_VERIFY clips
+make verify-full                  # the gate on every clip
+make profile                      # complete-request timing on the first N_VERIFY clips
+```
+
+`make verify` writes the CPU BF16 reference once (`make reference`, into
+`out/ref`). See `requirements.txt` for the Python packages.
+
+Lit tests:
+
+- `run_npu2_compile.lit`: builds the device and the encoder layer kernel.
+- `run_npu2_verify.lit`: `make verify`, the token gate.
+- `run_npu2_profile.lit`: `make profile`, captured by `../bench/extract_perf.py`
+  into `whisper_v3_turbo_q4nx.perf.json`: `ttft_ms` from the audio to the
+  first token, `decode_tokens_per_sec` after it, and `real_time_factor`.
+
+The verify and profile tests need the three repos this example pins in
+`../hf_models.txt` in the Hugging Face cache, the LibriSpeech clips among them.
+
+## Verification
+
+`gate.py` runs the production path (`whisper_npu.transcribe`) on the 73
+LibriSpeech dev-clean utterances of
+[`hf-internal-testing/librispeech_asr_dummy`](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy)
+(revision `5be91486e11a2d616f4ec5db8d3fd248585ac07a`) and compares it with
+`reference.py`, the original checkpoint in BF16 on the CPU decoded the same
+way. Per clip both decode until EOS with every step's logits finite; at the
+first step where the chosen tokens differ, each side's token must be in the
+other side's top-5.
+
+Transcripts that are not token-exact differ from the reference in casing,
+punctuation or a near-homophone, mostly from the Q4 weights: the same weights
+computed in float32 on the CPU differ from the reference in the same way.
+
+## Performance
+
+[Speech-to-text](https://xilinx.github.io/mlir-air/dev/llms/#speech-to-text)
+on the nightly page; `make profile` measures it locally.
+
+## Model config
 
 | | |
 |---|---|
@@ -30,7 +74,7 @@ K/V projection, the decoder and the LM head run on one
 | head / vocab | 51866, tied to the embedding (the bundle carries a Q4 copy as `lm_head`) |
 | norms | LayerNorm with bias, eps 1e-5; GELU in its erf form |
 
-## Weights
+### Weights
 
 `whisper_weights.py` reads the bundle, a safetensors file, from the Hub at the
 pinned revision (cached under `HF_HOME`) or from `MODEL_SOURCE=<model.q4nx |
@@ -41,7 +85,7 @@ per row and group of 32 columns, then the 4-bit codes,
 `w = scale * q + min`. That is the canonical AIR affine Q4 the device's int4
 GEMM dequantizes, so the codes, scales and mins load unchanged (`q4()`).
 
-## Placement
+## Design
 
 | | |
 |---|---|
@@ -66,102 +110,11 @@ the prompt `<|startoftranscript|><|en|><|transcribe|><|notimestamps|>`,
 every one (from the original checkpoint's `generation_config.json`), greedy
 until EOS or `MAX_NEW` tokens (`whisper_npu.py`).
 
-## Usage
-
-```bash
-make compile                      # the device and the encoder layer kernel, into build/device
-make run AUDIO=speech.flac        # 16 kHz, at most 30 s
-make verify                       # the gate on the first N_VERIFY clips
-make verify-full                  # the gate on every clip
-make profile                      # complete-request timing on the first N_VERIFY clips
-```
-
-`make verify` writes the CPU BF16 reference once (`make reference`, into
-`out/ref`). See `requirements.txt` for the Python packages.
-
-## Tests
-
-- `run_npu2_compile.lit`: builds the device and the encoder layer kernel.
-- `run_npu2_verify.lit`: `make verify`, the token gate.
-- `run_npu2_profile.lit`: `make profile`, captured by `../bench/extract_perf.py`
-  into `whisper_v3_turbo_q4nx.perf.json`: `ttft_ms` from the audio to the
-  first token, `decode_tokens_per_sec` after it, and `real_time_factor`. The
-  nightly benchmark publishes it in the speech-to-text table of the
-  [LLM page](https://xilinx.github.io/mlir-air/dev/llms/).
-
-The verify and profile tests need the three repos this example pins in
-`../hf_models.txt` in the Hugging Face cache, the LibriSpeech clips among them.
-
-## Verification
-
-`gate.py` runs the production path (`whisper_npu.transcribe`) on the 73
-LibriSpeech dev-clean utterances of
-[`hf-internal-testing/librispeech_asr_dummy`](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy)
-(revision `5be91486e11a2d616f4ec5db8d3fd248585ac07a`) and compares it with
-`reference.py`, the original checkpoint in BF16 on the CPU decoded the same
-way. Per clip both decode until EOS with every step's logits finite; at the
-first step where the chosen tokens differ, each side's token must be in the
-other side's top-5.
-
-Measured 2026-12-27 with the encoder on the bfp16 layer kernel (Strix Halo):
-all 73 clips pass, 52 of the 73 transcripts token-for-token those of the BF16
-reference. Measured 2026-11-08 with the earlier encoder (its GEMMs on the
-fused prefill device, the host between them): all 73 clips pass, 48 of the 73
-token-exact; the other 25 differ in casing, punctuation or a near-homophone
-(the first divergence is often whether a transcript starts in sentence case).
-The Q4 weights account for nearly all of it: the same weights computed in
-float32 on the CPU match 50 of the 73, the original weights in float32 match
-66. Word error rate against the dataset's text (lower-cased, punctuation
-removed), with the earlier encoder:
-
-| | WER |
-|---|---|
-| original weights, BF16 (CPU, the reference) | 4.52% |
-| original weights, float32 (CPU) | 4.43% |
-| Q4NX weights, float32 (CPU) | 4.00% |
-| Q4NX weights on the NPU | 3.83% |
-
-## Performance
-
-`make profile` on Strix Halo (NPU2), measured 2026-12-27 on the gate's first
-8 clips, three rounds alternating with the earlier encoder (origin/main: its
-GEMMs on the fused prefill device with the host between them, the attention on
-a FlashAttention ELF), one process per round:
-
-| | earlier encoder | this example |
-|---|---|---|
-| front end (log-mel, convs) | 12.7 - 12.9 ms | 12.5 - 12.9 ms |
-| encoder (32 layers + cross K/V) | 443.6 - 446.0 ms | 222.9 - 224.3 ms |
-| time to first token | 0.512 - 0.514 s | 0.291 - 0.293 s |
-| request | 950.3 - 955.4 ms | 726.2 - 728.9 ms |
-
 The decoder runs each token as about 40 one-row dispatches on the prefill
 device's 128-row ops.
 
-The comparison below was measured with the earlier encoder on a Ryzen AI 7 PRO
-350 (Krackan Point), 2026-11-08: front end 12 ms, encoder 457 ms, decode
-13.6 ms per token, request 961 ms (real-time factor 0.089).
+## Known limitations
 
-FastFlowLM 1.0.13, built from
-[ROCm/FastFlowLM](https://github.com/ROCm/FastFlowLM) source (commit
-`2de4084`) with the same bundle and measured 2026-11-07, served through
-`flm serve --asr whisper-v3:turbo` (`/v1/audio/transcriptions`, 16 kHz WAV)
-on the same clips and protocol:
-
-| | FastFlowLM | this example |
-|---|---|---|
-| encoder with the convs (and here the log-mel) | 576 ms | 469 ms |
-| decoder | 18.2 ms per step | 13.6 ms per step |
-| request | 1280 ms; 8.4x real time | 961 ms; 11.2x real time |
-
-FastFlowLM always decodes with timestamps (about 37 steps per request here
-against 36), and its request time includes the HTTP round trip and WAV
-decoding. Its WER on the 73 clips, normalized as above, is 27.91%: on
-`1272-135031-0024` it repeats "the head-" until its token limit. Without that
-clip it is 5.04% (this example: 3.87%).
-
-## Limitations
-
-- One 30 s window per request; no long-form chunking, timestamps or language
-  detection (the language is given, English by default).
+- One 30-second window per request; no long-form chunking, timestamps or
+  language detection (the language is given, English by default).
 - Greedy decoding only.

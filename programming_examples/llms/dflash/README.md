@@ -32,6 +32,10 @@ geometry, resource ownership and packing remain explicit in each example.
 - [8B mapping and code map](qwen3_8b/docs/mapping.md): four-row owners, grouped BOs and shared code.
 - [8B compatibility](qwen3_8b/docs/compatibility.md): independent MemTile replay fix and standard upstream interfaces.
 
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+Each example's `make profile` and `make full20` measure locally.
+
 References: [DFlash project](https://z-lab.ai/projects/dflash/),
 [reference implementation](https://github.com/z-lab/dflash), and the
 [released drafter](https://huggingface.co/z-lab/Qwen3-4B-DFlash-b16).

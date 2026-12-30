@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# PHI-4-MINI Q4NX Decode on NPU2 (MLIR-AIR) — FLM-faithful, decode-only
+# PHI-4-MINI Q4NX Inference on NPU2 (MLIR-AIR) — FLM-faithful decode
 #
 # The whole decoder layer runs on the AIE array (proj -> RoPE -> flash attention
 # with an on-device KV cache -> o-proj -> FFN, x32, + LM head) in ONE dispatch per
@@ -9,14 +9,14 @@
 # Weights come from FastFlowLM's 4-bit model.q4nx bundle, re-quantized once into
 # the decode's q4k-cascade layout and cached under .decode_wcache/.
 #
-# The prompt runs as one batched NPU prefill whose per-layer roped-K / raw-V seed
-# the decode's device KV cache (warm start); generation then costs one fused
-# dispatch per token.
+# The prompt runs on the fused prefill device (../shared/fused_prefill), whose
+# per-layer roped-K / raw-V seed the decode's device KV cache (warm start);
+# generation then costs one fused dispatch per token.
 #
 # Quick start:
 #   make compile        — Build the fused prefill (one build for any prompt up to its max_len)
 #   make compile-prefill — Build the per-op prefill ELFs instead (no weights needed)
-#   make compile-decode — Build the fused decode templates (~15 min; no weights)
+#   make compile-decode — Build the fused decode: full ELF + xclbin templates (no weights)
 #   make run            — Run inference: 32 layers + LM head on-device, per token
 #   make verify         — Top-k token-set inclusion gate: NPU q4nx vs HF bf16
 #
@@ -42,8 +42,8 @@ export Q4NX_MODEL_SOURCE := $(MODEL_SOURCE)
 DRIVER := $(srcdir)/phi4_mini_q4nx_inference.py
 # The fused per-token decode engine is a SEPARATE reusable example (one dispatch =
 # 32 layers + LM head); this Makefile drives it with the Phi-4-mini model selection and
-# builds the templates INTO THIS DIRECTORY, the same way gemma3_4b_q4nx does. Every
-# model emits the same decode_L<N>.* names, so per-example output is what keeps a
+# builds its artifacts INTO THIS DIRECTORY, the same way gemma3_4b_q4nx does. Every
+# model emits the same decode_scratchpad.* / decode_L<N>.* names, so per-example output is what keeps a
 # 3B build from silently satisfying a Phi-4-mini run.
 DEC           := $(srcdir)/../../fused_decode
 DECODE_DRIVER := $(DEC)/fused_decode.py
@@ -76,15 +76,14 @@ export Q4NX_SEQ_LEN := $(CTX)
 
 help:
 	@echo "============================================================"
-	@echo " PHI-4-MINI Q4NX Decode on NPU2 (MLIR-AIR)"
+	@echo " PHI-4-MINI Q4NX Inference on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
 	@echo "Quick start:"
 	@echo "  make compile          Build the fused prefill (one build, any prompt up to its max_len)"
 	@echo "  make compile-prefill  Build the per-op prefill ELFs instead (no weights)"
-	@echo "  make compile-decode   Decode templates, built into this dir (~15 min, no weights)"
+	@echo "  make compile-decode   Full-ELF decode + xclbin templates, built into this dir (no weights)"
 	@echo "  make compile-decode-elf  Full-ELF decode only"
-	@echo "  make  Staircase: one template pair per ATTN_MAXL ($(WINDOWS)); ~1.11x decode"
 	@echo "  make run              Run inference ($(N_TOKENS) tokens)"
 	@echo "  make chat             Interactive chat REPL (streaming output)"
 	@echo "  make profile          Run with profiling breakdown"
@@ -103,23 +102,26 @@ help:
 	@echo "  PROMPT=\"...\"          Input prompt text (run/profile)"
 	@echo "  MODEL=base|instruct   Model variant (default: instruct)"
 	@echo "  MODEL_SOURCE=...      Q4NX weight source (default: $(MODEL_SOURCE))"
-	@echo "  LBUILD=2048           ATTN_MAXL the decode templates are built for"
+	@echo "  LBUILD=2048           ATTN_MAXL the decode ELF and templates are built for"
+	@echo "  FUSED_PREFILL_DIR=    Prefill on the per-op prefill instead of the fused one"
+	@echo "  DECODE_ELF=0          Decode on the xclbin templates instead of the full ELF"
 
 ## Build the fused prefill (../shared/fused_prefill). run, verify and profile
 ## prefill on it when it is built, and on the per-op prefill otherwise.
 compile: compile-fused-prefill
 
 ## Compile the per-op prefill ELFs (cached; no weights needed). The fused decode
-## templates are a separate ~15 min build -- see `make compile-decode`.
+## is a separate build -- see `make compile-decode`.
 compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && python3 $(DRIVER) --compile-only
 
-## Build the fused decode at the 3B geometry: two same-ATTN_MAXL
-## templates (decode_L$(LBUILD) + decode_L$(LREF)) into THIS dir.
-## ~15 min, skipped when both are already present. Weight-free; needs an llvm-link
-## from LLVM <23 (the fused_decode preflight enforces it). The driver loads
-## the templates from here at run time.
+## Build the fused decode at the Phi-4-mini geometry into THIS dir: the full ELF
+## (compile-decode-elf, a prerequisite below) and, in this recipe, the two
+## same-ATTN_MAXL xclbin templates DECODE_ELF=0 runs on (decode_L$(LBUILD) +
+## decode_L$(LREF)), skipped when both are already present. Weight-free; needs an
+## llvm-link from LLVM <23 (the fused_decode preflight enforces it). The driver
+## loads them from here at run time.
 # W_DUAL_CHAN changes the DDR weight layout, so a warm template built with the
 # other setting must NOT be reused -- it would be fed the wrong blocks and produce
 # silent garbage. The stamp makes the skip below flag-aware.
@@ -273,7 +275,7 @@ clean:
 	rm -f $(DECODE_FLAGS_STAMP) 2>/dev/null || true
 	rm -rf $(BUILD_DIR) $(srcdir)/__pycache__ $(srcdir)/_q4nx_cache_seq* 2>/dev/null || true
 	rm -rf $(srcdir)/../verify/reports 2>/dev/null || true
-	@echo "Decode templates, build dirs and verify/reports/ removed."
+	@echo "Decode ELF and templates, build dirs and verify/reports/ removed."
 	@echo "Kept .decode_wcache (requant cache); remove it by hand to force a re-pack."
 
 ## Fast weight-integrity smoke: prefill "The capital of France is"; PASS iff the

@@ -10,7 +10,7 @@ acceptance and manages the committed KV positions.
 Each round is B8: the last committed token and seven draft candidates, checked
 by the target in one pass.
 
-## Get started
+## Run
 
 Use the normal MLIR-AIR environment, including XRT, MLIR-AIE, Peano and LLVM,
 and source `utils/env_setup.sh` as for the other `llms` examples. The drafter
@@ -32,7 +32,7 @@ for the verify pass and caches the result. Prefill runs on the same verify
 pass, eight prompt tokens per dispatch, so it needs no build or weights of its
 own.
 
-## Models and caches
+### Models and caches
 
 | Resource | Revision |
 |---|---|
@@ -57,15 +57,10 @@ target's.
 `DFLASH_CACHE_DIR` changes the cache root. Each cache records what it was made
 from and is rebuilt when that changes.
 
-## Verification and benchmarks
+## Verification
 
 ```sh
 make verify             # The DFlash loop against its oracle; the target against the CPU reference
-make profile            # Fixed coding prompt; NPU prefill + DFlash decode
-make compile-baseline   # llms/qwen3_coder_30b_a3b_q4k's B1 decode, 4096 positions
-make full20             # Nightly cohort: four prompts from each of five datasets
-make full80             # Optional: sixteen prompts from each dataset
-make benchmark          # DFlash-only Full80
 ```
 
 `make verify` runs two checks. The loop check compares DFlash with the same
@@ -77,27 +72,25 @@ pick one of the tied tokens there, and keep the committed KV within 1/8 of
 each layer's largest value until then. The model check runs all 48 layers on
 eight tokens and compares their argmax with the float64 CPU reference.
 
+## Performance
+
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+
+```sh
+make profile            # Fixed coding prompt; NPU prefill + DFlash decode
+make compile-baseline   # llms/qwen3_coder_30b_a3b_q4k's B1 decode, 4096 positions
+make full20             # Nightly cohort: four prompts from each of five datasets
+make full80             # Optional: sixteen prompts from each dataset
+make benchmark          # DFlash-only Full80
+```
+
 The benchmark studies use the shared fixed cohort and timing of the other
 DFlash examples (see [qwen3_8b](../qwen3_8b/README.md)): greedy decoding, a
 2048-token cap, EOS stopping and one pass per engine, both engines on
 identical saved prefill states.
 
-Full20 on one Strix NPU2 machine (decode tokens per second):
-
-| Dataset | B1 | DFlash | Speedup | Tokens per round |
-|---|---|---|---|---|
-| GSM8K | 21.8 | 31.1 | 1.43x | 4.08 |
-| MATH-500 | 21.1 | 36.0 | 1.71x | 4.58 |
-| HumanEval | 20.8 | 41.1 | 1.97x | 5.86 |
-| MBPP | 20.7 | 39.3 | 1.90x | 5.81 |
-| MT-Bench | 21.3 | 11.9 | 0.56x | 1.44 |
-| All | 21.0 | 33.4 | 1.59x | 4.53 |
-
-The drafter is trained on code: on general chat it accepts few tokens and is
-slower than B1 decode. `make profile` decodes a fixed coding prompt at about
-41 tokens per second.
-
-## Mapping
+## Design
 
 The verify pass is one dispatch of 48 waves, one per layer. A wave runs the
 layer's attention, then its MoE, over the eight rows:
@@ -116,3 +109,8 @@ A second dispatch runs the 8-row Q8 LM head. Each cache length the pass reads
 the shortest that covers it. While a verify dispatch runs, the host reads each
 tap layer's output as soon as it is written and projects it into the
 drafter's context K/V, so that work is off the critical path.
+
+## Known limitations
+
+The drafter is trained on code. On general chat it accepts few tokens per
+round and can be slower than B1 decode.

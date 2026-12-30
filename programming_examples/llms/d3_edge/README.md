@@ -17,7 +17,62 @@ softmax on the host. Batch 1, text only, no decode. Its sibling
 weights with the same engine; the runtime, gate, reference, timing and
 request set in this directory serve both.
 
-## Architecture
+## Run
+
+Prerequisites:
+
+- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie >= 22) install
+- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
+  cache
+- `pip install -r requirements.txt`
+
+```bash
+make compile                  # the prefill device (17 ops)
+make run                      # a System One example
+make verify                   # the CI gate: make reference if needed, then make gate
+make reference                # CPU BF16 reference of the gate's request set
+make gate WFORM=hilo          # the gate for one weight form
+```
+
+Builds go to `BUILD` (default `./build`), outputs to `OUT` (default `./out`).
+`MODEL_SOURCE` may name a local copy of the package (sha256 checked). NPU runs
+should be serialized, e.g. `flock /tmp/mlir-air-npu.lock make ...`.
+
+## Verification
+
+d3 has no LM head and no causal-LM reference, so the repository's
+`llms/verify` top-5 next-token check does not apply. **`make verify` runs the
+d3 decision gate** (`gate.py`, `run_npu2_verify.lit`) instead, the model's
+correctness gate: the production path on the frozen request set
+`requests.json` (17 requests, 67 questions of the `choice`, `noul` and `score`
+types at 512 to 4096 tokens; content sha256 `21c8e0ba…7bf7`) against the upstream d3 runtime on CPU in BF16
+(`make reference`, `reference.py`). A question passes when its option logits
+are all finite, each answer is in the other's top 2, and the answers are equal
+when the reference's top-2 margin is at least 0.25; every question must pass
+and every input id sequence must equal the reference's.
+
+| lit | What it checks |
+| --- | --- |
+| `run_npu2_compile_fused_prefill.lit` | the prefill device compiles; no NPU, no weights |
+| `run_npu2_verify.lit` | `make verify` (PASS 67/67) |
+| `run_npu2_prefill_sweep.lit` | decision latency at P = 512 ... 4096 for the nightly prefill table (`make profile-fused-prefill`, through `bench/sweep_prefill.py --fused`); latency only |
+
+## Performance
+
+Decision latency is in the prefill table of the nightly page:
+[prefill latency](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+d3 has no decode; its TTFT column is the latency of one decision.
+
+```bash
+make bench                    # single-question latency at P = 512 ... 4096
+make profile-fused-prefill    # the same at FUSED_LENGTHS, as the nightly sweep runs it
+```
+
+`make bench` grows one `route` question to exactly P tokens and times the span
+from the token ids on the host to the option probabilities on the host, after
+an untimed warm-up; it reports medians.
+
+## Model config
 
 | | |
 | --- | --- |
@@ -32,7 +87,9 @@ query of a full-attention layer reads every prompt key, while the Gated
 DeltaNet layers stay causal. The tokenizer, `decision_config.json`,
 `readout.safetensors` and `d3_runtime.py` are the upstream files.
 
-## Placement
+## Design
+
+### Placement
 
 One fused_prefill xclbin, one hardware context per forward pass:
 
@@ -57,89 +114,13 @@ values per shared exponent). `WFORM` chooses how a BF16 weight W is held:
 - `hilo:gu,down` (default): the MLP's gate|up and down as `[bfp16(W) | W −
   bfp16(W)]` at depth 2k against `[x | x]`, the cores' FP32 accumulator summing
   both; the attention and DeltaNet projections as one BFP16 copy at depth k.
-- `hilo`: every projection as `[bfp16(W) | W − bfp16(W)]`. It is kept as an
-  option because it gets `b1024_r3/escalate` (reference 0.547 / 0.453) right
-  with the same margin as the default (0.5246 against 0.5252), at 10-13% more
-  time.
+- `hilo`: every projection as `[bfp16(W) | W − bfp16(W)]`, at the cost of
+  more weight traffic in the attention and DeltaNet projections.
 
-One BFP16 copy everywhere answers that question the other way (0.492 /
-0.508), which failed the gate's former 0.05 cutoff, and is not offered.
+One BFP16 copy everywhere is not offered: it flips the answer of
+`b1024_r3/escalate`, a question close to the reference's decision boundary.
 
-## Correctness
-
-d3 has no LM head and no causal-LM reference, so the repository's
-`llms/verify` top-5 next-token check does not apply. **`make verify` runs the
-d3 decision gate** (`gate.py`, `run_npu2_verify.lit`) instead, the model's
-correctness gate: the production path on the frozen request set
-`requests.json` (17 requests, 67 questions of the `choice`, `noul` and `score`
-types at 512 to 4096 tokens; content sha256 `21c8e0ba…7bf7`) against the upstream d3 runtime on CPU in BF16
-(`make reference`, `reference.py`). A question passes when its option logits
-are all finite, each answer is in the other's top 2, and the answers are equal
-when the reference's top-2 margin is at least 0.25; every question must pass
-and every input id sequence must equal the reference's.
-
-| Weight form | Gate | Answers agree | max \|Δp\| |
-|---|---|---|---|
-| `hilo:gu,down` | PASS 67/67 | 66/67 | 0.106 |
-| `hilo` | PASS 67/67 | 66/67 | 0.136 |
-
-The one disagreement is a question whose reference margin is 0.015.
-
-## Results
-
-NPU2 (Ryzen AI MAX+ 395), MLIR-AIR built from this tree's base, Peano
-(llvm-aie) 22.0.0.2026102001, mlir-aie 1.4.5.dev83, XRT 2.21.0, 2026-11-02.
-`make bench`: one `route` question grown to exactly P tokens; the time from
-the token ids on the host to the option probabilities on the host; at least
-5 s of warm-up, then at least 3 runs and 10 s measured; medians. All rows were
-measured back to back in one session; the earlier port, on its own build and
-with the same prompts, is shown for comparison.
-
-| ms | P = 512 | 1024 | 2048 | 4096 |
-|---|---|---|---|---|
-| `hilo:gu,down` | 52.9 | 96.0 | 207.7 | 513.4 |
-| `hilo` | 59.8 | 106.3 | 227.9 | 570.8 |
-| earlier d3-edge port (42 ELFs, every row op on the NPU) | 329.3 | 520.0 | 933.6 | 1855.3 |
-
-At 4096 tokens the NPU spends about 300 ms in the GEMMs and 208 ms in the
-attention per forward pass, each dispatch waited for in turn; the host work
-overlaps them. With the cores' compute skipped, the GEMMs keep 98% of their
-time and the attention 61%: both are bound by data movement.
-
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie >= 22) install
-- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
-  cache
-- `pip install -r requirements.txt`
-
-## Build and run
-
-```bash
-make compile                  # the prefill device (17 ops)
-make run                      # a System One example
-make verify                   # the CI gate: make reference if needed, then make gate
-make reference                # CPU BF16 reference of the gate's request set (about a minute)
-make gate WFORM=hilo          # the gate for one weight form
-make bench                    # single-question latency at P = 512 ... 4096
-```
-
-Builds go to `BUILD` (default `./build`), outputs to `OUT` (default `./out`).
-`MODEL_SOURCE` may name a local copy of the package (sha256 checked). NPU runs
-should be serialized, e.g. `flock /tmp/mlir-air-npu.lock make ...`.
-
-## Tests
-
-| lit | What it checks |
-| --- | --- |
-| `run_npu2_compile_fused_prefill.lit` | the prefill device compiles; no NPU, no weights |
-| `run_npu2_verify.lit` | `make verify` (PASS 67/67) |
-| `run_npu2_prefill_sweep.lit` | decision latency at P = 512 ... 4096 for the nightly prefill table (`make profile-fused-prefill`, through `bench/sweep_prefill.py --fused`); latency only |
-
-There is no profile or decode-sweep lit: d3 has no decode. The prefill
-table's TTFT column is, for d3, the latency of one decision.
-
-## Files
+### Files
 
 | File | Purpose |
 | --- | --- |

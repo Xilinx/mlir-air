@@ -171,7 +171,7 @@ class ImageSweepTest(unittest.TestCase):
             "decode_tokens_per_sec": None,
             "context_len": None,
         }
-        other = dict(null, model="qwen3_0_6b", ttft_ms=50.0)
+        other = dict(null, model="qwen3_4b_q4nx", ttft_ms=50.0)
         with tempfile.TemporaryDirectory() as d:
             hist = Path(d, "history.ndjson")
             hist.write_text("\n".join(json.dumps(r) for r in (null, other)) + "\n")
@@ -182,7 +182,7 @@ class ImageSweepTest(unittest.TestCase):
             )
         scalar = page.split("### Image + text")[0]
         self.assertNotIn(f"llms/{MODEL}/", scalar)
-        self.assertIn("llms/qwen3_0_6b/", scalar)
+        self.assertIn("llms/qwen3_4b_q4nx/", scalar)
         self.assertIn("### Image + text", page)
 
 

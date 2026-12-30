@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
-"""The shared routed experts device (fused_prefill/experts.py: the row-split GEMM, a layer's experts one gate | up run
+"""The shared routed experts device (moe/experts.py: the row-split GEMM, a layer's experts one gate | up run
 whose GLU drain writes the down's A and one down run, each a txn_batch sequence of many jobs) on the NPU against a float64
 reference, at Hy-Memory-30B-A3B's / Qwen3-Coder-30B-A3B's expert shapes (E 2048, intermediate 768). At 768 the gate |
 up op's GLU drain is three C tasks per shim channel (AIR splits it per round), so two jobs in flight would put six on
@@ -71,7 +71,7 @@ def expert_units(gate, up, down):
 def main(build_dir, n_experts=8):
     from air_examples.llms.shared.fused_prefill import build as B
     from air_examples.llms.shared.fused_prefill.engine import TO
-    from air_examples.llms.shared.fused_prefill.experts import Experts
+    from air_examples.llms.shared.moe.experts import Experts
 
     if not (Path(build_dir) / "manifest.json").exists():
         B.main(f"experts:{E}:{I}", [build_dir])

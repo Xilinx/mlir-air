@@ -14,7 +14,7 @@ router kernel of its own.
 - **prefill**: the prompt in 128-row chunks on the shared fused prefill
   device (the q | k | v and o projections and the attention are ops of one
   xclbin), the routed experts on the shared experts device
-  (`shared/fused_prefill/experts.py`, a second xclbin: the row-split GEMM on
+  (`shared/moe/experts.py`, a second xclbin: the row-split GEMM on
   all 32 cores, each Q4_K block dequantized once per core pair, a layer's
   experts one up | gate run whose SiLU GLU drain writes the down's input and
   one down run); the router, norms and RoPE run on the host.
@@ -22,7 +22,68 @@ router kernel of its own.
   choosing and fetching each layer's experts on device, then a second dispatch
   for the Q8 LM head. The KV cache stays on the device across tokens.
 
-## Architecture
+## Run
+
+### Prerequisites
+
+- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
+- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
+  cache
+- a locked-memory limit above the expert buffers' size (`ulimit -l`)
+- `pip install -r requirements.txt`
+
+### Commands
+
+```bash
+make compile                  # the decode ELF (MAXL = 64) and the LM head
+make compile-fused-prefill    # the prefill device
+make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
+make verify                   # the gate
+make profile CTX=1024         # decode time per token at a 1024-token context
+make profile-decode           # decode tok/s at each of CONTEXTS
+make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
+make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
+make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
+```
+
+## Verification
+
+- **CPU reference** (`reference.py`): float32 torch on the bundle's
+  dequantized weights. `check_vs_hf.py` checks it layer by layer against HF
+  transformers' `HYV3DecoderLayer` fed the same weights (layers 0, 1, 47), and
+  with `--hf-dir` the bundle itself against the bf16 checkpoint (norms, router
+  and bias exact; Q4_K cosine >= 0.996).
+- **`make verify`** (`run_npu2_verify.lit`): the router kernel on random and
+  real logits against float64; the GLU, RMS and GEMV kernels' bf16 outputs
+  bit for bit against round-to-nearest with this model's flags and against
+  floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`);
+  a layer in one dispatch (`attn_layer.py`: the dense layer 0 and a MoE
+  layer) and the LM head against the reference; the fused prefill's last-row
+  logits against it (300 tokens); the prompt prefilled into the decode and its
+  greedy tokens against the reference's; the prompt a token at a time across
+  a read length boundary; the reference against HF; then the shared
+  [verify](../verify) top-k token-set gate of the NPU against the bf16
+  checkpoint.
+
+### Tests
+
+| lit | What it checks |
+| --- | --- |
+| `run_npu2_compile.lit` | the decode and LM head ELFs compile; no NPU, no weights |
+| `run_npu2_verify.lit` | `make verify` |
+| `run_npu2_profile.lit` | decode time per token at a 1024-token context |
+| `run_npu2_sweep.lit` | decode tok/s at contexts 2048 to 131072 (`bench/sweep_decode_runtime.py`) |
+| `run_npu2_prefill_sweep.lit` | TTFT at 512 to 32768 tokens (`bench/sweep_prefill.py`) |
+| `run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit` | `make accuracy`: PPL and KL divergence of the decode and prefill paths against HF BF16 tencent/Hy-Memory-30B-A3B, and against it with the bundle's weights dequantized (informational) |
+| `run_npu2_tasks.lit` | `make tasks`: GSM8K and MMLU on the NPU and on HF BF16 (informational) |
+
+## Performance
+
+This model is not on the nightly page. Locally: `make profile CTX=1024`
+(decode time per token at one context), `make profile-decode` (decode at each
+of `CONTEXTS`) and `make profile-prefill CTX=2048` (TTFT).
+
+## Model config
 
 | | |
 |---|---|
@@ -38,7 +99,9 @@ The checkpoint's `config.json` gives the expert width as `expert_hidden_dim`
 (1536 there), so the HF reference here loads the checkpoint with the latter
 set to the former (`verify_adapter.load_bf16`).
 
-## Weights
+## Design
+
+### Weights
 
 FastFlowLM's bundle (`model.q4nx`, 17.9 GB), converted from a llama.cpp Q4_K
 GGUF, in the block formats of the Qwen3.5 / 3.6 examples' bundles:
@@ -65,7 +128,7 @@ layer's first 8 expert slots and chunk 8 the shared expert's; a flag in the
 layer's bias block makes the router pick slots 0-7 with weight 1. SwiGLU is
 elementwise in the intermediate dimension, so the chunks' sum is the FFN.
 
-## Placement
+### Placement
 
 Decode (`hy_memory_30b_a3b_q4nx_decode.py`), one launch repeated once per four
 layers:
@@ -88,7 +151,13 @@ slots 0-7 and 128, all with weight 1. After prefill the host writes the
 prompt's K / V rows into the decode's cache, and the LM head takes the last
 row for the first token.
 
-## Rounding
+Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
+q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
+over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the
+experts device. Shorter prompts keep the 128-row chunks: there the per-layer
+switches between the two hardware contexts cost more than the kernel saves.
+
+### Rounding
 
 The decode compiles its kernels with `-DDECODE_ROUND_NEAREST`, so accum ->
 bf16 conversions round to nearest even (the GEMV, GLU and RMS kernels set the
@@ -98,90 +167,7 @@ where a bf16 step is several units; flooring every residual add there drifts
 that channel down layer after layer, enough to change the first position's
 next token.
 
-## Correctness
-
-- **CPU reference** (`reference.py`): float32 torch on the bundle's
-  dequantized weights. `check_vs_hf.py` checks it layer by layer against HF
-  transformers' `HYV3DecoderLayer` fed the same weights (layers 0, 1, 47), and
-  with `--hf-dir` the bundle itself against the bf16 checkpoint (norms, router
-  and bias exact; Q4_K cosine >= 0.996).
-- **`make verify`** (`run_npu2_verify.lit`): the router kernel on random and
-  real logits against float64; the GLU, RMS and GEMV kernels' bf16 outputs
-  bit for bit against round-to-nearest with this model's flags and against
-  floor without them, and their RMSNorm epsilon (`kernel_tests/rounding.py`);
-  a layer in one dispatch (`attn_layer.py`: the dense layer 0 and a MoE
-  layer) and the LM head against the reference; the fused prefill's last-row
-  logits against it (300 tokens); the prompt prefilled into the decode and its
-  greedy tokens against the reference's; the prompt a token at a time across
-  a read length boundary; the reference against HF; then the shared
-  [verify](../verify) top-k token-set gate of the NPU against the bf16
-  checkpoint.
-
-## Results
-
-NPU2 (Strix Halo), NPU otherwise idle.
-
-| | this example |
-| --- | --- |
-| decode, 1024-token context | 46.8 ms/token (21.4 tok/s): layers 41.0 ms + LM head 5.7 ms |
-| decode, 4096-token context | 57.0 ms/token (17.5 tok/s): layers 51.3 ms + LM head 5.7 ms |
-| prefill, 1024-token prompt | 1.75 s |
-| prefill, 2048-token prompt | 3.06 s |
-| prefill, 4096-token prompt | 6.62 s |
-
-Decode: `make profile` (20 tokens at a fixed context). Prefill: `make
-profile-prefill`, the experts resident.
-
-Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
-q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
-over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the
-experts device. `prefill.py --resident` (the prefill alone), Strix Halo,
-interleaved: 2048 tokens 2.48 s against 2.98 s with the 128-row chunks, 1536
-tokens 2.17 s against 2.32 s. Shorter prompts keep the chunks: the per-layer
-switches between the two hardware contexts cost more than the kernel saves
-there.
-
-The routed experts on the experts device against the Q4_K experts kernel
-(#2829: 256-row jobs on one air.api kernel) they replaced,
-`prefill.py --resident`, Strix Halo, interleaved, 2 rounds: 300 tokens
-0.737-0.740 s against 0.877-0.883 s, 1024 tokens 1.306-1.309 s against
-1.365-1.373 s, 2048 tokens 1.611-1.632 s against 1.656-1.659 s.
-
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
-- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
-  cache
-- a locked-memory limit above the expert buffers' size (`ulimit -l`)
-- `pip install -r requirements.txt`
-
-## Build and run
-
-```bash
-make compile                  # the decode ELF (MAXL = 64) and the LM head
-make compile-fused-prefill    # the prefill device
-make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
-make verify                   # the gate
-make profile CTX=1024         # decode time per token at a 1024-token context
-make profile-decode           # decode tok/s at each of CONTEXTS
-make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
-make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
-make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
-```
-
-## Tests
-
-| lit | What it checks |
-| --- | --- |
-| `run_npu2_compile.lit` | the decode and LM head ELFs compile; no NPU, no weights |
-| `run_npu2_verify.lit` | `make verify` |
-| `run_npu2_profile.lit` | decode time per token at a 1024-token context |
-| `run_npu2_sweep.lit` | decode tok/s at contexts 2048 to 131072 (`bench/sweep_decode_runtime.py`) |
-| `run_npu2_prefill_sweep.lit` | TTFT at 512 to 32768 tokens (`bench/sweep_prefill.py`) |
-| `run_npu2_accuracy.lit`, `run_npu2_accuracy_dequant.lit` | `make accuracy`: PPL and KL divergence of the decode and prefill paths against HF BF16 tencent/Hy-Memory-30B-A3B, and against it with the bundle's weights dequantized (informational) |
-| `run_npu2_tasks.lit` | `make tasks`: GSM8K and MMLU on the NPU and on HF BF16 (informational) |
-
-## Files
+### Files
 
 | File | Purpose |
 | --- | --- |

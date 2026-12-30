@@ -36,7 +36,38 @@ profile: kernel
 	cd $(BUILD_DIR) && $(PYTHON) $(srcdir)/gemm.py --M $(M) --K $(K) --N $(N) --fmt $(FMT) --cols $(COLS) --rows $(ROWS) \
 		--seg $(SEG) --kernel-o kernel.o --perf-iters 20
 
+# K above 1024 (MXINT8; K a multiple of 256, M of 128, any N): K passes in one launch (up to 8 passes; more K takes
+# a launch per group of passes). One object holds every kernel the passes call: mxgen's segment, partial-sum and
+# GLU-fused functions, the identity matrix for gemm_mx_inj, and the C++ kernels in kernels/. GLU=1: h = silu(gate) up
+# per 64-column panel, written in blocks; CMX=1: C in MXINT8 blocks; ROWMAJOR=1: C row-major.
+AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
+KPASS_CXX_FLAGS = -O2 -std=c++20 --target=aie4-none-unknown-elf -DNDEBUG -I $(AIEOPT_DIR)/include \
+	-D__AIE_API_AIE_ADF_HPP__ -Wno-attributes -Wno-macro-redefined
+GLU ?= 0
+CMX ?= 0
+ROWMAJOR ?= 0
+HERD ?= --cols 0 --rows 0
+KPASS_OPTS = $(if $(filter 1,$(GLU)),--glu --hblock) $(if $(filter 1,$(CMX)),--cmx) \
+	$(if $(filter 1,$(ROWMAJOR)),--rowmajor)
+
+kernel-kpass:
+	@if [ ! -x "$(PEANO_INSTALL_DIR)/bin/clang" ]; then echo "Error: set PEANO_INSTALL_DIR (llvm-aie)."; exit 1; fi
+	mkdir -p $(BUILD_DIR)
+	cd $(BUILD_DIR) && $(PYTHON) $(srcdir)/gen/mxgen.py --fmt mxi --nk 16 --nt 1 --split --prefetch --seg 4 \
+		--a-ebs8 --kpass --glu-fuse -o gemm_kpass.s
+	$(PEANO_INSTALL_DIR)/bin/clang --target=aie4-none-unknown-elf -c $(BUILD_DIR)/gemm_kpass.s -o $(BUILD_DIR)/gemm_kpass.o
+	$(PEANO_INSTALL_DIR)/bin/clang -O2 --target=aie4-none-unknown-elf -c $(srcdir)/gen/ident.c -o $(BUILD_DIR)/ident.o
+	for k in glu p_recv b_recv; do \
+		$(PEANO_INSTALL_DIR)/bin/clang++ $(KPASS_CXX_FLAGS) -c $(srcdir)/kernels/$$k.cc -o $(BUILD_DIR)/$$k.o || exit 1; \
+	done
+	$(PEANO_INSTALL_DIR)/bin/ld.lld -r $(BUILD_DIR)/gemm_kpass.o $(BUILD_DIR)/ident.o $(BUILD_DIR)/glu.o \
+		$(BUILD_DIR)/p_recv.o $(BUILD_DIR)/b_recv.o -o $(BUILD_DIR)/kernel_kpass.o
+
+run-kpass: kernel-kpass
+	cd $(BUILD_DIR) && $(PYTHON) $(srcdir)/gemm.py --M $(M) --K $(K) --N $(N) --fmt mxi $(HERD) $(KPASS_OPTS) \
+		--kernel-o kernel_kpass.o --compile-mode $(COMPILE_MODE)
+
 clean:
 	rm -rf $(BUILD_DIR) __pycache__ gen/__pycache__
 
-.PHONY: all kernel run profile clean
+.PHONY: all kernel run profile clean kernel-kpass run-kpass

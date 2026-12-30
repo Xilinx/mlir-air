@@ -3,7 +3,6 @@ module
 public import AirFormal.Channels
 public import AirFormal.ChanEventReach
 public import AirFormal.ChanRange
-public import AirFormal.ChanScratch
 
 namespace AirFormal
 
@@ -856,25 +855,6 @@ def ChanModel.verdict (cm : ChanModel) (fp : Chan.RFp) (checkRaces := true) : Ch
       { trace := t, completes := c, raceFree := true, witnesses := [], chunks }
     else cm.verdictElems fp checkRaces
   else cm.verdictElems fp checkRaces
-
-/-- D72: the allocs with a copy per core (`IProgram.scratchCopies`) that the execution `t` does not
-show written before read (`Chan.killsOk`; `Chan.scratch_irrelevant_of_killsOk`), or that a
-herd taking them does not read: a herd that only writes a buffer leaves it to whatever reads it
-next, so it is not scratch. -/
-def ChanModel.unkilled (cm : ChanModel) (ip : IProgram) (fp : Chan.RFp) (t : List Chan.Label) :
-    List OperationPtr :=
-  let cp := cm.prog
-  let idx := Chan.buildIndex cp
-  let g := Chan.evGraph cp idx
-  let reach := Chan.labelReach cp idx Chan.localDepth g g.reachRows t.toArray
-  let reads (b : Nat) : Bool := t.any fun l => (fp l).any fun a => a.buf == b && a.kind == .read
-  let copies := ip.scratchCopies.toList
-  -- `Chan.scratch_irrelevant_of_killsOk` needs `t` checked complete on the element model.
-  if !(Chan.wfB cp && Chan.checkH cp idx t == some true) then (copies.map (·.2.1)).eraseDups
-  else (copies.filterMap fun (b, a, h) =>
-    if Chan.killsOk reach fp t b &&
-        copies.any (fun (b', a', h') => a' == a && h' == h && reads b') then none
-    else some a).eraseDups
 
 def IProgram.runLabels (ctx : IRContext OpCode) (ip : IProgram) (ca : ChanAnalysis)
     (cm : ChanModel) (t : List Chan.Label) : MState :=

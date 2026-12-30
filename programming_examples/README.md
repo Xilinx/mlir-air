@@ -37,3 +37,55 @@ make profile     # profile a single 1024^3 problem on hardware
 ```
 
 Sweep results are saved as CSV files for analysis. See the [bf16 README](matrix_multiplication/bf16/README.md) for details on tile size configuration and architecture selection.
+
+## Writing an example README
+
+Every example directory has a `README.md` that tells a reader what the design
+does and how to run it. Keep it to what stays true as the code changes.
+
+**Do not put measured performance in a README.** Throughput, latency, TTFT,
+bandwidth and speedups go stale with every compiler, kernel or driver change,
+and nobody re-measures a README. The nightly pages are measured on every run
+and carry the hardware and commit they were measured on:
+
+- LLMs, VLAs, speech-to-text and speculative decoding:
+  [LLMs on NPU](https://xilinx.github.io/mlir-air/dev/llms/) and its
+  [performance history](https://xilinx.github.io/mlir-air/dev/llms/perf-history/).
+- Operators: the [Operator Dashboard](https://xilinx.github.io/mlir-air/dev/programming_examples/).
+
+A README links to the page and names the command that measures locally
+(`make profile`, `make sweep4x4`, ...). Design facts that do not drift, such
+as tile sizes, buffer sizes, BD counts and tolerances, are fine.
+
+Kernel and operator examples use these sections, in this order:
+
+```markdown
+# <Name>
+
+What the design computes and which AIR features it shows, in a paragraph.
+
+## Files
+## Run          <!-- make targets, with what each one does -->
+## Design       <!-- optional: dataflow, tiling, placement -->
+## Limitations  <!-- optional -->
+```
+
+LLM examples under `llms/` use:
+
+```markdown
+# <Model>
+
+The model, the weight bundle, the reference it is verified against, and
+what runs on the NPU versus the host.
+
+## Run            <!-- compile, run, chat, verify, profile -->
+## Verification   <!-- what `make verify` checks -->
+## Performance    <!-- one line: link to the nightly page section -->
+## Model config
+## Design
+## Known limitations
+```
+
+`utils/check_example_readmes.py` checks every README here for measured
+numbers, broken relative links and home-directory paths; CI runs it on pull
+requests that touch a README.

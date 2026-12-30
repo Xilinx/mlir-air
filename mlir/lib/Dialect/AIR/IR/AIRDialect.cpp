@@ -4700,6 +4700,30 @@ void air::ChannelOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
 // ChannelIssue op
 //
 
+// Counting tokens (D90).
+
+LogicalResult air::TokenAllocOp::verify() {
+  // (an I64Attr's getter is unsigned)
+  int64_t init = getInitAttr().getInt();
+  if (init < 0)
+    return emitOpError("starts at ") << init << "; a count is not negative";
+  return success();
+}
+
+LogicalResult air::TokenAcquireOp::verify() {
+  int64_t amount = getAmountAttr().getInt();
+  if (amount < 1)
+    return emitOpError("takes ") << amount << "; the amount is at least 1";
+  return success();
+}
+
+LogicalResult air::TokenReleaseOp::verify() {
+  int64_t amount = getAmountAttr().getInt();
+  if (amount < 1)
+    return emitOpError("adds ") << amount << "; the amount is at least 1";
+  return success();
+}
+
 LogicalResult air::ChannelIssueOp::verify() {
   if (!getOffset() && !getLength())
     return emitOpError("patches nothing: give it an offset or a length");

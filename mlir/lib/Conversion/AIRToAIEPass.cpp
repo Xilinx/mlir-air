@@ -39,6 +39,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/Iterators.h"
+#include "mlir/Interfaces/ValueBoundsOpInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -1100,9 +1101,11 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
   // that buffer is shared between cores is decided from the cores' accesses
   // to it before these lowerings run, and they can drop an access.
   air::HerdOp tmpl = h;
+  // So does a herd given a counting token (D90): its acquires and releases
+  // become locks once the shared buffer has a tile.
   bool takesL1Buffer = llvm::any_of(h.getKernelOperands(), [](Value v) {
     auto ty = dyn_cast<MemRefType>(v.getType());
-    return ty && air::isL1(ty);
+    return (ty && air::isL1(ty)) || isa<air::TokenType>(v.getType());
   });
   if (!takesL1Buffer) {
     OpBuilder templateBuilder(aie_device.getBody()->getTerminator());
@@ -1450,6 +1453,13 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
           else
             h.emitWarning("Unsupported runtime parameter int or float type");
           rtp_slot++;
+        }
+
+        // A counting token (D90) stays the token.alloc's until it becomes a
+        // lock of the shared buffer's tile.
+        if (isa<air::TokenType>(karg.getType())) {
+          remap.map(karg, koperand);
+          continue;
         }
 
         auto memrefTy = llvm::dyn_cast_if_present<MemRefType>(karg.getType());
@@ -1984,6 +1994,391 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
   return true;
 }
 
+static std::optional<bool> evalConstBoolCond(Value cond);
+
+/// Whether `to` waits, through tokens, for `from`'s token: through the ops
+/// that wait for a token, and the loops and branches that carry or yield one.
+static bool tokenReaches(Operation *from, Operation *to) {
+  auto async = dyn_cast<air::AsyncOpInterface>(from);
+  if (!async || !async.getAsyncToken())
+    return false;
+  SmallVector<Value> work{async.getAsyncToken()};
+  llvm::DenseSet<Value> seen;
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (user == to)
+        return true;
+      if (auto a = dyn_cast<air::AsyncOpInterface>(user)) {
+        if (Value t = a.getAsyncToken())
+          work.push_back(t);
+      } else if (isa<scf::YieldOp>(user)) {
+        Operation *parent = user->getParentOp();
+        unsigned i = use.getOperandNumber();
+        if (i < parent->getNumResults())
+          work.push_back(parent->getResult(i));
+        if (auto loop = dyn_cast<scf::ForOp>(parent))
+          work.push_back(loop.getRegionIterArgs()[i]);
+      } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        unsigned first = loop.getNumControlOperands();
+        unsigned n = use.getOperandNumber();
+        if (n >= first) {
+          work.push_back(loop.getRegionIterArgs()[n - first]);
+          work.push_back(loop.getResult(n - first));
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/// The positions of a buffer an access may touch, as a closed interval of
+/// its row-major positions; std::nullopt for any of them.
+using PositionSpan = std::optional<std::pair<int64_t, int64_t>>;
+
+/// A pattern of constant offsets, sizes and strides, the strides in elements
+/// of the buffer (a channel's) or of the source's dimensions (`base`).
+static PositionSpan patternSpan(ArrayRef<OpFoldResult> offsets,
+                                ArrayRef<OpFoldResult> sizes,
+                                ArrayRef<OpFoldResult> strides,
+                                ArrayRef<int64_t> base) {
+  if (offsets.empty())
+    return std::nullopt;
+  int64_t lo = 0, hi = 0;
+  for (unsigned i = 0; i < offsets.size(); i++) {
+    auto o = getConstantIntValue(offsets[i]);
+    auto n = getConstantIntValue(sizes[i]);
+    auto st = getConstantIntValue(strides[i]);
+    if (!o || !n || !st || *n < 1)
+      return std::nullopt;
+    int64_t unit = base.empty() ? 1 : base[i];
+    lo += base.empty() ? *o * *st : *o * unit;
+    hi += (*n - 1) * *st * unit;
+  }
+  return std::make_pair(lo, lo + hi);
+}
+
+/// What an op in a core touches of a shared buffer (`aliases`): whether it
+/// does, whether it may write, and the span of positions.
+struct BufferAccess {
+  Operation *op;
+  bool writes;
+  PositionSpan span;
+};
+
+static std::optional<BufferAccess>
+bufferAccessOf(Operation *op, const llvm::SmallDenseSet<Value> &aliases,
+               Value buffer) {
+  auto rowMajor = [&]() {
+    SmallVector<int64_t> strides;
+    auto ty = cast<MemRefType>(buffer.getType());
+    int64_t s = 1;
+    for (int64_t d : llvm::reverse(ty.getShape())) {
+      strides.insert(strides.begin(), s);
+      s *= d;
+    }
+    return strides;
+  };
+  auto unite = [](PositionSpan a, PositionSpan b, bool first) -> PositionSpan {
+    if (first)
+      return b;
+    if (!a || !b)
+      return std::nullopt;
+    return std::make_pair(std::min(a->first, b->first),
+                          std::max(a->second, b->second));
+  };
+  if (auto chan = dyn_cast<air::ChannelInterface>(op)) {
+    if (!aliases.contains(chan.getMemref()))
+      return std::nullopt;
+    PositionSpan span = std::nullopt;
+    if (chan.getMemref() == buffer)
+      span = patternSpan(chan.getMixedOffsets(), chan.getMixedSizes(),
+                         chan.getMixedStrides(), {});
+    return BufferAccess{op, isa<air::ChannelGetOp>(op), span};
+  }
+  if (!isa<air::ExecuteOp, air::DmaMemcpyNdOp>(op))
+    return std::nullopt;
+  // The buffer itself is all of it; a subview with constant offsets, sizes
+  // and strides is its span, and so is a load or store whose indices have
+  // constant bounds.
+  auto indexSpan = [&](ValueRange indices) -> PositionSpan {
+    SmallVector<int64_t> strides = rowMajor();
+    if (indices.size() != strides.size())
+      return std::nullopt;
+    int64_t lo = 0, hi = 0;
+    for (auto [i, idx] : llvm::enumerate(indices)) {
+      FailureOr<int64_t> l = ValueBoundsConstraintSet::computeConstantBound(
+          presburger::BoundType::LB, idx);
+      ValueBoundsOptions closed;
+      closed.closedUB = true;
+      FailureOr<int64_t> u = ValueBoundsConstraintSet::computeConstantBound(
+          presburger::BoundType::UB, idx, /*stopCondition=*/nullptr, closed);
+      if (failed(l) || failed(u))
+        return std::nullopt;
+      lo += *l * strides[i];
+      hi += *u * strides[i];
+    }
+    return std::make_pair(lo, hi);
+  };
+  bool any = false;
+  PositionSpan span = std::nullopt;
+  op->walk([&](Operation *inner) {
+    if (auto ld = dyn_cast<memref::LoadOp>(inner))
+      if (ld.getMemRef() == buffer) {
+        span = unite(span, indexSpan(ld.getIndices()), !any);
+        any = true;
+        return;
+      }
+    if (auto st = dyn_cast<memref::StoreOp>(inner))
+      if (st.getMemRef() == buffer) {
+        span = unite(span, indexSpan(st.getIndices()), !any);
+        any = true;
+        return;
+      }
+    for (Value v : inner->getOperands()) {
+      Value root = v;
+      PositionSpan s = std::nullopt;
+      if (auto sv = v.getDefiningOp<memref::SubViewOp>())
+        if (sv.getSource() == buffer) {
+          root = sv.getSource();
+          s = patternSpan(sv.getMixedOffsets(), sv.getMixedSizes(),
+                          sv.getMixedStrides(), rowMajor());
+        }
+      if (!aliases.contains(root) && root != buffer)
+        continue;
+      if (isa<memref::SubViewOp>(inner) && inner->getOperand(0) == v)
+        continue; // the view itself touches nothing
+      span = unite(span, s, !any);
+      any = true;
+    }
+  });
+  if (!any)
+    return std::nullopt;
+  return BufferAccess{op, true, span};
+}
+
+static bool spansMeet(PositionSpan a, PositionSpan b) {
+  if (!a || !b)
+    return true;
+  return a->first <= b->second && b->first <= a->second;
+}
+
+/// The counting tokens (D90) bound to a shared L1 buffer: a lock each on the
+/// buffer's tile, starting at the token's init; in every core, an acquire
+/// becomes a lock acquire of its amount and a release a lock release, in
+/// place (a core runs in program order). An async one's token becomes an
+/// air.wait_all on its dependencies, which the core's token lowering drops.
+static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
+                                         AIE::BufferOp sharedBuffer,
+                                         AIE::TileOp ownerTile,
+                                         ArrayRef<air::TokenAllocOp> tokens) {
+  bool semaphore = aie_device.getTargetModel().hasProperty(
+      AIE::AIETargetModel::UsesSemaphoreLocks);
+  if (!semaphore)
+    return tokens.front()->emitOpError(
+        "needs counting locks (AIE2 and later) for its acquires and releases");
+  std::string bufName = sharedBuffer.getSymName().value_or("shared_l1").str();
+  OpBuilder lockBuilder(ownerTile);
+  llvm::DenseMap<Value, AIE::LockOp> lockOf;
+  // A lock holds counts up to the target's maximum.
+  int64_t maxCount = aie_device.getTargetModel().getMaxLockValue();
+  for (auto constToken : tokens) {
+    air::TokenAllocOp token = constToken;
+    if (token.getInitAttr().getInt() > maxCount)
+      return token->emitOpError("starts at ")
+             << token.getInitAttr().getInt() << "; a lock of this device holds "
+             << maxCount << " at most";
+    for (Operation *user : token.getResult().getUsers())
+      if (isa<air::TokenAcquireOp, air::TokenReleaseOp>(user)) {
+        int64_t v =
+            isa<air::TokenAcquireOp>(user)
+                ? cast<air::TokenAcquireOp>(user).getAmountAttr().getInt()
+                : cast<air::TokenReleaseOp>(user).getAmountAttr().getInt();
+        if (v > maxCount)
+          return user->emitOpError("moves ")
+                 << v << "; a lock of this device holds " << maxCount
+                 << " at most";
+      }
+  }
+  for (auto [k, constToken] : llvm::enumerate(tokens)) {
+    air::TokenAllocOp token = constToken;
+    lockOf[token.getResult()] = air::allocateLockOp(
+        aie_device, ownerTile, token.getInitAttr().getInt(), -1,
+        lockBuilder.getStringAttr(bufName + "_token" + std::to_string(k)));
+  }
+  auto amountOf = [](Operation *op) {
+    if (auto a = dyn_cast<air::TokenAcquireOp>(op))
+      return a.getAmountAttr().getInt();
+    return cast<air::TokenReleaseOp>(op).getAmountAttr().getInt();
+  };
+  auto tokenOf = [](Operation *op) {
+    return op->getOperand(op->getNumOperands() - 1);
+  };
+  // The async acquire or release an op's token feeds, or an op waits for.
+  auto replaceByWait = [](Operation *op) {
+    auto async = cast<air::AsyncOpInterface>(op);
+    if (Value t = async.getAsyncToken()) {
+      OpBuilder b(op);
+      auto wait = air::WaitAllOp::create(
+          b, op->getLoc(), air::AsyncTokenType::get(op->getContext()),
+          async.getAsyncDependencies());
+      t.replaceAllUsesWith(wait.getAsyncToken());
+    }
+    op->erase();
+  };
+  // A put or get of the buffer between an acquire and a release is the tile
+  // DMA's: its buffer descriptor takes and gives the locks, not the core.
+  // The acquire's token feeds only the transfer, and the release waits only
+  // for it. A put (the DMA reads) acquires what the writers release; a get
+  // (the DMA writes) the other way round: as the producer/consumer pair
+  // allocateSharedL1BufferLocks gives a DMA, whose counts are the
+  // producer lock's init.
+  llvm::SmallDenseSet<Value> aliases;
+  air::collectBufferAliases(sharedBuffer.getResult(), aliases);
+  // A cascade transfer is the core's own access, not its DMA's: its acquire
+  // and release stay with the core.
+  SmallVector<air::ChannelInterface> transfers;
+  aie_device.walk([&](air::ChannelInterface chan) {
+    if (!chan->getParentOfType<AIE::CoreOp>() ||
+        !aliases.contains(chan.getMemref()))
+      return;
+    auto decl = air::getChannelDeclarationThroughSymbol(chan);
+    if (decl && decl.getChannelType() == "npu_cascade")
+      return;
+    transfers.push_back(chan);
+  });
+  // Each core's accesses to the buffer, and its acquires and releases.
+  SmallVector<BufferAccess> accesses;
+  SmallVector<Operation *> coreTokenOps;
+  aie_device.walk([&](Operation *op) {
+    if (!op->getParentOfType<AIE::CoreOp>())
+      return;
+    if (isa<air::TokenAcquireOp, air::TokenReleaseOp>(op)) {
+      if (lockOf.count(op->getOperand(op->getNumOperands() - 1)))
+        coreTokenOps.push_back(op);
+      return;
+    }
+    if (op->getParentOfType<air::ExecuteOp>())
+      return;
+    if (auto a = bufferAccessOf(op, aliases, sharedBuffer.getResult()))
+      accesses.push_back(*a);
+  });
+  SmallVector<std::tuple<air::ChannelInterface, Operation *, Operation *>>
+      toDma;
+  for (air::ChannelInterface chan : transfers) {
+    auto async = dyn_cast<air::AsyncOpInterface>(chan.getOperation());
+    Operation *acq = nullptr, *rel = nullptr;
+    if (async)
+      for (Value d : async.getAsyncDependencies())
+        if (auto a = d.getDefiningOp<air::TokenAcquireOp>())
+          if (lockOf.count(tokenOf(a)))
+            acq = a;
+    if (async && async.getAsyncToken())
+      for (Operation *user : async.getAsyncToken().getUsers())
+        if (auto r = dyn_cast<air::TokenReleaseOp>(user))
+          if (lockOf.count(tokenOf(r)))
+            rel = r;
+    if (!acq && !rel)
+      continue;
+    if (!acq || !rel || !acq->getResult(0).hasOneUse() ||
+        cast<air::AsyncOpInterface>(rel).getAsyncDependencies().size() != 1)
+      return chan->emitOpError(
+          "transfers a buffer with counting tokens: it needs an acquire whose "
+          "token only it waits for, and a release that waits only for it");
+    bool isPut = isa<air::ChannelPutOp>(chan.getOperation());
+    AIE::LockOp cons = isPut ? lockOf[tokenOf(acq)] : lockOf[tokenOf(rel)];
+    AIE::LockOp prod = isPut ? lockOf[tokenOf(rel)] : lockOf[tokenOf(acq)];
+    int64_t n = prod.getInit().value_or(0);
+    if (amountOf(acq) != n || amountOf(rel) != n)
+      return chan->emitOpError("transfers a buffer with counting tokens with "
+                               "an acquire of ")
+             << amountOf(acq) << " and a release of " << amountOf(rel)
+             << "; its buffer descriptor takes and gives the initial count "
+                "of the token the writers acquire, "
+             << n;
+    // The core no longer waits for the DMA, nor the DMA for the core: only
+    // the locks order them. What the core does to the transfer's positions
+    // before it must be released into the token the transfer acquires, and
+    // what it does to them after it must acquire the token it releases.
+    auto t =
+        bufferAccessOf(chan.getOperation(), aliases, sharedBuffer.getResult());
+    for (const BufferAccess &other : accesses) {
+      if (other.op == chan.getOperation() || !(other.writes || t->writes) ||
+          !spansMeet(other.span, t->span))
+        continue;
+      auto viaToken = [&](Operation *from, Operation *to, Value token,
+                          bool acquire, Operation *except) {
+        return llvm::any_of(coreTokenOps, [&](Operation *op) {
+          return op != except && tokenOf(op) == token &&
+                 isa<air::TokenAcquireOp>(op) == acquire &&
+                 tokenReaches(from, op) && tokenReaches(op, to);
+        });
+      };
+      if (tokenReaches(other.op, chan.getOperation()) &&
+          !viaToken(other.op, chan.getOperation(), tokenOf(acq),
+                    /*acquire=*/false, rel)) {
+        InFlightDiagnostic d = chan->emitOpError(
+            "becomes a DMA transfer of a buffer with counting tokens, which "
+            "waits for the token it acquires only: an access of the same "
+            "positions before it must be released into that token");
+        d.attachNote(other.op->getLoc()) << "this access";
+        return d;
+      }
+      if ((tokenReaches(chan.getOperation(), other.op) ||
+           tokenReaches(rel, other.op)) &&
+          !llvm::any_of(coreTokenOps, [&](Operation *op) {
+            return op != acq && tokenOf(op) == tokenOf(rel) &&
+                   isa<air::TokenAcquireOp>(op) &&
+                   (tokenReaches(chan.getOperation(), op) ||
+                    tokenReaches(rel, op)) &&
+                   tokenReaches(op, other.op);
+          })) {
+        InFlightDiagnostic d = chan->emitOpError(
+            "becomes a DMA transfer of a buffer with counting tokens, which "
+            "the core does not wait for: an access of the same positions "
+            "after it must acquire the token it releases");
+        d.attachNote(other.op->getLoc()) << "this access";
+        return d;
+      }
+    }
+    toDma.push_back({chan, acq, rel});
+    chan->setAttr("air.shared_prod_lock",
+                  FlatSymbolRefAttr::get(prod.getSymNameAttr()));
+    chan->setAttr("air.shared_cons_lock",
+                  FlatSymbolRefAttr::get(cons.getSymNameAttr()));
+  }
+  for (auto [chan, acq, rel] : toDma) {
+    replaceByWait(acq);
+    replaceByWait(rel);
+  }
+  for (auto constToken : tokens) {
+    air::TokenAllocOp token = constToken;
+    AIE::LockOp lock = lockOf[token.getResult()];
+    SmallVector<Operation *> uses;
+    aie_device.walk([&](Operation *op) {
+      if (!isa<air::TokenAcquireOp, air::TokenReleaseOp>(op))
+        return;
+      if (op->getParentOfType<AIE::CoreOp>() &&
+          op->getOperand(op->getNumOperands() - 1) == token.getResult())
+        uses.push_back(op);
+    });
+    for (Operation *op : uses) {
+      OpBuilder b(op);
+      bool acquire = isa<air::TokenAcquireOp>(op);
+      int64_t amount = amountOf(op);
+      AIE::UseLockOp::create(b, op->getLoc(), lock,
+                             acquire ? AIE::LockAction::AcquireGreaterEqual
+                                     : AIE::LockAction::Release,
+                             amount);
+      replaceByWait(op);
+    }
+  }
+  return success();
+}
+
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
 /// This enables safe inter-core communication via shared L1 memory.
 ///
@@ -2360,17 +2755,17 @@ static LogicalResult allocateSharedL1BufferLocks(
   // the buffer under a loop the run-time may skip, reading it per row group)
   // than where its peer's are; by its own accesses alone, the cores would
   // hand the buffer over at different rates.
+  SmallVector<PerCoreLockInfo *> users;
+  for (auto &info : coreInfos)
+    if (!info.accessingOps.empty())
+      users.push_back(&info);
+  SmallVector<SmallVector<Operation *>> ops;
+  for (auto *u : users)
+    ops.push_back(bodyOps(u->coreOp));
+  bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
+                 return alikeBodies(ops.front(), o);
+               });
   {
-    SmallVector<PerCoreLockInfo *> users;
-    for (auto &info : coreInfos)
-      if (!info.accessingOps.empty())
-        users.push_back(&info);
-    SmallVector<SmallVector<Operation *>> ops;
-    for (auto *u : users)
-      ops.push_back(bodyOps(u->coreOp));
-    bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
-                   return alikeBodies(ops.front(), o);
-                 });
     // the innermost op around every access, as the first core's op
     Operation *common = nullptr;
     for (auto [u, o] : llvm::zip_equal(users, ops)) {
@@ -2507,6 +2902,66 @@ static LogicalResult allocateSharedL1BufferLocks(
       runTimes = n;
   }
 
+  // Cores that run one kernel (alike), each handing the buffer over with
+  // calls (a call takes or gives the whole buffer once), in runs at the same
+  // places in every core (the k-th run of each in the same block, under
+  // branches whose conditions are the same where they are constants): each
+  // run is bracketed on its own, wherever it is, even when a core has several
+  // in different loops (a kind of pass each, say). The cores reach their k-th
+  // runs alike, so each handover on one side meets one on the other: alike
+  // bodies have loops of the same static trip counts, and a run-time trip
+  // count is trusted to be the same on every core, as it already is for the
+  // loop each run's bracket sits in when it is the only run. Held
+  // instead from the first run to the last, in the loop around them all,
+  // each core of a pair handing buffers both ways would hold its own buffer
+  // for the whole iteration and wait on its partner's, released only at the
+  // end of the partner's iteration: neither would start.
+  bool perRunAt = false;
+  if (!perRun && !hoistAllToCoreBody && !isThreeWay && alike &&
+      strategy != LockStrategy::Mutex) {
+    perRunAt = true;
+    SmallVector<std::tuple<int, unsigned, long>> where0;
+    for (auto [i, u] : llvm::enumerate(users)) {
+      if (!llvm::all_of(u->accessingOps,
+                        [](Operation *a) { return isa<func::CallOp>(a); })) {
+        perRunAt = false;
+        break;
+      }
+      DenseMap<Operation *, int> index;
+      for (auto [j, op] : llvm::enumerate(ops[i]))
+        index[op] = j;
+      SmallVector<std::tuple<int, unsigned, long>> where;
+      for (auto [first, last] : adjacentRuns(u->accessingOps)) {
+        // the place of the run's op, through the air.execute an async
+        // body wraps each call in
+        Operation *op = first, *parent = first->getParentOp();
+        while (isa<air::ExecuteOp>(parent)) {
+          op = parent;
+          parent = parent->getParentOp();
+        }
+        Region *r = op->getParentRegion();
+        where.push_back(
+            std::make_tuple(index.lookup_or(parent, -1), r->getRegionNumber(),
+                            static_cast<long>(std::distance(
+                                r->begin(), op->getBlock()->getIterator()))));
+        // the constant conditions of the branches around it (alikeBodies
+        // compares no condition), -1 for a run-time one
+        for (Operation *p = parent; p && p != u->coreOp.getOperation();
+             p = p->getParentOp())
+          if (auto ifOp = dyn_cast<scf::IfOp>(p)) {
+            std::optional<bool> c = evalConstBoolCond(ifOp.getCondition());
+            where.push_back(std::make_tuple(c ? int(*c) : -1, 0u, -2L));
+          }
+      }
+      if (i == 0)
+        where0 = where;
+      else if (where != where0) {
+        perRunAt = false;
+        break;
+      }
+    }
+  }
+
   for (auto &info : coreInfos) {
     auto coreOp = info.coreOp;
     auto &accessingOps = info.accessingOps;
@@ -2571,7 +3026,7 @@ static LogicalResult allocateSharedL1BufferLocks(
     // run (perRun): holding the buffer from the top of the loop body would
     // also hold up the transfers its peer needs from this core before it can
     // fill the buffer.
-    if (lockScope && !perRun) {
+    if (lockScope && !perRun && !perRunAt) {
       auto forOp = cast<scf::ForOp>(lockScope);
       // From the first access in the loop body to the last: held across the
       // whole body, a consumer's acquire would wait on its peer before this
@@ -3137,6 +3592,18 @@ LogicalResult createAIEModulesAndOutlineCores(
   // This includes both local L1 buffers (used by single herd) and shared L1
   // buffers (used by multiple herds for inter-herd communication).
   std::vector<Value> sharedL1Memrefs;
+  // The buffer a herd's token operand is bound to, under any views of it.
+  auto tokenBuffer = [](Value operand) -> Value {
+    auto t = operand.getDefiningOp<air::TokenAllocOp>();
+    if (!t)
+      return nullptr;
+    Value m = t.getMemref();
+    while (auto view = m.getDefiningOp<ViewLikeOpInterface>())
+      m = view.getViewSource();
+    if (!m.getDefiningOp() || !air::isL1(cast<MemRefType>(m.getType())))
+      return nullptr;
+    return m;
+  };
   for (auto &p : aie_modules) {
     auto h = std::get<1>(p);
     for (unsigned i = 0; i < h.getNumKernelOperands(); i++) {
@@ -3150,6 +3617,11 @@ LogicalResult createAIEModulesAndOutlineCores(
         continue;
       push_back_if_unique<Value>(sharedL1Memrefs, oper);
     }
+    // A herd that orders its work with a buffer's counting tokens but does
+    // not take the buffer itself still shares it.
+    for (unsigned i = 0; i < h.getNumKernelOperands(); i++)
+      if (Value m = tokenBuffer(h.getKernelOperand(i)))
+        push_back_if_unique<Value>(sharedL1Memrefs, m);
   }
 
   // Map each L1 memref alloc to the set of cores that use it
@@ -3188,6 +3660,9 @@ LogicalResult createAIEModulesAndOutlineCores(
         continue;
       sharedL1AllocsToHerdMap[oper.getDefiningOp()].insert(h);
     }
+    for (unsigned i = 0; i < h.getNumKernelOperands(); i++)
+      if (Value m = tokenBuffer(h.getKernelOperand(i)))
+        sharedL1AllocsToHerdMap[m.getDefiningOp()].insert(h);
   }
 
   // Process L1 memrefs: distinguish between local and shared cases.
@@ -3208,9 +3683,30 @@ LogicalResult createAIEModulesAndOutlineCores(
     // latter is inferred purely from the IR's per-core access pattern; no
     // annotation is required.
     bool sharedAcrossHerds = herds.size() > 1;
+    // A buffer with counting tokens (D90) is handed between cores: shared,
+    // with the locks the program states.
+    SmallVector<air::TokenAllocOp> tokens;
+    {
+      llvm::SmallDenseSet<Value> views;
+      air::collectBufferAliases(memref, views);
+      views.insert(memref);
+      for (Value v : views)
+        for (Operation *user : v.getUsers())
+          if (auto t = dyn_cast<air::TokenAllocOp>(user))
+            if (!llvm::is_contained(tokens, t))
+              tokens.push_back(t);
+    }
+    // A core that only acquires or releases the buffer's tokens uses its
+    // tile's locks: it is a participant too.
+    for (air::TokenAllocOp t : tokens)
+      for (Operation *user : t.getResult().getUsers())
+        if (auto core = user->getParentOfType<AIE::CoreOp>())
+          if (accessReachableInCore(user))
+            coreOps.insert(core);
     bool sharedAcrossCores =
         !sharedAcrossHerds && herds.size() == 1 &&
-        air::herdBufferHasCrossCoreDependence(*herds.begin(), memref);
+        (!tokens.empty() ||
+         air::herdBufferHasCrossCoreDependence(*herds.begin(), memref));
 
     if (sharedAcrossHerds || sharedAcrossCores) {
       // SHARED L1 BUFFER: used by multiple cores/herds.
@@ -3413,8 +3909,16 @@ LogicalResult createAIEModulesAndOutlineCores(
         }
       }
 
-      // Allocate producer/consumer locks for shared L1 buffer synchronization
       auto aie_device = ownerTile->getParentOfType<AIE::DeviceOp>();
+      if (!tokens.empty()) {
+        // The program's counting tokens (D90): a lock each, on the buffer's
+        // tile, in place of the locks inferred below.
+        if (failed(lowerCountingTokens(aie_device, sharedBuffer, ownerTile,
+                                       tokens)))
+          return failure();
+        continue;
+      }
+      // Allocate producer/consumer locks for shared L1 buffer synchronization
       if (failed(allocateSharedL1BufferLocks(aie_device, sharedBuffer,
                                              ownerTile, coreOps,
                                              memref.getDefiningOp())))
@@ -3878,6 +4382,15 @@ private:
 // wrap-and-stride canonicalization lowerAirExecute applies, since the tile
 // indices are constants there.
 void lowerAirExecuteAndScfTokens(AIE::DeviceOp d) {
+  // The counting tokens the segment's copy brought into the device: their
+  // acquires and releases are locks now (lowerCountingTokens).
+  SmallVector<Operation *> tokens;
+  d.walk([&](air::TokenAllocOp t) {
+    if (t->use_empty())
+      tokens.push_back(t);
+  });
+  for (Operation *t : tokens)
+    t->erase();
   SmallVector<AIE::CoreOp> lowered;
   {
     ParkedCoreBodies parked(d);
@@ -3944,6 +4457,11 @@ struct AllocL1BuffersPattern : public OpRewritePattern<memref::AllocOp> {
         BufferId, memrefTy, tile,
         alloc->getAttrOfType<StringAttr>(SymbolTable::getSymbolAttrName()),
         herd_local_x, herd_local_y);
+
+    // Pass a requested bank on to the buffer; aie-assign-buffer-addresses
+    // places it there.
+    if (auto bank = alloc->getAttrOfType<IntegerAttr>("aie.mem_bank"))
+      buffer.setMemBankAttr(rewriter.getI32IntegerAttr(bank.getInt()));
 
     rewriter.replaceOp(alloc, buffer->getResults());
     return success();
@@ -6304,6 +6822,51 @@ static Value memtileSideMemref(Operation *op) {
   return nullptr;
 }
 
+// Bank requests (aie.mem_bank on an alloc) are checked before anything is
+// lowered: the bank is a non-negative i32 on a core's L1 alloc. A buffer that
+// a core-started DMA moves is placed at a fixed address, and with
+// use-objectfifo the objectfifo allocates the channel's buffers itself, so
+// neither can take a bank.
+static LogicalResult diagnoseMemBankRequests(ModuleOp module, bool useObjFifo) {
+  WalkResult result = module.walk([&](memref::AllocOp alloc) {
+    Attribute attr = alloc->getAttr("aie.mem_bank");
+    if (!attr)
+      return WalkResult::advance();
+    auto bank = dyn_cast<IntegerAttr>(attr);
+    if (!bank || !bank.getType().isSignlessInteger(32) ||
+        bank.getValue().isNegative()) {
+      alloc.emitOpError("aie.mem_bank must be a non-negative i32 bank index");
+      return WalkResult::interrupt();
+    }
+    if (!air::isL1(alloc.getType())) {
+      alloc.emitOpError("aie.mem_bank applies only to L1 allocations");
+      return WalkResult::interrupt();
+    }
+    Value memref = alloc.getMemref();
+    if (auto exec = dyn_cast_if_present<air::ExecuteOp>(alloc->getParentOp()))
+      memref = exec->getResult(1);
+    for (Operation *user : memref.getUsers()) {
+      if (!isa<air::ChannelInterface>(user))
+        continue;
+      if (user->hasAttr("air.device_issue")) {
+        user->emitOpError(
+            "is started by a core at run time, which places its buffer at a "
+            "fixed address; the buffer cannot also request a bank "
+            "(aie.mem_bank)");
+        return WalkResult::interrupt();
+      }
+      if (useObjFifo) {
+        alloc.emitOpError("requests a bank (aie.mem_bank), which "
+                          "use-objectfifo cannot honour: the objectfifo "
+                          "allocates its own buffers");
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return failure(result.wasInterrupted());
+}
+
 class AIRToAIEPass : public air::impl::AIRToAIEBase<AIRToAIEPass> {
 
   uint64_t BufferId = 0;
@@ -6542,6 +7105,11 @@ public:
     return pktFlow;
   }
 
+  // BDs a memtile's tasks hold active at once (aiecc's check).
+  static constexpr int64_t kMemtileActiveBDs = 24;
+  // Host chains cut into segments so far: each gets its own group id.
+  int64_t hostChainGroups = 0;
+
   static bool hostChainOf(ArrayRef<Operation *> ops) {
     return llvm::any_of(
         ops, [](Operation *op) { return op->hasAttr("air.host_chain"); });
@@ -6552,6 +7120,115 @@ public:
   // become a task in @__air_issue_templates the host writes and starts in every
   // dispatch, finite -- its last BD ends it, and it repeats as many times as
   // the chain runs per dispatch. The other starts of the memtile stay linked.
+  // How each host chain of a memtile becomes tasks: whole, or in segments of
+  // segSize BDs; a send chain with copies of its BDs (see below). The
+  // memtile's chains start together and share its active BDs
+  // (kMemtileActiveBDs): chains that fit an equal share of what the others
+  // leave stay whole, the others are cut into segments of that share.
+  struct HostChainPlan {
+    int64_t segSize;
+    int64_t copies;
+  };
+  using HostChainKey = std::tuple<Operation *, int, int64_t>;
+  static HostChainKey hostChainKey(AIE::DMAStartOp s) {
+    return {s->getParentOp(), static_cast<int>(s.getChannelDir()),
+            static_cast<int64_t>(s.getChannelIndex())};
+  }
+  static SmallVector<Block *> hostChainBlocks(AIE::DMAStartOp start) {
+    SmallVector<Block *> chain;
+    for (Block *b = start->getSuccessor(0);
+         b && !llvm::is_contained(chain, b) &&
+         !b->getOps<AIE::DMABDOp>().empty();) {
+      chain.push_back(b);
+      auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
+      b = next ? next.getDest() : nullptr;
+    }
+    return chain;
+  }
+  FailureOr<llvm::DenseMap<HostChainKey, HostChainPlan>>
+  planHostChains(AIE::DeviceOp device) {
+    int64_t perPush =
+        int64_t(AIE::getTargetModel(device).getMaxRepeatCount()) + 1;
+    struct Chain {
+      AIE::DMAStartOp start;
+      int64_t size, copies, need;
+      bool fixedRuns;
+    };
+    llvm::MapVector<Operation *, SmallVector<Chain>> byTile;
+    WalkResult walked = device.walk([&](AIE::DMAStartOp s) {
+      if (!s->hasAttr("air.host_chain_runs") &&
+          !s->hasAttr("air.host_chain_runs_from"))
+        return WalkResult::advance();
+      auto runsAttr = s->getAttrOfType<IntegerAttr>("air.host_chain_runs");
+      bool fixedRuns = runsAttr && !s->hasAttr("air.host_chain_runs_from");
+      int64_t runs = runsAttr ? runsAttr.getInt() : 1;
+      int64_t size = hostChainBlocks(s).size();
+      // A send chain that runs more times than one push repeats a task (the
+      // target's repeat count, plus one) holds several copies of its BDs and
+      // runs that many times fewer: one push, which the host makes at the head
+      // of the dispatch. (Several pushes would take the channel's task queue
+      // there, and the host would wait for room before the pushes and
+      // transfers the chain waits for.)
+      int64_t copies = 1;
+      if (fixedRuns && s.getChannelDir() == AIE::DMAChannelDir::MM2S &&
+          runs > perPush) {
+        copies = 0;
+        for (int64_t c = 2; c * size <= kMemtileActiveBDs && !copies; c++)
+          if (runs % c == 0 && runs / c <= perPush)
+            copies = c;
+        if (!copies) {
+          s->emitOpError("is a host chain of ")
+              << size << " BDs run " << runs
+              << " times a dispatch: more than one push repeats a task ("
+              << perPush << "), and no number of copies of its BDs within "
+              << kMemtileActiveBDs << " BDs divides the runs into one push";
+          return WalkResult::interrupt();
+        }
+      }
+      byTile[s->getParentOp()].push_back(
+          {s, size, copies, size * copies, fixedRuns});
+      return WalkResult::advance();
+    });
+    if (walked.wasInterrupted())
+      return failure();
+    llvm::DenseMap<HostChainKey, HostChainPlan> plans;
+    for (auto &[tile, chains] : byTile) {
+      int64_t left = kMemtileActiveBDs;
+      SmallVector<Chain *> pending;
+      for (Chain &c : chains)
+        pending.push_back(&c);
+      int64_t share = left;
+      while (!pending.empty()) {
+        share = left / static_cast<int64_t>(pending.size());
+        SmallVector<Chain *> rest;
+        for (Chain *c : pending) {
+          if (c->need <= share) {
+            plans[hostChainKey(c->start)] = {c->size, c->copies};
+            left -= c->need;
+          } else {
+            rest.push_back(c);
+          }
+        }
+        if (rest.size() == pending.size())
+          break;
+        pending = rest;
+      }
+      for (Chain *c : pending) {
+        if (!c->fixedRuns || c->copies > 1 || share < 1)
+          return c->start->emitOpError("is a host chain of ")
+                 << c->need << " BDs; with the memtile's other host chains it "
+                 << "takes more than the " << kMemtileActiveBDs
+                 << " BDs a memtile holds active at once, and it "
+                 << (c->fixedRuns ? "cannot be cut into segments"
+                                  : "runs a run-time number of times; only "
+                                    "a fixed number of runs is cut into "
+                                    "segments");
+        plans[hostChainKey(c->start)] = {share, 1};
+      }
+    }
+    return plans;
+  }
+
   LogicalResult moveHostChainsToTemplates(AIE::DeviceOp device) {
     // One start at a time: unlinking one can move the next start of its
     // memtile into the region's entry block (a new op).
@@ -6578,6 +7255,10 @@ public:
                                            nullptr, nullptr, nullptr);
       cb.createBlock(&seq.getBody());
     }
+    FailureOr<llvm::DenseMap<HostChainKey, HostChainPlan>> plans =
+        planHostChains(device);
+    if (failed(plans))
+      return failure();
     while (AIE::DMAStartOp start = nextStart()) {
       auto mem = dyn_cast<AIE::MemTileDMAOp>(start->getParentOp());
       if (!mem)
@@ -6588,67 +7269,88 @@ public:
       int64_t runs = runsAttr ? runsAttr.getInt() : 1;
       // The chain's blocks, from its first BD around to the one that closes
       // the circle, or to the last BD of a finite chain.
-      SmallVector<Block *> chain;
-      for (Block *b = start->getSuccessor(0);
-           b && !llvm::is_contained(chain, b) &&
-           !b->getOps<AIE::DMABDOp>().empty();) {
-        chain.push_back(b);
-        auto next = dyn_cast<AIE::NextBDOp>(b->getTerminator());
-        b = next ? next.getDest() : nullptr;
-      }
-      cb.setInsertionPointToEnd(&seq.getBody().front());
-      auto task = AIEX::DMAConfigureTaskOp::create(
-          cb, loc, cb.getIndexType(), mem.getTile(), start.getChannelDir(),
-          start.getChannelIndex(), /*issue_token=*/true,
-          /*repeat_count=*/runs - 1, /*repeat_count_val=*/Value(),
-          /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
-      task->setAttr("air.host_chain", cb.getUnitAttr());
-      for (StringRef name :
-           {"air.host_chain_aliases", "air.host_chain_runs_from",
-            "air.host_chain_runs_static", "air.host_chain_runs_div"})
-        if (auto a = start->getAttr(name))
-          task->setAttr(name, a);
-      IRMapping map;
-      for (Block *b : chain)
-        map.map(b, cb.createBlock(&task.getBody(), task.getBody().end()));
-      Block *entry = &task.getBody().front();
-      for (Block *b : chain) {
-        OpBuilder tb = OpBuilder::atBlockEnd(map.lookup(b));
-        for (Operation &op : *b) {
-          // constants of the memtile_dma (lock counts): into the task
-          for (Value v : op.getOperands())
-            if (!map.contains(v))
-              if (auto c = v.getDefiningOp<arith::ConstantOp>())
-                if (c->getParentRegion() == start->getParentRegion()) {
-                  OpBuilder eb = OpBuilder::atBlockBegin(entry);
-                  map.map(v, eb.clone(*c)->getResult(0));
-                }
-          // (a fill that waits for no reads -- the first of a dispatch, see
-          // getFillLockCounts -- waits for the lock to be back at its initial
-          // value, which the previous dispatch leaves it at. A BD takes an
-          // acquire with its release, and an acquire >= 0 is encoded as
-          // "acquire when the lock is 0"; an equal acquire takes nothing.)
-          if (auto use = dyn_cast<AIE::UseLockOp>(op))
-            if (use.acquireGE())
-              if (auto v = use.getConstantValue(); succeeded(v) && *v == 0)
-                if (auto lock = use.getLock().getDefiningOp<AIE::LockOp>()) {
-                  auto init = lock.getInit() ? *lock.getInit() : 0;
-                  OpBuilder eb = OpBuilder::atBlockBegin(entry);
-                  Value c = arith::ConstantOp::create(
-                      eb, loc, eb.getI32IntegerAttr(init));
-                  AIE::UseLockOp::create(tb, loc,
-                                         map.lookupOrDefault(use.getLock()),
-                                         AIE::LockAction::Acquire, c,
-                                         /*blocking=*/nullptr);
-                  continue;
-                }
-          auto next = dyn_cast<AIE::NextBDOp>(op);
-          if (next && (next.getDest() == chain.front() ||
-                       !llvm::is_contained(chain, next.getDest()))) {
-            AIE::EndOp::create(tb, loc);
-            continue;
+      SmallVector<Block *> chain = hostChainBlocks(start);
+      // Cut into segments (air.host_chain_segment: index, count, the chain's
+      // runs per dispatch, the chain) the host runs one after another, each
+      // its own task, finite, run once per run of the chain; or a send chain
+      // in copies. See planHostChains.
+      HostChainPlan plan{static_cast<int64_t>(chain.size()), 1};
+      if (auto it = plans->find(hostChainKey(start)); it != plans->end())
+        plan = it->second;
+      int64_t segSize = std::min<int64_t>(plan.segSize, chain.size());
+      int64_t nseg = llvm::divideCeil(chain.size(), segSize);
+      int64_t group = hostChainGroups++;
+      int64_t copies = plan.copies;
+      runs /= copies;
+      for (int64_t k = 0; k < nseg; k++) {
+        SmallVector<Block *> blocks;
+        for (int64_t c = 0; c < copies; c++)
+          llvm::append_range(
+              blocks,
+              ArrayRef<Block *>(chain).slice(
+                  k * segSize,
+                  std::min<int64_t>(segSize, chain.size() - k * segSize)));
+        cb.setInsertionPointToEnd(&seq.getBody().front());
+        auto task = AIEX::DMAConfigureTaskOp::create(
+            cb, loc, cb.getIndexType(), mem.getTile(), start.getChannelDir(),
+            start.getChannelIndex(), /*issue_token=*/true,
+            /*repeat_count=*/nseg > 1 ? 0 : runs - 1,
+            /*repeat_count_val=*/Value(),
+            /*packet=*/nullptr, /*out_of_order=*/false, /*alloc=*/nullptr);
+        task->setAttr("air.host_chain", cb.getUnitAttr());
+        if (nseg > 1)
+          task->setAttr("air.host_chain_segment",
+                        cb.getDenseI64ArrayAttr({k, nseg, runs, group}));
+        for (StringRef name :
+             {"air.host_chain_aliases", "air.host_chain_runs_from",
+              "air.host_chain_runs_static", "air.host_chain_runs_div"})
+          if (auto a = start->getAttr(name))
+            task->setAttr(name, a);
+        IRMapping map;
+        SmallVector<Block *> made;
+        for (size_t i = 0; i < blocks.size(); i++)
+          made.push_back(cb.createBlock(&task.getBody(), task.getBody().end()));
+        Block *entry = &task.getBody().front();
+        for (auto [i, b] : llvm::enumerate(blocks)) {
+          OpBuilder tb = OpBuilder::atBlockEnd(made[i]);
+          for (Operation &op : *b) {
+            // constants of the memtile_dma (lock counts): into the task
+            for (Value v : op.getOperands())
+              if (!map.contains(v))
+                if (auto c = v.getDefiningOp<arith::ConstantOp>())
+                  if (c->getParentRegion() == start->getParentRegion()) {
+                    OpBuilder eb = OpBuilder::atBlockBegin(entry);
+                    map.map(v, eb.clone(*c)->getResult(0));
+                  }
+            // (a fill that waits for no reads -- the first of a dispatch, see
+            // getFillLockCounts -- waits for the lock to be back at its initial
+            // value, which the previous dispatch leaves it at. A BD takes an
+            // acquire with its release, and an acquire >= 0 is encoded as
+            // "acquire when the lock is 0"; an equal acquire takes nothing.)
+            if (auto use = dyn_cast<AIE::UseLockOp>(op))
+              if (use.acquireGE())
+                if (auto v = use.getConstantValue(); succeeded(v) && *v == 0)
+                  if (auto lock = use.getLock().getDefiningOp<AIE::LockOp>()) {
+                    auto init = lock.getInit() ? *lock.getInit() : 0;
+                    OpBuilder eb = OpBuilder::atBlockBegin(entry);
+                    Value c = arith::ConstantOp::create(
+                        eb, loc, eb.getI32IntegerAttr(init));
+                    AIE::UseLockOp::create(tb, loc,
+                                           map.lookupOrDefault(use.getLock()),
+                                           AIE::LockAction::Acquire, c,
+                                           /*blocking=*/nullptr);
+                    continue;
+                  }
+            // the chain's next BD: the next of the task, or its end
+            if (isa<AIE::NextBDOp>(op)) {
+              if (i + 1 < made.size())
+                AIE::NextBDOp::create(tb, loc, made[i + 1]);
+              else
+                AIE::EndOp::create(tb, loc);
+              continue;
+            }
+            tb.clone(op, map);
           }
-          tb.clone(op, map);
         }
       }
       // Unlink the start: what led to its block leads to the next start.
@@ -13459,6 +14161,10 @@ public:
     // Before anything is emitted: an op no AIE core can run would otherwise
     // be lowered into IR that looks fine and cannot execute.
     if (failed(diagnoseComputeOutsideHerd(module))) {
+      signalPassFailure();
+      return;
+    }
+    if (failed(diagnoseMemBankRequests(module, clUseObjFifo))) {
       signalPassFailure();
       return;
     }

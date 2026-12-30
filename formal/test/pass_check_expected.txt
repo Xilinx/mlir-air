@@ -65,9 +65,13 @@
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_core_stream.mlir#0: refused: error: @core_stream_not_split: 'air.channel.stream_get' (iteration [0, 0, 0]): 'air.channel.stream_get' is not supported in a function body
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_deterministic_order.mlir#0 @two_allocs_keep_walk_order: fragment
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_floordiv_advance.mlir#0 @floordiv_loop: ok
+--air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_iv_split_dim.mlir#0 @iv_split_dim: ok
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_loop_local_alloc.mlir#0 @loop_local_alloc_splits: inherited
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_multi_launch.mlir#0: refused: error: @attention: air.channel.get (iteration [0, 0, 0, 0, 1, 0]): index 1 in dimension 1 of @channel_7 is outside its destinations [4, 1] (D83)
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_multiplexed_channel.mlir#0 @multiplexed_channel: fragment
+--air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_multiplexed_input.mlir#0 @multiplexed_input: ok
+--air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_multiplexed_instances.mlir#0 @multiplexed_instances: ok
+--air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_multiplexed_split_both.mlir#0 @multiplexed_split_both: ok
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_nonchannel_user.mlir#0 @nonchannel_user: fragment
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_slots_per_channel.mlir#0 @rows_with_slots: output refused
 --air-split-l2-memref=tiles-per-l2-tile=1: AIRMiscPasses/air_split_l2_memref_two_funcs.mlir#0 @a: fragment
@@ -101,6 +105,16 @@
 -air-annotate-packet-ids=report=true: AIRAnnotatePacketIDs/forward_chain.mlir#2: unchanged
 -air-annotate-refeed: AIRMiscPasses/air_annotate_refeed.mlir: air-opt failed
 -air-construct-ping-pong-dependency-pattern: AIRDependencyScheduleOpt/construct_ping_pong.mlir#0: refused: error: @affine_if: air.channel.get (iteration [0, 0, 1, 0, 0]): index 1 in dimension 0 of @channel_3 is outside its destinations [1, 2] (D83)
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#0 @window: fragment
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#1: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#2: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#3: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#4: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#5: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#6 @disjoint_queues: fragment
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#7: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#8: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#9: unchanged
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/dest_survives_dependency.mlir#0 @f: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#0 @loop: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#1 @branch_in_loop: fragment
@@ -264,6 +278,11 @@
 -air-fuse-channels=aggressive-mode=L1,L2 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_nested_loops_kept.mlir#3 @guards_pick_other_cores: fragment
 -air-fuse-channels=aggressive-mode=L1,L2 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_unavailable_enclosing.mlir#0 @compute_between: fragment
 -air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_core_stream.mlir#0: unchanged
+-air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#0 @order_after_earlier_merge: fragment
+-air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#1 @move_after: ok
+-air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#2 @move_after_waiter: inherited
+-air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#3 @same_order_kept: ok
+-air-fuse-channels=aggressive-mode=L1,L2,L3 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_multiplexed_order.mlir#4: unchanged
 -air-fuse-channels=aggressive-mode=L2 -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels_pinned_memtiles_shared.mlir#0: unchanged
 -air-fuse-channels=aggressive-mode=false -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels.mlir#0: unchanged
 -air-fuse-channels=aggressive-mode=false -air-enforce-channel-fifo-order: AIRDependencyScheduleOpt/fuse_channels.mlir#10: refused: error: @func10: air.channel.get (iteration [0, 0, 0, 1]): index 1 in dimension 1 of @channel_5 is outside its destinations [4, 1] (D83)
@@ -524,6 +543,9 @@
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#7: refused: error: @refed_view_rolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 5 and is sent by more than one put; the count is their s
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#8: refused: error: @refed_varying_size_unrolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 5 and is sent by more than one put; the count 
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#9: refused: error: @refed_equal_trip_siblings_rolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 4 and is sent by more than one put; the c
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_mixed_fill_counts.mlir#0 @unroll_mixed_fill_counts: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_mixed_fill_counts.mlir#1 @rolled_uniform_fill_counts: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_mixed_fill_counts.mlir#2 @rolled_outside_pair_same_count: fragment
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#0 @repeated_get: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#1 @repeated_get_l2: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: ok
@@ -677,6 +699,11 @@
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#5 @tile_per_trip: output refused
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#6: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#7 @wrapped_rows_per_trip: output refused
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#0: unchanged
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#1 @overlap_2d: fragment
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#2 @overlap_inner: fragment
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#3 @keep_attrs_execute: fragment
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#4 @keep_attrs_plain: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_shared.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_slots.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_subview_loop.mlir#0 @strided_slices: ok
@@ -1271,6 +1298,8 @@ air-dependency-canonicalize after air-dependency: scf_if_consumer_order#0: refus
 air-dependency-canonicalize after air-dependency: scf_if_no_else#0 @scf_if_no_else: same order
 air-dependency-canonicalize after air-dependency: scf_if_no_else_with_call#0 @scf_if_no_else_with_call: same order
 air-dependency-canonicalize after air-dependency: tensor_linalg_generic#0: refused: error: @tensor_linalg_materialize: 'tensor.empty' (iteration [0, 0]): 'tensor.empty' is not supported in a function body
+air-dependency-canonicalize after air-dependency: token_deps#0 @deps: same order
+air-dependency-canonicalize after air-dependency: token_handoff#0 @handoff: same order
 air-dependency-canonicalize after air-dependency: two_layer#0 @forward: same order
 air-dependency-canonicalize after air-dependency: unsupported_branch_op: air-opt failed
 air-dependency-canonicalize: affine_if#0 @affine_if_1: same order
@@ -1408,5 +1437,7 @@ air-dependency: scf_if_consumer_order#0 @nested_if: ok
 air-dependency: scf_if_no_else#0 @scf_if_no_else: ok
 air-dependency: scf_if_no_else_with_call#0 @scf_if_no_else_with_call: ok
 air-dependency: tensor_linalg_generic#0: REFUSED: error: @tensor_linalg_materialize: 'tensor.empty' (iteration [0, 0]): 'tensor.empty' is not supported in a function body
+air-dependency: token_deps#0 @deps: async ok
+air-dependency: token_handoff#0 @handoff: ok
 air-dependency: two_layer#0 @forward: ok
 air-dependency: unsupported_branch_op: air-opt failed

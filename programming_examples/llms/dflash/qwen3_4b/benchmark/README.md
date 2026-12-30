@@ -48,5 +48,5 @@ tracked in `cases.json`. `make benchmark-data` verifies both. The original
 source manifest hash is retained as provenance; machine-local paths were
 removed from the portable manifest. Output tokens and prefill arrays were not
 changed. Use the local [validation guide](../docs/validation.md) for commands and timing
-boundaries. The archive's reference logs describe its original September 14
-implementation; this example measures the newer selected B8 mapping.
+boundaries. The archive's reference logs come from an earlier implementation
+and are not results for the current mapping.

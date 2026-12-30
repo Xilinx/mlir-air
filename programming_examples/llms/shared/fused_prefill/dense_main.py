@@ -9,7 +9,8 @@
 
 --max-len sets the longest prompt the build takes (models.py's max_len by
 default), a multiple of the model's lkp. verify and dense.load read it from the
-build.
+build. For a model rt_dense.py takes, build also makes its run-time shape GEMM
+prefill (BUILD_DIR/rt), on which verify and bench then run the prompts it takes.
 
 verify prints the logit cosine and first token against the fp32 numpy
 reference on the same 4-bit weights, and per-run prefill times. GATE PASS needs logit
@@ -202,7 +203,13 @@ def main():
             if a.max_len <= 0 or a.max_len % lkp:
                 sys.exit(f"--max-len must be a positive multiple of {lkp}")
             ref += f":{a.max_len}"
-        build(ref, rest)
+        built = build(ref, rest)
+        # the run-time shape GEMM prefill beside it, for the models it takes
+        from air_examples.llms.shared.fused_prefill import rt_dense
+
+        rt_dense.build(
+            MODELS[name], built.out, a.max_len or MODELS[name].max_len, built.j
+        )
     elif cmd == "bench":
         bench(name, rest)
     else:

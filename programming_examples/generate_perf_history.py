@@ -26,7 +26,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 
 # Reused so model ordering/labels match the operator+LLM dashboard.
 try:
-    from generate_readme import HARDWARE, LLM_HF_MODELS, hardware_label
+    from generate_readme import (
+        HARDWARE,
+        LLM_HF_MODELS,
+        LLM_UNPUBLISHED,
+        hardware_label,
+    )
 except ImportError:  # pragma: no cover - allow running from another cwd
     # By file path rather than by adding SCRIPT_DIR to sys.path: that would
     # publish every example directory here as a top-level module name.
@@ -39,6 +44,7 @@ except ImportError:  # pragma: no cover - allow running from another cwd
     _spec.loader.exec_module(_mod)
     HARDWARE = _mod.HARDWARE
     LLM_HF_MODELS = _mod.LLM_HF_MODELS
+    LLM_UNPUBLISHED = _mod.LLM_UNPUBLISHED
     hardware_label = _mod.hardware_label
 
 # A row without a hardware field is the nightly runner's.
@@ -81,9 +87,11 @@ def load_history(history_path):
         if not line:
             continue
         try:
-            rows.append(json.loads(line))
+            r = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if r.get("model") not in LLM_UNPUBLISHED:
+            rows.append(r)
     return rows
 
 

@@ -1490,6 +1490,9 @@ static LogicalResult runAieCompilation() {
     // cores aiecc actually places. Place once, in aiecc only.
     os << shimBdPass;
     os << "," AIR_CANONICALIZE ",cse";
+    // a host loop's trips overlap their transfers' completion with the next
+    // trip's (airrt-to-npu carries the transfers)
+    os << ",air-defer-host-loop-waits";
     os << ",air-to-std";
     os << ",symbol-dce";
     os << ",affine-expand-index-ops";
