@@ -9,11 +9,9 @@
 
 // One channel, @ab_out, carries transfers out of two L2 buffers. Buffer A is
 // sent out one row per channel instance, so A is split by row. Buffer B
-// shares the channel as a flat 1-D transfer. To decide how A splits, the pass
-// looks at every put on @ab_out, including the put of B. The access pattern
-// of B has no dimension that walks the rows of A (no stride of 64), so that
-// put does not constrain A. A is still split into two rows. B has only one
-// put and is left intact.
+// shares the channel as a flat 1-D transfer. How A splits is decided by the
+// puts of A alone, not by the put of B on the same channel. A is split into
+// two rows. B has only one put and is left intact.
 
 // CHECK-LABEL: func.func @multiplexed_channel
 // CHECK-NOT: memref.alloc() : memref<2x64xbf16, 1>
