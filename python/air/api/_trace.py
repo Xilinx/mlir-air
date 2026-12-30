@@ -1180,6 +1180,9 @@ class SegmentContext:
         self.tile_sizes = tuple(d.step for d in self.dims)
         self.name = name or "segment_0"
         self._buffers = []
+        # Counting tokens allocated here, passed into nested herds like the
+        # buffers they are bound to -- see counting_token.
+        self._tokens = []
         self._registered = False
         # This segment's own coordinates, as Leaf objects, bound while the body
         # is traced. A nested herd needs them threaded in as operands, because
@@ -1422,11 +1425,17 @@ def _staged_in_scope(segment):
     """
     if segment is None:
         return []
+    return _live_here(segment, segment._buffers)
+
+
+def _live_here(segment, values):
+    """The ones of ``values`` (each with a ``.value``) defined in a block
+    visible from the current insertion point, up to ``segment``'s body."""
     from air.ir import InsertionPoint
 
     top = segment._entry_block
     if top is None:
-        return list(segment._buffers)
+        return list(values)
     # The blocks whose values are visible here: this one and its ancestors, up
     # to the segment body. The walk stops there rather than running to the
     # module, because `block.owner.operation.block` on the top-level block
@@ -1449,7 +1458,15 @@ def _staged_in_scope(segment):
         if owner is None:
             break
         block = owner.operation.block
-    return [b for b in segment._buffers if b.value.owner.operation.block in visible]
+    return [b for b in values if b.value.owner.operation.block in visible]
+
+
+def _tokens_in_scope(segment):
+    """The segment's counting tokens still live where a herd is going, by the
+    same rule as its buffers -- see ``_staged_in_scope``."""
+    if segment is None:
+        return []
+    return _live_here(segment, segment._tokens)
 
 
 class HerdContext:
@@ -1691,6 +1708,8 @@ class HerdContext:
         # has run it.
         enclosing = current_segment(required=False)
         staged = _staged_in_scope(enclosing)
+        # Counting tokens go in on the same terms as the buffers they guard.
+        tokens = _tokens_in_scope(enclosing)
         # Every coordinate in scope, threaded in for the same reason the L2
         # buffers are: air.herd is IsolatedFromAbove, so a body that offsets a
         # transfer by an enclosing coordinate cannot simply reference it.
@@ -1741,6 +1760,7 @@ class HerdContext:
             [leaf.value for leaf in outer]
             + [t.value for t in tensors]
             + [b.value for b in staged]
+            + [t.value for t in tokens]
             + [r.value for r in rtps]
         )
 
@@ -1757,6 +1777,7 @@ class HerdContext:
             # herd's block arguments, in the order they were passed as operands.
             saved = [t.value for t in tensors]
             saved_staged = [b.value for b in staged]
+            saved_tokens = [t.value for t in tokens]
             saved_outer = [leaf.value for leaf in outer]
             saved_rtps = [r.value for r in rtps]
             n_outer = len(outer)
@@ -1781,7 +1802,10 @@ class HerdContext:
                         saved_staged,
                         i,
                     )
-            for r, v in zip(rtps, inner[base + n_staged :]):
+            base += n_staged
+            for t, v in zip(tokens, inner[base : base + len(tokens)]):
+                t.value = v
+            for r, v in zip(rtps, inner[base + len(tokens) :]):
                 r.rebind(v)
             previous, _CURRENT_HERD = _CURRENT_HERD, herd_self
 
@@ -1829,6 +1853,8 @@ class HerdContext:
                     t.value = v
                 for b, v in zip(staged, saved_staged):
                     b.value = v
+                for t, v in zip(tokens, saved_tokens):
+                    t.value = v
                 for r, v in zip(rtps, saved_rtps):
                     r.rebind(v)
                 for leaf, v in zip(outer, saved_outer):
@@ -2431,6 +2457,72 @@ def alloc(
         trace = active_trace()
         trace.l1_peak = max(trace.l1_peak, live)
     return buf
+
+
+class CountingToken:
+    """An ``!air.token``: a count bound to one buffer (``air.token.alloc``).
+
+    ``acquire(n)`` waits until the count is at least ``n`` and takes ``n``;
+    ``release(n)`` adds ``n``. Whatever a core did before a release is ordered
+    before whatever another core does after the acquire it lets through. This
+    is how cores that share an L1 buffer hand it to each other: a writer takes
+    the "empty" token and gives the "full" one, a reader the other way round.
+    """
+
+    __slots__ = ("value", "buffer")
+
+    def __init__(self, value, buffer):
+        self.value = value
+        self.buffer = buffer
+
+    def acquire(self, amount=1):
+        from air.dialects.air import TokenAcquireOp
+
+        TokenAcquireOp(None, [], self.value, amount=_token_count(amount, "acquire"))
+
+    def release(self, amount=1):
+        from air.dialects.air import TokenReleaseOp
+
+        TokenReleaseOp(None, [], self.value, amount=_token_count(amount, "release"))
+
+
+def _token_count(n, what):
+    if not isinstance(n, int) or n < 1:
+        raise ValueError(f"a token {what} takes a positive count, got {n!r}")
+    # 1 is the op's default, left off so the IR reads as written by hand.
+    return None if n == 1 else n
+
+
+def counting_token(buf, init=0):
+    """A counting token bound to ``buf``, starting at ``init``.
+
+    ``buf`` is an L1 buffer allocated with ``<segment>.shared()``, and the token
+    is allocated beside it, at segment scope, so every herd in scope receives it
+    as an operand the way it receives the buffer.
+    """
+    from air.dialects.air import TokenAllocOp
+    from air.ir import Type
+
+    segment = current_segment(required=False)
+    if segment is None or current_herd(required=False) is not None:
+        raise RuntimeError(
+            "air.counting_token is allocated at segment scope, beside the "
+            "<segment>.shared() buffer it guards"
+        )
+    if (
+        getattr(buf, "space", None) != "L1"
+        or getattr(buf.scope, "kind", None) != "shared"
+    ):
+        raise TypeError(
+            "air.counting_token binds an L1 buffer allocated with "
+            f"<segment>.shared(), got {buf!r}"
+        )
+    if not isinstance(init, int) or init < 0:
+        raise ValueError(f"a token's initial count must be >= 0, got {init!r}")
+    op = TokenAllocOp(Type.parse("!air.token"), buf.value, init=init or None)
+    token = CountingToken(op.result, buf)
+    segment._tokens.append(token)
+    return token
 
 
 def _core_slab(buf, arg, coords, sizes, herd_name, outer, index):
