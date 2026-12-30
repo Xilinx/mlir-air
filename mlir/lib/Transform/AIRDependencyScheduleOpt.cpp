@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <map>
 #include <numeric>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -4088,7 +4089,42 @@ static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
       return false;
     moves |= advance != 0;
   }
-  return moves;
+  if (!moves)
+    return false;
+  // airrt-to-npu waits for the chain to finish before a loop around it
+  // configures the next trip's. A loop around it must then issue every other
+  // slot's host sends too: in a nest of the slot's own, the others come only
+  // after the whole nest, and the chain cannot finish while the cores that
+  // drain it wait for them.
+  auto slotOf = [](air::ChannelInterface c) {
+    std::string slot = c.getChanName().str();
+    for (Value i : c.getIndices()) {
+      auto v = getConstantIntValue(i);
+      slot += "," + (v ? std::to_string(*v) : std::string("?"));
+    }
+    return slot;
+  };
+  auto hostSendSlots = [&](Operation *scope) {
+    std::set<std::string> slots;
+    scope->walk([&](air::ChannelPutOp put) {
+      auto c = cast<air::ChannelInterface>(put.getOperation());
+      auto ty = dyn_cast<BaseMemRefType>(c.getMemref().getType());
+      if (ty && air::isL3(ty))
+        slots.insert(slotOf(c));
+    });
+    return slots;
+  };
+  Operation *scope = for_op->getParentOfType<air::LaunchOp>();
+  if (!scope)
+    scope = for_op->getParentOfType<func::FuncOp>();
+  if (!scope)
+    return true;
+  std::set<std::string> all = hostSendSlots(scope);
+  for (Operation *p = for_op->getParentOp(); p && p != scope;
+       p = p->getParentOp())
+    if (isa<scf::ForOp>(p) && hostSendSlots(p) != all)
+      return false;
+  return true;
 }
 
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {

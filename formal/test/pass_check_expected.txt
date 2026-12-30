@@ -568,6 +568,7 @@
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @interleaved_loops_together: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @nonlinear: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @one_buffer: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @own_nests: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @too_many_trips: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @two_buffers: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @two_gets: fragment

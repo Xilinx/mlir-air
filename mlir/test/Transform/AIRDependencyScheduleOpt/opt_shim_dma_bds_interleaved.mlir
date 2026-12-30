@@ -192,6 +192,44 @@ func.func @interleaved_loops_together(%arg0: memref<65536xi8>, %arg1: memref<655
   return
 }
 
+// Each slot in a loop nest of its own: the host waits for a slot's chain
+// before the next trip of the loop around it, and the other slot's sends come
+// only after the whole nest, so the cores draining the chain could wait for
+// them forever. The loops are unrolled instead.
+
+// CHECK-LABEL: func.func @own_nests
+// CHECK-NOT: scf.for
+// CHECK: return
+func.func @own_nests(%arg0: memref<65536xi8>, %arg1: memref<65536xi8>, %arg2: memref<65536xi8>, %arg3: memref<65536xi8>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %c64 = arith.constant 64 : index
+  %c1024 = arith.constant 1024 : index
+  %0 = air.wait_all async
+  %1 = scf.for %n = %c0 to %c2 step %c1 iter_args(%t0 = %0) -> (!air.async.token) {
+    %2 = scf.for %m = %c0 to %c2 step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %o = arith.muli %m, %c64 : index
+      %p = arith.muli %n, %c1024 : index
+      %a = air.channel.put async [%t] @channel_1[%c0, %c0] (%arg0[%o] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<65536xi8>)
+      %b = air.channel.put async [%a] @channel_1[%c0, %c0] (%arg1[%p] [%c64] [%c1]) {metadata = @airMemcpyId1} : (memref<65536xi8>)
+      scf.yield %b : !air.async.token
+    }
+    scf.yield %2 : !air.async.token
+  }
+  %3 = scf.for %n = %c0 to %c2 step %c1 iter_args(%t0 = %0) -> (!air.async.token) {
+    %4 = scf.for %m = %c0 to %c2 step %c1 iter_args(%t = %t0) -> (!air.async.token) {
+      %o = arith.muli %m, %c64 : index
+      %p = arith.muli %n, %c1024 : index
+      %a = air.channel.put async [%t] @channel_1[%c1, %c0] (%arg2[%o] [%c64] [%c1]) {metadata = @airMemcpyId2} : (memref<65536xi8>)
+      %b = air.channel.put async [%a] @channel_1[%c1, %c0] (%arg3[%p] [%c64] [%c1]) {metadata = @airMemcpyId2} : (memref<65536xi8>)
+      scf.yield %b : !air.async.token
+    }
+    scf.yield %4 : !air.async.token
+  }
+  return
+}
+
 // Buffers received in turn are left as before.
 
 // CHECK-LABEL: func.func @two_gets
