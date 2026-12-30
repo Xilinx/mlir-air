@@ -402,36 +402,48 @@ struct NibbleUnpackFromShifts : public OpRewritePattern<arith::AndIOp> {
     Operation *shOp = shifted.getDefiningOp();
     if (!isa_and_present<arith::ShRSIOp, arith::ShRUIOp>(shOp))
       return failure();
-    SmallVector<int64_t> lanes;
-    Value words = traceLanes(shOp->getOperand(0), lanes);
-    // Narrower words extended: the fields are theirs. The shifts stay
-    // within them, so a sign extension's bits are masked off.
-    if (Value narrow = extendedFrom(words)) {
-      SmallVector<int64_t> inner;
-      words = traceLanes(narrow, inner);
-      for (int64_t &l : lanes)
-        l = inner[l];
-    }
-    auto wt = dyn_cast<VectorType>(words.getType());
-    auto wordTy =
-        wt ? dyn_cast<IntegerType>(wt.getElementType()) : IntegerType();
-    if (!wt || wt.isScalable() || !wordTy || wordTy.getWidth() <= 4 ||
-        wordTy.getWidth() % 4 != 0 || wordTy.getWidth() > elemTy.getWidth())
-      return failure();
-    int64_t k = wordTy.getWidth() / 4;
     // The shift amounts: a constant, possibly replicated by shuffles.
     SmallVector<int64_t> shiftLanes;
     Value shiftBase = traceLanes(shOp->getOperand(1), shiftLanes);
     if (!matchPattern(shiftBase, m_Constant(&shiftAttr)))
       return failure();
     auto shifts = llvm::to_vector(shiftAttr.getValues<APInt>());
-    for (int64_t l = 0; l < n; ++l)
-      if (shifts[shiftLanes[l]].getZExtValue() !=
-          static_cast<uint64_t>(4 * (l % k)))
-        return failure();
-    for (int64_t l = 0; l < n; ++l)
-      if (lanes[l] != l / k)
-        return failure();
+    // The 4-bit fields per word when lane l of the shifted value is word
+    // `ls[l]` of `w`, shifted to its field l % k; 0 if it is not. (Whole
+    // bytes, which the unpack bitcasts the words to.)
+    auto fieldsPerWord = [&](Value w, ArrayRef<int64_t> ls) -> int64_t {
+      auto t = dyn_cast<VectorType>(w.getType());
+      auto e = t ? dyn_cast<IntegerType>(t.getElementType()) : IntegerType();
+      if (!t || t.isScalable() || !e || e.getWidth() % 8 != 0 ||
+          e.getWidth() > elemTy.getWidth())
+        return 0;
+      int64_t k = e.getWidth() / 4;
+      for (int64_t l = 0; l < n; ++l)
+        if (ls[l] != l / k || shifts[shiftLanes[l]].getZExtValue() !=
+                                  static_cast<uint64_t>(4 * (l % k)))
+          return 0;
+      return k;
+    };
+    SmallVector<int64_t> lanes;
+    Value words = traceLanes(shOp->getOperand(0), lanes);
+    // Narrower words extended: the fields are theirs when the shifts stay
+    // within them (a sign extension's bits are masked off), and else those
+    // of the extended words.
+    int64_t k = 0;
+    if (Value narrow = extendedFrom(words)) {
+      SmallVector<int64_t> inner, narrowLanes;
+      Value narrowWords = traceLanes(narrow, inner);
+      for (int64_t l : lanes)
+        narrowLanes.push_back(inner[l]);
+      if ((k = fieldsPerWord(narrowWords, narrowLanes))) {
+        words = narrowWords;
+        lanes = narrowLanes;
+      }
+    }
+    if (!k && !(k = fieldsPerWord(words, lanes)))
+      return failure();
+    auto wt = cast<VectorType>(words.getType());
+    auto wordTy = cast<IntegerType>(wt.getElementType());
     // The unpack instruction takes 64 or 128 4-bit fields.
     int64_t fields = n <= 64 ? 64 : 128;
     if (n > 128 || n % k != 0)

@@ -214,6 +214,36 @@ func.func @nibbles_of_bytes_masked_narrower(%b: vector<16xi8>) -> vector<32xi16>
   return %n : vector<32xi16>
 }
 
+// Bytes extended to 16 bits and shifted by 0, 4, 8 and 12: the shifts reach
+// past the bytes, so the fields are those of the extended words.
+// CHECK-LABEL: @nibbles_of_widened_words
+// CHECK-NOT: arith.shrui
+// CHECK: arith.extui %{{.*}} : vector<64xi4> to vector<64xi8>
+func.func @nibbles_of_widened_words(%b: vector<8xi8>) -> vector<32xi16> {
+  %c15 = arith.constant dense<15> : vector<32xi16>
+  %sh = arith.constant dense<[0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12]> : vector<32xi16>
+  %e = arith.extui %b : vector<8xi8> to vector<8xi16>
+  %r = vector.shuffle %e, %e [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7] : vector<8xi16>, vector<8xi16>
+  %s = arith.shrui %r, %sh : vector<32xi16>
+  %n = arith.andi %s, %c15 : vector<32xi16>
+  return %n : vector<32xi16>
+}
+
+// 12-bit words are not whole bytes, which the unpack reads the words as:
+// the shifts stay.
+// CHECK-LABEL: @nibbles_of_i12_words
+// CHECK-NOT: xi4>
+// CHECK: arith.shrui
+func.func @nibbles_of_i12_words(%b: vector<8xi12>) -> vector<24xi16> {
+  %c15 = arith.constant dense<15> : vector<24xi16>
+  %sh = arith.constant dense<[0, 4, 8, 0, 4, 8, 0, 4, 8, 0, 4, 8, 0, 4, 8, 0, 4, 8, 0, 4, 8, 0, 4, 8]> : vector<24xi16>
+  %r = vector.shuffle %b, %b [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7] : vector<8xi12>, vector<8xi12>
+  %e = arith.extui %r : vector<24xi12> to vector<24xi16>
+  %s = arith.shrui %e, %sh : vector<24xi16>
+  %n = arith.andi %s, %c15 : vector<24xi16>
+  return %n : vector<24xi16>
+}
+
 // A compare of 16 i32 lanes reads 512 bits, a register's worth, though its
 // result is narrow: it is not moved below the shuffle replicating it.
 // CHECK-LABEL: @wide_operands_not_replicated
