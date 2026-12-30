@@ -1,8 +1,8 @@
 # Gemma4-E4B (text) Q4NX on NPU2
 
 FastFlowLM's 4-bit `model.q4nx` bundle for Gemma4-E4B, on the NPU end to end:
-the fused prefill, then one dispatch per token for all 42 decoder layers, the
-per-layer-embedding (PLE) branch and the LM head.
+the fused prefill, then one dispatch per token of a full ELF for all 42 decoder
+layers, the per-layer-embedding (PLE) branch and the LM head.
 
 The layout, Makefile targets and lit tests match
 [`gemma4_e2b_q4nx`](../gemma4_e2b_q4nx). The Python entry points here run that
@@ -13,7 +13,7 @@ design notes apply; below is what differs.
 
 ```bash
 export PEANO_INSTALL_DIR=/path/to/llvm-aie   # >= 22.0.0
-make compile-decode-elf compile-fused-prefill
+make compile-decode-elf compile-fused-prefill   # the token driver's decode + the fused prefill
 make run-fused             # generate on device; gated on the Paris continuation
 make profile               # TTFT + decode tok/s
 make verify                # the on-device decode gate, one layer per class
@@ -65,10 +65,13 @@ Locally, `make profile` (TTFT and decode tok/s) and `make profile-fused-prefill`
 
 **Two kv heads, one per attention CU.** E2B replicates its single head to the
 same two CUs; E4B stores both heads side by side in a KV row, and the context
-split (which needs a replicated head) is off.
+split (which needs a replicated head) is off. The fused prefill puts one head
+on each of its attention columns (0 and 7), so, as for E2B, the build fixes no
+longest prompt.
 
 **One FFN width.** The decode's narrow and wide classes then differ only in
-whether the layer streams k/v; the prefill builds one FFN ELF instead of two.
+whether the layer streams k/v; the per-op prefill builds one FFN ELF instead of
+two.
 
 **The LM head of the fused prefill runs as Q4 GEMMs on the prefill device**, as
 the dense models' does. E2B's runs on a GEMV device of its own, built for K=1536,
@@ -84,7 +87,6 @@ config's `scaling`; the numpy reference reproduces the bundle with it.
 
 ## Known limitations
 
-- The fused prefill handles prompts up to the length it was built for, 2048
-  tokens unless built with `make compile-fused-prefill FUSED_MAX_LEN=N` (two kv
-  heads put each head's records `max_blocks` apart, so the build fixes the
-  length); longer ones take the per-op prefill.
+- The token driver's decode holds `RUN_LBUILD` positions (128 by default):
+  prompt plus generated tokens must fit, so longer sessions need
+  `make compile-decode-elf RUN_LBUILD=N`.

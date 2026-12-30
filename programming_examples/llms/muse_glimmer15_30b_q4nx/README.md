@@ -14,7 +14,28 @@ at revision `4cbb8276f28bca586d4aec496894b29ec113732c`, file `model.q4nx`
 quantized values are used as supplied; only their device layout changes. The
 vision tower is out of scope.
 
-## Architecture
+## Run
+
+```bash
+make compile                # the decode and LM head ELFs
+make compile-fused-prefill  # the prefill build, into _fused_prefill
+make run                    # greedy decode of PROMPT, checked against the reference
+make verify                 # each stage alone, the prefill, then run
+make profile                # TTFT and decode throughput
+make profile-prefill CTX=4000
+```
+
+## Verification
+
+`make verify` checks each stage alone against the CPU reference, then the
+prefill, then a full `make run`, whose greedy output must equal the reference's.
+
+## Performance
+
+This model is not on the nightly page. Locally, `make profile` reports TTFT and
+decode throughput and `make profile-prefill CTX=<n>` times the prefill.
+
+## Model config
 
 | | |
 |---|---|
@@ -30,7 +51,9 @@ Hub at the pinned revision, checking its sha256. Every projection and the LM
 head are Q4_K in blocks of 32 rows x 256 columns (4736 bytes); the embedding
 is bf16.
 
-## Decode
+## Design
+
+### Decode
 
 One NPU dispatch per token runs the 52 layers, four at a time (a launch wave
 of three sliding-window layers and a full one, the same transfers each time),
@@ -42,7 +65,7 @@ then a second runs the LM head. The Q4_K GEMV is
 The KV cache stays on the device; the prefill hands it over, and the decode's
 LM head gives the first token from the prompt's last row.
 
-## Prefill
+### Prefill
 
 `prefill.py` runs the whole prompt (up to 4096 tokens) through a layer at a
 time, in two halves of 1024 or 2048 rows once it is longer than 1024, on the
@@ -75,22 +98,3 @@ and attention hooks:
   (`shared/fused_prefill/kernels/rt_hostops.c`): the residual add, the next
   norm and its A (`post_add`); the gated MLP's activation into down's A
   (`glu_pack`).
-
-## Results
-
-NPU2 (Strix Halo); greedy output equal to the CPU reference's.
-
-| | this example | FastFlowLM 1.0.17 |
-|---|---|---|
-| decode | 277 ms/token (3.61 tok/s) | 3.55 tok/s |
-
-## Usage
-
-```bash
-make compile                # the decode and LM head ELFs
-make compile-fused-prefill  # the prefill build, into _fused_prefill
-make run                    # greedy decode of PROMPT, checked against the reference
-make verify                 # each stage alone, the prefill, then run
-make profile                # TTFT and decode throughput
-make profile-prefill CTX=4000
-```

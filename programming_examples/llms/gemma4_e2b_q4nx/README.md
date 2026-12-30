@@ -3,8 +3,9 @@
 FastFlowLM's 4-bit `model.q4nx` bundle for Gemma4-E2B, running on the NPU
 through the [`fused_decode_ple`](../../fused_decode_ple) engine.
 
-Both halves run on the NPU: the prefill end to end, and the decode token by
-token through a single 35-layer dispatch.
+Both halves run on the NPU: the prefill on the shared fused prefill device in
+128-token chunks, and the decode token by token through a single 35-layer
+dispatch of one full ELF.
 
 The same code runs Gemma4-E4B at `GEMMA4_VARIANT=e4b`; see
 [`gemma4_e4b_q4nx`](../gemma4_e4b_q4nx).
@@ -13,10 +14,11 @@ The same code runs Gemma4-E4B at `GEMMA4_VARIANT=e4b`; see
 
 ```bash
 export PEANO_INSTALL_DIR=/path/to/llvm-aie   # must be >= 22.0.0, see below
-make compile               # prefill ELFs, fused prefill, decode ELF, layer-gate template
+make compile               # fused prefill, decode ELF, layer-gate template, per-op prefill ELFs
 make run                   # generate on device; gated on the Paris continuation
 make ask PROMPT="..."      # a single Q&A turn
-make prefill               # prefill only, gated vs the CPU reference
+make fused-prefill         # fused prefill only, gated vs the CPU reference
+make prefill               # per-op prefill only, same gate
 make profile               # TTFT + decode tok/s into the nightly's perf.json row
 make verify                # the on-device decode gate: every layer class
 make layer-gate            # just the own-KV classes
@@ -24,6 +26,11 @@ make layer-gate-shared     # just the KV-shared classes
 make verify-topk           # the shared top-k gate vs the bf16 HF reference
 make help                  # everything else
 ```
+
+**Prefill.** `run`, `ask`, `profile` and the verify adapter prefill on the
+fused prefill when `_fused_prefill/` holds a build (`make compile-fused-prefill`),
+and on the per-op prefill otherwise; `FUSED_PREFILL_DIR=` selects the per-op
+prefill (`make compile-prefill`). `run-fused` names the fused build explicitly.
 
 **Two decode builds, and they are not interchangeable.** `compile-decode`
 builds the layer gate's template -- ONE decoder layer, left in the engine
@@ -153,10 +160,30 @@ wide FFN spends exactly what the skipped KV projection saved.
 
 ### Prefill
 
-`gemma4_e2b_q4nx_prefill.py` builds 22 ELFs and runs the whole prompt on the
-NPU: RMSNorm, Q/K/V, per-head QK-norm, the weightless value-norm, RoPE, MQA
-flash attention, the GELU-tanh GLU, the per-layer-embedding branch and the LM
-head. `make prefill` scores the full 262144-wide logit vector against
+The default prefill is `fused_prefill/` (`spec.py`, `runtime.py`) on the shared
+[fused prefill device](../shared/fused_prefill): every op of a 128-token chunk
+on one configured device, int4 weights dequantized on the cores. Full attention
+(head_dim 512) and sliding-window attention (head_dim 256, window 512) each
+split their heads over columns 0 and 7, whose cores run both; the GLU's GELU
+runs in the GEMM drain. The LM head is the int4 GEMV on a device of its own
+(`lm_gemv`, built for K=1536). The host runs a layer at a time over the
+prompt's chunks and does the norms, RoPE, residuals and the GLU and PLE
+products (`hostops`), overlapped with the device's next chunk. With one KV head
+per column the build fixes no longest prompt: the inference driver sizes the KV
+records for each prompt. `make fused-prefill` gates one chunk, `fused-prefill-long`
+three and `fused-prefill-8k` `FUSED_LONG_TOKENS` tokens, against the CPU
+reference.
+
+The prefill hands back the per-layer roped-K / normed-V and the first token,
+releases its hw_contexts, and `FusedDecoder.seed_kv` lays them into the decode's
+KV cache.
+
+#### Per-op prefill (`FUSED_PREFILL_DIR=`)
+
+`gemma4_e2b_q4nx_prefill.py` builds 22 ELFs at the padded length `CTX` (2048)
+and runs the whole prompt on the NPU: RMSNorm, Q/K/V, per-head QK-norm, the
+weightless value-norm, RoPE, MQA flash attention, the GELU-tanh GLU, the
+per-layer-embedding branch and the LM head. `make prefill` scores the full 262144-wide logit vector against
 `gemma4_e2b_q4nx_weights.forward_prompt`; measured **cosine 0.998582**, argmax
 9079 `' Paris'`.
 
@@ -184,10 +211,14 @@ float64 SDPA reference.
 `gemma4_e2b_q4nx_inference.py` runs the prefill, seeds the device KV cache from
 it, and then dispatches one token at a time: all 35 decoder layers, the PLE
 branch and the 4-bit LM head in a single dispatch per token. One full ELF built
-at `RUN_LBUILD` serves every context length in `[1, ATTN_MAXL]`; the host writes
-the L-dependent values as scratchpad parameters each token
-(`../../fused_decode/decode_elf.py`). With `DECODE_ELF=0` the driver uses the
-xclbin templates instead and patches the L-dependent instruction words.
+at `RUN_LBUILD` (128 by default) serves every context length in
+`[1, ATTN_MAXL]`; prompt plus generated tokens must fit in it. The host writes
+the L-dependent values as mlir-aie scratchpad parameters each token
+(`../../fused_decode/decode_elf.py`), which needs a pyxrt with
+`run.get_ctrl_scratchpad_bo()`. With `DECODE_ELF=0` the driver uses the xclbin
+templates of `make compile-decode-full` instead and patches the L-dependent
+instruction words. See
+[fused_decode/README.md](../../fused_decode/README.md#design).
 
 The KV cache holds a slab only for each layer that owns a cache, plus one
 scratch slab. KV-shared layers read their source's slab; their per-token
@@ -209,7 +240,7 @@ plausible garbage rather than raising.
 - `make run`, the token gate, has no lit test; CI's on-device decode coverage
   is the per-layer gate (one wave).
 - `run_npu2_profile.lit` runs `profile-prefill`, so the published perf.json row
-  carries a TTFT and a null decode tok/s.
+  carries the per-op prefill's TTFT and a null decode tok/s.
 - The decode sweep's 131072 point is expected-fail: it depends on how much host
   memory XRT will pin for the KV cache, a property of the machine rather than
   of this model.

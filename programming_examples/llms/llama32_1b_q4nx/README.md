@@ -8,15 +8,19 @@ A full **prefill + decode** MLIR-AIR inference for Llama-3.2-1B using **Q4NX**
 weights (per-block 4-bit affine quantization, `w = q*scale + min`), exposed as an
 interactive chatbot on NPU2 (AIE2P):
 
-- **Batched prefill** (`llama32_1b_q4nx_prefill.py`) — Q4NX weights, dequant
-  Q4NX→bf16, op-by-op bf16 GEMM / RMSNorm / RoPE / SwiGLU / causal-GQA flash
-  attention all on the NPU with resident weight BOs, on-device LM head. Fills a
-  per-layer KV cache.
+- **Fused prefill** (the shared [fused prefill device](../shared/fused_prefill),
+  `make compile`) — every op of a 128-token chunk (the Q4NX GEMMs, dequantized on
+  the cores, GQA attention and the LM head) on one configured device. The host runs
+  a layer at a time over the prompt's chunks and does RMSNorm, RoPE and the
+  residuals itself, overlapped with the device's next chunk. Fills a per-layer KV
+  cache. `FUSED_PREFILL_DIR=` selects the per-op prefill
+  (`llama32_1b_q4nx_prefill.py`, built by `make compile-prefill`) instead.
 - **Fused per-token decode** (the standalone [`fused_decode`](../../fused_decode)
   example) — one dispatch = 16 decoder layers + LM head, reading and appending that
-  shared KV cache. Runtime KV length via host instruction patching
-  (`decode_insts_gen.py`), so ONE decode xclbin serves every context length
-  (recompile-free per-token decode).
+  shared KV cache. The default artifact is one full ELF for every context length:
+  the host writes the context-dependent values as mlir-aie scratchpad parameters
+  each dispatch. `DECODE_ELF=0` selects the xclbin whose instruction stream the
+  host patches per token (`decode_insts_gen.py`) instead.
 - **Host orchestration** (`llama32_1b_q4nx_inference.py`) — embedding, final
   RMSNorm, argmax / stochastic sampler, chat template, EOS, and streaming output
   run on the host between tokens.
@@ -41,12 +45,11 @@ Prerequisites:
    `~/q4nx_data/tokenizer/Llama-3.2-1B`).
 
 ```bash
-# Build 1 — The fused prefill: one build for any prompt up to its max_len
-#   (no weights/NPU needed). `make compile-prefill CTX=2048` builds the per-op
-#   prefill ELFs for one seq_len instead.
+# The fused prefill: one build for any prompt up to its max_len (no weights or
+#   NPU needed). `make compile-prefill` builds the per-op prefill ELFs instead.
 make compile
 
-# Build 2 — Decode kernels + two templates (decode_L2048 + decode_L2047 slope ref).
+# The decode: the full ELF, plus the xclbin templates DECODE_ELF=0 runs on.
 #   Weight-free build, but needs an llvm-link from LLVM < 23 (see Reproducibility).
 make compile-decode
 
@@ -89,8 +92,9 @@ the single `model.q4nx` bundle on the Hub:
 
 - `MODEL_SOURCE` / `Q4NX_MODEL_SOURCE` — the Q4NX model source (default
   `FastFlowLM/Llama-3.2-1B-NPU2`). `model.q4nx` is a safetensors file with per-layer
-  Q4NX projections + bf16 norms/embed + a (tied) lm_head. The **prefill** downloads
-  and dequantizes it directly. The **decode/chatbot** derives its q4k-cascade requant
+  Q4NX projections + bf16 norms/embed + a (tied) lm_head. The **prefill** reads it
+  directly (the fused prefill keeps the projections 4-bit; the per-op prefill
+  dequantizes them to bf16 on the host). The **decode/chatbot** derives its q4k-cascade requant
   cache + embed/norm golden from the *same* bundle on first use (one-time pack,
   cached under `~/.cache/q4nx/`). May also be a local dir/file. For the default Hub
   repo the download **pins a revision** compatible with this loader's Q4NX codec
@@ -130,15 +134,15 @@ every ELF, xclbin, and instruction stream from source (see `.gitignore`).
 
 `make verify` runs the shared `verify/` top-k token-set inclusion gate (k=5,
 first-divergence over 32 greedy tokens across 2 prompts) comparing the NPU q4nx
-prefill + fused decode against the HF **bf16** sibling checkpoint
+fused prefill + fused decode against the HF **bf16** sibling checkpoint
 (`meta-llama/Llama-3.2-1B-Instruct`) — driven by `verify_adapter.py`. `make
 verify-full` runs the full prompt set; `make diagnosis` is the informational
 per-layer lens. Since there is no bf16 checkpoint for the q4nx weights themselves,
 the reference is the bf16 sibling (identical to the `llama32_3b_q4nx` approach).
 
-`make verify-paris` is a fast weight-integrity smoke: for "The capital of France
-is", prefill predicts argmax **12366 (" Paris")** and prints `*** PARIS ***` —
-no decode build or HF reference required.
+`make verify-paris` is a fast weight-integrity smoke on the per-op prefill: for
+"The capital of France is", prefill predicts argmax **12366 (" Paris")** and
+prints `*** PARIS ***` — no decode build or HF reference required.
 
 ## Performance
 
@@ -150,41 +154,49 @@ Locally, `make profile` measures decode and `make profile-fused-prefill` the pre
 ## Design
 
 ```
-  user turn ─► chat template ─► [ batched PREFILL ]──fills──► shared per-layer KV cache
-                              (llama32_1b_q4nx_prefill)                  │
+  user turn ─► chat template ─► [ fused PREFILL ]──fills──► shared per-layer KV cache
+                              (shared/fused_prefill)                    │
                                                                         ▼
   reply ◄─ detok ◄─ sampler/argmax ◄─ host embed ◄─ [ per-token fused DECODE ]
      (streamed)                                     (fused_decode, reads+appends KV)
                                                      one dispatch = 16 layers + LM head
 ```
 
-The decode is ONE xclbin whose per-token context length `L` is set by patching a
-few instruction words on the host (`decode_insts_gen.py`): an RTP-L + KV-append
-offset patch. Two same-`ATTN_MAXL` builds (`decode_L2048` + `decode_L2047`)
-calibrate the L-slope so the generator can synthesize the instruction stream for
-any `L` in `[1, 2048]` — byte-identical to a native per-L build. The attention
-kernel skips fully-masked blocks, so the single MAX_L=2048 template is correct for
-every context length.
-
 ### How it works
 
-**Prefill** — per block, all compute runs on the NPU through the two `llama32_1b`
-multi-launch stitchers plus flash attention (`rms_gemms_rope` · `flash_attn` ·
-`o_ffn`) with per-layer resident weight BOs; final RMSNorm on the host, LM head
-on-device as an 8-partition GEMV. The per-layer roped-K / raw-V are captured into a
-KV cache (`kv_view()`), and the prefill kernel cache is **seq_len-specific**
-(`_q4nx_cache_seq<N>`) so a 2048 request never reuses a shorter-context build.
+**Prefill** — the [fused prefill device](../shared/fused_prefill) (see
+`device.py` and `engine.py` there) built for `llama32_1b_q4nx` in `models.py`:
+one PDI whose herds loop forever and take their work from RTPs, so the ops of a
+128-token chunk differ only in their insts. The prompt runs in `ceil(P/128)`
+chunks with no padding; the longest prompt is the build's `max_len` (2048 in
+`models.py`, or `FUSED_MAX_LEN`), and a longer one is an error. The tied LM head
+runs on the device from the bf16 embedding. The prefill runs in a worker
+subprocess that releases the NPU before the decode sets up; it hands back the
+per-layer roped-K / raw-V and the first token, and `FusedDecoder.seed_kv` lays
+them into the decode's KV cache.
 
-**Decode** — the [`fused_decode`](../../fused_decode) example builds one fused xclbin (16 layers + LM
-head). The attention block loop reads `ceil(L/16)` KV blocks; blocks past `L` are
-skipped by the kernel so the online softmax is not contaminated, and the loop is
-single-buffered (`air-label-scf-for-to-ping-pong` declines it: the running max and
-accumulator are live across blocks).
-`decode_insts_gen.py` patches the per-token instruction words (RTP-L, KV-append
-offset) so one xclbin serves every `L`. The host performs embedding, sampling
-(`Sampler`: repetition/frequency penalties + temperature + top-k/top-p), chat
-templating, and EOS between tokens. Each proj column's weights stream on **both**
-of that column's shim MM2S channels (`W_DUAL_CHAN`, on by default) — see
+With `FUSED_PREFILL_DIR=`, or when `_fused_prefill/` holds no build, the per-op
+prefill runs instead: per layer the `llama32_1b` `rms_gemms_rope` · `flash_attn`
+· `o_ffn` ELFs, then an 8-partition LM-head GEMV, padded to `--seq-len` (2048)
+with a kernel cache per seq_len (`_q4nx_cache_seq<N>`).
+
+**Decode** — the [`fused_decode`](../../fused_decode) example builds the fused
+decode (16 layers + LM head) at `ATTN_MAXL=2048`; prompt plus generated tokens
+must fit in it. The attention block loop runs a compile-time schedule and skips
+blocks past `L`, so the online softmax is not contaminated and one artifact is
+correct for every `L` in `[1, ATTN_MAXL]`; the loop is single-buffered
+(`air-label-scf-for-to-ping-pong` declines it: the running max and accumulator
+are live across blocks). By default that artifact is a full ELF
+(`decode_elf.py`): the KV-append slot, the attention mask threshold and the
+readback block counts are scratchpad parameters the host writes each dispatch,
+which needs a pyxrt with `run.get_ctrl_scratchpad_bo()`. `DECODE_ELF=0` runs the
+xclbin path instead, where `decode_insts_gen.py` patches the L-dependent
+instruction words from two templates; see
+[fused_decode/README.md](../../fused_decode/README.md#design). The host performs
+embedding, sampling (`Sampler`: repetition/frequency penalties + temperature +
+top-k/top-p), chat templating, and EOS between tokens. Each proj column's weights
+stream on **both** of that column's shim MM2S channels (`W_DUAL_CHAN`, on by
+default) — see
 [fused_decode/README.md](../../fused_decode/README.md#dual-mm2s-weight-feed-w_dual_chan-on-by-default).
 
 ### Key files
@@ -192,13 +204,16 @@ of that column's shim MM2S channels (`W_DUAL_CHAN`, on by default) — see
 | Path | Purpose |
 |---|---|
 | `llama32_1b_q4nx_weights.py` | Q4NX unpack / dequant / dims; per-layer weight loaders (host dequant cache) |
-| `llama32_1b_q4nx_prefill.py` | `LlamaQ4nxPrefill` — batched prefill; per-layer KV `kv_view()` handoff; Paris gate |
+| `llama32_1b_q4nx_prefill.py` | `LlamaQ4nxPrefill` — the per-op prefill (`FUSED_PREFILL_DIR=`); per-layer KV `kv_view()` handoff; Paris gate |
 | `llama32_1b_q4nx_inference.py` | Orchestrator: `Session`, `FusedDecoder`, `Sampler`, chat template, EOS, streaming, `--interactive` REPL |
+| `../shared/fused_prefill/` | The fused prefill device, its host engine, and this model's `Desc` in `models.py` |
 
-The decode path (fused superkernel, host instruction patcher, decode kernels) lives in
-the standalone [`fused_decode`](../../fused_decode) example, which this e2e references.
+The decode path (fused superkernel, full-ELF driver, host instruction patcher,
+decode kernels) lives in the standalone [`fused_decode`](../../fused_decode)
+example, which this e2e references.
 
-Cross-directory imports: the shared `llms/` infra
-(kernel cache, GEMM/stitcher builders, `lm_head_gemv_multi`), the sibling `llama32_1b`
-prefill driver, and the `fused_decode` example (decode templates + `decode_insts_gen` +
-the `proj_qmm_pack` Q4NX block packer / dequant reference).
+Cross-directory imports: the [fused prefill](../shared/fused_prefill), the
+`fused_decode` example (`decode_elf.py`; `decode_insts_gen.py` and the templates for
+`DECODE_ELF=0`; the `proj_qmm_pack` Q4NX block packer / dequant reference), and for
+the per-op prefill the shared `llms/` infra (kernel cache, GEMM/stitcher builders,
+`lm_head_gemv_multi`) and the sibling `llama32_1b` prefill driver.

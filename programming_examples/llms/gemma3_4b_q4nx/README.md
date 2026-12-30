@@ -7,15 +7,17 @@ team, using the higher-level abstractions of the MLIR-AIR dialect.
 Gemma3-4B (text) in MLIR-AIR, reproducing FastFlowLM's mechanism end to end on
 the NPU:
 
-- **prefill** — a batched pass over the padded context: RMSNorm, Q/K/V GEMMs,
-  per-head QK-norm, dual-theta RoPE, GQA flash attention (alternating
-  sliding-window / global), GELU-tanh GLU and the tied LM head, all on device
-  with resident weight BOs.
+- **prefill** — the shared [fused prefill device](../shared/fused_prefill/):
+  every op of a 128-token chunk (the Q/K/V, O, gate/up, down and LM-head GEMMs
+  and GQA attention, alternating sliding-window / global) on one configured
+  device. The host runs a layer at a time over the prompt's chunks and does the
+  four RMSNorms, per-head QK-norm, dual-theta RoPE, the gate x up product and
+  the residuals itself, overlapped with the device's work on the next chunk.
 - **decode** — **one NPU dispatch = 34 decoder layers + the tied LM head**,
-  reading and appending a shared per-layer KV cache seeded by the prefill.
+  reading and appending a shared per-layer KV cache seeded by the prefill. One
+  full ELF serves every context length up to `ATTN_MAXL`.
 
-Weights are Q4NX throughout (dequantized on device for decode, on the host at
-load for prefill).
+Weights are Q4NX throughout, dequantized on the cores in both halves.
 
 This is the Gemma sibling of [`llama32_1b_q4nx`](../llama32_1b_q4nx/); both
 drive the same superkernel engine in
@@ -37,13 +39,14 @@ drive the same superkernel engine in
 ### Commands
 
 ```bash
-# Build everything, weight-free: the fused prefill + the decode templates.
-# Production decode templates are ATTN_MAXL=2048 (slow to build).
+# Build everything, weight-free: the fused prefill (into _fused_prefill/) and
+# the decode (the full ELF + the xclbin templates) at ATTN_MAXL=LBUILD=2048.
 make compile
 
 # ...or just one half:
-make compile-prefill            # the 8 prefill ELFs (CTX=2048)
-make compile-decode LBUILD=16   # small decode templates (much faster)
+make compile-fused-prefill      # prompts up to 2048 tokens; FUSED_MAX_LEN=<n> for longer
+make compile-decode LBUILD=16   # small decode (Paris gate only)
+make compile-prefill            # the per-op prefill ELFs (CTX=2048), for FUSED_PREFILL_DIR=
 
 # Correctness gate: top-k token-set inclusion vs HF bf16 (k=5, 32 tokens).
 make verify       # 2-prompt CI slice;  make verify-full  sweeps every prompt
@@ -52,15 +55,19 @@ make verify       # 2-prompt CI slice;  make verify-full  sweeps every prompt
 # 10-token continuation.
 make run
 
-# Prefill only (no decode loop, no reference) -- first-token 9079 smoke, useful
-# when bringing up the prefill on its own.
+# Per-op prefill only (no decode loop, no reference) -- first-token 9079 smoke.
 make prefill      # or: make verify-paris
 
 # A single Q&A turn on your own prompt.
 make ask PROMPT="What is the capital of France?" N_TOKENS=32
 
-# Shorter prefill context, and a local bundle instead of the Hub.
-make run CTX=2048 MODEL_SOURCE=/path/to/Gemma3-4B-NPU2
+# A local bundle instead of the Hub.
+make run MODEL_SOURCE=/path/to/Gemma3-4B-NPU2
+
+# The alternatives: the per-op prefill, and the xclbin decode with host
+# instruction patching.
+make run FUSED_PREFILL_DIR=
+make run DECODE_ELF=0
 ```
 
 ## Verification
@@ -68,7 +75,8 @@ make run CTX=2048 MODEL_SOURCE=/path/to/Gemma3-4B-NPU2
 `make verify` is the shared gate every `llms/` example uses: top-k token-set
 inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
 against an HF **bf16** reference, driven through
-[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`.
+[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`, on the same
+prefill and decode as `make run`.
 
 **The reference is `unsloth/gemma-3-4b-it`.** FastFlowLM's own model card for
 `FastFlowLM/Gemma3-4B-NPU2` declares `base_model: google/gemma-3-4b-it` and is
@@ -83,9 +91,8 @@ forward gives text logits (argmax 9079 = `" Paris"` on the canonical prompt), so
 the shared `HfRunner` needs no special case. Only the text half is compared —
 the NPU example implements only that.
 
-Two cheaper checks sit beside the gate. `make verify-paris` is a prefill-only
-first-token smoke (no decode templates, no reference) for bringing the prefill up
-on its own, and `make run` prints a `*** PARIS ***` verdict against a recorded
+Two cheaper checks sit beside the gate. `make verify-paris` is a first-token
+smoke on the per-op prefill alone (no decode, no reference), and `make run` prints a `*** PARIS ***` verdict against a recorded
 10-token greedy continuation — a demo self-check, not the gate.
 
 ## Performance
@@ -94,7 +101,8 @@ Decode and prefill are measured nightly on the
 [LLMs on NPU page](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks)
 ([prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms)).
 Locally: `make profile N_TOKENS=64` (TTFT + decode throughput) and
-`make profile-prefill` (warm prefill TTFT at `CTX`).
+`make profile-fused-prefill` (the fused prefill at `FUSED_LENGTHS`);
+`make profile-prefill` times the per-op prefill at `CTX`.
 
 ## Model config
 
@@ -117,6 +125,33 @@ Divergences from Llama are parametric, host-side, or compile flags — see
 
 ### Prefill
 
+`make compile` builds the shared fused prefill device for this model
+(`gemma3_4b_q4nx` in
+[`shared/fused_prefill/models.py`](../shared/fused_prefill/models.py)) into
+`_fused_prefill/`. The device and engine are described in
+[`shared/fused_prefill`](../shared/fused_prefill/) (`device.py`, `engine.py`,
+`dense.py`): one PDI whose herds loop forever and take their work from RTPs, so
+the ops differ only in their insts. The device runs the GEMMs (the gate GEMM
+applies the GELU-tanh as it drains; the LM head is the Q4NX `lm_head` the bundle
+ships) and GQA attention; the host does the four norms (each sublayer's output
+is normed before its residual add), the per-head QK-norm, RoPE, the gate x up
+product and the residuals, chunk by chunk, overlapped with the device.
+
+Attention has two ops, full and sliding, which differ only in the 1024-token
+window; five of every six layers take the sliding one. RoPE theta switches with
+them (local 1e4 / global 1e6 with linear x8) on the host.
+
+The longest prompt is the build's `max_len` (2048, or `FUSED_MAX_LEN` at build
+time); a longer prompt is rejected, not split. The prefill's per-layer roped-K /
+raw-V records seed the decode's KV buffers (`FusedDecoder.seed_kv`) before the
+first decode dispatch, and the prefill releases its hardware context to the
+decoder.
+
+#### Per-op prefill (`FUSED_PREFILL_DIR=`)
+
+Built by `make compile-prefill`; `make prefill`, `make verify-paris` and
+`make profile-prefill` run it, and the drivers fall back to it when
+`FUSED_PREFILL_DIR` holds no build. Weights are dequantized on the host at load.
 Five ELFs, each driven through `KernelCache.load_and_run` with per-layer
 resident weight BOs (weights written once, skipped on every later call):
 
@@ -168,8 +203,22 @@ chunk — shrinks to 2. See `_FA_TILING` in `llms/shared/infra/fa_headfirst.py`.
 
 ### Decode
 
-The decode engine is shared with the Llama example; Gemma differs in five
-places, none of which required a new dataflow:
+The decode is the shared [`fused_decode`](../../fused_decode/) engine; its
+[Design](../../fused_decode/README.md#design) section covers both artifacts.
+`make compile-decode` builds the **full ELF** (`decode_scratchpad.*`, the
+default): one artifact for every context length in `[1, ATTN_MAXL]`, where the
+KV-append slot, the attention mask threshold and the readback block counts are
+mlir-aie scratchpad parameters the host writes each dispatch
+([`decode_elf.py`](../../fused_decode/decode_elf.py)). It needs a pyxrt with
+`run.get_ctrl_scratchpad_bo()`. `DECODE_ELF=0` selects the xclbin instead: the
+two templates `decode_L<LBUILD>` + `decode_L<LBUILD-1>` the same target builds,
+with the per-token instruction words patched on the host by `DecodeInstsGen`.
+
+Prompt plus generated tokens must fit in `ATTN_MAXL` (`LBUILD`); generation
+stops there.
+
+Gemma differs from the Llama models on this engine in five places, none of
+which required a new dataflow:
 
 1. **4-norm sandwich.** Gemma norms around both the attention and the MLP. The
    two extra norm weights are packed two-per-channel and read by
@@ -197,19 +246,21 @@ MM2S channels (`W_DUAL_CHAN`, on by default); see
 
 | file | role |
 |---|---|
-| `gemma3_4b_q4nx_inference.py` | driver: AIR prefill (KV seed + first token) + fused NPU decode loop |
-| `gemma3_4b_q4nx_prefill.py` | the 8-ELF batched prefill and its `causal_lm` interface |
+| `gemma3_4b_q4nx_inference.py` | driver: fused (or per-op) prefill for the KV seed + first token, then the fused NPU decode loop |
+| `../shared/fused_prefill/` | the fused prefill device, its build (`fused_prefill.mk`) and host engine (`dense.py`) |
+| `gemma3_4b_q4nx_prefill.py` | per-op prefill (`FUSED_PREFILL_DIR=`): the 8-ELF batched prefill and its `causal_lm` interface |
 | `gemma3_4b_q4nx_weights.py` | `model.q4nx` loader, Q4NX dequant, RoPE LUTs, numpy reference |
 | `gemma3_4b_q4nx_requant.py` | Q4NX re-quantization helper |
 | `Makefile` | build / run / verify / verify-full / verify-paris / diagnosis / profile |
 | `verify_adapter.py` | Binds the Q4NX prefill + fused decode to the shared `verify/` runner contract |
 | `../../fused_decode/models/gemma3-4b.h` | kernel-side model config |
 | `../../fused_decode/fused_decode.py` | the shared superkernel IR builder |
+| `../../fused_decode/decode_elf.py` | full-ELF decode: the per-dispatch scratchpad parameters |
 
 ## Known limitations
 
-- Prefill attention still *streams* every out-of-window K block and masks it;
-  only the arithmetic is skipped. Skipping the streaming as well needs the
+- The per-op prefill's attention still *streams* every out-of-window K block
+  and masks it; only the arithmetic is skipped. Skipping the streaming as well needs the
   per-round variable-size puts of `attn_npu2_temporal_causal.py`, which is a
   different dataflow from the head-first kernel's.
 - `make verify-full` can fail on a formatting near-tie from 4-bit drift: after
