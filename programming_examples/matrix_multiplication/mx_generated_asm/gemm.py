@@ -893,6 +893,7 @@ def check_kpass(a, kc, out, acc, slack):
         err = np.abs(c - ref)
         bad = err > np.abs(ref) * 2**-7 + 1e-6 * np.abs(acc).max() + 1.01 * slack
         what = "C"
+    bad |= ~np.isfinite(c)  # (a NaN compares false with any tolerance)
     # (h has a column per gate / up pair: report where by C's columns)
     _where("  " + what, bad.repeat(2, 1) if a.glu and not a.cmx else bad, kc)
     print(

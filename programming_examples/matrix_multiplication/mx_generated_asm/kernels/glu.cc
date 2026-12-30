@@ -11,12 +11,11 @@
 #endif
 using vb = aie::vector<bfloat16, 32>;
 using af = aie::accum<accfloat, 32>;
-extern "C" void gemm_mx_glu(const bfloat16 *__restrict gu,
-                            bfloat16 *__restrict h) {
+extern "C" void gemm_mx_glu(const bfloat16 *gu, bfloat16 *h) {
   ::aie::set_rounding(aie::rounding_mode::conv_even);
   const bfloat16 half = 0.5f;
-  const bfloat16 *__restrict g = gu;
-  bfloat16 *__restrict o = h;
+  const bfloat16 *g = gu;
+  bfloat16 *o = h;
   for (int r = 0; r < 64 / GLU_U; r++) {
 #pragma clang loop unroll(full)
     for (int k = 0; k < GLU_U; k++) {

@@ -45,6 +45,7 @@ Every schedule is checked before it is written out: each register read must see 
 
 import argparse
 import collections
+import re
 
 POP_Y = 6  # vlda.pop into a y register: result cycle
 POP_Z = 7  # vldb.pop into a staging row: result cycle
@@ -668,7 +669,7 @@ def main():
     else:
         jobs = [("gemm_mx" + sfx(s), s == 0, "bf16", s == S - 1) for s in range(S)]
     for name, first, out, last in jobs:
-        s = int(name.split("_s")[1][0]) if S > 1 or a.kpass else 0
+        s = int(re.match(r"gemm_mx_s(\d+)", name).group(1)) if S > 1 or a.kpass else 0
         pg = generate(
             a.fmt,
             a.mt,
