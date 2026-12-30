@@ -1050,7 +1050,11 @@
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#24: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#25: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#26: unchanged
+-air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#27: unchanged
+-air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#28: unchanged
+-air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#29: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#2: unchanged
+-air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#30: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#3: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#4: unchanged
 -air-verify-hierarchy-locality: AIRVerifyHierarchyLocality/positive.mlir#5: unchanged
