@@ -6,21 +6,103 @@ team, using the higher-level abstractions of the MLIR-AIR dialect.
 
 Qwen3-8B in MLIR-AIR, reproducing FastFlowLM's mechanism end to end on the NPU:
 
-- **prefill** — a batched pass over the padded context: RMSNorm, Q/K/V GEMMs,
-  per-head QK-norm, RoPE, GQA flash attention, SwiGLU and the LM head, all on
-  device with resident weight BOs.
+- **prefill** — the shared [fused prefill device](../shared/fused_prefill/):
+  every op of a 128-token chunk (the Q/K/V, O, gate/up, down and LM-head GEMMs
+  and GQA attention) on one configured device. The host runs a layer at a time
+  over the prompt's chunks and does the RMSNorms, per-head QK-norm, RoPE, the
+  gate x up product and the residuals itself, overlapped with the device's work
+  on the next chunk.
 - **decode** — **one NPU dispatch = 36 decoder layers + the LM head**, reading
-  and appending a shared per-layer KV cache seeded by the prefill.
+  and appending a shared per-layer KV cache seeded by the prefill. One full ELF
+  serves every context length up to `ATTN_MAXL`.
 
-Weights are Q4NX throughout (dequantized on device for decode, on the host at
-load for prefill).
+Weights are Q4NX throughout, dequantized on the cores in both halves.
 
 This is the largest model on the shared superkernel engine in
 [`programming_examples/fused_decode`](../../fused_decode/), selected with
-`DECODE_MODEL=qwen3-8b`. It is also the model that forced the weight-buffer
-split described under [Decode](#decode).
+`DECODE_MODEL=qwen3-8b`. Its decode weights exceed what one buffer can address,
+so they are split as described under [Decode](#decode).
 
-## Architecture
+## Run
+
+Prerequisites:
+
+- NPU2 (Strix / AIE2P) + XRT, and a Peano (llvm-aie) install
+- `source utils/env_setup.sh` (see the repo README)
+- Weights: `FastFlowLM/Qwen3-8B-NPU2` from the Hub (single `model.q4nx`
+  safetensors bundle, ~5.6 GB). Override the source with
+  `MODEL_SOURCE=<repo id | local dir | model.q4nx path>`.
+- Python deps on top of the base environment: `pip install -r requirements.txt`
+  (`huggingface_hub` for the bundle, `transformers` for the tokenizer).
+- ~6 GB of host memory for the decode weight BOs (five buffers, see below).
+
+```bash
+# Build everything, weight-free: the fused prefill (into _fused_prefill/) and
+# the decode (the full ELF + the xclbin templates) at ATTN_MAXL=LBUILD=2048.
+make compile
+
+# ...or just one half:
+make compile-fused-prefill      # prompts up to 2048 tokens; FUSED_MAX_LEN=<n> for longer
+make compile-decode LBUILD=64   # small decode (short prompts only)
+make compile-prefill            # the per-op prefill ELFs (CTX=2048), for FUSED_PREFILL_DIR=
+
+# Correctness gate: top-k token-set inclusion vs HF bf16 (k=5, 32 tokens).
+make verify       # 2-prompt CI slice;  make verify-full  sweeps every prompt
+
+# Demo run: greedy decode, prints a *** PARIS *** verdict against a recorded
+# 10-token continuation.
+make run
+
+# Per-op prefill only (no decode loop, no reference) -- first-token 12095 smoke.
+make prefill      # or: make verify-paris
+
+# A single Q&A turn on your own prompt.
+make ask PROMPT="What is the capital of France?" N_TOKENS=32
+
+# Interactive chat, streaming. The engine is built once and held across turns,
+# so only the first turn pays the model load. Turns are independent.
+make chat N_TOKENS=64
+
+# Decode throughput over N_TOKENS tokens (needs the production decode).
+make profile N_TOKENS=64
+
+# A local bundle instead of the Hub.
+make run MODEL_SOURCE=/path/to/Qwen3-8B-NPU2
+
+# The alternatives: the per-op prefill, and the xclbin decode with host
+# instruction patching.
+make run FUSED_PREFILL_DIR=
+make run DECODE_ELF=0
+```
+
+## Verification
+
+`make verify` is the shared gate every `llms/` example uses: top-k token-set
+inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
+against an HF **bf16** reference, driven through
+[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`, on the same
+prefill and decode as `make run`. It runs a 2-prompt slice; `make verify-full`
+runs all 8 prompts.
+
+**The reference is `Qwen/Qwen3-8B`.** FastFlowLM's model card for
+`FastFlowLM/Qwen3-8B-NPU2` declares that as `base_model`, and Qwen3 unifies the
+base and instruct variants in one checkpoint, so both `MODEL_CHOICES` map to it.
+It is ungated, so CI needs no license grant.
+
+Two cheaper checks sit beside the gate. `make verify-paris` is a first-token
+smoke on the per-op prefill alone (no decode, no reference), and `make run` prints a `*** PARIS ***` verdict against a recorded
+10-token greedy continuation — a demo self-check, not the gate. At 64 tokens the
+demo continues coherently and factually (`" Paris. The capital of Italy is Rome.
+The capital of Germany is Berlin. ..."`).
+
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` measures decode and `make profile-fused-prefill` the prefill.
+
+## Model config
 
 Verified against FastFlowLM's `Qwen3-8B-NPU2` packaging and the HF config:
 
@@ -34,108 +116,39 @@ Verified against FastFlowLM's `Qwen3-8B-NPU2` packaging and the HF config:
 | RoPE | single theta 1e6, half-split |
 | extras | qk-norm (RMSNorm over head_dim, before RoPE); no sliding window, no embed scale |
 
-## Performance (NPU2, AMD Strix, 36 layers, warm)
-
-| | |
-|---|---|
-| prefill (TTFT) | **1.58 s** at CTX=2048 (`make profile-prefill`): each layer one bfp16 kernel |
-| decode | **10.22 tok/s** (97.8 ms/token), ATTN_MAXL=2048, 64 tokens |
-
-FastFlowLM publishes **11.9 tok/s** for this model at 1k context, so decode is
-at **0.86x** of the implementation it reproduces.
-
-Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant
-in prompt length rather than proportional to it. Measure it with
-`make profile-prefill`.
-
-Separately, loading the model — Q4NX host dequant of ~6 GB of weights plus the
-one-time write into resident BOs — takes ~80 s per process. That is a startup
-cost, not part of TTFT; the driver reports the two separately.
-
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, and a Peano (llvm-aie) install
-- `source utils/env_setup.sh` (see the repo README)
-- Weights: `FastFlowLM/Qwen3-8B-NPU2` from the Hub (single `model.q4nx`
-  safetensors bundle, ~5.6 GB). Override the source with
-  `MODEL_SOURCE=<repo id | local dir | model.q4nx path>`.
-- Python deps on top of the base environment: `pip install -r requirements.txt`
-  (`huggingface_hub` for the bundle, `transformers` for the tokenizer).
-- ~6 GB of host memory for the decode weight BOs (five buffers, see below).
-
-## Quick Start
-
-```bash
-# Build everything, weight-free: the fused prefill + the decode templates.
-# Production decode templates are ATTN_MAXL=2048.
-make compile
-
-# ...or just one half:
-make compile-prefill            # the prefill ELFs (CTX=2048)
-make compile-decode LBUILD=64   # small decode templates (much faster)
-
-# Correctness gate: top-k token-set inclusion vs HF bf16 (k=5, 32 tokens).
-make verify       # 2-prompt CI slice;  make verify-full  sweeps every prompt
-
-# Demo run: greedy decode, prints a *** PARIS *** verdict against a recorded
-# 10-token continuation.
-make run
-
-# Prefill only (no decode loop, no reference) -- first-token 12095 smoke, useful
-# when bringing up the prefill on its own.
-make prefill      # or: make verify-paris
-
-# A single Q&A turn on your own prompt.
-make ask PROMPT="What is the capital of France?" N_TOKENS=32
-
-# Interactive chat, streaming. The engine is built once and held across turns,
-# so only the first turn pays the model load. Turns are independent.
-make chat N_TOKENS=64
-
-# Decode throughput over N_TOKENS tokens (needs the production templates).
-make profile N_TOKENS=64
-
-# Shorter prefill context, and a local bundle instead of the Hub.
-make run CTX=2048 MODEL_SOURCE=/path/to/Qwen3-8B-NPU2
-```
-
-## Correctness
-
-`make verify` is the shared gate every `llms/` example uses: top-k token-set
-inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
-against an HF **bf16** reference, driven through
-[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`.
-
-**The reference is `Qwen/Qwen3-8B`.** FastFlowLM's model card for
-`FastFlowLM/Qwen3-8B-NPU2` declares that as `base_model`, and Qwen3 unifies the
-base and instruct variants in one checkpoint, so both `MODEL_CHOICES` map to it.
-It is ungated, so CI needs no license grant.
-
-Measured on NPU2 (`LBUILD=2048`, `Qwen/Qwen3-8B` reference):
-
-| | result |
-|---|---|
-| `make verify` (2-prompt CI slice) | **2 / 2 PASS** |
-| `make verify-full` (8 prompts) | **8 / 8 PASS** |
-
-Two cheaper checks sit beside the gate. `make verify-paris` is a prefill-only
-first-token smoke (no decode templates, no reference) for bringing the prefill up
-on its own, and `make run` prints a `*** PARIS ***` verdict against a recorded
-10-token greedy continuation — a demo self-check, not the gate. At 64 tokens the
-demo continues coherently and factually (`" Paris. The capital of Italy is Rome.
-The capital of Germany is Berlin. ..."`).
-
-## How it works
+## Design
 
 ### Prefill
 
-The prefill is a **thin driver over the config-parameterized builders in
-[`qwen3_4b`](../qwen3_4b/)** — same Qwen3 shape, different constants —
-rather than a self-contained clone. `qwen3_8b_q4nx_weights.py` supplies the
-config and builds that example's `LlamaWeights`/`LayerWeights` from the
-`model.q4nx` bundle.
+`make compile` builds the shared fused prefill device for this model
+(`qwen3_8b_q4nx` in
+[`shared/fused_prefill/models.py`](../shared/fused_prefill/models.py)) into
+`_fused_prefill/`. The device and engine are described in
+[`shared/fused_prefill`](../shared/fused_prefill/) (`device.py`, `engine.py`,
+`dense.py`): one PDI whose herds loop forever and take their work from RTPs, so
+the ops differ only in their insts. The device runs the GEMMs (the gate GEMM
+applies the SiLU as it drains; the LM head is the untied Q4NX `lm_head`) and
+GQA attention; the host does the norms, the per-head QK-norm, RoPE, the gate x
+up product and the residuals, chunk by chunk, overlapped with the device.
 
-Three things at 8B are not just bigger constants:
+The longest prompt is the build's `max_len` (2048, or `FUSED_MAX_LEN` at build
+time); a longer prompt is rejected, not split. The prefill's per-layer roped-K /
+raw-V records seed the decode's KV buffers (`FusedDecoder.seed_kv`) before the
+first decode dispatch, and the prefill releases its hardware context to the
+decoder.
+
+#### Per-op prefill (`FUSED_PREFILL_DIR=`)
+
+Built by `make compile-prefill`; `make prefill`, `make verify-paris` and
+`make profile-prefill` run it, and the drivers fall back to it when
+`FUSED_PREFILL_DIR` holds no build. It is a **thin driver over the
+config-parameterized builders in [`qwen3_4b`](../qwen3_4b/)** — same Qwen3
+shape, different constants — at a fixed padded context `CTX`, rather than a
+self-contained clone. `qwen3_8b_q4nx_weights.py` supplies the config and builds
+that example's `LlamaWeights`/`LayerWeights` from the `model.q4nx` bundle,
+dequantized on the host at load.
+
+Three things at 8B are not just bigger constants on this path:
 
 - **`q_dim == emb_dim`.** Both are 4096, so the decoupled O-projection builder
   degenerates to a square 2048x4096x4096 GEMM. It is parameterized on
@@ -152,11 +165,25 @@ Three things at 8B are not just bigger constants:
 
 All four GEMM shapes (2048x4096x{4096,1024,12288} and 2048x12288x4096) are in
 `kernel_registry/details/GEMM_bf16_in_bf16_out.json`; `gemm_config` raises on an
-unregistered shape, so they must be there before the prefill will build.
+unregistered shape, so they must be there before the per-op prefill will build.
 
 ### Decode
 
-The decode engine is shared with the other q4nx examples. Qwen3-8B differs in
+The decode is the shared [`fused_decode`](../../fused_decode/) engine; its
+[Design](../../fused_decode/README.md#design) section covers both artifacts.
+`make compile-decode` builds the **full ELF** (`decode_scratchpad.*`, the
+default): one artifact for every context length in `[1, ATTN_MAXL]`, where the
+KV-append slot, the attention mask threshold and the readback block counts are
+mlir-aie scratchpad parameters the host writes each dispatch
+([`decode_elf.py`](../../fused_decode/decode_elf.py)). It needs a pyxrt with
+`run.get_ctrl_scratchpad_bo()`. `DECODE_ELF=0` selects the xclbin instead: the
+two templates `decode_L<LBUILD>` + `decode_L<LBUILD-1>` the same target builds,
+with the per-token instruction words patched on the host by `DecodeInstsGen`.
+
+Prompt plus generated tokens must fit in `ATTN_MAXL` (`LBUILD`); generation
+stops there.
+
+Qwen3-8B differs from the other models on this engine in
 two model-level ways — 2 norms rather than Gemma's 4-norm sandwich, and qk-norm
 folded into the packed `rope_w` slab — and in one engine-level way that is
 specific to its size:
@@ -167,8 +194,8 @@ $arg_plus` -> `uint32_t patchedArgPlus` in `AIETargetNPU`), so **one BO is only
 addressable over a 4 GiB span**. Qwen3-8B's 36 layers are 4.04 GiB of Q4NX
 weights and the lm-head adds 0.37 GiB more; past layer 33 the offsets wrap to
 near the buffer start, the model reads layer-0 weights, and every logit comes
-back NaN. This is the first model on this engine large enough to hit it —
-llama-3.2-3b is 1.87 GiB and gemma3-4b 2.26 GiB.
+back NaN. Smaller models on this engine (llama-3.2-3b at 1.87 GiB, gemma3-4b at
+2.26 GiB) fit in one BO.
 
 `DECODE_WGROUP=G` splits the weights over `ceil(36/G)` layer buffers plus a
 dedicated lm-head buffer, each addressed from its own base. This example uses
@@ -199,38 +226,25 @@ Two constraints on that mechanism, both load-bearing:
    switch arm is its own block — a per-column switch shrinks the phase group
    from 2*NCX channels to 2 and deadlocks the dispatch.
 
-`DECODE_WGROUP=0` (the default) is a no-op: the emitted IR is byte-identical to
-before the knob existed, for every model.
+`DECODE_WGROUP=0` (the default) is a no-op: the emitted IR is that of an
+unsplit build, for every model.
 
 **The decode core stack also had to shrink.** At K=4096 the seven K-wide L1
 activation buffers are 7x8 KiB, so the engine's default `stack_size=10240`
-overflows the 64 KiB core. The Makefile passes `DECODE_STACK=6144`.
+overflows the 64 KiB core. Its `_MODELS` entry in `fused_decode.py` sets
+`DECODE_STACK=6144`.
 
-## Decode staircase (opt-in, ~1.1-1.2x)
-
-The decode template streams `ATTN_MAXL` KV positions per token regardless of the real
-context length, so a 2048-window build wastes most of that readback at short context.
-Building one template pair per window and dispatching each token on the smallest covering
-window recovers it, with a token stream identical to the single-window baseline.
-
-```bash
-make compile-decode-windows      # once; WINDOWS="64 512 2048" to override the set
-DECODE_STAIRCASE=1 make run
-```
-
-Off by default. See
-[`programming_examples/fused_decode/README.md`](../../fused_decode/README.md) for the
-mechanism, the measurements and the `.decode_windows` manifest guard.
-
-## Key Files
+### Key files
 
 | file | role |
 |---|---|
-| `qwen3_8b_q4nx_inference.py` | driver: AIR prefill (KV seed + first token) + fused NPU decode loop; owns `DECODE_WGROUP` |
-| `qwen3_8b_q4nx_prefill.py` | thin driver over the `qwen3_4b` builders + its `causal_lm` interface |
+| `qwen3_8b_q4nx_inference.py` | driver: fused (or per-op) prefill for the KV seed + first token, then the fused NPU decode loop; binds the `DECODE_WGROUP` buffers |
+| `../shared/fused_prefill/` | the fused prefill device, its build (`fused_prefill.mk`) and host engine (`dense.py`) |
+| `qwen3_8b_q4nx_prefill.py` | per-op prefill (`FUSED_PREFILL_DIR=`): thin driver over the `qwen3_4b` builders + its `causal_lm` interface |
 | `qwen3_8b_q4nx_weights.py` | `model.q4nx` loader, Q4NX dequant, RoPE LUTs, numpy reference |
 | `qwen3_8b_q4nx_requant.py` | Q4NX re-quantization helper (2 norm stacks + the untied lm_head) |
 | `Makefile` | build / run / verify / verify-full / verify-paris / diagnosis / profile |
 | `verify_adapter.py` | Binds the Q4NX prefill + fused decode to the shared `verify/` runner contract |
 | `../../fused_decode/models/qwen3-8b.h` | kernel-side model config |
 | `../../fused_decode/fused_decode.py` | the shared superkernel IR builder |
+| `../../fused_decode/decode_elf.py` | full-ELF decode: the per-dispatch scratchpad parameters |

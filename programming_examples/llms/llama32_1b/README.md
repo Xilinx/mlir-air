@@ -2,14 +2,9 @@
 
 End-to-end LLAMA-3.2-1B (1B parameter, BF16) inference running on AMD NPU2 (AIE2P) hardware via MLIR-AIR. Supports both prefill (seq_len=2048) and autoregressive decode.
 
-## Performance
+## Run
 
-| Phase | Time | vs IRON |
-|-------|------|---------|
-| Prefill / TTFT (2048 tokens) | 1.27s wall | **2.17x faster** |
-| Decode / TPOT (steady-state) | 92ms/token (10.8 tok/s) | **4.0x faster** |
-
-## Prerequisites
+### Prerequisites
 
 1. **MLIR-AIR base environment** — AMD NPU2 hardware, Peano compiler, the
    project's standard env: `source utils/env_setup.sh ...`
@@ -33,10 +28,10 @@ End-to-end LLAMA-3.2-1B (1B parameter, BF16) inference running on AMD NPU2 (AIE2
    - Weights (~2.5 GB per model) are auto-downloaded on the first `make run`
      and cached under `~/.cache/huggingface/hub/`.
 
-## Quick Start
+### Commands
 
 ```bash
-# One-time: compile all kernels (~3 min, cached to disk)
+# One-time: compile all kernels (cached to disk)
 make compile
 
 # Run inference (instruct model by default; up to 1000 tokens, stops early on EOT)
@@ -48,15 +43,34 @@ make run PROMPT="How does photosynthesis work?"
 # Run base (completion) model with a longer context
 make run MODEL=base PROMPT="In 1969, the first man to walk on" N_TOKENS=200
 
-# Run with profiling breakdown
-make profile
-
-# Run the top-k token-level correctness gate (NPU vs HF transformers bf16,
-# 8 prompts × 32 greedy tokens, k=5; ~4 min). See docs/VERIFICATION.html.
-make verify
+# Interactive chat
+make chat
 ```
 
-## Documentation
+## Verification
+
+```bash
+# Top-k token-level correctness gate (NPU vs HF transformers bf16,
+# 2 prompts × 32 greedy tokens, k=5)
+make verify
+
+# The same gate over all 8 prompts
+make verify-full
+
+# Per-layer cosine diagnosis lens (informational, single prompt)
+make diagnosis
+```
+
+See [Verification](docs/detail/VERIFICATION.html) for the gates' design.
+
+## Performance
+
+This model is not on the nightly page. To measure locally, `make
+profile-prefill` times a warm prefill and `make profile-decode` times decode
+at each `CONTEXTS` depth; `make profile` prints a per-kernel breakdown of one
+run.
+
+## Design
 
 | Doc | What's in it |
 |-----|-------------|
@@ -64,11 +78,11 @@ make verify
 | [Usage Guide](docs/usage.md) | All `make` targets, command-line options, file structure |
 | [Implementation Guide](docs/detail/IMPLEMENTATION_GUIDE.html) | Long-form production codebase walkthrough: model math (Part A), NPU mapping (Part B), verification (Part C), future work (Part D) |
 | [Verification](docs/detail/VERIFICATION.html) | `make verify` (top-k token gate) + `make diagnosis` (per-layer cosine) — design, gates, reproduction |
-| [Performance Profile (textual)](docs/profile.md) | Kernel timing breakdown, BO categories, memory model |
-| [Performance Profile (visualization)](docs/detail/PROFILE.html) | End-to-end dataflow diagram with per-step measured timing; BO Write / NPU Run / BO Read concept walkthrough |
+| [Profile (textual)](docs/profile.md) | Kernel breakdown, BO categories, memory model |
+| [Profile (visualization)](docs/detail/PROFILE.html) | End-to-end dataflow diagram; BO Write / NPU Run / BO Read concept walkthrough |
 | [Kernel Walkthrough](docs/explain.md) | How individual kernels are built, compiled, and stitched together |
 
-## Key Files
+### Key files
 
 | File | Purpose |
 |------|---------|
@@ -77,7 +91,7 @@ make verify
 | `llama32_1b_decode.py` | Standalone decode |
 | `llama32_1b_weights.py` | Weight loading from HuggingFace safetensors |
 | `llama32_1b_cpu_helpers.py` | NumPy helpers shared by production + verify: `rms_norm` (LM-head GEMV final norm), `attention_reference` (prefill `cpu_attn=True` fallback), `softmax` (used by `attention_reference`). |
-| `gemm_builder.py` | bf16 GEMM module builder + transform IR (per-model) |
-| `../llama_kernel_builder/` | Shared MLIR stitching, kernel cache, external `.o` compilation, SwiGLU + RoPE C sources |
-| `multi_launch_builder/` | Multi-launch ELF builders (one per fused kernel) |
+| `verify_adapter.py` | Hooks this model into the shared `../verify/` subsystem |
+| `../shared/builders/` | Kernel and multi-launch ELF builders, including the bf16 GEMM builder (`gemm_builder.py`) |
+| `../shared/infra/` | Shared MLIR stitching, kernel cache, external `.o` compilation |
 | `Makefile` | Build / run / profile / chat / verify / diagnosis targets |

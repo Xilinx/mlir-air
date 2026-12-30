@@ -1,8 +1,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# The final RMS norm and the Q8_0 vocabulary projection, as FastFlowLM's
-# Qwen3.5 LM head runs them: a run of its own after the layers.
+# The final RMS norm and the vocabulary projection, as FastFlowLM's Qwen3.5
+# LM head runs them: a run of its own after the layers. The weights are Q8_0
+# blocks (q8.py), or Q4_K blocks (q4k.py, block=q4k).
 #
 # 8 columns x 4 rows of cores. Every core takes x and the norm weight by
 # broadcast, normalises x, then one 32-row block per round: round r, column c,
@@ -22,10 +23,10 @@ from air.api import bf16, f32, i32, ops, ui8
 from air.api._trace import current_herd
 from air.backend.xrt import XRTBackend
 
-from . import q8
+from . import q4k, q8
 
 NCOL, NROW, RB = 8, 4, 32
-BB = 8704  # a Q8_0 block: 32 rows x 256 columns
+BB = q8.BLOCK_BYTES  # a Q8_0 block: 32 rows x 256 columns
 
 
 def rms_norm(xw, d, rows, eps):
@@ -65,17 +66,19 @@ def rounds(vocab):
     return -(-vocab // (NCOL * NROW * RB))
 
 
-def build_module(d, vocab, rows=1, eps=1e-6):
-    """`eps`: the final norm's, added to the mean square."""
+def build_module(d, vocab, rows=1, eps=1e-6, block=q8):
+    """`eps`: the final norm's, added to the mean square. `block`: the
+    weights' block format, q8 or q4k (one row only)."""
     assert rows in (1, 2), f"{rows} rows: the LM head takes 1 or 2"
-    kb = d // 256
+    assert rows == 1 or block is q8, "two rows take Q8_0 blocks"
+    kb, bb = d // 256, block.BLOCK_BYTES
     ob = rows * RB  # a core's output per round
     nrd = rounds(vocab)
 
     X = air.tensor([rows * d], bf16)
     NW = air.tensor([d], bf16)
     # [column][shim channel][round][k-block][core of the pair][block]
-    WL = air.tensor([NCOL, 2, nrd, kb, 2, BB], ui8)
+    WL = air.tensor([NCOL, 2, nrd, kb, 2, bb], ui8)
     Y = air.tensor([NCOL, nrd, NROW * ob], bf16)
 
     ch = air.channel
@@ -107,7 +110,7 @@ def build_module(d, vocab, rows=1, eps=1e-6):
                     for c in range(NCOL):
                         for h in range(2):
                             for _r in air.sequential(0, nrd * kb):
-                                slot = l2([2, BB], c, ui8)
+                                slot = l2([2, bb], c, ui8)
                                 wl.get(slot, indices=[c, h])
                                 for s in range(2):
                                     wc.put(slot[s, :], indices=[c, 2 * h + s])
@@ -131,14 +134,16 @@ def build_module(d, vocab, rows=1, eps=1e-6):
                         def _(tx, ty):
                             p = h.private()
                             xw = air.alloc([(rows + 1) * d], bf16, scope=p, vector=16)
-                            words = BB * 8 // q8.BLOCK_DTYPE.bits
+                            words = bb * 8 // block.BLOCK_DTYPE.bits
                             wb = [
-                                air.alloc([words], q8.BLOCK_DTYPE, scope=p, vector=32)
+                                air.alloc(
+                                    [words], block.BLOCK_DTYPE, scope=p, vector=32
+                                )
                                 for _ in range(2)
                             ]
                             acc = air.alloc([2 * RB], f32, scope=p, vector=32)
                             y = air.alloc([16 + ob], bf16, scope=p, vector=16)
-                            sc = q8.Scratch(p, rows)
+                            sc = block.Scratch(p, rows)
                             xb.get(xw[0 : rows * d], indices=[tx, ty])
                             xb.get(xw[rows * d : (rows + 1) * d], indices=[tx, ty])
                             rms_norm(xw, d, rows, eps)
@@ -149,24 +154,29 @@ def build_module(d, vocab, rows=1, eps=1e-6):
                                         wc.get(wb[half], indices=[tx, ty])
                                         cb = 2 * k2 + half
                                         if rows == 1:
-                                            q8.step(xw, wb[half], acc, cb, scratch=sc)
+                                            block.step(
+                                                xw, wb[half], acc, cb, scratch=sc
+                                            )
                                         else:
                                             q8.step2(
                                                 xw, wb[half], acc, cb, d, scratch=sc
                                             )
-                                q8.flush(acc, y, rows)
+                                if rows == 1:
+                                    block.flush(acc, y)
+                                else:
+                                    q8.flush2(acc, y)
                                 yc.put(y[16 : 16 + ob], indices=[tx, ty])
 
     return launch.build(target="npu2")
 
 
-def pack_weights(raw, d, vocab):
-    """Q8_0 row blocks of the first `vocab` rows -> [column][channel][round]
-    [k-block][core][block]."""
-    kb, nrd = d // 256, rounds(vocab)
-    raw = np.asarray(raw).view(np.uint8).reshape(-1, kb, BB)[: nrd * NCOL * NROW]
-    pad = np.zeros((nrd * NCOL * NROW - raw.shape[0], kb, BB), np.uint8)
-    rb = np.concatenate([raw, pad]).reshape(nrd, NCOL, 2, 2, kb, BB)
+def pack_weights(raw, d, vocab, block=q8):
+    """Row blocks (block's format) of the first `vocab` rows ->
+    [column][channel][round][k-block][core][block]."""
+    kb, nrd, bb = d // 256, rounds(vocab), block.BLOCK_BYTES
+    raw = np.asarray(raw).view(np.uint8).reshape(-1, kb, bb)[: nrd * NCOL * NROW]
+    pad = np.zeros((nrd * NCOL * NROW - raw.shape[0], kb, bb), np.uint8)
+    rb = np.concatenate([raw, pad]).reshape(nrd, NCOL, 2, 2, kb, bb)
     return np.ascontiguousarray(rb.transpose(1, 2, 0, 4, 3, 5))
 
 
@@ -177,9 +187,9 @@ def unpack_logits(y, vocab, rows=1):
     return y[0] if rows == 1 else y
 
 
-def compile_lm_head(d, vocab, rows=1, eps=1e-6):
+def compile_lm_head(d, vocab, rows=1, eps=1e-6, block=q8):
     # x is queued ahead of the weights on the shim channel they share
     be = XRTBackend(
         instance_name="lm_head", output_format="elf", allow_deadlock_prone_routing=True
     )
-    return be.compile(build_module(d, vocab, rows, eps))
+    return be.compile(build_module(d, vocab, rows, eps, block))

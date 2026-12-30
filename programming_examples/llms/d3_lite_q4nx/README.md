@@ -23,36 +23,28 @@ The engine, runtime, gate, reference, timing and request set are shared with
 [`d3_edge`](../d3_edge), whose README describes the mapping in full; this
 directory holds the d3-lite device, its Makefile and tests.
 
-## Architecture
+## Run
 
-| | |
-| --- | --- |
-| Layers | 24: Gated DeltaNet, with gated full attention every 4th layer |
-| d_model / head_dim / MLP | 1024 / 256 / 3584 |
-| Attention | 8 query / 2 KV heads, q/k RMSNorm, partial RoPE 64/256, output gate; **noncausal** |
-| Gated DeltaNet | 16 heads, conv1d 4 taps, delta rule on an FP32 state; causal |
-| Output | final RMSNorm of the last row, FP32 readout [255, 1024], softmax over the question's options |
+Prerequisites:
 
-## Weights
+- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie >= 22) install
+- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
+  cache
+- `pip install -r requirements.txt`
 
-The bundle has the layout of FastFlowLM's Qwen3.5-0.8B `flm_q4k_high_precision`
-bundle, so it is read with [`q35_weights.py`](../qwen35_0_8b_q4nx/q35_weights.py):
-Q4K projections on the GEMM's affine int4 grid (scale bf16(d·sc), min
-bf16(dmin·m)), the Q8 beta / alpha projections as two Q4 halves along K
-against `[x | x]`, the embedding from the tied Q8 lm_head. The tokenizer,
-`decision_config.json`, `readout.safetensors` and `d3_runtime.py` come from
-`vllm-sr/d3-lite` (the same files as in FastFlowLM's package).
+```bash
+make compile                  # the prefill device (13 ops)
+make run                      # a System One example
+make verify                   # the CI gate: make reference if needed, then make gate
+make reference                # CPU reference of the gate's request set
+```
 
-## Placement
+Builds go to `BUILD` (default `./build`), outputs to `OUT` (default `./out`).
+`MODEL_SOURCE` may name a local `model.q4nx` or a directory holding it (sha256
+checked). NPU runs should be serialized, e.g.
+`flock /tmp/mlir-air-npu.lock make ...`.
 
-As [d3-edge](../d3_edge/README.md#placement): every projection GEMM (BFP16
-compute on the Q4 weights) and the noncausal softmax attention on one
-fused_prefill device, one hardware context per forward pass; tokenization,
-embedding, the row ops, the Gated DeltaNet and the FP32 readout on the host.
-d3-lite also runs the beta / alpha GEMM on the device, which d3-edge folds
-into its DeltaNet input projection.
-
-## Correctness
+## Verification
 
 d3 has no LM head and no causal-LM reference, so the repository's
 `llms/verify` top-5 next-token check does not apply. **`make verify` runs the
@@ -68,54 +60,9 @@ rounded to the bf16 parameters) and the embedding taken from the bundle's Q8
 lm_head; norms, conv, dt_bias, A_log and the readout are the upstream ones.
 It therefore checks the NPU path against the weights it runs.
 
-| | Gate | Answers agree | max \|Δp\| |
-|---|---|---|---|
-| NPU vs the Q4K reference | PASS 67/67 | 67/67 | 0.075 |
-
-For information: the Q4K reference itself agrees with upstream BF16 d3-lite on
-59 of the 67 answers, the effect of the quantization (FastFlowLM reports 90.6%
-top-1 agreement with BF16 over 7,226 questions).
-
-## Results
-
-NPU2 (Ryzen AI MAX+ 395), MLIR-AIR built from this tree's base, Peano
-(llvm-aie) 22.0.0.2026102001, mlir-aie 1.4.5.dev83, XRT 2.21.0, 2026-11-02.
-`make bench`: one `route` question grown to exactly P tokens; the time from
-the token ids on the host to the option probabilities on the host; at least
-5 s of warm-up, then at least 3 runs and 10 s measured; medians.
-
-| ms | P = 512 | 1024 | 2048 | 4096 |
-|---|---|---|---|---|
-| d3-lite | 89.4 | 165.4 | 340.2 | 775.8 |
-| FastFlowLM 1.0.11 `d3:lite` | 182.5 | 376.9 | 750.0 | 1596.8 |
-
-FastFlowLM 1.0.11 ran on the same weights and prompts (`flm serve --decision
-d3:lite`, client wall time per `/v1/systemone` request over one persistent
-connection; it reported P input tokens for every P), in the same session.
-
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie >= 22) install
-- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
-  cache
-- `pip install -r requirements.txt`
-
-## Build and run
-
-```bash
-make compile                  # the prefill device (13 ops)
-make run                      # a System One example
-make verify                   # the CI gate: make reference if needed, then make gate
-make reference                # CPU reference of the gate's request set (a few minutes)
-make bench                    # single-question latency at P = 512 ... 4096
-```
-
-Builds go to `BUILD` (default `./build`), outputs to `OUT` (default `./out`).
-`MODEL_SOURCE` may name a local `model.q4nx` or a directory holding it (sha256
-checked). NPU runs should be serialized, e.g.
-`flock /tmp/mlir-air-npu.lock make ...`.
-
-## Tests
+The Q4K reference itself agrees with upstream BF16 d3-lite on 59 of the 67
+answers, the effect of the quantization (FastFlowLM reports 90.6% top-1
+agreement with BF16 over 7,226 questions).
 
 | lit | What it checks |
 | --- | --- |
@@ -123,7 +70,51 @@ checked). NPU runs should be serialized, e.g.
 | `run_npu2_verify.lit` | `make verify` (PASS 67/67) |
 | `run_npu2_prefill_sweep.lit` | decision latency at P = 512 ... 4096 for the nightly prefill table (`make profile-fused-prefill`, through `bench/sweep_prefill.py --fused`); latency only |
 
-## Files
+## Performance
+
+Decision latency is in the prefill table of the nightly page:
+[prefill latency](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+d3 has no decode; its TTFT column is the latency of one decision.
+
+```bash
+make bench                    # single-question latency at P = 512 ... 4096
+make profile-fused-prefill    # the same at FUSED_LENGTHS, as the nightly sweep runs it
+```
+
+`make bench` times as in [d3-edge](../d3_edge/README.md#performance).
+
+## Model config
+
+| | |
+| --- | --- |
+| Layers | 24: Gated DeltaNet, with gated full attention every 4th layer |
+| d_model / head_dim / MLP | 1024 / 256 / 3584 |
+| Attention | 8 query / 2 KV heads, q/k RMSNorm, partial RoPE 64/256, output gate; **noncausal** |
+| Gated DeltaNet | 16 heads, conv1d 4 taps, delta rule on an FP32 state; causal |
+| Output | final RMSNorm of the last row, FP32 readout [255, 1024], softmax over the question's options |
+
+## Design
+
+### Weights
+
+The bundle has the layout of FastFlowLM's Qwen3.5-0.8B `flm_q4k_high_precision`
+bundle, so it is read with [`q35_weights.py`](../qwen35_0_8b_q4nx/q35_weights.py):
+Q4K projections on the GEMM's affine int4 grid (scale bf16(d·sc), min
+bf16(dmin·m)), the Q8 beta / alpha projections as two Q4 halves along K
+against `[x | x]`, the embedding from the tied Q8 lm_head. The tokenizer,
+`decision_config.json`, `readout.safetensors` and `d3_runtime.py` come from
+`vllm-sr/d3-lite` (the same files as in FastFlowLM's package).
+
+### Placement
+
+As [d3-edge](../d3_edge/README.md#placement): every projection GEMM (BFP16
+compute on the Q4 weights) and the noncausal softmax attention on one
+fused_prefill device, one hardware context per forward pass; tokenization,
+embedding, the row ops, the Gated DeltaNet and the FP32 readout on the host.
+d3-lite also runs the beta / alpha GEMM on the device, which d3-edge folds
+into its DeltaNet input projection.
+
+### Files
 
 | File | Purpose |
 | --- | --- |

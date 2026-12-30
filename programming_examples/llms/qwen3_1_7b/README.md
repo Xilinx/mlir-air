@@ -7,25 +7,9 @@ infrastructure (`../shared/`, `../verify/`) and the `../qwen3_0_6b/` sibling
 (identical Qwen3 topology); the only deltas are size (emb_dim=2048,
 hidden_dim=6144) and a **square** O-projection (q_dim=emb_dim=2048).
 
-## Performance
+## Run
 
-Measured on NPU2 (AIE2P). Decode: `make profile N_TOKENS=32`, 2026-06-28. Prefill: `make profile-prefill`, the
-warm median from token IDs to the first token, 2026-12-25.
-
-| Phase | Measured | Notes |
-|-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **~0.34 s** (`make profile-prefill`) | each layer one bfp16 kernel (QK-norm included) |
-| Decode / TPOT (steady-state) | **7.4 tok/s** | 28 layers, NPU-compute-bound; only cheap single-token glue stays on host |
-
-## Model Config
-
-28 layers, emb_dim=2048, n_heads=16, head_dim=128, n_kv_heads=8 (GQA group=2),
-q_dim=2048 (**square O**, q_dim==emb_dim), kv_dim=1024, hidden_dim=6144,
-vocab_size=151936, BF16, rope_theta=1000000, eps=1e-6, tied embeddings
-(lm_head = embed_tokens), **per-head QK-norm** (RMSNorm over head_dim before
-RoPE — the key Qwen3 delta vs Llama).
-
-## Prerequisites
+### Prerequisites
 
 1. **MLIR-AIR base environment** — AMD NPU2 hardware, Peano compiler, the
    project's standard env: `source utils/env_setup.sh ...`
@@ -42,7 +26,7 @@ RoPE — the key Qwen3 delta vs Llama).
    - Weights are auto-downloaded on the first `make run` and cached under
      `~/.cache/huggingface/hub/`.
 
-## Quick Start
+### Commands
 
 ```bash
 # One-time: compile all kernels (cached to disk)
@@ -69,9 +53,30 @@ make diagnosis
 
 `make verify` is the PASS/FAIL gate: it greedily decodes 32 tokens on the NPU
 and on HF transformers (bf16) for each prompt and checks that every NPU token is
-in HF's top-5 set at that position. Current status: **PASS, exit 0, 2/2 prompts**.
+in HF's top-5 set at that position.
 
-## Key Files
+## Performance
+
+This model is not on the nightly page. To measure locally, `make
+profile-prefill` times a warm prefill and `make profile-decode` times decode
+at each `CONTEXTS` depth; `make profile` prints a per-kernel breakdown of one
+run.
+
+## Model config
+
+28 layers, emb_dim=2048, n_heads=16, head_dim=128, n_kv_heads=8 (GQA group=2),
+q_dim=2048 (**square O**, q_dim==emb_dim), kv_dim=1024, hidden_dim=6144,
+vocab_size=151936, BF16, rope_theta=1000000, eps=1e-6, tied embeddings
+(lm_head = embed_tokens), **per-head QK-norm** (RMSNorm over head_dim before
+RoPE — the key Qwen3 delta vs Llama).
+
+## Design
+
+Prefill runs each layer as one bfp16 kernel (QK-norm included). Decode runs
+every layer on the NPU; only single-token glue stays on the host.
+[ARCHITECTURE.md](ARCHITECTURE.md) has the per-layer kernel sequence.
+
+### Key files
 
 | File | Purpose |
 |------|---------|

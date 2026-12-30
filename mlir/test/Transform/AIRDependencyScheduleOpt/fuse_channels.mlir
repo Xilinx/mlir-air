@@ -961,11 +961,13 @@ module {
 // CHECK: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
 // CHECK-NEXT: air.channel.get{{.*}}@channel_5{{.*}} : (memref<1x2x128x16xi8, 1 : i32>)
 // CHECK-NEXT: scf.yield
+// The host sends on the merged channel in the order the segment takes its
+// transfers: B's buffer and then A's, each time.
 // AGGRESSIVE: air.launch
-// AGGRESSIVE: air.channel.put{{.*}}@channel_5{{.*}} : (memref<512x256xi8>)
 // AGGRESSIVE: air.channel.put{{.*}}@channel_5{{.*}} : (memref<256x32xi8>)
 // AGGRESSIVE: air.channel.put{{.*}}@channel_5{{.*}} : (memref<512x256xi8>)
 // AGGRESSIVE: air.channel.put{{.*}}@channel_5{{.*}} : (memref<256x32xi8>)
+// AGGRESSIVE: air.channel.put{{.*}}@channel_5{{.*}} : (memref<512x256xi8>)
 // AGGRESSIVE: air.segment @segment_0
 // AGGRESSIVE: scf.for %{{.*}} = %c0{{.*}} to %c2{{.*}} step %c1{{.*}}
 // AGGRESSIVE-NEXT: %[[TOK0:.*]] = air.channel.get{{.*}}@channel_5{{.*}} : (memref<1x2x128x16xi8, 1 : i32>)

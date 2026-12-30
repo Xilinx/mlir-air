@@ -8,25 +8,9 @@ exemplar; the Qwen2.5-specific deltas (QKV bias instead of QK-norm, non-aligned
 dims 896/4864/128, head_dim=64, eps=1e-6, vocab=151936) are handled in the
 prefill / decode block runners and fused onto the NPU.
 
-## Performance
+## Run
 
-Measured on NPU2 (AIE2P). Decode: `make profile N_TOKENS=32`, 2026-06-28. Prefill: `make profile-prefill`, the
-warm median from token IDs to the first token, 2026-12-26.
-
-| Phase | Measured | Notes |
-|-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **~0.15 s** (`make profile-prefill`) | each layer one bfp16 kernel (QKV bias included); GQA 7 runs as GQA 4 over zero-padded q heads |
-| Decode / TPOT (steady-state) | **11.9 tok/s** | 24 layers, NPU-compute-bound; only cheap single-token glue stays on host |
-
-## Model Config
-
-24 layers, emb_dim=896, n_heads=14, head_dim=64, n_kv_heads=2 (GQA group=7),
-q_dim=896, kv_dim=128, hidden_dim=4864, vocab_size=151936, BF16,
-rope_theta=1000000, eps=1e-6, tied embeddings (lm_head = embed_tokens),
-**QKV bias** (q/k/v projection bias — the key Qwen2.5 delta vs Llama/Qwen3;
-there is NO QK-norm).
-
-## Prerequisites
+### Prerequisites
 
 1. **MLIR-AIR base environment** — AMD NPU2 hardware, Peano compiler, the
    project's standard env: `source utils/env_setup.sh ...`
@@ -43,7 +27,7 @@ there is NO QK-norm).
    - Weights are auto-downloaded on the first `make run` and cached under
      `~/.cache/huggingface/hub/`.
 
-## Quick Start
+### Commands
 
 ```bash
 # One-time: compile all kernels (cached to disk)
@@ -70,9 +54,31 @@ make diagnosis
 
 `make verify` is the PASS/FAIL gate: it greedily decodes 32 tokens on the NPU
 and on HF transformers (bf16) for each prompt and checks that every NPU token is
-in HF's top-5 set at that position. Current status: **PASS, exit 0, 2/2 prompts**.
+in HF's top-5 set at that position.
 
-## Key Files
+## Performance
+
+This model is not on the nightly page. To measure locally, `make
+profile-prefill` times a warm prefill and `make profile-decode` times decode
+at each `CONTEXTS` depth; `make profile` prints a per-kernel breakdown of one
+run.
+
+## Model config
+
+24 layers, emb_dim=896, n_heads=14, head_dim=64, n_kv_heads=2 (GQA group=7),
+q_dim=896, kv_dim=128, hidden_dim=4864, vocab_size=151936, BF16,
+rope_theta=1000000, eps=1e-6, tied embeddings (lm_head = embed_tokens),
+**QKV bias** (q/k/v projection bias — the key Qwen2.5 delta vs Llama/Qwen3;
+there is NO QK-norm).
+
+## Design
+
+Prefill runs each layer as one bfp16 kernel (QKV bias included); the GQA group
+of 7 runs as GQA 4 over zero-padded q heads. Decode runs every layer on the NPU;
+only single-token glue stays on the host. [ARCHITECTURE.md](ARCHITECTURE.md) has
+the per-layer kernel sequence.
+
+### Key files
 
 | File | Purpose |
 |------|---------|
