@@ -83,9 +83,20 @@ def _fused_prefill_key(model):
     from .fused_prefill.models import MODELS
 
     here = Path(__file__).resolve().parent / "fused_prefill"
-    mm = here.parents[2] / "matrix_multiplication/bf16_in_fp32_out/mm_aie2p.cc"
+    ex = here.parents[2]
+    mm = ex / "matrix_multiplication/bf16_in_fp32_out/mm_aie2p.cc"
+    # the bfp16 layer kernel's and the run-time shape GEMM prefill's builders
+    # and kernel generators
+    deps = [
+        ex / "llms/shared/builders",
+        ex / "llms/shared/kernels_bfp16",
+        ex / "matrix_multiplication/bfp16_generated_asm",
+        ex / "matrix_multiplication/bfp16_runtime_shape",
+    ]
     h = hashlib.sha256(repr(MODELS[model]).encode())
-    for p in sorted(here.rglob("*")) + [mm]:
+    files = sorted(here.rglob("*")) + [mm]
+    files += [p for d in deps for p in sorted(d.rglob("*"))]
+    for p in files:
         if p.is_file() and p.suffix in (".py", ".cc", ".c", ".h"):
             h.update(str(p.relative_to(here.parents[2])).encode() + p.read_bytes())
     # The toolchain by identity, not location: an in-place rebuild or upgrade
