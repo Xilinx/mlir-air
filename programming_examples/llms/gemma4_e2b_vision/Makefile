@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # Gemma4 image + text on NPU2. The vision tower lives here; the text model is
-# ../gemma4_$(VARIANT)_q4nx, whose fused prefill and fused decode this example
-# drives (`make compile` builds both there). ../gemma4_e4b_vision includes this
+# ../gemma4_$(VARIANT)_q4nx, whose prefill and decode this example drives
+# (`make compile` builds both there). ../gemma4_e4b_vision includes this
 # file with VARIANT=e4b.
 
 # This file's directory, also when another Makefile includes it.
@@ -46,7 +46,7 @@ IMAGE_BUDGETS ?= 70,140,280,560,1120
 
 help:
 	@echo "Gemma4-$(VARIANT) vision (NPU2)"
-	@echo "  make compile       Text model's fused prefill + decode (../gemma4_$(VARIANT)_q4nx)"
+	@echo "  make compile       Build the text model's prefill and decode (../gemma4_$(VARIANT)_q4nx)"
 	@echo "  make reference     NumPy tower vs HF (no NPU)"
 	@echo "  make vision        NPU tower vs HF (cosine >= $(TOWER_COS))"
 	@echo "  make diagnosis     NPU tower, per-layer cosine vs the numpy tower"

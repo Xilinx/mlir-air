@@ -1,30 +1,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Qwen2.5-7B Q4NX end-to-end decode on NPU2 (MLIR-AIR), FLM-faithful.
+# Qwen2.5-7B Q4NX prefill + decode on NPU2 (MLIR-AIR). See README.md.
 #
-# Same driver contract as the other llms/ examples (run/profile/ask drive the inference
-# driver; compile/compile-decode are weight-free builds).
-#
-# ONE dispatch = 28 decoder layers + the untied LM head, reading and appending a shared per-layer
-# KV cache. Drives the shared fused_decode engine (DECODE_MODEL=qwen2.5-7b): 2-norm pre-norm,
-# single-theta RoPE with a q/k/v projection bias, SwiGLU, DH=128 GQA7 attention.
-#
-# The weights are split over several BOs (DECODE_WGROUP below): 28 layers is 3.80 GiB and
-# the lm-head adds 0.32 GiB, and a shim BD's byte offset is a uint32, so one BO only
-# reaches 4 GiB.
-#
-# The KV seed + first token come from the NPU prefill: the fused prefill device
-# (compile-fused-prefill, shared/fused_prefill) by default, the per-op prefill
-# with FUSED_PREFILL_DIR= (built by compile-prefill). The fused per-token decode
-# then generates, on the full ELF by default or the xclbin with DECODE_ELF=0.
+# compile and compile-decode are weight-free builds. The decode runs on the
+# shared fused_decode engine with DECODE_MODEL=qwen2.5-7b; the prefill on
+# shared/fused_prefill.
 #
 # Python deps beyond the mlir-air base environment: see requirements.txt.
-#
-# Quick start:
-#   make compile LBUILD=16          Build the fused prefill + a small Qwen2.5-7B decode (Paris gate)
-#   make gen                        Run the Paris gate (first token 12095 " Paris")
-#   make compile                    Build the fused prefill + the production decode (ATTN_MAXL=2048)
 
 srcdir     := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 DEC        := $(srcdir)/../../fused_decode
@@ -50,7 +33,7 @@ DECODE_ENV := DECODE_MODEL=qwen2.5-7b UNIFIED=1 LM_HEAD=0 NLAYERS=1 DECODE_GOLDE
 LBUILD ?= 2048
 LREF   := $(shell echo $$(($(LBUILD) - 1)))
 
-# Shared driver contract (same variable names as the other llms/ examples).
+# Driver options.
 # NTOK is kept as a back-compat alias for N_TOKENS.
 NTOK     ?=
 N_TOKENS ?= $(if $(NTOK),$(NTOK),64)
@@ -63,8 +46,8 @@ PROMPT_ARG := $(if $(PROMPT),--prompt "$(PROMPT)",)
 PROFILE_PROMPT := $(if $(PROMPT),$(PROMPT),What is the capital of France?)
 
 # Weight source, read by the driver as Q4NX_MODEL_SOURCE. Default: the upstream
-# bf16 checkpoint, quantized onto the Q4NX grid on load (FastFlowLM publishes no
-# Qwen2.5-7B bundle). A local dir/file holding a model.q4nx is also accepted.
+# bf16 checkpoint, quantized onto the Q4NX grid on load. A local dir/file holding
+# a model.q4nx is also accepted.
 MODEL_SOURCE ?= Qwen/Qwen2.5-7B-Instruct
 export Q4NX_MODEL_SOURCE := $(MODEL_SOURCE)
 
@@ -81,21 +64,21 @@ help:
 	@echo " QWEN2.5-7B Q4NX decode on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
-	@echo "  make compile LBUILD=16   Fused prefill + small decode (Paris gate)"
-	@echo "  make compile             Fused prefill + decode at ATTN_MAXL=2048 (weight-free)"
-	@echo "  make compile-fused-prefill  Fused prefill only (weight-free)"
-	@echo "  make compile-prefill     Per-op prefill ELFs (FUSED_PREFILL_DIR=; weight-free)"
-	@echo "  make compile-decode      Decode only: full ELF + xclbin templates (weight-free)"
-	@echo "  make run                 Decode 'The capital of France is' -> Paris gate"
+	@echo "  make compile             Build the prefill and the decode (weight-free)"
+	@echo "  make compile-fused-prefill  Build the fused prefill (weight-free)"
+	@echo "  make compile-prefill     Build the per-op prefill ELFs (weight-free)"
+	@echo "  make compile-decode      Build the decode (weight-free)"
+	@echo "  make run                 Run inference on 'The capital of France is' (Paris check)"
 	@echo "  make ask PROMPT=\"...\"    Single Q&A turn"
 	@echo "  make chat                Interactive chat REPL (streaming output)"
 	@echo "  make verify              Top-k token-set gate vs HF bf16 (2 prompts x 32 tokens, k=5)"
 	@echo "  make verify-full         Same over every prompt in the shared prompt file"
 	@echo "  make accuracy         Teacher-forced PPL + KL divergence vs the HF reference on wikitext-2 (see verify/accuracy.mk)"
-	@echo "  make verify-paris        Per-op prefill only: first-token weight-integrity gate"
+	@echo "  make verify-paris        Per-op prefill only: first-token check"
 	@echo "  make diagnosis           Single-prompt lens through the shared runner (informational)"
 	@echo "  make profile             TTFT + decode throughput over N_TOKENS tokens"
-	@echo "  make profile-prefill     Warm per-op prefill TTFT at CTX (fused: profile-fused-prefill)"
+	@echo "  make profile-prefill     Per-op prefill TTFT at CTX"
+	@echo "  make profile-fused-prefill  Fused prefill time over FUSED_LENGTHS"
 	@echo "  make clean               Remove build artifacts, caches, decode artifacts"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
@@ -103,14 +86,11 @@ help:
 	@echo "  N_TOKENS=64              Tokens generated by 'make profile' / 'make ask'"
 	@echo "  PROMPT=\"...\"             Prompt for 'make run' / 'make ask'"
 	@echo "  CTX=2048                 Per-op prefill context length (padded)"
-	@echo "  FUSED_PREFILL_DIR=       Empty: the per-op prefill instead of the fused one"
-	@echo "  DECODE_ELF=0             The xclbin decode (host-patched insts) instead of the full ELF"
 	@echo "  MODEL_SOURCE=<repo|dir>  weight source (default Qwen/Qwen2.5-7B-Instruct)"
 
-## Build the Qwen2.5-7B decode, weight-free: this recipe builds the xclbin path
-## (DECODE_ELF=0), two same-ATTN_MAXL templates (decode_L$(LBUILD) +
-## decode_L$(LREF)) into this dir; compile-decode-elf, a prerequisite added
-## below, builds the full ELF, the default decode.
+## Build the Qwen2.5-7B decode, weight-free: the xclbin templates
+## (decode_L$(LBUILD) + decode_L$(LREF)) here, and the full ELF through
+## compile-decode-elf below.
 ##
 ## The template build skips when both templates are already present, matching
 ## fused_decode's compile-decode. The guard is keyed on the LBUILD-encoded
@@ -156,9 +136,8 @@ _compile_decode_build:
 	  else echo "decode_L$(LREF) FAILED (see /tmp/q7b_decode_L$(LREF).log)"; tail -30 /tmp/q7b_decode_L$(LREF).log; exit 1; fi
 	@echo "Qwen2.5-7B decode build complete: decode_L$(LBUILD) + decode_L$(LREF) templates."
 
-## The per-op prefill (FUSED_PREFILL_DIR=).
-## Build/cache the 8 prefill ELFs (rms_qkv_qknorm_rope + flash_attn + o_res_norm +
-## gate + up + swiglu + down_add + lm_head_gemv). Weight-free build, no NPU dispatch.
+## The per-op prefill.
+## Build/cache its ELFs. Weight-free build, no NPU dispatch.
 compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && python3 $(PREFILL_DRIVER) --compile-only
@@ -168,12 +147,11 @@ prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && python3 $(PREFILL_DRIVER)
 
-## Build everything the end-to-end chatbot needs: the fused prefill and the
-## decode (full ELF + xclbin templates). run, verify and profile prefill on the
-## fused prefill when it is built, and on the per-op prefill otherwise.
+## Build the prefill and the decode. The per-op prefill ELFs are
+## `compile-prefill`.
 compile: compile-fused-prefill compile-decode
 
-## Run inference (NPU prefill + fused NPU decode). With no PROMPT this is the
+## Run inference. With no PROMPT this is the
 ## canonical Paris gate: PASS iff the first token is 12095 (" Paris").
 run:
 	@cd $(srcdir) && python3 qwen25_7b_q4nx_inference.py --n-tokens 9 $(PROMPT_ARG)
@@ -183,18 +161,16 @@ ask:
 	@cd $(srcdir) && python3 qwen25_7b_q4nx_inference.py \
 		--n-tokens $(N_TOKENS) $(PROMPT_ARG)
 
-## Interactive chat REPL (streaming). The prefill engine and the decoder are
-## loaded once and held across turns, so only the first turn pays the model load.
+## Interactive chat REPL (streaming). The model is loaded once for the session.
 chat:
 	@cd $(srcdir) && python3 qwen25_7b_q4nx_inference.py \
 		--interactive --n-tokens $(N_TOKENS)
 
 ## Top-k token-set inclusion gate (NPU q4nx vs HF bf16, 2 prompts x 32 tokens,
-## k=5) -- the same gate, through the same shared verify/ subsystem, as the other
-## quantized examples.
+## k=5), through the shared verify/ subsystem.
 ##
 ## REFERENCE. The NPU side quantizes `Qwen/Qwen2.5-7B-Instruct` onto the Q4NX
-## grid at load (FastFlowLM publishes no Qwen2.5-7B bundle), so the bf16
+## grid at load, so the bf16
 ## reference is that same checkpoint and both MODEL_CHOICE keys map to it -- a base-model
 ## reference would disagree with the instruct weights it is checking. It is
 ## ungated and loads directly with AutoModelForCausalLM. NOT the -1M variant:
@@ -213,9 +189,7 @@ verify-full:
 verify-paris: prefill
 
 ## Diagnosis lens (single prompt through the shared runner, informational).
-## The Q4NX prefill does not expose per-layer ffn_out and the decode runs all 28
-## layers in one dispatch, so this reports the token-level view, not per-layer
-## cosines.
+## Reports the token-level view, not per-layer cosines.
 ##
 ## Its own prompt variable: PROMPT is empty by default (that is what selects the
 ## canonical Paris prompt for `make run`), and an empty --prompt is not a prompt.
@@ -250,9 +224,7 @@ clean:
 	       $(srcdir)/_q4nx_* 2>/dev/null || true
 	@echo "Qwen2.5-7B decode templates and build dirs removed."
 
-## Full-ELF decode, the default: one artifact for every context length up to
-## LBUILD. The host passes L each token through the mlir-aie scratchpad instead
-## of patching an instruction stream, so there are no templates to calibrate.
+## Full-ELF decode: one artifact for every context length up to LBUILD.
 DECODE_ELF_STAMP := $(srcdir)/.decode_elf_flags
 DECODE_ELF_FLAGS = $(DECODE_FLAGS) ELF_LBUILD=$(LBUILD) ELF_RT_READBACK=1 ELF_ARGS=1
 

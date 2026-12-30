@@ -3,31 +3,24 @@
 #
 # Gemma4-E2B (text) Q4NX on NPU2 (MLIR-AIR).
 #
-# Both halves run on the NPU: `make fused-prefill` (the default fused prefill)
-# and `make prefill` (the per-op prefill) gate the prefill against the CPU
-# reference, `make run` generates token by token through the fused decode and
-# gates the greedy continuation.
+# Prefill and decode on the NPU. `make run` generates and gates the greedy
+# continuation; `make verify` scores the decoder layer per class on device.
 #
-# TWO DECODE BUILDS, and they are not interchangeable. `compile-decode` builds
-# the layer GATE's -- ONE decoder layer, left in the engine directory, which
-# `layer-gate` scores per class against numpy. `compile-decode-elf` builds the
-# TOKEN driver's -- all 35 layers, one full ELF left here as decode_scratchpad.*
-# (`compile-decode-full` builds its xclbin templates, for DECODE_ELF=0).
+# Two decode builds, not interchangeable: `compile-decode` builds the layer
+# gate's one-layer template in the engine directory; `compile-decode-elf` and
+# `compile-decode-full` build the token driver's full 35-layer decode here.
 # Pointing the driver at the gate's template does not fail; it dispatches a
 # 1/35-scale model.
 #
-# The device path is the fused_decode_ple engine (../../fused_decode_ple), a
-# fork of fused_decode carrying the per-layer-embedding branch this model needs.
-# Two things make Gemma4 need its own engine: PLE, and a per-layer class map
-# (sliding vs full attention, own vs shared KV, 6144 vs 12288 FFN).
+# The decode engine is ../../fused_decode_ple (PLE and the per-layer class map).
 #
 # Python deps beyond the mlir-air base environment: see requirements.txt.
 #
 # Quick start:
-#   make compile          Fused prefill, decode ELF, layer-gate template, per-op prefill ELFs
+#   make compile          Build the prefill and decode
 #   make run              Generate on device; gated on the Paris continuation
-#   make prefill          Per-op prefill on device, gated vs the CPU reference
-#   make layer-gate       Score each layer class on device against numpy
+#   make fused-prefill    Fused prefill on device, gated vs the CPU reference
+#   make verify           Score each layer class on device against numpy
 #   make check            CPU-only gate vs FLM's goldens (needs an FLM tree)
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
@@ -38,9 +31,8 @@ FUSED          := $(srcdir)/fused_prefill
 INFER_DRIVER   := $(srcdir)/gemma4_e2b_q4nx_inference.py
 BUILD_DIR := build_peano
 
-# Padded per-op prefill length. Every per-op prefill ELF is built FOR this
-# length, so changing it is a rebuild, not a runtime knob. Only 2048 has been
-# run on this prefill; the prefill sweep times the fused prefill.
+# Padded per-op prefill length. Every per-op prefill ELF is built for this
+# length, so changing it is a rebuild, not a runtime knob.
 CTX ?= 2048
 export Q4NX_SEQ_LEN := $(CTX)
 
@@ -61,7 +53,7 @@ FUSED_PREFILL_DIR ?= $(FUSED_DIR)
 export FUSED_PREFILL_DIR
 
 # Weight source: HF repo id (model.q4nx bundle) or a local dir/file. Read by the
-# drivers as Q4NX_MODEL_SOURCE, exactly as in the other q4nx examples.
+# drivers as Q4NX_MODEL_SOURCE.
 MODEL_SOURCE ?= FastFlowLM/Gemma4-E2B-IT-NPU2
 export Q4NX_MODEL_SOURCE := $(MODEL_SOURCE)
 
@@ -106,11 +98,8 @@ SWEEP_KV_SRC = $(shell cd $(srcdir) && $(PYTHON) -c "import gemma4_e2b_q4nx_weig
 RUN_LBUILD ?= 128
 
 LAYERS ?= 35
-# Per-layer cosine floor for the CPU gate. NOT 0.99: layer 0 inherits the int8
-# embedding table's error (input_embedding cos 0.9969) and lands at 0.986, so
-# 0.99 makes the gate fail on a correct tree. 0.98 still catches anything real --
-# the per-layer embedding bug put layer 8 at 0.79, and a doubled embedding scale
-# put layer 2 at 0.32.
+# Per-layer cosine floor for the CPU gate. Not 0.99: layer 0 inherits the int8
+# embedding table's error and lands just under it on a correct tree.
 TOL    ?= 0.98
 # Logit-cosine floor for the on-device prefill gate (`make prefill`).
 PREFILL_TOL ?= 0.99
@@ -148,24 +137,24 @@ MAX_PROMPTS    ?= 2
 
 help:
 	@echo "============================================================"
-	@echo " GEMMA4-E2B Q4NX on NPU2 (MLIR-AIR) -- prefill + fused decode"
+	@echo " GEMMA4-E2B Q4NX on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
 	@echo "On device:"
-	@echo "  make compile            Build everything the device path needs (prefill + decode)"
+	@echo "  make compile            Build the prefill and decode"
 	@echo "  make compile-decode     Build the LAYER GATE's decode template (1 layer, weight-free)"
 	@echo "  make compile-decode-elf  Build the TOKEN DRIVER's decode, one full ELF (35 layers, weight-free)"
-	@echo "  make compile-decode-full The token driver's xclbin templates instead (run with DECODE_ELF=0)"
-	@echo "  make compile-prefill    Build the per-op prefill ELFs (weight-free; run with FUSED_PREFILL_DIR=)"
+	@echo "  make compile-decode-full Build the TOKEN DRIVER's decode as xclbin templates"
+	@echo "  make compile-prefill    Build the per-op prefill ELFs (weight-free)"
 	@echo "  make run                Generate on NPU; gate the Paris continuation + stop"
 	@echo "  make ask PROMPT=...     One Q&A turn ($(N_TOKENS) tokens)"
 	@echo "  make prefill            Per-op prefill on NPU; gate the logits vs the CPU reference"
 	@echo "  make verify-paris       Alias for 'prefill' (fast weight-integrity smoke)"
 	@echo "  make profile            TTFT + decode tok/s (the perf.json row)"
-	@echo "  make profile-prefill    Per-op prefill TTFT only, under the name the prefill sweep drives"
-	@echo "  make compile-fused-prefill  Build the one-device chunked prefill (fused_prefill/), the default prefill"
-	@echo "  make fused-prefill      Fused prefill, one chunk; gate the logits vs the CPU reference"
-	@echo "  make fused-prefill-long Fused prefill over three chunks of README text, same gate"
+	@echo "  make profile-prefill    Per-op prefill TTFT only (driven by the prefill sweep)"
+	@echo "  make compile-fused-prefill  Build the fused prefill (fused_prefill/)"
+	@echo "  make fused-prefill      Fused prefill on a short prompt; gate the logits vs the CPU reference"
+	@echo "  make fused-prefill-long Fused prefill over a longer README-text prompt, same gate"
 	@echo "  make fused-prefill-8k   Fused prefill over FUSED_LONG_TOKENS tokens, same gate"
 	@echo "  make profile-fused-prefill  Fused prefill time at each of FUSED_LENGTHS"
 	@echo "  make run-fused          'run' with the fused prefill build named explicitly"
@@ -194,8 +183,8 @@ help:
 	@echo "  TOL=$(TOL) LAYERS=$(LAYERS)      CPU gate floor / layer count"
 	@echo "  CTX=$(CTX)               Padded per-op prefill length (rebuilds the per-op prefill ELFs)"
 	@echo ""
-	@echo "'verify' is the LAYER gate, not the siblings' top-k check -- it needs no"
-	@echo "second checkpoint. The top-k check is 'verify-topk' / 'verify-full'."
+	@echo "'verify' is the LAYER gate and needs no second checkpoint. The top-k"
+	@echo "check is 'verify-topk' / 'verify-full'."
 
 ## Build the decode template this example dispatches. Weight-free (weights are
 ## runtime BOs), so no bundle is downloaded. Delegated to the engine that owns
@@ -210,8 +199,8 @@ compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(PREFILL_DRIVER) --compile-only
 
-## The FULL-DEPTH xclbin template pair the token driver uses with DECODE_ELF=0:
-## all 35 decoder layers, at RUN_LBUILD, under the KV sharing map (SWEEP_KV_SRC).
+## The token driver's decode as a full-depth xclbin template pair: all 35
+## decoder layers, at RUN_LBUILD, under the KV sharing map (SWEEP_KV_SRC).
 ## Distinct from `compile-decode`, which builds the layer GATE's template -- that
 ## one is a ONE-layer build left in the engine directory and cannot produce a
 ## token.
@@ -220,7 +209,6 @@ compile-decode-full:
 	  LBUILD=$(RUN_LBUILD) PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
 
 ## The token driver's decode as one full ELF serving every L up to RUN_LBUILD.
-## This is what the driver runs unless DECODE_ELF=0.
 compile-decode-elf:
 	@test -n "$(SWEEP_KV_SRC)" || { echo "cannot derive the KV sharing map from gemma4_e2b_q4nx_weights.kv_source_layer -- refusing to build an identity-mapped decode" >&2; exit 1; }
 	@$(MAKE) --no-print-directory -C $(DEC) compile-decode-elf LBUILD=$(RUN_LBUILD) \
@@ -228,8 +216,7 @@ compile-decode-elf:
 	@mv -f $(DEC)/decode_scratchpad.elf $(DEC)/decode_scratchpad.params.txt \
 	  $(DEC)/decode_scratchpad.args $(DEC)/decode_scratchpad.maxl $(srcdir)/
 
-## Prefill ELFs + decode, the same meaning `compile` has in the other q4nx
-## examples: the layer gate's template and the token driver's ELF.
+## The prefills, the layer gate's template and the token driver's decode.
 compile: compile-decode compile-decode-elf compile-prefill compile-fused-prefill
 
 ## Per-op prefill correctness gate. Runs the prompt through the per-op prefill and
@@ -240,8 +227,7 @@ prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(PREFILL_DRIVER) --gate --tol $(PREFILL_TOL)
 
-## The fused prefill: every op of a 128-token chunk on one configured device,
-## int4 weights dequantized on the cores (../shared/fused_prefill).
+## The fused prefill (fused_prefill/ on ../shared/fused_prefill).
 ## FUSED_MAX_LEN, when set, is the longest prompt the build takes.
 compile-fused-prefill:
 	$(PYTHON) $(FUSED)/build.py $(FUSED_DIR) -j $(FUSED_JOBS) \
@@ -267,7 +253,7 @@ FUSED_LENGTHS ?= 512,2048
 profile-fused-prefill:
 	$(PYTHON) $(FUSED)/bench.py $(FUSED_DIR) --lengths $(FUSED_LENGTHS)
 
-## NPU prefill + fused NPU decode. With no PROMPT this is the canonical Paris
+## NPU prefill + NPU decode. With no PROMPT this is the canonical Paris
 ## gate: the first token must be 9079 (" Paris") and the continuation must match
 ## the recorded greedy run, which is the half a first-token check cannot see.
 run:
@@ -286,10 +272,10 @@ ask:
 ## no decode template needed.
 verify-paris: prefill
 
-## The perf.json row the nightly LLM benchmark collects, under the name every
-## other q4nx example uses: TTFT + decode tok/s, end to end over N_TOKENS tokens.
+## The perf.json row the nightly LLM benchmark collects: TTFT + decode tok/s,
+## end to end over N_TOKENS tokens.
 ##
-## --ignore-eos, unlike the siblings: this model answers the Paris prompt in two
+## --ignore-eos: this model answers the Paris prompt in two
 ## tokens and stops, so a run that honours EOS reports a tok/s dominated by
 ## per-call setup instead of by decode. Latency only -- the text past the stop is
 ## not meaningful, and `make run` is what gates the text.
@@ -304,9 +290,8 @@ profile-prefill:
 	cd $(BUILD_DIR) && Q4NX_BENCH_L=$(CTX) $(PYTHON) $(PREFILL_DRIVER)
 
 ## The full-depth template PAIR the decode sweep dispatches, left in this
-## directory as decode_L<N>.{xclbin,insts.bin}. Named with a leading underscore
-## and shaped exactly like the other q4nx examples' because bench/sweep_decode.py
-## invokes it by that name and then looks for those files.
+## directory as decode_L<N>.{xclbin,insts.bin}. bench/sweep_decode.py invokes
+## it by this name and then looks for those files.
 ##
 ## Deliberately NOT idempotent, for the same reason the engine's compile-decode
 ## is not: the sweep rebuilds at a new ATTN_MAXL for every context, and a
@@ -361,7 +346,7 @@ _compile_decode_build:
 ## returns an untrustworthy answer, so validate_layer_npu.py refuses to score it
 ## and exits 2. That is "no signal, re-run" -- not "the layer is wrong" -- and
 ## the taint is not cleared inside the process (a fresh hw_context does not help
-## either), so the retry has to be a NEW process. Seen once in a full nightly.
+## either), so the retry has to be a NEW process.
 ##
 ## THE EXIT CODES ARE LOAD-BEARING: 0 pass, 2 inconclusive -> re-score, 1 FAIL ->
 ## stop at once. Retrying a 1 would mask a real numeric regression, which is the
@@ -420,14 +405,12 @@ layer-gate-shared:
 	  $(score_layer); \
 	done
 
-## The on-device correctness gate, under the name the other q4nx examples use.
-## Theirs is a top-k token-set check over a generated sequence and needs a
-## prefill engine; this one scores the decoder layer itself, per class. Both
-## halves, because either alone leaves three of the six classes unscored.
+## The on-device correctness gate: scores the decoder layer itself, per class.
+## Both halves, because either alone leaves some classes unscored.
 verify: layer-gate layer-gate-shared
 
 ## The shared top-k token-set inclusion gate (NPU q4nx vs HF bf16), through the
-## same verify/ subsystem as the other q4nx examples. Capped at MAX_PROMPTS;
+## shared verify/ subsystem. Capped at MAX_PROMPTS;
 ## `verify-full` is the whole prompt file.
 ##
 ## NOT wired into `verify`, and that is deliberate: `verify` is the target CI
