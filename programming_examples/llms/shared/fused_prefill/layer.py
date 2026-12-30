@@ -87,7 +87,59 @@ def _cwd(d):
         os.chdir(old)
 
 
-class LayerPrefill:
+class WrappedPrefill:
+    """A prefill on other kernels around pf, a loaded fused prefill, whose embedding and LM head stay in use (and
+    whose prefill a subclass falls back to): pf's KV interface on the subclass's kv, and its other attributes.
+    """
+
+    def __init__(self, pf):
+        self.pf = pf
+        self.kv = []
+        self.current_context_length = 0
+        self.last_path = None
+
+    def __getattr__(self, name):
+        return getattr(self.pf, name)
+
+    def fall_back(self, ids, logits_from):
+        """pf's prefill of ids."""
+        z = self.pf.prefill(ids, logits_from)
+        self.kv, self.current_context_length = self.pf.kv, len(ids)
+        self.last_path = getattr(self.pf, "last_path", None) or FUSED
+        return z
+
+    def logits(self, x, n, logits_from):
+        """pf.prefill's result from the last layer's rows x of an n-token prompt: the last token's logits, or with
+        logits_from those of every row from there on, through pf's head."""
+        rows = x[n - 1 : n] if logits_from is None else x[:n][logits_from:]
+        rows = np.asarray(rows, np.float32)
+        self.pf.resume()
+        z = np.concatenate(
+            [self.pf._logits(rows[r : r + D.M]) for r in range(0, len(rows), D.M)]
+        )
+        z = z / getattr(self.pf, "logit_scale", 1.0)
+        return z[0] if logits_from is None else z
+
+    kv_view = DensePrefill.kv_view
+    kv_stack = DensePrefill.kv_stack
+    get_k_cache = DensePrefill.get_k_cache
+    get_v_cache = DensePrefill.get_v_cache
+
+    def kv_bf16(self):
+        return tuple(
+            np.stack([np.concatenate(kv[i]) for kv in self.kv]) for i in range(2)
+        )
+
+    def get_current_context_length(self):
+        return self.current_context_length
+
+    def clear_context(self):
+        self.current_context_length = 0
+        self.kv = []
+        self.pf.clear_context()
+
+
+class LayerPrefill(WrappedPrefill):
     """pf's prefill (prefill, with logits_from too, and its KV) for prompts of at most BUCKETS[-1] tokens on the
     bfp16 layer kernel; everything else is pf's. last_path says what ran the last prefill.
     """
@@ -96,7 +148,7 @@ class LayerPrefill:
         from air_examples.llms.shared.infra.cache import KernelCache
         from llama32_1b_prefill import _bfp16_layer, _compile_bfp16_layer
 
-        self.pf = pf
+        super().__init__(pf)
         e = pf.desc
         self.fix, self.config = _fix(e), _config(pf)
         self.buckets = {}  # rows -> (kernel name, shapes)
@@ -137,12 +189,6 @@ class LayerPrefill:
             {}
         )  # layer -> {index: (shape, dtype)} of its args written to its device buffers
         self.args = {}  # (rows, layer) -> the kernel's args
-        self.kv = []
-        self.current_context_length = 0
-        self.last_path = None
-
-    def __getattr__(self, name):
-        return getattr(self.pf, name)
 
     def _layer(self, L):
         """Layer L's weights in bf16, x @ W orientation, multipliers folded in."""
@@ -232,9 +278,7 @@ class LayerPrefill:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.pf.max_len}")
         S = min((S for S in self.buckets if S >= n), default=None)
         if S is None:
-            z = self.pf.prefill(ids, logits_from)
-            self.kv, self.current_context_length, self.last_path = self.pf.kv, n, FUSED
-            return z
+            return self.fall_back(ids, logits_from)
         name, shapes = self.buckets[S]
         static = LB.STATIC | ({LB.PRM} if self.fix else set())
         x = np.zeros((S, self.desc.d), bfloat16)
@@ -262,32 +306,4 @@ class LayerPrefill:
             x = r[LB.OUT].reshape(S, self.desc.d)
         self.current_context_length = n
         self.last_path = f"bfp16 layer kernel, one per layer, {S} rows (fused prefill's embedding and LM head)"
-        if logits_from is None:
-            rows = x[n - 1 : n]
-        else:
-            rows = x[:n][logits_from:]
-        rows = np.asarray(rows, np.float32)
-        self.pf.resume()
-        z = np.concatenate(
-            [self.pf._logits(rows[r : r + D.M]) for r in range(0, len(rows), D.M)]
-        )
-        z = z / getattr(self.pf, "logit_scale", 1.0)
-        return z[0] if logits_from is None else z
-
-    kv_view = DensePrefill.kv_view
-    kv_stack = DensePrefill.kv_stack
-    get_k_cache = DensePrefill.get_k_cache
-    get_v_cache = DensePrefill.get_v_cache
-
-    def kv_bf16(self):
-        return tuple(
-            np.stack([np.concatenate(kv[i]) for kv in self.kv]) for i in range(2)
-        )
-
-    def get_current_context_length(self):
-        return self.current_context_length
-
-    def clear_context(self):
-        self.current_context_length = 0
-        self.kv = []
-        self.pf.clear_context()
+        return self.logits(x, n, logits_from)

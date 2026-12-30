@@ -83,9 +83,20 @@ def _fused_prefill_key(model):
     from .fused_prefill.models import MODELS
 
     here = Path(__file__).resolve().parent / "fused_prefill"
-    mm = here.parents[2] / "matrix_multiplication/bf16_in_fp32_out/mm_aie2p.cc"
+    ex = here.parents[2]
+    mm = ex / "matrix_multiplication/bf16_in_fp32_out/mm_aie2p.cc"
+    # the bfp16 layer kernel's and the run-time shape GEMM prefill's builders
+    # and kernel generators
+    deps = [
+        ex / "llms/shared/builders",
+        ex / "llms/shared/kernels_bfp16",
+        ex / "matrix_multiplication/bfp16_generated_asm",
+        ex / "matrix_multiplication/bfp16_runtime_shape",
+    ]
     h = hashlib.sha256(repr(MODELS[model]).encode())
-    for p in sorted(here.rglob("*")) + [mm]:
+    files = sorted(here.rglob("*")) + [mm]
+    files += [p for d in deps for p in sorted(d.rglob("*"))]
+    for p in files:
         if p.is_file() and p.suffix in (".py", ".cc", ".c", ".h"):
             h.update(str(p.relative_to(here.parents[2])).encode() + p.read_bytes())
     # The toolchain by identity, not location: an in-place rebuild or upgrade
@@ -221,7 +232,8 @@ class FusedPrefillSession:
                 "path": str(p.resolve()),
                 "sha256": file_hash(p),
             }
-            # with the bfp16 layer kernels prompts of up to 2048 tokens run on (fused_prefill/layer.py)
+            # with the bfp16 layer kernels prompts of up to 2048 tokens run on (fused_prefill/layer.py) and the run-time
+            # shape GEMM prefill's builds (fused_prefill/rt_dense.py)
             for pattern in (
                 "*.xclbin",
                 "*.txn.h",
@@ -230,17 +242,29 @@ class FusedPrefillSession:
                 "manifest.json",
                 "layer_bfp16/*.elf",
                 "layer_bfp16/manifest.json",
+                "rt/rt_dense.json",
+                "rt/*.so",
+                "rt/gemm/*.xclbin",
+                "rt/gemm/*.txn.h",
+                "rt/gemm/*.kernels.json",
+                "rt/fa/*.elf",
+                "rt/fa/*.kernel",
             )
             for p in sorted(directory.glob(pattern))
         }
 
     def prefill_cpu(self, fused_work):
-        """The prefill's host work: fused_work after the fused prefill; after the bfp16 layer kernel, the final
-        RMSNorm of the LM head's rows (the layers' own math runs on the NPU)."""
+        """The prefill's host work: fused_work after the fused prefill; after the run-time shape GEMM prefill, its
+        host steps; after the bfp16 layer kernel, the final RMSNorm of the LM head's rows (the layers' own math runs on
+        the NPU)."""
+        from .fused_prefill import rt_dense
         from .fused_prefill.layer import FUSED
 
-        if getattr(self.prefiller, "last_path", None) in (None, FUSED):
+        path = getattr(self.prefiller, "last_path", None)
+        if path in (None, FUSED):
             return fused_work
+        if path == rt_dense.PATH:
+            return rt_dense.HOST_WORK
         return ["prefill final RMSNorm of the LM head's rows"]
 
     def prefill_description(self):

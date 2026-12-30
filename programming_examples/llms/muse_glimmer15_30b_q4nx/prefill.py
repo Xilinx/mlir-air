@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Muse Glimmer 1.5 30B prefill on the run-time shape GEMM prefill
 (shared/fused_prefill/rt_prefill.py): this model's weights and norms, and its
-attention hooks (kernels/muse_host.c): the q | gate | k | v GEMM's K pieces
-summed, q / k norms and RoPE (none on a full layer) into the attention's
-packed operands (qkv_post_fa); the output gate on the attention's output
-into the o GEMM's A (fa_o_gate_pack).
+attention hooks: the q | gate | k | v GEMM's K pieces summed, q / k norms and
+RoPE (none on a full layer) into the attention's packed operands
+(qkv_post_fa); the output gate on the attention's output into the o GEMM's A
+(fa_o_pack).
 
 prefill(ids) keeps what the decode takes: each layer's K and V.
 """
@@ -42,7 +42,6 @@ DESC = MODELS["muse_glimmer15_30b_q4nx"]
 MAX_LEN = DESC.max_len
 HOST_THREADS = Q38.HOST_THREADS
 DQ = W.NQ * W.DH  # q's width (and the output gate's)
-_p, _i, _l, _f = ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_float
 
 
 class MusePrefill(RP.RtPrefill):
@@ -54,13 +53,7 @@ class MusePrefill(RP.RtPrefill):
     def __init__(self, build_dir, w, layers=None, threads=HOST_THREADS):
         torch.set_num_threads(threads)
         self.w = w
-        super().__init__(
-            build_dir, DESC, HERE / "kernels" / "muse_host.c", layers, threads
-        )
-        lib = self.lib
-        lib.qkv_post_fa.argtypes = [_p, _p, _i, _l] + [_i] * 7 + [_p, _p, _f]
-        lib.qkv_post_fa.argtypes += [_p, _p, _i, _f, _i, _p, _p, _p, _l, _p, _p]
-        lib.fa_o_gate_pack.argtypes = [_p] + [_i] * 5 + [_p] + [_i] * 4 + [_p]
+        super().__init__(build_dir, DESC, None, layers, threads)
         inv = 1.0 / W.THETA ** (np.arange(0, W.DH, 2) / W.DH)
         ang = np.arange(MAX_LEN)[:, None] * inv[None]
         self.cs = np.ascontiguousarray(np.cos(ang), np.float32)
@@ -123,11 +116,12 @@ class MusePrefill(RP.RtPrefill):
         fa = self.fa
         self.lib.qkv_post_fa(
             *self._srcs(cs), self.g.M, rc, r0, t, self.qg.shape[1], W.NQ, W.NKV,
-            2 * DQ, nm["qn"].ctypes.data, nm["kn"].ctypes.data, W.EPS,
+            DH, 2 * DQ, None, nm["qn"].ctypes.data, nm["kn"].ctypes.data, 0, W.EPS,
             None if full else self.cs[r0:].ctypes.data,
             None if full else self.sn[r0:].ctypes.data, DH // 2,
-            float(np.log2(np.e) / np.sqrt(DH)), fa.nb, fa.qp.ctypes.data,
-            fa.kvp.ctypes.data, self.qg[r0:].ctypes.data, self.qg.shape[1],
+            float(np.log2(np.e) / np.sqrt(DH)), None, None, 0, fa.nb,
+            fa.qp.ctypes.data,
+            fa.kvp[j].ctypes.data, self.qg[r0:].ctypes.data, self.qg.shape[1],
             kb.ctypes.data, vb.ctypes.data,
         )  # fmt: skip
         kv = self.kv.setdefault(j, ([], []))
@@ -140,8 +134,8 @@ class MusePrefill(RP.RtPrefill):
         R0, t = self.rows[h]
         dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
         qg = self.qg[R0 : R0 + t]
-        self.lib.fa_o_gate_pack(
-            self.fa.pa.ctypes.data, self.fa.nb, W.NQ, FA.PA_QMAP, R0, t,
+        self.lib.fa_o_pack(
+            self.fa.pa.ctypes.data, self.fa.nb, W.NQ, W.DH, FA.PA_QMAP, R0, t,
             qg[:, DQ:].ctypes.data, qg.shape[1], 0, DQ, len(A), dsts,
         )  # fmt: skip
 

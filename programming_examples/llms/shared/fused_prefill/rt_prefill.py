@@ -4,7 +4,9 @@
 bfp16 flash attention (rt_attn.py), each on its own hw context, the rest on
 the host (kernels/rt_hostops.c and the model's own host file).
 
-A layer, the prompt in one or two halves: the q | k | v GEMM (with the output
+The prompt runs in blocks (rt_attn.blocks), each through every layer before
+the next, its attention reading the earlier blocks' keys of the same layer. A
+layer of a block, in one or two halves: the q | k | v GEMM (with the output
 gate's columns when the model has one); the model's attention_pre hook (the K
 pieces' sum, norms, RoPE, into the attention's packed operands); the half's
 attention; the model's attention_post hook (into the o GEMM's A); the o
@@ -15,13 +17,14 @@ GEMM, a K piece as soon as its columns are packed; the residual add and the
 next layer's input norm. The host works on one half while the device runs
 the other's.
 
-A model subclasses RtPrefill with its RtDesc (rt_models.py), host file (which
-includes kernels/rt_hostops.c) and:
-  layer_weights(L)   Q4_K blocks [rows / 32, K / 256, 4736] of "qkv" (q |
-                     [gate |] k | v rows), "o", "gate", "up", "down"
+A model subclasses RtPrefill with its RtDesc (rt_models.py), its host file
+if it has steps of its own (one that includes kernels/rt_hostops.c), and:
+  layer_weights(L)   Q4_K blocks [rows / 32, K / 256, 4736], or Q4NX (q,
+                     scale, min) triples, of "qkv" (q | [gate |] k | v rows),
+                     "o", "gate", "up", "down"
   layer_norms(L)     float32 weights "attn" (input), "ffn" (pre-MLP), and
                      "attn_post" / "ffn_post" (on a sublayer's output before
-                     the residual add; None when the model has none)
+                     the residual add); None where the model has no such norm
   embed(ids)         float32 [n, d] rows the first layer's norm takes
   windowed(L)        whether layer L takes the sliding window
   attention_pre(j, h, cs, rc, r0, t)  rows [r0, r0 + t) of the q | k | v GEMM
@@ -40,6 +43,7 @@ import numpy as np
 from . import hostops as H
 from . import rt_attn as FA
 from . import rt_gemm as G
+from .rt_host import host_lib
 from .rt_models import spec
 
 CHUNK = 128  # rows the host prepares at a time (attention_pre)
@@ -98,19 +102,24 @@ class RtPrefill:
     """The GEMMs (BUILD_DIR/gemm/gemm_m<GM>.xclbin, rt_gemm.RtGemm) and the
     attention (BUILD_DIR/fa, rt_attn.FaAttn) of a model's RtDesc."""
 
-    def __init__(self, build_dir, desc, host_src, layers=None, threads=16):
+    def __init__(self, build_dir, desc, host_src=None, layers=None, threads=16):
         build_dir = Path(build_dir)
         self.desc, self.sp = desc, spec(desc)
         self.max_len = desc.max_len
-        # the shared host ops on this prefill's threads
-        (build_dir / "host").mkdir(exist_ok=True)
-        H.build(str(build_dir / "host"), threads)
-        H.load(str(build_dir / "host"))
-        self.fa = FA.FaAttn(build_dir / "fa", desc)
-        self.lib = G.host_lib(build_dir, host_src)
-        ctx = {
+        # the shared host ops on this prefill's threads, unless a prefill beside
+        # this one (a fused prefill's engine) has loaded its own: they are one
+        # per process
+        if H._lib is None:
+            (build_dir / "host").mkdir(exist_ok=True)
+            H.build(str(build_dir / "host"), threads)
+            H.load(str(build_dir / "host"))
+        self.layers = list(range(desc.layers)) if layers is None else list(layers)
+        self.fa = FA.FaAttn(build_dir / "fa", desc, len(self.layers))
+        self.lib = host_lib(build_dir, host_src)
+        self.ctxs = ctx = {
             m: G.gemm_ctx(build_dir / "gemm" / f"gemm_m{m}.xclbin") for m in desc.gms
         }
+        self.suspended = False
         split = {"gu": self.sp.gu_split}
         # op -> {GM: its GEMM}
         self.gx = {
@@ -121,9 +130,30 @@ class RtPrefill:
             for op, (k, kk, n) in self.sp.rt.items()
         }
         self.g = self.gx["qgkv"][desc.gms[-1]]
-        self.layers = list(range(desc.layers)) if layers is None else list(layers)
         self.times, self.dev_t = {}, 0.0
         self.bufs = {}
+
+    def suspend(self):
+        """Close the hw contexts (the buffers stay): kernels of another
+        prefill in this process run slower while they are open."""
+        if self.suspended:
+            return
+        for g in (g for ops in self.gx.values() for g in ops.values()):
+            g.kern = None
+        for c in self.ctxs.values():
+            c.close()
+        self.fa.ctx.clear()
+        self.suspended = True
+
+    def resume(self):
+        """Reopen what suspend closed."""
+        if not self.suspended:
+            return
+        for c in self.ctxs.values():
+            c.open()
+        for g in (g for ops in self.gx.values() for g in ops.values()):
+            g.rebind()
+        self.suspended = False
 
     def load(self):
         """Every layer's weights into the GEMMs' B buffers, and its norms."""
@@ -215,14 +245,14 @@ class RtPrefill:
             raise ValueError(f"prompt of {n} tokens exceeds max_len {self.max_len}")
         x = np.ascontiguousarray(self.embed(ids), np.float32)
         chunks = [(r0, min(CHUNK, n - r0)) for r0 in range(0, n, CHUNK)]
-        self._run(x, n, chunks)
+        for r0, r1 in FA.blocks(self.desc, n):
+            self._run(x, r0, r1, chunks)
         self.n = n
         return x
 
-    def _run(self, x, n, chunks):
-        """Every layer, x in place. The prompt's rows go in halves of the
-        smallest GM that holds them in two (one half when it fits), each
-        through six stages a layer: 0 the input norm and the q | k | v GEMM,
+    def _run(self, x, b0, b1, chunks):
+        """Every layer for block [b0, b1) of the prompt, x in place. Its rows go
+        in one or two halves (rt_attn.half_rows), each through six stages a layer: 0 the input norm and the q | k | v GEMM,
         1 attention_pre and the attention, 2 attention_post and the o GEMM, 3
         the post-attention and pre-MLP norms and the up | gate GEMM, 4 the GLU
         and the down GEMM, 5 the post-MLP norm. The device runs its runs in
@@ -231,13 +261,14 @@ class RtPrefill:
         queued behind it, the two halves' runs of a hw context go back to
         back (a change of hw context reloads the array), and the next layer's
         first half starts before this one's second half ends."""
-        gm = next(m for m in self.desc.gms if 2 * m >= n)
-        self.fa.prepare(n, gm)
+        n = b1 - b0
+        gm = FA.half_rows(self.desc, n)
+        self.fa.prepare(b0, b1, gm)
         self.G = {op: v[gm] for op, v in self.gx.items()}
         self.g = self.G["qgkv"]
         self.A, self.C, self.U, self.acc = self._gemm_bufs(gm)
         self.packed = {}
-        self.rows = [(h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
+        self.rows = [(b0 + h * gm, min(gm, n - h * gm)) for h in range(-(-n // gm))]
         self.hchunks = [
             [c for c, (r0, _) in enumerate(chunks) if h0 <= r0 < h0 + gm]
             for h0, _ in self.rows
@@ -260,12 +291,13 @@ class RtPrefill:
                     stages[st](x, j + dj, h)
 
     def _rms_pack(self, A, x, t, w):
-        """rms(x[:t]) * w into the A buffers A, synced."""
+        """rms(x[:t]) * w (w None: x itself) into the A buffers A, synced."""
         t0 = time.perf_counter()
         x = np.ascontiguousarray(x)
         dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
         self.lib.rms_pack_a(
-            x.ctypes.data, x.shape[1], x.shape[1], t, self.g.M, w.ctypes.data,
+            x.ctypes.data, x.shape[1], x.shape[1], t, self.g.M,
+            None if w is None else w.ctypes.data,
             self.eps, self.desc.d, len(A), dsts,
         )  # fmt: skip
         for a in A:
@@ -292,7 +324,7 @@ class RtPrefill:
             self.attention_pre(j, h, cs, r0 - R0, r0, tc)
         self._t("attn_pre", t0)
         windowed = self.windowed(self.layers[j])
-        self.pend[("att", h)] = self.fa.start(h, R0, R0 + t, windowed)
+        self.pend[("att", h)] = self.fa.start(j, h, R0, R0 + t, windowed)
 
     def _s_o(self, x, j, h):
         t0 = time.perf_counter()
@@ -363,14 +395,14 @@ class RtPrefill:
 
     def _post_add(self, cs, xh, t, w, A=None, wn=None):
         """xh[:t] += rms(the sum of the K pieces' C buffers cs) * w (w None:
-        the sum itself); with A, also rms(xh) * wn packed into A, synced: the
-        add, the norms and the pack in one pass over the rows."""
+        the sum itself); with A, also rms(xh) * wn (wn None: xh) packed into A,
+        synced: the add, the norms and the pack in one pass over the rows."""
         t0 = time.perf_counter()
         dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
         self.lib.post_add(
             *self._srcs(cs), self.g.M, t, self.desc.d,
             None if w is None else w.ctypes.data, self.post_eps, xh.ctypes.data,
-            self.desc.d, None if A is None else wn.ctypes.data, self.eps,
+            self.desc.d, None if wn is None else wn.ctypes.data, self.eps,
             self.g.M, self.desc.d, len(A or ()), dsts,
         )  # fmt: skip
         for a in A or ():
