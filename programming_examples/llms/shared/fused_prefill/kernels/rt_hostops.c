@@ -137,6 +137,17 @@ static void glu_run(const float *restrict u, const float *restrict g, int w,
     y[j] = u[j] * (g[j] / (1.f + vexp(-g[j])));
 }
 
+// y = gelu(u + b), the tanh form: u * sigmoid(2 * sqrt(2 / pi) * (u + 0.044715
+// u^3))
+static void gelu_run(const float *restrict u, const float *restrict b, int w,
+                     float *restrict y) {
+  for (int j = 0; j < w; j++) {
+    const float x = u[j] + b[j];
+    const float z = 1.5957691216f * (x + 0.044715f * x * x * x);
+    y[j] = x / (1.f + vexp(-z));
+  }
+}
+
 // ---- a run-time shape GEMM's outputs: n K pieces' C buffers (bf16, the
 // f32 sum of the piece's K steps rounded), each [N / 112][mp][112] (column
 // panels of 112, mp rows each), summed in f32 in piece order after acc (the
@@ -224,24 +235,38 @@ static void pack_row(const float *y, int kx, int r, int kp, int npieces,
     }
 }
 
-// y = rms(a) * w over kx columns (hostops' rms, its order of operations)
-static void rms_row(const float *a, int kx, const float *w, float eps,
-                    float *restrict y) {
+// y = rms(a) * w over kx columns (hostops' rms, its order of operations); with
+// a bias b, LayerNorm: (a - mean(a)) / std(a) * w + b
+static void rms_row(const float *a, int kx, const float *w, const float *b,
+                    float eps, float *restrict y) {
+  if (b) {
+    float m = 0.f, v = 0.f;
+    for (int j = 0; j < kx; j++)
+      m += a[j];
+    m /= kx;
+    for (int j = 0; j < kx; j++)
+      v += (a[j] - m) * (a[j] - m);
+    const float inv = 1.f / sqrtf(v / kx + eps);
+    for (int j = 0; j < kx; j++)
+      y[j] = (a[j] - m) * inv * w[j] + b[j];
+    return;
+  }
   float inv = 1.f / sqrtf(sumsq(a, kx) / kx + eps);
   for (int j = 0; j < kx; j++)
     y[j] = a[j] * inv * w[j];
 }
 
 // The A (pack_row's) of rms(x) * w over each row's kx columns (w null: x
-// itself); rows past t zero.
+// itself; with a bias b, LayerNorm); rows past t zero.
 void rms_pack_a(const float *x, long ldx, int kx, int t, int Mp, const float *w,
-                float eps, int kp, int npieces, uint8_t *const *dsts) {
+                const float *b, float eps, int kp, int npieces,
+                uint8_t *const *dsts) {
 #pragma omp parallel for num_threads(PACK_THREADS) schedule(static)
   for (int r = 0; r < Mp; r++) {
     float y[kx];
     const float *row = r < t ? x + r * ldx : NULL;
     if (row && w) {
-      rms_row(row, kx, w, eps, y);
+      rms_row(row, kx, w, b, eps, y);
       row = y;
     }
     pack_row(row, kx, r, kp, npieces, dsts);
@@ -249,14 +274,15 @@ void rms_pack_a(const float *x, long ldx, int kx, int t, int Mp, const float *w,
 }
 
 // x[r] += rms(y[r]) * w (w null: x[r] += y[r]), y the GEMM's output: acc and
-// its nk K pieces' C buffers summed (psum_run's, mp rows a panel). With
-// npieces, also the next GEMM's A (pack_row's, rows [0, Mp), past t zero) of
-// rms(x[r]) * wn (eps en; wn null: x[r]), as rms_pack_a packs it, while the
-// row is in cache (FastFlowLM's add_norm_pack_groups).
+// its nk K pieces' C buffers summed (psum_run's, mp rows a panel), plus the
+// bias yb (null: none). With npieces, also the next GEMM's A (pack_row's, rows
+// [0, Mp), past t zero) of rms(x[r]) * wn (eps en; wn null: x[r]; with bn,
+// LayerNorm), as rms_pack_a packs it, while the row is in cache (FastFlowLM's
+// add_norm_pack_groups).
 void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp,
               int t, int d, const float *w, float eps, float *x, long ldx,
               const float *wn, float en, int Mp, int kp, int npieces,
-              uint8_t *const *dsts) {
+              uint8_t *const *dsts, const float *yb_, const float *bn) {
   // blocks of PA_RB rows: their sums read panel by panel (runs of PA_RB
   // rows, contiguous), then each row's norms
   enum { PA_RB = 8 };
@@ -277,6 +303,9 @@ void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp,
         continue;
       }
       float *xr = x + r * ldx;
+      if (yb_)
+        for (int j = 0; j < d; j++)
+          y[j] += yb_[j];
       if (w) {
         float inv = 1.f / sqrtf(sumsq(y, d) / d + eps);
         for (int j = 0; j < d; j++)
@@ -286,7 +315,7 @@ void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp,
           xr[j] += y[j];
       }
       if (wn) {
-        rms_row(xr, d, wn, en, y);
+        rms_row(xr, d, wn, bn, en, y);
         pack_row(y, d, r, kp, npieces, dsts);
       } else if (npieces) {
         pack_row(xr, d, r, kp, npieces, dsts);
@@ -301,9 +330,10 @@ void post_add(const float *acc, const uint16_t *const *srcs, int nk, long mp,
 // pieces' C buffers in psum_run's layout), as SiLU(gate) * up, rounded to bf16
 // and bfp16 as pack_row rounds them, into the down GEMM's A dst (kt K tiles a
 // row tile; columns u * unit.. of the intermediate, those below ic). Rows
-// [0, t).
+// [0, t). With a bias fb, an ungated MLP's up GEMM instead (unit columns a
+// unit): gelu(up + fb).
 void glu_pack(const uint16_t *const *srcs, int n, long mp, int t, int unit,
-              int u0, int u1, int ic, int kt, uint8_t *dst) {
+              int u0, int u1, int ic, int kt, uint8_t *dst, const float *fb) {
   // a task: 64 rows (one row tile) x the fewest units that fill whole K
   // tiles, whose C reads are runs of 64 rows of a panel, contiguous
   int pu = 1;
@@ -319,6 +349,11 @@ void glu_pack(const uint16_t *const *srcs, int n, long mp, int t, int unit,
       float g[unit], u[unit], y[pu * unit];
       for (int r = rb * 64; r < t && r < rb * 64 + 64; r++) {
         for (int q = q0; q < q1; q++) {
+          if (fb) {
+            psum_cols(NULL, srcs, n, mp, r, q * unit, unit, u);
+            gelu_run(u, fb + q * unit, unit, y + (q - q0) * unit);
+            continue;
+          }
           psum_cols(NULL, srcs, n, mp, r, 2 * q * unit, unit, g);
           psum_cols(NULL, srcs, n, mp, r, (2 * q + 1) * unit, unit, u);
           glu_run(u, g, unit, y + (q - q0) * unit);

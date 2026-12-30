@@ -27,12 +27,19 @@ class RtDesc(NamedTuple):
     # the most column groups an up | gate dispatch takes (its instruction
     # stream's buffer descriptors)
     max_groups: int = 18
+    # a gated MLP (SiLU(gate) * up); else an up GEMM alone, gelu(up + bias)
+    glu: bool = True
+    # the attention and the MLP both read the layer's input norm and add to
+    # the residual together (Phi-2)
+    parallel: bool = False
 
 
 class RtSpec(NamedTuple):
     kinds: tuple  # (kind, K piece, N, K) of each GEMM, rt_gemm.build's
     rt: dict  # op -> (kind, K, N): the ops' GEMMs
-    gu_units: int  # up | gate column units of G.GU_UNIT gate | up columns
+    # up | gate column units of G.GU_UNIT gate | up columns (an ungated MLP:
+    # of 2 * G.GU_UNIT up columns)
+    gu_units: int
     gu_split: int  # up | gate dispatches a K piece, its columns in chunks
     glu_kt: int  # down's K tiles (its A, the GLU buffer)
     attn: tuple  # rt_attn.build's (seq, window, q0, q1, rows) of each kernel
@@ -47,12 +54,19 @@ def _gu_split(units, max_groups):
     return -(-groups // chunks) * chunks * 2, chunks
 
 
+def unit_cols(desc):
+    """The intermediate's columns a unit of the up | gate GEMM gives."""
+    return G.GU_UNIT if desc.glu else 2 * G.GU_UNIT
+
+
 def spec(desc):
     dq, dk = desc.heads * desc.dh, desc.kv_heads * desc.dh
     nqkv = dq * (2 if desc.q_gate else 1) + 2 * dk
-    # units of G.GU_UNIT gate then up columns, an even number of them (whole
-    # column groups), split into chunks of whole groups
-    units, gu_split = _gu_split(-(-desc.inter // (2 * G.GU_UNIT)) * 2, desc.max_groups)
+    # units of G.GU_UNIT gate then up columns (2 * G.GU_UNIT up columns), an
+    # even number of them (whole column groups), split into chunks of whole
+    # groups
+    icu = unit_cols(desc)
+    units, gu_split = _gu_split(-(-desc.inter // (2 * icu)) * 2, desc.max_groups)
     rt = {
         "qgkv": ("rt_qkv", desc.d, nqkv),
         "o": ("rt_o", dq, desc.d),

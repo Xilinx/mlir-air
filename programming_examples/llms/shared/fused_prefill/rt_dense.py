@@ -1,7 +1,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """The dense models of models.py on the run-time shape GEMM prefill
-(rt_prefill.py), beside their fused prefill (dense.py, affine.py): the
+(rt_prefill.py), beside their fused prefill (dense.py, affine.py, phi2.py): the
 weights, norms, RoPE and multipliers are the loaded fused prefill's, the
 weights put in the GEMMs' bfp16 B as Q4NX, and the attention's host steps are
 kernels/rt_hostops.c's (q | k | v bias, q / k norms per head or over all
@@ -10,7 +10,7 @@ heads, partial or no RoPE).
 build() makes the prefill's builds beside a fused prefill build (BUILD_DIR/rt,
 dense_main.py build); dense.load then prefills on them (RtLayerPrefill) the
 prompts they take, and the fused prefill keeps the embedding, the LM head and
-the longer prompts."""
+the shorter and longer prompts."""
 
 import json
 from pathlib import Path
@@ -19,6 +19,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 from . import rt_attn as FA
+from . import rt_gemm as G
 from . import rt_prefill as RP
 from .layer import WrappedPrefill
 from .rt_models import RtDesc
@@ -36,21 +37,23 @@ HOST_WORK = [
 
 
 def takes(desc):
-    """Whether this prefill computes desc's layers: a dense or affine decoder,
-    full attention, head dim 64 or 128."""
+    """Whether this prefill computes desc's layers: a dense, affine or
+    OpenELM decoder (OpenELM's layers zero-padded to its widest, as its fused
+    prefill's), or Phi-2; full attention, head dim 64 or 128 (Phi-2's in
+    attn_dh slots)."""
     return (
-        desc.family in ("dense", "affine")
+        desc.family in ("dense", "affine", "openelm", "phi2")
         and not desc.window
         and not desc.gemma
-        and not desc.attn_dh
-        and desc.dh in (64, 128)
+        and (desc.attn_dh or desc.dh) in (64, 128)
     )
 
 
 def rt_desc(desc, max_len):
+    phi2 = desc.family == "phi2"
     return RtDesc(
-        desc.d, desc.dh, desc.heads, desc.kv_heads, desc.inter, desc.layers,
-        max_len=max_len, gms=HALVES,
+        desc.d, desc.attn_dh or desc.dh, desc.heads, desc.kv_heads, desc.inter,
+        desc.layers, max_len=max_len, gms=HALVES, glu=not phi2, parallel=phi2,
     )  # fmt: skip
 
 
@@ -88,7 +91,7 @@ class RtDense(RP.RtPrefill):
         slots = FA.q_slots(self.desc)
         self.qslot = None if slots is None else np.ascontiguousarray(slots, np.int32)
         self.kshift = [
-            np.zeros(self.fd.kv_heads * self.fd.dh, np.float32) for _ in self.layers
+            np.zeros(self.desc.kv_heads * self.desc.dh, np.float32) for _ in self.layers
         ]
         self.kv = []
         self.load()
@@ -96,11 +99,8 @@ class RtDense(RP.RtPrefill):
     def layer_weights(self, L):
         t = self.pf.layer_tensors(self.pf.bundle, L)
         self._lt = t
-        rs, e = self.pf.res_scale, self.fd
-        o = t["o"]
-        if self.qslot is not None:
-            order = np.argsort(self.qslot)  # pa's heads
-            o = tuple(a.reshape(e.d, e.heads, -1)[:, order].reshape(e.d, -1) for a in o)
+        rs = self.pf.res_scale
+        o = self.pa_order(t["o"])
 
         def scaled(w):  # the residual multiplier folded into the weight
             return w if rs == 1.0 else (w[0], w[1] * rs, w[2] * rs)
@@ -112,6 +112,15 @@ class RtDense(RP.RtPrefill):
             up=t["up"],
             down=scaled(t["down"]),
         )
+
+    def pa_order(self, o):
+        """o's Q4NX triple with its input columns in the attention output's
+        head order (rt_attn.q_slots)."""
+        if self.qslot is None:
+            return o
+        order = np.argsort(self.qslot)  # pa's heads
+        d, nh = self.fd.d, self.desc.heads
+        return tuple(a.reshape(d, nh, -1)[:, order].reshape(d, -1) for a in o)
 
     def layer_norms(self, L):
         t, self._lt = self._lt, None
@@ -145,7 +154,8 @@ class RtDense(RP.RtPrefill):
         into the attention's operands and K and V into the layer's kept rows.
         The attention reads K less what the keys of the layer's first chunk
         share (kshift, qkv_post_fa's)."""
-        L, e, nm, fa = self.layers[j], self.fd, self.norms[j], self.fa
+        # the attention's heads (Phi-2's dh in attn_dh slots, self.desc's)
+        L, e, nm, fa = self.layers[j], self.desc, self.norms[j], self.fa
         dk = e.kv_heads * e.dh
         kb = np.empty((t, dk), bfloat16)
         vb = np.empty((t, dk), bfloat16)
@@ -157,7 +167,7 @@ class RtDense(RP.RtPrefill):
         self.lib.qkv_post_fa(
             *self._srcs(cs), self.g.M, rc, r0, t, self.qg.shape[1], e.heads,
             e.kv_heads, e.dh, e.heads * e.dh, ptr(nm["bias"]), ptr(nm["qn"]),
-            ptr(nm["kn"]), int(e.qk_norm_rows), self.eps,
+            ptr(nm["kn"]), int(self.fd.qk_norm_rows), self.eps,
             self.cs[r0:].ctypes.data if rope else None,
             self.sn[r0:].ctypes.data if rope else None, self.pf.rot // 2,
             float(self.pf.q_scale * np.log2(np.e) / np.sqrt(e.dh)),
@@ -165,8 +175,13 @@ class RtDense(RP.RtPrefill):
             fa.qp.ctypes.data, fa.kvp[j].ctypes.data, self.qg[r0:].ctypes.data,
             self.qg.shape[1], kb.ctypes.data, vb.ctypes.data,
         )  # fmt: skip
-        self.kv[j][0].append(kb)
+        self.kv[j][0].append(self.decode_keys(kb))
         self.kv[j][1].append(vb)
+
+    def decode_keys(self, kb):
+        """K rows [t, kv_heads * dh] as the fused prefill hands them to the
+        decode."""
+        return kb
 
     def attention_post(self, j, h, A):
         """The attention's output into the o GEMM's A."""
@@ -175,10 +190,72 @@ class RtDense(RP.RtPrefill):
         R0, t = self.rows[h]
         dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
         self.lib.fa_o_pack(
-            self.fa.pa.ctypes.data, self.fa.nb, self.fd.heads, self.fd.dh,
-            FA.PA_QMAP, R0, t, None, 0, 0, self.fd.heads * self.fd.dh, len(A),
+            self.fa.pa.ctypes.data, self.fa.nb, self.desc.heads, self.desc.dh,
+            FA.PA_QMAP, R0, t, None, 0, 0, self.desc.heads * self.desc.dh, len(A),
             dsts,
         )  # fmt: skip
+
+
+class RtPhi2(RtDense):
+    """Phi-2 (phi2.py): one LayerNorm feeds the attention and the ungated
+    GELU MLP, whose outputs (and their biases) add to the residual together.
+    Its heads of dh values sit in attn_dh slots: q and k at the slot's start
+    (RoPE rotates a head's first dims), v where phi2.py puts it (the dense
+    weight's columns, phi2.head_cols), and the decode's K moved there too."""
+
+    def layer_weights(self, L):
+        from .phi2 import head_cols, spread_cols
+
+        e, b = self.fd, self.pf.bundle
+        p = f"model.layers.{L}."
+        dq, adq = e.heads * e.dh, e.heads * e.attn_dh
+        cols = head_cols(e.heads, e.dh, e.attn_dh)
+        h, d = np.indices((e.heads, e.dh))
+        qk = (h * e.attn_dh + d).ravel()  # q's and k's rows in their slots
+        rows = np.concatenate([qk, adq + qk, 2 * adq + cols])
+        self._rows = rows
+        raw = [b.q4nx(p + f"self_attn.{n}_proj.weight", dq, e.d) for n in "qkv"]
+        qkv = []
+        for a in zip(*raw):
+            a = np.concatenate(a)
+            z = np.zeros((3 * adq,) + a.shape[1:], a.dtype)
+            z[rows] = a
+            qkv.append(z)
+        dense = b.q4nx(p + "self_attn.dense.weight", e.d, dq)
+        return dict(
+            qkv=tuple(qkv),
+            o=self.pa_order(spread_cols(dense, adq, cols)),
+            up=b.q4nx(p + "mlp.fc1.weight", e.inter, e.d),
+            down=b.q4nx(p + "mlp.fc2.weight", e.d, e.inter),
+        )
+
+    def layer_norms(self, L):
+        e, ly = self.fd, self.pf.layers[L]
+        qkv = np.zeros(3 * e.heads * e.attn_dh, np.float32)
+        qkv[self._rows] = ly["qkv"]
+        # the up GEMM's columns, padded to its units
+        up = np.zeros(self.sp.gu_units * 2 * G.GU_UNIT, np.float32)
+        up[: e.inter] = ly["fc1"]
+        return dict(
+            attn=ly["ln"][0],
+            attn_b=ly["ln"][1],
+            attn_post=None,
+            ffn=None,
+            ffn_post=None,
+            qn=None,
+            kn=None,
+            bias=qkv,
+            o_bias=ly["out"],
+            up_bias=up,
+        )
+
+    def decode_keys(self, kb):
+        from .phi2 import place
+
+        e = self.fd
+        t = kb.shape[0]
+        place(kb.reshape(t, e.kv_heads, e.attn_dh).transpose(1, 0, 2), 0, e.dh)
+        return kb
 
 
 class RtLayerPrefill(WrappedPrefill):
@@ -191,7 +268,8 @@ class RtLayerPrefill(WrappedPrefill):
 
     def __init__(self, pf, build_dir, idle=False, min_len=1):
         super().__init__(pf)
-        self.rt = RtDense(Path(build_dir) / RT_DIR, pf)
+        cls = RtPhi2 if pf.desc.family == "phi2" else RtDense
+        self.rt = cls(Path(build_dir) / RT_DIR, pf)
         self.idle = idle
         self.min_len = min_len
         if idle:
