@@ -78,6 +78,12 @@ struct DmaBdLimits {
 // Limits of a BD on the tile that serves `space`, read from `tm`.
 DmaBdLimits getDmaBdLimits(const AIE::AIETargetModel &tm, MemorySpace space);
 
+// A host loop sending several buffers in turn on one shim channel is issued
+// as one task chaining a descriptor per buffer: air-opt-shim-dma-bds keeps
+// the loop, airrt-to-npu chains it. Such a task holds at most this many of
+// the shim tile's descriptors.
+constexpr int64_t kMaxInterleavedHostTransfers = 4;
+
 // Same, for the device that is or contains `op`, else the first device in the
 // module that is or contains `op`, else the npu1 device.
 DmaBdLimits getDmaBdLimits(Operation *op, MemorySpace space);

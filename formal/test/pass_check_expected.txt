@@ -562,6 +562,16 @@
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_cast_offset.mlir#0: refused: error: @cast_offset: air.channel.get: no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_cast_offset.mlir#1: refused: error: @cast_offset_next_offset: air.channel.get: no air.channel @channel_0 is declared in the module
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_cast_offset.mlir#2: refused: error: @cast_offset_outer: air.channel.get: no air.channel @channel_0 is declared in the module
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @far_step: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @four_buffers: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @inner_repeat: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @interleaved_loops_together: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @nonlinear: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @one_buffer: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @too_many_trips: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @two_buffers: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @two_gets: fragment
+-air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_interleaved.mlir#0 @two_slots: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_nonlinear_offset.mlir#0 @addi_offset: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_nonlinear_offset.mlir#0 @addi_without_iv: fragment
 -air-opt-shim-dma-bds=device=npu2: AIRDependencyScheduleOpt/opt_shim_dma_bds_nonlinear_offset.mlir#0 @affine_floordiv_of_iv: fragment
