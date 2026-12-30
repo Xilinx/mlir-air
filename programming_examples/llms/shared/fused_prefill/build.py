@@ -31,7 +31,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 from air.backend.compile_cache import run_compiler
-from air.generators.objects import g2_object
+from air.generators.assemble import assemble_g2
 
 from . import device as D
 
@@ -280,7 +280,7 @@ def _rs_object(out, k):
     buffers, in the [column block][row block] order of the C put, by
     air.generators.g2 --bsplit --cstride) and the C tile's cast,
     in one relocatable object."""
-    g2_object(
+    assemble_g2(
         out / "rs_mm64.o", "--m", D.RS_TG, "--k", k, "--n", D.TN, "--half", 64,
         "--cstride", 128, "--bsplit", "--max-bundles", 3000, "--name", "rs_mm64",
     )  # fmt: skip

@@ -22,7 +22,7 @@ sys.modules.setdefault("air_examples", types.ModuleType("air_examples")).__path_
 from air import api as air
 from air.api import ops
 from air.api.types import bf16, bfp16ebs8, f32, i8, i32
-from air.generators.objects import fa_objects, g2_object
+from air.generators.assemble import assemble_fa, assemble_g2
 
 from air_examples.matrix_multiplication.bfp16_generated_asm import gemm as bg
 
@@ -66,18 +66,18 @@ def fitting(config, options):
 def kernel_objects(emb, tiles=((64, 128), (128, 64))):
     """The objects the kernels link, built in the current directory: the generated GEMM microkernels for the C
     tiles (tm, tn) or (tm, tn, tag) (a second symbol of the same tile, for a call with another A type), and flash
-    attention's and the SwiGLU epilogue's generated functions (air.generators.objects).
+    attention's and the SwiGLU epilogue's generated functions (air.generators.assemble).
     """
     for tile in sorted(set(tiles) | {(64, 128), (128, 64)}):
         tm, tn = tile[:2]
         name = f"gemm_{tm}x{tn}" + "".join(tile[2:])
         if Path(f"{name}.o").exists():
             continue
-        g2_object(
+        assemble_g2(
             f"{name}.o", "--m", tm, "--k", 64, "--n", tn, "--half", tm * tn // 2,
             "--max-bundles", 3000, "--name", name,
         )  # fmt: skip
-    fa_objects()
+    assemble_fa()
 
 
 def externs(emb=2048):

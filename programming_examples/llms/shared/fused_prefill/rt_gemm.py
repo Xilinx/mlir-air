@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pyxrt as xrt
 
-from air.generators.objects import g2_object
+from air.generators.assemble import assemble_g2
 
 from .engine import Ctx
 
@@ -58,7 +58,7 @@ def rt_example():
 
 def _microkernel(work, tm, tn):
     """air.generators.g2's microkernel (and its cast) for a tm x tn C tile, work/kernel.o."""
-    return g2_object(
+    return assemble_g2(
         work / "kernel.o", "--m", tm, "--k", TK, "--n", tn, "--half", tm * tn // 2,
         "--max-bundles", 3000, "--sim",
     )  # fmt: skip

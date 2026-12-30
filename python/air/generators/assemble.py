@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """The generated AIE2P microkernels as objects, assembled by Peano (PEANO_INSTALL_DIR):
 
-g2_object(out, *args)  the bfp16 GEMM microkernel (`g2`'s gemm_stripe and its C tile cast; `args` its options)
-fa_objects(out_dir)    flash attention's kernels and the gate|up GEMM's epilogues (`fa`)
+assemble_g2(out, *args)  the bfp16 GEMM microkernel (`g2`'s gemm_stripe and its C tile cast; `args` its options)
+assemble_fa(out_dir)      flash attention's kernels and the gate|up GEMM's epilogues (`fa`)
 """
 
 import os
@@ -30,7 +30,7 @@ def _gen(module, *args, cwd=None):
     )
 
 
-def g2_object(out, *args):
+def assemble_g2(out, *args):
     """Object `out` of the GEMM microkernel `g2` generates with options `args` (--m, --k, --n, --half, ...; its
     assembly next to it, out with the suffix .s)."""
     out = Path(out).resolve()
@@ -49,7 +49,7 @@ def _sym(obj, name):
     )
 
 
-def fa_objects(out_dir="."):
+def assemble_fa(out_dir="."):
     """In out_dir: fa_bfp16.o, flash attention's generated assembly functions -- the 64 x 64 x 64 bfp16 GEMMs (C = A
     B^T and C += A B^T, fa.gemm_gen) and the softmax / rescale / merge / zero / cascade sweeps (fa.sm_gen); fa_qk128.o
     (S = Q K^T over head dim 128), fa_maskw.o (the sliding window's edge block), and the gate|up GEMM's epilogues
