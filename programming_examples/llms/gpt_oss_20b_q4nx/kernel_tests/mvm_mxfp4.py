@@ -3,32 +3,30 @@
 #
 # One expert's full GEMV (gate/up/down row groups, 8832 x 2944) on one column
 # of four cores, laid out as FLM streams it: row group rg, column block cb sends
-# block (rg, cb, r) to core r, and the 128-element slice cb of x to all four.
-# Each row block starts from the biases carried in its column-block-0 block.
+# block (rg, cb, r) to core r, x to all four once. Each row block starts from
+# the biases carried in its column-block-0 block (mvm_core.mx_step).
 import argparse
 
+import numpy as np
 import torch
 from ml_dtypes import bfloat16
 
 import common  # noqa: F401  (sets sys.path)
 import gpt_oss_20b_q4nx_weights as g
+import mvm_core
 from air import api as air
-from air.api import bf16, f32, ui8
+from air.api import bf16, f32, i16, ops
 from air.backend.xrt_runner import XRTRunner
 
 NRG, NCB, R = g.EXPERT_ROW_GROUPS, g.D_PAD // g.COL_BLOCK, 4
 
 
 def build_module():
-    bias_init = air.extern("mxfp4_bias_init", link_with="mvm_mxfp4.o")
-    acc = air.extern("mxfp4_acc128", link_with="mvm_mxfp4.o")
-    flush = air.extern("mxfp4_flush", link_with="mvm_mxfp4.o")
-
-    W = air.tensor([NRG, NCB, R, g.BLOCK_BYTES], ui8)
+    W = air.tensor([NRG, NCB, R, g.BLOCK_BYTES // 2], i16)
     X = air.tensor([g.D_PAD], bf16)
     Y = air.tensor([NRG, R, g.ROW_BLOCK], bf16)
     # FLM's dataflow: one 4-block transfer per (rg, cb) into the memtile, split
-    # there to the four cores; x broadcast to all four.
+    # there to the four cores; x broadcast to all four, once.
     w_l2 = air.channel("WL2")
     w_l1 = air.channel("WL1", size=[1, R])
     x_l1 = air.channel("XL1", size=[1, 1], broadcast_shape=[1, R])
@@ -42,37 +40,38 @@ def build_module():
 
                 @seg.body
                 def _():
-                    l2w = air.alloc([R, g.BLOCK_BYTES], ui8, scope=seg.private())
+                    l2w = air.alloc([R, g.BLOCK_BYTES // 2], i16, scope=seg.private())
+                    x_l1.put(X)
                     for rg in air.sequential(0, NRG):
                         for cb in air.sequential(0, NCB):
                             w_l2.put(W[rg, cb, :, :])
                             w_l2.get(l2w)
                             for r in range(R):
                                 w_l1.put(l2w[r, :], indices=[0, r])
-                            x_l1.put(X[cb * g.COL_BLOCK : (cb + 1) * g.COL_BLOCK])
                     for r in range(R):
                         y_out.get(Y[:, r, :], indices=[0, r])
 
                     with air.herd(
-                        [range(1), range(R)], name="expert", shape=(1, R)
+                        [range(1), range(R)],
+                        name="expert",
+                        shape=(1, R),
+                        rounding_mode="downward",
                     ) as h:
 
                         @h.body
                         def _(tx, ty):
-                            w = air.alloc([g.BLOCK_BYTES], ui8, scope=h.private())
-                            x = air.alloc([g.COL_BLOCK], bf16, scope=h.private())
-                            yacc = air.alloc([g.ROW_BLOCK], f32, scope=h.private())
-                            y = air.alloc([g.ROW_BLOCK], bf16, scope=h.private())
+                            p = h.private()
+                            w = air.alloc([g.BLOCK_BYTES // 2], i16, scope=p, vector=32)
+                            x = air.alloc([g.D_PAD], bf16, scope=p)
+                            yacc = air.alloc([g.ROW_BLOCK], f32, scope=p)
+                            y = air.alloc([g.ROW_BLOCK], bf16, scope=p)
+                            sc = mvm_core.Scratch(p)
+                            x_l1.get(x, indices=[tx, ty])
                             for rg in air.sequential(0, NRG):
-                                w_l1.get(w, indices=[tx, ty])
-                                x_l1.get(x, indices=[tx, ty])
-                                bias_init(w, yacc)
-                                acc(x, w, yacc)
-                                for cb in air.sequential(1, NCB):
+                                for cb in air.sequential(0, NCB):
                                     w_l1.get(w, indices=[tx, ty])
-                                    x_l1.get(x, indices=[tx, ty])
-                                    acc(x, w, yacc)
-                                flush(yacc, y)
+                                    mvm_core.mx_step(x, w, yacc, cb, sc)
+                                y[:] = ops.cast(yacc[:], bf16)
                                 y_out.put(y, indices=[tx, ty])
 
     return launch.build(target="npu2")
@@ -121,14 +120,13 @@ if __name__ == "__main__":
     if a.print_module_only:
         print(module)
         raise SystemExit(0)
-    common.compile_kernel("mvm_mxfp4", moe=True)
     wbytes, x, y = reference(a.layer, a.expert, a.seed)
     runner = XRTRunner(output_format=a.output_format, instance_name="mvm_mxfp4")
     # bit-exact: the reference reproduces the kernel's rounding
     raise SystemExit(
         runner.run_test(
             module,
-            inputs=[wbytes, x],
+            inputs=[wbytes.view(np.int16).reshape(NRG, NCB, R, -1), x],
             expected_outputs=[y.astype(bfloat16)],
             rtol=0,
             atol=0,

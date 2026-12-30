@@ -7,20 +7,20 @@
 
 // RUN: air-opt %s -air-to-aie='test-patterns=to-aie-mlir' | FileCheck %s
 
-// Two equal globals keep their own copies, as the two tables of a lookup must.
+// Two equal globals keep their own buffers, as the two tables of a lookup must.
 // A module global named as a herd operand's placeholder is still the one the
 // herd reads.
 
 // CHECK-LABEL: aie.device
+// CHECK-DAG: %[[ARGB:.*]] = aie.buffer(%{{.*}}) {sym_name = "__air_herd_arg_0_2"} : memref<16xf32, 2> = dense<5.000000e-01>
+// CHECK-DAG: %[[CD:.*]] = aie.buffer(%{{.*}}) {sym_name = "cd_0_2"} : memref<16xf32, 2> = dense<2.500000e-01>
+// CHECK-DAG: %[[AB:.*]] = aie.buffer(%{{.*}}) {sym_name = "ab_0_2"} : memref<16xf32, 2> = dense<2.500000e-01>
+// CHECK-DAG: memref.global "public" @[[ARG:__air_herd_arg[_0-9]*]] : memref<64xi32>
 // CHECK: aie.core
-// CHECK: memref.get_global @[[ARG:__air_herd_arg[_0-9]*]] : memref<64xi32>
-// CHECK-DAG: memref.get_global @ab_0 : memref<16xf32>
-// CHECK-DAG: memref.get_global @cd_0 : memref<16xf32>
-// CHECK-DAG: memref.get_global @__air_herd_arg_0 : memref<16xf32>
-// CHECK-DAG: memref.global "public" @[[ARG]] : memref<64xi32>
-// CHECK-DAG: memref.global "private" constant @ab_0 : memref<16xf32> = dense<2.500000e-01> {air.copy_of = @ab}
-// CHECK-DAG: memref.global "private" constant @cd_0 : memref<16xf32> = dense<2.500000e-01> {air.copy_of = @cd}
-// CHECK-DAG: memref.global "private" constant @__air_herd_arg_0 : memref<16xf32> = dense<5.000000e-01> {air.copy_of = @__air_herd_arg}
+// CHECK: memref.get_global @[[ARG]] : memref<64xi32>
+// CHECK-DAG: vector.transfer_read %[[AB]]
+// CHECK-DAG: vector.transfer_read %[[CD]]
+// CHECK-DAG: vector.transfer_read %[[ARGB]]
 module {
   memref.global "private" constant @ab : memref<16xf32, 2> = dense<0.25>
   memref.global "private" constant @cd : memref<16xf32, 2> = dense<0.25>

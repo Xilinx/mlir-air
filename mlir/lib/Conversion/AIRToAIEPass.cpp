@@ -1532,6 +1532,46 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         if (!global)
           return read.emitOpError("refers to ")
                  << read.getNameAttr() << ", which is not a module global";
+        // An L1 global is a buffer of the core's, which configuration
+        // initializes and the allocator places with the core's others.
+        auto init =
+            dyn_cast_if_present<ElementsAttr>(global.getInitialValueAttr());
+        if (air::isL1(global.getType()) && global.getConstant() && init) {
+          std::string base = global.getSymName().str() + "_" +
+                             std::to_string(phys_x) + "_" +
+                             std::to_string(phys_y);
+          std::string name = base;
+          AIE::BufferOp buffer;
+          // buffers are named, but not symbols of the device
+          auto named = [&](StringRef n) -> AIE::BufferOp {
+            for (auto b : aie_device.getOps<AIE::BufferOp>())
+              if (b.getSymName() == n)
+                return b;
+            return nullptr;
+          };
+          for (int i = 0;; ++i) {
+            buffer = named(name);
+            if (!buffer && !aie_device.lookupSymbol(name) &&
+                !parentModule.lookupSymbol(name))
+              break;
+            // the copy an earlier herd on this core made
+            if (buffer && buffer.getTile() == tile.getResult() &&
+                buffer.getType() == global.getType() &&
+                buffer.getInitialValueAttr() == init)
+              break;
+            buffer = nullptr;
+            name = base + "_" + std::to_string(i);
+          }
+          if (!buffer) {
+            uint64_t id = 0;
+            buffer = allocateBufferOp(id, global.getType(), tile);
+            buffer.setSymName(name);
+            buffer.setInitialValueAttr(init);
+          }
+          read.replaceAllUsesWith(buffer.getResult());
+          read.erase();
+          continue;
+        }
         FailureOr<memref::GlobalOp> copy =
             copyConstantGlobal(aie_device, global, read);
         if (failed(copy))

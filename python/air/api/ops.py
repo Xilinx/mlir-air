@@ -1486,29 +1486,34 @@ def rsqrt(x):
 
 class Lut:
     """A piecewise-linear table for :func:`linear_approx`, or with
-    ``dtype=bf16`` a table of entries for :func:`lookup`.
+    ``dtype=bf16`` or ``dtype=i32`` a table of entries for :func:`lookup`.
 
     ``words`` are the table ``aie::lut<4, float, bfloat16>`` takes, four f32
     words per segment in its parallel-lookup layout; ``step_bits`` is the
     segment width's exponent and ``bias`` the segment of ``x = 0``. A bf16
-    table's ``words`` are its entries, a power of two of them, and
+    or i32 table's ``words`` are its entries, a power of two of them, and
     ``step_bits`` the right shift of an index. Each core that reads the table
-    holds two copies of it, so that the lookup can read both at once.
+    holds two copies of it, so that the lookup can read both at once: buffers
+    of its own, placed with its others. An :func:`air.function` takes a table
+    as an argument, the calling core's copies.
     """
 
     def __init__(self, words, step_bits, bias=0, name="lut", dtype=None):
-        from .types import bf16
+        from .types import bf16, i32
 
         self.dtype = dtype
-        if dtype is bf16:
+        if dtype is bf16 or dtype is i32:
             n = len(words)
-            if n < 16 or n & (n - 1):
+            least = 16 if dtype is bf16 else 8
+            if n < least or n & (n - 1):
                 raise ValueError(
-                    f"air.api.ops.Lut of bf16 needs a power of two of entries, "
-                    f"at least 16, got {n}"
+                    f"air.api.ops.Lut of {dtype.name} needs a power of two of "
+                    f"entries, at least {least}, got {n}"
                 )
             if bias:
-                raise ValueError("air.api.ops.Lut of bf16 entries takes no bias")
+                raise ValueError(
+                    f"air.api.ops.Lut of {dtype.name} entries takes no bias"
+                )
             if not 0 <= step_bits < 16:
                 raise ValueError(
                     f"air.api.ops.Lut step_bits {step_bits} is not a shift of "
@@ -1516,12 +1521,12 @@ class Lut:
                 )
             self.words, self.step_bits, self.bias = tuple(words), int(step_bits), 0
             self.name = name
-            self._module, self._symbols = None, None
+            self._module, self._symbols, self._bound = None, None, None
             return
         if dtype is not None:
             raise TypeError(
-                f"air.api.ops.Lut holds f32 segments or bf16 entries, got "
-                f"{dtype.name}"
+                f"air.api.ops.Lut holds f32 segments or bf16 or i32 entries, "
+                f"got {dtype.name}"
             )
         words = tuple(float(w) for w in words)
         if not words or len(words) % 4:
@@ -1535,7 +1540,7 @@ class Lut:
             )
         self.words, self.step_bits, self.bias = words, int(step_bits), int(bias)
         self.name = name
-        self._module, self._symbols = None, None
+        self._module, self._symbols, self._bound = None, None, None
 
     def _globals(self):
         """The symbols of the two copies, declared in the traced module once."""
@@ -1558,6 +1563,13 @@ class Lut:
             return self._symbols
         if self.dtype is None:
             elt, words = F32Type.get(), np.array(self.words, dtype=np.float32)
+        elif self.dtype.name == "i32":
+            # every 8 entries followed by a copy of them, as aie::lut<4>
+            # lays out 32-bit entries
+            e = np.array(self.words, dtype=np.int64).astype(np.uint32)
+            e = e.view(np.int32).reshape(-1, 1, 8)
+            elt = IntegerType.get_signless(32)
+            words = np.concatenate([e, e], 1).reshape(-1)
         else:
             from air.ir import BF16Type
             from ml_dtypes import bfloat16
@@ -1597,6 +1609,23 @@ class Lut:
         self._module, self._symbols = module, symbols
         return symbols
 
+    def _tables(self):
+        """The two copies: the function arguments they were passed as, else
+        reads of the traced module's globals."""
+        from air.dialects.memref import get_global
+
+        if self._bound is not None:
+            return list(self._bound)
+        return [get_global(ty, name) for name, ty in self._globals()]
+
+    def _bind(self, ab, cd):
+        """This table, read from a function's arguments ab and cd."""
+        import copy
+
+        bound = copy.copy(self)
+        bound._bound = (ab, cd)
+        return bound
+
 
 def linear_approx(x, table, dtype=None):
     """``table``'s piecewise-linear approximation of bf16 ``x``, rounded to bf16,
@@ -1633,18 +1662,21 @@ def lookup(x, table, fixed_bits=0):
     ``2^fixed_bits`` to an integer (rounded as the herd's rounding mode),
     its low 16 bits shifted right by the table's ``step_bits``, the index
     wrapping to the table. An i16 ``x`` is that integer itself, with
-    ``fixed_bits`` 0.
+    ``fixed_bits`` 0. An i8 ``x`` is an unsigned index into a table of i32
+    entries, with ``fixed_bits`` 0.
 
     Computes ``aie::parallel_lookup<uint16, aie::lut<4, bfloat16,
-    bfloat16>>`` on ``bfloat16_to_int(x, fixed_bits)``, or on x's uint16
-    lanes, with ``aievec.parallel_lookup``: 16 lanes at a time, npu2 only.
+    bfloat16>>`` on ``bfloat16_to_int(x, fixed_bits)`` or on x's uint16
+    lanes, or ``aie::parallel_lookup<uint8, aie::lut<4, uint32>>`` on x's
+    uint8 lanes, with ``aievec.parallel_lookup``: 16 lanes at a time, npu2
+    only.
     """
-    from .types import bf16, i16
+    from .types import bf16, i8, i16, i32
 
-    if not isinstance(table, Lut) or table.dtype is not bf16:
+    if not isinstance(table, Lut) or table.dtype not in (bf16, i32):
         raise TypeError(
-            f"air.api.ops.lookup needs an air.api.ops.Lut of bf16 entries, got "
-            f"{type(table).__name__}"
+            f"air.api.ops.lookup needs an air.api.ops.Lut of bf16 or i32 "
+            f"entries, got {type(table).__name__}"
         )
     x = BufferExpr.coerce(x)
     if x.kind == "compare":
@@ -1654,14 +1686,21 @@ def lookup(x, table, fixed_bits=0):
         )
     expr = _unary("lookup", x)
     expr.scalar = (table, int(fixed_bits))
-    if x.element_dtype() is i16:
+    index = x.element_dtype()
+    if (index is i8) != (table.dtype is i32):
+        raise TypeError(
+            "air.api.ops.lookup takes an i8 index into a table of i32 entries "
+            f"and other sources into bf16 ones, got {getattr(index, 'name', index)} "
+            f"and {table.dtype.name}"
+        )
+    if index in (i8, i16):
         if fixed_bits:
             raise ValueError(
-                "air.api.ops.lookup by an i16 index takes no fixed_bits, got "
-                f"{fixed_bits}"
+                f"air.api.ops.lookup by an {index.name} index takes no "
+                f"fixed_bits, got {fixed_bits}"
             )
-        # bf16 entries for i16 indices: a region of its own, as a cast's is
-        expr.dtype = bf16
+        # entries for integer indices: a region of its own, as a cast's is
+        expr.dtype = table.dtype
     return expr
 
 

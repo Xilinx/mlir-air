@@ -613,8 +613,8 @@ def _transcendentals(node):
 
 
 def _lut_region(node):
-    """An f32 ops.linear_approx or an ops.lookup by i16 index: like a cast, a
-    region of its own over its operand."""
+    """An f32 ops.linear_approx or an ops.lookup by an integer index: like a
+    cast, a region of its own over its operand."""
     return (
         node.kind == "unary" and node.op in ("linear_approx", "lookup") and node.dtype
     )
@@ -1921,22 +1921,32 @@ def expr_shape(node):
 
 
 def _lane_read(buf, index, region):
-    """A one-element operand at a column known when emitting, as a lane of the
-    aligned vector around it: elements of one row then share a read, and each
-    is broadcast from its lane. None when the column is not known, or when
-    the row is not a whole number of power-of-two reads, so that some row
-    would start misaligned."""
+    """A one-element operand at a column whose lane is known when emitting, as
+    a lane of the aligned vector around it: elements of one row then share a
+    read, and each is broadcast from its lane. The column may move at run
+    time in whole vectors. None when the lane is not known, or when the row is
+    not a whole number of power-of-two reads, so that some row would start
+    misaligned."""
     from ._index import coerce_index
 
     sizes, _, base = _axes_of(buf)
     if not sizes:
         return None
-    col = 0 if base is None else coerce_index(base[-1]).as_const()
+    col = coerce_index(0 if base is None else base[-1])
     extent = getattr(buf, "buffer", buf).shape[-1]
     lanes = min(extent, 512 // region.ety.width)
-    if not isinstance(col, int) or lanes < 2 or lanes & (lanes - 1) or extent % lanes:
+    if lanes < 2 or lanes & (lanes - 1) or extent % lanes:
         return None
-    at = list(index[:-1]) + [_index_constant(col - col % lanes)]
+    if any(c % lanes for c in col.terms.values()):
+        return None
+    lane = col.const % lanes
+    if col.terms:
+        start = index[-1]
+        if lane:
+            start = _result(arith.SubIOp(start, _index_constant(lane)))
+    else:
+        start = _index_constant(col.const - lane)
+    at = list(index[:-1]) + [start]
     row = _result(
         transfer_read(
             VectorType.get([lanes], region.ety),
@@ -1947,9 +1957,7 @@ def _lane_read(buf, index, region):
             [True],
         )
     )
-    return _result(
-        broadcast(region.vec_ty, _result(vector_extract(row, [], [col % lanes])))
-    )
+    return _result(broadcast(region.vec_ty, _result(vector_extract(row, [], [lane]))))
 
 
 def _emit_scalar(dst, expr):
@@ -1993,10 +2001,10 @@ def _result(v):
 
 
 def _check_lookup(node, region, vectorized):
-    """An npu2 lookup of bf16, 16 lanes a vector, as ops.linear_approx and
+    """An npu2 lookup, 16 lanes a vector, as ops.linear_approx and
     ops.lookup are."""
     from ._trace import current_target
-    from .types import bf16, i16
+    from .types import bf16, i8, i16, i32
 
     what = f"air.api.ops.{node.op}"
     target = current_target()
@@ -2004,7 +2012,7 @@ def _check_lookup(node, region, vectorized):
         raise NotImplementedError(f"{what} is an npu2 lookup; the target is {target}")
     if node.dtype and region.dtype is not node.dtype:
         how = (
-            "by an i16 index"
+            "by an integer index"
             if node.op == "lookup"
             else f"with dtype={node.dtype.name}"
         )
@@ -2014,8 +2022,11 @@ def _check_lookup(node, region, vectorized):
             f"{region.dtype.name}"
         )
     source = node.args[0].element_dtype() if node.dtype else region.dtype
-    # a lookup of its own region reads an i16 index; any other, bf16
-    reads = i16 if node.op == "lookup" and node.dtype else bf16
+    # a lookup of its own region reads an integer index (i8 for i32 entries,
+    # else i16); any other, bf16
+    reads = bf16
+    if node.op == "lookup" and node.dtype:
+        reads = i8 if node.dtype is i32 else i16
     if source not in (reads, None):
         raise TypeError(f"{what} reads {reads.name}, got {source.name}")
     if not vectorized or region.vec_ty.shape[0] != _LINEAR_APPROX_LANES:
@@ -2029,13 +2040,17 @@ def _check_lookup(node, region, vectorized):
 
 def _lookup(node, x, region, vectorized):
     """aievec.parallel_lookup of ``x`` in ``node``'s table."""
-    from air.ir import IntegerAttr, IntegerType, Operation
-    from air.dialects.memref import get_global
+    from air.ir import IntegerAttr, IntegerType, Operation, VectorType
 
     _check_lookup(node, region, vectorized)
     table, fixed_bits = node.scalar
-    tables = [_result(get_global(ty, name)) for name, ty in table._globals()]
+    tables = [_result(t) for t in table._tables()]
     i32 = IntegerType.get_signless(32)
+    x_ty = VectorType(x.type)
+    if isinstance(x_ty.element_type, IntegerType) and x_ty.element_type.width == 8:
+        # a byte indexes as its unsigned 16-bit value
+        i16 = IntegerType.get_signless(16)
+        x = _result(arith.ExtUIOp(VectorType.get(x_ty.shape, i16), x))
     return Operation.create(
         "aievec.parallel_lookup",
         results=[region.vec_ty],
@@ -2051,11 +2066,10 @@ def _linear_approx(node, x, region, vectorized):
     """aievec.linear_approx of ``x`` over ``node``'s table, rounded to bf16
     unless the node's type is f32."""
     from air.ir import F32Type, IntegerAttr, IntegerType, Operation, VectorType
-    from air.dialects.memref import get_global
 
     _check_lookup(node, region, vectorized)
     table = node.scalar
-    tables = [_result(get_global(ty, name)) for name, ty in table._globals()]
+    tables = [_result(t) for t in table._tables()]
     i32 = IntegerType.get_signless(32)
     f32_ty = VectorType.get([_LINEAR_APPROX_LANES], F32Type.get())
     approx = Operation.create(

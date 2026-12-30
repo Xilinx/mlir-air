@@ -19,7 +19,8 @@ there, an offset -- are folded into its copy before that, so each such site
 grows a body of its own. A function's arguments are not folded into it.
 
 Buffer arguments are whole L1 buffers, passed as memrefs (a shared buffer as
-the calling core's slab); every other argument is an ``index``, a Python int
+the calling core's slab); an ``ops.Lut`` argument is the calling core's two
+copies of the table; every other argument is an ``index``, a Python int
 included. The function is emitted once per distinct list of argument types
 and rounding mode of the caller, at its first call with them. Its body allocates nothing, a reduction's
 scratch vector included, so working buffers are passed in like the rest.
@@ -75,8 +76,17 @@ class Function:
         if self._trace is not trace:
             self._trace, self._specs, self._sites = trace, {}, {}
 
-        values, buffers = [], []
+        from .ops import Lut
+
+        values, buffers, tables = [], [], []
         for pos, arg in enumerate(args):
+            if isinstance(arg, Lut):
+                # the body bakes in how it indexes the table
+                tables.append((pos, arg.step_bits, arg.bias))
+                for table in arg._tables():
+                    values.append(table.result if hasattr(table, "result") else table)
+                    buffers.append(arg)
+                continue
             if isinstance(arg, Buffer):
                 if arg.space != "L1" or arg.value is None:
                     raise TypeError(
@@ -96,7 +106,7 @@ class Function:
 
         # the body's ops take the caller's rounding mode, so a caller in
         # another mode gets a body of its own
-        key = (*(str(v.type) for v in values), herd.rounding_mode)
+        key = (*(str(v.type) for v in values), *tables, herd.rounding_mode)
         decl = self._specs.get(key)
         if decl is None:
             decl = self._specs[key] = self._define(trace, values, buffers)
@@ -162,11 +172,18 @@ class Function:
                 for b in buffers
             ]
         )
+        from .ops import Lut
+
         herd = current_herd()
         params = []
-        for arg, buffer in zip(entry.arguments, buffers):
+        args = iter(zip(entry.arguments, buffers))
+        for arg, buffer in args:
             if buffer is None:
                 params.append(coerce_index(arg))
+                continue
+            if isinstance(buffer, Lut):
+                # its two copies, consecutive arguments
+                params.append(buffer._bind(arg, next(args)[0]))
                 continue
             # the call passed this core's slab, so in here it is the core's own
             params.append(
