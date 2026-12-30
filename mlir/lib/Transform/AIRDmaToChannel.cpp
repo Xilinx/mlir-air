@@ -2809,6 +2809,26 @@ static void putL3SideInMemoryOrder(air::DmaMemcpyNdOp dma) {
 
 static LogicalResult traceExternalDependencies(func::FuncOp f) {
   bool ok = true;
+  // Each transfer below looks at the scf.ifs (and, in an scf.if around it,
+  // the transfers) before it in its block. A block of the launch holds
+  // thousands of ops, and scanning it for each of its transfers took minutes:
+  // each block's scf.ifs and transfers are listed once, in order. (The
+  // tracing adds edges, loop yields and wait_alls, not scf.ifs or transfers.)
+  DenseMap<Block *,
+           std::pair<SmallVector<Operation *>, SmallVector<Operation *>>>
+      candidates;
+  auto candidatesIn = [&](Block *b, bool ifsOnly) -> ArrayRef<Operation *> {
+    auto [it, isNew] = candidates.try_emplace(b);
+    if (isNew)
+      for (Operation &o : *b) {
+        if (isa<scf::IfOp>(o))
+          it->second.first.push_back(&o);
+        if (isa<scf::IfOp, air::ChannelInterface>(o))
+          it->second.second.push_back(&o);
+      }
+    auto &lists = candidates.find(b)->second;
+    return ifsOnly ? lists.first : lists.second;
+  };
   air::dependencyTracer depTracer;
   f.walk<WalkOrder::PreOrder,
          ForwardDominanceIterator<>>([&](air::MemcpyInterface memcpy_op) {
@@ -2911,11 +2931,15 @@ static LogicalResult traceExternalDependencies(func::FuncOp f) {
       };
       for (Operation *at = memcpy_op.getOperation(); at;
            at = dyn_cast_if_present<scf::IfOp>(at->getParentOp())) {
-        for (Operation *o = &at->getBlock()->front(); o != at;
-             o = o->getNextNode()) {
+        // In the op's own block only scf.ifs count; in that of an scf.if
+        // around it, transfers too.
+        bool own = at == memcpy_op.getOperation();
+        for (Operation *o : candidatesIn(at->getBlock(), own)) {
+          if (o == at || (own && !o->isBeforeInBlock(at)))
+            break;
           auto other = dyn_cast<air::ChannelInterface>(o);
           bool waited =
-              other ? at != memcpy_op.getOperation() && conflicts(other)
+              other ? conflicts(other)
                     : isa<scf::IfOp>(o) &&
                           o->walk([&](air::ChannelInterface t) {
                              return conflicts(t) ? WalkResult::interrupt()
