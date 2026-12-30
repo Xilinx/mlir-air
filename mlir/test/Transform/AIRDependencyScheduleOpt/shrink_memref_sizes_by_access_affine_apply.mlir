@@ -313,14 +313,16 @@ module {
 
 // -----
 
-// The same arith ops inside an air.execute: the rewrite zeroes the tile indices
-// its body reads, so the index becomes the IV and the buffer shrinks.
+// The same arith ops inside an air.execute: the rewrite copies the body out
+// with the tile indices at 0, so the index becomes the IV and the buffer
+// shrinks.
 
 // CHECK-LABEL: func.func @execute_arith_index
 // CHECK: air.herd
 // CHECK: memref.alloc() {air.shrinkage = true} : memref<2x2x8x8xf32, 2>
-// CHECK: air.execute -> (index) {
-// CHECK-NEXT: air.execute_terminator %{{.*}} : index
+// CHECK: scf.for %[[I:[a-z0-9_]+]] =
+// CHECK: scf.for %[[J:[a-z0-9_]+]] =
+// CHECK: vector.transfer_write %{{.*}}, %{{.*}}[%[[I]], %[[J]], %c0, %c0]
 module {
   func.func @execute_arith_index() {
     %c1 = arith.constant 1 : index

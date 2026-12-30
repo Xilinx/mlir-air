@@ -18,6 +18,7 @@ from air.api import ops
 from air.api.types import bf16, f32, i16, i32
 
 import gdn_math as gm
+from decode_attn_ops import handoff
 
 LAND = 3072  # rows per mixer phase
 GDN_IN = 8704  # 16 heads x 544
@@ -57,14 +58,16 @@ def _u16(x):
     return ops.cast(ops.bitcast(x, i16), i32) & 0xFFFF
 
 
-def take(mix, xo, gate, arm, sc):
+def take(mix, xo, gate, arm, sc, tok=None):
     """xo[0:GDN_IN] = the GDN rows (xo holds MIX); on a GDN wave their b and
     a rows replaced by [beta | decay] as f32 words, on an attention wave
-    gate = sigmoid(gate rows)."""
+    gate = sigmoid(gate rows). tok = (full, empty) is held for the copy out
+    of mix."""
     # all of mix in one loop, the one access the lock brackets: the GDN rows
     # (the gate rows within them) and, past them, the parameters
-    for i in air.sequential(0, MIX, 32):
-        xo[i : i + 32] = mix[i : i + 32]
+    with handoff(tok):
+        for i in air.sequential(0, MIX, 32):
+            xo[i : i + 32] = mix[i : i + 32]
     prm = xo[PRM : PRM + 64]
     with ops.switch(arm, cases=[1, 2]) as wave:
         pass

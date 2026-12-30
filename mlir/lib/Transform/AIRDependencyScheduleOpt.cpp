@@ -4031,13 +4031,78 @@ static bool fillsL2BufferReadUnevenly(scf::ForOp for_op) {
   return uneven;
 }
 
+// Whether `for_op` sends several host buffers in turn on one channel slot,
+// each from an address that moves by a fixed amount every trip: all of its
+// transfers are puts of distinct L3 buffers with static sizes and strides,
+// the loop's static trip count fits a descriptor's iteration count, and each
+// transfer leaves the descriptor's iteration dimension free. Left as a loop,
+// airrt-to-npu issues it as one task, a chain of one descriptor per buffer
+// repeated once per trip.
+static bool isInterleavedHostTransferLoop(scf::ForOp for_op) {
+  SmallVector<air::ChannelInterface> chans(
+      for_op.getBody()->getOps<air::ChannelInterface>());
+  if (chans.size() < 2 ||
+      (int64_t)chans.size() > air::kMaxInterleavedHostTransfers)
+    return false;
+  auto trip = air::getStaticScfForTripCountAsInt(for_op);
+  auto step = getConstantIntValue(for_op.getStep());
+  if (!trip || *trip < 2 || !step)
+    return false;
+  air::ChannelInterface first = chans.front();
+  air::DmaBdLimits limits =
+      air::getDmaBdLimits(first.getOperation(), air::MemorySpace::L3);
+  if (limits.dims < 0 || *trip > limits.maxIterWrap)
+    return false;
+  llvm::SmallPtrSet<Value, 4> memrefs;
+  bool moves = false;
+  for (air::ChannelInterface c : chans) {
+    auto ty = dyn_cast<BaseMemRefType>(c.getMemref().getType());
+    if (!ty || !air::isL3(ty) || !memrefs.insert(c.getMemref()).second ||
+        !isa<air::ChannelPutOp>(c.getOperation()) ||
+        c.getChanName() != first.getChanName() ||
+        !llvm::equal(c.getIndices(), first.getIndices(), [](Value a, Value b) {
+          auto ca = getConstantIntValue(a);
+          return ca && ca == getConstantIntValue(b);
+        }))
+      return false;
+    SmallVector<Value> offsets = air::getOffsetsAsValues(c);
+    SmallVector<Value> sizes = air::getSizesAsValues(c);
+    SmallVector<Value> strides = air::getStridesAsValues(c);
+    int64_t dims = 0, advance = 0;
+    for (auto [offset, size, stride] :
+         llvm::zip_equal(offsets, sizes, strides)) {
+      auto s = getConstantIntValue(size);
+      auto st = getConstantIntValue(stride);
+      auto coef =
+          air::getInductionVarCoefficient(offset, for_op.getInductionVar());
+      // (a repeat inside the transfer would not be the chain's)
+      if (!s || !st || !coef || (*s > 1 && *st == 0))
+        return false;
+      dims += *s != 1;
+      advance += *coef * *st * *step;
+    }
+    // The iteration step is counted in 32-bit words.
+    int64_t bits = ty.getElementTypeBitWidth();
+    if (dims > limits.dims || advance < 0 || (advance * bits) % 32 ||
+        !limits.strideFits(limits.bytesToGranules(advance * bits / 8)))
+      return false;
+    moves |= advance != 0;
+  }
+  return moves;
+}
+
 struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
   // Loops at or above `scope` are not counted in the compound trip count. For a
   // rolled tile body these are the inter-tile loops, which are not part of the
   // BD chain.
-  AIRUnrollScfForIntoBDChain(MLIRContext *ctx, Operation *scope = nullptr)
-      : OpRewritePattern(ctx), scope(scope) {}
+  AIRUnrollScfForIntoBDChain(MLIRContext *ctx, Operation *scope = nullptr,
+                             bool keepInterleavedHostTransfers = false)
+      : OpRewritePattern(ctx), scope(scope),
+        keepInterleavedHostTransfers(keepInterleavedHostTransfers) {}
   Operation *scope;
+  // Keep loops of interleaved host transfers (see
+  // isInterleavedHostTransferLoop) for airrt-to-npu to issue as one task.
+  bool keepInterleavedHostTransfers;
 
   LogicalResult matchAndRewrite(scf::ForOp for_op,
                                 PatternRewriter &rewriter) const override {
@@ -4071,6 +4136,11 @@ struct AIRUnrollScfForIntoBDChain : public OpRewritePattern<scf::ForOp> {
       if (isa<air::AsyncTokenType>(resTy))
         resAsyncTokenCount++;
     if (resAsyncTokenCount > 1)
+      return failure();
+
+    // Host buffers sent in turn on one channel become one task repeating a
+    // chain of their descriptors (see isInterleavedHostTransferLoop).
+    if (keepInterleavedHostTransfers && isInterleavedHostTransferLoop(for_op))
       return failure();
 
     // Reject unroll of a deeply-nested redundant-repeat cascade: if no
@@ -5209,11 +5279,10 @@ static void applyPatternsGreedilyInRegion(Region &region,
                                 FrozenRewritePatternSet(std::move(patterns)));
 }
 
-LogicalResult
-AIRSpecializeChannelWrapAndStrideImpl(Region *region, const DmaBdLimits &limits,
-                                      bool enableForLoopUnrolling = true,
-                                      bool enableRepeatAtHighestDim = false,
-                                      bool skipZeroStride = false) {
+LogicalResult AIRSpecializeChannelWrapAndStrideImpl(
+    Region *region, const DmaBdLimits &limits,
+    bool enableForLoopUnrolling = true, bool enableRepeatAtHighestDim = false,
+    bool skipZeroStride = false, bool keepInterleavedHostTransfers = false) {
   MLIRContext *ctx = region->getContext();
   RewritePatternSet preproc_patterns(ctx);
   preproc_patterns
@@ -5249,8 +5318,8 @@ AIRSpecializeChannelWrapAndStrideImpl(Region *region, const DmaBdLimits &limits,
   // Unroll any remaining loops which contain only data movements.
   if (enableForLoopUnrolling) {
     RewritePatternSet unroll_patterns(ctx);
-    unroll_patterns.insert<AIRUnrollScfForIntoBDChain>(ctx,
-                                                       region->getParentOp());
+    unroll_patterns.insert<AIRUnrollScfForIntoBDChain>(
+        ctx, region->getParentOp(), keepInterleavedHostTransfers);
     unroll_patterns.insert<AIRUnrollAffineForIntoBDChain>(ctx);
     applyPatternsGreedilyInRegion(*region, std::move(unroll_patterns));
   }
@@ -10589,7 +10658,13 @@ shimChannelsOf(air::ChannelInterface op) {
 
 struct IsolateAsyncDmaLoopNestInSCFForPattern
     : public OpRewritePattern<scf::ForOp> {
-  using OpRewritePattern<scf::ForOp>::OpRewritePattern;
+  IsolateAsyncDmaLoopNestInSCFForPattern(
+      MLIRContext *ctx, bool keepInterleavedHostTransfers = false)
+      : OpRewritePattern(ctx),
+        keepInterleavedHostTransfers(keepInterleavedHostTransfers) {}
+  // Loops of interleaved host transfers (see isInterleavedHostTransferLoop)
+  // stay in one loop.
+  bool keepInterleavedHostTransfers;
 
   LogicalResult matchAndRewrite(scf::ForOp for_op,
                                 PatternRewriter &rewriter) const override {
@@ -10999,6 +11074,19 @@ private:
              !LoopBodyAccess::readWrite(x, y) &&
              !LoopBodyAccess::writeWrite(x, y);
     };
+    // Loops of interleaved host transfers (see isInterleavedHostTransferLoop)
+    // stay in one loop, issued in turn: each becomes one task running all of
+    // its trips, and the cores may need several of them at once. Apart, the
+    // host would issue every task of one loop before the next loop's, and
+    // the first would wait for data the host has not sent.
+    auto holdsInterleaved = [&](Operation *op) {
+      return keepInterleavedHostTransfers &&
+             op->walk([](scf::ForOp loop) {
+                 return isInterleavedHostTransferLoop(loop)
+                            ? WalkResult::interrupt()
+                            : WalkResult::advance();
+               }).wasInterrupted();
+    };
     llvm::MapVector<Operation *, SmallVector<Operation *>> depGraph;
     for (auto op : candidate_ops)
       depGraph[op] = SmallVector<Operation *>{};
@@ -11035,7 +11123,8 @@ private:
                                        LoopBodyAccess::writeWrite(a, b));
         if (conflict || sameChannel(sourceOp, sinkOp) ||
             haveChannelResourceDep(sourceOp, sinkOp) ||
-            shareShimChannel(sourceOp, sinkOp))
+            shareShimChannel(sourceOp, sinkOp) ||
+            (holdsInterleaved(sourceOp) && holdsInterleaved(sinkOp)))
           depGraph[sinkOp].push_back(sourceOp);
       }
     }
@@ -11201,21 +11290,25 @@ private:
   }
 };
 
-LogicalResult AIRIsolateAsyncDmaLoopNestsImpl(Region *region) {
+LogicalResult
+AIRIsolateAsyncDmaLoopNestsImpl(Region *region,
+                                bool keepInterleavedHostTransfers = false) {
   SmallVector<Operation *> forOps;
   region->walk([&](scf::ForOp op) { forOps.push_back(op); });
   auto ctx = region->getContext();
 
   RewritePatternSet patterns(ctx);
-  patterns.insert<IsolateAsyncDmaLoopNestInSCFForPattern>(ctx);
+  patterns.insert<IsolateAsyncDmaLoopNestInSCFForPattern>(
+      ctx, keepInterleavedHostTransfers);
   (void)applyOpPatternsGreedily(forOps, std::move(patterns));
 
   // Greedily hoisting air.herd ops out of for loops and merging, and then
   // re-applying loop splitting.
   RewritePatternSet patterns_1(ctx);
-  patterns_1
-      .insert<MergeAIRHerdsPattern, IsolateAsyncDmaLoopNestInSCFForPattern,
-              HoistAIRHerdsToSharedRegionPattern>(ctx);
+  patterns_1.insert<MergeAIRHerdsPattern, HoistAIRHerdsToSharedRegionPattern>(
+      ctx);
+  patterns_1.insert<IsolateAsyncDmaLoopNestInSCFForPattern>(
+      ctx, keepInterleavedHostTransfers);
   air::LaunchOp::getCanonicalizationPatterns(patterns_1, ctx);
   air::SegmentOp::getCanonicalizationPatterns(patterns_1, ctx);
   air::HerdOp::getCanonicalizationPatterns(patterns_1, ctx);
@@ -12028,17 +12121,46 @@ private:
       return nullptr;
     auto defOp = index.getDefiningOp();
     if (defOp) {
-      SetVector<Value> opers = getOperandsToOpOrExecute(defOp);
-      for (auto oper : opers) {
+      IRMapping zeroed;
+      for (auto oper : getOperandsToOpOrExecute(defOp)) {
         auto herdOp = air::getHerdArgOwner(oper);
         if (!herdOp)
           continue;
         rewriter.setInsertionPointToStart(&herdOp.getBody().front());
-        Value constZero = arith::ConstantIndexOp::create(
-            rewriter, rewriter.getUnknownLoc(), 0);
-        defOp->replaceUsesOfWith(oper, constZero);
+        zeroed.map(oper, arith::ConstantIndexOp::create(
+                             rewriter, rewriter.getUnknownLoc(), 0));
+      }
+      if (zeroed.getValueMap().empty())
+        return nullptr;
+      // The offset may have other users -- a transfer of another buffer, say
+      // -- whose accesses do not shrink: zero the tile indices in a copy of
+      // its definition, which only this access uses.
+      rewriter.setInsertionPointAfter(defOp);
+      // An air.execute's body is copied out of it rather than the execute
+      // itself, which would give a token no consumer waits for. The body has
+      // no effects, so it needs no ordering.
+      if (auto exec = dyn_cast<air::ExecuteOp>(defOp);
+          exec && llvm::all_of(exec.getChildOps(), [](Operation &op) {
+            return isMemoryEffectFree(&op);
+          })) {
+        for (Operation &op : exec.getChildOps()) {
+          if (auto term = dyn_cast<air::ExecuteTerminatorOp>(op))
+            // Result 0 is the token; result k + 1 is the terminator's k.
+            return zeroed.lookupOrDefault(
+                term->getOperand(cast<OpResult>(index).getResultNumber() - 1));
+          rewriter.clone(op, zeroed);
+        }
+      }
+      if (!isa<air::ExecuteOp>(defOp) && isMemoryEffectFree(defOp)) {
+        Operation *copy = rewriter.clone(*defOp, zeroed);
+        return copy->getResult(cast<OpResult>(index).getResultNumber());
+      }
+      // A definition with effects cannot be duplicated; it is rewritten in
+      // place, and so are its other users.
+      for (auto [oper, zero] : zeroed.getValueMap()) {
+        defOp->replaceUsesOfWith(oper, zero);
         for (auto &reg : defOp->getRegions())
-          replaceAllUsesInRegionWith(oper, constZero, reg);
+          replaceAllUsesInRegionWith(oper, zero, reg);
       }
     } else if (auto herdOp = air::getHerdArgOwner(index)) {
       rewriter.setInsertionPointToStart(&herdOp.getBody().front());
@@ -14246,14 +14368,16 @@ private:
     for (Region *region : regionsToProcess) {
       foldChannelPutChains(region, air::MemorySpace::L3, limits);
       if (isNDShimLikeAIE2)
-        air::applyAIRIsolateAsyncDmaLoopNestsPattern(region);
+        air::applyAIRIsolateAsyncDmaLoopNestsPattern(
+            region,
+            /*keepInterleavedHostTransfers=*/true);
       SmallVector<scf::IfOp> guards = guardRunTimeLoops(region);
 
       air::applyAIRSpecializeChannelWrapAndStridePattern(
           region, limits,
           /*enableForLoopUnrolling=*/enableForLoopUnrolling,
           /*enableRepeatAtHighestDim=*/true,
-          /*skipZeroStride=*/false);
+          /*skipZeroStride=*/false, /*keepInterleavedHostTransfers=*/true);
       dropGuardsOfUnfoldedLoops(guards);
     }
   }
@@ -15824,14 +15948,16 @@ void populateAIRCanonicalizeChannelWrapAndStridePatterns(
 
 void applyAIRSpecializeChannelWrapAndStridePattern(
     Region *region, const DmaBdLimits &limits, bool enableForLoopUnrolling,
-    bool enableRepeatAtHighestDim, bool skipZeroStride) {
+    bool enableRepeatAtHighestDim, bool skipZeroStride,
+    bool keepInterleavedHostTransfers) {
   (void)AIRSpecializeChannelWrapAndStrideImpl(
       region, limits, enableForLoopUnrolling, enableRepeatAtHighestDim,
-      skipZeroStride);
+      skipZeroStride, keepInterleavedHostTransfers);
 }
 
-void applyAIRIsolateAsyncDmaLoopNestsPattern(Region *region) {
-  (void)AIRIsolateAsyncDmaLoopNestsImpl(region);
+void applyAIRIsolateAsyncDmaLoopNestsPattern(
+    Region *region, bool keepInterleavedHostTransfers) {
+  (void)AIRIsolateAsyncDmaLoopNestsImpl(region, keepInterleavedHostTransfers);
 }
 
 } // namespace air

@@ -723,3 +723,176 @@ module {
     return
   }
 }
+
+// -----
+
+// The sending core acquires "empty" before it writes, but writes again after
+// the transfer releases "empty" without acquiring it again: the earlier
+// acquire does not make that write wait for the DMA.
+module {
+  air.channel @yout []
+  func.func @rewrite_after(%arg0: memref<16xi32>) {
+    %0 = air.launch async () in () args(%arg1=%arg0) : memref<16xi32> attributes {id = 3 : i32} {
+      %1 = air.segment @seg async  attributes {id = 2 : i32} {
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %async_token, %results = air.execute -> (memref<16xi32, 2 : i32>) {
+          %alloc = memref.alloc() : memref<16xi32, 2 : i32>
+          air.execute_terminator %alloc : memref<16xi32, 2 : i32>
+        } {id = 1 : i32}
+        %3 = air.token.alloc %results : memref<16xi32, 2 : i32>
+        %4 = air.token.alloc %results init(1) : memref<16xi32, 2 : i32>
+        %5 = air.herd @h async [%async_token]  tile (%arg2, %arg3) in (%arg4=%c1, %arg5=%c2) args(%arg6=%results, %arg7=%3, %arg8=%4) : memref<16xi32, 2 : i32>, !air.token, !air.token attributes {id = 1 : i32} {
+          %c0 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %c16 = arith.constant 16 : index
+          %c5_i32 = arith.constant 5 : i32
+          %6 = arith.cmpi eq, %arg3, %c0 : index
+          %7 = scf.if %6 -> (!air.async.token) {
+            %8 = air.token.acquire async  %arg8
+            %9 = scf.for %arg9 = %c0 to %c16 step %c1_1 iter_args(%arg10 = %8) -> (!air.async.token) {
+              %async_token_2 = air.execute [%arg10] {
+                memref.store %c5_i32, %arg6[%arg9] : memref<16xi32, 2 : i32>
+              } {id = 2 : i32}
+              %16 = air.wait_all async [%async_token_2]  {id = 5 : i32}
+              scf.yield %16 : !air.async.token
+            }
+            %10 = air.token.release async [%9]  %arg7
+            %11 = air.token.acquire async [%10]  %arg7
+            // expected-error@+1 {{becomes a DMA transfer of a buffer with counting tokens, which the core does not wait for}}
+            %12 = air.channel.put async [%11]  @yout[] (%arg6[] [] []) {id = 1 : i32} : (memref<16xi32, 2 : i32>)
+            %13 = air.token.release async [%12]  %arg8
+            %14 = scf.for %arg9 = %c0 to %c16 step %c1_1 iter_args(%arg10 = %13) -> (!air.async.token) {
+              // expected-note@+1 {{this access}}
+              %async_token_2 = air.execute [%arg10] {
+                memref.store %c5_i32, %arg6[%arg9] : memref<16xi32, 2 : i32>
+              } {id = 3 : i32}
+              %16 = air.wait_all async [%async_token_2]  {id = 6 : i32}
+              scf.yield %16 : !air.async.token
+            }
+            %15 = air.wait_all async [%14]  {id = 7 : i32}
+            scf.yield %15 : !air.async.token
+          } else {
+            %8 = air.wait_all async  {id = 8 : i32}
+            scf.yield %8 : !air.async.token
+          }
+        }
+        %async_token_0 = air.execute [%5] {
+          memref.dealloc %results : memref<16xi32, 2 : i32>
+        } {id = 4 : i32}
+      }
+      %2 = air.channel.get async  @yout[] (%arg1[] [] []) {id = 2 : i32} : (memref<16xi32>)
+    }
+    return
+  }
+}
+
+// -----
+
+// A cascade transfer of the buffer is the core's own access, not its DMA's:
+// the acquire and release around it stay with the core.
+// CHECK-LABEL: aie.device
+// CHECK-DAG: %[[EMPTY:.*]] = aie.lock(%{{.*}}, {{[0-9]+}}) {init = 1 : i32, sym_name = "shared_l1{{[0-9]*}}_token{{[0-9]+}}"}
+// CHECK-DAG: %[[FULL:.*]] = aie.lock(%{{.*}}, {{[0-9]+}}) {init = 0 : i32, sym_name = "shared_l1{{[0-9]*}}_token{{[0-9]+}}"}
+// CHECK: aie.core
+// CHECK: aie.use_lock(%[[FULL]], AcquireGreaterEqual, %{{.*}})
+// CHECK: aie.put_cascade
+// CHECK: aie.use_lock(%[[EMPTY]], Release, %{{.*}})
+// CHECK: aie.core
+// CHECK: aie.use_lock(%[[EMPTY]], AcquireGreaterEqual, %{{.*}})
+// CHECK: aie.use_lock(%[[FULL]], Release, %{{.*}})
+// CHECK: aie.get_cascade
+module {
+  air.channel @casc [1] {channel_type = "npu_cascade"}
+  func.func @cascade(%arg0: memref<16xi32>) {
+    %0 = air.launch async () in () args(%arg1=%arg0) : memref<16xi32> attributes {id = 3 : i32} {
+      %1 = air.segment @seg async  attributes {id = 2 : i32} {
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %async_token, %results = air.execute -> (memref<16xi32, 2 : i32>) {
+          %alloc = memref.alloc() : memref<16xi32, 2 : i32>
+          air.execute_terminator %alloc : memref<16xi32, 2 : i32>
+        } {id = 1 : i32}
+        %3 = air.token.alloc %results : memref<16xi32, 2 : i32>
+        %4 = air.token.alloc %results init(1) : memref<16xi32, 2 : i32>
+        %5 = air.herd @h async [%async_token]  tile (%arg2, %arg3) in (%arg4=%c1, %arg5=%c2) args(%arg6=%results, %arg7=%3, %arg8=%4) : memref<16xi32, 2 : i32>, !air.token, !air.token attributes {id = 1 : i32} {
+          %c0 = arith.constant 0 : index
+          %c1_1 = arith.constant 1 : index
+          %c16 = arith.constant 16 : index
+          %c5_i32 = arith.constant 5 : i32
+          %6 = arith.cmpi eq, %arg3, %c1_1 : index
+          %7 = scf.if %6 -> (!air.async.token) {
+            %8 = air.token.acquire async  %arg7
+            %9 = air.channel.put async [%8]  @casc[%c0] (%arg6[] [] []) {id = 1 : i32} : (memref<16xi32, 2 : i32>)
+            %10 = air.token.release async [%9]  %arg8
+            scf.yield %10 : !air.async.token
+          } else {
+            %8 = air.token.acquire async  %arg8
+            %9 = scf.for %arg9 = %c0 to %c16 step %c1_1 iter_args(%arg10 = %8) -> (!air.async.token) {
+              %async_token_2 = air.execute [%arg10] {
+                memref.store %c5_i32, %arg6[%arg9] : memref<16xi32, 2 : i32>
+              } {id = 2 : i32}
+              %13 = air.wait_all async [%async_token_2]  {id = 5 : i32}
+              scf.yield %13 : !air.async.token
+            }
+            %10 = air.token.release async [%9]  %arg7
+            %async_token_3, %results_4 = air.execute -> (memref<16xi32, 2 : i32>) {
+              %alloc = memref.alloc() : memref<16xi32, 2 : i32>
+              air.execute_terminator %alloc : memref<16xi32, 2 : i32>
+            } {id = 3 : i32}
+            %11 = air.channel.get async [%10, %async_token_3]  @casc[%c0] (%results_4[] [] []) {id = 2 : i32} : (memref<16xi32, 2 : i32>)
+            %async_token_5 = air.execute [%11] {
+              memref.dealloc %results_4 : memref<16xi32, 2 : i32>
+            } {id = 4 : i32}
+            scf.yield %async_token_5 : !air.async.token
+          }
+        }
+        %async_token_0 = air.execute [%5] {
+          memref.dealloc %results : memref<16xi32, 2 : i32>
+        } {id = 5 : i32}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A herd that takes a buffer's token but not the buffer: it orders other work
+// with it, and the buffer is still shared, with the token as its lock.
+// CHECK-LABEL: aie.device
+// CHECK: %[[DONE:.*]] = aie.lock(%{{.*}}, {{[0-9]+}}) {init = 0 : i32, sym_name = "shared_l1{{[0-9]*}}_token0"}
+// CHECK-DAG: aie.use_lock(%[[DONE]], AcquireGreaterEqual, %{{.*}})
+// CHECK-DAG: aie.use_lock(%[[DONE]], Release, %{{.*}})
+// CHECK-NOT: air.token
+// CHECK: airrt.segment_metadata
+module {
+  func.func @token_only_herd() {
+    %0 = air.launch async () in () attributes {id = 3 : i32} {
+      %1 = air.segment @seg async  attributes {id = 2 : i32} {
+        %c1 = arith.constant 1 : index
+        %c2 = arith.constant 2 : index
+        %async_token, %results = air.execute -> (memref<16xi32, 2 : i32>) {
+          %alloc = memref.alloc() : memref<16xi32, 2 : i32>
+          air.execute_terminator %alloc : memref<16xi32, 2 : i32>
+        } {id = 1 : i32}
+        %3 = air.token.alloc %results : memref<16xi32, 2 : i32>
+        %4 = air.herd @h async [%async_token]  tile (%arg2, %arg3) in (%arg4=%c1, %arg5=%c2) args(%arg7=%3) : !air.token attributes {id = 1 : i32} {
+          %c0 = arith.constant 0 : index
+          %5 = arith.cmpi eq, %arg3, %c0 : index
+          %6 = scf.if %5 -> (!air.async.token) {
+            %7 = air.token.release async  %arg7
+            scf.yield %7 : !air.async.token
+          } else {
+            %7 = air.token.acquire async  %arg7
+            scf.yield %7 : !air.async.token
+          }
+        }
+        %async_token_0 = air.execute [%4] {
+          memref.dealloc %results : memref<16xi32, 2 : i32>
+        } {id = 4 : i32}
+      }
+    }
+    return
+  }
+}
