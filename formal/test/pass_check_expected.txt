@@ -101,6 +101,16 @@
 -air-annotate-packet-ids=report=true: AIRAnnotatePacketIDs/forward_chain.mlir#2: unchanged
 -air-annotate-refeed: AIRMiscPasses/air_annotate_refeed.mlir: air-opt failed
 -air-construct-ping-pong-dependency-pattern: AIRDependencyScheduleOpt/construct_ping_pong.mlir#0: refused: error: @affine_if: air.channel.get (iteration [0, 0, 1, 0, 0]): index 1 in dimension 0 of @channel_3 is outside its destinations [1, 2] (D83)
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#0 @window: fragment
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#1: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#2: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#3: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#4: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#5: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#6 @disjoint_queues: fragment
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#7: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#8: unchanged
+-air-defer-host-loop-waits: AIRMiscPasses/air_defer_host_loop_waits.mlir#9: unchanged
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/dest_survives_dependency.mlir#0 @f: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#0 @loop: fragment
 -air-dependency -air-annotate-packet-ids=assign=true: AIRAnnotatePacketIDs/header_into_loop_write.mlir#1 @branch_in_loop: fragment
@@ -524,6 +534,9 @@
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#7: refused: error: @refed_view_rolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 5 and is sent by more than one put; the count is their s
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#8: refused: error: @refed_varying_size_unrolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 5 and is sent by more than one put; the count 
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_fill_once_resend.mlir#9: refused: error: @refed_equal_trip_siblings_rolled: air.channel.put (iteration [0]): alloc in event 3 carries air.refeed_count = 4 and is sent by more than one put; the c
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_mixed_fill_counts.mlir#0 @unroll_mixed_fill_counts: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_mixed_fill_counts.mlir#1 @rolled_uniform_fill_counts: fragment
+-air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_mixed_fill_counts.mlir#2 @rolled_outside_pair_same_count: fragment
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#0 @repeated_get: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#1 @repeated_get_l2: ok
 -air-opt-memtile-dma-bds=device=npu2: AIRDependencyScheduleOpt/unroll_repeated_get.mlir#2 @repeat_inside_moving_loop: ok
@@ -677,6 +690,11 @@
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#5 @tile_per_trip: output refused
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#6: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_loop_offsets.mlir#7 @wrapped_rows_per_trip: output refused
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#0: unchanged
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#1 @overlap_2d: fragment
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#2 @overlap_inner: fragment
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#3 @keep_attrs_execute: fragment
+-air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_overlap.mlir#4 @keep_attrs_plain: fragment
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_shared.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_slots.mlir#0: unchanged
 -air-shrink-memref-sizes-by-access: AIRDependencyScheduleOpt/shrink_memref_sizes_by_access_subview_loop.mlir#0 @strided_slices: ok

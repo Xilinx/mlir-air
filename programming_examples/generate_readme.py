@@ -772,6 +772,29 @@ LLM_DISPLAY = {
     ),
 }
 
+# bf16 decoders the nightly still runs for coverage (their code is what the
+# Q4NX models import) but no longer publishes: plain bf16 GEMVs and host
+# attention make their numbers a statement about neither the NPU nor a
+# product. Their rows stay in the history; the page and the history chart
+# skip them.
+LLM_UNPUBLISHED = frozenset(
+    {
+        "llama32_1b",
+        "llama32_3b",
+        "qwen25_0_5b",
+        "qwen25_1_5b",
+        "qwen25_3b",
+        "qwen3_0_6b",
+        "qwen3_1_7b",
+        "qwen3_4b",
+        "smollm2_1_7b",
+    }
+)
+
+
+def _published(recs):
+    return [d for d in recs if d.get("model") not in LLM_UNPUBLISHED]
+
 
 # The affine-Q4 profiles measure fixed full-input requests, not the short chat
 # prompts of older profiles. Include P/C in each label and keep every config's
@@ -1995,6 +2018,10 @@ def render_llm_benchmark(
             recs = json.loads(Path(perf_path).read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             recs = []
+    recs = _published(recs)
+    sweep_recs = _published(sweep_recs)
+    prefill_sweep_recs = _published(prefill_sweep_recs)
+    image_sweep_recs = _published(image_sweep_recs)
     if not recs:
         return ""
 

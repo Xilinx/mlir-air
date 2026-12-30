@@ -36,6 +36,31 @@ config.name = "AIR_PROGRAMMING_EXAMPLES"
 # environment assignment and lit's internal shell treats as a command name; see
 # the %ld_lib_path substitution in mlir/test/lit.cfg.py.
 config.test_format = lit.formats.ShTest()
+
+# bf16 decoders off the nightly LLM suites: plain bf16 GEMVs and host attention
+# make their numbers say little, and they took over an hour a night. The Q4NX
+# models import their code, so llama32_1b (which nearly every decoder builds on)
+# and qwen3_4b (the Qwen3 Q4NX models and DFlash) keep their verify. Each of
+# these directories' lit.local.cfg excludes its entry; `make verify` / `make
+# profile` there still run them by hand. The LLM page does not publish these
+# models either (generate_readme.LLM_UNPUBLISHED).
+_PERF = {"run_npu2_profile.lit", "run_npu2_sweep.lit", "run_npu2_prefill_sweep.lit"}
+config.llm_off_nightly = {
+    **{m: _PERF for m in ("llama32_1b", "qwen3_4b")},
+    **{
+        m: _PERF | {"run_npu2_verify.lit"}
+        for m in (
+            "llama32_3b",
+            "qwen25_0_5b",
+            "qwen25_1_5b",
+            "qwen25_3b",
+            "qwen3_0_6b",
+            "qwen3_1_7b",
+            "smollm2_1_7b",
+        )
+    },
+}
+
 config.environment["PYTHONPATH"] = os.pathsep.join(
     [
         os.path.join(config.air_obj_root, "python"),

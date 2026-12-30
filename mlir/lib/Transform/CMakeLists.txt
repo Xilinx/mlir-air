@@ -43,6 +43,7 @@ set(TRANSFORM_LINK_LIBS
   MLIRLinalgTransforms
   MLIRLinalgUtils
   MLIRSupport
+  MLIRPresburger
 )
 
 if(AIR_ENABLE_AIE)

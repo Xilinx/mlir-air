@@ -4703,6 +4703,36 @@ air::getEffectiveMemrefSizeFromAccessPattern(ArrayRef<int> memref_shape,
       access_bounds[j] = std::max(access_bounds[j], bound);
     }
   }
+  // When an inner extent is larger than an outer stride, consecutive slots
+  // overlap: the per-dimension bounds above do not hold, since the last slot
+  // ends past stride * size, possibly inside an inner dimension. Keep the
+  // inner dimensions whole and bound dim 0 by the last element touched.
+  if (!memref_shape.empty() && llvm::all_of(sizes, [](OpFoldResult s) {
+        return *getConstantIntValue(s) > 0;
+      })) {
+    SmallVector<std::pair<int64_t, int64_t>> dims; // (stride, size)
+    int64_t last = 0;
+    for (auto [size, stride] : llvm::zip(sizes, strides)) {
+      int64_t sz = *getConstantIntValue(size),
+              st = *getConstantIntValue(stride);
+      last += (sz - 1) * st;
+      if (sz > 1 && st > 0)
+        dims.push_back({st, sz});
+    }
+    llvm::sort(dims);
+    bool overlap = false;
+    for (unsigned k = 0; k + 1 < dims.size(); k++)
+      overlap |= dims[k + 1].first < dims[k].first * dims[k].second;
+    if (overlap) {
+      int64_t inner = 1;
+      for (unsigned j = 1; j < memref_shape.size(); j++) {
+        access_bounds[j] = memref_shape[j];
+        inner *= memref_shape[j];
+      }
+      access_bounds[0] =
+          std::max(access_bounds[0], llvm::divideCeilSigned(last + 1, inner));
+    }
+  }
   return access_bounds;
 }
 
@@ -5513,6 +5543,130 @@ bool air::opOrAncestorIsDominantOver(Operation *a, Operation *b) {
     return false;
   DominanceInfo domInfo(aAncestor);
   return domInfo.properlyDominates(aAncestor, bAncestor);
+}
+
+LogicalResult air::linearizeBufferTransfers(
+    Block &block, const llvm::DenseSet<Operation *> &writers,
+    const llvm::DenseSet<Operation *> &readers,
+    SmallVectorImpl<BufferTransferRun> &out, bool runTime) {
+  for (Operation &op : block) {
+    if (writers.contains(&op) || readers.contains(&op)) {
+      out.push_back({&op, 1});
+      continue;
+    }
+    if (op.getNumRegions() == 0)
+      continue;
+    bool holds = false;
+    op.walk([&](Operation *o) {
+      holds |= writers.contains(o) || readers.contains(o);
+    });
+    if (!holds)
+      continue;
+    if (auto loop = dyn_cast<scf::ForOp>(op)) {
+      auto lb = getConstantIntValue(loop.getLowerBound());
+      auto ub = getConstantIntValue(loop.getUpperBound());
+      auto st = getConstantIntValue(loop.getStep());
+      int64_t trips;
+      if (lb && ub && st && *st > 0)
+        trips = *ub > *lb ? (*ub - *lb + *st - 1) / *st : 0;
+      else if (runTime && loop->walk([&](Operation *o) {
+                                return writers.contains(o)
+                                           ? WalkResult::interrupt()
+                                           : WalkResult::advance();
+                              })
+                              .wasInterrupted())
+        trips = 2;
+      else
+        return failure();
+      SmallVector<BufferTransferRun> body;
+      if (failed(linearizeBufferTransfers(*loop.getBody(), writers, readers,
+                                          body, runTime)))
+        return failure();
+      bool fills = llvm::any_of(body, [&](const BufferTransferRun &i) {
+        return writers.contains(i.op);
+      });
+      if (!fills) {
+        for (BufferTransferRun i : body)
+          out.push_back({i.op, i.times * trips});
+      } else {
+        if (trips * static_cast<int64_t>(body.size()) > 65536)
+          return failure();
+        for (int64_t t = 0; t < trips; t++)
+          out.append(body.begin(), body.end());
+      }
+      continue;
+    }
+    // A plain nesting (one region, one block, run once): look through it. Any
+    // other loop (affine.for, say) repeats its body a number of times this
+    // walk does not know, so it is not one.
+    if (isa<scf::IfOp, scf::IndexSwitchOp, LoopLikeOpInterface>(op) ||
+        op.getNumRegions() != 1 || !op.getRegion(0).hasOneBlock())
+      return failure();
+    if (failed(linearizeBufferTransfers(op.getRegion(0).front(), writers,
+                                        readers, out, runTime)))
+      return failure();
+  }
+  return success();
+}
+
+std::optional<SmallVector<std::pair<Operation *, int64_t>>>
+air::getFillReadCounts(Value buffer_memref, bool *hostChainOut) {
+  auto ty = dyn_cast<MemRefType>(buffer_memref.getType());
+  if (!ty || !air::isL2(ty))
+    return std::nullopt;
+  llvm::DenseSet<Operation *> writers, readers;
+  for (Operation *user : buffer_memref.getUsers()) {
+    auto mc = dyn_cast<air::MemcpyInterface>(user);
+    if (!mc)
+      continue;
+    if (mc.getDstMemref() == buffer_memref)
+      writers.insert(user);
+    else if (mc.getSrcMemref() == buffer_memref)
+      readers.insert(user);
+  }
+  if (writers.size() < 2 || readers.empty())
+    return std::nullopt;
+  // The innermost op holding every transfer on the buffer.
+  Operation *any = *writers.begin();
+  Operation *scope = any->getParentOp();
+  auto holdsAll = [&](Operation *s) {
+    for (auto *set : {&writers, &readers})
+      for (Operation *o : *set)
+        if (!s->isProperAncestor(o))
+          return false;
+    return true;
+  };
+  while (scope && !holdsAll(scope))
+    scope = scope->getParentOp();
+  if (!scope || scope->getNumRegions() != 1 ||
+      !scope->getRegion(0).hasOneBlock())
+    return std::nullopt;
+  // A host chain (air.host_chain) runs once per dispatch, every task of it
+  // awaited before the next dispatch: its loops may have run-time trip counts.
+  bool hostChain = llvm::any_of(
+      writers, [](Operation *w) { return w->hasAttr("air.host_chain"); });
+  if (hostChainOut)
+    *hostChainOut = hostChain;
+  SmallVector<BufferTransferRun> seq;
+  if (failed(linearizeBufferTransfers(scope->getRegion(0).front(), writers,
+                                      readers, seq, hostChain)))
+    return std::nullopt;
+  // Reads of each fill: the reads after it, up to the next fill; the reads
+  // before the first fill belong to the last (the chain is circular).
+  SmallVector<std::pair<Operation *, int64_t>> fills;
+  int64_t lead = 0;
+  for (BufferTransferRun i : seq) {
+    if (writers.contains(i.op))
+      fills.push_back({i.op, 0});
+    else if (fills.empty())
+      lead += i.times;
+    else
+      fills.back().second += i.times;
+  }
+  if (fills.size() < 2)
+    return std::nullopt;
+  fills.back().second += lead;
+  return fills;
 }
 
 } // namespace xilinx
