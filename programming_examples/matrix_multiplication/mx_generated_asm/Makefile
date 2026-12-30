@@ -39,15 +39,17 @@ profile: kernel
 # K above 1024 (MXINT8; K a multiple of 256, M of 128, any N): K passes in one launch (up to 8 passes; more K takes
 # a launch per group of passes). One object holds every kernel the passes call: mxgen's segment, partial-sum and
 # GLU-fused functions, the identity matrix for gemm_mx_inj, and the C++ kernels in kernels/. GLU=1: h = silu(gate) up
-# per 64-column panel, written in blocks; CMX=1: C in MXINT8 blocks; ROWMAJOR=1: C row-major.
+# per 64-column panel, written in blocks; HMX=1 (with GLU=1): h in MXINT8, in the A order of a GEMM that takes h as
+# its A; CMX=1: C in MXINT8 blocks; ROWMAJOR=1: C row-major.
 AIEOPT_DIR ?= $(if $(MLIR_AIE_INSTALL_DIR),$(subst \,/,$(MLIR_AIE_INSTALL_DIR)),$(shell realpath $(dir $(shell which aie-opt))/..))
 KPASS_CXX_FLAGS = -O2 -std=c++20 --target=aie4-none-unknown-elf -DNDEBUG -I $(AIEOPT_DIR)/include \
 	-D__AIE_API_AIE_ADF_HPP__ -Wno-attributes -Wno-macro-redefined
 GLU ?= 0
 CMX ?= 0
+HMX ?= 0
 ROWMAJOR ?= 0
 HERD ?= --cols 0 --rows 0
-KPASS_OPTS = $(if $(filter 1,$(GLU)),--glu --hblock) $(if $(filter 1,$(CMX)),--cmx) \
+KPASS_OPTS = $(if $(filter 1,$(GLU)),--glu --hblock) $(if $(filter 1,$(CMX)),--cmx) $(if $(filter 1,$(HMX)),--hmx) \
 	$(if $(filter 1,$(ROWMAJOR)),--rowmajor)
 
 kernel-kpass:

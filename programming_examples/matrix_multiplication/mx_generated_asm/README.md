@@ -71,7 +71,10 @@ column of cores), row-major (`ROWMAJOR=1`), or MXINT8 blocks `[M / 64][N / 64][6
 chunks of A for a GEMM that takes C as its A. With `GLU=1`, each 64-column panel of B is 32 gate columns followed by
 the 32 up columns of the same outputs, and the last pass writes h = silu(gate) up in bf16 blocks
 `[M / 64][N / 64 R][64][R x 32]`; the GLU epilogue of a tile runs inside the next tile's kernel calls
-(`gemm_mx_s<s>e`).
+(`gemm_mx_s<s>e`). With `GLU=1 HMX=1`, the cores convert each tile of h to MXINT8 (`gemm_mx_h2mx`) and the memtiles
+write it in the order a GEMM with K = N / 2 reads its A, `[K / 512][M / 64][8][64][72]`, so that the next GEMM (an
+FFN's down projection) takes h as it is. It needs N a multiple of 4096, so that every K pass of the next GEMM is
+1024 wide, and a herd with an even number of rows that needs no padding (`--cols 0 --rows 0` picks one).
 
 The check compares against a model that rounds the partial sums to MXINT8 as the device does, allowing one step of
 that rounding where the model's rounding of a tie may differ.
@@ -85,6 +88,7 @@ make run COLS=3 ROWS=4 M=2048 N=3072 K=512 PEANO_INSTALL_DIR=<llvm-aie> # 12 cor
 make profile COLS=3 ROWS=4 M=2048 N=6144 K=1024 PEANO_INSTALL_DIR=<llvm-aie>
 make run-kpass M=2048 K=4096 N=4096 PEANO_INSTALL_DIR=<llvm-aie>           # K passes, the herd by N
 make run-kpass M=512 K=2048 N=12288 GLU=1 PEANO_INSTALL_DIR=<llvm-aie>     # GLU
+make run-kpass M=512 K=2048 N=12288 GLU=1 HMX=1 PEANO_INSTALL_DIR=<llvm-aie> # GLU, h in MXINT8
 make run-kpass M=512 K=14336 N=4096 CMX=1 PEANO_INSTALL_DIR=<llvm-aie>     # two launches, C in MXINT8
 ```
 
