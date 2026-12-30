@@ -9,6 +9,7 @@
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d90_two_readers.mlir 2>&1 | filecheck %s --check-prefix=TWO
 // RUN: air-veir races --allow-unregistered-dialect %S/Inputs/d90_two_writers.mlir 2>&1 | filecheck %s --check-prefix=WRITERS
 // RUN: not air-veir races --allow-unregistered-dialect %S/Inputs/d90_two_writers_no_acquire.mlir 2>&1 | filecheck %s --check-prefix=WNOACQ
+// RUN: air-veir outcome --allow-unregistered-dialect %S/Inputs/d90_branch.mlir 2>&1 | filecheck %s --check-prefix=BRANCH
 
 // HANDOFF: @pc: {{.*}} 0 race(s)
 // HANDOFF: no deadlock (proven
@@ -20,3 +21,4 @@
 // WRITERS: @two_w: {{.*}} 0 race(s)
 // WRITERS: no deadlock (proven
 // WNOACQ: race: WAR on host alloc element 8 between the read of element {{[0-9]+}} of @out[] and finish of event {{[0-9]+}} {{.*}}(func.call @flush)
+// BRANCH: @branch: %arg0 = [7 x 16]

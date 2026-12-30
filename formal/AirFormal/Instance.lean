@@ -1903,7 +1903,11 @@ def IProgram.withTokens (ip : IProgram) : Except String IProgram := do
           break
       match rel? with
       | some r => added := added.insert v (added.getD v [] ++ [r])
-      | none => throw s!"air.token {s}: the acquire of event {v} needs {need - init} released in all, more than its releases give (D90: the program deadlocks)"
+      | none =>
+        -- With a branch still undecided (D59), the releases that run after it are not
+        -- instantiated yet: the instantiation is run again once it is decided.
+        if ip.complete then
+          throw s!"air.token {s}: the acquire of event {v} needs {need - init} released in all, more than its releases give (D90: the program deadlocks)"
   -- A topological order of the events with the added waits (Kahn); a cycle deadlocks.
   let preds : Array (List Nat) := g.preds.mapIdx fun v ps => ps ++ added.getD v []
   let mut succs : Array (List Nat) := Array.replicate n []
@@ -1923,6 +1927,8 @@ def IProgram.withTokens (ip : IProgram) : Except String IProgram := do
       indeg := indeg.modify w (· - 1)
       if indeg[w]! == 0 then ready := ready.push w
   if order.size < n then
+    -- An undecided branch: no order yet; the waits come with the complete instantiation.
+    if !ip.complete then return ip
     let stuck := (List.range n).filter fun v => indeg[v]! > 0
     throw s!"air.token acquires and releases wait for each other in a cycle: events {stuck.take 8} never finish (D90: the program deadlocks)"
   let mut pi : Array Nat := Array.replicate n 0

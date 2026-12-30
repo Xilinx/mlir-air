@@ -1289,6 +1289,7 @@ air-dependency-canonicalize after air-dependency: scf_if_consumer_order#0: refus
 air-dependency-canonicalize after air-dependency: scf_if_no_else#0 @scf_if_no_else: same order
 air-dependency-canonicalize after air-dependency: scf_if_no_else_with_call#0 @scf_if_no_else_with_call: same order
 air-dependency-canonicalize after air-dependency: tensor_linalg_generic#0: refused: error: @tensor_linalg_materialize: 'tensor.empty' (iteration [0, 0]): 'tensor.empty' is not supported in a function body
+air-dependency-canonicalize after air-dependency: token_deps#0 @deps: same order
 air-dependency-canonicalize after air-dependency: token_handoff#0 @handoff: same order
 air-dependency-canonicalize after air-dependency: two_layer#0 @forward: same order
 air-dependency-canonicalize after air-dependency: unsupported_branch_op: air-opt failed
@@ -1427,6 +1428,7 @@ air-dependency: scf_if_consumer_order#0 @nested_if: ok
 air-dependency: scf_if_no_else#0 @scf_if_no_else: ok
 air-dependency: scf_if_no_else_with_call#0 @scf_if_no_else_with_call: ok
 air-dependency: tensor_linalg_generic#0: REFUSED: error: @tensor_linalg_materialize: 'tensor.empty' (iteration [0, 0]): 'tensor.empty' is not supported in a function body
+air-dependency: token_deps#0 @deps: async ok
 air-dependency: token_handoff#0 @handoff: ok
 air-dependency: two_layer#0 @forward: ok
 air-dependency: unsupported_branch_op: air-opt failed

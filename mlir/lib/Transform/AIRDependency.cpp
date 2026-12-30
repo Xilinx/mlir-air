@@ -1015,14 +1015,14 @@ private:
     Type tokenType = air::AsyncTokenType::get(op->getContext());
     Operation *async;
     if (auto acquire = dyn_cast<air::TokenAcquireOp>(op))
-      async = air::TokenAcquireOp::create(rewriter, op->getLoc(), tokenType,
-                                          ValueRange{}, acquire.getToken(),
-                                          acquire.getAmountAttr());
+      async = air::TokenAcquireOp::create(
+          rewriter, op->getLoc(), tokenType, acquire.getAsyncDependencies(),
+          acquire.getToken(), acquire.getAmountAttr());
     else {
       auto release = cast<air::TokenReleaseOp>(op);
-      async = air::TokenReleaseOp::create(rewriter, op->getLoc(), tokenType,
-                                          ValueRange{}, release.getToken(),
-                                          release.getAmountAttr());
+      async = air::TokenReleaseOp::create(
+          rewriter, op->getLoc(), tokenType, release.getAsyncDependencies(),
+          release.getToken(), release.getAmountAttr());
     }
     created.insert(async);
     if (eraseOpWithCheck(rewriter, op, "createAsyncTokenOp").failed())
