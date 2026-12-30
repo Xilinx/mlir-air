@@ -51,9 +51,11 @@ The two consumers build here through their own Makefiles:
 
 Unlike `fused_decode`'s `compile-decode`, neither target is idempotent. The
 artifact is keyed on things a consumer varies per run (`LBUILD`, `UNI_DEC`,
-`KV_SRC`, `LAYERS`), and the layer gate does not build — it dispatches whatever
-`decode.xclbin` is on disk. A skipped rebuild therefore scores a different design
-and reads as a numerics regression.
+`KV_SRC`, `LAYERS`), and the layer scorer (`validate_layer_npu.py` in the model
+directory) does not build — it dispatches whatever `decode.xclbin` is on disk. The
+`layer-gate` targets rebuild before each score for that reason; running the scorer
+by hand after a skipped rebuild scores a different design and reads as a numerics
+regression.
 
 ## Reproducibility
 
