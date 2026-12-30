@@ -195,7 +195,9 @@ bf.attn_setup()
 bf.chunk_attn = {}
 args = {}
 run = SimpleNamespace(
-    set_arg=lambda i, x: args.__setitem__(i, x), r=SimpleNamespace(start=lambda: 0)
+    set_arg=lambda i, x: args.__setitem__(i, x),
+    start=lambda: 0,
+    r=SimpleNamespace(start=lambda: 0),
 )
 part = dict(q=BO(4096), o=BO(4096))
 bf.chunk_attn[("a", 1)] = dict(
