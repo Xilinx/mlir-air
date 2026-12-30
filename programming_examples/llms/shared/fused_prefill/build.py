@@ -289,7 +289,9 @@ def _rs_object(out, k):
         check=True, stdout=subprocess.DEVNULL,
     )  # fmt: skip
     bin_ = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin"
-    run_compiler(
+    # not run_compiler: its cache keys a compile by the preprocessed source, and
+    # clang does not preprocess a .s (assembled from scratch, it takes no time)
+    subprocess.run(
         [str(bin_ / "clang"), "--target=aie2p-none-unknown-elf", "-c", str(s),
          "-o", str(out / "rs_mm64.o")],
         check=True,
