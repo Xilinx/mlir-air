@@ -55,13 +55,14 @@ def rt_desc(desc, max_len):
 
 
 def build(desc, build_dir, max_len, j=4):
-    """The builds for desc's prompts up to max_len in build_dir / RT_DIR, if
-    this prefill takes desc."""
+    """The builds for desc's prompts up to max_len (at most what the
+    attention takes, rt_attn.max_len) in build_dir / RT_DIR, if this prefill
+    takes desc."""
     if not takes(desc):
         return
     out = Path(build_dir) / RT_DIR
     out.mkdir(parents=True, exist_ok=True)
-    n = FA.padded(max_len)
+    n = FA.max_len(rt_desc(desc, max_len), max_len)
     RP.build(out, rt_desc(desc, n), j)
     (out / "rt_dense.json").write_text(json.dumps({"max_len": n}))
 
