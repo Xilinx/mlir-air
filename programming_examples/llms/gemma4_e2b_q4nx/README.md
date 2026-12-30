@@ -237,10 +237,8 @@ plausible garbage rather than raising.
 
 ## Known limitations
 
-- `make run`, the token gate, has no lit test; CI's on-device decode coverage
-  is the per-layer gate (one wave).
-- `run_npu2_profile.lit` runs `profile-prefill`, so the published perf.json row
-  carries the per-op prefill's TTFT and a null decode tok/s.
+- `make run`, the token gate, has no lit test. The profile and decode-sweep
+  tests run the full decode but check only that it ran, not its tokens.
 - The decode sweep's 131072 point is expected-fail: it depends on how much host
   memory XRT will pin for the KV cache, a property of the machine rather than
   of this model.
