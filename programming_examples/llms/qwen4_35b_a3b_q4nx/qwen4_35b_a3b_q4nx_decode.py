@@ -574,7 +574,8 @@ def build_module(waves):
                                 to_glu.get(gsc)
                                 MG.shared_gate_apply(gsc, hs, ss)
                                 to_asm.put(hs)
-                                sc[:] = scores[:]
+                                with MD.held(scores, write=False):
+                                    sc[:] = scores[:]
                                 for t in range(TURNS):
                                     for s_ in air.sequential(0, RG_GU // 2):
                                         arr.out_y.get(u, indices=[0, GLU])
@@ -583,7 +584,8 @@ def build_module(waves):
                                         MG.glu_expert_round_sc(hx, g, u, s_, sc, t, ss)
                                     to_asm.put(hx)
                                     if t + 1 < TURNS:
-                                        turn_go[:] = sc[:]
+                                        with MD.held(turn_go, write=True):
+                                            turn_go[:] = sc[:]
 
                     # ---- the GEMV array
                     def phases(j):
@@ -662,6 +664,12 @@ def build_module(waves):
                         air.alloc([(R - r) * NV * 32], bf16, scope=seg.shared())
                         for r in range(1, R)
                     ]
+                    # relay[i]'s (empty, full): core i + 1 writes it between
+                    # them, core i reads it between (full, empty)
+                    relay_tok = [
+                        (air.counting_token(b, init=1), air.counting_token(b))
+                        for b in relay
+                    ]
 
                     def step_core(r):
                         with herd(
@@ -686,12 +694,18 @@ def build_module(waves):
                                         GS.gdn_step_h(si, so, kvq, o, r, hh_, gs)
                                         s_out.put(so, indices=[r])
                                     if r == R - 1:
+                                        relay_tok[r - 1][0].acquire()
                                         relay[r - 1][:] = o[:]
+                                        relay_tok[r - 1][1].release()
                                     else:
                                         og2[0:n] = o[:]
+                                        relay_tok[r][1].acquire()
                                         og2[n:] = relay[r][:]
+                                        relay_tok[r][0].release()
                                         if r > 0:
+                                            relay_tok[r - 1][0].acquire()
                                             relay[r - 1][:] = og2[:]
+                                            relay_tok[r - 1][1].release()
                                         else:
                                             og_ch.put(og2)
 
@@ -706,6 +720,10 @@ def build_module(waves):
                     # core as the attention output. The reads are bounded
                     # (POLL_MAX ** POLL_DEPTH): air.api has no while loop.
                     seen = air.alloc([16], i32, scope=seg.shared())
+                    # (empty, full): the receiver writes each poll's command
+                    # between them, the issuer reads it between (full, empty)
+                    seen_empty = air.counting_token(seen, init=1)
+                    seen_full = air.counting_token(seen)
 
                     def polled(cmd, lb, body):
                         def nest(d):
@@ -730,7 +748,9 @@ def build_module(waves):
 
                             def read():
                                 poll.put(CMD[zero[0], :])
+                                seen_full.acquire()
                                 cmd[:] = seen[:]
+                                seen_empty.release()
 
                             polled(cmd, lbase, read)
                             ob_in.put(OB[zero[0], :])
@@ -745,7 +765,9 @@ def build_module(waves):
 
                             def take():
                                 poll.get(cmd)
+                                seen_empty.acquire()
                                 seen[:] = cmd[:]
+                                seen_full.release()
 
                             polled(cmd, lbase, take)
                             ob_in.get(o)

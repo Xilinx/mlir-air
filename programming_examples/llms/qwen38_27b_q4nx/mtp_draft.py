@@ -274,6 +274,13 @@ def build_module(maxl):
                         ]
                         for _ in range(NCU)
                     ]
+                    # (empty, full) per score buffer, handed over once per
+                    # block: qk holds empty -> full, kv full -> empty
+                    s_tok = {
+                        id(b): (air.counting_token(b, init=1), air.counting_token(b))
+                        for row in s_blk
+                        for b in row
+                    }
 
                     def unit(c, col, row):
                         with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
@@ -298,9 +305,12 @@ def build_module(maxl):
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         k_cu.get(kb, indices=[c])
+                                        e, f = s_tok[id(s_blk[c][kk])]
+                                        e.acquire()
                                         AT.qk_blk(
                                             q[kk], kb, mm[kk], s_blk[c][kk], b, Lp, sc
                                         )
+                                        f.release()
 
                         with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
@@ -314,9 +324,12 @@ def build_module(maxl):
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         v_cu.get(vb, indices=[c])
+                                        e, f = s_tok[id(s_blk[c][kk])]
+                                        f.acquire()
                                         AT.kv_blk(
                                             s_blk[c][kk], vb, yy[kk], ll[kk], b, Lp, sc
                                         )
+                                        e.release()
                                 for kk in range(KPU):
                                     AT.kv_fin_natural(
                                         yy[kk], ll[kk], ou, sc, kk * QR * DH

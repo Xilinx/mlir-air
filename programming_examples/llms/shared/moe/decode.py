@@ -9,6 +9,8 @@
 #
 # A shared expert adds its gate (if it has one) to the RMS core, its gate/up
 # rounds to the GLU core and its down rounds to the RMS core.
+import contextlib
+
 from air import api as air
 from air.api import bf16, f32, i32
 
@@ -18,14 +20,30 @@ from ..decode.layer import copy_round, herd, l2, wave_loop
 from . import glu as G
 from . import router as R
 
+# Each moe_l1 buffer's (empty, full) counting tokens, by buffer.
+_TOKENS = {}
+
 
 def moe_l1(seg, n_experts):
     """The router GEMV's logits, the top-k scores, and the GLU core's go for
-    the router's second turn."""
+    the router's second turn. Each core that touches one holds its tokens
+    (held) around the access."""
     logits = air.alloc([n_experts], f32, scope=seg.shared())
     scores = air.alloc([16], f32, scope=seg.shared())
     turn_go = air.alloc([16], f32, scope=seg.shared())
+    for b in (logits, scores, turn_go):
+        _TOKENS[id(b)] = (air.counting_token(b, init=1), air.counting_token(b))
     return logits, scores, turn_go
+
+
+@contextlib.contextmanager
+def held(buf, write):
+    """A moe_l1 buffer handed over around the access in the body: the writer
+    holds empty -> full, the reader full -> empty."""
+    empty, full = _TOKENS[id(buf)]
+    (empty if write else full).acquire()
+    yield
+    (full if write else empty).release()
 
 
 def memtile5(seg, pw, d, n_in, sides, m_in, to_rms, glu_y, xs_ch):
@@ -148,7 +166,8 @@ def router_gemv(x, blk, lg, logits, to_ab, ab_w, xs, nrb, ncb):
         for cb in air.sequential(0, ncb):
             ab_w.get(blk)
             R.router_mvm(blk, x, lg, xs, rb, cb)
-    logits[:] = lg[:]
+    with held(logits, write=True):
+        logits[:] = lg[:]
 
 
 def router_core(
@@ -225,15 +244,18 @@ def router_core(
                 if fill:
                     fill(lg)
                 else:
-                    lg[:] = logits[:]
+                    with held(logits, write=False):
+                        lg[:] = logits[:]
                 pick(lg, idx, sc, ebase, j)
-                scores[:] = sc[:]
+                with held(scores, write=True):
+                    scores[:] = sc[:]
                 if turn_loop:
                     for t in air.sequential(0, turns):
                         # turn 1 waits for the GLU core to finish turn 0's
                         # gate/up: t trips, which is once only while turns <= 2
                         for _w in air.sequential(0, t):
-                            go[:] = turn_go[:]
+                            with held(turn_go, write=False):
+                                go[:] = turn_go[:]
                         arr.put_weights(
                             lambda i, hh: [
                                 we[idx[ncol * t + i], :, 2 * hh : 2 * hh + 2, :]
@@ -243,7 +265,8 @@ def router_core(
                     for t in range(turns):
                         # turn 1 waits for the GLU core to finish turn 0's gate/up
                         if t:
-                            go[:] = turn_go[:]
+                            with held(turn_go, write=False):
+                                go[:] = turn_go[:]
                         arr.put_weights(
                             lambda i, hh, t=t: [
                                 we[idx[ncol * t + i], :, 2 * hh : 2 * hh + 2, :]
@@ -284,7 +307,8 @@ def glu_core(
                         G.glu_shared_round(hsl, u, jj)
                     to_asm.put(hsl)
                 G.acc_zero(acc)
-                sc[:] = scores[:]
+                with held(scores, write=False):
+                    sc[:] = scores[:]
                 for t in range(turns):
                     for s_ in air.sequential(0, slices):
                         # every round lands in u
@@ -294,7 +318,8 @@ def glu_core(
                         G.glu_expert_round(hh, g, u, s_)
                     to_asm.put(hh)
                     if t + 1 < turns:
-                        turn_go[:] = sc[:]
+                        with held(turn_go, write=True):
+                            turn_go[:] = sc[:]
                     for rg in air.sequential(0, rg_dn):
                         arr.out_y.get(u, indices=[0, glu_dest])
                         G.moe_acc_round(acc, u, sc, t, rg)

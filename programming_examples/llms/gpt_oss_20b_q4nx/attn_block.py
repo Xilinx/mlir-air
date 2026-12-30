@@ -208,6 +208,13 @@ def build_module(L, sliding):
                     def unit(c, col, row):
                         s = air.alloc([S_BLK], bf16, scope=seg.shared())
                         sink = air.alloc([QH], bf16, scope=seg.shared())
+                        # (empty, full) each: the writer holds empty -> full
+                        # around its access, the reader full -> empty.
+                        s_e, s_f = air.counting_token(s, init=1), air.counting_token(s)
+                        k_e, k_f = (
+                            air.counting_token(sink, init=1),
+                            air.counting_token(sink),
+                        )
 
                         with air.herd(
                             [range(1)], name=f"qk{c}", shape=(1,), at=(col, row)
@@ -221,10 +228,14 @@ def build_module(L, sliding):
                                 cc = air.alloc([16], f32, scope=hq.private())
                                 q_cu.get(q[0 : 16 * DH], indices=[c])
                                 # the kv core receives the sinks and shares them
+                                k_f.acquire()
                                 q[16 * DH : 16 * DH + QH] = sink[:]
+                                k_e.release()
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
+                                    s_e.acquire()
                                     qk(q, kb, m, cc, s, b, nkeys, 0)
+                                    s_f.release()
 
                         with air.herd(
                             [range(1)], name=f"kv{c}", shape=(1,), at=(col, row + 1)
@@ -239,10 +250,14 @@ def build_module(L, sliding):
                                 sk = air.alloc([QH], bf16, scope=hk.private())
                                 o = air.alloc([16 * DH], bf16, scope=hk.private())
                                 sink_cu.get(sk, indices=[c])
+                                k_e.acquire()
                                 sink[:] = sk[:]
+                                k_f.release()
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
+                                    s_f.acquire()
                                     kv(s, vb, y, l, ml, b)
+                                    s_e.release()
                                 fin(y, l, sk, ml, o)
                                 o_cu.put(o, indices=[c])
 

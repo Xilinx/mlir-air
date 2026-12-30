@@ -53,6 +53,7 @@ from air.backend.xrt import XRTBackend  # noqa: E402
 from air_examples.llms.shared.decode import layer as DL  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
@@ -123,9 +124,7 @@ def build_module():
                     # groups i, i + 4, ...
                     arr.put_weights(lambda i, h: [SGU[i, :, :, 2 * h : 2 * h + 2, :]])
                     arr.put_weights(lambda i, h: [SDN[i, :, :, 2 * h : 2 * h + 2, :]])
-                    logits = air.alloc([E], f32, scope=seg.shared())
-                    scores = air.alloc([16], f32, scope=seg.shared())
-                    turn_go = air.alloc([16], f32, scope=seg.shared())
+                    logits, scores, turn_go = MD.moe_l1(seg, E)
 
                     def l2(shape):
                         return air.alloc(shape, bf16, scope=seg.private(), column=ASM)
@@ -171,7 +170,8 @@ def build_module():
                                 for cb in air.sequential(0, NCB_X):
                                     wr_r.get(w)
                                     MR.router_mvm(w, x, lg, xs, rb, cb)
-                            logits[:] = lg[:]
+                            with MD.held(logits, write=True):
+                                logits[:] = lg[:]
 
                     with DL.herd("router", ROUTER, rounding_mode="downward") as hr:
 
@@ -182,13 +182,16 @@ def build_module():
                             idx = air.alloc([16], i32, scope=p, vector=16)
                             sc = air.alloc([16], f32, scope=p, vector=16)
                             go = air.alloc([16], f32, scope=p)
-                            lg[:] = logits[:]
+                            with MD.held(logits, write=False):
+                                lg[:] = logits[:]
                             MR.router_topk(lg, idx, sc, MR.TopkScratch(p, E), 0)
-                            scores[:] = sc[:]
+                            with MD.held(scores, write=True):
+                                scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
                                 if t:
-                                    go[:] = turn_go[:]
+                                    with MD.held(turn_go, write=False):
+                                        go[:] = turn_go[:]
 
                                 def fetch(Wt, t=t):
                                     arr.put_weights(
@@ -226,7 +229,8 @@ def build_module():
                             glu_out.put(hsl)
                             # the routed experts, a turn of four at a time
                             MG.acc_zero(acc)
-                            sc[:] = scores[:]
+                            with MD.held(scores, write=False):
+                                sc[:] = scores[:]
                             for t in range(TURNS):
                                 for s in air.sequential(0, RG_GU // 2):
                                     # every round lands in u: the core's DMA
@@ -237,7 +241,8 @@ def build_module():
                                     MG.glu_expert_round(h, g, u, s)
                                 glu_out.put(h)
                                 if t + 1 < TURNS:
-                                    turn_go[:] = sc[:]
+                                    with MD.held(turn_go, write=True):
+                                        turn_go[:] = sc[:]
                                 for rg in air.sequential(0, RG_DN):
                                     arr.out_y.get(u, indices=[0, GLU])
                                     MG.moe_acc_round(acc, u, sc, t, rg)

@@ -52,6 +52,7 @@ from rms_core import moe_residual_add, moe_rms_norm  # noqa: E402
 from rope_core import rope_compute  # noqa: E402
 from air_examples.llms.shared.decode.array import MvmArray, Phase  # noqa: E402
 from air_examples.llms.shared.decode import q4k  # noqa: E402
+from air_examples.llms.shared.moe import decode as MD  # noqa: E402
 from air_examples.llms.shared.moe import glu as MG  # noqa: E402
 from air_examples.llms.shared.moe import router as MR  # noqa: E402
 
@@ -161,9 +162,7 @@ def build_module(L):
                     def l2(shape, col, dt=bf16):
                         return air.alloc(shape, dt, scope=seg.private(), column=col)
 
-                    logits = air.alloc([E], f32, scope=seg.shared())
-                    scores = air.alloc([16], f32, scope=seg.shared())
-                    turn_go = air.alloc([16], f32, scope=seg.shared())
+                    logits, scores, turn_go = MD.moe_l1(seg, E)
                     # memtile 5: the RMS core's inputs, then its side outputs
                     ins = [l2([D], 5) for _ in range(3)]
                     m_in.put(X)
@@ -308,6 +307,13 @@ def build_module(L):
                     def unit(c, col, row):
                         s = air.alloc([S_BLK], bf16, scope=seg.shared())
                         qsh = air.alloc([QH * DH], bf16, scope=seg.shared())
+                        # (empty, full) each: the writer holds empty -> full
+                        # around its access, the reader full -> empty
+                        s_tok = (air.counting_token(s, init=1), air.counting_token(s))
+                        q_e, q_f = (
+                            air.counting_token(qsh, init=1),
+                            air.counting_token(qsh),
+                        )
 
                         with AT.herd(f"qk{c}", (col, row)) as hq:
 
@@ -318,10 +324,14 @@ def build_module(L):
                                 kb = air.alloc([BLK], bf16, scope=p)
                                 mm = AT.running_max(p)
                                 sc = AT.scratch(p, DH, QH, QH, "qk")
+                                q_f.acquire()
                                 q[:] = qsh[:]
+                                q_e.release()
                                 for b in air.sequential(0, nb):
                                     k_cu.get(kb, indices=[c])
+                                    s_tok[0].acquire()
                                     AT.qk_blk(q, kb, mm, s, b, L, sc)
+                                    s_tok[1].release()
 
                         with AT.herd(f"kv{c}", (col, row + 1)) as hk:
 
@@ -334,10 +344,14 @@ def build_module(L):
                                 o = AT.o_buffer(p, sc)
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 q_bc.get(qf, indices=[c])
+                                q_e.acquire()
                                 qsh[:] = qf[c * QH * DH : (c + 1) * QH * DH]
+                                q_f.release()
                                 for b in air.sequential(0, nb):
                                     v_cu.get(vb, indices=[c])
+                                    s_tok[1].acquire()
                                     AT.kv_blk(s, vb, yy, ll, b, L, sc)
+                                    s_tok[0].release()
                                 AT.kv_fin(yy, ll, o, sc)
                                 o_cu.put(o, indices=[c])
 
@@ -359,7 +373,8 @@ def build_module(L):
                                 for cb in air.sequential(0, NCB_X):
                                     ab_w.get(blk)
                                     MR.router_mvm(blk, x, lg, xs, rb, cb)
-                            logits[:] = lg[:]
+                            with MD.held(logits, write=True):
+                                logits[:] = lg[:]
 
                     with DL.herd("router", ROUTER_AT, rounding_mode="downward") as h:
 
@@ -370,13 +385,16 @@ def build_module(L):
                             idx = air.alloc([16], i32, scope=p, vector=16)
                             sc = air.alloc([16], f32, scope=p, vector=16)
                             go = air.alloc([16], f32, scope=p)
-                            lg[:] = logits[:]
+                            with MD.held(logits, write=False):
+                                lg[:] = logits[:]
                             MR.router_topk(lg, idx, sc, MR.TopkScratch(p, E), 0)
-                            scores[:] = sc[:]
+                            with MD.held(scores, write=True):
+                                scores[:] = sc[:]
                             for t in range(TURNS):
                                 # turn 1 waits for the GLU core to finish turn 0's gate/up
                                 if t:
-                                    go[:] = turn_go[:]
+                                    with MD.held(turn_go, write=False):
+                                        go[:] = turn_go[:]
                                 for Wt in (WGU, WDN):
                                     arr.put_weights(
                                         lambda i, hh, Wt=Wt, t=t: [
@@ -402,7 +420,8 @@ def build_module(L):
                             y = air.alloc([D], bf16, scope=p, vector=16)
                             sc = air.alloc([16], f32, scope=p, vector=16)
                             MG.acc_zero(acc)
-                            sc[:] = scores[:]
+                            with MD.held(scores, write=False):
+                                sc[:] = scores[:]
                             for t in range(TURNS):
                                 for s_ in air.sequential(0, SLICES):
                                     # every round lands in u
@@ -412,7 +431,8 @@ def build_module(L):
                                     MG.glu_expert_round(hh, g, u, s_)
                                 to_asm.put(hh)
                                 if t + 1 < TURNS:
-                                    turn_go[:] = sc[:]
+                                    with MD.held(turn_go, write=True):
+                                        turn_go[:] = sc[:]
                                 for rg in air.sequential(0, RG_DN):
                                     arr.out_y.get(u, indices=[0, GLU])
                                     MG.moe_acc_round(acc, u, sc, t, rg)

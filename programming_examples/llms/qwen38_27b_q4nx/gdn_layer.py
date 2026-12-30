@@ -173,6 +173,12 @@ def build_module():
                         return air.alloc(shape, dt, scope=seg.private(), column=col)
 
                     ab_sh = air.alloc([2 * NV], f32, scope=seg.shared())
+                    # the ab core holds empty -> full around its write, the conv core
+                    # full -> empty around its read
+                    ab_empty, ab_full = (
+                        air.counting_token(ab_sh, init=1),
+                        air.counting_token(ab_sh),
+                    )
                     # memtile 5: the RMS core's inputs, then its side outputs
                     ins = [l2([D], 5) for _ in range(3)]
                     m_in.put(X)
@@ -286,7 +292,9 @@ def build_module():
                                     ab_w.get(blk)
                                     MR.router_mvm(blk, x, ab, xs, rb, cb)
                             GP.ab_activate(ab, adt)
+                            ab_empty.acquire()
                             ab_sh[:] = ab[:]
+                            ab_full.release()
 
                     with DL.herd("conv", CONV_AT, rounding_mode="downward") as h:
 
@@ -318,7 +326,9 @@ def build_module():
                                         cw_out.put(ho)
                                         if norm is not None:
                                             GP.gdn_l2norm(cv, a0, a1, st, c, norm)
+                            ab_full.acquire()
                             ab[:] = ab_sh[:]
+                            ab_empty.release()
                             for hh in air.sequential(0, NV):
                                 GP.gdn_pack(cv, ab, kvq, hh)
                                 kvq_ch.put(kvq)

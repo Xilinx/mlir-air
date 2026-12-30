@@ -331,6 +331,16 @@ def build_module(L):
                             air.alloc([QHP * DH], bf16, scope=seg.shared())
                             for _ in range(KPU)
                         ]
+                        # (empty, full) each: the writer holds empty -> full
+                        # around its access, the reader full -> empty
+                        s_tok = [
+                            (air.counting_token(b, init=1), air.counting_token(b))
+                            for b in s
+                        ]
+                        q_tok = [
+                            (air.counting_token(b, init=1), air.counting_token(b))
+                            for b in qsh
+                        ]
 
                         with AT.herd(f"qk{c}", (col, row)) as hq:
 
@@ -345,11 +355,15 @@ def build_module(L):
                                 mm = [AT.running_max(p) for _ in range(KPU)]
                                 sc = AT.scratch(p, DH, QHP, QR, "qk")
                                 for kk in range(KPU):
+                                    q_tok[kk][1].acquire()
                                     q[kk][:] = qsh[kk][:]
+                                    q_tok[kk][0].release()
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         k_cu.get(kb, indices=[c])
+                                        s_tok[kk][0].acquire()
                                         AT.qk_blk(q[kk], kb, mm[kk], s[kk], b, L, sc)
+                                        s_tok[kk][1].release()
 
                         with AT.herd(f"kv{c}", (col, row + 1)) as hk:
 
@@ -366,11 +380,15 @@ def build_module(L):
                                     q_bc.get(qh, indices=[c])
                                 for kk in range(KPU):
                                     hd = c * KPU + kk
+                                    q_tok[kk][0].acquire()
                                     qsh[kk][:] = qf[hd * QHP * DH : (hd + 1) * QHP * DH]
+                                    q_tok[kk][1].release()
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         v_cu.get(vb, indices=[c])
+                                        s_tok[kk][1].acquire()
                                         AT.kv_blk(s[kk], vb, yy[kk], ll[kk], b, L, sc)
+                                        s_tok[kk][0].release()
                                 for kk in range(KPU):
                                     AT.kv_fin(yy[kk], ll[kk], o, sc)
                                     # the real heads, [DH / 8][head][8]

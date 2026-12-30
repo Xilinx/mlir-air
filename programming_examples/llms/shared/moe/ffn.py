@@ -66,6 +66,16 @@ class Moe:
         slave). Each side touches each one in a single whole-buffer access."""
         self.logits = air.alloc([self.s.n_experts], bf16, scope=seg.shared())
         self.glu_done = air.alloc([32], bf16, scope=seg.shared())
+        # (empty, full) each: the writer holds empty -> full around its
+        # access, the reader full -> empty around its own.
+        self.logits_tok = (
+            air.counting_token(self.logits, init=1),
+            air.counting_token(self.logits),
+        )
+        self.glu_done_tok = (
+            air.counting_token(self.glu_done, init=1),
+            air.counting_token(self.glu_done),
+        )
 
     def master(self, x_get, wr):
         """Router GEMV: ``x_get(x)`` receives the normed input, ``wr`` brings
@@ -87,7 +97,9 @@ class Moe:
                 for j in air.sequential(0, s.router_blocks):
                     wr.get(w)
                     R.mvm(w, x, acc, j, sc)
+                self.logits_tok[0].acquire()
                 R.flush(acc, self.logits)
+                self.logits_tok[1].release()
 
     def slave(self, W, ebase, dest, out):
         """Top-k, the experts' transfers, and the combine of the ``dest``
@@ -115,13 +127,17 @@ class Moe:
                 o = air.alloc([s.col_block], bf16, scope=p)
                 sc = R.Scratch(p, "slave")
                 # a single read of each shared buffer
+                self.logits_tok[1].acquire()
                 srt[:] = self.logits[:]
+                self.logits_tok[0].release()
                 R.select(srt, idx, ebase, sc)
                 # FLM issues the gate/up fetches before the softmax
                 fetch(0, s.rg_gu, idx)
                 R.softmax(topw, sc)
                 # and the down fetches once the GLU core is done
+                self.glu_done_tok[1].acquire()
                 tok[:] = self.glu_done[:]
+                self.glu_done_tok[0].release()
                 fetch(s.rg_gu, s.rg, idx)
                 for rg in air.sequential(0, s.rg_dn):
                     a.out_y.get(d, indices=[0, dest])
@@ -149,6 +165,8 @@ class Moe:
                     a.out_y.get(u[a.round : 2 * a.round], indices=[0, dest])
                     glu_kernel(u, hh)
                     out.put(hh)
+                self.glu_done_tok[0].acquire()
                 self.glu_done[:] = hh[0:32]
+                self.glu_done_tok[1].release()
                 if tail is not None:
                     tail(u, tail_buf)

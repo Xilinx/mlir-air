@@ -21,20 +21,22 @@ STACK_SIZE = 5120
 kv_fin, kv_fin_natural = ops.kv_fin, ops.kv_fin_natural
 
 
-def qk_blk(q, k, m, s, blk, length, sc):
-    """Block blk's scores and softmax step, for a context of length keys."""
-    ops.qk_blk(q, k, m, s, blk, coerce_index(length), sc)
+def qk_blk(q, k, m, s, blk, length, sc, tok=None):
+    """Block blk's scores and softmax step, for a context of length keys; tok
+    the score buffer's (empty, full) counting tokens."""
+    ops.qk_blk(q, k, m, s, blk, coerce_index(length), sc, tok=tok)
 
 
-def kv_blk(s, v, y, l, blk, length, sc):  # noqa: E741
-    """Block blk's values into y and l, for a context of length keys."""
-    ops.kv_blk(s, v, y, l, blk, coerce_index(length), sc)
+def kv_blk(s, v, y, l, blk, length, sc, tok=None):  # noqa: E741
+    """Block blk's values into y and l, for a context of length keys; tok the
+    score buffer's (full, empty) counting tokens."""
+    ops.kv_blk(s, v, y, l, blk, coerce_index(length), sc, tok=tok)
 
 
-def herd(name, at, params=()):
+def herd(name, at, params=(), stack_size=STACK_SIZE):
     """A one-core attention herd, rounding as the engine's kernels did."""
     return _herd(
-        name, at, params, rounding_mode="to_nearest_even", stack_size=STACK_SIZE
+        name, at, params, rounding_mode="to_nearest_even", stack_size=stack_size
     )
 
 

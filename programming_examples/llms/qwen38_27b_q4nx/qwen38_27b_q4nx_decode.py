@@ -322,6 +322,12 @@ def build_module(waves, maxl, cap=None):
                         air.alloc([(R - r) * NV * 32], bf16, scope=seg.shared())
                         for r in range(1, R)
                     ]
+                    # relay[i]'s (empty, full): core i + 1 writes it between
+                    # them, core i reads it between (full, empty)
+                    relay_tok = [
+                        (air.counting_token(b, init=1), air.counting_token(b))
+                        for b in relay
+                    ]
 
                     def step_core(r):
                         with herd(
@@ -347,11 +353,17 @@ def build_module(waves, maxl, cap=None):
                                         s_out.put(so, indices=[r])
                                     # [o_r | o_{r+1} ..] to the core below
                                     if r == R - 1:
+                                        relay_tok[r - 1][0].acquire()
                                         relay[r - 1][:] = og_[:]
+                                        relay_tok[r - 1][1].release()
                                     else:
+                                        relay_tok[r][1].acquire()
                                         og_[n:] = relay[r][:]
+                                        relay_tok[r][0].release()
                                         if r > 0:
+                                            relay_tok[r - 1][0].acquire()
                                             relay[r - 1][:] = og_[:]
+                                            relay_tok[r - 1][1].release()
                                         else:
                                             og_ch.put(og_)
 
@@ -421,6 +433,13 @@ def build_module(waves, maxl, cap=None):
                         ]
                         for _ in range(NCU)
                     ]
+                    # (empty, full) per score buffer, handed over once per
+                    # block: qk holds empty -> full, kv full -> empty
+                    s_tok = {
+                        id(b): (air.counting_token(b, init=1), air.counting_token(b))
+                        for row in s_blk
+                        for b in row
+                    }
 
                     def unit(c, col, row):
                         with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
@@ -451,6 +470,8 @@ def build_module(waves, maxl, cap=None):
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         k_cu.get(kb[kk], indices=[c])
+                                        e, f = s_tok[id(s_blk[c][kk])]
+                                        e.acquire()
                                         AT.qk_blk(
                                             q[kk],
                                             kb[kk],
@@ -460,6 +481,7 @@ def build_module(waves, maxl, cap=None):
                                             Lp,
                                             sc,
                                         )
+                                        f.release()
 
                         with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
@@ -476,6 +498,8 @@ def build_module(waves, maxl, cap=None):
                                 for b in air.sequential(0, nb):
                                     for kk in range(KPU):
                                         v_cu.get(vb[kk], indices=[c])
+                                        e, f = s_tok[id(s_blk[c][kk])]
+                                        f.acquire()
                                         AT.kv_blk(
                                             s_blk[c][kk],
                                             vb[kk],
@@ -485,6 +509,7 @@ def build_module(waves, maxl, cap=None):
                                             Lp,
                                             sc,
                                         )
+                                        e.release()
                                 for kk in range(KPU):
                                     AT.kv_fin_natural(
                                         yy[kk], ll[kk], ou, sc, kk * QR * DH

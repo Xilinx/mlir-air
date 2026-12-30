@@ -274,6 +274,14 @@ def build_module(waves, maxl, cap=None):
                     def unit(c, col, row):
                         s = air.alloc([A.S_BLK], bf16, scope=seg.shared())
                         qsh = air.alloc([QH * DH], bf16, scope=seg.shared())
+                        # (empty, full) each: the writer holds empty -> full
+                        # around its access, the reader full -> empty; the
+                        # scores are handed over once per block
+                        s_e, s_f = air.counting_token(s, init=1), air.counting_token(s)
+                        q_e, q_f = (
+                            air.counting_token(qsh, init=1),
+                            air.counting_token(qsh),
+                        )
 
                         with AT.herd(f"qk{c}", (col, row), params=[Lp]) as hq:
 
@@ -285,10 +293,14 @@ def build_module(waves, maxl, cap=None):
                                 mm = AT.running_max(p)
                                 sc = AT.scratch(p, DH, QH, QH, "qk")
                                 for _j in wave_loop(pw):
+                                    q_f.acquire()
                                     q[:] = qsh[:]
+                                    q_e.release()
                                     for b in air.sequential(0, nb):
                                         k_cu.get(kb, indices=[c])
+                                        s_e.acquire()
                                         AT.qk_blk(q, kb, mm, s, b, Lp, sc)
+                                        s_f.release()
 
                         with AT.herd(f"kv{c}", (col, row + 1), params=[Lp]) as hk:
 
@@ -302,10 +314,14 @@ def build_module(waves, maxl, cap=None):
                                 qf = air.alloc([DQ], bf16, scope=p)
                                 for _j in wave_loop(pw):
                                     q_bc.get(qf, indices=[c])
+                                    q_e.acquire()
                                     qsh[:] = qf[c * QH * DH : (c + 1) * QH * DH]
+                                    q_f.release()
                                     for b in air.sequential(0, nb):
                                         v_cu.get(vb, indices=[c])
+                                        s_f.acquire()
                                         AT.kv_blk(s, vb, yy, ll, b, Lp, sc)
+                                        s_e.release()
                                     AT.kv_fin(yy, ll, o, sc)
                                     o_cu.put(o, indices=[c])
 
