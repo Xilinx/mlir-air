@@ -81,13 +81,18 @@ void populateAIRFuseAllocDeallocPatterns(RewritePatternSet &patterns);
 void populateAIRAnnotateFrontAndBackOpsInForPatterns(
     RewritePatternSet &patterns);
 
-// Apply AIRSpecializeChannelWrapAndStridePattern on region.
+// Apply AIRSpecializeChannelWrapAndStridePattern on region. With
+// `keepInterleavedHostTransfers`, a host loop sending several buffers in turn
+// on one shim channel is kept for airrt-to-npu to issue as one task.
 void applyAIRSpecializeChannelWrapAndStridePattern(
     Region *region, const DmaBdLimits &limits, bool enableForLoopUnrolling,
-    bool enableRepeatAtHighestDim, bool skipZeroStride = false);
+    bool enableRepeatAtHighestDim, bool skipZeroStride = false,
+    bool keepInterleavedHostTransfers = false);
 
-// Apply AIRIsolateAsyncDmaLoopNestsPattern on region.
-void applyAIRIsolateAsyncDmaLoopNestsPattern(Region *region);
+// Apply AIRIsolateAsyncDmaLoopNestsPattern on region. With
+// `keepInterleavedHostTransfers`, such host loops stay in one loop.
+void applyAIRIsolateAsyncDmaLoopNestsPattern(
+    Region *region, bool keepInterleavedHostTransfers = false);
 
 // Fold affine.apply operations on loop induction variables into the loop
 // bounds. Returns the new ForOp on success if transformation was applied,
