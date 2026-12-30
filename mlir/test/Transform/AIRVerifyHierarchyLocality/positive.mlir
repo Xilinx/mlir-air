@@ -725,6 +725,39 @@ module {
 }
 
 // -----
+// The same with the received buffer read through a broadcast that adds a
+// dim: each lane is still one element of it.
+module {
+  air.channel @in [2, 2]
+  func.func private @consume(memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>)
+  func.func @scratch_filled_through_rank_broadcast() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<4x16xbf16, 2 : i32>
+    %b = memref.alloc() : memref<16xbf16, 2 : i32>
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a, %in = %b) : memref<4x16xbf16, 2 : i32>, memref<16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %pad = arith.constant 0.000000e+00 : bf16
+      %out = memref.alloc() : memref<64xbf16, 2 : i32>
+      air.channel.get @in[%x, %y] (%in[] [] []) : (memref<16xbf16, 2 : i32>)
+      scf.for %i = %c0 to %c4 step %c1 {
+        scf.for %j = %c0 to %c16 step %c4 {
+          %t = vector.transfer_read %in[%j], %pad {in_bounds = [true, true], permutation_map = affine_map<(d0) -> (0, d0)>} : memref<16xbf16, 2 : i32>, vector<1x4xbf16>
+          vector.transfer_write %t, %arg[%i, %j] {in_bounds = [true, true]} : vector<1x4xbf16>, memref<4x16xbf16, 2 : i32>
+        }
+      }
+      func.call @consume(%arg, %out) : (memref<4x16xbf16, 2 : i32>, memref<64xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<64xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
 // Each core uses only the first quarter of the buffer: it receives into that
 // region and sends the same region out, so it reads only what it wrote.
 module {

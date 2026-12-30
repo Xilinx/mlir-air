@@ -1138,11 +1138,27 @@ private:
     }
     if (auto xfer = dyn_cast<VectorTransferOpInterface>(user)) {
       // Each lane is one element of the memref: a vector dim runs along the
-      // memref dim its permutation map names, or is a broadcast of it.
-      AffineMap map = xfer.getPermutationMap();
+      // memref dim its permutation map names, or is a broadcast (a 0 in the
+      // map, which may add dims the memref does not have). A scalable
+      // vector's lanes are not known until it runs.
       if (isa<VectorType>(leafTy.getElementType()) ||
-          !map.isProjectedPermutation(/*allowZeroInResults=*/true))
+          xfer.getVectorType().isScalable())
         return std::nullopt;
+      // the memref dim of each vector dim, or -1 for a broadcast
+      SmallVector<int64_t> dimOf;
+      llvm::SmallDenseSet<int64_t> named;
+      for (AffineExpr e : xfer.getPermutationMap().getResults()) {
+        if (auto d = dyn_cast<AffineDimExpr>(e)) {
+          if (!named.insert(d.getPosition()).second)
+            return std::nullopt;
+          dimOf.push_back(d.getPosition());
+        } else if (auto c = dyn_cast<AffineConstantExpr>(e);
+                   c && c.getValue() == 0) {
+          dimOf.push_back(-1);
+        } else {
+          return std::nullopt;
+        }
+      }
       a.rd = mlir::hasEffect<MemoryEffects::Read>(user, leaf);
       a.wr = mlir::hasEffect<MemoryEffects::Write>(user, leaf);
       // A masked transfer skips the lanes it masks off.
@@ -1150,14 +1166,6 @@ private:
       SmallVector<Value> idx(xfer.getIndices());
       a.operands = idx;
       SmallVector<int64_t> shape(xfer.getVectorType().getShape());
-      if (shape.size() > idx.size())
-        return std::nullopt;
-      // the memref dim of each vector dim, or -1 for a broadcast
-      SmallVector<int64_t> dimOf;
-      for (AffineExpr e : map.getResults()) {
-        auto d = dyn_cast<AffineDimExpr>(e);
-        dimOf.push_back(d ? (int64_t)d.getPosition() : -1);
-      }
       // The memref's shape is needed only to drop lanes outside it, which a
       // transfer marked in bounds in every dimension has none of.
       bool allInBounds =

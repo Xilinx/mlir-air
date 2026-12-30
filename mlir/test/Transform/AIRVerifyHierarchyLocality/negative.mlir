@@ -552,6 +552,36 @@ module {
 }
 
 // -----
+// Writes of scalable vectors, four lanes per vscale: how many elements they
+// fill is not known until the core runs, so the buffer is not known to be
+// filled before it is read.
+module {
+  func.func private @consume(memref<16xbf16, 2 : i32>, memref<16xbf16, 2 : i32>)
+  func.func @scratch_filled_by_scalable_writes() {
+    %c2 = arith.constant 2 : index
+    %a = memref.alloc() : memref<16xbf16, 2 : i32>
+    // expected-error@+1 {{kernel operand #0}}
+    air.herd tile (%x, %y) in (%sx = %c2, %sy = %c2)
+        args(%arg = %a) : memref<16xbf16, 2 : i32> {
+      %c0 = arith.constant 0 : index
+      %c4 = arith.constant 4 : index
+      %c16 = arith.constant 16 : index
+      %cst = arith.constant 1.000000e+00 : bf16
+      %v = vector.broadcast %cst : bf16 to vector<[4]xbf16>
+      %out = memref.alloc() : memref<16xbf16, 2 : i32>
+      scf.for %i = %c0 to %c16 step %c4 {
+        vector.transfer_write %v, %arg[%i] {in_bounds = [true]} : vector<[4]xbf16>, memref<16xbf16, 2 : i32>
+      }
+      // expected-note@+1 {{access here}}
+      func.call @consume(%arg, %out) : (memref<16xbf16, 2 : i32>, memref<16xbf16, 2 : i32>) -> ()
+      memref.dealloc %out : memref<16xbf16, 2 : i32>
+      air.herd_terminator
+    }
+    return
+  }
+}
+
+// -----
 // Rows written at columns linearized with a basis of 2 rather than 4: the
 // four writes of a row overlap and leave its last six columns unwritten.
 module {
