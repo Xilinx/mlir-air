@@ -6485,12 +6485,8 @@ static Value memtileSideMemref(Operation *op) {
   return nullptr;
 }
 
-// Bank requests (aie.mem_bank on an alloc) are checked before anything is
-// lowered: the bank is a non-negative i32 on a core's L1 alloc. A buffer that
-// a core-started DMA moves is placed at a fixed address, and with
-// use-objectfifo the objectfifo allocates the channel's buffers itself, so
-// neither can take a bank.
-static LogicalResult diagnoseMemBankRequests(ModuleOp module, bool useObjFifo) {
+// (see AIRToAIECalls.h)
+LogicalResult diagnoseMemBankRequests(ModuleOp module, bool useObjFifo) {
   WalkResult result = module.walk([&](memref::AllocOp alloc) {
     Attribute attr = alloc->getAttr("aie.mem_bank");
     if (!attr)

@@ -6239,8 +6239,14 @@ std::string Lowering::emit() {
     std::function<void(Block &)> visit = [&](Block &blk) {
       for (Operation &op : blk) {
         if (auto a = dyn_cast<memref::AllocOp>(op))
-          if (!l1Buf[ci].count(a))
-            l1Buf[ci][a] = buffer(t, cast<MemRefType>(a.getType()));
+          if (!l1Buf[ci].count(a)) {
+            Value buf = buffer(t, cast<MemRefType>(a.getType()));
+            // (a requested bank: aie-assign-buffer-addresses places it there)
+            if (auto bank = a->getAttrOfType<IntegerAttr>("aie.mem_bank"))
+              buf.getDefiningOp<AIE::BufferOp>().setMemBankAttr(
+                  b.getI32IntegerAttr(bank.getInt()));
+            l1Buf[ci][a] = buf;
+          }
         if (isa<affine::AffineIfOp, scf::IfOp, scf::IndexSwitchOp>(op))
           if (auto tb = takenBlock(&op, c.env)) {
             if (*tb)
@@ -8890,6 +8896,9 @@ struct AIRToAIEDirectPass
       module.emitError("unknown device ") << clDevice;
       return signalPassFailure();
     }
+    // (bank requests refused as air-to-aie refuses them)
+    if (failed(air::diagnoseMemBankRequests(module, /*useObjFifo=*/false)))
+      return signalPassFailure();
     auto unsupported = [&](const std::string &why) {
       module->removeAttr("air.ctrl_table");
       module->removeAttr("air.ctrl_bounds");

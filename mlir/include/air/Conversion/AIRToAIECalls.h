@@ -75,6 +75,14 @@ mlir::LogicalResult lowerSharedL1Buffer(
 void narrowCoreCopyToSlice(AIE::CoreOp core, mlir::Operation *alloc,
                            mlir::Value buf);
 
+/// Checks the bank requests (aie.mem_bank on an alloc) before anything is
+/// lowered: the bank is a non-negative i32 on a core's L1 alloc. A buffer that
+/// a core-started DMA moves is placed at a fixed address, and with
+/// use-objectfifo the objectfifo allocates the channel's buffers itself, so
+/// neither can take a bank. Emits an error and fails on a request it refuses.
+mlir::LogicalResult diagnoseMemBankRequests(mlir::ModuleOp module,
+                                            bool useObjFifo);
+
 /// Clones `orig`, a function the module defines and `core` calls, into
 /// `device`, with the functions and globals it refers to.
 mlir::FailureOr<mlir::func::FuncOp> cloneDefinedCallee(AIE::DeviceOp device,
