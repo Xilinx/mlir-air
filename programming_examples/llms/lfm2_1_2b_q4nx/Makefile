@@ -114,7 +114,7 @@ help:
 	@echo "Correctness:"
 	@echo "  make verify           Top-k token-set inclusion gate: NPU q4_0 vs the Q4_0 HF reference (2 prompts x 32 tokens, k=5)"
 	@echo "  make verify-full      Same gate over the full prompt set"
-	@echo "  make diagnosis        Per-layer cosine vs the Q4_0 HF reference (single prompt, informational)"
+	@echo "  make diagnosis        Single-prompt run through the verify runner (informational)"
 	@echo "  make verify-paris     Per-op prefill first-token check"
 	@echo "  make decode-gate      Decode-ONLY numerics (no prefill); localises a failure to a layer"
 	@echo "  make accuracy         Teacher-forced PPL + KL divergence vs the HF reference on wikitext-2 (ACC_REF=bf16|dequant)"

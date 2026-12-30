@@ -27,7 +27,7 @@ Prerequisites:
 make compile          # build the prefill (no weights needed)
 make compile-decode   # build the decode (no weights needed)
 make run              # run inference
-make chat             # interactive multi-turn chat, streaming
+make chat             # interactive chat, streaming; each turn is independent
 make ask PROMPT="What is the capital of France?"   # single turn
 make profile          # run with the profiling summary
 make verify           # top-k token-set gate: NPU q4nx vs HF bf16
@@ -49,8 +49,8 @@ every artifact from source.
 ## Verification
 
 `make verify` runs the shared top-k token-set inclusion gate in `llms/verify/`
-through `verify_adapter.py`: over 32 greedy tokens on each of 2 prompts, every
-NPU token must be in the HF bf16 top-5 at its position. `make verify-full` runs
+through `verify_adapter.py` (rule in [`verify/README.md`](../verify/README.md)):
+NPU q4nx against HF bf16, 32 greedy tokens on each of 2 prompts. `make verify-full` runs
 the full prompt set. `make verify-replay` runs the same gate with the prompt
 replayed through the decode, so the first token comes from the decode's LM head.
 `make diagnosis` is an informational single-prompt lens.

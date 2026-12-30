@@ -54,7 +54,7 @@ failure.
 | `make fused-prefill` / `fused-prefill-long` | fused prefill only, vs the fp32 reference | logit cosine and first token |
 | `make verify-paris` | per-op prefill only: weights, layer schedule, GEMM operand order | first token `" Paris"` |
 | `make decode-gate` | decode only, both layer types, no prefill | per-layer logits and ShortConv state |
-| `make diagnosis` | single prompt, per-layer cosine (informational) | none |
+| `make diagnosis` | single-prompt run through the verify runner; this adapter exposes no per-layer outputs | none |
 
 `make decode-gate` uploads zero q-norm weights, which makes the attention
 softmax uniform. That removes the score scale from the comparison but leaves

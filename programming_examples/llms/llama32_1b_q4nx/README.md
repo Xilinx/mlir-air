@@ -54,8 +54,8 @@ every artifact from source.
 ## Verification
 
 `make verify` runs the shared top-k token-set inclusion gate in `llms/verify/`
-through `verify_adapter.py`: over 32 greedy tokens on each of 2 prompts, every
-NPU token must be in the HF bf16 top-5 at its position. `make verify-full` runs
+through `verify_adapter.py` (rule in [`verify/README.md`](../verify/README.md)):
+NPU q4nx against HF bf16, 32 greedy tokens on each of 2 prompts. `make verify-full` runs
 the full prompt set. `make diagnosis` is an informational single-prompt lens.
 
 `make verify-paris` is a prefill-only weight-integrity check: for
