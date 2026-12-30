@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: MIT
 
 """fused_prefill/kernels/rt_hostops.c on the host: the keys qkv_post_fa
-centers (center_keys's columns, the softmax unchanged, k_out unshifted) and
-the Q4NX weights q4nx_pack_b lays out, read back from their packed bfp16."""
+centers (center_keys's columns, the softmax unchanged, k_out unshifted), the
+Q4NX weights q4nx_pack_b lays out, and the LayerNorm, output bias and GELU of
+rms_pack_a / post_add / glu_pack (Phi-2's), read back from their packed
+bfp16."""
 
 import ctypes
 import tempfile
@@ -46,6 +48,33 @@ def unpack_k(kvp, h):
             o = base + fa_off(r % 64, k1, DH // 8, 0)
             k[r, 8 * k1 : 8 * k1 + 8] = bfp_value(kvp[o : o + 9])
     return k
+
+
+GA_TILE = 4608  # one 64 x 64 bfp16 tile of a GEMM's A
+
+
+def unpack_a(a, rows, kx, kp):
+    """A [rows, kx] from a GEMM's A of one K piece kp wide (pack_row's)."""
+    kt = kp // 64
+    out = np.zeros((rows, kx))
+    for r in range(rows):
+        base = (r // 64) * kt * GA_TILE
+        base += ((((r % 64) // 16) * 8) * 2 + (r % 16) // 8) * 72 + (r % 8) * 9
+        for s in range(kx // 64):
+            for kb in range(8):
+                o = base + s * GA_TILE + 144 * kb
+                out[r, s * 64 + 8 * kb : s * 64 + 8 * kb + 8] = bfp_value(a[o : o + 9])
+    return out
+
+
+def layernorm(x, w, b, eps):
+    m = x.mean(-1, keepdims=True)
+    return (x - m) / np.sqrt(np.square(x - m).mean(-1, keepdims=True) + eps) * w + b
+
+
+def bfp_tol(want):
+    """A bfp16 group's rounding: 2^-6 of its largest magnitude (per row)."""
+    return np.abs(want).max() * 2.0**-6
 
 
 class RtHostopsTest(unittest.TestCase):
@@ -156,6 +185,67 @@ class RtHostopsTest(unittest.TestCase):
                 want = w[c, k8 : k8 + 8] if c < n else np.zeros(8)
                 tol = np.abs(want).max() * 2.0**-7
                 np.testing.assert_allclose(got, want, rtol=0, atol=tol + 1e-12)
+
+    def test_layernorm_pack(self):
+        t, kx, mp = 70, 256, 128
+        rng = np.random.default_rng(3)
+        x = (rng.normal(0, 1, (t, kx)) + 3.0).astype(np.float32)
+        w = rng.uniform(0.5, 1.5, kx).astype(np.float32)
+        b = rng.normal(0, 0.1, kx).astype(np.float32)
+        a = np.zeros(mp // 64 * kx // 64 * GA_TILE, np.uint8)
+        dsts = (ctypes.c_void_p * 1)(a.ctypes.data)
+        self.lib.rms_pack_a(
+            x.ctypes.data, kx, kx, t, mp, w.ctypes.data, b.ctypes.data, 1e-5,
+            kx, 1, dsts,
+        )  # fmt: skip
+        got, want = unpack_a(a, mp, kx, kx), layernorm(x, w, b, 1e-5)
+        np.testing.assert_allclose(got[:t], want, rtol=0, atol=bfp_tol(want))
+        self.assertEqual(np.abs(got[t:]).max(), 0)
+
+    def test_post_add_bias_then_layernorm(self):
+        t, d, mp = 40, 224, 64  # d: two 112-column panels
+        rng = np.random.default_rng(4)
+        y = rng.normal(0, 1, (t, d)).astype(bfloat16)
+        c = np.zeros((d // PAN, mp, PAN), bfloat16)
+        for p in range(d // PAN):
+            c[p, :t] = y[:, p * PAN : (p + 1) * PAN]
+        srcs = (ctypes.c_void_p * 1)(c.ctypes.data)
+        x = rng.normal(0, 1, (t, d)).astype(np.float32)
+        x0 = x.copy()
+        ob = rng.normal(0, 1, d).astype(np.float32)
+        wn = rng.uniform(0.5, 1.5, d).astype(np.float32)
+        bn = rng.normal(0, 0.1, d).astype(np.float32)
+        kp = 256  # the A's K, d padded to whole tiles
+        a = np.zeros(mp // 64 * kp // 64 * GA_TILE, np.uint8)
+        dsts = (ctypes.c_void_p * 1)(a.ctypes.data)
+        self.lib.post_add(
+            None, srcs, 1, mp, t, d, None, 1e-5, x.ctypes.data, d,
+            wn.ctypes.data, 1e-5, mp, kp, 1, dsts, ob.ctypes.data, bn.ctypes.data,
+        )  # fmt: skip
+        want_x = x0 + y.astype(np.float32) + ob
+        np.testing.assert_allclose(x, want_x, rtol=1e-6, atol=1e-5)
+        want = layernorm(want_x, wn, bn, 1e-5)
+        got = unpack_a(a, mp, kp, kp)
+        np.testing.assert_allclose(got[:t, :d], want, rtol=0, atol=bfp_tol(want))
+
+    def test_gelu_pack(self):
+        t, unit, ic, mp = 64, 448, 448, 64  # one unit of up columns
+        rng = np.random.default_rng(5)
+        u = rng.normal(0, 2, (t, unit)).astype(bfloat16)
+        c = np.zeros((unit // PAN, mp, PAN), bfloat16)
+        for p in range(unit // PAN):
+            c[p, :t] = u[:, p * PAN : (p + 1) * PAN]
+        srcs = (ctypes.c_void_p * 1)(c.ctypes.data)
+        fb = rng.normal(0, 0.5, unit).astype(np.float32)
+        kt = ic // 64
+        dst = np.zeros(mp // 64 * kt * GA_TILE, np.uint8)
+        self.lib.glu_pack(
+            srcs, 1, mp, t, unit, 0, 1, ic, kt, dst.ctypes.data, fb.ctypes.data
+        )
+        z = u.astype(np.float64) + fb
+        want = 0.5 * z * (1 + np.tanh(np.sqrt(2 / np.pi) * (z + 0.044715 * z**3)))
+        got = unpack_a(dst, mp, ic, ic)
+        np.testing.assert_allclose(got[:t], want, rtol=0, atol=bfp_tol(want) + 1e-3)
 
 
 if __name__ == "__main__":

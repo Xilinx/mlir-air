@@ -12,10 +12,11 @@ pieces' sum, norms, RoPE, into the attention's packed operands); the half's
 attention; the model's attention_post hook (into the o GEMM's A); the o
 GEMM; the residual add with its norms and the pre-MLP norm in one pass
 (post_add); the up | gate GEMM, a chunk of its columns at a time, each
-chunk's SiLU(gate) * up packed into the down GEMM's A (glu_pack); the down
-GEMM, a K piece as soon as its columns are packed; the residual add and the
-next layer's input norm. The host works on one half while the device runs
-the other's.
+chunk's SiLU(gate) * up (an ungated MLP's gelu(up + bias)) packed into the
+down GEMM's A (glu_pack); the down GEMM, a K piece as soon as its columns
+are packed; the residual add and the next layer's input norm. The host works on one half while the device runs
+the other's. A model with a parallel MLP (RtDesc.parallel, Phi-2's) feeds the
+up GEMM the layer's input norm and adds both outputs to the residual.
 
 A model subclasses RtPrefill with its RtDesc (rt_models.py), its host file
 if it has steps of its own (one that includes kernels/rt_hostops.c), and:
@@ -24,7 +25,10 @@ if it has steps of its own (one that includes kernels/rt_hostops.c), and:
                      "o", "gate", "up", "down"
   layer_norms(L)     float32 weights "attn" (input), "ffn" (pre-MLP), and
                      "attn_post" / "ffn_post" (on a sublayer's output before
-                     the residual add); None where the model has no such norm
+                     the residual add); None where the model has no such norm;
+                     optional: "attn_b" (the input norm's bias: a LayerNorm),
+                     "o_bias" / "dn_bias" (added to o's / down's output),
+                     "up_bias" (an ungated MLP's, before its gelu)
   embed(ids)         float32 [n, d] rows the first layer's norm takes
   windowed(L)        whether layer L takes the sliding window
   attention_pre(j, h, cs, rc, r0, t)  rows [r0, r0 + t) of the q | k | v GEMM
@@ -44,7 +48,7 @@ from . import hostops as H
 from . import rt_attn as FA
 from . import rt_gemm as G
 from .rt_host import host_lib
-from .rt_models import spec
+from .rt_models import spec, unit_cols
 
 CHUNK = 128  # rows the host prepares at a time (attention_pre)
 # a layer's stages (stage, half, layer offset), by the number of halves; the
@@ -161,7 +165,7 @@ class RtPrefill:
         self.wt, self.norms = [], []
         for L in self.layers:
             q = self.layer_weights(L)
-            gu = G.gu_blocks(q["gate"], q["up"], self.sp.gu_units)
+            gu = G.gu_blocks(q.get("gate"), q["up"], self.sp.gu_units)
             self.wt.append(
                 dict(
                     qgkv=g["qgkv"].weight(q["qkv"]),
@@ -290,26 +294,39 @@ class RtPrefill:
                 if j + dj < nl:
                     stages[st](x, j + dj, h)
 
-    def _rms_pack(self, A, x, t, w):
-        """rms(x[:t]) * w (w None: x itself) into the A buffers A, synced."""
+    def _rms_pack(self, A, x, t, w, b=None):
+        """rms(x[:t]) * w (w None: x itself; with a bias b, LayerNorm) into
+        the A buffers A, synced."""
         t0 = time.perf_counter()
         x = np.ascontiguousarray(x)
         dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
         self.lib.rms_pack_a(
             x.ctypes.data, x.shape[1], x.shape[1], t, self.g.M,
             None if w is None else w.ctypes.data,
+            None if b is None else b.ctypes.data,
             self.eps, self.desc.d, len(A), dsts,
         )  # fmt: skip
         for a in A:
             a[0].sync(G.TO)
         self._t("pack", t0)
 
+    def _share_input(self, h):
+        """With a parallel MLP, the input norm packed for the q | k | v GEMM
+        into the up GEMM's A too (both are A of the d columns)."""
+        if not self.desc.parallel:
+            return
+        for a, u in zip(self.A[h]["x"], self.A[h]["u"]):
+            np.copyto(u[1], a[1])
+            u[0].sync(G.TO)
+
     def _s_qkv(self, x, j, h):
         r0, t = self.rows[h]
         A = self.A[h]["x"]
         # packed by the previous layer's _s_post but in the first layer
         if not self.packed.pop(h, False):
-            self._rms_pack(A, x[r0 : r0 + t], t, self.norms[j]["attn"])
+            nm = self.norms[j]
+            self._rms_pack(A, x[r0 : r0 + t], t, nm["attn"], nm.get("attn_b"))
+            self._share_input(h)
         self.pend[("qgkv", h)] = self._start("qgkv", j, h, A[0])
 
     def _s_attn(self, x, j, h):
@@ -346,7 +363,10 @@ class RtPrefill:
         nm = self.norms[j]
         cs = self._cs("o", self.pend.pop(("o", h)), t, h)
         Au = self.A[h]["u"]
-        self._post_add(cs, x[r0 : r0 + t], t, nm["attn_post"], Au, nm["ffn"])
+        if self.desc.parallel:  # Au holds the layer's input norm already
+            self._post_add(cs, x[r0 : r0 + t], t, None, ob=nm.get("o_bias"))
+        else:
+            self._post_add(cs, x[r0 : r0 + t], t, nm["attn_post"], Au, nm["ffn"])
         g, Wt, C = self.G["gu"], self.wt[j]["gu"], self.C[h]["gu"]
         self.pend[("gu", h)] = [
             [g.start(Au[0], Wt, C[kp], kp, ch) for kp in range(len(g.pieces))]
@@ -361,6 +381,8 @@ class RtPrefill:
         pieces = self.G["dn"].pieces  # (first K tile, K tiles) of each piece
         per = self.sp.gu_units // self.sp.gu_split  # units a chunk
         U = self.U[h]
+        icu = unit_cols(self.desc)
+        fb = self.norms[j].get("up_bias")
         dn, ready = {}, 0
         for ch, runs in enumerate(self.pend.pop(("gu", h))):
             t0 = time.perf_counter()
@@ -368,12 +390,13 @@ class RtPrefill:
             self._t("gemm_wait", t0)
             t0 = time.perf_counter()
             self.lib.glu_pack(
-                G.ptrs(cs), len(cs), g.M, t, G.GU_UNIT, ch * per, (ch + 1) * per,
+                G.ptrs(cs), len(cs), g.M, t, icu, ch * per, (ch + 1) * per,
                 self.desc.inter, self.sp.glu_kt, U[1].ctypes.data,
+                None if fb is None else fb.ctypes.data,
             )  # fmt: skip
             U[0].sync(G.TO)
             self._t("glu", t0)
-            done = min((ch + 1) * per * G.GU_UNIT, self.desc.inter) // 64
+            done = min((ch + 1) * per * icu, self.desc.inter) // 64
             while ready < len(pieces) and sum(pieces[ready]) <= done:
                 dn.update(self._start("dn", j, h, U, [ready]))
                 ready += 1
@@ -387,16 +410,21 @@ class RtPrefill:
         r0, t = self.rows[h]
         cs = self._cs("dn", self.pend.pop(("dn", h)), t, h)
         nxt = j + 1 < len(self.layers)
+        nn = self.norms[j + 1] if nxt else {}
         self._post_add(
             cs, x[r0 : r0 + t], t, self.norms[j]["ffn_post"],
-            *((self.A[h]["x"], self.norms[j + 1]["attn"]) if nxt else ()),
+            *((self.A[h]["x"], nn["attn"]) if nxt else ()),
+            ob=self.norms[j].get("dn_bias"), bn=nn.get("attn_b"),
         )  # fmt: skip
+        if nxt:
+            self._share_input(h)
         self.packed[h] = nxt
 
-    def _post_add(self, cs, xh, t, w, A=None, wn=None):
-        """xh[:t] += rms(the sum of the K pieces' C buffers cs) * w (w None:
-        the sum itself); with A, also rms(xh) * wn (wn None: xh) packed into A,
-        synced: the add, the norms and the pack in one pass over the rows."""
+    def _post_add(self, cs, xh, t, w, A=None, wn=None, ob=None, bn=None):
+        """xh[:t] += rms(the sum of the K pieces' C buffers cs, plus the bias
+        ob) * w (w None: the sum itself); with A, also rms(xh) * wn (wn None:
+        xh; with a bias bn, LayerNorm) packed into A, synced: the add, the
+        norms and the pack in one pass over the rows."""
         t0 = time.perf_counter()
         dsts = (ctypes.c_void_p * len(A or ()))(*[a[1].ctypes.data for a in A or ()])
         self.lib.post_add(
@@ -404,6 +432,8 @@ class RtPrefill:
             None if w is None else w.ctypes.data, self.post_eps, xh.ctypes.data,
             self.desc.d, None if wn is None else wn.ctypes.data, self.eps,
             self.g.M, self.desc.d, len(A or ()), dsts,
+            None if ob is None else ob.ctypes.data,
+            None if bn is None else bn.ctypes.data,
         )  # fmt: skip
         for a in A or ():
             a[0].sync(G.TO)

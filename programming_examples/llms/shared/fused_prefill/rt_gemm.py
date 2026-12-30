@@ -158,7 +158,10 @@ def gu_blocks(gate, up, units):
     gate rows, then the same up rows, zero rows past theirs. Q4_K block rows
     ([rows / 32, ncb, Q4K_BYTES] each) give [units * 2 * GU_UNIT / 32, ncb,
     Q4K_BYTES]; Q4NX (q, scale, min) triples a triple of units * 2 * GU_UNIT
-    rows."""
+    rows. gate None (an ungated MLP): up's rows, zero rows past them, as
+    many."""
+    if gate is None:
+        return tuple(_pad_rows(u, units * 2 * GU_UNIT) for u in up)
     if isinstance(gate, tuple):
         return tuple(_gu_rows(g, u, units, GU_UNIT) for g, u in zip(gate, up))
     ub = GU_UNIT // 32
@@ -169,6 +172,12 @@ def gu_blocks(gate, up, units):
         pad[: len(rows)] = rows
         out[:, i] = pad.reshape(units, ub, ncb, Q4K_BYTES)
     return out.reshape(-1, ncb, Q4K_BYTES)
+
+
+def _pad_rows(a, rows):
+    out = np.zeros((rows,) + a.shape[1:], a.dtype)
+    out[: len(a)] = a
+    return out
 
 
 def _gu_rows(gate, up, units, unit):
