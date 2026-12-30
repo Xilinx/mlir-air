@@ -92,9 +92,8 @@ and attention hooks:
   dispatch per half -- the first half's queries on a kernel of its own rows
   while the host prepares the second's.
 - **the host** folds each step into one pass over the rows, as FastFlowLM's
-  host does. This model's steps (`kernels/muse_host.c`): the K pieces' sum, the
-  q / k norms, RoPE and the attention's packed operands (`qkv_post_fa`); the
-  output gate into o's A (`fa_o_gate_pack`). The shared ones
-  (`shared/fused_prefill/kernels/rt_hostops.c`): the residual add, the next
-  norm and its A (`post_add`); the gated MLP's activation into down's A
+  host does (`shared/fused_prefill/kernels/rt_hostops.c`): the K pieces' sum,
+  the q / k norms, RoPE and the attention's packed operands (`qkv_post_fa`);
+  the output gate into o's A (`fa_o_pack`); the residual add, the next norm
+  and its A (`post_add`); the gated MLP's activation into down's A
   (`glu_pack`).

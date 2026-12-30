@@ -1,0 +1,213 @@
+# Copyright (C) 2026, Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+"""The dense models of models.py on the run-time shape GEMM prefill
+(rt_prefill.py), beside their fused prefill (dense.py, affine.py): the
+weights, norms, RoPE and multipliers are the loaded fused prefill's, the
+weights put in the GEMMs' bfp16 B as Q4NX, and the attention's host steps are
+kernels/rt_hostops.c's (q | k | v bias, q / k norms per head or over all
+heads, partial or no RoPE).
+
+build() makes the prefill's builds beside a fused prefill build (BUILD_DIR/rt,
+dense_main.py build); dense.load then prefills on them (RtLayerPrefill) the
+prompts they take, and the fused prefill keeps the embedding, the LM head and
+the longer prompts."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+from ml_dtypes import bfloat16
+
+from . import rt_attn as FA
+from . import rt_prefill as RP
+from .layer import WrappedPrefill
+from .rt_models import RtDesc
+
+RT_DIR = "rt"  # the builds' directory in a fused prefill build
+HALVES = (512, 1024, 2048)
+# RtLayerPrefill.last_path, and the host's share of such a prefill
+PATH = "run-time shape GEMM prefill (fused prefill's embedding and LM head)"
+HOST_WORK = [
+    "prefill K pieces' sums, RMSNorms and residual adds",
+    "prefill q / k norms, RoPE and the attention's operands",
+    "prefill gated activation into down's A",
+    "prefill final RMSNorm of the LM head's rows",
+]
+
+
+def takes(desc):
+    """Whether this prefill computes desc's layers: a dense or affine decoder,
+    full attention, head dim 64 or 128."""
+    return (
+        desc.family in ("dense", "affine")
+        and not desc.window
+        and not desc.gemma
+        and not desc.attn_dh
+        and desc.dh in (64, 128)
+    )
+
+
+def rt_desc(desc, max_len):
+    return RtDesc(
+        desc.d, desc.dh, desc.heads, desc.kv_heads, desc.inter, desc.layers,
+        max_len=max_len, gms=HALVES,
+    )  # fmt: skip
+
+
+def build(desc, build_dir, max_len, j=4):
+    """The builds for desc's prompts up to max_len (at most what the
+    attention takes, rt_attn.max_len) in build_dir / RT_DIR, if this prefill
+    takes desc."""
+    if not takes(desc):
+        return
+    out = Path(build_dir) / RT_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    n = FA.max_len(rt_desc(desc, max_len), max_len)
+    RP.build(out, rt_desc(desc, n), j)
+    (out / "rt_dense.json").write_text(json.dumps({"max_len": n}))
+
+
+def built(build_dir):
+    return (Path(build_dir) / RT_DIR / "rt_dense.json").is_file()
+
+
+class RtDense(RP.RtPrefill):
+    """pf's layers (pf a loaded fused prefill of a model takes() takes) on the
+    builds in rt_dir."""
+
+    def __init__(self, rt_dir, pf, threads=16):
+        self.pf, self.fd = pf, pf.desc
+        self.eps = self.post_eps = pf.eps
+        man = json.loads((Path(rt_dir) / "rt_dense.json").read_text())
+        super().__init__(rt_dir, rt_desc(self.fd, man["max_len"]), None, None, threads)
+        ang = np.arange(self.max_len)[:, None] * pf.inv_freq["a"][None]
+        self.cs = np.ascontiguousarray(np.cos(ang) * pf.rope_scale, np.float32)
+        self.sn = np.ascontiguousarray(np.sin(ang) * pf.rope_scale, np.float32)
+        self.qg = np.zeros((self.max_len, self.sp.rt["qgkv"][2]), bfloat16)
+        # the attention holds the q heads in its own order (rt_attn.q_slots):
+        # o's input columns are put in that order at load
+        slots = FA.q_slots(self.desc)
+        self.qslot = None if slots is None else np.ascontiguousarray(slots, np.int32)
+        self.kshift = [
+            np.zeros(self.fd.kv_heads * self.fd.dh, np.float32) for _ in self.layers
+        ]
+        self.kv = []
+        self.load()
+
+    def layer_weights(self, L):
+        t = self.pf.layer_tensors(self.pf.bundle, L)
+        self._lt = t
+        rs, e = self.pf.res_scale, self.fd
+        o = t["o"]
+        if self.qslot is not None:
+            order = np.argsort(self.qslot)  # pa's heads
+            o = tuple(a.reshape(e.d, e.heads, -1)[:, order].reshape(e.d, -1) for a in o)
+
+        def scaled(w):  # the residual multiplier folded into the weight
+            return w if rs == 1.0 else (w[0], w[1] * rs, w[2] * rs)
+
+        return dict(
+            qkv=tuple(np.concatenate(a) for a in zip(*t["qkv"])),
+            o=scaled(o),
+            gate=t["gate"],
+            up=t["up"],
+            down=scaled(t["down"]),
+        )
+
+    def layer_norms(self, L):
+        t, self._lt = self._lt, None
+        nm = {k: np.ascontiguousarray(v, np.float32) for k, v in t["norms"].items()}
+        if self.fd.post_norm:
+            out = dict(attn=None, attn_post=nm["post_attn"], ffn=None)
+            out["ffn_post"] = nm["post_ffn"]
+        else:
+            out = dict(attn=nm["input"], attn_post=None, ffn=nm["post_attn"])
+            out["ffn_post"] = None
+        bias = t.get("bias")
+        out.update(
+            qn=nm.get("q_norm"),
+            kn=nm.get("k_norm"),
+            bias=None if bias is None else np.ascontiguousarray(bias, np.float32),
+        )
+        return out
+
+    def embed(self, ids):
+        return self.pf._embed(ids)
+
+    def windowed(self, L):
+        return False
+
+    def prefill(self, ids):
+        self.kv = [([], []) for _ in self.layers]
+        return super().prefill(ids)
+
+    def attention_pre(self, j, h, cs, rc, r0, t):
+        """Rows [r0, r0 + t) of the q | k | v GEMM summed into qg, q, K and V
+        into the attention's operands and K and V into the layer's kept rows.
+        The attention reads K less what the keys of the layer's first chunk
+        share (kshift, qkv_post_fa's)."""
+        L, e, nm, fa = self.layers[j], self.fd, self.norms[j], self.fa
+        dk = e.kv_heads * e.dh
+        kb = np.empty((t, dk), bfloat16)
+        vb = np.empty((t, dk), bfloat16)
+        rope = self.pf.rope_layers is None or self.pf.rope_layers[L]
+
+        def ptr(a):
+            return None if a is None else a.ctypes.data
+
+        self.lib.qkv_post_fa(
+            *self._srcs(cs), self.g.M, rc, r0, t, self.qg.shape[1], e.heads,
+            e.kv_heads, e.dh, e.heads * e.dh, ptr(nm["bias"]), ptr(nm["qn"]),
+            ptr(nm["kn"]), int(e.qk_norm_rows), self.eps,
+            self.cs[r0:].ctypes.data if rope else None,
+            self.sn[r0:].ctypes.data if rope else None, self.pf.rot // 2,
+            float(self.pf.q_scale * np.log2(np.e) / np.sqrt(e.dh)),
+            ptr(self.qslot), self.kshift[j].ctypes.data, int(r0 == 0), fa.nb,
+            fa.qp.ctypes.data, fa.kvp[j].ctypes.data, self.qg[r0:].ctypes.data,
+            self.qg.shape[1], kb.ctypes.data, vb.ctypes.data,
+        )  # fmt: skip
+        self.kv[j][0].append(kb)
+        self.kv[j][1].append(vb)
+
+    def attention_post(self, j, h, A):
+        """The attention's output into the o GEMM's A."""
+        import ctypes
+
+        R0, t = self.rows[h]
+        dsts = (ctypes.c_void_p * len(A))(*[a[1].ctypes.data for a in A])
+        self.lib.fa_o_pack(
+            self.fa.pa.ctypes.data, self.fa.nb, self.fd.heads, self.fd.dh,
+            FA.PA_QMAP, R0, t, None, 0, 0, self.fd.heads * self.fd.dh, len(A),
+            dsts,
+        )  # fmt: skip
+
+
+class RtLayerPrefill(WrappedPrefill):
+    """pf's prefill (a loaded fused prefill) on RtDense for the prompts its
+    build takes; the longer ones are pf's. idle: RtDense's hw contexts stay
+    closed between its prompts, for a prefill wrapped around this one that
+    runs the short prompts on kernels of its own (layer.py's), which run
+    slower beside open contexts."""
+
+    def __init__(self, pf, build_dir, idle=False):
+        super().__init__(pf)
+        self.rt = RtDense(Path(build_dir) / RT_DIR, pf)
+        self.idle = idle
+        if idle:
+            self.rt.suspend()
+
+    def prefill(self, ids, logits_from=None):
+        ids = [int(t) for t in np.asarray(ids).reshape(-1)]
+        n = len(ids)
+        if n > self.rt.max_len:
+            return self.fall_back(ids, logits_from)
+        self.rt.resume()
+        try:
+            x = self.rt.prefill(ids)
+        finally:
+            if self.idle:
+                self.rt.suspend()
+        self.kv = self.rt.kv
+        self.current_context_length = n
+        self.last_path = PATH
+        return self.logits(x, n, logits_from)
