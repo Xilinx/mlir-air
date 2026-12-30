@@ -203,7 +203,7 @@ class RtHostopsTest(unittest.TestCase):
         self.assertEqual(np.abs(got[t:]).max(), 0)
 
     def test_post_add_bias_then_layernorm(self):
-        t, d, mp = 40, 224, 64  # d: two 112-column panels
+        t, d, mp = 40, 448, 64  # d: four 112-column panels, seven 64-column tiles
         rng = np.random.default_rng(4)
         y = rng.normal(0, 1, (t, d)).astype(bfloat16)
         c = np.zeros((d // PAN, mp, PAN), bfloat16)
@@ -215,7 +215,7 @@ class RtHostopsTest(unittest.TestCase):
         ob = rng.normal(0, 1, d).astype(np.float32)
         wn = rng.uniform(0.5, 1.5, d).astype(np.float32)
         bn = rng.normal(0, 0.1, d).astype(np.float32)
-        kp = 256  # the A's K, d padded to whole tiles
+        kp = 512  # the A's K: one zero tile past d
         a = np.zeros(mp // 64 * kp // 64 * GA_TILE, np.uint8)
         dsts = (ctypes.c_void_p * 1)(a.ctypes.data)
         self.lib.post_add(
@@ -227,6 +227,7 @@ class RtHostopsTest(unittest.TestCase):
         want = layernorm(want_x, wn, bn, 1e-5)
         got = unpack_a(a, mp, kp, kp)
         np.testing.assert_allclose(got[:t, :d], want, rtol=0, atol=bfp_tol(want))
+        self.assertEqual(np.abs(got[:, d:]).max(), 0)
 
     def test_gelu_pack(self):
         t, unit, ic, mp = 64, 448, 448, 64  # one unit of up columns
