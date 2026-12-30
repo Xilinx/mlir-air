@@ -1,19 +1,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Qwen2.5-3B Q4NX on NPU2 (MLIR-AIR): the fused prefill (or the op-by-op
-# prefill, with FUSED_PREFILL_DIR=) + the fused single-dispatch decode.
+# Qwen2.5-3B Q4_0 prefill + decode on NPU2 (MLIR-AIR). See README.md.
 #
-# Same driver contract as the other Q4NX examples (llama32_1b_q4nx,
-# llama32_3b_q4nx, gemma3_4b_q4nx): compile/compile-decode are weight-free
-# builds, run/gen/bench dispatch on the NPU.
-#
-#   make compile         — build the fused prefill (no weights, no NPU dispatch)
-#   make compile-prefill — build/cache the per-op prefill ELFs instead
-#   make compile-decode  — build the fused decode: full ELF + the decode_L<N> template pair
-#   make run             — per-op prefill "The capital of France is" -> expect " Paris"
-#   make gen             — end-to-end: NPU prefill -> NPU fused decode
-#   make bench           — warm per-op prefill TTFT at BENCH_L (default 2048)
+# compile and compile-decode are weight-free builds; run, gen and bench
+# dispatch on the NPU. The decode runs on the shared fused_decode engine with
+# DECODE_MODEL=qwen2.5-3b; the prefill on shared/fused_prefill.
 #
 # Config: 36 layers, emb=2048, 16 heads / 2 KV heads (GQA group 8), head_dim=128,
 #         hidden=11008, vocab=151936, rope_theta=1e6, tied lm_head.
@@ -33,35 +25,18 @@ MODEL    ?= FastFlowLM/Qwen2.5-3B-Instruct-NPU2
 PREFILL   := $(srcdir)/qwen25_3b_q4_prefill.py
 INFERENCE := $(srcdir)/qwen25_3b_q4_inference.py
 
-# ---- fused decode (the shared programming_examples/fused_decode engine) ----
-# Qwen2.5-3B is one of the fused_decode engine's DECODE_MODEL entries, like the
-# other nine models; it differs from qwen2.5-7b in dimensions only (2 attention
-# CUs of 1x8x1 instead of 4). The kernels, the inline-attn merge and the
-# llvm-link preflight are shared too.
+# ---- decode (the shared programming_examples/fused_decode engine) ----
 DEC            := $(srcdir)/../../fused_decode
 DECODE_DRIVER  := $(DEC)/fused_decode.py
-# Decode context CAP. The attention herd takes L as a runtime operand, so the
-# device attends over the real context and appends at the real position; LBUILD
-# only sizes the KV cache. The full ELF takes L through the scratchpad; the
-# xclbin path (DECODE_ELF=0) builds two templates one apart so DecodeInstsGen can
-# calibrate the per-token L slope. Any prompt up to LBUILD works -- there is no
-# minimum.
-#
-# 2048 matches the three Llama/Gemma Q4NX decodes. On the xclbin path it costs
-# 2.5 ms/token against a 256 build (35.5 vs 33.0 ms/tok, same box and power mode,
-# 16-token `make gen`, byte-identical output), because the readback streams the
-# padded ATTN_MAXL -- `make` removes exactly that.
+# Decode context cap: the prompt plus the generated tokens must fit in LBUILD
+# positions.
 LBUILD      ?= 2048
 LREF        := $(shell echo $$(($(LBUILD) - 1)))
 ATTN_L      ?= $(LBUILD)
 
-# Shared-engine decode env, as for the other nine models. VOCAB_CHUNK_I2 is NOT
-# free: it must pair with the model entry's UNI_LM=25 (product covers the padded
-# vocab). 20/15 also satisfies every divisibility rule and still deadlocks the
-# vocab wave on device, so do not 'simplify' it.
-# NLAYERS=1 as for every other model: it is the multi-launch outer stitch, which
-# the unified wave loop does not use. N_LAYERS (36) reaches the engine through
-# the model entry's UNI_DEC, not through here.
+# Decode env. NLAYERS=1 is the multi-launch outer stitch, which the unified
+# wave loop does not use; N_LAYERS (36) reaches the engine through the model
+# entry's UNI_DEC.
 DECODE_ENV      := DECODE_MODEL=qwen2.5-3b UNIFIED=1 LM_HEAD=0 \
                    NLAYERS=1 DECODE_GOLDEN=1
 
@@ -77,9 +52,7 @@ DECODE_STAMP := $(srcdir)/.decode_build_flags
 MODEL_CFG = $(or $(shell $(DECODE_ENV) FUSED_DECODE_PRINT_CONST=MODEL_CONFIG_STAMP $(PYTHON) $(DECODE_DRIVER)),$(error cannot query MODEL_CONFIG_STAMP from $(DECODE_DRIVER); the stamp would be empty and a stale template silently reused -- run that command by hand to see why))
 DECODE_FLAGS = MODEL_TYPE=QWEN2_5_3B N_LAYERS=$(N_LAYERS) LBUILD=$(LBUILD) $(MODEL_CFG)
 
-# End-to-end generation demo. The only bound now is the cache cap: the prompt
-# plus the generated tokens must fit in LBUILD positions. There is no minimum --
-# the decode attends over whatever context it actually has.
+# End-to-end generation demo.
 N_GEN      ?= 16
 GEN_PROMPT ?= The capital city of France is called Paris, and the most famous landmark in the entire world is probably the very tall iron tower that stands right in the middle of
 KV_NPZ     ?= $(srcdir)/.kv_handoff.npz
@@ -98,29 +71,28 @@ help:
 	@echo " Qwen2.5-3B Q4NX on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
-	@echo "  make compile         Build the fused prefill (CI-runnable, no weights)"
-	@echo "  make compile-prefill Build/cache the per-op prefill ELFs instead"
-	@echo "  make compile-decode  Build the fused decode: full ELF + decode_L<N> templates (no weights)"
+	@echo "  make compile         Build the prefill (no weights)"
+	@echo "  make compile-prefill Build/cache the per-op prefill ELFs"
+	@echo "  make compile-decode  Build the decode (no weights)"
 	@echo "  make run             Per-op prefill gate: 'The capital of France is' -> ' Paris'"
-	@echo "  make gen             End-to-end NPU prefill -> NPU fused decode"
-	@echo "  make bench           Warm per-op prefill TTFT at BENCH_L=$(BENCH_L) (alias: profile-prefill)"
+	@echo "  make gen             Run inference: prefill, then N_GEN decoded tokens"
+	@echo "  make bench           Per-op prefill TTFT at BENCH_L=$(BENCH_L) (alias: profile-prefill)"
 	@echo "  make weights         Q4NX weight-load smoke for layer 0 (no NPU)"
 	@echo ""
 	@echo "Correctness:"
 	@echo "  make verify          Top-k token-set gate vs HF bf16 (2 prompts x 32 tokens, k=5)"
 	@echo "  make verify-full     Same over every prompt in the shared prompt file"
 	@echo "  make accuracy         Teacher-forced PPL + KL divergence vs the HF reference on wikitext-2 (see verify/accuracy.mk)"
-	@echo "  make verify-paris    Fast per-op prefill weight-integrity smoke (no decode build)"
+	@echo "  make verify-paris    Per-op prefill first-token check (no decode build)"
 	@echo "  make diagnosis       Single-prompt lens through the shared runner (informational)"
-	@echo "  make profile         Perf capture (prefill TTFT + decode tok/s) for bench/extract_perf.py"
+	@echo "  make profile         TTFT + decode throughput"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  N_LAYERS=$(N_LAYERS)        Transformer layers (prefill and decode)"
 	@echo "  LBUILD=$(LBUILD)           Decode KV cache cap (max prompt + generated tokens)"
 	@echo "  N_GEN=$(N_GEN)            Tokens generated by 'make gen'"
 
-## Build the fused prefill (../shared/fused_prefill). gen, verify and profile
-## prefill on it when it is built, and on the per-op prefill otherwise.
+## Build the prefill (../shared/fused_prefill).
 compile: compile-fused-prefill
 
 ## Build/cache the per-op prefill ELFs and exit. No weights, no NPU dispatch.
@@ -128,10 +100,8 @@ compile-prefill:
 	cd $(srcdir) && $(PYTHON) $(PREFILL) --compile-only \
 		--seq-len $(SEQ_LEN) --n-layers $(N_LAYERS)
 
-## Build the fused Qwen decode's xclbin templates (DECODE_ELF=0): two one L
-## apart, which is what calibrates the per-token L patch. The full ELF comes
-## from the compile-decode-elf prerequisite added below.
-## Weight-free (everything is a runtime BO), like `make compile`.
+## Build the Qwen decode, weight-free: the xclbin templates (two, one L apart)
+## here, and the full ELF through compile-decode-elf below.
 ##
 ## Idempotent: skipped when the xclbin, its instruction stream and a matching
 ## build-flag stamp are all present. `make clean` forces a rebuild.
@@ -180,8 +150,8 @@ dump-kv:
 		--seq-len $(SEQ_LEN) --n-layers $(N_LAYERS) --model $(MODEL) \
 		--prompt "$(GEN_PROMPT)" --dump-kv $(KV_NPZ)
 
-## End-to-end: NPU prefill -> N_GEN tokens on the fused NPU decode. No reference
-## model in the loop. Prints the "Time to first token (TTFT)" and "Tokens/second"
+## Run inference: prefill, then N_GEN decoded tokens. No reference model in the
+## loop. Prints the "Time to first token (TTFT)" and "Tokens/second"
 ## lines llms/bench/extract_perf.py parses.
 ## The default prompt is the Paris gate, so this also reports whether the decode
 ## reproduces the recorded greedy continuation.
@@ -189,21 +159,20 @@ gen:
 	cd $(srcdir) && $(PYTHON) $(INFERENCE) --model $(MODEL) \
 		--n-tokens $(N_GEN) --no-eos-stop
 
-## Warm per-op prefill TTFT benchmark (+ per-ELF profile).
+## Per-op prefill TTFT benchmark (+ per-ELF profile).
 bench:
 	cd $(srcdir) && $(PYTHON) $(PREFILL) \
 		--seq-len $(SEQ_LEN) --n-layers $(N_LAYERS) --model $(MODEL) \
 		--bench-l $(BENCH_L)
 
-## The name the other three use for the same thing. `bench` stays because
-## `profile` composes it and llms/bench/extract_perf.py parses its output.
+## Alias of `bench`.
 profile-prefill: bench
 
 ## Q4NX weight-load smoke for layer 0 (no NPU).
 weights:
 	cd $(srcdir) && $(PYTHON) $(srcdir)/qwen25_3b_q4_weights.py --model $(MODEL)
 
-# ---- correctness gate (identical to the other Q4NX examples) ----
+# ---- correctness gate ----
 #
 # No DECODE_ENV here: the inference driver sets the engine's geometry itself,
 # before importing fused_decode.py, so the runner cannot be handed a different
@@ -221,19 +190,17 @@ verify-full:
 
 ## Fast weight-integrity smoke: per-op prefill "The capital of France is"; PASS iff the
 ## first-token argmax == 12095 (" Paris"). Cheap (prefill only, no decode build,
-## no HF reference) -- runnable when the top-k gate above is not.
+## no HF reference).
 verify-paris: run
 
 ## Diagnosis lens (single prompt through the shared runner, informational).
-## The Q4NX prefill does not expose per-layer ffn_out, so this reports the
-## token-level view rather than per-layer cosines.
+## Reports the token-level view, not per-layer cosines.
 diagnosis:
 	cd $(srcdir)/.. && Q4NX_MODEL_SOURCE=$(MODEL) $(PYTHON) $(VERIFY_RUNNER) --runner=$(RUNNER_ADAPTER) \
 		--prompts single --prompt "$(GEN_PROMPT)" --model $(MODEL_CHOICE)
 
-## Perf capture for llms/bench/extract_perf.py: prefill TTFT + fused decode
-## throughput, both printed by `gen` on the prefill it uses. `bench` times the
-## per-op prefill alone.
+## TTFT + decode throughput, printed by `gen`. `bench` times the per-op
+## prefill alone.
 profile: gen
 
 ## Remove this example's caches AND the decode artifacts it writes into the
@@ -248,9 +215,7 @@ clean:
 	rm -f $(DEC)/decode.xclbin $(DEC)/decode.insts.bin 2>/dev/null || true
 	@echo "Qwen caches and decode artifacts removed."
 
-## Full-ELF decode: one artifact for every context length up to LBUILD. The host
-## passes L each token through the mlir-aie scratchpad instead of patching an
-## instruction stream, so there are no templates to calibrate.
+## Full-ELF decode: one artifact for every context length up to LBUILD.
 DECODE_ELF_STAMP := $(srcdir)/.decode_elf_flags
 DECODE_ELF_FLAGS = $(DECODE_FLAGS) ELF_LBUILD=$(LBUILD) ELF_RT_READBACK=1 ELF_ARGS=1
 

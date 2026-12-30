@@ -3,26 +3,17 @@
 #
 # LFM2-1.2B Q4_0 Inference on NPU2 (MLIR-AIR)
 #
-# Same driver contract as the other llms/ examples: run/profile/chat drive the
-# unified prefill+decode inference driver, and verify plugs into the shared
-# verify/ subsystem (top-k token-set inclusion, NPU q4_0 vs the Q4_0 HF reference).
+# See README.md. run/profile/chat drive the inference driver; verify plugs into
+# the shared verify/ subsystem (top-k token-set inclusion, NPU q4_0 vs the Q4_0
+# HF reference).
 #
-# LFM2 is a HYBRID conv-attention decoder: of its 16 layers only 6 are attention
+# LFM2 is a hybrid conv-attention decoder: of its 16 layers 6 are attention
 # (indices 2,5,8,10,12,14) and the other 10 are Lfm2ShortConv, a gated causal
-# depthwise convolution. Both layer types run in ONE fused decode dispatch, the
-# layer type chosen per wave by a runtime arm.
+# depthwise convolution. The decode runs on the shared fused_decode engine with
+# DECODE_MODEL=lfm2-1.2b; the prefill on shared/fused_prefill.
 #
-# Weights are quantized from the full-precision HF checkpoint rather than from a
-# pre-quantized bundle: the device is -DQ4_0 (symmetric) and quantizing an
-# already-affine-quantized bundle would quantize twice, so going from fp is both
-# simpler and strictly more accurate.
-#
-# Quick start:
-#   make compile        — Build the fused prefill (one build for any prompt up to its max_len)
-#   make compile-prefill — Build the per-op prefill ELFs instead (no weights needed)
-#   make compile-decode — Build the fused decode: full ELF + xclbin templates (no weights)
-#   make run            — Run inference: NPU prefill + fused NPU decode
-#   make verify         — Top-k token-set inclusion gate: NPU q4_0 vs the Q4_0 HF reference
+# Weights are quantized to Q4_0 (symmetric) from the full-precision HF
+# checkpoint.
 #
 # Config: 16 layers (6 attention + 10 ShortConv), emb=2048, 32 heads / 8 KV
 #         heads, head_dim=64, hidden=8192, conv_dim=2048, k=3 taps,
@@ -38,7 +29,7 @@ else
   BUILD_DIR := build_chess
 endif
 
-# Configurable parameters (shared driver contract)
+# Configurable parameters
 N_TOKENS ?= 1000
 PROMPT   ?= What is the capital of France?
 MODEL    ?= instruct
@@ -110,27 +101,27 @@ help:
 	@echo " LFM2-1.2B Q4_0 Inference on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
-	@echo "Hybrid conv-attention: 16 layers = 6 attention + 10 ShortConv,"
-	@echo "all of them in ONE fused decode dispatch."
+	@echo "Hybrid conv-attention: 16 layers = 6 attention + 10 ShortConv."
 	@echo ""
 	@echo "Quick start:"
-	@echo "  make compile          Build the fused prefill (one build, any prompt up to its max_len)"
-	@echo "  make compile-prefill  Build the per-op prefill ELFs instead (no weights)"
-	@echo "  make compile-decode   Build the fused decode: full ELF + xclbin templates (no weights)"
-	@echo "  make run              Run inference ($(N_TOKENS) tokens): NPU prefill + decode"
+	@echo "  make compile          Build the prefill (no weights)"
+	@echo "  make compile-prefill  Build the per-op prefill ELFs (no weights)"
+	@echo "  make compile-decode   Build the decode (no weights)"
+	@echo "  make run              Run inference ($(N_TOKENS) tokens)"
 	@echo "  make chat             Interactive chat REPL (streaming output)"
 	@echo "  make profile          Run with profiling breakdown"
 	@echo ""
 	@echo "Correctness:"
 	@echo "  make verify           Top-k token-set inclusion gate: NPU q4_0 vs the Q4_0 HF reference (2 prompts x 32 tokens, k=5)"
 	@echo "  make verify-full      Same gate over the full prompt set"
-	@echo "  make diagnosis        Per-layer cosine vs the Q4_0 HF reference (single prompt, informational)"
-	@echo "  make verify-paris     Fast weight-integrity smoke: per-op prefill first-token argmax gate"
+	@echo "  make diagnosis        Single-prompt run through the verify runner (informational)"
+	@echo "  make verify-paris     Per-op prefill first-token check"
 	@echo "  make decode-gate      Decode-ONLY numerics (no prefill); localises a failure to a layer"
 	@echo "  make accuracy         Teacher-forced PPL + KL divergence vs the HF reference on wikitext-2 (ACC_REF=bf16|dequant)"
 	@echo ""
 	@echo "Prefill latency sweep:"
-	@echo "  make profile-prefill  Warm per-op prefill TTFT benchmark at CTX (per-ELF breakdown)"
+	@echo "  make profile-prefill  Per-op prefill TTFT at CTX (per-ELF breakdown)"
+	@echo "  make profile-fused-prefill  Fused prefill time over FUSED_LENGTHS"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  N_TOKENS=1000         Max decode tokens for run/profile/chat"
@@ -140,8 +131,7 @@ help:
 	@echo "  LAYERS=               Build only the first N layers (bisect, xclbin templates only; unset = all 16)"
 	@echo "  MODEL_SOURCE=...      Weight source (default: $(MODEL_SOURCE))"
 
-## Build the fused prefill (../shared/fused_prefill). run, verify and profile
-## prefill on it when it is built, and on the per-op prefill otherwise.
+## Build the prefill (../shared/fused_prefill).
 compile: compile-fused-prefill
 
 ## Build/cache the per-op prefill ELFs. No weight data or NPU dispatch required.
@@ -149,8 +139,7 @@ compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) --compile-only
 
-## Pack the Q4_0 weight cache the fused decode streams (both layer types, one
-## uniform per-layer slab). `decode-gate` needs it; the inference driver builds
+## Pack the Q4_0 weight cache the decode streams. `decode-gate` needs it; the inference driver builds
 ## it on demand.
 weights:
 	@mkdir -p $(srcdir)/$(BUILD_DIR)
@@ -162,10 +151,8 @@ exec('try:\n spec.loader.exec_module(fd)\nexcept SystemExit:\n pass'); \
 import lfm2_requant as L; \
 L.build_requant_cache(fd, '$(srcdir)/$(BUILD_DIR)/lfm2_all_full.npz', layer_kind='all')"
 
-## Build the fused decode's xclbin templates (DECODE_ELF=0, decode-gate); the
-## full ELF comes from the compile-decode-elf prerequisite added below. Two
-## same-ATTN_MAXL builds (L and L-1) calibrate the L-slope so one template
-## serves every context length.
+## Build the decode, weight-free: the xclbin templates (L and L-1) here, and the
+## full ELF through compile-decode-elf below.
 compile-decode:
 	@if [ -f $(srcdir)/decode_L$(LBUILD).xclbin ] && [ -f $(srcdir)/decode_L$(LBUILD).insts.bin ] \
 	    && [ -f $(srcdir)/decode_L$(LREF).xclbin ] && [ -f $(srcdir)/decode_L$(LREF).insts.bin ] \
@@ -190,7 +177,7 @@ _compile_decode_build:
 	  else echo "decode_L$(LREF) FAILED (see /tmp/lfm2_decode_L$(LREF).log)"; exit 1; fi
 	@echo "LFM2 decode build complete: decode_L$(LBUILD) + decode_L$(LREF)."
 
-## Run unified inference (NPU prefill + fused NPU decode).
+## Run inference.
 run:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) \
@@ -238,13 +225,12 @@ verify-paris:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(PREFILL) --model $(MODEL_SOURCE)
 
-## Decode-ONLY numerics gate: real Q4_0 weights, both layer types interleaved,
-## no prefill. Scores logits and the read-back ShortConv state per layer, so a
-## failure localises. Run this first after touching the decode builder.
+## Decode-only numerics gate: real Q4_0 weights, both layer types, no prefill.
+## Scores logits and the read-back ShortConv state per layer.
 decode-gate: weights
 	cd $(srcdir) && $(PYTHON) $(DECODE_GATE) --lbuild $(LBUILD) --seq
 
-## Warm per-op prefill TTFT benchmark at CTX (per-ELF BO-write / NPU-run / BO-read breakdown).
+## Per-op prefill TTFT benchmark at CTX (per-ELF breakdown).
 profile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && LFM2_BENCH_L=$(CTX) $(PYTHON) $(PREFILL)
@@ -259,9 +245,8 @@ gen:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) --run-only --greedy --n-tokens 12
 
-## Remove all build artifacts, kernel/weight caches, and verify reports. The
-## decode templates live in THIS directory (not in fused_decode/), so unlike the
-## llama example this clean does not have to reach into that one.
+## Remove all build artifacts, kernel/weight caches, decode artifacts and
+## verify reports.
 clean:
 	rm -rf $(srcdir)/$(BUILD_DIR) $(srcdir)/air_project $(srcdir)/__pycache__ \
 	       $(srcdir)/*.o $(srcdir)/*.ll $(srcdir)/air.mlir \
@@ -272,9 +257,7 @@ clean:
 	rm -rf $(srcdir)/../verify/reports 2>/dev/null || true
 	@echo "Build dirs, caches, verify/reports/ and decode templates removed. Rebuild with 'make compile'."
 
-## Full-ELF decode: one artifact for every context length up to LBUILD. The host
-## passes L each token through the mlir-aie scratchpad instead of patching an
-## instruction stream, so there are no templates to calibrate.
+## Full-ELF decode: one artifact for every context length up to LBUILD.
 DECODE_ELF_STAMP := $(srcdir)/.decode_elf_flags
 DECODE_ELF_FLAGS = $(DECODE_FLAGS) ELF_LBUILD=$(LBUILD) ELF_RT_READBACK=1 ELF_ARGS=1
 

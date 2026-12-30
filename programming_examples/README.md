@@ -57,6 +57,12 @@ A README links to the page and names the command that measures locally
 (`make profile`, `make sweep4x4`, ...). Design facts that do not drift, such
 as tile sizes, buffer sizes, BD counts and tolerances, are fine.
 
+**Do not describe a shared engine's internals in the examples that use it.**
+Which prefill or decode path is the default, how it is built, which prompt
+lengths go where, and what happens past a limit all change with the engine.
+An example README names the make targets, says what is specific to its model,
+and links the engine's directory, whose own README and code say how it works.
+
 Kernel and operator examples use these sections, in this order:
 
 ```markdown
