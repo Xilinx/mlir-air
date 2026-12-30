@@ -254,3 +254,31 @@ func.func @both_l1() {
   }
   return
 }
+
+// -----
+
+// Conversions without a vector form here, one element at a time as linalg
+// converts a scalar: floats of equal width, and index.
+
+// CHECK-LABEL: func.func @scalar_only
+// CHECK: scf.for
+// CHECK:   memref.load %{{.*}} : memref<32xbf16, 2>
+// CHECK-NOT: arith.truncf
+// CHECK:   memref.store %{{.*}} : memref<32xf16, 2>
+// CHECK: scf.for
+// CHECK:   %[[X:.*]] = memref.load %{{.*}} : memref<32xindex, 2>
+// CHECK:   arith.index_cast %[[X]] : index to i32
+// CHECK-NOT: vector.transfer_read
+func.func @scalar_only(%arg0: memref<32xbf16>, %arg1: memref<32xindex>) {
+  %c1 = arith.constant 1 : index
+  air.herd @h tile (%x, %y) in (%sx=%c1, %sy=%c1) args(%a=%arg0, %b=%arg1) : memref<32xbf16>, memref<32xindex> {
+    %l1 = memref.alloc() : memref<32xf16, 2>
+    linalg.copy ins(%a : memref<32xbf16>) outs(%l1 : memref<32xf16, 2>)
+    %l2 = memref.alloc() : memref<32xi32, 2>
+    linalg.copy ins(%b : memref<32xindex>) outs(%l2 : memref<32xi32, 2>)
+    memref.dealloc %l1 : memref<32xf16, 2>
+    memref.dealloc %l2 : memref<32xi32, 2>
+  }
+  return
+}
+

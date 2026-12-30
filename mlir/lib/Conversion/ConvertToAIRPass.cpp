@@ -414,7 +414,8 @@ static Value convertVectorToDtype(OpBuilder &b, Location loc, Value v,
 // Converts `from` into `to`, both in L1, as `copyOp`'s cast does: in vectors
 // along the innermost dim, 32 lanes for integer to integer and 16 otherwise,
 // or one element at a time when that dim is not contiguous or not a multiple
-// of the lanes.
+// of the lanes, or for a conversion convertVectorToDtype does not cover
+// (index, floats of equal width).
 static void convertInL1(PatternRewriter &rewriter, linalg::CopyOp copyOp,
                         Value from, Value to) {
   Location loc = copyOp.getLoc();
@@ -425,9 +426,14 @@ static void convertInL1(PatternRewriter &rewriter, linalg::CopyOp copyOp,
   ArrayRef<int64_t> shape = fromTy.getShape();
   int64_t lanes =
       isa<IntegerType>(fromElt) && isa<IntegerType>(toElt) ? 32 : 16;
-  bool vectorize = !shape.empty() && shape.back() % lanes == 0 &&
-                   fromTy.areTrailingDimsContiguous(1) &&
-                   toTy.areTrailingDimsContiguous(1);
+  auto intOrFloat = [](Type t) { return isa<IntegerType, FloatType>(t); };
+  bool equalWidthFloats =
+      isa<FloatType>(fromElt) && isa<FloatType>(toElt) &&
+      fromElt.getIntOrFloatBitWidth() == toElt.getIntOrFloatBitWidth();
+  bool vectorize =
+      intOrFloat(fromElt) && intOrFloat(toElt) && !equalWidthFloats &&
+      !shape.empty() && shape.back() % lanes == 0 &&
+      fromTy.areTrailingDimsContiguous(1) && toTy.areTrailingDimsContiguous(1);
   if (!vectorize)
     lanes = 1;
   auto zero = arith::ConstantIndexOp::create(rewriter, loc, 0).getResult();
@@ -1665,7 +1671,8 @@ struct CopyToDmaPass : public air::impl::CopyToDmaBase<CopyToDmaPass> {
   void getDependentDialects(::mlir::DialectRegistry &registry) const override {
     registry.insert<air::airDialect>();
     registry.insert<linalg::LinalgDialect>();
-    registry.insert<vector::VectorDialect>();
+    registry
+        .insert<arith::ArithDialect, scf::SCFDialect, vector::VectorDialect>();
   }
 
   void runOnOperation() override {
