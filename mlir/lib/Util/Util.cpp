@@ -4703,6 +4703,36 @@ air::getEffectiveMemrefSizeFromAccessPattern(ArrayRef<int> memref_shape,
       access_bounds[j] = std::max(access_bounds[j], bound);
     }
   }
+  // When an inner extent is larger than an outer stride, consecutive slots
+  // overlap: the per-dimension bounds above do not hold, since the last slot
+  // ends past stride * size, possibly inside an inner dimension. Keep the
+  // inner dimensions whole and bound dim 0 by the last element touched.
+  if (!memref_shape.empty() && llvm::all_of(sizes, [](OpFoldResult s) {
+        return *getConstantIntValue(s) > 0;
+      })) {
+    SmallVector<std::pair<int64_t, int64_t>> dims; // (stride, size)
+    int64_t last = 0;
+    for (auto [size, stride] : llvm::zip(sizes, strides)) {
+      int64_t sz = *getConstantIntValue(size),
+              st = *getConstantIntValue(stride);
+      last += (sz - 1) * st;
+      if (sz > 1 && st > 0)
+        dims.push_back({st, sz});
+    }
+    llvm::sort(dims);
+    bool overlap = false;
+    for (unsigned k = 0; k + 1 < dims.size(); k++)
+      overlap |= dims[k + 1].first < dims[k].first * dims[k].second;
+    if (overlap) {
+      int64_t inner = 1;
+      for (unsigned j = 1; j < memref_shape.size(); j++) {
+        access_bounds[j] = memref_shape[j];
+        inner *= memref_shape[j];
+      }
+      access_bounds[0] =
+          std::max(access_bounds[0], llvm::divideCeilSigned(last + 1, inner));
+    }
+  }
   return access_bounds;
 }
 

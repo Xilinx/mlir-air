@@ -1944,6 +1944,8 @@ static bool alikeBodies(ArrayRef<Operation *> xs, ArrayRef<Operation *> ys) {
   return true;
 }
 
+static std::optional<bool> evalConstBoolCond(Value cond);
+
 /// Allocate producer/consumer locks for shared L1 buffer synchronization.
 /// This enables safe inter-core communication via shared L1 memory.
 ///
@@ -2320,17 +2322,17 @@ static LogicalResult allocateSharedL1BufferLocks(
   // the buffer under a loop the run-time may skip, reading it per row group)
   // than where its peer's are; by its own accesses alone, the cores would
   // hand the buffer over at different rates.
+  SmallVector<PerCoreLockInfo *> users;
+  for (auto &info : coreInfos)
+    if (!info.accessingOps.empty())
+      users.push_back(&info);
+  SmallVector<SmallVector<Operation *>> ops;
+  for (auto *u : users)
+    ops.push_back(bodyOps(u->coreOp));
+  bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
+                 return alikeBodies(ops.front(), o);
+               });
   {
-    SmallVector<PerCoreLockInfo *> users;
-    for (auto &info : coreInfos)
-      if (!info.accessingOps.empty())
-        users.push_back(&info);
-    SmallVector<SmallVector<Operation *>> ops;
-    for (auto *u : users)
-      ops.push_back(bodyOps(u->coreOp));
-    bool alike = users.size() > 1 && llvm::all_of(ops, [&](auto &o) {
-                   return alikeBodies(ops.front(), o);
-                 });
     // the innermost op around every access, as the first core's op
     Operation *common = nullptr;
     for (auto [u, o] : llvm::zip_equal(users, ops)) {
@@ -2467,6 +2469,66 @@ static LogicalResult allocateSharedL1BufferLocks(
       runTimes = n;
   }
 
+  // Cores that run one kernel (alike), each handing the buffer over with
+  // calls (a call takes or gives the whole buffer once), in runs at the same
+  // places in every core (the k-th run of each in the same block, under
+  // branches whose conditions are the same where they are constants): each
+  // run is bracketed on its own, wherever it is, even when a core has several
+  // in different loops (a kind of pass each, say). The cores reach their k-th
+  // runs alike, so each handover on one side meets one on the other: alike
+  // bodies have loops of the same static trip counts, and a run-time trip
+  // count is trusted to be the same on every core, as it already is for the
+  // loop each run's bracket sits in when it is the only run. Held
+  // instead from the first run to the last, in the loop around them all,
+  // each core of a pair handing buffers both ways would hold its own buffer
+  // for the whole iteration and wait on its partner's, released only at the
+  // end of the partner's iteration: neither would start.
+  bool perRunAt = false;
+  if (!perRun && !hoistAllToCoreBody && !isThreeWay && alike &&
+      strategy != LockStrategy::Mutex) {
+    perRunAt = true;
+    SmallVector<std::tuple<int, unsigned, long>> where0;
+    for (auto [i, u] : llvm::enumerate(users)) {
+      if (!llvm::all_of(u->accessingOps,
+                        [](Operation *a) { return isa<func::CallOp>(a); })) {
+        perRunAt = false;
+        break;
+      }
+      DenseMap<Operation *, int> index;
+      for (auto [j, op] : llvm::enumerate(ops[i]))
+        index[op] = j;
+      SmallVector<std::tuple<int, unsigned, long>> where;
+      for (auto [first, last] : adjacentRuns(u->accessingOps)) {
+        // the place of the run's op, through the air.execute an async
+        // body wraps each call in
+        Operation *op = first, *parent = first->getParentOp();
+        while (isa<air::ExecuteOp>(parent)) {
+          op = parent;
+          parent = parent->getParentOp();
+        }
+        Region *r = op->getParentRegion();
+        where.push_back(
+            std::make_tuple(index.lookup_or(parent, -1), r->getRegionNumber(),
+                            static_cast<long>(std::distance(
+                                r->begin(), op->getBlock()->getIterator()))));
+        // the constant conditions of the branches around it (alikeBodies
+        // compares no condition), -1 for a run-time one
+        for (Operation *p = parent; p && p != u->coreOp.getOperation();
+             p = p->getParentOp())
+          if (auto ifOp = dyn_cast<scf::IfOp>(p)) {
+            std::optional<bool> c = evalConstBoolCond(ifOp.getCondition());
+            where.push_back(std::make_tuple(c ? int(*c) : -1, 0u, -2L));
+          }
+      }
+      if (i == 0)
+        where0 = where;
+      else if (where != where0) {
+        perRunAt = false;
+        break;
+      }
+    }
+  }
+
   for (auto &info : coreInfos) {
     auto coreOp = info.coreOp;
     auto &accessingOps = info.accessingOps;
@@ -2531,7 +2593,7 @@ static LogicalResult allocateSharedL1BufferLocks(
     // run (perRun): holding the buffer from the top of the loop body would
     // also hold up the transfers its peer needs from this core before it can
     // fill the buffer.
-    if (lockScope && !perRun) {
+    if (lockScope && !perRun && !perRunAt) {
       auto forOp = cast<scf::ForOp>(lockScope);
       // From the first access in the loop body to the last: held across the
       // whole body, a consumer's acquire would wait on its peer before this
