@@ -7,18 +7,17 @@
 
 // RUN: air-opt %s -air-to-aie='device=npu2 row-offset=2' | FileCheck %s
 
-// A herd reads a constant L1 global. Each core reads the device's copy, which
-// is in the default memory space, cast to the herd's.
+// A herd reads a constant L1 global. Each core reads a buffer of its own,
+// which holds the global's value.
 
 // CHECK-LABEL: aie.device
+// CHECK: %[[B1:.*]] = aie.buffer(%{{.*}}) {sym_name = "lut_1_2"} : memref<16xf32, 2> = dense<2.500000e-01>
 // CHECK: aie.core
-// CHECK: %[[G:.*]] = memref.get_global @lut_0 : memref<16xf32>
-// CHECK: %[[C:.*]] = memref.memory_space_cast %[[G]] : memref<16xf32> to memref<16xf32, 2>
-// CHECK: vector.transfer_read %[[C]]
+// CHECK: vector.transfer_read %[[B1]]
+// CHECK: %[[B0:.*]] = aie.buffer(%{{.*}}) {sym_name = "lut_0_2"} : memref<16xf32, 2> = dense<2.500000e-01>
 // CHECK: aie.core
-// CHECK: memref.get_global @lut_0 : memref<16xf32>
-// CHECK: memref.global "private" constant @lut_0 : memref<16xf32> = dense<2.500000e-01> alignment = 64
-// CHECK-NOT: memref.global "private" constant @lut_{{[0-9]+}}
+// CHECK: vector.transfer_read %[[B0]]
+// CHECK-NOT: memref.global "private" constant @lut_
 // CHECK: memref.global "private" constant @lut : memref<16xf32, 2> = dense<2.500000e-01> alignment = 64
 module {
   memref.global "private" constant @lut : memref<16xf32, 2> = dense<0.25> alignment = 64

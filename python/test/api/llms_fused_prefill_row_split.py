@@ -94,3 +94,35 @@ print(
     ),
 )
 # CHECK: down A reads the pieces: True
+
+# Each core holds its own buffer of a step slot between "empty" and "full"
+# around rs_dq, and its partner's between "full" and "empty" around rs_take:
+# the tokens bound to the buffer each call names, in that order.
+tokens = {
+    t: (buf, int(init or 0))
+    for t, buf, init in re.findall(
+        r"(%\w+) = air\.token\.alloc (%\w+)(?: init\((\d+)\))?", ir
+    )
+}
+handoffs = ok = 0
+for body in re.split(r"(?=air\.herd @gemm)", ir)[1:]:
+    args = dict(re.findall(r"(%arg\d+)=(%\w+)", body.split("{", 1)[0]))
+    ops = re.findall(
+        r"air\.token\.(acquire|release)\s+(%\w+)|func\.call @(rs_dq|rs_take)\(([^)]*)\)",
+        body,
+    )
+    for i, (_, _, fn, call_args) in enumerate(ops):
+        if not fn:
+            continue
+        handoffs += 1
+        buf = args.get(call_args.split(", ")[2 if fn == "rs_dq" else 0].strip())
+        take, give = ops[i - 1], ops[i + 1]
+        want = (1, 0) if fn == "rs_dq" else (0, 1)
+        ok += (
+            take[0] == "acquire"
+            and give[0] == "release"
+            and tokens.get(args.get(take[1])) == (buf, want[0])
+            and tokens.get(args.get(give[1])) == (buf, want[1])
+        )
+print("handoffs held by their buffer's tokens:", handoffs > 0 and ok == handoffs)
+# CHECK: handoffs held by their buffer's tokens: True

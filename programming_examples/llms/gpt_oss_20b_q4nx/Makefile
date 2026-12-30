@@ -1,14 +1,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# GPT-OSS-20B Q4NX decode on NPU2 (MLIR-AIR), FastFlowLM's layout: all 24
-# layers and the LM head in one dispatch, the router choosing and fetching the
-# experts on device. Weights come from FastFlowLM's model.q4nx bundle
+# GPT-OSS-20B Q4NX prefill and decode on NPU2 (MLIR-AIR), FastFlowLM's tile
+# layout. Weights come from FastFlowLM's model.q4nx bundle
 # (FastFlowLM/GPT-OSS-20B-NPU2; GPT_OSS_FLM_DIR names a local copy).
 #
-#   make compile         Build the decode ELF
-#   make compile-fused-prefill  Build the fused prefill device into FUSED_DIR
-#                       (prompts up to FUSED_MAX_LEN tokens, default 4096)
+#   make compile         Build the decode
+#   make compile-fused-prefill  Build the fused prefill into FUSED_DIR
 #   make run             Greedy decode of PROMPT, checked against the CPU reference
 #   make prefill-fused   The fused prefill of PROMPT repeated to LONG_LEN tokens
 #                        vs the CPU reference
@@ -28,13 +26,9 @@
 #                        Q4_1 tensors dequantized, on wikitext-2
 #   make tasks           GSM8K / MMLU on the NPU and on HF openai/gpt-oss-20b
 #
-# A prompt of MIN_PREFILL tokens or more is prefilled on the shared fused
-# prefill device (fused_spec.py, prefill_fused.py): one PDI for every op, so a
-# dispatch costs its insts rather than a full ELF's. Its KV goes to the decode.
-# FUSED_PREFILL_DIR= prefills with FastFlowLM's per-op ELFs instead
-# (prefill.py). A shorter prompt goes through the decode loop.
+# gpt_oss_20b_q4nx_inference.py decides how a prompt is prefilled.
 #
-# The 24-layer decode keeps every weight resident: it needs a memlock limit
+# The decode keeps every weight resident: it needs a memlock limit
 # above the bundle's size (ulimit -l).
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))

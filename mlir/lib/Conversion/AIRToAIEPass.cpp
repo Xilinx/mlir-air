@@ -57,6 +57,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <deque>
 #include <numeric>
 #include <set>
 #include <unordered_set>
@@ -1531,6 +1532,46 @@ LogicalResult outlineAIECores(OpBuilder &builder, AIE::DeviceOp aie_device,
         if (!global)
           return read.emitOpError("refers to ")
                  << read.getNameAttr() << ", which is not a module global";
+        // An L1 global is a buffer of the core's, which configuration
+        // initializes and the allocator places with the core's others.
+        auto init =
+            dyn_cast_if_present<ElementsAttr>(global.getInitialValueAttr());
+        if (air::isL1(global.getType()) && global.getConstant() && init) {
+          std::string base = global.getSymName().str() + "_" +
+                             std::to_string(phys_x) + "_" +
+                             std::to_string(phys_y);
+          std::string name = base;
+          AIE::BufferOp buffer;
+          // buffers are named, but not symbols of the device
+          auto named = [&](StringRef n) -> AIE::BufferOp {
+            for (auto b : aie_device.getOps<AIE::BufferOp>())
+              if (b.getSymName() == n)
+                return b;
+            return nullptr;
+          };
+          for (int i = 0;; ++i) {
+            buffer = named(name);
+            if (!buffer && !aie_device.lookupSymbol(name) &&
+                !parentModule.lookupSymbol(name))
+              break;
+            // the copy an earlier herd on this core made
+            if (buffer && buffer.getTile() == tile.getResult() &&
+                buffer.getType() == global.getType() &&
+                buffer.getInitialValueAttr() == init)
+              break;
+            buffer = nullptr;
+            name = base + "_" + std::to_string(i);
+          }
+          if (!buffer) {
+            uint64_t id = 0;
+            buffer = allocateBufferOp(id, global.getType(), tile);
+            buffer.setSymName(name);
+            buffer.setInitialValueAttr(init);
+          }
+          read.replaceAllUsesWith(buffer.getResult());
+          read.erase();
+          continue;
+        }
         FailureOr<memref::GlobalOp> copy =
             copyConstantGlobal(aie_device, global, read);
         if (failed(copy))
@@ -1995,6 +2036,71 @@ static bool tokenReaches(Operation *from, Operation *to) {
   return false;
 }
 
+/// The fewest loop back edges (a loop body's yield into its next iteration's
+/// iter_args) on a token path from `from` to `to`, or std::nullopt when `to`
+/// does not wait for `from`. With loops, reachability alone does not order an
+/// op between two others: it may be in another iteration. It is between them
+/// when a path through it crosses no more back edges than the shortest path.
+static std::optional<unsigned> tokenDistance(Operation *from, Operation *to) {
+  auto async = dyn_cast<air::AsyncOpInterface>(from);
+  if (!async || !async.getAsyncToken())
+    return std::nullopt;
+  std::deque<std::pair<Value, unsigned>> work{{async.getAsyncToken(), 0}};
+  llvm::DenseMap<Value, unsigned> best;
+  std::optional<unsigned> found;
+  auto push = [&](Value v, unsigned d, bool backEdge) {
+    if (backEdge)
+      work.push_back({v, d + 1});
+    else
+      work.push_front({v, d});
+  };
+  while (!work.empty()) {
+    auto [v, d] = work.front();
+    work.pop_front();
+    auto it = best.find(v);
+    if (it != best.end() && it->second <= d)
+      continue;
+    best[v] = d;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (user == to) {
+        if (!found || d < *found)
+          found = d;
+        continue;
+      }
+      if (auto a = dyn_cast<air::AsyncOpInterface>(user)) {
+        if (Value t = a.getAsyncToken())
+          push(t, d, false);
+      } else if (isa<scf::YieldOp>(user)) {
+        Operation *parent = user->getParentOp();
+        unsigned i = use.getOperandNumber();
+        if (i < parent->getNumResults())
+          push(parent->getResult(i), d, false);
+        if (auto loop = dyn_cast<scf::ForOp>(parent))
+          push(loop.getRegionIterArgs()[i], d, true);
+      } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        unsigned first = loop.getNumControlOperands();
+        unsigned n = use.getOperandNumber();
+        if (n >= first) {
+          push(loop.getRegionIterArgs()[n - first], d, false);
+          push(loop.getResult(n - first), d, false);
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/// Whether `mid` is ordered between `from` and `to` in one execution: on a
+/// token path from one to the other that crosses no more loop back edges than
+/// the shortest (tokenDistance).
+static bool tokenBetween(Operation *from, Operation *mid, Operation *to) {
+  std::optional<unsigned> direct = tokenDistance(from, to);
+  std::optional<unsigned> a = tokenDistance(from, mid);
+  std::optional<unsigned> b = tokenDistance(mid, to);
+  return direct && a && b && *a + *b == *direct;
+}
+
 /// The positions of a buffer an access may touch, as a closed interval of
 /// its row-major positions; std::nullopt for any of them.
 using PositionSpan = std::optional<std::pair<int64_t, int64_t>>;
@@ -2274,7 +2380,7 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
         return llvm::any_of(coreTokenOps, [&](Operation *op) {
           return op != except && tokenOf(op) == token &&
                  isa<air::TokenAcquireOp>(op) == acquire &&
-                 tokenReaches(from, op) && tokenReaches(op, to);
+                 tokenBetween(from, op, to);
         });
       };
       if (tokenReaches(other.op, chan.getOperation()) &&
@@ -2290,11 +2396,12 @@ static LogicalResult lowerCountingTokens(AIE::DeviceOp aie_device,
       if ((tokenReaches(chan.getOperation(), other.op) ||
            tokenReaches(rel, other.op)) &&
           !llvm::any_of(coreTokenOps, [&](Operation *op) {
+            // The re-acquire comes after the transfer (or its release) and
+            // before this access, in the same execution.
             return op != acq && tokenOf(op) == tokenOf(rel) &&
                    isa<air::TokenAcquireOp>(op) &&
-                   (tokenReaches(chan.getOperation(), op) ||
-                    tokenReaches(rel, op)) &&
-                   tokenReaches(op, other.op);
+                   (tokenBetween(chan.getOperation(), op, other.op) ||
+                    tokenBetween(rel, op, other.op));
           })) {
         InFlightDiagnostic d = chan->emitOpError(
             "becomes a DMA transfer of a buffer with counting tokens, which "
@@ -3663,6 +3770,11 @@ LogicalResult createAIEModulesAndOutlineCores(
         if (auto core = user->getParentOfType<AIE::CoreOp>())
           if (accessReachableInCore(user))
             coreOps.insert(core);
+    // No core reaches the buffer: its herds pass it (or a token bound to it)
+    // without using it, or the cores already took it through a view, with its
+    // tokens. Nothing to place.
+    if (coreOps.empty())
+      continue;
     bool sharedAcrossCores =
         !sharedAcrossHerds && herds.size() == 1 &&
         (!tokens.empty() ||
@@ -3693,6 +3805,12 @@ LogicalResult createAIEModulesAndOutlineCores(
             .walk([&](Operation *op) {
               if (!isa<air::ChannelPutOp, air::ChannelGetOp>(op) ||
                   !accessReachableInCore(op))
+                return WalkResult::advance();
+              // A cascade transfer is the core's own access, not its DMA's
+              // (as for dmaTiles below).
+              auto decl = air::getChannelDeclarationThroughSymbol(
+                  cast<air::ChannelInterface>(op));
+              if (decl && decl.getChannelType() == "npu_cascade")
                 return WalkResult::advance();
               for (Value operand : op->getOperands())
                 if (ownerBufferAliases.contains(operand))

@@ -1,18 +1,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# Muse Glimmer 1.5 30B Q4NX on NPU2 (MLIR-AIR). The decode: the 52 layers in
-# one dispatch and the Q4_K LM head in a second, FastFlowLM's layout. The
-# prefill: shared/fused_prefill/rt_prefill.py (the projections on the
-# run-time shape bfp16 GEMM, the attention on shared/builders'
-# flash_attn_bfp16, the rest on the host), this model's steps in prefill.py.
-# Weights come
-# from FastFlowLM's model.q4nx bundle (FastFlowLM/Muse-Glimmer-1.5-30B-NPU2;
-# MUSE_FLM_DIR names a local copy).
+# Muse Glimmer 1.5 30B Q4NX on NPU2 (MLIR-AIR). The decode is
+# muse_glimmer15_30b_q4nx_decode.py and lm_head.py; the prefill is prefill.py on
+# shared/fused_prefill/rt_prefill.py. Weights come from FastFlowLM's model.q4nx
+# bundle (FastFlowLM/Muse-Glimmer-1.5-30B-NPU2; MUSE_FLM_DIR names a local copy).
 #
-#   make compile         Build the decode and LM head ELFs
-#   make compile-fused-prefill  Build the prefill (GEMMs and flash attention)
-#                        into FUSED_DIR (prompts up to 4096 tokens)
+#   make compile         Build the decode and LM head
+#   make compile-fused-prefill  Build the prefill into FUSED_DIR
 #   make run             Greedy decode of PROMPT, checked against the CPU
 #                        reference's tokens
 #   make prefill-fused   The prefill of PROMPT repeated to LONG_LEN tokens vs
@@ -23,10 +18,6 @@
 #   make profile-prefill TTFT of a CTX-token prompt
 #   make profile-fused-prefill  The prefill's TTFT at each of FUSED_LENGTHS
 #                        (bench/sweep_prefill.py --fused)
-#
-# The prompt is prefilled on FUSED_DIR's build and handed to the decode, whose
-# LM head gives the first token; with FUSED_PREFILL_DIR= it goes through the
-# decode a token at a time.
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 PYTHON ?= python3

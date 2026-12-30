@@ -1,9 +1,8 @@
 # Gemma4-E2B image + text on NPU2
 
 Image turns for Gemma4-E2B-IT: the vision tower runs on the NPU, and its soft
-tokens go into the text model of [`gemma4_e2b_q4nx`](../gemma4_e2b_q4nx). That
-model's fused prefill runs the prompt, and its fused decode generates the
-answer.
+tokens go into the text model of [`gemma4_e2b_q4nx`](../gemma4_e2b_q4nx), whose
+prefill and decode generate the answer.
 
 [`gemma4_e4b_vision`](../gemma4_e4b_vision) runs this example at
 `VARIANT=e4b` for Gemma4-E4B, which has the same vision tower.
@@ -13,7 +12,7 @@ answer.
 ```bash
 export PEANO_INSTALL_DIR=/path/to/llvm-aie   # >= 22.0.0, as ../gemma4_e2b_q4nx needs
 pip install -r requirements.txt
-make compile          # the text model's fused prefill + decode
+make compile          # build the text model's prefill and decode
 make vision           # NPU tower vs HF, cosine >= 0.99
 make run IMAGE=photo.jpg PROMPT="What is in this picture?"
 make verify           # image-turn top-k gate vs HF bf16 + the shapes keyword gate
@@ -70,8 +69,8 @@ The text model is the `FastFlowLM/Gemma4-E2B-IT-NPU2` q4nx bundle
 | 16 layers: q\|k\|v, o, gate (GELU), up, down GEMMs; attention | NPU | `NpuOps` |
 | Norms, 2-D rope, ClippableLinear clamps, gated product | host | `hostops.c` |
 | 3x3 pooling, embedder norm; projection to 1536 GEMM | host, NPU | `VisionEncoder.encode` |
-| Prompt with soft tokens in the image slots | NPU | `../gemma4_e2b_q4nx/fused_prefill` |
-| Decode | NPU | `../gemma4_e2b_q4nx` full-ELF decode |
+| Prompt with soft tokens in the image slots | NPU | [`gemma4_e2b_q4nx`](../gemma4_e2b_q4nx#design) prefill |
+| Decode | NPU | [`gemma4_e2b_q4nx`](../gemma4_e2b_q4nx#design) decode |
 
 The image's soft tokens replace the embeddings at the image placeholder's
 positions, which carry the pad id. As in `Gemma4Model.forward`, the per-layer

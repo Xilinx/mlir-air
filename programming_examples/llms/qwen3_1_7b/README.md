@@ -52,8 +52,8 @@ make diagnosis
 ## Verification
 
 `make verify` is the PASS/FAIL gate: it greedily decodes 32 tokens on the NPU
-and on HF transformers (bf16) for each prompt and checks that every NPU token is
-in HF's top-5 set at that position.
+and on HF transformers (bf16) for each prompt and applies the top-k rule in
+[`verify/README.md`](../verify/README.md).
 
 ## Performance
 

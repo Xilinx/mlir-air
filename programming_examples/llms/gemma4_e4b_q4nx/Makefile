@@ -7,10 +7,10 @@
 # run that directory's code at GEMMA4_VARIANT=e4b; artifacts land here.
 #
 # Quick start:
-#   make compile          Fused prefill, decode ELF, layer-gate template, per-op prefill ELFs
+#   make compile          Build the prefill and decode
 #   make run              Generate on device; gated on the Paris continuation
-#   make prefill          Per-op prefill on device, gated vs the CPU reference
-#   make layer-gate       Score each layer class on device against numpy
+#   make fused-prefill    Fused prefill on device, gated vs the CPU reference
+#   make verify           Score each layer class on device against numpy
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
@@ -95,24 +95,24 @@ MAX_PROMPTS    ?= 2
 
 help:
 	@echo "============================================================"
-	@echo " GEMMA4-E4B Q4NX on NPU2 (MLIR-AIR) -- prefill + fused decode"
+	@echo " GEMMA4-E4B Q4NX on NPU2 (MLIR-AIR)"
 	@echo "============================================================"
 	@echo ""
 	@echo "On device:"
-	@echo "  make compile            Build everything the device path needs (prefill + decode)"
+	@echo "  make compile            Build the prefill and decode"
 	@echo "  make compile-decode     Build the LAYER GATE's decode template (1 layer, weight-free)"
 	@echo "  make compile-decode-elf  Build the TOKEN DRIVER's decode, one full ELF (42 layers, weight-free)"
-	@echo "  make compile-decode-full The token driver's xclbin templates instead (run with DECODE_ELF=0)"
-	@echo "  make compile-prefill    Build the per-op prefill ELFs (weight-free; run with FUSED_PREFILL_DIR=)"
+	@echo "  make compile-decode-full Build the TOKEN DRIVER's decode as xclbin templates"
+	@echo "  make compile-prefill    Build the per-op prefill ELFs (weight-free)"
 	@echo "  make run                Generate on NPU; gate the Paris continuation + stop"
 	@echo "  make ask PROMPT=...     One Q&A turn ($(N_TOKENS) tokens)"
 	@echo "  make prefill            Per-op prefill on NPU; gate the logits vs the CPU reference"
 	@echo "  make verify-paris       Alias for 'prefill' (fast weight-integrity smoke)"
 	@echo "  make profile            TTFT + decode tok/s (the perf.json row)"
-	@echo "  make profile-prefill    Per-op prefill TTFT only, under the name the prefill sweep drives"
-	@echo "  make compile-fused-prefill  Build the one-device chunked prefill (fused_prefill/), the default prefill"
-	@echo "  make fused-prefill      Fused prefill, one chunk; gate the logits vs the CPU reference"
-	@echo "  make fused-prefill-long Fused prefill over three chunks of README text, same gate"
+	@echo "  make profile-prefill    Per-op prefill TTFT only (driven by the prefill sweep)"
+	@echo "  make compile-fused-prefill  Build the fused prefill (fused_prefill/)"
+	@echo "  make fused-prefill      Fused prefill on a short prompt; gate the logits vs the CPU reference"
+	@echo "  make fused-prefill-long Fused prefill over a longer README-text prompt, same gate"
 	@echo "  make fused-prefill-8k   Fused prefill over FUSED_LONG_TOKENS tokens, same gate"
 	@echo "  make profile-fused-prefill  Fused prefill time at each of FUSED_LENGTHS"
 	@echo "  make run-fused          'run' with the fused prefill build named explicitly"
@@ -151,12 +151,12 @@ compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(PREFILL_DRIVER) --compile-only
 
-## The token driver's full-depth xclbin template pair, at RUN_LBUILD (DECODE_ELF=0).
+## The token driver's decode as a full-depth xclbin template pair, at RUN_LBUILD.
 compile-decode-full:
 	@$(MAKE) --no-print-directory -f $(srcdir)/Makefile _compile_decode_build \
 	  LBUILD=$(RUN_LBUILD) PEANO_INSTALL_DIR=$(PEANO_INSTALL_DIR)
 
-## The token driver's decode as one full ELF, at RUN_LBUILD (the default).
+## The token driver's decode as one full ELF, at RUN_LBUILD.
 compile-decode-elf:
 	@test -n "$(SWEEP_KV_SRC)" || { echo "cannot derive the KV sharing map from gemma4_e4b_q4nx_weights.kv_source_layer -- refusing to build an identity-mapped decode" >&2; exit 1; }
 	@$(MAKE) --no-print-directory -C $(DEC) compile-decode-elf $(DEC_MODEL) LBUILD=$(RUN_LBUILD) \
@@ -171,7 +171,7 @@ prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(PREFILL_DRIVER) --gate --tol $(PREFILL_TOL)
 
-## The fused prefill (../shared/fused_prefill).
+## The fused prefill (fused_prefill/ on ../shared/fused_prefill).
 ## FUSED_MAX_LEN, when set, is the longest prompt the build takes.
 compile-fused-prefill:
 	$(PYTHON) $(FUSED)/build.py $(FUSED_DIR) -j $(FUSED_JOBS) \
@@ -197,7 +197,7 @@ FUSED_LENGTHS ?= 512,2048
 profile-fused-prefill:
 	$(PYTHON) $(FUSED)/bench.py $(FUSED_DIR) --lengths $(FUSED_LENGTHS)
 
-## NPU prefill + fused decode. With no PROMPT, the Paris gate.
+## NPU prefill + NPU decode. With no PROMPT, the Paris gate.
 run:
 	@cd $(srcdir) && $(PYTHON) $(INFER_DRIVER) --gate --n-tokens 9 $(PROMPT_ARG)
 

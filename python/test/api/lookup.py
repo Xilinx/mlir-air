@@ -6,7 +6,7 @@
 # RUN: %PYTHON %s | FileCheck %s
 
 """air.api lowers ops.lookup to aievec.parallel_lookup over an ops.Lut of
-bf16 entries, by bf16 value or by i16 index.
+bf16 entries, by bf16 value or by i16 index, or of i32 entries by i8 index.
 
 The table is two private constant L1 globals, each entry block of 16 stored
 twice; each lookup is 16 lanes.
@@ -14,7 +14,8 @@ twice; each lookup is 16 lanes.
 
 from air import api as air
 from air.api import ops
-from air.api.types import bf16, f32, i16
+from air.api._trace import current_herd
+from air.api.types import bf16, f32, i8, i16, i32
 
 TABLE = ops.Lut([float(i) for i in range(32)], step_bits=4, dtype=bf16, name="tab")
 SEGMENTS = ops.Lut([0.0] * 16, step_bits=-2, bias=2, name="seg")
@@ -93,6 +94,65 @@ def by_index():
     print(build(lambda b: ops.lookup(b[:] + 1, TABLE), dtype=i16, out_dtype=bf16))
 
 
+WORDS = ops.Lut(list(range(256)), step_bits=0, dtype=i32, name="words")
+
+
+# CHECK-LABEL: TEST: words_by_byte
+# An i8 index is the byte zero-extended to 16 bits, looking up 32-bit entries.
+# CHECK: memref.global "private" constant @words_ab : memref<512xi32, 2 : i32>
+# CHECK-NEXT: memref.global "private" constant @words_cd : memref<512xi32, 2 : i32>
+# CHECK: %[[B:.*]] = vector.transfer_read {{.*}} vector<16xi8>
+# CHECK: %[[I:.*]] = arith.extui %[[B]] : vector<16xi8> to vector<16xi16>
+# CHECK: aievec.parallel_lookup %[[I]], {{.*}} : vector<16xi16>, memref<512xi32, 2 : i32>, memref<512xi32, 2 : i32> -> vector<16xi32>
+@run
+def words_by_byte():
+    print(build(lambda b: ops.lookup(b[:], WORDS), dtype=i8, out_dtype=i32))
+
+
+@air.function
+def look_up(o, b, table):
+    o[:] = ops.lookup(b[:], table)
+
+
+# CHECK-LABEL: TEST: table_argument
+# A function takes a table as the calling core's two copies, which its
+# lookups read.
+# CHECK: %[[AB:.*]] = memref.get_global @words_ab : memref<512xi32, 2 : i32>
+# CHECK: %[[CD:.*]] = memref.get_global @words_cd : memref<512xi32, 2 : i32>
+# CHECK: call @look_up(%{{.*}}, %{{.*}}, %[[AB]], %[[CD]])
+# CHECK: func.func private @look_up(%{{.*}}: memref<512xi32, 2 : i32> {llvm.noalias}, %{{.*}}: memref<512xi8, 2 : i32> {llvm.noalias}, %[[TAB:.*]]: memref<512xi32, 2 : i32> {llvm.noalias}, %[[TCD:.*]]: memref<512xi32, 2 : i32> {llvm.noalias})
+# CHECK-NOT: memref.get_global
+# CHECK: aievec.parallel_lookup %{{.*}}, %[[TAB]], %[[TCD]]
+@run
+def table_argument():
+    def body(b):
+        o = air.alloc([512], i32, scope=current_herd().private())
+        look_up(o, b, WORDS)
+        return o[:]
+
+    print(build(body, dtype=i8, out_dtype=i32))
+
+
+WORDS_STEP = ops.Lut(list(range(256)), step_bits=4, dtype=i32, name="words_step")
+
+
+# CHECK-LABEL: TEST: table_arguments_apart
+# Tables of one shape that index apart get bodies of their own.
+# CHECK: func.func private @look_up(
+# CHECK: step_bits = 0 : i32
+# CHECK: func.func private @look_up_1(
+# CHECK: step_bits = 4 : i32
+@run
+def table_arguments_apart():
+    def body(b):
+        o = air.alloc([512], i32, scope=current_herd().private())
+        look_up(o, b, WORDS)
+        look_up(o, b, WORDS_STEP)
+        return o[:]
+
+    print(build(body, dtype=i8, out_dtype=i32))
+
+
 # CHECK-LABEL: TEST: gives_bf16
 # An index with no buffer to type it is a bf16 lookup: into i16, refused.
 # CHECK: TypeError: air.api.ops.lookup reads bf16, got i16
@@ -160,7 +220,7 @@ def bf16_only():
 
 
 # CHECK-LABEL: TEST: needs_entries
-# CHECK: TypeError: air.api.ops.lookup needs an air.api.ops.Lut of bf16 entries, got Lut
+# CHECK: TypeError: air.api.ops.lookup needs an air.api.ops.Lut of bf16 or i32 entries, got Lut
 @run
 def needs_entries():
     ops.lookup(air.tensor([16], bf16)[:], SEGMENTS, 8)

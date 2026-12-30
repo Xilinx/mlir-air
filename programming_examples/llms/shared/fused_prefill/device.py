@@ -529,8 +529,8 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
     both halves. One single-core herd per core, so each pair's buffers are
     distinct: a core is the only producer of its two buffers (one per step
     slot of a two-step trip) and the only consumer of its partner's, and
-    each buffer has one call site per core, which AIR brackets with its
-    producer / consumer locks per step (gemm_rs.cc rs_dq, rs_take, rs_mm).
+    each buffer has one call site per core, held with the buffer's (empty,
+    full) counting tokens per step (gemm_rs.cc rs_dq, rs_take, rs_mm).
     The column's weights are split by half on the way down (memtile slices
     to two broadcasts), so a core receives only its half. The herd is
     cfg.gnc columns from cfg.gcol0; core row ty's A comes through the memtile
@@ -617,6 +617,7 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
     gluf = air.rtp(wave * 0 + int(form == RS_GLU))
     params = [mgh, mgh1, mgp, mgl, odd, ktr, q8f, gluf]
     rtps += params + nrs + nas
+    tok = {}  # shared buffer -> its (empty, full) counting tokens
 
     def core(tx, ty, mine, theirs):
         h_ = ty % 2
@@ -639,10 +640,23 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
                 )
 
                 def half(slot):
+                    empty, full = tok[id(mine[slot])]
+                    empty.acquire()
                     dqx(b_l1[0], b_l1[1], mine[slot], slot, q8f)
+                    full.release()
                     # the partner's half, read in place by rs_mm (out: a
                     # last memref, so AIR counts the buffer as read)
+                    empty, full = tok[id(theirs[slot])]
+                    full.acquire()
                     take(theirs[slot], out, slot)
+                    # rs_take only keeps the pointer: rs_mm reads the slot
+                    # after this release. The partner still cannot rewrite it
+                    # under those reads: before it writes the slot again it
+                    # takes this core's other slot, which this core gives only
+                    # after its rs_mm calls on this one. So each trip hands
+                    # over both slots, slot 1 included where a Q8_0 trip
+                    # leaves it empty.
+                    empty.release()
 
                 def mul(buf, g, off, slot):
                     mm(buf, acc, g, off, h_, slot)
@@ -739,6 +753,15 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
             ]
             for _ in range(GNC)
         ]
+        # (empty, full) per buffer: its core writes between them, the
+        # partner reads between (full, empty)
+        for col in sh:
+            for row in col:
+                for b in row:
+                    tok[id(b)] = (
+                        air.counting_token(b, init=1),
+                        air.counting_token(b),
+                    )
         for tx in range(GNC):
             for ty in range(HR):
                 core(tx, ty, sh[tx][ty], sh[tx][ty ^ 1])

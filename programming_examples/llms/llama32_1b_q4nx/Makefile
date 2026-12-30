@@ -1,22 +1,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 #
-# LLAMA-3.2-1B Q4NX Inference on NPU2 (MLIR-AIR)
+# Llama-3.2-1B Q4NX inference on NPU2 (MLIR-AIR).
 #
-# Same driver contract as the other llms/ examples: run/profile/chat drive the
-# unified prefill+decode inference driver, and verify plugs into the shared
-# verify/ subsystem (top-k token-set inclusion, NPU q4nx vs HF bf16). Weights
-# come from FastFlowLM's 4-bit model.q4nx bundle.
+# Weights come from FastFlowLM's 4-bit model.q4nx bundle. The prefill is the
+# shared one in ../shared/fused_prefill; the decode is ../../fused_decode,
+# built in that directory.
 #
 # Quick start:
-#   make compile        — Build the fused prefill (one build for any prompt up to its max_len)
-#   make compile-prefill — Build the per-op prefill ELFs instead (no weights needed)
-#   make compile-decode — Build the fused decode: full ELF + xclbin templates (no weights)
-#   make run            — Run inference: fused NPU prefill + fused NPU decode
-#   make verify         — Top-k token-set inclusion gate: NPU q4nx vs HF bf16
+#   make compile         Build the prefill (no weights needed)
+#   make compile-decode  Build the decode (no weights needed)
+#   make run             Run inference
+#   make verify          Top-k token-set inclusion gate: NPU q4nx vs HF bf16
 #
 # Config: 16 layers, emb=2048, 32 heads / 8 KV heads, head_dim=64,
-#         hidden=8192, vocab=128256 (NPU2, AMD Strix).
+#         hidden=8192, vocab=128256.
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
@@ -43,12 +41,10 @@ export Q4NX_CACHE_DIR := $(srcdir)/$(BUILD_DIR)/q4nx_kernel_cache_$(CTX)
 
 # Unified prefill+decode inference driver (run/profile/chat/gen/ask/compile).
 DRIVER := $(srcdir)/llama32_1b_q4nx_inference.py
-# Prefill engine (weight-integrity Paris gate + the CTX prefill latency sweep).
+# The per-op prefill (verify-paris, profile-prefill).
 PREFILL := $(srcdir)/llama32_1b_q4nx_prefill.py
-# The fused per-token decode is a SEPARATE reusable example: one dispatch =
-# 16 layers + LM head. `make compile-decode` delegates to it; the inference
-# driver loads its full ELF at run time (DECODE_ELF=0: its templates +
-# decode_insts_gen).
+# The decode engine. `make compile-decode` builds it there and the inference
+# driver loads it from there.
 FUSED_DECODE := $(srcdir)/../../fused_decode
 
 # Shared verify framework (programming_examples/llms/verify/).
@@ -64,65 +60,58 @@ help:
 	@echo "============================================================"
 	@echo ""
 	@echo "Quick start:"
-	@echo "  make compile          Build the fused prefill (one build, any prompt up to its max_len)"
-	@echo "  make compile-prefill  Build the per-op prefill ELFs instead (no weights)"
-	@echo "  make compile-decode   Build the fused decode: full ELF + xclbin templates (no weights)"
-	@echo "  make run              Run inference ($(N_TOKENS) tokens): fused prefill + fused decode"
+	@echo "  make compile          Build the prefill (no weights)"
+	@echo "  make compile-prefill  Build the per-op prefill ELFs (no weights)"
+	@echo "  make compile-decode   Build the decode (no weights)"
+	@echo "  make run              Run inference ($(N_TOKENS) tokens)"
 	@echo "  make chat             Interactive chat REPL (streaming output)"
-	@echo "  make profile          Run with profiling breakdown"
+	@echo "  make profile          Run with the profiling summary"
 	@echo ""
 	@echo "Correctness:"
 	@echo "  make verify           Top-k token-set inclusion gate: NPU q4nx vs HF bf16 (2 prompts x 32 tokens, k=5)"
 	@echo "  make verify-full      Same gate over the full prompt set"
 	@echo "  make accuracy         Teacher-forced PPL + KL divergence vs the HF reference on wikitext-2 (see verify/accuracy.mk)"
-	@echo "  make diagnosis        Per-layer ffn_out cosine vs HF bf16 (single prompt, informational)"
-	@echo "  make verify-paris     Fast weight-integrity smoke: prefill first-token argmax gate (12366 ' Paris')"
+	@echo "  make diagnosis        Single-prompt lens through the shared runner (informational)"
+	@echo "  make verify-paris     Prefill-only first-token check (Paris)"
 	@echo ""
-	@echo "Prefill latency sweep:"
-	@echo "  make profile-prefill  Warm per-op prefill TTFT benchmark at CTX (per-ELF breakdown)"
-	@echo "  make profile-fused-prefill  Fused prefill time at FUSED_LENGTHS"
+	@echo "Prefill timing:"
+	@echo "  make profile-prefill  Time the per-op prefill at CTX=$(CTX)"
+	@echo "  make profile-fused-prefill  Time the fused prefill at FUSED_LENGTHS"
 	@echo ""
 	@echo "Options (override with make VAR=value):"
 	@echo "  N_TOKENS=1000         Max decode tokens for run/profile/chat"
 	@echo "  PROMPT=\"...\"          Input prompt text (run/profile/diagnosis)"
 	@echo "  MODEL=base|instruct   Model variant (default: instruct)"
-	@echo "  CTX=2048              Per-op prefill length for profile-prefill: 256 | 512 | 1024 | 2048"
-	@echo "  FUSED_PREFILL_DIR=    Prefill on the per-op prefill instead of the fused one"
-	@echo "  DECODE_ELF=0          Decode on the xclbin templates instead of the full ELF"
+	@echo "  CTX=2048              Per-op prefill length for profile-prefill"
 	@echo "  MODEL_SOURCE=...       Q4NX weight source (default: $(MODEL_SOURCE))"
 	@echo ""
 	@echo "Data (external overrides; see README.md):"
 	@echo "  Q4NX_GOLDEN_DIR / Q4NX_DECODE_WEIGHTS_NPZ pre-supply the derived decode caches."
 
-## Build the fused prefill (../shared/fused_prefill). run, verify and profile
-## prefill on it when it is built, and on the per-op prefill otherwise.
+## Build the prefill (../shared/fused_prefill).
 compile: compile-fused-prefill
 
-## Build/cache the per-op prefill ELFs (rms_gemms_rope + flash_attn + o_ffn + lm_head_gemv).
-## No weight data or NPU dispatch required.
+## Build the per-op prefill ELFs (cached; no weights or NPU needed).
 compile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) --compile-only
 
-## Build the fused decode (delegates to the standalone programming_examples/fused_decode
-## example): the Peano kernels, the full ELF (the default decode) and the two xclbin
-## templates DECODE_ELF=0 runs on (decode_L2048 + decode_L2047). Weight-free build;
-## needs a pre-change llvm-link (see that example's README Reproducibility).
+## Build the decode in ../../fused_decode, weight-free. Needs an llvm-link that
+## Peano accepts (see that example's README, Reproducibility).
 compile-decode:
 	$(MAKE) -C $(FUSED_DECODE) compile-decode
 
 
 
-## Run unified inference (fused NPU prefill + fused NPU decode).
+## Run inference.
 run:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) \
 		--run-only --n-tokens $(N_TOKENS) --prompt "$(PROMPT)" --model $(MODEL)
 
-## Run with the decode-throughput / TTFT profiling summary. --no-eos-stop so
-## throughput is averaged over the full N_TOKENS budget: the default prompt
-## answers in ~6 tokens, and a 6-sample average is dominated by the first
-## (cold) dispatch and understates steady-state tok/s by ~20%.
+## Run with the profiling summary. --no-eos-stop averages throughput over the
+## full N_TOKENS budget rather than the few tokens the default prompt answers
+## in, where the first dispatch dominates.
 profile:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) \
@@ -149,19 +138,21 @@ verify-full:
 	cd $(BUILD_DIR) && $(PYTHON) $(VERIFY_RUNNER) --runner=$(RUNNER_ADAPTER) \
 		--prompts topk_token --model $(MODEL)
 
-## Diagnosis lens (per-layer ffn_out cosine vs HF bf16, single prompt, informational).
+## Diagnosis lens (single prompt through the shared runner, informational).
+## Reports the token-level view; the prefill and decode do not expose per-layer
+## activations. `make verify` is the PASS/FAIL gate.
 diagnosis:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(VERIFY_RUNNER) --runner=$(RUNNER_ADAPTER) \
 		--prompts single --prompt "$(PROMPT)" --model $(MODEL)
 
 ## Fast weight-integrity smoke: prefill "The capital of France is"; PASS iff the
-## first-token argmax == 12366 (" Paris"). Cheap (prefill only, no decode build).
+## first-token argmax == 12366 (" Paris"). Prefill only, no decode build.
 verify-paris:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(PREFILL) --model $(MODEL_SOURCE)
 
-## Warm prefill TTFT benchmark at CTX (per-ELF BO-write / NPU-run / BO-read breakdown).
+## Time the per-op prefill at CTX, warm, with a per-ELF breakdown.
 profile-prefill:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && Q4NX_BENCH_L=$(CTX) $(PYTHON) $(PREFILL)
@@ -176,11 +167,11 @@ gen:
 	@mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && $(PYTHON) $(DRIVER) --run-only --greedy --n-tokens 12
 
-## Remove all build artifacts, kernel/weight caches, and verify reports. Also cleans
-## the fused_decode example, because this one's decode artifacts live THERE: leaving
-## them makes the next `compile-decode` a no-op (it skips when they are present), so
-## `clean && compile-decode` would verify whatever binaries ran last -- including
-## another model's, or ones built by a different compiler.
+## Remove build artifacts, kernel/weight caches and verify reports. Also cleans
+## ../../fused_decode, where this example's decode is built: `compile-decode`
+## skips when artifacts are present there, so leaving them would let
+## `clean && compile-decode` reuse whatever was built last, possibly for another
+## model.
 clean:
 	rm -rf $(BUILD_DIR) $(srcdir)/_q4nx_* $(srcdir)/.wcache 2>/dev/null || true
 	rm -rf $(srcdir)/../verify/reports 2>/dev/null || true
