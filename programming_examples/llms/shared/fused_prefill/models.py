@@ -31,7 +31,7 @@ class Desc(NamedTuple):
     window: int = 0  # sliding window of the layers that are not global
     global_every: int = 0  # layer L is global when (L + 1) % global_every == 0
     # KV records per head, so the longest prompt; a build can set its own
-    # (dense_main.py build --max-len). Longer prompts take the per-op prefill.
+    # (dense_main.py build --max-len).
     max_len: int = 2048
     lkp: int = 32
     # "lfm2": lfm2.py; "affine", "openelm": affine.py; "phi2": phi2.py

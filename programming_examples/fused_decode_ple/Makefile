@@ -16,9 +16,9 @@
 #
 # Quick start:
 #   make compile-decode            One decode template (ATTN_MAXL=16)
-#   make compile-decode LBUILD=2048   Production-sized template
+#   make compile-decode-elf        The full ELF (ATTN_MAXL=LBUILD)
 #
-# Consumed by the gemma4_e2b_q4nx LLM example (llms/gemma4_e2b_q4nx).
+# The model directories' Makefiles call these with their own settings.
 
 srcdir := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
@@ -26,13 +26,13 @@ PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 
 DECODE_DRIVER := $(srcdir)/fused_decode_ple.py
 
-# Gemma4-E2B is the only model this fork exists for; the others build here only
+# Models with a PLE branch are what this fork is for; the others build here only
 # because the fork stays faithful to its parent.
 DECODE_MODEL   ?= gemma4-e2b
 VOCAB_CHUNK_I2 ?= 27
 
-# ATTN_MAXL to build for. 16 is the layer gate's size (llms/gemma4_e2b_q4nx
-# scores one token at position 0); production is 2048.
+# ATTN_MAXL to build for. 16 is the layer gate's size (it scores one token at
+# position 0); the model Makefiles pass their own.
 LBUILD ?= 16
 # Decode waves in the unified sequence, the per-wave KV source map, and the
 # model layer each wave computes. All are what the layer gate varies: UNI_DEC=2

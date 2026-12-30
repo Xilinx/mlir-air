@@ -5,12 +5,11 @@
 
 Reproduces FastFlowLM's Gemma4-E2B (text) end to end on the NPU:
 
-  prefill: gemma4_e2b_q4nx_prefill.Gemma4Q4nxPrefill -- 22 ELFs, the two attention
-    classes (sliding head_dim 256 / full head_dim 512), the dual-width GELU GLU,
-    the per-layer-embedding tail and the 4-bit LM head. Produces the per-layer
+  prefill: the fused prefill in fused_prefill/ (--fused-prefill), or the per-op
+    prefill in gemma4_e2b_q4nx_prefill.py. Either returns the per-layer
     roped-K / normed-V KV seed and the greedy first token.
-  decode: the fused_decode_ple engine -- all 35 decoder layers plus the LM head in
-    ONE dispatch, appending each new token's K/V in place.
+  decode: FusedDecoder on the fused_decode_ple engine, appending each new
+    token's K/V in place.
 
 `--numpy-prefill` swaps the NPU prefill for gemma4_e2b_q4nx_weights.forward_prompt,
 the CPU oracle the prefill is gated against. Minutes, not seconds; it is a
@@ -37,9 +36,9 @@ Run:
   python3 gemma4_e2b_q4nx_inference.py --prompt "The capital of France is" --n-tokens 12
   python3 gemma4_e2b_q4nx_inference.py --numpy-prefill # CPU-oracle prefill instead
 
-Needs a FULL-DEPTH decode template pair in this directory
-(decode_L<N>.{xclbin,insts.bin} at UNI_DEC=35): `make compile-decode-full`. The
-per-layer gate's template is a ONE-layer build and will not serve a token.
+Needs a full-depth decode build in this directory: `make compile-decode-elf`,
+or with DECODE_ELF=0 `make compile-decode-full`. The per-layer gate's template
+is a one-layer build and will not serve a token.
 """
 
 import argparse
@@ -79,9 +78,10 @@ PARIS_GREEDY = [9079, 236761]
 PARIS_STOP = 106  # <end_of_turn>; the run must also STOP where the oracle stops
 EOS_IDS = (1, 106)  # <eos>, <end_of_turn>
 
-# Where decode_L<N>.{xclbin,insts.bin} live. `make compile-decode-full` writes the
-# pair here; the sweep writes its own pairs here too, which is fine -- the
-# generator picks the smallest calibrated window covering the session's reach.
+# Where the decode builds live: `make compile-decode-elf` and
+# `make compile-decode-full` write here, and so does the sweep. With several
+# template pairs present the generator picks the smallest calibrated window
+# covering the session's reach.
 _DECODE_DIR = Path(os.environ.get("Q4NX_GEMMA4_DECODE_DIR", str(_gw.MODEL_DIR)))
 # The packed decode weights. Repo-local and keyed on the geometry that shaped
 # them, because a cache packed for a different layer count or vocab chunking is
@@ -225,12 +225,13 @@ def _ensure_wcache(model, fd, uni_dec, qm, verbose=True):
 
 
 class FusedDecoder:
-    """One-xclbin Gemma4-E2B fused decode, all 35 layers plus the LM head per dispatch.
+    """Gemma4-E2B fused decode, every layer plus the LM head per dispatch.
 
-    A single template built at ATTN_MAXL serves every L in [1, ATTN_MAXL]: the
-    L-dependent instruction words (attention bound + KV-append offset) are patched
-    per token by DecodeInstsGen. Weights, PLE slabs and the KV cache are uploaded
-    once; the kernel appends each new token's K/V in place.
+    One build serves every L in [1, ATTN_MAXL]. With the full ELF (the
+    elf_mode branch) L reaches the device as scratchpad parameters; with
+    DECODE_ELF=0 DecodeInstsGen patches the xclbin's L-dependent instruction
+    words per token. Weights, PLE slabs and the KV cache are uploaded once; the
+    kernel appends each new token's K/V in place.
     """
 
     def __init__(self, model=MODEL_DEFAULT, max_L=None, verbose=True):
@@ -279,7 +280,12 @@ class FusedDecoder:
                 f"decode template in {_DECODE_DIR} is ATTN_MAXL={self.ATTN_MAXL} "
                 f"but the builder reports UNI_DEC={fd.UNI_DEC} "
                 f"ATTN_MAXL={fd.ATTN_MAXL} (want UNI_DEC={self.UNI}). The layer "
-                f"gate builds a ONE-layer template; run `make compile-decode-full`."
+                "gate builds a one-layer template; run "
+                + (
+                    "`make compile-decode-elf`."
+                    if self.elf_mode
+                    else "`make compile-decode-full`."
+                )
             )
         if not getattr(fd, "PLE", False):
             raise RuntimeError("builder came back without the PLE branch")

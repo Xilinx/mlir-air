@@ -167,6 +167,8 @@ PREFILL_MIN_TOKENS = int(os.environ.get("Q4NX_PREFILL_MIN", "96"))
 def build_prefiller(args, context, prompt_len=None):
     """Batched NPU prefill (partial rotary via rope_partial). `context` is the
     decode's longest context, which picks the LongRoPE table both use."""
+    if args.no_prefill:
+        return None
     if args.fused_prefill:
         import types
 
@@ -182,7 +184,7 @@ def build_prefiller(args, context, prompt_len=None):
             args.model_source,
             context,
         )
-    if prompt_len is not None and prompt_len < PREFILL_MIN_TOKENS:
+    if prompt_len is not None and prompt_len < args.prefill_min:
         return None
     from phi4_mini_q4nx_prefill import LlamaQ4nxPrefill
 
@@ -303,9 +305,9 @@ if __name__ == "__main__":
     if args.interactive and args.compile_only:
         parser.error("--interactive cannot be combined with --compile-only")
 
-    # the fused prefill has no padded length, so even a short prompt is
-    # cheaper prefilled
-    args.prefill_min = 1 if args.fused_prefill else PREFILL_MIN_TOKENS
+    if args.fused_prefill:
+        # no padded length, so even a short prompt is cheaper prefilled
+        args.prefill_min = 1
     if not args.run_only and (args.compile_only or not args.fused_prefill):
         compile_prefill(args.seq_len)
         if args.compile_only:

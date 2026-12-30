@@ -266,8 +266,8 @@ def _compile_only(seq_len=2048):
     """Build/cache the prefill ELFs and exit (no weights, no NPU dispatch).
 
     This is the weight-free CI smoke signal (`make compile-prefill`). Constructing
-    Lfm2Q4nxPrefill compiles the prefill engines; the fused decode templates
-    are a separate ~15 min build (`make compile-decode`)."""
+    Lfm2Q4nxPrefill compiles the prefill engines; the decode is a separate
+    build (`make compile-decode`)."""
     sys.path.insert(0, str(_HERE))
     from lfm2_1_2b_q4nx_prefill import Lfm2Q4nxPrefill
 
@@ -281,15 +281,8 @@ def _compile_only(seq_len=2048):
 
 # ------------------------------------------------------------------ fused decoder
 def _pick_decode_gen(dec_dir, max_L=None):
-    """Return the decode insts generator.
-
-    Default: the compile-time decode_L<M> template (DecodeInstsGen, ATTN_MAXL=2048,
-    masked-block skip) serving every L in [1, 2048] by extrapolating its
-    L-dependent words.
-
-    DECODE_DYNSEQ=1: a build that takes the context length as a runtime scalar, so
-    the stream is assembled per token from the compiler-emitted TXN builder. The
-    readback then moves this token's context instead of the padded ATTN_MAXL --"""
+    """The xclbin path's insts generator (DECODE_ELF=0): DecodeInstsGen over the
+    decode_L<M> templates in dec_dir, serving every L up to their ATTN_MAXL."""
     sys.path.insert(0, str(dec_dir))
     from decode_insts_gen import DecodeInstsGen
 
@@ -297,14 +290,11 @@ def _pick_decode_gen(dec_dir, max_L=None):
 
 
 class FusedDecoder:
-    """One-xclbin fused decode -- the faithful the reference analog (one MAX_L=2048 region-major KV cache;
-    the per-token sequence specialized on the host by an RTP-L + KV-append-offset insts patch).
-
-    A SINGLE decode xclbin built at ATTN_MAXL=2048 serves EVERY L in [1, 2048]: the core runs a
-    compile-time 128-block attention loop and skips fully-masked far blocks (rem = L - 16*blk <= 0),
-    so one build covers all L. `DecodeInstsGen` patches the L-dependent insts words per token. One
-    xclbin, one BO set; the weight + KV BOs are uploaded once and the kernel appends each new
-    token's K/V in place."""
+    """The fused decode over a region-major KV cache. One build serves every L in
+    [1, ATTN_MAXL]: the full ELF takes L as scratchpad parameters, and with
+    DECODE_ELF=0 DecodeInstsGen patches the xclbin's L-dependent insts words per
+    token. The weight and KV BOs are uploaded once and the kernel appends each
+    new token's K/V in place."""
 
     def __init__(self, max_L=None):
         HF = (
@@ -320,13 +310,8 @@ class FusedDecoder:
         self.np = np
         self.bf16 = bfloat16
         self.xrt = xrt
-        # Decode generator: DecodeInstsGen (decode_L<M>) -- ONE compile-time MAX_L=2048 build; the
-        # kernel skips masked blocks and single-buffers the block loop, so it serves every L in
-        # [1, 2048] via an RTP-L + append insts patch (the reference one-MAX_L design).
-        # The decode templates live in THIS example's directory (the Makefile
-        # writes decode_L<ATTN_MAXL>.* here), unlike the llama example whose
-        # decode is built inside fused_decode/ itself. The BUILDER still comes
-        # from fused_decode/.
+        # The decode builds live in this example's directory (the Makefile
+        # writes them here); the builder comes from fused_decode/.
         self.elf_mode = _elf_on()
         if self.elf_mode:
             # One ELF serves every L: no generator, no windows, and ATTN_MAXL
@@ -347,9 +332,9 @@ class FusedDecoder:
         self.maxL = min(int(max_L), self.ATTN_MAXL) if max_L else self.ATTN_MAXL
 
         # decode-module constants at DECODE_GOLDEN_L=ATTN_MAXL -- the LREG/ny geometry must
-        # match the xclbin the DecodeInstsGen base was compiled at. The decode is always
-        # REGION-MAJOR (the reference quadrants K03|K47|V03|V47 + fire-and-free readback, ~50 tok/s @2K);
-        # seed_state lays the seeded prefill K/V out region-major to match the decode module.
+        # match the build the decode was compiled at. The KV cache is region-major
+        # (quadrants K03|K47|V03|V47); seed_state lays the seeded prefill K/V out
+        # the same way.
         # UNI_DEC/UNI_LM are fixed constants in fused_decode.py (LFM2-1.2B: 16/4).
         os.environ.update(
             # The builder is SHARED by every fused-decode model, so the model
@@ -413,11 +398,9 @@ class FusedDecoder:
         self.CONV_ST_LAYER = 2 * fd.CONV_DIM
         self.CONV_ST_BASE = self.N_LAYERS * self.LREG
         self.NKV_TOTAL = self.CONV_ST_BASE + self.N_LAYERS * self.CONV_ST_LAYER
-        _kind = type(self.gen).__name__
-        _mech = "compile-time 128-block loop, masked-block skip (RTP-L + append patch)"
+        _kind = "full ELF" if self.elf_mode else "xclbin"
         print(
-            f"[decode] ONE xclbin ({_kind}): ATTN_MAXL={self.ATTN_MAXL}, serves "
-            f"L in [1,{self.maxL}] -- {_mech}",
+            f"[decode] {_kind}: ATTN_MAXL={self.ATTN_MAXL}, serves L in [1,{self.maxL}]",
             flush=True,
         )
 
@@ -452,7 +435,7 @@ class FusedDecoder:
         self.rope_w = _z["ROPE_W"].view(bfloat16).reshape(16, self.ROPE_W_LEN).copy()
         self._rope_base = int(self.rms_slabs.size)
 
-        # ONE xclbin + ONE self-contained BO set (weight BO uploaded once)
+        # one self-contained BO set (weight BO uploaded once)
         from kv_bos import KVBuffers
 
         self.dev = xrt.device(0)
@@ -635,11 +618,10 @@ class FusedDecoder:
             insts_size = _stair.patch_insts(self._st, L, xrt, TO)
         _t_insts = _tk() - _a
         _a = _tk()
-        # KV cache is uploaded ONCE (seeded prefill positions) then left device-resident:
-        # the decode kernel appends each new token's K/V in-place at slot L-1, so the 16x
-        # 2048x KVSZ_TOK (~67MB) buffer must NOT be re-packed/re-synced every token (that
-        # host copy dominated the per-token time, capping the chatbot at ~24 tok/s vs the
-        # ~43 tok/s device rate). the reference likewise appends incrementally.
+        # KV cache is uploaded once (seeded prefill positions) then left device-resident:
+        # the decode kernel appends each new token's K/V in place at slot L-1, so the
+        # buffer must not be re-packed or re-synced every token; that host copy would
+        # dominate the per-token time.
         if getattr(self, "_kv_dirty", True):
             self._upload_state(TO)
             self._kv_dirty = False
