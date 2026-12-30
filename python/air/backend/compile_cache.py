@@ -226,6 +226,11 @@ class Entry:
             return False
         try:
             files = json.loads((self.dir / "manifest.json").read_text())["files"]
+            # an entry stored before this build's outputs were all kept is
+            # replaced, not restored without them
+            kept = {f["output"] for f in files if "output" in f}
+            if kept != set(range(len(self.outputs))):
+                raise ValueError(self.dir)
             dests = [self._destination(f) for f in files]
             for f in files:
                 blob = self.dir / "blobs" / f["blob"]

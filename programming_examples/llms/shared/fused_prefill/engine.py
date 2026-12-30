@@ -93,7 +93,9 @@ class Ctx:
         return self.switches is not None and (self.base is None or self.hosted)
 
     def close(self):
-        for r in self.runs:
+        # every run holds its kernel, and so the context: the switch runs too
+        hosting = self.switches is not None and self.base is None
+        for r in self.runs + (list(self.switches.runs.values()) if hosting else []):
             r.r = None
         self.kern = self.ctx = self.own = self.own_kern = None
 

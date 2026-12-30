@@ -855,7 +855,10 @@ class XRTBackend(AirBackend):
             shutil.rmtree(host_dir, ignore_errors=True)
             outputs = [output_binary]
             if self.emit_txn_cpp:
+                # the TXN builder, and the lowered module it was made from
+                # (a caller reads its devices back, e.g. to switch between them)
                 outputs.append(os.path.join("air_project", "npu.air.txn.h"))
+                outputs.append(os.path.join("air_project", "npu.air.mlir"))
             elif self.output_format in ("xclbin", "pdi"):
                 outputs.append(insts)
             if self.output_format == "elf":

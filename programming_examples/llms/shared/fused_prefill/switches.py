@@ -35,7 +35,7 @@ def _configured(device_dir, name, work):
     npu = Path(device_dir) / f"{name}.npu.mlir"
     work.mkdir(parents=True)
     for o in Path(device_dir).glob("*.o"):
-        os.symlink(o, work / o.name)
+        os.symlink(o.resolve(), work / o.name)
     shutil.copy(npu, work / npu.name)
     subprocess.run(
         [

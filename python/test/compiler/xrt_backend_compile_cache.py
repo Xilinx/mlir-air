@@ -38,6 +38,10 @@ for flag in ("-o", "-i", "--elf-name"):
         open(args[args.index(flag) + 1], "w").write(flag + hashlib.sha256(text.encode()).hexdigest())
 if "--elf-name" in args:
     open("params.txt", "w").write("0\\n")
+if "--emit-txn-cpp" in args:
+    os.makedirs("air_project", exist_ok=True)
+    for name in ("npu.air.txn.h", "npu.air.mlir"):
+        open(os.path.join("air_project", name), "w").write(name + hashlib.sha256(text.encode()).hexdigest())
 open("aircc_args.txt", "w").write("\\n".join(args))
 for a in args:
     if a.startswith("--device-cache="):
@@ -178,6 +182,29 @@ Path("params.txt").unlink()
 build(output_format="elf")
 # CHECK: params.txt restored: True
 print("params.txt restored:", Path("params.txt").exists())
+
+# CHECK-LABEL: txn builds restore the lowered module
+print("txn builds restore the lowered module")
+# CHECK: ran aircc
+build(emit_txn_cpp=True)
+Path("air_project/npu.air.mlir").unlink()
+# CHECK: reused
+build(emit_txn_cpp=True)
+# CHECK: npu.air.mlir restored: True
+print("npu.air.mlir restored:", Path("air_project/npu.air.mlir").exists())
+
+# CHECK-LABEL: an entry missing one of the build's outputs is replaced
+print("an entry missing one of the build's outputs is replaced")
+# the entry as a build that kept only the TXN builder stored it
+for m in cache.glob("??/*/manifest.json"):
+    d = json.loads(m.read_text())
+    if len(d["files"]) == 3 and all("output" in f for f in d["files"]):
+        d["files"] = [f for f in d["files"] if f["output"] != 2]
+        m.write_text(json.dumps(d))
+# CHECK: ran aircc
+build(emit_txn_cpp=True)
+# CHECK: reused
+build(emit_txn_cpp=True)
 
 # CHECK-LABEL: prune
 print("prune")
