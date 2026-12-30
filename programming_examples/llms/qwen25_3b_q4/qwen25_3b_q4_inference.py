@@ -3,12 +3,12 @@
 """Qwen2.5-3B Q4NX end-to-end inference on NPU2 (MLIR-AIR).
 
 Two halves, both on device:
-  prefill: the op-by-op AIR prefill (`Qwen25Q4Prefill`) -- full logits for the
-    first token plus the per-layer roped-K / raw-V that seed the decode.
-  decode: the shared fused_decode engine (DECODE_MODEL=qwen2.5-3b) -- 36 decoder
-    layers plus the tied LM head in ONE dispatch, attention and KV cache on the
-    AIE array. One xclbin built at ATTN_MAXL serves every context length via a
-    per-token RTP-L + KV-append instruction patch.
+  prefill: the shared fused prefill (`dense.load`, --fused-prefill) or the per-op
+    prefill (`Qwen25Q4Prefill`) -- logits for the first token plus the per-layer
+    roped-K / raw-V that seed the decode.
+  decode: the shared fused_decode engine (DECODE_MODEL=qwen2.5-3b), every decoder
+    layer plus the tied LM head in one dispatch, attention and KV cache on the
+    AIE array.
 
   python3 qwen25_3b_q4_inference.py                  # Paris gate (greedy, PARIS_GREEDY)
   python3 qwen25_3b_q4_inference.py --prompt "..."   # chat-templated one-shot
@@ -74,9 +74,9 @@ def _ensure_requant_cache(fd, model):
     return rc
 
 
-# Qwen2.5-3B decode xclbins (decode_L<N>) live in this example's own artifact dir so they
-# don't collide with the Llama builds in fused_decode/. DecodeInstsGen (the L->insts
-# affine specializer) is imported from fused_decode/ but scans this dir for templates.
+# The decode builds live in this example's own directory so they don't collide
+# with other builds in fused_decode/. DecodeInstsGen (DECODE_ELF=0) is imported
+# from fused_decode/ but scans this dir for templates.
 _DECODE_DIR = Path(os.environ.get("Q4NX_QWEN25_3B_DECODE_DIR", str(_HERE)))
 
 # decode_staircase lives in fused_decode/, which joins sys.path in _pick_decode_gen;
@@ -119,9 +119,10 @@ def _pick_decode_gen(dec_dir, max_L=None):
 
 
 class FusedDecoder:
-    """One-xclbin Qwen2.5-3B fused decode. A SINGLE decode xclbin built at ATTN_MAXL serves
-    every L in [1, ATTN_MAXL] via a per-token RTP-L + KV-append insts patch (DecodeInstsGen).
-    The weight + KV BOs are uploaded once; the kernel appends each new token's K/V in place.
+    """Qwen2.5-3B fused decode. One build serves every L in [1, ATTN_MAXL]: the full
+    ELF takes L as scratchpad parameters, and with DECODE_ELF=0 DecodeInstsGen
+    patches the xclbin's L-dependent insts words per token. The weight and KV BOs
+    are uploaded once; the kernel appends each new token's K/V in place.
     """
 
     def __init__(self, model=MODEL_DEFAULT, max_L=None):
@@ -224,12 +225,13 @@ class FusedDecoder:
         )
 
         print(
-            f"[decode] qwen2.5-3b ONE xclbin: ATTN_MAXL={self.ATTN_MAXL}, serves "
+            f"[decode] qwen2.5-3b {'full ELF' if self.elf_mode else 'xclbin'}: "
+            f"ATTN_MAXL={self.ATTN_MAXL}, serves "
             f"L in [1,{self.maxL}]; {self.UNI_DEC} layers + lm-head/dispatch",
             flush=True,
         )
 
-        # ONE xclbin + ONE self-contained BO set (weight BO uploaded once). 36 layers of
+        # One self-contained BO set (weight BO uploaded once). 36 layers of
         # Q4NX weights plus the tied lm-head fit one buffer, so no DECODE_WGROUP split.
         from kv_bos import KVBuffers
 

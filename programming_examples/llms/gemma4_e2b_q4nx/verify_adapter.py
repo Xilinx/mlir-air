@@ -19,10 +19,10 @@ half is compared -- the NPU example implements only that. `AutoModelForCausalLM`
 loads the repo whole, as it does for Gemma3-4B, so the shared `HfRunner` needs no
 special case.
 
-Like the other fused Q4NX examples the decode is a superkernel rather than a
-per-op pipeline: prefill runs through `Gemma4Q4nxPrefill` and each decode step
-through the one-xclbin `FusedDecoder`, so this adapter drives those two
-components directly to satisfy the shared `prefill()` / `decode_step()` contract.
+The decode is a superkernel rather than a per-op pipeline: the prompt goes
+through the prefill and each decode step through `FusedDecoder`, so this adapter
+drives those two components directly to satisfy the shared `prefill()` /
+`decode_step()` contract.
 
 Pointed at via `--runner=gemma4_e2b_q4nx.verify_adapter`.
 """
@@ -182,11 +182,12 @@ def build_runner(
 
 
 class NpuRunner:
-    """Adapter over the Q4NX batched prefill + one-xclbin fused Gemma4 decode.
+    """Adapter over the Q4NX prefill + the fused Gemma4 decode.
 
-    prefill() runs `Gemma4Q4nxPrefill` (full logits + the per-layer roped-K /
+    prefill() runs the fused prefill when one is built, else
+    `Gemma4Q4nxPrefill` (full logits + the per-layer roped-K /
     normed-V seed) and seeds the decoder's KV cache; decode_step() dispatches one
-    fused token (35 layers + the PLE branch + the LM head) through `FusedDecoder`.
+    fused token (every layer + the PLE branch + the LM head) through `FusedDecoder`.
     Mirrors the loop in `gemma4_e2b_q4nx_inference.generate`.
     """
 
