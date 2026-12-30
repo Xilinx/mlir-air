@@ -998,8 +998,8 @@ PLE_BYPASS = PLE and int(_os.environ.get("DECODE_PLE_BYPASS", "0"))
 # buffer, the way FastFlowLM does: their gate core calls
 # gate_layer_embedding(%y_out_2_3, ...) on the rms core's own buffer, with zero
 # flows between the two tiles. AIR supports this -- a segment-scope
-# memref.alloc(space 2) handed to both herds becomes one aie.buffer plus
-# prod/cons locks (AIRToAIEPass). 0 keeps the older topology, where the
+# memref.alloc(space 2) handed to both herds becomes one aie.buffer, which the
+# two cores hand over with counting tokens. 0 keeps the older topology, where the
 # residual is a channel and an L2 relay merges it with @pliOut before the gate. Kept as a knob because the two
 # differ in exactly one edge, which is what makes an A/B on it meaningful.
 #
@@ -4162,17 +4162,26 @@ def build_module():
                         arm = _mg_h.params[0].value if _mops else None
                         _gate(arm, lambda: _mg(_raw(_ty_ix)))
 
+                # CU -> its score buffer's (empty, full) counting tokens.
+                _attn_tok = {}
+
                 def _make_cu(c):
                     col, qk_row, kv_row = (
                         ATTN_CU_LOC[c]
                         if c < N_ATTN_CU
                         else ATTN_CU_LOC_P1[c - N_ATTN_CU]
                     )
-                    # Shared across this CU's qk and kv cores: air-to-aie
-                    # infers the pair from the cross-core RAW.
+                    # Shared across this CU's qk and kv cores. The qk core
+                    # takes "empty" and gives "full" around each block's
+                    # scores; the kv core the other way round.
                     a_sh = air_api.alloc(
                         [SSZ_BLK], api_types.bf16, scope=_seg.shared(), vector=32
                     )
+                    if not KV_PAIRS:
+                        _attn_tok[c] = (
+                            air_api.counting_token(a_sh, init=1),
+                            air_api.counting_token(a_sh),
+                        )
 
                     if MULTIBLK:
                         # ===== reproducer model A: online-softmax block loop
@@ -4462,7 +4471,14 @@ def build_module():
                                         air_api.dealloc(a_s)
                                     else:
                                         decode_attn_ops.qk_blk(
-                                            a_q, a_k, a_m, sh, _b, rtp, sc
+                                            a_q,
+                                            a_k,
+                                            a_m,
+                                            sh,
+                                            _b,
+                                            rtp,
+                                            sc,
+                                            tok=_attn_tok[_c],
                                         )
                                     air_api.dealloc(a_k)
                                 yield_([])
@@ -4540,7 +4556,15 @@ def build_module():
                                         air_api.dealloc(a_s)
                                     else:
                                         decode_attn_ops.kv_blk(
-                                            sh, a_v, a_y, a_l, _b, rtp, sc, m_last=a_mm
+                                            sh,
+                                            a_v,
+                                            a_y,
+                                            a_l,
+                                            _b,
+                                            rtp,
+                                            sc,
+                                            m_last=a_mm,
+                                            tok=_attn_tok[_c][::-1],
                                         )
                                     air_api.dealloc(a_v)
                                 yield_([])
@@ -4585,8 +4609,8 @@ def build_module():
                 # (qk=even/kv=odd) by exact ty==const -- every selector is a direct
                 # tile-IV guard so it folds per-tile at clone. Each CU's score buffer
                 # is shared only across its 2 vertically-adjacent cores (qk writes via
-                # attn_qk_blk, kv reads via attn_kv_blk; Gate-1 strict-subset infers
-                # the cross-core RAW from the opaque calls). Per-core link files derive
+                # attn_qk_blk, kv reads via attn_kv_blk, handed over with the CU's
+                # counting tokens). Per-core link files derive
                 # from the kernel func each core calls (attn_qk.ll on qk rows,
                 # attn_kv.ll on kv rows) -- no herd link_with. gate-off index_switch on
                 # the per-wave arm keeps vocab idle. This is the attn floor: cols 3,4
@@ -4882,7 +4906,7 @@ def build_module():
                     # Segment scope, handed to the rms herd and the gate herd
                     # as an operand each. AIRToAIE then places ONE aie.buffer
                     # on whichever of the two tiles has legal memory affinity
-                    # with the other and emits prod/cons locks; rms is (2,2)
+                    # with the other, and the tokens below become its locks; rms is (2,2)
                     # and the gate is (3,2), so they are east/west
                     # neighbours. No channel, no DMA, no relay -- which is
                     # what frees the rms core's second MM2S and lets
@@ -4893,10 +4917,16 @@ def build_module():
                     # back to giving each core its OWN copy of the buffer.
                     # That is silent and numerically wrong, so the build
                     # checks for a shared_l1 buffer in the emitted IR below.
-                    _pleres = None
+                    _pleres = _pleres_tok = None
                     if PLE_SHARED_RES:
                         _pleres = air_api.alloc(
                             [K], api_types.bf16, scope=_seg.shared(), vector=LANES
+                        )
+                        # (empty, full): rms writes between them, gate reads
+                        # between (full, empty).
+                        _pleres_tok = (
+                            air_api.counting_token(_pleres, init=1),
+                            air_api.counting_token(_pleres),
                         )
                     # proj (3,3) -> gate (3,2): pli, norm weight and scale.
                     _plepf = (
@@ -4904,6 +4934,16 @@ def build_module():
                             [PLI_D + K + PLE_SCALE_PAD],
                             api_types.bf16,
                             scope=_seg.shared(),
+                        )
+                        if PLE_FUSED_GATE
+                        else None
+                    )
+                    # (empty, full): proj writes between them, gate reads
+                    # between (full, empty).
+                    _plepf_tok = (
+                        (
+                            air_api.counting_token(_plepf, init=1),
+                            air_api.counting_token(_plepf),
                         )
                         if PLE_FUSED_GATE
                         else None
@@ -5193,7 +5233,8 @@ def build_module():
                                 # the gate->up->shim chain" from "the @pleW
                                 # feed and the projections".
                                 a_b = _ple_buf(_pk_len)
-                                a_b[0:K] = _pleres[0:K]
+                                with decode_attn_ops.handoff(_pleres_tok[::-1]):
+                                    a_b[0:K] = _pleres[0:K]
                                 _CH["gateOut"].put(a_b[0:_pk_len])
                                 air_api.dealloc(a_b)
                                 yield_([])
@@ -5212,7 +5253,8 @@ def build_module():
                                 # The residual is copied out of the rms
                                 # core's shared buffer into the head, in ONE
                                 # statement: each access is a hand-off.
-                                a_x[0:K] = _pleres[0:K]
+                                with decode_attn_ops.handoff(_pleres_tok[::-1]):
+                                    a_x[0:K] = _pleres[0:K]
                                 # @pliOut lands in the TAIL, and the tail is
                                 # not read until ple_gate_into below -- so
                                 # this get is deferred past the projection.
@@ -5236,7 +5278,8 @@ def build_module():
                                 _wbs = [_ple_buf(PLE_BLK) for _ in "ab"]
                                 _ple_gate_2ch(acc, a_g, a_x, _wbs)
                                 _pf = PLI_D + K + PLE_SCALE_PAD
-                                a_x[K : K + _pf] = _plepf[0:_pf]
+                                with decode_attn_ops.handoff(_plepf_tok[::-1]):
+                                    a_x[K : K + _pf] = _plepf[0:_pf]
                             else:
                                 _ple_proj_down(
                                     acc,
@@ -5354,7 +5397,8 @@ def build_module():
                             ple_core.ple_proj_tail(a_p, a_e, a_nw, K, sc)
                             air_api.dealloc(sc.raw)
                             if PLE_FUSED_GATE:
-                                ple_core.ple_pf_out(a_p, a_fw, _plepf)
+                                with decode_attn_ops.handoff(_plepf_tok):
+                                    ple_core.ple_pf_out(a_p, a_fw, _plepf)
                             elif not PLE_NO_PLIOUT:
                                 _CH["pliOut"].put(a_p[0:PLI_D])
                                 if PLE_SHARED_RES:
@@ -5837,16 +5881,23 @@ def build_module():
                                     arith.CmpIPredicate.eq, ty, idx(lead_row)
                                 )
                                 _if = IfOp(_is_lead, [], has_else=True)
+                                empty, mid, full = _blk_tok[id(bufs[yb])]
                                 with InsertionPoint(_if.thenRegion.blocks[0]):
+                                    empty.acquire()
                                     _flush_row(a_acc, bufs[yb], 0)
+                                    mid.release()
+                                    full.acquire()
                                     _CH["outA"].put(
                                         bufs[yb][PAY_AT - HDR : PAY_AT + PAIR_PAY],
                                         indices=[gcx, pp_c],
                                         dest=pktv,
                                     )
+                                    empty.release()
                                     yield_([])
                                 with InsertionPoint(_if.elseRegion.blocks[0]):
+                                    mid.acquire()
                                     _flush_row(a_acc, bufs[yb], 1)
+                                    full.release()
                                     yield_([])
 
                             def _pairs(pA, pB):
@@ -5936,13 +5987,13 @@ def build_module():
                 # is a contiguous 2-col x 4-row rectangle. The two blocks cannot merge
                 # into one herd -- cols 2-5 (rms/rope/attn/glu) split them. Per block:
                 # 8 shared L1 buffers (2 cols x 2 pairs x y0/y1); each pair's buffers
-                # are shared only across its 2 vertically-adjacent cores; air-to-aie
-                # infers each from the per-pair cross-core RAW and owns it on the lead
-                # tile (outA-put DMA owner). Column (tx), pair (ty<2), and role (ty==0/2)
+                # are shared only across its 2 vertically-adjacent cores, which hand
+                # it over with counting tokens; air-to-aie owns it on the lead tile
+                # (outA-put DMA owner). Column (tx), pair (ty<2), and role (ty==0/2)
                 # all fold per-tile from the tile IVs at clone.
                 for blk in range(NCX // 2):
                     base_cx = blk * 2  # logical col of tx=0
-                    # Segment lifetime, so air-to-aie sees the per-pair cross-core RAW.
+                    # Segment lifetime: one buffer the pair shares.
                     _blk_bufs = (
                         []
                         if PAIR_ROWS == 1
@@ -5956,6 +6007,18 @@ def build_module():
                             for _ in range(8)
                         ]
                     )
+                    # Per buffer (empty, mid, full): the lead writes its row
+                    # between empty and mid, the partner its row between mid
+                    # and full, and the lead's DMA sends both between full
+                    # and empty.
+                    _blk_tok = {
+                        id(b): (
+                            air_api.counting_token(b, init=1),
+                            air_api.counting_token(b),
+                            air_api.counting_token(b),
+                        )
+                        for b in _blk_bufs
+                    }
                     _blk_arm = air_api.rtp(_arm_proj)
                     _blk_h = air_api.herd(
                         [range(2), range(4)],
@@ -6190,8 +6253,9 @@ def build_module():
 
                 def _ple_res_out(src, shared):
                     # One loop, so the shared buffer is handed over once.
-                    for i in air_api.sequential(0, K, LANES):
-                        shared[i : i + LANES] = src[i : i + LANES]
+                    with decode_attn_ops.handoff(_pleres_tok):
+                        for i in air_api.sequential(0, K, LANES):
+                            shared[i : i + LANES] = src[i : i + LANES]
 
                 def _rms_decode_body(_arm, _pleres_karg=None):
                     if N_NORMS >= 4:

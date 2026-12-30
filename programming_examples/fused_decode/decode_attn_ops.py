@@ -401,7 +401,7 @@ def _block(sc, blk, rtp, first):
         yield length, lo
 
 
-def qk_blk(q, k, m, s, blk, rtp, sc):
+def qk_blk(q, k, m, s, blk, rtp, sc, tok=None):
     """Block blk's scores against the queries, then the online softmax step:
     s = exp(score - running max) over the valid keys, the running max m and
     the corrections exp(old max - new max) behind the scores. A block past
@@ -410,7 +410,8 @@ def qk_blk(q, k, m, s, blk, rtp, sc):
     With split the scores are not rounded before the max comes off: each is
     kept as a bf16 pair hi + lo, the running max is the pair (m[0:16],
     m[16:32]) of the largest hi + lo, and the scale is taken after the
-    subtraction."""
+    subtraction. tok is the score buffer's (empty, full) pair, held for the
+    copy into s."""
     dh, kv, rows, sn = sc.dh, sc.kv, sc.rows, sc.sn
     half = sn // 2
 
@@ -537,7 +538,20 @@ def qk_blk(q, k, m, s, blk, rtp, sc):
             sc.simg[sn + 16 : sn + 32] = m[0:16]
         # s in one copy: its reader takes it in one too, so the two sides of a
         # shared buffer hand it over the same number of times
-        s[0 : sc.ssz] = sc.simg[0 : sc.ssz]
+        with handoff(tok):
+            s[0 : sc.ssz] = sc.simg[0 : sc.ssz]
+
+
+@contextlib.contextmanager
+def handoff(tok):
+    """Hold the shared score buffer for the copy in the body: tok = (take,
+    give) counting tokens, take acquired before and give released after. No
+    tok, no hold."""
+    if tok:
+        tok[0].acquire()
+    yield
+    if tok:
+        tok[1].release()
 
 
 # kv_blk's and kv_fin_natural's functions, by the scratch's configuration
@@ -573,14 +587,17 @@ def _outlined(name, fn, sc, *args):
     _FUNCTIONS[key](*args, *(getattr(sc, n) for n in names))
 
 
-def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
+def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None, tok=None):
     """l = l c + the rows' score sums and y = c y + S V for block blk. The
     rescale is rounded first; the product is then added to it, or with
     seeded accumulated onto it. A block whose corrections are all exactly 1
-    skips the rescale. A block past the context is skipped."""
+    skips the rescale. A block past the context is skipped. tok is the
+    score buffer's (full, empty) pair, held for the copy out of s -- or for
+    the call, when kv_blk is a function."""
     if sc.outline:
         assert m_last is None and sc.lut
-        _outlined("kv_blk", kv_blk, sc, s, v, y, l, blk, rtp)
+        with handoff(tok):
+            _outlined("kv_blk", kv_blk, sc, s, v, y, l, blk, rtp)
         return
     dh, kv, rows, sn = sc.dh, sc.kv, sc.rows, sc.sn
     tile = rows * 8
@@ -593,7 +610,8 @@ def kv_blk(s, v, y, l, blk, rtp, sc, m_last=None):
         if sc.mask_v:
             _mask_v(sc, v, blk, length, lo)
         # s in one copy, as its writer made it
-        sc.sl[0 : sc.ssz] = s[0 : sc.ssz]
+        with handoff(tok):
+            sc.sl[0 : sc.ssz] = s[0 : sc.ssz]
         s = sc.sl
         if m_last is not None:
             # the running max of the last block that counted
