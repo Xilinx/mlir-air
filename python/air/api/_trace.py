@@ -2521,6 +2521,13 @@ class CountingToken:
 def _token_count(n, what):
     if not isinstance(n, int) or n < 1:
         raise ValueError(f"a token {what} takes a positive count, got {n!r}")
+    # Only a core's acquires and releases become locks; one outside a herd
+    # body would be dropped, and whatever waits for it would wait forever.
+    if current_herd(required=False) is None:
+        raise RuntimeError(
+            f"a token {what} belongs in a herd body: only a core's acquires and "
+            "releases become locks"
+        )
     # 1 is the op's default, left off so the IR reads as written by hand.
     return None if n == 1 else n
 

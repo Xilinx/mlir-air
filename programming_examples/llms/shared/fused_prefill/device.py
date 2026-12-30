@@ -649,6 +649,13 @@ def _gemm_rs(wave, A, B, C, k, n, fmt, mg, kern, puts, rtps, cfg, form=RS_PLAIN)
                     empty, full = tok[id(theirs[slot])]
                     full.acquire()
                     take(theirs[slot], out, slot)
+                    # rs_take only keeps the pointer: rs_mm reads the slot
+                    # after this release. The partner still cannot rewrite it
+                    # under those reads: before it writes the slot again it
+                    # takes this core's other slot, which this core gives only
+                    # after its rs_mm calls on this one. So each trip hands
+                    # over both slots, slot 1 included where a Q8_0 trip
+                    # leaves it empty.
                     empty.release()
 
                 def mul(buf, g, off, slot):
