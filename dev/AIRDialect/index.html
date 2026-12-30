@@ -2051,6 +2051,39 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#airtokenacquire-xilinxairtokenacquireop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.token.acquire (xilinx::air::TokenAcquireOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#airtokenalloc-xilinxairtokenallocop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.token.alloc (xilinx::air::TokenAllocOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#airtokenrelease-xilinxairtokenreleaseop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.token.release (xilinx::air::TokenReleaseOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#airtranslate-xilinxairtranslateop" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2144,6 +2177,17 @@
     <span class="md-ellipsis">
       
         StreamType
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tokentype" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TokenType
       
     </span>
   </a>
@@ -2729,6 +2773,39 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#airtokenacquire-xilinxairtokenacquireop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.token.acquire (xilinx::air::TokenAcquireOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#airtokenalloc-xilinxairtokenallocop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.token.alloc (xilinx::air::TokenAllocOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#airtokenrelease-xilinxairtokenreleaseop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        air.token.release (xilinx::air::TokenReleaseOp)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#airtranslate-xilinxairtranslateop" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2822,6 +2899,17 @@
     <span class="md-ellipsis">
       
         StreamType
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tokentype" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TokenType
       
     </span>
   </a>
@@ -3911,17 +3999,177 @@ terminator takes no operands.</p>
 <p>Traits: <code>AlwaysSpeculatableImplTrait</code>, <code>HasParent&lt;SegmentOp&gt;</code>, <code>Terminator</code></p>
 <p>Interfaces: <code>ConditionallySpeculatable</code>, <code>NoMemoryEffect (MemoryEffectOpInterface)</code></p>
 <p>Effects: <code>MemoryEffects::Effect{}</code></p>
+<h3 id="airtokenacquire-xilinxairtokenacquireop"><code>air.token.acquire</code> (xilinx::air::TokenAcquireOp)<a class="headerlink" href="#airtokenacquire-xilinxairtokenacquireop" title="Permanent link">&para;</a></h3>
+<p><em>Wait until a counting token holds an amount, and take it</em></p>
+<p>Syntax:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>operation ::= `air.token.acquire` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies)
+<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>              $token (`amount` `(` $amount^ `)`)? attr-dict
+</code></pre></div>
+<p>Waits until the count of <code>token</code> is at least <code>amount</code> (default 1), then
+subtracts it. Everything ordered before the release that lets it through
+is ordered before everything ordered after it. Without a result it
+blocks; with one, the result fires once the amount is taken.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>air.token.acquire %empty
+<a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a>%t = air.token.acquire async [%dep] %full amount(2)
+</code></pre></div>
+<p>Interfaces: <code>air_AsyncOpInterface</code></p>
+<p><strong>Attributes:</strong></p>
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>amount</code></td><td>::mlir::IntegerAttr</td><td>64-bit signless integer attribute</td></tr>
+</table>
+
+<p><strong>Operands:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Operand</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>async_dependencies</code></td>
+<td>variadic of async token type</td>
+</tr>
+<tr>
+<td style="text-align: center;"><code>token</code></td>
+<td>counting token type</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Results:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Result</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>async_token</code></td>
+<td>async token type</td>
+</tr>
+</tbody>
+</table>
+<h3 id="airtokenalloc-xilinxairtokenallocop"><code>air.token.alloc</code> (xilinx::air::TokenAllocOp)<a class="headerlink" href="#airtokenalloc-xilinxairtokenallocop" title="Permanent link">&para;</a></h3>
+<p><em>Create a counting token bound to a buffer</em></p>
+<p>Syntax:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>operation ::= `air.token.alloc` $memref (`init` `(` $init^ `)`)? attr-dict `:` type($memref)
+</code></pre></div>
+<p>A counter bound to the buffer <code>memref</code>, starting at <code>init</code>. Cores that
+hand that buffer to each other in turn acquire and release the token
+(<code>air.token.acquire</code>, <code>air.token.release</code>). It is created outside the
+herds that use it and passed to them through <code>args</code>, so every core uses
+the same counter. On the NPU it is a lock of the buffer's tile, and every
+core and DMA using it must be next to that tile.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>%full  = air.token.alloc %buf : memref&lt;192xbf16, 2 : i32&gt;
+<a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a>%empty = air.token.alloc %buf init(1) : memref&lt;192xbf16, 2 : i32&gt;
+</code></pre></div>
+<p>Interfaces: <code>MemoryEffectOpInterface (MemoryEffectOpInterface)</code></p>
+<p>Effects: <code>MemoryEffects::Effect{MemoryEffects::Allocate on ::mlir::SideEffects::DefaultResource}</code></p>
+<p><strong>Attributes:</strong></p>
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>init</code></td><td>::mlir::IntegerAttr</td><td>64-bit signless integer attribute</td></tr>
+</table>
+
+<p><strong>Operands:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Operand</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>memref</code></td>
+<td>memref of any non-token type values</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Results:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Result</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>token</code></td>
+<td>counting token type</td>
+</tr>
+</tbody>
+</table>
+<h3 id="airtokenrelease-xilinxairtokenreleaseop"><code>air.token.release</code> (xilinx::air::TokenReleaseOp)<a class="headerlink" href="#airtokenrelease-xilinxairtokenreleaseop" title="Permanent link">&para;</a></h3>
+<p><em>Add an amount to a counting token</em></p>
+<p>Syntax:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a>operation ::= `air.token.release` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies)
+<a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a>              $token (`amount` `(` $amount^ `)`)? attr-dict
+</code></pre></div>
+<p>Adds <code>amount</code> (default 1) to the count of <code>token</code>, which may let a
+waiting <code>air.token.acquire</code> through. Without a result it blocks until its
+dependencies are done; with one, the result fires once the amount is
+added.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a>air.token.release %full
+<a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a>%t = air.token.release async [%dep] %empty amount(2)
+</code></pre></div>
+<p>Interfaces: <code>air_AsyncOpInterface</code></p>
+<p><strong>Attributes:</strong></p>
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>amount</code></td><td>::mlir::IntegerAttr</td><td>64-bit signless integer attribute</td></tr>
+</table>
+
+<p><strong>Operands:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Operand</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>async_dependencies</code></td>
+<td>variadic of async token type</td>
+</tr>
+<tr>
+<td style="text-align: center;"><code>token</code></td>
+<td>counting token type</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Results:</strong></p>
+<table>
+<thead>
+<tr>
+<th style="text-align: center;">Result</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: center;"><code>async_token</code></td>
+<td>async token type</td>
+</tr>
+</tbody>
+</table>
 <h3 id="airtranslate-xilinxairtranslateop"><code>air.translate</code> (xilinx::air::TranslateOp)<a class="headerlink" href="#airtranslate-xilinxairtranslateop" title="Permanent link">&para;</a></h3>
 <p><em>Re-express a symmetric-heap memref in another rank's address space</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>operation ::= `air.translate` $source `,` $from_rank `,` $to_rank `,` $heap_bases
-<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>              attr-dict `:` type($source) `,` type($heap_bases)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a>operation ::= `air.translate` $source `,` $from_rank `,` $to_rank `,` $heap_bases
+<a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a>              attr-dict `:` type($source) `,` type($heap_bases)
 </code></pre></div>
 <p>Produces a memref of the same type as <code>$source</code> whose underlying
 pointer references the corresponding allocation on <code>$to_rank</code>. The
 <code>$source</code> memref is assumed to live on <code>$from_rank</code>'s symmetric heap.
 The translation is the pointer rebase</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a>peer_va = bases[to_rank] + (source_ptr - bases[from_rank])
+<div class="highlight"><pre><span></span><code><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a>peer_va = bases[to_rank] + (source_ptr - bases[from_rank])
 </code></pre></div>
 <p>where <code>$heap_bases</code> is a 1-D memref of <code>index</code>-typed pointer values
 (per-rank symmetric-heap base addresses) obtained from the
@@ -3983,7 +4231,7 @@ is undefined.</p>
 <h3 id="airuniversealloc-xilinxairuniverseallocop"><code>air.universe.alloc</code> (xilinx::air::UniverseAllocOp)<a class="headerlink" href="#airuniversealloc-xilinxairuniverseallocop" title="Permanent link">&para;</a></h3>
 <p><em>Allocate a universe of devices</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a>operation ::= `air.universe.alloc` `(` $capacity `)` attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a>operation ::= `air.universe.alloc` `(` $capacity `)` attr-dict
 </code></pre></div>
 <p>Creates an <code>!air.universe</code> value representing a bounded pool of
 <code>capacity</code> devices or hosts. The universe value is consumed by
@@ -4025,7 +4273,7 @@ are scheduled.</p>
 <h3 id="airwait_all-xilinxairwaitallop"><code>air.wait_all</code> (xilinx::air::WaitAllOp)<a class="headerlink" href="#airwait_all-xilinxairwaitallop" title="Permanent link">&para;</a></h3>
 <p><em>Wait for all operator</em></p>
 <p>Syntax:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a>operation ::= `air.wait_all` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies) attr-dict
+<div class="highlight"><pre><span></span><code><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a>operation ::= `air.wait_all` custom&lt;AsyncDependencies&gt;(type($async_token), $async_dependencies) attr-dict
 </code></pre></div>
 <p>Wait for all async tokens before preceding.</p>
 <p>Interfaces: <code>air_AsyncOpInterface</code></p>
@@ -4070,6 +4318,9 @@ are scheduled.</p>
 <h3 id="streamtype">StreamType<a class="headerlink" href="#streamtype" title="Permanent link">&para;</a></h3>
 <p><em>Stream port of a core, the herd-side end of a core stream channel</em></p>
 <p>Syntax: <code>!air.stream</code></p>
+<h3 id="tokentype">TokenType<a class="headerlink" href="#tokentype" title="Permanent link">&para;</a></h3>
+<p><em>Counting token bound to a buffer, acquired and released by cores</em></p>
+<p>Syntax: <code>!air.token</code></p>
 <h3 id="universetype">UniverseType<a class="headerlink" href="#universetype" title="Permanent link">&para;</a></h3>
 <p><em>Bounded pool of devices or hosts that air.rank runs on</em></p>
 <p>Syntax: <code>!air.universe</code></p>
