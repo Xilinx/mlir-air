@@ -86,6 +86,10 @@ def air_StreamType : air_Type<"Stream", "stream"> {
   let summary = "Stream port of a core, the herd-side end of a core stream channel";
 }
 
+def air_TokenType : air_Type<"Token", "token"> {
+  let summary = "Counting token bound to a buffer, acquired and released by cores";
+}
+
 def air_AnyScalarOrTensor : TypeConstraint<Or<[AnySignlessInteger.predicate,
                                            AnyFloat.predicate,
                                            AnyTensor.predicate]>,
@@ -131,6 +135,10 @@ def air_AsyncToken : DialectType<
 def air_Stream : DialectType<
   air_Dialect, CPred<"llvm::isa<xilinx::air::StreamType>($_self)">, "core stream port type">,
              BuildableType<"xilinx::air::StreamType::get($_builder.getContext())">;
+
+def air_Token : DialectType<
+  air_Dialect, CPred<"llvm::isa<xilinx::air::TokenType>($_self)">, "counting token type">,
+             BuildableType<"xilinx::air::TokenType::get($_builder.getContext())">;
 
 def air_Universe : DialectType<
   air_Dialect, CPred<"llvm::isa<xilinx::air::UniverseType>($_self)">, "universe type">,

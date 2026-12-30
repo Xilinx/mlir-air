@@ -83,6 +83,19 @@ def build_host(out):
         )
 
 
+def host_threads():
+    """Row threads for the host C libraries' loops: HOST_THREADS, capped at the
+    CPUs this process may run on. hostops caps its own loops the same way
+    (omp_get_num_procs()), so the two libraries' OpenMP teams match. Teams of
+    different sizes in one process on fewer CPUs than threads leave libgomp's
+    spin-waiting threads competing with the working ones for the CPUs."""
+    if hasattr(os, "sched_getaffinity"):
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    return min(HOST_THREADS, cpus)
+
+
 def _rows(parts):
     return tuple(np.concatenate(a) for a in zip(*parts))
 
@@ -128,7 +141,7 @@ class Qwen35Prefill(Engine):
         self.q.gdn_chunk.argtypes = [_p, _i, _p, _i, _i] + [_p] * 9 + [_i]
         self.q.o_gate_tile.argtypes = [_p] + [_i] * 9 + [_p, _i, _p, _i]
         self.q.swiglu_tile.argtypes = [_p] + [_i] * 5 + [_p, _i]
-        self.nt = threads or HOST_THREADS
+        self.nt = threads or host_threads()
         cos, sin = np.asarray(cos, np.float32), np.asarray(sin, np.float32)
         self.cs = np.ascontiguousarray(cos[:, : ROT // 2])
         self.sn = np.ascontiguousarray(sin[:, : ROT // 2])
