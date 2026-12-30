@@ -6,7 +6,10 @@
 // all its rows, and it dequantizes only half of each K step: the other half
 // is its partner core's, read in place from the partner's shared L1 buffer.
 // gemm_bfp16.cc's K step at DIM_M = 16, its Q4_K dequant, and a native Q8_0
-// dequant. acc is groups [g][TN/8][2][8][8] f32.
+// dequant. acc is groups [g][TN/8][2][8][8] f32 (column block, row block),
+// as rs_mm64 writes it: the generated K step (bfp16_generated_asm/gen/g2.py
+// --m 16 --k 128 --n 64 --half 64 --cstride 128 --bsplit) linked into the
+// same object.
 // Built with -DDIM_M=16 -DDIM_N=64 -DDIM_K=128 -DGEMM_Q4K.
 
 #include "../../../../matrix_multiplication/bf16_in_fp32_out/sigmoid_aie2p.h"
@@ -14,6 +17,15 @@
 
 static_assert(DIM_M == 16 && DIM_N == 64 && DIM_K == 128, "16-row groups");
 constexpr int RS_GRP = DIM_M * DIM_N; // floats of one row group
+
+// C[16 x 64] (+)= A[16 x 128] B[128 x 64], bfp16 A and B in 72 B blocks
+// (A [k][row block], B [column pair][k][column block], columns 0 .. 31 in b,
+// 32 .. 63 in b2), C f32 at c + s * stride elements, acc's layout; first:
+// C = A B. rs_mm64_cast(s, d, n): d = bf16(s), n values, round to
+// nearest even.
+extern "C" void rs_mm64(const uint8_t *a, const uint8_t *b, float *c, int32_t s,
+                        int32_t stride, int32_t first, const uint8_t *b2);
+extern "C" void rs_mm64_cast(const float *s, bfloat16 *d, int32_t n);
 using RS_ACC32 = aie::accum<accfloat, 32>;
 
 // One Q4_K packet (32 columns by 128 k, 64 tiles). Not inlined: inlined into
@@ -94,42 +106,13 @@ void rs_dq(uint8_t *b0, uint8_t *b1, uint8_t *s, int32_t slot, int32_t q8) {
 void rs_take(uint8_t *s, uint8_t *d, int32_t slot) { rs_their[slot] = s; }
 
 // row group g + off += A B over the K step of slot `slot`: B's column pairs
-// 0, 1 are core h = 0's half, 2, 3 core h = 1's
+// 0, 1 (columns 0 .. 31) are core h = 0's half, 2, 3 core h = 1's
 void rs_mm(uint8_t *a, float *acc, int32_t g, int32_t off, int32_t h,
            int32_t slot) {
-  constexpr int KB = DIM_K / 8, MB = DIM_M / 8, NB = DIM_N / 8,
-                BB = 2 * 72 * KB;
   const uint8_t *lo = h ? rs_their[slot] : rs_own[slot];
   const uint8_t *hi = h ? rs_own[slot] : rs_their[slot];
   float *ag = acc + (g + off) * RS_GRP;
-  for (int z = 0; z < MB; z += 2)
-    for (int j = 0; j < NB; j += 2)
-      chess_prepare_for_pipelining {
-        float *c00 = ag + (j * MB + z) * 64, *c10 = c00 + 64;
-        float *c01 = c00 + MB * 64, *c11 = c01 + 64;
-        ACC C00, C01, C10, C11;
-        C00.from_vector(aie::load_v<64>(c00));
-        C01.from_vector(aie::load_v<64>(c01));
-        C10.from_vector(aie::load_v<64>(c10));
-        C11.from_vector(aie::load_v<64>(c11));
-        BS as((const bfp16ebs8 *)a);
-        const int p = j / 2;
-        BS bs((const bfp16ebs8 *)((p < 2 ? lo : hi) + (p % 2) * BB));
-#pragma clang loop unroll_count(4)
-        for (int k = 0; k < KB; k++) {
-          BV A0, A1, B0, B1;
-          as >> A0 >> A1;
-          bs >> B0 >> B1;
-          C00 = mma(C00, A0, B0);
-          C01 = mma(C01, A0, B1);
-          C10 = mma(C10, A1, B0);
-          C11 = mma(C11, A1, B1);
-        }
-        aie::store_v(c00, C00.template to_vector<float>());
-        aie::store_v(c01, C01.template to_vector<float>());
-        aie::store_v(c10, C10.template to_vector<float>());
-        aie::store_v(c11, C11.template to_vector<float>());
-      }
+  rs_mm64(a, lo, ag, 0, 0, 0, hi);
 }
 
 // an A tile of a round with no panel of this column: taken, not used
@@ -177,17 +160,12 @@ static void rs_glu(const float *acc, bfloat16 *out) {
 // row group g -> out: bf16, in acc's [TN/8][2][8][8] order; with glu, its
 // GLU as the down GEMM's A (rs_glu)
 void rs_cast(float *acc, bfloat16 *out, int32_t g, int32_t glu) {
-  ::aie::set_rounding(aie::rounding_mode::conv_even);
   const float *s = acc + g * RS_GRP;
   if (glu) {
+    ::aie::set_rounding(aie::rounding_mode::conv_even);
     rs_glu(s, out);
     return;
   }
-  for (int i = 0; i < RS_GRP; i += 32)
-    chess_prepare_for_pipelining {
-      RS_ACC32 v;
-      v.from_vector(aie::load_v<32>(s + i));
-      aie::store_v(out + i, v.template to_vector<bfloat16>());
-    }
+  rs_mm64_cast(s, out, RS_GRP);
 }
 }

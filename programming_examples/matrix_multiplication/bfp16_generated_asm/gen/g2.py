@@ -45,29 +45,38 @@ RES = {
 
 
 class Cfg2:
-    """problem shape in 8x8 blocks, and the element distance between the two C halves"""
+    """problem shape in 8x8 blocks, and the element distance between the two C halves; with bsplit, B's second half
+    of columns (n / 2 ..) comes from a second buffer (one row pair only)"""
 
-    def __init__(self, m, k, n, half):
+    def __init__(self, m, k, n, half, bsplit=False, cstride=64):
         assert (
             m % 16 == 0 and n % 16 == 0 and k % 8 == 0
         ), "m, n multiples of 16, k of 8"
         self.M8, self.K8, self.N8 = m // 8, k // 8, n // 8
         self.half = half
+        self.bsplit = bsplit
+        self.cs = cstride  # elements between C's column blocks (an 8x8 block is 64)
+        assert cstride % 64 == 0
+        assert not bsplit or (
+            m == 16 and n % 32 == 0
+        ), "bsplit: m 16, n a multiple of 32"
 
 
 class Lay2:
     """byte offsets of the A / B blocks and C element offsets; for the simulator, the A / B tile at each address and
     the C quarter (64 B) at each address, from the bases abase / bbase / cbase"""
 
-    def __init__(self, cfg, abase, bbase, cbase):
+    def __init__(self, cfg, abase, bbase, cbase, bbase2=None):
         self.cfg, self.K8 = cfg, cfg.K8
         self.a_tiles, self.b_tiles = {}, {}
         for mt in range(cfg.M8):
             for kt in range(cfg.K8):
                 self.a_tiles[abase + self.a_off(mt, kt)] = ("A", mt, kt)
+        h = cfg.N8 // 2 if cfg.bsplit else cfg.N8
         for nt in range(cfg.N8):
             for kt in range(cfg.K8):
-                self.b_tiles[bbase + self.b_off(nt, kt)] = ("B", nt, kt)
+                base, t = (bbase, nt) if nt < h else (bbase2 or 0, nt - h)
+                self.b_tiles[base + self.b_off(t, kt)] = ("B", nt, kt)
         self.c_chunks = {}
         for mt in range(cfg.M8):
             for nt in range(cfg.N8):
@@ -85,8 +94,8 @@ class Lay2:
         c = self.cfg
         return (
             (mt % 2) * c.half
-            + ((mt // 2) * (c.N8 // 2) + nt // 2) * 128
-            + (nt % 2) * 64
+            + ((mt // 2) * (c.N8 // 2) + nt // 2) * 2 * c.cs
+            + (nt % 2) * c.cs
         )
 
     def a_tile(self, addr):
@@ -261,9 +270,20 @@ class Gen2:
                 )
             self.ptr[p] = target
 
+    def nptr(self):
+        """one C pointer per n1 column block, m1 by immediate, when n1's distance does not fit an immediate (a C
+        quarter's vlda / vst offset is in [-512, 511]); else one per m1 half, n1 by immediate
+        """
+        return self.cfg.cs * ESZ + 192 > 511
+
     def c_ptrs(self, rp, cp, cset):
-        """byte offsets of the C pointer pair cset for block (rp, cp): one pointer per m1 half, n1 by immediate"""
+        """byte offsets of the C pointer pair cset for block (rp, cp)"""
         lay = self.lay
+        if self.nptr():
+            return {
+                cset[0]: lay.c_off(2 * rp, 2 * cp) * ESZ,
+                cset[1]: lay.c_off(2 * rp, 2 * cp + 1) * ESZ,
+            }
         return {
             cset[0]: lay.c_off(2 * rp, 2 * cp) * ESZ,
             cset[1]: lay.c_off(2 * rp + 1, 2 * cp) * ESZ,
@@ -305,7 +325,11 @@ class Gen2:
         for p, v in self.c_ptrs(rp, cp, cset).items():
             self.move(seg, p, v)
         P0, P1 = cset
-        caddr = lambda m1, n1: ((P0 if m1 == 0 else P1), n1 * 64 * ESZ)
+        if self.nptr():
+            assert cfg.half * ESZ + 192 <= 511, "neither C distance fits an immediate"
+            caddr = lambda m1, n1: ((P0 if n1 == 0 else P1), m1 * cfg.half * ESZ)
+        else:
+            caddr = lambda m1, n1: ((P0 if m1 == 0 else P1), n1 * cfg.cs * ESZ)
         chains = [(m1, n1) for n1 in range(2) for m1 in range(2)]
         acc = [(self.arot + c) % 5 for c in range(4)]
         self.arot += 4
@@ -316,7 +340,7 @@ class Gen2:
         # byte offsets of the (m1 0, n1 0) and (m1 1, n1 0) tiles
         X0 = self.lay.c_off(2 * rp, 2 * cp) * ESZ
         X1 = self.lay.c_off(2 * rp + 1, 2 * cp) * ESZ
-        xof = lambda m1, n1, i: (X0 if m1 == 0 else X1) + n1 * 64 * ESZ + 64 * i
+        xof = lambda m1, n1, i: (X0 if m1 == 0 else X1) + n1 * cfg.cs * ESZ + 64 * i
         # memory tokens mem<byte offset>: each C quarter's store comes after its load
         for c, m1, n1, i in self.qorder(chains, False):
             p, off = caddr(m1, n1)
@@ -392,6 +416,12 @@ class Gen2:
             assert self.level == 0
             seg.add(("mv",), "mov r25, #0", [], [("r25", 1), ("lf1", 1)])
             for cp in range(cfg.N8 // 2):
+                if cfg.bsplit and cp == cfg.N8 // 4:
+                    # the second B buffer (r5, from the 7th argument): restart the stream there
+                    assert self.level == 0
+                    seg.add(("st",), "movs p1, r5", [("r5", 0)], [("p1", 1)])
+                    self.ptr["p1"] = 0
+                    seg.add(("mv",), "mov r25, #0", [], [("r25", 1), ("lf1", 1)])
                 self.last_block = (
                     rp == rps[-1]
                     and cp == cfg.N8 // 2 - 1
@@ -541,9 +571,12 @@ def simulate_one(cfg, cols, strat, first):
             labels[l[:-1]] = len(prog)
             continue
         prog.append(l)
-    s = Sim(Lay2(cfg, AB, BB, CB))
+    BB2 = 0x30000
+    s = Sim(Lay2(cfg, AB, BB, CB, BB2))
     init = {"p0": AB, "p1": BB, "p2": CB}
-    errs = s.run(prog, labels, dict(init, r2=first))
+    errs = s.run(
+        prog, labels, dict(init, r2=first, **({"r5": BB2} if cfg.bsplit else {}))
+    )
     for r in ("p0", "p1", "p2"):
         if s.regs.get(r) != init[r]:
             errs.append("pointer %s not restored" % r)
@@ -553,13 +586,15 @@ def simulate_one(cfg, cols, strat, first):
     return s, errs
 
 
-def obj_text(lines, name="gemm_stripe"):
+def obj_text(lines, name="gemm_stripe", bsplit=False):
     """The kernel as a standalone assembler function (no inline asm: stock Peano assembles it to an object).
     Peano's AIE2P calling convention (llvm-aie AIE2PCallingConv.td CSR_AIE2P, and clang output of a probe):
     gemm_stripe(a, b, cbase, s, stripe, first): pointers in p0, p1, p2, i32 in r0..r2; r8..r15, p6, p7 and lr are
     callee-saved, vector registers are caller-saved; ret lr has 5 delay slots.
     The body expects p0 = A, p1 = B, p2 = C + s * stripe elements (the C pointer of this strip), r2 = first: 1 on
     the first K step of a C tile, whose VMACs then ignore the C they load (C = A B), else 0 (C += A B).
+    With bsplit, gemm_stripe(a, b, cbase, s, stripe, first, b2): b2 (the second half of B's columns) in p3, kept in
+    r5 for the body.
     """
     body = "\n".join(lines).replace("${:uid}", "0")
     reg = r"(?<![\w.])(r\d+|p\d)(?!\w)"
@@ -579,6 +614,9 @@ def obj_text(lines, name="gemm_stripe"):
         "\t.type " + name + ",@function",
         name + ":",
     ]
+    if bsplit:
+        assert "r5" not in ren.values() and "r5" not in csr, "r5 holds b2"
+        out += ["mov r5, p3"]
     if frame:
         out += ["paddxm [sp], #%d" % frame]
         out += ["st %s, [sp, #-%d]" % (r, frame - 4 * i) for i, r in enumerate(csr)]
@@ -685,6 +723,17 @@ def main():
     )
     ap.add_argument("--sim", action="store_true", help="simulate the chosen kernel")
     ap.add_argument(
+        "--cstride",
+        type=int,
+        default=64,
+        help="elements between C's column blocks within a row block (default 64: contiguous)",
+    )
+    ap.add_argument(
+        "--bsplit",
+        action="store_true",
+        help="B's second half of columns from a 7th argument (a second buffer); m 16",
+    )
+    ap.add_argument(
         "--name",
         default="gemm_stripe",
         help="symbol of the function (kernels for several tiles linked into one design need distinct names)",
@@ -696,7 +745,7 @@ def main():
         "assembler functions",
     )
     a = ap.parse_args()
-    cfg = Cfg2(a.m, a.k, a.n, a.half)
+    cfg = Cfg2(a.m, a.k, a.n, a.half, a.bsplit, a.cstride)
     # simulate strategies x row pairs per loop body, keep the fastest within the code budget
     best = None
     R = cfg.M8 // 2
@@ -732,7 +781,9 @@ def main():
             sys.exit(1)
     if a.obj_asm:
         with open(a.obj_asm, "w") as f:
-            f.write(obj_text(asm_lines(cfg, "${:uid}", a.cols, strat), a.name))
+            f.write(
+                obj_text(asm_lines(cfg, "${:uid}", a.cols, strat), a.name, a.bsplit)
+            )
             f.write(cast_text(a.name + "_cast"))
 
 

@@ -25,6 +25,8 @@ import importlib
 import json
 import os
 import shutil
+import subprocess
+import sys
 import types
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -215,7 +217,7 @@ def build_kernels(out, cfg):
                 "-c",
                 kern / "gemm_rs.cc",
                 "-o",
-                out / D.RS_OBJ,
+                out / "gemm_rs_c.o",
                 f"-DDIM_M={D.RS_TG}",
                 f"-DDIM_N={n}",
                 f"-DDIM_K={k}",
@@ -268,6 +270,37 @@ def build_kernels(out, cfg):
     )
     for j in jobs:
         run_compiler([str(x) for x in j], check=True)
+    if cfg.rs:
+        _rs_object(out, k)
+
+
+def _rs_object(out, k):
+    """gemm_rs.o: gemm_rs.cc's kernels and rs_mm64 / rs_mm64_cast, the
+    generated K step its rs_mm calls (a 16 x 64 C tile whose B halves are two
+    buffers, in the [column block][row block] order of the C put, by
+    bfp16_generated_asm's gen/g2.py --bsplit --cstride) and the C tile's cast,
+    in one relocatable object."""
+    gen = EX / "matrix_multiplication/bfp16_generated_asm/gen/g2.py"
+    s = out / "rs_mm64.s"
+    subprocess.run(
+        [sys.executable, str(gen), "--m", str(D.RS_TG), "--k", str(k), "--n",
+         str(D.TN), "--half", "64", "--cstride", "128", "--bsplit", "--max-bundles", "3000",
+         "--name", "rs_mm64", "--obj-asm", str(s)],
+        check=True, stdout=subprocess.DEVNULL,
+    )  # fmt: skip
+    bin_ = Path(os.environ["PEANO_INSTALL_DIR"]) / "bin"
+    # not run_compiler: its cache keys a compile by the preprocessed source, and
+    # clang does not preprocess a .s (assembled from scratch, it takes no time)
+    subprocess.run(
+        [str(bin_ / "clang"), "--target=aie2p-none-unknown-elf", "-c", str(s),
+         "-o", str(out / "rs_mm64.o")],
+        check=True,
+    )  # fmt: skip
+    subprocess.run(
+        [str(bin_ / "ld.lld"), "-r", str(out / "gemm_rs_c.o"),
+         str(out / "rs_mm64.o"), "-o", str(out / D.RS_OBJ)],
+        check=True,
+    )  # fmt: skip
 
 
 def _compile(args):
