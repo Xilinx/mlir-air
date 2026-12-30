@@ -9,7 +9,7 @@ acceptance and manages the committed KV positions.
 Each round is B8: the last committed token and seven draft candidates, checked
 by the target in one pass.
 
-## Get started
+## Run
 
 Use the normal MLIR-AIR environment, including XRT, MLIR-AIE, Peano and LLVM,
 and source `utils/env_setup.sh` as for the other `llms` examples. The drafter
@@ -32,7 +32,7 @@ cached. Host matrix products run with four threads by default
 (`OMP_NUM_THREADS`): more threads compete with the NPU's weight stream for
 memory bandwidth.
 
-## Models and caches
+### Models and caches
 
 | Resource | Revision |
 |---|---|
@@ -58,10 +58,22 @@ After seeding, use `HF_HUB_OFFLINE=1` and `OFFLINE=1`. The packed drafter's
 file name carries a hash of its packing code and checkpoint revisions, so a
 change packs a new one.
 
-## Verification and benchmarks
+## Verification
 
 ```sh
 make verify             # Target, long-context, attention, loop and top-5 model checks
+```
+
+There is no BF16 checkpoint of this model, so the model check compares the
+NPU's tokens with a float32 forward of the target package's own weights
+(`reference_b8.py`) rather than with Hugging Face. See
+[validation](docs/validation.md) for each check and its gate.
+
+## Performance
+
+This model is not on the nightly page. To measure locally:
+
+```sh
 make profile            # Short fixed prompt; NPU prefill + DFlash decode
 make compile-baseline   # llms/gemma4_e4b_q4nx's single-token decoder, 4096 positions
 make full20             # Nightly cohort: four prompts from each of five datasets
@@ -69,7 +81,18 @@ make full80             # Optional: sixteen prompts from each dataset
 make benchmark          # DFlash-only Full80
 ```
 
-## Two requests at once
+The benchmark studies use the shared fixed cohort and timing of the other
+DFlash examples (see [qwen3_8b](../qwen3_8b/README.md)): greedy,
+thinking-disabled decoding, a 2048-token cap, EOS stopping and one pass per
+engine, both engines on identical saved prefill states. The B1 baseline is
+`llms/gemma4_e4b_q4nx`'s single-token decoder with this model's weights.
+
+## Design
+
+Read [the mapping](docs/mapping.md) for the target graph, the drafter and the
+host side.
+
+### Two requests at once
 
 The target's `Config` says how many requests (independent conversations, each
 with its own KV cache and position) a dispatch serves and how many consecutive
@@ -87,17 +110,3 @@ make verify-requests   # each step's logits against each request's float32 forwa
 
 `GemmaTarget.step(tokens, positions, active)` drives it. See
 [the mapping](docs/mapping.md#two-requests-at-once).
-
-There is no BF16 checkpoint of this model, so the model check compares the
-NPU's tokens with a float32 forward of the target package's own weights
-(`reference_b8.py`) rather than with Hugging Face. See
-[validation](docs/validation.md) for each check and its gate.
-
-The benchmark studies use the shared fixed cohort and timing of the other
-DFlash examples (see [qwen3_8b](../qwen3_8b/README.md)): greedy,
-thinking-disabled decoding, a 2048-token cap, EOS stopping and one pass per
-engine, both engines on identical saved prefill states. The B1 baseline is
-`llms/gemma4_e4b_q4nx`'s single-token decoder with this model's weights.
-
-Read [the mapping](docs/mapping.md) for the target graph, the drafter and the
-host side.

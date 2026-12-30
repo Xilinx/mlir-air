@@ -211,3 +211,337 @@ module {
     return
   }
 }
+
+// -----
+
+// A host chain of more BDs than a memtile holds active at once (24): the fills
+// of one layer, a held pair then 24 streamed ones, 26 BDs. The memtile's send
+// chain (2 BDs) stays whole; the fills are cut into segments of what it leaves
+// (22 BDs), each a task of its own (index, count, runs per dispatch, chain)
+// that the host runs one after another.
+
+// CHECK-LABEL: aie.device(npu2) @seg_segments
+// CHECK: aie.runtime_sequence @__air_issue_templates()
+// CHECK: aiex.dma_configure_task(%{{.*}}, MM2S, 0) {
+// CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
+// CHECK-COUNT-22: aie.dma_bd
+// CHECK: air.host_chain_segment = array<i64: 0, 2, 1, [[G:[0-9]+]]>
+// CHECK: aiex.dma_configure_task(%{{.*}}, S2MM, 0) {
+// CHECK-COUNT-4: aie.dma_bd
+// CHECK-NOT: aie.dma_bd
+// CHECK: air.host_chain_segment = array<i64: 1, 2, 1, [[G]]>
+module {
+  air.channel @SegIn []
+  air.channel @SegMid []
+  air.channel @SegOut []
+  func.func @segments(%arg0: memref<106496xi8>, %arg1: memref<122880xi8>, %arg2: i32) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg3, %arg4) in (%arg5=%c1, %arg6=%c1) args(%arg7=%arg0, %arg8=%arg1, %arg9=%arg2) : memref<106496xi8>, memref<122880xi8>, i32 attributes {id = 1 : i32} {
+      %1 = air.channel.put async  @SegIn[] (%arg7[] [] []) {id = 1 : i32} : (memref<106496xi8>)
+      %2 = air.channel.get async  @SegOut[] (%arg8[] [] []) {id = 2 : i32} : (memref<122880xi8>)
+      %3 = air.segment @seg_segments async  args(%arg10=%arg9) : i32 attributes {id = 2 : i32, x_loc = 0 : i64, x_size = 8 : i64, y_loc = 2 : i64, y_size = 6 : i64} {
+        %c1_0 = arith.constant 1 : index
+        %async_token, %results = air.execute -> (memref<4x1024xi8, 1 : i32>) {
+          %alloc = memref.alloc() : memref<4x1024xi8, 1 : i32>
+          air.execute_terminator %alloc : memref<4x1024xi8, 1 : i32>
+        }
+        %async_token_1, %results_2 = air.execute -> (memref<4x1024xi8, 1 : i32>) {
+          %alloc = memref.alloc() : memref<4x1024xi8, 1 : i32>
+          air.execute_terminator %alloc : memref<4x1024xi8, 1 : i32>
+        }
+        %4 = arith.index_cast %arg10 : i32 to index
+        air.channel.issue  @SegIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 3 : i64}
+        air.channel.issue  @SegIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 4 : i64}
+        air.channel.issue  @SegMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 5 : i64}
+        air.channel.issue  @SegMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 6 : i64}
+        air.channel.issue  @SegIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 7 : i64}
+        air.channel.issue  @SegMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 8 : i64}
+        air.channel.issue  @SegIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 9 : i64}
+        air.channel.issue  @SegMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 10 : i64}
+        %5 = air.channel.get async [%async_token, %async_token_1]  @SegIn[] (%results[] [] []) {air.host_chain = 3 : i64, id = 3 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %6 = air.channel.get async [%5]  @SegIn[] (%results_2[] [] []) {air.host_chain = 4 : i64, id = 4 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %7 = air.channel.put async [%6]  @SegMid[] (%results[] [] []) {air.host_chain = 5 : i64, id = 5 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %8 = air.channel.put async [%7]  @SegMid[] (%results_2[] [] []) {air.host_chain = 6 : i64, id = 6 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %9 = air.channel.put async [%8]  @SegMid[] (%results[] [] []) {air.host_chain = 5 : i64, id = 7 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %10 = air.channel.put async [%9]  @SegMid[] (%results_2[] [] []) {air.host_chain = 6 : i64, id = 8 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %11 = air.channel.put async [%8, %10]  @SegMid[] (%results[] [] []) {air.host_chain = 5 : i64, id = 9 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %12 = air.channel.put async [%11]  @SegMid[] (%results_2[] [] []) {air.host_chain = 6 : i64, id = 10 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %13 = air.channel.get async [%6, %12]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 11 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %14 = air.channel.put async [%12, %13]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 12 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %15 = air.channel.get async [%13]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 13 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %16 = air.channel.put async [%14, %15]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 14 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %17 = air.channel.get async [%15, %16]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 15 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %18 = air.channel.put async [%16, %17]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 16 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %19 = air.channel.get async [%17]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 17 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %20 = air.channel.put async [%18, %19]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 18 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %21 = air.channel.get async [%16, %19, %20]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 19 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %22 = air.channel.put async [%20, %21]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 20 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %23 = air.channel.get async [%21]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 21 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %24 = air.channel.put async [%22, %23]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 22 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %25 = air.channel.get async [%16, %20, %23, %24]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 23 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %26 = air.channel.put async [%24, %25]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 24 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %27 = air.channel.get async [%25]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 25 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %28 = air.channel.put async [%26, %27]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 26 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %29 = air.channel.get async [%27, %28]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 27 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %30 = air.channel.put async [%28, %29]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 28 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %31 = air.channel.get async [%29]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 29 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %32 = air.channel.put async [%30, %31]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 30 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %33 = air.channel.get async [%28, %31, %32]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 31 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %34 = air.channel.put async [%32, %33]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 32 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %35 = air.channel.get async [%33]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 33 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %36 = air.channel.put async [%34, %35]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 34 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %37 = air.channel.get async [%16, %20, %24, %28, %32, %35, %36]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 35 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %38 = air.channel.put async [%36, %37]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 36 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %39 = air.channel.get async [%37]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 37 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %40 = air.channel.put async [%38, %39]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 38 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %41 = air.channel.get async [%39, %40]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 39 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %42 = air.channel.put async [%40, %41]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 40 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %43 = air.channel.get async [%41]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 41 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %44 = air.channel.put async [%42, %43]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 42 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %45 = air.channel.get async [%40, %43, %44]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 43 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %46 = air.channel.put async [%44, %45]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 44 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %47 = air.channel.get async [%45]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 45 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %48 = air.channel.put async [%46, %47]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 46 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %49 = air.channel.get async [%16, %20, %24, %28, %32, %36, %40, %44, %47, %48]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 47 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %50 = air.channel.put async [%48, %49]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 48 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %51 = air.channel.get async [%49]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 49 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %52 = air.channel.put async [%50, %51]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 50 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %53 = air.channel.get async [%51, %52]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 51 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %54 = air.channel.put async [%52, %53]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 52 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %55 = air.channel.get async [%53]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 53 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %56 = air.channel.put async [%54, %55]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 54 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %57 = air.channel.get async [%52, %55, %56]  @SegIn[] (%results[] [] []) {air.host_chain = 7 : i64, id = 55 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %58 = air.channel.put async [%56, %57]  @SegMid[] (%results[] [] []) {air.host_chain = 8 : i64, id = 56 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %59 = air.channel.get async [%57]  @SegIn[] (%results_2[] [] []) {air.host_chain = 9 : i64, id = 57 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %60 = air.channel.put async [%58, %59]  @SegMid[] (%results_2[] [] []) {air.host_chain = 10 : i64, id = 58 : i32} : (memref<4x1024xi8, 1 : i32>)
+        %async_token_3 = air.execute [%60, %52, %56, %24, %16, %20, %36, %28, %32, %48, %40, %44] {
+          memref.dealloc %results_2 : memref<4x1024xi8, 1 : i32>
+        }
+        %async_token_4 = air.execute [%58, %50, %54, %22, %14, %18, %34, %26, %30, %46, %38, %42] {
+          memref.dealloc %results : memref<4x1024xi8, 1 : i32>
+        }
+        %61 = air.herd @h async  tile (%arg11, %arg12) in (%arg13=%c1_0, %arg14=%c1_0) attributes {id = 3 : i32, x_loc = 0 : i64, y_loc = 2 : i64} {
+          %c2 = arith.constant 2 : index
+          %c32 = arith.constant 32 : index
+          %c1024 = arith.constant 1024 : index
+          %c0_i8 = arith.constant 0 : i8
+          %c0 = arith.constant 0 : index
+          %c120 = arith.constant 120 : index
+          %async_token_5, %results_6 = air.execute -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %async_token_7, %results_8 = air.execute [%async_token_5] -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %async_token_9, %results_10 = air.execute [%async_token_7] -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %async_token_11, %results_12 = air.execute [%async_token_7] -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %62 = air.wait_all async [%async_token_9, %async_token_11]
+          %63 = air.wait_all async [%async_token_9, %async_token_11]
+          %64:4 = scf.for %arg15 = %c0 to %c120 step %c2 iter_args(%arg16 = %63, %arg17 = %async_token_11, %arg18 = %62, %arg19 = %62) -> (!air.async.token, !air.async.token, !air.async.token, !air.async.token) {
+            %65 = air.channel.get async [%arg16, %arg19]  @SegMid[] (%results_10[] [] []) {id = 59 : i32} : (memref<1024xi8, 2 : i32>)
+            %66 = air.wait_all async [%65, %arg18]
+            %67 = scf.for %arg20 = %c0 to %c1024 step %c32 iter_args(%arg21 = %66) -> (!air.async.token) {
+              %async_token_17, %results_18 = air.execute [%arg21] -> (vector<32xi8>) {
+                %73 = vector.transfer_read %results_10[%arg20], %c0_i8 {in_bounds = [true]} : memref<1024xi8, 2 : i32>, vector<32xi8>
+                air.execute_terminator %73 : vector<32xi8>
+              }
+              %async_token_19 = air.execute [%async_token_17] {
+                vector.transfer_write %results_18, %results_12[%arg20] {in_bounds = [true]} : vector<32xi8>, memref<1024xi8, 2 : i32>
+              }
+              scf.yield %async_token_19 : !air.async.token
+            }
+            %68 = air.channel.put async [%arg18, %67]  @SegOut[] (%results_12[] [] []) {id = 60 : i32} : (memref<1024xi8, 2 : i32>)
+            %69 = air.channel.get async [%arg18, %arg17, %65]  @SegMid[] (%results_8[] [] []) {id = 61 : i32} : (memref<1024xi8, 2 : i32>)
+            %70 = air.wait_all async [%arg19, %69, %arg16]
+            %71 = scf.for %arg20 = %c0 to %c1024 step %c32 iter_args(%arg21 = %70) -> (!air.async.token) {
+              %async_token_17, %results_18 = air.execute [%arg21] -> (vector<32xi8>) {
+                %73 = vector.transfer_read %results_8[%arg20], %c0_i8 {in_bounds = [true]} : memref<1024xi8, 2 : i32>, vector<32xi8>
+                air.execute_terminator %73 : vector<32xi8>
+              }
+              %async_token_19 = air.execute [%async_token_17] {
+                vector.transfer_write %results_18, %results_6[%arg20] {in_bounds = [true]} : vector<32xi8>, memref<1024xi8, 2 : i32>
+              }
+              scf.yield %async_token_19 : !air.async.token
+            }
+            %72 = air.channel.put async [%68, %71]  @SegOut[] (%results_6[] [] []) {id = 62 : i32} : (memref<1024xi8, 2 : i32>)
+            scf.yield %68, %72, %72, %69 : !air.async.token, !air.async.token, !air.async.token, !air.async.token
+          }
+          %async_token_13 = air.execute [%64#1] {
+            memref.dealloc %results_10 : memref<1024xi8, 2 : i32>
+          }
+          %async_token_14 = air.execute [%64#1] {
+            memref.dealloc %results_12 : memref<1024xi8, 2 : i32>
+          }
+          %async_token_15 = air.execute [%64#1] {
+            memref.dealloc %results_8 : memref<1024xi8, 2 : i32>
+          }
+          %async_token_16 = air.execute [%64#1] {
+            memref.dealloc %results_6 : memref<1024xi8, 2 : i32>
+          }
+        }
+        air.wait_all [%async_token_3, %async_token_4, %61]  {air.segment_end}
+      }
+    }
+    return
+  }
+}
+
+// -----
+
+// A send chain of 2 BDs that runs 768 times per dispatch, more than one push
+// repeats a task (256): it holds 3 copies of its BDs and runs 256 times, one
+// push.
+
+// CHECK-LABEL: aie.device(npu2) @seg_copies
+// CHECK: aie.runtime_sequence @__air_issue_templates()
+// CHECK: aiex.dma_configure_task(%{{.*}}, MM2S, 0) {
+// CHECK-COUNT-6: aie.dma_bd
+// CHECK-NEXT: aie.use_lock
+// CHECK-NEXT: aie.end
+// CHECK: repeat_count = 255 : i32
+module {
+  air.channel @CopyIn []
+  air.channel @CopyMid []
+  air.channel @CopyOut []
+  func.func @copies(%arg0: memref<163840xi8>, %arg1: memref<2097152xi8>, %arg2: i32) {
+    %c1 = arith.constant 1 : index
+    %0 = air.launch async (%arg3, %arg4) in (%arg5=%c1, %arg6=%c1) args(%arg7=%arg0, %arg8=%arg1, %arg9=%arg2) : memref<163840xi8>, memref<2097152xi8>, i32 attributes {id = 1 : i32} {
+      %1 = air.channel.put async  @CopyIn[] (%arg7[] [] []) {id = 1 : i32} : (memref<163840xi8>)
+      %2 = air.channel.get async  @CopyOut[] (%arg8[] [] []) {id = 2 : i32} : (memref<2097152xi8>)
+      %3 = air.segment @seg_copies async  args(%arg10=%arg9) : i32 attributes {id = 2 : i32, x_loc = 0 : i64, x_size = 8 : i64, y_loc = 2 : i64, y_size = 6 : i64} {
+        %c60 = arith.constant 60 : index
+        %c1_0 = arith.constant 1 : index
+        %c4 = arith.constant 12 : index
+        %c0 = arith.constant 0 : index
+        %4 = arith.index_cast %arg10 : i32 to index
+        %5 = air.wait_all async
+        air.channel.issue  @CopyIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 3 : i64}
+        air.channel.issue  @CopyIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 4 : i64}
+        air.channel.issue  @CopyMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 5 : i64}
+        air.channel.issue  @CopyMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 6 : i64}
+        air.channel.issue  @CopyIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 7 : i64}
+        air.channel.issue  @CopyMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 8 : i64}
+        air.channel.issue  @CopyIn[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 9 : i64}
+        air.channel.issue  @CopyMid[] length(%4) {air.host_chain, air.length_bound = 4 : i64, issue_id = 10 : i64}
+        %6 = scf.for %arg11 = %c0 to %c4 step %c1_0 iter_args(%arg12 = %5) -> (!air.async.token) {
+          %async_token, %results = air.execute -> (memref<4x1024xi8, 1 : i32>) {
+            %alloc = memref.alloc() : memref<4x1024xi8, 1 : i32>
+            air.execute_terminator %alloc : memref<4x1024xi8, 1 : i32>
+          }
+          %async_token_1, %results_2 = air.execute -> (memref<4x1024xi8, 1 : i32>) {
+            %alloc = memref.alloc() : memref<4x1024xi8, 1 : i32>
+            air.execute_terminator %alloc : memref<4x1024xi8, 1 : i32>
+          }
+          %8 = air.channel.get async [%async_token_1, %arg12]  @CopyIn[] (%results_2[] [] []) {air.host_chain = 3 : i64, id = 3 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %9 = air.channel.get async [%async_token, %8]  @CopyIn[] (%results[] [] []) {air.host_chain = 4 : i64, id = 4 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %10 = air.wait_all async [%async_token_1, %9]
+          %11 = scf.for %arg13 = %c0 to %c60 step %c1_0 iter_args(%arg14 = %10) -> (!air.async.token) {
+            %28 = air.channel.put async [%arg14]  @CopyMid[] (%results_2[] [] []) {air.host_chain = 5 : i64, id = 5 : i32} : (memref<4x1024xi8, 1 : i32>)
+            %29 = air.channel.put async [%28]  @CopyMid[] (%results[] [] []) {air.host_chain = 6 : i64, id = 6 : i32} : (memref<4x1024xi8, 1 : i32>)
+            scf.yield %29 : !air.async.token
+          }
+          %12 = air.channel.get async [%async_token, %async_token_1, %9, %11]  @CopyIn[] (%results_2[] [] []) {air.host_chain = 7 : i64, id = 7 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %13 = air.channel.put async [%11, %12]  @CopyMid[] (%results_2[] [] []) {air.host_chain = 8 : i64, id = 8 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %14 = air.channel.get async [%12]  @CopyIn[] (%results[] [] []) {air.host_chain = 9 : i64, id = 9 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %15 = air.channel.put async [%async_token, %async_token_1, %11, %13, %14]  @CopyMid[] (%results[] [] []) {air.host_chain = 10 : i64, id = 10 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %16 = air.channel.get async [%14, %15]  @CopyIn[] (%results_2[] [] []) {air.host_chain = 7 : i64, id = 11 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %17 = air.channel.put async [%15, %16]  @CopyMid[] (%results_2[] [] []) {air.host_chain = 8 : i64, id = 12 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %18 = air.channel.get async [%16]  @CopyIn[] (%results[] [] []) {air.host_chain = 9 : i64, id = 13 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %19 = air.channel.put async [%15, %17, %18]  @CopyMid[] (%results[] [] []) {air.host_chain = 10 : i64, id = 14 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %20 = air.channel.get async [%18, %19]  @CopyIn[] (%results_2[] [] []) {air.host_chain = 7 : i64, id = 15 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %21 = air.channel.put async [%19, %20]  @CopyMid[] (%results_2[] [] []) {air.host_chain = 8 : i64, id = 16 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %22 = air.channel.get async [%20]  @CopyIn[] (%results[] [] []) {air.host_chain = 9 : i64, id = 17 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %23 = air.channel.put async [%19, %21, %22]  @CopyMid[] (%results[] [] []) {air.host_chain = 10 : i64, id = 18 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %24 = air.channel.get async [%22, %23]  @CopyIn[] (%results_2[] [] []) {air.host_chain = 7 : i64, id = 19 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %25 = air.channel.put async [%23, %24]  @CopyMid[] (%results_2[] [] []) {air.host_chain = 8 : i64, id = 20 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %26 = air.channel.get async [%24]  @CopyIn[] (%results[] [] []) {air.host_chain = 9 : i64, id = 21 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %27 = air.channel.put async [%23, %25, %26]  @CopyMid[] (%results[] [] []) {air.host_chain = 10 : i64, id = 22 : i32} : (memref<4x1024xi8, 1 : i32>)
+          %async_token_3 = air.execute [%25, %21, %17, %13, %8, %11] {
+            memref.dealloc %results_2 : memref<4x1024xi8, 1 : i32>
+          }
+          %async_token_4 = air.execute [%9, %27] {
+            memref.dealloc %results : memref<4x1024xi8, 1 : i32>
+          }
+          scf.yield %27 : !air.async.token
+        }
+        %7 = air.herd @h async  tile (%arg11, %arg12) in (%arg13=%c1_0, %arg14=%c1_0) attributes {id = 3 : i32, x_loc = 0 : i64, y_loc = 2 : i64} {
+          %c2 = arith.constant 2 : index
+          %c32 = arith.constant 32 : index
+          %c1024 = arith.constant 1024 : index
+          %c0_i8 = arith.constant 0 : i8
+          %c0_1 = arith.constant 0 : index
+          %c2048 = arith.constant 2048 : index
+          %async_token, %results = air.execute -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %async_token_2, %results_3 = air.execute [%async_token] -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %async_token_4, %results_5 = air.execute [%async_token_2] -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %async_token_6, %results_7 = air.execute [%async_token_2] -> (memref<1024xi8, 2 : i32>) {
+            %alloc = memref.alloc() : memref<1024xi8, 2 : i32>
+            air.execute_terminator %alloc : memref<1024xi8, 2 : i32>
+          }
+          %8 = air.wait_all async [%async_token_4, %async_token_6]
+          %9 = air.wait_all async [%async_token_4, %async_token_6]
+          %10:4 = scf.for %arg15 = %c0_1 to %c2048 step %c2 iter_args(%arg16 = %9, %arg17 = %async_token_6, %arg18 = %8, %arg19 = %8) -> (!air.async.token, !air.async.token, !air.async.token, !air.async.token) {
+            %11 = air.channel.get async [%arg16, %arg19]  @CopyMid[] (%results_5[] [] []) {id = 23 : i32} : (memref<1024xi8, 2 : i32>)
+            %12 = air.wait_all async [%11, %arg18]
+            %13 = scf.for %arg20 = %c0_1 to %c1024 step %c32 iter_args(%arg21 = %12) -> (!air.async.token) {
+              %async_token_12, %results_13 = air.execute [%arg21] -> (vector<32xi8>) {
+                %19 = vector.transfer_read %results_5[%arg20], %c0_i8 {in_bounds = [true]} : memref<1024xi8, 2 : i32>, vector<32xi8>
+                air.execute_terminator %19 : vector<32xi8>
+              }
+              %async_token_14 = air.execute [%async_token_12] {
+                vector.transfer_write %results_13, %results_7[%arg20] {in_bounds = [true]} : vector<32xi8>, memref<1024xi8, 2 : i32>
+              }
+              scf.yield %async_token_14 : !air.async.token
+            }
+            %14 = air.channel.put async [%arg18, %13]  @CopyOut[] (%results_7[] [] []) {id = 24 : i32} : (memref<1024xi8, 2 : i32>)
+            %15 = air.channel.get async [%arg18, %arg17, %11]  @CopyMid[] (%results_3[] [] []) {id = 25 : i32} : (memref<1024xi8, 2 : i32>)
+            %16 = air.wait_all async [%arg19, %15, %arg16]
+            %17 = scf.for %arg20 = %c0_1 to %c1024 step %c32 iter_args(%arg21 = %16) -> (!air.async.token) {
+              %async_token_12, %results_13 = air.execute [%arg21] -> (vector<32xi8>) {
+                %19 = vector.transfer_read %results_3[%arg20], %c0_i8 {in_bounds = [true]} : memref<1024xi8, 2 : i32>, vector<32xi8>
+                air.execute_terminator %19 : vector<32xi8>
+              }
+              %async_token_14 = air.execute [%async_token_12] {
+                vector.transfer_write %results_13, %results[%arg20] {in_bounds = [true]} : vector<32xi8>, memref<1024xi8, 2 : i32>
+              }
+              scf.yield %async_token_14 : !air.async.token
+            }
+            %18 = air.channel.put async [%14, %17]  @CopyOut[] (%results[] [] []) {id = 26 : i32} : (memref<1024xi8, 2 : i32>)
+            scf.yield %14, %18, %18, %15 : !air.async.token, !air.async.token, !air.async.token, !air.async.token
+          }
+          %async_token_8 = air.execute [%10#1] {
+            memref.dealloc %results_5 : memref<1024xi8, 2 : i32>
+          }
+          %async_token_9 = air.execute [%10#1] {
+            memref.dealloc %results_7 : memref<1024xi8, 2 : i32>
+          }
+          %async_token_10 = air.execute [%10#1] {
+            memref.dealloc %results_3 : memref<1024xi8, 2 : i32>
+          }
+          %async_token_11 = air.execute [%10#1] {
+            memref.dealloc %results : memref<1024xi8, 2 : i32>
+          }
+        }
+        air.wait_all [%6, %7]  {air.segment_end}
+      }
+    }
+    return
+  }
+}

@@ -7,24 +7,9 @@ infrastructure (`../shared/`, `../verify/`) and the `../llama32_1b/` reference
 exemplar — pure Llama (no QK-norm, no bias), so the prefill builders are reused
 config-driven; only dims, head_dim, layer count, and eps differ.
 
-## Performance
+## Run
 
-Measured on NPU2 (AIE2P), `make profile N_TOKENS=32`, 2026-06-28.
-
-| Phase | Measured | Notes |
-|-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **~0.53 s** (`make profile-prefill`) | each layer one bfp16 kernel: RMSNorm + QKV + RoPE, flash attention (head_dim 128), O + FFN |
-| Decode / TPOT (steady-state) | **4.7 tok/s** | 28 layers; full decode O+FFN now on NPU |
-
-## Model Config
-
-28 layers, emb_dim=3072, n_heads=24, head_dim=128, n_kv_heads=8 (GQA group=3),
-q_dim=3072 (square O), kv_dim=1024, hidden_dim=8192, vocab_size=128256, BF16,
-rope_theta=500000, eps=1e-5, tied embeddings (lm_head = embed_tokens).
-Pure Llama: **no QK-norm, no bias** (unlike the Qwen forks). Note rope_theta and
-eps follow Llama defaults (5e5 / 1e-5), not Qwen's (1e6 / 1e-6).
-
-## Prerequisites
+### Prerequisites
 
 1. **MLIR-AIR base environment** — AMD NPU2 hardware, Peano compiler, the
    project's standard env: `source utils/env_setup.sh ...`
@@ -45,7 +30,7 @@ eps follow Llama defaults (5e5 / 1e-5), not Qwen's (1e6 / 1e-6).
    - Weights (~6 GB per model) are auto-downloaded on first `make run` and cached
      under `~/.cache/huggingface/hub/`.
 
-## Quick Start
+### Commands
 
 ```bash
 # One-time: compile all kernels (cached to disk)
@@ -75,9 +60,30 @@ make diagnosis
 
 `make verify` is the PASS/FAIL gate: it greedily decodes 32 tokens on the NPU
 and on HF transformers (bf16) for each prompt and checks that every NPU token is
-in HF's top-5 set at that position. Current status: **PASS, exit 0, 2/2 prompts**.
+in HF's top-5 set at that position.
 
-## Key Files
+## Performance
+
+This model is not on the nightly page. To measure locally, `make
+profile-prefill` times a warm prefill and `make profile-decode` times decode
+at each `CONTEXTS` depth; `make profile` prints a per-kernel breakdown of one
+run.
+
+## Model config
+
+28 layers, emb_dim=3072, n_heads=24, head_dim=128, n_kv_heads=8 (GQA group=3),
+q_dim=3072 (square O), kv_dim=1024, hidden_dim=8192, vocab_size=128256, BF16,
+rope_theta=500000, eps=1e-5, tied embeddings (lm_head = embed_tokens).
+Pure Llama: **no QK-norm, no bias** (unlike the Qwen forks). rope_theta and eps
+follow Llama defaults (5e5 / 1e-5), not Qwen's (1e6 / 1e-6).
+
+## Design
+
+Prefill runs each layer as one bfp16 kernel: RMSNorm + QKV + RoPE, flash
+attention (head_dim 128), O + FFN. Decode runs the O projection and the FFN on
+the NPU. [ARCHITECTURE.md](ARCHITECTURE.md) has the per-layer kernel sequence.
+
+### Key files
 
 | File | Purpose |
 |------|---------|

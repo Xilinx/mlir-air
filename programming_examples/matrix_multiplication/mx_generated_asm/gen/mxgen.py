@@ -18,6 +18,14 @@ gemm_mx_s0 ... gemm_mx_s<S-1>, each taking the segment's half-chunks of A and B'
 accumulators, the last writes C, and the accumulators keep their values in between. --load-b also writes
 gemm_mx_load_b (gemm_mx_load_b_s<s> per segment), which copies B's panel out of A's input buffers.
 
+With --kpass (MXINT8, --seg, --prefetch; ../gemm.py's K passes) a segment function takes (a0, b, c, a1, skip,
+restart): B's next chunk at b + skip, and B restarts at b + restart after the call that ends a block. Besides the
+segment functions it writes gemm_mx_s0a (starts from the accumulators instead of zeroing them), gemm_mx_s<S-1>x
+(writes the block as MXINT8 partial sums, 64 rows of 8 x (exponent, 8 int8), instead of bf16), gemm_mx_s0[a]l[x]
+(a pass of one segment), gemm_mx_inj (the accumulators = a block of partial sums times the identity matrix that B's
+buffer holds in front of the panel), gemm_mx_s0i (gemm_mx_inj and gemm_mx_s0a in one call) and gemm_mx_prime_o
+(stages the chunk at b + offset). --glu-fuse adds gemm_mx_s<s>[a]e (see glu_rows).
+
 Schedule: a C block (64 rows x 64 columns) lives in the 64 accumulators for all of K, its rows alternating between
 the dma and dmb banks. Each K chunk is 64 MMACs (one per row) against the 64 x 64 matrix in mxi_zb (mxf_zb); while
 they run, the next chunk's B is popped into the staging register and A's next row pairs into the two y registers,
@@ -37,6 +45,7 @@ Every schedule is checked before it is written out: each register read must see 
 
 import argparse
 import collections
+import re
 
 POP_Y = 6  # vlda.pop into a y register: result cycle
 POP_Z = 7  # vldb.pop into a staging row: result cycle
@@ -48,6 +57,7 @@ ST_R = 1  # vst.conv: accumulator read
 # mmac configuration: accumulate / zero the accumulator first (MXINT8: signed x and y, 8x8 mode)
 CONF = {"mxi": (776, 777), "mxf": (0, 1)}
 ROW_BYTES = 128  # a bf16 C row of 64
+EBS = 0  # crF2BConvEBS of an MX output: 0 = one exponent per 8 values (2: per 32, written once per 8)
 CHUNK_BYTES = 32 * 132  # one K chunk of A (64 rows) or of B (64 columns)
 BIG = 10**9
 
@@ -106,14 +116,31 @@ class Prog:
         return errs
 
 
-def generate(fmt, mt, nk, nt, prefetch, split, first=True, last=True):
+def generate(
+    fmt,
+    mt,
+    nk,
+    nt,
+    prefetch,
+    split,
+    first=True,
+    last=True,
+    ebs8=False,
+    out="bf16",
+    pieces=None,
+):
     acc_r, acc_w, acc_bank = MM_ACC[fmt]
     # chunk g = ((t nt) + j) nk + kc: row tile t, column block j, K chunk kc
     G = mt * nt * nk
     assert not split or (mt == 1 and nk % 2 == 0), "--split: mt 1, even nk"
     # A chunk that starts a new block, or (with --split) A's second half, has to move a pointer between two pops
     # of the same stream. That costs two extra cycles; an even number keeps the accumulator bank parity.
-    jump = lambda g: g % nk == 0 or (split and g % nk == nk // 2)
+    # pieces: A of chunk kc of a block comes from the buffer pieces[kc] names (the pointer moves at each change)
+    jump = lambda g: (
+        g % nk == 0
+        or (split and g % nk == nk // 2)
+        or (pieces and pieces[g % nk] != pieces[g % nk - 1])
+    )
     pg = Prog()
     starts = [1000]  # absolute cycles; shifted when written out
     for g in range(1, G):
@@ -154,7 +181,8 @@ def generate(fmt, mt, nk, nt, prefetch, split, first=True, last=True):
             t = base(g) + 2 * k + R(MM_X) - POP_Y
             while not pg.ld_free(t, "lda", "pop"):
                 t -= 1
-            pg.put(t, "lda", "vlda.pop %s_y%d, [p0, lf0, r24]" % (F, k % 2), "pop")
+            pop = "vlda.pop.ebs8" if ebs8 else "vlda.pop"
+            pg.put(t, "lda", "%s %s_y%d, [p0, lf0, r24]" % (pop, F, k % 2), "pop")
             pg.wr.append((t + POP_Y, "y%d" % (k % 2), ("A", g, k)))
             lt["A", g, k] = t
     for g in range(G):
@@ -163,11 +191,21 @@ def generate(fmt, mt, nk, nt, prefetch, split, first=True, last=True):
             t -= 1
         assert not g or t > lt["A", g - 1, 31], ("A fill", g)
         pg.put(t, "lda", "vlda.fill [p0, lf0, r24]", "fill")
-        if g and jump(g) and (split or (g // nk) % nt):
+        for k in range(8, 32, 8) if ebs8 else ():
+            u = lt["A", g, k] - 1
+            while not pg.ld_free(u, "lda", "fill"):
+                u -= 1
+            assert u > lt["A", g, k - 1], ("A fill", g, k)
+            pg.put(u, "lda", "vlda.fill [p0, lf0, r24]", "fill")
+        if g and jump(g) and (split or (g // nk) % nt or pieces):
             # A starts again: at its second half (p3), or at its start for the next column block (p5 with split,
             # else back by one A tile, m1)
             u = t - 1
-            if split:
+            if pieces:
+                while not pg.free(u, "mv"):
+                    u -= 1
+                pg.put(u, "mv", "mov p0, %s" % pieces[g % nk])
+            elif split:
                 while not pg.free(u, "mv"):
                     u -= 1
                 pg.put(u, "mv", "mov p0, %s" % ("p3" if g % nk else "p5"))
@@ -227,7 +265,11 @@ def generate(fmt, mt, nk, nt, prefetch, split, first=True, last=True):
         g = blk * nk + nk - 1
         for r in range(64):
             t = base(g) + r + acc_w - R(ST_R)
-            pg.put(t, "st", "vst.conv.bf16.fp32 %s, [p2], #%d" % (dm(r), ROW_BYTES))
+            if out == "mx":
+                st = "vst.push.576.conv.mxint8.fp32 %s, r1:r0, [p2, sf, r26]" % dm(r)
+            else:
+                st = "vst.conv.bf16.fp32 %s, [p2], #%d" % (dm(r), ROW_BYTES)
+            pg.put(t, "st", st)
             pg.rd.append((t + R(ST_R), dm(r), (g, r)))
             other = pg.at[t - acc_bank].get("vec", "")
             assert not other or other.split()[1].rstrip(",")[:3] != dm(r)[:3], (
@@ -240,7 +282,21 @@ def generate(fmt, mt, nk, nt, prefetch, split, first=True, last=True):
     return pg
 
 
-def kernel(pg, fmt, nk, nt, prefetch, split, name="gemm_mx", b_skip=0):
+def kernel(
+    pg,
+    fmt,
+    nk,
+    nt,
+    prefetch,
+    split,
+    name="gemm_mx",
+    b_skip=0,
+    skip_arg=False,
+    out="bf16",
+    ebs=EBS,
+    inj_args=False,
+    epi=None,
+):
     at = collections.defaultdict(dict, {t: dict(b) for t, b in pg.at.items() if b})
     t0 = min(at)
     first_mmac = min(t for t in at if "vec" in at[t])
@@ -249,16 +305,18 @@ def kernel(pg, fmt, nk, nt, prefetch, split, name="gemm_mx", b_skip=0):
     #   r4       start of B
     #   p5       A's first half
     #   m0       offset to this segment's second B chunk (b_skip chunks of earlier segments, plus the chunk that
-    #            --prefetch already staged)
+    #            --prefetch already staged); with skip_arg the caller passes it in r0
     #   m1       step back by one A tile
+    #   r1:r0    0, r26 0: the store FIFO of an MX output
+    # With skip_arg, B restarts at p1 + r1 (the caller's B buffer may hold more in front of the panel). With
+    # inj_args (gemm_mx_inj), r0 = 0 makes the call do nothing and A starts at p0 + r1.
     if prefetch:
         hd = t0 - 2
-        at[hd].update(
-            {
-                "lda": "mova r24, #0",
-                "alu": "movxm m0, #%d" % ((b_skip + 1) * CHUNK_BYTES),
-            }
-        )
+        at[hd]["lda"] = "mova r24, #0"
+        if skip_arg:
+            at[hd]["mv"] = "mov m0, r0"
+        else:
+            at[hd]["alu"] = "movxm m0, #%d" % ((b_skip + 1) * CHUNK_BYTES)
         at[hd + 1].update(
             {"ldb": "paddb [p1], m0", "alu": "movx r25, #0", "mv": "mov r4, p1"}
         )
@@ -281,14 +339,29 @@ def kernel(pg, fmt, nk, nt, prefetch, split, name="gemm_mx", b_skip=0):
             at[t][s] = None
         return t
 
+    zero_lo = hd + 1
+    if skip_arg:
+        zero_lo = place(["alu"], "add r4, r4, r1", hd + 2) + 1
+    if inj_args:
+        at[hd - 2]["mv"] = "mov m1, r1"
+        at[hd - 1]["lda"] = "padda [p0], m1"
+        hd -= 2
     a = place(["mv"], "mov r6, r8", t0)
     place(["alu"], "movx r8, #%d" % CONF[fmt][0], a, first_mmac + 63)
     b = place(["mv"], "mov r7, r9", t0)
     place(["alu"], "movx r9, #%d" % CONF[fmt][1], b, first_mmac - 1)
+    pushes = [t for t in at if (at[t].get("st") or "").startswith("vst.push")]
+    if pushes:
+        for op in ("movx crf2bconvebs, #%d" % ebs, "movx r0, #0", "movx r1, #0"):
+            place(["alu"], op, zero_lo, min(pushes) - 4)
+        # 64 rows of 72 bytes fill whole 128-byte lines: no flush (one right after the last pushes loses a row)
+        place(["alu"], "movx r26, #0", zero_lo, min(pushes) - 2)
     if nt > 1 and not split:
         resets = [t for t in at if (at[t].get("lda") or "").startswith("padda")]
         place(["alu", "mv"], "movxm m1, #%d" % (-nk * CHUNK_BYTES), t0, min(resets) - 1)
-    order = ("lda", "ldb", "st", "alu", "mv", "vec")
+    if epi is not None:
+        glu_rows(at, pg.kind, epi, place, t0)
+    order = ("lda", "ldb", "st", "alu", "mv", "vec", "vec1")
     body = []
     for t in range(hd, max(at) + 1):
         parts = [at[t][s] for s in order if at[t].get(s)]
@@ -320,12 +393,25 @@ def kernel(pg, fmt, nk, nt, prefetch, split, name="gemm_mx", b_skip=0):
     body[len(body) - 6] = _add(body[len(body) - 6], "ret lr")
     body[at8] = _add(body[at8], "mov r8, r6")
     body[at9] = _add(body[at9], "mov r9, r7")
+    if inj_args:
+        skip = ".L%s_skip" % name
+        body = ["jz r0, #" + skip] + ["nop"] * 5 + body
+        body += [skip + ":", "ret lr"] + ["nop"] * 5
     return _function(name, body)
 
 
 def prime(fmt, name="gemm_mx_prime"):
     """gemm_mx_prime(b): B's first K chunk into the staging register"""
     body = ["mova r24, #0", "vldb.fill [p0, lf0, r24]"]
+    body += ["vldb.pop %s_za%d, [p0, lf0, r24]" % (fmt, j) for j in range(32)]
+    body += ["ret lr"] + ["nop"] * 5
+    return _function(name, body)
+
+
+def prime_o(fmt, name="gemm_mx_prime_o"):
+    """gemm_mx_prime_o(b, soff): the K chunk at b + soff into the staging register"""
+    body = ["mov m0, r0"] + ["nop"] * 5 + ["padda [p0], m0"] + ["nop"] * 5
+    body += ["mova r24, #0", "vldb.fill [p0, lf0, r24]"]
     body += ["vldb.pop %s_za%d, [p0, lf0, r24]" % (fmt, j) for j in range(32)]
     body += ["ret lr"] + ["nop"] * 5
     return _function(name, body)
@@ -372,13 +458,115 @@ def load_b(fmt, nk, name="gemm_mx_load_b", seg=0, nseg=1):
     return _function(name, body)
 
 
+# --glu-fuse: gemm_mx_s<s>[a]e(a0, b, c, a1, g, skip, restart) also runs half of the GLU epilogue (rows 0..31 in
+# segments 0 and 1, rows 32..63 in segments 2 and 3) on the previous tile's C block g (bf16 [64][gate 32 | up 32]),
+# in place: h row r (32 values, 64 bytes) at g + 64 r. h = silu(gate) up, silu(x) = x / 2 (1 + tanh(x / 2)), the
+# same steps as gemm_mx_glu (kernels/glu.cc). Its ops go in the slots the MMAC schedule leaves free (vec1, mv, st
+# and the B load unit), on x8..x13 and y2, y3, y7 (y0 / y1 are the MMAC's A rows), config r10 (saved in r2), the
+# bf16 0.5 in r3, reading through p4 and writing through p6 (saved in r5). Its loads are on the B unit: a plain
+# vlda between the A pops makes vlda.pop.ebs8 read wrong rows; a vldb between the B pops does not.
+GLU_ROWS = 32  # a call's rows
+GLU_SETS = [  # two register sets, alternating rows
+    dict(y="y2", a="x8", h="x9", u="x10"),
+    dict(y="y3", a="x11", h="x12", u="x13"),
+]
+GLU_OUT = "y7"  # h before its store, shared by the two sets
+GLU_CONF = 0x36A  # vmul.f / vmac.f bf16 x bf16 -> fp32
+
+
+def glu_rows(at, kind, r0, place, t0):
+    """epilogue rows r0 .. r0 + GLU_ROWS - 1 into at (cycle -> slot -> op), after its setup. A row's gate half is
+    loaded through p4 (post-increment past the row); its up half late, at an offset from wherever p4 is by then.
+    """
+    t = place(["mv"], "mov r2, r10", t0)
+    t = place(["alu"], "movx r10, #%d" % GLU_CONF, t + 1)
+    t = max(t, place(["alu", "mv"], "movxm r3, #0x3f00", t0))
+    t = max(t, place(["alu"], "movx crrnd, #0xc", t0))
+    u = place(["mv"], "mov r5, p6", t0)
+    u = place(["mv"], "mov p6, p4", u + 1)
+    if r0:
+        u = max(u, place(["alu", "mv"], "movxm m2, #%d" % (64 * r0), t0))
+        for op in ("padds [p6], m2", "padds [p4], m2", "padds [p4], m2"):
+            u = place(["st"], op, u + 2)
+    lo = max(t, u) + 3
+    hi = max(at) - 8
+    vis, last_rd, tag = {}, collections.defaultdict(lambda: -BIG), {}
+    rd, wr = [], []
+    order = {"g": lo, "sto": lo, "m2": lo}
+    last = {"vec1": lo, "sto": lo}
+    g_at, u_at = [], []  # cycles of the gate loads; (cycle, row) of the up loads
+    for r in range(GLU_ROWS):
+        e = dict(GLU_SETS[r % 2], o=GLU_OUT)
+        ops = [
+            ("ldb", "g", "vldb {a}, [p4], #128", [], [("a", 5)]),
+            ("vec1", None, "vmul.f {y}, {a}, r3, r10", [("a", 2)], [("y", 6)]),
+            ("mv", None, "vtanh {a}, {y}", [("y", 1)], [("a", 2)]),
+            ("st", None, "vconv.bf16.fp32 {h}, {y}", [("y", 2)], [("h", 4)]),
+            (
+                "vec1",
+                None,
+                "vmac.f {y}, {y}, {h}, {a}, r10",
+                [("y", 3), ("h", 2), ("a", 2)],
+                [("y", 6)],
+            ),
+            ("st", None, "vconv.bf16.fp32 {h}, {y}", [("y", 2)], [("h", 4)]),
+            ("ldb", "u", "vldb {u}, [p4, #%d]", [], [("u", 5)]),
+            (
+                "vec1",
+                "m2",
+                "vmul.f {o}, {h}, {u}, r10",
+                [("h", 2), ("u", 2)],
+                [("o", 6)],
+            ),
+            ("st", "sto", "vst.conv.bf16.fp32 {o}, [p6], #64", [("o", 2)], []),
+        ]
+        for slot, seq, text, reads, writes in ops:
+            reads = [(e[k], u_) for k, u_ in reads]
+            writes = [(e[k], d) for k, d in writes]
+            t = order.get(seq, lo)
+            for reg, u_ in reads:
+                t = max(t, vis[reg] - R(u_))
+            for reg, d in writes:
+                t = max(t, last_rd[reg] - d + 1, vis.get(reg, -BIG) - d + 1)
+            while slot in at[t]:
+                t += 1
+            assert t <= hi, ("GLU epilogue does not fit", r0, r, text)
+            at[t][slot] = text.format(**e).replace("%d", "{}")
+            if seq == "g":
+                g_at.append(t)
+            if seq == "u":
+                u_at.append((t, r))
+            for reg, u_ in reads:
+                rd.append((t + R(u_), reg, tag[reg]))
+                last_rd[reg] = max(last_rd[reg], t + R(u_))
+            for reg, d in writes:
+                vis[reg] = t + d
+                tag[reg] = (r, text, t)
+                wr.append((t + d, reg, tag[reg]))
+            if seq in order:
+                order[seq] = t + 1
+            if slot == "vec1" or seq == "sto":
+                last[slot if slot == "vec1" else "sto"] = t
+    # an up load reads p4 as the gate loads before its cycle left it (a post-increment is seen the next cycle)
+    for t, r in u_at:
+        off = 128 * r + 64 - 128 * sum(1 for g in g_at if g < t)
+        assert -512 <= off <= 511, ("up load out of reach", r, off)
+        at[t]["ldb"] = at[t]["ldb"].format(off)
+    errs = Prog.check(type("P", (), {"rd": rd, "wr": wr})())
+    assert not errs, errs[:5]
+    # restore r10 after the last op that reads it as its configuration, p6 after the last store
+    place(["mv"], "mov r10, r2", last["vec1"] + 2)
+    place(["mv"], "mov p6, r5", last["sto"] + 2)
+
+
 def _add(bundle, op):
     return op if bundle == "nop" else bundle + "; " + op
 
 
 def _function(name, body):
     head = [
-        "\t.text",
+        # a section per function: the linker drops the ones a core does not call (aiecc links with --gc-sections)
+        '\t.section .text.%s,"ax",@progbits' % name,
         "\t.p2align 4",
         "\t.globl " + name,
         "\t.type " + name + ",@function",
@@ -419,15 +607,80 @@ def main():
         default=1,
         help="K in this many segments, one call each (gemm_mx_s0 ...; the accumulators stay between calls)",
     )
+    ap.add_argument(
+        "--a-ebs8",
+        action="store_true",
+        help="A in the layout MX stores write (one exponent per 8 values, 144 bytes a row pair): vlda.pop.ebs8",
+    )
+    ap.add_argument(
+        "--kpass",
+        action="store_true",
+        help="the K-pass functions (see above)",
+    )
+    ap.add_argument(
+        "--glu-fuse",
+        action="store_true",
+        help="with --kpass: also write gemm_mx_s0ae, gemm_mx_s<s>e, which run a quarter of the GLU epilogue on "
+        "the previous C block each (see glu_rows)",
+    )
     ap.add_argument("-o", required=True, help="the assembler file")
     a = ap.parse_args()
     S = a.seg
     assert a.nk % S == 0 and (S == 1 or (a.prefetch and a.mt == 1 and a.nt == 1))
     sfx = lambda s: "" if S == 1 else "_s%d" % s
     text, nb, nrd = "", 0, 0
-    for s in range(S):
+    if a.kpass:
+        assert a.fmt == "mxi" and a.prefetch and a.mt == 1 and a.nt == 1
+        # (name, first, out) for each segment: the first segment also comes in a version that adds to the
+        # accumulators (after gemm_mx_inj), the last in a version that writes MXINT8
+        jobs = []
+        for s in range(S):
+            for first in (True, False) if s == 0 else (False,):
+                for out in ("bf16", "mx") if s == S - 1 else ("bf16",):
+                    name = "gemm_mx_s%d%s%s" % (
+                        s,
+                        "a" if s == 0 and not first else "",
+                        "x" if out == "mx" else "",
+                    )
+                    jobs.append((name, first, out, s == S - 1))
+        # a K pass of one segment (gemm.py: a pass of 256): the call that starts the block (zeroing the
+        # accumulators, or after gemm_mx_inj) also ends it (bf16 C, or MXINT8 partial sums)
+        jobs += [
+            (
+                "gemm_mx_s0%sl%s" % ("" if first else "a", "x" if out == "mx" else ""),
+                first,
+                out,
+                True,
+            )
+            for first in (True, False)
+            for out in ("bf16", "mx")
+        ]
+        if a.glu_fuse:
+            assert S == 4
+            jobs += [
+                (
+                    "gemm_mx_s%d%se" % (s, "a" if s == 0 else ""),
+                    False,
+                    "bf16",
+                    s == S - 1,
+                )
+                for s in range(S)
+            ]
+    else:
+        jobs = [("gemm_mx" + sfx(s), s == 0, "bf16", s == S - 1) for s in range(S)]
+    for name, first, out, last in jobs:
+        s = int(re.match(r"gemm_mx_s(\d+)", name).group(1)) if S > 1 or a.kpass else 0
         pg = generate(
-            a.fmt, a.mt, a.nk // S, a.nt, a.prefetch, a.split, s == 0, s == S - 1
+            a.fmt,
+            a.mt,
+            a.nk // S,
+            a.nt,
+            a.prefetch,
+            a.split,
+            first,
+            last,
+            ebs8=a.a_ebs8,
+            out=out,
         )
         t = kernel(
             pg,
@@ -436,14 +689,42 @@ def main():
             a.nt,
             a.prefetch,
             a.split,
-            "gemm_mx" + sfx(s),
+            name,
             s * a.nk // S,
+            skip_arg=a.kpass,
+            out=out,
+            epi=s // 2 * GLU_ROWS if name.endswith("e") else None,
         )
         nb += t.count("\n") - 6
         nrd += len(pg.rd)
         text += t
+    if a.kpass:
+        # gemm_mx_inj(p, b): the accumulators = p, a 64 x 64 block in MXINT8 as gemm_mx_s<S-1>x stores it, times
+        # the identity matrix that B's buffer holds in front of the panel
+        pg = generate(a.fmt, 1, 1, 1, True, False, True, False, ebs8=True)
+        text += kernel(pg, a.fmt, 1, 1, True, False, "gemm_mx_inj", inj_args=True)
+        nrd += len(pg.rd)
+        # gemm_mx_s0i(p, b, c, a1, a0, skip, restart): gemm_mx_inj and gemm_mx_s0a in one call. Chunk 0 is p times
+        # the identity (staged by the call before), chunks 1..4 the segment's A from a0 (half 0) and a1 (half 1).
+        nk = a.nk // S
+        pg = generate(
+            a.fmt,
+            1,
+            nk + 1,
+            1,
+            True,
+            False,
+            True,
+            False,
+            ebs8=True,
+            pieces=["p0"] + ["p4"] * (nk // 2) + ["p3"] * (nk // 2),
+        )
+        text += kernel(pg, a.fmt, nk + 1, 1, True, False, "gemm_mx_s0i", skip_arg=True)
+        nrd += len(pg.rd)
     if a.prefetch:
         text += prime(a.fmt)
+        if a.kpass:
+            text += prime_o(a.fmt)
     if a.load_b:
         for s in range(S):
             text += load_b(a.fmt, a.nk, "gemm_mx_load_b" + sfx(s), s, S)

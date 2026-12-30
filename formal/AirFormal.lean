@@ -13,7 +13,6 @@ import AirFormal.ChanGlue
 import AirFormal.ChanMem
 import AirFormal.Channels
 import AirFormal.ChanRange
-import AirFormal.ChanScratch
 import AirFormal.ChanSem
 import AirFormal.ChanWitness
 import AirFormal.DepGraph

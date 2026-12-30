@@ -140,6 +140,10 @@ structure IProgram where
   chanDecls : Std.HashMap String ChanDecl := {}
   chans : Std.HashMap Nat ChanInfo := {}
   issues : Std.HashMap Nat IssueInfo := {}
+  /-- D90: each `air.token.alloc` instance, its bound buffer and initial count. -/
+  sems : Array (Nat × Int) := #[]
+  /-- D90: each `air.token.acquire`/`release` event: its token, whether it acquires, the amount. -/
+  semUses : Std.HashMap Nat (Nat × Bool × Int) := {}
   /-- Initial contents of buffers that have them (`memref.global`). -/
   inits : Std.HashMap Nat (Array Val) := {}
   /-- D59: the control-flow decisions on values events compute. -/
@@ -158,8 +162,6 @@ structure IProgram where
   it says which parts of the program the input reached. -/
   branches : Array (String × Nat × List Nat) := #[]
   sample : SampleInfo := {}
-  /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
-  scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
 deriving Inhabited
 
 /-- Whether every decision's value was known, so the whole program was instantiated. -/
@@ -179,6 +181,10 @@ structure IState where
   chanDecls : Std.HashMap String ChanDecl := {}
   chans : Std.HashMap Nat ChanInfo := {}
   issues : Std.HashMap Nat IssueInfo := {}
+  /-- D90: each `air.token.alloc` instance, its bound buffer and initial count. -/
+  sems : Array (Nat × Int) := #[]
+  /-- D90: each `air.token.acquire`/`release` event: its token, whether it acquires, the amount. -/
+  semUses : Std.HashMap Nat (Nat × Bool × Int) := {}
   inits : Std.HashMap Nat (Array Val) := {}
   /-- The buffer of each `memref.global` read so far. -/
   globals : Std.HashMap String Nat := {}
@@ -229,24 +235,6 @@ structure IState where
   /-- The frames (symbolic iterations and their places in the path) of the last parallel loop's
   iterations, in order: its reduction folds each iteration's value in that iteration's frame. -/
   iterFrames : List (List (Nat × Nat) × List Nat) := []
-  /-- D72: the `memref.alloc` that made each buffer. -/
-  allocOf : Std.HashMap Nat OperationPtr := {}
-  /-- D72: the ops of the function, to find the users of an alloc. -/
-  funcOps : Array OperationPtr := #[]
-  /-- D72: for each alloc asked about, the herds whose cores each get a copy of its buffer
-  (`none`: the buffer is one the cores share). -/
-  scratchOf : Std.HashMap OperationPtr (Option (List OperationPtr)) := {}
-  /-- D78: each core's copy of a scratch buffer, kept across the herds of one name (phases of
-  one herd): by the buffer, the herd's name, sizes and point, and the segment and launch
-  instances around it. -/
-  phaseCopies : Std.HashMap (Nat × String × List Int × List Int × Option (Nat × List Int) ×
-    Option (Nat × List Int)) Nat := {}
-  /-- D72: allocs kept shared, because a copy was not shown to be written before it is read. -/
-  keepShared : List OperationPtr := []
-  /-- D72 is not applied: every buffer outside a herd is shared. -/
-  noScratch : Bool := false
-  /-- D72: each core's copy of a scratch buffer, with the alloc it copies and the herd. -/
-  scratchCopies : Array (Nat × OperationPtr × OperationPtr) := #[]
   /-- D85: the `air.channel.issue`s of each issue id and launch instance, counted by a first
   instantiation, for ops with `air.device_issue_count = 0`. -/
   issueCounts : Std.HashMap (Nat × Option (Nat × List Int)) Nat := {}
@@ -459,6 +447,16 @@ def evalHostArith (ctx : IRContext OpCode) (op : OperationPtr) (env : Std.HashMa
       env := env.insert (.opResult ⟨op, i⟩) (.val .undef)
   return env
 
+/-- D90: the opaque value an `air.token.alloc` instance stands for carries this tag. -/
+def semTag : Nat := 999999937
+
+/-- D90: `init` or `amount` of an `air.token` op: a property of the op, or (as hand-written tests
+have it) an attribute. -/
+def tokenAttr (ctx : IRContext OpCode) (op : OperationPtr) (n : String) : Option Int :=
+  match findProp (unregProps ctx op) n with
+  | some (.integerAttr i) => some i.value
+  | _ => intAttrNamed ctx op n
+
 /-- The buffer a memref value names, as far as it is known before running. -/
 def staticBuf (st : IState) (h : HVal) : Option Nat :=
   match h with
@@ -664,7 +662,6 @@ def captureBody (ctx : IRContext OpCode) (what : String) (ops : Array OperationP
           symmetricBuffer inner s!"alloc in event {id}{pathStr path}" ty path
         else newBufferI s!"alloc in event {id}{pathStr path}" ty dims
       recordRefeed ctx inner nb s!"alloc in event {id}{pathStr path}"
-      modify fun st => { st with allocOf := st.allocOf.insert nb inner }
       allocBufs := allocBufs.insert inner nb
       localBuf := localBuf.insert (.opResult ⟨inner, 0⟩) nb
     else if viewOps.contains iname then
@@ -937,63 +934,6 @@ partial def nestedOps (ctx : IRContext OpCode) (op : OperationPtr) : Array Opera
       out := out ++ nestedOps ctx o
   return out
 
-/-- D72: the herds whose cores each get a copy of the buffer `alloc` makes, or `none` when the
-cores share it (D46). A copy per core needs:
-- an L1 buffer (memory space 2);
-- its only users outside the herds: `memref.dealloc`s and, through the `air.execute` that
-  allocates it and the `args` of launches and segments, herds that take it whole;
-- in each such herd, no channel both put and got, so the cores do not wait for each other.
-That each such herd reads the buffer, and each core writes what it reads before reading it, is
-checked on the model (`Chan.KillsBeforeUse`); when that fails, the buffer is kept shared
-(`IState.keepShared`). -/
-def scratchHerds (ctx : IRContext OpCode) (alloc : OperationPtr) : IM (Option (List OperationPtr)) := do
-  let st ← get
-  if let some r := st.scratchOf[alloc]? then return r
-  let r : Option (List OperationPtr) := Id.run do
-    if st.noScratch || st.keepShared.contains alloc then return none
-    let v := ValuePtr.opResult ⟨alloc, 0⟩
-    let some ty := (parseMemRefType (typeString (v.getType! ctx)) [] false).toOption | return none
-    if ty.space != 2 then return none
-    let mut herds : List OperationPtr := []
-    let mut todo : List ValuePtr := [v]
-    -- Each value is a result or block argument further out than the last: the walk ends.
-    for _ in [0:st.funcOps.size + 1] do
-      let some w := todo.head? | break
-      todo := todo.tail
-      for o in st.funcOps do
-        let operands := o.getOperands! ctx
-        for j in [0:operands.size] do
-          if operands[j]! != w then continue
-          let n := opName ctx o
-          if n == "memref.dealloc" then continue
-          if n == "air.execute_terminator" then
-            let some e := o.getParentOp! ctx | return none
-            todo := todo ++ [.opResult ⟨e, j + 1⟩]
-            continue
-          if n != "air.herd" && n != "air.segment" && n != "air.launch" then return none
-          let some seg := denseInts (findProp (unregProps ctx o) "operandSegmentSizes") | return none
-          if seg.size != 3 then return none
-          let nSizes := seg[1]!.toNat
-          let k := seg[0]!.toNat + nSizes
-          if j < k then return none
-          if n == "air.herd" then
-            let chans (name : String) : List String := (nestedOps ctx o).toList.filterMap fun c =>
-              if opName ctx c != name then none
-              else match findProp (unregProps ctx c) "chan_name" with
-                | some (.flatSymbolRefAttr r) => some r.value
-                | _ => none
-            let gets := chans "air.channel.get"
-            if (chans "air.channel.put").any gets.contains then return none
-            if !herds.contains o then herds := herds ++ [o]
-          else
-            let some b := (o.getRegion! ctx 0).getFirstBlock! ctx | return none
-            let some a := (b.getArguments! ctx)[2 * nSizes + (j - k)]? | return none
-            todo := todo ++ [a]
-    if !todo.isEmpty || herds.isEmpty then return none
-    return some herds
-  modify fun st => { st with scratchOf := st.scratchOf.insert alloc r }
-  return r
-
 mutual
 
 /-- Walk a block's operations (without its terminator) as the host does. -/
@@ -1015,6 +955,35 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
                           dataDeps := [], body := #[], yields := #[] }
       let id ← pushEvent ev { path := path }
       if op.getNumResults! ctx = 1 then env := env.insert (.opResult ⟨op, 0⟩) (.tok id)
+      continue
+    -- D90: a counting token bound to a buffer, and its acquires and releases.
+    if name == "air.token.alloc" then
+      let some m := (op.getOperands! ctx)[0]?
+        | throw s!"{what}: expected the memref the token is bound to (D90)"
+      let h ← liftE (lookupH env ctx m what)
+      let some b := staticBuf (← get) h
+        | throw s!"{what}: the memref does not name a buffer the model knows (D90)"
+      let id := (← get).sems.size
+      modify fun st => { st with sems := st.sems.push (b, (tokenAttr ctx op "init").getD 0) }
+      env := env.insert (.opResult ⟨op, 0⟩) (.val (.opaque semTag (UInt64.ofNat id)))
+      continue
+    if name == "air.token.acquire" || name == "air.token.release" then
+      let operands := op.getOperands! ctx
+      let some s := operands.back? | throw s!"{what}: expected the token (D90)"
+      let sem ← match ← liftE (lookupH env ctx s what) with
+        | .val (.opaque t i) => if t == semTag then pure i.toNat else
+            throw s!"{what}: the last operand is not an air.token.alloc token (D90)"
+        | _ => throw s!"{what}: the last operand is not an air.token.alloc token (D90)"
+      let deps ← operands.pop.toList.mapM fun v => liftE (tokOf env ctx what v)
+      let amount := (tokenAttr ctx op "amount").getD 1
+      if amount < 1 then throw s!"{what}: amount {amount} (D90: at least 1)"
+      let blocking := op.getNumResults! ctx = 0
+      let ev : Event := { op := op, kind := if blocking then .waitAllBlocking else .waitAll,
+                          operandEvents := deps.toArray, implicitDeps := [], dataDeps := [],
+                          body := #[], yields := #[] }
+      let id ← pushEvent ev { path := path }
+      modify fun st => { st with semUses := st.semUses.insert id (sem, name == "air.token.acquire", amount) }
+      if !blocking then env := env.insert (.opResult ⟨op, 0⟩) (.tok id)
       continue
     match op.getOpType! ctx with
     | .arith _ =>
@@ -1039,7 +1008,6 @@ partial def walkOps (ctx : IRContext OpCode) (ops : Array OperationPtr)
             symmetricBuffer op s!"host alloc{pathStr path}" ty path
           else newBufferI s!"host alloc{pathStr path}" ty dims
         recordRefeed ctx op b s!"memref.alloc{pathStr path}"
-        modify fun st => { st with allocOf := st.allocOf.insert b op }
         env := env.insert (.opResult ⟨op, 0⟩) (.val (.buf b))
       else if name == "memref.get_global" then
         -- Upstream memref.global: one buffer per global, holding its initial value.
@@ -1469,10 +1437,6 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   if (findProp props "affinity").isSome || (findProp props "concurrency").isSome then
     throw s!"{what}: affinity/concurrency token lists are not implemented in AIR (D44)"
   let isRank := name == "air.rank"
-  let herdName : Option String := if name != "air.herd" then none else
-    match findProp props "sym_name" with
-    | some (.stringAttr nm) => some (String.fromUTF8! nm.value)
-    | _ => none
   let some seg := denseInts (findProp props "operandSegmentSizes")
     | throw s!"{what}: missing operandSegmentSizes"
   if seg.size != (if isRank then 4 else 3) then throw s!"{what}: unexpected operand segments"
@@ -1495,21 +1459,6 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
   let startEv : Event := { op := op, kind := .scopeStart, operandEvents := deps.toArray,
                            implicitDeps := [], dataDeps := [], body := #[], yields := #[] }
   let start ← pushEvent startEv { path := path }
-  -- D72: the kernel operands each core of a herd gets a copy of: the buffer and its alloc.
-  let mut scratch : Array (Option (Nat × OperationPtr)) := #[]
-  for h in kernel do
-    let st ← get
-    let copied ← match staticBuf st h with
-      | some b =>
-        match st.allocOf[b]? with
-        | some a =>
-          -- With one core, the buffer is that core's own already.
-          if name == "air.herd" && sizes.foldl (· * ·) 1 > 1 &&
-              ((← scratchHerds ctx a).getD []).contains op then pure (some (b, a))
-          else pure none
-        | none => pure none
-      | none => pure none
-    scratch := scratch.push copied
   let outer ← get
   let mut inner : Array Nat := #[start]
   for pt in iterationPoints sizes do
@@ -1526,26 +1475,10 @@ partial def hierarchyInstance (ctx : IRContext OpCode) (op : OperationPtr)
       env' := env'.insert a (.val (intVal ctx a i))
     for a in (args.toList.drop nSizes).take nSizes, n in sizes do
       env' := env'.insert a (.val (intVal ctx a n))
-    for a in args.toList.drop (2 * nSizes), h in kernel, c in scratch.toList do
-      match c with
-      | some (b, alloc) =>
-        let st ← get
-        -- D78: herds of one name are phases of one herd, on the same cores: a core keeps its
-        -- copy from one phase to the next.
-        let key := herdName.map fun hn => (b, hn, sizes, pt, st.segInst, st.launchInst)
-        match key.bind (st.phaseCopies[·]?) with
-        | some nb => env' := env'.insert a (.val (.buf nb))
-        | none =>
-          let copy : Buffer := { name := s!"{st.buffers[b]!.name}, copy of core {pt}",
-                                 type := st.buffers[b]!.type }
-          let nb := st.buffers.size
-          set { st with buffers := st.buffers.push copy, bufFrames := st.bufFrames.push st.frames,
-                        scratchCopies := st.scratchCopies.push (nb, alloc, op),
-                        phaseCopies := match key with
-                          | some k => st.phaseCopies.insert k nb
-                          | none => st.phaseCopies }
-          env' := env'.insert a (.val (.buf nb))
-      | none => env' := env'.insert a h
+    -- Kernel operands are passed by reference (D40): an L1 buffer allocated outside a herd is
+    -- one buffer its cores share, never a copy per core (D46).
+    for a in args.toList.drop (2 * nSizes), h in kernel do
+      env' := env'.insert a h
     let _ ← walkOps ctx ops.pop env' (path ++ pt)
     inner := inner ++ (List.range' first ((← get).events.size - first)).toArray
   modify fun st => { st with blocking := outer.blocking, launchInst := outer.launchInst,
@@ -1893,11 +1826,121 @@ partial def castShapeOf (ctx : IRContext OpCode) (ops : Array OperationPtr) (a :
 
 def branchOpNames : List String := ["scf.if", "affine.if", "scf.index_switch"]
 
+
+/-- D90: an event renumbering `pi` (old to new) applied to every event index the program holds. -/
+def IProgram.renumber (ip : IProgram) (pi : Array Nat) : IProgram := Id.run do
+  let n := pi.size
+  let f (e : Nat) : Nat := pi[e]?.getD e
+  let fh : HVal → HVal
+    | .tok e => .tok (f e)
+    | .result e i => .result (f e) i
+    | h => h
+  let fi (x : Option (Nat × List Int)) := x.map fun (e, l) => (f e, l)
+  let mut events : Array Event := Array.replicate n default
+  let mut ctxs : Array EventCtx := Array.replicate n default
+  let mut evFrames : Array (List (Nat × Nat)) := Array.replicate ip.sample.evFrames.size []
+  for v in [0:n] do
+    let e := ip.prog.events[v]!
+    events := events.set! (f v) { e with operandEvents := e.operandEvents.map f,
+                                         implicitDeps := e.implicitDeps.map f,
+                                         dataDeps := e.dataDeps.map f }
+    let c := ip.ctxs[v]!
+    ctxs := ctxs.set! (f v) { c with env := c.env.fold (fun m k h => m.insert k (fh h)) {},
+                                     launchInst := fi c.launchInst, segInst := fi c.segInst,
+                                     thread := c.thread.map fun (par, e, l) => (par, if par then e else f e, l) }
+    if v < ip.sample.evFrames.size then evFrames := evFrames.set! (f v) ip.sample.evFrames[v]!
+  let mapKeys {β : Type} (m : Std.HashMap Nat β) : Std.HashMap Nat β := m.fold (fun r k x => r.insert (f k) x) {}
+  let mapPair {β : Type} (m : Std.HashMap (Nat × Nat) β) : Std.HashMap (Nat × Nat) β :=
+    m.fold (fun r (e, i) x => r.insert (f e, i) x) {}
+  let fd (d : Decision) : Decision := { d with event := f d.event, reads := d.reads.map fun (e, i) => (f e, i) }
+  return { ip with
+    prog := { ip.prog with events }, ctxs,
+    dmas := mapKeys ip.dmas, resultBufs := mapPair ip.resultBufs,
+    viewResults := ip.viewResults.fold (fun r (e, i) => r.insert (f e, i)) {},
+    viewPos := mapPair ip.viewPos, chans := mapKeys ip.chans, issues := mapKeys ip.issues,
+    semUses := mapKeys ip.semUses, decides := ip.decides.map fd, offsets := ip.offsets.map fd,
+    offsetReads := ip.offsetReads.fold (fun r k l => r.insert (f k) (l.map fun (e, i) => (f e, i))) {},
+    resultKeys := mapPair ip.resultKeys,
+    sample := { ip.sample with evFrames } }
+
+/-- D90: pair each `air.token.acquire` with the release that lets it through, make it wait for that
+release, and number the events again so that every event comes after those it waits for.
+- A token's acquires are totally ordered by tokens, and so are its releases.
+- The j-th acquire, taking `a_j`, waits for the first release after which the initial count and
+  the amounts released cover the amounts acquired up to it.
+- An acquire the releases never cover, or a cycle of waits, deadlocks. -/
+def IProgram.withTokens (ip : IProgram) : Except String IProgram := do
+  if ip.semUses.isEmpty then return ip
+  if !ip.sample.symLoops.isEmpty then
+    throw "air.token acquires and releases in a loop template are not supported (D90; pass --args)"
+  let g := ip.prog.graph
+  let rows := g.reachRows
+  let n := ip.prog.events.size
+  let mut added : Std.HashMap Nat (List Nat) := {}
+  for s in [0:ip.sems.size] do
+    let init := ip.sems[s]!.2
+    let uses := (List.range n).filterMap fun v =>
+      (ip.semUses[v]?).bind fun (t, acq, a) => if t == s then some (v, acq, a) else none
+    let ordered (xs : List (Nat × Bool × Int)) (what : String) :
+        Except String (List (Nat × Bool × Int)) := do
+      let sorted := (xs.toArray.qsort fun a b => g.reachFast rows a.1 b.1).toList
+      for (a, b) in sorted.zip sorted.tail do
+        if !g.reachFast rows a.1 b.1 then
+          throw s!"air.token {s}: {what}s of events {a.1} and {b.1} with no token path between them (D90: a token's {what}s are ordered)"
+      return sorted
+    let acqs ← ordered (uses.filter (·.2.1)) "acquire"
+    let rels ← ordered (uses.filter (!·.2.1)) "release"
+    let mut need : Int := 0
+    for (v, _, a) in acqs do
+      need := need + a
+      if need ≤ init then continue
+      let mut got := init
+      let mut rel? : Option Nat := none
+      for (r, _, b) in rels do
+        got := got + b
+        if got ≥ need then
+          rel? := some r
+          break
+      match rel? with
+      | some r => added := added.insert v (added.getD v [] ++ [r])
+      | none =>
+        -- With a branch still undecided (D59), the releases that run after it are not
+        -- instantiated yet: the instantiation is run again once it is decided.
+        if ip.complete then
+          throw s!"air.token {s}: the acquire of event {v} needs {need - init} released in all, more than its releases give (D90: the program deadlocks)"
+  -- A topological order of the events with the added waits (Kahn); a cycle deadlocks.
+  let preds : Array (List Nat) := g.preds.mapIdx fun v ps => ps ++ added.getD v []
+  let mut succs : Array (List Nat) := Array.replicate n []
+  let mut indeg : Array Nat := Array.replicate n 0
+  for v in [0:n] do
+    for u in preds[v]! do
+      succs := succs.modify u (v :: ·)
+      indeg := indeg.modify v (· + 1)
+  -- the ready events, smallest first, so that the order stays close to the old one
+  let mut ready : Array Nat := ((List.range n).filter fun v => indeg[v]! == 0).toArray
+  let mut order : Array Nat := #[]
+  while !ready.isEmpty do
+    let v := ready.foldl min ready[0]!
+    ready := ready.erase v
+    order := order.push v
+    for w in succs[v]! do
+      indeg := indeg.modify w (· - 1)
+      if indeg[w]! == 0 then ready := ready.push w
+  if order.size < n then
+    -- An undecided branch: no order yet; the waits come with the complete instantiation.
+    if !ip.complete then return ip
+    let stuck := (List.range n).filter fun v => indeg[v]! > 0
+    throw s!"air.token acquires and releases wait for each other in a cycle: events {stuck.take 8} never finish (D90: the program deadlocks)"
+  let mut pi : Array Nat := Array.replicate n 0
+  for i in [0:n] do pi := pi.set! order[i]! i
+  let events := ip.prog.events.mapIdx fun v e => { e with implicitDeps := e.implicitDeps ++ added.getD v [] }
+  return ({ ip with prog := { ip.prog with events } }).renumber pi
+
 /-- Instantiate a function, with the given scalar arguments (others are unknown) and the values
 of event results decided so far (D59). -/
 partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarArgs : List (Option Int))
     (decisions : Std.HashMap ResultKey Int := {}) (sampleN : Option Nat := none)
-    (zeroLoops : List SymKey := []) (keepShared : List OperationPtr := []) (scratch := true)
+    (zeroLoops : List SymKey := [])
     (issueCounts : Option (Std.HashMap (Nat × Option (Nat × List Int)) Nat) := none) :
     Except String IProgram := do
   let .func .func := func.getOpType! ctx
@@ -1938,7 +1981,6 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
           decls := decls.insert name { name, size, broadcast, type, refeed }
   let go : IM (Std.HashMap ValuePtr HVal × Array Nat) := do
     modify fun st => { st with chanDecls := decls, moduleOps := mops, decisions, sampleN, zeroLoops,
-                               keepShared, noScratch := !scratch, funcOps := nestedOps ctx func,
                                issueCounts := issueCounts.getD {}, issueCounted := issueCounts.isSome }
     let mut env : Std.HashMap ValuePtr HVal := {}
     let mut argBufs := #[]
@@ -1978,20 +2020,22 @@ partial def instantiate (ctx : IRContext OpCode) (func : OperationPtr) (scalarAr
     for (v, ii) in st.issues.toList do
       let k := (ii.issueId, st.ctxs[v]!.launchInst)
       counts := counts.insert k (counts.getD k 0 + 1)
-    return ← instantiate ctx func scalarArgs decisions sampleN zeroLoops keepShared scratch (some counts)
+    return ← instantiate ctx func scalarArgs decisions sampleN zeroLoops (some counts)
   let prog : Program := { func, events := st.events, hostOps := #[] }
-  return { prog, ctxs := st.ctxs, buffers := st.buffers, dmas := st.dmas,
+  let ip : IProgram :=
+         { prog, ctxs := st.ctxs, buffers := st.buffers, dmas := st.dmas,
            resultBufs := st.resultBufs, viewResults := st.viewResults, viewPos := st.viewPos,
            argBufs, loops := st.loops,
            chanDecls := st.chanDecls, chans := st.chans, issues := st.issues, inits := st.inits,
+           sems := st.sems, semUses := st.semUses,
            decides := st.decides, resultKeys := st.resultKeys, offsets := st.offsets,
            offsetReads := st.offsets.foldl (fun m d => m.insert d.event (m.getD d.event [] ++ d.reads)) {},
            sample := { symLoops := st.symLoops, evFrames := st.evFrames, bufFrames := st.bufFrames },
-           scratchCopies := st.scratchCopies,
            branches := (nestedOps ctx func).filterMap fun o =>
              let n := opName ctx o
              if branchOpNames.contains n then some (n, o.getNumRegions! ctx, st.taken.getD o [])
              else none }
+  ip.withTokens
 
 /-! ### Running -/
 

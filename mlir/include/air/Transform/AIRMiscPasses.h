@@ -35,6 +35,7 @@ std::unique_ptr<mlir::Pass> createAIROverrideMemRefMemorySpacePass(
 std::unique_ptr<mlir::Pass> createAIRMergeUnrolledDevicesPass();
 std::unique_ptr<mlir::Pass> createAIRAnnotatePacketIDsPass();
 std::unique_ptr<mlir::Pass> createAIRAnnotateRefeedPass();
+std::unique_ptr<mlir::Pass> createAIRDeferHostLoopWaitsPass();
 
 } // namespace air
 } // namespace xilinx

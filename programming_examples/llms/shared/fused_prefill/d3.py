@@ -219,7 +219,7 @@ class D3Prefill(Q35.Qwen35Prefill):
         self.d3.d3_add_norm_bfp.argtypes += tail
         self.d3.d3_swiglu_bfp.argtypes = [_p] + [_i] * 3 + tail
         self.d3.d3_rows_bfp.argtypes = [_p, _i, _i] + tail
-        self.nt = Q35.HOST_THREADS
+        self.nt = Q35.host_threads()
         cos, sin = rotary_table(self.root, spec.max_len)
         self.cs = np.ascontiguousarray(cos[:, : ROT // 2])
         self.sn = np.ascontiguousarray(sin[:, : ROT // 2])

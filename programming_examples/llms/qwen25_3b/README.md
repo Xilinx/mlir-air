@@ -8,25 +8,9 @@ family); the Qwen2.5-3B-specific deltas (emb=2048, q_dim=2048 → square O-proj,
 hidden=11008, 36 layers — the deepest in this set) are handled in the prefill /
 decode block runners.
 
-## Performance
+## Run
 
-Measured on NPU2 (AIE2P). Decode: `make profile N_TOKENS=32`, 2026-06-28. Prefill: `make profile-prefill`, the
-warm median from token IDs to the first token, 2026-12-25.
-
-| Phase | Measured | Notes |
-|-------|----------|-------|
-| Prefill / TTFT (2048 tokens) | **~0.55 s** (`make profile-prefill`) | each layer one bfp16 kernel (QKV bias included) |
-| Decode / TPOT (steady-state) | **3.5 tok/s** | 36 layers, NPU-compute-bound; decode Down GEMV moved onto NPU |
-
-## Model Config
-
-36 layers, emb_dim=2048, n_heads=16, head_dim=128, n_kv_heads=2 (GQA group=8),
-q_dim=2048 (square O), kv_dim=256, hidden_dim=11008, vocab_size=151936, BF16,
-rope_theta=1000000, eps=1e-6, tied embeddings (lm_head = embed_tokens),
-**QKV bias** (q/k/v projection bias — the key Qwen2.5 delta vs Llama/Qwen3;
-there is NO QK-norm).
-
-## Prerequisites
+### Prerequisites
 
 1. **MLIR-AIR base environment** — AMD NPU2 hardware, Peano compiler, the
    project's standard env: `source utils/env_setup.sh ...`
@@ -43,7 +27,7 @@ there is NO QK-norm).
    - Weights are auto-downloaded on the first `make run` and cached under
      `~/.cache/huggingface/hub/`.
 
-## Quick Start
+### Commands
 
 ```bash
 # One-time: compile all kernels (cached to disk)
@@ -70,9 +54,30 @@ make diagnosis
 
 `make verify` is the PASS/FAIL gate: it greedily decodes 32 tokens on the NPU
 and on HF transformers (bf16) for each prompt and checks that every NPU token is
-in HF's top-5 set at that position. Current status: **PASS, exit 0, 2/2 prompts**.
+in HF's top-5 set at that position.
 
-## Key Files
+## Performance
+
+This model is not on the nightly page. To measure locally, `make
+profile-prefill` times a warm prefill and `make profile-decode` times decode
+at each `CONTEXTS` depth; `make profile` prints a per-kernel breakdown of one
+run.
+
+## Model config
+
+36 layers, emb_dim=2048, n_heads=16, head_dim=128, n_kv_heads=2 (GQA group=8),
+q_dim=2048 (square O), kv_dim=256, hidden_dim=11008, vocab_size=151936, BF16,
+rope_theta=1000000, eps=1e-6, tied embeddings (lm_head = embed_tokens),
+**QKV bias** (q/k/v projection bias — the key Qwen2.5 delta vs Llama/Qwen3;
+there is NO QK-norm).
+
+## Design
+
+Prefill runs each layer as one bfp16 kernel (QKV bias included). Decode runs the
+Down GEMV on the NPU. [ARCHITECTURE.md](ARCHITECTURE.md) has the per-layer
+kernel sequence.
+
+### Key files
 
 | File | Purpose |
 |------|---------|

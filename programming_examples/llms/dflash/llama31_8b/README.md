@@ -43,10 +43,31 @@ is 4096, and the runner checks that the prompt, output and final candidate block
 Pass `BLOCK_SIZE=16` to the compile/run/chat and verification/benchmark commands
 to select B16. Both configurations use the same pinned resources and caches.
 
-## Verify and benchmark
+## Verification
 
 ```bash
 make verify
+```
+
+The model check uses AIR's two-prompt, 32-token mutual top-5 gate. It stops
+comparison at the first accepted divergence; the report records the actual
+visited prefix. Separate DFlash checks cover repeated outputs, causal and
+bidirectional visibility, KV injection, acceptance and committed KV against
+a sequential oracle using the same B8 arithmetic. See
+[CI and validation](docs/validation.md) for the commands and gates.
+
+The B1 comparator retains the native GEMV arithmetic and its existing decoder
+normalization epsilon (1e-6). The B8 target uses the checkpoint epsilon (1e-5)
+and batched matrix arithmetic. Exact acceptance/KV verification therefore
+uses a sequential oracle built from the same B8 target, while B1 provides the
+existing upstream performance baseline.
+
+## Performance
+
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+
+```bash
 make profile
 make compile-baseline
 make full20                  # 4 prompts from each of 5 datasets
@@ -68,18 +89,12 @@ decoding, EOS stopping and a 2048-token cap. Overall throughput is pooled
 across requests; the report also records each dataset and emitted tokens per
 round. The native B1 comparator uses its fixed-C4096 xclbin mode.
 
-The B1 comparator retains the native GEMV arithmetic and its existing decoder
-normalization epsilon (1e-6). The B8 target uses the checkpoint epsilon (1e-5)
-and batched matrix arithmetic. Exact acceptance/KV verification therefore
-uses a sequential oracle built from the same B8 target, while B1 provides the
-existing upstream performance baseline.
-
 The compile, verify, profile and Full20 LIT entries follow the other DFlash
 examples. Full80 is opt-in through `dflash_full80=1`. Checkpoints and prepared
 prompt states persist between nightly runs. The shared NPU is protected by
 `/tmp/mlir-air-npu.lock`.
 
-## Code and model differences
+## Design
 
 | Files | Responsibility |
 |---|---|
@@ -97,7 +112,7 @@ The B8 implementation is in
 [`common/b8_graph.py`](../common/b8_graph.py) and
 [`common/b8_owners.py`](../common/b8_owners.py). Both Llama and Qwen3-8B use
 two four-row residual owners, each with a separate normalized-activation
-cache. Eight hidden rows of width4096 occupy64KiB, so placing all residual
+cache. Eight hidden rows of width 4096 occupy 64 KiB, so placing all residual
 state on one compute tile would leave no room for weights, staging or stack.
 The projection and attention primitives are shared as air.api modules under `common/`.
 The models compile separate target and drafter programs.
@@ -108,23 +123,14 @@ The models compile separate target and drafter programs.
 | Hidden / FFN width | 4096 / 14336 | 4096 / 12288 |
 | RMS epsilon | 1e-5 | 1e-6 |
 | Q/K normalization | Absent | Present |
-| RoPE | Llama3 scaling, factor8, theta500000 | Ordinary, theta1000000 |
+| RoPE | Llama3 scaling, factor 8, theta 500000 | Ordinary, theta 1000000 |
 | Block visibility | Causal | Bidirectional |
 
-The target's selected layer outputs are captured at boundaries2/9/16/23/30.
-Its untied LM head is shared with the drafter. EOS IDs128001/128008/128009
-come from the target configuration, and mask ID128002 comes from the drafter.
+The target's selected layer outputs are captured at boundaries 2/9/16/23/30.
+Its untied LM head is shared with the drafter. EOS IDs 128001/128008/128009
+come from the target configuration, and mask ID 128002 comes from the drafter.
 The drafter's inherited Qwen EOS metadata is not used.
 
 See [compatibility and pinned resources](docs/compatibility.md) and
 [tests/nightly integration](docs/validation.md) for the upstream interfaces
 and verification coverage.
-
-## Verification scope
-
-The model check uses AIR's two-prompt, 32-token mutual top-5 gate. It stops
-comparison at the first accepted divergence; the report records the actual
-visited prefix. Separate DFlash checks cover repeated outputs, causal and
-bidirectional visibility, KV injection, acceptance and committed KV against
-a sequential oracle using the same B8 arithmetic. See
-[CI and validation](docs/validation.md) for the commands and gates.

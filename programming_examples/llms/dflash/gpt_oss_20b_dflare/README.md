@@ -23,7 +23,7 @@ its seven-tap prompt states. Its `model_spec.py` and `model_paths.py` change
 only the drafter's fields, its entry scripts run the DFlash example's with
 them, and its Makefile is the DFlash example's with `ARCH=dflare`.
 
-## Get started
+## Run
 
 Use the environment described in [the GPT-OSS-20B DFlash
 example](../gpt_oss_20b/README.md).
@@ -37,7 +37,7 @@ make run PROMPT="Explain speculative decoding." N_TOKENS=128
 make chat           # Load once, then stream responses to independent prompts
 ```
 
-## Models and caches
+### Models and caches
 
 | Resource | Revision |
 |---|---|
@@ -54,11 +54,22 @@ make chat           # Load once, then stream responses to independent prompts
 
 `DFLARE_DRAFT_SNAPSHOT` can point to a local copy of the pinned drafter.
 
-## Verification and benchmarks
+## Verification
 
 ```sh
 make verify-host        # This example's and the DFlash example's host unit tests
 make verify             # Host tests; the DFlare loop against its oracle; the target against the CPU reference
+```
+
+The checks, their tie rule and tolerances are the DFlash example's; see
+[its README](../gpt_oss_20b/README.md#verification).
+
+## Performance
+
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+
+```sh
 make profile            # Fixed prompt; NPU prefill + DFlare decode
 make compile-baseline   # llms/gpt_oss_20b_q4nx's B1 decode, 4096 positions
 make full20             # Nightly cohort: four prompts from each of five datasets
@@ -66,23 +77,7 @@ make full80             # Optional: sixteen prompts from each dataset
 make benchmark          # DFlare-only Full80
 ```
 
-The checks, their tie rule and tolerances, and the benchmark protocol are the
-DFlash example's; see [its README](../gpt_oss_20b/README.md#verification-and-benchmarks).
-The first study prepares and caches NPU-prefill states with the seven DFlare
-taps for the requested cohort from
-[the shared prompt manifest](../common/benchmark/prompts.json).
-
-Full20 on one Strix Halo NPU2 machine (decode tokens per second):
-
-| Dataset | B1 | DFlare | Speedup | Tokens per round |
-|---|---|---|---|---|
-| GSM8K | 16.4 | 27.0 | 1.65x | 5.32 |
-| MATH-500 | 16.3 | 30.1 | 1.84x | 5.71 |
-| HumanEval | 16.3 | 23.0 | 1.41x | 4.59 |
-| MBPP | 16.4 | 25.3 | 1.54x | 4.99 |
-| MT-Bench | 16.3 | 21.4 | 1.31x | 4.08 |
-| All | 16.3 | 24.7 | 1.51x | 4.83 |
-
-DFlare accepts more of each block than DFlash (4.83 tokens per round against
-4.44) at about the same cost per round: 165 ms of verification, 25 ms of drafting and
-4 ms for the context prepass and its upload.
+The benchmark protocol is the DFlash example's; see
+[its README](../gpt_oss_20b/README.md#performance). The first study prepares
+and caches NPU-prefill states with the seven DFlare taps for the requested
+cohort from [the shared prompt manifest](../common/benchmark/prompts.json).

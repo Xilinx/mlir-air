@@ -11,7 +11,8 @@ at revision `071def594ad89b0dadd104a117722d6090a5fa26`, file `model.q4nx`
 (17,097,334,824 bytes, sha256
 `2f0c797f525d5bbacb9f0cde5ff2ea06a3b498a6fc55f5cccc8c97d7eaf00fa1`). The logical
 quantized values are used as supplied; only their device layout changes. The
-vision tower and the multi-token-prediction head are out of scope.
+vision tower is out of scope; the multi-token-prediction head runs only in the
+speculative decode.
 
 - **prefill** on the shared fused prefill device
   ([`shared/fused_prefill`](../shared/fused_prefill)), as Qwen3.6-35B-A3B's
@@ -24,7 +25,54 @@ vision tower and the multi-token-prediction head are out of scope.
   states stay on the device across tokens; the prefill hands them over, and the
   decode's LM head gives the first token from the prompt's last row.
 
-## Architecture
+## Run
+
+Prerequisites:
+
+- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
+- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
+- `pip install -r requirements.txt`
+- About 32 GB of host memory pinned for the weights: the decode's 16 GB and the
+  prefill's own copy, laid out for its dequant (about 16 GB)
+
+```bash
+make compile                 # the decode and LM head ELFs
+make compile-fused-prefill   # the fused prefill device (also built on demand)
+make run                     # prefill + greedy decode of PROMPT against the CPU reference
+make run MAXL=32768 READS=1024,8192   # a long-context build, fast at short contexts
+make prefill-fused           # the fused prefill of a LONG_LEN-token prompt vs the reference
+make verify                  # each stage, prefill, decode, HF check, top-5 gate
+make profile                 # TTFT and decode tok/s, no reference
+make profile-prefill CTX=2048   # TTFT of a CTX-token prompt
+make profile-decode CONTEXTS=1024,8192   # decode tok/s per context
+make kernels                 # the kernel tests
+make spec                    # speculative decode of PROMPT, checked against the plain decode
+make profile-spec            # its tok/s, draft acceptance and step times
+make verify-spec             # its stages, then make spec
+```
+
+## Verification
+
+- **CPU reference** (`reference.py`): float32 torch on the bundle's dequantized
+  weights. `check_vs_hf.py` checks it layer by layer against HF transformers'
+  `qwen3_5` decoder layers fed the same weights (cosine 1.0000000 on a GDN and
+  an attention layer).
+- **`make verify`** (`run_npu2_verify.lit`): the MLP block, a GDN layer, an
+  attention layer and the LM head each against the reference; the fused
+  prefill of a 300-token prompt against it (last-row logits); the prompt
+  prefilled into the 64-layer decode and every greedy token compared with the
+  reference's; the reference against HF; and the shared top-5 gate
+  ([`verify/`](../verify), `verify_adapter.py`) against `Qwen/Qwen3.8-27B` in
+  bf16.
+
+## Performance
+
+Qwen3.8-27B is not on the nightly page. `make profile` measures TTFT and decode
+tok/s; `make profile-prefill CTX=<n>`, `make profile-decode CONTEXTS=<list>`
+and `make profile-spec` measure the prefill, the decode per context and the
+speculative decode on their own.
+
+## Model config
 
 | | |
 |---|---|
@@ -35,7 +83,7 @@ vision tower and the multi-token-prediction head are out of scope.
 | hidden / vocab | 5120 / 248320, untied Q8 LM head and a Q8 embedding |
 | norms | zero-centred (stored as `1 + w`), eps 1e-6 |
 
-## Weights
+### Weights
 
 `qwen38_27b_q4nx_weights.py` reads the bundle from `QWEN38_FLM_DIR` or
 `Q4NX_MODEL_SOURCE` (a `model.q4nx` or a directory holding it), else from the
@@ -48,7 +96,9 @@ The decode takes the Q4_K blocks as stored. A layer's dense weights are one
 buffer region (about 221 MB), each shim channel's share of it one run of DDR,
 and a token reads about 15.5 GB of weights.
 
-## Prefill
+## Design
+
+### Prefill
 
 `fused_spec.py` configures the device and `prefill.py` drives it, a layer at
 a time over the prompt's 128-token chunks. A GEMM op is at most 12288 columns
@@ -61,7 +111,7 @@ Qwen3.5's Gated DeltaNet code at 48 value heads): alpha / beta, the causal
 conv, the delta rule on an FP32 state, the gated norm, q / k norm and RoPE,
 the output gate and the GLU. The prefill keeps its own copy of the weights.
 
-## Decode placement
+### Decode placement
 
 `qwen38_27b_q4nx_decode.py`, one launch repeated once per four layers:
 
@@ -86,70 +136,15 @@ Where Qwen3.6's design needed changing at this size:
 Kernels shared with Qwen3.6 take this model's sizes as macros
 (`kernel_tests/common.py`: `GDN_NV`, `LM_DIM`).
 
-## Correctness
-
-- **CPU reference** (`reference.py`): float32 torch on the bundle's dequantized
-  weights. `check_vs_hf.py` checks it layer by layer against HF transformers'
-  `qwen3_5` decoder layers fed the same weights (cosine 1.0000000 on a GDN and
-  an attention layer).
-- **`make verify`** (`run_npu2_verify.lit`): the MLP block, a GDN layer, an
-  attention layer and the LM head each against the reference; the fused
-  prefill of a 300-token prompt against it (last-row logits); the prompt
-  prefilled into the 64-layer decode and every greedy token compared with the
-  reference's; the reference against HF; and the shared top-5 gate
-  ([`verify/`](../verify), `verify_adapter.py`) against `Qwen/Qwen3.8-27B` in
-  bf16.
-
-## Results
-
-NPU2 (Strix Halo), NPU otherwise idle.
-
-Prefill (`run_npu2_prefill_sweep.lit`): time to first token, the prompt
-prefilled then the first token from the LM head, against FastFlowLM 1.0.11 on
-the same bundle and machine (`flm bench`, mean TTFT):
-
-| prompt | TTFT | tok/s | FLM TTFT |
-| --- | --- | --- | --- |
-| 128 | 0.92 s | 139 | |
-| 512 | 2.39 s | 215 | |
-| 1024 | 4.62 s | 222 | 9.19 s |
-| 2048 | 9.29 s | 221 | 16.93 s |
-| 4096 | 18.91 s | 217 | 32.82 s |
-
-Decode, the 64-layer dispatch and the LM head's timed separately, each build
-reading back the whole cache it holds:
-
-| context | layers | LM head | per token |
-| --- | --- | --- | --- |
-| 6 | 268 ms | 25 ms | 293 ms (3.41 tok/s) |
-| 1024 | 271 ms | 25 ms | 297 ms (3.37 tok/s) |
-| 8192 | 316 ms | 25 ms | 341 ms (2.93 tok/s) |
-| 32768 | 468 ms | 25 ms | 493 ms (2.03 tok/s) |
-| 65536 | 671 ms | 25 ms | 696 ms (1.44 tok/s) |
-
-At short contexts that is about 53 GB/s of weights, the NPU's DDR read rate on
-this machine; every attention layer reads the KV cache back, which the longer
-contexts add. A 64k build's KV cache (4.3 GB) is past 4 GB: its rows land where
-they belong. At 128k aircc fails in its wrap-and-stride canonicalization.
+### Long contexts
 
 A layers' ELF reads a fixed number of cache positions back, so a build for a
-long context is as slow at every context unless it also has ELFs that read
-less: `--reads` (`READS` in the Makefile) adds one per entry over the same
+long context reads that many at every context unless it also has ELFs that
+read less: `--reads` (`READS` in the Makefile) adds one per entry over the same
 buffers, and each token runs the one with the fewest that covers its context.
-A 32k build with `READS=1024,8192` takes 297.8 / 339.4 / 491.0 ms a token at
-1k / 8k / 32k, as builds for those contexts do.
+A 64k build's KV cache (4.3 GB) is past 4 GB; its rows land where they belong.
 
-Against FastFlowLM 1.0.11 on the same bundle and machine (`flm bench
-qwen3.8-mtp:27b -i bench_4k.json --bench-iterations 3`, mean decode tok/s; FLM
-without speculation is `FLM_DISABLE_SPECULATION=1`):
-
-| context | this decode | FLM, no speculation | FLM with its MTP drafts |
-| --- | --- | --- | --- |
-| 1024 | 3.38 | 0.24 | 1.19 |
-| 2048 | | 0.24 | 1.65 |
-| 4096 | 3.17 | 0.25 | 1.66 |
-
-## Speculative decode (MTP)
+### Speculative decode (MTP)
 
 `qwen38_27b_q4nx_spec.py` decodes greedily with the model's multi-token
 prediction head drafting one token ahead (k = 1), as FastFlowLM's
@@ -158,7 +153,7 @@ prediction head drafting one token ahead (k = 1), as FastFlowLM's
 1. **Verify** (`qwen38_27b_q4nx_verify.py`). The pending token and the draft
    go through the 64 layers in one two-token pass, each weight block read
    once for both (`mlp_block2.py`). The LM head then runs on both rows
-   (`lm_head.py`, rows=2, 25 ms, as one row's).
+   (`lm_head.py`, rows=2).
 2. **Keep or reject.**
    - If the model's token after the pending one is the draft, both are kept
      and the token after the draft comes free.
@@ -177,47 +172,13 @@ volumes a wave loop leaves unknown, aiecc's router keeps more packet flows
 apart than the links hold.
 
 The tokens are the plain decode's, bit for bit (`make spec` checks it): the
-two-token pass computes each token exactly as the decode does.
-The attention's kv core zeroing a block's masked values
-(`../shared/decode/attention.py`, `mask_v`) makes that so. The attention's probabilities x V runs in BFP16, whose blocks of 8 keys
-share an exponent, so a masked key's value still changed the others'
-rounding: the verify's token 0 depended on the draft, and every decode on its
-cache's stale rows. The masked values are now zeroed first. On the prompt the head runs over the last 128 rows only, its
-attention windowed above them, so drafting adds about 0.8 s to the TTFT.
+two-token pass computes each token exactly as the decode does. The attention's
+probabilities x V runs in BFP16, whose blocks of 8 keys share an exponent, so a
+masked key's value would change the others' rounding; the kv core zeroes a
+block's masked values first (`../shared/decode/attention.py`, `mask_v`). On the
+prompt the head runs over the last 128 rows only, its attention windowed above
+them.
 
-Fused prefill, then greedy decode; plain decode tok/s from the table above:
+## Known limitations
 
-| prompt | tokens | drafts kept | tok/s | plain decode |
-| --- | --- | --- | --- | --- |
-| a 40-token instruction (prose) | 96 | 76% | 4.63 | 3.39 |
-| `docs/AIRRunner.md` (1295 tokens) | 64 | 75% | 4.46 | 3.37 |
-
-A step costs about 375 ms: the verify 330 ms (342 ms at a 1376-token build),
-the two LM heads 25.5 and 7.3 ms, the head 6 ms per kept token. FastFlowLM
-1.0.11 with its MTP drafts decodes at 1.2-1.7 tok/s on this machine.
-
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
-- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
-- `pip install -r requirements.txt`
-- About 32 GB of host memory pinned for the weights: the decode's 16 GB and the
-  prefill's own copy, laid out for its dequant (about 16 GB)
-
-## Usage
-
-```bash
-make compile                 # the decode and LM head ELFs
-make compile-fused-prefill   # the fused prefill device (also built on demand)
-make run                     # prefill + greedy decode of PROMPT against the CPU reference
-make run MAXL=32768 READS=1024,8192   # a long-context build, fast at short contexts
-make prefill-fused           # the fused prefill of a LONG_LEN-token prompt vs the reference
-make verify                  # each stage, prefill, decode, HF check, top-5 gate
-make profile                 # TTFT and decode tok/s, no reference
-make profile-prefill CTX=2048   # TTFT of a CTX-token prompt
-make profile-decode CONTEXTS=1024,8192   # decode tok/s per context
-make kernels                 # the kernel tests
-make spec                    # speculative decode of PROMPT, checked against the plain decode
-make profile-spec            # its tok/s, draft acceptance and step times
-make verify-spec             # its stages, then make spec
-```
+- At a 128k context aircc fails in its wrap-and-stride canonicalization.

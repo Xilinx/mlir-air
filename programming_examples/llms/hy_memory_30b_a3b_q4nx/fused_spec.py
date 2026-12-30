@@ -8,7 +8,7 @@ bundle's Q4_K blocks in the device's layout of them (Config.q4k,
 hostops.q4k_prefill) from the prefill's own copy, and the attention: 32 query
 heads in two groups of 16 on columns 0 and 7, two KV heads each, head_dim
 128, causal. The experts run on the shared experts device
-(shared/fused_prefill/experts.py) at D_MODEL, I.
+(shared/moe/experts.py) at D_MODEL, I.
 
 The shared expert has a routed expert's shape and runs as one more: expert
 slot N_EXPERTS of a layer, every row routed to it with weight 1. Layer 0's

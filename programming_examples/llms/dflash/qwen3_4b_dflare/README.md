@@ -26,7 +26,7 @@ token and fifteen candidates. `BLOCK_SIZE=8` selects the B8 mapping and
 `BLOCK_SIZE=24` the [B24](../qwen3_4b/docs/b24-megakernel.md) mapping, an
 execution configuration beyond the training block size.
 
-## Get started
+## Run
 
 Use the environment described in [the Qwen3-4B example](../qwen3_4b/README.md).
 
@@ -44,7 +44,7 @@ Pass `BLOCK_SIZE=8` to `compile`, `run`, `chat`, `verify`, `profile`,
 `compile-baseline`, `full20`, `full80` and `benchmark` to use B8, or
 `BLOCK_SIZE=24` for B24.
 
-## Models and caches
+### Models and caches
 
 | Resource | Revision |
 |---|---|
@@ -67,7 +67,33 @@ target-side K/V weights with the standard BFP matrix primitive.
 `DFLASH_CACHE_DIR` changes the packed-weight root. `DFLARE_DRAFT_SNAPSHOT` can
 point to a local copy of the pinned drafter.
 
-## Context prepass
+## Verification
+
+```sh
+make verify             # Host checks, device state, prepass and loop checks; HF BF16 top-5 comparison
+```
+
+## Performance
+
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+
+```sh
+make profile            # Short fixed prompt; actual NPU prefill + decode
+make compile-baseline   # Qwen3-4B B1 decoder
+make full20             # Nightly cohort: four prompts from each of five datasets
+make full80             # Optional: sixteen prompts from each dataset
+make benchmark          # DFlare-only Full80
+```
+
+The first study prepares and caches NPU-prefill states with the nine DFlare
+taps for the requested cohort from [the shared prompt manifest](../common/benchmark/prompts.json).
+Its protocol and timing boundary are those of the other DFlash examples; see
+[the Qwen3-8B README](../qwen3_8b/README.md#performance).
+
+## Design
+
+### Context prepass
 
 The NPU prepass turns each committed row's nine target taps into the drafter's
 context K/V in one dispatch per eight rows
@@ -83,19 +109,3 @@ context K/V in one dispatch per eight rows
 
 [`check_dflare_prepass.py`](../common/check_dflare_prepass.py) gates each stage
 against its reference arithmetic and checks repeatability and padding isolation.
-
-## Verification and benchmarks
-
-```sh
-make verify             # Host checks, device state, prepass and loop checks; HF BF16 top-5 comparison
-make profile            # Short fixed prompt; actual NPU prefill + decode
-make compile-baseline   # Qwen3-4B B1 decoder
-make full20             # Nightly cohort: four prompts from each of five datasets
-make full80             # Optional: sixteen prompts from each dataset
-make benchmark          # DFlare-only Full80
-```
-
-The first study prepares and caches NPU-prefill states with the nine DFlare
-taps for the requested cohort from [the shared prompt manifest](../common/benchmark/prompts.json).
-Its protocol and timing boundary are those of the other DFlash examples; see
-[the Qwen3-8B README](../qwen3_8b/README.md#verification-and-benchmarks).
