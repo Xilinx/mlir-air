@@ -199,7 +199,8 @@ class RtLayerPrefill(WrappedPrefill):
     def prefill(self, ids, logits_from=None):
         ids = [int(t) for t in np.asarray(ids).reshape(-1)]
         n = len(ids)
-        if n > self.rt.max_len:
+        # rt's max_len is the build's padded to the attention's step
+        if n > min(self.rt.max_len, self.pf.max_len):
             return self.fall_back(ids, logits_from)
         self.rt.resume()
         try:
@@ -211,3 +212,9 @@ class RtLayerPrefill(WrappedPrefill):
         self.current_context_length = n
         self.last_path = PATH
         return self.logits(x, n, logits_from)
+
+    def suspend(self):
+        """Close both prefills' hw contexts (as before a decode); prefill
+        reopens them."""
+        self.rt.suspend()
+        self.pf.suspend()

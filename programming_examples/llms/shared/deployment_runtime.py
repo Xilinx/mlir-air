@@ -232,9 +232,12 @@ class FusedPrefillSession:
                 "layer_bfp16/*.elf",
                 "layer_bfp16/manifest.json",
                 "rt/rt_dense.json",
+                "rt/*.so",
                 "rt/gemm/*.xclbin",
                 "rt/gemm/*.txn.h",
+                "rt/gemm/*.kernels.json",
                 "rt/fa/*.elf",
+                "rt/fa/*.kernel",
             )
             for p in sorted(directory.glob(pattern))
         }
