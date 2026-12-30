@@ -7143,8 +7143,8 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
         if (auto t = dyn_cast<AIEX::DMAConfigureTaskForOp>(op))
           ddr[t.getAlloc().getRootReference().getValue()].push_back(t);
       int64_t end = static_cast<int64_t>(block->getOperations().size()) - 1;
-      SmallVector<int64_t> at(runs, end);    // per run: where its segments go
-      SmallVector<int64_t> needs(runs, -1);  // per run: its last task start
+      SmallVector<int64_t> at(runs, end);   // per run: where its segments go
+      SmallVector<int64_t> needs(runs, -1); // per run: its last task start
       for (auto &[name, tasks] : ddr) {
         int64_t n = tasks.size();
         bool shared = n % runs != 0;
@@ -7195,7 +7195,10 @@ struct AIRRtToNpuPass : public impl::AIRRtToNpuBase<AIRRtToNpuPass> {
             prev[ci] = next.getResult();
           }
       }
-      OpBuilder e(block->getTerminator());
+      // (a runtime sequence's body has no terminator)
+      OpBuilder e = block->mightHaveTerminator()
+                        ? OpBuilder(block->getTerminator())
+                        : OpBuilder::atBlockEnd(block);
       for (Value v : prev)
         AIEX::DMAAwaitTaskOp::create(e, loc, v);
       for (auto &[id, c] : chains) {
