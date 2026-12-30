@@ -141,19 +141,13 @@ def to_bf16(src, dst):
 
 
 # CHECK-LABEL: TEST: a_rounding_mode_of_its_own
-# The herd rounds toward -inf; the function saves crRnd (index 1 on npu2), sets
-# conv_even (12), and puts the saved mode back before it returns. Its cast
-# carries no mode, the herd's does.
+# The herd's cast rounds toward -inf, the function's to nearest even; the
+# backend sets the function's mode at its entry.
 # CHECK: arith.truncf {{.*}} downward
 # CHECK: func.func private @to_bf16(
-# CHECK-SAME: llvm.no_inline
-# CHECK: %[[R:.*]] = arith.constant 1 : i32
-# CHECK: %[[S:.*]] = call @llvm.aie2p.get.ctrl.reg(%[[R]])
-# CHECK: %[[M:.*]] = arith.constant 12 : i32
-# CHECK: call @llvm.aie2p.set.ctrl.reg(%{{.*}}, %[[M]])
-# CHECK: arith.truncf %{{.*}} : vector<16xf32> to vector<16xbf16>
-# CHECK: call @llvm.aie2p.set.ctrl.reg(%{{.*}}, %[[S]])
-# CHECK-NEXT: return
+# CHECK-NOT: ctrl.reg
+# CHECK: arith.truncf {{.*}} to_nearest_even
+# CHECK-NEXT: vector.transfer_write
 @run
 def a_rounding_mode_of_its_own():
     S = air.tensor([128], f32)
@@ -177,6 +171,38 @@ def a_rounding_mode_of_its_own():
     print(launch.mlir(target="npu2"))
 
 
+@air.function(rounding_mode="to_nearest_even")
+def fma_only(a, b):
+    b[:] = ops.fma(a[:], a[:], b[:])
+
+
+# CHECK-LABEL: TEST: a_mode_no_op_carries
+# A body whose only rounding is ops.fma carries no mode for the backend.
+# CHECK: fma_only: rounding_mode= reaches the backend through the ops that carry it
+@run
+def a_mode_no_op_carries():
+    S = air.tensor([32], bf16)
+    with air.launch(name="fn9") as launch:
+
+        @launch.body
+        def _():
+            with air.herd(range(1), shape=(1,), rounding_mode="downward") as h:
+
+                @h.body
+                def _(tx):
+                    p = h.private()
+                    a = air.alloc([32], bf16, scope=p, vector=16)
+                    b = air.alloc([32], bf16, scope=p, vector=16)
+                    ops.load(a, S)
+                    try:
+                        fma_only(a, b)
+                    except ValueError as e:
+                        print(e)
+                    ops.store(b, S)
+
+    launch.mlir(target="npu2")
+
+
 @air.function
 def plain_cast(src, dst):
     dst[:] = ops.cast(src[0:32], bf16)
@@ -189,10 +215,10 @@ def calls_plain(src, dst):
 
 # CHECK-LABEL: TEST: a_body_per_caller_mode
 # A function without a mode of its own takes its caller's: called inside one
-# with a mode and directly from a downward herd, it is two bodies, the second's
-# cast rounding downward.
+# with a mode and directly from a downward herd, it is two bodies, one cast
+# rounding to nearest even and the other downward.
 # CHECK: func.func private @plain_cast(
-# CHECK: arith.truncf %{{.*}} : vector<16xf32>
+# CHECK: arith.truncf {{.*}} to_nearest_even
 # CHECK: func.func private @plain_cast_1(
 # CHECK: arith.truncf {{.*}} downward
 @run

@@ -22,19 +22,19 @@ Buffer arguments are whole L1 buffers, passed as memrefs (a shared buffer as
 the calling core's slab); an ``ops.Lut`` argument is the calling core's two
 copies of the table; every other argument is an ``index``, a Python int
 included. The function is emitted once per distinct list of argument types
-and rounding mode of the caller, at its first call with them. Its body allocates nothing, a reduction's
-scratch vector included, so working buffers are passed in like the rest.
+and rounding mode of its body, at its first call with them. Its body
+allocates nothing, a reduction's scratch vector included, so working buffers
+are passed in like the rest.
 
 ``@air.function(minsize=True)`` builds the body for size, for a core short
 of program memory: never inlined, since inlined it would take the calling
 core's optimization.
 
 ``@air.function(rounding_mode=...)`` runs the body in its own rounding mode,
-as a kernel that calls ``aie::swap_rounding`` does: the core's mode is saved
-and set on entry, and restored on return. Its ops carry no mode of their own,
-so they leave the herd's to the rest of the core. Never inlined: the backend
-keeps a mode set at a call boundary, but not one set and restored inside a
-loop.
+as a kernel that calls ``aie::swap_rounding`` does: its ops carry that mode
+rather than the herd's, and where it is not the caller's the backend saves
+the caller's on entry, sets the body's and restores the caller's on return.
+Without one, the body's ops carry the calling herd's.
 """
 
 from ._index import coerce_index, materialize_index
@@ -104,9 +104,12 @@ class Function:
             values.append(index)
             buffers.append(None)
 
-        # the body's ops take the caller's rounding mode, so a caller in
-        # another mode gets a body of its own
-        key = (*(str(v.type) for v in values), *tables, herd.rounding_mode)
+        # without a mode of its own the body's ops take the caller's, so a
+        # caller in another mode gets a body of its own
+        mode = self.rounding_mode
+        if mode is None:
+            mode = herd.rounding_mode
+        key = (*(str(v.type) for v in values), *tables, mode)
         decl = self._specs.get(key)
         if decl is None:
             decl = self._specs[key] = self._define(trace, values, buffers)
@@ -121,9 +124,7 @@ class Function:
 
         sites = self._sites.setdefault(key, {})
         sites[id(herd)] = sites.get(id(herd), 0) + 1
-        repeated = (
-            self.minsize or self.rounding_mode is not None or max(sites.values()) > 1
-        )
+        repeated = self.minsize or max(sites.values()) > 1
         for attr in ("llvm.always_inline", "llvm.no_inline"):
             if attr in decl.attributes:
                 del decl.attributes[attr]
@@ -201,14 +202,17 @@ class Function:
         outer, herd._in_function = getattr(herd, "_in_function", None), self.name
         herd_mode = herd.rounding_mode
         if self.rounding_mode is not None:
-            herd.rounding_mode = None
+            herd.rounding_mode = self.rounding_mode
         try:
             with InsertionPoint(entry):
-                restore = self._enter_mode(trace, herd)
                 self.body(*params)
-                if restore is not None:
-                    restore()
                 ReturnOp([])
+            if self.rounding_mode is not None and not _carries_mode(func):
+                raise ValueError(
+                    f"{self.name}: rounding_mode= reaches the backend through "
+                    "the ops that carry it (casts and arithmetic to bf16; "
+                    "ops.fma carries none), and the body has none"
+                )
         except BaseException:
             # a half-traced body is no function at all
             func.operation.erase()
@@ -218,45 +222,22 @@ class Function:
             herd.rounding_mode = herd_mode
         return func
 
-    def _enter_mode(self, trace, herd):
-        """Save the core's rounding mode and set this function's; returns
-        what restores it, or None without a mode of its own."""
-        if self.rounding_mode is None:
-            return None
-        from air.dialects import arith
-        from air.dialects.func import CallOp, FuncOp
-        from air.ir import InsertionPoint, IntegerAttr, IntegerType
 
-        from ._trace import _AIE_ROUNDING
+def _carries_mode(func):
+    """Whether an op of ``func`` carries a rounding mode, or calls a function
+    whose ops may."""
+    from air.ir import WalkResult
 
-        # crRnd's index, per generation
-        prefix, reg = {"npu1": ("llvm.aie2", 6), "npu2": ("llvm.aie2p", 1)}.get(
-            herd.target, (None, None)
-        )
-        if prefix is None:
-            raise NotImplementedError(
-                f"{self.name}: rounding_mode= has no lowering for {herd.target}"
-            )
-        i32 = IntegerType.get_signless(32)
+    found = []
 
-        def decl(name, inputs, results):
-            for op in trace.module.body.operations:
-                if "sym_name" in op.attributes and (
-                    str(op.attributes["sym_name"]).strip('"') == name
-                ):
-                    return op
-            with InsertionPoint.at_block_begin(trace.module.body):
-                return FuncOp(name, (inputs, results), visibility="private")
+    def visit(op):
+        if "roundingmode" in op.attributes or op.name == "func.call":
+            found.append(op)
+            return WalkResult.INTERRUPT
+        return WalkResult.ADVANCE
 
-        get = decl(f"{prefix}.get.ctrl.reg", [i32], [i32])
-        set_ = decl(f"{prefix}.set.ctrl.reg", [i32, i32], [])
-
-        def const(v):
-            return arith.ConstantOp(i32, IntegerAttr.get(i32, v)).result
-
-        saved = CallOp(get, [const(reg)]).result
-        CallOp(set_, [const(reg), const(_AIE_ROUNDING[self.rounding_mode])])
-        return lambda: CallOp(set_, [const(reg), saved])
+    func.operation.walk(visit)
+    return bool(found)
 
 
 def function(body=None, *, name=None, minsize=False, rounding_mode=None):
