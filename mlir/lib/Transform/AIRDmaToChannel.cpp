@@ -1696,6 +1696,14 @@ class AIRHoistExternalAIRChannelPattern : public OpRewritePattern<AIRHierOpTy> {
       } else
         rewriter.eraseOp(getput);
     }
+    // A wait_all standing in for an op that stayed (see cloneOpsInBlock) is
+    // there for the clones that wait for that op; one no clone uses waits for
+    // nothing. Hoisting a group at a time, these would pile up by the
+    // hierarchy's size per group, millions for a large unrolled segment.
+    // (Before the erasures below, which may take ops nested in clones.)
+    for (Operation *o : llvm::reverse(clonedOps))
+      if (isa<air::WaitAllOp>(o) && !erased.count(o) && o->use_empty())
+        rewriter.eraseOp(o);
     for (auto e : erased) {
       rewriter.eraseOp(e);
     }
