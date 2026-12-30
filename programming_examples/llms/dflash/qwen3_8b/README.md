@@ -10,13 +10,13 @@ B8 is the default: one known token and seven draft candidates. Use
 drafter checkpoint's training block size. See [the B16 mapping](docs/b16-megakernel.md)
 for its storage design and compiler requirements.
 
-## Get started
+## Run
 
 Use the normal MLIR-AIR environment, including XRT, MLIR-AIE, Peano and LLVM.
-Build AIR from this branch, then source `utils/env_setup.sh` as for the other
+Build AIR from this repository, then source `utils/env_setup.sh` as for the other
 `llms` examples. The existing `fused_decode` preflight also requires a pre-23
 `llvm-link` for inline attention. No replacement compiler is downloaded by Make.
-See [compatibility](docs/compatibility.md) for the compiler change in this branch.
+See [compatibility](docs/compatibility.md) for the compiler changes it relies on.
 
 ```sh
 cd programming_examples/llms/dflash/qwen3_8b
@@ -43,7 +43,7 @@ Pass `BLOCK_SIZE=16` to `compile`, `run`, `chat`, `verify`, `profile`,
 `compile-baseline`, `full20`, `full80` and `benchmark` to use B16. The packed
 weight and prompt caches are shared between configurations.
 
-## Models and caches
+### Models and caches
 
 | Resource | Revision |
 |---|---|
@@ -74,10 +74,18 @@ point to a local copy of the pinned drafter. After seeding, use
 incomplete or incompatible cache fails with a message instead of being reused.
 Choose a fresh cache/build directory after changing its inputs.
 
-## Verification and benchmarks
+## Verification
 
 ```sh
 make verify             # Device state/loop checks and HF BF16 top-5 comparison
+```
+
+## Performance
+
+Acceptance and speedup over B1 decode are on the nightly page:
+[speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding).
+
+```sh
 make profile            # Short fixed prompt; actual NPU prefill + decode
 make compile-baseline   # Existing upstream Qwen3-8B B1 xclbin decoder
 make full20             # Nightly cohort: four prompts from each of five datasets
@@ -112,6 +120,8 @@ For a repeat, choose a fresh output name:
 ```sh
 make full20 FULL20_OUTPUT=build/repeat2.full20.json
 ```
+
+## Design
 
 Read [the mapping and code map](docs/mapping.md),
 [compatibility](docs/compatibility.md), and [CI/validation](docs/validation.md)

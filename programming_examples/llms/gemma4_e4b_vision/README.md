@@ -5,6 +5,8 @@ at `VARIANT=e4b`. The two models share the vision tower; E4B projects its soft
 tokens to 2560 instead of 1536 and runs them through the text model of
 [`gemma4_e4b_q4nx`](../gemma4_e4b_q4nx).
 
+## Run
+
 The targets are the same as in `gemma4_e2b_vision`:
 
 ```bash
@@ -16,6 +18,13 @@ make run IMAGE=photo.jpg PROMPT="What is in this picture?"
 make verify           # image-turn top-k gate vs HF bf16 + the shapes keyword gate
 make profile-image-sweep   # TTFT and decode tok/s per image-token budget
 ```
+
+## Performance
+
+[Image + text TTFT](https://xilinx.github.io/mlir-air/dev/llms/#image-text-time-to-first-token-vs-image-tokens-ms)
+on the nightly page. Locally, `make profile` and `make profile-image-sweep`.
+
+## Model config
 
 Weights: the vision tower and the multimodal projection come from the bf16
 `unsloth/gemma-4-E4B-it` checkpoint, and the text model is the

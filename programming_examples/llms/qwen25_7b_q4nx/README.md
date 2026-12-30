@@ -16,77 +16,13 @@ the NPU:
 Weights are Q4NX throughout (dequantized on device for decode, on the host at load
 for prefill).
 
-This is the first **`HAS_QKV_BIAS`** model on the shared superkernel engine in
+This is a **`HAS_QKV_BIAS`** model on the shared superkernel engine in
 [`programming_examples/fused_decode`](../../fused_decode/), selected with
 `DECODE_MODEL=qwen2.5-7b`.
 
-## Weights
+## Run
 
-Unlike the [Qwen3-8B sibling](../qwen3_8b_q4nx/), there is no bundle to
-download: **FastFlowLM publishes no Qwen2.5-7B NPU2 model** — their Qwen2.5 line
-stops at 3B. So this example quantizes the upstream bf16 checkpoint itself, the
-way the [Qwen2.5-3B Q4_0 sibling](../qwen25_3b_q4/) does for the analogous
-reason, and needs nothing beyond an ungated HF repo:
-
-```bash
-make run                                   # MODEL_SOURCE=Qwen/Qwen2.5-7B-Instruct
-make run MODEL_SOURCE=/path/to/checkpoint  # or a local checkpoint dir
-```
-
-Every projection is rounded onto the Q4NX grid at load by
-`quantize_dequantize_q4nx` — the **same** quantizer the decode cascade cache
-uses — so the prefill and the fused decode see bit-identical weights, and the
-prefill models the 4-bit datapath the hardware actually runs rather than
-flattering it with bf16. Norms and the q/k/v biases stay bf16, as in the
-reference design.
-
-A `model.q4nx` bundle is still accepted (`MODEL_SOURCE=<dir with model.q4nx>`)
-for anyone who has one. Note that FastFlowLM's converter writes its Qwen2.5
-output through a custom nibble interleave
-(`q4nx/gguf_tensor.py: transform_nibble_layout`) that their Llama/Qwen3 bundles
-do not use, so a Qwen2.5 bundle is **not** byte-interchangeable with those — the
-loader here implements the Llama/Qwen3 layout.
-
-## Architecture
-
-Verified against the HF `config.json` and FastFlowLM's own
-`generic_decoding_layer/models/qwen2.5-7b.h`:
-
-| | |
-|---|---|
-| model dim / head dim | 3584 / 128 |
-| attention | 28 query heads, 4 KV heads (GQA 7), scale 1/sqrt(128) |
-| MLP | intermediate 18944, SwiGLU |
-| layers / vocab | 28 / 152064 (**untied** — a separate Q4NX `lm_head`) |
-| norms | 2 per layer (input, post-attention), plain `w`, eps 1e-6 |
-| RoPE | single theta 1e6, half-split |
-| extras | **q/k/v projection bias**; no qk-norm, no sliding window, no embed scale |
-
-## Performance (NPU2, 28 layers, warm)
-
-Measured on NPU2 (Strix Halo). Prefill: `make profile-prefill`, the warm wall time from token IDs to the first
-token, 2026-12-26. Decode: an AMD Ryzen AI 9 HX 370 (Strix Point), XRT 2.23.0, engine built, weights resident:
-
-| | |
-|---|---|
-| prefill (TTFT) | **1.54 s** at CTX=2048: each layer one bfp16 kernel, ~54 ms x 28, plus the LM head |
-| decode | **11.46 tok/s** (87.2 ms/token), ATTN_MAXL=2048, 64 tokens |
-
-FastFlowLM publishes no Qwen2.5-7B bundle, so there is no vendor decode number to
-compare against here — unlike the Qwen3-8B and Gemma3-4B siblings.
-
-Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant in
-prompt length rather than proportional to it. The FFN dominates the layer: its
-`INTERMEDIATE_SIZE=18944` is 5.3x hidden (2.7-4.0x for every other model in
-`llms/`), and at hidden 3584 the gate/up GEMMs stream A and B in K steps, as the
-memtile cannot hold their B slices.
-
-Separately, loading the model — the HF bf16 read, the Q4NX host dequant, and the
-write into resident BOs — takes ~130 s per process with a warm HF cache and peaks
-at **~33 GB RSS** (measured: 32.6 GB for the prefill path alone). That is a
-startup cost, not part of TTFT; the driver reports the two separately.
-
-## Prerequisites
+Prerequisites:
 
 - NPU2 (Strix / AIE2P) + XRT, and a Peano (llvm-aie) install
 - `source utils/env_setup.sh` (see the repo README)
@@ -95,9 +31,7 @@ startup cost, not part of TTFT; the driver reports the two separately.
 - Python deps on top of the base environment: `pip install -r requirements.txt`
 - **~33 GB of host RAM.** Peak is the load phase, not the run: the bf16
   checkpoint, the Q4NX dequant and the resident BOs (five decode weight
-  buffers, 4x0.95 GB + 0.32 GB) are live together. Measured 32.6 GB peak RSS.
-
-## Quick Start
+  buffers, 4x0.95 GB + 0.32 GB) are live together.
 
 ```bash
 # Build everything, weight-free: the fused prefill + the decode templates.
@@ -131,19 +65,69 @@ make profile N_TOKENS=64
 make run MODEL_SOURCE=/path/to/qwen25_7b_q4nx_bundle
 ```
 
-## Correctness
+### Weights
+
+Unlike the [Qwen3-8B sibling](../qwen3_8b_q4nx/), there is no bundle to
+download: **FastFlowLM publishes no Qwen2.5-7B NPU2 model** — their Qwen2.5 line
+stops at 3B. So this example quantizes the upstream bf16 checkpoint itself, the
+way the [Qwen2.5-3B Q4_0 sibling](../qwen25_3b_q4/) does for the analogous
+reason, and needs nothing beyond an ungated HF repo:
+
+```bash
+make run                                   # MODEL_SOURCE=Qwen/Qwen2.5-7B-Instruct
+make run MODEL_SOURCE=/path/to/checkpoint  # or a local checkpoint dir
+```
+
+Every projection is rounded onto the Q4NX grid at load by
+`quantize_dequantize_q4nx` — the **same** quantizer the decode cascade cache
+uses — so the prefill and the fused decode see bit-identical weights, and the
+prefill models the 4-bit datapath the hardware actually runs rather than
+flattering it with bf16. Norms and the q/k/v biases stay bf16, as in the
+reference design.
+
+A `model.q4nx` bundle is still accepted (`MODEL_SOURCE=<dir with model.q4nx>`)
+for anyone who has one. Note that FastFlowLM's converter writes its Qwen2.5
+output through a custom nibble interleave
+(`q4nx/gguf_tensor.py: transform_nibble_layout`) that their Llama/Qwen3 bundles
+do not use, so a Qwen2.5 bundle is **not** byte-interchangeable with those — the
+loader here implements the Llama/Qwen3 layout.
+
+## Verification
 
 `make verify` is the shared gate every `llms/` example uses: top-k token-set
 inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
 against an HF **bf16** reference, driven through
-[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`.
+[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`. It runs a 2-prompt
+slice; `make verify-full` runs all 8 prompts.
 
 **The reference is `Qwen/Qwen2.5-7B-Instruct`** — the very checkpoint the NPU
 weights are quantized from, so the gate measures the 4-bit loss and nothing else.
 Ungated, so CI needs no license grant. Not `Qwen2.5-7B-Instruct-1M`: same
 geometry, but it ropes at theta 1e7 instead of 1e6.
 
-## How it works
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` measures decode and `make profile-fused-prefill` the prefill.
+
+## Model config
+
+Verified against the HF `config.json` and FastFlowLM's own
+`generic_decoding_layer/models/qwen2.5-7b.h`:
+
+| | |
+|---|---|
+| model dim / head dim | 3584 / 128 |
+| attention | 28 query heads, 4 KV heads (GQA 7), scale 1/sqrt(128) |
+| MLP | intermediate 18944, SwiGLU |
+| layers / vocab | 28 / 152064 (**untied** — a separate Q4NX `lm_head`) |
+| norms | 2 per layer (input, post-attention), plain `w`, eps 1e-6 |
+| RoPE | single theta 1e6, half-split |
+| extras | **q/k/v projection bias**; no qk-norm, no sliding window, no embed scale |
+
+## Design
 
 ### Prefill
 
@@ -154,7 +138,7 @@ config and builds that example's `LlamaWeights`/`LayerWeights` from the
 quantized checkpoint; those containers already carry the `bq`/`bk`/`bv` fields the
 `rms_qkv_bias_rope` kernel needs.
 
-Two things at 7B are not just bigger constants:
+Four things at 7B are not just bigger constants:
 
 - **`q_dim == emb_dim`.** Both are 3584, so the O-projection is a square
   2048x3584x3584 GEMM.
@@ -167,6 +151,9 @@ Two things at 7B are not just bigger constants:
   `qwen25_3b/qwen25_3b_prefill.py` splits it into 2 row chunks of 512 iters
   (SwiGLU is elementwise, so a row split is exact) and returns a single chunk —
   the unchanged path — for every smaller hidden_dim.
+- **The gate/up GEMMs stream in K steps.** `INTERMEDIATE_SIZE=18944` is 5.3x
+  hidden (2.7-4.0x for every other model in `llms/`), and at hidden 3584 the
+  memtile cannot hold their B slices, so they stream A and B in K steps.
 
 Unlike Qwen3-8B at K=4096, the LM-head GEMV needs no unusual tile knobs: the L2 A
 stage needs `herd_m * tile_m * (K+1) * 2 <= 512 KiB`, which at K=3584 allows
@@ -184,11 +171,10 @@ The decode engine is shared with the other q4nx examples. Qwen2.5-7B differs in
 two model-level ways and one engine-level way:
 
 **The q/k/v projection bias (`HAS_QKV_BIAS`).** Qwen2.5 is the only family here
-whose Q/K/V projections carry a bias. The kernel side already existed
-(`fused_decode/kernels/rope.cc::add_q_k_v_bias`, added for the Qwen2.5-3B Q4_0
-example) and adds the bias in place *before* RoPE, reading it at `rope_w + DH`.
-What was missing was the engine allocating that slab: `ROPE_W_LEN` was
-`(3*DH) if HAS_QK_NORM else ROPE_DIM`, with no bias branch, so this model adds
+whose Q/K/V projections carry a bias. The kernel
+(`fused_decode/kernels/rope.cc::add_q_k_v_bias`, shared with the Qwen2.5-3B Q4_0
+example) adds the bias in place *before* RoPE, reading it at `rope_w + DH`, and
+the engine sizes the `rope_w` slab for it: this model's `ROPE_W_LEN` is
 `DH + (DQ+DK+DV) = 128 + 4608 = 4736`. The driver rewrites the whole slab each
 position (the cos/sin half changes; the bias half is constant).
 
@@ -215,26 +201,7 @@ the [Qwen3-8B README](../qwen3_8b_q4nx/README.md#decode) for the mechanism and i
 two load-bearing constraints (the selector must fold, and the switch must wrap the
 whole phase fan).
 
-## Decode staircase (opt-in)
-
-The decode template streams `ATTN_MAXL` KV positions per token regardless of the
-real context length, so a 2048-window build wastes most of that readback at short
-context. Building one template pair per window and dispatching each token on the
-smallest covering window recovers it, with a token stream identical to the
-single-window baseline.
-
-```bash
-make compile-decode-windows      # once; WINDOWS="64 512 2048" to override the set
-DECODE_STAIRCASE=1 make run
-```
-
-Off by default, and not benchmarked for this model — the numbers in
-[Performance](#performance-npu2-28-layers-warm) are single-window. See
-[`programming_examples/fused_decode/README.md`](../../fused_decode/README.md) for
-the mechanism, the measurements on its sibling models and the `.decode_windows`
-manifest guard.
-
-## Key Files
+### Key files
 
 | file | role |
 |---|---|

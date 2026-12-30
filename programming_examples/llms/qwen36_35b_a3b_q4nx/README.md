@@ -28,7 +28,65 @@ changes. The vision tower is out of scope.
   for the Q8 LM head. The KV cache, the conv caches and the Gated DeltaNet
   states stay on the device across tokens.
 
-## Architecture
+## Run
+
+### Prerequisites
+
+- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
+- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
+  cache, or `QWEN36_FLM_DIR` for a local copy of the bundle
+- a locked-memory limit above the expert buffer's size (`ulimit -l`)
+- `pip install -r requirements.txt`
+
+### Commands
+
+```bash
+make compile                  # the decode ELF (MAXL = 64) and the LM head
+make compile-fused-prefill    # the prefill device
+make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
+make verify                   # the gate
+make profile                  # TTFT and decode tok/s of PROMPT, no reference
+make profile-decode           # decode tok/s at each of CONTEXTS
+make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
+make kernels                  # every kernel test
+make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
+make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
+```
+
+## Verification
+
+- **CPU reference** (`reference.py`): float32 torch on the bundle's
+  dequantized weights. `check_vs_hf.py` checks it layer by layer against HF
+  transformers' `Qwen3_5Moe` decoder layers fed the same weights (cosine
+  1.0000000 on a GDN and an attention layer).
+- **`make verify`** (`run_npu2_verify.lit`): the MoE block, a GDN layer, an
+  attention layer and the LM head each against the reference; the fused
+  prefill's last-row logits against it (300 tokens); the prompt prefilled into
+  the decode and every greedy token compared with the reference's; the
+  reference against HF.
+
+### Tests
+
+| lit | What it checks |
+| --- | --- |
+| `run_npu2_compile.lit` | the decode and LM head ELFs compile; no NPU, no weights |
+| `run_npu2_verify.lit` | `make verify` |
+| `run_npu2_profile.lit` | TTFT and decode tok/s into `qwen36_35b_a3b_q4nx.perf.json` (`make profile` through `bench/extract_perf.py`) |
+| `run_npu2_sweep.lit` | decode tok/s at contexts 2048, 8192, 32768 and 131072 (`make profile-decode` through `bench/sweep_decode_runtime.py`) |
+| `run_npu2_prefill_sweep.lit` | TTFT at 512 to 32768 tokens (`bench/sweep_prefill.py`) |
+| `run_npu2_accuracy.lit` | `make accuracy`: PPL and KL divergence of the decode and prefill paths against HF BF16 Qwen/Qwen3.6-35B-A3B and against it with the bundle's weights dequantized (informational) |
+| `run_npu2_tasks.lit` | `make tasks`: GSM8K and MMLU on the NPU and on HF BF16 (informational) |
+
+## Performance
+
+Decode and prefill are measured nightly on the
+[LLMs on NPU page](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks)
+([prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms)).
+Locally: `make profile` (TTFT and decode tok/s of `PROMPT`), `make
+profile-decode` (decode at each of `CONTEXTS`) and `make profile-prefill
+CTX=2048` (TTFT of a 2048-token prompt).
+
+## Model config
 
 | | |
 |---|---|
@@ -39,7 +97,9 @@ changes. The vision tower is out of scope.
 | hidden / vocab | 2048 / 248320, untied Q8 LM head |
 | norms | zero-centred (stored as `1 + w`), eps 1e-6 |
 
-## Weights
+## Design
+
+### Weights
 
 `qwen36_35b_a3b_q4nx_weights.py` reads the bundle from `QWEN36_FLM_DIR` or
 `Q4NX_MODEL_SOURCE` (a `model.q4nx` or a directory holding it), else from the
@@ -60,7 +120,7 @@ How each side takes them:
   device, of the experts, the shared one included (about 20.1 GB), apart from
   the decode's `WE`.
 
-## Placement
+### Placement
 
 Decode (`qwen36_35b_a3b_q4nx_decode.py`), FastFlowLM's tile map, one launch
 repeated once per four layers:
@@ -92,70 +152,7 @@ its gate's score sigmoid(w · x) as the weight. After prefill the host writes th
 states into the decode's buffers, and the LM head takes the last row for the
 first token.
 
-## Correctness
-
-- **CPU reference** (`reference.py`): float32 torch on the bundle's
-  dequantized weights. `check_vs_hf.py` checks it layer by layer against HF
-  transformers' `Qwen3_5Moe` decoder layers fed the same weights (cosine
-  1.0000000 on a GDN and an attention layer).
-- **`make verify`** (`run_npu2_verify.lit`): the MoE block, a GDN layer, an
-  attention layer and the LM head each against the reference; the fused
-  prefill's last-row logits against it (300 tokens); the prompt prefilled into
-  the decode and every greedy token compared with the reference's; the
-  reference against HF.
-
-## Results
-
-NPU2, NPU otherwise idle. FastFlowLM measured on the same machine with its own
-binary, timed with an XRT run hook.
-
-| | this example | FastFlowLM |
-| --- | --- | --- |
-| decode, short context | 50.9 ms/token | 60.5 ms/token |
-| decode, 1024-1300 tokens | 54.6-55.0 ms/token | 60.6 ms/token |
-| prefill, ~1.16k-token prompt | 3.87 s | 9.67 s |
-| prefill, ~2.04k-token prompt | 5.37 s | 11.3 s |
-| prefill, ~4.07k-token prompt | 9.5 s | 16.8 s |
-
-The prefill figures use the same prompt text for both (FastFlowLM's token
-count includes its chat template), warm, with the experts resident.
-
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
-- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
-  cache, or `QWEN36_FLM_DIR` for a local copy of the bundle
-- a locked-memory limit above the expert buffer's size (`ulimit -l`)
-- `pip install -r requirements.txt`
-
-## Build and run
-
-```bash
-make compile                  # the decode ELF (MAXL = 64) and the LM head
-make compile-fused-prefill    # the prefill device
-make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
-make verify                   # the gate
-make profile                  # TTFT and decode tok/s of PROMPT, no reference
-make profile-decode           # decode tok/s at each of CONTEXTS
-make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
-make kernels                  # every kernel test
-make accuracy ACC_REF=dequant ACC_PATH=prefill   # KL divergence on wikitext-2
-make tasks TASKS=gsm8k        # GSM8K on the NPU and on HF BF16
-```
-
-## Tests
-
-| lit | What it checks |
-| --- | --- |
-| `run_npu2_compile.lit` | the decode and LM head ELFs compile; no NPU, no weights |
-| `run_npu2_verify.lit` | `make verify` |
-| `run_npu2_profile.lit` | TTFT and decode tok/s into `qwen36_35b_a3b_q4nx.perf.json` (`make profile` through `bench/extract_perf.py`) |
-| `run_npu2_sweep.lit` | decode tok/s at contexts 2048, 8192, 32768 and 131072 (`make profile-decode` through `bench/sweep_decode_runtime.py`) |
-| `run_npu2_prefill_sweep.lit` | TTFT at 512 to 32768 tokens (`bench/sweep_prefill.py`) |
-| `run_npu2_accuracy.lit` | `make accuracy`: PPL and KL divergence of the decode and prefill paths against HF BF16 Qwen/Qwen3.6-35B-A3B and against it with the bundle's weights dequantized (informational) |
-| `run_npu2_tasks.lit` | `make tasks`: GSM8K and MMLU on the NPU and on HF BF16 (informational) |
-
-## Files
+### Files
 
 | File | Purpose |
 | --- | --- |

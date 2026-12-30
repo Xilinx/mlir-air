@@ -12,45 +12,15 @@ Weights are Q4NX throughout (dequantized on device for decode, on the host at
 load for prefill).
 
 Qwen3-4B is the DFlash speculative-decoding **target** model (see
-[`docs/DFlashFeasibility.md`](../../../docs/DFlashFeasibility.md)); this is the
+[`dflash/qwen3_4b`](../dflash/qwen3_4b/)); this is the
 driver that makes it a real, runnable NPU target rather than a stand-in. It is
 the same shared superkernel engine in
 [`programming_examples/fused_decode`](../../fused_decode/) the other Q4NX
 examples use, selected with `DECODE_MODEL=qwen3-4b`.
 
-## Architecture
+## Run
 
-Same topology as [`qwen3_8b_q4nx`](../qwen3_8b_q4nx/) (DH=128, GQA4, per-head
-qk-norm, single-theta RoPE, standard 2-norm pre-norm) at smaller dims, plus one
-structural difference:
-
-| | |
-|---|---|
-| model dim / head dim | 2560 / 128 |
-| attention | 32 query heads, 8 KV heads (GQA 4), scale 1/sqrt(128) |
-| MLP | intermediate 9728, SwiGLU |
-| layers / vocab | 36 / 151936 (**tied** — the head is the embedding table, re-quantized) |
-| norms | 2 per layer (input, post-attention), plain `w`, eps 1e-6 |
-| RoPE | single theta 1e6, half-split |
-| extras | qk-norm (RMSNorm over head_dim, before RoPE); the q-projection is decoupled from the hidden dim (32*128=4096 != 2560), so o-proj is a non-square 2560x4096 contraction |
-
-## Correctness
-
-`make verify` is the shared gate every `llms/` example uses: top-k token-set
-inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
-against an HF **bf16** reference, driven through
-[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`.
-
-**The reference is `Qwen/Qwen3-4B`.** `FastFlowLM/Qwen3-4B-NPU2`'s model card
-declares that as `base_model`, and Qwen3 unifies the base and instruct variants
-in one checkpoint, so both `MODEL_CHOICES` map to it. It is ungated, so CI
-needs no license grant.
-
-The Paris gate (`make run`, greedy, prompt "The capital of France is") decodes
-to `" Paris. The capital of Germany is Berlin. The"` — fluent and factually
-correct, recorded as `PARIS_GREEDY`.
-
-## Prerequisites
+Prerequisites:
 
 - NPU2 (Strix / AIE2P) + XRT, and a Peano (llvm-aie) install
 - `source utils/env_setup.sh` (see the repo README)
@@ -59,8 +29,6 @@ correct, recorded as `PARIS_GREEDY`.
   `MODEL_SOURCE=<repo id | local dir | model.q4nx path>`.
 - Python deps on top of the base environment: `pip install -r requirements.txt`
   (`huggingface_hub` for the bundle, `transformers` for the tokenizer).
-
-## Quick Start
 
 ```bash
 # Build everything, weight-free: the fused prefill + the decode templates.
@@ -91,7 +59,49 @@ make chat N_TOKENS=64
 make profile N_TOKENS=64
 ```
 
-## How it works
+## Verification
+
+`make verify` is the shared gate every `llms/` example uses: top-k token-set
+inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
+against an HF **bf16** reference, driven through
+[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`. It runs a 2-prompt
+slice; `make verify-full` runs all 8 prompts.
+
+**The reference is `Qwen/Qwen3-4B`.** `FastFlowLM/Qwen3-4B-NPU2`'s model card
+declares that as `base_model`, and Qwen3 unifies the base and instruct variants
+in one checkpoint, so both `MODEL_CHOICES` map to it. It is ungated, so CI
+needs no license grant.
+
+The Paris gate (`make run`, greedy, prompt "The capital of France is") decodes
+to `" Paris. The capital of Germany is Berlin. The"` — fluent and factually
+correct, recorded as `PARIS_GREEDY`.
+
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` measures decode and `make profile-fused-prefill` the prefill.
+The page's [speculative decoding](https://xilinx.github.io/mlir-air/dev/llms/#speculative-decoding)
+section covers this model as the DFlash target.
+
+## Model config
+
+Same topology as [`qwen3_8b_q4nx`](../qwen3_8b_q4nx/) (DH=128, GQA4, per-head
+qk-norm, single-theta RoPE, standard 2-norm pre-norm) at smaller dims, plus one
+structural difference:
+
+| | |
+|---|---|
+| model dim / head dim | 2560 / 128 |
+| attention | 32 query heads, 8 KV heads (GQA 4), scale 1/sqrt(128) |
+| MLP | intermediate 9728, SwiGLU |
+| layers / vocab | 36 / 151936 (**tied** — the head is the embedding table, re-quantized) |
+| norms | 2 per layer (input, post-attention), plain `w`, eps 1e-6 |
+| RoPE | single theta 1e6, half-split |
+| extras | qk-norm (RMSNorm over head_dim, before RoPE); the q-projection is decoupled from the hidden dim (32*128=4096 != 2560), so o-proj is a non-square 2560x4096 contraction |
+
+## Design
 
 ### Prefill
 
@@ -134,7 +144,7 @@ that drops the accumulate-add from a chosen pipeline stage without changing
 control flow): the broken build's full-layer output was byte-identical to a
 build with the FFN's contribution explicitly zeroed for all 36 layers.
 
-## Key Files
+### Key files
 
 | file | role |
 |---|---|

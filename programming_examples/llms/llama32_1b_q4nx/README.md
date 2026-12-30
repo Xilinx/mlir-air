@@ -27,40 +27,11 @@ consumes external Q4NX weights, so `make verify` compares the NPU q4nx run again
 the HF **bf16** sibling checkpoint (`meta-llama/Llama-3.2-1B-Instruct`) — the same
 NPU-vs-bf16 proxy the `llama32_3b_q4nx` example uses. A fast weight-integrity smoke
 (greedy first token " Paris", id 12366) is kept as `make verify-paris`. See
-[Correctness](#correctness) and [Data](#data).
+[Verification](#verification) and [Data](#data).
 
-## Architecture
+## Run
 
-```
-  user turn ─► chat template ─► [ batched PREFILL ]──fills──► shared per-layer KV cache
-                              (llama32_1b_q4nx_prefill)                  │
-                                                                        ▼
-  reply ◄─ detok ◄─ sampler/argmax ◄─ host embed ◄─ [ per-token fused DECODE ]
-     (streamed)                                     (fused_decode, reads+appends KV)
-                                                     one dispatch = 16 layers + LM head
-```
-
-The decode is ONE xclbin whose per-token context length `L` is set by patching a
-few instruction words on the host (`decode_insts_gen.py`): an RTP-L + KV-append
-offset patch. Two same-`ATTN_MAXL` builds (`decode_L2048` + `decode_L2047`)
-calibrate the L-slope so the generator can synthesize the instruction stream for
-any `L` in `[1, 2048]` — byte-identical to a native per-L build. The attention
-kernel skips fully-masked blocks, so the single MAX_L=2048 template is correct for
-every context length.
-
-## Performance (NPU2, AMD Strix, 16 layers, warm)
-
-- **Prefill TTFT** @ 2048 ≈ **0.21 s** (`make profile-prefill`, the per-op prefill: each layer one bfp16
-  kernel); ~constant in prompt length (the prefill processes the full padded `seq_len` each call).
-- **Decode**: ~**50 tok/s** end-to-end at turbo (single MAX_L=2048 template).
-
-> Decode streams each proj column's weights on **both** of that column's shim
-> MM2S channels (`W_DUAL_CHAN`, on by default) — see
-> [fused_decode/README.md](../../fused_decode/README.md#dual-mm2s-weight-feed-w_dual_chan-on-by-default).
-> The decode figure below predates that change and is therefore conservative.
-
-
-## Prerequisites
+Prerequisites:
 
 1. **MLIR-AIR base environment** — AMD NPU2, Peano (`PEANO_INSTALL_DIR`),
    `source utils/env_setup.sh ...`.
@@ -69,52 +40,6 @@ every context length.
    `Q4NX_TOKENIZER_DIR` at any local Llama-3.2-1B tokenizer directory (default
    `~/q4nx_data/tokenizer/Llama-3.2-1B`).
 
-## Reproducibility (decode toolchain)
-
-`make compile-decode` merges an inline attention kernel into the core via an
-**external `llvm-link`** (resolved from `PATH`), which must come from **LLVM < 23**.
-A ≥ 23 one rewrites the `llvm.lifetime` intrinsic to the no-size form, which Peano
-`opt` then rejects (`Broken module found`).
-
-So keep any such LLVM's `bin` off `PATH` for the decode build. The
-`make compile-decode` preflight prints the resolved `llvm-link` and aborts on a
-≥ 23 one. Verify with:
-
-```bash
-which llvm-link && llvm-link --version   # major must be < 23
-```
-
-Neither the Peano wheel nor the MLIR distro wheel provides a usable one (the former
-ships no `llvm-link`, the latter's is LLVM 24) — see
-[`fused_decode`](../../fused_decode) Reproducibility for how to fetch one without
-root.
-
-Nothing compiled is committed — `make compile` / `make compile-decode` reproduce
-every ELF, xclbin, and instruction stream from source (see `.gitignore`).
-
-## Data
-
-**One weight source — one HuggingFace download.** Both prefill and decode come from
-the single `model.q4nx` bundle on the Hub:
-
-- `MODEL_SOURCE` / `Q4NX_MODEL_SOURCE` — the Q4NX model source (default
-  `FastFlowLM/Llama-3.2-1B-NPU2`). `model.q4nx` is a safetensors file with per-layer
-  Q4NX projections + bf16 norms/embed + a (tied) lm_head. The **prefill** downloads
-  and dequantizes it directly. The **decode/chatbot** derives its q4k-cascade requant
-  cache + embed/norm golden from the *same* bundle on first use (one-time pack,
-  cached under `~/.cache/q4nx/`). May also be a local dir/file. For the default Hub
-  repo the download **pins a revision** compatible with this loader's Q4NX codec
-  (`_PINNED_Q4NX_REVISION` in `llama32_1b_q4nx_weights.py`) — the Hub bundle is
-  periodically re-packed to a newer block layout that would otherwise fail to load.
-
-`tie_word_embeddings=true`, so the LM head is the full-precision `embed_tokens` (the
-bundle's separate Q4NX lm_head is ignored).
-
-Optional overrides (skip the derivation if you pre-supply them): `Q4NX_DECODE_WEIGHTS_NPZ`
-(decode q4k-cascade `.npz`) and `Q4NX_GOLDEN_DIR` (embed/final_norm f32 dir).
-
-## Quick Start
-
 ```bash
 # Build 1 — The fused prefill: one build for any prompt up to its max_len
 #   (no weights/NPU needed). `make compile-prefill CTX=2048` builds the per-op
@@ -122,7 +47,7 @@ Optional overrides (skip the derivation if you pre-supply them): `Q4NX_DECODE_WE
 make compile
 
 # Build 2 — Decode kernels + two templates (decode_L2048 + decode_L2047 slope ref).
-#   ~15 min; weight-free build, but needs a pre-change llvm-link (see Reproducibility).
+#   Weight-free build, but needs an llvm-link from LLVM < 23 (see Reproducibility).
 make compile-decode
 
 # Run inference (NPU prefill + fused NPU decode)
@@ -154,26 +79,54 @@ python3 llama32_1b_q4nx_inference.py --seq-len 512          # faster prefill, ca
 ```
 
 Options: `--temperature 0.7 --top-k 5 --top-p 0.9`, `--rep-penalty`, `--seed`,
-`--system "..."`, `--n-tokens N`, `--no-eos-stop`. Enable turbo for ~50 tok/s:
-`xrt-smi configure -d <BDF> --pmode turbo`.
+`--system "..."`, `--n-tokens N`, `--no-eos-stop`. The NPU's turbo power mode is
+set with `xrt-smi configure -d <BDF> --pmode turbo`.
 
-## Decode staircase (opt-in, ~1.1-1.2x)
+### Data
 
-The decode template streams `ATTN_MAXL` KV positions per token regardless of the real
-context length, so a 2048-window build wastes most of that readback at short context.
-Building one template pair per window and dispatching each token on the smallest covering
-window recovers it, with a token stream identical to the single-window baseline.
+**One weight source — one HuggingFace download.** Both prefill and decode come from
+the single `model.q4nx` bundle on the Hub:
+
+- `MODEL_SOURCE` / `Q4NX_MODEL_SOURCE` — the Q4NX model source (default
+  `FastFlowLM/Llama-3.2-1B-NPU2`). `model.q4nx` is a safetensors file with per-layer
+  Q4NX projections + bf16 norms/embed + a (tied) lm_head. The **prefill** downloads
+  and dequantizes it directly. The **decode/chatbot** derives its q4k-cascade requant
+  cache + embed/norm golden from the *same* bundle on first use (one-time pack,
+  cached under `~/.cache/q4nx/`). May also be a local dir/file. For the default Hub
+  repo the download **pins a revision** compatible with this loader's Q4NX codec
+  (`_PINNED_Q4NX_REVISION` in `llama32_1b_q4nx_weights.py`) — the Hub bundle is
+  periodically re-packed to a newer block layout that would otherwise fail to load.
+
+`tie_word_embeddings=true`, so the LM head is the full-precision `embed_tokens` (the
+bundle's separate Q4NX lm_head is ignored).
+
+Optional overrides (skip the derivation if you pre-supply them): `Q4NX_DECODE_WEIGHTS_NPZ`
+(decode q4k-cascade `.npz`) and `Q4NX_GOLDEN_DIR` (embed/final_norm f32 dir).
+
+### Reproducibility (decode toolchain)
+
+`make compile-decode` merges an inline attention kernel into the core via an
+**external `llvm-link`** (resolved from `PATH`), which must come from **LLVM < 23**.
+A ≥ 23 one rewrites the `llvm.lifetime` intrinsic to the no-size form, which Peano
+`opt` then rejects (`Broken module found`).
+
+So keep any such LLVM's `bin` off `PATH` for the decode build. The
+`make compile-decode` preflight prints the resolved `llvm-link` and aborts on a
+≥ 23 one. Verify with:
 
 ```bash
-make compile-decode-windows      # once; WINDOWS="64 512 2048" to override the set
-DECODE_STAIRCASE=1 make chat
+which llvm-link && llvm-link --version   # major must be < 23
 ```
 
-Off by default. See
-[`programming_examples/fused_decode/README.md`](../../fused_decode/README.md) for the
-mechanism, the measurements and the `.decode_windows` manifest guard.
+Neither the Peano wheel nor the MLIR distro wheel provides a usable one (the former
+ships no `llvm-link`, the latter's is LLVM 24) — see
+[`fused_decode`](../../fused_decode) Reproducibility for how to fetch one without
+root.
 
-## Correctness
+Nothing compiled is committed — `make compile` / `make compile-decode` reproduce
+every ELF, xclbin, and instruction stream from source (see `.gitignore`).
+
+## Verification
 
 `make verify` runs the shared `verify/` top-k token-set inclusion gate (k=5,
 first-divergence over 32 greedy tokens across 2 prompts) comparing the NPU q4nx
@@ -187,7 +140,33 @@ the reference is the bf16 sibling (identical to the `llama32_3b_q4nx` approach).
 is", prefill predicts argmax **12366 (" Paris")** and prints `*** PARIS ***` —
 no decode build or HF reference required.
 
-## How it works
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` measures decode and `make profile-fused-prefill` the prefill.
+
+## Design
+
+```
+  user turn ─► chat template ─► [ batched PREFILL ]──fills──► shared per-layer KV cache
+                              (llama32_1b_q4nx_prefill)                  │
+                                                                        ▼
+  reply ◄─ detok ◄─ sampler/argmax ◄─ host embed ◄─ [ per-token fused DECODE ]
+     (streamed)                                     (fused_decode, reads+appends KV)
+                                                     one dispatch = 16 layers + LM head
+```
+
+The decode is ONE xclbin whose per-token context length `L` is set by patching a
+few instruction words on the host (`decode_insts_gen.py`): an RTP-L + KV-append
+offset patch. Two same-`ATTN_MAXL` builds (`decode_L2048` + `decode_L2047`)
+calibrate the L-slope so the generator can synthesize the instruction stream for
+any `L` in `[1, 2048]` — byte-identical to a native per-L build. The attention
+kernel skips fully-masked blocks, so the single MAX_L=2048 template is correct for
+every context length.
+
+### How it works
 
 **Prefill** — per block, all compute runs on the NPU through the two `llama32_1b`
 multi-launch stitchers plus flash attention (`rms_gemms_rope` · `flash_attn` ·
@@ -204,9 +183,11 @@ accumulator are live across blocks).
 `decode_insts_gen.py` patches the per-token instruction words (RTP-L, KV-append
 offset) so one xclbin serves every `L`. The host performs embedding, sampling
 (`Sampler`: repetition/frequency penalties + temperature + top-k/top-p), chat
-templating, and EOS between tokens.
+templating, and EOS between tokens. Each proj column's weights stream on **both**
+of that column's shim MM2S channels (`W_DUAL_CHAN`, on by default) — see
+[fused_decode/README.md](../../fused_decode/README.md#dual-mm2s-weight-feed-w_dual_chan-on-by-default).
 
-## Key Files
+### Key files
 
 | Path | Purpose |
 |---|---|

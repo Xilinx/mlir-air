@@ -8583,8 +8583,9 @@ private:
   bool mergeChannelOps(RewriterBase &rewriter, air::ChannelInterface a,
                        air::ChannelInterface b, bool dryRun = false) {
     // fuse a and b under the same loop nest, if a and b are under different
-    // loop nests
-    if (a->getParentRegion() == b->getParentRegion())
+    // loop nests. In one block, b only moves if it comes before a.
+    if (a->getParentRegion() == b->getParentRegion() &&
+        (a->getBlock() != b->getBlock() || !b->isBeforeInBlock(a)))
       return true;
     if (movesPastOrderedHostTransfer(a, b))
       return false;
@@ -8786,6 +8787,15 @@ private:
       if (bAnchor != a && bAnchor != b &&
           bAnchor->getBlock() == a->getBlock() && a->isBeforeInBlock(bAnchor))
         return true;
+    // b (or the loop around it) is already in a's block but before a,
+    // typically because an earlier merge placed it there. The other ends of
+    // the merged channel handle a's transfer first, so b is merged after a
+    // here too.
+    if (Operation *bAnchor = a->getParentRegion()->findAncestorOpInRegion(*b))
+      if (bAnchor != a && bAnchor->getBlock() == a->getBlock() &&
+          bAnchor->isBeforeInBlock(a))
+        return mergeChannelOps(rewriter, cast<air::ChannelInterface>(a),
+                               cast<air::ChannelInterface>(b), dryRun);
     // b in loops a has no counterpart for would need moving after a.
     bool bDeeper = getParentLoopNest(b).size() > getParentLoopNest(a).size();
     if (!a->getParentOfType<LoopLikeOpInterface>())
@@ -10122,6 +10132,19 @@ private:
     std::vector<air::ChannelGetOp> b_gets =
         getChannelGetOpThroughSymbol(chan_b);
     dryMovedTokens.clear();
+    // If b's transfers already come before a's in the same block on every
+    // end, both ends agree and nothing has to move. Otherwise b's transfers
+    // are placed after a's on every end.
+    auto bFirstInBlock = [](Operation *a, Operation *b) {
+      return a->getBlock() == b->getBlock() && b->isBeforeInBlock(a);
+    };
+    bool bFirstEverywhere = true;
+    for (unsigned i = 0; i < a_puts.size(); i++)
+      bFirstEverywhere &= bFirstInBlock(a_puts[i], b_puts[i]);
+    for (unsigned i = 0; i < a_gets.size(); i++)
+      bFirstEverywhere &= bFirstInBlock(a_gets[i], b_gets[i]);
+    if (bFirstEverywhere)
+      return true;
     for (unsigned i = 0; i < a_puts.size(); i++)
       if (!fuseParentRegionNestByIneterleaving(rewriter, a_puts[i], b_puts[i],
                                                /*dryRun=*/true))
@@ -11477,6 +11500,8 @@ struct ShrinkMemrefSizesByAccessPattern
         rewriter.setInsertionPointToStart(async_exec_bb);
         auto newAlloc =
             memref::AllocOp::create(rewriter, alloc->getLoc(), newMemrefType);
+        // Keep the original alloc's attributes, e.g. air.memtile_col.
+        newAlloc->setDiscardableAttrs(alloc->getDiscardableAttrDictionary());
         newAlloc->setAttr("air.shrinkage", rewriter.getBoolAttr(true));
         air::ExecuteTerminatorOp::create(rewriter, rewriter.getUnknownLoc(),
                                          newAlloc.getResult());
@@ -11496,6 +11521,8 @@ struct ShrinkMemrefSizesByAccessPattern
         rewriter.setInsertionPoint(alloc);
         auto newAlloc =
             memref::AllocOp::create(rewriter, alloc->getLoc(), newMemrefType);
+        // Keep the original alloc's attributes, e.g. air.memtile_col.
+        newAlloc->setDiscardableAttrs(alloc->getDiscardableAttrDictionary());
         newAlloc->setAttr("air.shrinkage", rewriter.getBoolAttr(true));
         alloc.getResult().replaceAllUsesWith(newAlloc.getResult());
         rewriter.eraseOp(alloc);

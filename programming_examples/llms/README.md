@@ -66,7 +66,7 @@ mapping; [measured results](shared/AFFINE_Q4_RESULTS.md) cover all 19 native poi
 
 | Example | HF checkpoint | Encoder / decoder layers | Architecture details |
 | --- | --- | --- | --- |
-| [Whisper large-v3-turbo Q4NX](whisper_v3_turbo_q4nx/) | `FastFlowLM/Whisper-V3-Turbo-NPU2` | 32 / 4 | encoder-decoder: 2 convs over a 30 s log-mel window, noncausal encoder, decoder with cross-attention; LayerNorm, erf GELU, biases; Q4NX weights |
+| [Whisper large-v3-turbo Q4NX](whisper_v3_turbo_q4nx/) | `FastFlowLM/Whisper-V3-Turbo-NPU2` | 32 / 4 | encoder-decoder: 2 convs over a 30-second log-mel window, noncausal encoder, decoder with cross-attention; LayerNorm, erf GELU, biases; Q4NX weights |
 
 Most transformer examples use RMSNorm + SwiGLU FFN + RoPE; Phi-2 uses
 LayerNorm + GELU and Gemma uses GELU. **LFM2-1.2B is the
@@ -92,50 +92,49 @@ The architecture axes that shape each deployment's dataflow:
   (8960/9728/11008) → O+FFN splits (gate/up/down separate ELFs; per-launch L1/BD
   limit, not a launch-count limit).
 
-## Performance (NPU2, seq_len=2048, bf16)
+## Performance
 
-This table records the earlier per-operator examples. The six affine-Q4
-deployments above have their own configuration sweeps and timing records.
+Decode and prefill of the models on the nightly page are measured on every run:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms),
+and the [performance history](https://xilinx.github.io/mlir-air/dev/llms/perf-history/).
+`make profile` in a model directory measures locally.
 
-Measured end-to-end via `make run`. **Prefill (TTFT)** = time-to-first-token
-(tokenize + EOS-pad + prefill + LM head); **Decode (TPS)** = steady-state decode
-throughput in tokens/second.
+## Earlier per-operator BF16 examples
 
-TTFT is wall-clock (includes the host head-first-FA seq↔head transpose on the
-head_dim=128 models); the NPU-kernel prefill time is lower. **ELF/layer** = NPU
-dispatches per transformer layer (prefill / decode); decode adds one `lm_head_gemv`
-per token.
+**ELF/layer** = NPU dispatches per transformer layer (prefill / decode); decode
+adds one `lm_head_gemv` per token. These examples are not on the nightly page.
 
-| Model | Prefill (TTFT) | Decode (TPS) | ELF/layer (prefill / decode) |
-|---|---|---|---|
-| Llama-3.2-1B (bf16) | 1.21 s | 12.2 tok/s | 3 / 2 |
-| SmolLM2-1.7B (bf16) | 2.02 s | 8.0 tok/s | 3 / 2 |
-| Qwen2.5-0.5B | 0.99 s | 11.9 tok/s | 4 / 5 |
-| Qwen3-0.6B | 1.52 s | 11.7 tok/s | 3 / 2 |
-| Qwen3-1.7B | 2.08 s | 7.4 tok/s | 3 / 2 |
-| Qwen2.5-1.5B | 2.43 s | 6.6 tok/s | 5 / 5 |
-| Llama-3.2-3B | 3.70 s | 4.7 tok/s | 3 / 5 |
-| Qwen2.5-3B | 4.24 s | 3.5 tok/s | 6 / 5 |
-| Qwen3-4B | 5.45 s | 3.5 tok/s | 7 / 5 |
+| Model | ELF/layer (prefill / decode) |
+|---|---|
+| Llama-3.2-1B (bf16) | 3 / 2 |
+| SmolLM2-1.7B (bf16) | 3 / 2 |
+| Qwen2.5-0.5B | 4 / 5 |
+| Qwen3-0.6B | 3 / 2 |
+| Qwen3-1.7B | 3 / 2 |
+| Qwen2.5-1.5B | 5 / 5 |
+| Llama-3.2-3B | 3 / 5 |
+| Qwen2.5-3B | 6 / 5 |
+| Qwen3-4B | 7 / 5 |
 
-Measured via `make profile N_TOKENS=32` on NPU2, 2026-06. All pass `make verify`
-(top-5 token-set vs HF bf16, exit 0). The lean **3-ELF prefill / 2-ELF decode**
-form (Qwen3-0.6B/1.7B, matching Llama-3.2-1B) needs aligned dims + emb<2560 +
-hidden÷512; bigger models split the FFN and run a 5-ELF decode (the fused
-`o_gemv_ffn` cascade is capped at 4 cascade core-rows and needs hidden÷512).
+The lean **3-ELF prefill / 2-ELF decode** form (Qwen3-0.6B/1.7B, matching
+Llama-3.2-1B) needs aligned dims + emb<2560 + hidden÷512; bigger models split
+the FFN and run a 5-ELF decode (the fused `o_gemv_ffn` cascade is capped at 4
+cascade core-rows and needs hidden÷512). On the head_dim=128 models prefill
+also runs a host seq↔head transpose for head-first FlashAttention.
 
-### Placement in the earlier per-operator BF16 examples
+### Placement
 - **NPU** (the entire compute-heavy path): all GEMM (prefill) / GEMV (decode)
   projections, RMSNorm, RoPE, QK-norm (Qwen3) / QKV-bias (Qwen2.5), FlashAttention
   (prefill), SwiGLU, and the LM-head GEMV.
 - **CPU** (cheap or hardware-limited, by design): decode attention (single-token +
   KV cache — NPU launch overhead > compute), the head-first-FA seq↔head transpose
   at head_dim=128 (BF16 DMA stride limit), the M=1 decode glue (residual add /
-  FFN RMSNorm / SwiGLU, ~0.13 ms/layer — dispatch > compute), and the final RMSNorm.
+  FFN RMSNorm / SwiGLU — dispatch > compute), and the final RMSNorm.
 
 See each model's `ARCHITECTURE.md` for the full per-layer NPU/CPU ELF sequence.
 
-## Correctness
+## Verification
 
 Every model gates on the shared `verify/` subsystem against an HF bf16 reference
 using a top-k token-set inclusion check (k=5, first-divergence over 32 tokens).

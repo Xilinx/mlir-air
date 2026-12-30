@@ -22,70 +22,9 @@ drive the same superkernel engine in
 [`programming_examples/fused_decode`](../../fused_decode/), selected with
 `DECODE_MODEL=gemma3-4b`.
 
-## Architecture
+## Run
 
-Verified against FastFlowLM's `Gemma3-4B-NPU2` packaging and the HF config:
-
-| | |
-|---|---|
-| model dim / head dim | 2560 / 256 |
-| attention | 8 query heads, 4 KV heads (GQA 2), scale 0.0625 |
-| MLP | intermediate 10240, GELU-tanh |
-| layers / vocab | 34 / 262208 (tied embeddings) |
-| norms | 4 per layer (input, post-attention, pre-ffn, post-ffn), `1+w` fold, eps 1e-6 |
-| RoPE | dual theta — local 1e4, global 1e6 (linear x8), pattern 5 local : 1 global |
-| extras | qk-norm, sliding window 1024 on local layers, embedding scale sqrt(2560) |
-
-Divergences from Llama are parametric, host-side, or compile flags — see
-[How it works](#how-it-works).
-
-## Performance (NPU2, AMD Strix, 34 layers, warm)
-
-| | |
-|---|---|
-| prefill (TTFT) | **1.94 s** at CTX=2048 (1057 tok/s) |
-| decode | **12.5 tok/s** (80 ms/token), ATTN_MAXL=2048, 64 tokens |
-
-> Decode streams each proj column's weights on **both** of that column's shim
-> MM2S channels (`W_DUAL_CHAN`, on by default) — see
-> [fused_decode/README.md](../../fused_decode/README.md#dual-mm2s-weight-feed-w_dual_chan-on-by-default).
-> The decode figure above predates that change and is therefore conservative.
-
-Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant
-in prompt length rather than proportional to it. Measure it with
-`make profile-prefill`. Per-op on-device split at CTX=2048 (34 layers):
-
-| o_ffn | attn | rms_qkv | lm_head |
-|---|---|---|---|
-| 800 ms | 687 | 389 | 34 |
-
-`o_ffn` is everything after attention — O, the post-attention norm and residual,
-the pre-FFN norm, gate|up with the GELU-tanh gate, down, the post-FFN norm and
-residual — as one bfp16 kernel
-([`shared/builders/o_ffn_bfp16.py`](../shared/builders/o_ffn_bfp16.py),
-23.6 ms/layer). It replaced five bf16 ELFs (`o_norm_res_norm`, `gate`, `up`,
-`gelu_mul`, `down_norm_add`), which took 1.69 s of a 2.89 s TTFT on the same
-node (2.867 / 2.892 / 2.964 s against 1.938 / 1.937 / 1.936 s, interleaved, every
-run producing " Paris"). Those ELFs are still built for a padded length the
-bfp16 kernel's tiles do not divide (a multiple of 512 is needed).
-
-FastFlowLM's own Gemma3-4B prefill measured **3.21 s** (637 tok/s) at the same
-context on an earlier toolchain.
-
-Attention still *streams* every out-of-window K block and masks it; only the
-arithmetic is skipped. Skipping the streaming as well needs the per-round
-variable-size puts of `attn_npu2_temporal_causal.py`, which is a different
-dataflow from the head-first kernel's.
-
-Separately, loading the model — Q4NX host dequant of ~6 GB of weights plus the
-one-time write into resident BOs — takes ~67 s per process. That is a startup
-cost, not part of TTFT; the driver reports the two separately.
-
-Decode is data-movement bound: at Q4 the 4B weights are ~3.2x the bytes/token
-of the 1B Llama example, which runs 40 tok/s on the same engine — i.e. both sit
-at the same effective shim bandwidth.
-
-## Prerequisites
+### Prerequisites
 
 - NPU2 (Strix / AIE2P) + XRT, and a Peano (llvm-aie) install
 - `source utils/env_setup.sh` (see the repo README)
@@ -95,11 +34,11 @@ at the same effective shim bandwidth.
 - Python deps on top of the base environment: `pip install -r requirements.txt`
   (`huggingface_hub` for the bundle, `transformers` for the tokenizer).
 
-## Quick Start
+### Commands
 
 ```bash
 # Build everything, weight-free: the fused prefill + the decode templates.
-# Production decode templates are ATTN_MAXL=2048 (~15 min).
+# Production decode templates are ATTN_MAXL=2048 (slow to build).
 make compile
 
 # ...or just one half:
@@ -120,14 +59,11 @@ make prefill      # or: make verify-paris
 # A single Q&A turn on your own prompt.
 make ask PROMPT="What is the capital of France?" N_TOKENS=32
 
-# Decode throughput over N_TOKENS tokens (needs the production templates).
-make profile N_TOKENS=64
-
 # Shorter prefill context, and a local bundle instead of the Hub.
 make run CTX=2048 MODEL_SOURCE=/path/to/Gemma3-4B-NPU2
 ```
 
-## Correctness
+## Verification
 
 `make verify` is the shared gate every `llms/` example uses: top-k token-set
 inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
@@ -147,31 +83,37 @@ forward gives text logits (argmax 9079 = `" Paris"` on the canonical prompt), so
 the shared `HfRunner` needs no special case. Only the text half is compared —
 the NPU example implements only that.
 
-Measured on NPU2 (`LBUILD=2048`, `unsloth/gemma-3-4b-it` reference):
-
-| | result |
-|---|---|
-| `make verify` (2-prompt CI slice) | **2 / 2 PASS** |
-| `make verify-full` (8 prompts) | **7 / 8** — prompt 3 diverges at step 1 |
-
-The one failure is 4-bit drift at a formatting near-tie, not a broken decode:
-after the agreed `"\n\n"` the NPU picks `"Let"` where the bf16 reference picks
-`"**"`, and although the reference's choice is rank 3 in the NPU's distribution,
-the NPU's is outside the reference's top-5, so the symmetric check fails. The
-CI slice is the 2-prompt gate above; `verify-full` is the honest full number and
-is reported, not tuned.
-
 Two cheaper checks sit beside the gate. `make verify-paris` is a prefill-only
 first-token smoke (no decode templates, no reference) for bringing the prefill up
 on its own, and `make run` prints a `*** PARIS ***` verdict against a recorded
 10-token greedy continuation — a demo self-check, not the gate.
 
-> An earlier revision of this file claimed no top-k gate was possible here,
-> naming `google/gemma-3-4b-pt` as the reference. That was the wrong checkpoint
-> (`-pt`, not the `-it` FLM actually quantized) and the loader claim was wrong
-> too.
+## Performance
 
-## How it works
+Decode and prefill are measured nightly on the
+[LLMs on NPU page](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks)
+([prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms)).
+Locally: `make profile N_TOKENS=64` (TTFT + decode throughput) and
+`make profile-prefill` (warm prefill TTFT at `CTX`).
+
+## Model config
+
+Verified against FastFlowLM's `Gemma3-4B-NPU2` packaging and the HF config:
+
+| | |
+|---|---|
+| model dim / head dim | 2560 / 256 |
+| attention | 8 query heads, 4 KV heads (GQA 2), scale 0.0625 |
+| MLP | intermediate 10240, GELU-tanh |
+| layers / vocab | 34 / 262208 (tied embeddings) |
+| norms | 4 per layer (input, post-attention, pre-ffn, post-ffn), `1+w` fold, eps 1e-6 |
+| RoPE | dual theta — local 1e4, global 1e6 (linear x8), pattern 5 local : 1 global |
+| extras | qk-norm, sliding window 1024 on local layers, embedding scale sqrt(2560) |
+
+Divergences from Llama are parametric, host-side, or compile flags — see
+[Design](#design).
+
+## Design
 
 ### Prefill
 
@@ -191,6 +133,11 @@ the bf16 ELFs `o_norm_res_norm` (O + post-attention norm + residual + pre-FFN
 norm), `gate`, `up`, `gelu_mul` and `down_norm_add` (down + post-FFN norm +
 residual).
 
+Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant
+in prompt length rather than proportional to it. Loading the model (Q4NX host
+dequant plus the one-time write into resident BOs) is a per-process startup
+cost, not part of TTFT; the driver reports the two separately.
+
 Two structural notes:
 
 - **Gemma norms the sublayer *output*, before the residual add** (`O -> norm ->
@@ -208,7 +155,7 @@ At head_dim=256 the head-first flash attention tiles at `lkp=32` rather than the
 head_dim=128 path's 64: the resident Q tile is `head_dim * lkp * 2B`, so `lkp=64`
 needs 72 KB of L1 and aiecc rejects it.
 
-What actually sets the runtime is L3 traffic, not L1 or FLOPs. The kernel
+Attention cost is set by L3 traffic, not L1 or FLOPs. The kernel
 re-streams all of K once per launch iteration, so
 
     K bytes = (seq / lqp) * n_heads * (head_dim / dv_tile) * seq * head_dim * 2
@@ -217,8 +164,7 @@ and the two free knobs both belong in the numerator's denominators: `lqp` is
 maximised by spending the 32-core budget on Q tiles rather than on unrolled
 heads (`num_heads_per_unroll=1`, `num_q_tiles=8`), and `dv_tile` is widened past
 `lkp` so the `dv_chunks` launch axis — which re-streams the whole of K and Q per
-chunk — shrinks to 2. Together that is 5.9x less traffic and 2.8x less
-attention time. See `_FA_TILING` in `llms/shared/infra/fa_headfirst.py`.
+chunk — shrinks to 2. See `_FA_TILING` in `llms/shared/infra/fa_headfirst.py`.
 
 ### Decode
 
@@ -243,23 +189,11 @@ The rms tile's DMA layout depends on a compute-tile allocator rule
 the sublayer result twice per dispatch beside once-per-dispatch norm weights,
 and such unequal-multiplicity flows must not share one S2MM BD chain.
 
-## Decode staircase (opt-in, ~1.1-1.2x)
+Decode streams each proj column's weights on **both** of that column's shim
+MM2S channels (`W_DUAL_CHAN`, on by default); see
+[fused_decode/README.md](../../fused_decode/README.md#dual-mm2s-weight-feed-w_dual_chan-on-by-default).
 
-The decode template streams `ATTN_MAXL` KV positions per token regardless of the real
-context length, so a 2048-window build wastes most of that readback at short context.
-Building one template pair per window and dispatching each token on the smallest covering
-window recovers it, with a token stream identical to the single-window baseline.
-
-```bash
-make compile-decode-windows      # once; WINDOWS="64 512 2048" to override the set
-DECODE_STAIRCASE=1 make run
-```
-
-Off by default. See
-[`programming_examples/fused_decode/README.md`](../../fused_decode/README.md) for the
-mechanism, the measurements and the `.decode_windows` manifest guard.
-
-## Key Files
+### Key files
 
 | file | role |
 |---|---|
@@ -271,3 +205,14 @@ mechanism, the measurements and the `.decode_windows` manifest guard.
 | `verify_adapter.py` | Binds the Q4NX prefill + fused decode to the shared `verify/` runner contract |
 | `../../fused_decode/models/gemma3-4b.h` | kernel-side model config |
 | `../../fused_decode/fused_decode.py` | the shared superkernel IR builder |
+
+## Known limitations
+
+- Prefill attention still *streams* every out-of-window K block and masks it;
+  only the arithmetic is skipped. Skipping the streaming as well needs the
+  per-round variable-size puts of `attn_npu2_temporal_causal.py`, which is a
+  different dataflow from the head-first kernel's.
+- `make verify-full` can fail on a formatting near-tie from 4-bit drift: after
+  the agreed `"\n\n"` the NPU picks `"Let"` where the bf16 reference picks
+  `"**"`; the reference's choice is in the NPU's top-5 but not the reverse, so
+  the symmetric check fails. The CI gate is the 2-prompt `make verify`.

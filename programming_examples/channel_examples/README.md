@@ -16,7 +16,7 @@ Warning: The multi-segment example is a work in progress!
 
 #### ```channel-size```: Use the channel size argument
 
-This example ([channel_size/channel_size.py](channel_size/channel_size.py)) is a data passthrough example using the same tiling structure as the [matrix_scalar_add/multi_core_channel](../matrix_scalar_add/multi_core_channel.py) examples, only instead of using a separately defined channel for each tile/core, a bundle of channels is created (using the `Channel` `size` parameter) and indexed into (the `ChannelGet` and `ChannelPut` `indices` parameter).
+This example ([channel_size/channel_size.py](channel_size/channel_size.py)) is a data passthrough example using the same tiling structure as the [matrix_scalar_add/multi_core_channel](../matrix_scalar_add/multi_core_channel/multi_core_channel.py) examples, only instead of using a separately defined channel for each tile/core, a bundle of channels is created (using the `Channel` `size` parameter) and indexed into (the `ChannelGet` and `ChannelPut` `indices` parameter).
 
 #### ```hierarchical```: Use channels for sending data from Launch to Segment to Herd and back again
 
@@ -24,13 +24,13 @@ This example ([hierarchical/hierarchical.py](hierarchical/hierarchical.py)) is a
 
 #### WIP: ```worker-to-self```:
 
-This example ([worker_to_self/worker_to_self.py](worker_to_self/worker_to_self.py)) is a work-in-progress data passthrough example using the same tiling structure as the [matrix_scalar_add/multi_core_channel](../matrix_scalar_add/multi_core_channel.py) examples, only the sole worker in the herd does some extra shuffling between input and output by putting the current data tile into a channel and then getting it from the same channel.
+This example ([worker_to_self/worker_to_self.py](worker_to_self/worker_to_self.py)) is a work-in-progress data passthrough example using the same tiling structure as the [matrix_scalar_add/multi_core_channel](../matrix_scalar_add/multi_core_channel/multi_core_channel.py) examples, only the sole worker in the herd does some extra shuffling between input and output by putting the current data tile into a channel and then getting it from the same channel.
 
 WARNING: This example currently fails for unknown reasons.
 
 #### ```worker-to-worker```:
 
-This example ([worker_to_worker/worker_to_worker.py](worker_to_worker/worker_to_worker.py)) uses the same tiling structure as the [matrix_scalar_add/multi_core_channel](../matrix_scalar_add/multi_core_channel.py) examples, only each worker trades its tile of data to another worker in the herd by sending it via channel. A worker stamps its own tile number on its tile before handing it on, so the output records the permutation rather than only the copy.
+This example ([worker_to_worker/worker_to_worker.py](worker_to_worker/worker_to_worker.py)) uses the same tiling structure as the [matrix_scalar_add/multi_core_channel](../matrix_scalar_add/multi_core_channel/multi_core_channel.py) examples, only each worker trades its tile of data to another worker in the herd by sending it via channel. A worker stamps its own tile number on its tile before handing it on, so the output records the permutation rather than only the copy.
 
 #### ```broadcast```:
 

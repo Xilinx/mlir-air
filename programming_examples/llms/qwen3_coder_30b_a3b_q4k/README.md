@@ -16,17 +16,28 @@ layer an attention layer.
   choosing and fetching each layer's experts on device, then a second dispatch
   for the Q8 LM head. The KV cache stays on the device across tokens.
 
-## Architecture
+## Run
 
-| | |
-|---|---|
-| layers | 48, each GQA attention then MoE |
-| attention | 32 query heads, 4 KV heads, head dim 128, q/k RMSNorm, RoPE over the whole head (theta 1e7) |
-| MoE | 128 routed experts, top 8 (softmax over all 128, the top 8 renormalized), intermediate 768; no shared expert |
-| hidden / vocab | 2048 / 151936, untied LM head |
-| norms | RMSNorm, eps 1e-6 |
+Prerequisites:
 
-## Weights
+- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
+- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
+  cache
+- a locked-memory limit above the expert buffer's size (`ulimit -l`)
+- `pip install -r requirements.txt`
+
+```bash
+make prepare                  # the Q4_K bundle, once
+make compile                  # the decode ELF (MAXL = 64) and the LM head
+make compile-fused-prefill    # the prefill device
+make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
+make verify                   # the gate
+make profile CTX=1024         # decode time per token at a 1024-token context
+make profile-decode           # decode tok/s at each of CONTEXTS
+make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
+```
+
+### Weights
 
 There is no pre-quantized bundle: `make prepare` (`python3
 qwen3_coder_30b_a3b_q4k_weights.py --prepare`) quantizes the bf16 checkpoint
@@ -52,7 +63,36 @@ How each side takes them:
   prefill holds its own copy of the dense projections and of the experts
   (the experts about 18.2 GB), apart from the decode's `WE`.
 
-## Placement
+## Verification
+
+- **CPU reference** (`reference.py`): float32 torch on the bundle's
+  dequantized weights. `check_vs_hf.py` checks it layer by layer against HF
+  transformers' `Qwen3MoeDecoderLayer` fed the same weights.
+- **`make verify`** (`run_npu2_verify.lit`): a layer and the LM head each
+  against the reference; the fused prefill's last-row logits against it (300
+  tokens); the prompt prefilled into the decode and its greedy tokens compared
+  with the reference's; the reference against HF; then the shared
+  [verify](../verify) top-k token-set gate of the NPU against the bf16
+  checkpoint.
+
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile-decode` measures decode and `make profile-prefill` the prefill.
+
+## Model config
+
+| | |
+|---|---|
+| layers | 48, each GQA attention then MoE |
+| attention | 32 query heads, 4 KV heads, head dim 128, q/k RMSNorm, RoPE over the whole head (theta 1e7) |
+| MoE | 128 routed experts, top 8 (softmax over all 128, the top 8 renormalized), intermediate 768; no shared expert |
+| hidden / vocab | 2048 / 151936, untied LM head |
+| norms | RMSNorm, eps 1e-6 |
+
+## Design
 
 Decode (`qwen3_coder_30b_a3b_q4k_decode.py`), one launch repeated once per four layers:
 
@@ -86,66 +126,15 @@ the next part. After prefill the host writes the prompt's
 K / V rows into the decode's cache, and the LM head takes the last row for the
 first token.
 
-## Correctness
-
-- **CPU reference** (`reference.py`): float32 torch on the bundle's
-  dequantized weights. `check_vs_hf.py` checks it layer by layer against HF
-  transformers' `Qwen3MoeDecoderLayer` fed the same weights.
-- **`make verify`** (`run_npu2_verify.lit`): a layer and the LM head each
-  against the reference; the fused prefill's last-row logits against it (300
-  tokens); the prompt prefilled into the decode and its greedy tokens compared
-  with the reference's; the reference against HF; then the shared
-  [verify](../verify) top-k token-set gate of the NPU against the bf16
-  checkpoint.
-
-## Results
-
-NPU2, NPU otherwise idle. llama.cpp b11302 on the same machine's Radeon 890M
-(Vulkan), with the `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` Q4_K_M weights,
-measured with `llama-bench`.
-
-| | this example | llama.cpp (Vulkan) |
-| --- | --- | --- |
-| decode, 1024-token context | 45.5 ms/token (22.0 tok/s) | 36.3 ms/token (27.5 tok/s) |
-| decode, 4096-token context | 56.2 ms/token (17.8 tok/s) | 35.7 ms/token (28.0 tok/s) |
-| prefill, 1024-token prompt | 1.67 s | 1.92 s |
-| prefill, 2048-token prompt | 3.06 s | 4.11 s |
-| prefill, 4096-token prompt | 6.71 s | 10.2 s |
-
 Prompts of 1025 to 2048 tokens run each layer's attention half (norm,
 q | k | v, q / k norm, RoPE, attention, o) as one dispatch of the bfp16 kernel
 over the whole prompt (`shared/fused_prefill/attn_o.py`), the MoE on the fused
-prefill device. `prefill.py --resident` (the prefill alone), Strix Halo,
-interleaved: 2048 tokens 2.09-2.11 s against 2.58-2.61 s with the 128-row
-chunks, 1536 tokens 1.82-1.85 s against 1.96-1.97 s. Shorter prompts keep the
-chunks: the per-layer switches between the two hardware contexts cost more
-than the kernel saves there.
+prefill device. Shorter prompts keep the 128-row chunks: the per-layer switches
+between the two hardware contexts cost more than the kernel saves there.
 
-Decode streams about 1.9 GB of weights a token; the NPU's DDR reads top out
-near 58 GB/s, so its floor is above llama.cpp's on the integrated GPU.
+Decode streams about 1.9 GB of weights a token.
 
-## Prerequisites
-
-- NPU2 (Strix / AIE2P) + XRT, a Peano (llvm-aie) install
-- `source utils/env_setup.sh` (see the repo README), `HF_HOME` for the Hub
-  cache
-- a locked-memory limit above the expert buffer's size (`ulimit -l`)
-- `pip install -r requirements.txt`
-
-## Build and run
-
-```bash
-make prepare                  # the Q4_K bundle, once
-make compile                  # the decode ELF (MAXL = 64) and the LM head
-make compile-fused-prefill    # the prefill device
-make run PROMPT="The capital of France"   # prefill + greedy decode, vs the CPU reference
-make verify                   # the gate
-make profile CTX=1024         # decode time per token at a 1024-token context
-make profile-decode           # decode tok/s at each of CONTEXTS
-make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
-```
-
-## Tests
+### Tests
 
 | lit | What it checks |
 | --- | --- |
@@ -155,7 +144,7 @@ make profile-prefill CTX=2048 # TTFT of a 2048-token prompt
 | `run_npu2_sweep.lit` | decode tok/s at contexts 1024 and 4096 (`make profile-decode` through `bench/sweep_decode_runtime.py`) |
 | `run_npu2_prefill_sweep.lit` | TTFT at 128, 512 and 2048 tokens (`bench/sweep_prefill.py`) |
 
-## Files
+### Files
 
 | File | Purpose |
 | --- | --- |

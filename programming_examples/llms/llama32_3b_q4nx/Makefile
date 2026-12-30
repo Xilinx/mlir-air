@@ -85,7 +85,6 @@ help:
 	@echo "  make compile-prefill  Build the per-op prefill ELFs instead (no weights)"
 	@echo "  make compile-decode   Decode templates, built into this dir (~15 min, no weights)"
 	@echo "  make compile-decode-elf  Full-ELF decode only"
-	@echo "  make  Staircase: one template pair per ATTN_MAXL ($(WINDOWS)); ~1.11x decode"
 	@echo "  make run              Run inference ($(N_TOKENS) tokens)"
 	@echo "  make chat             Interactive chat REPL (streaming output)"
 	@echo "  make profile          Run with profiling breakdown"

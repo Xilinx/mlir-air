@@ -17,42 +17,12 @@ load for prefill).
 
 This is the largest model on the shared superkernel engine in
 [`programming_examples/fused_decode`](../../fused_decode/), selected with
-`DECODE_MODEL=qwen3-8b`. It is also the model that forced the weight-buffer
-split described under [Decode](#decode).
+`DECODE_MODEL=qwen3-8b`. Its decode weights exceed what one buffer can address,
+so they are split as described under [Decode](#decode).
 
-## Architecture
+## Run
 
-Verified against FastFlowLM's `Qwen3-8B-NPU2` packaging and the HF config:
-
-| | |
-|---|---|
-| model dim / head dim | 4096 / 128 |
-| attention | 32 query heads, 8 KV heads (GQA 4), scale 1/sqrt(128) |
-| MLP | intermediate 12288, SwiGLU |
-| layers / vocab | 36 / 151936 (**untied** — a separate Q4NX `lm_head`) |
-| norms | 2 per layer (input, post-attention), plain `w`, eps 1e-6 |
-| RoPE | single theta 1e6, half-split |
-| extras | qk-norm (RMSNorm over head_dim, before RoPE); no sliding window, no embed scale |
-
-## Performance (NPU2, AMD Strix, 36 layers, warm)
-
-| | |
-|---|---|
-| prefill (TTFT) | **1.58 s** at CTX=2048 (`make profile-prefill`): each layer one bfp16 kernel |
-| decode | **10.22 tok/s** (97.8 ms/token), ATTN_MAXL=2048, 64 tokens |
-
-FastFlowLM publishes **11.9 tok/s** for this model at 1k context, so decode is
-at **0.86x** of the implementation it reproduces.
-
-Prefill runs at a fixed padded context (`CTX`), so its cost is roughly constant
-in prompt length rather than proportional to it. Measure it with
-`make profile-prefill`.
-
-Separately, loading the model — Q4NX host dequant of ~6 GB of weights plus the
-one-time write into resident BOs — takes ~80 s per process. That is a startup
-cost, not part of TTFT; the driver reports the two separately.
-
-## Prerequisites
+Prerequisites:
 
 - NPU2 (Strix / AIE2P) + XRT, and a Peano (llvm-aie) install
 - `source utils/env_setup.sh` (see the repo README)
@@ -62,8 +32,6 @@ cost, not part of TTFT; the driver reports the two separately.
 - Python deps on top of the base environment: `pip install -r requirements.txt`
   (`huggingface_hub` for the bundle, `transformers` for the tokenizer).
 - ~6 GB of host memory for the decode weight BOs (five buffers, see below).
-
-## Quick Start
 
 ```bash
 # Build everything, weight-free: the fused prefill + the decode templates.
@@ -99,24 +67,18 @@ make profile N_TOKENS=64
 make run CTX=2048 MODEL_SOURCE=/path/to/Qwen3-8B-NPU2
 ```
 
-## Correctness
+## Verification
 
 `make verify` is the shared gate every `llms/` example uses: top-k token-set
 inclusion (k=5, first divergence over 32 greedy tokens) of the NPU q4nx run
 against an HF **bf16** reference, driven through
-[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`.
+[`verify_adapter.py`](verify_adapter.py) and `llms/verify/`. It runs a 2-prompt
+slice; `make verify-full` runs all 8 prompts.
 
 **The reference is `Qwen/Qwen3-8B`.** FastFlowLM's model card for
 `FastFlowLM/Qwen3-8B-NPU2` declares that as `base_model`, and Qwen3 unifies the
 base and instruct variants in one checkpoint, so both `MODEL_CHOICES` map to it.
 It is ungated, so CI needs no license grant.
-
-Measured on NPU2 (`LBUILD=2048`, `Qwen/Qwen3-8B` reference):
-
-| | result |
-|---|---|
-| `make verify` (2-prompt CI slice) | **2 / 2 PASS** |
-| `make verify-full` (8 prompts) | **8 / 8 PASS** |
 
 Two cheaper checks sit beside the gate. `make verify-paris` is a prefill-only
 first-token smoke (no decode templates, no reference) for bringing the prefill up
@@ -125,7 +87,28 @@ on its own, and `make run` prints a `*** PARIS ***` verdict against a recorded
 demo continues coherently and factually (`" Paris. The capital of Italy is Rome.
 The capital of Germany is Berlin. ..."`).
 
-## How it works
+## Performance
+
+Decode and prefill are measured nightly on the LLMs on NPU page:
+[decode](https://xilinx.github.io/mlir-air/dev/llms/#decode-throughput-vs-context-toks),
+[prefill](https://xilinx.github.io/mlir-air/dev/llms/#prefill-latency-vs-prefill-length-ttft-ms).
+Locally, `make profile` measures decode and `make profile-fused-prefill` the prefill.
+
+## Model config
+
+Verified against FastFlowLM's `Qwen3-8B-NPU2` packaging and the HF config:
+
+| | |
+|---|---|
+| model dim / head dim | 4096 / 128 |
+| attention | 32 query heads, 8 KV heads (GQA 4), scale 1/sqrt(128) |
+| MLP | intermediate 12288, SwiGLU |
+| layers / vocab | 36 / 151936 (**untied** — a separate Q4NX `lm_head`) |
+| norms | 2 per layer (input, post-attention), plain `w`, eps 1e-6 |
+| RoPE | single theta 1e6, half-split |
+| extras | qk-norm (RMSNorm over head_dim, before RoPE); no sliding window, no embed scale |
+
+## Design
 
 ### Prefill
 
@@ -167,8 +150,8 @@ $arg_plus` -> `uint32_t patchedArgPlus` in `AIETargetNPU`), so **one BO is only
 addressable over a 4 GiB span**. Qwen3-8B's 36 layers are 4.04 GiB of Q4NX
 weights and the lm-head adds 0.37 GiB more; past layer 33 the offsets wrap to
 near the buffer start, the model reads layer-0 weights, and every logit comes
-back NaN. This is the first model on this engine large enough to hit it —
-llama-3.2-3b is 1.87 GiB and gemma3-4b 2.26 GiB.
+back NaN. Smaller models on this engine (llama-3.2-3b at 1.87 GiB, gemma3-4b at
+2.26 GiB) fit in one BO.
 
 `DECODE_WGROUP=G` splits the weights over `ceil(36/G)` layer buffers plus a
 dedicated lm-head buffer, each addressed from its own base. This example uses
@@ -199,30 +182,14 @@ Two constraints on that mechanism, both load-bearing:
    switch arm is its own block — a per-column switch shrinks the phase group
    from 2*NCX channels to 2 and deadlocks the dispatch.
 
-`DECODE_WGROUP=0` (the default) is a no-op: the emitted IR is byte-identical to
-before the knob existed, for every model.
+`DECODE_WGROUP=0` (the default) is a no-op: the emitted IR is that of an
+unsplit build, for every model.
 
 **The decode core stack also had to shrink.** At K=4096 the seven K-wide L1
 activation buffers are 7x8 KiB, so the engine's default `stack_size=10240`
 overflows the 64 KiB core. The Makefile passes `DECODE_STACK=6144`.
 
-## Decode staircase (opt-in, ~1.1-1.2x)
-
-The decode template streams `ATTN_MAXL` KV positions per token regardless of the real
-context length, so a 2048-window build wastes most of that readback at short context.
-Building one template pair per window and dispatching each token on the smallest covering
-window recovers it, with a token stream identical to the single-window baseline.
-
-```bash
-make compile-decode-windows      # once; WINDOWS="64 512 2048" to override the set
-DECODE_STAIRCASE=1 make run
-```
-
-Off by default. See
-[`programming_examples/fused_decode/README.md`](../../fused_decode/README.md) for the
-mechanism, the measurements and the `.decode_windows` manifest guard.
-
-## Key Files
+### Key files
 
 | file | role |
 |---|---|
